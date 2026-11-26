@@ -1,0 +1,185 @@
+#pragma once
+
+// =============================================================================
+// common/status.hpp — Error Handling & PostgreSQL SQLSTATE Propagation
+// =============================================================================
+//
+// RockSQL avoids throwing C++ exceptions across engine module boundaries.
+// Instead, fallible operations return either `Status` (for void outcomes) or
+// `Result<T>` (for typed values). Every error carries a standard 5-character
+// PostgreSQL SQLSTATE code so the PG v3 wire layer can emit faithful
+// ErrorResponse ('E') packets and clients like `psql` see real PG error codes.
+// =============================================================================
+
+#include <cassert>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+namespace rocksql {
+
+// Standard PostgreSQL 5-character SQLSTATE condition codes used across RockSQL.
+// Reference: PostgreSQL Appendix A ("PostgreSQL Error Codes").
+enum class SqlState {
+  OK,                           // 00000: successful_completion
+  SYNTAX_ERROR,                 // 42601: syntax_error
+  UNDEFINED_TABLE,              // 42P01: undefined_table
+  DUPLICATE_TABLE,              // 42P07: duplicate_table
+  UNDEFINED_COLUMN,             // 42703: undefined_column
+  UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
+  NOT_NULL_VIOLATION,           // 23502: not_null_violation
+  UNIQUE_VIOLATION,             // 23505: unique_violation
+  NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
+  DIVISION_BY_ZERO,             // 22012: division_by_zero
+  INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
+  SERIALIZATION_FAILURE,        // 40001: serialization_failure (MVCC write-write conflict)
+  FEATURE_NOT_SUPPORTED,        // 0A000: feature_not_supported
+  INTERNAL_ERROR                // XX000: internal_error
+};
+
+// Maps a strongly-typed SqlState enum to its exact 5-character PostgreSQL code.
+[[nodiscard]] constexpr std::string_view SqlStateCode(SqlState state) noexcept {
+  switch (state) {
+    case SqlState::OK:
+      return "00000";
+    case SqlState::SYNTAX_ERROR:
+      return "42601";
+    case SqlState::UNDEFINED_TABLE:
+      return "42P01";
+    case SqlState::DUPLICATE_TABLE:
+      return "42P07";
+    case SqlState::UNDEFINED_COLUMN:
+      return "42703";
+    case SqlState::UNDEFINED_FUNCTION:
+      return "42883";
+    case SqlState::NOT_NULL_VIOLATION:
+      return "23502";
+    case SqlState::UNIQUE_VIOLATION:
+      return "23505";
+    case SqlState::NUMERIC_OUT_OF_RANGE:
+      return "22003";
+    case SqlState::DIVISION_BY_ZERO:
+      return "22012";
+    case SqlState::INVALID_TEXT_REPRESENTATION:
+      return "22P02";
+    case SqlState::SERIALIZATION_FAILURE:
+      return "40001";
+    case SqlState::FEATURE_NOT_SUPPORTED:
+      return "0A000";
+    case SqlState::INTERNAL_ERROR:
+      return "XX000";
+  }
+
+  return "XX000";
+}
+
+// Represents the success or failure of an operation that produces no value.
+// Default-constructed Status is OK; errors always carry a non-OK SqlState and
+// a human-readable diagnostic message.
+class Status {
+ public:
+  Status() = default;
+
+  [[nodiscard]] static Status Ok() { return Status{}; }
+
+  [[nodiscard]] static Status Error(SqlState state, std::string msg) {
+    // Guard against accidentally tagging an error path with SqlState::OK,
+    // which would make ok() return true and silently mask the failure.
+    if (state == SqlState::OK) {
+      assert(false && "Status::Error called with SqlState::OK");
+      state = SqlState::INTERNAL_ERROR;
+    }
+    return Status(state, std::move(msg));
+  }
+
+  [[nodiscard]] bool ok() const noexcept { return state_ == SqlState::OK; }
+  [[nodiscard]] SqlState sql_state() const noexcept { return state_; }
+  [[nodiscard]] const std::string& message() const noexcept { return message_; }
+
+  bool operator==(const Status& other) const = default;
+
+ private:
+  Status(SqlState state, std::string msg)
+      : state_(state), message_(std::move(msg)) {}
+
+  SqlState state_ = SqlState::OK;
+  std::string message_;
+};
+
+// Discriminated sum type holding either a successfully computed value of type T
+// or a non-OK Status explaining why the operation failed.
+//
+// Both T and Status convert implicitly into Result<T>, allowing clean ergonomic
+// early returns (`return Status::Error(...)` or `return computed_value;`).
+// Ref-qualified `value()` overloads support moving move-only types such as
+// `std::unique_ptr` directly out of temporary Results.
+template <typename T>
+class Result {
+ public:
+  Result(const T& val) requires std::is_copy_constructible_v<T>
+      : storage_(std::in_place_type<T>, val) {}
+
+  Result(T&& val) requires std::is_move_constructible_v<T>
+      : storage_(std::in_place_type<T>, std::move(val)) {}
+
+  // Converting constructor for derived-to-base pointers (e.g. unique_ptr<Derived>
+  // -> Result<unique_ptr<Base>>) or string literals -> Result<std::string>.
+  template <typename U>
+    requires(!std::is_same_v<std::decay_t<U>, T> &&
+             !std::is_same_v<std::decay_t<U>, Status> &&
+             !std::is_same_v<std::decay_t<U>, Result<T>> &&
+             std::is_convertible_v<U&&, T>)
+  Result(U&& val) : storage_(std::in_place_type<T>, std::forward<U>(val)) {}
+
+  Result(Status status) : storage_(std::in_place_type<Status>, std::move(status)) {
+    assert(!std::get<Status>(storage_).ok() &&
+           "Result<T> constructed from Status::Ok() has no value");
+  }
+
+  [[nodiscard]] bool ok() const noexcept {
+    return std::holds_alternative<T>(storage_);
+  }
+
+  [[nodiscard]] const Status& status() const noexcept {
+    if (ok()) {
+      static const Status kOkStatus = Status::Ok();
+      return kOkStatus;
+    }
+    return std::get<Status>(storage_);
+  }
+
+  T& value() & {
+    EnsureOk();
+    return std::get<T>(storage_);
+  }
+
+  const T& value() const& {
+    EnsureOk();
+    return std::get<T>(storage_);
+  }
+
+  T&& value() && {
+    EnsureOk();
+    return std::get<T>(std::move(storage_));
+  }
+
+  const T&& value() const&& {
+    EnsureOk();
+    return std::get<T>(std::move(storage_));
+  }
+
+ private:
+  void EnsureOk() const {
+    if (!ok()) {
+      assert(false && "Accessed Result<T>::value() on an error Result");
+      std::abort();
+    }
+  }
+
+  std::variant<T, Status> storage_;
+};
+
+}  // namespace rocksql

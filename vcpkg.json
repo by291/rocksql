@@ -1,0 +1,12 @@
+{
+  "name": "rocksql",
+  "version-string": "0.1.0",
+  "description": "Single-node PostgreSQL-compatible SQL database built on RocksDB in C++20",
+  "dependencies": [
+    "rocksdb",
+    "libpg-query",
+    "nlohmann-json",
+    "spdlog",
+    "gtest"
+  ]
+}
