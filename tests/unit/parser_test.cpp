@@ -1,0 +1,447 @@
+// Unit tests for RockSQL SQL Parser (`libpg-query` JSON -> Internal AST):
+//   - Multi-statement parsing for M1 DDL/DML/SELECT statements
+//   - Protobuf-JSON omitted default fields (0, "", false) in A_Const & nodes
+//   - Large integer (INT8), FLOAT8, unary minus/plus, and boundary literals
+//   - All M1 type aliases (INT/INTEGER/INT4, BIGINT/INT8, DOUBLE PRECISION/
+//     FLOAT/FLOAT8, BOOL/BOOLEAN, TEXT/VARCHAR/CHAR) and TypeCastExpr
+//   - Column-level and table-level PRIMARY KEY, NOT NULL, NULL, IF NOT EXISTS
+//   - DROP TABLE [IF EXISTS] [schema.]table
+//   - INSERT with/without column list and multi-row VALUES
+//   - SELECT without FROM, qualified ColumnRef, Star/table.*, BoolExpr, NullTest
+//   - Syntax errors (42601) and unsupported PG features (0A000)
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <limits>
+#include <string>
+
+#include "parser/parser.hpp"
+
+using namespace rocksql;
+
+TEST(ParserTest, ParsesM1StatementsAndMultiStatements) {
+  auto r = Parser::Parse(
+      "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE PRECISION);"
+      "INSERT INTO t VALUES (1, 'alice', 9.5), (2, 'bob', NULL);"
+      "SELECT id, name::TEXT AS n FROM t WHERE id > 0 AND score IS NOT NULL;");
+  ASSERT_TRUE(r.ok()) << r.status().message();
+  ASSERT_EQ(r.value().size(), 3u);
+  EXPECT_EQ(r.value()[0]->kind, ast::StmtKind::CREATE_TABLE);
+  EXPECT_EQ(r.value()[1]->kind, ast::StmtKind::INSERT);
+  EXPECT_EQ(r.value()[2]->kind, ast::StmtKind::SELECT);
+
+  auto* create = static_cast<ast::CreateTableStmt*>(r.value()[0].get());
+  EXPECT_EQ(create->table_name, "t");
+  ASSERT_EQ(create->columns.size(), 3u);
+  EXPECT_EQ(create->columns[0].name, "id");
+  EXPECT_EQ(create->columns[0].type, LogicalType{TypeId::INT4});
+  EXPECT_TRUE(create->columns[0].is_primary_key);
+  EXPECT_FALSE(create->columns[0].nullable);
+  EXPECT_EQ(create->columns[1].name, "name");
+  EXPECT_EQ(create->columns[1].type, LogicalType{TypeId::TEXT});
+  EXPECT_FALSE(create->columns[1].nullable);
+  EXPECT_FALSE(create->columns[1].is_primary_key);
+  EXPECT_EQ(create->columns[2].name, "score");
+  EXPECT_EQ(create->columns[2].type, LogicalType{TypeId::FLOAT8});
+  EXPECT_TRUE(create->columns[2].nullable);
+
+  auto* ins = static_cast<ast::InsertStmt*>(r.value()[1].get());
+  EXPECT_EQ(ins->table_name, "t");
+  EXPECT_TRUE(ins->columns.empty());
+  ASSERT_EQ(ins->values_rows.size(), 2u);
+  ASSERT_EQ(ins->values_rows[0].size(), 3u);
+  ASSERT_EQ(ins->values_rows[1].size(), 3u);
+  EXPECT_EQ(ins->values_rows[1][2]->kind, ast::ExprKind::LITERAL);
+  EXPECT_TRUE(static_cast<ast::LiteralExpr*>(ins->values_rows[1][2].get())
+                  ->value.IsNull());
+
+  auto* sel = static_cast<ast::SelectStmt*>(r.value()[2].get());
+  ASSERT_EQ(sel->targets.size(), 2u);
+  EXPECT_EQ(sel->targets[1].alias, "n");
+  EXPECT_EQ(sel->targets[1].expr->kind, ast::ExprKind::TYPE_CAST);
+  ASSERT_TRUE(sel->from_table.has_value());
+  EXPECT_EQ(sel->from_table->table_name, "t");
+  EXPECT_TRUE(sel->where_clause != nullptr);
+}
+
+TEST(ParserTest, EmptySyntaxErrorAndUnsupportedFeature) {
+  auto empty = Parser::Parse("   ;  ");
+  ASSERT_TRUE(empty.ok());
+  EXPECT_TRUE(empty.value().empty());
+
+  auto blank = Parser::Parse("   ");
+  ASSERT_TRUE(blank.ok());
+  EXPECT_TRUE(blank.value().empty());
+
+  auto syn = Parser::Parse("SELEC 1");
+  EXPECT_FALSE(syn.ok());
+  EXPECT_EQ(syn.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  auto unsup = Parser::Parse("CREATE VIEW v AS SELECT 1");
+  EXPECT_FALSE(unsup.ok());
+  EXPECT_EQ(unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+TEST(ParserTest, ProtobufOmittedDefaultsAndNumericLiteralBoundaries) {
+  // Zero int (ival: {}), empty string (sval: {}), false bool (boolval: {}),
+  // true bool, NULL, large int (> INT32_MAX -> INT8), INT64_MIN, float.
+  auto r = Parser::Parse(
+      "SELECT 0, '', FALSE, TRUE, NULL, 2147483648, -42, "
+      "-2147483648, -9223372036854775808, 1.25e2;");
+  ASSERT_TRUE(r.ok()) << r.status().message();
+  ASSERT_EQ(r.value().size(), 1u);
+  auto* sel = static_cast<ast::SelectStmt*>(r.value()[0].get());
+  EXPECT_FALSE(sel->from_table.has_value());
+  ASSERT_EQ(sel->targets.size(), 10u);
+
+  // 0 -> INT4(0)
+  ASSERT_EQ(sel->targets[0].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[0].expr.get())->value,
+            Value::MakeInt4(0));
+
+  // '' -> TEXT("")
+  ASSERT_EQ(sel->targets[1].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[1].expr.get())->value,
+            Value::MakeText(""));
+
+  // FALSE -> BOOLEAN(false)
+  ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[2].expr.get())->value,
+            Value::MakeBool(false));
+
+  // TRUE -> BOOLEAN(true)
+  ASSERT_EQ(sel->targets[3].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[3].expr.get())->value,
+            Value::MakeBool(true));
+
+  // NULL -> SQL_NULL
+  ASSERT_EQ(sel->targets[4].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_TRUE(
+      static_cast<ast::LiteralExpr*>(sel->targets[4].expr.get())->value.IsNull());
+
+  // 2147483648 -> INT8(2147483648)
+  ASSERT_EQ(sel->targets[5].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[5].expr.get())->value,
+            Value::MakeInt8(2147483648LL));
+
+  // -42 -> INT4(-42)
+  ASSERT_EQ(sel->targets[6].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[6].expr.get())->value,
+            Value::MakeInt4(-42));
+
+  // -2147483648 -> INT8(-2147483648) or INT4(INT32_MIN) depending on PG const
+  ASSERT_EQ(sel->targets[7].expr->kind, ast::ExprKind::LITERAL);
+  const Value& v7 =
+      static_cast<ast::LiteralExpr*>(sel->targets[7].expr.get())->value;
+  EXPECT_TRUE(v7 == Value::MakeInt4(std::numeric_limits<int32_t>::min()) ||
+              v7 == Value::MakeInt8(-2147483648LL));
+
+  // -9223372036854775808 -> INT8(INT64_MIN)
+  ASSERT_EQ(sel->targets[8].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[8].expr.get())->value,
+            Value::MakeInt8(std::numeric_limits<int64_t>::min()));
+
+  // 1.25e2 -> FLOAT8(125.0)
+  ASSERT_EQ(sel->targets[9].expr->kind, ast::ExprKind::LITERAL);
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[9].expr.get())->value,
+            Value::MakeFloat8(125.0));
+}
+
+TEST(ParserTest, CreateAndDropTableVariantsAndTypeAliases) {
+  auto r = Parser::Parse(
+      "CREATE TABLE IF NOT EXISTS analytics.events ("
+      "  a INTEGER NOT NULL,"
+      "  b INT8 NULL,"
+      "  c BIGINT,"
+      "  d FLOAT,"
+      "  e BOOLEAN,"
+      "  f VARCHAR(64),"
+      "  g CHAR(4),"
+      "  \"MixedCase\" INT4,"
+      "  PRIMARY KEY (a, b)"
+      ");"
+      "DROP TABLE IF EXISTS analytics.events;"
+      "DROP TABLE simple_tbl;");
+  ASSERT_TRUE(r.ok()) << r.status().message();
+  ASSERT_EQ(r.value().size(), 3u);
+
+  auto* create = static_cast<ast::CreateTableStmt*>(r.value()[0].get());
+  EXPECT_EQ(create->schema_name, "analytics");
+  EXPECT_EQ(create->table_name, "events");
+  EXPECT_TRUE(create->if_not_exists);
+  ASSERT_EQ(create->columns.size(), 8u);
+  EXPECT_EQ(create->columns[0].type, LogicalType{TypeId::INT4});
+  EXPECT_FALSE(create->columns[0].nullable);
+  EXPECT_EQ(create->columns[1].type, LogicalType{TypeId::INT8});
+  EXPECT_TRUE(create->columns[1].nullable);
+  EXPECT_EQ(create->columns[2].type, LogicalType{TypeId::INT8});
+  EXPECT_EQ(create->columns[3].type, LogicalType{TypeId::FLOAT8});
+  EXPECT_EQ(create->columns[4].type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(create->columns[5].type, LogicalType{TypeId::TEXT});
+  EXPECT_EQ(create->columns[6].type, LogicalType{TypeId::TEXT});
+  EXPECT_EQ(create->columns[7].name, "MixedCase");
+  EXPECT_EQ(create->columns[7].type, LogicalType{TypeId::INT4});
+  EXPECT_EQ(create->table_pk_cols, (std::vector<std::string>{"a", "b"}));
+
+  auto* drop1 = static_cast<ast::DropTableStmt*>(r.value()[1].get());
+  EXPECT_EQ(drop1->schema_name, "analytics");
+  EXPECT_EQ(drop1->table_name, "events");
+  EXPECT_TRUE(drop1->if_exists);
+
+  auto* drop2 = static_cast<ast::DropTableStmt*>(r.value()[2].get());
+  EXPECT_TRUE(drop2->schema_name.empty());
+  EXPECT_EQ(drop2->table_name, "simple_tbl");
+  EXPECT_FALSE(drop2->if_exists);
+}
+
+TEST(ParserTest, InsertAndSelectExpressionsAndOperators) {
+  auto r = Parser::Parse(
+      "INSERT INTO public.users (id, name) VALUES (1, 'a'), (2, 'b');"
+      "SELECT *, u.*, u.id, -u.id, +u.id, "
+      "       (a + b) * c - d / e % f, "
+      "       CAST(id AS BIGINT), "
+      "       (a = 1 OR b <> 2) AND NOT (c IS NULL) "
+      "FROM public.users AS u "
+      "WHERE u.id >= 10 AND u.id != 20 AND u.name IS NOT NULL;");
+  ASSERT_TRUE(r.ok()) << r.status().message();
+  ASSERT_EQ(r.value().size(), 2u);
+
+  auto* ins = static_cast<ast::InsertStmt*>(r.value()[0].get());
+  EXPECT_EQ(ins->schema_name, "public");
+  EXPECT_EQ(ins->table_name, "users");
+  EXPECT_EQ(ins->columns, (std::vector<std::string>{"id", "name"}));
+  ASSERT_EQ(ins->values_rows.size(), 2u);
+
+  auto* sel = static_cast<ast::SelectStmt*>(r.value()[1].get());
+  ASSERT_TRUE(sel->from_table.has_value());
+  EXPECT_EQ(sel->from_table->schema_name, "public");
+  EXPECT_EQ(sel->from_table->table_name, "users");
+  EXPECT_EQ(sel->from_table->alias, "u");
+  ASSERT_EQ(sel->targets.size(), 8u);
+
+  // * and u.*
+  ASSERT_EQ(sel->targets[0].expr->kind, ast::ExprKind::STAR);
+  EXPECT_TRUE(
+      static_cast<ast::StarExpr*>(sel->targets[0].expr.get())->table_name.empty());
+  ASSERT_EQ(sel->targets[1].expr->kind, ast::ExprKind::STAR);
+  EXPECT_EQ(
+      static_cast<ast::StarExpr*>(sel->targets[1].expr.get())->table_name, "u");
+
+  // u.id
+  ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::COLUMN_REF);
+  auto* cref = static_cast<ast::ColumnRefExpr*>(sel->targets[2].expr.get());
+  EXPECT_EQ(cref->table_name, "u");
+  EXPECT_EQ(cref->column_name, "id");
+
+  // -u.id and +u.id
+  ASSERT_EQ(sel->targets[3].expr->kind, ast::ExprKind::UNARY_OP);
+  EXPECT_EQ(static_cast<ast::UnaryOpExpr*>(sel->targets[3].expr.get())->op,
+            ast::UnaryOp::MINUS);
+  ASSERT_EQ(sel->targets[4].expr->kind, ast::ExprKind::UNARY_OP);
+  EXPECT_EQ(static_cast<ast::UnaryOpExpr*>(sel->targets[4].expr.get())->op,
+            ast::UnaryOp::PLUS);
+
+  // CAST(id AS BIGINT)
+  ASSERT_EQ(sel->targets[6].expr->kind, ast::ExprKind::TYPE_CAST);
+  EXPECT_EQ(
+      static_cast<ast::TypeCastExpr*>(sel->targets[6].expr.get())->target_type,
+      LogicalType{TypeId::INT8});
+
+  // 3-arg AND in WHERE: u.id >= 10 AND u.id != 20 AND u.name IS NOT NULL
+  ASSERT_TRUE(sel->where_clause != nullptr);
+  ASSERT_EQ(sel->where_clause->kind, ast::ExprKind::BOOL_OP);
+  auto* where_bool = static_cast<ast::BoolOpExpr*>(sel->where_clause.get());
+  EXPECT_EQ(where_bool->op, ast::BoolOp::AND);
+  EXPECT_EQ(where_bool->args.size(), 3u);
+  ASSERT_EQ(where_bool->args[2]->kind, ast::ExprKind::NULL_TEST);
+  EXPECT_EQ(
+      static_cast<ast::NullTestExpr*>(where_bool->args[2].get())->test_kind,
+      ast::NullTestKind::IS_NOT_NULL);
+}
+
+TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
+  const char* unsupported_queries[] = {
+      "SELECT DISTINCT id FROM t",
+      "SELECT id FROM t GROUP BY id",
+      "SELECT id FROM t GROUP BY id HAVING id > 1",
+      "SELECT id FROM t ORDER BY id",
+      "SELECT id FROM t LIMIT 5",
+      "SELECT id FROM t OFFSET 2",
+      "WITH cte AS (SELECT 1) SELECT * FROM cte",
+      "SELECT * FROM a JOIN b ON a.id = b.id",
+      "SELECT * FROM a, b",
+      "SELECT (SELECT 1)",
+      "SELECT COUNT(*) FROM t",
+      "SELECT 1 UNION SELECT 2",
+      "UPDATE t SET id = 1",
+      "DELETE FROM t",
+      "CREATE TABLE t (id INT DEFAULT 0)",
+      "CREATE TABLE t (id INT CHECK (id > 0))",
+      "CREATE TABLE t (id INT UNIQUE)",
+      "CREATE TABLE t (id INT REFERENCES other(id))",
+      "CREATE TABLE t (x NUMERIC(10, 2))",
+      "CREATE TABLE t (x INT[])",
+      "DROP VIEW v",
+      "DROP TABLE t CASCADE",
+      "INSERT INTO t SELECT * FROM u",
+      "INSERT INTO t VALUES (1) RETURNING id",
+      "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+  };
+
+  for (const char* sql : unsupported_queries) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << "Expected failure for: " << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << "SQL: " << sql << " -> " << res.status().message();
+  }
+}
+
+TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
+  // All binary arithmetic & comparison operators, 3-part ColumnRef & Star,
+  // NULL::INT4 cast, 2-arg OR, 1-arg NOT, IS NULL, FLOAT(53), INT64_MAX,
+  // and overflow integer (> INT64_MAX -> FLOAT8).
+  auto r = Parser::Parse(
+      "SELECT s.t.col, s.t.*, NULL::INT4, 9223372036854775807, "
+      "       100000000000000000000, "
+      "       1 + 2 - 3 * 4 / 5 % 6, "
+      "       a = 1, a <> 2, a != 3, a < 4, a <= 5, a > 6, a >= 7, "
+      "       (a = 1 OR b = 2), NOT (a IS NULL) "
+      "FROM s.t;"
+      "CREATE TABLE types_all ("
+      "  c1 INT, c2 INTEGER, c3 INT4, c4 BIGINT, c5 INT8,"
+      "  c6 DOUBLE PRECISION, c7 FLOAT, c8 FLOAT(53), c9 FLOAT8,"
+      "  c10 BOOL, c11 BOOLEAN, c12 TEXT, c13 VARCHAR, c14 CHARACTER VARYING(12),"
+      "  c15 CHAR, c16 CHARACTER(3)"
+      ");");
+  ASSERT_TRUE(r.ok()) << r.status().message();
+  ASSERT_EQ(r.value().size(), 2u);
+
+  auto* sel = static_cast<ast::SelectStmt*>(r.value()[0].get());
+  ASSERT_EQ(sel->targets.size(), 15u);
+
+  // 3-part ColumnRef: s.t.col
+  ASSERT_EQ(sel->targets[0].expr->kind, ast::ExprKind::COLUMN_REF);
+  auto* cref3 = static_cast<ast::ColumnRefExpr*>(sel->targets[0].expr.get());
+  EXPECT_EQ(cref3->schema_name, "s");
+  EXPECT_EQ(cref3->table_name, "t");
+  EXPECT_EQ(cref3->column_name, "col");
+
+  // 3-part Star: s.t.*
+  ASSERT_EQ(sel->targets[1].expr->kind, ast::ExprKind::STAR);
+  auto* star3 = static_cast<ast::StarExpr*>(sel->targets[1].expr.get());
+  EXPECT_EQ(star3->schema_name, "s");
+  EXPECT_EQ(star3->table_name, "t");
+
+  // NULL::INT4
+  ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::TYPE_CAST);
+  auto* cast_null = static_cast<ast::TypeCastExpr*>(sel->targets[2].expr.get());
+  EXPECT_EQ(cast_null->target_type, LogicalType{TypeId::INT4});
+  EXPECT_TRUE(static_cast<ast::LiteralExpr*>(cast_null->arg.get())->value.IsNull());
+
+  // INT64_MAX -> INT8
+  EXPECT_EQ(static_cast<ast::LiteralExpr*>(sel->targets[3].expr.get())->value,
+            Value::MakeInt8(std::numeric_limits<int64_t>::max()));
+
+  // > INT64_MAX -> FLOAT8
+  EXPECT_EQ(
+      static_cast<ast::LiteralExpr*>(sel->targets[4].expr.get())->value.Type(),
+      LogicalType{TypeId::FLOAT8});
+
+  // Comparison ops including != normalized to NEQ
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[6].expr.get())->op,
+            ast::BinaryOp::EQ);
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[7].expr.get())->op,
+            ast::BinaryOp::NEQ);
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[8].expr.get())->op,
+            ast::BinaryOp::NEQ);
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[9].expr.get())->op,
+            ast::BinaryOp::LT);
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[10].expr.get())->op,
+            ast::BinaryOp::LE);
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[11].expr.get())->op,
+            ast::BinaryOp::GT);
+  EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[12].expr.get())->op,
+            ast::BinaryOp::GE);
+
+  // OR and NOT(IS NULL)
+  auto* or_expr = static_cast<ast::BoolOpExpr*>(sel->targets[13].expr.get());
+  EXPECT_EQ(or_expr->op, ast::BoolOp::OR);
+  EXPECT_EQ(or_expr->args.size(), 2u);
+
+  auto* not_expr = static_cast<ast::BoolOpExpr*>(sel->targets[14].expr.get());
+  EXPECT_EQ(not_expr->op, ast::BoolOp::NOT);
+  ASSERT_EQ(not_expr->args.size(), 1u);
+  EXPECT_EQ(not_expr->args[0]->kind, ast::ExprKind::NULL_TEST);
+  EXPECT_EQ(static_cast<ast::NullTestExpr*>(not_expr->args[0].get())->test_kind,
+            ast::NullTestKind::IS_NULL);
+
+  // All M1 type aliases
+  auto* create = static_cast<ast::CreateTableStmt*>(r.value()[1].get());
+  ASSERT_EQ(create->columns.size(), 16u);
+  EXPECT_EQ(create->columns[0].type, LogicalType{TypeId::INT4});
+  EXPECT_EQ(create->columns[1].type, LogicalType{TypeId::INT4});
+  EXPECT_EQ(create->columns[2].type, LogicalType{TypeId::INT4});
+  EXPECT_EQ(create->columns[3].type, LogicalType{TypeId::INT8});
+  EXPECT_EQ(create->columns[4].type, LogicalType{TypeId::INT8});
+  EXPECT_EQ(create->columns[5].type, LogicalType{TypeId::FLOAT8});
+  EXPECT_EQ(create->columns[6].type, LogicalType{TypeId::FLOAT8});
+  EXPECT_EQ(create->columns[7].type, LogicalType{TypeId::FLOAT8});
+  EXPECT_EQ(create->columns[8].type, LogicalType{TypeId::FLOAT8});
+  EXPECT_EQ(create->columns[9].type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(create->columns[10].type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(create->columns[11].type, LogicalType{TypeId::TEXT});
+  EXPECT_EQ(create->columns[12].type, LogicalType{TypeId::TEXT});
+  EXPECT_EQ(create->columns[13].type, LogicalType{TypeId::TEXT});
+  EXPECT_EQ(create->columns[14].type, LogicalType{TypeId::TEXT});
+  EXPECT_EQ(create->columns[15].type, LogicalType{TypeId::TEXT});
+
+  // Conflicting constraints / bad length modifiers / NUL bytes -> SYNTAX_ERROR
+  const char* syntax_errors[] = {
+      "CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+      "CREATE TABLE t (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))",
+      "CREATE TABLE t (a INT NOT NULL NULL)",
+      "CREATE TABLE t (a INT PRIMARY KEY NULL)",
+      "CREATE TABLE t (a VARCHAR(0))",
+      "SELECT * FROM t WHERE a = 'unterminated",
+  };
+  for (const char* sql : syntax_errors) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR) << sql;
+  }
+
+  // Embedded NUL byte in SQL view -> SYNTAX_ERROR
+  std::string_view nul_sql("SELECT 1\0; SELECT 2", 19);
+  auto nul_res = Parser::Parse(nul_sql);
+  EXPECT_FALSE(nul_res.ok());
+  EXPECT_EQ(nul_res.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // Float overflow literal -> NUMERIC_OUT_OF_RANGE
+  auto f_over = Parser::Parse("SELECT 1e500");
+  EXPECT_FALSE(f_over.ok());
+  EXPECT_EQ(f_over.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+  // Additional unsupported constructs -> FEATURE_NOT_SUPPORTED
+  const char* extra_unsup[] = {
+      "CREATE TABLE t (a FLOAT(24))",
+      "SELECT 'a' || 'b'",
+      "SELECT 1 IN (1, 2)",
+      "SELECT 1 BETWEEN 0 AND 2",
+      "SELECT 'abc' LIKE 'a%'",
+      "SELECT CASE WHEN 1=1 THEN 1 ELSE 0 END",
+      "SELECT COALESCE(NULL, 1)",
+      "SELECT * FROM ONLY t",
+      "SELECT db.s.t.col FROM t",
+      "SELECT 1 IS DISTINCT FROM 2",
+      "CREATE TEMP TABLE tmp (id INT)",
+      "INSERT INTO t DEFAULT VALUES",
+      "DROP TABLE t1, t2",
+  };
+  for (const char* sql : extra_unsup) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << "SQL: " << sql << " -> " << res.status().message();
+  }
+}

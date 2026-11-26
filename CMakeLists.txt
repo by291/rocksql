@@ -21,6 +21,7 @@ add_library(rocksql_core STATIC
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
   src/catalog/catalog.cpp
+  src/parser/parser.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -55,4 +56,9 @@ if(BUILD_TESTING)
   target_link_libraries(catalog_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(catalog_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME catalog_test COMMAND catalog_test)
+
+  add_executable(parser_test tests/unit/parser_test.cpp)
+  target_link_libraries(parser_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(parser_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME parser_test COMMAND parser_test)
 endif()
