@@ -66,6 +66,11 @@ if(BUILD_TESTING)
   target_compile_options(storage_codec_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME storage_codec_test COMMAND storage_codec_test)
 
+  add_executable(index_codec_range_test tests/unit/index_codec_range_test.cpp)
+  target_link_libraries(index_codec_range_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(index_codec_range_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME index_codec_range_test COMMAND index_codec_range_test)
+
   add_executable(txn_m1_test tests/unit/txn_m1_test.cpp)
   target_link_libraries(txn_m1_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(txn_m1_test PRIVATE -Wall -Wextra -Wpedantic)

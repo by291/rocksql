@@ -15,6 +15,8 @@ constexpr size_t kTextChunkSize = 8;
 constexpr uint8_t kTextChunkFullMarker = 0xFF;
 constexpr uint8_t kTextChunkEmptyPadMarker = 0xF7;  // 0xFF - 8 padding bytes
 constexpr uint64_t kCanonicalNaNBits = 0x7FF8000000000000ULL;
+constexpr size_t kTablePrefixBytes = 6;  // [0x01][table_id: 4B][0x00]
+constexpr size_t kIndexPrefixBytes = 9;  // [0x02][table_id: 4B][index_id: 4B]
 
 void AppendUint32BE(uint32_t value, std::string* out) {
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -113,6 +115,42 @@ Result<std::string> DecodeTextChunks(std::string_view* cursor) {
   }
 
   return decoded;
+}
+
+void AppendOrderedValue(const Value& val, bool is_desc, std::string* out) {
+  if (is_desc) {
+    KeyCodec::EncodeValueDesc(val, out);
+  } else {
+    KeyCodec::EncodeValueAsc(val, out);
+  }
+}
+
+Result<Value> DecodeOrderedValue(TypeId type, bool is_desc,
+                                 std::string_view* cursor) {
+  if (is_desc) {
+    return KeyCodec::DecodeValueDesc(type, cursor);
+  }
+  return KeyCodec::DecodeValueAsc(type, cursor);
+}
+
+// Decodes a sequence of encoded column values using per-column `is_desc` flags
+// (or all-ascending order when `is_desc` is empty).
+Result<std::vector<Value>> DecodeOrderedValues(
+    std::span<const TypeId> types, std::span<const bool> is_desc,
+    std::string_view* cursor) {
+  std::vector<Value> values;
+  values.reserve(types.size());
+
+  for (size_t i = 0; i < types.size(); ++i) {
+    const bool desc = !is_desc.empty() && is_desc[i];
+    auto decoded = DecodeOrderedValue(types[i], desc, cursor);
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+    values.push_back(std::move(decoded).value());
+  }
+
+  return values;
 }
 
 }  // namespace
@@ -280,9 +318,123 @@ Result<Value> KeyCodec::DecodeValueAsc(TypeId type, std::string_view* cursor) {
                        "KeyCodec::DecodeValueAsc: unknown TypeId");
 }
 
+void KeyCodec::EncodeValueDesc(const Value& val, std::string* out) {
+  assert(out != nullptr);
+
+  // Encode in ASC order first, then bitwise-invert every newly appended byte
+  // (`b -> ~b`, i.e. `0xFF - b`). Because `EncodeValueAsc` is strictly
+  // prefix-free across all values of a given type:
+  //   - NULL (`0x01`) becomes `0xFE` and non-NULL (`0x00...`) becomes `0xFF...`,
+  //     yielding `NULLS FIRST` (`0xFE < 0xFF`) per PostgreSQL DESC default.
+  //   - At the first differing byte `a < b`, `~a > ~b`, reversing non-NULL order.
+  const size_t start_pos = out->size();
+  EncodeValueAsc(val, out);
+  for (size_t i = start_pos; i < out->size(); ++i) {
+    (*out)[i] = static_cast<char>(~static_cast<uint8_t>((*out)[i]));
+  }
+}
+
+Result<Value> KeyCodec::DecodeValueDesc(TypeId type, std::string_view* cursor) {
+  if (cursor == nullptr || cursor->empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::DecodeValueDesc: empty key cursor");
+  }
+
+  const uint8_t inv_null_marker = static_cast<uint8_t>((*cursor)[0]);
+  if (inv_null_marker == static_cast<uint8_t>(~kNullMarker)) {
+    char asc_null = static_cast<char>(kNullMarker);
+    std::string_view asc_view(&asc_null, 1);
+    auto res = DecodeValueAsc(type, &asc_view);
+    if (!res.ok()) {
+      return res.status();
+    }
+    cursor->remove_prefix(1);
+    return res;
+  }
+
+  if (inv_null_marker != static_cast<uint8_t>(~kNonNullMarker)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeValueDesc: invalid nullability prefix byte");
+  }
+
+  // Determine the exact encoded byte length of this single column so composite
+  // key boundaries are respected and only this column's bytes are un-inverted.
+  size_t encoded_len = 0;
+  switch (type) {
+    case TypeId::BOOLEAN:
+      encoded_len = 1 + 1;
+      break;
+
+    case TypeId::INT4:
+      encoded_len = 1 + 4;
+      break;
+
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+      encoded_len = 1 + 8;
+      break;
+
+    case TypeId::TEXT: {
+      // Under ASC chunk encoding, full 8-byte blocks end with `0xFF` and the
+      // final block ends with `0xF7..0xFE`. Under DESC bitwise inversion, full
+      // blocks end with `~0xFF == 0x00` and the final block ends with a
+      // non-zero marker (`0x01..0x08`). Scan chunks until marker != `0x00`.
+      size_t offset = 1;
+      while (true) {
+        if (cursor->size() < offset + kTextChunkSize + 1) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "KeyCodec::DecodeValueDesc: truncated TEXT chunk");
+        }
+
+        const uint8_t inv_marker =
+            static_cast<uint8_t>((*cursor)[offset + kTextChunkSize]);
+        offset += kTextChunkSize + 1;
+        if (inv_marker != static_cast<uint8_t>(~kTextChunkFullMarker)) {
+          break;
+        }
+      }
+      encoded_len = offset;
+      break;
+    }
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::DecodeValueDesc: cannot decode non-null SQL_NULL/INVALID");
+  }
+
+  if (encoded_len == 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::DecodeValueDesc: unknown TypeId");
+  }
+
+  if (cursor->size() < encoded_len) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::DecodeValueDesc: truncated value payload");
+  }
+
+  std::string asc_buf(encoded_len, '\0');
+  for (size_t i = 0; i < encoded_len; ++i) {
+    asc_buf[i] = static_cast<char>(~static_cast<uint8_t>((*cursor)[i]));
+  }
+
+  std::string_view asc_cursor(asc_buf);
+  auto res = DecodeValueAsc(type, &asc_cursor);
+  if (!res.ok()) {
+    return res.status();
+  }
+  assert(asc_cursor.empty());
+
+  cursor->remove_prefix(encoded_len);
+  return res;
+}
+
 std::string KeyCodec::EncodeTablePrefix(uint32_t table_id) {
   std::string out;
-  out.reserve(6);
+  out.reserve(kTablePrefixBytes);
   out.push_back(static_cast<char>(kTablePrefix));
   AppendUint32BE(table_id, &out);
   out.push_back('\x00');
@@ -296,6 +448,226 @@ std::string KeyCodec::EncodeTableLogicalKey(uint32_t table_id,
     EncodeValueAsc(val, &out);
   }
   return out;
+}
+
+Result<std::vector<Value>> KeyCodec::DecodeTablePkValues(
+    std::string_view logical_key, std::span<const TypeId> pk_types) {
+  if (logical_key.size() < kTablePrefixBytes ||
+      static_cast<uint8_t>(logical_key[0]) != kTablePrefix ||
+      logical_key[kTablePrefixBytes - 1] != '\x00') {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeTablePkValues: invalid table logical key prefix");
+  }
+
+  std::string_view cursor = logical_key.substr(kTablePrefixBytes);
+  auto pk_vals = DecodeOrderedValues(pk_types, {}, &cursor);
+  if (!pk_vals.ok()) {
+    return pk_vals.status();
+  }
+
+  if (!cursor.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeTablePkValues: trailing bytes after PK columns");
+  }
+
+  return pk_vals;
+}
+
+std::string KeyCodec::EncodeIndexPrefix(uint32_t table_id,
+                                        uint32_t index_id) {
+  std::string out;
+  out.reserve(kIndexPrefixBytes);
+  out.push_back(static_cast<char>(kIndexPrefix));
+  AppendUint32BE(table_id, &out);
+  AppendUint32BE(index_id, &out);
+  return out;
+}
+
+std::string KeyCodec::EncodeNonUniqueIndexKey(
+    uint32_t table_id, uint32_t index_id, std::span<const Value> idx_vals,
+    std::span<const bool> is_desc, std::span<const Value> pk_vals) {
+  assert(idx_vals.size() == is_desc.size());
+
+  std::string out = EncodeIndexPrefix(table_id, index_id);
+  for (size_t i = 0; i < idx_vals.size(); ++i) {
+    AppendOrderedValue(idx_vals[i], is_desc[i], &out);
+  }
+
+  // Append ascending PK values as tie-breakers so duplicate index keys for
+  // distinct rows occupy distinct RocksDB logical keys.
+  for (const Value& pk_val : pk_vals) {
+    EncodeValueAsc(pk_val, &out);
+  }
+
+  return out;
+}
+
+std::string KeyCodec::EncodeUniqueIndexKey(uint32_t table_id,
+                                           uint32_t index_id,
+                                           std::span<const Value> idx_vals,
+                                           std::span<const bool> is_desc,
+                                           std::span<const Value> pk_vals,
+                                           bool* has_null_out) {
+  assert(idx_vals.size() == is_desc.size());
+
+  bool has_null = false;
+  for (const Value& val : idx_vals) {
+    if (val.IsNull()) {
+      has_null = true;
+      break;
+    }
+  }
+  if (has_null_out != nullptr) {
+    *has_null_out = has_null;
+  }
+
+  std::string out = EncodeIndexPrefix(table_id, index_id);
+
+  // Partition unique index keys by nullability:
+  //   - `0x01` (no NULLs): PK is stored in the index value instead of the key
+  //     so duplicate non-NULL entries collide on the exact same logical key.
+  //   - `0x00` (any NULL): PK is appended to the key so multiple NULL rows
+  //     remain distinct in accordance with PostgreSQL UNIQUE semantics.
+  out.push_back(
+      static_cast<char>(has_null ? kUniqueNullMarker : kUniqueNonNullMarker));
+
+  for (size_t i = 0; i < idx_vals.size(); ++i) {
+    AppendOrderedValue(idx_vals[i], is_desc[i], &out);
+  }
+
+  if (has_null) {
+    for (const Value& pk_val : pk_vals) {
+      EncodeValueAsc(pk_val, &out);
+    }
+  }
+
+  return out;
+}
+
+std::string KeyCodec::EncodeIndexSearchPrefix(
+    uint32_t table_id, uint32_t index_id, bool is_unique,
+    std::span<const Value> prefix_vals, std::span<const bool> is_desc) {
+  assert(prefix_vals.size() <= is_desc.size());
+
+  std::string out = EncodeIndexPrefix(table_id, index_id);
+  if (is_unique) {
+    // Non-NULL unique index entries reside under the `0x01` discriminator.
+    out.push_back(static_cast<char>(kUniqueNonNullMarker));
+  }
+
+  for (size_t i = 0; i < prefix_vals.size(); ++i) {
+    assert((!is_unique || !prefix_vals[i].IsNull()) &&
+           "EncodeIndexSearchPrefix unique search prefix cannot contain NULL");
+    AppendOrderedValue(prefix_vals[i], is_desc[i], &out);
+  }
+
+  return out;
+}
+
+std::string KeyCodec::EncodeIndexValue(bool is_unique_non_null,
+                                       std::span<const Value> pk_vals) {
+  std::string out;
+  // Leading 0x01 tag matches `RowCodec::kLiveTag` so `RowCodec::IsTombstone`
+  // treats live index entries as live and only 0x00 entries as tombstones.
+  out.push_back(static_cast<char>(kIndexValueTag));
+
+  if (is_unique_non_null) {
+    for (const Value& pk_val : pk_vals) {
+      EncodeValueAsc(pk_val, &out);
+    }
+  }
+
+  return out;
+}
+
+Result<KeyCodec::DecodedIndexEntry> KeyCodec::DecodeIndexEntry(
+    std::string_view logical_key, std::string_view encoded_val, bool is_unique,
+    std::span<const TypeId> idx_types, std::span<const bool> is_desc,
+    std::span<const TypeId> pk_types) {
+  if (idx_types.size() != is_desc.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeIndexEntry: idx_types and is_desc size mismatch");
+  }
+
+  if (logical_key.size() < kIndexPrefixBytes ||
+      static_cast<uint8_t>(logical_key[0]) != kIndexPrefix) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeIndexEntry: invalid index logical key prefix");
+  }
+
+  if (encoded_val.empty() ||
+      static_cast<uint8_t>(encoded_val[0]) != kIndexValueTag) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeIndexEntry: invalid index value live tag");
+  }
+
+  std::string_view key_cursor = logical_key.substr(kIndexPrefixBytes);
+  std::string_view val_cursor = encoded_val.substr(1);
+
+  bool pk_in_value = false;
+  bool expect_null_in_idx = false;
+  if (is_unique) {
+    if (key_cursor.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::DecodeIndexEntry: missing unique index discriminator");
+    }
+
+    const uint8_t disc = static_cast<uint8_t>(key_cursor[0]);
+    key_cursor.remove_prefix(1);
+
+    if (disc == kUniqueNonNullMarker) {
+      pk_in_value = true;
+    } else if (disc == kUniqueNullMarker) {
+      expect_null_in_idx = true;
+    } else {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::DecodeIndexEntry: invalid unique index discriminator");
+    }
+  }
+
+  auto idx_vals = DecodeOrderedValues(idx_types, is_desc, &key_cursor);
+  if (!idx_vals.ok()) {
+    return idx_vals.status();
+  }
+
+  if (is_unique) {
+    bool has_null = false;
+    for (const Value& v : idx_vals.value()) {
+      if (v.IsNull()) {
+        has_null = true;
+        break;
+      }
+    }
+    if (has_null != expect_null_in_idx) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::DecodeIndexEntry: unique index nullability mismatch");
+    }
+  }
+
+  std::string_view* pk_cursor = pk_in_value ? &val_cursor : &key_cursor;
+  auto pk_vals = DecodeOrderedValues(pk_types, {}, pk_cursor);
+  if (!pk_vals.ok()) {
+    return pk_vals.status();
+  }
+
+  if (!key_cursor.empty() || !val_cursor.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeIndexEntry: trailing bytes in index entry");
+  }
+
+  return DecodedIndexEntry{
+      std::move(idx_vals).value(),
+      std::move(pk_vals).value(),
+  };
 }
 
 std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {

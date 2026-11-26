@@ -13,7 +13,7 @@
 //      DML statement (`BufferPut` / `BufferDelete`).
 //   2. `txn_write_set_` holds mutations from statements that already succeeded
 //      within this transaction (`CommitStatement()`).
-//   3. All reads (`Get()` and `ScanPrefix()`) inspect ONLY:
+//   3. All reads (`Get()`, `ScanPrefix()`, and `ScanRange()`) inspect ONLY:
 //        `(RocksDB cf_data @ read_ts_) MERGE txn_write_set_`
 //      They NEVER observe in-flight `stmt_write_set_` entries. Consequently, a
 //      statement like `UPDATE t SET k = k + 1` scans a stable statement-start
@@ -101,12 +101,14 @@ class Transaction {
   // --- Statement-Level Write Buffering -------------------------------------
 
   // Buffers an encoded row or index mutation in `stmt_write_set_`.
-  // Invisible to `Get()` and `ScanPrefix()` until `CommitStatement()`.
+  // Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
+  // `CommitStatement()`.
   void BufferPut(std::string logical_key, std::string encoded_value,
                  WriteIntent intent);
 
   // Buffers a tombstone deletion marker in `stmt_write_set_`.
-  // Invisible to `Get()` and `ScanPrefix()` until `CommitStatement()`.
+  // Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
+  // `CommitStatement()`.
   void BufferDelete(std::string logical_key);
 
   // Promotes all writes in `stmt_write_set_` into `txn_write_set_` and clears
@@ -143,9 +145,16 @@ class Transaction {
       std::string_view logical_key) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
-  // txn_write_set_` for all logical keys beginning with `prefix`.
+  // txn_write_set_` for all logical keys in the half-open range
+  // `[start_key, end_key)`. An empty `end_key` denotes an unbounded upper end.
   // Callers must ensure `this` outlives the returned iterator and must not call
   // `CommitStatement()` while the iterator is active.
+  [[nodiscard]] std::unique_ptr<TxnIterator> ScanRange(
+      std::string_view start_key, std::string_view end_key) const;
+
+  // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
+  // txn_write_set_` for all logical keys beginning with `prefix`, delegating
+  // to `ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix))`.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanPrefix(
       std::string_view prefix) const;
 

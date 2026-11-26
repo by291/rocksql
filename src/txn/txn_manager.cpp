@@ -234,10 +234,15 @@ Result<std::optional<std::string>> Transaction::Get(
       std::string(val_view.data(), val_view.size())};
 }
 
+std::unique_ptr<TxnIterator> Transaction::ScanRange(
+    std::string_view start_key, std::string_view end_key) const {
+  return std::make_unique<TxnIterator>(engine_, txn_write_set_, read_ts_,
+                                       start_key, end_key);
+}
+
 std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
     std::string_view prefix) const {
-  return std::make_unique<TxnIterator>(engine_, txn_write_set_, read_ts_,
-                                       prefix);
+  return ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix));
 }
 
 // =============================================================================

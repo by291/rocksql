@@ -29,12 +29,16 @@ enum class SqlState {
   UNDEFINED_TABLE,              // 42P01: undefined_table
   DUPLICATE_TABLE,              // 42P07: duplicate_table
   UNDEFINED_COLUMN,             // 42703: undefined_column
+  UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
+  DUPLICATE_OBJECT,             // 42710: duplicate_object (e.g. existing index)
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
   UNIQUE_VIOLATION,             // 23505: unique_violation
   NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
   DIVISION_BY_ZERO,             // 22012: division_by_zero
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
+  ACTIVE_SQL_TRANSACTION,       // 25001: active_sql_transaction
+  IN_FAILED_SQL_TRANSACTION,    // 25P02: in_failed_sql_transaction
   SERIALIZATION_FAILURE,        // 40001: serialization_failure (MVCC write-write conflict)
   FEATURE_NOT_SUPPORTED,        // 0A000: feature_not_supported
   INTERNAL_ERROR                // XX000: internal_error
@@ -53,6 +57,10 @@ enum class SqlState {
       return "42P07";
     case SqlState::UNDEFINED_COLUMN:
       return "42703";
+    case SqlState::UNDEFINED_OBJECT:
+      return "42704";
+    case SqlState::DUPLICATE_OBJECT:
+      return "42710";
     case SqlState::UNDEFINED_FUNCTION:
       return "42883";
     case SqlState::NOT_NULL_VIOLATION:
@@ -65,6 +73,10 @@ enum class SqlState {
       return "22012";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
+    case SqlState::ACTIVE_SQL_TRANSACTION:
+      return "25001";
+    case SqlState::IN_FAILED_SQL_TRANSACTION:
+      return "25P02";
     case SqlState::SERIALIZATION_FAILURE:
       return "40001";
     case SqlState::FEATURE_NOT_SUPPORTED:

@@ -17,28 +17,38 @@ namespace rocksql {
 
 TxnIterator::TxnIterator(const RocksEngine* engine,
                          const std::map<std::string, WriteEntry>& txn_write_set,
-                         uint64_t read_ts, std::string_view prefix)
+                         uint64_t read_ts, std::string_view start_key,
+                         std::string_view end_key)
     : write_set_(txn_write_set),
       read_ts_(read_ts),
-      prefix_(prefix),
-      upper_bound_(KeyCodec::PrefixUpperBound(prefix_)),
-      upper_bound_slice_(upper_bound_.data(), upper_bound_.size()) {
-  // Seek the in-memory transaction write set to the first key >= `prefix_`.
-  // In lexicographical order all strings starting with `prefix_` occupy a
-  // single contiguous range starting here.
-  mem_it_ = write_set_.lower_bound(prefix_);
+      start_key_(start_key),
+      end_key_(end_key),
+      upper_bound_slice_(end_key_.data(), end_key_.size()) {
   active_mem_it_ = write_set_.end();
 
   if (engine == nullptr) {
+    mem_it_ = write_set_.end();
     status_ = Status::Error(SqlState::INTERNAL_ERROR,
                             "TxnIterator initialized with null RocksEngine");
     return;
   }
 
-  // Bound the RocksDB iterator to `[prefix_, upper_bound_)` when a finite
-  // upper bound exists so RocksDB skips trailing tables/SSTs cleanly.
+  // An empty or inverted half-open interval `[start_key_, end_key_)` contains
+  // zero keys, so leave both streams exhausted without opening a DB iterator.
+  if (!end_key_.empty() && start_key_ >= end_key_) {
+    mem_it_ = write_set_.end();
+    return;
+  }
+
+  // Seek the in-memory transaction write set to the first key >= `start_key_`.
+  // Combined with the `< end_key_` bound during merge, this restricts write-set
+  // traversal cleanly to `[start_key_, end_key_)`.
+  mem_it_ = write_set_.lower_bound(start_key_);
+
+  // Bound the RocksDB iterator to `[start_key_, end_key_)` when a finite
+  // upper bound is provided so RocksDB skips trailing tables/indexes/SSTs.
   rocksdb::ReadOptions read_opts;
-  if (!upper_bound_.empty()) {
+  if (!end_key_.empty()) {
     read_opts.iterate_upper_bound = &upper_bound_slice_;
   }
 
@@ -50,7 +60,7 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
     return;
   }
 
-  db_iter_->Seek(prefix_);
+  db_iter_->Seek(start_key_);
   FindNextVisibleDbEntry();
   PositionToNextLiveEntry();
 }
@@ -120,16 +130,17 @@ void TxnIterator::FindNextVisibleDbEntry() {
       return;
     }
 
-    if (!lk.starts_with(prefix_)) {
-      // A logical key shorter than `prefix_` that is a proper prefix of
-      // `prefix_` can appear >= `prefix_` if its `~commit_ts` bytes match
-      // `prefix_` tail bytes. Skip those; any non-prefix `lk > prefix_` marks
-      // the true end of matching logical keys.
-      if (lk < prefix_) {
-        db_iter_->Next();
-        continue;
-      }
+    if (!end_key_.empty() && lk >= end_key_) {
+      // Half-open upper bound reached: stop RocksDB scan cleanly.
       return;
+    }
+
+    if (lk < start_key_) {
+      // A logical key shorter than `start_key_` that is a proper prefix of
+      // `start_key_` can appear >= `start_key_` in RocksDB because its trailing
+      // `~commit_ts` bytes match or exceed `start_key_` tail bytes. Skip those.
+      db_iter_->Next();
+      continue;
     }
 
     if (commit_ts > read_ts_) {
@@ -194,7 +205,8 @@ void TxnIterator::PositionToNextLiveEntry() {
 
   while (status_.ok()) {
     const bool has_mem =
-        (mem_it_ != write_set_.end() && mem_it_->first.starts_with(prefix_));
+        (mem_it_ != write_set_.end() &&
+         (end_key_.empty() || mem_it_->first < end_key_));
     const bool has_db = db_has_entry_;
 
     if (!has_mem && !has_db) {
