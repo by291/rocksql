@@ -1,0 +1,504 @@
+// Unit tests for RockSQL Binder and Logical/Physical Planner:
+//   - Name & alias resolution, * expansion (excluding hidden _rowid)
+//   - Implicit numeric promotions, string literal coercion, and INSERT alignment
+//   - PG SQLSTATE semantic error checks (42P01, 42703, 42883, 42601, 0A000)
+//   - Safe constant folding (preserving runtime overflow/div-zero/cast errors)
+//   - Top-down column pruning & BoundColumnRefExpr::col_idx remapping
+//   - 1:1 LogicalPlan -> PhysicalPlan lowering (SeqScan, Values, Filter,
+//     Projection, Insert)
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "binder/binder.hpp"
+#include "catalog/catalog.hpp"
+#include "parser/parser.hpp"
+#include "planner/planner.hpp"
+#include "storage/rocks_engine.hpp"
+
+using namespace rocksql;
+
+namespace {
+
+// Helper to create an isolated temp directory, open RocksEngine + Catalog.
+struct TempCatalogEnv {
+  std::filesystem::path dir;
+  std::unique_ptr<RocksEngine> engine;
+  std::unique_ptr<Catalog> catalog;
+
+  explicit TempCatalogEnv(const std::string& name)
+      : dir(std::filesystem::temp_directory_path() / name) {
+    std::filesystem::remove_all(dir);
+    engine = RocksEngine::Open(dir.string()).value();
+    catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
+  }
+
+  ~TempCatalogEnv() {
+    catalog.reset();
+    engine.reset();
+    std::filesystem::remove_all(dir);
+  }
+};
+
+}  // namespace
+
+TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
+  TempCatalogEnv env("rocksql_bp_test");
+
+  CreateTableRequest req;
+  req.table_name = "items";
+  req.columns = {{0, "id", {TypeId::INT4}, false},
+                 {1, "price", {TypeId::FLOAT8}, true},
+                 {2, "note", {TypeId::TEXT}, true}};
+  req.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+
+  // Mixed INT4 + FLOAT8 inserts implicit cast; column 'note' and 'price'
+  // should be pruned from Scan.
+  auto stmts =
+      Parser::Parse("SELECT id + 1.5 AS adjusted FROM items WHERE id = 1 + 2")
+          .value();
+  auto bound = Binder::Bind(*stmts[0], *env.catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status().message();
+  ASSERT_EQ(bound.value()->kind, BoundStmtKind::SELECT);
+
+  auto* sel = static_cast<const BoundSelect*>(bound.value().get());
+  ASSERT_EQ(sel->select_list.size(), 1u);
+  EXPECT_EQ(sel->select_list[0].name, "adjusted");
+  EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::FLOAT8});
+  ASSERT_EQ(sel->select_list[0].expr->kind, BoundExprKind::BINARY);
+  auto* add_expr =
+      static_cast<const BoundBinaryExpr*>(sel->select_list[0].expr.get());
+  EXPECT_EQ(add_expr->left->kind, BoundExprKind::CAST);
+  EXPECT_EQ(add_expr->left->return_type, LogicalType{TypeId::FLOAT8});
+
+  auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
+  logical = Planner::OptimizeLogicalPlan(std::move(logical));
+  auto physical = Planner::CreatePhysicalPlan(*logical);
+  ASSERT_TRUE(physical.ok()) << physical.status().message();
+
+  // Verify constant folding in Filter predicate: id = 3
+  ASSERT_EQ(physical.value()->kind, PhysicalPlanKind::PROJECTION);
+  ASSERT_EQ(physical.value()->children.size(), 1u);
+  ASSERT_EQ(physical.value()->children[0]->kind, PhysicalPlanKind::FILTER);
+  auto* filter =
+      static_cast<const PhysicalFilterNode*>(physical.value()->children[0].get());
+  ASSERT_EQ(filter->predicate->kind, BoundExprKind::BINARY);
+  auto* eq = static_cast<const BoundBinaryExpr*>(filter->predicate.get());
+  ASSERT_EQ(eq->right->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr*>(eq->right.get())->value,
+            Value::MakeInt4(3));
+
+  // Walk down to PhysicalSeqScan and verify only column 0 ('id') is decoded.
+  const PhysicalPlanNode* cur = physical.value().get();
+  while (!cur->children.empty()) {
+    cur = cur->children[0].get();
+  }
+  ASSERT_EQ(cur->kind, PhysicalPlanKind::SEQ_SCAN);
+  auto* scan = static_cast<const PhysicalSeqScanNode*>(cur);
+  EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0}));
+  ASSERT_EQ(scan->schema.size(), 1u);
+  EXPECT_EQ(scan->schema[0].name, "id");
+
+  // Unknown column returns 42703.
+  auto bad = Parser::Parse("SELECT nope FROM items").value();
+  auto bad_bind = Binder::Bind(*bad[0], *env.catalog);
+  EXPECT_FALSE(bad_bind.ok());
+  EXPECT_EQ(bad_bind.status().sql_state(), SqlState::UNDEFINED_COLUMN);
+}
+
+TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
+  TempCatalogEnv env("rocksql_bp_star_test");
+
+  // Table without explicit PK -> Catalog synthesizes hidden _rowid at index 2.
+  CreateTableRequest req;
+  req.table_name = "logs";
+  req.columns = {{0, "a", {TypeId::INT4}, true},
+                 {1, "b", {TypeId::TEXT}, true}};
+  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+
+  auto stmts =
+      Parser::Parse("SELECT *, l.*, l.b AS msg FROM public.logs AS l WHERE l.a > 0")
+          .value();
+  auto bound = Binder::Bind(*stmts[0], *env.catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status().message();
+  auto* sel = static_cast<const BoundSelect*>(bound.value().get());
+
+  // * expands to (a, b), l.* expands to (a, b), plus l.b AS msg => 5 columns;
+  // hidden _rowid must NOT be included.
+  ASSERT_EQ(sel->select_list.size(), 5u);
+  EXPECT_EQ(sel->select_list[0].name, "a");
+  EXPECT_EQ(sel->select_list[1].name, "b");
+  EXPECT_EQ(sel->select_list[2].name, "a");
+  EXPECT_EQ(sel->select_list[3].name, "b");
+  EXPECT_EQ(sel->select_list[4].name, "msg");
+
+  // Hidden _rowid is not user-addressable.
+  auto hidden_ref = Parser::Parse("SELECT _rowid FROM logs").value();
+  auto hidden_bind = Binder::Bind(*hidden_ref[0], *env.catalog);
+  EXPECT_FALSE(hidden_bind.ok());
+  EXPECT_EQ(hidden_bind.status().sql_state(), SqlState::UNDEFINED_COLUMN);
+
+  // Table alias hides original table name and forbids schema-qualified alias.
+  const char* bad_alias_queries[] = {
+      "SELECT logs.a FROM logs AS l",
+      "SELECT public.l.a FROM logs AS l",
+      "SELECT other.* FROM logs AS l",
+  };
+  for (const char* sql : bad_alias_queries) {
+    auto p = Parser::Parse(sql).value();
+    auto b = Binder::Bind(*p[0], *env.catalog);
+    EXPECT_FALSE(b.ok()) << sql;
+    EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_TABLE) << sql;
+  }
+
+  // SELECT * without FROM -> 42601; column ref without FROM -> 42703;
+  // missing FROM table -> 42P01.
+  auto star_no_from = Parser::Parse("SELECT *").value();
+  EXPECT_EQ(Binder::Bind(*star_no_from[0], *env.catalog).status().sql_state(),
+            SqlState::SYNTAX_ERROR);
+
+  auto col_no_from = Parser::Parse("SELECT x").value();
+  EXPECT_EQ(Binder::Bind(*col_no_from[0], *env.catalog).status().sql_state(),
+            SqlState::UNDEFINED_COLUMN);
+
+  auto missing_tbl = Parser::Parse("SELECT 1 FROM ghost").value();
+  EXPECT_EQ(Binder::Bind(*missing_tbl[0], *env.catalog).status().sql_state(),
+            SqlState::UNDEFINED_TABLE);
+}
+
+TEST(BinderPlannerTest, TypeCoercionAndSemanticErrors) {
+  TempCatalogEnv env("rocksql_bp_types_test");
+
+  CreateTableRequest req;
+  req.table_name = "t";
+  req.columns = {{0, "i4", {TypeId::INT4}, true},
+                 {1, "i8", {TypeId::INT8}, true},
+                 {2, "f8", {TypeId::FLOAT8}, true},
+                 {3, "b", {TypeId::BOOLEAN}, true},
+                 {4, "s", {TypeId::TEXT}, true}};
+  req.pk_column_names = {"i4"};
+  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+
+  // Valid promotions, NULL comparisons, string-literal unknown coercion, casts.
+  auto ok_stmts = Parser::Parse(
+      "SELECT i4 + i8, i8 * f8, i4 = '42', 't' = b, NULL = NULL, "
+      "       i4 IS NULL, f8::INT4, s::INT8 "
+      "FROM t WHERE NULL AND (i4 = 1 OR NOT b)")
+      .value();
+  auto ok_bound = Binder::Bind(*ok_stmts[0], *env.catalog);
+  ASSERT_TRUE(ok_bound.ok()) << ok_bound.status().message();
+  auto* sel = static_cast<const BoundSelect*>(ok_bound.value().get());
+  ASSERT_EQ(sel->select_list.size(), 8u);
+  EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::INT8});
+  EXPECT_EQ(sel->select_list[1].expr->return_type, LogicalType{TypeId::FLOAT8});
+  EXPECT_EQ(sel->select_list[2].expr->return_type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[3].expr->return_type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[4].expr->return_type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[5].expr->return_type, LogicalType{TypeId::BOOLEAN});
+  EXPECT_EQ(sel->select_list[6].expr->return_type, LogicalType{TypeId::INT4});
+  EXPECT_EQ(sel->select_list[7].expr->return_type, LogicalType{TypeId::INT8});
+
+  // Type / operator mismatches -> 42883 (UNDEFINED_FUNCTION).
+  const char* type_err_queries[] = {
+      "SELECT i4 + s FROM t",
+      "SELECT 1 + 'abc'",
+      "SELECT b + 1 FROM t",
+      "SELECT -s FROM t",
+      "SELECT +b FROM t",
+      "SELECT f8 % 2 FROM t",
+      "SELECT i4 = s FROM t",
+      "SELECT i4 < b FROM t",
+      "SELECT i4 FROM t WHERE i4",
+      "SELECT i4 FROM t WHERE s",
+      "SELECT i4 FROM t WHERE 1",
+      "SELECT i4 FROM t WHERE i4 AND b",
+      "SELECT NOT i4 FROM t",
+  };
+  for (const char* sql : type_err_queries) {
+    auto p = Parser::Parse(sql).value();
+    auto b = Binder::Bind(*p[0], *env.catalog);
+    EXPECT_FALSE(b.ok()) << sql;
+    EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_FUNCTION) << sql;
+  }
+
+  // Unsupported explicit cast (FLOAT8 -> BOOLEAN) -> 0A000.
+  auto bad_cast = Parser::Parse("SELECT f8::BOOLEAN FROM t").value();
+  auto bad_cast_res = Binder::Bind(*bad_cast[0], *env.catalog);
+  EXPECT_FALSE(bad_cast_res.ok());
+  EXPECT_EQ(bad_cast_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
+  TempCatalogEnv env("rocksql_bp_insert_test");
+
+  CreateTableRequest req;
+  req.table_name = "items";
+  req.columns = {{0, "id", {TypeId::INT4}, false},
+                 {1, "price", {TypeId::FLOAT8}, true},
+                 {2, "note", {TypeId::TEXT}, true}};
+  req.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+
+  // Partial column list in reordered order: (note, id) omits 'price'.
+  // Coercion converts '7'::INT8 or INT4->TEXT if needed; omitted 'price' gets
+  // typed NULL(FLOAT8).
+  auto stmts =
+      Parser::Parse("INSERT INTO items (note, id) VALUES ('alpha', 1 + 2), (42, 4)")
+          .value();
+  auto bound = Binder::Bind(*stmts[0], *env.catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status().message();
+  ASSERT_EQ(bound.value()->kind, BoundStmtKind::INSERT);
+
+  auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
+  logical = Planner::OptimizeLogicalPlan(std::move(logical));
+  auto physical = Planner::CreatePhysicalPlan(*logical);
+  ASSERT_TRUE(physical.ok()) << physical.status().message();
+
+  ASSERT_EQ(physical.value()->kind, PhysicalPlanKind::INSERT);
+  ASSERT_EQ(physical.value()->children.size(), 1u);
+  ASSERT_EQ(physical.value()->children[0]->kind, PhysicalPlanKind::VALUES);
+
+  auto* vals =
+      static_cast<const PhysicalValuesNode*>(physical.value()->children[0].get());
+  ASSERT_EQ(vals->schema.size(), 3u);
+  ASSERT_EQ(vals->rows.size(), 2u);
+
+  // Row 0: id = folded 3, price = NULL(FLOAT8), note = 'alpha'
+  ASSERT_EQ(vals->rows[0][0]->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr*>(vals->rows[0][0].get())->value,
+            Value::MakeInt4(3));
+  ASSERT_EQ(vals->rows[0][1]->kind, BoundExprKind::CONSTANT);
+  EXPECT_TRUE(
+      static_cast<const BoundConstantExpr*>(vals->rows[0][1].get())->value.IsNull());
+  EXPECT_EQ(vals->rows[0][1]->return_type, LogicalType{TypeId::FLOAT8});
+  ASSERT_EQ(vals->rows[0][2]->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr*>(vals->rows[0][2].get())->value,
+            Value::MakeText("alpha"));
+
+  // Row 1: INT4(42) assigned to TEXT column 'note' -> folded to TEXT("42")
+  ASSERT_EQ(vals->rows[1][2]->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr*>(vals->rows[1][2].get())->value,
+            Value::MakeText("42"));
+
+  // Error cases for INSERT.
+  auto bad_count = Parser::Parse("INSERT INTO items VALUES (1, 2.0)").value();
+  EXPECT_EQ(Binder::Bind(*bad_count[0], *env.catalog).status().sql_state(),
+            SqlState::SYNTAX_ERROR);
+
+  auto bad_count2 =
+      Parser::Parse("INSERT INTO items (id) VALUES (1, 2)").value();
+  EXPECT_EQ(Binder::Bind(*bad_count2[0], *env.catalog).status().sql_state(),
+            SqlState::SYNTAX_ERROR);
+
+  auto dup_col =
+      Parser::Parse("INSERT INTO items (id, id) VALUES (1, 2)").value();
+  EXPECT_EQ(Binder::Bind(*dup_col[0], *env.catalog).status().sql_state(),
+            SqlState::SYNTAX_ERROR);
+
+  auto bad_col = Parser::Parse("INSERT INTO items (nope) VALUES (1)").value();
+  EXPECT_EQ(Binder::Bind(*bad_col[0], *env.catalog).status().sql_state(),
+            SqlState::UNDEFINED_COLUMN);
+
+  auto col_in_vals =
+      Parser::Parse("INSERT INTO items VALUES (id, 1.0, 'a')").value();
+  EXPECT_EQ(Binder::Bind(*col_in_vals[0], *env.catalog).status().sql_state(),
+            SqlState::UNDEFINED_COLUMN);
+
+  auto bad_tbl = Parser::Parse("INSERT INTO ghost VALUES (1)").value();
+  EXPECT_EQ(Binder::Bind(*bad_tbl[0], *env.catalog).status().sql_state(),
+            SqlState::UNDEFINED_TABLE);
+}
+
+TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
+  TempCatalogEnv env("rocksql_bp_opt_test");
+
+  CreateTableRequest req;
+  req.table_name = "items";
+  req.columns = {{0, "id", {TypeId::INT4}, false},
+                 {1, "price", {TypeId::FLOAT8}, true},
+                 {2, "note", {TypeId::TEXT}, true}};
+  req.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+
+  // 1. Non-contiguous column pruning & index remapping:
+  //    'id' (col 0) is unused; 'price' (col 1) -> 0, 'note' (col 2) -> 1.
+  {
+    auto stmts =
+        Parser::Parse("SELECT note FROM items WHERE price > 10.0").value();
+    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+
+    ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
+    auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
+    ASSERT_EQ(proj->expressions.size(), 1u);
+    ASSERT_EQ(proj->expressions[0]->kind, BoundExprKind::COLUMN_REF);
+    EXPECT_EQ(
+        static_cast<const BoundColumnRefExpr*>(proj->expressions[0].get())->col_idx,
+        1u);
+
+    ASSERT_EQ(proj->children.size(), 1u);
+    ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
+    auto* filter =
+        static_cast<const PhysicalFilterNode*>(proj->children[0].get());
+    ASSERT_EQ(filter->predicate->kind, BoundExprKind::BINARY);
+    auto* cmp = static_cast<const BoundBinaryExpr*>(filter->predicate.get());
+    ASSERT_EQ(cmp->left->kind, BoundExprKind::COLUMN_REF);
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(cmp->left.get())->col_idx,
+              0u);
+
+    ASSERT_EQ(filter->children.size(), 1u);
+    ASSERT_EQ(filter->children[0]->kind, PhysicalPlanKind::SEQ_SCAN);
+    auto* scan =
+        static_cast<const PhysicalSeqScanNode*>(filter->children[0].get());
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{1u, 2u}));
+    ASSERT_EQ(scan->schema.size(), 2u);
+    EXPECT_EQ(scan->schema[0].name, "price");
+    EXPECT_EQ(scan->schema[1].name, "note");
+  }
+
+  // 2. Zero-column pruning: SELECT 1 FROM items -> projected_col_indices empty.
+  {
+    auto stmts = Parser::Parse("SELECT 1 + 2 FROM items").value();
+    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+
+    const PhysicalPlanNode* cur = physical.get();
+    while (!cur->children.empty()) {
+      cur = cur->children[0].get();
+    }
+    ASSERT_EQ(cur->kind, PhysicalPlanKind::SEQ_SCAN);
+    auto* scan = static_cast<const PhysicalSeqScanNode*>(cur);
+    EXPECT_TRUE(scan->projected_col_indices.empty());
+    EXPECT_TRUE(scan->schema.empty());
+  }
+
+  // 3. SELECT without FROM -> Values -> [Filter] -> Projection.
+  {
+    auto stmts =
+        Parser::Parse("SELECT 10 + 20 AS thirty WHERE NOT FALSE AND TRUE")
+            .value();
+    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+
+    ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
+    auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
+    ASSERT_EQ(proj->expressions[0]->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const BoundConstantExpr*>(proj->expressions[0].get())->value,
+              Value::MakeInt4(30));
+
+    ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
+    auto* filter =
+        static_cast<const PhysicalFilterNode*>(proj->children[0].get());
+    ASSERT_EQ(filter->predicate->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const BoundConstantExpr*>(filter->predicate.get())->value,
+              Value::MakeBool(true));
+
+    ASSERT_EQ(filter->children[0]->kind, PhysicalPlanKind::VALUES);
+    auto* vals =
+        static_cast<const PhysicalValuesNode*>(filter->children[0].get());
+    EXPECT_TRUE(vals->schema.empty());
+    EXPECT_EQ(vals->rows.size(), 1u);
+  }
+
+  // 4. Constant folding must NOT swallow runtime errors (overflow, div-zero,
+  //    bad cast); they remain unfolded so ExpressionExecutor reports 22003/22012/22P02.
+  //    Also verify safe edge cases: 1 / NULL -> NULL, -(-2147483648) -> INT8(2147483648),
+  //    while -((-2147483648)::INT4) and -((-9223372036854775808)::INT8) stay UNFOLDED (22003).
+  {
+    auto stmts = Parser::Parse(
+        "SELECT 2147483647 + 1, 1 / 0, 1.0 / 0.0, -((-2147483648)::INT4), "
+        "       -((-9223372036854775808)::INT8), 'not_an_int'::INT4, 999999999999::INT4, "
+        "       1 / NULL, -(-2147483648)")
+        .value();
+    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+
+    auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
+    ASSERT_EQ(proj->expressions.size(), 9u);
+    EXPECT_EQ(proj->expressions[0]->kind, BoundExprKind::BINARY);
+    EXPECT_EQ(proj->expressions[1]->kind, BoundExprKind::BINARY);
+    EXPECT_EQ(proj->expressions[2]->kind, BoundExprKind::BINARY);
+    EXPECT_EQ(proj->expressions[3]->kind, BoundExprKind::UNARY);
+    EXPECT_EQ(proj->expressions[4]->kind, BoundExprKind::UNARY);
+    EXPECT_EQ(proj->expressions[5]->kind, BoundExprKind::CAST);
+    EXPECT_EQ(proj->expressions[6]->kind, BoundExprKind::CAST);
+    ASSERT_EQ(proj->expressions[7]->kind, BoundExprKind::CONSTANT);
+    EXPECT_TRUE(
+        static_cast<const BoundConstantExpr*>(proj->expressions[7].get())
+            ->value.IsNull());
+    ASSERT_EQ(proj->expressions[8]->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(
+        static_cast<const BoundConstantExpr*>(proj->expressions[8].get())->value,
+        Value::MakeInt8(2147483648LL));
+  }
+
+  // 5. Duplicate column projection & OptimizeLogicalPlan idempotency.
+  {
+    auto stmts = Parser::Parse("SELECT note, note FROM items").value();
+    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    logical = Planner::OptimizeLogicalPlan(std::move(logical));
+    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+
+    auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
+    ASSERT_EQ(proj->expressions.size(), 2u);
+    EXPECT_EQ(
+        static_cast<const BoundColumnRefExpr*>(proj->expressions[0].get())->col_idx,
+        0u);
+    EXPECT_EQ(
+        static_cast<const BoundColumnRefExpr*>(proj->expressions[1].get())->col_idx,
+        0u);
+
+    auto* scan = static_cast<const PhysicalSeqScanNode*>(proj->children[0].get());
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{2u}));
+  }
+}
+
+TEST(BinderPlannerTest, CreateAndDropTableBinding) {
+  TempCatalogEnv env("rocksql_bp_ddl_test");
+
+  auto stmts = Parser::Parse(
+      "CREATE TABLE IF NOT EXISTS users (id INT, name TEXT, PRIMARY KEY (id));"
+      "DROP TABLE IF EXISTS users;")
+      .value();
+
+  auto b_create = Binder::Bind(*stmts[0], *env.catalog);
+  ASSERT_TRUE(b_create.ok()) << b_create.status().message();
+  ASSERT_EQ(b_create.value()->kind, BoundStmtKind::CREATE_TABLE);
+  auto* ct = static_cast<const BoundCreateTable*>(b_create.value().get());
+  EXPECT_EQ(ct->request.schema_name, "public");
+  EXPECT_EQ(ct->request.table_name, "users");
+  EXPECT_TRUE(ct->request.if_not_exists);
+  EXPECT_EQ(ct->request.pk_column_names, (std::vector<std::string>{"id"}));
+  EXPECT_FALSE(ct->request.columns[0].nullable);
+
+  auto b_drop = Binder::Bind(*stmts[1], *env.catalog);
+  ASSERT_TRUE(b_drop.ok()) << b_drop.status().message();
+  ASSERT_EQ(b_drop.value()->kind, BoundStmtKind::DROP_TABLE);
+  auto* dt = static_cast<const BoundDropTable*>(b_drop.value().get());
+  EXPECT_EQ(dt->schema_name, "public");
+  EXPECT_EQ(dt->table_name, "users");
+  EXPECT_TRUE(dt->if_exists);
+
+  // Unknown PK column in CREATE TABLE -> 42703.
+  auto bad_pk =
+      Parser::Parse("CREATE TABLE bad (id INT, PRIMARY KEY (missing))").value();
+  auto b_bad_pk = Binder::Bind(*bad_pk[0], *env.catalog);
+  EXPECT_FALSE(b_bad_pk.ok());
+  EXPECT_EQ(b_bad_pk.status().sql_state(), SqlState::UNDEFINED_COLUMN);
+}

@@ -22,6 +22,8 @@ add_library(rocksql_core STATIC
   src/txn/txn_iterator.cpp
   src/catalog/catalog.cpp
   src/parser/parser.cpp
+  src/binder/binder.cpp
+  src/planner/planner.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -61,4 +63,9 @@ if(BUILD_TESTING)
   target_link_libraries(parser_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(parser_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME parser_test COMMAND parser_test)
+
+  add_executable(binder_planner_test tests/unit/binder_planner_test.cpp)
+  target_link_libraries(binder_planner_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(binder_planner_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME binder_planner_test COMMAND binder_planner_test)
 endif()
