@@ -30,6 +30,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -179,6 +180,13 @@ class Transaction {
   // was buffered (relevant for READ_COMMITTED where `read_ts_` advances across
   // statements, per Spec Section 8.3).
   std::map<std::string, uint64_t> write_conflict_ts_;
+
+  // Earliest snapshot `read_ts_` at which any key in `txn_write_set_` was
+  // buffered (`max()` while no writes have been promoted). Used by
+  // `TxnManager::BeginStatement()` under `READ_COMMITTED` so advancing
+  // `read_ts_` never pushes `OldestActiveReadTs()` past concurrent tombstones
+  // required for First-Committer-Wins conflict detection.
+  uint64_t min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
 };
 
 }  // namespace rocksql

@@ -96,15 +96,19 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
-    // PostgreSQL aborts an active transaction block even on syntax (`42601`)
-    // or unsupported-feature (`0A000`) parse failures.
+    // PostgreSQL aborts an active transaction block even on syntax (`42601`),
+    // unsupported-feature (`0A000`), or parse-time numeric overflow (`22003`)
+    // failures.
     if (txn_state_ == TxnState::IN_TXN) {
       txn_state_ = TxnState::FAILED_TXN;
     } else if (txn_state_ == TxnState::FAILED_TXN &&
-               parsed_res.status().sql_state() ==
-                   SqlState::FEATURE_NOT_SUPPORTED) {
+               (parsed_res.status().sql_state() ==
+                    SqlState::FEATURE_NOT_SUPPORTED ||
+                parsed_res.status().sql_state() ==
+                    SqlState::NUMERIC_OUT_OF_RANGE)) {
       // Valid PostgreSQL SQL that RockSQL rejects at parse time with `0A000`
-      // would be ignored with `25P02` in an already-failed transaction block.
+      // or `22003` would be ignored with `25P02` in an already-failed
+      // transaction block.
       return Status::Error(
           SqlState::IN_FAILED_SQL_TRANSACTION,
           "current transaction is aborted, commands ignored until end of "

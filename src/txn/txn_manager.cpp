@@ -134,6 +134,10 @@ void Transaction::BufferDelete(std::string logical_key) {
 }
 
 void Transaction::CommitStatement() {
+  if (!stmt_write_set_.empty()) {
+    min_write_conflict_ts_ = std::min(min_write_conflict_ts_, read_ts_);
+  }
+
   for (auto& [key, entry] : stmt_write_set_) {
     if (isolation_level_ == IsolationLevel::READ_COMMITTED) {
       // Preserve the earliest statement snapshot at which this transaction first
@@ -306,7 +310,11 @@ void TxnManager::BeginStatement(Transaction* txn) {
   std::lock_guard<std::mutex> lock(registry_->mu);
   const uint64_t new_read_ts = global_ts_.load(std::memory_order_acquire);
   txn->read_ts_ = new_read_ts;
-  registry_->active_read_ts[txn->txn_id_] = new_read_ts;
+  // Pin the GC watermark to `min(new_read_ts, min_write_conflict_ts_)` so
+  // read-only READ COMMITTED transactions advance freely while write-bearing
+  // ones preserve concurrent tombstones needed by `Commit()` conflict checks.
+  registry_->active_read_ts[txn->txn_id_] =
+      std::min(new_read_ts, txn->min_write_conflict_ts_);
 }
 
 Status TxnManager::Commit(Transaction* txn) {
@@ -494,6 +502,7 @@ void TxnManager::Abort(Transaction* txn) {
   txn->stmt_write_set_.clear();
   txn->txn_write_set_.clear();
   txn->write_conflict_ts_.clear();
+  txn->min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
   txn->state_ = Transaction::State::ABORTED;
   registry_->Unregister(txn->txn_id_);
 }

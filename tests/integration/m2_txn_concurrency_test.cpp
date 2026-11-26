@@ -30,6 +30,7 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
@@ -139,9 +140,28 @@ TEST(M2TxnConcurrencyTest, SnapshotIsolationReadCommittedConflictsAndFailedTxnSt
   EXPECT_EQ(ignored.status().sql_state(), SqlState::IN_FAILED_SQL_TRANSACTION);
   EXPECT_EQ(s1->TransactionStatusChar(), 'E');
 
+  auto ignored_unsup = s1->Execute("SELECT 1 IN (SELECT 1)");
+  EXPECT_EQ(ignored_unsup.status().sql_state(),
+            SqlState::IN_FAILED_SQL_TRANSACTION);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+
+  auto ignored_range = s1->Execute("SELECT 1e500");
+  EXPECT_EQ(ignored_range.status().sql_state(),
+            SqlState::IN_FAILED_SQL_TRANSACTION);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+
   auto rb = s1->Execute("ROLLBACK");
   ASSERT_TRUE(rb.ok());
   EXPECT_EQ(rb.value()[0].command_tag, "ROLLBACK");
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  // Parse-time numeric overflow (`22003`) inside BEGIN also transitions to 'E'.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  auto parse_range_err = s1->Execute("SELECT 1e500");
+  EXPECT_FALSE(parse_range_err.ok());
+  EXPECT_EQ(parse_range_err.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+  ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
   EXPECT_EQ(s1->TransactionStatusChar(), 'I');
 
   // Syntax error inside BEGIN transitions to 'E'; COMMIT on failed txn returns
@@ -385,4 +405,78 @@ TEST(M2TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart
     EXPECT_FALSE(dup.ok());
     EXPECT_EQ(dup.status().sql_state(), SqlState::UNIQUE_VIOLATION);
   }
+}
+
+TEST(M2TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection) {
+  ScopedTempDir tmp("rocksql_m2_rc_gc_tombstone_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (1, 100), (2, 200)").ok());
+
+  // 1. Session 1 starts READ COMMITTED and updates id=1, recording its
+  //    write_conflict_ts_ and pinning min_write_conflict_ts_ at `conflict_ts`.
+  ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+  const uint64_t conflict_ts = db->txn_manager()->CurrentTimestamp();
+  ASSERT_TRUE(s1->Execute("UPDATE acct SET bal = 150 WHERE id = 1").ok());
+
+  // 2. Session 2 deletes id=1 (auto-committed at T_del > conflict_ts).
+  ASSERT_TRUE(s2->Execute("DELETE FROM acct WHERE id = 1").ok());
+  const uint64_t t_del = db->txn_manager()->CurrentTimestamp();
+  ASSERT_GT(t_del, conflict_ts);
+
+  // 3. Session 1 runs another statement, refreshing s1.read_ts_ to >= T_del
+  //    while keeping its GC watermark pinned at `conflict_ts`.
+  auto sel1 = s1->Execute("SELECT 1");
+  ASSERT_TRUE(sel1.ok()) << sel1.status().message();
+  EXPECT_EQ(db->txn_manager()->OldestActiveReadTs(), conflict_ts);
+
+  // 4. Session 2 runs VACUUM; MvccGc must preserve the tombstone at T_del
+  //    because OldestActiveReadTs() <= conflict_ts < T_del.
+  auto vac = s2->Execute("VACUUM");
+  ASSERT_TRUE(vac.ok()) << vac.status().message();
+  EXPECT_EQ(vac.value()[0].command_tag, "VACUUM");
+
+  // 5. Session 1 COMMIT must detect the preserved tombstone, abort with 40001,
+  //    reset to IDLE ('I'), and NEVER resurrect the deleted row.
+  auto com = s1->Execute("COMMIT");
+  EXPECT_FALSE(com.ok());
+  EXPECT_EQ(com.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  auto check_deleted = s2->Execute("SELECT * FROM acct WHERE id = 1");
+  ASSERT_TRUE(check_deleted.ok()) << check_deleted.status().message();
+  EXPECT_TRUE(check_deleted.value()[0].rows.empty());
+
+  // Read-only READ COMMITTED transactions still advance their GC watermark
+  // freely on BeginStatement(), allowing VACUUM to reclaim prior tombstones.
+  ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+  auto ro_before = s1->Execute("SELECT bal FROM acct WHERE id = 2");
+  ASSERT_TRUE(ro_before.ok());
+  ASSERT_EQ(ro_before.value()[0].rows.size(), 1u);
+  EXPECT_EQ(ro_before.value()[0].rows[0][0].GetInt4(), 200);
+
+  ASSERT_TRUE(s2->Execute("DELETE FROM acct WHERE id = 2").ok());
+  const uint64_t t_del2 = db->txn_manager()->CurrentTimestamp();
+
+  auto ro_after = s1->Execute("SELECT bal FROM acct WHERE id = 2");
+  ASSERT_TRUE(ro_after.ok());
+  EXPECT_TRUE(ro_after.value()[0].rows.empty());
+  EXPECT_GE(db->txn_manager()->OldestActiveReadTs(), t_del2);
+
+  auto gc_ro = db->RunVacuum();
+  ASSERT_TRUE(gc_ro.ok()) << gc_ro.status().message();
+  EXPECT_GT(gc_ro.value().tombstones_deleted, 0u);
+
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
 }

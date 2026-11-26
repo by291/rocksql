@@ -42,8 +42,9 @@ std::vector<std::vector<std::unique_ptr<BoundExpr>>> CloneBoundRows(
 }
 
 // Recursively walks from an upstream `PhysicalPlanNode` down to its leaf
-// source (`SEQ_SCAN` or `VALUES`), appending each streaming operator along the
-// path in bottom-up execution order (`Source -> Op_0 -> ... -> Op_k`).
+// source (`SEQ_SCAN`, `INDEX_SCAN`, or `VALUES`), appending each streaming
+// operator along the path in bottom-up execution order
+// (`Source -> Op_0 -> ... -> Op_k`).
 Status BuildUpstreamChain(
     const PhysicalPlanNode& node, const Transaction* txn,
     std::unique_ptr<PhysicalSource>* out_source,
