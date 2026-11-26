@@ -24,6 +24,9 @@ add_library(rocksql_core STATIC
   src/parser/parser.cpp
   src/binder/binder.cpp
   src/planner/planner.cpp
+  src/execution/vector.cpp
+  src/execution/data_chunk.cpp
+  src/execution/expression_executor.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -68,4 +71,9 @@ if(BUILD_TESTING)
   target_link_libraries(binder_planner_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(binder_planner_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME binder_planner_test COMMAND binder_planner_test)
+
+  add_executable(vector_exec_test tests/unit/vector_exec_test.cpp)
+  target_link_libraries(vector_exec_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(vector_exec_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME vector_exec_test COMMAND vector_exec_test)
 endif()

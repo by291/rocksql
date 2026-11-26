@@ -1,0 +1,259 @@
+#pragma once
+
+// =============================================================================
+// execution/vector.hpp — Columnar Vector, SelectionVector & StringHeap Arena
+// =============================================================================
+//
+// Represents a single typed column batch across three physical layouts:
+//
+//   1. `FLAT`:
+//      Contiguous typed array of `capacity` values (`uint8_t` for BOOLEAN,
+//      `int32_t` for INT4, `int64_t` for INT8, `double` for FLOAT8,
+//      `std::string_view` for TEXT) paired with a `ValidityMask` and a
+//      `StringHeap` arena owning variable-length `TEXT` bytes.
+//
+//   2. `CONSTANT`:
+//      Single broadcast scalar stored at physical index `0`. Every logical row
+//      index maps to physical index `0`, and slicing a `CONSTANT` vector leaves
+//      it `CONSTANT`.
+//
+//   3. `DICTIONARY`:
+//      Zero-copy indirection over a shared `VectorBuffer` indexed via a
+//      `SelectionVector` (`logical_idx -> sel_.get_index(logical_idx)`).
+//      Chaining multiple `Slice()` calls composes the selection indices into a
+//      single level of indirection so lookup remains O(1).
+//
+// Lifetime & Copy-on-Write Safety:
+//   Underlying storage (`VectorBuffer`) is held in `std::shared_ptr`. Copying a
+//   `Vector` or slicing it into a `DICTIONARY` shares the buffer with zero data
+//   copies. `Vector::Reset()` checks `buffer_.use_count() > 1` and allocates a
+//   fresh buffer when shared so resetting or reusing a downstream/upstream
+//   vector never invalidates live slices or `StringHeap` `std::string_view`s.
+// =============================================================================
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/validity_mask.hpp"
+
+namespace rocksql {
+
+// Maps logical row indices `[0 .. count - 1]` to physical indices inside a
+// `Vector`. Kept as an aggregate so callers can write `SelectionVector{{1}}`.
+// When `indices` is empty, acts as an identity mapping (`get_index(i) == i`).
+struct SelectionVector {
+  std::vector<uint32_t> indices;
+
+  [[nodiscard]] uint32_t get_index(size_t i) const noexcept {
+    if (indices.empty()) {
+      return static_cast<uint32_t>(i);
+    }
+    assert(i < indices.size());
+    return indices[i];
+  }
+
+  void resize(size_t n) { indices.resize(n); }
+  void reserve(size_t n) { indices.reserve(n); }
+  void clear() noexcept { indices.clear(); }
+  [[nodiscard]] size_t size() const noexcept { return indices.size(); }
+  [[nodiscard]] bool empty() const noexcept { return indices.empty(); }
+};
+
+// Contiguous chunked arena holding variable-length `TEXT` byte payloads so
+// `std::string_view` entries inside a `Vector` remain valid (without pointer
+// invalidation on growth) for the lifetime of the `VectorBuffer`.
+// Binary-safe: preserves arbitrary bytes including embedded `\0`.
+class StringHeap {
+ public:
+  static constexpr size_t kDefaultBlockSize = 4096;
+
+  StringHeap() = default;
+  StringHeap(const StringHeap&) = delete;
+  StringHeap& operator=(const StringHeap&) = delete;
+  StringHeap(StringHeap&&) noexcept = default;
+  StringHeap& operator=(StringHeap&&) noexcept = default;
+
+  // Copies `sv` into arena-owned memory and returns a stable `string_view`.
+  [[nodiscard]] std::string_view AddString(std::string_view sv);
+
+  // Releases overflow blocks and rewinds the primary block for batch reuse.
+  void Reset() noexcept;
+
+ private:
+  struct Block {
+    std::unique_ptr<char[]> data;
+    size_t capacity = 0;
+    size_t used = 0;
+  };
+
+  std::vector<Block> blocks_;
+  std::vector<std::unique_ptr<char[]>> large_blocks_;
+};
+
+// Physical representation tag for a `Vector`.
+enum class VectorType {
+  FLAT,
+  CONSTANT,
+  DICTIONARY
+};
+
+// Shared reference-counted backing storage for a `Vector`'s values, NULL
+// bitmask, and `TEXT` string arena.
+struct VectorBuffer {
+  using PayloadStorage = std::variant<
+      std::monostate,
+      std::vector<uint8_t>,
+      std::vector<int32_t>,
+      std::vector<int64_t>,
+      std::vector<double>,
+      std::vector<std::string_view>>;
+
+  VectorBuffer(LogicalType col_type, size_t cap);
+
+  void Reset(size_t new_capacity);
+  void EnsureCapacity(size_t required_capacity);
+
+  LogicalType type{TypeId::INVALID};
+  size_t capacity = 0;
+  ValidityMask validity;
+  StringHeap string_heap;
+  PayloadStorage data;
+};
+
+// Typed columnar batch container holding up to `capacity` logical elements.
+class Vector {
+ public:
+  // Constructs a `FLAT` vector of `type` with `capacity` pre-allocated slots.
+  explicit Vector(LogicalType type, size_t capacity = kStandardVectorSize);
+
+  // Constructs a `CONSTANT` vector broadcasting `constant_value` to all rows.
+  explicit Vector(const Value& constant_value);
+
+  Vector(const Vector&) = default;
+  Vector& operator=(const Vector&) = default;
+  Vector(Vector&&) noexcept = default;
+  Vector& operator=(Vector&&) noexcept = default;
+
+  // --- Metadata & Layout Inspection ------------------------------------------
+
+  [[nodiscard]] LogicalType type() const noexcept { return type_; }
+  [[nodiscard]] VectorType vector_type() const noexcept { return vector_type_; }
+  [[nodiscard]] size_t capacity() const noexcept { return buffer_->capacity; }
+  [[nodiscard]] const SelectionVector& selection() const noexcept {
+    return sel_;
+  }
+
+  [[nodiscard]] ValidityMask& validity() noexcept { return buffer_->validity; }
+  [[nodiscard]] const ValidityMask& validity() const noexcept {
+    return buffer_->validity;
+  }
+
+  // Maps logical row index `logical_idx` to its physical index inside
+  // `buffer_`:
+  //   - FLAT       -> `logical_idx`
+  //   - CONSTANT   -> `0`
+  //   - DICTIONARY -> `sel_.get_index(logical_idx)`
+  [[nodiscard]] size_t PhysicalIndex(size_t logical_idx) const noexcept {
+    switch (vector_type_) {
+      case VectorType::FLAT:
+        return logical_idx;
+      case VectorType::CONSTANT:
+        return 0;
+      case VectorType::DICTIONARY:
+        return sel_.get_index(logical_idx);
+    }
+    return logical_idx;
+  }
+
+  // --- Lifecycle, Slicing & Materialization ----------------------------------
+
+  // Restores this vector to a clean all-valid `FLAT` vector of its current
+  // buffer capacity, detaching from any shared `VectorBuffer` if needed.
+  void Reset();
+
+  // Restores this vector to a clean all-valid `FLAT` vector with at least
+  // `new_capacity` slots, detaching from any shared `VectorBuffer` if needed.
+  void Reset(size_t new_capacity);
+
+  // Zero-copy slice in place:
+  //   - `FLAT`       -> transitions to `DICTIONARY` holding `sel[0..count-1]`
+  //   - `DICTIONARY` -> composes `new_sel[i] = old_sel[sel[i]]` (depth stays 1)
+  //   - `CONSTANT`   -> remains `CONSTANT` (row 0 broadcasts to any selection)
+  void Slice(const SelectionVector& sel, size_t count);
+
+  // Shares `other`'s buffer, type, vector layout, and selection indices.
+  void Reference(const Vector& other);
+
+  // Shares `other`'s storage and applies `Slice(sel, count)` in one step.
+  void ReferenceAndSlice(const Vector& other, const SelectionVector& sel,
+                         size_t count);
+
+  // Replaces contents with a single broadcast scalar value (`CONSTANT`).
+  void SetConstant(const Value& val);
+
+  // Materializes `CONSTANT` or `DICTIONARY` layouts into an owned `FLAT`
+  // vector of `count` elements. No-op when already `FLAT`.
+  void Flatten(size_t count);
+
+  // --- Generic Scalar Accessors ----------------------------------------------
+
+  [[nodiscard]] bool IsNull(size_t idx) const noexcept;
+  [[nodiscard]] Value GetValue(size_t idx) const;
+  void SetValue(size_t idx, const Value& v);
+
+  // --- Typed Fast-Path Getters & Setters -------------------------------------
+
+  // Direct pointer to the underlying flat/constant storage array.
+  // Physical element types: `uint8_t` (BOOLEAN), `int32_t` (INT4),
+  // `int64_t` (INT8), `double` (FLOAT8), `std::string_view` (TEXT).
+  template <typename T>
+  [[nodiscard]] T* GetData() {
+    assert(vector_type_ != VectorType::DICTIONARY);
+    DetachForWrite();
+    auto* vec = std::get_if<std::vector<T>>(&buffer_->data);
+    assert(vec != nullptr && "Vector::GetData<T> type mismatch");
+    return vec->data();
+  }
+
+  template <typename T>
+  [[nodiscard]] const T* GetData() const {
+    auto* vec = std::get_if<std::vector<T>>(&buffer_->data);
+    assert(vec != nullptr && "Vector::GetData<T> type mismatch");
+    return vec->data();
+  }
+
+  // Uniform logical-index readers (work across FLAT, CONSTANT, DICTIONARY).
+  [[nodiscard]] bool GetBool(size_t idx) const noexcept;
+  [[nodiscard]] int32_t GetInt4(size_t idx) const noexcept;
+  [[nodiscard]] int64_t GetInt8(size_t idx) const noexcept;
+  [[nodiscard]] double GetFloat8(size_t idx) const noexcept;
+  [[nodiscard]] std::string_view GetText(size_t idx) const noexcept;
+
+  // Fast-path writers for FLAT (at `idx`) or CONSTANT (at `idx == 0`).
+  void SetNull(size_t idx);
+  void SetBool(size_t idx, bool val);
+  void SetInt4(size_t idx, int32_t val);
+  void SetInt8(size_t idx, int64_t val);
+  void SetFloat8(size_t idx, double val);
+  void SetText(size_t idx, std::string_view val);
+
+  // Copies `val` into the underlying `StringHeap` for manual `GetData` writes.
+  [[nodiscard]] std::string_view AddString(std::string_view val);
+
+ private:
+  void DetachForWrite();
+
+  LogicalType type_{TypeId::INVALID};
+  VectorType vector_type_ = VectorType::FLAT;
+  std::shared_ptr<VectorBuffer> buffer_;
+  SelectionVector sel_;
+};
+
+}  // namespace rocksql
