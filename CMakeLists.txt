@@ -27,6 +27,14 @@ add_library(rocksql_core STATIC
   src/execution/vector.cpp
   src/execution/data_chunk.cpp
   src/execution/expression_executor.cpp
+  src/execution/pipeline.cpp
+  src/execution/operators/seq_scan.cpp
+  src/execution/operators/filter.cpp
+  src/execution/operators/projection.cpp
+  src/execution/operators/values.cpp
+  src/execution/operators/insert.cpp
+  src/server/database.cpp
+  src/server/session.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -76,4 +84,9 @@ if(BUILD_TESTING)
   target_link_libraries(vector_exec_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(vector_exec_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME vector_exec_test COMMAND vector_exec_test)
+
+  add_executable(embedded_m1_test tests/integration/embedded_m1_test.cpp)
+  target_link_libraries(embedded_m1_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(embedded_m1_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME embedded_m1_test COMMAND embedded_m1_test)
 endif()

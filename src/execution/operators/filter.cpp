@@ -1,0 +1,75 @@
+// =============================================================================
+// execution/operators/filter.cpp — Lazy SelectionVector Filter Operator
+// =============================================================================
+
+#include "execution/operator.hpp"
+
+#include <cstddef>
+#include <utility>
+
+#include "execution/expression_executor.hpp"
+
+namespace rocksql {
+
+PhysicalFilter::PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
+                               std::vector<LogicalType> output_types)
+    : predicate_(std::move(predicate)),
+      output_types_(std::move(output_types)) {}
+
+Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
+                                             DataChunk* output) {
+  if (output == nullptr || predicate_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalFilter::Execute called with null output or predicate");
+  }
+
+  if (output->column_count() != input.column_count()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalFilter::Execute: input/output column count mismatch");
+  }
+
+  output->Reset();
+
+  const size_t input_count = input.size();
+  if (input_count == 0) {
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Evaluate SQL three-valued boolean predicate: only rows evaluating strictly
+  // to non-NULL `true` enter `sel`; `false` and `NULL` are excluded.
+  SelectionVector sel;
+  auto matched_res = ExpressionExecutor::Select(*predicate_, input, &sel);
+  if (!matched_res.ok()) {
+    return matched_res.status();
+  }
+
+  const size_t matched = matched_res.value();
+  if (matched == 0) {
+    // All rows in this chunk were filtered out. Return NEED_MORE_INPUT with
+    // cardinality 0 so Pipeline skips downstream stages and keeps scanning!
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Zero-copy transfer from `input` to `output`:
+  //   - When every row matched, `Reference()` preserves FLAT/CONSTANT layouts.
+  //   - Otherwise `ReferenceAndSlice()` wraps each column in a shallow
+  //     DICTIONARY view (composing selection indices if already DICTIONARY).
+  if (matched == input_count) {
+    for (size_t c = 0; c < input.column_count(); ++c) {
+      output->data(c).Reference(input.data(c));
+    }
+  } else {
+    for (size_t c = 0; c < input.column_count(); ++c) {
+      output->data(c).ReferenceAndSlice(input.data(c), sel, matched);
+    }
+  }
+
+  output->SetCardinality(matched);
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+}  // namespace rocksql
