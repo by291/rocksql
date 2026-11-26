@@ -87,6 +87,11 @@ if(BUILD_TESTING)
   target_compile_options(catalog_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME catalog_test COMMAND catalog_test)
 
+  add_executable(catalog_index_test tests/unit/catalog_index_test.cpp)
+  target_link_libraries(catalog_index_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(catalog_index_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME catalog_index_test COMMAND catalog_index_test)
+
   add_executable(parser_test tests/unit/parser_test.cpp)
   target_link_libraries(parser_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(parser_test PRIVATE -Wall -Wextra -Wpedantic)

@@ -4,33 +4,44 @@
 // catalog/catalog.hpp — Persistent JSON Catalog & Chunked Sequence Allocator
 // =============================================================================
 //
-// Manages RockSQL table schemas and persistent monotonic ID sequences in
+// Manages RockSQL table/index schemas and persistent monotonic ID sequences in
 // RocksDB's `cf_meta` column family, backed by an in-memory cache for fast
 // lookups during binding and planning.
 //
 // Persistence Layout (`cf_meta`):
 //   - `"table:<table_id>"`       -> JSON representation of `TableCatalogEntry`
+//                                   (including attached `indexes` array)
 //   - `"seq:next_table_id"`      -> decimal string of next unassigned `table_id`
+//   - `"seq:next_index_id"`      -> decimal string of next unassigned `index_id`
 //   - `"seq:rowid:<table_id>"`   -> decimal string of persisted `_rowid` high-
 //                                   water mark (advanced in chunks of 64)
 //
 // Concurrency & Lock Hierarchy:
-//   Three independent locks prevent both self-deadlocks and DDL/DML races:
+//   Four locks across `Catalog` and `TxnManager` prevent deadlocks and DDL/DML
+//   races:
 //     1. `schema_lock_` (`std::shared_mutex`): Transaction/statement-level lock
 //        acquired explicitly by `Session` via `AcquireSchemaSharedLock()` (DML
-//        and SELECT) and `AcquireSchemaExclusiveLock()` (CREATE/DROP TABLE).
+//        and SELECT) and `AcquireSchemaExclusiveLock()` (CREATE/DROP DDL).
 //        `Catalog` methods NEVER acquire `schema_lock_` internally so callers
 //        that already hold it never self-deadlock, while standalone `Catalog`
 //        callers remain safe via `cache_mu_` and `seq_mu_`.
-//     2. `cache_mu_` (`std::shared_mutex`): Protects the in-memory table maps
-//        (`tables_by_name_`, `tables_by_id_`) and `next_table_id_`.
-//     3. `seq_mu_` (`std::mutex`): Protects `_rowid` chunk allocation state
+//     2. `cache_mu_` (`std::shared_mutex`): Protects the in-memory table/index
+//        maps (`tables_by_name_`, `tables_by_id_`, `indexes_by_name_`),
+//        `next_table_id_`, and `next_index_id_`.
+//     3. `TxnManager::commit_mutex_` (`std::mutex`): Acquired by `CreateIndex`
+//        (via `TxnManager::CommitExternalBatch`) while holding `cache_mu_` to
+//        atomically persist backfilled MVCC index entries + catalog JSON +
+//        `meta:last_commit_ts`. No code path ever acquires `cache_mu_` while
+//        holding `commit_mutex_`.
+//     4. `seq_mu_` (`std::mutex`): Protects `_rowid` chunk allocation state
 //        (`rowid_seqs_`), allowing concurrent DML transactions holding shared
 //        `schema_lock_` to allocate unique `_rowid`s safely.
 //
-//   Strict Lock Order: `schema_lock_` -> `cache_mu_` -> `seq_mu_`.
-//   No code path ever acquires a lock out of this order, making deadlock
-//   impossible.
+//   Strict Lock Order:
+//     `schema_lock_` -> `cache_mu_` -> `commit_mutex_`
+//     `schema_lock_` -> `cache_mu_` -> `seq_mu_`
+//   `commit_mutex_` and `seq_mu_` are disjoint leaf locks, and no code path
+//   ever acquires a lock out of order, making deadlock impossible.
 // =============================================================================
 
 #include <cstdint>
@@ -49,6 +60,7 @@
 namespace rocksql {
 
 class RocksEngine;
+class TxnManager;
 
 class Catalog {
  public:
@@ -59,6 +71,7 @@ class Catalog {
 
   static constexpr const char* kTableKeyPrefix = "table:";
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
+  static constexpr const char* kNextIndexIdKey = "seq:next_index_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kHiddenRowIdColumnName = "_rowid";
@@ -70,8 +83,8 @@ class Catalog {
   Catalog(Catalog&&) = delete;
   Catalog& operator=(Catalog&&) = delete;
 
-  // Loads all persisted tables and sequence high-water marks from `engine`'s
-  // `cf_meta` column family into the in-memory cache.
+  // Loads all persisted tables, index definitions, and sequence high-water
+  // marks from `engine`'s `cf_meta` column family into the in-memory cache.
   [[nodiscard]] static Result<std::unique_ptr<Catalog>> Load(
       RocksEngine* engine, bool sync_wal = true);
 
@@ -99,13 +112,33 @@ class Catalog {
       const CreateTableRequest& req);
 
   // Atomically deletes the table's `cf_data` keyspace range
-  // `[EncodeTablePrefix(id), PrefixUpperBound(EncodeTablePrefix(id)))` via
-  // `WriteBatch::DeleteRange` and removes `"table:<id>"` and
+  // `[EncodeTablePrefix(id), PrefixUpperBound(EncodeTablePrefix(id)))` AND
+  // every secondary index prefix `[EncodeIndexPrefix(id, idx_id), ...)` via
+  // `WriteBatch::DeleteRange`, removing `"table:<id>"` and
   // `"seq:rowid:<id>"` from `cf_meta` in a single `WriteBatch`.
   //
   // Returns `42P01` (`UNDEFINED_TABLE`) if missing and `!if_exists`.
   [[nodiscard]] Status DropTable(std::string_view schema, std::string_view name,
                                  bool if_exists);
+
+  // Validates `req`, verifies the target table exists (`42P01`) and index name
+  // is unique in the target schema (`42710` unless `if_not_exists`), scans all
+  // live committed rows at `txn_mgr->CurrentTimestamp()` to build index KV
+  // entries (enforcing PostgreSQL `UNIQUE` non-NULL uniqueness `23505` while
+  // permitting multiple NULLs), and commits all index KV entries + updated
+  // table JSON + `seq:next_index_id` atomically via
+  // `txn_mgr->CommitExternalBatch`.
+  [[nodiscard]] Result<IndexCatalogEntry> CreateIndex(
+      const CreateIndexRequest& req, TxnManager* txn_mgr);
+
+  // Atomically updates `"table:<table_id>"` JSON in `cf_meta` without the
+  // dropped index and deletes `[EncodeIndexPrefix(tid, iid), ...)` from
+  // `cf_data` in a single `WriteBatch`. Preserves `seq:next_index_id` so
+  // dropped index IDs are never reused.
+  //
+  // Returns `42704` (`UNDEFINED_OBJECT`) if missing and `!if_exists`.
+  [[nodiscard]] Status DropIndex(std::string_view schema,
+                                 std::string_view index_name, bool if_exists);
 
   // Looks up a table by `(schema, name)`. Empty `schema` defaults to `"public"`.
   // Returns `42P01` (`UNDEFINED_TABLE`) if not found.
@@ -117,37 +150,49 @@ class Catalog {
   [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>> GetTableById(
       uint32_t table_id) const;
 
+  // Looks up an index by `(schema, index_name)`. Empty `schema` defaults to
+  // `"public"`. Returns `42704` (`UNDEFINED_OBJECT`) if not found.
+  [[nodiscard]] Result<IndexCatalogEntry> GetIndex(
+      std::string_view schema, std::string_view index_name) const;
+
   // Allocates the next strictly monotonic `_rowid` for `table_id`, persisting a
   // new 64-ID high-water mark chunk to `cf_meta["seq:rowid:<table_id>"]`
   // whenever the in-memory chunk is exhausted.
   [[nodiscard]] Result<int64_t> AllocateRowId(uint32_t table_id);
 
  private:
-  struct TableNameKey {
+  struct SchemaObjectKey {
     std::string schema;
-    std::string table;
+    std::string name;
   };
 
-  struct TableNameView {
+  struct SchemaObjectView {
     std::string_view schema;
-    std::string_view table;
+    std::string_view name;
   };
 
   // Transparent comparator enables zero-allocation `std::string_view` lookups
-  // in `tables_by_name_`.
-  struct TableNameLess {
+  // in `tables_by_name_` and `indexes_by_name_`.
+  struct SchemaObjectLess {
     using is_transparent = void;
 
-    bool operator()(const TableNameKey& a,
-                    const TableNameKey& b) const noexcept {
-      return std::tie(a.schema, a.table) < std::tie(b.schema, b.table);
+    bool operator()(const SchemaObjectKey& a,
+                    const SchemaObjectKey& b) const noexcept {
+      return std::tie(a.schema, a.name) < std::tie(b.schema, b.name);
     }
-    bool operator()(const TableNameKey& a, TableNameView b) const noexcept {
-      return std::tie(a.schema, a.table) < std::tie(b.schema, b.table);
+    bool operator()(const SchemaObjectKey& a,
+                    SchemaObjectView b) const noexcept {
+      return std::tie(a.schema, a.name) < std::tie(b.schema, b.name);
     }
-    bool operator()(TableNameView a, const TableNameKey& b) const noexcept {
-      return std::tie(a.schema, a.table) < std::tie(b.schema, b.table);
+    bool operator()(SchemaObjectView a,
+                    const SchemaObjectKey& b) const noexcept {
+      return std::tie(a.schema, a.name) < std::tie(b.schema, b.name);
     }
+  };
+
+  struct IndexLocation {
+    uint32_t table_id = 0;
+    uint32_t index_id = 0;
   };
 
   // Tracks in-memory chunk progress for one table's `_rowid` sequence.
@@ -167,13 +212,17 @@ class Catalog {
   // Transaction-level schema lock held externally by `Session` / callers.
   mutable std::shared_mutex schema_lock_;
 
-  // Protects `tables_by_name_`, `tables_by_id_`, and `next_table_id_`.
+  // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
+  // `next_table_id_`, and `next_index_id_`.
   mutable std::shared_mutex cache_mu_;
-  std::map<TableNameKey, std::shared_ptr<const TableCatalogEntry>, TableNameLess>
+  std::map<SchemaObjectKey, std::shared_ptr<const TableCatalogEntry>,
+           SchemaObjectLess>
       tables_by_name_;
   std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
       tables_by_id_;
+  std::map<SchemaObjectKey, IndexLocation, SchemaObjectLess> indexes_by_name_;
   uint32_t next_table_id_ = 1;
+  uint32_t next_index_id_ = 1;
 
   // Protects `rowid_seqs_` independently from `schema_lock_` so concurrent DML
   // transactions holding shared `schema_lock_` can allocate `_rowid`s safely.

@@ -8,8 +8,10 @@
 #include <charconv>
 #include <exception>
 #include <limits>
+#include <span>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <rocksdb/iterator.h>
@@ -19,6 +21,9 @@
 
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/row_codec.hpp"
+#include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -99,9 +104,52 @@ Result<LogicalType> TypeFromCatalogString(std::string_view s) {
       "Catalog: unsupported or corrupt column type '" + std::string(s) + "'");
 }
 
-// Serializes `entry` to compact JSON for `cf_meta["table:<id>"]`.
-// Catches any `nlohmann::json::exception` so raw exceptions never cross the
-// catalog module boundary.
+// Returns true iff `col_idx` refers to the synthesized hidden `_rowid` column.
+bool IsHiddenRowIdColumn(const TableCatalogEntry& table,
+                         uint32_t col_idx) noexcept {
+  return table.has_hidden_rowid && col_idx < table.columns.size() &&
+         table.columns[col_idx].name == Catalog::kHiddenRowIdColumnName;
+}
+
+// Validates index key column indices against `table` (bounds, hidden `_rowid`
+// exclusion, and duplicate-column rejection).
+Status ValidateIndexKeyColumns(const TableCatalogEntry& table,
+                               std::string_view index_name,
+                               const std::vector<IndexColumnDef>& key_columns) {
+  if (key_columns.empty()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "index \"" + std::string(index_name) +
+            "\" must specify at least one column");
+  }
+
+  std::unordered_set<uint32_t> seen_cols;
+  seen_cols.reserve(key_columns.size());
+
+  for (const IndexColumnDef& kc : key_columns) {
+    if (kc.col_idx >= table.columns.size() ||
+        IsHiddenRowIdColumn(table, kc.col_idx)) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "index \"" + std::string(index_name) +
+              "\" references invalid or hidden column index " +
+              std::to_string(kc.col_idx));
+    }
+    if (!seen_cols.insert(kc.col_idx).second) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "index \"" + std::string(index_name) +
+              "\" contains duplicate column \"" +
+              table.columns[kc.col_idx].name + "\"");
+    }
+  }
+
+  return Status::Ok();
+}
+
+// Serializes `entry` (including attached `indexes`) to compact JSON for
+// `cf_meta["table:<id>"]`. Catches any `nlohmann::json::exception` so raw
+// exceptions never cross the catalog module boundary.
 Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
   try {
     nlohmann::json cols = nlohmann::json::array();
@@ -114,6 +162,25 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
       });
     }
 
+    nlohmann::json indexes = nlohmann::json::array();
+    for (const IndexCatalogEntry& idx : entry.indexes) {
+      nlohmann::json key_cols = nlohmann::json::array();
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        key_cols.push_back({
+            {"col_idx", kc.col_idx},
+            {"is_desc", kc.is_desc},
+        });
+      }
+      indexes.push_back({
+          {"index_id", idx.index_id},
+          {"table_id", idx.table_id},
+          {"schema_name", idx.schema_name},
+          {"index_name", idx.index_name},
+          {"is_unique", idx.is_unique},
+          {"key_columns", std::move(key_cols)},
+      });
+    }
+
     nlohmann::json doc = {
         {"table_id", entry.table_id},
         {"schema_name", entry.schema_name},
@@ -122,6 +189,7 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
         {"has_hidden_rowid", entry.has_hidden_rowid},
         {"pk_col_indices", entry.pk_col_indices},
         {"columns", std::move(cols)},
+        {"indexes", std::move(indexes)},
     };
     return doc.dump();
   } catch (const nlohmann::json::exception& e) {
@@ -154,8 +222,96 @@ Result<UIntT> ReadJsonUintField(const nlohmann::json& obj, const char* field,
   return static_cast<UIntT>(raw);
 }
 
+// Parses and validates one persisted `IndexCatalogEntry` JSON object.
+Result<IndexCatalogEntry> DeserializeIndexJson(
+    const nlohmann::json& idx_json, const TableCatalogEntry& table) {
+  if (!idx_json.is_object() ||
+      !idx_json.contains("schema_name") || !idx_json["schema_name"].is_string() ||
+      !idx_json.contains("index_name") || !idx_json["index_name"].is_string() ||
+      !idx_json.contains("is_unique") || !idx_json["is_unique"].is_boolean() ||
+      !idx_json.contains("key_columns") || !idx_json["key_columns"].is_array()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: malformed index definition in JSON table metadata");
+  }
+
+  auto index_id = ReadJsonUintField<uint32_t>(
+      idx_json, "index_id", 1u, std::numeric_limits<uint32_t>::max());
+  if (!index_id.ok()) {
+    return index_id.status();
+  }
+
+  auto idx_table_id = ReadJsonUintField<uint32_t>(
+      idx_json, "table_id", 1u, std::numeric_limits<uint32_t>::max());
+  if (!idx_table_id.ok()) {
+    return idx_table_id.status();
+  }
+  if (idx_table_id.value() != table.table_id) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: index table_id mismatch in JSON table metadata");
+  }
+
+  IndexCatalogEntry idx;
+  idx.index_id = index_id.value();
+  idx.table_id = idx_table_id.value();
+  idx.schema_name = idx_json["schema_name"].get<std::string>();
+  idx.index_name = idx_json["index_name"].get<std::string>();
+  idx.is_unique = idx_json["is_unique"].get<bool>();
+
+  if (idx.schema_name != table.schema_name || idx.index_name.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: persisted index has invalid schema or empty index_name");
+  }
+
+  const auto& key_cols_json = idx_json["key_columns"];
+  if (key_cols_json.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: persisted index has empty key_columns");
+  }
+
+  idx.key_columns.reserve(key_cols_json.size());
+  std::unordered_set<uint32_t> seen_cols;
+  for (const auto& kc_json : key_cols_json) {
+    if (!kc_json.is_object() ||
+        !kc_json.contains("is_desc") || !kc_json["is_desc"].is_boolean()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed key_column in persisted index metadata");
+    }
+
+    auto col_idx = ReadJsonUintField<uint32_t>(
+        kc_json, "col_idx", 0u,
+        static_cast<uint32_t>(table.columns.size() - 1));
+    if (!col_idx.ok()) {
+      return col_idx.status();
+    }
+    if (IsHiddenRowIdColumn(table, col_idx.value())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: persisted index references hidden _rowid column");
+    }
+    if (!seen_cols.insert(col_idx.value()).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: persisted index contains duplicate column index");
+    }
+
+    idx.key_columns.push_back(IndexColumnDef{
+        col_idx.value(),
+        kc_json["is_desc"].get<bool>(),
+    });
+  }
+
+  return idx;
+}
+
 // Parses and validates a `TableCatalogEntry` JSON document loaded from
-// `cf_meta`. Never throws `nlohmann::json` exceptions.
+// `cf_meta`. Backward-compatible with Milestone 1 JSON payloads where the
+// `"indexes"` field is absent (treated as an empty vector). Never throws
+// `nlohmann::json` exceptions.
 Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
                                                uint32_t expected_table_id) {
   try {
@@ -289,6 +445,25 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
             "Catalog: duplicate index in persisted pk_col_indices");
       }
       entry.pk_col_indices.push_back(idx);
+    }
+
+    // M1 table JSONs omit `"indexes"` completely; treat missing `"indexes"` as
+    // an empty index list while rejecting a present non-array `"indexes"`.
+    if (const auto indexes_it = doc.find("indexes"); indexes_it != doc.end()) {
+      if (!indexes_it->is_array()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed 'indexes' field in JSON table metadata");
+      }
+
+      entry.indexes.reserve(indexes_it->size());
+      for (const auto& idx_json : *indexes_it) {
+        auto parsed_idx = DeserializeIndexJson(idx_json, entry);
+        if (!parsed_idx.ok()) {
+          return parsed_idx.status();
+        }
+        entry.indexes.push_back(std::move(parsed_idx).value());
+      }
     }
 
     return entry;
@@ -430,8 +605,12 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
                          "Catalog::Load failed to create cf_meta iterator");
   }
 
-  // 1. Load every persisted table JSON entry under prefix `"table:"`.
+  // 1. Load every persisted table JSON entry under prefix `"table:"` and
+  // index all attached secondary/unique indexes into `indexes_by_name_`.
   uint64_t max_table_id = 0;
+  uint64_t max_index_id = 0;
+  std::unordered_set<uint32_t> seen_index_ids;
+
   const std::string_view table_prefix(kTableKeyPrefix);
   for (meta_iter->Seek(rocksdb::Slice(table_prefix.data(), table_prefix.size()));
        meta_iter->Valid(); meta_iter->Next()) {
@@ -461,7 +640,28 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     auto entry_ptr =
         std::make_shared<const TableCatalogEntry>(std::move(parsed_entry).value());
-    const TableNameKey name_key{entry_ptr->schema_name, entry_ptr->table_name};
+
+    for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
+      if (!seen_index_ids.insert(idx.index_id).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog::Load detected duplicate index_id " +
+                std::to_string(idx.index_id));
+      }
+      const SchemaObjectKey idx_name_key{idx.schema_name, idx.index_name};
+      if (!catalog->indexes_by_name_
+               .emplace(idx_name_key, IndexLocation{table_id, idx.index_id})
+               .second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog::Load detected duplicate index name '" + idx.schema_name +
+                "." + idx.index_name + "'");
+      }
+      max_index_id = std::max<uint64_t>(max_index_id, idx.index_id);
+    }
+
+    const SchemaObjectKey name_key{entry_ptr->schema_name,
+                                   entry_ptr->table_name};
     if (!catalog->tables_by_name_.emplace(name_key, entry_ptr).second) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -507,7 +707,31 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   }
   catalog->next_table_id_ = static_cast<uint32_t>(next_id);
 
-  // 3. Recover per-table `_rowid` high-water marks under `"seq:rowid:"`.
+  // 3. Recover `seq:next_index_id` as `max(max_loaded_index_id + 1,
+  // persisted_next_index_id)` so dropped index IDs are never reused across
+  // restarts.
+  uint64_t next_idx_id = max_index_id + 1;
+  auto next_iid_meta = engine->GetMeta(kNextIndexIdKey);
+  if (!next_iid_meta.ok()) {
+    return next_iid_meta.status();
+  }
+  if (next_iid_meta.value().has_value()) {
+    uint64_t persisted_next_idx = 0;
+    if (!ParseExactUint64(*next_iid_meta.value(), &persisted_next_idx) ||
+        persisted_next_idx == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered corrupt seq:next_index_id value");
+    }
+    next_idx_id = std::max(next_idx_id, persisted_next_idx);
+  }
+  if (next_idx_id > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::Load: next_index_id exceeds uint32_t");
+  }
+  catalog->next_index_id_ = static_cast<uint32_t>(next_idx_id);
+
+  // 4. Recover per-table `_rowid` high-water marks under `"seq:rowid:"`.
   // On recovery, `next_id` starts at `persisted_hwm + 1` so previously issued
   // (or crashed in-flight) IDs inside the last 64-ID chunk are never reused.
   const std::string_view rowid_prefix(kRowIdSeqKeyPrefix);
@@ -573,7 +797,8 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
 
   std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
 
-  const TableNameView lookup_key{new_entry.schema_name, new_entry.table_name};
+  const SchemaObjectView lookup_key{new_entry.schema_name,
+                                    new_entry.table_name};
   if (const auto existing_it = tables_by_name_.find(lookup_key);
       existing_it != tables_by_name_.end()) {
     if (req.if_not_exists) {
@@ -611,7 +836,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   next_table_id_ = assigned_id + 1;
   auto entry_ptr =
       std::make_shared<const TableCatalogEntry>(std::move(new_entry));
-  const TableNameKey map_key{entry_ptr->schema_name, entry_ptr->table_name};
+  const SchemaObjectKey map_key{entry_ptr->schema_name, entry_ptr->table_name};
   tables_by_name_.emplace(map_key, entry_ptr);
   tables_by_id_.emplace(assigned_id, entry_ptr);
 
@@ -628,7 +853,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
   const std::string_view norm_schema = NormalizeSchema(schema);
   std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
 
-  const auto it = tables_by_name_.find(TableNameView{norm_schema, name});
+  const auto it = tables_by_name_.find(SchemaObjectView{norm_schema, name});
   if (it == tables_by_name_.end()) {
     if (if_exists) {
       return Status::Ok();
@@ -647,12 +872,26 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
         "Catalog::DropTable failed to compute finite prefix upper bound");
   }
 
-  // Atomically wipe the table's entire `cf_data` MVCC key range along with its
-  // `cf_meta` schema and `_rowid` sequence entries in one WAL WriteBatch.
-  // Because `Session` holds `schema_lock_` exclusively during DDL, no active
-  // transaction can be reading or writing this table's key range.
+  // Atomically wipe the table's primary `cf_data` MVCC key range, every
+  // secondary/unique index key range belonging to the table, and its `cf_meta`
+  // schema and `_rowid` sequence entries in one WAL WriteBatch. Because
+  // `Session` holds `schema_lock_` exclusively during DDL, no active
+  // transaction can be reading or writing this table's key ranges.
   rocksdb::WriteBatch batch;
   batch.DeleteRange(engine_->cf_data(), data_prefix, data_upper);
+
+  for (const IndexCatalogEntry& idx : entry->indexes) {
+    const std::string idx_prefix =
+        KeyCodec::EncodeIndexPrefix(entry->table_id, idx.index_id);
+    const std::string idx_upper = KeyCodec::PrefixUpperBound(idx_prefix);
+    if (idx_upper.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::DropTable failed to compute index prefix upper bound");
+    }
+    batch.DeleteRange(engine_->cf_data(), idx_prefix, idx_upper);
+  }
+
   batch.Delete(engine_->cf_meta(), TableMetaKey(entry->table_id));
   batch.Delete(engine_->cf_meta(), RowIdSeqMetaKey(entry->table_id));
 
@@ -662,6 +901,13 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
 
   // Update in-memory structures only after the RocksDB batch commits cleanly.
   // Lock order: `cache_mu_` (held) -> `seq_mu_`.
+  for (const IndexCatalogEntry& idx : entry->indexes) {
+    const auto idx_it = indexes_by_name_.find(
+        SchemaObjectView{idx.schema_name, idx.index_name});
+    if (idx_it != indexes_by_name_.end()) {
+      indexes_by_name_.erase(idx_it);
+    }
+  }
   tables_by_name_.erase(it);
   tables_by_id_.erase(entry->table_id);
   {
@@ -672,12 +918,314 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
   return Status::Ok();
 }
 
+Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
+                                               TxnManager* txn_mgr) {
+  if (engine_ == nullptr || txn_mgr == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateIndex called with null RocksEngine or TxnManager");
+  }
+  if (!txn_mgr->init_status().ok()) {
+    return txn_mgr->init_status();
+  }
+  if (req.index_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "index name cannot be empty");
+  }
+  if (req.table_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "table name cannot be empty");
+  }
+  if (req.key_columns.empty()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "index \"" + req.index_name + "\" must specify at least one column");
+  }
+
+  const std::string_view norm_schema = NormalizeSchema(req.schema_name);
+
+  // Strict lock hierarchy: `schema_lock_` (held by Session) -> `cache_mu_` ->
+  // `TxnManager::commit_mutex_` (acquired inside `CommitExternalBatch`).
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  const auto tbl_it =
+      tables_by_name_.find(SchemaObjectView{norm_schema, req.table_name});
+  if (tbl_it == tables_by_name_.end()) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "relation \"" + std::string(norm_schema) + "." + req.table_name +
+            "\" does not exist");
+  }
+  const std::shared_ptr<const TableCatalogEntry> old_table_ptr = tbl_it->second;
+  const TableCatalogEntry& old_table = *old_table_ptr;
+  const uint32_t table_id = old_table.table_id;
+
+  // Index names are unique within a schema. When `if_not_exists` is set and an
+  // index with that name already exists in the schema, return the existing
+  // `IndexCatalogEntry` cleanly without modifying storage or sequences.
+  if (const auto idx_it = indexes_by_name_.find(
+          SchemaObjectView{norm_schema, req.index_name});
+      idx_it != indexes_by_name_.end()) {
+    if (req.if_not_exists) {
+      const auto owner_it = tables_by_id_.find(idx_it->second.table_id);
+      if (owner_it != tables_by_id_.end()) {
+        for (const IndexCatalogEntry& existing : owner_it->second->indexes) {
+          if (existing.index_id == idx_it->second.index_id) {
+            return existing;
+          }
+        }
+      }
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::CreateIndex inconsistent indexes_by_name_ entry");
+    }
+
+    return Status::Error(
+        SqlState::DUPLICATE_OBJECT,
+        "relation \"" + req.index_name + "\" already exists");
+  }
+
+  if (Status st =
+          ValidateIndexKeyColumns(old_table, req.index_name, req.key_columns);
+      !st.ok()) {
+    return st;
+  }
+
+  if (next_index_id_ == std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::CreateIndex exhausted uint32_t index IDs");
+  }
+
+  const uint32_t assigned_index_id = next_index_id_;
+  IndexCatalogEntry new_index{
+      assigned_index_id,
+      old_table.table_id,
+      old_table.schema_name,
+      req.index_name,
+      req.is_unique,
+      req.key_columns,
+  };
+
+  TableCatalogEntry updated_table = old_table;
+  updated_table.indexes.push_back(new_index);
+  auto serialized_json = SerializeTableJson(updated_table);
+  if (!serialized_json.ok()) {
+    return serialized_json.status();
+  }
+
+  // Prepare column projection and ordering descriptors for the backfill scan.
+  std::vector<LogicalType> full_schema;
+  full_schema.reserve(old_table.columns.size());
+  for (const ColumnDef& col : old_table.columns) {
+    full_schema.push_back(col.type);
+  }
+
+  const size_t idx_col_count = req.key_columns.size();
+  const size_t pk_col_count = old_table.pk_col_indices.size();
+  std::vector<uint32_t> projected_cols;
+  projected_cols.reserve(idx_col_count + pk_col_count);
+
+  std::vector<bool> is_desc;
+  is_desc.reserve(idx_col_count);
+  for (const IndexColumnDef& kc : req.key_columns) {
+    projected_cols.push_back(kc.col_idx);
+    is_desc.push_back(kc.is_desc);
+  }
+  for (uint32_t pk_idx : old_table.pk_col_indices) {
+    projected_cols.push_back(pk_idx);
+  }
+
+  // Scan all live committed rows of `old_table` at `CurrentTimestamp()` using
+  // a read-only `TxnIterator` backed by an empty write set (avoiding active
+  // transaction registry churn while honoring all MVCC tombstones/versions).
+  const std::string table_prefix =
+      KeyCodec::EncodeTablePrefix(old_table.table_id);
+  const std::string table_upper = KeyCodec::PrefixUpperBound(table_prefix);
+  if (table_upper.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateIndex failed to compute table prefix upper bound");
+  }
+
+  struct BackfillEntry {
+    std::string logical_key;
+    std::string encoded_value;
+  };
+  std::vector<BackfillEntry> backfill_entries;
+  std::unordered_set<std::string> seen_unique_keys;
+
+  const std::map<std::string, WriteEntry> empty_write_set;
+  const uint64_t read_ts = txn_mgr->CurrentTimestamp();
+  TxnIterator iter(engine_, empty_write_set, read_ts, table_prefix,
+                   table_upper);
+
+  for (; iter.Valid(); iter.Next()) {
+    auto decoded = RowCodec::DecodeRow(iter.Value(), full_schema, projected_cols);
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+
+    const std::vector<Value>& vals = decoded.value();
+    const std::span<const Value> idx_vals(vals.data(), idx_col_count);
+    const std::span<const Value> pk_vals(vals.data() + idx_col_count,
+                                         pk_col_count);
+
+    if (req.is_unique) {
+      // PostgreSQL UNIQUE semantics: multiple rows containing at least one
+      // NULL in the indexed columns are distinct (`has_null == true` includes
+      // the PK suffix in the key so they do not collide). Rows where every
+      // indexed column is non-NULL omit the PK from the logical key and must
+      // be unique across the table (`23505` if duplicated).
+      bool has_null = false;
+      std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
+          old_table.table_id, assigned_index_id, idx_vals, is_desc, pk_vals,
+          &has_null);
+      if (!has_null && !seen_unique_keys.insert(idx_key).second) {
+        return Status::Error(
+            SqlState::UNIQUE_VIOLATION,
+            "could not create unique index \"" + req.index_name +
+                "\": duplicate key value violates unique constraint");
+      }
+
+      std::string idx_val =
+          KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/!has_null, pk_vals);
+      backfill_entries.push_back(
+          BackfillEntry{std::move(idx_key), std::move(idx_val)});
+    } else {
+      std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
+          old_table.table_id, assigned_index_id, idx_vals, is_desc, pk_vals);
+      std::string idx_val =
+          KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
+      backfill_entries.push_back(
+          BackfillEntry{std::move(idx_key), std::move(idx_val)});
+    }
+  }
+  if (!iter.status().ok()) {
+    return iter.status();
+  }
+
+  // Atomically commit every backfilled MVCC index entry in `cf_data`, the
+  // updated `"table:<table_id>"` JSON and `"seq:next_index_id"` in `cf_meta`,
+  // and `"meta:last_commit_ts"` under `TxnManager::commit_mutex_`. If anything
+  // fails, neither storage nor `global_ts_` nor the in-memory cache changes.
+  const std::string table_meta_key = TableMetaKey(old_table.table_id);
+  const std::string next_idx_id_str =
+      std::to_string(static_cast<uint64_t>(assigned_index_id) + 1);
+
+  Status commit_st = txn_mgr->CommitExternalBatch(
+      [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+        for (const BackfillEntry& entry : backfill_entries) {
+          batch->Put(engine_->cf_data(),
+                     KeyCodec::EncodeMvccKey(entry.logical_key, commit_ts),
+                     entry.encoded_value);
+        }
+        batch->Put(engine_->cf_meta(), table_meta_key, serialized_json.value());
+        batch->Put(engine_->cf_meta(), kNextIndexIdKey, next_idx_id_str);
+        return Status::Ok();
+      });
+  if (!commit_st.ok()) {
+    return commit_st;
+  }
+
+  // Publish metadata into in-memory maps ONLY after atomic RocksDB commit.
+  next_index_id_ = assigned_index_id + 1;
+  auto updated_ptr =
+      std::make_shared<const TableCatalogEntry>(std::move(updated_table));
+  const SchemaObjectKey tbl_key{updated_ptr->schema_name,
+                                updated_ptr->table_name};
+  const SchemaObjectKey idx_key{new_index.schema_name, new_index.index_name};
+
+  tables_by_name_[tbl_key] = updated_ptr;
+  tables_by_id_[table_id] = std::move(updated_ptr);
+  indexes_by_name_.emplace(idx_key,
+                           IndexLocation{table_id, assigned_index_id});
+
+  return new_index;
+}
+
+Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
+                          bool if_exists) {
+  if (engine_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::DropIndex called with null RocksEngine");
+  }
+
+  const std::string_view norm_schema = NormalizeSchema(schema);
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  const auto idx_it =
+      indexes_by_name_.find(SchemaObjectView{norm_schema, index_name});
+  if (idx_it == indexes_by_name_.end()) {
+    if (if_exists) {
+      return Status::Ok();
+    }
+    return Status::Error(
+        SqlState::UNDEFINED_OBJECT,
+        "index \"" + std::string(index_name) + "\" does not exist");
+  }
+
+  const IndexLocation loc = idx_it->second;
+  const auto tbl_it = tables_by_id_.find(loc.table_id);
+  if (tbl_it == tables_by_id_.end()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropIndex missing owning table for index \"" +
+            std::string(index_name) + "\"");
+  }
+
+  TableCatalogEntry updated_table = *tbl_it->second;
+  const size_t removed = std::erase_if(
+      updated_table.indexes, [&](const IndexCatalogEntry& entry) {
+        return entry.index_id == loc.index_id;
+      });
+  if (removed != 1) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropIndex failed to locate index entry on owning table");
+  }
+
+  auto serialized = SerializeTableJson(updated_table);
+  if (!serialized.ok()) {
+    return serialized.status();
+  }
+
+  const std::string idx_prefix =
+      KeyCodec::EncodeIndexPrefix(loc.table_id, loc.index_id);
+  const std::string idx_upper = KeyCodec::PrefixUpperBound(idx_prefix);
+  if (idx_upper.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropIndex failed to compute finite prefix upper bound");
+  }
+
+  // Atomically delete the secondary index's `cf_data` MVCC range and persist
+  // the updated table JSON in `cf_meta` in a single WriteBatch. Note that
+  // `seq:next_index_id` is intentionally retained so dropped IDs never repeat.
+  rocksdb::WriteBatch batch;
+  batch.DeleteRange(engine_->cf_data(), idx_prefix, idx_upper);
+  batch.Put(engine_->cf_meta(), TableMetaKey(loc.table_id), serialized.value());
+
+  if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
+    return st;
+  }
+
+  auto updated_ptr =
+      std::make_shared<const TableCatalogEntry>(std::move(updated_table));
+  const SchemaObjectKey tbl_key{updated_ptr->schema_name,
+                                updated_ptr->table_name};
+  tables_by_name_[tbl_key] = updated_ptr;
+  tables_by_id_[loc.table_id] = std::move(updated_ptr);
+  indexes_by_name_.erase(idx_it);
+
+  return Status::Ok();
+}
+
 Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTable(
     std::string_view schema, std::string_view name) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
   std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
 
-  const auto it = tables_by_name_.find(TableNameView{norm_schema, name});
+  const auto it = tables_by_name_.find(SchemaObjectView{norm_schema, name});
   if (it == tables_by_name_.end()) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
@@ -700,6 +1248,39 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTableById(
   }
 
   return it->second;
+}
+
+Result<IndexCatalogEntry> Catalog::GetIndex(std::string_view schema,
+                                            std::string_view index_name) const {
+  const std::string_view norm_schema = NormalizeSchema(schema);
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  const auto idx_it =
+      indexes_by_name_.find(SchemaObjectView{norm_schema, index_name});
+  if (idx_it == indexes_by_name_.end()) {
+    return Status::Error(
+        SqlState::UNDEFINED_OBJECT,
+        "index \"" + std::string(norm_schema) + "." + std::string(index_name) +
+            "\" does not exist");
+  }
+
+  const auto tbl_it = tables_by_id_.find(idx_it->second.table_id);
+  if (tbl_it == tables_by_id_.end()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::GetIndex missing owning table for index \"" +
+            std::string(index_name) + "\"");
+  }
+
+  for (const IndexCatalogEntry& entry : tbl_it->second->indexes) {
+    if (entry.index_id == idx_it->second.index_id) {
+      return entry;
+    }
+  }
+
+  return Status::Error(
+      SqlState::INTERNAL_ERROR,
+      "Catalog::GetIndex inconsistent indexes_by_name_ entry");
 }
 
 Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {

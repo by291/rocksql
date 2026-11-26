@@ -27,11 +27,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 
 #include "common/status.hpp"
 #include "txn/txn.hpp"
+
+namespace rocksdb {
+class WriteBatch;
+}  // namespace rocksdb
 
 namespace rocksql {
 
@@ -69,6 +74,18 @@ class TxnManager {
   //     concurrent write-write conflicts), write all entries + `last_commit_ts`
   //     atomically in one `WriteBatch`, and then advance `global_ts_`.
   [[nodiscard]] Status Commit(Transaction* txn);
+
+  // Atomically commits an externally constructed RocksDB batch (such as DDL
+  // index backfill + catalog metadata updates) under `commit_mutex_`:
+  //   1. Allocates candidate `commit_ts = global_ts_ + 1`.
+  //   2. Invokes `populate(commit_ts, &batch)`; if it returns an error, aborts
+  //      immediately without writing to RocksDB or advancing `global_ts_`.
+  //   3. Appends `cf_meta["meta:last_commit_ts"]` and commits the combined
+  //      `WriteBatch`.
+  //   4. Advances `global_ts_` ONLY after `WriteBatch` succeeds.
+  [[nodiscard]] Status CommitExternalBatch(
+      const std::function<Status(uint64_t commit_ts,
+                                 rocksdb::WriteBatch* batch)>& populate);
 
   // Discards buffered writes and unregisters `txn` as aborted.
   void Abort(Transaction* txn);

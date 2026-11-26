@@ -437,6 +437,55 @@ Status TxnManager::Commit(Transaction* txn) {
   return Status::Ok();
 }
 
+Status TxnManager::CommitExternalBatch(
+    const std::function<Status(uint64_t commit_ts, rocksdb::WriteBatch* batch)>&
+        populate) {
+  if (!init_status_.ok()) {
+    return init_status_;
+  }
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::CommitExternalBatch called with null RocksEngine");
+  }
+  if (!populate) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::CommitExternalBatch called with empty callback");
+  }
+
+  std::lock_guard<std::mutex> lock(commit_mutex_);
+
+  const uint64_t current_ts = global_ts_.load(std::memory_order_relaxed);
+  if (current_ts == std::numeric_limits<uint64_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::CommitExternalBatch exhausted uint64_t commit timestamps");
+  }
+  const uint64_t commit_ts = current_ts + 1;
+
+  rocksdb::WriteBatch batch;
+  if (Status st = populate(commit_ts, &batch); !st.ok()) {
+    // Return callback failures (e.g., validation/write build errors) cleanly
+    // without touching RocksDB or publishing `commit_ts`.
+    return st;
+  }
+
+  batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
+            EncodeUint64BE(commit_ts));
+
+  // Persist all cf_data/cf_meta mutations together with `meta:last_commit_ts`
+  // BEFORE publishing `global_ts_` so concurrent snapshots never race ahead of
+  // uncommitted or failed writes.
+  Status write_status = engine_->WriteBatch(&batch, sync_wal_);
+  if (!write_status.ok()) {
+    return write_status;
+  }
+
+  global_ts_.store(commit_ts, std::memory_order_release);
+  return Status::Ok();
+}
+
 void TxnManager::Abort(Transaction* txn) {
   if (txn == nullptr || txn->state_ != Transaction::State::ACTIVE) {
     return;
