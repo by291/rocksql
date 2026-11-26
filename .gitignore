@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+out/
+vcpkg_installed/
+
+# Local runtime data & test scratch
+rocksql_data/
+
+# Superpowers SDD scratch & worktrees
+.superpowers/
+.worktrees/
+
+# IDE & OS files
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+.DS_Store
+*.swp
