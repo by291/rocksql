@@ -28,6 +28,11 @@ struct DbConfig {
   // Defaults to 15432 to avoid colliding with a local PostgreSQL on 5432.
   std::string host = "127.0.0.1";
   uint16_t port = 15432;
+
+  // Background MVCC garbage-collection sweep interval in milliseconds.
+  // Defaults to 30 seconds; set to 0 to disable the background GC thread (e.g.
+  // for deterministic unit tests invoking `Database::RunVacuum()` manually).
+  uint64_t gc_interval_ms = 30000;
 };
 
 }  // namespace rocksql

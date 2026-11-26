@@ -20,6 +20,7 @@ add_library(rocksql_core STATIC
   src/storage/row_codec.cpp
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
+  src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
   src/parser/parser.cpp
   src/binder/binder.cpp
@@ -75,6 +76,11 @@ if(BUILD_TESTING)
   target_link_libraries(txn_m1_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(txn_m1_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME txn_m1_test COMMAND txn_m1_test)
+
+  add_executable(mvcc_gc_test tests/unit/mvcc_gc_test.cpp)
+  target_link_libraries(mvcc_gc_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(mvcc_gc_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME mvcc_gc_test COMMAND mvcc_gc_test)
 
   add_executable(catalog_test tests/unit/catalog_test.cpp)
   target_link_libraries(catalog_test PRIVATE rocksql_core GTest::gtest_main)

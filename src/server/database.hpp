@@ -11,12 +11,21 @@
 // Member Destruction Order Invariant:
 //   `Catalog` and `TxnManager` store non-owning `RocksEngine*` pointers, so
 //   `engine_` MUST be declared first to guarantee it is destroyed last.
+//   Similarly, the optional background GC worker thread uses `txn_manager_` and
+//   `engine_`, so `gc_thread_` (and its synchronization primitives) MUST be
+//   declared AFTER `catalog_`, and `~Database()` MUST explicitly signal
+//   `gc_stop_`, notify `gc_cv_`, and join `gc_thread_` BEFORE any owned
+//   subsystem begins tearing down.
 // =============================================================================
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include "common/config.hpp"
 #include "common/status.hpp"
+#include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
 
@@ -43,6 +52,11 @@ class Database {
   // Safe to call concurrently from multiple threads (e.g. one per PG client).
   [[nodiscard]] std::unique_ptr<Session> CreateSession();
 
+  // Executes a synchronous MVCC garbage-collection sweep up to the oldest
+  // active transaction snapshot (`txn_manager_->OldestActiveReadTs()`).
+  // Serialized with the background GC worker via `gc_run_mu_`.
+  [[nodiscard]] Result<GcStats> RunVacuum();
+
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
@@ -55,6 +69,10 @@ class Database {
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<Catalog> catalog) noexcept;
 
+  void StartGcThread();
+  void StopGcThread();
+  void GcLoop();
+
   DbConfig config_;
 
   // Declaration order ensures `catalog_` and `txn_manager_` are destroyed
@@ -62,6 +80,21 @@ class Database {
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<Catalog> catalog_;
+
+  // Protects `gc_stop_` and wakes `gc_cv_` immediately on shutdown so
+  // `~Database()` never stalls waiting out `config_.gc_interval_ms`.
+  std::mutex gc_cv_mu_;
+  std::condition_variable gc_cv_;
+  bool gc_stop_ = false;
+
+  // Serializes manual `RunVacuum()` calls with the background GC loop without
+  // creating a lock-order dependency with `gc_cv_mu_`.
+  std::mutex gc_run_mu_;
+
+  // Declared AFTER `engine_`, `txn_manager_`, `catalog_`, and GC primitives so
+  // `StopGcThread()` in `~Database()` (plus C++ reverse-order destruction)
+  // guarantees `gc_thread_` finishes before any dependency is destroyed.
+  std::thread gc_thread_;
 };
 
 }  // namespace rocksql
