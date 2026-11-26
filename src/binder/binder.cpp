@@ -682,6 +682,33 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
   return bound;
 }
 
+// Binds an optional `WHERE` clause in `ctx`, ensuring its resolved type is
+// `BOOLEAN` (or untyped `SQL_NULL`, implicitly cast to `BOOLEAN`).
+Result<std::unique_ptr<BoundExpr>> BindWhereClause(const ast::Expr* where_clause,
+                                                   const BindContext& ctx) {
+  if (where_clause == nullptr) {
+    return std::unique_ptr<BoundExpr>{nullptr};
+  }
+
+  auto where_res = BindExpr(*where_clause, ctx);
+  if (!where_res.ok()) {
+    return where_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> where = std::move(where_res.value());
+  const TypeId where_tid = where->return_type.id;
+  if (where_tid != TypeId::BOOLEAN && where_tid != TypeId::SQL_NULL) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "argument of WHERE must be type BOOLEAN, not type " +
+            where->return_type.Name());
+  }
+  if (where_tid == TypeId::SQL_NULL) {
+    where = EnsureCast(std::move(where), LogicalType{TypeId::BOOLEAN});
+  }
+  return where;
+}
+
 Result<std::unique_ptr<BoundStatement>> BindSelect(
     const ast::SelectStmt& stmt, const Catalog& catalog) {
   BindContext ctx;
@@ -738,28 +765,201 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
     });
   }
 
-  // Bind optional WHERE predicate and verify boolean (or untyped NULL) result.
-  if (stmt.where_clause != nullptr) {
-    auto where_res = BindExpr(*stmt.where_clause, ctx);
-    if (!where_res.ok()) {
-      return where_res.status();
-    }
-
-    std::unique_ptr<BoundExpr> where = std::move(where_res.value());
-    const TypeId where_tid = where->return_type.id;
-    if (where_tid != TypeId::BOOLEAN && where_tid != TypeId::SQL_NULL) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "argument of WHERE must be type BOOLEAN, not type " +
-              where->return_type.Name());
-    }
-    if (where_tid == TypeId::SQL_NULL) {
-      where = EnsureCast(std::move(where), LogicalType{TypeId::BOOLEAN});
-    }
-    bound->where_expr = std::move(where);
+  auto where_res = BindWhereClause(stmt.where_clause.get(), ctx);
+  if (!where_res.ok()) {
+    return where_res.status();
   }
+  bound->where_expr = std::move(where_res.value());
 
   return bound;
+}
+
+// Binds `CREATE [UNIQUE] INDEX` against `catalog`:
+//   - Resolves target table (`42P01` if absent).
+//   - Resolves every index column name to a 0-based user column index,
+//     rejecting unknown columns and hidden `_rowid` (`42703`).
+//   - Rejects duplicate column names within a single index definition (`42601`).
+Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
+    const ast::CreateIndexStmt& stmt, const Catalog& catalog) {
+  if (stmt.index_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
+  }
+  if (stmt.table_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+  }
+  if (stmt.columns.empty()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "index \"" + stmt.index_name + "\" must specify at least one column");
+  }
+
+  auto table_res = catalog.GetTable(stmt.schema_name, stmt.table_name);
+  if (!table_res.ok()) {
+    return table_res.status();
+  }
+  const std::shared_ptr<const TableCatalogEntry>& table = table_res.value();
+  const uint32_t user_col_count = UserColumnCount(*table);
+
+  CreateIndexRequest req;
+  req.schema_name = table->schema_name;
+  req.index_name = stmt.index_name;
+  req.table_name = table->table_name;
+  req.is_unique = stmt.is_unique;
+  req.if_not_exists = stmt.if_not_exists;
+  req.key_columns.reserve(stmt.columns.size());
+
+  std::unordered_set<uint32_t> seen_cols;
+  seen_cols.reserve(stmt.columns.size());
+
+  for (const ast::IndexColumnSpec& col : stmt.columns) {
+    const std::optional<uint32_t> col_idx = table->FindColumnIndex(col.col_name);
+    if (!col_idx.has_value() || *col_idx >= user_col_count) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "column \"" + col.col_name + "\" does not exist");
+    }
+    if (!seen_cols.insert(*col_idx).second) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "index \"" + stmt.index_name + "\" contains duplicate column \"" +
+              col.col_name + "\"");
+    }
+    req.key_columns.push_back(IndexColumnDef{*col_idx, col.is_desc});
+  }
+
+  return std::make_unique<BoundCreateIndex>(std::move(req));
+}
+
+Result<std::unique_ptr<BoundStatement>> BindDropIndex(
+    const ast::DropIndexStmt& stmt) {
+  if (stmt.index_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
+  }
+  return std::make_unique<BoundDropIndex>(
+      NormalizeSchemaName(stmt.schema_name), stmt.index_name, stmt.if_exists);
+}
+
+// Binds `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]`:
+//   - Resolves target table (`42P01`) and establishes `BindContext` with alias
+//     so both `SET` RHS expressions and `WHERE` follow PostgreSQL scoping.
+//   - Rejects unknown target columns and hidden `_rowid` (`42703`).
+//   - Rejects duplicate assignments to the same column (`42601`).
+//   - Coerces each RHS expression to the target column's `LogicalType` using
+//     `CoerceForAssignment` (numeric widening/narrowing, `unknown` string
+//     literal coercion, `NULL` adaptation).
+Result<std::unique_ptr<BoundStatement>> BindUpdate(
+    const ast::UpdateStmt& stmt, const Catalog& catalog) {
+  if (stmt.assignments.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "UPDATE must specify at least one assignment");
+  }
+
+  auto table_res =
+      catalog.GetTable(stmt.target.schema_name, stmt.target.table_name);
+  if (!table_res.ok()) {
+    return table_res.status();
+  }
+
+  BindContext ctx;
+  ctx.table = std::move(table_res.value());
+  ctx.alias = stmt.target.alias;
+
+  const uint32_t user_col_count = UserColumnCount(*ctx.table);
+  auto bound = std::make_unique<BoundUpdate>();
+  bound->table = ctx.table;
+  bound->assignments.reserve(stmt.assignments.size());
+
+  std::unordered_set<uint32_t> seen_cols;
+  seen_cols.reserve(stmt.assignments.size());
+
+  for (const ast::UpdateAssignment& assign : stmt.assignments) {
+    const std::optional<uint32_t> col_idx =
+        ctx.table->FindColumnIndex(assign.col_name);
+    if (!col_idx.has_value() || *col_idx >= user_col_count) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "column \"" + assign.col_name + "\" of relation \"" +
+              ctx.table->table_name + "\" does not exist");
+    }
+    if (!seen_cols.insert(*col_idx).second) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "multiple assignments to same column \"" + assign.col_name + "\"");
+    }
+
+    auto rhs_res = BindExpr(*assign.value, ctx);
+    if (!rhs_res.ok()) {
+      return rhs_res.status();
+    }
+
+    auto coerced_res = CoerceForAssignment(std::move(rhs_res.value()),
+                                           *assign.value,
+                                           ctx.table->columns[*col_idx].type);
+    if (!coerced_res.ok()) {
+      return coerced_res.status();
+    }
+
+    bound->assignments.push_back(
+        BoundUpdateAssignment{*col_idx, std::move(coerced_res.value())});
+  }
+
+  auto where_res = BindWhereClause(stmt.where_clause.get(), ctx);
+  if (!where_res.ok()) {
+    return where_res.status();
+  }
+  bound->where_expr = std::move(where_res.value());
+
+  return bound;
+}
+
+// Binds `DELETE FROM [schema.]table [AS alias] [WHERE ...]`.
+Result<std::unique_ptr<BoundStatement>> BindDelete(
+    const ast::DeleteStmt& stmt, const Catalog& catalog) {
+  auto table_res =
+      catalog.GetTable(stmt.target.schema_name, stmt.target.table_name);
+  if (!table_res.ok()) {
+    return table_res.status();
+  }
+
+  BindContext ctx;
+  ctx.table = std::move(table_res.value());
+  ctx.alias = stmt.target.alias;
+
+  auto bound = std::make_unique<BoundDelete>();
+  bound->table = ctx.table;
+
+  auto where_res = BindWhereClause(stmt.where_clause.get(), ctx);
+  if (!where_res.ok()) {
+    return where_res.status();
+  }
+  bound->where_expr = std::move(where_res.value());
+
+  return bound;
+}
+
+// Binds `EXPLAIN <inner>` and verifies `inner` is one of `SELECT`, `INSERT`,
+// `UPDATE`, or `DELETE`.
+Result<std::unique_ptr<BoundStatement>> BindExplain(
+    const ast::ExplainStmt& stmt, const Catalog& catalog) {
+  if (stmt.inner == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Binder: ExplainStmt missing inner statement");
+  }
+
+  auto inner_res = Binder::Bind(*stmt.inner, catalog);
+  if (!inner_res.ok()) {
+    return inner_res.status();
+  }
+
+  const BoundStmtKind k = inner_res.value()->kind;
+  if (k != BoundStmtKind::SELECT && k != BoundStmtKind::INSERT &&
+      k != BoundStmtKind::UPDATE && k != BoundStmtKind::DELETE) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: EXPLAIN for non-query/non-DML statement");
+  }
+
+  return std::make_unique<BoundExplain>(std::move(inner_res.value()));
 }
 
 }  // namespace
@@ -778,6 +978,35 @@ Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
 
     case ast::StmtKind::SELECT:
       return BindSelect(static_cast<const ast::SelectStmt&>(stmt), catalog);
+
+    case ast::StmtKind::BEGIN:
+      return std::make_unique<BoundBegin>(
+          static_cast<const ast::BeginStmt&>(stmt).isolation_level);
+
+    case ast::StmtKind::COMMIT:
+      return std::make_unique<BoundCommit>();
+
+    case ast::StmtKind::ROLLBACK:
+      return std::make_unique<BoundRollback>();
+
+    case ast::StmtKind::CREATE_INDEX:
+      return BindCreateIndex(
+          static_cast<const ast::CreateIndexStmt&>(stmt), catalog);
+
+    case ast::StmtKind::DROP_INDEX:
+      return BindDropIndex(static_cast<const ast::DropIndexStmt&>(stmt));
+
+    case ast::StmtKind::UPDATE:
+      return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog);
+
+    case ast::StmtKind::DELETE:
+      return BindDelete(static_cast<const ast::DeleteStmt&>(stmt), catalog);
+
+    case ast::StmtKind::EXPLAIN:
+      return BindExplain(static_cast<const ast::ExplainStmt&>(stmt), catalog);
+
+    case ast::StmtKind::VACUUM:
+      return std::make_unique<BoundVacuum>();
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

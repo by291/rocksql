@@ -15,13 +15,24 @@
 //   - INSERT INTO [schema.]table [(col, ...)] VALUES (...), ...
 //   - SELECT target_list [FROM [schema.]table [AS alias]] [WHERE expr]
 //
-// M1 Expression Coverage:
+// M2 Statement Coverage:
+//   - BEGIN / START TRANSACTION [ISOLATION LEVEL REPEATABLE READ | READ COMMITTED]
+//   - COMMIT / ROLLBACK
+//   - CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON [schema.]table (col [ASC|DESC], ...)
+//   - DROP INDEX [IF EXISTS] [schema.]index
+//   - UPDATE [schema.]table [AS alias] SET col = expr, ... [WHERE expr]
+//   - DELETE FROM [schema.]table [AS alias] [WHERE expr]
+//   - EXPLAIN <SELECT | INSERT | UPDATE | DELETE>
+//   - VACUUM
+//
+// M1/M2 Expression Coverage:
 //   - Literals (`NULL`, `BOOLEAN`, `INT4`, `INT8`, `FLOAT8`, `TEXT`)
 //   - Unqualified and qualified column references (`col`, `t.col`, `s.t.col`)
 //   - Star projections (`*`, `t.*`, `s.t.*`)
 //   - Unary `+` / `-`, binary arithmetic/comparison (`+ - * / % = <> < <= > >=`)
 //   - Boolean logic (`AND`, `OR`, `NOT`), null predicates (`IS [NOT] NULL`)
 //   - Explicit casts (`expr::type`, `CAST(expr AS type)`)
+//   - Desugared `BETWEEN` / `NOT BETWEEN` and `IN` / `NOT IN` predicates
 // =============================================================================
 
 #include <memory>
@@ -32,6 +43,7 @@
 
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "txn/txn.hpp"
 
 namespace rocksql::ast {
 
@@ -188,7 +200,16 @@ enum class StmtKind {
   CREATE_TABLE,
   DROP_TABLE,
   INSERT,
-  SELECT
+  SELECT,
+  BEGIN,
+  COMMIT,
+  ROLLBACK,
+  CREATE_INDEX,
+  DROP_INDEX,
+  UPDATE,
+  DELETE,
+  EXPLAIN,
+  VACUUM
 };
 
 // Base class for all top-level SQL statements produced by `Parser::Parse`.
@@ -265,6 +286,89 @@ struct SelectStmt : Statement {
   std::unique_ptr<Expr> where_clause;
 
   SelectStmt() noexcept : Statement(StmtKind::SELECT) {}
+};
+
+// `BEGIN [ISOLATION LEVEL REPEATABLE READ | READ COMMITTED]` /
+// `START TRANSACTION ...`. Defaults to `REPEATABLE_READ` (Snapshot Isolation)
+// when no explicit isolation level is provided.
+struct BeginStmt : Statement {
+  IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ;
+
+  explicit BeginStmt(
+      IsolationLevel iso = IsolationLevel::REPEATABLE_READ) noexcept
+      : Statement(StmtKind::BEGIN), isolation_level(iso) {}
+};
+
+// `COMMIT [TRANSACTION | WORK]`.
+struct CommitStmt : Statement {
+  CommitStmt() noexcept : Statement(StmtKind::COMMIT) {}
+};
+
+// `ROLLBACK [TRANSACTION | WORK]`.
+struct RollbackStmt : Statement {
+  RollbackStmt() noexcept : Statement(StmtKind::ROLLBACK) {}
+};
+
+// Single key column entry inside `CREATE INDEX ... (col [ASC | DESC], ...)`.
+struct IndexColumnSpec {
+  std::string col_name;
+  bool is_desc = false;
+};
+
+// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] index_name ON [schema.]table (cols)`.
+struct CreateIndexStmt : Statement {
+  std::string schema_name;
+  std::string index_name;
+  std::string table_name;
+  bool is_unique = false;
+  bool if_not_exists = false;
+  std::vector<IndexColumnSpec> columns;
+
+  CreateIndexStmt() noexcept : Statement(StmtKind::CREATE_INDEX) {}
+};
+
+// `DROP INDEX [IF EXISTS] [schema.]index_name`.
+struct DropIndexStmt : Statement {
+  std::string schema_name;
+  std::string index_name;
+  bool if_exists = false;
+
+  DropIndexStmt() noexcept : Statement(StmtKind::DROP_INDEX) {}
+};
+
+// Single `col = value` assignment inside `UPDATE ... SET`.
+struct UpdateAssignment {
+  std::string col_name;
+  std::unique_ptr<Expr> value;
+};
+
+// `UPDATE [schema.]table [AS alias] SET assignments... [WHERE where_clause]`.
+struct UpdateStmt : Statement {
+  TableRef target;
+  std::vector<UpdateAssignment> assignments;
+  std::unique_ptr<Expr> where_clause;
+
+  UpdateStmt() noexcept : Statement(StmtKind::UPDATE) {}
+};
+
+// `DELETE FROM [schema.]table [AS alias] [WHERE where_clause]`.
+struct DeleteStmt : Statement {
+  TableRef target;
+  std::unique_ptr<Expr> where_clause;
+
+  DeleteStmt() noexcept : Statement(StmtKind::DELETE) {}
+};
+
+// `EXPLAIN <SELECT | INSERT | UPDATE | DELETE>`.
+struct ExplainStmt : Statement {
+  std::unique_ptr<Statement> inner;
+
+  ExplainStmt() noexcept : Statement(StmtKind::EXPLAIN) {}
+};
+
+// Bare `VACUUM;` triggering on-demand MVCC version and tombstone reclamation.
+struct VacuumStmt : Statement {
+  VacuumStmt() noexcept : Statement(StmtKind::VACUUM) {}
 };
 
 }  // namespace rocksql::ast

@@ -1,0 +1,400 @@
+// =============================================================================
+// Unit tests for RockSQL Milestone 2 SQL Parser & Binder Extensions
+// =============================================================================
+//
+// Covers:
+//   - Transactions: BEGIN [ISOLATION LEVEL ...], START TRANSACTION, COMMIT,
+//     ROLLBACK, and rejection of savepoints/2PC/SERIALIZABLE/READ ONLY (0A000)
+//   - Indexes: CREATE [UNIQUE] INDEX [IF NOT EXISTS] (... [ASC|DESC]),
+//     DROP INDEX [IF EXISTS], and rejection of unsupported PG index features
+//   - DML: UPDATE (SET coercion, column refs, alias scoping, duplicate/hidden
+//     _rowid errors) and DELETE (alias scoping, WHERE validation)
+//   - Utility: EXPLAIN (over SELECT/INSERT/UPDATE/DELETE) and bare VACUUM
+//   - Expressions: BETWEEN / NOT BETWEEN and IN / NOT IN AST desugaring &
+//     PostgreSQL three-valued logic binding
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <memory>
+#include <string>
+
+#include "binder/binder.hpp"
+#include "catalog/catalog.hpp"
+#include "parser/parser.hpp"
+#include "storage/rocks_engine.hpp"
+
+using namespace rocksql;
+
+namespace {
+
+struct TempCatalogEnv {
+  std::filesystem::path dir;
+  std::unique_ptr<RocksEngine> engine;
+  std::unique_ptr<Catalog> catalog;
+
+  explicit TempCatalogEnv(const std::string& name)
+      : dir(std::filesystem::temp_directory_path() / name) {
+    std::filesystem::remove_all(dir);
+    engine = RocksEngine::Open(dir.string()).value();
+    catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
+  }
+
+  ~TempCatalogEnv() {
+    catalog.reset();
+    engine.reset();
+    std::filesystem::remove_all(dir);
+  }
+};
+
+}  // namespace
+
+TEST(M2ParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
+  TempCatalogEnv env("rocksql_m2_pb_test");
+
+  CreateTableRequest treq;
+  treq.table_name = "t";
+  treq.columns = {{0, "id", {TypeId::INT4}, false},
+                  {1, "score", {TypeId::FLOAT8}, true}};
+  treq.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+
+  auto stmts = Parser::Parse(
+      "BEGIN ISOLATION LEVEL READ COMMITTED;"
+      "CREATE UNIQUE INDEX idx_s ON t (score DESC);"
+      "DROP INDEX IF EXISTS idx_s;"
+      "UPDATE t SET score = id + 1 WHERE id BETWEEN 1 AND 5;"
+      "DELETE FROM t WHERE id IN (1, 2);"
+      "EXPLAIN SELECT id FROM t WHERE id = 1;"
+      "VACUUM;"
+      "COMMIT;"
+      "ROLLBACK;");
+  ASSERT_TRUE(stmts.ok()) << stmts.status().message();
+  ASSERT_EQ(stmts.value().size(), 9u);
+
+  auto b_begin = Binder::Bind(*stmts.value()[0], *env.catalog);
+  ASSERT_TRUE(b_begin.ok()) << b_begin.status().message();
+  ASSERT_EQ(b_begin.value()->kind, BoundStmtKind::BEGIN);
+  EXPECT_EQ(static_cast<BoundBegin*>(b_begin.value().get())->isolation_level,
+            IsolationLevel::READ_COMMITTED);
+
+  auto b_idx = Binder::Bind(*stmts.value()[1], *env.catalog);
+  ASSERT_TRUE(b_idx.ok()) << b_idx.status().message();
+  ASSERT_EQ(b_idx.value()->kind, BoundStmtKind::CREATE_INDEX);
+  auto* ci = static_cast<BoundCreateIndex*>(b_idx.value().get());
+  EXPECT_EQ(ci->request.schema_name, "public");
+  EXPECT_EQ(ci->request.index_name, "idx_s");
+  EXPECT_EQ(ci->request.table_name, "t");
+  EXPECT_TRUE(ci->request.is_unique);
+  EXPECT_FALSE(ci->request.if_not_exists);
+  ASSERT_EQ(ci->request.key_columns.size(), 1u);
+  EXPECT_EQ(ci->request.key_columns[0].col_idx, 1u);
+  EXPECT_TRUE(ci->request.key_columns[0].is_desc);
+
+  auto b_drop = Binder::Bind(*stmts.value()[2], *env.catalog);
+  ASSERT_TRUE(b_drop.ok()) << b_drop.status().message();
+  ASSERT_EQ(b_drop.value()->kind, BoundStmtKind::DROP_INDEX);
+  auto* di = static_cast<BoundDropIndex*>(b_drop.value().get());
+  EXPECT_EQ(di->schema_name, "public");
+  EXPECT_EQ(di->index_name, "idx_s");
+  EXPECT_TRUE(di->if_exists);
+
+  auto b_upd = Binder::Bind(*stmts.value()[3], *env.catalog);
+  ASSERT_TRUE(b_upd.ok()) << b_upd.status().message();
+  ASSERT_EQ(b_upd.value()->kind, BoundStmtKind::UPDATE);
+  auto* bu = static_cast<BoundUpdate*>(b_upd.value().get());
+  ASSERT_EQ(bu->assignments.size(), 1u);
+  EXPECT_EQ(bu->assignments[0].col_idx, 1u);
+  EXPECT_EQ(bu->assignments[0].value->return_type, LogicalType{TypeId::FLOAT8});
+  ASSERT_TRUE(bu->where_expr != nullptr);
+  EXPECT_EQ(bu->where_expr->return_type, LogicalType{TypeId::BOOLEAN});
+
+  auto b_del = Binder::Bind(*stmts.value()[4], *env.catalog);
+  ASSERT_TRUE(b_del.ok()) << b_del.status().message();
+  ASSERT_EQ(b_del.value()->kind, BoundStmtKind::DELETE);
+  auto* bd = static_cast<BoundDelete*>(b_del.value().get());
+  ASSERT_TRUE(bd->where_expr != nullptr);
+  EXPECT_EQ(bd->where_expr->return_type, LogicalType{TypeId::BOOLEAN});
+
+  auto b_exp = Binder::Bind(*stmts.value()[5], *env.catalog);
+  ASSERT_TRUE(b_exp.ok()) << b_exp.status().message();
+  ASSERT_EQ(b_exp.value()->kind, BoundStmtKind::EXPLAIN);
+  auto* be = static_cast<BoundExplain*>(b_exp.value().get());
+  ASSERT_TRUE(be->inner != nullptr);
+  EXPECT_EQ(be->inner->kind, BoundStmtKind::SELECT);
+
+  auto b_vac = Binder::Bind(*stmts.value()[6], *env.catalog);
+  ASSERT_TRUE(b_vac.ok()) << b_vac.status().message();
+  EXPECT_EQ(b_vac.value()->kind, BoundStmtKind::VACUUM);
+
+  auto b_com = Binder::Bind(*stmts.value()[7], *env.catalog);
+  ASSERT_TRUE(b_com.ok()) << b_com.status().message();
+  EXPECT_EQ(b_com.value()->kind, BoundStmtKind::COMMIT);
+
+  auto b_rb = Binder::Bind(*stmts.value()[8], *env.catalog);
+  ASSERT_TRUE(b_rb.ok()) << b_rb.status().message();
+  EXPECT_EQ(b_rb.value()->kind, BoundStmtKind::ROLLBACK);
+
+  // Duplicate target column in UPDATE SET rejected with 42601
+  auto bad_upd = Parser::Parse("UPDATE t SET score = 1, score = 2").value();
+  auto bad_upd_res = Binder::Bind(*bad_upd[0], *env.catalog);
+  EXPECT_FALSE(bad_upd_res.ok());
+  EXPECT_EQ(bad_upd_res.status().sql_state(), SqlState::SYNTAX_ERROR);
+}
+
+TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
+  TempCatalogEnv env("rocksql_m2_txn_util_test");
+
+  CreateTableRequest treq;
+  treq.table_name = "t";
+  treq.columns = {{0, "id", {TypeId::INT4}, false}};
+  treq.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+
+  auto ok_stmts = Parser::Parse(
+      "BEGIN;"
+      "BEGIN WORK;"
+      "START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE;"
+      "BEGIN NOT DEFERRABLE;"
+      "COMMIT WORK;"
+      "ROLLBACK WORK;"
+      "EXPLAIN INSERT INTO t VALUES (1);"
+      "EXPLAIN UPDATE t SET id = 2 WHERE id = 1;"
+      "EXPLAIN DELETE FROM t WHERE id = 1;");
+  ASSERT_TRUE(ok_stmts.ok()) << ok_stmts.status().message();
+  ASSERT_EQ(ok_stmts.value().size(), 9u);
+
+  for (size_t i = 0; i < 4; ++i) {
+    auto b = Binder::Bind(*ok_stmts.value()[i], *env.catalog);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    EXPECT_EQ(static_cast<BoundBegin*>(b.value().get())->isolation_level,
+              IsolationLevel::REPEATABLE_READ);
+  }
+  for (size_t i = 6; i < 9; ++i) {
+    auto b = Binder::Bind(*ok_stmts.value()[i], *env.catalog);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    EXPECT_EQ(b.value()->kind, BoundStmtKind::EXPLAIN);
+  }
+
+  const char* unsupported_sqls[] = {
+      "BEGIN ISOLATION LEVEL SERIALIZABLE",
+      "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+      "BEGIN READ ONLY",
+      "BEGIN DEFERRABLE",
+      "COMMIT AND CHAIN",
+      "ROLLBACK AND CHAIN",
+      "SAVEPOINT sp1",
+      "RELEASE SAVEPOINT sp1",
+      "ROLLBACK TO SAVEPOINT sp1",
+      "PREPARE TRANSACTION 'tx1'",
+      "EXPLAIN ANALYZE SELECT 1",
+      "EXPLAIN (FORMAT JSON) SELECT 1",
+      "EXPLAIN CREATE TABLE t2 AS SELECT 1",
+      "VACUUM FULL",
+      "VACUUM t",
+      "ANALYZE",
+      "ANALYZE t",
+  };
+  for (const char* sql : unsupported_sqls) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql << " -> " << res.status().message();
+  }
+}
+
+TEST(M2ParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring) {
+  TempCatalogEnv env("rocksql_m2_idx_dml_test");
+
+  // Table without explicit PK has hidden `_rowid` that cannot be referenced,
+  // indexed, or updated.
+  CreateTableRequest treq;
+  treq.table_name = "items";
+  treq.columns = {{0, "a", {TypeId::INT4}, true},
+                  {1, "b", {TypeId::TEXT}, true},
+                  {2, "flag", {TypeId::BOOLEAN}, true}};
+  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+
+  // Multi-column index + IF NOT EXISTS + schema-qualified DROP INDEX
+  auto ddl = Parser::Parse(
+      "CREATE INDEX IF NOT EXISTS idx_ab ON public.items (a ASC, b DESC);"
+      "DROP INDEX public.idx_ab;");
+  ASSERT_TRUE(ddl.ok()) << ddl.status().message();
+  auto b_ci = Binder::Bind(*ddl.value()[0], *env.catalog);
+  ASSERT_TRUE(b_ci.ok()) << b_ci.status().message();
+  auto* ci = static_cast<BoundCreateIndex*>(b_ci.value().get());
+  EXPECT_TRUE(ci->request.if_not_exists);
+  EXPECT_FALSE(ci->request.is_unique);
+  ASSERT_EQ(ci->request.key_columns.size(), 2u);
+  EXPECT_EQ(ci->request.key_columns[0].col_idx, 0u);
+  EXPECT_FALSE(ci->request.key_columns[0].is_desc);
+  EXPECT_EQ(ci->request.key_columns[1].col_idx, 1u);
+  EXPECT_TRUE(ci->request.key_columns[1].is_desc);
+
+  auto b_di = Binder::Bind(*ddl.value()[1], *env.catalog);
+  ASSERT_TRUE(b_di.ok()) << b_di.status().message();
+  auto* di = static_cast<BoundDropIndex*>(b_di.value().get());
+  EXPECT_EQ(di->schema_name, "public");
+  EXPECT_EQ(di->index_name, "idx_ab");
+  EXPECT_FALSE(di->if_exists);
+
+  // Unsupported CREATE/DROP INDEX & UPDATE/DELETE clauses -> 0A000
+  const char* unsup_dml_ddl[] = {
+      "CREATE INDEX ON items (a)",
+      "CREATE INDEX idx_e ON items ((a + 1))",
+      "CREATE INDEX idx_w ON items (a) WHERE a > 0",
+      "CREATE INDEX CONCURRENTLY idx_c ON items (a)",
+      "CREATE INDEX idx_h ON items USING hash (a)",
+      "CREATE INDEX idx_nf ON items (a NULLS FIRST)",
+      "CREATE INDEX idx_inc ON items (a) INCLUDE (b)",
+      "CREATE UNIQUE INDEX idx_nnd ON items (a) NULLS NOT DISTINCT",
+      "DROP INDEX idx_a, idx_b",
+      "DROP INDEX idx_a CASCADE",
+      "DROP INDEX CONCURRENTLY idx_a",
+      "UPDATE items SET a = 1 FROM items AS o",
+      "UPDATE items SET a = 1 RETURNING a",
+      "WITH cte AS (SELECT 1) UPDATE items SET a = 1",
+      "UPDATE items SET a[1] = 2",
+      "DELETE FROM items USING items AS o",
+      "DELETE FROM items RETURNING a",
+      "WITH cte AS (SELECT 1) DELETE FROM items",
+      "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
+      "SELECT 1 NOT BETWEEN SYMMETRIC 0 AND 2",
+      "SELECT 1 IN (SELECT 1)",
+  };
+  for (const char* sql : unsup_dml_ddl) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql << " -> " << res.status().message();
+  }
+
+  // Index semantic errors
+  {
+    auto p = Parser::Parse("CREATE INDEX idx_bad ON ghost (a)").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_TABLE);
+  }
+  {
+    auto p = Parser::Parse("CREATE INDEX idx_bad ON items (missing)").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_COLUMN);
+  }
+  {
+    auto p = Parser::Parse("CREATE INDEX idx_bad ON items (_rowid)").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_COLUMN);
+  }
+  {
+    auto p = Parser::Parse("CREATE INDEX idx_bad ON items (a, a DESC)").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::SYNTAX_ERROR);
+  }
+
+  // UPDATE alias scoping, string literal coercion, NULL assignment, and errors
+  {
+    auto p = Parser::Parse(
+        "UPDATE items AS i SET a = '12', b = NULL, flag = 't' "
+        "WHERE i.a BETWEEN 1 AND 10")
+        .value();
+    auto b = Binder::Bind(*p[0], *env.catalog);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    auto* u = static_cast<BoundUpdate*>(b.value().get());
+    ASSERT_EQ(u->assignments.size(), 3u);
+    EXPECT_EQ(u->assignments[0].value->return_type, LogicalType{TypeId::INT4});
+    EXPECT_EQ(u->assignments[1].value->return_type, LogicalType{TypeId::TEXT});
+    EXPECT_EQ(u->assignments[2].value->return_type,
+              LogicalType{TypeId::BOOLEAN});
+  }
+  {
+    auto p = Parser::Parse("UPDATE items SET _rowid = 5").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_COLUMN);
+  }
+  {
+    auto p = Parser::Parse("UPDATE items SET missing = 5").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_COLUMN);
+  }
+  {
+    auto p = Parser::Parse("UPDATE items AS i SET a = 1 WHERE items.a = 1")
+                 .value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_TABLE);
+  }
+  {
+    auto p = Parser::Parse("UPDATE items SET a = TRUE").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_FUNCTION);
+  }
+  {
+    auto p = Parser::Parse("UPDATE items SET a = 1 WHERE a").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_FUNCTION);
+  }
+  {
+    auto p = Parser::Parse("DELETE FROM items WHERE a").value();
+    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+              SqlState::UNDEFINED_FUNCTION);
+  }
+
+  // Verify BETWEEN / NOT BETWEEN / IN / NOT IN desugared AST shapes and binding
+  {
+    auto p = Parser::Parse(
+        "SELECT a BETWEEN 1 AND 5, a NOT BETWEEN 1 AND 5, "
+        "       a IN (7), a IN (1, 2, 3), a NOT IN (4, NULL) "
+        "FROM items WHERE a NOT IN (10, 20)")
+        .value();
+    auto* sel = static_cast<ast::SelectStmt*>(p[0].get());
+    ASSERT_EQ(sel->targets.size(), 5u);
+
+    // a BETWEEN 1 AND 5 -> BoolOpExpr(AND, [a >= 1, a <= 5])
+    ASSERT_EQ(sel->targets[0].expr->kind, ast::ExprKind::BOOL_OP);
+    auto* btw = static_cast<ast::BoolOpExpr*>(sel->targets[0].expr.get());
+    EXPECT_EQ(btw->op, ast::BoolOp::AND);
+    ASSERT_EQ(btw->args.size(), 2u);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(btw->args[0].get())->op,
+              ast::BinaryOp::GE);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(btw->args[1].get())->op,
+              ast::BinaryOp::LE);
+
+    // a NOT BETWEEN 1 AND 5 -> BoolOpExpr(OR, [a < 1, a > 5])
+    ASSERT_EQ(sel->targets[1].expr->kind, ast::ExprKind::BOOL_OP);
+    auto* nbtw = static_cast<ast::BoolOpExpr*>(sel->targets[1].expr.get());
+    EXPECT_EQ(nbtw->op, ast::BoolOp::OR);
+    ASSERT_EQ(nbtw->args.size(), 2u);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(nbtw->args[0].get())->op,
+              ast::BinaryOp::LT);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(nbtw->args[1].get())->op,
+              ast::BinaryOp::GT);
+
+    // a IN (7) -> single BinaryOpExpr(EQ)
+    ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::BINARY_OP);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[2].expr.get())->op,
+              ast::BinaryOp::EQ);
+
+    // a IN (1, 2, 3) -> BoolOpExpr(OR, 3 x EQ)
+    ASSERT_EQ(sel->targets[3].expr->kind, ast::ExprKind::BOOL_OP);
+    auto* in3 = static_cast<ast::BoolOpExpr*>(sel->targets[3].expr.get());
+    EXPECT_EQ(in3->op, ast::BoolOp::OR);
+    ASSERT_EQ(in3->args.size(), 3u);
+
+    // a NOT IN (4, NULL) -> BoolOpExpr(AND, 2 x NEQ)
+    ASSERT_EQ(sel->targets[4].expr->kind, ast::ExprKind::BOOL_OP);
+    auto* nin = static_cast<ast::BoolOpExpr*>(sel->targets[4].expr.get());
+    EXPECT_EQ(nin->op, ast::BoolOp::AND);
+    ASSERT_EQ(nin->args.size(), 2u);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(nin->args[0].get())->op,
+              ast::BinaryOp::NEQ);
+    EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(nin->args[1].get())->op,
+              ast::BinaryOp::NEQ);
+
+    auto bound = Binder::Bind(*p[0], *env.catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto* bsel = static_cast<BoundSelect*>(bound.value().get());
+    for (const auto& item : bsel->select_list) {
+      EXPECT_EQ(item.expr->return_type, LogicalType{TypeId::BOOLEAN});
+    }
+  }
+}

@@ -102,6 +102,11 @@ if(BUILD_TESTING)
   target_compile_options(binder_planner_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME binder_planner_test COMMAND binder_planner_test)
 
+  add_executable(m2_parser_binder_test tests/unit/m2_parser_binder_test.cpp)
+  target_link_libraries(m2_parser_binder_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m2_parser_binder_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m2_parser_binder_test COMMAND m2_parser_binder_test)
+
   add_executable(vector_exec_test tests/unit/vector_exec_test.cpp)
   target_link_libraries(vector_exec_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(vector_exec_test PRIVATE -Wall -Wextra -Wpedantic)

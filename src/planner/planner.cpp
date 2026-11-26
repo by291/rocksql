@@ -636,9 +636,22 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
   switch (stmt.kind) {
     case BoundStmtKind::CREATE_TABLE:
     case BoundStmtKind::DROP_TABLE:
+    case BoundStmtKind::CREATE_INDEX:
+    case BoundStmtKind::DROP_INDEX:
+    case BoundStmtKind::BEGIN:
+    case BoundStmtKind::COMMIT:
+    case BoundStmtKind::ROLLBACK:
+    case BoundStmtKind::EXPLAIN:
+    case BoundStmtKind::VACUUM:
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "Planner::CreateLogicalPlan: DDL statements have no query plan");
+          "Planner::CreateLogicalPlan: DDL/control statements have no query plan");
+
+    case BoundStmtKind::UPDATE:
+    case BoundStmtKind::DELETE:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "Planner::CreateLogicalPlan: UPDATE/DELETE planning not yet implemented");
 
     case BoundStmtKind::INSERT: {
       const auto& ins = static_cast<const BoundInsert&>(stmt);

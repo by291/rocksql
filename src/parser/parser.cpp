@@ -189,7 +189,7 @@ bool LooksLikePureInteger(std::string_view s) noexcept {
 Status Unsupported(std::string_view feature) {
   return Status::Error(
       SqlState::FEATURE_NOT_SUPPORTED,
-      "feature not supported in M1: " + std::string(feature));
+      "feature not supported: " + std::string(feature));
 }
 
 // --- TypeName & RangeVar Normalization ---------------------------------------
@@ -360,6 +360,59 @@ Result<ast::TableRef> ParseRangeVar(const json& rv, bool allow_alias) {
 
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node);
 
+// Deep-copies an unbound expression subtree.
+// Used when desugaring SQL syntactic sugar (`x BETWEEN low AND high`,
+// `x IN (v1, v2, ...)`) whose left-hand side appears multiple times in the
+// resulting `BoolOpExpr` conjunction/disjunction.
+std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
+  switch (expr.kind) {
+    case ast::ExprKind::LITERAL: {
+      const auto& e = static_cast<const ast::LiteralExpr&>(expr);
+      return std::make_unique<ast::LiteralExpr>(e.value);
+    }
+    case ast::ExprKind::COLUMN_REF: {
+      const auto& e = static_cast<const ast::ColumnRefExpr&>(expr);
+      return std::make_unique<ast::ColumnRefExpr>(
+          e.column_name, e.table_name, e.schema_name);
+    }
+    case ast::ExprKind::UNARY_OP: {
+      const auto& e = static_cast<const ast::UnaryOpExpr&>(expr);
+      return std::make_unique<ast::UnaryOpExpr>(
+          e.op, e.arg ? CloneExpr(*e.arg) : nullptr);
+    }
+    case ast::ExprKind::BINARY_OP: {
+      const auto& e = static_cast<const ast::BinaryOpExpr&>(expr);
+      return std::make_unique<ast::BinaryOpExpr>(
+          e.op, e.left ? CloneExpr(*e.left) : nullptr,
+          e.right ? CloneExpr(*e.right) : nullptr);
+    }
+    case ast::ExprKind::BOOL_OP: {
+      const auto& e = static_cast<const ast::BoolOpExpr&>(expr);
+      std::vector<std::unique_ptr<ast::Expr>> cloned_args;
+      cloned_args.reserve(e.args.size());
+      for (const auto& arg : e.args) {
+        cloned_args.push_back(arg ? CloneExpr(*arg) : nullptr);
+      }
+      return std::make_unique<ast::BoolOpExpr>(e.op, std::move(cloned_args));
+    }
+    case ast::ExprKind::NULL_TEST: {
+      const auto& e = static_cast<const ast::NullTestExpr&>(expr);
+      return std::make_unique<ast::NullTestExpr>(
+          e.test_kind, e.arg ? CloneExpr(*e.arg) : nullptr);
+    }
+    case ast::ExprKind::TYPE_CAST: {
+      const auto& e = static_cast<const ast::TypeCastExpr&>(expr);
+      return std::make_unique<ast::TypeCastExpr>(
+          e.arg ? CloneExpr(*e.arg) : nullptr, e.target_type);
+    }
+    case ast::ExprKind::STAR: {
+      const auto& e = static_cast<const ast::StarExpr&>(expr);
+      return std::make_unique<ast::StarExpr>(e.table_name, e.schema_name);
+    }
+  }
+  return nullptr;
+}
+
 // Converts an `A_Const` payload into `ast::LiteralExpr`.
 // Handles protobuf-JSON omitted defaults:
 //   - `ival: {}`    -> INT4(0)
@@ -479,9 +532,149 @@ Result<std::unique_ptr<ast::Expr>> ParseColumnRef(const json& col_ref) {
       std::move(names[2]), std::move(names[1]), std::move(names[0]));
 }
 
+// Desugars `x [NOT] BETWEEN low AND high` from `libpg-query`'s `A_Expr`:
+//   - `AEXPR_BETWEEN`:     `lexpr = x`, `rexpr = List[low, high]`
+//       -> `x >= low AND x <= high`
+//   - `AEXPR_NOT_BETWEEN`: `lexpr = x`, `rexpr = List[low, high]`
+//       -> `x < low OR x > high`
+//
+// Preserves exact SQL 3-valued NULL logic (e.g. `3 NOT BETWEEN NULL AND 5` ->
+// `3 < NULL OR 3 > 5` -> `NULL OR FALSE` -> `NULL`; `6 NOT BETWEEN NULL AND 5`
+// -> `NULL OR TRUE` -> `TRUE`) while exposing `[low, high]` directly as
+// conjunctive bounds to downstream index selection.
+Result<std::unique_ptr<ast::Expr>> ParseBetweenAExpr(const json& a_expr,
+                                                     bool is_not_between) {
+  if (!HasField(a_expr, "lexpr") || !HasField(a_expr, "rexpr")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: BETWEEN A_Expr missing lexpr or rexpr");
+  }
+
+  auto rexpr_unwrapped = UnwrapNode(a_expr["rexpr"]);
+  if (!rexpr_unwrapped.ok()) return rexpr_unwrapped.status();
+  if (rexpr_unwrapped.value().first != "List") {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: BETWEEN A_Expr expected List rexpr");
+  }
+
+  const json& list_obj = *rexpr_unwrapped.value().second;
+  if (!HasNonEmptyArray(list_obj, "items") || list_obj["items"].size() != 2) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: BETWEEN A_Expr expected 2 bounds");
+  }
+
+  auto lhs = ParseExpr(a_expr["lexpr"]);
+  if (!lhs.ok()) return lhs.status();
+  auto low = ParseExpr(list_obj["items"][0]);
+  if (!low.ok()) return low.status();
+  auto high = ParseExpr(list_obj["items"][1]);
+  if (!high.ok()) return high.status();
+
+  const ast::BinaryOp low_op =
+      is_not_between ? ast::BinaryOp::LT : ast::BinaryOp::GE;
+  const ast::BinaryOp high_op =
+      is_not_between ? ast::BinaryOp::GT : ast::BinaryOp::LE;
+  const ast::BoolOp comb_op =
+      is_not_between ? ast::BoolOp::OR : ast::BoolOp::AND;
+
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  args.reserve(2);
+  args.push_back(std::make_unique<ast::BinaryOpExpr>(
+      low_op, CloneExpr(*lhs.value()), std::move(low.value())));
+  args.push_back(std::make_unique<ast::BinaryOpExpr>(
+      high_op, std::move(lhs.value()), std::move(high.value())));
+
+  return std::make_unique<ast::BoolOpExpr>(comb_op, std::move(args));
+}
+
+// Desugars `x [NOT] IN (v1, v2, ...)` from `libpg-query`'s `A_Expr`:
+//   - `kind == "AEXPR_IN"`
+//   - `name == ["="]` (`IN`)   -> `x = v1 OR x = v2 OR ...`
+//   - `name == ["<>"]` (`NOT IN`) -> `x <> v1 AND x <> v2 AND ...`
+//   - Single-element lists collapse directly to `x = v1` / `x <> v1` because
+//     `ast::BoolOpExpr(AND/OR)` requires at least 2 operands.
+//
+// Preserves exact SQL 3-valued logic for NULL list items:
+//   `1 NOT IN (2, NULL)` -> `1 <> 2 AND 1 <> NULL` -> `TRUE AND NULL` -> `NULL`
+//   `1 NOT IN (1, NULL)` -> `1 <> 1 AND 1 <> NULL` -> `FALSE AND NULL` -> `FALSE`
+Result<std::unique_ptr<ast::Expr>> ParseInAExpr(const json& a_expr) {
+  if (!HasNonEmptyArray(a_expr, "name") || a_expr["name"].size() != 1) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: AEXPR_IN missing operator name");
+  }
+  auto op_name = ExtractPgStringNode(a_expr["name"][0]);
+  if (!op_name.ok()) return op_name.status();
+
+  bool is_not_in = false;
+  if (op_name.value() == "=") {
+    is_not_in = false;
+  } else if (op_name.value() == "<>") {
+    is_not_in = true;
+  } else {
+    return Unsupported("IN operator '" + op_name.value() + "'");
+  }
+
+  if (!HasField(a_expr, "lexpr") || !HasField(a_expr, "rexpr")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: AEXPR_IN missing lexpr or rexpr");
+  }
+
+  auto rexpr_unwrapped = UnwrapNode(a_expr["rexpr"]);
+  if (!rexpr_unwrapped.ok()) return rexpr_unwrapped.status();
+  if (rexpr_unwrapped.value().first != "List") {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: AEXPR_IN expected List rexpr");
+  }
+
+  const json& list_obj = *rexpr_unwrapped.value().second;
+  if (!HasNonEmptyArray(list_obj, "items")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: AEXPR_IN expected non-empty List");
+  }
+
+  auto lhs = ParseExpr(a_expr["lexpr"]);
+  if (!lhs.ok()) return lhs.status();
+
+  const auto& items = list_obj["items"];
+  const ast::BinaryOp cmp_op =
+      is_not_in ? ast::BinaryOp::NEQ : ast::BinaryOp::EQ;
+
+  if (items.size() == 1) {
+    auto rhs = ParseExpr(items[0]);
+    if (!rhs.ok()) return rhs.status();
+    return std::make_unique<ast::BinaryOpExpr>(cmp_op, std::move(lhs.value()),
+                                               std::move(rhs.value()));
+  }
+
+  std::vector<std::unique_ptr<ast::Expr>> comparisons;
+  comparisons.reserve(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    auto rhs = ParseExpr(items[i]);
+    if (!rhs.ok()) return rhs.status();
+
+    std::unique_ptr<ast::Expr> item_lhs =
+        (i + 1 == items.size()) ? std::move(lhs.value())
+                                : CloneExpr(*lhs.value());
+    comparisons.push_back(std::make_unique<ast::BinaryOpExpr>(
+        cmp_op, std::move(item_lhs), std::move(rhs.value())));
+  }
+
+  const ast::BoolOp comb_op = is_not_in ? ast::BoolOp::AND : ast::BoolOp::OR;
+  return std::make_unique<ast::BoolOpExpr>(comb_op, std::move(comparisons));
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseAExpr(const json& a_expr) {
   auto kind = ReadStringField(a_expr, "kind", "");
   if (!kind.ok()) return kind.status();
+
+  if (kind.value() == "AEXPR_BETWEEN") {
+    return ParseBetweenAExpr(a_expr, /*is_not_between=*/false);
+  }
+  if (kind.value() == "AEXPR_NOT_BETWEEN") {
+    return ParseBetweenAExpr(a_expr, /*is_not_between=*/true);
+  }
+  if (kind.value() == "AEXPR_IN") {
+    return ParseInAExpr(a_expr);
+  }
   if (kind.value() != "AEXPR_OP") {
     return Unsupported("operator expression kind '" + kind.value() + "'");
   }
@@ -928,14 +1121,15 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(const json& stmt) {
 Result<std::unique_ptr<ast::Statement>> ParseDropStmt(const json& stmt) {
   auto remove_type = ReadStringField(stmt, "removeType", "");
   if (!remove_type.ok()) return remove_type.status();
-  if (remove_type.value() != "OBJECT_TABLE") {
+  if (remove_type.value() != "OBJECT_TABLE" &&
+      remove_type.value() != "OBJECT_INDEX") {
     return Unsupported("DROP " + remove_type.value());
   }
 
   auto behavior = ReadStringField(stmt, "behavior", "");
   if (!behavior.ok()) return behavior.status();
   if (!behavior.value().empty() && behavior.value() != "DROP_RESTRICT") {
-    return Unsupported("DROP TABLE ... CASCADE");
+    return Unsupported("DROP ... CASCADE");
   }
 
   auto concurrent = ReadBoolField(stmt, "concurrent", false);
@@ -950,11 +1144,11 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(const json& stmt) {
   }
   const auto& objects = stmt["objects"];
   if (objects.size() != 1) {
-    return Unsupported("dropping multiple tables in one DROP TABLE statement");
+    return Unsupported("dropping multiple objects in one DROP statement");
   }
 
-  // Each target in `DropStmt.objects` for OBJECT_TABLE is a `List` of `String`s
-  // representing `[table]` or `[schema, table]`.
+  // Each target in `DropStmt.objects` for OBJECT_TABLE and OBJECT_INDEX is a
+  // `List` of `String` nodes representing `[name]` or `[schema, name]`.
   auto list_unwrapped = UnwrapNode(objects[0]);
   if (!list_unwrapped.ok()) return list_unwrapped.status();
   if (list_unwrapped.value().first != "List") {
@@ -969,27 +1163,39 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(const json& stmt) {
 
   const auto& items = list_obj["items"];
   if (items.size() > 2) {
-    return Unsupported("cross-database catalog qualification in DROP TABLE");
+    return Unsupported("cross-database catalog qualification in DROP");
   }
 
-  auto out = std::make_unique<ast::DropTableStmt>();
+  std::string schema_name;
+  std::string obj_name;
   if (items.size() == 1) {
-    auto tbl = ExtractPgStringNode(items[0]);
-    if (!tbl.ok()) return tbl.status();
-    out->table_name = std::move(tbl.value());
+    auto name = ExtractPgStringNode(items[0]);
+    if (!name.ok()) return name.status();
+    obj_name = std::move(name.value());
   } else {
     auto sch = ExtractPgStringNode(items[0]);
     if (!sch.ok()) return sch.status();
-    auto tbl = ExtractPgStringNode(items[1]);
-    if (!tbl.ok()) return tbl.status();
-    out->schema_name = std::move(sch.value());
-    out->table_name = std::move(tbl.value());
+    auto name = ExtractPgStringNode(items[1]);
+    if (!name.ok()) return name.status();
+    schema_name = std::move(sch.value());
+    obj_name = std::move(name.value());
   }
 
   auto missing_ok = ReadBoolField(stmt, "missing_ok", false);
   if (!missing_ok.ok()) return missing_ok.status();
-  out->if_exists = missing_ok.value();
 
+  if (remove_type.value() == "OBJECT_INDEX") {
+    auto out = std::make_unique<ast::DropIndexStmt>();
+    out->schema_name = std::move(schema_name);
+    out->index_name = std::move(obj_name);
+    out->if_exists = missing_ok.value();
+    return out;
+  }
+
+  auto out = std::make_unique<ast::DropTableStmt>();
+  out->schema_name = std::move(schema_name);
+  out->table_name = std::move(obj_name);
+  out->if_exists = missing_ok.value();
   return out;
 }
 
@@ -1202,6 +1408,415 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
   return out;
 }
 
+// Parses `TransactionStmt`:
+//   - `TRANS_STMT_BEGIN` / `TRANS_STMT_START`:
+//       `options` holds `DefElem` nodes:
+//         - `transaction_isolation`: `A_Const.sval` (`"repeatable read"` or
+//           `"read committed"` accepted; `"serializable"` / `"read uncommitted"`
+//           rejected with `0A000`). Defaults to `REPEATABLE_READ` (Spec §8.1).
+//         - `transaction_read_only`: `A_Const.ival` (`0` / omitted = `READ WRITE`
+//           ignored cleanly; `1` = `READ ONLY` rejected with `0A000`).
+//         - `transaction_deferrable`: `A_Const.ival` (`0` / omitted = `NOT
+//           DEFERRABLE` ignored cleanly; `1` = `DEFERRABLE` rejected with `0A000`).
+//   - `TRANS_STMT_COMMIT` / `TRANS_STMT_ROLLBACK`: reject `chain` (`AND CHAIN`)
+//     and non-empty `options` with `0A000`.
+//   - Savepoints / 2PC (`TRANS_STMT_SAVEPOINT`, etc.): reject with `0A000`.
+Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(const json& stmt) {
+  auto kind = ReadStringField(stmt, "kind", "");
+  if (!kind.ok()) return kind.status();
+
+  auto chain = ReadBoolField(stmt, "chain", false);
+  if (!chain.ok()) return chain.status();
+
+  if (kind.value() == "TRANS_STMT_BEGIN" ||
+      kind.value() == "TRANS_STMT_START") {
+    if (chain.value()) {
+      return Unsupported("AND CHAIN on BEGIN");
+    }
+
+    IsolationLevel iso = IsolationLevel::REPEATABLE_READ;
+
+    if (HasNonEmptyArray(stmt, "options")) {
+      for (const auto& opt_node : stmt["options"]) {
+        auto unwrapped = UnwrapNode(opt_node);
+        if (!unwrapped.ok()) return unwrapped.status();
+        if (unwrapped.value().first != "DefElem") {
+          return Unsupported("unexpected transaction option node");
+        }
+        const json& de = *unwrapped.value().second;
+        auto defname = ReadStringField(de, "defname", "");
+        if (!defname.ok()) return defname.status();
+
+        if (!HasField(de, "arg")) {
+          return Unsupported("transaction option '" + defname.value() + "'");
+        }
+        auto arg_unwrapped = UnwrapNode(de["arg"]);
+        if (!arg_unwrapped.ok()) return arg_unwrapped.status();
+        if (arg_unwrapped.value().first != "A_Const") {
+          return Unsupported("non-constant transaction option '" +
+                             defname.value() + "'");
+        }
+        const json& a_const = *arg_unwrapped.value().second;
+
+        if (defname.value() == "transaction_isolation") {
+          if (!HasField(a_const, "sval")) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: transaction_isolation missing sval");
+          }
+          auto iso_str = ReadStringField(a_const["sval"], "sval", "");
+          if (!iso_str.ok()) return iso_str.status();
+
+          if (iso_str.value() == "repeatable read") {
+            iso = IsolationLevel::REPEATABLE_READ;
+          } else if (iso_str.value() == "read committed") {
+            iso = IsolationLevel::READ_COMMITTED;
+          } else {
+            return Unsupported("isolation level '" + iso_str.value() + "'");
+          }
+        } else if (defname.value() == "transaction_read_only") {
+          if (!HasField(a_const, "ival")) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: transaction_read_only missing ival");
+          }
+          auto ro = ReadInt32Field(a_const["ival"], "ival", 0);
+          if (!ro.ok()) return ro.status();
+          if (ro.value() != 0) {
+            return Unsupported("READ ONLY transactions");
+          }
+        } else if (defname.value() == "transaction_deferrable") {
+          if (!HasField(a_const, "ival")) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: transaction_deferrable missing ival");
+          }
+          auto def = ReadInt32Field(a_const["ival"], "ival", 0);
+          if (!def.ok()) return def.status();
+          if (def.value() != 0) {
+            return Unsupported("DEFERRABLE transactions");
+          }
+        } else {
+          return Unsupported("transaction option '" + defname.value() + "'");
+        }
+      }
+    }
+
+    return std::make_unique<ast::BeginStmt>(iso);
+  }
+
+  if (kind.value() == "TRANS_STMT_COMMIT") {
+    if (chain.value()) {
+      return Unsupported("COMMIT AND CHAIN");
+    }
+    if (HasNonEmptyArray(stmt, "options")) {
+      return Unsupported("COMMIT options");
+    }
+    return std::make_unique<ast::CommitStmt>();
+  }
+
+  if (kind.value() == "TRANS_STMT_ROLLBACK") {
+    if (chain.value()) {
+      return Unsupported("ROLLBACK AND CHAIN");
+    }
+    if (HasNonEmptyArray(stmt, "options")) {
+      return Unsupported("ROLLBACK options");
+    }
+    return std::make_unique<ast::RollbackStmt>();
+  }
+
+  return Unsupported("transaction statement kind '" + kind.value() + "'");
+}
+
+// Parses `IndexStmt` (`CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (...)`):
+//   - Requires explicit non-empty `idxname` (`0A000` for unnamed indexes).
+//   - Allows omitted or `"btree"` `accessMethod`; rejects `"hash"`/`"gin"`/etc.
+//   - Rejects partial `whereClause`, `CONCURRENTLY`, `INCLUDE` columns, `WITH`
+//     options, `TABLESPACE`, `NULLS NOT DISTINCT`, and exclusion options (`0A000`).
+//   - Rejects expression `IndexElem.expr`, explicit `nulls_ordering`, collation,
+//     and custom opclasses (`0A000`).
+Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(const json& stmt) {
+  auto idxname = ReadStringField(stmt, "idxname", "");
+  if (!idxname.ok()) return idxname.status();
+  if (idxname.value().empty()) {
+    return Unsupported("unnamed index (explicit index name required)");
+  }
+
+  auto access_method = ReadStringField(stmt, "accessMethod", "");
+  if (!access_method.ok()) return access_method.status();
+  if (!access_method.value().empty() && access_method.value() != "btree") {
+    return Unsupported("index access method '" + access_method.value() + "'");
+  }
+
+  auto tablespace = ReadStringField(stmt, "tableSpace", "");
+  if (!tablespace.ok()) return tablespace.status();
+  if (!tablespace.value().empty()) {
+    return Unsupported("TABLESPACE in CREATE INDEX");
+  }
+
+  if (HasNonEmptyArray(stmt, "indexIncludingParams")) {
+    return Unsupported("INCLUDE columns in CREATE INDEX");
+  }
+  if (HasNonEmptyArray(stmt, "options")) {
+    return Unsupported("WITH storage options in CREATE INDEX");
+  }
+  if (HasField(stmt, "whereClause")) {
+    return Unsupported("partial index (WHERE) in CREATE INDEX");
+  }
+  if (HasNonEmptyArray(stmt, "excludeOpNames")) {
+    return Unsupported("exclusion index operators");
+  }
+
+  auto nulls_not_distinct = ReadBoolField(stmt, "nulls_not_distinct", false);
+  if (!nulls_not_distinct.ok()) return nulls_not_distinct.status();
+  if (nulls_not_distinct.value()) {
+    return Unsupported("NULLS NOT DISTINCT in CREATE INDEX");
+  }
+
+  auto concurrent = ReadBoolField(stmt, "concurrent", false);
+  if (!concurrent.ok()) return concurrent.status();
+  if (concurrent.value()) {
+    return Unsupported("CREATE INDEX CONCURRENTLY");
+  }
+
+  auto deferrable = ReadBoolField(stmt, "deferrable", false);
+  if (!deferrable.ok()) return deferrable.status();
+  auto initdeferred = ReadBoolField(stmt, "initdeferred", false);
+  if (!initdeferred.ok()) return initdeferred.status();
+  if (deferrable.value() || initdeferred.value()) {
+    return Unsupported("DEFERRABLE index");
+  }
+
+  auto without_overlaps = ReadBoolField(stmt, "iswithoutoverlaps", false);
+  if (!without_overlaps.ok()) return without_overlaps.status();
+  if (without_overlaps.value()) {
+    return Unsupported("WITHOUT OVERLAPS in CREATE INDEX");
+  }
+
+  if (!HasField(stmt, "relation")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: IndexStmt missing relation");
+  }
+  auto rel = ParseRangeVar(stmt["relation"], /*allow_alias=*/false);
+  if (!rel.ok()) return rel.status();
+
+  if (!HasNonEmptyArray(stmt, "indexParams")) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "CREATE INDEX must specify at least one column");
+  }
+
+  auto unique = ReadBoolField(stmt, "unique", false);
+  if (!unique.ok()) return unique.status();
+  auto if_not_exists = ReadBoolField(stmt, "if_not_exists", false);
+  if (!if_not_exists.ok()) return if_not_exists.status();
+
+  auto out = std::make_unique<ast::CreateIndexStmt>();
+  out->schema_name = std::move(rel.value().schema_name);
+  out->table_name = std::move(rel.value().table_name);
+  out->index_name = std::move(idxname.value());
+  out->is_unique = unique.value();
+  out->if_not_exists = if_not_exists.value();
+
+  const auto& params = stmt["indexParams"];
+  out->columns.reserve(params.size());
+  for (const auto& param_node : params) {
+    auto unwrapped = UnwrapNode(param_node);
+    if (!unwrapped.ok()) return unwrapped.status();
+    if (unwrapped.value().first != "IndexElem") {
+      return Unsupported("unexpected node in IndexStmt.indexParams");
+    }
+    const json& elem = *unwrapped.value().second;
+
+    if (HasField(elem, "expr")) {
+      return Unsupported("expression index in CREATE INDEX");
+    }
+    if (HasNonEmptyArray(elem, "collation")) {
+      return Unsupported("COLLATE in CREATE INDEX");
+    }
+    if (HasNonEmptyArray(elem, "opclass") ||
+        HasNonEmptyArray(elem, "opclassopts")) {
+      return Unsupported("custom operator class in CREATE INDEX");
+    }
+
+    auto col_name = ReadStringField(elem, "name", "");
+    if (!col_name.ok()) return col_name.status();
+    if (col_name.value().empty()) {
+      return Unsupported("unnamed column in CREATE INDEX");
+    }
+
+    auto ordering = ReadStringField(elem, "ordering", "");
+    if (!ordering.ok()) return ordering.status();
+    bool is_desc = false;
+    if (ordering.value() == "SORTBY_DESC") {
+      is_desc = true;
+    } else if (ordering.value().empty() ||
+               ordering.value() == "SORTBY_ASC" ||
+               ordering.value() == "SORTBY_DEFAULT") {
+      is_desc = false;
+    } else {
+      return Unsupported("custom USING sort operator in CREATE INDEX");
+    }
+
+    auto nulls_ord = ReadStringField(elem, "nulls_ordering", "");
+    if (!nulls_ord.ok()) return nulls_ord.status();
+    if (!nulls_ord.value().empty() &&
+        nulls_ord.value() != "SORTBY_NULLS_DEFAULT") {
+      return Unsupported("explicit NULLS FIRST/LAST ordering in CREATE INDEX");
+    }
+
+    out->columns.push_back(
+        ast::IndexColumnSpec{std::move(col_name.value()), is_desc});
+  }
+
+  return out;
+}
+
+// Parses `UpdateStmt`: `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]`.
+// Rejects `FROM`, `RETURNING`, `WITH`, and array/field `indirection` targets.
+Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(const json& stmt) {
+  if (HasNonEmptyArray(stmt, "fromClause")) {
+    return Unsupported("UPDATE ... FROM");
+  }
+  if (HasField(stmt, "returningClause")) {
+    return Unsupported("UPDATE ... RETURNING");
+  }
+  if (HasField(stmt, "withClause")) {
+    return Unsupported("WITH (CTE) in UPDATE");
+  }
+
+  if (!HasField(stmt, "relation")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: UpdateStmt missing relation");
+  }
+  auto rel = ParseRangeVar(stmt["relation"], /*allow_alias=*/true);
+  if (!rel.ok()) return rel.status();
+
+  if (!HasNonEmptyArray(stmt, "targetList")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: UpdateStmt missing targetList");
+  }
+
+  auto out = std::make_unique<ast::UpdateStmt>();
+  out->target = std::move(rel.value());
+
+  const auto& targets = stmt["targetList"];
+  out->assignments.reserve(targets.size());
+  for (const auto& t_node : targets) {
+    auto unwrapped = UnwrapNode(t_node);
+    if (!unwrapped.ok()) return unwrapped.status();
+    if (unwrapped.value().first != "ResTarget") {
+      return Unsupported("unexpected UPDATE assignment target node");
+    }
+    const json& rt = *unwrapped.value().second;
+
+    if (HasNonEmptyArray(rt, "indirection")) {
+      return Unsupported("subscripted or composite field target in UPDATE");
+    }
+
+    auto col_name = ReadStringField(rt, "name", "");
+    if (!col_name.ok()) return col_name.status();
+    if (col_name.value().empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: UPDATE ResTarget missing column name");
+    }
+    if (!HasField(rt, "val")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: UPDATE ResTarget missing val");
+    }
+
+    auto val_expr = ParseExpr(rt["val"]);
+    if (!val_expr.ok()) return val_expr.status();
+
+    out->assignments.push_back(ast::UpdateAssignment{
+        std::move(col_name.value()), std::move(val_expr.value())});
+  }
+
+  if (HasField(stmt, "whereClause")) {
+    auto where_expr = ParseExpr(stmt["whereClause"]);
+    if (!where_expr.ok()) return where_expr.status();
+    out->where_clause = std::move(where_expr.value());
+  }
+
+  return out;
+}
+
+// Parses `DeleteStmt`: `DELETE FROM [schema.]table [AS alias] [WHERE ...]`.
+// Rejects `USING`, `RETURNING`, and `WITH`.
+Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(const json& stmt) {
+  if (HasNonEmptyArray(stmt, "usingClause")) {
+    return Unsupported("DELETE ... USING");
+  }
+  if (HasField(stmt, "returningClause")) {
+    return Unsupported("DELETE ... RETURNING");
+  }
+  if (HasField(stmt, "withClause")) {
+    return Unsupported("WITH (CTE) in DELETE");
+  }
+
+  if (!HasField(stmt, "relation")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: DeleteStmt missing relation");
+  }
+  auto rel = ParseRangeVar(stmt["relation"], /*allow_alias=*/true);
+  if (!rel.ok()) return rel.status();
+
+  auto out = std::make_unique<ast::DeleteStmt>();
+  out->target = std::move(rel.value());
+
+  if (HasField(stmt, "whereClause")) {
+    auto where_expr = ParseExpr(stmt["whereClause"]);
+    if (!where_expr.ok()) return where_expr.status();
+    out->where_clause = std::move(where_expr.value());
+  }
+
+  return out;
+}
+
+Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(const json& node);
+
+// Parses `ExplainStmt` (`EXPLAIN <SELECT | INSERT | UPDATE | DELETE>`).
+// Rejects all M3+ options (`ANALYZE`, `FORMAT JSON`, `BUFFERS`, etc.) and any
+// non-DML/non-query inner statement with `0A000`.
+Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(const json& stmt) {
+  if (HasNonEmptyArray(stmt, "options")) {
+    return Unsupported("EXPLAIN options (ANALYZE, FORMAT, etc.)");
+  }
+  if (!HasField(stmt, "query")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: ExplainStmt missing query");
+  }
+
+  auto inner = ParseSingleStatement(stmt["query"]);
+  if (!inner.ok()) return inner.status();
+
+  const ast::StmtKind k = inner.value()->kind;
+  if (k != ast::StmtKind::SELECT && k != ast::StmtKind::INSERT &&
+      k != ast::StmtKind::UPDATE && k != ast::StmtKind::DELETE) {
+    return Unsupported("EXPLAIN for non-query/non-DML statement");
+  }
+
+  auto out = std::make_unique<ast::ExplainStmt>();
+  out->inner = std::move(inner.value());
+  return out;
+}
+
+// Parses `VacuumStmt`.
+// In `libpg-query`, `VACUUM` sets `is_vacuumcmd: true` whereas standalone
+// `ANALYZE` leaves `is_vacuumcmd` false/omitted. M2 accepts bare `VACUUM;`
+// only and rejects `ANALYZE`, `VACUUM FULL`/options, and table-scoped `VACUUM t`.
+Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(const json& stmt) {
+  auto is_vacuum = ReadBoolField(stmt, "is_vacuumcmd", false);
+  if (!is_vacuum.ok()) return is_vacuum.status();
+  if (!is_vacuum.value()) {
+    return Unsupported("ANALYZE statement");
+  }
+  if (HasNonEmptyArray(stmt, "options")) {
+    return Unsupported("VACUUM options (FULL, FREEZE, ANALYZE, etc.)");
+  }
+  if (HasNonEmptyArray(stmt, "rels")) {
+    return Unsupported("table-specific VACUUM");
+  }
+
+  return std::make_unique<ast::VacuumStmt>();
+}
+
 Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(const json& node) {
   auto unwrapped = UnwrapNode(node);
   if (!unwrapped.ok()) return unwrapped.status();
@@ -1209,8 +1824,14 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(const json& node) {
 
   if (tag == "SelectStmt") return ParseSelectStmt(*payload);
   if (tag == "InsertStmt") return ParseInsertStmt(*payload);
+  if (tag == "UpdateStmt") return ParseUpdateStmt(*payload);
+  if (tag == "DeleteStmt") return ParseDeleteStmt(*payload);
   if (tag == "CreateStmt") return ParseCreateStmt(*payload);
+  if (tag == "IndexStmt") return ParseIndexStmt(*payload);
   if (tag == "DropStmt") return ParseDropStmt(*payload);
+  if (tag == "TransactionStmt") return ParseTransactionStmt(*payload);
+  if (tag == "ExplainStmt") return ParseExplainStmt(*payload);
+  if (tag == "VacuumStmt") return ParseVacuumStmt(*payload);
 
   return Unsupported("statement '" + std::string(tag) + "'");
 }
