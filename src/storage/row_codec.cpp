@@ -1,0 +1,261 @@
+// =============================================================================
+// storage/row_codec.cpp — Compact Row & MVCC Tombstone Value Codec
+// =============================================================================
+
+#include "storage/row_codec.hpp"
+
+#include <bit>
+#include <cassert>
+#include <limits>
+
+namespace rocksql {
+namespace {
+
+constexpr size_t kRowHeaderFixedBytes = 5;  // tag(1) + schema_ver(2) + col_count(2)
+
+void WriteUint16LE(char* dst, uint16_t value) {
+  dst[0] = static_cast<char>(value & 0xFFu);
+  dst[1] = static_cast<char>((value >> 8) & 0xFFu);
+}
+
+void WriteUint32LE(char* dst, uint32_t value) {
+  for (size_t i = 0; i < 4; ++i) {
+    dst[i] = static_cast<char>((value >> (i * 8)) & 0xFFu);
+  }
+}
+
+void AppendUint32LE(uint32_t value, std::string* out) {
+  for (size_t i = 0; i < 4; ++i) {
+    out->push_back(static_cast<char>((value >> (i * 8)) & 0xFFu));
+  }
+}
+
+void AppendUint64LE(uint64_t value, std::string* out) {
+  for (size_t i = 0; i < 8; ++i) {
+    out->push_back(static_cast<char>((value >> (i * 8)) & 0xFFu));
+  }
+}
+
+uint16_t ReadUint16LE(const char* src) {
+  return static_cast<uint16_t>(static_cast<uint8_t>(src[0])) |
+         static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(src[1])) << 8);
+}
+
+uint32_t ReadUint32LE(const char* src) {
+  uint32_t value = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    value |= static_cast<uint32_t>(static_cast<uint8_t>(src[i])) << (i * 8);
+  }
+  return value;
+}
+
+uint64_t ReadUint64LE(const char* src) {
+  uint64_t value = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    value |= static_cast<uint64_t>(static_cast<uint8_t>(src[i])) << (i * 8);
+  }
+  return value;
+}
+
+void AppendColumnPayload(const Value& val, std::string* out) {
+  switch (val.Type().id) {
+    case TypeId::BOOLEAN:
+      out->push_back(val.GetBool() ? '\x01' : '\x00');
+      return;
+
+    case TypeId::INT4:
+      AppendUint32LE(static_cast<uint32_t>(val.GetInt4()), out);
+      return;
+
+    case TypeId::INT8:
+      AppendUint64LE(static_cast<uint64_t>(val.GetInt8()), out);
+      return;
+
+    case TypeId::FLOAT8:
+      AppendUint64LE(std::bit_cast<uint64_t>(val.GetFloat8()), out);
+      return;
+
+    case TypeId::TEXT:
+      // Stored raw without chunk escaping because `col_offsets` records exact bounds.
+      out->append(val.GetText());
+      return;
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      assert(false && "Non-null column cannot have SQL_NULL or INVALID TypeId");
+      return;
+  }
+}
+
+Result<Value> DecodeColumnPayload(TypeId type, std::string_view cell) {
+  switch (type) {
+    case TypeId::BOOLEAN: {
+      if (cell.size() != 1) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid BOOLEAN payload length");
+      }
+      const uint8_t b = static_cast<uint8_t>(cell[0]);
+      if (b == 0x00) {
+        return Value::MakeBool(false);
+      }
+      if (b == 0x01) {
+        return Value::MakeBool(true);
+      }
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RowCodec: invalid BOOLEAN byte");
+    }
+
+    case TypeId::INT4:
+      if (cell.size() != 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid INT4 payload length");
+      }
+      return Value::MakeInt4(static_cast<int32_t>(ReadUint32LE(cell.data())));
+
+    case TypeId::INT8:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid INT8 payload length");
+      }
+      return Value::MakeInt8(static_cast<int64_t>(ReadUint64LE(cell.data())));
+
+    case TypeId::FLOAT8:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid FLOAT8 payload length");
+      }
+      return Value::MakeFloat8(std::bit_cast<double>(ReadUint64LE(cell.data())));
+
+    case TypeId::TEXT:
+      return Value::MakeText(std::string(cell));
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RowCodec: non-null column has SQL_NULL/INVALID schema type");
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "RowCodec: unknown column TypeId");
+}
+
+}  // namespace
+
+std::string RowCodec::EncodeTombstone() {
+  return std::string(1, static_cast<char>(kTombstoneTag));
+}
+
+std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
+                                    std::span<const Value> cols) {
+  assert(cols.size() <= std::numeric_limits<uint16_t>::max());
+
+  const uint16_t col_count = static_cast<uint16_t>(cols.size());
+  const size_t bitmap_bytes = (static_cast<size_t>(col_count) + 7u) / 8u;
+  const size_t offsets_pos = kRowHeaderFixedBytes + bitmap_bytes;
+  const size_t header_size = offsets_pos + static_cast<size_t>(col_count) * 4u;
+
+  std::string out(header_size, '\0');
+  out.reserve(header_size + static_cast<size_t>(col_count) * 8u);
+
+  out[0] = static_cast<char>(kLiveTag);
+  WriteUint16LE(&out[1], schema_version);
+  WriteUint16LE(&out[3], col_count);
+
+  for (uint16_t i = 0; i < col_count; ++i) {
+    if (cols[i].IsNull()) {
+      out[kRowHeaderFixedBytes + (i / 8u)] |=
+          static_cast<char>(1u << (i % 8u));
+    } else {
+      AppendColumnPayload(cols[i], &out);
+    }
+
+    const size_t payload_end = out.size() - header_size;
+    assert(payload_end <= std::numeric_limits<uint32_t>::max());
+    // Index `out[...]` after payload append so vector/string growth never
+    // invalidates a cached pointer into the offset table.
+    WriteUint32LE(&out[offsets_pos + static_cast<size_t>(i) * 4u],
+                  static_cast<uint32_t>(payload_end));
+  }
+
+  return out;
+}
+
+bool RowCodec::IsTombstone(std::string_view raw_val) noexcept {
+  return !raw_val.empty() && static_cast<uint8_t>(raw_val[0]) == kTombstoneTag;
+}
+
+Result<std::vector<Value>> RowCodec::DecodeRow(
+    std::string_view raw_val,
+    std::span<const LogicalType> schema,
+    std::span<const uint32_t> projected_col_indices) {
+  if (raw_val.size() < kRowHeaderFixedBytes) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RowCodec::DecodeRow: truncated row header");
+  }
+
+  const uint8_t tag = static_cast<uint8_t>(raw_val[0]);
+  if (tag != kLiveTag) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RowCodec::DecodeRow: expected live row tag");
+  }
+
+  const uint16_t col_count = ReadUint16LE(raw_val.data() + 3);
+  if (col_count != schema.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RowCodec::DecodeRow: row column count does not match schema");
+  }
+
+  const size_t bitmap_bytes = (static_cast<size_t>(col_count) + 7u) / 8u;
+  const size_t offsets_pos = kRowHeaderFixedBytes + bitmap_bytes;
+  const size_t header_size = offsets_pos + static_cast<size_t>(col_count) * 4u;
+  if (raw_val.size() < header_size) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RowCodec::DecodeRow: truncated row directory");
+  }
+
+  const size_t payload_size = raw_val.size() - header_size;
+  std::vector<Value> result;
+  result.reserve(projected_col_indices.size());
+
+  for (uint32_t col_idx : projected_col_indices) {
+    if (col_idx >= col_count) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RowCodec::DecodeRow: projected column index out of range");
+    }
+
+    const uint8_t bitmap_byte =
+        static_cast<uint8_t>(raw_val[kRowHeaderFixedBytes + (col_idx / 8u)]);
+    if ((bitmap_byte & (1u << (col_idx % 8u))) != 0) {
+      result.push_back(Value::Null(schema[col_idx]));
+      continue;
+    }
+
+    const uint32_t start_off =
+        (col_idx == 0)
+            ? 0u
+            : ReadUint32LE(raw_val.data() + offsets_pos +
+                           static_cast<size_t>(col_idx - 1u) * 4u);
+    const uint32_t end_off =
+        ReadUint32LE(raw_val.data() + offsets_pos +
+                     static_cast<size_t>(col_idx) * 4u);
+    if (start_off > end_off || end_off > payload_size) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RowCodec::DecodeRow: corrupt column offsets");
+    }
+
+    const std::string_view cell =
+        raw_val.substr(header_size + start_off, end_off - start_off);
+    auto decoded = DecodeColumnPayload(schema[col_idx].id, cell);
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+    result.push_back(std::move(decoded).value());
+  }
+
+  return result;
+}
+
+}  // namespace rocksql
