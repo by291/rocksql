@@ -20,6 +20,7 @@ add_library(rocksql_core STATIC
   src/storage/row_codec.cpp
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
+  src/catalog/catalog.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -49,4 +50,9 @@ if(BUILD_TESTING)
   target_link_libraries(txn_m1_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(txn_m1_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME txn_m1_test COMMAND txn_m1_test)
+
+  add_executable(catalog_test tests/unit/catalog_test.cpp)
+  target_link_libraries(catalog_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(catalog_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME catalog_test COMMAND catalog_test)
 endif()
