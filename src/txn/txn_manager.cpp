@@ -1,0 +1,462 @@
+// =============================================================================
+// txn/txn_manager.cpp — MVCC Transaction, Manager & Atomic Commit Protocol
+// =============================================================================
+
+#include "txn/txn_manager.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
+#include <rocksdb/iterator.h>
+#include <rocksdb/options.h>
+#include <rocksdb/slice.h>
+#include <rocksdb/write_batch.h>
+
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
+#include "storage/row_codec.hpp"
+#include "txn/txn_iterator.hpp"
+
+namespace rocksql {
+namespace detail {
+
+// Tracks active transactions' `read_ts` values safely across `TxnManager` and
+// `Transaction` lifetimes. Acquiring `read_ts` and inserting into `active_read_ts`
+// under `mu` guarantees no active transaction can ever slip in with a snapshot
+// older than a concurrently computed GC watermark.
+struct ActiveTxnRegistry {
+  std::mutex mu;
+  std::unordered_map<uint64_t, uint64_t> active_read_ts;
+
+  void Unregister(uint64_t txn_id) {
+    std::lock_guard<std::mutex> lock(mu);
+    active_read_ts.erase(txn_id);
+  }
+};
+
+}  // namespace detail
+
+namespace {
+
+std::string EncodeUint64BE(uint64_t value) {
+  std::string out(8, '\0');
+  for (size_t i = 0; i < 8; ++i) {
+    out[i] = static_cast<char>((value >> ((7u - i) * 8u)) & 0xFFu);
+  }
+  return out;
+}
+
+uint64_t DecodeUint64BE(std::string_view bytes) {
+  uint64_t value = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    value = (value << 8u) | static_cast<uint8_t>(bytes[i]);
+  }
+  return value;
+}
+
+// Merges `incoming` statement mutation into `existing` transaction write-set
+// entry while preserving accurate commit conflict semantics:
+//   - DELETE -> INSERT in the same transaction overwrote a pre-existing live
+//     row, so from RocksDB's perspective at commit time it is an
+//     UPDATE_OR_DELETE replacement (must NOT trip 23505 against the old row).
+//   - INSERT -> UPDATE in the same transaction still targets a key that did
+//     not exist before the transaction began, so keep `INSERT` intent.
+WriteEntry MergeStatementEntry(const WriteEntry* existing,
+                               WriteEntry incoming) {
+  if (existing == nullptr) {
+    return incoming;
+  }
+
+  if (incoming.is_delete) {
+    return incoming;
+  }
+
+  if (existing->is_delete && incoming.intent == WriteIntent::INSERT) {
+    incoming.intent = WriteIntent::UPDATE_OR_DELETE;
+  } else if (!existing->is_delete &&
+             existing->intent == WriteIntent::INSERT &&
+             incoming.intent == WriteIntent::UPDATE_OR_DELETE) {
+    incoming.intent = WriteIntent::INSERT;
+  }
+
+  return incoming;
+}
+
+}  // namespace
+
+// =============================================================================
+// Transaction
+// =============================================================================
+
+Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
+                         IsolationLevel isolation_level, RocksEngine* engine,
+                         std::shared_ptr<detail::ActiveTxnRegistry> registry)
+    : txn_id_(txn_id),
+      read_ts_(read_ts),
+      isolation_level_(isolation_level),
+      engine_(engine),
+      registry_(std::move(registry)) {}
+
+Transaction::~Transaction() {
+  if (state_ == State::ACTIVE && registry_) {
+    registry_->Unregister(txn_id_);
+  }
+}
+
+void Transaction::BufferPut(std::string logical_key, std::string encoded_value,
+                            WriteIntent intent) {
+  WriteEntry incoming{
+      /*is_delete=*/false,
+      intent,
+      std::move(encoded_value),
+  };
+
+  auto it = stmt_write_set_.find(logical_key);
+  if (it != stmt_write_set_.end()) {
+    it->second = MergeStatementEntry(&it->second, std::move(incoming));
+  } else {
+    stmt_write_set_.emplace(std::move(logical_key), std::move(incoming));
+  }
+}
+
+void Transaction::BufferDelete(std::string logical_key) {
+  WriteEntry tombstone{
+      /*is_delete=*/true,
+      WriteIntent::UPDATE_OR_DELETE,
+      RowCodec::EncodeTombstone(),
+  };
+  stmt_write_set_.insert_or_assign(std::move(logical_key),
+                                   std::move(tombstone));
+}
+
+void Transaction::CommitStatement() {
+  for (auto& [key, entry] : stmt_write_set_) {
+    if (isolation_level_ == IsolationLevel::READ_COMMITTED) {
+      // Preserve the earliest statement snapshot at which this transaction first
+      // modified `key` so a subsequent BeginStatement() cannot mask a lost update.
+      write_conflict_ts_.try_emplace(key, read_ts_);
+    }
+
+    auto it = txn_write_set_.find(key);
+    if (it != txn_write_set_.end()) {
+      it->second = MergeStatementEntry(&it->second, std::move(entry));
+    } else {
+      txn_write_set_.emplace(key, std::move(entry));
+    }
+  }
+  stmt_write_set_.clear();
+}
+
+void Transaction::RollbackStatement() {
+  stmt_write_set_.clear();
+}
+
+bool Transaction::HasPendingStatementWrite(std::string_view logical_key) const {
+  return stmt_write_set_.find(std::string(logical_key)) !=
+         stmt_write_set_.end();
+}
+
+Result<std::optional<std::string>> Transaction::Get(
+    std::string_view logical_key) const {
+  if (engine_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Transaction::Get called with null RocksEngine");
+  }
+
+  // 1. Check `txn_write_set_` first (Read-Your-Own-Writes for previously
+  // completed statements). `stmt_write_set_` is intentionally excluded so a
+  // running DML statement reads a stable pre-statement snapshot.
+  if (const auto it = txn_write_set_.find(std::string(logical_key));
+      it != txn_write_set_.end()) {
+    if (it->second.is_delete) {
+      return std::optional<std::string>{std::nullopt};
+    }
+    return std::optional<std::string>{it->second.value};
+  }
+
+  // 2. Query RocksDB `cf_data` at `(logical_key || ~read_ts_)`. Because MVCC
+  // versions for the same logical key are ordered newest-first via `~commit_ts`,
+  // seeking to `~read_ts_` lands directly on the newest committed version with
+  // `commit_ts <= read_ts_`.
+  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, read_ts_);
+  const std::string upper_bound = KeyCodec::PrefixUpperBound(logical_key);
+
+  rocksdb::ReadOptions read_opts;
+  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
+  if (!upper_bound.empty()) {
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+
+  auto db_iter = engine_->NewDataIterator(read_opts);
+  if (!db_iter) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Transaction::Get failed to allocate RocksDB iterator");
+  }
+
+  db_iter->Seek(seek_key);
+  if (!db_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::Get RocksDB seek failed: " + db_iter->status().ToString());
+  }
+
+  if (!db_iter->Valid()) {
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  const rocksdb::Slice raw_key_slice = db_iter->key();
+  const std::string_view raw_key(raw_key_slice.data(), raw_key_slice.size());
+  std::string_view decoded_lk;
+  uint64_t commit_ts = 0;
+  if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::Get encountered malformed MVCC key shorter than 8 bytes");
+  }
+
+  if (decoded_lk != logical_key || commit_ts > read_ts_) {
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  const rocksdb::Slice val_slice = db_iter->value();
+  const std::string_view val_view(val_slice.data(), val_slice.size());
+  if (RowCodec::IsTombstone(val_view)) {
+    // Newest visible version is a tombstone: suppress without falling through
+    // to any older live version underneath.
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  return std::optional<std::string>{
+      std::string(val_view.data(), val_view.size())};
+}
+
+std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
+    std::string_view prefix) const {
+  return std::make_unique<TxnIterator>(engine_, txn_write_set_, read_ts_,
+                                       prefix);
+}
+
+// =============================================================================
+// TxnManager
+// =============================================================================
+
+TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
+    : engine_(engine),
+      sync_wal_(sync_wal),
+      registry_(std::make_shared<detail::ActiveTxnRegistry>()) {
+  if (engine_ == nullptr) {
+    init_status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager initialized with null RocksEngine");
+    assert(false && "TxnManager requires non-null RocksEngine");
+    return;
+  }
+
+  // Recover the monotonic commit timestamp oracle from `cf_meta`. On a fresh
+  // database the key is absent and `global_ts_` starts at 0 so the first
+  // read-write commit receives `commit_ts = 1`.
+  auto meta = engine_->GetMeta(kLastCommitTsMetaKey);
+  if (!meta.ok()) {
+    init_status_ = meta.status();
+    return;
+  }
+
+  if (meta.value().has_value()) {
+    if (meta.value()->size() != sizeof(uint64_t)) {
+      init_status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnManager recovery failed: invalid meta:last_commit_ts length");
+      return;
+    }
+    global_ts_.store(DecodeUint64BE(*meta.value()), std::memory_order_release);
+  }
+}
+
+std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso) {
+  const uint64_t txn_id = next_txn_id_.fetch_add(1, std::memory_order_relaxed);
+
+  // Pin `read_ts` and publish the active entry atomically under `registry_->mu`
+  // so future GC safe-watermark scans never miss a newly started snapshot.
+  uint64_t read_ts = 0;
+  {
+    std::lock_guard<std::mutex> lock(registry_->mu);
+    read_ts = global_ts_.load(std::memory_order_acquire);
+    registry_->active_read_ts.emplace(txn_id, read_ts);
+  }
+
+  return std::unique_ptr<Transaction>(
+      new Transaction(txn_id, read_ts, iso, engine_, registry_));
+}
+
+void TxnManager::BeginStatement(Transaction* txn) {
+  if (txn == nullptr || txn->state_ != Transaction::State::ACTIVE ||
+      txn->isolation_level_ != IsolationLevel::READ_COMMITTED) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(registry_->mu);
+  const uint64_t new_read_ts = global_ts_.load(std::memory_order_acquire);
+  txn->read_ts_ = new_read_ts;
+  registry_->active_read_ts[txn->txn_id_] = new_read_ts;
+}
+
+Status TxnManager::Commit(Transaction* txn) {
+  if (txn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TxnManager::Commit called with null transaction");
+  }
+  if (!init_status_.ok()) {
+    return init_status_;
+  }
+  if (txn->state_ != Transaction::State::ACTIVE) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TxnManager::Commit called on non-active transaction");
+  }
+  if (!txn->stmt_write_set_.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::Commit called with uncommitted statement writes");
+  }
+
+  // Read-only fast path: skip commit lock, timestamp increment, and WAL write.
+  if (txn->txn_write_set_.empty()) {
+    txn->state_ = Transaction::State::COMMITTED;
+    registry_->Unregister(txn->txn_id_);
+    return Status::Ok();
+  }
+
+  std::lock_guard<std::mutex> lock(commit_mutex_);
+
+  // Step 1: Validate every written logical key against the latest committed
+  // version in RocksDB `cf_data`.
+  {
+    auto iter = engine_->NewDataIterator();
+    if (!iter) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnManager::Commit failed to allocate conflict-check iterator");
+    }
+
+    for (const auto& [logical_key, entry] : txn->txn_write_set_) {
+      const std::string latest_seek = KeyCodec::EncodeMvccKey(
+          logical_key, std::numeric_limits<uint64_t>::max());
+      iter->Seek(latest_seek);
+
+      if (!iter->status().ok()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "TxnManager::Commit conflict check failed: " +
+                iter->status().ToString());
+      }
+
+      if (!iter->Valid()) {
+        continue;
+      }
+
+      const rocksdb::Slice raw_slice = iter->key();
+      const std::string_view raw_key(raw_slice.data(), raw_slice.size());
+      std::string_view lk;
+      uint64_t latest_ts = 0;
+      if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &latest_ts)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "TxnManager::Commit encountered malformed MVCC key");
+      }
+
+      if (lk != logical_key) {
+        continue;
+      }
+
+      if (!entry.is_delete && entry.intent == WriteIntent::INSERT) {
+        // Concurrent INSERTs enforce uniqueness before timestamp checks so
+        // PostgreSQL clients observe SQLSTATE 23505 (unique_violation).
+        const rocksdb::Slice val_slice = iter->value();
+        if (!RowCodec::IsTombstone(
+                std::string_view(val_slice.data(), val_slice.size()))) {
+          return Status::Error(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint");
+        }
+      } else {
+        uint64_t conflict_ts = txn->read_ts_;
+        if (txn->isolation_level_ == IsolationLevel::READ_COMMITTED) {
+          if (const auto ts_it = txn->write_conflict_ts_.find(logical_key);
+              ts_it != txn->write_conflict_ts_.end()) {
+            conflict_ts = ts_it->second;
+          }
+        }
+        if (latest_ts > conflict_ts) {
+          // First-Committer-Wins: another transaction committed a newer version
+          // after our snapshot began (SQLSTATE 40001).
+          return Status::Error(
+              SqlState::SERIALIZATION_FAILURE,
+              "could not serialize access due to concurrent update");
+        }
+      }
+    }
+  }
+
+  // Step 2: Assign candidate `commit_ts` and pack all data mutations together
+  // with `meta:last_commit_ts` into a single atomic WAL WriteBatch.
+  const uint64_t commit_ts =
+      global_ts_.load(std::memory_order_relaxed) + 1;
+  const std::string fallback_tombstone = RowCodec::EncodeTombstone();
+
+  rocksdb::WriteBatch batch;
+  for (const auto& [logical_key, entry] : txn->txn_write_set_) {
+    const std::string mvcc_key =
+        KeyCodec::EncodeMvccKey(logical_key, commit_ts);
+    const std::string& payload =
+        entry.is_delete
+            ? (entry.value.empty() ? fallback_tombstone : entry.value)
+            : entry.value;
+    batch.Put(engine_->cf_data(), mvcc_key, payload);
+  }
+  batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
+            EncodeUint64BE(commit_ts));
+
+  // Step 3: Commit to RocksDB BEFORE publishing `global_ts_` so concurrent
+  // `Begin()` calls reading `read_ts = commit_ts` never race ahead of the write.
+  Status write_status = engine_->WriteBatch(&batch, sync_wal_);
+  if (!write_status.ok()) {
+    return write_status;
+  }
+
+  global_ts_.store(commit_ts, std::memory_order_release);
+  txn->state_ = Transaction::State::COMMITTED;
+  registry_->Unregister(txn->txn_id_);
+  return Status::Ok();
+}
+
+void TxnManager::Abort(Transaction* txn) {
+  if (txn == nullptr || txn->state_ != Transaction::State::ACTIVE) {
+    return;
+  }
+
+  txn->stmt_write_set_.clear();
+  txn->txn_write_set_.clear();
+  txn->write_conflict_ts_.clear();
+  txn->state_ = Transaction::State::ABORTED;
+  registry_->Unregister(txn->txn_id_);
+}
+
+size_t TxnManager::ActiveTxnCount() const {
+  std::lock_guard<std::mutex> lock(registry_->mu);
+  return registry_->active_read_ts.size();
+}
+
+uint64_t TxnManager::OldestActiveReadTs() const {
+  std::lock_guard<std::mutex> lock(registry_->mu);
+  uint64_t oldest = global_ts_.load(std::memory_order_acquire);
+  for (const auto& [txn_id, read_ts] : registry_->active_read_ts) {
+    (void)txn_id;
+    oldest = std::min(oldest, read_ts);
+  }
+  return oldest;
+}
+
+}  // namespace rocksql

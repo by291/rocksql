@@ -18,6 +18,8 @@ add_library(rocksql_core STATIC
   src/storage/rocks_engine.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
+  src/txn/txn_manager.cpp
+  src/txn/txn_iterator.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -42,4 +44,9 @@ if(BUILD_TESTING)
   target_link_libraries(storage_codec_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(storage_codec_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME storage_codec_test COMMAND storage_codec_test)
+
+  add_executable(txn_m1_test tests/unit/txn_m1_test.cpp)
+  target_link_libraries(txn_m1_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(txn_m1_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME txn_m1_test COMMAND txn_m1_test)
 endif()
