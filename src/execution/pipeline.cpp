@@ -201,18 +201,19 @@ Status Pipeline::Execute() {
       current_chunk = &op_chunks[i];
 
       if (op_res.value() == OperatorResult::FINISHED) {
+        // Stop pulling further batches from `source_` once this batch finishes
+        // flowing downstream, but do NOT break early while rows remain: any
+        // non-empty final batch must still pass through subsequent operators
+        // (e.g., `PhysicalProjection`) before reaching `sink_->Consume()`.
         pipeline_finished = true;
-        if (current_chunk->size() == 0) {
-          skip_sink = true;
-        }
-        break;
       }
 
       // Critical Multi-Batch Invariant (Review Focus #4):
-      // A selective operator such as `PhysicalFilter` can eliminate 100% of
-      // the rows in a middle chunk, leaving `current_chunk->size() == 0`.
-      // Skip downstream operators and `sink_->Consume()`, then continue
-      // pulling the next batch from `source_` instead of stopping early!
+      // A selective operator such as `PhysicalFilter` (or an operator returning
+      // `FINISHED` with 0 rows, such as `LIMIT 0`) can leave
+      // `current_chunk->size() == 0`. Skip downstream operators and
+      // `sink_->Consume()`, then continue pulling the next batch from `source_`
+      // unless `source_finished || pipeline_finished`.
       if (current_chunk->size() == 0) {
         skip_sink = true;
         break;

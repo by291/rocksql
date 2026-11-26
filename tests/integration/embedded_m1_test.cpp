@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -14,6 +15,9 @@
 #include <thread>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
+#include "execution/operator.hpp"
+#include "execution/pipeline.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -290,4 +294,140 @@ TEST(EmbeddedM1Test, AllTypesNullLogicAndConcurrentSessions) {
   EXPECT_EQ(cnt.value()[0].columns[0].name, "src");
   EXPECT_EQ(cnt.value()[0].columns[1].name, "msg");
   EXPECT_EQ(cnt.value()[0].rows.size(), 160u);
+}
+
+namespace {
+
+class TwoBatchInt4Source final : public PhysicalSource {
+ public:
+  explicit TwoBatchInt4Source(size_t* call_counter)
+      : types_{LogicalType{TypeId::INT4}}, call_counter_(call_counter) {}
+
+  const std::vector<LogicalType>& OutputTypes() const noexcept override {
+    return types_;
+  }
+
+  Result<SourceResult> GetData(DataChunk* chunk) override {
+    chunk->Reset();
+    const size_t call_idx = (*call_counter_)++;
+    if (call_idx == 0) {
+      chunk->data(0).SetInt4(0, 10);
+      chunk->data(0).SetInt4(1, 20);
+      chunk->data(0).SetInt4(2, 30);
+      chunk->SetCardinality(3);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+    if (call_idx == 1) {
+      chunk->data(0).SetInt4(0, 40);
+      chunk->data(0).SetInt4(1, 50);
+      chunk->SetCardinality(2);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+    return SourceResult::FINISHED;
+  }
+
+ private:
+  std::vector<LogicalType> types_;
+  size_t* call_counter_ = nullptr;
+};
+
+class EarlyFinishLimitOp final : public PhysicalOperator {
+ public:
+  explicit EarlyFinishLimitOp(size_t limit)
+      : limit_(limit), types_{LogicalType{TypeId::INT4}} {}
+
+  const std::vector<LogicalType>& OutputTypes() const noexcept override {
+    return types_;
+  }
+
+  Result<OperatorResult> Execute(const DataChunk& input,
+                                 DataChunk* output) override {
+    output->Reset();
+    if (limit_ == 0) {
+      output->SetCardinality(0);
+      return OperatorResult::FINISHED;
+    }
+
+    const size_t take = std::min(limit_, input.size());
+    SelectionVector sel;
+    sel.resize(take);
+    for (size_t i = 0; i < take; ++i) {
+      sel.indices[i] = static_cast<uint32_t>(i);
+    }
+    output->data(0).ReferenceAndSlice(input.data(0), sel, take);
+    output->SetCardinality(take);
+    limit_ -= take;
+    return (limit_ == 0) ? OperatorResult::FINISHED
+                         : OperatorResult::NEED_MORE_INPUT;
+  }
+
+ private:
+  size_t limit_ = 0;
+  std::vector<LogicalType> types_;
+};
+
+}  // namespace
+
+TEST(EmbeddedM1Test, PipelineFinishedWithNonEmptyChunkFlowsDownstream) {
+  // Case 1: Operator returns FINISHED with 2 rows from batch 1 -> downstream
+  // PhysicalProjection (`col0 * 10 + 1`) MUST still transform those 2 rows
+  // before QueryResultSink, and batch 2 MUST NOT be pulled.
+  {
+    size_t source_calls = 0;
+    auto source = std::make_unique<TwoBatchInt4Source>(&source_calls);
+
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<EarlyFinishLimitOp>(2));
+
+    std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+    proj_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+        BinaryOp::ADD, LogicalType{TypeId::INT4},
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::MUL, LogicalType{TypeId::INT4},
+            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(10))),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
+    ops.push_back(std::make_unique<PhysicalProjection>(
+        std::move(proj_exprs),
+        std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+
+    Pipeline pipeline(std::move(source), std::move(ops), std::move(sink));
+    ASSERT_TRUE(pipeline.Execute().ok());
+
+    EXPECT_EQ(source_calls, 1u);
+    ASSERT_EQ(sink_ptr->rows().size(), 2u);
+    EXPECT_EQ(sink_ptr->rows()[0][0].GetInt4(), 101);
+    EXPECT_EQ(sink_ptr->rows()[1][0].GetInt4(), 201);
+  }
+
+  // Case 2: Operator returns FINISHED with 0 rows (LIMIT 0) -> downstream
+  // failing projection (1 / 0) and sink MUST be skipped, and batch 2 ignored.
+  {
+    size_t source_calls = 0;
+    auto source = std::make_unique<TwoBatchInt4Source>(&source_calls);
+
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<EarlyFinishLimitOp>(0));
+
+    std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+    proj_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+        BinaryOp::DIV, LogicalType{TypeId::INT4},
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+    ops.push_back(std::make_unique<PhysicalProjection>(
+        std::move(proj_exprs),
+        std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+
+    Pipeline pipeline(std::move(source), std::move(ops), std::move(sink));
+    ASSERT_TRUE(pipeline.Execute().ok());
+
+    EXPECT_EQ(source_calls, 1u);
+    EXPECT_TRUE(sink_ptr->rows().empty());
+  }
 }
