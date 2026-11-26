@@ -32,11 +32,13 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
+#include "planner/logical_plan.hpp"
 
 namespace rocksql {
 
@@ -250,6 +252,120 @@ class QueryResultSink final : public PhysicalSink {
 
  private:
   std::vector<std::vector<Value>> rows_;
+};
+
+// =============================================================================
+// Milestone 2 Concrete Physical Operators
+// =============================================================================
+
+// Index-backed point lookup (`txn->Get`) or range scan (`txn->ScanRange`) over
+// either the table's clustered Primary Key or a secondary/unique index.
+// When `spec.is_covering` is true on a secondary/unique index scan, projected
+// columns are decoded straight from `(index_key, index_val)` without reading
+// the base table row.
+class PhysicalIndexScan final : public PhysicalSource {
+ public:
+  PhysicalIndexScan(std::shared_ptr<const TableCatalogEntry> table,
+                    IndexScanSpec spec,
+                    std::vector<uint32_t> projected_col_indices,
+                    const Transaction* txn);
+
+  ~PhysicalIndexScan() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  struct CoveringSlot {
+    bool from_idx = false;
+    size_t pos = 0;
+  };
+
+  struct ScanRange {
+    std::string start_key;
+    std::string end_key;
+  };
+
+  [[nodiscard]] Result<SourceResult> GetDataPointLookup(DataChunk* chunk);
+  [[nodiscard]] Result<SourceResult> GetDataRangeScan(DataChunk* chunk);
+  [[nodiscard]] Status InitRangeScans();
+  [[nodiscard]] Status AdvanceToNextValidRange();
+
+  std::shared_ptr<const TableCatalogEntry> table_;
+  IndexScanSpec spec_;
+  std::vector<uint32_t> projected_col_indices_;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<TypeId> pk_types_;
+  std::vector<TypeId> idx_types_;
+  std::vector<bool> idx_is_desc_;
+  std::vector<CoveringSlot> covering_slots_;
+  const Transaction* txn_ = nullptr;
+
+  std::vector<ScanRange> scan_ranges_;
+  size_t range_cursor_ = 0;
+  std::unique_ptr<TxnIterator> iter_;
+  bool initialized_ = false;
+  bool point_finished_ = false;
+  bool covering_slots_valid_ = true;
+};
+
+// Halloween-safe two-phase MVCC update sink:
+//   1. `Consume()` evaluates `SET` expressions against each pre-statement
+//      full-width row chunk, checks `NOT NULL` (`23502`), and buffers
+//      `(old_row, new_row)` pairs without mutating `txn_`.
+//   2. `Finalize()` validates intra-statement and snapshot PK / unique-index
+//      constraints (`23505`) while allowing vacated keys from the same statement
+//      (e.g., `UPDATE items SET id = id + 1`), then deletes vacated keys before
+//      inserting updated table and index entries.
+class PhysicalUpdate final : public PhysicalSink {
+ public:
+  PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
+                 std::vector<BoundUpdateAssignment> assignments,
+                 Transaction* txn);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+  [[nodiscard]] uint64_t rows_updated() const noexcept {
+    return rows_updated_;
+  }
+
+ private:
+  struct PendingUpdateRow {
+    std::vector<Value> old_row;
+    std::vector<Value> new_row;
+  };
+
+  std::shared_ptr<const TableCatalogEntry> table_;
+  std::vector<BoundUpdateAssignment> assignments_;
+  Transaction* txn_ = nullptr;
+  std::vector<PendingUpdateRow> pending_updates_;
+  uint64_t rows_updated_ = 0;
+};
+
+// MVCC delete sink buffering `BufferDelete` tombstones for the base table PK
+// and every secondary/unique index key of each incoming full-width row.
+class PhysicalDelete final : public PhysicalSink {
+ public:
+  PhysicalDelete(std::shared_ptr<const TableCatalogEntry> table,
+                 Transaction* txn);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+  [[nodiscard]] uint64_t rows_deleted() const noexcept {
+    return rows_deleted_;
+  }
+
+ private:
+  std::shared_ptr<const TableCatalogEntry> table_;
+  Transaction* txn_ = nullptr;
+  uint64_t rows_deleted_ = 0;
 };
 
 }  // namespace rocksql

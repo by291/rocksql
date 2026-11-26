@@ -114,11 +114,8 @@ Result<QueryResult> Session::ExecuteStatement(const ast::Statement& stmt) {
     return logical_res.status();
   }
 
-  // Task 5 temporary guard: disable index selection in Session execution until
-  // Task 6 lands `PhysicalIndexScan` in `PipelineBuilder::Build`, then remove
-  // this parameter so queries use index paths automatically.
-  std::unique_ptr<LogicalPlanNode> optimized = Planner::OptimizeLogicalPlan(
-      std::move(logical_res).value(), /*enable_index_selection=*/false);
+  std::unique_ptr<LogicalPlanNode> optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical_res).value());
 
   auto physical_res = Planner::CreatePhysicalPlan(*optimized);
   if (!physical_res.ok()) {
@@ -161,6 +158,22 @@ Result<QueryResult> Session::ExecuteStatement(const ast::Statement& stmt) {
         static_cast<const PhysicalInsert*>(pipeline->sink());
     const uint64_t affected = insert_sink->rows_inserted();
     result.command_tag = "INSERT 0 " + std::to_string(affected);
+    result.rows_affected = affected;
+    return result;
+  }
+  if (physical_plan.kind == PhysicalPlanKind::UPDATE) {
+    const auto* update_sink =
+        static_cast<const PhysicalUpdate*>(pipeline->sink());
+    const uint64_t affected = update_sink->rows_updated();
+    result.command_tag = "UPDATE " + std::to_string(affected);
+    result.rows_affected = affected;
+    return result;
+  }
+  if (physical_plan.kind == PhysicalPlanKind::DELETE) {
+    const auto* delete_sink =
+        static_cast<const PhysicalDelete*>(pipeline->sink());
+    const uint64_t affected = delete_sink->rows_deleted();
+    result.command_tag = "DELETE " + std::to_string(affected);
     result.rows_affected = affected;
     return result;
   }

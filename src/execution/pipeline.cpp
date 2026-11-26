@@ -98,10 +98,12 @@ Status BuildUpstreamChain(
       return Status::Ok();
     }
 
-    case PhysicalPlanKind::INDEX_SCAN:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "PipelineBuilder: PhysicalIndexScan not yet implemented");
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
+      *out_source = std::make_unique<PhysicalIndexScan>(
+          scan.table, scan.spec, scan.projected_col_indices, txn);
+      return Status::Ok();
+    }
 
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
@@ -273,15 +275,47 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
       break;
     }
 
-    case PhysicalPlanKind::UPDATE:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "PipelineBuilder: PhysicalUpdate not yet implemented");
+    case PhysicalPlanKind::UPDATE: {
+      const auto& upd = static_cast<const PhysicalUpdateNode&>(plan);
+      if (upd.children.size() != 1 || upd.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalUpdateNode expected 1 child");
+      }
 
-    case PhysicalPlanKind::DELETE:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "PipelineBuilder: PhysicalDelete not yet implemented");
+      if (Status st = BuildUpstreamChain(*upd.children[0], txn, &source,
+                                         &operators);
+          !st.ok()) {
+        return st;
+      }
+
+      std::vector<BoundUpdateAssignment> assigns;
+      assigns.reserve(upd.assignments.size());
+      for (const BoundUpdateAssignment& a : upd.assignments) {
+        assigns.push_back(BoundUpdateAssignment{
+            a.col_idx, a.value ? a.value->Clone() : nullptr});
+      }
+      sink = std::make_unique<PhysicalUpdate>(
+          upd.table, std::move(assigns), txn);
+      break;
+    }
+
+    case PhysicalPlanKind::DELETE: {
+      const auto& del = static_cast<const PhysicalDeleteNode&>(plan);
+      if (del.children.size() != 1 || del.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalDeleteNode expected 1 child");
+      }
+
+      if (Status st = BuildUpstreamChain(*del.children[0], txn, &source,
+                                         &operators);
+          !st.ok()) {
+        return st;
+      }
+      sink = std::make_unique<PhysicalDelete>(del.table, txn);
+      break;
+    }
 
     case PhysicalPlanKind::SEQ_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:

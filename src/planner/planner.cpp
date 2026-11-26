@@ -1373,7 +1373,7 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
 }
 
 std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
-    std::unique_ptr<LogicalPlanNode> plan, bool enable_index_selection) {
+    std::unique_ptr<LogicalPlanNode> plan) {
   if (plan == nullptr) {
     return nullptr;
   }
@@ -1384,9 +1384,7 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 
   // 2. Select index access paths while `LogicalGet` still exposes full table
   //    column indices (`col_idx` -> `TableCatalogEntry::columns` is direct).
-  if (enable_index_selection) {
-    plan = SelectIndexesInPlan(std::move(plan));
-  }
+  plan = SelectIndexesInPlan(std::move(plan));
 
   // 3. Prune unused scan columns under `LogicalProjection` (while keeping full
   //    rows under `LogicalUpdate`/`LogicalDelete`) and compute `is_covering`.

@@ -425,26 +425,24 @@ TEST(M2PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain
     EXPECT_NE(e_val.find("Values (rows=1)"), std::string::npos) << e_val;
   }
 
-  // PipelineBuilder placeholder 0A000 pending Task 6 and idempotent optimization
+  // PipelineBuilder builds IndexScan, Update, and Delete pipelines cleanly,
+  // and OptimizeLogicalPlan remains idempotent on IndexScan + residual Filter.
   {
     auto txn = env.txn_mgr->Begin();
     auto p_idx = env.PlanSql("SELECT bio FROM users WHERE id = 42");
     auto pipe_idx =
         PipelineBuilder::Build(*p_idx, txn.get(), env.catalog.get());
-    EXPECT_FALSE(pipe_idx.ok());
-    EXPECT_EQ(pipe_idx.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    EXPECT_TRUE(pipe_idx.ok()) << pipe_idx.status().message();
 
     auto p_upd = env.PlanSql("UPDATE users SET bio = 'x' WHERE id = 42");
     auto pipe_upd =
         PipelineBuilder::Build(*p_upd, txn.get(), env.catalog.get());
-    EXPECT_FALSE(pipe_upd.ok());
-    EXPECT_EQ(pipe_upd.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    EXPECT_TRUE(pipe_upd.ok()) << pipe_upd.status().message();
 
     auto p_del = env.PlanSql("DELETE FROM users WHERE id = 42");
     auto pipe_del =
         PipelineBuilder::Build(*p_del, txn.get(), env.catalog.get());
-    EXPECT_FALSE(pipe_del.ok());
-    EXPECT_EQ(pipe_del.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    EXPECT_TRUE(pipe_del.ok()) << pipe_del.status().message();
     env.txn_mgr->Abort(txn.get());
 
     // Idempotent OptimizeLogicalPlan on a plan with IndexScan + residual Filter

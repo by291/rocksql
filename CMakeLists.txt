@@ -35,6 +35,9 @@ add_library(rocksql_core STATIC
   src/execution/operators/projection.cpp
   src/execution/operators/values.cpp
   src/execution/operators/insert.cpp
+  src/execution/operators/index_scan.cpp
+  src/execution/operators/update.cpp
+  src/execution/operators/delete.cpp
   src/server/database.cpp
   src/server/session.cpp
   src/server/pg_wire.cpp
@@ -122,6 +125,11 @@ if(BUILD_TESTING)
   target_link_libraries(embedded_m1_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(embedded_m1_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME embedded_m1_test COMMAND embedded_m1_test)
+
+  add_executable(m2_dml_index_test tests/integration/m2_dml_index_test.cpp)
+  target_link_libraries(m2_dml_index_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m2_dml_index_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m2_dml_index_test COMMAND m2_dml_index_test)
 
   add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
   target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)

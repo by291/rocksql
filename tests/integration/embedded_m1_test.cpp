@@ -64,13 +64,24 @@ TEST(EmbeddedM1Test, MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence) 
       ASSERT_TRUE(sess->Execute(sql).ok());
     }
 
-    // Review Focus #4: Filter eliminates 100% of middle chunk [1024..2047] but must still scan [2048..2499]
+    // Review Focus #4: PK-accelerated IndexScan + residual filter (`k >= 2498 AND grp = 1`),
+    // plus unindexed SeqScan (`grp = 1`) eliminating 100% of middle chunk [1024..2047]
+    // while still scanning [2048..2499] across 3 batches (`1024 + 452 = 1476` rows).
     auto res = sess->Execute("SELECT k, label FROM nums WHERE grp = 1 AND k >= 2498");
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().size(), 1u);
     ASSERT_EQ(res.value()[0].rows.size(), 2u);
     EXPECT_EQ(res.value()[0].rows[0][0].GetInt4(), 2498);
     EXPECT_EQ(res.value()[0].rows[1][0].GetInt4(), 2499);
+
+    auto seq_res = sess->Execute("SELECT k FROM nums WHERE grp = 1");
+    ASSERT_TRUE(seq_res.ok()) << seq_res.status().message();
+    ASSERT_EQ(seq_res.value().size(), 1u);
+    ASSERT_EQ(seq_res.value()[0].rows.size(), 1476u);
+    EXPECT_EQ(seq_res.value()[0].rows.front()[0].GetInt4(), 0);
+    EXPECT_EQ(seq_res.value()[0].rows[1023][0].GetInt4(), 1023);
+    EXPECT_EQ(seq_res.value()[0].rows[1024][0].GetInt4(), 2048);
+    EXPECT_EQ(seq_res.value()[0].rows.back()[0].GetInt4(), 2499);
 
     // Constraint checks: NOT NULL -> 23502, Duplicate PK -> 23505
     auto nn = sess->Execute("INSERT INTO nums VALUES (9999, NULL, 'x')");

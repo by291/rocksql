@@ -8,8 +8,9 @@
 // `PhysicalOperator`s, and one terminal `PhysicalSink`, pumping `DataChunk`
 // batches (`<= 1024` rows) from source to sink.
 //
-// `PipelineBuilder` lowers an M1 `PhysicalPlanNode` tree (`INSERT` or `SELECT`)
-// into an executable `Pipeline` bound to the active `Transaction` and `Catalog`.
+// `PipelineBuilder` lowers an M1/M2 `PhysicalPlanNode` tree (`SELECT`,
+// `INSERT`, `UPDATE`, or `DELETE`) into an executable `Pipeline` bound to the
+// active `Transaction` and `Catalog`.
 // =============================================================================
 
 #include <memory>
@@ -49,13 +50,15 @@ class Pipeline {
   std::unique_ptr<PhysicalSink> sink_;
 };
 
-// Translates an M1 `PhysicalPlanNode` tree into an executable `Pipeline`.
+// Translates an M1/M2 `PhysicalPlanNode` tree into an executable `Pipeline`.
 class PipelineBuilder {
  public:
   // Builds a `Pipeline` for `plan`:
   //   - `PhysicalPlanKind::INSERT`: ends in `PhysicalInsert` sink.
-  //   - `SELECT` plans (`PROJECTION`, `FILTER`, `SEQ_SCAN`, `VALUES`): ends in
-  //     `QueryResultSink`.
+  //   - `PhysicalPlanKind::UPDATE`: ends in `PhysicalUpdate` sink.
+  //   - `PhysicalPlanKind::DELETE`: ends in `PhysicalDelete` sink.
+  //   - `SELECT` plans (`PROJECTION`, `FILTER`, `SEQ_SCAN`, `INDEX_SCAN`,
+  //     `VALUES`): ends in `QueryResultSink`.
   [[nodiscard]] static Result<std::unique_ptr<Pipeline>> Build(
       const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog);
 };

@@ -1,5 +1,5 @@
 // =============================================================================
-// execution/operators/insert.cpp — Constraint-Validating MVCC Insert Sink
+// execution/operators/insert.cpp — Constraint & Index-Aware MVCC Insert Sink
 // =============================================================================
 
 #include "execution/operator.hpp"
@@ -40,6 +40,14 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
 
   std::vector<Value> full_row_values;
   std::vector<Value> pk_values;
+  std::vector<Value> idx_values;
+  std::vector<bool> idx_is_desc;
+
+  struct StagedIndexPut {
+    std::string key;
+    std::string value;
+  };
+  std::vector<StagedIndexPut> staged_index_puts;
 
   for (size_t r = 0; r < chunk.size(); ++r) {
     full_row_values.clear();
@@ -107,13 +115,78 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
               table_->table_name + "_pkey\"");
     }
 
-    // 4. Encode the live row payload and buffer into `stmt_write_set_`. On any
-    // error later in the batch, `Session` calls `RollbackStatement()` + `Abort()`
-    // so zero partial rows commit.
+    // 4. Encode and validate every secondary and unique index entry for this
+    // row BEFORE buffering anything into `stmt_write_set_` for the current row.
+    // Unique indexes containing any NULL column receive a `0x00` discriminator
+    // with appended PK so multiple NULL rows remain distinct per PostgreSQL,
+    // while all-non-NULL unique keys (`0x01`) omit PK and enforce `23505`
+    // against both `stmt_write_set_` and `txn_->Get()`.
+    staged_index_puts.clear();
+    staged_index_puts.reserve(table_->indexes.size());
+
+    for (const IndexCatalogEntry& idx : table_->indexes) {
+      idx_values.clear();
+      idx_is_desc.clear();
+      idx_values.reserve(idx.key_columns.size());
+      idx_is_desc.reserve(idx.key_columns.size());
+
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        idx_values.push_back(full_row_values[kc.col_idx]);
+        idx_is_desc.push_back(kc.is_desc);
+      }
+
+      if (idx.is_unique) {
+        bool has_null = false;
+        std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
+            table_->table_id, idx.index_id, idx_values, idx_is_desc, pk_values,
+            &has_null);
+
+        if (!has_null) {
+          if (txn_->HasPendingStatementWrite(idx_key)) {
+            return Status::Error(
+                SqlState::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"" +
+                    idx.index_name + "\"");
+          }
+
+          auto existing_idx = txn_->Get(idx_key);
+          if (!existing_idx.ok()) {
+            return existing_idx.status();
+          }
+          if (existing_idx.value().has_value()) {
+            return Status::Error(
+                SqlState::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"" +
+                    idx.index_name + "\"");
+          }
+        }
+
+        std::string idx_val = KeyCodec::EncodeIndexValue(
+            /*is_unique_non_null=*/!has_null, pk_values);
+        staged_index_puts.push_back(
+            StagedIndexPut{std::move(idx_key), std::move(idx_val)});
+      } else {
+        std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
+            table_->table_id, idx.index_id, idx_values, idx_is_desc, pk_values);
+        std::string idx_val =
+            KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_values);
+        staged_index_puts.push_back(
+            StagedIndexPut{std::move(idx_key), std::move(idx_val)});
+      }
+    }
+
+    // 5. Encode the live row payload and buffer PK + all index entries into
+    // `stmt_write_set_` with `WriteIntent::INSERT` so commit-time conflict
+    // detection enforces concurrent `23505` on both PK and unique indexes.
     std::string encoded_row =
         RowCodec::EncodeLiveRow(table_->schema_version, full_row_values);
     txn_->BufferPut(std::move(pk_key), std::move(encoded_row),
                     WriteIntent::INSERT);
+    for (StagedIndexPut& idx_put : staged_index_puts) {
+      txn_->BufferPut(std::move(idx_put.key), std::move(idx_put.value),
+                      WriteIntent::INSERT);
+    }
+
     ++rows_inserted_;
   }
 

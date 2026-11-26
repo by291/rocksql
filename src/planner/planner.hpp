@@ -27,19 +27,15 @@ class Planner {
   // tree:
   //   1. Safe constant folding over constant expression subtrees (preserving
   //      overflows, division by zero, and invalid casts for runtime reporting).
-  //   2. Index Selection RBO (when `enable_index_selection` is true): matches
-  //      non-NULL constant equality/range predicates on leading PK/secondary
-  //      index key columns, selects the best access path, replaces `LogicalGet`
-  //      with `LogicalIndexScan`, and removes fully enforced `LogicalFilter`s.
+  //   2. Index Selection RBO: matches non-NULL constant equality/range
+  //      predicates on leading PK/secondary index key columns, selects the best
+  //      access path, replaces `LogicalGet` with `LogicalIndexScan`, and
+  //      removes fully enforced `LogicalFilter`s.
   //   3. Top-down column pruning into `LogicalGet` / `LogicalIndexScan` under
   //      `LogicalProjection` (preserving full table rows under `UPDATE` and
   //      `DELETE`), followed by exact `spec.is_covering` computation.
-  //
-  // Note: `enable_index_selection` is temporarily provided for `Session` during
-  // Task 5 until Task 6 implements `PhysicalIndexScan` in `PipelineBuilder`.
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
-      std::unique_ptr<LogicalPlanNode> plan,
-      bool enable_index_selection = true);
+      std::unique_ptr<LogicalPlanNode> plan);
 
   // Lowers an optimized `LogicalPlanNode` tree 1:1 into `PhysicalPlanNode`.
   [[nodiscard]] static Result<std::unique_ptr<PhysicalPlanNode>>
