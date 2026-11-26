@@ -35,6 +35,8 @@ add_library(rocksql_core STATIC
   src/execution/operators/insert.cpp
   src/server/database.cpp
   src/server/session.cpp
+  src/server/pg_wire.cpp
+  src/server/pg_server.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -48,6 +50,10 @@ target_link_libraries(rocksql_core PUBLIC
   nlohmann_json::nlohmann_json
   spdlog::spdlog
 )
+
+add_executable(rocksql-server src/main.cpp)
+target_link_libraries(rocksql-server PRIVATE rocksql_core)
+target_compile_options(rocksql-server PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BUILD_TESTING)
   add_executable(common_test tests/unit/common_test.cpp)
@@ -89,4 +95,14 @@ if(BUILD_TESTING)
   target_link_libraries(embedded_m1_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(embedded_m1_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME embedded_m1_test COMMAND embedded_m1_test)
+
+  add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
+  target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(pg_wire_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME pg_wire_test COMMAND pg_wire_test)
+
+  add_executable(psql_e2e_test tests/integration/psql_e2e_test.cpp)
+  target_link_libraries(psql_e2e_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(psql_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME psql_e2e_test COMMAND psql_e2e_test)
 endif()

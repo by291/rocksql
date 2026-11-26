@@ -1,0 +1,491 @@
+// =============================================================================
+// tests/unit/pg_wire_test.cpp — PostgreSQL v3 Wire Protocol Codec Unit Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "server/pg_wire.hpp"
+
+using namespace rocksql;
+
+namespace {
+
+struct SocketPairGuard {
+  int fds[2]{-1, -1};
+
+  SocketPairGuard() {
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  }
+
+  ~SocketPairGuard() {
+    if (fds[0] >= 0) ::close(fds[0]);
+    if (fds[1] >= 0) ::close(fds[1]);
+  }
+
+  void CloseClient() {
+    if (fds[0] >= 0) {
+      ::close(fds[0]);
+      fds[0] = -1;
+    }
+  }
+};
+
+void WriteRaw(int fd, const void* data, size_t len) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::write(fd, p + off, len - off);
+    ASSERT_GT(n, 0);
+    off += static_cast<size_t>(n);
+  }
+}
+
+void ReadRaw(int fd, void* data, size_t len) {
+  auto* p = static_cast<uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::read(fd, p + off, len - off);
+    ASSERT_GT(n, 0);
+    off += static_cast<size_t>(n);
+  }
+}
+
+struct BackendPacket {
+  char type = 0;
+  std::vector<uint8_t> body;
+};
+
+BackendPacket ReadBackendPacket(int fd) {
+  BackendPacket pkt;
+  ReadRaw(fd, &pkt.type, 1);
+  uint32_t net_len = 0;
+  ReadRaw(fd, &net_len, 4);
+  uint32_t total_len = ntohl(net_len);
+  EXPECT_GE(total_len, 4u);
+  if (total_len > 4u) {
+    pkt.body.resize(total_len - 4u);
+    ReadRaw(fd, pkt.body.data(), pkt.body.size());
+  }
+  return pkt;
+}
+
+uint32_t ReadBeU32(const uint8_t* p) {
+  uint32_t v = 0;
+  std::memcpy(&v, p, 4);
+  return ntohl(v);
+}
+
+int32_t ReadBeI32(const uint8_t* p) {
+  return static_cast<int32_t>(ReadBeU32(p));
+}
+
+int16_t ReadBeI16(const uint8_t* p) {
+  uint16_t v = 0;
+  std::memcpy(&v, p, 2);
+  return static_cast<int16_t>(ntohs(v));
+}
+
+std::string ReadCString(const std::vector<uint8_t>& buf, size_t* pos) {
+  const size_t start = *pos;
+  while (*pos < buf.size() && buf[*pos] != 0) {
+    ++(*pos);
+  }
+  EXPECT_LT(*pos, buf.size());
+  std::string out(reinterpret_cast<const char*>(buf.data() + start),
+                  *pos - start);
+  if (*pos < buf.size()) {
+    ++(*pos);  // consume NUL terminator
+  }
+  return out;
+}
+
+void SendFrontendPacket(int fd, char type, std::string_view body) {
+  uint32_t net_len = htonl(static_cast<uint32_t>(4 + body.size()));
+  WriteRaw(fd, &type, 1);
+  WriteRaw(fd, &net_len, 4);
+  if (!body.empty()) {
+    WriteRaw(fd, body.data(), body.size());
+  }
+}
+
+void SendStartupPacket(int fd, uint32_t proto, std::string_view raw_kv_payload) {
+  uint32_t total = htonl(static_cast<uint32_t>(8 + raw_kv_payload.size()));
+  uint32_t net_proto = htonl(proto);
+  WriteRaw(fd, &total, 4);
+  WriteRaw(fd, &net_proto, 4);
+  if (!raw_kv_payload.empty()) {
+    WriteRaw(fd, raw_kv_payload.data(), raw_kv_payload.size());
+  }
+}
+
+}  // namespace
+
+TEST(PgWireTest, SslRequestRejectedCleanlyAndStartupAccepted) {
+  SocketPairGuard sp;
+
+  // Client sends SSLRequest (len=8, code=80877103), then StartupMessage (v3.0, user=test)
+  uint8_t ssl_req[8] = {0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f};
+  WriteRaw(sp.fds[0], ssl_req, sizeof(ssl_req));
+
+  // StartupMessage: proto=196608, "user\0test\0\0"
+  const char payload[] = "user\0test\0";
+  uint32_t total = htonl(8 + sizeof(payload));
+  uint32_t proto = htonl(196608);
+  WriteRaw(sp.fds[0], &total, 4);
+  WriteRaw(sp.fds[0], &proto, 4);
+  WriteRaw(sp.fds[0], payload, sizeof(payload));
+
+  auto startup = PgWire::ReadStartup(sp.fds[1]);
+  ASSERT_TRUE(startup.ok()) << startup.status().message();
+  EXPECT_EQ(startup.value().protocol_version, 196608u);
+  EXPECT_EQ(startup.value().user, "test");
+
+  char ssl_reply = 0;
+  ReadRaw(sp.fds[0], &ssl_reply, 1);
+  EXPECT_EQ(ssl_reply, 'N');
+}
+
+TEST(PgWireTest, GssEncAndExtraStartupParametersHandledCleanly) {
+  SocketPairGuard sp;
+
+  // Client probes GSSENCRequest (80877104), then SSLRequest (80877103), then StartupMessage.
+  uint8_t gss_req[8] = {0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30};
+  uint8_t ssl_req[8] = {0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f};
+  WriteRaw(sp.fds[0], gss_req, sizeof(gss_req));
+  WriteRaw(sp.fds[0], ssl_req, sizeof(ssl_req));
+
+  const char kv[] =
+      "user\0alice\0"
+      "database\0rocksql\0"
+      "application_name\0psql\0"
+      "client_encoding\0UTF8\0";
+  SendStartupPacket(sp.fds[0], 196608, std::string_view(kv, sizeof(kv)));
+
+  auto startup = PgWire::ReadStartup(sp.fds[1]);
+  ASSERT_TRUE(startup.ok()) << startup.status().message();
+  EXPECT_EQ(startup.value().user, "alice");
+  EXPECT_EQ(startup.value().database, "rocksql");
+
+  char replies[2]{};
+  ReadRaw(sp.fds[0], replies, 2);
+  EXPECT_EQ(replies[0], 'N');
+  EXPECT_EQ(replies[1], 'N');
+}
+
+TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
+  // Oversized startup length (> 64 KiB cap) must fail without OOM.
+  {
+    SocketPairGuard sp;
+    uint32_t huge_len = htonl(1024u * 1024u);
+    uint32_t proto = htonl(196608);
+    WriteRaw(sp.fds[0], &huge_len, 4);
+    WriteRaw(sp.fds[0], &proto, 4);
+
+    auto res = PgWire::ReadStartup(sp.fds[1]);
+    EXPECT_FALSE(res.ok());
+  }
+
+  // Length < 8 is invalid.
+  {
+    SocketPairGuard sp;
+    uint32_t tiny_len = htonl(4);
+    uint32_t proto = htonl(196608);
+    WriteRaw(sp.fds[0], &tiny_len, 4);
+    WriteRaw(sp.fds[0], &proto, 4);
+
+    auto res = PgWire::ReadStartup(sp.fds[1]);
+    EXPECT_FALSE(res.ok());
+  }
+
+  // Unsupported protocol version (2.0) returns FEATURE_NOT_SUPPORTED.
+  {
+    SocketPairGuard sp;
+    const char kv[] = "user\0bob\0";
+    SendStartupPacket(sp.fds[0], 2u << 16, std::string_view(kv, sizeof(kv)));
+
+    auto res = PgWire::ReadStartup(sp.fds[1]);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+  }
+
+  // Missing NUL terminator inside startup key/value payload fails cleanly.
+  {
+    SocketPairGuard sp;
+    SendStartupPacket(sp.fds[0], 196608, "unterminated");
+
+    auto res = PgWire::ReadStartup(sp.fds[1]);
+    EXPECT_FALSE(res.ok());
+  }
+}
+
+TEST(PgWireTest, SendStartupOkEmitsAuthParametersBackendKeyAndReady) {
+  SocketPairGuard sp;
+
+  ASSERT_TRUE(PgWire::SendStartupOk(sp.fds[1], 4242).ok());
+
+  // 1. AuthenticationOk ('R', len=8, auth_type=0)
+  BackendPacket auth = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(auth.type, 'R');
+  ASSERT_EQ(auth.body.size(), 4u);
+  EXPECT_EQ(ReadBeU32(auth.body.data()), 0u);
+
+  // 2. ParameterStatus ('S') messages
+  std::unordered_map<std::string, std::string> params;
+  for (int i = 0; i < 6; ++i) {
+    BackendPacket p = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(p.type, 'S');
+    size_t pos = 0;
+    std::string key = ReadCString(p.body, &pos);
+    std::string val = ReadCString(p.body, &pos);
+    EXPECT_EQ(pos, p.body.size());
+    params[key] = val;
+  }
+  EXPECT_EQ(params["server_version"], "16.0 (RockSQL)");
+  EXPECT_EQ(params["client_encoding"], "UTF8");
+  EXPECT_EQ(params["server_encoding"], "UTF8");
+  EXPECT_EQ(params["DateStyle"], "ISO, MDY");
+  EXPECT_EQ(params["TimeZone"], "UTC");
+  EXPECT_EQ(params["standard_conforming_strings"], "on");
+
+  // 3. BackendKeyData ('K', len=12, pid=4242, secret_key)
+  BackendPacket key_data = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(key_data.type, 'K');
+  ASSERT_EQ(key_data.body.size(), 8u);
+  EXPECT_EQ(ReadBeU32(key_data.body.data()), 4242u);
+
+  // 4. ReadyForQuery ('Z', len=5, 'I')
+  BackendPacket rfq = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(rfq.type, 'Z');
+  ASSERT_EQ(rfq.body.size(), 1u);
+  EXPECT_EQ(static_cast<char>(rfq.body[0]), 'I');
+}
+
+TEST(PgWireTest, ReadMessageHandlesQueryUnsupportedTerminateEofAndPartial) {
+  SocketPairGuard sp;
+
+  // 1. SimpleQuery with trailing NUL
+  std::string q1("SELECT 1;\0", 10);
+  SendFrontendPacket(sp.fds[0], 'Q', q1);
+
+  // 2. Unsupported Extended Query Parse ('P') followed by another SimpleQuery ('Q')
+  //    Verify unsupported frame payload is drained without breaking subsequent framing.
+  std::string fake_parse("stmt\0SELECT 2;\0\0\0", 17);
+  SendFrontendPacket(sp.fds[0], 'P', fake_parse);
+  SendFrontendPacket(sp.fds[0], 'Q', std::string_view("SELECT 2;\0", 10));
+
+  // 3. Terminate ('X')
+  SendFrontendPacket(sp.fds[0], 'X', "");
+
+  auto m1 = PgWire::ReadMessage(sp.fds[1]);
+  ASSERT_TRUE(m1.ok());
+  EXPECT_EQ(m1.value().type, 'Q');
+  EXPECT_FALSE(m1.value().is_eof);
+  EXPECT_EQ(m1.value().query, "SELECT 1;");
+
+  auto m2 = PgWire::ReadMessage(sp.fds[1]);
+  ASSERT_TRUE(m2.ok());
+  EXPECT_EQ(m2.value().type, 'P');
+
+  auto m3 = PgWire::ReadMessage(sp.fds[1]);
+  ASSERT_TRUE(m3.ok());
+  EXPECT_EQ(m3.value().type, 'Q');
+  EXPECT_EQ(m3.value().query, "SELECT 2;");
+
+  auto m4 = PgWire::ReadMessage(sp.fds[1]);
+  ASSERT_TRUE(m4.ok());
+  EXPECT_EQ(m4.value().type, 'X');
+
+  // 4. Clean EOF at message boundary
+  sp.CloseClient();
+  auto m5 = PgWire::ReadMessage(sp.fds[1]);
+  ASSERT_TRUE(m5.ok());
+  EXPECT_TRUE(m5.value().is_eof);
+}
+
+TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
+  // Huge message length (> cap) rejected without OOM.
+  {
+    SocketPairGuard sp;
+    char type = 'Q';
+    uint32_t huge = htonl(512u * 1024u * 1024u);
+    WriteRaw(sp.fds[0], &type, 1);
+    WriteRaw(sp.fds[0], &huge, 4);
+
+    auto res = PgWire::ReadMessage(sp.fds[1]);
+    EXPECT_FALSE(res.ok());
+  }
+
+  // Partial TCP read arrives in byte-by-byte trickle -> reassembled intact.
+  {
+    SocketPairGuard sp;
+    const std::string sql = "SELECT 123;";
+    const uint32_t net_len = htonl(static_cast<uint32_t>(4 + sql.size() + 1));
+    std::vector<uint8_t> frame;
+    frame.push_back('Q');
+    const auto* len_bytes = reinterpret_cast<const uint8_t*>(&net_len);
+    frame.insert(frame.end(), len_bytes, len_bytes + 4);
+    frame.insert(frame.end(), sql.begin(), sql.end());
+    frame.push_back('\0');
+
+    std::thread writer([&]() {
+      for (uint8_t b : frame) {
+        WriteRaw(sp.fds[0], &b, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+
+    auto res = PgWire::ReadMessage(sp.fds[1]);
+    writer.join();
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value().type, 'Q');
+    EXPECT_EQ(res.value().query, "SELECT 123;");
+  }
+}
+
+TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
+  SocketPairGuard sp;
+
+  QueryResult select_res;
+  select_res.command_tag = "SELECT 2";
+  select_res.columns = {
+      ColumnSchema{"flag", LogicalType{TypeId::BOOLEAN}},
+      ColumnSchema{"i4", LogicalType{TypeId::INT4}},
+      ColumnSchema{"i8", LogicalType{TypeId::INT8}},
+      ColumnSchema{"f8", LogicalType{TypeId::FLOAT8}},
+      ColumnSchema{"txt", LogicalType{TypeId::TEXT}},
+  };
+  select_res.rows = {
+      {Value::MakeBool(true), Value::MakeInt4(42), Value::MakeInt8(9000000000LL),
+       Value::MakeFloat8(1.5), Value::MakeText("alice")},
+      {Value::Null(TypeId::BOOLEAN), Value::Null(TypeId::INT4),
+       Value::Null(TypeId::INT8), Value::Null(TypeId::FLOAT8),
+       Value::Null(TypeId::TEXT)},
+  };
+
+  ASSERT_TRUE(PgWire::SendQueryResult(sp.fds[1], select_res).ok());
+
+  // 1. RowDescription ('T')
+  BackendPacket rd = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(rd.type, 'T');
+  size_t pos = 0;
+  ASSERT_GE(rd.body.size(), 2u);
+  EXPECT_EQ(ReadBeI16(rd.body.data()), 5);
+  pos += 2;
+
+  const uint32_t expected_oids[5] = {16u, 23u, 20u, 701u, 25u};
+  const int16_t expected_sizes[5] = {1, 4, 8, 8, -1};
+  const char* expected_names[5] = {"flag", "i4", "i8", "f8", "txt"};
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(ReadCString(rd.body, &pos), expected_names[i]);
+    ASSERT_LE(pos + 18, rd.body.size());
+    EXPECT_EQ(ReadBeI32(rd.body.data() + pos), 0);  // table_oid
+    pos += 4;
+    EXPECT_EQ(ReadBeI16(rd.body.data() + pos), 0);  // col_attr
+    pos += 2;
+    EXPECT_EQ(ReadBeU32(rd.body.data() + pos), expected_oids[i]);
+    pos += 4;
+    EXPECT_EQ(ReadBeI16(rd.body.data() + pos), expected_sizes[i]);
+    pos += 2;
+    EXPECT_EQ(ReadBeI32(rd.body.data() + pos), -1);  // type_mod
+    pos += 4;
+    EXPECT_EQ(ReadBeI16(rd.body.data() + pos), 0);   // format_code (text)
+    pos += 2;
+  }
+  EXPECT_EQ(pos, rd.body.size());
+
+  // 2. DataRow 0 (non-NULL values)
+  BackendPacket r0 = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(r0.type, 'D');
+  pos = 0;
+  EXPECT_EQ(ReadBeI16(r0.body.data()), 5);
+  pos += 2;
+  const std::vector<std::string> expected_vals = {"t", "42", "9000000000", "1.5", "alice"};
+  for (const auto& ev : expected_vals) {
+    int32_t vlen = ReadBeI32(r0.body.data() + pos);
+    pos += 4;
+    ASSERT_EQ(vlen, static_cast<int32_t>(ev.size()));
+    std::string actual(reinterpret_cast<const char*>(r0.body.data() + pos),
+                       static_cast<size_t>(vlen));
+    EXPECT_EQ(actual, ev);
+    pos += static_cast<size_t>(vlen);
+  }
+  EXPECT_EQ(pos, r0.body.size());
+
+  // 3. DataRow 1 (all NULLs encoded as int32 -1)
+  BackendPacket r1 = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(r1.type, 'D');
+  pos = 0;
+  EXPECT_EQ(ReadBeI16(r1.body.data()), 5);
+  pos += 2;
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(ReadBeI32(r1.body.data() + pos), -1);
+    pos += 4;
+  }
+  EXPECT_EQ(pos, r1.body.size());
+
+  // 4. CommandComplete ('C')
+  BackendPacket cc = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(cc.type, 'C');
+  pos = 0;
+  EXPECT_EQ(ReadCString(cc.body, &pos), "SELECT 2");
+  EXPECT_EQ(pos, cc.body.size());
+
+  // DML QueryResult (empty columns) emits CommandComplete only.
+  QueryResult dml_res;
+  dml_res.command_tag = "INSERT 0 3";
+  dml_res.rows_affected = 3;
+  ASSERT_TRUE(PgWire::SendQueryResult(sp.fds[1], dml_res).ok());
+  BackendPacket dml_cc = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(dml_cc.type, 'C');
+  pos = 0;
+  EXPECT_EQ(ReadCString(dml_cc.body, &pos), "INSERT 0 3");
+}
+
+TEST(PgWireTest, SendEmptyQueryErrorAndReadyForQuery) {
+  SocketPairGuard sp;
+
+  ASSERT_TRUE(PgWire::SendEmptyQueryResponse(sp.fds[1]).ok());
+  BackendPacket empty_pkt = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(empty_pkt.type, 'I');
+  EXPECT_TRUE(empty_pkt.body.empty());
+
+  Status err = Status::Error(SqlState::UNDEFINED_TABLE,
+                             "relation \"missing\" does not exist");
+  ASSERT_TRUE(PgWire::SendErrorResponse(sp.fds[1], err).ok());
+  BackendPacket err_pkt = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(err_pkt.type, 'E');
+
+  std::unordered_map<char, std::string> fields;
+  size_t pos = 0;
+  while (pos < err_pkt.body.size()) {
+    char code = static_cast<char>(err_pkt.body[pos++]);
+    if (code == '\0') {
+      break;
+    }
+    fields[code] = ReadCString(err_pkt.body, &pos);
+  }
+  EXPECT_EQ(pos, err_pkt.body.size());
+  EXPECT_EQ(fields['S'], "ERROR");
+  EXPECT_EQ(fields['V'], "ERROR");
+  EXPECT_EQ(fields['C'], "42P01");
+  EXPECT_EQ(fields['M'], "relation \"missing\" does not exist");
+
+  ASSERT_TRUE(PgWire::SendReadyForQuery(sp.fds[1], 'I').ok());
+  BackendPacket rfq = ReadBackendPacket(sp.fds[0]);
+  EXPECT_EQ(rfq.type, 'Z');
+  ASSERT_EQ(rfq.body.size(), 1u);
+  EXPECT_EQ(static_cast<char>(rfq.body[0]), 'I');
+}
