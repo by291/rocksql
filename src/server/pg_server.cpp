@@ -15,6 +15,7 @@
 
 #include <cerrno>
 #include <csignal>
+#include <mutex>
 #include <system_error>
 #include <utility>
 
@@ -155,6 +156,23 @@ Result<int> BindListenSocket(const std::string& host, uint16_t port,
   return listen_fd;
 }
 
+// Formats a frontend message type byte safely for wire error responses.
+// Printable ASCII characters render as `'X'`, whereas control bytes (including
+// `'\0'`) are hex-escaped as `0xNN` so a NUL byte can never corrupt the
+// NUL-terminated fields inside an `ErrorResponse` ('E') frame.
+std::string FormatWireMessageType(char msg_type) {
+  const unsigned char byte = static_cast<unsigned char>(msg_type);
+  if (byte >= 0x20 && byte <= 0x7e) {
+    return std::string("'") + static_cast<char>(byte) + "'";
+  }
+
+  static constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string out = "0x";
+  out.push_back(kHexDigits[(byte >> 4) & 0x0f]);
+  out.push_back(kHexDigits[byte & 0x0f]);
+  return out;
+}
+
 }  // namespace
 
 PgServer::PgServer(Database* db, std::string host, uint16_t port)
@@ -173,7 +191,10 @@ Status PgServer::Start() {
   }
 
   // Ensure abrupt client disconnects during server writes never raise SIGPIPE.
-  std::signal(SIGPIPE, SIG_IGN);
+  // Guard with `std::call_once` so concurrent `PgServer::Start()` calls never
+  // race mutating process-global signal disposition.
+  static std::once_flag sigpipe_once;
+  std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
 
   int wakeup[2]{-1, -1};
   if (::pipe(wakeup) != 0) {
@@ -387,10 +408,11 @@ void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
     if (msg.type != 'Q') {
       const Status unsupported = Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
-          std::string("unsupported PostgreSQL frontend message type '") +
-              msg.type + "'");
+          "unsupported PostgreSQL frontend message type " +
+              FormatWireMessageType(msg.type));
       if (!PgWire::SendErrorResponse(client_fd, unsupported).ok() ||
-          !PgWire::SendReadyForQuery(client_fd, 'I').ok()) {
+          !PgWire::SendReadyForQuery(client_fd, session->TransactionStatusChar())
+               .ok()) {
         break;
       }
       continue;
@@ -399,17 +421,20 @@ void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
     auto exec_res = session->Execute(msg.query);
     if (!exec_res.ok()) {
       if (!PgWire::SendErrorResponse(client_fd, exec_res.status()).ok() ||
-          !PgWire::SendReadyForQuery(client_fd, 'I').ok()) {
+          !PgWire::SendReadyForQuery(client_fd, session->TransactionStatusChar())
+               .ok()) {
         break;
       }
-      // Keep the TCP session open after SQL errors so subsequent queries work.
+      // Keep the TCP session open after SQL errors so subsequent queries work
+      // (including `ROLLBACK` / `COMMIT` when `ReadyForQuery` is `'E'`).
       continue;
     }
 
     const std::vector<QueryResult>& results = exec_res.value();
     if (results.empty()) {
       if (!PgWire::SendEmptyQueryResponse(client_fd).ok() ||
-          !PgWire::SendReadyForQuery(client_fd, 'I').ok()) {
+          !PgWire::SendReadyForQuery(client_fd, session->TransactionStatusChar())
+               .ok()) {
         break;
       }
       continue;
@@ -422,7 +447,9 @@ void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
         break;
       }
     }
-    if (!write_ok || !PgWire::SendReadyForQuery(client_fd, 'I').ok()) {
+    if (!write_ok ||
+        !PgWire::SendReadyForQuery(client_fd, session->TransactionStatusChar())
+             .ok()) {
       break;
     }
   }

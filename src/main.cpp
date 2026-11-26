@@ -3,8 +3,9 @@
 // =============================================================================
 //
 // Parses CLI configuration (`--host`, `--port`, `--data-dir`, `--sync-wal`,
-// `--help`), opens the persistent RocksDB-backed `Database`, starts `PgServer`,
-// and awaits `SIGINT`/`SIGTERM` for clean transactional & storage shutdown.
+// `--gc-interval-ms`, `--help`), opens the persistent RocksDB-backed
+// `Database`, starts `PgServer`, and awaits `SIGINT`/`SIGTERM` for clean
+// transactional & storage shutdown.
 // =============================================================================
 
 #include <signal.h>
@@ -46,13 +47,16 @@ void InstallSignalHandlers() {
 }
 
 void PrintUsage(const char* prog_name) {
-  std::cout << "Usage: " << prog_name << " [options]\n"
-            << "Options:\n"
-            << "  --host <addr>        TCP bind address (default: 127.0.0.1)\n"
-            << "  --port <port>        TCP listen port  (default: 15432)\n"
-            << "  --data-dir <path>    RocksDB directory (default: ./rocksql_data)\n"
-            << "  --sync-wal <bool>    Sync WAL on commits: true|false (default: true)\n"
-            << "  -h, --help           Show this help message\n";
+  std::cout
+      << "Usage: " << prog_name << " [options]\n"
+      << "Options:\n"
+      << "  --host <addr>           TCP bind address (default: 127.0.0.1)\n"
+      << "  --port <port>           TCP listen port  (default: 15432)\n"
+      << "  --data-dir <path>       RocksDB directory (default: ./rocksql_data)\n"
+      << "  --sync-wal <bool>       Sync WAL on commits: true|false (default: true)\n"
+      << "  --gc-interval-ms <ms>   Background MVCC GC interval in ms; 0 disables "
+         "(default: 30000)\n"
+      << "  -h, --help              Show this help message\n";
 }
 
 bool ParsePort(std::string_view text, uint16_t* out_port) {
@@ -70,6 +74,25 @@ bool ParsePort(std::string_view text, uint16_t* out_port) {
     }
   }
   *out_port = static_cast<uint16_t>(value);
+  return true;
+}
+
+bool ParseUint64(std::string_view text, uint64_t* out_val) {
+  if (text.empty()) {
+    return false;
+  }
+  uint64_t value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    const uint64_t digit = static_cast<uint64_t>(c - '0');
+    if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
+      return false;
+    }
+    value = value * 10 + digit;
+  }
+  *out_val = value;
   return true;
 }
 
@@ -142,6 +165,17 @@ int main(int argc, char* argv[]) {
       continue;
     }
 
+    if (arg == "--gc-interval-ms") {
+      std::string_view val;
+      if (!require_value(arg, &val)) return 1;
+      if (!ParseUint64(val, &config.gc_interval_ms)) {
+        std::cerr << "Error: invalid --gc-interval-ms value '" << val
+                  << "' (expected non-negative integer)\n";
+        return 1;
+      }
+      continue;
+    }
+
     std::cerr << "Error: unknown argument '" << arg << "'\n";
     PrintUsage(argv[0]);
     return 1;
@@ -164,8 +198,10 @@ int main(int argc, char* argv[]) {
   }
 
   spdlog::info(
-      "rocksql-server listening on {}:{} (data_dir='{}', sync_wal={})",
-      config.host, server.bound_port(), config.data_dir, config.sync_wal);
+      "rocksql-server listening on {}:{} (data_dir='{}', sync_wal={}, "
+      "gc_interval_ms={})",
+      config.host, server.bound_port(), config.data_dir, config.sync_wal,
+      config.gc_interval_ms);
 
   while (!g_shutdown_requested) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

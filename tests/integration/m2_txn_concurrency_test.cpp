@@ -1,0 +1,388 @@
+// =============================================================================
+// tests/integration/m2_txn_concurrency_test.cpp — M2 Explicit Txns, GC & Concurrency
+// =============================================================================
+//
+// Pins Milestone 2 transaction & concurrency invariants:
+//   - Review Focus #3: MVCC GC (`VACUUM`) respects pinned snapshot `read_ts`
+//     across explicit `BEGIN` ... `ROLLBACK` and reclaims old versions/tombstones
+//     once no active snapshot needs them.
+//   - Review Focus #4: Concurrent `REPEATABLE READ` write-write conflicts
+//     (`40001`), concurrent duplicate `INSERT` (`23505`) on PK & unique index,
+//     `READ COMMITTED` statement snapshot refresh, disconnect/destruction
+//     rollback unblocking DDL, multi-threaded concurrent transactions, and
+//     restart durability of committed explicit txns & secondary indexes.
+//   - Review Focus #5: PG failed-transaction state (`25P02`, `'E'`), `COMMIT` on
+//     failed txn returning `"ROLLBACK"` and resetting to `'I'`, syntax/parse
+//     errors inside `BEGIN`, nested `BEGIN` (`25001`), and DDL/VACUUM inside
+//     `BEGIN` returning `0A000` without deadlocking `schema_lock_`.
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "server/database.hpp"
+#include "server/session.hpp"
+
+using namespace rocksql;
+
+namespace {
+
+struct ScopedTempDir {
+  std::filesystem::path path;
+
+  explicit ScopedTempDir(const std::string& name)
+      : path(std::filesystem::temp_directory_path() / name) {
+    std::filesystem::remove_all(path);
+  }
+
+  ~ScopedTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+}  // namespace
+
+TEST(M2TxnConcurrencyTest, SnapshotIsolationReadCommittedConflictsAndFailedTxnState) {
+  ScopedTempDir tmp("rocksql_m2_conc_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+  EXPECT_EQ(s2->TransactionStatusChar(), 'I');
+
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT NOT NULL, tag TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      s1->Execute("CREATE UNIQUE INDEX idx_acct_tag ON acct (tag)").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (1, 100, 't1')").ok());
+
+  // 1. Snapshot Isolation: s1 & s2 both BEGIN, both update id=1 -> s1 commits,
+  //    s2 aborts with 40001 and resets cleanly to IDLE ('I').
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  EXPECT_EQ(s1->TransactionStatusChar(), 'T');
+  ASSERT_TRUE(s2->Execute("BEGIN").ok());
+  EXPECT_EQ(s2->TransactionStatusChar(), 'T');
+
+  ASSERT_TRUE(s1->Execute("UPDATE acct SET bal = 150 WHERE id = 1").ok());
+  ASSERT_TRUE(s2->Execute("UPDATE acct SET bal = 200 WHERE id = 1").ok());
+
+  auto c1 = s1->Execute("COMMIT");
+  ASSERT_TRUE(c1.ok()) << c1.status().message();
+  EXPECT_EQ(c1.value()[0].command_tag, "COMMIT");
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  auto c2 = s2->Execute("COMMIT");
+  EXPECT_FALSE(c2.ok());
+  EXPECT_EQ(c2.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(s2->TransactionStatusChar(), 'I');
+
+  // 2. Concurrent duplicate INSERT returns 23505 on both PK and UNIQUE index (Review Focus #4).
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s2->Execute("BEGIN").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (2, 10, 't2')").ok());
+  ASSERT_TRUE(s2->Execute("INSERT INTO acct VALUES (2, 20, 't2_other')").ok());
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+
+  auto dup_pk = s2->Execute("COMMIT");
+  EXPECT_FALSE(dup_pk.ok());
+  EXPECT_EQ(dup_pk.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(s2->TransactionStatusChar(), 'I');
+
+  // Unique secondary index concurrent duplicate INSERT -> 23505.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s2->Execute("BEGIN").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (3, 30, 'shared_tag')").ok());
+  ASSERT_TRUE(s2->Execute("INSERT INTO acct VALUES (4, 40, 'shared_tag')").ok());
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+
+  auto dup_idx = s2->Execute("COMMIT");
+  EXPECT_FALSE(dup_idx.ok());
+  EXPECT_EQ(dup_idx.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(s2->TransactionStatusChar(), 'I');
+
+  // 3. READ COMMITTED refreshes snapshot between statements.
+  ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+  EXPECT_EQ(s2->TransactionStatusChar(), 'T');
+  EXPECT_EQ(
+      s2->Execute("SELECT bal FROM acct WHERE id = 1").value()[0].rows[0][0].GetInt4(),
+      150);
+  ASSERT_TRUE(s1->Execute("UPDATE acct SET bal = 175 WHERE id = 1").ok());
+  EXPECT_EQ(
+      s2->Execute("SELECT bal FROM acct WHERE id = 1").value()[0].rows[0][0].GetInt4(),
+      175);
+  ASSERT_TRUE(s2->Execute("COMMIT").ok());
+  EXPECT_EQ(s2->TransactionStatusChar(), 'I');
+
+  // 4. Failed statement inside BEGIN -> 25P02 & 'E' until ROLLBACK/COMMIT;
+  //    DDL/VACUUM inside BEGIN -> 0A000 without deadlocking schema_lock_ (Review Focus #5).
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  auto ddl_err = s1->Execute("CREATE TABLE bad (x INT)");
+  EXPECT_EQ(ddl_err.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+
+  auto ignored = s1->Execute("SELECT 1");
+  EXPECT_EQ(ignored.status().sql_state(), SqlState::IN_FAILED_SQL_TRANSACTION);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+
+  auto rb = s1->Execute("ROLLBACK");
+  ASSERT_TRUE(rb.ok());
+  EXPECT_EQ(rb.value()[0].command_tag, "ROLLBACK");
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  // Syntax error inside BEGIN transitions to 'E'; COMMIT on failed txn returns
+  // "ROLLBACK", resets to 'I', and discards earlier buffered writes.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (77, 777, 't77')").ok());
+  auto syn_err = s1->Execute("SELECT FROM WHERE");
+  EXPECT_FALSE(syn_err.ok());
+  EXPECT_EQ(syn_err.status().sql_state(), SqlState::SYNTAX_ERROR);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+
+  auto commit_on_failed = s1->Execute("COMMIT");
+  ASSERT_TRUE(commit_on_failed.ok());
+  EXPECT_EQ(commit_on_failed.value()[0].command_tag, "ROLLBACK");
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+  EXPECT_TRUE(
+      s1->Execute("SELECT id FROM acct WHERE id = 77").value()[0].rows.empty());
+
+  // Nested BEGIN inside IN_TXN -> 25001 and 'E'.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  auto nested_begin = s1->Execute("BEGIN");
+  EXPECT_FALSE(nested_begin.ok());
+  EXPECT_EQ(nested_begin.status().sql_state(), SqlState::ACTIVE_SQL_TRANSACTION);
+  EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+  ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  // EXPLAIN works inside explicit transaction without deadlocking txn_schema_lock_.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  auto exp_res = s1->Execute("EXPLAIN SELECT id FROM acct WHERE tag = 't1'");
+  ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
+  ASSERT_EQ(exp_res.value()[0].command_tag, "EXPLAIN");
+  ASSERT_EQ(exp_res.value()[0].columns.size(), 1u);
+  EXPECT_EQ(exp_res.value()[0].columns[0].name, "QUERY PLAN");
+  EXPECT_EQ(exp_res.value()[0].columns[0].type, LogicalType{TypeId::TEXT});
+  ASSERT_FALSE(exp_res.value()[0].rows.empty());
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+
+  // COMMIT / ROLLBACK while IDLE are warning-free no-ops matching PostgreSQL.
+  auto idle_commit = s1->Execute("COMMIT");
+  ASSERT_TRUE(idle_commit.ok());
+  EXPECT_EQ(idle_commit.value()[0].command_tag, "COMMIT");
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  auto idle_rb = s1->Execute("ROLLBACK");
+  ASSERT_TRUE(idle_rb.ok());
+  EXPECT_EQ(idle_rb.value()[0].command_tag, "ROLLBACK");
+  EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  // 5. Disconnect/destruction mid-transaction rolls back cleanly and unblocks DDL.
+  {
+    auto s3 = db->CreateSession();
+    ASSERT_TRUE(s3->Execute("BEGIN").ok());
+    ASSERT_TRUE(s3->Execute("INSERT INTO acct VALUES (99, 999, 't99')").ok());
+  }  // s3 destroyed without COMMIT
+  EXPECT_TRUE(
+      s1->Execute("SELECT id FROM acct WHERE id = 99").value()[0].rows.empty());
+  ASSERT_TRUE(s1->Execute("VACUUM").ok());
+  ASSERT_TRUE(s1->Execute("DROP INDEX idx_acct_tag").ok());
+  ASSERT_TRUE(s1->Execute("DROP TABLE acct").ok());
+}
+
+TEST(M2TxnConcurrencyTest, GcRespectsPinnedSnapshotAndReclaimsAfterRollback) {
+  ScopedTempDir tmp("rocksql_m2_gc_pinned_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto reader = db->CreateSession();
+  auto writer = db->CreateSession();
+
+  ASSERT_TRUE(
+      writer->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val INT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(writer->Execute("INSERT INTO kv VALUES (1, 10), (2, 100)").ok());
+
+  // Pin an older MVCC snapshot in `reader`.
+  ASSERT_TRUE(reader->Execute("BEGIN").ok());
+  auto snap1 = reader->Execute("SELECT val FROM kv WHERE id = 1");
+  ASSERT_TRUE(snap1.ok());
+  EXPECT_EQ(snap1.value()[0].rows[0][0].GetInt4(), 10);
+
+  // Writer produces multiple newer versions and a tombstone for id=2.
+  ASSERT_TRUE(writer->Execute("UPDATE kv SET val = 20 WHERE id = 1").ok());
+  ASSERT_TRUE(writer->Execute("UPDATE kv SET val = 30 WHERE id = 1").ok());
+  ASSERT_TRUE(writer->Execute("DELETE FROM kv WHERE id = 2").ok());
+
+  // VACUUM while `reader` holds its older snapshot must NOT reclaim versions
+  // visible to `reader`.
+  auto vac1 = writer->Execute("VACUUM");
+  ASSERT_TRUE(vac1.ok()) << vac1.status().message();
+  EXPECT_EQ(vac1.value()[0].command_tag, "VACUUM");
+
+  auto snap_id1 = reader->Execute("SELECT val FROM kv WHERE id = 1");
+  ASSERT_TRUE(snap_id1.ok());
+  ASSERT_EQ(snap_id1.value()[0].rows.size(), 1u);
+  EXPECT_EQ(snap_id1.value()[0].rows[0][0].GetInt4(), 10);
+
+  auto snap_id2 = reader->Execute("SELECT val FROM kv WHERE id = 2");
+  ASSERT_TRUE(snap_id2.ok());
+  ASSERT_EQ(snap_id2.value()[0].rows.size(), 1u);
+  EXPECT_EQ(snap_id2.value()[0].rows[0][0].GetInt4(), 100);
+
+  // Release pinned snapshot, then RunVacuum() reclaims obsolete versions and
+  // tombstones while preserving the latest live row for id=1.
+  ASSERT_TRUE(reader->Execute("ROLLBACK").ok());
+  auto gc_res = db->RunVacuum();
+  ASSERT_TRUE(gc_res.ok()) << gc_res.status().message();
+  EXPECT_GT(gc_res.value().versions_deleted, 0u);
+  EXPECT_GT(gc_res.value().tombstones_deleted, 0u);
+
+  auto latest = writer->Execute("SELECT id, val FROM kv");
+  ASSERT_TRUE(latest.ok());
+  ASSERT_EQ(latest.value()[0].rows.size(), 1u);
+  EXPECT_EQ(latest.value()[0].rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(latest.value()[0].rows[0][1].GetInt4(), 30);
+}
+
+TEST(M2TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart) {
+  ScopedTempDir tmp("rocksql_m2_mt_restart_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  // Phase 1: Concurrent explicit transactions + DDL blocking until COMMIT.
+  {
+    auto db = Database::Open(cfg).value();
+    auto admin = db->CreateSession();
+
+    ASSERT_TRUE(
+        admin->Execute("CREATE TABLE counters (id INT PRIMARY KEY, val INT NOT NULL, label TEXT)")
+            .ok());
+    ASSERT_TRUE(
+        admin->Execute("INSERT INTO counters VALUES (1, 0, 'c1'), (2, 0, 'c2')")
+            .ok());
+
+    // Four worker threads increment id=1 concurrently using REPEATABLE READ
+    // explicit transactions, retrying on 40001 serialization failures.
+    constexpr int kWorkers = 4;
+    constexpr int kIncrementsPerWorker = 15;
+    std::atomic<int> committed_increments{0};
+    std::atomic<int> conflict_aborts{0};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kWorkers);
+    for (int w = 0; w < kWorkers; ++w) {
+      threads.emplace_back([&]() {
+        auto s = db->CreateSession();
+        int done = 0;
+        while (done < kIncrementsPerWorker) {
+          ASSERT_TRUE(s->Execute("BEGIN").ok());
+          auto cur_res = s->Execute("SELECT val FROM counters WHERE id = 1");
+          ASSERT_TRUE(cur_res.ok());
+          const int32_t cur = cur_res.value()[0].rows[0][0].GetInt4();
+
+          auto upd = s->Execute("UPDATE counters SET val = " +
+                                std::to_string(cur + 1) + " WHERE id = 1");
+          ASSERT_TRUE(upd.ok());
+
+          auto com = s->Execute("COMMIT");
+          if (com.ok()) {
+            ++done;
+            committed_increments.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            EXPECT_EQ(com.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+            EXPECT_EQ(s->TransactionStatusChar(), 'I');
+            conflict_aborts.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+
+    EXPECT_EQ(committed_increments.load(), kWorkers * kIncrementsPerWorker);
+    EXPECT_GT(conflict_aborts.load(), 0);
+
+    auto final_val = admin->Execute("SELECT val FROM counters WHERE id = 1");
+    ASSERT_TRUE(final_val.ok());
+    EXPECT_EQ(final_val.value()[0].rows[0][0].GetInt4(),
+              kWorkers * kIncrementsPerWorker);
+
+    // Explicit transaction holds shared `txn_schema_lock_`, serializing DDL
+    // cleanly until COMMIT without deadlock.
+    auto holder = db->CreateSession();
+    ASSERT_TRUE(holder->Execute("BEGIN").ok());
+    EXPECT_EQ(
+        holder->Execute("CREATE INDEX bad ON counters (label)")
+            .status()
+            .sql_state(),
+        SqlState::FEATURE_NOT_SUPPORTED);
+    EXPECT_EQ(holder->TransactionStatusChar(), 'E');
+    ASSERT_TRUE(holder->Execute("ROLLBACK").ok());
+
+    ASSERT_TRUE(holder->Execute("BEGIN").ok());
+    std::atomic<bool> ddl_done{false};
+    std::thread ddl_thread([&]() {
+      auto ddl_sess = db->CreateSession();
+      EXPECT_TRUE(
+          ddl_sess->Execute("CREATE UNIQUE INDEX idx_label ON counters (label)")
+              .ok());
+      ddl_done.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(ddl_done.load(std::memory_order_acquire));
+
+    ASSERT_TRUE(holder->Execute("COMMIT").ok());
+    ddl_thread.join();
+    EXPECT_TRUE(ddl_done.load(std::memory_order_acquire));
+
+    // Start an uncommitted transaction right before shutdown to verify uncommitted
+    // writes do not persist across reopen.
+    ASSERT_TRUE(holder->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        holder->Execute("INSERT INTO counters VALUES (999, 999, 'uncommitted')")
+            .ok());
+  }
+
+  // Phase 2: Reopen database and verify committed txns + unique index survive.
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    auto res = s->Execute("SELECT id, val FROM counters WHERE label = 'c1'");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value()[0].rows.size(), 1u);
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.value()[0].rows[0][1].GetInt4(), 60);
+
+    // Uncommitted row must not exist after restart.
+    EXPECT_TRUE(
+        s->Execute("SELECT id FROM counters WHERE id = 999").value()[0].rows.empty());
+
+    // Unique index persisted across restart still rejects duplicates.
+    auto dup = s->Execute("INSERT INTO counters VALUES (50, 5, 'c1')");
+    EXPECT_FALSE(dup.ok());
+    EXPECT_EQ(dup.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+  }
+}
