@@ -484,3 +484,92 @@ TEST(VectorExecTest, ValidityCopyOnWriteDetachOnReferencedVector) {
   EXPECT_TRUE(src.IsNull(0));
   EXPECT_FALSE(copy.IsNull(0));
 }
+
+TEST(VectorExecTest, TextVectorResetAndSetConstantCoWSafety) {
+  const std::string large_0(5000, 'a');
+  const std::string large_1(5200, 'b');
+  const std::string large_2(5400, 'c');
+  const std::string large_3(5600, 'd');
+
+  // 1. Reset() after >4KB StringHeap allocations, partial slot write, Reference,
+  //    and DetachForWrite() via SetValue().
+  {
+    Vector vec(LogicalType{TypeId::TEXT}, 4);
+    vec.SetValue(0, Value::MakeText(large_0));
+    vec.SetValue(1, Value::MakeText(large_1));
+    vec.SetValue(2, Value::MakeText(large_2));
+    vec.SetValue(3, Value::MakeText(large_3));
+
+    vec.Reset();
+    vec.SetValue(0, Value::MakeText("slot0_after_reset"));
+
+    Vector ref(LogicalType{TypeId::TEXT}, 4);
+    ref.Reference(vec);
+
+    // Triggers DetachForWrite() across [0..capacity); cleared slots [1..3]
+    // must not dereference freed StringHeap large_blocks_.
+    ref.SetValue(0, Value::MakeText("detached_slot0"));
+
+    EXPECT_EQ(vec.GetValue(0).GetText(), "slot0_after_reset");
+    EXPECT_EQ(ref.GetValue(0).GetText(), "detached_slot0");
+    for (size_t i = 1; i < 4; ++i) {
+      EXPECT_FALSE(vec.IsNull(i));
+      EXPECT_EQ(vec.GetValue(i).GetText(), "");
+      EXPECT_FALSE(ref.IsNull(i));
+      EXPECT_EQ(ref.GetValue(i).GetText(), "");
+    }
+  }
+
+  // 2. Reset() after >4KB allocations, partial slot write, Reference, and
+  //    DetachForWrite() via mutable validity().
+  {
+    Vector vec(LogicalType{TypeId::TEXT}, 4);
+    vec.SetText(0, large_0);
+    vec.SetText(1, large_1);
+    vec.SetText(2, large_2);
+    vec.SetText(3, large_3);
+
+    vec.Reset();
+    vec.SetText(0, large_0);
+
+    Vector ref(LogicalType{TypeId::TEXT}, 4);
+    ref.Reference(vec);
+
+    ref.validity().SetInvalid(1);
+    EXPECT_TRUE(ref.IsNull(1));
+    EXPECT_FALSE(vec.IsNull(1));
+    EXPECT_EQ(ref.GetValue(0).GetText(), large_0);
+    EXPECT_EQ(vec.GetValue(0).GetText(), large_0);
+  }
+
+  // 3. Reused multi-slot TEXT vector -> SetConstant() -> Reference ->
+  //    DetachForWrite() (both multi-slot transition and 1-slot CONSTANT reuse).
+  {
+    Vector vec(LogicalType{TypeId::TEXT}, 4);
+    vec.SetText(0, large_0);
+    vec.SetText(1, large_1);
+    vec.SetText(2, large_2);
+    vec.SetText(3, large_3);
+
+    const std::string large_const(5800, 'k');
+    vec.SetConstant(Value::MakeText(large_const));
+    EXPECT_EQ(vec.vector_type(), VectorType::CONSTANT);
+    EXPECT_EQ(vec.capacity(), 1u);
+
+    Vector ref(LogicalType{TypeId::TEXT}, 1);
+    ref.Reference(vec);
+    ref.SetValue(0, Value::MakeText("mutated_const"));
+    EXPECT_EQ(ref.GetValue(0).GetText(), "mutated_const");
+    EXPECT_EQ(vec.GetValue(0).GetText(), large_const);
+    EXPECT_EQ(vec.GetValue(3).GetText(), large_const);
+
+    // Reusing the 1-slot CONSTANT TEXT vector must also reset slot 0 cleanly.
+    vec.SetConstant(Value::MakeText("reused_const"));
+    Vector ref2(LogicalType{TypeId::TEXT}, 1);
+    ref2.Reference(vec);
+    ref2.validity().SetInvalid(0);
+    EXPECT_TRUE(ref2.IsNull(0));
+    EXPECT_FALSE(vec.IsNull(0));
+    EXPECT_EQ(vec.GetValue(0).GetText(), "reused_const");
+  }
+}

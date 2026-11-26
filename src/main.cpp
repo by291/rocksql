@@ -7,6 +7,8 @@
 // and awaits `SIGINT`/`SIGTERM` for clean transactional & storage shutdown.
 // =============================================================================
 
+#include <signal.h>
+
 #include <spdlog/spdlog.h>
 
 #include <chrono>

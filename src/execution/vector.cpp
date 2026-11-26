@@ -89,6 +89,12 @@ void VectorBuffer::Reset(size_t new_capacity) {
   if (new_capacity > capacity) {
     capacity = new_capacity;
     data = MakeStorage(type, capacity);
+  } else if (type.id == TypeId::TEXT) {
+    // Clear stale `std::string_view` slots before `string_heap.Reset()` frees
+    // `large_blocks_` / overflow blocks; otherwise `DetachForWrite()` could
+    // dereference freed strings at unused valid slots `[0..capacity)`.
+    auto& strings = std::get<std::vector<std::string_view>>(data);
+    std::fill(strings.begin(), strings.end(), std::string_view{});
   }
   validity.Reset(capacity);
   string_heap.Reset();
@@ -187,11 +193,12 @@ void Vector::ReferenceAndSlice(const Vector& other, const SelectionVector& sel,
 void Vector::SetConstant(const Value& val) {
   type_ = val.Type();
   if (!buffer_ || buffer_.use_count() > 1 || buffer_->type != type_ ||
-      buffer_->capacity == 0) {
+      buffer_->capacity != 1) {
+    // Always enforce a 1-element backing buffer so stale `string_view`s at
+    // indices >= 1 can never exist if the vector is later CoW-cloned.
     buffer_ = std::make_shared<VectorBuffer>(type_, 1);
   } else {
-    buffer_->validity.Reset(buffer_->capacity);
-    buffer_->string_heap.Reset();
+    buffer_->Reset(1);
   }
 
   vector_type_ = VectorType::CONSTANT;

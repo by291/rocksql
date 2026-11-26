@@ -15,7 +15,7 @@
 
 #include <cerrno>
 #include <csignal>
-#include <cstring>
+#include <system_error>
 #include <utility>
 
 #include "server/database.hpp"
@@ -25,10 +25,12 @@
 namespace rocksql {
 namespace {
 
+// Formats a thread-safe errno diagnostic for POSIX socket/pipe failures.
 Status PosixError(std::string_view context, int errnum) {
   return Status::Error(
       SqlState::INTERNAL_ERROR,
-      std::string(context) + ": " + std::strerror(errnum));
+      std::string(context) + ": " +
+          std::error_code(errnum, std::generic_category()).message());
 }
 
 // Marks `fd` close-on-exec so child processes (e.g. `popen("psql")`) never

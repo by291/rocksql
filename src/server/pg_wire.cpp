@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <string_view>
+#include <system_error>
 
 namespace rocksql {
 namespace {
@@ -25,11 +26,12 @@ namespace {
 // Low-Level Exact Socket I/O Helpers
 // -----------------------------------------------------------------------------
 
-// Formats a `strerror(errnum)` diagnostic cleanly for IO errors.
+// Formats a thread-safe errno diagnostic cleanly for IO errors.
 Status IoError(std::string_view context, int errnum) {
   return Status::Error(
       SqlState::INTERNAL_ERROR,
-      std::string(context) + ": " + std::strerror(errnum));
+      std::string(context) + ": " +
+          std::error_code(errnum, std::generic_category()).message());
 }
 
 // Reads exactly `len` bytes from `fd`, looping across partial reads and `EINTR`.
