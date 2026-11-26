@@ -1,0 +1,374 @@
+// =============================================================================
+// planner/explain.cpp — Physical Plan EXPLAIN Tree Formatter
+// =============================================================================
+
+#include "planner/explain.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+
+namespace rocksql {
+namespace {
+
+std::string EscapeSqlStringLiteral(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size() + 2);
+  out.push_back('\'');
+  for (char ch : sv) {
+    if (ch == '\'') {
+      out.push_back('\'');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('\'');
+  return out;
+}
+
+std::string FormatValue(const Value& val) {
+  if (val.IsNull()) {
+    return "NULL";
+  }
+
+  switch (val.Type().id) {
+    case TypeId::BOOLEAN:
+      return val.GetBool() ? "true" : "false";
+    case TypeId::TEXT:
+      return EscapeSqlStringLiteral(val.GetText());
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return val.ToPgText();
+  }
+
+  return val.ToPgText();
+}
+
+const char* BinaryOpSymbol(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::ADD:
+      return "+";
+    case BinaryOp::SUB:
+      return "-";
+    case BinaryOp::MUL:
+      return "*";
+    case BinaryOp::DIV:
+      return "/";
+    case BinaryOp::MOD:
+      return "%";
+    case BinaryOp::EQ:
+      return "=";
+    case BinaryOp::NEQ:
+      return "!=";
+    case BinaryOp::LT:
+      return "<";
+    case BinaryOp::LTE:
+      return "<=";
+    case BinaryOp::GT:
+      return ">";
+    case BinaryOp::GTE:
+      return ">=";
+  }
+  return "?";
+}
+
+// Formats a bound expression tree into readable SQL-like syntax. When
+// `BoundColumnRefExpr::col_name` is empty (e.g., programmatically constructed
+// expressions), falls back to `input_schema[col_idx].name`.
+std::string FormatBoundExpr(const BoundExpr* expr,
+                            const std::vector<ColumnSchema>* input_schema,
+                            bool parenthesize_compound = false) {
+  if (expr == nullptr) {
+    return "<null>";
+  }
+
+  switch (expr->kind) {
+    case BoundExprKind::CONSTANT:
+      return FormatValue(static_cast<const BoundConstantExpr&>(*expr).value);
+
+    case BoundExprKind::COLUMN_REF: {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+      if (!ref.col_name.empty()) {
+        return ref.col_name;
+      }
+      if (input_schema != nullptr && ref.col_idx < input_schema->size()) {
+        return (*input_schema)[ref.col_idx].name;
+      }
+      return "$" + std::to_string(ref.col_idx);
+    }
+
+    case BoundExprKind::UNARY: {
+      const auto& u = static_cast<const BoundUnaryExpr&>(*expr);
+      const char* prefix = (u.op == UnaryOp::MINUS) ? "-" : "+";
+      return std::string(prefix) +
+             FormatBoundExpr(u.arg.get(), input_schema, /*parenthesize=*/true);
+    }
+
+    case BoundExprKind::BINARY: {
+      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
+      std::string out =
+          FormatBoundExpr(b.left.get(), input_schema, /*parenthesize=*/true) +
+          " " + BinaryOpSymbol(b.op) + " " +
+          FormatBoundExpr(b.right.get(), input_schema, /*parenthesize=*/true);
+      if (parenthesize_compound) {
+        return "(" + out + ")";
+      }
+      return out;
+    }
+
+    case BoundExprKind::BOOL: {
+      const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+      if (b.op == BoolOp::NOT) {
+        std::string arg_str = b.args.empty()
+                                  ? "<null>"
+                                  : FormatBoundExpr(b.args[0].get(),
+                                                    input_schema, true);
+        std::string out = "NOT " + arg_str;
+        return parenthesize_compound ? "(" + out + ")" : out;
+      }
+
+      const char* sep = (b.op == BoolOp::AND) ? " AND " : " OR ";
+      std::string out;
+      for (size_t i = 0; i < b.args.size(); ++i) {
+        if (i > 0) {
+          out += sep;
+        }
+        out += FormatBoundExpr(b.args[i].get(), input_schema, true);
+      }
+      if (parenthesize_compound && b.args.size() > 1) {
+        return "(" + out + ")";
+      }
+      return out;
+    }
+
+    case BoundExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
+      const char* suffix =
+          (nt.op == NullTestOp::IS_NULL) ? " IS NULL" : " IS NOT NULL";
+      return FormatBoundExpr(nt.arg.get(), input_schema, true) + suffix;
+    }
+
+    case BoundExprKind::CAST: {
+      const auto& c = static_cast<const BoundCastExpr&>(*expr);
+      return "CAST(" + FormatBoundExpr(c.arg.get(), input_schema, false) +
+             " AS " + c.return_type.Name() + ")";
+    }
+  }
+
+  return "<unknown>";
+}
+
+std::string FormatColumnList(const TableCatalogEntry* table,
+                             const std::vector<uint32_t>& col_indices,
+                             const std::vector<ColumnSchema>& schema) {
+  std::string out = "[";
+  for (size_t i = 0; i < col_indices.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    const uint32_t col_idx = col_indices[i];
+    if (table != nullptr && col_idx < table->columns.size()) {
+      out += table->columns[col_idx].name;
+    } else if (i < schema.size()) {
+      out += schema[i].name;
+    } else {
+      out += "$" + std::to_string(col_idx);
+    }
+  }
+  out.push_back(']');
+  return out;
+}
+
+std::string FormatIndexConditions(const TableCatalogEntry* table,
+                                  const IndexScanSpec& spec) {
+  std::vector<uint32_t> key_col_indices;
+  if (spec.index.has_value()) {
+    key_col_indices.reserve(spec.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
+      key_col_indices.push_back(kc.col_idx);
+    }
+  } else if (table != nullptr) {
+    key_col_indices = table->pk_col_indices;
+  }
+
+  auto col_name_for = [&](size_t key_pos) -> std::string {
+    if (key_pos < key_col_indices.size()) {
+      const uint32_t idx = key_col_indices[key_pos];
+      if (table != nullptr && idx < table->columns.size()) {
+        return table->columns[idx].name;
+      }
+      return "$" + std::to_string(idx);
+    }
+    return "key" + std::to_string(key_pos);
+  };
+
+  std::vector<std::string> parts;
+  for (size_t i = 0; i < spec.eq_prefix_values.size(); ++i) {
+    parts.push_back(col_name_for(i) + " = " +
+                    FormatValue(spec.eq_prefix_values[i]));
+  }
+
+  const size_t range_pos = spec.eq_prefix_values.size();
+  if (spec.range_low.has_value()) {
+    const char* op = spec.range_low->inclusive ? " >= " : " > ";
+    parts.push_back(col_name_for(range_pos) + op +
+                    FormatValue(spec.range_low->value));
+  }
+  if (spec.range_high.has_value()) {
+    const char* op = spec.range_high->inclusive ? " <= " : " < ";
+    parts.push_back(col_name_for(range_pos) + op +
+                    FormatValue(spec.range_high->value));
+  }
+
+  std::string out = "[";
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += parts[i];
+  }
+  out.push_back(']');
+  return out;
+}
+
+std::string FormatNodeLine(const PhysicalPlanNode& node) {
+  const std::vector<ColumnSchema>* child_schema =
+      (!node.children.empty() && node.children[0] != nullptr)
+          ? &node.children[0]->schema
+          : nullptr;
+
+  switch (node.kind) {
+    case PhysicalPlanKind::SEQ_SCAN: {
+      const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
+      const std::string tbl =
+          scan.table ? scan.table->table_name : "<unknown>";
+      return "SeqScan on " + tbl + " (cols=" +
+             FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                              scan.schema) +
+             ")";
+    }
+
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
+      const std::string tbl =
+          scan.table ? scan.table->table_name : "<unknown>";
+      const std::string idx_name =
+          scan.spec.index.has_value() ? scan.spec.index->index_name : "PRIMARY";
+      const std::string mode = scan.spec.is_point_lookup ? "point" : "range";
+      const std::string covering =
+          scan.spec.is_covering ? "true" : "false";
+
+      return "IndexScan on " + tbl + " using " + idx_name + " (" + mode +
+             ", covering=" + covering + ", cond=" +
+             FormatIndexConditions(scan.table.get(), scan.spec) + ", cols=" +
+             FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                              scan.schema) +
+             ")";
+    }
+
+    case PhysicalPlanKind::FILTER: {
+      const auto& filter = static_cast<const PhysicalFilterNode&>(node);
+      return "Filter (cond=" +
+             FormatBoundExpr(filter.predicate.get(), child_schema) + ")";
+    }
+
+    case PhysicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const PhysicalProjectionNode&>(node);
+      std::string out = "Projection (";
+      for (size_t i = 0; i < proj.expressions.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        std::string expr_str =
+            FormatBoundExpr(proj.expressions[i].get(), child_schema);
+        if (i < proj.schema.size() && !proj.schema[i].name.empty() &&
+            proj.schema[i].name != expr_str) {
+          out += expr_str + " AS " + proj.schema[i].name;
+        } else {
+          out += expr_str;
+        }
+      }
+      out.push_back(')');
+      return out;
+    }
+
+    case PhysicalPlanKind::VALUES: {
+      const auto& vals = static_cast<const PhysicalValuesNode&>(node);
+      return "Values (rows=" + std::to_string(vals.rows.size()) + ")";
+    }
+
+    case PhysicalPlanKind::INSERT: {
+      const auto& ins = static_cast<const PhysicalInsertNode&>(node);
+      const std::string tbl =
+          ins.table ? ins.table->table_name : "<unknown>";
+      return "Insert into " + tbl;
+    }
+
+    case PhysicalPlanKind::UPDATE: {
+      const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
+      const std::string tbl =
+          upd.table ? upd.table->table_name : "<unknown>";
+      std::string sets = "[";
+      for (size_t i = 0; i < upd.assignments.size(); ++i) {
+        if (i > 0) {
+          sets += ", ";
+        }
+        const auto& a = upd.assignments[i];
+        std::string col_name = "$" + std::to_string(a.col_idx);
+        if (upd.table != nullptr && a.col_idx < upd.table->columns.size()) {
+          col_name = upd.table->columns[a.col_idx].name;
+        }
+        sets += col_name + " = " +
+                FormatBoundExpr(a.value.get(), child_schema);
+      }
+      sets.push_back(']');
+      return "Update " + tbl + " (set=" + sets + ")";
+    }
+
+    case PhysicalPlanKind::DELETE: {
+      const auto& del = static_cast<const PhysicalDeleteNode&>(node);
+      const std::string tbl =
+          del.table ? del.table->table_name : "<unknown>";
+      return "Delete from " + tbl;
+    }
+  }
+
+  return "<unknown>";
+}
+
+void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
+                     std::ostringstream* out) {
+  if (depth > 0) {
+    *out << '\n' << std::string(depth * 2, ' ') << "-> ";
+  }
+  *out << FormatNodeLine(node);
+
+  for (const auto& child : node.children) {
+    if (child != nullptr) {
+      AppendPlanLines(*child, depth + 1, out);
+    }
+  }
+}
+
+}  // namespace
+
+std::string FormatExplainTree(const PhysicalPlanNode& plan) {
+  std::ostringstream out;
+  AppendPlanLines(plan, 0, &out);
+  return out.str();
+}
+
+std::string Planner::FormatExplain(const PhysicalPlanNode& plan) {
+  return FormatExplainTree(plan);
+}
+
+}  // namespace rocksql

@@ -8,24 +8,34 @@
 // and transformed by rule-based optimizer passes (`OptimizeLogicalPlan`) before
 // 1:1 lowering into `PhysicalPlanNode`.
 //
-// M1 Logical Plan Shapes:
+// Logical Plan Shapes:
 //   - `SELECT ... FROM t [WHERE p]`:
-//       `LogicalGet(t)` -> `[LogicalFilter(p)]` -> `LogicalProjection(exprs)`
+//       `LogicalGet(t) | LogicalIndexScan(t)` -> `[LogicalFilter(p)]`
+//       -> `LogicalProjection(exprs)`
 //   - `SELECT exprs [WHERE p]` (no FROM):
 //       `LogicalValues(1 empty row)` -> `[LogicalFilter(p)]` -> `LogicalProjection`
 //   - `INSERT INTO t VALUES ...`:
 //       `LogicalValues(aligned rows)` -> `LogicalInsert(t)`
+//   - `UPDATE t SET ... [WHERE p]`:
+//       `LogicalGet(t, full) | LogicalIndexScan(t, full)` -> `[LogicalFilter(p)]`
+//       -> `LogicalUpdate(t, assignments)`
+//   - `DELETE FROM t [WHERE p]`:
+//       `LogicalGet(t, full) | LogicalIndexScan(t, full)` -> `[LogicalFilter(p)]`
+//       -> `LogicalDelete(t)`
 // =============================================================================
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/type.hpp"
+#include "common/value.hpp"
 
 namespace rocksql {
 
@@ -38,13 +48,52 @@ struct ColumnSchema {
   bool operator==(const ColumnSchema&) const = default;
 };
 
+// Inclusive or exclusive boundary value (in SQL value space) on the key column
+// immediately following `IndexScanSpec::eq_prefix_values`.
+struct IndexKeyBound {
+  Value value;
+  bool inclusive = true;
+
+  bool operator==(const IndexKeyBound&) const = default;
+};
+
+// Access-path specification selected by the Planner's index-selection RBO:
+//   - `index == std::nullopt`: Primary Key scan on `table->pk_col_indices`.
+//   - `index.has_value()`: Secondary or unique index scan on `*index`.
+//   - `eq_prefix_values`: Non-NULL constants matching leading key columns
+//     `[0 .. m-1]`.
+//   - `range_low` / `range_high`: Optional lower/upper bounds on key column `m`
+//     expressed in SQL value space (even when `index->key_columns[m].is_desc`
+//     is true; `PhysicalIndexScan` translates `DESC` bounds into bytewise
+//     `[start_key, end_key)` scans).
+//   - `is_point_lookup`: True iff `range_low` and `range_high` are both absent,
+//     all key columns are equality-matched, and the candidate is unique
+//     (PRIMARY KEY or `index->is_unique`).
+//   - `is_covering`: True iff this is a secondary index scan AND every column
+//     in `projected_col_indices` is present in `(index->key_columns ∪
+//     table->pk_col_indices)`. Always `false` for PK scans (which already read
+//     the clustered table row directly).
+struct IndexScanSpec {
+  std::optional<IndexCatalogEntry> index;
+  std::vector<Value> eq_prefix_values;
+  std::optional<IndexKeyBound> range_low;
+  std::optional<IndexKeyBound> range_high;
+  bool is_point_lookup = false;
+  bool is_covering = false;
+
+  bool operator==(const IndexScanSpec&) const = default;
+};
+
 // Discriminator for logical plan operators.
 enum class LogicalPlanKind {
   GET,
+  INDEX_SCAN,
   VALUES,
   FILTER,
   PROJECTION,
-  INSERT
+  INSERT,
+  UPDATE,
+  DELETE
 };
 
 // Base class for all relational logical plan nodes.
@@ -74,6 +123,24 @@ struct LogicalGet : LogicalPlanNode {
              std::vector<ColumnSchema> out_schema)
       : LogicalPlanNode(LogicalPlanKind::GET, std::move(out_schema)),
         table(std::move(tbl)),
+        projected_col_indices(std::move(col_indices)) {}
+};
+
+// Index-backed point or range scan source produced by `SelectIndexesInPlan`.
+// `projected_col_indices` holds sorted 0-based column indices into
+// `table->columns` (`[0 .. table->columns.size() - 1]` under UPDATE/DELETE).
+struct LogicalIndexScan : LogicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexScanSpec spec;
+  std::vector<uint32_t> projected_col_indices;
+
+  LogicalIndexScan(std::shared_ptr<const TableCatalogEntry> tbl,
+                   IndexScanSpec scan_spec,
+                   std::vector<uint32_t> col_indices,
+                   std::vector<ColumnSchema> out_schema)
+      : LogicalPlanNode(LogicalPlanKind::INDEX_SCAN, std::move(out_schema)),
+        table(std::move(tbl)),
+        spec(std::move(scan_spec)),
         projected_col_indices(std::move(col_indices)) {}
 };
 
@@ -124,6 +191,37 @@ struct LogicalInsert : LogicalPlanNode {
       : LogicalPlanNode(LogicalPlanKind::INSERT, {}),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Sink updating matched rows in `table`. Its child pipeline MUST preserve all
+// `table->columns.size()` columns (including hidden `_rowid`) so execution can
+// evaluate `assignments`, delete old PK/index entries, and write updated keys.
+struct LogicalUpdate : LogicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::vector<BoundUpdateAssignment> assignments;
+
+  LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
+                std::vector<BoundUpdateAssignment> assigns,
+                std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::UPDATE, {}),
+        table(std::move(tbl)),
+        assignments(std::move(assigns)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Sink deleting matched rows from `table`. Its child pipeline MUST preserve all
+// `table->columns.size()` columns (including hidden `_rowid`) so execution can
+// construct and delete old PK and every secondary/unique index key.
+struct LogicalDelete : LogicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+
+  LogicalDelete(std::shared_ptr<const TableCatalogEntry> tbl,
+                std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::DELETE, {}),
+        table(std::move(tbl)) {
     children.push_back(std::move(child));
   }
 };

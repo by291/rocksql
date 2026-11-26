@@ -114,8 +114,11 @@ Result<QueryResult> Session::ExecuteStatement(const ast::Statement& stmt) {
     return logical_res.status();
   }
 
-  std::unique_ptr<LogicalPlanNode> optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical_res).value());
+  // Task 5 temporary guard: disable index selection in Session execution until
+  // Task 6 lands `PhysicalIndexScan` in `PipelineBuilder::Build`, then remove
+  // this parameter so queries use index paths automatically.
+  std::unique_ptr<LogicalPlanNode> optimized = Planner::OptimizeLogicalPlan(
+      std::move(logical_res).value(), /*enable_index_selection=*/false);
 
   auto physical_res = Planner::CreatePhysicalPlan(*optimized);
   if (!physical_res.ok()) {

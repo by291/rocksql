@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Lowered 1:1 from an optimized `LogicalPlanNode` tree by
-// `Planner::CreatePhysicalPlan`. Consumed by `PipelineBuilder` / `Session` in
-// Task 8 to construct push-based vectorized execution pipelines.
+// `Planner::CreatePhysicalPlan`. Consumed by `PipelineBuilder` / `Session` to
+// construct push-based vectorized execution pipelines and by `Planner::FormatExplain`.
 // =============================================================================
 
 #include <cstdint>
@@ -15,18 +15,22 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
 
-// Discriminator for physical plan nodes in M1.
+// Discriminator for physical plan nodes across M1 and M2.
 enum class PhysicalPlanKind {
   SEQ_SCAN,
+  INDEX_SCAN,
   VALUES,
   FILTER,
   PROJECTION,
-  INSERT
+  INSERT,
+  UPDATE,
+  DELETE
 };
 
 // Base class for all physical plan nodes. Each node carries its output
@@ -56,6 +60,24 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
                       std::vector<ColumnSchema> out_schema)
       : PhysicalPlanNode(PhysicalPlanKind::SEQ_SCAN, std::move(out_schema)),
         table(std::move(tbl)),
+        projected_col_indices(std::move(col_indices)) {}
+};
+
+// Index-backed point lookup (`txn->Get`) or range scan (`txn->ScanRange`).
+// When `spec.is_covering` is true on a secondary index scan, all projected
+// columns are decoded directly from index `(key, val)` without base-row Get.
+struct PhysicalIndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexScanSpec spec;
+  std::vector<uint32_t> projected_col_indices;
+
+  PhysicalIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
+                        IndexScanSpec scan_spec,
+                        std::vector<uint32_t> col_indices,
+                        std::vector<ColumnSchema> out_schema)
+      : PhysicalPlanNode(PhysicalPlanKind::INDEX_SCAN, std::move(out_schema)),
+        table(std::move(tbl)),
+        spec(std::move(scan_spec)),
         projected_col_indices(std::move(col_indices)) {}
 };
 
@@ -95,8 +117,8 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
   }
 };
 
-// Table insertion sink enforcing NOT NULL / PK uniqueness and buffering writes
-// into the active `Transaction`.
+// Table insertion sink enforcing NOT NULL / PK / unique constraints and
+// buffering writes + secondary index entries into the active `Transaction`.
 struct PhysicalInsertNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> column_indices;
@@ -107,6 +129,35 @@ struct PhysicalInsertNode : PhysicalPlanNode {
       : PhysicalPlanNode(PhysicalPlanKind::INSERT, {}),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Table update sink evaluating `assignments` over full-width child rows and
+// atomically maintaining PK + secondary/unique index entries.
+struct PhysicalUpdateNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::vector<BoundUpdateAssignment> assignments;
+
+  PhysicalUpdateNode(std::shared_ptr<const TableCatalogEntry> tbl,
+                     std::vector<BoundUpdateAssignment> assigns,
+                     std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::UPDATE, {}),
+        table(std::move(tbl)),
+        assignments(std::move(assigns)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Table deletion sink removing PK + all secondary/unique index entries for
+// every full-width child row emitted upstream.
+struct PhysicalDeleteNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+
+  PhysicalDeleteNode(std::shared_ptr<const TableCatalogEntry> tbl,
+                     std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::DELETE, {}),
+        table(std::move(tbl)) {
     children.push_back(std::move(child));
   }
 };

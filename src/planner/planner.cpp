@@ -5,9 +5,12 @@
 #include "planner/planner.hpp"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -22,6 +25,12 @@ uint32_t UserColumnCount(const TableCatalogEntry& table) noexcept {
   return static_cast<uint32_t>(total);
 }
 
+bool IsHiddenRowIdColumn(const TableCatalogEntry& table,
+                         uint32_t col_idx) noexcept {
+  return table.has_hidden_rowid && !table.columns.empty() &&
+         col_idx == static_cast<uint32_t>(table.columns.size() - 1);
+}
+
 // Clones an expression vector cleanly without mutating the source plan.
 std::vector<std::unique_ptr<BoundExpr>> CloneExprList(
     const std::vector<std::unique_ptr<BoundExpr>>& src) {
@@ -31,6 +40,40 @@ std::vector<std::unique_ptr<BoundExpr>> CloneExprList(
     out.push_back(e ? e->Clone() : nullptr);
   }
   return out;
+}
+
+// Clones UPDATE SET assignments cleanly for logical/physical lowering.
+std::vector<BoundUpdateAssignment> CloneUpdateAssignments(
+    const std::vector<BoundUpdateAssignment>& src) {
+  std::vector<BoundUpdateAssignment> out;
+  out.reserve(src.size());
+  for (const BoundUpdateAssignment& a : src) {
+    out.push_back(
+        BoundUpdateAssignment{a.col_idx, a.value ? a.value->Clone() : nullptr});
+  }
+  return out;
+}
+
+// Builds an unpruned `LogicalGet` emitting ALL `table->columns.size()` columns
+// (including hidden `_rowid` when `table->has_hidden_rowid` is true).
+// UPDATE and DELETE require every column in the row so execution can evaluate
+// SET expressions and reconstruct old PK & secondary index keys to delete.
+std::unique_ptr<LogicalGet> MakeFullTableGet(
+    const std::shared_ptr<const TableCatalogEntry>& table) {
+  const uint32_t total_cols = static_cast<uint32_t>(table->columns.size());
+  std::vector<uint32_t> col_indices;
+  std::vector<ColumnSchema> scan_schema;
+  col_indices.reserve(total_cols);
+  scan_schema.reserve(total_cols);
+
+  for (uint32_t i = 0; i < total_cols; ++i) {
+    const ColumnDef& col = table->columns[i];
+    col_indices.push_back(i);
+    scan_schema.push_back(ColumnSchema{col.name, col.type});
+  }
+
+  return std::make_unique<LogicalGet>(table, std::move(col_indices),
+                                      std::move(scan_schema));
 }
 
 // -----------------------------------------------------------------------------
@@ -436,7 +479,9 @@ void FoldConstantsInPlan(LogicalPlanNode* node) {
 
   switch (node->kind) {
     case LogicalPlanKind::GET:
+    case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::DELETE:
       return;
 
     case LogicalPlanKind::VALUES: {
@@ -462,17 +507,20 @@ void FoldConstantsInPlan(LogicalPlanNode* node) {
       }
       return;
     }
+
+    case LogicalPlanKind::UPDATE: {
+      auto& upd = static_cast<LogicalUpdate&>(*node);
+      for (BoundUpdateAssignment& assign : upd.assignments) {
+        assign.value = FoldConstantExpr(std::move(assign.value));
+      }
+      return;
+    }
   }
 }
 
 // -----------------------------------------------------------------------------
-// Pass 2: Top-Down Column Pruning & Index Remapping
+// Shared Column Reference Collection & Index Remapping Helpers
 // -----------------------------------------------------------------------------
-// Collects every `BoundColumnRefExpr::col_idx` referenced in `LogicalProjection`
-// and any `LogicalFilter` sitting above `LogicalGet`, shrinks `LogicalGet` to
-// decode only those sorted unique columns, and remaps all `col_idx` values in
-// `LogicalFilter` and `LogicalProjection` to the compact `[0 .. k-1]` layout
-// of the pruned scan output.
 
 void CollectReferencedColumns(const BoundExpr* expr,
                               std::set<uint32_t>* out_cols) {
@@ -567,6 +615,559 @@ void RemapColumnIndices(BoundExpr* expr,
   }
 }
 
+// Returns true iff every `col_idx` in `table_col_indices` is stored inside the
+// secondary index entry (either as one of `index.key_columns` or in the index
+// entry's embedded `table.pk_col_indices` payload).
+bool AreColumnsCoveredBySecondaryIndex(
+    const TableCatalogEntry& table, const IndexCatalogEntry& index,
+    const std::vector<uint32_t>& table_col_indices) {
+  std::unordered_set<uint32_t> covered_cols;
+  covered_cols.reserve(index.key_columns.size() + table.pk_col_indices.size());
+
+  for (const IndexColumnDef& kc : index.key_columns) {
+    covered_cols.insert(kc.col_idx);
+  }
+  for (uint32_t pk_col : table.pk_col_indices) {
+    covered_cols.insert(pk_col);
+  }
+
+  for (uint32_t col_idx : table_col_indices) {
+    if (!covered_cols.contains(col_idx)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Computes final `spec.is_covering` after column pruning:
+//   - PK scan (`!spec.index.has_value()`): always `false` because PK scans
+//     read the clustered table row directly without any secondary lookup.
+//   - Secondary index scan: `true` iff every projected/retained column in
+//     `projected_col_indices` belongs to `(index->key_columns ∪ pk_col_indices)`.
+bool ComputeIsCovering(const TableCatalogEntry& table, const IndexScanSpec& spec,
+                       const std::vector<uint32_t>& projected_col_indices) {
+  if (!spec.index.has_value()) {
+    return false;
+  }
+  return AreColumnsCoveredBySecondaryIndex(table, *spec.index,
+                                           projected_col_indices);
+}
+
+// -----------------------------------------------------------------------------
+// Pass 2: Rule-Based Index Selection (`LogicalFilter(LogicalGet)`)
+// -----------------------------------------------------------------------------
+// Runs AFTER constant folding (so `id = 1 + 2` has already folded to `id = 3`)
+// and BEFORE column pruning (so `LogicalGet` still maps column positions to
+// full `TableCatalogEntry` column indices cleanly).
+//
+// Soundness Invariants:
+//   1. Only bare `BoundColumnRefExpr` compared against a non-NULL
+//      `BoundConstantExpr` of the exact same `LogicalType` (`=`, `<`, `<=`,
+//      `>`, `>=`, including flipped `const op col`) is eligible for index
+//      bounds. Comparisons with NULL (`col = NULL`), `!=`, widening casts, or
+//      complex expressions remain in `LogicalFilter`.
+//   2. Leading key columns `k = 0, 1, ...` are greedily equality-matched; once
+//      column `k` receives a range bound (`range_low` / `range_high`) or has
+//      no bound, prefix matching stops (standard LSM/B-tree range rule).
+//   3. Multiple lower/upper bounds on column `k` are tightened in SQL value
+//      space (e.g., `age >= 20 AND age > 25` -> `age > 25`). Conflicting
+//      equalities (`id = 1 AND id = 2`) keep extra predicates in `LogicalFilter`.
+//   4. Hidden `_rowid` PKs are never selected as index candidates.
+//   5. A conjunct is removed from `LogicalFilter` ONLY if it was 100% enforced
+//      by `IndexScanSpec`; if zero conjuncts remain, `LogicalFilter` is
+//      eliminated completely.
+
+// Total SQL comparison for non-NULL values of identical `LogicalType`.
+int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
+  switch (a.Type().id) {
+    case TypeId::BOOLEAN: {
+      const int ba = a.GetBool() ? 1 : 0;
+      const int bb = b.GetBool() ? 1 : 0;
+      return (ba < bb) ? -1 : ((ba > bb) ? 1 : 0);
+    }
+    case TypeId::INT4: {
+      const int32_t ia = a.GetInt4();
+      const int32_t ib = b.GetInt4();
+      return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
+    }
+    case TypeId::INT8: {
+      const int64_t ia = a.GetInt8();
+      const int64_t ib = b.GetInt8();
+      return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
+    }
+    case TypeId::FLOAT8:
+      return CompareFloat8Pg(a.GetFloat8(), b.GetFloat8());
+    case TypeId::TEXT: {
+      const std::string& sa = a.GetText();
+      const std::string& sb = b.GetText();
+      return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+    }
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return 0;
+  }
+  return 0;
+}
+
+BinaryOp FlipComparison(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::LT:
+      return BinaryOp::GT;
+    case BinaryOp::LTE:
+      return BinaryOp::GTE;
+    case BinaryOp::GT:
+      return BinaryOp::LT;
+    case BinaryOp::GTE:
+      return BinaryOp::LTE;
+    default:
+      return op;
+  }
+}
+
+bool IsRangeOrEqOp(BinaryOp op) noexcept {
+  return op == BinaryOp::EQ || op == BinaryOp::LT || op == BinaryOp::LTE ||
+         op == BinaryOp::GT || op == BinaryOp::GTE;
+}
+
+struct ExtractedComparison {
+  uint32_t table_col_idx = 0;
+  BinaryOp op = BinaryOp::EQ;
+  Value value;
+};
+
+// Extracts a sargable `col op non_null_const` (normalizing flipped
+// `const op col`) against a user column of `get.table`.
+std::optional<ExtractedComparison> TryExtractColComparison(
+    const BoundExpr& expr, const LogicalGet& get) {
+  if (expr.kind != BoundExprKind::BINARY || get.table == nullptr) {
+    return std::nullopt;
+  }
+
+  const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
+  if (!IsRangeOrEqOp(bin.op) || bin.left == nullptr || bin.right == nullptr) {
+    return std::nullopt;
+  }
+
+  const BoundColumnRefExpr* col_ref = nullptr;
+  const BoundConstantExpr* const_expr = nullptr;
+  BinaryOp norm_op = bin.op;
+
+  if (bin.left->kind == BoundExprKind::COLUMN_REF &&
+      bin.right->kind == BoundExprKind::CONSTANT) {
+    col_ref = static_cast<const BoundColumnRefExpr*>(bin.left.get());
+    const_expr = static_cast<const BoundConstantExpr*>(bin.right.get());
+  } else if (bin.left->kind == BoundExprKind::CONSTANT &&
+             bin.right->kind == BoundExprKind::COLUMN_REF) {
+    const_expr = static_cast<const BoundConstantExpr*>(bin.left.get());
+    col_ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+    norm_op = FlipComparison(bin.op);
+  } else {
+    return std::nullopt;
+  }
+
+  // Never consume NULL constants into index bounds: SQL `col <op> NULL`
+  // evaluates to UNKNOWN and must stay in `LogicalFilter`.
+  if (const_expr->value.IsNull() ||
+      const_expr->value.Type().id == TypeId::SQL_NULL ||
+      const_expr->value.Type().id == TypeId::INVALID) {
+    return std::nullopt;
+  }
+
+  // Require exact type match with no implicit cast wrapping the column.
+  if (col_ref->return_type != const_expr->value.Type()) {
+    return std::nullopt;
+  }
+
+  if (col_ref->col_idx >= get.projected_col_indices.size()) {
+    return std::nullopt;
+  }
+
+  const uint32_t table_col_idx = get.projected_col_indices[col_ref->col_idx];
+  if (table_col_idx >= get.table->columns.size() ||
+      IsHiddenRowIdColumn(*get.table, table_col_idx)) {
+    return std::nullopt;
+  }
+
+  if (get.table->columns[table_col_idx].type != col_ref->return_type) {
+    return std::nullopt;
+  }
+
+  return ExtractedComparison{table_col_idx, norm_op, const_expr->value};
+}
+
+void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
+                         std::vector<std::unique_ptr<BoundExpr>>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL) {
+    auto& b = static_cast<BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::AND) {
+      for (auto& arg : b.args) {
+        FlattenAndConjuncts(std::move(arg), out);
+      }
+      return;
+    }
+  }
+  out->push_back(std::move(expr));
+}
+
+// Updates `range_low` with a new lower bound `(val, inclusive)` keeping the
+// tightest bound in SQL value space (`>` beats `>=` at equal values).
+void TightenLowerBound(std::optional<IndexKeyBound>* low, const Value& val,
+                       bool inclusive) {
+  if (!low->has_value()) {
+    *low = IndexKeyBound{val, inclusive};
+    return;
+  }
+
+  const int cmp = CompareNonNullSqlValues(val, (*low)->value);
+  if (cmp > 0 || (cmp == 0 && !inclusive && (*low)->inclusive)) {
+    *low = IndexKeyBound{val, inclusive};
+  }
+}
+
+// Updates `range_high` with a new upper bound `(val, inclusive)` keeping the
+// tightest bound in SQL value space (`<` beats `<=` at equal values).
+void TightenUpperBound(std::optional<IndexKeyBound>* high, const Value& val,
+                       bool inclusive) {
+  if (!high->has_value()) {
+    *high = IndexKeyBound{val, inclusive};
+    return;
+  }
+
+  const int cmp = CompareNonNullSqlValues(val, (*high)->value);
+  if (cmp < 0 || (cmp == 0 && !inclusive && (*high)->inclusive)) {
+    *high = IndexKeyBound{val, inclusive};
+  }
+}
+
+struct IndexCandidateEval {
+  IndexScanSpec spec;
+  std::vector<bool> consumed;
+  size_t matched_prefix = 0;
+  bool is_pk = false;
+  bool is_pk_point = false;
+  bool is_unique_point = false;
+  bool no_extra_lookup = false;
+  uint32_t tie_index_id = 0;
+};
+
+std::optional<IndexCandidateEval> EvaluateIndexCandidate(
+    const TableCatalogEntry& table,
+    const std::optional<IndexCatalogEntry>& index,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const std::vector<std::optional<ExtractedComparison>>& extracted,
+    const LogicalGet& get,
+    const std::set<uint32_t>& parent_needed_table_cols) {
+  std::vector<uint32_t> key_cols;
+  if (!index.has_value()) {
+    if (table.has_hidden_rowid || table.pk_col_indices.empty()) {
+      return std::nullopt;
+    }
+    key_cols = table.pk_col_indices;
+  } else {
+    if (index->key_columns.empty()) {
+      return std::nullopt;
+    }
+    key_cols.reserve(index->key_columns.size());
+    for (const IndexColumnDef& kc : index->key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+  }
+
+  IndexCandidateEval eval;
+  eval.spec.index = index;
+  eval.consumed.assign(conjuncts.size(), false);
+  eval.is_pk = !index.has_value();
+  eval.tie_index_id = eval.is_pk ? 0u : index->index_id;
+
+  // Greedily match leading key columns [0 .. k-1].
+  for (uint32_t key_col : key_cols) {
+    std::optional<Value> eq_val;
+    for (size_t i = 0; i < extracted.size(); ++i) {
+      if (!extracted[i].has_value() || extracted[i]->table_col_idx != key_col ||
+          extracted[i]->op != BinaryOp::EQ) {
+        continue;
+      }
+
+      if (!eq_val.has_value()) {
+        eq_val = extracted[i]->value;
+        eval.spec.eq_prefix_values.push_back(*eq_val);
+        eval.consumed[i] = true;
+      } else if (CompareNonNullSqlValues(extracted[i]->value, *eq_val) == 0) {
+        // Redundant identical equality (`k = 5 AND k = 5`) is also enforced.
+        eval.consumed[i] = true;
+      }
+      // Conflicting equality (`k = 1 AND k = 2`) stays unconsumed in Filter.
+    }
+
+    if (eq_val.has_value()) {
+      continue;
+    }
+
+    // No equality on `key_col`: collect tightest lower and/or upper bounds,
+    // then stop advancing further key columns.
+    for (size_t i = 0; i < extracted.size(); ++i) {
+      if (!extracted[i].has_value() || extracted[i]->table_col_idx != key_col) {
+        continue;
+      }
+
+      const BinaryOp op = extracted[i]->op;
+      if (op == BinaryOp::GT || op == BinaryOp::GTE) {
+        TightenLowerBound(&eval.spec.range_low, extracted[i]->value,
+                          op == BinaryOp::GTE);
+        eval.consumed[i] = true;
+      } else if (op == BinaryOp::LT || op == BinaryOp::LTE) {
+        TightenUpperBound(&eval.spec.range_high, extracted[i]->value,
+                          op == BinaryOp::LTE);
+        eval.consumed[i] = true;
+      }
+    }
+
+    break;
+  }
+
+  const bool has_range =
+      eval.spec.range_low.has_value() || eval.spec.range_high.has_value();
+  eval.matched_prefix =
+      eval.spec.eq_prefix_values.size() + (has_range ? 1u : 0u);
+  if (eval.matched_prefix == 0) {
+    return std::nullopt;
+  }
+
+  const bool unique_candidate = eval.is_pk || index->is_unique;
+  eval.spec.is_point_lookup =
+      !has_range &&
+      eval.spec.eq_prefix_values.size() == key_cols.size() &&
+      unique_candidate;
+
+  eval.is_pk_point = eval.is_pk && eval.spec.is_point_lookup;
+  eval.is_unique_point =
+      !eval.is_pk && index->is_unique && eval.spec.is_point_lookup;
+
+  // Evaluate tentative covering against columns needed by parent operators plus
+  // any unconsumed residual filter conjuncts. PK scans already read the base
+  // table row directly and never need a separate table lookup (`no_extra_lookup
+  // == true`, while `spec.is_covering` remains `false`).
+  if (eval.is_pk) {
+    eval.no_extra_lookup = true;
+  } else {
+    std::set<uint32_t> needed_cols = parent_needed_table_cols;
+    std::set<uint32_t> residual_positions;
+    for (size_t i = 0; i < conjuncts.size(); ++i) {
+      if (!eval.consumed[i]) {
+        CollectReferencedColumns(conjuncts[i].get(), &residual_positions);
+      }
+    }
+    for (uint32_t pos : residual_positions) {
+      if (pos < get.projected_col_indices.size()) {
+        needed_cols.insert(get.projected_col_indices[pos]);
+      }
+    }
+    std::vector<uint32_t> needed_vec(needed_cols.begin(), needed_cols.end());
+    eval.no_extra_lookup =
+        AreColumnsCoveredBySecondaryIndex(table, *index, needed_vec);
+  }
+
+  return eval;
+}
+
+// Strict total preference order:
+//   1. Full PK point lookup
+//   2. Full unique secondary index point lookup
+//   3. Longer matched prefix (`eq_count + (has_range ? 1 : 0)`)
+//   4. No extra base-table lookup (PK scan or covering secondary index)
+//   5. Larger equality prefix (`eq_prefix_values.size()`)
+//   6. PK over secondary tiebreak, then lower `index_id` deterministically
+bool IsBetterCandidate(const IndexCandidateEval& a,
+                       const IndexCandidateEval& b) noexcept {
+  if (a.is_pk_point != b.is_pk_point) {
+    return a.is_pk_point;
+  }
+  if (a.is_unique_point != b.is_unique_point) {
+    return a.is_unique_point;
+  }
+  if (a.matched_prefix != b.matched_prefix) {
+    return a.matched_prefix > b.matched_prefix;
+  }
+  if (a.no_extra_lookup != b.no_extra_lookup) {
+    return a.no_extra_lookup;
+  }
+  const size_t a_eq = a.spec.eq_prefix_values.size();
+  const size_t b_eq = b.spec.eq_prefix_values.size();
+  if (a_eq != b_eq) {
+    return a_eq > b_eq;
+  }
+  if (a.is_pk != b.is_pk) {
+    return a.is_pk;
+  }
+  return a.tie_index_id < b.tie_index_id;
+}
+
+std::set<uint32_t> MapPositionsToTableCols(
+    const std::set<uint32_t>& positions, const LogicalGet& get) {
+  std::set<uint32_t> out;
+  for (uint32_t pos : positions) {
+    if (pos < get.projected_col_indices.size()) {
+      out.insert(get.projected_col_indices[pos]);
+    }
+  }
+  return out;
+}
+
+std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
+    std::unique_ptr<LogicalPlanNode> node,
+    const std::set<uint32_t>* parent_needed_positions,
+    bool preserve_all_columns) {
+  if (node == nullptr) {
+    return nullptr;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::PROJECTION: {
+      auto& proj = static_cast<LogicalProjection&>(*node);
+      std::set<uint32_t> needed_positions;
+      for (const auto& expr : proj.expressions) {
+        CollectReferencedColumns(expr.get(), &needed_positions);
+      }
+      if (!proj.children.empty()) {
+        proj.children[0] = SelectIndexesInSubtree(
+            std::move(proj.children[0]), &needed_positions, false);
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::DELETE: {
+      if (!node->children.empty()) {
+        node->children[0] = SelectIndexesInSubtree(
+            std::move(node->children[0]), nullptr, /*preserve_all=*/true);
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::FILTER: {
+      auto filter_owner = std::unique_ptr<LogicalFilter>(
+          static_cast<LogicalFilter*>(node.release()));
+      if (filter_owner->children.empty() ||
+          filter_owner->children[0] == nullptr) {
+        return filter_owner;
+      }
+
+      if (filter_owner->children[0]->kind != LogicalPlanKind::GET) {
+        filter_owner->children[0] = SelectIndexesInSubtree(
+            std::move(filter_owner->children[0]), parent_needed_positions,
+            preserve_all_columns);
+        return filter_owner;
+      }
+
+      auto& get = static_cast<LogicalGet&>(*filter_owner->children[0]);
+      if (get.table == nullptr || filter_owner->predicate == nullptr) {
+        return filter_owner;
+      }
+
+      std::set<uint32_t> parent_needed_table_cols;
+      if (preserve_all_columns) {
+        for (uint32_t col_idx : get.projected_col_indices) {
+          parent_needed_table_cols.insert(col_idx);
+        }
+      } else if (parent_needed_positions != nullptr) {
+        parent_needed_table_cols =
+            MapPositionsToTableCols(*parent_needed_positions, get);
+      } else {
+        for (uint32_t col_idx : get.projected_col_indices) {
+          parent_needed_table_cols.insert(col_idx);
+        }
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> conjuncts;
+      FlattenAndConjuncts(filter_owner->predicate->Clone(), &conjuncts);
+
+      std::vector<std::optional<ExtractedComparison>> extracted;
+      extracted.reserve(conjuncts.size());
+      for (const auto& c : conjuncts) {
+        extracted.push_back(TryExtractColComparison(*c, get));
+      }
+
+      std::optional<IndexCandidateEval> best;
+      auto consider = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
+        auto cand = EvaluateIndexCandidate(*get.table, idx_opt, conjuncts,
+                                           extracted, get,
+                                           parent_needed_table_cols);
+        if (cand.has_value() &&
+            (!best.has_value() || IsBetterCandidate(*cand, *best))) {
+          best = std::move(cand);
+        }
+      };
+
+      // Candidate 0: Primary Key (when user-defined PK exists).
+      consider(std::nullopt);
+      // Candidates 1..N: All secondary and unique indexes on the table.
+      for (const IndexCatalogEntry& idx : get.table->indexes) {
+        consider(idx);
+      }
+
+      if (!best.has_value()) {
+        return filter_owner;
+      }
+
+      auto index_scan = std::make_unique<LogicalIndexScan>(
+          get.table, std::move(best->spec), get.projected_col_indices,
+          get.schema);
+
+      std::vector<std::unique_ptr<BoundExpr>> residual;
+      for (size_t i = 0; i < conjuncts.size(); ++i) {
+        if (!best->consumed[i]) {
+          residual.push_back(std::move(conjuncts[i]));
+        }
+      }
+
+      // If every conjunct was 100% enforced by `IndexScanSpec`, eliminate the
+      // redundant `LogicalFilter` node completely.
+      if (residual.empty()) {
+        return index_scan;
+      }
+
+      if (residual.size() == 1) {
+        filter_owner->predicate = std::move(residual[0]);
+      } else {
+        filter_owner->predicate = std::make_unique<BoundBoolExpr>(
+            BoolOp::AND, std::move(residual));
+      }
+      filter_owner->children[0] = std::move(index_scan);
+      return filter_owner;
+    }
+
+    case LogicalPlanKind::GET:
+    case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::INSERT:
+      return node;
+  }
+
+  return node;
+}
+
+std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan) {
+  return SelectIndexesInSubtree(std::move(plan), nullptr, false);
+}
+
+// -----------------------------------------------------------------------------
+// Pass 3: Top-Down Column Pruning, Remapping & Exact Covering Flag Computation
+// -----------------------------------------------------------------------------
+// Collects every `BoundColumnRefExpr::col_idx` referenced in `LogicalProjection`
+// and any residual `LogicalFilter` sitting above `LogicalGet` or
+// `LogicalIndexScan`, shrinks the scan node to decode only those sorted unique
+// columns, and remaps `col_idx` values to `[0 .. k-1]`.
+//
+// `LogicalUpdate` and `LogicalDelete` intentionally bypass column pruning so
+// all `table->columns.size()` columns (including `_rowid`) remain available to
+// delete old PK & secondary index keys. Finally, `FinalizeCoveringFlags` sets
+// exact `spec.is_covering` on every `LogicalIndexScan` using the final
+// `projected_col_indices`.
+
 void PruneColumnsInPlan(LogicalPlanNode* root) {
   if (root == nullptr || root->kind != LogicalPlanKind::PROJECTION ||
       root->children.empty()) {
@@ -590,16 +1191,25 @@ void PruneColumnsInPlan(LogicalPlanNode* root) {
     scan_candidate = filter->children[0].get();
   }
 
-  if (scan_candidate->kind != LogicalPlanKind::GET) {
+  std::vector<uint32_t>* projected_cols = nullptr;
+  std::vector<ColumnSchema>* scan_schema = nullptr;
+  if (scan_candidate->kind == LogicalPlanKind::GET) {
+    auto& get = static_cast<LogicalGet&>(*scan_candidate);
+    projected_cols = &get.projected_col_indices;
+    scan_schema = &get.schema;
+  } else if (scan_candidate->kind == LogicalPlanKind::INDEX_SCAN) {
+    auto& idx_scan = static_cast<LogicalIndexScan&>(*scan_candidate);
+    projected_cols = &idx_scan.projected_col_indices;
+    scan_schema = &idx_scan.schema;
+  } else {
     return;
   }
 
-  auto& get = static_cast<LogicalGet&>(*scan_candidate);
-  const size_t prev_width = get.projected_col_indices.size();
+  const size_t prev_width = projected_cols->size();
 
-  // Map each retained 0-based position in `get`'s prior output schema to its
-  // new compact slot `[0 .. k-1]`. Because `std::set` iterates in ascending
-  // order, `projected_col_indices` stays sorted and unique.
+  // Map each retained 0-based position in the scan's prior output schema to
+  // its new compact slot `[0 .. k-1]`. Because `std::set` iterates in
+  // ascending order, `projected_col_indices` stays sorted and unique.
   std::vector<uint32_t> old_to_new(prev_width, 0);
   std::vector<uint32_t> new_projected_cols;
   std::vector<ColumnSchema> new_scan_schema;
@@ -612,20 +1222,38 @@ void PruneColumnsInPlan(LogicalPlanNode* root) {
       continue;
     }
     old_to_new[old_pos] = next_slot++;
-    new_projected_cols.push_back(get.projected_col_indices[old_pos]);
-    new_scan_schema.push_back(get.schema[old_pos]);
+    new_projected_cols.push_back((*projected_cols)[old_pos]);
+    new_scan_schema.push_back((*scan_schema)[old_pos]);
   }
 
-  get.projected_col_indices = std::move(new_projected_cols);
-  get.schema = std::move(new_scan_schema);
+  *projected_cols = std::move(new_projected_cols);
+  *scan_schema = std::move(new_scan_schema);
 
   if (filter != nullptr) {
-    filter->schema = get.schema;
+    filter->schema = *scan_schema;
     RemapColumnIndices(filter->predicate.get(), old_to_new);
   }
 
   for (auto& expr : proj.expressions) {
     RemapColumnIndices(expr.get(), old_to_new);
+  }
+}
+
+void FinalizeCoveringFlags(LogicalPlanNode* node) {
+  if (node == nullptr) {
+    return;
+  }
+
+  for (auto& child : node->children) {
+    FinalizeCoveringFlags(child.get());
+  }
+
+  if (node->kind == LogicalPlanKind::INDEX_SCAN) {
+    auto& scan = static_cast<LogicalIndexScan&>(*node);
+    if (scan.table != nullptr) {
+      scan.spec.is_covering = ComputeIsCovering(*scan.table, scan.spec,
+                                                scan.projected_col_indices);
+    }
   }
 }
 
@@ -646,12 +1274,6 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Planner::CreateLogicalPlan: DDL/control statements have no query plan");
-
-    case BoundStmtKind::UPDATE:
-    case BoundStmtKind::DELETE:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "Planner::CreateLogicalPlan: UPDATE/DELETE planning not yet implemented");
 
     case BoundStmtKind::INSERT: {
       const auto& ins = static_cast<const BoundInsert&>(stmt);
@@ -674,6 +1296,31 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
           std::move(values_schema), std::move(values_rows));
       return std::make_unique<LogicalInsert>(
           ins.table, ins.column_indices, std::move(values_node));
+    }
+
+    case BoundStmtKind::UPDATE: {
+      const auto& upd = static_cast<const BoundUpdate&>(stmt);
+      std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(upd.table);
+
+      if (upd.where_expr != nullptr) {
+        cur = std::make_unique<LogicalFilter>(upd.where_expr->Clone(),
+                                              std::move(cur));
+      }
+
+      return std::make_unique<LogicalUpdate>(
+          upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur));
+    }
+
+    case BoundStmtKind::DELETE: {
+      const auto& del = static_cast<const BoundDelete&>(stmt);
+      std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(del.table);
+
+      if (del.where_expr != nullptr) {
+        cur = std::make_unique<LogicalFilter>(del.where_expr->Clone(),
+                                              std::move(cur));
+      }
+
+      return std::make_unique<LogicalDelete>(del.table, std::move(cur));
     }
 
     case BoundStmtKind::SELECT: {
@@ -726,15 +1373,26 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
 }
 
 std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
-    std::unique_ptr<LogicalPlanNode> plan) {
+    std::unique_ptr<LogicalPlanNode> plan, bool enable_index_selection) {
   if (plan == nullptr) {
     return nullptr;
   }
 
-  // Run constant folding first so folded constant subtrees don't falsely
-  // retain otherwise unused columns (and so expressions simplify uniformly).
+  // 1. Fold constant expressions first so folded literals (`id = 1 + 2` ->
+  //    `id = 3`) participate in index matching and drop false column refs.
   FoldConstantsInPlan(plan.get());
+
+  // 2. Select index access paths while `LogicalGet` still exposes full table
+  //    column indices (`col_idx` -> `TableCatalogEntry::columns` is direct).
+  if (enable_index_selection) {
+    plan = SelectIndexesInPlan(std::move(plan));
+  }
+
+  // 3. Prune unused scan columns under `LogicalProjection` (while keeping full
+  //    rows under `LogicalUpdate`/`LogicalDelete`) and compute `is_covering`.
   PruneColumnsInPlan(plan.get());
+  FinalizeCoveringFlags(plan.get());
+
   return plan;
 }
 
@@ -745,6 +1403,12 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
       const auto& get = static_cast<const LogicalGet&>(logical);
       return std::make_unique<PhysicalSeqScanNode>(
           get.table, get.projected_col_indices, get.schema);
+    }
+
+    case LogicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalIndexScan&>(logical);
+      return std::make_unique<PhysicalIndexScanNode>(
+          scan.table, scan.spec, scan.projected_col_indices, scan.schema);
     }
 
     case LogicalPlanKind::VALUES: {
@@ -800,6 +1464,35 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
       }
       return std::make_unique<PhysicalInsertNode>(
           ins.table, ins.column_indices, std::move(child.value()));
+    }
+
+    case LogicalPlanKind::UPDATE: {
+      const auto& upd = static_cast<const LogicalUpdate&>(logical);
+      if (upd.children.size() != 1 || upd.children[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalUpdate expected 1 child");
+      }
+      auto child = CreatePhysicalPlan(*upd.children[0]);
+      if (!child.ok()) {
+        return child.status();
+      }
+      return std::make_unique<PhysicalUpdateNode>(
+          upd.table, CloneUpdateAssignments(upd.assignments),
+          std::move(child.value()));
+    }
+
+    case LogicalPlanKind::DELETE: {
+      const auto& del = static_cast<const LogicalDelete&>(logical);
+      if (del.children.size() != 1 || del.children[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalDelete expected 1 child");
+      }
+      auto child = CreatePhysicalPlan(*del.children[0]);
+      if (!child.ok()) {
+        return child.status();
+      }
+      return std::make_unique<PhysicalDeleteNode>(
+          del.table, std::move(child.value()));
     }
   }
 

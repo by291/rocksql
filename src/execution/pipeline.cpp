@@ -98,10 +98,17 @@ Status BuildUpstreamChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::INDEX_SCAN:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PipelineBuilder: PhysicalIndexScan not yet implemented");
+
     case PhysicalPlanKind::INSERT:
+    case PhysicalPlanKind::UPDATE:
+    case PhysicalPlanKind::DELETE:
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "PipelineBuilder: PhysicalInsertNode cannot appear inside upstream chain");
+          "PipelineBuilder: DML sink cannot appear inside upstream chain");
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
@@ -248,26 +255,45 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
   std::vector<std::unique_ptr<PhysicalOperator>> operators;
   std::unique_ptr<PhysicalSink> sink;
 
-  if (plan.kind == PhysicalPlanKind::INSERT) {
-    const auto& ins = static_cast<const PhysicalInsertNode&>(plan);
-    if (ins.children.size() != 1 || ins.children[0] == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PipelineBuilder: PhysicalInsertNode expected 1 child");
+  switch (plan.kind) {
+    case PhysicalPlanKind::INSERT: {
+      const auto& ins = static_cast<const PhysicalInsertNode&>(plan);
+      if (ins.children.size() != 1 || ins.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalInsertNode expected 1 child");
+      }
+
+      if (Status st = BuildUpstreamChain(*ins.children[0], txn, &source,
+                                         &operators);
+          !st.ok()) {
+        return st;
+      }
+      sink = std::make_unique<PhysicalInsert>(ins.table, txn, catalog);
+      break;
     }
 
-    if (Status st = BuildUpstreamChain(*ins.children[0], txn, &source,
-                                       &operators);
-        !st.ok()) {
-      return st;
-    }
-    sink = std::make_unique<PhysicalInsert>(ins.table, txn, catalog);
-  } else {
-    if (Status st = BuildUpstreamChain(plan, txn, &source, &operators);
-        !st.ok()) {
-      return st;
-    }
-    sink = std::make_unique<QueryResultSink>();
+    case PhysicalPlanKind::UPDATE:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PipelineBuilder: PhysicalUpdate not yet implemented");
+
+    case PhysicalPlanKind::DELETE:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PipelineBuilder: PhysicalDelete not yet implemented");
+
+    case PhysicalPlanKind::SEQ_SCAN:
+    case PhysicalPlanKind::INDEX_SCAN:
+    case PhysicalPlanKind::VALUES:
+    case PhysicalPlanKind::FILTER:
+    case PhysicalPlanKind::PROJECTION:
+      if (Status st = BuildUpstreamChain(plan, txn, &source, &operators);
+          !st.ok()) {
+        return st;
+      }
+      sink = std::make_unique<QueryResultSink>();
+      break;
   }
 
   return std::make_unique<Pipeline>(std::move(source), std::move(operators),

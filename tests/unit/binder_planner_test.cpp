@@ -82,28 +82,58 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
   auto physical = Planner::CreatePhysicalPlan(*logical);
   ASSERT_TRUE(physical.ok()) << physical.status().message();
 
-  // Verify constant folding in Filter predicate: id = 3
+  // Verify constant folding (1 + 2 -> 3) AND M2 PK point-lookup IndexScan
+  // elimination of the redundant Filter.
   ASSERT_EQ(physical.value()->kind, PhysicalPlanKind::PROJECTION);
   ASSERT_EQ(physical.value()->children.size(), 1u);
-  ASSERT_EQ(physical.value()->children[0]->kind, PhysicalPlanKind::FILTER);
-  auto* filter =
-      static_cast<const PhysicalFilterNode*>(physical.value()->children[0].get());
-  ASSERT_EQ(filter->predicate->kind, BoundExprKind::BINARY);
-  auto* eq = static_cast<const BoundBinaryExpr*>(filter->predicate.get());
-  ASSERT_EQ(eq->right->kind, BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr*>(eq->right.get())->value,
-            Value::MakeInt4(3));
+  ASSERT_EQ(physical.value()->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
+  auto* idx_scan = static_cast<const PhysicalIndexScanNode*>(
+      physical.value()->children[0].get());
+  EXPECT_FALSE(idx_scan->spec.index.has_value());
+  EXPECT_TRUE(idx_scan->spec.is_point_lookup);
+  EXPECT_FALSE(idx_scan->spec.is_covering);
+  EXPECT_EQ(idx_scan->spec.eq_prefix_values,
+            (std::vector<Value>{Value::MakeInt4(3)}));
+  EXPECT_EQ(idx_scan->projected_col_indices, (std::vector<uint32_t>{0}));
+  ASSERT_EQ(idx_scan->schema.size(), 1u);
+  EXPECT_EQ(idx_scan->schema[0].name, "id");
 
-  // Walk down to PhysicalSeqScan and verify only column 0 ('id') is decoded.
-  const PhysicalPlanNode* cur = physical.value().get();
-  while (!cur->children.empty()) {
-    cur = cur->children[0].get();
+  // Unindexed column filter preserves Projection -> Filter -> SeqScan with
+  // constant folding (1.0 + 2.0 -> 3.0) and column pruning (cols={0, 1}).
+  {
+    auto seq_stmts =
+        Parser::Parse(
+            "SELECT id + 1.5 AS adjusted FROM items WHERE price = 1.0 + 2.0")
+            .value();
+    auto seq_bound = Binder::Bind(*seq_stmts[0], *env.catalog);
+    ASSERT_TRUE(seq_bound.ok()) << seq_bound.status().message();
+    auto seq_logical = Planner::CreateLogicalPlan(*seq_bound.value()).value();
+    seq_logical = Planner::OptimizeLogicalPlan(std::move(seq_logical));
+    auto seq_phys = Planner::CreatePhysicalPlan(*seq_logical);
+    ASSERT_TRUE(seq_phys.ok()) << seq_phys.status().message();
+
+    ASSERT_EQ(seq_phys.value()->kind, PhysicalPlanKind::PROJECTION);
+    ASSERT_EQ(seq_phys.value()->children.size(), 1u);
+    ASSERT_EQ(seq_phys.value()->children[0]->kind, PhysicalPlanKind::FILTER);
+    auto* filter = static_cast<const PhysicalFilterNode*>(
+        seq_phys.value()->children[0].get());
+    ASSERT_EQ(filter->predicate->kind, BoundExprKind::BINARY);
+    auto* eq = static_cast<const BoundBinaryExpr*>(filter->predicate.get());
+    ASSERT_EQ(eq->right->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const BoundConstantExpr*>(eq->right.get())->value,
+              Value::MakeFloat8(3.0));
+
+    const PhysicalPlanNode* cur = seq_phys.value().get();
+    while (!cur->children.empty()) {
+      cur = cur->children[0].get();
+    }
+    ASSERT_EQ(cur->kind, PhysicalPlanKind::SEQ_SCAN);
+    auto* scan = static_cast<const PhysicalSeqScanNode*>(cur);
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1}));
+    ASSERT_EQ(scan->schema.size(), 2u);
+    EXPECT_EQ(scan->schema[0].name, "id");
+    EXPECT_EQ(scan->schema[1].name, "price");
   }
-  ASSERT_EQ(cur->kind, PhysicalPlanKind::SEQ_SCAN);
-  auto* scan = static_cast<const PhysicalSeqScanNode*>(cur);
-  EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0}));
-  ASSERT_EQ(scan->schema.size(), 1u);
-  EXPECT_EQ(scan->schema[0].name, "id");
 
   // Unknown column returns 42703.
   auto bad = Parser::Parse("SELECT nope FROM items").value();
