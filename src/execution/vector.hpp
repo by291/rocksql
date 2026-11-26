@@ -150,7 +150,11 @@ class Vector {
     return sel_;
   }
 
-  [[nodiscard]] ValidityMask& validity() noexcept { return buffer_->validity; }
+  [[nodiscard]] ValidityMask& validity() {
+    assert(vector_type_ != VectorType::DICTIONARY);
+    DetachForWrite();
+    return buffer_->validity;
+  }
   [[nodiscard]] const ValidityMask& validity() const noexcept {
     return buffer_->validity;
   }

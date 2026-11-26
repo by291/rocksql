@@ -457,3 +457,30 @@ TEST(VectorExecTest, PgFloatComparisonsTextComparisonsAndCasts) {
   EXPECT_FALSE(st.ok());
   EXPECT_EQ(st.sql_state(), SqlState::INVALID_TEXT_REPRESENTATION);
 }
+
+TEST(VectorExecTest, ValidityCopyOnWriteDetachOnReferencedVector) {
+  Vector src(LogicalType{TypeId::INT4}, 3);
+  src.SetInt4(0, 10);
+  src.SetInt4(1, 20);
+  src.SetInt4(2, 30);
+
+  Vector copy(LogicalType{TypeId::INT4}, 3);
+  copy.Reference(src);
+
+  // Mutating the referenced vector's validity mask must detach via CoW and
+  // leave the source vector's validity mask and values untouched.
+  copy.validity().SetInvalid(1);
+  EXPECT_TRUE(copy.IsNull(1));
+  EXPECT_EQ(copy.GetValue(0).GetInt4(), 10);
+  EXPECT_EQ(copy.GetValue(2).GetInt4(), 30);
+
+  const Vector& const_src = src;
+  EXPECT_TRUE(const_src.validity().AllValid());
+  EXPECT_FALSE(src.IsNull(1));
+  EXPECT_EQ(src.GetValue(1).GetInt4(), 20);
+
+  // Subsequent mutation on src stays isolated from copy as well.
+  src.validity().SetInvalid(0);
+  EXPECT_TRUE(src.IsNull(0));
+  EXPECT_FALSE(copy.IsNull(0));
+}
