@@ -4,11 +4,18 @@
 
 #include "server/session.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
@@ -19,7 +26,10 @@
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
+#include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -49,6 +59,167 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
          kind == ast::StmtKind::DROP_TABLE ||
          kind == ast::StmtKind::CREATE_INDEX ||
          kind == ast::StmtKind::DROP_INDEX;
+}
+
+// Cap exact per-column distinct-key tracking at 65,536 encoded keys so
+// `ANALYZE` keeps bounded memory on high-cardinality columns while remaining
+// exact up to 65,536 distinct values and extrapolating linearly above that.
+constexpr uint64_t kMaxExactNdvSamples = 65536;
+
+struct ColumnStatsAccumulator {
+  uint64_t null_count = 0;
+  uint64_t non_null_count = 0;
+  std::unordered_set<std::string> distinct_keys;
+  bool distinct_capped = false;
+  uint64_t non_null_at_cap = 0;
+  bool has_min_max = false;
+  std::string min_key;
+  std::string max_key;
+  std::optional<Value> min_val;
+  std::optional<Value> max_val;
+};
+
+// Scans live committed rows of `table` at MVCC snapshot `read_ts` (against an
+// empty transaction write set so uncommitted concurrent mutations are never
+// included) and computes `TableStats` across all user columns (excluding hidden
+// `_rowid`).
+//
+// `KeyCodec::EncodeValueAsc(val)` gives a canonical MemComparable byte string
+// for every SQL type:
+//   - Bytewise lexicographical order matches PostgreSQL ascending sort order
+//     across INT4, INT8, FLOAT8, TEXT, NUMERIC(p, s), DATE, TIMESTAMP, BOOLEAN.
+//   - Canonicalizes `FLOAT8` `-0.0 == +0.0` and all `NaN` payloads into a
+//     single positive quiet NaN sorting above `+Infinity`, keeping NDV and
+//     `min_val`/`max_val` 100% consistent with `KeyCodec` & index ordering.
+Result<TableStats> AnalyzeSingleTable(const RocksEngine* engine,
+                                      const TableCatalogEntry& table,
+                                      uint64_t read_ts) {
+  if (engine == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::ExecuteAnalyze called with null RocksEngine");
+  }
+
+  const size_t total_cols = table.columns.size();
+  const size_t user_col_count =
+      (table.has_hidden_rowid && total_cols > 0) ? (total_cols - 1)
+                                                 : total_cols;
+
+  std::vector<LogicalType> full_schema;
+  full_schema.reserve(total_cols);
+  for (const ColumnDef& col : table.columns) {
+    full_schema.push_back(col.type);
+  }
+
+  std::vector<uint32_t> projected_cols;
+  projected_cols.reserve(user_col_count);
+  for (size_t i = 0; i < user_col_count; ++i) {
+    projected_cols.push_back(static_cast<uint32_t>(i));
+  }
+
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(table.table_id);
+  const std::string table_upper = KeyCodec::PrefixUpperBound(table_prefix);
+  if (table_upper.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::ExecuteAnalyze failed to compute table prefix upper bound");
+  }
+
+  std::vector<ColumnStatsAccumulator> accs(user_col_count);
+  const std::map<std::string, WriteEntry> empty_write_set;
+  TxnIterator iter(engine, empty_write_set, read_ts, table_prefix, table_upper);
+
+  uint64_t row_count = 0;
+  std::string encoded_key;
+
+  for (; iter.Valid(); iter.Next()) {
+    auto decoded =
+        RowCodec::DecodeRow(iter.Value(), full_schema, projected_cols);
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+
+    ++row_count;
+    const std::vector<Value>& row_vals = decoded.value();
+
+    for (size_t c = 0; c < user_col_count; ++c) {
+      const Value& val = row_vals[c];
+      ColumnStatsAccumulator& acc = accs[c];
+      if (val.IsNull()) {
+        ++acc.null_count;
+        continue;
+      }
+
+      ++acc.non_null_count;
+      encoded_key.clear();
+      KeyCodec::EncodeValueAsc(val, &encoded_key);
+
+      if (!acc.has_min_max) {
+        acc.min_key = encoded_key;
+        acc.max_key = encoded_key;
+        acc.min_val = val;
+        acc.max_val = val;
+        acc.has_min_max = true;
+      } else {
+        if (encoded_key < acc.min_key) {
+          acc.min_key = encoded_key;
+          acc.min_val = val;
+        }
+        if (encoded_key > acc.max_key) {
+          acc.max_key = encoded_key;
+          acc.max_val = val;
+        }
+      }
+
+      if (!acc.distinct_capped) {
+        acc.distinct_keys.insert(encoded_key);
+        if (acc.distinct_keys.size() >= kMaxExactNdvSamples) {
+          acc.distinct_capped = true;
+          acc.non_null_at_cap = acc.non_null_count;
+        }
+      }
+    }
+  }
+  if (!iter.status().ok()) {
+    return iter.status();
+  }
+
+  TableStats stats;
+  stats.table_id = table.table_id;
+  stats.row_count = row_count;
+  stats.column_stats.reserve(user_col_count);
+
+  for (size_t c = 0; c < user_col_count; ++c) {
+    ColumnStatsAccumulator& acc = accs[c];
+    ColumnStats cs;
+    cs.col_id = table.columns[c].col_id;
+    cs.null_frac = (row_count == 0)
+                       ? 0.0
+                       : static_cast<double>(acc.null_count) /
+                             static_cast<double>(row_count);
+
+    if (!acc.distinct_capped) {
+      cs.ndv = static_cast<uint64_t>(acc.distinct_keys.size());
+    } else {
+      // Scale observed distinct density linearly across all non-NULL values,
+      // clamped cleanly to [kMaxExactNdvSamples, non_null_count].
+      const double scaled =
+          static_cast<double>(kMaxExactNdvSamples) *
+          (static_cast<double>(acc.non_null_count) /
+           static_cast<double>(acc.non_null_at_cap));
+      const uint64_t est =
+          (scaled >= static_cast<double>(acc.non_null_count))
+              ? acc.non_null_count
+              : static_cast<uint64_t>(std::llround(scaled));
+      cs.ndv = std::clamp(est, kMaxExactNdvSamples, acc.non_null_count);
+    }
+
+    cs.min_val = std::move(acc.min_val);
+    cs.max_val = std::move(acc.max_val);
+    stats.column_stats.push_back(std::move(cs));
+  }
+
+  return stats;
 }
 
 }  // namespace
@@ -227,6 +398,18 @@ Result<QueryResult> Session::ExecuteInIdleState(const ast::Statement& stmt) {
   }
 
   // ---------------------------------------------------------------------------
+  // `ANALYZE [table]` (Table & Column Optimizer Statistics Collection)
+  // ---------------------------------------------------------------------------
+  // Holds `schema_lock_` SHARED so concurrent SELECT/DML sessions run freely
+  // while `DROP TABLE` / DDL serialize around it. `Catalog::UpdateTableStats`
+  // takes `cache_mu_` uniquely under shared `schema_lock_` (`schema_lock_` ->
+  // `cache_mu_`).
+  if (stmt.kind == ast::StmtKind::ANALYZE) {
+    auto schema_lock = catalog->AcquireSchemaSharedLock();
+    return ExecuteAnalyze(stmt);
+  }
+
+  // ---------------------------------------------------------------------------
   // `EXPLAIN` (Bind -> Optimize -> Physical Plan Formatting Only)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
@@ -306,12 +489,14 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   }
 
   // ---------------------------------------------------------------------------
-  // Disallowed Inside Explicit Transaction: DDL & `VACUUM`
+  // Disallowed Inside Explicit Transaction: DDL, `VACUUM` & `ANALYZE`
   // ---------------------------------------------------------------------------
   // Reject immediately without trying to acquire exclusive `schema_lock_` while
   // holding shared `txn_schema_lock_` — preventing self-deadlock on
-  // `std::shared_mutex`. Transitions the block to `FAILED_TXN` (`'E'`).
-  if (IsDdlStmt(stmt.kind) || stmt.kind == ast::StmtKind::VACUUM) {
+  // `std::shared_mutex` and disallowing non-transactional maintenance inside a
+  // transaction block. Transitions the block to `FAILED_TXN` (`'E'`).
+  if (IsDdlStmt(stmt.kind) || stmt.kind == ast::StmtKind::VACUUM ||
+      stmt.kind == ast::StmtKind::ANALYZE) {
     txn_state_ = TxnState::FAILED_TXN;
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
@@ -414,6 +599,46 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session::ExecuteDdl encountered non-DDL statement");
   }
+}
+
+Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+
+  auto bound_res = Binder::Bind(stmt, *catalog);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  if (bound_res.value()->kind != BoundStmtKind::ANALYZE) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Session::ExecuteAnalyze expected BoundAnalyze");
+  }
+
+  const auto& bound = static_cast<const BoundAnalyze&>(*bound_res.value());
+  std::vector<std::shared_ptr<const TableCatalogEntry>> targets;
+  if (bound.table.has_value()) {
+    targets.push_back(*bound.table);
+  } else {
+    targets = catalog->ListTables();
+  }
+
+  const uint64_t read_ts = txn_mgr->CurrentTimestamp();
+  for (const auto& table : targets) {
+    if (!table) {
+      continue;
+    }
+
+    auto stats_res = AnalyzeSingleTable(db_->engine(), *table, read_ts);
+    if (!stats_res.ok()) {
+      return stats_res.status();
+    }
+
+    if (Status st = catalog->UpdateTableStats(stats_res.value()); !st.ok()) {
+      return st;
+    }
+  }
+
+  return QueryResult{.command_tag = "ANALYZE"};
 }
 
 Result<QueryResult> Session::ExecuteExplain(const ast::Statement& stmt) const {

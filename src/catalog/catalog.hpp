@@ -11,6 +11,9 @@
 // Persistence Layout (`cf_meta`):
 //   - `"table:<table_id>"`       -> JSON representation of `TableCatalogEntry`
 //                                   (including attached `indexes` array)
+//   - `"stats:<table_id>"`       -> JSON representation of `TableStats`
+//                                   (row_count + per-column null_frac/ndv/
+//                                   PG-text min_val & max_val)
 //   - `"seq:next_table_id"`      -> decimal string of next unassigned `table_id`
 //   - `"seq:next_index_id"`      -> decimal string of next unassigned `index_id`
 //   - `"seq:rowid:<table_id>"`   -> decimal string of persisted `_rowid` high-
@@ -20,14 +23,15 @@
 //   Four locks across `Catalog` and `TxnManager` prevent deadlocks and DDL/DML
 //   races:
 //     1. `schema_lock_` (`std::shared_mutex`): Transaction/statement-level lock
-//        acquired explicitly by `Session` via `AcquireSchemaSharedLock()` (DML
-//        and SELECT) and `AcquireSchemaExclusiveLock()` (CREATE/DROP DDL).
-//        `Catalog` methods NEVER acquire `schema_lock_` internally so callers
-//        that already hold it never self-deadlock, while standalone `Catalog`
-//        callers remain safe via `cache_mu_` and `seq_mu_`.
+//        acquired explicitly by `Session` via `AcquireSchemaSharedLock()` (DML,
+//        `SELECT`, `EXPLAIN`, `ANALYZE`) and `AcquireSchemaExclusiveLock()`
+//        (CREATE/DROP DDL). `Catalog` methods NEVER acquire `schema_lock_`
+//        internally so callers that already hold it never self-deadlock, while
+//        standalone `Catalog` callers remain safe via `cache_mu_` and `seq_mu_`.
 //     2. `cache_mu_` (`std::shared_mutex`): Protects the in-memory table/index
-//        maps (`tables_by_name_`, `tables_by_id_`, `indexes_by_name_`),
-//        `next_table_id_`, and `next_index_id_`.
+//        and optimizer stats maps (`tables_by_name_`, `tables_by_id_`,
+//        `indexes_by_name_`, `stats_by_table_id_`), `next_table_id_`, and
+//        `next_index_id_`.
 //     3. `TxnManager::commit_mutex_` (`std::mutex`): Acquired by `CreateIndex`
 //        (via `TxnManager::CommitExternalBatch`) while holding `cache_mu_` to
 //        atomically persist backfilled MVCC index entries + catalog JSON +
@@ -48,11 +52,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
@@ -70,6 +76,7 @@ class Catalog {
   static constexpr int64_t kRowIdChunkSize = 64;
 
   static constexpr const char* kTableKeyPrefix = "table:";
+  static constexpr const char* kStatsKeyPrefix = "stats:";
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
   static constexpr const char* kNextIndexIdKey = "seq:next_index_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
@@ -83,8 +90,9 @@ class Catalog {
   Catalog(Catalog&&) = delete;
   Catalog& operator=(Catalog&&) = delete;
 
-  // Loads all persisted tables, index definitions, and sequence high-water
-  // marks from `engine`'s `cf_meta` column family into the in-memory cache.
+  // Loads all persisted tables, index definitions, sequence high-water marks,
+  // and optimizer table statistics from `engine`'s `cf_meta` column family
+  // into the in-memory cache.
   [[nodiscard]] static Result<std::unique_ptr<Catalog>> Load(
       RocksEngine* engine, bool sync_wal = true);
 
@@ -114,8 +122,8 @@ class Catalog {
   // Atomically deletes the table's `cf_data` keyspace range
   // `[EncodeTablePrefix(id), PrefixUpperBound(EncodeTablePrefix(id)))` AND
   // every secondary index prefix `[EncodeIndexPrefix(id, idx_id), ...)` via
-  // `WriteBatch::DeleteRange`, removing `"table:<id>"` and
-  // `"seq:rowid:<id>"` from `cf_meta` in a single `WriteBatch`.
+  // `WriteBatch::DeleteRange`, removing `"table:<id>"`, `"seq:rowid:<id>"`,
+  // and `"stats:<id>"` from `cf_meta` in a single `WriteBatch`.
   //
   // Returns `42P01` (`UNDEFINED_TABLE`) if missing and `!if_exists`.
   [[nodiscard]] Status DropTable(std::string_view schema, std::string_view name,
@@ -148,6 +156,21 @@ class Catalog {
   // Looks up a table by its numeric `table_id`.
   // Returns `42P01` (`UNDEFINED_TABLE`) if not found.
   [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>> GetTableById(
+      uint32_t table_id) const;
+
+  // Returns all cataloged tables sorted deterministically by `table_id`.
+  [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
+  ListTables() const;
+
+  // Validates `stats` against the target table (`42P01` if absent), persists
+  // its JSON representation under `cf_meta["stats:<table_id>"]` via
+  // `WriteBatch`, and updates the in-memory `stats_by_table_id_` cache under
+  // `cache_mu_`.
+  [[nodiscard]] Status UpdateTableStats(const TableStats& stats);
+
+  // Returns persisted optimizer statistics for `table_id`, or `std::nullopt`
+  // if `ANALYZE` has not been run on that table.
+  [[nodiscard]] std::optional<TableStats> GetTableStats(
       uint32_t table_id) const;
 
   // Looks up an index by `(schema, index_name)`. Empty `schema` defaults to
@@ -213,7 +236,7 @@ class Catalog {
   mutable std::shared_mutex schema_lock_;
 
   // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
-  // `next_table_id_`, and `next_index_id_`.
+  // `stats_by_table_id_`, `next_table_id_`, and `next_index_id_`.
   mutable std::shared_mutex cache_mu_;
   std::map<SchemaObjectKey, std::shared_ptr<const TableCatalogEntry>,
            SchemaObjectLess>
@@ -221,6 +244,7 @@ class Catalog {
   std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
       tables_by_id_;
   std::map<SchemaObjectKey, IndexLocation, SchemaObjectLess> indexes_by_name_;
+  std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
   uint32_t next_table_id_ = 1;
   uint32_t next_index_id_ = 1;
 

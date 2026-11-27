@@ -14,13 +14,16 @@
 //       isolated auto-commit MVCC transactions under a temporary shared
 //       `schema_lock_`. `CREATE/DROP TABLE|INDEX` acquire an exclusive
 //       `schema_lock_`. `VACUUM` triggers `Database::RunVacuum()` without
-//       blocking concurrent transactions. `COMMIT` / `ROLLBACK` are no-ops.
+//       blocking concurrent transactions. `ANALYZE` runs under shared
+//       `schema_lock_` to collect and persist table/column optimizer stats.
+//       `COMMIT` / `ROLLBACK` are no-ops.
 //   - `IN_TXN` (`'T'`):
 //       Active explicit transaction started by `BEGIN` / `START TRANSACTION`.
 //       Holds `txn_schema_lock_` (shared `Catalog::schema_lock_`) and
 //       `active_txn_` across statements until `COMMIT`, `ROLLBACK`, or disconnect.
-//       Any parse, bind, plan, runtime, or disallowed-in-txn DDL/VACUUM error
-//       rolls back only the failing statement and transitions to `FAILED_TXN`.
+//       Any parse, bind, plan, runtime, or disallowed-in-txn
+//       DDL/VACUUM/ANALYZE error rolls back only the failing statement and
+//       transitions to `FAILED_TXN`.
 //   - `FAILED_TXN` (`'E'`):
 //       Aborted explicit transaction block. Only `ROLLBACK` or `COMMIT` (which
 //       PostgreSQL treats identically to `ROLLBACK`, emitting `"ROLLBACK"`) can
@@ -28,9 +31,10 @@
 //       rejected with SQLSTATE `25P02` (`in_failed_sql_transaction`).
 //
 // Deadlock-Freedom & Teardown Invariants:
-//   - DDL (`CREATE/DROP TABLE|INDEX`) and `VACUUM` are rejected immediately
-//     with `0A000` inside `IN_TXN` so a session never attempts to upgrade its
-//     held shared `txn_schema_lock_` to an exclusive lock (which would deadlock).
+//   - DDL (`CREATE/DROP TABLE|INDEX`), `VACUUM`, and `ANALYZE` are rejected
+//     immediately with `0A000` inside `IN_TXN` so a session never attempts to
+//     upgrade its held shared `txn_schema_lock_` to an exclusive lock (which
+//     would deadlock) or run non-transactional maintenance inside a txn block.
 //   - Inside `IN_TXN`, `EXPLAIN` and DML/SELECT reuse the already-held
 //     `txn_schema_lock_` without re-locking `schema_lock_`.
 //   - Member declaration order places `txn_schema_lock_` BEFORE `active_txn_`,
@@ -62,7 +66,8 @@ struct Statement;
 // Result of executing a single SQL statement, mirroring PostgreSQL wire output:
 //   - `command_tag`: e.g. `"CREATE TABLE"`, `"DROP TABLE"`, `"CREATE INDEX"`,
 //     `"DROP INDEX"`, `"INSERT 0 N"`, `"UPDATE N"`, `"DELETE N"`,
-//     `"SELECT N"`, `"BEGIN"`, `"COMMIT"`, `"ROLLBACK"`, `"EXPLAIN"`, `"VACUUM"`.
+//     `"SELECT N"`, `"BEGIN"`, `"COMMIT"`, `"ROLLBACK"`, `"EXPLAIN"`,
+//     `"VACUUM"`, `"ANALYZE"`.
 //   - `columns`: Result column names & LogicalTypes (populated for `SELECT`
 //     and `EXPLAIN`).
 //   - `rows`: Row-major `Value` matrix (populated for `SELECT` and `EXPLAIN`).
@@ -114,6 +119,7 @@ class Session {
       const ast::Statement& stmt);
 
   [[nodiscard]] Result<QueryResult> ExecuteDdl(const ast::Statement& stmt);
+  [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteExplain(
       const ast::Statement& stmt) const;
   [[nodiscard]] Result<QueryResult> ExecutePlanInTxn(const ast::Statement& stmt,

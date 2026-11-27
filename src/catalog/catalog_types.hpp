@@ -13,6 +13,8 @@
 //   - `TableCatalogEntry`: Persistent table schema (including explicit primary
 //     key column indices or synthesized hidden `_rowid` INT8 column, plus
 //     attached secondary/unique indexes).
+//   - `ColumnStats` & `TableStats`: Persistent table/column optimizer
+//     statistics collected by `ANALYZE` and cached in `Catalog`.
 //   - `CreateTableRequest`: Validated DDL input passed to `Catalog::CreateTable`.
 //   - `CreateIndexRequest`: Validated DDL input passed to `Catalog::CreateIndex`.
 //
@@ -29,6 +31,7 @@
 #include <vector>
 
 #include "common/type.hpp"
+#include "common/value.hpp"
 
 namespace rocksql {
 
@@ -111,6 +114,27 @@ struct CreateIndexRequest {
   bool is_unique = false;
   bool if_not_exists = false;
   std::vector<IndexColumnDef> key_columns;
+};
+
+// Per-column optimizer statistics collected by `ANALYZE` and persisted under
+// `cf_meta["stats:<table_id>"]`.
+struct ColumnStats {
+  uint32_t col_id = 0;
+  double null_frac = 0.0;
+  uint64_t ndv = 0;
+  std::optional<Value> min_val;
+  std::optional<Value> max_val;
+
+  bool operator==(const ColumnStats&) const = default;
+};
+
+// Persistent table- and column-level optimizer statistics for one relation.
+struct TableStats {
+  uint32_t table_id = 0;
+  uint64_t row_count = 0;
+  std::vector<ColumnStats> column_stats;
+
+  bool operator==(const TableStats&) const = default;
 };
 
 }  // namespace rocksql

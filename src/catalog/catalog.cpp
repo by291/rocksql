@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <exception>
 #include <limits>
 #include <span>
@@ -38,6 +39,10 @@ std::string TableMetaKey(uint32_t table_id) {
 
 std::string RowIdSeqMetaKey(uint32_t table_id) {
   return std::string(Catalog::kRowIdSeqKeyPrefix) + std::to_string(table_id);
+}
+
+std::string StatsMetaKey(uint32_t table_id) {
+  return std::string(Catalog::kStatsKeyPrefix) + std::to_string(table_id);
 }
 
 // Strictly parses an entire string_view as an unsigned 64-bit decimal integer
@@ -552,6 +557,282 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
   }
 }
 
+// Finds the column definition matching `col_id` inside `table.columns`, or
+// returns `nullptr` if no such column exists.
+const ColumnDef* FindColumnById(const TableCatalogEntry& table,
+                                uint32_t col_id) noexcept {
+  for (const ColumnDef& col : table.columns) {
+    if (col.col_id == col_id) {
+      return &col;
+    }
+  }
+  return nullptr;
+}
+
+// Validates and normalizes one optional stat boundary (`min_val` / `max_val`)
+// against `col.type`. SQL-NULL `Value` wrappers normalize to `std::nullopt`.
+Status ValidateStatBoundaryValue(const ColumnDef& col,
+                                 std::string_view field_name,
+                                 std::optional<Value>* val) {
+  if (!val->has_value()) {
+    return Status::Ok();
+  }
+  if ((*val)->IsNull()) {
+    val->reset();
+    return Status::Ok();
+  }
+  if ((*val)->Type().id != col.type.id) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: " + std::string(field_name) + " type mismatch for column '" +
+            col.name + "'");
+  }
+  return Status::Ok();
+}
+
+// Validates `stats` against `table`'s column definitions and normalizes any
+// SQL-NULL `Value` wrappers inside `min_val`/`max_val` to `std::nullopt` so
+// in-memory `TableStats` and JSON persistence stay identical.
+Status ValidateAndNormalizeTableStats(const TableStats& stats,
+                                      const TableCatalogEntry& table,
+                                      TableStats* out_normalized) {
+  TableStats normalized;
+  normalized.table_id = stats.table_id;
+  normalized.row_count = stats.row_count;
+  normalized.column_stats.reserve(stats.column_stats.size());
+
+  std::unordered_set<uint32_t> seen_col_ids;
+  seen_col_ids.reserve(stats.column_stats.size());
+
+  for (const ColumnStats& cs : stats.column_stats) {
+    const ColumnDef* col = FindColumnById(table, cs.col_id);
+    if (col == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: stats reference unknown col_id " +
+              std::to_string(cs.col_id) + " on table " +
+              std::to_string(table.table_id));
+    }
+    if (!seen_col_ids.insert(cs.col_id).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate col_id " + std::to_string(cs.col_id) +
+              " in TableStats");
+    }
+    if (!std::isfinite(cs.null_frac) || cs.null_frac < 0.0 ||
+        cs.null_frac > 1.0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid null_frac in ColumnStats");
+    }
+
+    ColumnStats clean_cs = cs;
+    if (Status st =
+            ValidateStatBoundaryValue(*col, "min_val", &clean_cs.min_val);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st =
+            ValidateStatBoundaryValue(*col, "max_val", &clean_cs.max_val);
+        !st.ok()) {
+      return st;
+    }
+
+    normalized.column_stats.push_back(std::move(clean_cs));
+  }
+
+  *out_normalized = std::move(normalized);
+  return Status::Ok();
+}
+
+// Encodes an optional stat boundary (`min_val` / `max_val`) as JSON `null` when
+// absent, or as its PostgreSQL text literal (`Value::ToPgText()`). Storing JSON
+// `null` vs string cleanly distinguishes SQL NULL from literal TEXT `"NULL"`
+// or `""`, while preserving exact `NUMERIC(p, s)` and `FLOAT8` `NaN` values.
+nlohmann::json SerializeStatOptionalValue(const std::optional<Value>& val) {
+  if (!val.has_value() || val->IsNull()) {
+    return nullptr;
+  }
+  return val->ToPgText();
+}
+
+// Serializes `stats` to compact JSON for `cf_meta["stats:<table_id>"]`.
+// Catches any `nlohmann::json::exception` so raw exceptions never escape.
+Result<std::string> SerializeTableStatsJson(const TableStats& stats) {
+  try {
+    nlohmann::json cols_json = nlohmann::json::array();
+    for (const ColumnStats& cs : stats.column_stats) {
+      cols_json.push_back({
+          {"col_id", cs.col_id},
+          {"null_frac", cs.null_frac},
+          {"ndv", cs.ndv},
+          {"min_val", SerializeStatOptionalValue(cs.min_val)},
+          {"max_val", SerializeStatOptionalValue(cs.max_val)},
+      });
+    }
+
+    nlohmann::json doc = {
+        {"table_id", stats.table_id},
+        {"row_count", stats.row_count},
+        {"column_stats", std::move(cols_json)},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: stats JSON serialization failed: ") + e.what());
+  }
+}
+
+// Re-parses a persisted `min_val` / `max_val` JSON field using `col.type`
+// (preserving parameterized `NUMERIC(precision, scale)` metadata).
+Result<std::optional<Value>> DeserializeStatOptionalValue(
+    const nlohmann::json& obj, const char* field, const ColumnDef& col) {
+  const auto it = obj.find(field);
+  if (it == obj.end() || it->is_null()) {
+    return std::optional<Value>{std::nullopt};
+  }
+  if (!it->is_string()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: persisted stat field '") + field +
+            "' must be string or null");
+  }
+
+  auto parsed = Value::ParseFromText(col.type, it->get<std::string>());
+  if (!parsed.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: corrupt stat value in '" + std::string(field) +
+            "' for column '" + col.name + "': " + parsed.status().message());
+  }
+  return std::optional<Value>{std::move(parsed).value()};
+}
+
+// Parses and validates a `TableStats` JSON payload loaded from `cf_meta` after
+// `table` (including column `LogicalType`s) has already been loaded. Never
+// throws `nlohmann::json` exceptions.
+Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
+                                             const TableCatalogEntry& table) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: corrupt JSON stats metadata for table_id " +
+              std::to_string(table.table_id));
+    }
+
+    auto tid = ReadJsonUintField<uint32_t>(
+        doc, "table_id", 1u, std::numeric_limits<uint32_t>::max());
+    if (!tid.ok()) {
+      return tid.status();
+    }
+    if (tid.value() != table.table_id) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: stats table_id mismatch between cf_meta key and JSON payload");
+    }
+
+    auto row_count = ReadJsonUintField<uint64_t>(
+        doc, "row_count", 0u, std::numeric_limits<uint64_t>::max());
+    if (!row_count.ok()) {
+      return row_count.status();
+    }
+
+    if (!doc.contains("column_stats") || !doc["column_stats"].is_array()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: missing or malformed 'column_stats' in JSON stats metadata");
+    }
+
+    TableStats stats;
+    stats.table_id = tid.value();
+    stats.row_count = row_count.value();
+
+    const auto& cols_json = doc["column_stats"];
+    stats.column_stats.reserve(cols_json.size());
+    std::unordered_set<uint32_t> seen_col_ids;
+
+    for (const auto& cs_json : cols_json) {
+      if (!cs_json.is_object()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed column_stats element in JSON stats metadata");
+      }
+
+      auto col_id = ReadJsonUintField<uint32_t>(
+          cs_json, "col_id", 0u, std::numeric_limits<uint32_t>::max());
+      if (!col_id.ok()) {
+        return col_id.status();
+      }
+      if (!seen_col_ids.insert(col_id.value()).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: duplicate col_id in persisted TableStats");
+      }
+
+      const ColumnDef* col = FindColumnById(table, col_id.value());
+      if (col == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: persisted stats reference unknown col_id " +
+                std::to_string(col_id.value()));
+      }
+
+      if (!cs_json.contains("null_frac") ||
+          !cs_json["null_frac"].is_number()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: missing or non-numeric 'null_frac' in persisted stats");
+      }
+      const double null_frac = cs_json["null_frac"].get<double>();
+      if (!std::isfinite(null_frac) || null_frac < 0.0 || null_frac > 1.0) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: out-of-range 'null_frac' in persisted stats");
+      }
+
+      auto ndv = ReadJsonUintField<uint64_t>(
+          cs_json, "ndv", 0u, std::numeric_limits<uint64_t>::max());
+      if (!ndv.ok()) {
+        return ndv.status();
+      }
+
+      auto min_val = DeserializeStatOptionalValue(cs_json, "min_val", *col);
+      if (!min_val.ok()) {
+        return min_val.status();
+      }
+
+      auto max_val = DeserializeStatOptionalValue(cs_json, "max_val", *col);
+      if (!max_val.ok()) {
+        return max_val.status();
+      }
+
+      stats.column_stats.push_back(ColumnStats{
+          col_id.value(),
+          null_frac,
+          ndv.value(),
+          std::move(min_val).value(),
+          std::move(max_val).value(),
+      });
+    }
+
+    return stats;
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: stats JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing stats JSON: ") +
+            e.what());
+  }
+}
+
 // Validates `req` and constructs the normalized `TableCatalogEntry` (with
 // `table_id = 0` until assigned under `cache_mu_`).
 Status BuildValidatedTableEntry(const CreateTableRequest& req,
@@ -852,6 +1133,58 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
             meta_iter->status().ToString());
   }
 
+  // 5. Load persisted optimizer statistics under `"stats:"` AFTER all table
+  // schemas (including `NUMERIC(p, s)` column types) are populated in
+  // `tables_by_id_`. Orphaned stats for deleted/non-existent tables are
+  // ignored safely.
+  const std::string_view stats_prefix(kStatsKeyPrefix);
+  for (meta_iter->Seek(rocksdb::Slice(stats_prefix.data(), stats_prefix.size()));
+       meta_iter->Valid(); meta_iter->Next()) {
+    const rocksdb::Slice key_slice = meta_iter->key();
+    const std::string_view key(key_slice.data(), key_slice.size());
+    if (!key.starts_with(stats_prefix)) {
+      break;
+    }
+
+    uint64_t parsed_tid = 0;
+    if (!ParseExactUint64(key.substr(stats_prefix.size()), &parsed_tid) ||
+        parsed_tid == 0 ||
+        parsed_tid > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered invalid stats key '" + std::string(key) +
+              "'");
+    }
+
+    const uint32_t tid = static_cast<uint32_t>(parsed_tid);
+    const auto tbl_it = catalog->tables_by_id_.find(tid);
+    if (tbl_it == catalog->tables_by_id_.end()) {
+      continue;
+    }
+
+    const rocksdb::Slice val_slice = meta_iter->value();
+    const std::string_view val(val_slice.data(), val_slice.size());
+    auto parsed_stats = DeserializeTableStatsJson(val, *tbl_it->second);
+    if (!parsed_stats.ok()) {
+      return parsed_stats.status();
+    }
+
+    if (!catalog->stats_by_table_id_
+             .emplace(tid, std::move(parsed_stats).value())
+             .second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load detected duplicate stats for table_id " +
+              std::to_string(tid));
+    }
+  }
+  if (!meta_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::Load failed scanning table stats: " +
+            meta_iter->status().ToString());
+  }
+
   return catalog;
 }
 
@@ -967,6 +1300,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
 
   batch.Delete(engine_->cf_meta(), TableMetaKey(entry->table_id));
   batch.Delete(engine_->cf_meta(), RowIdSeqMetaKey(entry->table_id));
+  batch.Delete(engine_->cf_meta(), StatsMetaKey(entry->table_id));
 
   if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
     return st;
@@ -983,6 +1317,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
   }
   tables_by_name_.erase(it);
   tables_by_id_.erase(entry->table_id);
+  stats_by_table_id_.erase(entry->table_id);
   {
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
     rowid_seqs_.erase(entry->table_id);
@@ -1320,6 +1655,81 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTableById(
         "table with id " + std::to_string(table_id) + " does not exist");
   }
 
+  return it->second;
+}
+
+std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables()
+    const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  std::vector<std::shared_ptr<const TableCatalogEntry>> tables;
+  tables.reserve(tables_by_id_.size());
+  for (const auto& [tid, entry] : tables_by_id_) {
+    (void)tid;
+    tables.push_back(entry);
+  }
+
+  // Sort deterministically by `table_id` ascending so bare `ANALYZE;`
+  // processes tables in a reproducible order across restarts and platforms.
+  std::sort(tables.begin(), tables.end(),
+            [](const std::shared_ptr<const TableCatalogEntry>& a,
+               const std::shared_ptr<const TableCatalogEntry>& b) {
+              return a->table_id < b->table_id;
+            });
+
+  return tables;
+}
+
+Status Catalog::UpdateTableStats(const TableStats& stats) {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::UpdateTableStats called with null RocksEngine");
+  }
+
+  // Hold `cache_mu_` uniquely across verification, RocksDB persistence, and
+  // cache publication so concurrent `ANALYZE` runs serialize cleanly and
+  // `DropTable` cannot interleave after the existence check.
+  // Lock order: `schema_lock_` (held by Session) -> `cache_mu_`.
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  const auto tbl_it = tables_by_id_.find(stats.table_id);
+  if (tbl_it == tables_by_id_.end()) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "table with id " + std::to_string(stats.table_id) + " does not exist");
+  }
+
+  TableStats normalized;
+  if (Status st =
+          ValidateAndNormalizeTableStats(stats, *tbl_it->second, &normalized);
+      !st.ok()) {
+    return st;
+  }
+
+  auto serialized = SerializeTableStatsJson(normalized);
+  if (!serialized.ok()) {
+    return serialized.status();
+  }
+
+  rocksdb::WriteBatch batch;
+  batch.Put(engine_->cf_meta(), StatsMetaKey(normalized.table_id),
+            serialized.value());
+  if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
+    return st;
+  }
+
+  stats_by_table_id_[normalized.table_id] = std::move(normalized);
+  return Status::Ok();
+}
+
+std::optional<TableStats> Catalog::GetTableStats(uint32_t table_id) const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  const auto it = stats_by_table_id_.find(table_id);
+  if (it == stats_by_table_id_.end()) {
+    return std::nullopt;
+  }
   return it->second;
 }
 
