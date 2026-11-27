@@ -190,6 +190,11 @@ if(BUILD_TESTING)
   target_compile_options(pg_wire_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME pg_wire_test COMMAND pg_wire_test)
 
+  add_executable(m4_extended_wire_test tests/unit/m4_extended_wire_test.cpp)
+  target_link_libraries(m4_extended_wire_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m4_extended_wire_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m4_extended_wire_test COMMAND m4_extended_wire_test)
+
   add_executable(psql_e2e_test tests/integration/psql_e2e_test.cpp)
   target_link_libraries(psql_e2e_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(psql_e2e_test PRIVATE -Wall -Wextra -Wpedantic)

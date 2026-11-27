@@ -280,10 +280,10 @@ TEST(PgWireTest, ReadMessageHandlesQueryUnsupportedTerminateEofAndPartial) {
   std::string q1("SELECT 1;\0", 10);
   SendFrontendPacket(sp.fds[0], 'Q', q1);
 
-  // 2. Unsupported Extended Query Parse ('P') followed by another SimpleQuery ('Q')
+  // 2. Unsupported FunctionCall ('F') followed by another SimpleQuery ('Q')
   //    Verify unsupported frame payload is drained without breaking subsequent framing.
-  std::string fake_parse("stmt\0SELECT 2;\0\0\0", 17);
-  SendFrontendPacket(sp.fds[0], 'P', fake_parse);
+  std::string fake_func("\0\0\0\0\0\0\0\0\0\0", 10);
+  SendFrontendPacket(sp.fds[0], 'F', fake_func);
   SendFrontendPacket(sp.fds[0], 'Q', std::string_view("SELECT 2;\0", 10));
 
   // 3. Terminate ('X')
@@ -297,7 +297,7 @@ TEST(PgWireTest, ReadMessageHandlesQueryUnsupportedTerminateEofAndPartial) {
 
   auto m2 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m2.ok());
-  EXPECT_EQ(m2.value().type, 'P');
+  EXPECT_EQ(m2.value().type, 'F');
 
   auto m3 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m3.ok());

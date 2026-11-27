@@ -363,18 +363,31 @@ void PgServer::AcceptLoop() {
 void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
   const int client_fd = worker->fd;
 
-  auto close_and_mark_done = [&]() {
-    int fd_to_close = -1;
-    {
-      std::lock_guard<std::mutex> lock(clients_mu_);
-      fd_to_close = worker->fd;
-      worker->fd = -1;
-    }
-    if (fd_to_close >= 0) {
-      ::close(fd_to_close);
-    }
-    worker->done.store(true, std::memory_order_release);
-  };
+  ServeClientLoop(client_fd, backend_pid);
+
+  int fd_to_close = -1;
+  {
+    std::lock_guard<std::mutex> lock(clients_mu_);
+    fd_to_close = worker->fd;
+    worker->fd = -1;
+  }
+  if (fd_to_close >= 0) {
+    ::close(fd_to_close);
+  }
+  worker->done.store(true, std::memory_order_release);
+}
+
+void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
+  static std::once_flag sigpipe_once;
+  std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
+  (void)PgWire::DisableSigpipe(fd);
+  ServeClientLoop(fd, backend_pid);
+}
+
+void PgServer::ServeClientLoop(int client_fd, uint32_t backend_pid) {
+  if (db_ == nullptr) {
+    return;
+  }
 
   // 1. Startup handshake (SSLRequest/GSSENCRequest negotiation + StartupMessage)
   auto startup_res = PgWire::ReadStartup(client_fd);
@@ -382,21 +395,38 @@ void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
     if (startup_res.status().sql_state() == SqlState::FEATURE_NOT_SUPPORTED) {
       (void)PgWire::SendErrorResponse(client_fd, startup_res.status());
     }
-    close_and_mark_done();
     return;
   }
 
   if (!PgWire::SendStartupOk(client_fd, backend_pid).ok()) {
-    close_and_mark_done();
     return;
   }
 
-  // 2. Per-connection SQL session loop until 'X' (Terminate), EOF, or Stop()
+  // 2. Per-connection SQL session loop until 'X' (Terminate), EOF, or Stop().
+  //    `in_extended_error` implements PostgreSQL v3 pipelined Extended Query
+  //    recovery: after any error in Parse/Bind/Describe/Execute/Close, one
+  //    ErrorResponse ('E') is emitted and all subsequent Extended Query frames
+  //    are discarded until Sync ('S') arrives and emits ReadyForQuery ('Z').
   std::unique_ptr<Session> session = db_->CreateSession();
+  bool in_extended_error = false;
+
+  auto emit_extended_error = [&](const Status& err) -> bool {
+    in_extended_error = true;
+    return PgWire::SendErrorResponse(client_fd, err).ok();
+  };
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
     auto msg_res = PgWire::ReadMessage(client_fd);
     if (!msg_res.ok()) {
+      if (msg_res.status().sql_state() == SqlState::PROTOCOL_VIOLATION) {
+        session->OnProtocolError();
+        if (!in_extended_error) {
+          if (!emit_extended_error(msg_res.status())) {
+            break;
+          }
+        }
+        continue;
+      }
       break;
     }
 
@@ -405,6 +435,132 @@ void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
       break;
     }
 
+    // In Extended Query error-skip mode, discard everything except Sync ('S')
+    // and Simple Query ('Q'), which resets the cycle and emits ReadyForQuery.
+    if (in_extended_error) {
+      if (msg.type == 'S') {
+        session->Sync();
+        in_extended_error = false;
+        if (!PgWire::SendReadyForQuery(client_fd,
+                                       session->TransactionStatusChar())
+                 .ok()) {
+          break;
+        }
+        continue;
+      }
+      if (msg.type != 'Q') {
+        continue;
+      }
+      in_extended_error = false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Extended Query Protocol Messages ('P', 'B', 'D', 'E', 'C', 'H', 'S')
+    // -------------------------------------------------------------------------
+    if (msg.type == 'P') {
+      Status st = session->Parse(msg.stmt_name, msg.query, msg.param_oids);
+      if (!st.ok()) {
+        if (!emit_extended_error(st)) {
+          break;
+        }
+        continue;
+      }
+      if (!PgWire::SendParseComplete(client_fd).ok()) {
+        break;
+      }
+      continue;
+    }
+
+    if (msg.type == 'B') {
+      Status st = session->Bind(msg.portal_name, msg.stmt_name,
+                                msg.param_formats, msg.param_values,
+                                msg.result_formats);
+      if (!st.ok()) {
+        if (!emit_extended_error(st)) {
+          break;
+        }
+        continue;
+      }
+      if (!PgWire::SendBindComplete(client_fd).ok()) {
+        break;
+      }
+      continue;
+    }
+
+    if (msg.type == 'D') {
+      auto desc_res = (msg.describe_target == 'S')
+                          ? session->DescribeStatement(msg.target_name)
+                          : session->DescribePortal(msg.target_name);
+      if (!desc_res.ok()) {
+        if (!emit_extended_error(desc_res.status())) {
+          break;
+        }
+        continue;
+      }
+
+      const StatementDescription& desc = desc_res.value();
+      if (msg.describe_target == 'S' &&
+          !PgWire::SendParameterDescription(client_fd, desc.param_types).ok()) {
+        break;
+      }
+      const Status row_st =
+          desc.returns_rows
+              ? PgWire::SendRowDescription(client_fd, desc.columns)
+              : PgWire::SendNoData(client_fd);
+      if (!row_st.ok()) {
+        break;
+      }
+      continue;
+    }
+
+    if (msg.type == 'E') {
+      auto exec_res = session->ExecutePortal(msg.portal_name, msg.max_rows);
+      if (!exec_res.ok()) {
+        if (!emit_extended_error(exec_res.status())) {
+          break;
+        }
+        continue;
+      }
+      if (!PgWire::SendPortalExecuteResult(client_fd, exec_res.value()).ok()) {
+        break;
+      }
+      continue;
+    }
+
+    if (msg.type == 'C') {
+      Status st = (msg.close_target == 'S')
+                      ? session->CloseStatement(msg.target_name)
+                      : session->ClosePortal(msg.target_name);
+      if (!st.ok()) {
+        if (!emit_extended_error(st)) {
+          break;
+        }
+        continue;
+      }
+      if (!PgWire::SendCloseComplete(client_fd).ok()) {
+        break;
+      }
+      continue;
+    }
+
+    if (msg.type == 'H') {
+      // Flush ('H'): all prior responses are already flushed eagerly to `fd`.
+      continue;
+    }
+
+    if (msg.type == 'S') {
+      session->Sync();
+      if (!PgWire::SendReadyForQuery(client_fd,
+                                     session->TransactionStatusChar())
+               .ok()) {
+        break;
+      }
+      continue;
+    }
+
+    // -------------------------------------------------------------------------
+    // Simple Query Protocol ('Q') & Unsupported Frontend Messages
+    // -------------------------------------------------------------------------
     if (msg.type != 'Q') {
       const Status unsupported = Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
@@ -453,8 +609,6 @@ void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
       break;
     }
   }
-
-  close_and_mark_done();
 }
 
 void PgServer::ReapFinishedWorkers() {

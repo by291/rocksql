@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/session.hpp — SQL Execution Session, Txn State Machine & QueryResult
+// server/session.hpp — SQL Execution Session, Txn State Machine & Extended Query
 // =============================================================================
 //
 // `Session` is the per-connection / per-client SQL execution context shared by
@@ -21,42 +21,57 @@
 //       Active explicit transaction started by `BEGIN` / `START TRANSACTION`.
 //       Holds `txn_schema_lock_` (shared `Catalog::schema_lock_`) and
 //       `active_txn_` across statements until `COMMIT`, `ROLLBACK`, or disconnect.
-//       Any parse, bind, plan, runtime, or disallowed-in-txn
+//       Any parse, bind, describe, plan, runtime, or disallowed-in-txn
 //       DDL/VACUUM/ANALYZE error rolls back only the failing statement and
 //       transitions to `FAILED_TXN`.
 //   - `FAILED_TXN` (`'E'`):
 //       Aborted explicit transaction block. Only `ROLLBACK` or `COMMIT` (which
 //       PostgreSQL treats identically to `ROLLBACK`, emitting `"ROLLBACK"`) can
-//       end the block and restore `IDLE`; all other valid statements are
-//       rejected with SQLSTATE `25P02` (`in_failed_sql_transaction`).
+//       end the block and restore `IDLE`; all other valid commands are rejected
+//       with SQLSTATE `25P02` (`in_failed_sql_transaction`).
+//
+// Extended Query Protocol State:
+//   - `prepared_statements_`: maps statement name (`""` = unnamed) to the
+//     parsed SQL text, inferred/hinted parameter types, and result schema.
+//     Survives `COMMIT` / `ROLLBACK` and re-parses/re-binds under
+//     `schema_lock_` on `ExecutePortal` so concurrent DDL between `Parse` and
+//     `Execute` never dereferences stale `TableCatalogEntry` pointers.
+//   - `portals_`: maps portal name (`""` = unnamed) to bound parameter `Value`s
+//     and cached execution results supporting `max_rows` cursor slicing. Open
+//     portals are cleared on `COMMIT` / `ROLLBACK`.
 //
 // Deadlock-Freedom & Teardown Invariants:
 //   - DDL (`CREATE/DROP TABLE|INDEX`), `VACUUM`, and `ANALYZE` are rejected
 //     immediately with `0A000` inside `IN_TXN` so a session never attempts to
 //     upgrade its held shared `txn_schema_lock_` to an exclusive lock (which
 //     would deadlock) or run non-transactional maintenance inside a txn block.
-//   - Inside `IN_TXN`, `EXPLAIN [ANALYZE]` and DML/SELECT reuse the already-held
-//     `txn_schema_lock_` without re-locking `schema_lock_`.
+//   - Inside `IN_TXN`, `Parse`, `EXPLAIN [ANALYZE]`, and DML/SELECT reuse the
+//     already-held `txn_schema_lock_` without re-locking `schema_lock_`.
 //   - Member declaration order places `txn_schema_lock_` BEFORE `active_txn_`,
 //     and `~Session()` explicitly aborts and resets `active_txn_` BEFORE
 //     unlocking `txn_schema_lock_`, guaranteeing no active `Transaction` ever
 //     outlives its shared schema lock on disconnect or exception unwind.
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "common/status.hpp"
+#include "common/type.hpp"
 #include "common/value.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
 
 class Database;
+struct ExecContext;
 class Transaction;
 
 namespace ast {
@@ -77,6 +92,22 @@ struct QueryResult {
   std::vector<ColumnSchema> columns;
   std::vector<std::vector<Value>> rows;
   uint64_t rows_affected = 0;
+};
+
+// Metadata returned by `Session::DescribeStatement` and `DescribePortal`.
+struct StatementDescription {
+  std::vector<LogicalType> param_types;
+  std::vector<ColumnSchema> columns;
+  bool returns_rows = false;
+};
+
+// Result slice returned by `Session::ExecutePortal(..., max_rows)`.
+struct PortalExecuteResult {
+  std::vector<ColumnSchema> columns;
+  std::vector<std::vector<Value>> rows;
+  std::string command_tag;
+  bool suspended = false;
+  bool empty_query = false;
 };
 
 class Session {
@@ -104,26 +135,93 @@ class Session {
   // returns that error Status (transitioning `IN_TXN` -> `FAILED_TXN`).
   [[nodiscard]] Result<std::vector<QueryResult>> Execute(std::string_view sql);
 
+  // Extended Query Protocol Operations:
+  [[nodiscard]] Status Parse(const std::string& stmt_name, std::string_view sql,
+                             const std::vector<uint32_t>& param_oids);
+
+  [[nodiscard]] Status Bind(
+      const std::string& portal_name, const std::string& stmt_name,
+      const std::vector<int16_t>& param_formats,
+      const std::vector<std::optional<std::string>>& param_values,
+      const std::vector<int16_t>& result_formats);
+
+  [[nodiscard]] Result<StatementDescription> DescribeStatement(
+      const std::string& stmt_name);
+
+  [[nodiscard]] Result<StatementDescription> DescribePortal(
+      const std::string& portal_name);
+
+  [[nodiscard]] Result<PortalExecuteResult> ExecutePortal(
+      const std::string& portal_name, uint32_t max_rows);
+
+  [[nodiscard]] Status CloseStatement(const std::string& stmt_name);
+
+  [[nodiscard]] Status ClosePortal(const std::string& portal_name);
+
+  void Sync();
+
+  // Transitions an active `IN_TXN` block to `FAILED_TXN` when a wire-level
+  // `PROTOCOL_VIOLATION` (`08P01`) occurs prior to `Session` dispatch.
+  void OnProtocolError() noexcept;
+
   [[nodiscard]] TxnState txn_state() const noexcept { return txn_state_; }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
 
  private:
-  [[nodiscard]] Result<QueryResult> ExecuteStatement(const ast::Statement& stmt);
+  struct PreparedStatement {
+    std::string sql;
+    std::vector<uint32_t> param_oids;
+    std::vector<LogicalType> param_types;
+    std::vector<ColumnSchema> columns;
+    bool is_empty = false;
+    bool returns_rows = false;
+    bool is_txn_end = false;
+  };
+
+  struct Portal {
+    std::string stmt_name;
+    std::string sql;
+    std::vector<LogicalType> param_types;
+    std::vector<ColumnSchema> columns;
+    std::vector<Value> bound_params;
+    bool is_empty = false;
+    bool returns_rows = false;
+    bool is_txn_end = false;
+    bool executed = false;
+    QueryResult materialized_result;
+    size_t row_cursor = 0;
+  };
+
+  [[nodiscard]] Status FailInTxn(Status err);
+  [[nodiscard]] Status HandleParseError(Status err);
+
+  [[nodiscard]] Result<QueryResult> ExecuteStatement(
+      const ast::Statement& stmt,
+      const std::vector<LogicalType>* param_type_hints = nullptr,
+      const ExecContext* exec_ctx = nullptr);
   [[nodiscard]] Result<QueryResult> ExecuteInIdleState(
-      const ast::Statement& stmt);
+      const ast::Statement& stmt,
+      const std::vector<LogicalType>* param_type_hints,
+      const ExecContext* exec_ctx);
   [[nodiscard]] Result<QueryResult> ExecuteInActiveTxnState(
-      const ast::Statement& stmt);
+      const ast::Statement& stmt,
+      const std::vector<LogicalType>* param_type_hints,
+      const ExecContext* exec_ctx);
   [[nodiscard]] Result<QueryResult> ExecuteInFailedTxnState(
       const ast::Statement& stmt);
 
   [[nodiscard]] Result<QueryResult> ExecuteDdl(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);
-  [[nodiscard]] Result<QueryResult> ExecuteExplain(const ast::Statement& stmt,
-                                                   Transaction* active_txn);
-  [[nodiscard]] Result<QueryResult> ExecutePlanInTxn(const ast::Statement& stmt,
-                                                     Transaction* txn);
+  [[nodiscard]] Result<QueryResult> ExecuteExplain(
+      const ast::Statement& stmt, Transaction* active_txn,
+      const std::vector<LogicalType>* param_type_hints = nullptr,
+      const ExecContext* exec_ctx = nullptr);
+  [[nodiscard]] Result<QueryResult> ExecutePlanInTxn(
+      const ast::Statement& stmt, Transaction* txn,
+      const std::vector<LogicalType>* param_type_hints = nullptr,
+      const ExecContext* exec_ctx = nullptr);
 
   void AbortAndResetExplicitTxn();
 
@@ -135,6 +233,9 @@ class Session {
   std::shared_lock<std::shared_mutex> txn_schema_lock_;
   std::unique_ptr<Transaction> active_txn_;
   TxnState txn_state_ = TxnState::IDLE;
+
+  std::unordered_map<std::string, PreparedStatement> prepared_statements_;
+  std::unordered_map<std::string, Portal> portals_;
 };
 
 }  // namespace rocksql

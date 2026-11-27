@@ -273,8 +273,8 @@ TEST(PsqlE2ETest, ConcurrentClientsAndUnsupportedWireMessageRecovery) {
     t.join();
   }
 
-  // Raw TCP probe: send unsupported 'P' Parse frame, read 'E' + 'Z', then
-  // verify the connection stays alive and processes a subsequent 'Q' query.
+  // Raw TCP probe: send unsupported 'F' FunctionCall frame, read 'E' + 'Z',
+  // then verify the connection stays alive and processes a subsequent 'Q' query.
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(fd, 0);
   sockaddr_in addr{};
@@ -314,14 +314,14 @@ TEST(PsqlE2ETest, ConcurrentClientsAndUnsupportedWireMessageRecovery) {
     if (t == 'Z') break;
   }
 
-  // Send unsupported 'P' (Parse)
-  const char parse_type = 'P';
-  const char parse_body[] = "\0SELECT 1;\0\0\0";
-  uint32_t p_len = htonl(4 + sizeof(parse_body));
-  ASSERT_EQ(::write(fd, &parse_type, 1), 1);
-  ASSERT_EQ(::write(fd, &p_len, 4), 4);
-  ASSERT_EQ(::write(fd, parse_body, sizeof(parse_body)),
-            static_cast<ssize_t>(sizeof(parse_body)));
+  // Send unsupported 'F' (FunctionCall)
+  const char func_type = 'F';
+  const char func_body[10]{};  // oid=0, 0 arg fmts, 0 args, result fmt=0
+  uint32_t f_len = htonl(4 + sizeof(func_body));
+  ASSERT_EQ(::write(fd, &func_type, 1), 1);
+  ASSERT_EQ(::write(fd, &f_len, 4), 4);
+  ASSERT_EQ(::write(fd, func_body, sizeof(func_body)),
+            static_cast<ssize_t>(sizeof(func_body)));
 
   char err_type = 0;
   std::string err_body;

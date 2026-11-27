@@ -27,6 +27,7 @@ enum class SqlState {
   OK,                           // 00000: successful_completion
   SYNTAX_ERROR,                 // 42601: syntax_error
   UNDEFINED_TABLE,              // 42P01: undefined_table
+  DUPLICATE_PREPARED_STATEMENT, // 42P05: duplicate_prepared_statement
   DUPLICATE_TABLE,              // 42P07: duplicate_table
   AMBIGUOUS_COLUMN,             // 42702: ambiguous_column
   UNDEFINED_COLUMN,             // 42703: undefined_column
@@ -63,6 +64,8 @@ enum class SqlState {
       return "42601";
     case SqlState::UNDEFINED_TABLE:
       return "42P01";
+    case SqlState::DUPLICATE_PREPARED_STATEMENT:
+      return "42P05";
     case SqlState::DUPLICATE_TABLE:
       return "42P07";
     case SqlState::AMBIGUOUS_COLUMN:

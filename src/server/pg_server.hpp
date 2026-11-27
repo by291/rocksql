@@ -50,6 +50,11 @@ class PgServer {
   // joins all worker threads, and closes server descriptors. Idempotent.
   void Stop();
 
+  // Runs the full PostgreSQL v3 startup + Simple/Extended Query session loop on
+  // a caller-owned connected socketpair/fd without opening a TCP listener.
+  // Leaves `fd` open for the caller to close upon return.
+  void ServeClientFdForTest(int fd, uint32_t backend_pid);
+
   [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
   [[nodiscard]] bool is_running() const noexcept {
     return running_.load(std::memory_order_acquire);
@@ -64,6 +69,7 @@ class PgServer {
 
   void AcceptLoop();
   void HandleClient(ClientWorker* worker, uint32_t backend_pid);
+  void ServeClientLoop(int client_fd, uint32_t backend_pid);
   void ReapFinishedWorkers();
   void CloseServerDescriptors() noexcept;
 
