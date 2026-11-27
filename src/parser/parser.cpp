@@ -266,6 +266,31 @@ Result<int32_t> ParseTypeModInt(const json& mod_node) {
 //   - date                                     -> TypeId::DATE
 //   - timestamp                                -> TypeId::TIMESTAMP
 //   - timestamptz / bytea / arrays / etc.      -> 0A000 (not supported)
+// Extracts an unqualified lowercase PostgreSQL type name from `TypeName.names`,
+// stripping an optional `pg_catalog` schema qualifier.
+Result<std::string> ExtractBaseTypeName(const json& type_name) {
+  if (!HasNonEmptyArray(type_name, "names")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: TypeName missing names array");
+  }
+
+  std::vector<std::string> parts;
+  parts.reserve(type_name["names"].size());
+  for (const auto& name_node : type_name["names"]) {
+    auto s = ExtractPgStringNode(name_node);
+    if (!s.ok()) return s.status();
+    parts.push_back(std::move(s.value()));
+  }
+
+  if (parts.size() == 1) {
+    return ToLowerAscii(parts[0]);
+  }
+  if (parts.size() == 2 && ToLowerAscii(parts[0]) == "pg_catalog") {
+    return ToLowerAscii(parts[1]);
+  }
+  return Unsupported("schema-qualified or multi-part type name");
+}
+
 Result<LogicalType> ParseTypeName(const json& type_name) {
   if (!type_name.is_object()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -284,28 +309,9 @@ Result<LogicalType> ParseTypeName(const json& type_name) {
     return Unsupported("array types");
   }
 
-  if (!HasNonEmptyArray(type_name, "names")) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: TypeName missing names array");
-  }
-
-  std::vector<std::string> parts;
-  parts.reserve(type_name["names"].size());
-  for (const auto& name_node : type_name["names"]) {
-    auto s = ExtractPgStringNode(name_node);
-    if (!s.ok()) return s.status();
-    parts.push_back(std::move(s.value()));
-  }
-
-  // Strip an explicit or parser-synthesized `pg_catalog` schema prefix.
-  std::string raw_name;
-  if (parts.size() == 1) {
-    raw_name = parts[0];
-  } else if (parts.size() == 2 && parts[0] == "pg_catalog") {
-    raw_name = parts[1];
-  } else {
-    return Unsupported("schema-qualified or multi-part type name");
-  }
+  auto raw_res = ExtractBaseTypeName(type_name);
+  if (!raw_res.ok()) return raw_res.status();
+  const std::string& raw_name = raw_res.value();
 
   const bool has_typmods = HasNonEmptyArray(type_name, "typmods");
 
@@ -314,7 +320,8 @@ Result<LogicalType> ParseTypeName(const json& type_name) {
     if (has_typmods) return Unsupported("type modifiers on INT4");
     return LogicalType{TypeId::INT4};
   }
-  if (raw_name == "int8" || raw_name == "bigint" || raw_name == "oid") {
+  if (raw_name == "int8" || raw_name == "bigint" || raw_name == "oid" ||
+      raw_name == "regclass" || raw_name == "regtype") {
     if (has_typmods) return Unsupported("type modifiers on INT8/OID");
     return LogicalType{TypeId::INT8};
   }
@@ -572,7 +579,8 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
     case ast::ExprKind::TYPE_CAST: {
       const auto& e = static_cast<const ast::TypeCastExpr&>(expr);
       return std::make_unique<ast::TypeCastExpr>(
-          e.arg ? CloneExpr(*e.arg) : nullptr, e.target_type);
+          e.arg ? CloneExpr(*e.arg) : nullptr, e.target_type, e.is_regclass,
+          e.is_regtype);
     }
     case ast::ExprKind::STAR: {
       const auto& e = static_cast<const ast::StarExpr&>(expr);
@@ -903,7 +911,7 @@ Result<std::string> ExtractOperatorName(const json& a_expr) {
     if (!sch.ok()) return sch.status();
     auto op = ExtractPgStringNode(name_arr[1]);
     if (!op.ok()) return op.status();
-    if (sch.value() != "pg_catalog") {
+    if (ToLowerAscii(sch.value()) != "pg_catalog") {
       return Unsupported("custom schema operator '" + sch.value() + "." +
                          op.value() + "'");
     }
@@ -1075,6 +1083,14 @@ Result<std::unique_ptr<ast::Expr>> ParseAExpr(const json& a_expr) {
     bop = ast::BinaryOp::GE;
   } else if (op_name == "||") {
     bop = ast::BinaryOp::CONCAT;
+  } else if (op_name == "~") {
+    bop = ast::BinaryOp::REGEX_MATCH;
+  } else if (op_name == "!~") {
+    bop = ast::BinaryOp::REGEX_NOT_MATCH;
+  } else if (op_name == "~*") {
+    bop = ast::BinaryOp::REGEX_IMATCH;
+  } else if (op_name == "!~*") {
+    bop = ast::BinaryOp::REGEX_NOT_IMATCH;
   } else {
     return Unsupported("binary operator '" + op_name + "'");
   }
@@ -1169,8 +1185,12 @@ Result<std::unique_ptr<ast::Expr>> ParseTypeCast(const json& type_cast) {
   auto target_type = ParseTypeName(type_cast["typeName"]);
   if (!target_type.ok()) return target_type.status();
 
-  return std::make_unique<ast::TypeCastExpr>(std::move(arg.value()),
-                                             target_type.value());
+  auto raw_res = ExtractBaseTypeName(type_cast["typeName"]);
+  const bool is_regclass = raw_res.ok() && raw_res.value() == "regclass";
+  const bool is_regtype = raw_res.ok() && raw_res.value() == "regtype";
+
+  return std::make_unique<ast::TypeCastExpr>(
+      std::move(arg.value()), target_type.value(), is_regclass, is_regtype);
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseCaseExpr(const json& case_expr) {
@@ -1319,7 +1339,12 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
   const bool is_known_scalar =
       (func_name == "abs" || func_name == "lower" || func_name == "upper" ||
        func_name == "length" || func_name == "char_length" ||
-       func_name == "character_length" || func_name == "nullif");
+       func_name == "character_length" || func_name == "nullif" ||
+       func_name == "pg_get_userbyid" ||
+       func_name == "pg_table_is_visible" || func_name == "format_type" ||
+       func_name == "pg_get_expr" || func_name == "pg_get_indexdef" ||
+       func_name == "current_schema" || func_name == "current_database" ||
+       func_name == "version" || func_name == "array_to_string");
   const bool is_known_agg =
       (func_name == "count" || func_name == "sum" || func_name == "avg" ||
        func_name == "min" || func_name == "max");
@@ -1429,6 +1454,60 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(const json& sublink) {
       sub_kind, std::move(test_expr), std::move(inner_sel.value()));
 }
 
+// Accepts standard no-op collations (`default`, `C`, `POSIX`, optionally
+// prefixed with `pg_catalog.`) by unwrapping `CollateClause.arg`; rejects
+// locale-specific collations cleanly with SQLSTATE `0A000`.
+Result<std::unique_ptr<ast::Expr>> ParseCollateClause(const json& coll) {
+  if (!HasField(coll, "arg") || !HasNonEmptyArray(coll, "collname")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CollateClause missing arg or collname");
+  }
+
+  const auto& names = coll["collname"];
+  std::string coll_base;
+  std::string full_name;
+  if (names.size() == 1) {
+    auto s = ExtractPgStringNode(names[0]);
+    if (!s.ok()) return s.status();
+    full_name = s.value();
+    coll_base = ToLowerAscii(s.value());
+  } else if (names.size() == 2) {
+    auto sch = ExtractPgStringNode(names[0]);
+    if (!sch.ok()) return sch.status();
+    auto col = ExtractPgStringNode(names[1]);
+    if (!col.ok()) return col.status();
+    full_name = sch.value() + "." + col.value();
+    if (ToLowerAscii(sch.value()) != "pg_catalog") {
+      return Unsupported("collation '" + full_name + "'");
+    }
+    coll_base = ToLowerAscii(col.value());
+  } else {
+    return Unsupported("multi-part collation name");
+  }
+
+  if (coll_base != "default" && coll_base != "c" && coll_base != "posix") {
+    return Unsupported("collation '" + full_name + "'");
+  }
+
+  return ParseExpr(coll["arg"]);
+}
+
+// Translates PostgreSQL's parens-free SQL value keywords (`CURRENT_SCHEMA`,
+// `CURRENT_CATALOG`) into zero-argument built-in function calls.
+Result<std::unique_ptr<ast::Expr>> ParseSQLValueFunction(const json& svf) {
+  auto op = ReadStringField(svf, "op", "");
+  if (!op.ok()) return op.status();
+  if (op.value() == "SVFOP_CURRENT_SCHEMA") {
+    return std::make_unique<ast::FuncCallExpr>(
+        "current_schema", std::vector<std::unique_ptr<ast::Expr>>{});
+  }
+  if (op.value() == "SVFOP_CURRENT_CATALOG") {
+    return std::make_unique<ast::FuncCallExpr>(
+        "current_database", std::vector<std::unique_ptr<ast::Expr>>{});
+  }
+  return Unsupported("SQL value function '" + op.value() + "'");
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   auto unwrapped = UnwrapNode(node);
   if (!unwrapped.ok()) return unwrapped.status();
@@ -1446,6 +1525,8 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   if (tag == "NullIfExpr") return ParseNullIfExpr(*payload);
   if (tag == "FuncCall") return ParseFuncCall(*payload);
   if (tag == "SubLink") return ParseSubLink(*payload);
+  if (tag == "CollateClause") return ParseCollateClause(*payload);
+  if (tag == "SQLValueFunction") return ParseSQLValueFunction(*payload);
 
   return Unsupported("expression node '" + std::string(tag) + "'");
 }

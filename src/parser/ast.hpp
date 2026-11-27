@@ -116,6 +116,10 @@ enum class BinaryOp {
   CONCAT,
   LIKE,
   ILIKE,
+  REGEX_MATCH,
+  REGEX_NOT_MATCH,
+  REGEX_IMATCH,
+  REGEX_NOT_IMATCH,
   IS_DISTINCT_FROM,
   IS_NOT_DISTINCT_FROM
 };
@@ -221,14 +225,22 @@ struct NullTestExpr : Expr {
 };
 
 // Explicit type cast (`expr::type` or `CAST(expr AS type)`).
+// `is_regclass` / `is_regtype` preserve whether the cast specifically named
+// `regclass` or `regtype` (both lower to `INT8`) so Binder can resolve relation
+// and type names from string literals (`'users'::regclass`, `'int4'::regtype`).
 struct TypeCastExpr : Expr {
   std::unique_ptr<Expr> arg;
   LogicalType target_type;
+  bool is_regclass = false;
+  bool is_regtype = false;
 
-  TypeCastExpr(std::unique_ptr<Expr> expr, LogicalType type)
+  TypeCastExpr(std::unique_ptr<Expr> expr, LogicalType type,
+               bool regclass = false, bool regtype = false)
       : Expr(ExprKind::TYPE_CAST),
         arg(std::move(expr)),
-        target_type(type) {}
+        target_type(type),
+        is_regclass(regclass),
+        is_regtype(regtype) {}
 };
 
 // Wildcard target (`*`, `table.*`, or `schema.table.*`) expanded by Binder.

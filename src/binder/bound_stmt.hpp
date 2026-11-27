@@ -17,6 +17,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -106,6 +107,7 @@ struct BoundSelect;
 enum class BoundTableRefKind {
   BASE_TABLE,
   SUBQUERY,
+  VIRTUAL_TABLE,
   JOIN
 };
 
@@ -152,6 +154,23 @@ struct BoundSubqueryTableRef : BoundTableRef {
                         std::string sub_alias, std::vector<std::string> cols,
                         uint32_t offset);
   ~BoundSubqueryTableRef() override;
+};
+
+// Virtual `pg_catalog` metadata relation leaf in a `FROM` tree.
+// Materializes rows lazily from `Catalog*` via `PhysicalVirtualScan`.
+struct BoundVirtualTableRef : BoundTableRef {
+  VirtualTableKind virtual_kind;
+  std::string table_name;
+  std::string alias;
+  uint32_t col_offset = 0;
+
+  BoundVirtualTableRef(VirtualTableKind vk, std::string tbl_name,
+                       std::string tbl_alias, uint32_t offset)
+      : BoundTableRef(BoundTableRefKind::VIRTUAL_TABLE),
+        virtual_kind(vk),
+        table_name(std::move(tbl_name)),
+        alias(std::move(tbl_alias)),
+        col_offset(offset) {}
 };
 
 // Binary relational join node inside a bound `FROM` tree.

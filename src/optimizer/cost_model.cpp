@@ -282,6 +282,10 @@ double EstimateSingleComparisonSelectivity(
 
     case BinaryOp::LIKE:
     case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
       return CostModel::kDefaultRangeSelectivity;
 
     default:
@@ -407,6 +411,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     }
 
     case PhysicalPlanKind::VALUES:
+    case PhysicalPlanKind::VIRTUAL_SCAN:
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case PhysicalPlanKind::FILTER:
@@ -694,6 +699,7 @@ std::vector<ColumnStatSource> CostModel::ResolveLogicalColumnSources(
     }
 
     case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::VIRTUAL_SCAN:
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case LogicalPlanKind::FILTER:
@@ -881,6 +887,31 @@ CostEstimate CostModel::EstimateJoinStep(
   return CostEstimate{out_rows, step_cost};
 }
 
+double EstimateVirtualScanRows(VirtualTableKind kind,
+                                 const Catalog* catalog) {
+  switch (kind) {
+    case VirtualTableKind::PG_NAMESPACE:
+    case VirtualTableKind::PG_AM:
+      return 2.0;
+    case VirtualTableKind::PG_COLLATION:
+      return 1.0;
+    case VirtualTableKind::PG_TYPE:
+      return 11.0;
+    case VirtualTableKind::PG_CLASS:
+    case VirtualTableKind::PG_ATTRIBUTE:
+    case VirtualTableKind::PG_INDEX: {
+      const size_t n = catalog != nullptr ? catalog->ListTables().size() : 4u;
+      return std::max(1.0, static_cast<double>(n * 4u));
+    }
+    case VirtualTableKind::PG_ATTRDEF:
+    case VirtualTableKind::PG_CONSTRAINT:
+    case VirtualTableKind::PG_INHERITS:
+    case VirtualTableKind::PG_TABLESPACE:
+      return 0.0;
+  }
+  return 1.0;
+}
+
 CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                                             const Catalog* catalog) {
   switch (node.kind) {
@@ -888,6 +919,12 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const auto& get = static_cast<const LogicalGet&>(node);
       const double rows =
           get.table ? EstimateSeqScanRows(*get.table, catalog) : kDefaultTableRows;
+      return CostEstimate{rows, EstimateSeqScanCost(rows)};
+    }
+
+    case LogicalPlanKind::VIRTUAL_SCAN: {
+      const auto& vs = static_cast<const LogicalVirtualScan&>(node);
+      const double rows = EstimateVirtualScanRows(vs.virtual_kind, catalog);
       return CostEstimate{rows, EstimateSeqScanCost(rows)};
     }
 
@@ -1092,6 +1129,12 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const double rows =
           scan.table ? EstimateSeqScanRows(*scan.table, catalog)
                      : kDefaultTableRows;
+      return CostEstimate{rows, EstimateSeqScanCost(rows)};
+    }
+
+    case PhysicalPlanKind::VIRTUAL_SCAN: {
+      const auto& vs = static_cast<const PhysicalVirtualScanNode&>(node);
+      const double rows = EstimateVirtualScanRows(vs.virtual_kind, catalog);
       return CostEstimate{rows, EstimateSeqScanCost(rows)};
     }
 

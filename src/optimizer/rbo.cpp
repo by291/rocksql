@@ -120,6 +120,13 @@ bool BoundTableRefStructEquals(const BoundTableRef* a,
       return ba.table == bb.table && ba.alias == bb.alias &&
              ba.col_offset == bb.col_offset;
     }
+    case BoundTableRefKind::VIRTUAL_TABLE: {
+      const auto& va = static_cast<const BoundVirtualTableRef&>(*a);
+      const auto& vb = static_cast<const BoundVirtualTableRef&>(*b);
+      return va.virtual_kind == vb.virtual_kind &&
+             va.table_name == vb.table_name && va.alias == vb.alias &&
+             va.col_offset == vb.col_offset;
+    }
     case BoundTableRefKind::SUBQUERY: {
       const auto& sa = static_cast<const BoundSubqueryTableRef&>(*a);
       const auto& sb = static_cast<const BoundSubqueryTableRef&>(*b);
@@ -288,6 +295,7 @@ void CollectTableRefOuterRefs(const BoundTableRef* ref, uint32_t target_depth,
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return;
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
@@ -418,6 +426,7 @@ void RewriteTableRefOuterColRefs(
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return;
     case BoundTableRefKind::SUBQUERY: {
       auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
@@ -1022,7 +1031,9 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
       const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
       if (b.op == BinaryOp::ADD || b.op == BinaryOp::SUB ||
           b.op == BinaryOp::MUL || b.op == BinaryOp::DIV ||
-          b.op == BinaryOp::MOD) {
+          b.op == BinaryOp::MOD || b.op == BinaryOp::REGEX_MATCH ||
+          b.op == BinaryOp::REGEX_NOT_MATCH || b.op == BinaryOp::REGEX_IMATCH ||
+          b.op == BinaryOp::REGEX_NOT_IMATCH) {
         return true;
       }
       return MayRaiseRuntimeError(b.left.get()) ||
@@ -1191,7 +1202,9 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
   }
 
   if (bin.op == BinaryOp::CONCAT || bin.op == BinaryOp::LIKE ||
-      bin.op == BinaryOp::ILIKE || lval.Type().id == TypeId::NUMERIC ||
+      bin.op == BinaryOp::ILIKE || bin.op == BinaryOp::REGEX_MATCH ||
+      bin.op == BinaryOp::REGEX_NOT_MATCH || bin.op == BinaryOp::REGEX_IMATCH ||
+      bin.op == BinaryOp::REGEX_NOT_IMATCH || lval.Type().id == TypeId::NUMERIC ||
       lval.Type().id == TypeId::DATE || rval.Type().id == TypeId::DATE) {
     return TryFoldViaExecutor(bin);
   }
@@ -1540,7 +1553,9 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
           all_const = false;
         }
       }
-      if (all_const) {
+      // `pg_get_indexdef` requires `Catalog*` via `ExecContext`, which is
+      // unavailable during stateless RBO constant folding.
+      if (all_const && sf.func != ScalarFuncKind::PG_GET_INDEXDEF) {
         if (auto folded = TryFoldViaExecutor(sf)) {
           return folded;
         }
@@ -1580,6 +1595,7 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
 
   switch (node->kind) {
     case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::LIMIT:
@@ -1784,6 +1800,7 @@ void ShiftOuterDepthsInTableRef(BoundTableRef* ref, uint32_t min_depth,
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return;
     case BoundTableRefKind::SUBQUERY: {
       auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
@@ -1950,6 +1967,7 @@ void SubstituteTableRefOuterRefs(
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return;
     case BoundTableRefKind::SUBQUERY: {
       auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
@@ -2493,6 +2511,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     }
 
     case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::VALUES:
       return WrapWithFilterIfNonEmpty(std::move(node),
@@ -3105,6 +3124,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     }
 
     case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::INSERT:
@@ -3144,6 +3164,7 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
 
   switch (node->kind) {
     case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN: {
       std::vector<uint32_t>* projected_cols = nullptr;
       std::vector<ColumnSchema>* scan_schema = nullptr;
@@ -3151,6 +3172,10 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
         auto& get = static_cast<LogicalGet&>(*node);
         projected_cols = &get.projected_col_indices;
         scan_schema = &get.schema;
+      } else if (node->kind == LogicalPlanKind::VIRTUAL_SCAN) {
+        auto& vs = static_cast<LogicalVirtualScan&>(*node);
+        projected_cols = &vs.projected_col_indices;
+        scan_schema = &vs.schema;
       } else {
         auto& idx_scan = static_cast<LogicalIndexScan&>(*node);
         projected_cols = &idx_scan.projected_col_indices;

@@ -174,6 +174,15 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::VIRTUAL_SCAN: {
+      const auto& scan = static_cast<const PhysicalVirtualScanNode&>(node);
+      *out_source = std::make_unique<PhysicalVirtualScan>(
+          scan.virtual_kind, scan.projected_col_indices,
+          exec_ctx != nullptr ? exec_ctx->catalog : nullptr);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
       *out_source = std::make_unique<PhysicalIndexScan>(
@@ -613,6 +622,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     }
 
     case PhysicalPlanKind::SEQ_SCAN:
+    case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::FILTER:

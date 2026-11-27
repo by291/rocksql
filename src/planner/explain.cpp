@@ -89,6 +89,14 @@ const char* BinaryOpSymbol(BinaryOp op) noexcept {
       return "LIKE";
     case BinaryOp::ILIKE:
       return "ILIKE";
+    case BinaryOp::REGEX_MATCH:
+      return "~";
+    case BinaryOp::REGEX_NOT_MATCH:
+      return "!~";
+    case BinaryOp::REGEX_IMATCH:
+      return "~*";
+    case BinaryOp::REGEX_NOT_IMATCH:
+      return "!~*";
     case BinaryOp::IS_DISTINCT_FROM:
       return "IS DISTINCT FROM";
     case BinaryOp::IS_NOT_DISTINCT_FROM:
@@ -107,6 +115,24 @@ const char* ScalarFuncName(ScalarFuncKind fn) noexcept {
       return "UPPER";
     case ScalarFuncKind::LENGTH:
       return "LENGTH";
+    case ScalarFuncKind::PG_GET_USERBYID:
+      return "pg_get_userbyid";
+    case ScalarFuncKind::PG_TABLE_IS_VISIBLE:
+      return "pg_table_is_visible";
+    case ScalarFuncKind::FORMAT_TYPE:
+      return "format_type";
+    case ScalarFuncKind::PG_GET_EXPR:
+      return "pg_get_expr";
+    case ScalarFuncKind::PG_GET_INDEXDEF:
+      return "pg_get_indexdef";
+    case ScalarFuncKind::CURRENT_SCHEMA:
+      return "current_schema";
+    case ScalarFuncKind::CURRENT_DATABASE:
+      return "current_database";
+    case ScalarFuncKind::VERSION:
+      return "version";
+    case ScalarFuncKind::ARRAY_TO_STRING:
+      return "array_to_string";
   }
   return "UNKNOWN";
 }
@@ -164,6 +190,11 @@ std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
       const auto& b = static_cast<const BoundBaseTableRef&>(*ref);
       const std::string tbl = b.table ? b.table->table_name : "<unknown>";
       return b.alias.empty() ? tbl : (tbl + " " + b.alias);
+    }
+    case BoundTableRefKind::VIRTUAL_TABLE: {
+      const auto& v = static_cast<const BoundVirtualTableRef&>(*ref);
+      const std::string tbl = "pg_catalog." + v.table_name;
+      return v.alias.empty() ? tbl : (tbl + " " + v.alias);
     }
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
@@ -478,6 +509,28 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
              FormatColumnList(scan.table.get(), scan.projected_col_indices,
                               scan.schema) +
              ")";
+    }
+
+    case PhysicalPlanKind::VIRTUAL_SCAN: {
+      const auto& scan = static_cast<const PhysicalVirtualScanNode&>(node);
+      const VirtualTableInfo& info = GetVirtualTableInfo(scan.virtual_kind);
+      std::string cols = "[";
+      for (size_t i = 0; i < scan.projected_col_indices.size(); ++i) {
+        if (i > 0) {
+          cols += ", ";
+        }
+        const uint32_t col_idx = scan.projected_col_indices[i];
+        if (col_idx < info.columns.size()) {
+          cols += std::string(info.columns[col_idx].name);
+        } else if (i < scan.schema.size()) {
+          cols += scan.schema[i].name;
+        } else {
+          cols += "?";
+        }
+      }
+      cols.push_back(']');
+      return "VirtualScan on pg_catalog." + scan.table_name +
+             " (cols=" + cols + ")";
     }
 
     case PhysicalPlanKind::INDEX_SCAN: {

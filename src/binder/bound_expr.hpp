@@ -75,6 +75,10 @@ enum class BinaryOp {
   CONCAT,
   LIKE,
   ILIKE,
+  REGEX_MATCH,
+  REGEX_NOT_MATCH,
+  REGEX_IMATCH,
+  REGEX_NOT_IMATCH,
   IS_DISTINCT_FROM,
   IS_NOT_DISTINCT_FROM
 };
@@ -84,7 +88,16 @@ enum class ScalarFuncKind {
   ABS,
   LOWER,
   UPPER,
-  LENGTH
+  LENGTH,
+  PG_GET_USERBYID,
+  PG_TABLE_IS_VISIBLE,
+  FORMAT_TYPE,
+  PG_GET_EXPR,
+  PG_GET_INDEXDEF,
+  CURRENT_SCHEMA,
+  CURRENT_DATABASE,
+  VERSION,
+  ARRAY_TO_STRING
 };
 
 // Supported aggregate functions resolved by Binder.

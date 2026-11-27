@@ -35,6 +35,7 @@ add_library(rocksql_core STATIC
   src/execution/expression_executor.cpp
   src/execution/pipeline.cpp
   src/execution/operators/seq_scan.cpp
+  src/execution/operators/virtual_scan.cpp
   src/execution/operators/filter.cpp
   src/execution/operators/projection.cpp
   src/execution/operators/values.cpp
@@ -200,6 +201,11 @@ if(BUILD_TESTING)
   target_link_libraries(m4_decorrelate_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m4_decorrelate_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m4_decorrelate_test COMMAND m4_decorrelate_test)
+
+  add_executable(m4_pg_catalog_test tests/integration/m4_pg_catalog_test.cpp)
+  target_link_libraries(m4_pg_catalog_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m4_pg_catalog_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m4_pg_catalog_test COMMAND m4_pg_catalog_test)
 
   add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
   target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)

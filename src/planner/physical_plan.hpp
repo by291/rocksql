@@ -18,6 +18,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
@@ -33,9 +34,10 @@ struct OperatorTelemetry {
   double elapsed_ms = 0.0;
 };
 
-// Discriminator for physical plan nodes across M1, M2, and M3.
+// Discriminator for physical plan nodes across M1–M4.
 enum class PhysicalPlanKind {
   SEQ_SCAN,
+  VIRTUAL_SCAN,
   INDEX_SCAN,
   VALUES,
   FILTER,
@@ -81,6 +83,21 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
                       std::vector<ColumnSchema> out_schema)
       : PhysicalPlanNode(PhysicalPlanKind::SEQ_SCAN, std::move(out_schema)),
         table(std::move(tbl)),
+        projected_col_indices(std::move(col_indices)) {}
+};
+
+// Virtual `pg_catalog` metadata scan materializing only `projected_col_indices`.
+struct PhysicalVirtualScanNode : PhysicalPlanNode {
+  VirtualTableKind virtual_kind;
+  std::string table_name;
+  std::vector<uint32_t> projected_col_indices;
+
+  PhysicalVirtualScanNode(VirtualTableKind vk, std::string tbl_name,
+                          std::vector<uint32_t> col_indices,
+                          std::vector<ColumnSchema> out_schema)
+      : PhysicalPlanNode(PhysicalPlanKind::VIRTUAL_SCAN, std::move(out_schema)),
+        virtual_kind(vk),
+        table_name(std::move(tbl_name)),
         projected_col_indices(std::move(col_indices)) {}
 };
 

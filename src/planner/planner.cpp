@@ -92,6 +92,25 @@ std::unique_ptr<LogicalGet> MakeUserTableGet(
                                       std::move(scan_schema));
 }
 
+std::unique_ptr<LogicalVirtualScan> MakeVirtualTableScan(
+    VirtualTableKind kind) {
+  const VirtualTableInfo& info = GetVirtualTableInfo(kind);
+  std::vector<uint32_t> col_indices;
+  std::vector<ColumnSchema> scan_schema;
+  col_indices.reserve(info.columns.size());
+  scan_schema.reserve(info.columns.size());
+
+  for (uint32_t i = 0; i < static_cast<uint32_t>(info.columns.size()); ++i) {
+    col_indices.push_back(i);
+    scan_schema.push_back(
+        ColumnSchema{std::string(info.columns[i].name), info.columns[i].type});
+  }
+
+  return std::make_unique<LogicalVirtualScan>(
+      kind, std::string(info.name), std::move(col_indices),
+      std::move(scan_schema));
+}
+
 uint32_t MinBaseColOffset(const BoundTableRef& ref) noexcept {
   const BoundTableRef* cur = &ref;
   while (cur != nullptr && cur->kind == BoundTableRefKind::JOIN) {
@@ -99,6 +118,9 @@ uint32_t MinBaseColOffset(const BoundTableRef& ref) noexcept {
   }
   if (cur != nullptr && cur->kind == BoundTableRefKind::BASE_TABLE) {
     return static_cast<const BoundBaseTableRef*>(cur)->col_offset;
+  }
+  if (cur != nullptr && cur->kind == BoundTableRefKind::VIRTUAL_TABLE) {
+    return static_cast<const BoundVirtualTableRef*>(cur)->col_offset;
   }
   if (cur != nullptr && cur->kind == BoundTableRefKind::SUBQUERY) {
     return static_cast<const BoundSubqueryTableRef*>(cur)->col_offset;
@@ -111,6 +133,11 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
   if (ref.kind == BoundTableRefKind::BASE_TABLE) {
     const auto& bref = static_cast<const BoundBaseTableRef&>(ref);
     return MakeUserTableGet(bref.table);
+  }
+
+  if (ref.kind == BoundTableRefKind::VIRTUAL_TABLE) {
+    const auto& vref = static_cast<const BoundVirtualTableRef&>(ref);
+    return MakeVirtualTableScan(vref.virtual_kind);
   }
 
   if (ref.kind == BoundTableRefKind::SUBQUERY) {
@@ -217,6 +244,7 @@ void RewriteAggSubqueryTableRef(
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return;
     case BoundTableRefKind::SUBQUERY: {
       auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
@@ -776,6 +804,13 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       const auto& get = static_cast<const LogicalGet&>(logical);
       phys = std::make_unique<PhysicalSeqScanNode>(
           get.table, get.projected_col_indices, get.schema);
+      break;
+    }
+
+    case LogicalPlanKind::VIRTUAL_SCAN: {
+      const auto& vs = static_cast<const LogicalVirtualScan&>(logical);
+      phys = std::make_unique<PhysicalVirtualScanNode>(
+          vs.virtual_kind, vs.table_name, vs.projected_col_indices, vs.schema);
       break;
     }
 

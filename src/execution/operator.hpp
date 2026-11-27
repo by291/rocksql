@@ -39,6 +39,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -163,6 +164,31 @@ class PhysicalSeqScan final : public PhysicalSource {
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
+};
+
+// Materializes live `pg_catalog` metadata rows from `Catalog*` on demand in
+// `kStandardVectorSize` (1024)-row batches, projecting only requested columns.
+class PhysicalVirtualScan final : public PhysicalSource {
+ public:
+  PhysicalVirtualScan(VirtualTableKind kind,
+                      std::vector<uint32_t> projected_col_indices,
+                      const Catalog* catalog);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  VirtualTableKind virtual_kind_;
+  std::vector<uint32_t> projected_col_indices_;
+  std::vector<LogicalType> output_types_;
+  const Catalog* catalog_ = nullptr;
+  std::vector<std::vector<Value>> rows_;
+  size_t row_cursor_ = 0;
+  bool materialized_ = false;
 };
 
 // Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row

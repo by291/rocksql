@@ -685,6 +685,7 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
 
   switch (node->kind) {
     case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::VALUES: {
       const size_t w = node->schema.size();

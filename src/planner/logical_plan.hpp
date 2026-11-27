@@ -35,6 +35,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 
@@ -88,6 +89,7 @@ struct IndexScanSpec {
 // Discriminator for logical plan operators across M1–M4.
 enum class LogicalPlanKind {
   GET,
+  VIRTUAL_SCAN,
   INDEX_SCAN,
   VALUES,
   FILTER,
@@ -130,6 +132,22 @@ struct LogicalGet : LogicalPlanNode {
              std::vector<ColumnSchema> out_schema)
       : LogicalPlanNode(LogicalPlanKind::GET, std::move(out_schema)),
         table(std::move(tbl)),
+        projected_col_indices(std::move(col_indices)) {}
+};
+
+// Non-persisted virtual `pg_catalog` table scan source with pruned column
+// indices into `GetVirtualTableInfo(virtual_kind)`.
+struct LogicalVirtualScan : LogicalPlanNode {
+  VirtualTableKind virtual_kind;
+  std::string table_name;
+  std::vector<uint32_t> projected_col_indices;
+
+  LogicalVirtualScan(VirtualTableKind vk, std::string tbl_name,
+                     std::vector<uint32_t> col_indices,
+                     std::vector<ColumnSchema> out_schema)
+      : LogicalPlanNode(LogicalPlanKind::VIRTUAL_SCAN, std::move(out_schema)),
+        virtual_kind(vk),
+        table_name(std::move(tbl_name)),
         projected_col_indices(std::move(col_indices)) {}
 };
 

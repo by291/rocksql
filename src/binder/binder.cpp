@@ -36,6 +36,12 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
       return std::make_unique<BoundBaseTableRef>(b.table, b.alias,
                                                  b.col_offset);
     }
+    case BoundTableRefKind::VIRTUAL_TABLE: {
+      const auto& v = static_cast<const BoundVirtualTableRef&>(ref);
+      return std::make_unique<BoundVirtualTableRef>(v.virtual_kind,
+                                                    v.table_name, v.alias,
+                                                    v.col_offset);
+    }
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(ref);
       return std::make_unique<BoundSubqueryTableRef>(
@@ -254,6 +260,119 @@ std::vector<BoundRelationColumn> MakeBaseTableColumns(
         BoundRelationColumn{table.columns[i].name, table.columns[i].type});
   }
   return cols;
+}
+
+std::vector<BoundRelationColumn> MakeVirtualTableColumns(
+    VirtualTableKind kind) {
+  const VirtualTableInfo& info = GetVirtualTableInfo(kind);
+  std::vector<BoundRelationColumn> cols;
+  cols.reserve(info.columns.size());
+  for (const VirtualColumnDef& col : info.columns) {
+    cols.push_back(BoundRelationColumn{std::string(col.name), col.type});
+  }
+  return cols;
+}
+
+// Rejects DML and DDL mutations targeting `pg_catalog.*` (or unqualified
+// virtual system tables not shadowed by a user table in `public`).
+Status RejectVirtualCatalogWrite(const Catalog& catalog,
+                                   std::string_view schema,
+                                   std::string_view table_name,
+                                   std::string_view action) {
+  if (schema == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot " + std::string(action) + " system catalog relation \"pg_catalog." +
+            std::string(table_name) + "\"");
+  }
+  if (schema.empty() && !catalog.GetTable("public", table_name).ok() &&
+      LookupVirtualCatalogTable(table_name).has_value()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot " + std::string(action) + " system catalog relation \"" +
+            std::string(table_name) + "\"");
+  }
+  return Status::Ok();
+}
+
+// Resolves a constant string literal in `'...'::regclass` to a PostgreSQL OID:
+//   - Numeric text (`'16385'`) parses directly as `INT8`.
+//   - Optional `schema.` prefix + relation name (table, secondary index, or
+//     `<tbl>_pkey`) resolves against `Catalog`.
+Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
+                                       const Catalog* catalog) {
+  std::string_view trimmed = raw;
+  while (!trimmed.empty() &&
+         (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+    trimmed.remove_prefix(1);
+  }
+  while (!trimmed.empty() &&
+         (trimmed.back() == ' ' || trimmed.back() == '\t')) {
+    trimmed.remove_suffix(1);
+  }
+
+  auto numeric_res = Value::ParseFromText(LogicalType{TypeId::INT8}, trimmed);
+  if (numeric_res.ok()) {
+    return numeric_res.value().GetInt8();
+  }
+
+  if (catalog == nullptr) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "relation \"" + std::string(raw) + "\" does not exist");
+  }
+
+  // Split optional `schema.` qualifier outside double quotes and normalize
+  // unquoted PostgreSQL identifiers to ASCII lowercase.
+  auto parse_ident = [](std::string_view s) -> std::string {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+      return std::string(s.substr(1, s.size() - 2));
+    }
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+      out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
+                                             : ch);
+    }
+    return out;
+  };
+
+  std::string schema;
+  std::string rel;
+  bool in_quotes = false;
+  size_t dot_pos = std::string_view::npos;
+  for (size_t i = 0; i < trimmed.size(); ++i) {
+    if (trimmed[i] == '"') {
+      in_quotes = !in_quotes;
+    } else if (trimmed[i] == '.' && !in_quotes) {
+      dot_pos = i;
+      break;
+    }
+  }
+  if (dot_pos != std::string_view::npos) {
+    schema = parse_ident(trimmed.substr(0, dot_pos));
+    rel = parse_ident(trimmed.substr(dot_pos + 1));
+  } else {
+    rel = parse_ident(trimmed);
+  }
+
+  if (auto tbl = catalog->GetTable(schema, rel); tbl.ok()) {
+    return PgTableOid(tbl.value()->table_id);
+  }
+  if (auto idx = catalog->GetIndex(schema, rel); idx.ok()) {
+    return PgIndexOid(idx.value().index_id);
+  }
+  constexpr std::string_view kPkeySuffix = "_pkey";
+  if (rel.size() > kPkeySuffix.size() &&
+      std::string_view(rel).ends_with(kPkeySuffix)) {
+    std::string_view stem(rel.data(), rel.size() - kPkeySuffix.size());
+    if (auto tbl = catalog->GetTable(schema, stem);
+        tbl.ok() && HasExplicitPrimaryKey(*tbl.value())) {
+      return PgPkIndexOid(tbl.value()->table_id);
+    }
+  }
+
+  return Status::Error(SqlState::UNDEFINED_TABLE,
+                       "relation \"" + std::string(raw) + "\" does not exist");
 }
 
 // Registers a table binding in `ctx`, rejecting duplicate effective table
@@ -577,6 +696,14 @@ BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
       return BinaryOp::LIKE;
     case ast::BinaryOp::ILIKE:
       return BinaryOp::ILIKE;
+    case ast::BinaryOp::REGEX_MATCH:
+      return BinaryOp::REGEX_MATCH;
+    case ast::BinaryOp::REGEX_NOT_MATCH:
+      return BinaryOp::REGEX_NOT_MATCH;
+    case ast::BinaryOp::REGEX_IMATCH:
+      return BinaryOp::REGEX_IMATCH;
+    case ast::BinaryOp::REGEX_NOT_IMATCH:
+      return BinaryOp::REGEX_NOT_IMATCH;
     case ast::BinaryOp::IS_DISTINCT_FROM:
       return BinaryOp::IS_DISTINCT_FROM;
     case ast::BinaryOp::IS_NOT_DISTINCT_FROM:
@@ -604,6 +731,10 @@ bool IsComparisonOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::CONCAT:
     case ast::BinaryOp::LIKE:
     case ast::BinaryOp::ILIKE:
+    case ast::BinaryOp::REGEX_MATCH:
+    case ast::BinaryOp::REGEX_NOT_MATCH:
+    case ast::BinaryOp::REGEX_IMATCH:
+    case ast::BinaryOp::REGEX_NOT_IMATCH:
       return false;
   }
   return false;
@@ -639,6 +770,14 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
       return "~~";
     case ast::BinaryOp::ILIKE:
       return "~~*";
+    case ast::BinaryOp::REGEX_MATCH:
+      return "~";
+    case ast::BinaryOp::REGEX_NOT_MATCH:
+      return "!~";
+    case ast::BinaryOp::REGEX_IMATCH:
+      return "~*";
+    case ast::BinaryOp::REGEX_NOT_IMATCH:
+      return "!~*";
     case ast::BinaryOp::IS_DISTINCT_FROM:
       return "IS DISTINCT FROM";
     case ast::BinaryOp::IS_NOT_DISTINCT_FROM:
@@ -863,6 +1002,13 @@ bool BoundTableRefEquals(const BoundTableRef* a,
       const auto& bb = static_cast<const BoundBaseTableRef&>(*b);
       return ba.table == bb.table && ba.alias == bb.alias &&
              ba.col_offset == bb.col_offset;
+    }
+    case BoundTableRefKind::VIRTUAL_TABLE: {
+      const auto& va = static_cast<const BoundVirtualTableRef&>(*a);
+      const auto& vb = static_cast<const BoundVirtualTableRef&>(*b);
+      return va.virtual_kind == vb.virtual_kind &&
+             va.table_name == vb.table_name && va.alias == vb.alias &&
+             va.col_offset == vb.col_offset;
     }
     case BoundTableRefKind::SUBQUERY: {
       const auto& sa = static_cast<const BoundSubqueryTableRef&>(*a);
@@ -1400,6 +1546,7 @@ void CollectOuterRefsFromTableRef(const BoundTableRef* ref,
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return;
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
@@ -1560,7 +1707,11 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(
             BinaryOp::CONCAT, text_type, std::move(lhs), std::move(rhs));
       }
 
-      if (bin.op == ast::BinaryOp::LIKE || bin.op == ast::BinaryOp::ILIKE) {
+      if (bin.op == ast::BinaryOp::LIKE || bin.op == ast::BinaryOp::ILIKE ||
+          bin.op == ast::BinaryOp::REGEX_MATCH ||
+          bin.op == ast::BinaryOp::REGEX_NOT_MATCH ||
+          bin.op == ast::BinaryOp::REGEX_IMATCH ||
+          bin.op == ast::BinaryOp::REGEX_NOT_IMATCH) {
         if (lhs->return_type.id == TypeId::SQL_NULL) {
           PropagateParamType(lhs.get(), LogicalType{TypeId::TEXT}, ctx.params,
                              /*allow_widen=*/false);
@@ -1850,6 +2001,35 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(
 
     case ast::ExprKind::TYPE_CAST: {
       const auto& tc = static_cast<const ast::TypeCastExpr&>(expr);
+      if ((tc.is_regclass || tc.is_regtype) &&
+          tc.arg->kind == ast::ExprKind::LITERAL) {
+        const auto& lit = static_cast<const ast::LiteralExpr&>(*tc.arg);
+        if (!lit.value.IsNull() && lit.value.Type().id == TypeId::TEXT) {
+          if (tc.is_regclass) {
+            auto oid_res =
+                ResolveRegclassLiteral(lit.value.GetText(), ctx.catalog);
+            if (!oid_res.ok()) {
+              return oid_res.status();
+            }
+            return std::make_unique<BoundConstantExpr>(
+                Value::MakeInt8(oid_res.value()));
+          }
+          auto num_res = Value::ParseFromText(LogicalType{TypeId::INT8},
+                                              lit.value.GetText());
+          if (num_res.ok()) {
+            return std::make_unique<BoundConstantExpr>(num_res.value());
+          }
+          auto type_oid = LookupPgTypeOidByName(lit.value.GetText());
+          if (!type_oid.has_value()) {
+            return Status::Error(
+                SqlState::UNDEFINED_OBJECT,
+                "type \"" + lit.value.GetText() + "\" does not exist");
+          }
+          return std::make_unique<BoundConstantExpr>(
+              Value::MakeInt8(*type_oid));
+        }
+      }
+
       const bool direct_param_target =
           (tc.arg->kind == ast::ExprKind::PARAM) ||
           (tc.arg->kind == ast::ExprKind::UNARY_OP &&
@@ -2179,6 +2359,187 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(
             result_type, std::move(whens), std::move(a_expr));
       }
 
+      auto bind_text_arg =
+          [&](const ast::Expr& ast_arg) -> Result<std::unique_ptr<BoundExpr>> {
+        auto r = BindExpr(ast_arg, ctx, LogicalType{TypeId::TEXT});
+        if (!r.ok()) return r.status();
+        std::unique_ptr<BoundExpr> b = std::move(r.value());
+        if (b->return_type.id != TypeId::TEXT &&
+            b->return_type.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + " argument has incompatible type " +
+                  b->return_type.Name());
+        }
+        return EnsureCast(std::move(b), LogicalType{TypeId::TEXT});
+      };
+
+      auto bind_int_arg =
+          [&](const ast::Expr& ast_arg,
+              LogicalType target) -> Result<std::unique_ptr<BoundExpr>> {
+        auto r = BindExpr(ast_arg, ctx, target);
+        if (!r.ok()) return r.status();
+        std::unique_ptr<BoundExpr> b = std::move(r.value());
+        if (b->return_type.id == TypeId::TEXT && IsStringLiteral(ast_arg)) {
+          return EnsureCast(std::move(b), target);
+        }
+        if (b->return_type.id != TypeId::INT4 &&
+            b->return_type.id != TypeId::INT8 &&
+            b->return_type.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + " argument has incompatible type " +
+                  b->return_type.Name());
+        }
+        return EnsureCast(std::move(b), target);
+      };
+
+      auto bind_bool_arg =
+          [&](const ast::Expr& ast_arg) -> Result<std::unique_ptr<BoundExpr>> {
+        const LogicalType target{TypeId::BOOLEAN};
+        auto r = BindExpr(ast_arg, ctx, target);
+        if (!r.ok()) return r.status();
+        std::unique_ptr<BoundExpr> b = std::move(r.value());
+        if (b->return_type.id == TypeId::TEXT && IsStringLiteral(ast_arg)) {
+          return EnsureCast(std::move(b), target);
+        }
+        if (b->return_type.id != TypeId::BOOLEAN &&
+            b->return_type.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + " argument has incompatible type " +
+                  b->return_type.Name());
+        }
+        return EnsureCast(std::move(b), target);
+      };
+
+      if (fc.func_name == "current_schema" ||
+          fc.func_name == "current_database" || fc.func_name == "version") {
+        if (!fc.args.empty()) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + "() expects 0 arguments, got " +
+                  std::to_string(fc.args.size()));
+        }
+        const ScalarFuncKind kind =
+            (fc.func_name == "current_schema")
+                ? ScalarFuncKind::CURRENT_SCHEMA
+                : ((fc.func_name == "current_database")
+                       ? ScalarFuncKind::CURRENT_DATABASE
+                       : ScalarFuncKind::VERSION);
+        return std::make_unique<BoundScalarFuncExpr>(
+            kind, LogicalType{TypeId::TEXT},
+            std::vector<std::unique_ptr<BoundExpr>>{});
+      }
+
+      if (fc.func_name == "pg_get_userbyid" ||
+          fc.func_name == "pg_table_is_visible") {
+        if (fc.args.size() != 1) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + " expects 1 argument, got " +
+                  std::to_string(fc.args.size()));
+        }
+        auto arg_res = bind_int_arg(*fc.args[0], LogicalType{TypeId::INT8});
+        if (!arg_res.ok()) return arg_res.status();
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(arg_res.value()));
+        const bool is_vis = (fc.func_name == "pg_table_is_visible");
+        return std::make_unique<BoundScalarFuncExpr>(
+            is_vis ? ScalarFuncKind::PG_TABLE_IS_VISIBLE
+                   : ScalarFuncKind::PG_GET_USERBYID,
+            LogicalType{is_vis ? TypeId::BOOLEAN : TypeId::TEXT},
+            std::move(args));
+      }
+
+      if (fc.func_name == "format_type") {
+        if (fc.args.size() != 2) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function format_type expects 2 arguments, got " +
+                  std::to_string(fc.args.size()));
+        }
+        auto oid_res = bind_int_arg(*fc.args[0], LogicalType{TypeId::INT8});
+        if (!oid_res.ok()) return oid_res.status();
+        auto mod_res = bind_int_arg(*fc.args[1], LogicalType{TypeId::INT4});
+        if (!mod_res.ok()) return mod_res.status();
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(oid_res.value()));
+        args.push_back(std::move(mod_res.value()));
+        return std::make_unique<BoundScalarFuncExpr>(
+            ScalarFuncKind::FORMAT_TYPE, LogicalType{TypeId::TEXT},
+            std::move(args));
+      }
+
+      if (fc.func_name == "pg_get_expr") {
+        if (fc.args.size() < 2 || fc.args.size() > 3) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function pg_get_expr expects 2 or 3 arguments, got " +
+                  std::to_string(fc.args.size()));
+        }
+        auto expr_res = bind_text_arg(*fc.args[0]);
+        if (!expr_res.ok()) return expr_res.status();
+        auto rel_res = bind_int_arg(*fc.args[1], LogicalType{TypeId::INT8});
+        if (!rel_res.ok()) return rel_res.status();
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(expr_res.value()));
+        args.push_back(std::move(rel_res.value()));
+        if (fc.args.size() == 3) {
+          auto pretty_res = bind_bool_arg(*fc.args[2]);
+          if (!pretty_res.ok()) return pretty_res.status();
+          args.push_back(std::move(pretty_res.value()));
+        }
+        return std::make_unique<BoundScalarFuncExpr>(
+            ScalarFuncKind::PG_GET_EXPR, LogicalType{TypeId::TEXT},
+            std::move(args));
+      }
+
+      if (fc.func_name == "pg_get_indexdef") {
+        if (fc.args.empty() || fc.args.size() > 3) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function pg_get_indexdef expects 1 to 3 arguments, got " +
+                  std::to_string(fc.args.size()));
+        }
+        auto oid_res = bind_int_arg(*fc.args[0], LogicalType{TypeId::INT8});
+        if (!oid_res.ok()) return oid_res.status();
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(oid_res.value()));
+        if (fc.args.size() >= 2) {
+          auto col_res = bind_int_arg(*fc.args[1], LogicalType{TypeId::INT4});
+          if (!col_res.ok()) return col_res.status();
+          args.push_back(std::move(col_res.value()));
+        }
+        if (fc.args.size() == 3) {
+          auto pretty_res = bind_bool_arg(*fc.args[2]);
+          if (!pretty_res.ok()) return pretty_res.status();
+          args.push_back(std::move(pretty_res.value()));
+        }
+        return std::make_unique<BoundScalarFuncExpr>(
+            ScalarFuncKind::PG_GET_INDEXDEF, LogicalType{TypeId::TEXT},
+            std::move(args));
+      }
+
+      if (fc.func_name == "array_to_string") {
+        if (fc.args.size() < 2 || fc.args.size() > 3) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function array_to_string expects 2 or 3 arguments, got " +
+                  std::to_string(fc.args.size()));
+        }
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.reserve(fc.args.size());
+        for (const auto& a : fc.args) {
+          auto res = bind_text_arg(*a);
+          if (!res.ok()) return res.status();
+          args.push_back(std::move(res.value()));
+        }
+        return std::make_unique<BoundScalarFuncExpr>(
+            ScalarFuncKind::ARRAY_TO_STRING, LogicalType{TypeId::TEXT},
+            std::move(args));
+      }
+
       if (fc.args.size() != 1) {
         return Status::Error(
             SqlState::UNDEFINED_FUNCTION,
@@ -2413,6 +2774,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   CreateTableRequest req;
   req.schema_name = NormalizeSchemaName(stmt.schema_name);
+  if (req.schema_name == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "permission denied to create system catalog table \"pg_catalog." +
+            stmt.table_name + "\"");
+  }
   req.table_name = stmt.table_name;
   req.if_not_exists = stmt.if_not_exists;
   req.columns.reserve(stmt.columns.size());
@@ -2482,13 +2849,26 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
   if (stmt.table_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }
+  std::string schema = NormalizeSchemaName(stmt.schema_name);
+  if (schema == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot drop system catalog relation \"pg_catalog." + stmt.table_name +
+            "\"");
+  }
   return std::make_unique<BoundDropTable>(
-      NormalizeSchemaName(stmt.schema_name), stmt.table_name, stmt.if_exists);
+      std::move(schema), stmt.table_name, stmt.if_exists);
 }
 
 Result<std::unique_ptr<BoundStatement>> BindInsert(
     const ast::InsertStmt& stmt, const Catalog& catalog,
     ParamBindState* params) {
+  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.schema_name,
+                                            stmt.table_name, "insert into");
+      !st.ok()) {
+    return st;
+  }
+
   auto table_res = catalog.GetTable(stmt.schema_name, stmt.table_name);
   if (!table_res.ok()) {
     return table_res.status();
@@ -2687,6 +3067,68 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
       std::move(sub), std::move(alias), std::move(col_names), offset);
 }
 
+// Resolves a FROM relation reference to either a persistent `Catalog` user table
+// or a virtual `pg_catalog` metadata relation (with `public` tables shadowing
+// unqualified virtual names).
+Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
+    const ast::TableRef& tr, const Catalog& catalog, BindContext* out_ctx,
+    std::shared_ptr<const TableCatalogEntry>* out_base_tbl) {
+  const uint32_t offset = out_ctx->total_user_cols;
+
+  auto bind_virtual =
+      [&](VirtualTableKind vkind) -> Result<std::unique_ptr<BoundTableRef>> {
+    const VirtualTableInfo& info = GetVirtualTableInfo(vkind);
+    Status st = AddRelationBinding(
+        out_ctx,
+        TableBinding{"pg_catalog", std::string(info.name), tr.alias, offset,
+                     MakeVirtualTableColumns(vkind)});
+    if (!st.ok()) {
+      return st;
+    }
+    if (out_base_tbl != nullptr) {
+      *out_base_tbl = nullptr;
+    }
+    return std::make_unique<BoundVirtualTableRef>(
+        vkind, std::string(info.name), tr.alias, offset);
+  };
+
+  if (tr.schema_name == "pg_catalog") {
+    const auto vkind = LookupVirtualCatalogTable(tr.table_name);
+    if (!vkind.has_value()) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "relation \"pg_catalog." + tr.table_name + "\" does not exist");
+    }
+    return bind_virtual(*vkind);
+  }
+
+  auto table_res = catalog.GetTable(tr.schema_name, tr.table_name);
+  if (table_res.ok()) {
+    std::shared_ptr<const TableCatalogEntry> table =
+        std::move(table_res.value());
+    Status st = AddRelationBinding(
+        out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
+                              offset, MakeBaseTableColumns(*table)});
+    if (!st.ok()) {
+      return st;
+    }
+    if (out_base_tbl != nullptr) {
+      *out_base_tbl = table;
+    }
+    return std::make_unique<BoundBaseTableRef>(std::move(table), tr.alias,
+                                               offset);
+  }
+
+  if (tr.schema_name.empty()) {
+    const auto vkind = LookupVirtualCatalogTable(tr.table_name);
+    if (vkind.has_value()) {
+      return bind_virtual(*vkind);
+    }
+  }
+
+  return table_res.status();
+}
+
 // Recursively binds a `FROM`-clause `ast::TableExpr` tree into a `BoundTableRef`
 // tree, tracking flat 0-based `col_offset`s across joined relations and
 // validating `ON` / `USING` join conditions inside the join's own subtree scope.
@@ -2702,7 +3144,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     const auto& tr = static_cast<const ast::TableRefExpr&>(node).ref;
 
     // Unqualified table references check lexical CTE scope first so CTEs
-    // shadow base tables of the same name while explicit `schema.tbl` bypasses
+    // shadow base and virtual tables while explicit `schema.tbl` bypasses
     // CTE scope and targets catalog tables directly (matching PostgreSQL).
     if (tr.schema_name.empty() && cte_scope != nullptr) {
       const auto it = cte_scope->entries.find(tr.table_name);
@@ -2718,22 +3160,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
       }
     }
 
-    auto table_res = catalog.GetTable(tr.schema_name, tr.table_name);
-    if (!table_res.ok()) {
-      return table_res.status();
-    }
-    std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
-
-    const uint32_t offset = out_ctx->total_user_cols;
-    Status st = AddRelationBinding(
-        out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
-                              offset, MakeBaseTableColumns(*table)});
-    if (!st.ok()) {
-      return st;
-    }
-
-    return std::make_unique<BoundBaseTableRef>(std::move(table), tr.alias,
-                                               offset);
+    return BindCatalogOrVirtualTable(tr, catalog, out_ctx, nullptr);
   }
 
   if (node.kind == ast::TableExprKind::SUBQUERY) {
@@ -3052,6 +3479,7 @@ Status ValidateGroupedSubqueryTableRef(
   }
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return Status::Ok();
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
@@ -3502,23 +3930,14 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     }
 
     if (bound->from_ref == nullptr) {
-      auto table_res = catalog.GetTable(stmt.from_table->schema_name,
-                                        stmt.from_table->table_name);
-      if (!table_res.ok()) {
-        return table_res.status();
+      std::shared_ptr<const TableCatalogEntry> tbl;
+      auto tbl_ref_res = BindCatalogOrVirtualTable(*stmt.from_table, catalog,
+                                                   &ctx, &tbl);
+      if (!tbl_ref_res.ok()) {
+        return tbl_ref_res.status();
       }
-      std::shared_ptr<const TableCatalogEntry> tbl =
-          std::move(table_res.value());
-      Status st = AddRelationBinding(
-          &ctx, TableBinding{tbl->schema_name, tbl->table_name,
-                             stmt.from_table->alias, 0,
-                             MakeBaseTableColumns(*tbl)});
-      if (!st.ok()) {
-        return st;
-      }
-      bound->table = tbl;
-      bound->from_ref = std::make_unique<BoundBaseTableRef>(
-          std::move(tbl), stmt.from_table->alias, 0);
+      bound->table = std::move(tbl);
+      bound->from_ref = std::move(tbl_ref_res.value());
     }
   }
 
@@ -3803,6 +4222,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
         "index \"" + stmt.index_name + "\" must specify at least one column");
   }
 
+  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.schema_name,
+                                            stmt.table_name, "create index on");
+      !st.ok()) {
+    return st;
+  }
+
   auto table_res = catalog.GetTable(stmt.schema_name, stmt.table_name);
   if (!table_res.ok()) {
     return table_res.status();
@@ -3845,8 +4270,15 @@ Result<std::unique_ptr<BoundStatement>> BindDropIndex(
   if (stmt.index_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
   }
+  std::string schema = NormalizeSchemaName(stmt.schema_name);
+  if (schema == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot drop system catalog index \"pg_catalog." + stmt.index_name +
+            "\"");
+  }
   return std::make_unique<BoundDropIndex>(
-      NormalizeSchemaName(stmt.schema_name), stmt.index_name, stmt.if_exists);
+      std::move(schema), stmt.index_name, stmt.if_exists);
 }
 
 // Binds `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]`:
@@ -3863,6 +4295,11 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   if (stmt.assignments.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "UPDATE must specify at least one assignment");
+  }
+  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.target.schema_name,
+                                            stmt.target.table_name, "update");
+      !st.ok()) {
+    return st;
   }
 
   auto table_res =
@@ -3935,6 +4372,12 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 Result<std::unique_ptr<BoundStatement>> BindDelete(
     const ast::DeleteStmt& stmt, const Catalog& catalog,
     ParamBindState* params) {
+  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.target.schema_name,
+                                            stmt.target.table_name,
+                                            "delete from");
+      !st.ok()) {
+    return st;
+  }
   auto table_res =
       catalog.GetTable(stmt.target.schema_name, stmt.target.table_name);
   if (!table_res.ok()) {
@@ -3969,6 +4412,11 @@ Result<std::unique_ptr<BoundStatement>> BindAnalyze(
     const ast::AnalyzeStmt& stmt, const Catalog& catalog) {
   if (!stmt.table.has_value()) {
     return std::make_unique<BoundAnalyze>();
+  }
+  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.table->schema_name,
+                                            stmt.table->table_name, "analyze");
+      !st.ok()) {
+    return st;
   }
   auto table_res =
       catalog.GetTable(stmt.table->schema_name, stmt.table->table_name);

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/pg_catalog_virtual.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/planner.hpp"
 #include "storage/key_codec.hpp"
@@ -165,6 +167,10 @@ bool ApplyComparison(BinaryOp op, const T& lhs, const T& rhs) noexcept {
     case BinaryOp::CONCAT:
     case BinaryOp::LIKE:
     case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return false;
@@ -195,6 +201,10 @@ bool ApplyFloat8Comparison(BinaryOp op, double lhs, double rhs) noexcept {
     case BinaryOp::CONCAT:
     case BinaryOp::LIKE:
     case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return false;
@@ -219,6 +229,10 @@ constexpr bool IsComparisonOp(BinaryOp op) noexcept {
     case BinaryOp::CONCAT:
     case BinaryOp::LIKE:
     case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return false;
@@ -424,6 +438,10 @@ Status EvalIntBinaryScalar(BinaryOp op, IntT l, IntT r, bool* out_bool,
     case BinaryOp::CONCAT:
     case BinaryOp::LIKE:
     case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -497,6 +515,10 @@ Status EvalFloatBinaryScalar(BinaryOp op, double l, double r, bool* out_bool,
     case BinaryOp::CONCAT:
     case BinaryOp::LIKE:
     case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -837,6 +859,28 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       if (op == BinaryOp::LIKE || op == BinaryOp::ILIKE) {
         out->SetBool(out_idx,
                      MatchLike(l_sv, r_sv, /*case_insensitive=*/op == BinaryOp::ILIKE));
+        return Status::Ok();
+      }
+      if (op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
+          op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH) {
+        bool matched = false;
+        try {
+          std::regex::flag_type flags =
+              std::regex::extended | std::regex::nosubs;
+          if (op == BinaryOp::REGEX_IMATCH ||
+              op == BinaryOp::REGEX_NOT_IMATCH) {
+            flags |= std::regex::icase;
+          }
+          std::regex pattern(r_sv.begin(), r_sv.end(), flags);
+          matched = std::regex_search(l_sv.begin(), l_sv.end(), pattern);
+        } catch (const std::regex_error& err) {
+          return Status::Error(
+              SqlState::INVALID_REGULAR_EXPRESSION,
+              std::string("invalid regular expression: ") + err.what());
+        }
+        const bool negated = (op == BinaryOp::REGEX_NOT_MATCH ||
+                              op == BinaryOp::REGEX_NOT_IMATCH);
+        out->SetBool(out_idx, negated ? !matched : matched);
         return Status::Ok();
       }
       if (!IsComparisonOp(op)) {
@@ -1631,12 +1675,47 @@ Status EvalCoalesce(const BoundCoalesceExpr& co, const DataChunk& chunk,
   return Status::Ok();
 }
 
-// Evaluates scalar built-in functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`).
+// Evaluates scalar built-in functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`, and
+// PostgreSQL `pg_catalog` metadata / session functions).
 Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
                       Vector* out, const ExecContext* ctx) {
-  if (sf.args.size() != 1 || sf.args[0] == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "BoundScalarFuncExpr expects 1 argument");
+  size_t min_args = 0;
+  size_t max_args = 0;
+  switch (sf.func) {
+    case ScalarFuncKind::CURRENT_SCHEMA:
+    case ScalarFuncKind::CURRENT_DATABASE:
+    case ScalarFuncKind::VERSION:
+      min_args = 0;
+      max_args = 0;
+      break;
+    case ScalarFuncKind::ABS:
+    case ScalarFuncKind::LOWER:
+    case ScalarFuncKind::UPPER:
+    case ScalarFuncKind::LENGTH:
+    case ScalarFuncKind::PG_GET_USERBYID:
+    case ScalarFuncKind::PG_TABLE_IS_VISIBLE:
+      min_args = 1;
+      max_args = 1;
+      break;
+    case ScalarFuncKind::FORMAT_TYPE:
+      min_args = 2;
+      max_args = 2;
+      break;
+    case ScalarFuncKind::PG_GET_EXPR:
+    case ScalarFuncKind::ARRAY_TO_STRING:
+      min_args = 2;
+      max_args = 3;
+      break;
+    case ScalarFuncKind::PG_GET_INDEXDEF:
+      min_args = 1;
+      max_args = 3;
+      break;
+  }
+
+  if (sf.args.size() < min_args || sf.args.size() > max_args) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "BoundScalarFuncExpr argument count mismatch");
   }
 
   const size_t count = chunk.size();
@@ -1645,20 +1724,31 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  Vector arg_vec(sf.args[0]->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*sf.args[0], chunk, &arg_vec, ctx);
-  if (!st.ok()) {
-    return st;
+  std::vector<Vector> arg_vecs;
+  arg_vecs.reserve(sf.args.size());
+  bool all_const = true;
+  for (const auto& arg_expr : sf.args) {
+    if (arg_expr == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "BoundScalarFuncExpr encountered null argument");
+    }
+    arg_vecs.emplace_back(arg_expr->return_type, count);
+    Status st = ExpressionExecutor::Evaluate(*arg_expr, chunk, &arg_vecs.back(),
+                                             ctx);
+    if (!st.ok()) {
+      return st;
+    }
+    all_const &= (arg_vecs.back().vector_type() == VectorType::CONSTANT);
   }
 
   auto eval_row = [&](size_t in_idx, Vector* dst, size_t out_idx) -> Status {
-    if (arg_vec.IsNull(in_idx)) {
-      dst->SetNull(out_idx);
-      return Status::Ok();
-    }
-
     switch (sf.func) {
       case ScalarFuncKind::ABS: {
+        const Vector& arg_vec = arg_vecs[0];
+        if (arg_vec.IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
         switch (arg_vec.type().id) {
           case TypeId::INT4: {
             const int32_t v = arg_vec.GetInt4(in_idx);
@@ -1705,6 +1795,11 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
 
       case ScalarFuncKind::LOWER:
       case ScalarFuncKind::UPPER: {
+        const Vector& arg_vec = arg_vecs[0];
+        if (arg_vec.IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
         const std::string_view sv = arg_vec.GetText(in_idx);
         std::string res;
         res.reserve(sv.size());
@@ -1717,6 +1812,11 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
       }
 
       case ScalarFuncKind::LENGTH: {
+        const Vector& arg_vec = arg_vecs[0];
+        if (arg_vec.IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
         // Count UTF-8 code points (skipping continuation bytes `10xxxxxx`),
         // matching PostgreSQL's character-count LENGTH(text) semantics.
         const std::string_view sv = arg_vec.GetText(in_idx);
@@ -1734,14 +1834,99 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
         dst->SetInt4(out_idx, static_cast<int32_t>(cp_count));
         return Status::Ok();
       }
+
+      case ScalarFuncKind::PG_GET_USERBYID: {
+        if (arg_vecs[0].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        dst->SetText(out_idx, "rocksql");
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::PG_TABLE_IS_VISIBLE: {
+        if (arg_vecs[0].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        dst->SetBool(out_idx, true);
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::FORMAT_TYPE: {
+        if (arg_vecs[0].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        const int64_t type_oid = arg_vecs[0].GetInt8(in_idx);
+        const int32_t typmod =
+            arg_vecs[1].IsNull(in_idx) ? -1 : arg_vecs[1].GetInt4(in_idx);
+        dst->SetText(out_idx, FormatPgTypeName(type_oid, typmod));
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::PG_GET_EXPR: {
+        if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        dst->SetText(out_idx, "");
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::PG_GET_INDEXDEF: {
+        for (const Vector& v : arg_vecs) {
+          if (v.IsNull(in_idx)) {
+            dst->SetNull(out_idx);
+            return Status::Ok();
+          }
+        }
+        if (ctx == nullptr || ctx->catalog == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "pg_get_indexdef requires ExecContext::catalog");
+        }
+        const int64_t idx_oid = arg_vecs[0].GetInt8(in_idx);
+        const int32_t colno =
+            (arg_vecs.size() >= 2) ? arg_vecs[1].GetInt4(in_idx) : 0;
+        const std::optional<std::string> def =
+            FormatPgIndexDef(*ctx->catalog, idx_oid, colno);
+        if (!def.has_value()) {
+          dst->SetNull(out_idx);
+        } else {
+          dst->SetText(out_idx, *def);
+        }
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::CURRENT_SCHEMA:
+        dst->SetText(out_idx, "public");
+        return Status::Ok();
+
+      case ScalarFuncKind::CURRENT_DATABASE:
+        dst->SetText(out_idx, "rocksql");
+        return Status::Ok();
+
+      case ScalarFuncKind::VERSION:
+        dst->SetText(out_idx, "PostgreSQL 16.0 (RockSQL)");
+        return Status::Ok();
+
+      case ScalarFuncKind::ARRAY_TO_STRING: {
+        if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        dst->SetText(out_idx, arg_vecs[0].GetText(in_idx));
+        return Status::Ok();
+      }
     }
 
     return Status::Error(SqlState::INTERNAL_ERROR, "Unknown ScalarFuncKind");
   };
 
-  if (arg_vec.vector_type() == VectorType::CONSTANT) {
+  if (all_const) {
     Vector tmp(out->type(), 1);
-    st = eval_row(0, &tmp, 0);
+    Status st = eval_row(0, &tmp, 0);
     if (!st.ok()) {
       return st;
     }
@@ -1751,7 +1936,7 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
 
   out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
-    st = eval_row(i, out, i);
+    Status st = eval_row(i, out, i);
     if (!st.ok()) {
       return st;
     }

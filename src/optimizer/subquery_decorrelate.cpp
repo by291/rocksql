@@ -187,6 +187,7 @@ bool HasOuterRefInTableRef(const BoundTableRef* ref, uint32_t min_depth) {
 
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
       return false;
 
     case BoundTableRefKind::SUBQUERY: {
