@@ -5,10 +5,12 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rocksdb/write_batch.h>
@@ -17,6 +19,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
@@ -502,6 +505,140 @@ TEST(M3StatsAnalyzeTest, LargeCardinalityNdvExtrapolatesAndBoundsMemory) {
     EXPECT_EQ(st->column_stats[0].ndv, static_cast<uint64_t>(kTotalRows));
     EXPECT_EQ(st->column_stats[0].min_val->GetInt4(), 1);
     EXPECT_EQ(st->column_stats[0].max_val->GetInt4(), kTotalRows);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(M3StatsAnalyzeTest,
+     PinnedSnapshotWithConcurrentUpdatesVacuumAndZeroActiveTxns) {
+  auto tmp = FreshTestDir("rocksql_m3_stats_concurrent_vacuum_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 2;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE snap_a (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE snap_b (id INT PRIMARY KEY, v INT)").ok());
+
+    constexpr int kRows = 100;
+    std::string ins_a = "INSERT INTO snap_a VALUES ";
+    std::string ins_b = "INSERT INTO snap_b VALUES ";
+    for (int i = 1; i <= kRows; ++i) {
+      if (i > 1) {
+        ins_a.push_back(',');
+        ins_b.push_back(',');
+      }
+      const std::string pair =
+          "(" + std::to_string(i) + "," + std::to_string(i) + ")";
+      ins_a += pair;
+      ins_b += pair;
+    }
+    ASSERT_TRUE(setup->Execute(ins_a).ok());
+    ASSERT_TRUE(setup->Execute(ins_b).ok());
+
+    EXPECT_EQ(db->txn_manager()->ActiveTxnCount(), 0u);
+    ASSERT_TRUE(setup->Execute("ANALYZE").ok());
+    EXPECT_EQ(db->txn_manager()->ActiveTxnCount(), 0u);
+    EXPECT_FALSE(setup->Execute("ANALYZE missing_rel").ok());
+    EXPECT_EQ(db->txn_manager()->ActiveTxnCount(), 0u);
+
+    // Run concurrent UPDATEs, explicit VACUUM, and ANALYZE across threads
+    // while background MvccGc also runs every 2 ms.
+    std::atomic<bool> stop{false};
+    std::atomic<int> failures{0};
+
+    std::thread writer([&]() {
+      auto s = db->CreateSession();
+      for (int iter = 1; iter <= 40 && !stop.load(); ++iter) {
+        // Atomically advance both tables inside one explicit transaction so
+        // any snapshot pinned by ANALYZE observes a consistent row_count = 100
+        // and clean MVCC versions without GC pulling out versions mid-scan.
+        if (!s->Execute("BEGIN").ok() ||
+            !s->Execute("UPDATE snap_a SET v = v + 1").ok() ||
+            !s->Execute("UPDATE snap_b SET v = v + 1").ok() ||
+            !s->Execute("COMMIT").ok()) {
+          failures.fetch_add(1);
+          stop.store(true);
+          break;
+        }
+      }
+    });
+
+    std::thread vacuumer([&]() {
+      auto s = db->CreateSession();
+      for (int iter = 0; iter < 40 && !stop.load(); ++iter) {
+        if (!s->Execute("VACUUM").ok()) {
+          failures.fetch_add(1);
+          stop.store(true);
+          break;
+        }
+      }
+    });
+
+    std::thread analyzer([&]() {
+      auto s = db->CreateSession();
+      const uint32_t ta =
+          db->catalog()->GetTable("public", "snap_a").value()->table_id;
+      const uint32_t tb =
+          db->catalog()->GetTable("public", "snap_b").value()->table_id;
+      for (int iter = 0; iter < 30 && !stop.load(); ++iter) {
+        auto r = s->Execute(iter % 2 == 0 ? "ANALYZE" : "ANALYZE snap_a");
+        if (!r.ok()) {
+          failures.fetch_add(1);
+          stop.store(true);
+          break;
+        }
+        auto sta = db->catalog()->GetTableStats(ta);
+        auto stb = db->catalog()->GetTableStats(tb);
+        if (!sta.has_value() || !stb.has_value() ||
+            sta->row_count != static_cast<uint64_t>(kRows) ||
+            stb->row_count != static_cast<uint64_t>(kRows)) {
+          failures.fetch_add(1);
+          stop.store(true);
+          break;
+        }
+        if (iter % 2 == 0 &&
+            (sta->column_stats[1].min_val->GetInt4() !=
+                 stb->column_stats[1].min_val->GetInt4() ||
+             sta->column_stats[1].max_val->GetInt4() !=
+                 stb->column_stats[1].max_val->GetInt4())) {
+          failures.fetch_add(1);
+          stop.store(true);
+          break;
+        }
+      }
+    });
+
+    writer.join();
+    vacuumer.join();
+    analyzer.join();
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(db->txn_manager()->ActiveTxnCount(), 0u);
+
+    // Final ANALYZE after all workers complete matches final committed values.
+    ASSERT_TRUE(setup->Execute("ANALYZE").ok());
+    EXPECT_EQ(db->txn_manager()->ActiveTxnCount(), 0u);
+
+    const uint32_t ta =
+        db->catalog()->GetTable("public", "snap_a").value()->table_id;
+    const uint32_t tb =
+        db->catalog()->GetTable("public", "snap_b").value()->table_id;
+    auto sta = db->catalog()->GetTableStats(ta);
+    auto stb = db->catalog()->GetTableStats(tb);
+    ASSERT_TRUE(sta.has_value());
+    ASSERT_TRUE(stb.has_value());
+    EXPECT_EQ(sta->row_count, static_cast<uint64_t>(kRows));
+    EXPECT_EQ(stb->row_count, static_cast<uint64_t>(kRows));
+    EXPECT_EQ(sta->column_stats[1].min_val->GetInt4(), 41);
+    EXPECT_EQ(sta->column_stats[1].max_val->GetInt4(), 140);
+    EXPECT_EQ(stb->column_stats[1].min_val->GetInt4(), 41);
+    EXPECT_EQ(stb->column_stats[1].max_val->GetInt4(), 140);
   }
 
   std::filesystem::remove_all(tmp);

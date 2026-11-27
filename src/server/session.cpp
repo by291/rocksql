@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -79,10 +78,10 @@ struct ColumnStatsAccumulator {
   std::optional<Value> max_val;
 };
 
-// Scans live committed rows of `table` at MVCC snapshot `read_ts` (against an
-// empty transaction write set so uncommitted concurrent mutations are never
-// included) and computes `TableStats` across all user columns (excluding hidden
-// `_rowid`).
+// Scans live committed rows of `table` through the pinned MVCC snapshot `txn`
+// (`REPEATABLE_READ`, so `OldestActiveReadTs()` stays <= `txn.read_ts()` and
+// concurrent `MvccGc` / `VACUUM` cannot reclaim versions visible to `ANALYZE`)
+// and computes `TableStats` across all user columns (excluding hidden `_rowid`).
 //
 // `KeyCodec::EncodeValueAsc(val)` gives a canonical MemComparable byte string
 // for every SQL type:
@@ -91,15 +90,8 @@ struct ColumnStatsAccumulator {
 //   - Canonicalizes `FLOAT8` `-0.0 == +0.0` and all `NaN` payloads into a
 //     single positive quiet NaN sorting above `+Infinity`, keeping NDV and
 //     `min_val`/`max_val` 100% consistent with `KeyCodec` & index ordering.
-Result<TableStats> AnalyzeSingleTable(const RocksEngine* engine,
-                                      const TableCatalogEntry& table,
-                                      uint64_t read_ts) {
-  if (engine == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Session::ExecuteAnalyze called with null RocksEngine");
-  }
-
+Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
+                                      const TableCatalogEntry& table) {
   const size_t total_cols = table.columns.size();
   const size_t user_col_count =
       (table.has_hidden_rowid && total_cols > 0) ? (total_cols - 1)
@@ -118,23 +110,20 @@ Result<TableStats> AnalyzeSingleTable(const RocksEngine* engine,
   }
 
   const std::string table_prefix = KeyCodec::EncodeTablePrefix(table.table_id);
-  const std::string table_upper = KeyCodec::PrefixUpperBound(table_prefix);
-  if (table_upper.empty()) {
+  std::unique_ptr<TxnIterator> iter = txn.ScanPrefix(table_prefix);
+  if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Session::ExecuteAnalyze failed to compute table prefix upper bound");
+        "Session::ExecuteAnalyze failed to open MVCC prefix iterator");
   }
 
   std::vector<ColumnStatsAccumulator> accs(user_col_count);
-  const std::map<std::string, WriteEntry> empty_write_set;
-  TxnIterator iter(engine, empty_write_set, read_ts, table_prefix, table_upper);
-
   uint64_t row_count = 0;
   std::string encoded_key;
 
-  for (; iter.Valid(); iter.Next()) {
+  for (; iter->Valid(); iter->Next()) {
     auto decoded =
-        RowCodec::DecodeRow(iter.Value(), full_schema, projected_cols);
+        RowCodec::DecodeRow(iter->Value(), full_schema, projected_cols);
     if (!decoded.ok()) {
       return decoded.status();
     }
@@ -180,8 +169,8 @@ Result<TableStats> AnalyzeSingleTable(const RocksEngine* engine,
       }
     }
   }
-  if (!iter.status().ok()) {
-    return iter.status();
+  if (!iter->status().ok()) {
+    return iter->status();
   }
 
   TableStats stats;
@@ -622,20 +611,38 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     targets = catalog->ListTables();
   }
 
-  const uint64_t read_ts = txn_mgr->CurrentTimestamp();
+  // Pin a read-only REPEATABLE_READ snapshot in `TxnManager::ActiveTxnRegistry`
+  // so `OldestActiveReadTs()` stays `<= txn->read_ts()` throughout the scan
+  // across one or all tables, preventing concurrent `MvccGc` / `VACUUM` from
+  // reclaiming versions visible to `ANALYZE`. Read-only `Commit()` fast-paths
+  // without acquiring `commit_mutex_` or touching WAL.
+  std::unique_ptr<Transaction> txn =
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
+  if (!txn) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Session::ExecuteAnalyze failed to begin transaction");
+  }
+
   for (const auto& table : targets) {
     if (!table) {
       continue;
     }
 
-    auto stats_res = AnalyzeSingleTable(db_->engine(), *table, read_ts);
+    auto stats_res = AnalyzeSingleTable(*txn, *table);
     if (!stats_res.ok()) {
+      txn_mgr->Abort(txn.get());
       return stats_res.status();
     }
 
     if (Status st = catalog->UpdateTableStats(stats_res.value()); !st.ok()) {
+      txn_mgr->Abort(txn.get());
       return st;
     }
+  }
+
+  if (Status commit_st = txn_mgr->Commit(txn.get()); !commit_st.ok()) {
+    txn_mgr->Abort(txn.get());
+    return commit_st;
   }
 
   return QueryResult{.command_tag = "ANALYZE"};
