@@ -14,6 +14,10 @@
 #include <utility>
 #include <vector>
 
+#include "execution/data_chunk.hpp"
+#include "execution/expression_executor.hpp"
+#include "execution/vector.hpp"
+
 namespace rocksql {
 namespace {
 
@@ -127,6 +131,11 @@ bool ApplyComparison(BinaryOp op, const T& lhs, const T& rhs) {
     case BinaryOp::MUL:
     case BinaryOp::DIV:
     case BinaryOp::MOD:
+    case BinaryOp::CONCAT:
+    case BinaryOp::LIKE:
+    case BinaryOp::ILIKE:
+    case BinaryOp::IS_DISTINCT_FROM:
+    case BinaryOp::IS_NOT_DISTINCT_FROM:
       return false;
   }
   return false;
@@ -152,9 +161,29 @@ bool ApplyFloat8Comparison(BinaryOp op, double lhs, double rhs) noexcept {
     case BinaryOp::MUL:
     case BinaryOp::DIV:
     case BinaryOp::MOD:
+    case BinaryOp::CONCAT:
+    case BinaryOp::LIKE:
+    case BinaryOp::ILIKE:
+    case BinaryOp::IS_DISTINCT_FROM:
+    case BinaryOp::IS_NOT_DISTINCT_FROM:
       return false;
   }
   return false;
+}
+
+// Evaluates a pure constant BoundExpr using `ExpressionExecutor::Evaluate`
+// over a 1-row zero-column chunk so Planner constant folding matches runtime
+// execution identically (and leaves errors like 22003 / 22012 unfolded).
+std::unique_ptr<BoundExpr> TryFoldViaExecutor(const BoundExpr& expr) {
+  DataChunk one_row;
+  one_row.Initialize(std::vector<LogicalType>{}, 1);
+  one_row.SetCardinality(1);
+
+  Vector out(expr.return_type, 1);
+  if (!ExpressionExecutor::Evaluate(expr, one_row, &out).ok()) {
+    return nullptr;
+  }
+  return std::make_unique<BoundConstantExpr>(out.GetValue(0));
 }
 
 // Attempts to fold a constant `BoundUnaryExpr`. Returns `nullptr` if folding
@@ -271,6 +300,12 @@ std::unique_ptr<BoundExpr> TryFoldIntBinary(BinaryOp op, IntT l, IntT r) {
     case BinaryOp::GTE:
       return std::make_unique<BoundConstantExpr>(
           Value::MakeBool(ApplyComparison(op, l, r)));
+    case BinaryOp::CONCAT:
+    case BinaryOp::LIKE:
+    case BinaryOp::ILIKE:
+    case BinaryOp::IS_DISTINCT_FROM:
+    case BinaryOp::IS_NOT_DISTINCT_FROM:
+      return nullptr;
   }
   return nullptr;
 }
@@ -284,13 +319,26 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
     return nullptr;
   }
 
+  // `IS [NOT] DISTINCT FROM` never propagates NULL; delegate before the NULL
+  // short-circuit below so `NULL IS NOT DISTINCT FROM NULL` folds to TRUE.
+  if (bin.op == BinaryOp::IS_DISTINCT_FROM ||
+      bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
+    return TryFoldViaExecutor(bin);
+  }
+
   const Value& lval = static_cast<const BoundConstantExpr&>(*bin.left).value;
   const Value& rval = static_cast<const BoundConstantExpr&>(*bin.right).value;
 
-  // SQL NULL propagation applies across all arithmetic and comparison ops
-  // (including `1 / NULL -> NULL`).
+  // SQL NULL propagation applies across all arithmetic, pattern, concat, and
+  // regular comparison ops (including `1 / NULL -> NULL`).
   if (lval.IsNull() || rval.IsNull()) {
     return std::make_unique<BoundConstantExpr>(Value::Null(bin.return_type));
+  }
+
+  if (bin.op == BinaryOp::CONCAT || bin.op == BinaryOp::LIKE ||
+      bin.op == BinaryOp::ILIKE || lval.Type().id == TypeId::NUMERIC ||
+      lval.Type().id == TypeId::DATE || rval.Type().id == TypeId::DATE) {
+    return TryFoldViaExecutor(bin);
   }
 
   switch (lval.Type().id) {
@@ -336,6 +384,11 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
           return std::make_unique<BoundConstantExpr>(Value::MakeFloat8(res));
         }
         case BinaryOp::MOD:
+        case BinaryOp::CONCAT:
+        case BinaryOp::LIKE:
+        case BinaryOp::ILIKE:
+        case BinaryOp::IS_DISTINCT_FROM:
+        case BinaryOp::IS_NOT_DISTINCT_FROM:
           return nullptr;
         case BinaryOp::EQ:
         case BinaryOp::NEQ:
@@ -358,25 +411,8 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
           ApplyComparison(bin.op, lval.GetText(), rval.GetText())));
 
     case TypeId::NUMERIC:
-      if (lval.Type() != rval.Type()) {
-        return nullptr;
-      }
-      if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
-          bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
-          bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
-        return std::make_unique<BoundConstantExpr>(Value::MakeBool(
-            ApplyComparison(bin.op, lval.GetNumeric(), rval.GetNumeric())));
-      }
-      return nullptr;
-
     case TypeId::DATE:
-      if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
-          bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
-          bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
-        return std::make_unique<BoundConstantExpr>(Value::MakeBool(
-            ApplyComparison(bin.op, lval.GetDate(), rval.GetDate())));
-      }
-      return nullptr;
+      return TryFoldViaExecutor(bin);
 
     case TypeId::TIMESTAMP:
       if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
@@ -512,6 +548,89 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
       }
       return expr;
     }
+
+    case BoundExprKind::CASE: {
+      auto& cs = static_cast<BoundCaseExpr&>(*expr);
+      for (auto& w : cs.whens) {
+        w.cond = FoldConstantExpr(std::move(w.cond));
+        w.result = FoldConstantExpr(std::move(w.result));
+      }
+      if (cs.else_expr != nullptr) {
+        cs.else_expr = FoldConstantExpr(std::move(cs.else_expr));
+      }
+
+      // Short-circuit constant WHEN arms left-to-right so untaken error
+      // branches (e.g. `CASE WHEN 1 = 1 THEN 42 ELSE 1 / 0 END`) collapse
+      // safely without triggering runtime faults.
+      bool all_false_or_null = true;
+      for (auto& w : cs.whens) {
+        if (w.cond == nullptr || w.cond->kind != BoundExprKind::CONSTANT) {
+          all_false_or_null = false;
+          break;
+        }
+        const Value& cond_val =
+            static_cast<const BoundConstantExpr&>(*w.cond).value;
+        if (!cond_val.IsNull() && cond_val.GetBool()) {
+          if (w.result != nullptr && w.result->kind == BoundExprKind::CONSTANT) {
+            return std::move(w.result);
+          }
+          all_false_or_null = false;
+          break;
+        }
+      }
+
+      if (all_false_or_null) {
+        if (cs.else_expr == nullptr) {
+          return std::make_unique<BoundConstantExpr>(
+              Value::Null(cs.return_type));
+        }
+        if (cs.else_expr->kind == BoundExprKind::CONSTANT) {
+          return std::move(cs.else_expr);
+        }
+      }
+      return expr;
+    }
+
+    case BoundExprKind::COALESCE: {
+      auto& co = static_cast<BoundCoalesceExpr&>(*expr);
+      for (auto& arg : co.args) {
+        arg = FoldConstantExpr(std::move(arg));
+      }
+
+      bool all_null = true;
+      for (auto& arg : co.args) {
+        if (arg == nullptr || arg->kind != BoundExprKind::CONSTANT) {
+          all_null = false;
+          break;
+        }
+        const Value& v = static_cast<const BoundConstantExpr&>(*arg).value;
+        if (!v.IsNull()) {
+          return std::move(arg);
+        }
+      }
+
+      if (all_null) {
+        return std::make_unique<BoundConstantExpr>(Value::Null(co.return_type));
+      }
+      return expr;
+    }
+
+    case BoundExprKind::SCALAR_FUNC: {
+      auto& sf = static_cast<BoundScalarFuncExpr&>(*expr);
+      bool all_const = true;
+      for (auto& arg : sf.args) {
+        arg = FoldConstantExpr(std::move(arg));
+        if (arg == nullptr || arg->kind != BoundExprKind::CONSTANT) {
+          all_const = false;
+        }
+      }
+      if (all_const) {
+        if (auto folded = TryFoldViaExecutor(sf)) {
+          return folded;
+        }
+      }
+      return expr;
+    }
   }
 
   return expr;
@@ -613,6 +732,30 @@ void CollectReferencedColumns(const BoundExpr* expr,
       CollectReferencedColumns(
           static_cast<const BoundCastExpr&>(*expr).arg.get(), out_cols);
       return;
+
+    case BoundExprKind::CASE: {
+      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
+      for (const auto& w : cs.whens) {
+        CollectReferencedColumns(w.cond.get(), out_cols);
+        CollectReferencedColumns(w.result.get(), out_cols);
+      }
+      CollectReferencedColumns(cs.else_expr.get(), out_cols);
+      return;
+    }
+
+    case BoundExprKind::COALESCE:
+      for (const auto& arg :
+           static_cast<const BoundCoalesceExpr&>(*expr).args) {
+        CollectReferencedColumns(arg.get(), out_cols);
+      }
+      return;
+
+    case BoundExprKind::SCALAR_FUNC:
+      for (const auto& arg :
+           static_cast<const BoundScalarFuncExpr&>(*expr).args) {
+        CollectReferencedColumns(arg.get(), out_cols);
+      }
+      return;
   }
 }
 
@@ -660,6 +803,28 @@ void RemapColumnIndices(BoundExpr* expr,
     case BoundExprKind::CAST:
       RemapColumnIndices(static_cast<BoundCastExpr&>(*expr).arg.get(),
                          old_to_new);
+      return;
+
+    case BoundExprKind::CASE: {
+      auto& cs = static_cast<BoundCaseExpr&>(*expr);
+      for (auto& w : cs.whens) {
+        RemapColumnIndices(w.cond.get(), old_to_new);
+        RemapColumnIndices(w.result.get(), old_to_new);
+      }
+      RemapColumnIndices(cs.else_expr.get(), old_to_new);
+      return;
+    }
+
+    case BoundExprKind::COALESCE:
+      for (auto& arg : static_cast<BoundCoalesceExpr&>(*expr).args) {
+        RemapColumnIndices(arg.get(), old_to_new);
+      }
+      return;
+
+    case BoundExprKind::SCALAR_FUNC:
+      for (auto& arg : static_cast<BoundScalarFuncExpr&>(*expr).args) {
+        RemapColumnIndices(arg.get(), old_to_new);
+      }
       return;
   }
 }

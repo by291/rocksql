@@ -192,16 +192,79 @@ Status Unsupported(std::string_view feature) {
       "feature not supported: " + std::string(feature));
 }
 
+std::string ToLowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char ch : s) {
+    out.push_back(
+        (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+  }
+  return out;
+}
+
+// Parses a signed 32-bit integer type modifier node (`NUMERIC(10, 2)` or
+// negative literal `NUMERIC(-1)`). Rejects non-integer constants with 42601 and
+// non-constant expressions with 0A000.
+Result<int32_t> ParseTypeModInt(const json& mod_node) {
+  auto unwrapped = UnwrapNode(mod_node);
+  if (!unwrapped.ok()) return unwrapped.status();
+  const auto [tag, payload] = unwrapped.value();
+
+  if (tag == "A_Const") {
+    if (!HasField(*payload, "ival")) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "type modifier must be an integer");
+    }
+    return ReadInt32Field((*payload)["ival"], "ival", 0);
+  }
+
+  // `libpg-query` may represent negative typmods like `NUMERIC(-1)` as unary
+  // `A_Expr("-")` wrapping an integer `A_Const` rather than folding in gram.y.
+  if (tag == "A_Expr") {
+    auto kind = ReadStringField(*payload, "kind", "");
+    if (!kind.ok()) return kind.status();
+    if (kind.value() == "AEXPR_OP" && !HasField(*payload, "lexpr") &&
+        HasField(*payload, "rexpr") && HasNonEmptyArray(*payload, "name") &&
+        (*payload)["name"].size() == 1) {
+      auto op_name = ExtractPgStringNode((*payload)["name"][0]);
+      if (!op_name.ok()) return op_name.status();
+      if (op_name.value() == "-" || op_name.value() == "+") {
+        auto inner = UnwrapNode((*payload)["rexpr"]);
+        if (!inner.ok()) return inner.status();
+        if (inner.value().first == "A_Const" &&
+            HasField(*inner.value().second, "ival")) {
+          auto raw = ReadInt32Field((*inner.value().second)["ival"], "ival", 0);
+          if (!raw.ok()) return raw.status();
+          if (op_name.value() == "-") {
+            if (raw.value() == std::numeric_limits<int32_t>::min()) {
+              return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                   "type modifier integer out of range");
+            }
+            return -raw.value();
+          }
+          return raw.value();
+        }
+      }
+    }
+  }
+
+  return Unsupported("non-constant type modifier");
+}
+
 // --- TypeName & RangeVar Normalization ---------------------------------------
 
-// Normalizes PostgreSQL `TypeName` nodes to RockSQL M1 `LogicalType`s.
+// Normalizes PostgreSQL `TypeName` nodes to RockSQL `LogicalType`s.
 // `libpg-query` maps SQL aliases in `TypeName.names` (often schema-qualified
 // with `"pg_catalog"`, e.g. `["pg_catalog", "int4"]` for `INT`/`INTEGER`):
-//   - int / integer / int4         -> TypeId::INT4
-//   - bigint / int8                -> TypeId::INT8
+//   - int / integer / int4              -> TypeId::INT4
+//   - bigint / int8                     -> TypeId::INT8
 //   - double precision / float / float8 -> TypeId::FLOAT8
-//   - bool / boolean               -> TypeId::BOOLEAN
+//   - bool / boolean                    -> TypeId::BOOLEAN
 //   - text / varchar / bpchar / char    -> TypeId::TEXT
+//   - numeric / decimal [(p[, s])]      -> TypeId::NUMERIC(p, s) (default 18,6)
+//   - date                              -> TypeId::DATE
+//   - timestamp                         -> TypeId::TIMESTAMP
+//   - timestamptz                       -> 0A000 (not supported in M3)
 Result<LogicalType> ParseTypeName(const json& type_name) {
   if (!type_name.is_object()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -275,17 +338,7 @@ Result<LogicalType> ParseTypeName(const json& type_name) {
       if (mods.size() != 1) {
         return Unsupported("multi-argument character type modifier");
       }
-      auto unwrapped = UnwrapNode(mods[0]);
-      if (!unwrapped.ok()) return unwrapped.status();
-      if (unwrapped.value().first != "A_Const") {
-        return Unsupported("non-constant type modifier");
-      }
-      const json& mod_const = *unwrapped.value().second;
-      if (!mod_const.contains("ival")) {
-        return Status::Error(SqlState::SYNTAX_ERROR,
-                             "length modifier must be an integer");
-      }
-      auto len = ReadInt32Field(mod_const["ival"], "ival", 0);
+      auto len = ParseTypeModInt(mods[0]);
       if (!len.ok()) return len.status();
       if (len.value() < 1) {
         return Status::Error(SqlState::SYNTAX_ERROR,
@@ -294,6 +347,51 @@ Result<LogicalType> ParseTypeName(const json& type_name) {
       }
     }
     return LogicalType{TypeId::TEXT};
+  }
+  if (raw_name == "numeric" || raw_name == "decimal") {
+    if (!has_typmods) {
+      return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                  LogicalType::kDefaultNumericScale);
+    }
+
+    const auto& mods = type_name["typmods"];
+    if (mods.size() > 2) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "invalid type modifier for type " + raw_name);
+    }
+
+    auto p_res = ParseTypeModInt(mods[0]);
+    if (!p_res.ok()) return p_res.status();
+    int32_t s_val = 0;
+    if (mods.size() == 2) {
+      auto s_res = ParseTypeModInt(mods[1]);
+      if (!s_res.ok()) return s_res.status();
+      s_val = s_res.value();
+    }
+
+    const int32_t p_val = p_res.value();
+    if (p_val < 1 ||
+        p_val > static_cast<int32_t>(LogicalType::kMaxNumericPrecision) ||
+        s_val < 0 || s_val > p_val) {
+      return Status::Error(
+          SqlState::NUMERIC_OUT_OF_RANGE,
+          "NUMERIC precision/scale out of range: (" + std::to_string(p_val) +
+              ", " + std::to_string(s_val) + ")");
+    }
+
+    return LogicalType::Numeric(static_cast<uint8_t>(p_val),
+                                static_cast<uint8_t>(s_val));
+  }
+  if (raw_name == "date") {
+    if (has_typmods) return Unsupported("type modifiers on DATE");
+    return LogicalType{TypeId::DATE};
+  }
+  if (raw_name == "timestamp") {
+    if (has_typmods) return Unsupported("type modifiers on TIMESTAMP");
+    return LogicalType{TypeId::TIMESTAMP};
+  }
+  if (raw_name == "timestamptz") {
+    return Unsupported("TIMESTAMP WITH TIME ZONE / TIMESTAMPTZ");
   }
 
   return Unsupported("data type '" + raw_name + "'");
@@ -408,6 +506,39 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
     case ast::ExprKind::STAR: {
       const auto& e = static_cast<const ast::StarExpr&>(expr);
       return std::make_unique<ast::StarExpr>(e.table_name, e.schema_name);
+    }
+    case ast::ExprKind::CASE: {
+      const auto& e = static_cast<const ast::CaseExpr&>(expr);
+      std::vector<ast::CaseWhen> cloned_whens;
+      cloned_whens.reserve(e.whens.size());
+      for (const auto& w : e.whens) {
+        cloned_whens.push_back(ast::CaseWhen{
+            w.cond ? CloneExpr(*w.cond) : nullptr,
+            w.result ? CloneExpr(*w.result) : nullptr,
+        });
+      }
+      return std::make_unique<ast::CaseExpr>(
+          e.arg ? CloneExpr(*e.arg) : nullptr, std::move(cloned_whens),
+          e.else_expr ? CloneExpr(*e.else_expr) : nullptr);
+    }
+    case ast::ExprKind::COALESCE: {
+      const auto& e = static_cast<const ast::CoalesceExpr&>(expr);
+      std::vector<std::unique_ptr<ast::Expr>> cloned_args;
+      cloned_args.reserve(e.args.size());
+      for (const auto& arg : e.args) {
+        cloned_args.push_back(arg ? CloneExpr(*arg) : nullptr);
+      }
+      return std::make_unique<ast::CoalesceExpr>(std::move(cloned_args));
+    }
+    case ast::ExprKind::FUNC_CALL: {
+      const auto& e = static_cast<const ast::FuncCallExpr&>(expr);
+      std::vector<std::unique_ptr<ast::Expr>> cloned_args;
+      cloned_args.reserve(e.args.size());
+      for (const auto& arg : e.args) {
+        cloned_args.push_back(arg ? CloneExpr(*arg) : nullptr);
+      }
+      return std::make_unique<ast::FuncCallExpr>(e.func_name,
+                                                 std::move(cloned_args));
     }
   }
   return nullptr;
@@ -662,6 +793,31 @@ Result<std::unique_ptr<ast::Expr>> ParseInAExpr(const json& a_expr) {
   return std::make_unique<ast::BoolOpExpr>(comb_op, std::move(comparisons));
 }
 
+// Extracts an operator symbol from `A_Expr.name` (stripping `pg_catalog.`).
+Result<std::string> ExtractOperatorName(const json& a_expr) {
+  if (!HasNonEmptyArray(a_expr, "name")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: A_Expr missing operator name");
+  }
+
+  const auto& name_arr = a_expr["name"];
+  if (name_arr.size() == 1) {
+    return ExtractPgStringNode(name_arr[0]);
+  }
+  if (name_arr.size() == 2) {
+    auto sch = ExtractPgStringNode(name_arr[0]);
+    if (!sch.ok()) return sch.status();
+    auto op = ExtractPgStringNode(name_arr[1]);
+    if (!op.ok()) return op.status();
+    if (sch.value() != "pg_catalog") {
+      return Unsupported("custom schema operator '" + sch.value() + "." +
+                         op.value() + "'");
+    }
+    return op.value();
+  }
+  return Unsupported("multi-part operator name");
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseAExpr(const json& a_expr) {
   auto kind = ReadStringField(a_expr, "kind", "");
   if (!kind.ok()) return kind.status();
@@ -675,34 +831,89 @@ Result<std::unique_ptr<ast::Expr>> ParseAExpr(const json& a_expr) {
   if (kind.value() == "AEXPR_IN") {
     return ParseInAExpr(a_expr);
   }
+
+  if (kind.value() == "AEXPR_LIKE" || kind.value() == "AEXPR_ILIKE") {
+    if (!HasField(a_expr, "lexpr") || !HasField(a_expr, "rexpr")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: LIKE/ILIKE A_Expr missing lexpr or rexpr");
+    }
+    auto op_name_res = ExtractOperatorName(a_expr);
+    if (!op_name_res.ok()) return op_name_res.status();
+    const std::string& op_name = op_name_res.value();
+
+    auto lhs = ParseExpr(a_expr["lexpr"]);
+    if (!lhs.ok()) return lhs.status();
+    auto rhs = ParseExpr(a_expr["rexpr"]);
+    if (!rhs.ok()) return rhs.status();
+
+    const bool is_ilike = (kind.value() == "AEXPR_ILIKE");
+    const ast::BinaryOp base_op =
+        is_ilike ? ast::BinaryOp::ILIKE : ast::BinaryOp::LIKE;
+    const bool negated =
+        is_ilike ? (op_name == "!~~*") : (op_name == "!~~");
+    const bool positive =
+        is_ilike ? (op_name == "~~*") : (op_name == "~~");
+
+    if (!positive && !negated) {
+      return Unsupported("LIKE operator '" + op_name + "'");
+    }
+
+    auto cmp = std::make_unique<ast::BinaryOpExpr>(
+        base_op, std::move(lhs.value()), std::move(rhs.value()));
+    if (!negated) {
+      return cmp;
+    }
+
+    // PostgreSQL models `NOT LIKE` / `NOT ILIKE` via operator names `!~~` and
+    // `!~~*`; wrap in `NOT (...)` to preserve exact SQL 3-valued NULL logic.
+    std::vector<std::unique_ptr<ast::Expr>> not_args;
+    not_args.push_back(std::move(cmp));
+    return std::make_unique<ast::BoolOpExpr>(ast::BoolOp::NOT,
+                                             std::move(not_args));
+  }
+
+  if (kind.value() == "AEXPR_DISTINCT" ||
+      kind.value() == "AEXPR_NOT_DISTINCT") {
+    if (!HasField(a_expr, "lexpr") || !HasField(a_expr, "rexpr")) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Parser: IS [NOT] DISTINCT FROM missing lexpr or rexpr");
+    }
+    auto lhs = ParseExpr(a_expr["lexpr"]);
+    if (!lhs.ok()) return lhs.status();
+    auto rhs = ParseExpr(a_expr["rexpr"]);
+    if (!rhs.ok()) return rhs.status();
+    const ast::BinaryOp bop =
+        (kind.value() == "AEXPR_DISTINCT")
+            ? ast::BinaryOp::IS_DISTINCT_FROM
+            : ast::BinaryOp::IS_NOT_DISTINCT_FROM;
+    return std::make_unique<ast::BinaryOpExpr>(bop, std::move(lhs.value()),
+                                               std::move(rhs.value()));
+  }
+
+  if (kind.value() == "AEXPR_NULLIF") {
+    if (!HasField(a_expr, "lexpr") || !HasField(a_expr, "rexpr")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: AEXPR_NULLIF missing lexpr or rexpr");
+    }
+    auto lhs = ParseExpr(a_expr["lexpr"]);
+    if (!lhs.ok()) return lhs.status();
+    auto rhs = ParseExpr(a_expr["rexpr"]);
+    if (!rhs.ok()) return rhs.status();
+    std::vector<std::unique_ptr<ast::Expr>> args;
+    args.reserve(2);
+    args.push_back(std::move(lhs.value()));
+    args.push_back(std::move(rhs.value()));
+    return std::make_unique<ast::FuncCallExpr>("nullif", std::move(args));
+  }
+
   if (kind.value() != "AEXPR_OP") {
     return Unsupported("operator expression kind '" + kind.value() + "'");
   }
 
-  if (!HasNonEmptyArray(a_expr, "name")) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: A_Expr missing operator name");
-  }
-
-  const auto& name_arr = a_expr["name"];
-  std::string op_name;
-  if (name_arr.size() == 1) {
-    auto s = ExtractPgStringNode(name_arr[0]);
-    if (!s.ok()) return s.status();
-    op_name = std::move(s.value());
-  } else if (name_arr.size() == 2) {
-    auto sch = ExtractPgStringNode(name_arr[0]);
-    if (!sch.ok()) return sch.status();
-    auto op = ExtractPgStringNode(name_arr[1]);
-    if (!op.ok()) return op.status();
-    if (sch.value() != "pg_catalog") {
-      return Unsupported("custom schema operator '" + sch.value() + "." +
-                         op.value() + "'");
-    }
-    op_name = std::move(op.value());
-  } else {
-    return Unsupported("multi-part operator name");
-  }
+  auto op_name_res = ExtractOperatorName(a_expr);
+  if (!op_name_res.ok()) return op_name_res.status();
+  const std::string& op_name = op_name_res.value();
 
   const bool has_left = HasField(a_expr, "lexpr");
   const bool has_right = HasField(a_expr, "rexpr");
@@ -768,6 +979,8 @@ Result<std::unique_ptr<ast::Expr>> ParseAExpr(const json& a_expr) {
     bop = ast::BinaryOp::GT;
   } else if (op_name == ">=") {
     bop = ast::BinaryOp::GE;
+  } else if (op_name == "||") {
+    bop = ast::BinaryOp::CONCAT;
   } else {
     return Unsupported("binary operator '" + op_name + "'");
   }
@@ -866,6 +1079,169 @@ Result<std::unique_ptr<ast::Expr>> ParseTypeCast(const json& type_cast) {
                                              target_type.value());
 }
 
+Result<std::unique_ptr<ast::Expr>> ParseCaseExpr(const json& case_expr) {
+  if (!HasNonEmptyArray(case_expr, "args")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CaseExpr missing WHEN clauses");
+  }
+
+  std::unique_ptr<ast::Expr> arg;
+  if (HasField(case_expr, "arg")) {
+    auto arg_res = ParseExpr(case_expr["arg"]);
+    if (!arg_res.ok()) return arg_res.status();
+    arg = std::move(arg_res.value());
+  }
+
+  std::vector<ast::CaseWhen> whens;
+  whens.reserve(case_expr["args"].size());
+  for (const auto& w_node : case_expr["args"]) {
+    auto w_unwrapped = UnwrapNode(w_node);
+    if (!w_unwrapped.ok()) return w_unwrapped.status();
+    if (w_unwrapped.value().first != "CaseWhen") {
+      return Unsupported("unexpected node inside CaseExpr.args");
+    }
+    const json& w_obj = *w_unwrapped.value().second;
+    if (!HasField(w_obj, "expr") || !HasField(w_obj, "result")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: CaseWhen missing expr or result");
+    }
+    auto cond = ParseExpr(w_obj["expr"]);
+    if (!cond.ok()) return cond.status();
+    auto res = ParseExpr(w_obj["result"]);
+    if (!res.ok()) return res.status();
+    whens.push_back(ast::CaseWhen{std::move(cond.value()),
+                                  std::move(res.value())});
+  }
+
+  std::unique_ptr<ast::Expr> else_expr;
+  if (HasField(case_expr, "defresult")) {
+    auto def_res = ParseExpr(case_expr["defresult"]);
+    if (!def_res.ok()) return def_res.status();
+    else_expr = std::move(def_res.value());
+  }
+
+  return std::make_unique<ast::CaseExpr>(std::move(arg), std::move(whens),
+                                         std::move(else_expr));
+}
+
+Result<std::unique_ptr<ast::Expr>> ParseCoalesceExpr(const json& coal_expr) {
+  if (!HasNonEmptyArray(coal_expr, "args")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CoalesceExpr missing args");
+  }
+
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  args.reserve(coal_expr["args"].size());
+  for (const auto& a_node : coal_expr["args"]) {
+    auto a_res = ParseExpr(a_node);
+    if (!a_res.ok()) return a_res.status();
+    args.push_back(std::move(a_res.value()));
+  }
+
+  return std::make_unique<ast::CoalesceExpr>(std::move(args));
+}
+
+// `libpg-query` parses `NULLIF(a, b)` as a `NullIfExpr` node containing
+// `args: [a, b]` (or `A_Expr` `AEXPR_NULLIF` handled in `ParseAExpr`).
+Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(const json& nullif_expr) {
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  if (HasNonEmptyArray(nullif_expr, "args")) {
+    args.reserve(nullif_expr["args"].size());
+    for (const auto& a_node : nullif_expr["args"]) {
+      auto a_res = ParseExpr(a_node);
+      if (!a_res.ok()) return a_res.status();
+      args.push_back(std::move(a_res.value()));
+    }
+  } else if (HasField(nullif_expr, "lexpr") && HasField(nullif_expr, "rexpr")) {
+    auto lhs = ParseExpr(nullif_expr["lexpr"]);
+    if (!lhs.ok()) return lhs.status();
+    auto rhs = ParseExpr(nullif_expr["rexpr"]);
+    if (!rhs.ok()) return rhs.status();
+    args.push_back(std::move(lhs.value()));
+    args.push_back(std::move(rhs.value()));
+  } else {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: NullIfExpr missing arguments");
+  }
+
+  return std::make_unique<ast::FuncCallExpr>("nullif", std::move(args));
+}
+
+Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
+  // Task 2 supports scalar built-in functions only; aggregates (`COUNT(*)`,
+  // `DISTINCT`, `ORDER BY`, `FILTER`, `WITHIN GROUP`) and window calls (`OVER`)
+  // belong to Task 3+ and are rejected explicitly with 0A000.
+  auto agg_star = ReadBoolField(fc, "agg_star", false);
+  if (!agg_star.ok()) return agg_star.status();
+  if (agg_star.value()) return Unsupported("aggregate function (*)");
+
+  auto agg_distinct = ReadBoolField(fc, "agg_distinct", false);
+  if (!agg_distinct.ok()) return agg_distinct.status();
+  if (agg_distinct.value()) return Unsupported("DISTINCT in function call");
+
+  if (HasField(fc, "over")) return Unsupported("window functions (OVER)");
+  if (HasNonEmptyArray(fc, "agg_order")) {
+    return Unsupported("ORDER BY in function call");
+  }
+  if (HasField(fc, "agg_filter")) {
+    return Unsupported("FILTER clause on function call");
+  }
+
+  auto agg_within_group = ReadBoolField(fc, "agg_within_group", false);
+  if (!agg_within_group.ok()) return agg_within_group.status();
+  if (agg_within_group.value()) {
+    return Unsupported("WITHIN GROUP in function call");
+  }
+
+  auto func_variadic = ReadBoolField(fc, "func_variadic", false);
+  if (!func_variadic.ok()) return func_variadic.status();
+  if (func_variadic.value()) return Unsupported("VARIADIC function call");
+
+  if (!HasNonEmptyArray(fc, "funcname")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: FuncCall missing funcname");
+  }
+
+  const auto& name_arr = fc["funcname"];
+  std::string raw_name;
+  if (name_arr.size() == 1) {
+    auto s = ExtractPgStringNode(name_arr[0]);
+    if (!s.ok()) return s.status();
+    raw_name = std::move(s.value());
+  } else if (name_arr.size() == 2) {
+    auto sch = ExtractPgStringNode(name_arr[0]);
+    if (!sch.ok()) return sch.status();
+    auto fn = ExtractPgStringNode(name_arr[1]);
+    if (!fn.ok()) return fn.status();
+    if (ToLowerAscii(sch.value()) != "pg_catalog") {
+      return Unsupported("schema-qualified function '" + sch.value() + "." +
+                         fn.value() + "'");
+    }
+    raw_name = std::move(fn.value());
+  } else {
+    return Unsupported("multi-part function name");
+  }
+
+  const std::string func_name = ToLowerAscii(raw_name);
+  if (func_name != "abs" && func_name != "lower" && func_name != "upper" &&
+      func_name != "length" && func_name != "char_length" &&
+      func_name != "character_length" && func_name != "nullif") {
+    return Unsupported("function '" + func_name + "'");
+  }
+
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  if (HasNonEmptyArray(fc, "args")) {
+    args.reserve(fc["args"].size());
+    for (const auto& a_node : fc["args"]) {
+      auto a_res = ParseExpr(a_node);
+      if (!a_res.ok()) return a_res.status();
+      args.push_back(std::move(a_res.value()));
+    }
+  }
+
+  return std::make_unique<ast::FuncCallExpr>(func_name, std::move(args));
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   auto unwrapped = UnwrapNode(node);
   if (!unwrapped.ok()) return unwrapped.status();
@@ -877,6 +1253,10 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   if (tag == "BoolExpr") return ParseBoolExpr(*payload);
   if (tag == "NullTest") return ParseNullTest(*payload);
   if (tag == "TypeCast") return ParseTypeCast(*payload);
+  if (tag == "CaseExpr") return ParseCaseExpr(*payload);
+  if (tag == "CoalesceExpr") return ParseCoalesceExpr(*payload);
+  if (tag == "NullIfExpr") return ParseNullIfExpr(*payload);
+  if (tag == "FuncCall") return ParseFuncCall(*payload);
 
   return Unsupported("expression node '" + std::string(tag) + "'");
 }

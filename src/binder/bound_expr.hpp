@@ -32,7 +32,10 @@ enum class BoundExprKind {
   BINARY,
   BOOL,
   NULL_TEST,
-  CAST
+  CAST,
+  CASE,
+  COALESCE,
+  SCALAR_FUNC
 };
 
 // Bound unary arithmetic operators.
@@ -41,7 +44,7 @@ enum class UnaryOp {
   MINUS
 };
 
-// Bound binary arithmetic and comparison operators.
+// Bound binary arithmetic, string, pattern, and comparison operators.
 // Note: SQL `<=` and `>=` are normalized to `LTE` and `GTE` for downstream
 // execution operators.
 enum class BinaryOp {
@@ -55,7 +58,20 @@ enum class BinaryOp {
   LT,
   LTE,
   GT,
-  GTE
+  GTE,
+  CONCAT,
+  LIKE,
+  ILIKE,
+  IS_DISTINCT_FROM,
+  IS_NOT_DISTINCT_FROM
+};
+
+// Supported scalar built-in functions resolved by Binder.
+enum class ScalarFuncKind {
+  ABS,
+  LOWER,
+  UPPER,
+  LENGTH
 };
 
 // Bound SQL three-valued boolean connectives.
@@ -232,6 +248,81 @@ struct BoundCastExpr : BoundExpr {
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundCastExpr>(arg ? arg->Clone() : nullptr,
                                            return_type);
+  }
+};
+
+// Single `WHEN cond THEN result` arm inside a searched `BoundCaseExpr`.
+struct BoundCaseWhen {
+  std::unique_ptr<BoundExpr> cond;
+  std::unique_ptr<BoundExpr> result;
+};
+
+// Bound searched `CASE WHEN ... THEN ... [ELSE ...] END` expression.
+// Simple `CASE x WHEN v ...` and `NULLIF(a, b)` are desugared by Binder into
+// searched `BoundCaseExpr` nodes; `else_expr == nullptr` evaluates to `NULL`.
+struct BoundCaseExpr : BoundExpr {
+  std::vector<BoundCaseWhen> whens;
+  std::unique_ptr<BoundExpr> else_expr;
+
+  BoundCaseExpr(LogicalType ret_type, std::vector<BoundCaseWhen> case_whens,
+                std::unique_ptr<BoundExpr> case_else)
+      : BoundExpr(BoundExprKind::CASE, ret_type),
+        whens(std::move(case_whens)),
+        else_expr(std::move(case_else)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    std::vector<BoundCaseWhen> cloned_whens;
+    cloned_whens.reserve(whens.size());
+    for (const auto& w : whens) {
+      cloned_whens.push_back(BoundCaseWhen{
+          w.cond ? w.cond->Clone() : nullptr,
+          w.result ? w.result->Clone() : nullptr,
+      });
+    }
+    return std::make_unique<BoundCaseExpr>(
+        return_type, std::move(cloned_whens),
+        else_expr ? else_expr->Clone() : nullptr);
+  }
+};
+
+// Bound `COALESCE(arg0, arg1, ...)` returning the first non-NULL operand.
+struct BoundCoalesceExpr : BoundExpr {
+  std::vector<std::unique_ptr<BoundExpr>> args;
+
+  BoundCoalesceExpr(LogicalType ret_type,
+                    std::vector<std::unique_ptr<BoundExpr>> operands)
+      : BoundExpr(BoundExprKind::COALESCE, ret_type),
+        args(std::move(operands)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    std::vector<std::unique_ptr<BoundExpr>> cloned;
+    cloned.reserve(args.size());
+    for (const auto& a : args) {
+      cloned.push_back(a ? a->Clone() : nullptr);
+    }
+    return std::make_unique<BoundCoalesceExpr>(return_type, std::move(cloned));
+  }
+};
+
+// Bound scalar built-in function invocation (`ABS`, `LOWER`, `UPPER`, `LENGTH`).
+struct BoundScalarFuncExpr : BoundExpr {
+  ScalarFuncKind func;
+  std::vector<std::unique_ptr<BoundExpr>> args;
+
+  BoundScalarFuncExpr(ScalarFuncKind fn, LogicalType ret_type,
+                      std::vector<std::unique_ptr<BoundExpr>> operands)
+      : BoundExpr(BoundExprKind::SCALAR_FUNC, ret_type),
+        func(fn),
+        args(std::move(operands)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    std::vector<std::unique_ptr<BoundExpr>> cloned;
+    cloned.reserve(args.size());
+    for (const auto& a : args) {
+      cloned.push_back(a ? a->Clone() : nullptr);
+    }
+    return std::make_unique<BoundScalarFuncExpr>(func, return_type,
+                                                 std::move(cloned));
   }
 };
 

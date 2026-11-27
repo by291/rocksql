@@ -80,8 +80,32 @@ const char* BinaryOpSymbol(BinaryOp op) noexcept {
       return ">";
     case BinaryOp::GTE:
       return ">=";
+    case BinaryOp::CONCAT:
+      return "||";
+    case BinaryOp::LIKE:
+      return "LIKE";
+    case BinaryOp::ILIKE:
+      return "ILIKE";
+    case BinaryOp::IS_DISTINCT_FROM:
+      return "IS DISTINCT FROM";
+    case BinaryOp::IS_NOT_DISTINCT_FROM:
+      return "IS NOT DISTINCT FROM";
   }
   return "?";
+}
+
+const char* ScalarFuncName(ScalarFuncKind fn) noexcept {
+  switch (fn) {
+    case ScalarFuncKind::ABS:
+      return "ABS";
+    case ScalarFuncKind::LOWER:
+      return "LOWER";
+    case ScalarFuncKind::UPPER:
+      return "UPPER";
+    case ScalarFuncKind::LENGTH:
+      return "LENGTH";
+  }
+  return "UNKNOWN";
 }
 
 // Formats a bound expression tree into readable SQL-like syntax. When
@@ -164,6 +188,47 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       const auto& c = static_cast<const BoundCastExpr&>(*expr);
       return "CAST(" + FormatBoundExpr(c.arg.get(), input_schema, false) +
              " AS " + c.return_type.Name() + ")";
+    }
+
+    case BoundExprKind::CASE: {
+      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
+      std::string out = "CASE";
+      for (const auto& w : cs.whens) {
+        out += " WHEN " + FormatBoundExpr(w.cond.get(), input_schema, false) +
+               " THEN " + FormatBoundExpr(w.result.get(), input_schema, false);
+      }
+      if (cs.else_expr != nullptr) {
+        out += " ELSE " +
+               FormatBoundExpr(cs.else_expr.get(), input_schema, false);
+      }
+      out += " END";
+      return parenthesize_compound ? ("(" + out + ")") : out;
+    }
+
+    case BoundExprKind::COALESCE: {
+      const auto& co = static_cast<const BoundCoalesceExpr&>(*expr);
+      std::string out = "COALESCE(";
+      for (size_t i = 0; i < co.args.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += FormatBoundExpr(co.args[i].get(), input_schema, false);
+      }
+      out.push_back(')');
+      return out;
+    }
+
+    case BoundExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(*expr);
+      std::string out = std::string(ScalarFuncName(sf.func)) + "(";
+      for (size_t i = 0; i < sf.args.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += FormatBoundExpr(sf.args[i].get(), input_schema, false);
+      }
+      out.push_back(')');
+      return out;
     }
   }
 

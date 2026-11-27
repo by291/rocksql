@@ -4,6 +4,7 @@
 
 #include "binder/binder.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -187,6 +188,16 @@ BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
       return BinaryOp::GT;
     case ast::BinaryOp::GE:
       return BinaryOp::GTE;
+    case ast::BinaryOp::CONCAT:
+      return BinaryOp::CONCAT;
+    case ast::BinaryOp::LIKE:
+      return BinaryOp::LIKE;
+    case ast::BinaryOp::ILIKE:
+      return BinaryOp::ILIKE;
+    case ast::BinaryOp::IS_DISTINCT_FROM:
+      return BinaryOp::IS_DISTINCT_FROM;
+    case ast::BinaryOp::IS_NOT_DISTINCT_FROM:
+      return BinaryOp::IS_NOT_DISTINCT_FROM;
   }
   return BinaryOp::EQ;
 }
@@ -199,12 +210,17 @@ bool IsComparisonOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::LE:
     case ast::BinaryOp::GT:
     case ast::BinaryOp::GE:
+    case ast::BinaryOp::IS_DISTINCT_FROM:
+    case ast::BinaryOp::IS_NOT_DISTINCT_FROM:
       return true;
     case ast::BinaryOp::ADD:
     case ast::BinaryOp::SUB:
     case ast::BinaryOp::MUL:
     case ast::BinaryOp::DIV:
     case ast::BinaryOp::MOD:
+    case ast::BinaryOp::CONCAT:
+    case ast::BinaryOp::LIKE:
+    case ast::BinaryOp::ILIKE:
       return false;
   }
   return false;
@@ -234,8 +250,124 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
       return ">";
     case ast::BinaryOp::GE:
       return ">=";
+    case ast::BinaryOp::CONCAT:
+      return "||";
+    case ast::BinaryOp::LIKE:
+      return "~~";
+    case ast::BinaryOp::ILIKE:
+      return "~~*";
+    case ast::BinaryOp::IS_DISTINCT_FROM:
+      return "IS DISTINCT FROM";
+    case ast::BinaryOp::IS_NOT_DISTINCT_FROM:
+      return "IS NOT DISTINCT FROM";
   }
   return "?";
+}
+
+// Normalizes `INT4`, `INT8`, and `NUMERIC` to explicit `(precision, scale)`
+// modifiers for fixed-point `*` and `/` result type computation.
+std::pair<uint8_t, uint8_t> EffectiveNumericPrecisionScale(
+    LogicalType t) noexcept {
+  if (t.id == TypeId::INT4) {
+    return {10, 0};
+  }
+  if (t.id == TypeId::INT8) {
+    return {19, 0};
+  }
+  if (t.precision == 0 && t.scale == 0) {
+    return {LogicalType::kDefaultNumericPrecision,
+            LogicalType::kDefaultNumericScale};
+  }
+  return {t.precision, t.scale};
+}
+
+// Binds a comparison pair (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT
+// FROM`, simple `CASE x WHEN v`, or `NULLIF(a, b)`), applying PostgreSQL
+// `unknown` string-literal coercion and `CommonSuperType` promotion.
+Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
+    BinaryOp bound_op, std::string_view op_symbol,
+    std::unique_ptr<BoundExpr> lhs, std::unique_ptr<BoundExpr> rhs,
+    const ast::Expr* ast_lhs, const ast::Expr* ast_rhs) {
+  const LogicalType lhs_type = lhs->return_type;
+  const LogicalType rhs_type = rhs->return_type;
+
+  if (lhs_type.id != TypeId::TEXT && lhs_type.id != TypeId::SQL_NULL &&
+      ast_rhs != nullptr && IsStringLiteral(*ast_rhs)) {
+    rhs = EnsureCast(std::move(rhs), lhs_type);
+  } else if (rhs_type.id != TypeId::TEXT && rhs_type.id != TypeId::SQL_NULL &&
+             ast_lhs != nullptr && IsStringLiteral(*ast_lhs)) {
+    lhs = EnsureCast(std::move(lhs), rhs_type);
+  }
+
+  const LogicalType common =
+      CommonSuperType(lhs->return_type, rhs->return_type);
+  if (common.id == TypeId::INVALID) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "operator does not exist: " + lhs->return_type.Name() + " " +
+            std::string(op_symbol) + " " + rhs->return_type.Name());
+  }
+
+  if (common.id != TypeId::SQL_NULL) {
+    lhs = EnsureCast(std::move(lhs), common);
+    rhs = EnsureCast(std::move(rhs), common);
+  }
+
+  return std::make_unique<BoundBinaryExpr>(
+      bound_op, LogicalType{TypeId::BOOLEAN}, std::move(lhs), std::move(rhs));
+}
+
+// Resolves the unified result `LogicalType` across a list of sibling branches
+// (`CASE` `THEN`/`ELSE` arms or `COALESCE` arguments) and inserts implicit
+// `BoundCastExpr`s to that common type:
+//   - Bare string literals (`'foo'`) behave like PostgreSQL `unknown` constants
+//     and adopt any concrete non-NULL, non-literal sibling type (`DATE`,
+//     `NUMERIC`, etc.).
+//   - If all branches are `SQL_NULL` or bare string literals, string literals
+//     resolve the group to `TEXT`; pure all-NULL stays `SQL_NULL`.
+Result<LogicalType> ResolveCommonBranchType(
+    std::vector<std::unique_ptr<BoundExpr>>* bound_exprs,
+    const std::vector<const ast::Expr*>& ast_exprs,
+    std::string_view construct_name) {
+  LogicalType common{TypeId::SQL_NULL};
+  bool saw_string_literal = false;
+
+  for (size_t i = 0; i < bound_exprs->size(); ++i) {
+    const LogicalType t = (*bound_exprs)[i]->return_type;
+    if (t.id == TypeId::SQL_NULL) {
+      continue;
+    }
+    if (i < ast_exprs.size() && ast_exprs[i] != nullptr &&
+        IsStringLiteral(*ast_exprs[i])) {
+      saw_string_literal = true;
+      continue;
+    }
+
+    if (common.id == TypeId::SQL_NULL) {
+      common = t;
+    } else {
+      const LogicalType merged = CommonSuperType(common, t);
+      if (merged.id == TypeId::INVALID) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            std::string(construct_name) + " types " + common.Name() +
+                " and " + t.Name() + " cannot be matched");
+      }
+      common = merged;
+    }
+  }
+
+  if (common.id == TypeId::SQL_NULL && saw_string_literal) {
+    common = LogicalType{TypeId::TEXT};
+  }
+
+  if (common.id != TypeId::SQL_NULL) {
+    for (auto& expr : *bound_exprs) {
+      expr = EnsureCast(std::move(expr), common);
+    }
+  }
+
+  return common;
 }
 
 // Infers PostgreSQL's default output column name when no explicit `AS alias`
@@ -251,6 +383,15 @@ std::string InferOutputColumnName(const ast::TargetEntry& target) {
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::COLUMN_REF) {
     return static_cast<const ast::ColumnRefExpr*>(cur)->column_name;
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::CASE) {
+    return "case";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::COALESCE) {
+    return "coalesce";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::FUNC_CALL) {
+    return static_cast<const ast::FuncCallExpr*>(cur)->func_name;
   }
   return "?column?";
 }
@@ -333,40 +474,108 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
       const LogicalType rhs_type = rhs->return_type;
 
       if (IsComparisonOp(bin.op)) {
-        // PostgreSQL `unknown` literal coercion: in a comparison between a
-        // typed non-TEXT operand and a bare string literal ('42', 'true'),
-        // coerce the string literal to the typed peer's type via BoundCastExpr.
-        if (lhs_type.id != TypeId::TEXT && lhs_type.id != TypeId::SQL_NULL &&
-            IsStringLiteral(*bin.right)) {
-          rhs = EnsureCast(std::move(rhs), lhs_type);
-        } else if (rhs_type.id != TypeId::TEXT &&
-                   rhs_type.id != TypeId::SQL_NULL &&
-                   IsStringLiteral(*bin.left)) {
-          lhs = EnsureCast(std::move(lhs), rhs_type);
-        }
+        return BindComparisonPair(
+            TranslateBinaryOp(bin.op), BinaryOpSymbol(bin.op), std::move(lhs),
+            std::move(rhs), bin.left.get(), bin.right.get());
+      }
 
-        const LogicalType common =
-            CommonSuperType(lhs->return_type, rhs->return_type);
-        if (common.id == TypeId::INVALID) {
+      if (bin.op == ast::BinaryOp::CONCAT) {
+        const bool lhs_ok =
+            lhs_type.id == TypeId::TEXT || lhs_type.id == TypeId::SQL_NULL;
+        const bool rhs_ok =
+            rhs_type.id == TypeId::TEXT || rhs_type.id == TypeId::SQL_NULL;
+        if (!lhs_ok || !rhs_ok) {
           return Status::Error(
               SqlState::UNDEFINED_FUNCTION,
-              "operator does not exist: " + lhs->return_type.Name() + " " +
-                  BinaryOpSymbol(bin.op) + " " + rhs->return_type.Name());
+              "operator does not exist: " + lhs_type.Name() + " || " +
+                  rhs_type.Name());
         }
+        const LogicalType text_type{TypeId::TEXT};
+        lhs = EnsureCast(std::move(lhs), text_type);
+        rhs = EnsureCast(std::move(rhs), text_type);
+        return std::make_unique<BoundBinaryExpr>(
+            BinaryOp::CONCAT, text_type, std::move(lhs), std::move(rhs));
+      }
 
-        if (common.id != TypeId::SQL_NULL) {
-          lhs = EnsureCast(std::move(lhs), common);
-          rhs = EnsureCast(std::move(rhs), common);
+      if (bin.op == ast::BinaryOp::LIKE || bin.op == ast::BinaryOp::ILIKE) {
+        const bool lhs_ok =
+            lhs_type.id == TypeId::TEXT || lhs_type.id == TypeId::SQL_NULL;
+        const bool rhs_ok =
+            rhs_type.id == TypeId::TEXT || rhs_type.id == TypeId::SQL_NULL;
+        if (!lhs_ok || !rhs_ok) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "operator does not exist: " + lhs_type.Name() + " " +
+                  BinaryOpSymbol(bin.op) + " " + rhs_type.Name());
         }
-
+        const LogicalType text_type{TypeId::TEXT};
+        lhs = EnsureCast(std::move(lhs), text_type);
+        rhs = EnsureCast(std::move(rhs), text_type);
         return std::make_unique<BoundBinaryExpr>(
             TranslateBinaryOp(bin.op), LogicalType{TypeId::BOOLEAN},
             std::move(lhs), std::move(rhs));
       }
 
+      // Temporal DATE arithmetic:
+      //   DATE + INT4 -> DATE, INT4 + DATE -> DATE,
+      //   DATE - INT4 -> DATE, DATE - DATE -> INT4.
+      if (lhs_type.id == TypeId::DATE || rhs_type.id == TypeId::DATE) {
+        if (bin.op == ast::BinaryOp::SUB) {
+          if (lhs_type.id == TypeId::DATE && IsStringLiteral(*bin.right)) {
+            rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::DATE});
+          } else if (rhs_type.id == TypeId::DATE &&
+                     IsStringLiteral(*bin.left)) {
+            lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::DATE});
+          }
+        }
+
+        const LogicalType l_cur = lhs->return_type;
+        const LogicalType r_cur = rhs->return_type;
+        if (bin.op == ast::BinaryOp::ADD) {
+          if (l_cur.id == TypeId::DATE &&
+              (r_cur.id == TypeId::INT4 || r_cur.id == TypeId::SQL_NULL)) {
+            rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
+            return std::make_unique<BoundBinaryExpr>(
+                BinaryOp::ADD, LogicalType{TypeId::DATE}, std::move(lhs),
+                std::move(rhs));
+          }
+          if ((l_cur.id == TypeId::INT4 || l_cur.id == TypeId::SQL_NULL) &&
+              r_cur.id == TypeId::DATE) {
+            lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::INT4});
+            return std::make_unique<BoundBinaryExpr>(
+                BinaryOp::ADD, LogicalType{TypeId::DATE}, std::move(lhs),
+                std::move(rhs));
+          }
+        } else if (bin.op == ast::BinaryOp::SUB) {
+          if (l_cur.id == TypeId::DATE && r_cur.id == TypeId::INT4) {
+            return std::make_unique<BoundBinaryExpr>(
+                BinaryOp::SUB, LogicalType{TypeId::DATE}, std::move(lhs),
+                std::move(rhs));
+          }
+          if ((l_cur.id == TypeId::DATE || l_cur.id == TypeId::SQL_NULL) &&
+              r_cur.id == TypeId::DATE) {
+            lhs = EnsureCast(std::move(lhs), LogicalType{TypeId::DATE});
+            return std::make_unique<BoundBinaryExpr>(
+                BinaryOp::SUB, LogicalType{TypeId::INT4}, std::move(lhs),
+                std::move(rhs));
+          }
+          if (l_cur.id == TypeId::DATE && r_cur.id == TypeId::SQL_NULL) {
+            rhs = EnsureCast(std::move(rhs), LogicalType{TypeId::INT4});
+            return std::make_unique<BoundBinaryExpr>(
+                BinaryOp::SUB, LogicalType{TypeId::DATE}, std::move(lhs),
+                std::move(rhs));
+          }
+        }
+
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + l_cur.Name() + " " +
+                BinaryOpSymbol(bin.op) + " " + r_cur.Name());
+      }
+
       // Arithmetic binary operators (`+`, `-`, `*`, `/`, `%`):
       // Both operands must be numeric or untyped NULL (`SQL_NULL`), promoted
-      // along the widening numeric lattice `INT4 -> INT8 -> FLOAT8`.
+      // along the widening lattice `INT4 -> INT8 -> NUMERIC -> FLOAT8`.
       const bool lhs_ok =
           lhs_type.IsNumeric() || lhs_type.id == TypeId::SQL_NULL;
       const bool rhs_ok =
@@ -392,6 +601,74 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
         return Status::Error(
             SqlState::UNDEFINED_FUNCTION,
             "operator does not exist: FLOAT8 % FLOAT8");
+      }
+
+      // Exact fixed-point NUMERIC `*` and `/` rules:
+      //   - Promote non-NUMERIC operands (INT4 -> NUMERIC(10,0),
+      //     INT8 -> NUMERIC(19,0), SQL_NULL -> peer NUMERIC) without
+      //     discarding input scales before multiplication/division.
+      //   - `*`: NUMERIC(min(38, p1 + p2), min(38, s1 + s2))
+      //   - `/`: out_s = max(6, max(s1, s2)),
+      //          out_p = min(38, (p1 - s1) + s2 + out_s)
+      if (common.id == TypeId::NUMERIC &&
+          (bin.op == ast::BinaryOp::MUL || bin.op == ast::BinaryOp::DIV)) {
+        auto to_numeric_operand = [](std::unique_ptr<BoundExpr> operand,
+                                     LogicalType fallback) {
+          const LogicalType t = operand->return_type;
+          if (t.id == TypeId::NUMERIC) {
+            if (t.precision == 0 && t.scale == 0) {
+              return EnsureCast(std::move(operand), LogicalType::Numeric());
+            }
+            return operand;
+          }
+          if (t.id == TypeId::INT4) {
+            return EnsureCast(std::move(operand), LogicalType::Numeric(10, 0));
+          }
+          if (t.id == TypeId::INT8) {
+            return EnsureCast(std::move(operand), LogicalType::Numeric(19, 0));
+          }
+          return EnsureCast(std::move(operand), fallback);
+        };
+
+        const LogicalType peer_num =
+            (lhs_type.id == TypeId::NUMERIC)
+                ? ((lhs_type.precision == 0) ? LogicalType::Numeric() : lhs_type)
+                : ((rhs_type.id == TypeId::NUMERIC)
+                       ? ((rhs_type.precision == 0) ? LogicalType::Numeric()
+                                                    : rhs_type)
+                       : LogicalType::Numeric());
+
+        lhs = to_numeric_operand(std::move(lhs), peer_num);
+        rhs = to_numeric_operand(std::move(rhs), peer_num);
+
+        const auto [p1, s1] =
+            EffectiveNumericPrecisionScale(lhs->return_type);
+        const auto [p2, s2] =
+            EffectiveNumericPrecisionScale(rhs->return_type);
+
+        LogicalType out_type;
+        if (bin.op == ast::BinaryOp::MUL) {
+          const uint8_t out_p = static_cast<uint8_t>(std::min<int>(
+              LogicalType::kMaxNumericPrecision,
+              static_cast<int>(p1) + static_cast<int>(p2)));
+          const uint8_t out_s = static_cast<uint8_t>(std::min<int>(
+              LogicalType::kMaxNumericPrecision,
+              static_cast<int>(s1) + static_cast<int>(s2)));
+          out_type = LogicalType::Numeric(out_p, out_s);
+        } else {
+          const uint8_t out_s =
+              std::max<uint8_t>(LogicalType::kDefaultNumericScale,
+                                std::max(s1, s2));
+          const int int_digits = static_cast<int>(p1 - s1) + static_cast<int>(s2);
+          const uint8_t out_p = static_cast<uint8_t>(std::min<int>(
+              LogicalType::kMaxNumericPrecision,
+              int_digits + static_cast<int>(out_s)));
+          out_type = LogicalType::Numeric(out_p, out_s);
+        }
+
+        return std::make_unique<BoundBinaryExpr>(
+            TranslateBinaryOp(bin.op), out_type, std::move(lhs),
+            std::move(rhs));
       }
 
       if (common.id != TypeId::SQL_NULL) {
@@ -474,6 +751,250 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
       return Status::Error(
           SqlState::SYNTAX_ERROR,
           "'*' is only valid in a top-level SELECT target list");
+
+    case ast::ExprKind::CASE: {
+      const auto& cs = static_cast<const ast::CaseExpr&>(expr);
+
+      std::unique_ptr<BoundExpr> simple_arg;
+      if (cs.arg != nullptr) {
+        auto arg_res = BindExpr(*cs.arg, ctx);
+        if (!arg_res.ok()) {
+          return arg_res.status();
+        }
+        simple_arg = std::move(arg_res.value());
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> conds;
+      std::vector<std::unique_ptr<BoundExpr>> branches;
+      std::vector<const ast::Expr*> branch_asts;
+      conds.reserve(cs.whens.size());
+      branches.reserve(cs.whens.size() + (cs.else_expr ? 1u : 0u));
+      branch_asts.reserve(cs.whens.size() + (cs.else_expr ? 1u : 0u));
+
+      for (const ast::CaseWhen& w : cs.whens) {
+        if (simple_arg != nullptr) {
+          // Desugar simple `CASE x WHEN v_i THEN ...` into searched
+          // `CASE WHEN x = v_i THEN ...`, applying standard PG `=` promotion.
+          auto val_res = BindExpr(*w.cond, ctx);
+          if (!val_res.ok()) {
+            return val_res.status();
+          }
+          auto cmp_res = BindComparisonPair(
+              BinaryOp::EQ, "=", simple_arg->Clone(), std::move(val_res.value()),
+              cs.arg.get(), w.cond.get());
+          if (!cmp_res.ok()) {
+            return cmp_res.status();
+          }
+          conds.push_back(std::move(cmp_res.value()));
+        } else {
+          auto cond_res = BindExpr(*w.cond, ctx);
+          if (!cond_res.ok()) {
+            return cond_res.status();
+          }
+          std::unique_ptr<BoundExpr> cond = std::move(cond_res.value());
+          if (cond->return_type.id != TypeId::BOOLEAN &&
+              cond->return_type.id != TypeId::SQL_NULL) {
+            return Status::Error(
+                SqlState::UNDEFINED_FUNCTION,
+                "argument of CASE/WHEN must be type BOOLEAN, not type " +
+                    cond->return_type.Name());
+          }
+          if (cond->return_type.id == TypeId::SQL_NULL) {
+            cond = EnsureCast(std::move(cond), LogicalType{TypeId::BOOLEAN});
+          }
+          conds.push_back(std::move(cond));
+        }
+
+        auto res_bound = BindExpr(*w.result, ctx);
+        if (!res_bound.ok()) {
+          return res_bound.status();
+        }
+        branches.push_back(std::move(res_bound.value()));
+        branch_asts.push_back(w.result.get());
+      }
+
+      if (cs.else_expr != nullptr) {
+        auto else_bound = BindExpr(*cs.else_expr, ctx);
+        if (!else_bound.ok()) {
+          return else_bound.status();
+        }
+        branches.push_back(std::move(else_bound.value()));
+        branch_asts.push_back(cs.else_expr.get());
+      }
+
+      auto common_res =
+          ResolveCommonBranchType(&branches, branch_asts, "CASE");
+      if (!common_res.ok()) {
+        return common_res.status();
+      }
+      const LogicalType common = common_res.value();
+
+      std::vector<BoundCaseWhen> bound_whens;
+      bound_whens.reserve(cs.whens.size());
+      for (size_t i = 0; i < cs.whens.size(); ++i) {
+        bound_whens.push_back(BoundCaseWhen{
+            std::move(conds[i]),
+            std::move(branches[i]),
+        });
+      }
+
+      std::unique_ptr<BoundExpr> bound_else;
+      if (cs.else_expr != nullptr) {
+        bound_else = std::move(branches.back());
+      }
+
+      return std::make_unique<BoundCaseExpr>(common, std::move(bound_whens),
+                                             std::move(bound_else));
+    }
+
+    case ast::ExprKind::COALESCE: {
+      const auto& co = static_cast<const ast::CoalesceExpr&>(expr);
+      if (co.args.empty()) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "COALESCE requires at least one argument");
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> bound_args;
+      std::vector<const ast::Expr*> arg_asts;
+      bound_args.reserve(co.args.size());
+      arg_asts.reserve(co.args.size());
+
+      for (const auto& ast_arg : co.args) {
+        auto arg_res = BindExpr(*ast_arg, ctx);
+        if (!arg_res.ok()) {
+          return arg_res.status();
+        }
+        bound_args.push_back(std::move(arg_res.value()));
+        arg_asts.push_back(ast_arg.get());
+      }
+
+      auto common_res =
+          ResolveCommonBranchType(&bound_args, arg_asts, "COALESCE");
+      if (!common_res.ok()) {
+        return common_res.status();
+      }
+
+      return std::make_unique<BoundCoalesceExpr>(common_res.value(),
+                                                 std::move(bound_args));
+    }
+
+    case ast::ExprKind::FUNC_CALL: {
+      const auto& fc = static_cast<const ast::FuncCallExpr&>(expr);
+
+      if (fc.func_name == "nullif") {
+        if (fc.args.size() != 2) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function nullif requires exactly 2 arguments");
+        }
+
+        auto a_res = BindExpr(*fc.args[0], ctx);
+        if (!a_res.ok()) {
+          return a_res.status();
+        }
+        auto b_res = BindExpr(*fc.args[1], ctx);
+        if (!b_res.ok()) {
+          return b_res.status();
+        }
+
+        std::unique_ptr<BoundExpr> a_expr = std::move(a_res.value());
+        std::unique_ptr<BoundExpr> b_expr = std::move(b_res.value());
+
+        // Resolve NULLIF(a, b) result type: normally `a`'s type, except when
+        // `a` is untyped NULL or a bare string literal paired with a concrete
+        // non-TEXT peer `b`.
+        LogicalType result_type = a_expr->return_type;
+        if (result_type.id == TypeId::SQL_NULL &&
+            b_expr->return_type.id != TypeId::SQL_NULL) {
+          result_type = b_expr->return_type;
+        } else if (b_expr->return_type.id != TypeId::TEXT &&
+                   b_expr->return_type.id != TypeId::SQL_NULL &&
+                   IsStringLiteral(*fc.args[0])) {
+          result_type = b_expr->return_type;
+          a_expr = EnsureCast(std::move(a_expr), result_type);
+        }
+
+        auto cmp_res = BindComparisonPair(
+            BinaryOp::EQ, "=", a_expr->Clone(), std::move(b_expr),
+            fc.args[0].get(), fc.args[1].get());
+        if (!cmp_res.ok()) {
+          return cmp_res.status();
+        }
+
+        a_expr = EnsureCast(std::move(a_expr), result_type);
+
+        // Desugar NULLIF(a, b) cleanly to `CASE WHEN a = b THEN NULL ELSE a END`.
+        std::vector<BoundCaseWhen> whens;
+        whens.push_back(BoundCaseWhen{
+            std::move(cmp_res.value()),
+            std::make_unique<BoundConstantExpr>(Value::Null(result_type)),
+        });
+        return std::make_unique<BoundCaseExpr>(
+            result_type, std::move(whens), std::move(a_expr));
+      }
+
+      if (fc.args.size() != 1) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "function " + fc.func_name + " expects 1 argument, got " +
+                std::to_string(fc.args.size()));
+      }
+
+      auto arg_res = BindExpr(*fc.args[0], ctx);
+      if (!arg_res.ok()) {
+        return arg_res.status();
+      }
+      std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+      const LogicalType arg_type = arg->return_type;
+
+      if (fc.func_name == "abs") {
+        if (!arg_type.IsNumeric() && arg_type.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function abs(" + arg_type.Name() + ") does not exist");
+        }
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(arg));
+        return std::make_unique<BoundScalarFuncExpr>(
+            ScalarFuncKind::ABS, arg_type, std::move(args));
+      }
+
+      if (fc.func_name == "lower" || fc.func_name == "upper") {
+        if (arg_type.id != TypeId::TEXT && arg_type.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + "(" + arg_type.Name() +
+                  ") does not exist");
+        }
+        arg = EnsureCast(std::move(arg), LogicalType{TypeId::TEXT});
+        const ScalarFuncKind kind = (fc.func_name == "lower")
+                                        ? ScalarFuncKind::LOWER
+                                        : ScalarFuncKind::UPPER;
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(arg));
+        return std::make_unique<BoundScalarFuncExpr>(
+            kind, LogicalType{TypeId::TEXT}, std::move(args));
+      }
+
+      if (fc.func_name == "length" || fc.func_name == "char_length" ||
+          fc.func_name == "character_length") {
+        if (arg_type.id != TypeId::TEXT && arg_type.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "function " + fc.func_name + "(" + arg_type.Name() +
+                  ") does not exist");
+        }
+        arg = EnsureCast(std::move(arg), LogicalType{TypeId::TEXT});
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.push_back(std::move(arg));
+        return std::make_unique<BoundScalarFuncExpr>(
+            ScalarFuncKind::LENGTH, LogicalType{TypeId::INT4}, std::move(args));
+      }
+
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "function " + fc.func_name + "() does not exist");
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

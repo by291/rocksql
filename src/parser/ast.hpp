@@ -33,6 +33,14 @@
 //   - Boolean logic (`AND`, `OR`, `NOT`), null predicates (`IS [NOT] NULL`)
 //   - Explicit casts (`expr::type`, `CAST(expr AS type)`)
 //   - Desugared `BETWEEN` / `NOT BETWEEN` and `IN` / `NOT IN` predicates
+// M3 Expression Coverage:
+//   - `NUMERIC`/`DECIMAL[(p[,s])]`, `DATE`, `TIMESTAMP` type names
+//   - `LIKE` / `NOT LIKE` / `ILIKE` / `NOT ILIKE`
+//   - `IS DISTINCT FROM` / `IS NOT DISTINCT FROM`
+//   - `||` string concatenation (`CONCAT`)
+//   - `CASE [arg] WHEN cond THEN res ... [ELSE default] END`
+//   - `COALESCE(a, b, ...)`, `NULLIF(a, b)`
+//   - Scalar built-ins (`ABS`, `LOWER`, `UPPER`, `LENGTH`/`CHAR_LENGTH`)
 // =============================================================================
 
 #include <memory>
@@ -56,7 +64,10 @@ enum class ExprKind {
   BOOL_OP,
   NULL_TEST,
   TYPE_CAST,
-  STAR
+  STAR,
+  CASE,
+  COALESCE,
+  FUNC_CALL
 };
 
 // Unary arithmetic operators supported in M1.
@@ -65,7 +76,7 @@ enum class UnaryOp {
   MINUS
 };
 
-// Binary arithmetic and comparison operators supported in M1.
+// Binary arithmetic, string, pattern, and comparison operators.
 // PostgreSQL `!=` is normalized to `NEQ` alongside `<>`.
 enum class BinaryOp {
   ADD,
@@ -78,7 +89,12 @@ enum class BinaryOp {
   LT,
   LE,
   GT,
-  GE
+  GE,
+  CONCAT,
+  LIKE,
+  ILIKE,
+  IS_DISTINCT_FROM,
+  IS_NOT_DISTINCT_FROM
 };
 
 // SQL three-valued boolean connectives.
@@ -193,6 +209,48 @@ struct StarExpr : Expr {
       : Expr(ExprKind::STAR),
         schema_name(std::move(sch)),
         table_name(std::move(tbl)) {}
+};
+
+// Single `WHEN cond THEN result` arm inside an unbound `CaseExpr`.
+struct CaseWhen {
+  std::unique_ptr<Expr> cond;
+  std::unique_ptr<Expr> result;
+};
+
+// SQL `CASE [arg] WHEN cond THEN result ... [ELSE default] END`.
+// When `arg != nullptr`, represents simple `CASE arg WHEN v THEN ...`;
+// otherwise represents searched `CASE WHEN cond THEN ...`.
+struct CaseExpr : Expr {
+  std::unique_ptr<Expr> arg;
+  std::vector<CaseWhen> whens;
+  std::unique_ptr<Expr> else_expr;
+
+  CaseExpr(std::unique_ptr<Expr> case_arg, std::vector<CaseWhen> case_whens,
+           std::unique_ptr<Expr> case_else)
+      : Expr(ExprKind::CASE),
+        arg(std::move(case_arg)),
+        whens(std::move(case_whens)),
+        else_expr(std::move(case_else)) {}
+};
+
+// SQL `COALESCE(arg0, arg1, ...)` returning the first non-NULL expression.
+struct CoalesceExpr : Expr {
+  std::vector<std::unique_ptr<Expr>> args;
+
+  explicit CoalesceExpr(std::vector<std::unique_ptr<Expr>> operands)
+      : Expr(ExprKind::COALESCE), args(std::move(operands)) {}
+};
+
+// Unbound scalar function call (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `NULLIF`).
+// `func_name` is ASCII-lowercased and stripped of `pg_catalog.` schema prefix.
+struct FuncCallExpr : Expr {
+  std::string func_name;
+  std::vector<std::unique_ptr<Expr>> args;
+
+  FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments)
+      : Expr(ExprKind::FUNC_CALL),
+        func_name(std::move(name)),
+        args(std::move(arguments)) {}
 };
 
 // Discriminator for top-level SQL statement AST nodes.
