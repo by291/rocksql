@@ -597,14 +597,21 @@ Status EvalNumericBinaryScalar(BinaryOp op, LogicalType lhs_type,
         return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                              "numeric field overflow");
       }
+      // Enforce precision BEFORE rounding (`q < 10^p <= 10^38 < 2^127`) so
+      // `q == 2^128 - 1` can never wrap `UInt128` to 0 on `+ 1`, then re-check
+      // after rounding to catch `10^p - 1` rounding up to `10^p`.
+      if (q >= kPow10[out_type.precision]) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "numeric field overflow");
+      }
       // Round half away from zero (`2 * rem >= 10^excess`; note divisor <= 10^38
       // < 2^127 so `2 * rem < 2^128` never overflows).
       if (UInt128{2} * rem >= divisor) {
         q += UInt128{1};
-      }
-      if (q >= kPow10[out_type.precision]) {
-        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                             "numeric field overflow");
+        if (q >= kPow10[out_type.precision]) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "numeric field overflow");
+        }
       }
       mag_out = q;
     }
@@ -670,12 +677,18 @@ Status EvalNumericBinaryScalar(BinaryOp op, LogicalType lhs_type,
       rem = r_lo;
     }
 
-    if (UInt128{2} * rem >= mag_r) {
-      q += UInt128{1};
-    }
+    // Loop invariant guarantees `q < limit <= 10^38 < 2^127` and `rem < mag_r
+    // < 10^38 < 2^127`, so neither `2 * rem` nor `q + 1` can wrap `UInt128`.
     if (q >= limit) {
       return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                            "numeric field overflow");
+    }
+    if (UInt128{2} * rem >= mag_r) {
+      q += UInt128{1};
+      if (q >= limit) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "numeric field overflow");
+      }
     }
 
     *out_num = JoinSignedNumeric(neg_out, q);

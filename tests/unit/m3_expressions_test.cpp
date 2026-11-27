@@ -266,6 +266,21 @@ TEST(M3ExpressionsTest, NumericArithmeticPrecisionOverflowAndDateOps) {
   EXPECT_FALSE(mul_ov.ok());
   EXPECT_EQ(mul_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
+  // Regression: q == 2^128 - 1 in 256-bit -> 128-bit multiplication rounding
+  // must fail with 22003 rather than wrapping UInt128 to 0, and rounding
+  // 10^p - 1 -> 10^p must also fail with 22003.
+  auto mul_wrap_ov = s->Execute(
+      "SELECT '3.6'::NUMERIC(38,1) * "
+      "       '0.94522879700260684295381835397713392071'::NUMERIC(38,38)");
+  EXPECT_FALSE(mul_wrap_ov.ok());
+  EXPECT_EQ(mul_wrap_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+  auto mul_round_ov = s->Execute(
+      "SELECT '0.99999999999999999999'::NUMERIC(20,20) * "
+      "       '1.00000000000000000001'::NUMERIC(21,20)");
+  EXPECT_FALSE(mul_round_ov.ok());
+  EXPECT_EQ(mul_round_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
   // DATE +/- INT4, INT4 + DATE, DATE - DATE, and DATE/TIMESTAMP comparisons
   auto r_date = s->Execute(
       "SELECT id, (d + 1)::TEXT, (2 + d)::TEXT, (d - 1)::TEXT, "
