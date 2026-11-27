@@ -505,8 +505,9 @@ TEST(M3ParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections
         << sql << " -> " << p.status().message();
   }
 
-  // Ruling M3-2 placeholder guard: Planner rejects M3 relational constructs
-  // with 0A000 until Tasks 4-5 implement them (without breaking M1/M2 queries).
+  // Ruling M3-2 placeholder guard: Planner lowers M3 SELECT operators (Task 5)
+  // while ANALYZE continues to reject CreateLogicalPlan with 0A000 (executed
+  // directly by Session).
   {
     auto p = Parser::Parse(
         "SELECT id FROM ledger ORDER BY id;"
@@ -514,8 +515,8 @@ TEST(M3ParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections
                  .value();
     auto b0 = Binder::Bind(*p[0], *env.catalog).value();
     auto l0 = Planner::CreateLogicalPlan(*b0);
-    EXPECT_FALSE(l0.ok());
-    EXPECT_EQ(l0.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    EXPECT_TRUE(l0.ok()) << l0.status().message();
+    EXPECT_EQ(l0.value()->kind, LogicalPlanKind::SORT);
 
     auto b1 = Binder::Bind(*p[1], *env.catalog).value();
     auto l1 = Planner::CreateLogicalPlan(*b1);

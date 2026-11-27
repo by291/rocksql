@@ -1,0 +1,97 @@
+#pragma once
+
+// =============================================================================
+// optimizer/cost_model.hpp — Selectivity, Cardinality & Operator Cost Model
+// =============================================================================
+//
+// Provides lightweight stats-backed cardinality and cost estimation using
+// persisted `TableStats` / `ColumnStats` from `Catalog`:
+//   - Predicate selectivity: `1 / max(1, ndv)` for equality, linear `[min, max]`
+//     interpolation for numeric/temporal ranges (including merged same-column
+//     intervals), `null_frac` for `IS [NOT] NULL`, and safe fallbacks (`0.1` /
+//     `0.3`) when column statistics or min/max bounds are unavailable.
+//   - Access-path costing: compares `SeqScan` (`N * 1.0`) vs `IndexScan`
+//     (`est_rows * (no_extra_lookup ? 1.2 : 4.0) + 2.0`).
+//   - Join cardinality & cost: equi-join `R_L * R_R / max(ndv_L, ndv_R)` and
+//     HashJoin vs NestedLoopJoin cost formulas.
+// =============================================================================
+
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "catalog/catalog.hpp"
+#include "planner/logical_plan.hpp"
+#include "planner/physical_plan.hpp"
+
+namespace rocksql {
+
+// Estimated output cardinality and cumulative subtree cost for an operator.
+struct CostEstimate {
+  double rows = 1.0;
+  double cost = 1.0;
+};
+
+// Describes one column slot in an operator's input schema back to its optional
+// base table statistics so predicates/joins over `BoundColumnRefExpr(col_idx)`
+// can look up `TableStats` and `ColumnStats` cleanly through filters and joins.
+struct ColumnStatSource {
+  std::optional<TableStats> table_stats;
+  std::optional<ColumnStats> col_stats;
+};
+
+class CostModel {
+ public:
+  static constexpr double kDefaultTableRows = 1000.0;
+  static constexpr double kDefaultEqSelectivity = 0.1;
+  static constexpr double kDefaultRangeSelectivity = 0.3;
+  static constexpr double kDefaultNullTestSelectivity = 0.05;
+  static constexpr double kDefaultOtherSelectivity = 0.5;
+
+  // Estimates selectivity in `[0.0, 1.0]` for `predicate` evaluated against
+  // input columns described by `col_sources`.
+  [[nodiscard]] static double EstimateSelectivity(
+      const BoundExpr* predicate,
+      const std::vector<ColumnStatSource>& col_sources);
+
+  // Estimates selectivity for a list of AND-conjuncts, tightening any
+  // lower/upper bounds targeting the same column into a single `[low, high]`
+  // range fraction so `col >= 20 AND col < 30` yields `(30 - 20) / (max - min)`
+  // instead of independent multiplication.
+  [[nodiscard]] static double EstimateAndConjunctsSelectivity(
+      const std::vector<const BoundExpr*>& conjuncts,
+      const std::vector<ColumnStatSource>& col_sources);
+
+  // Computes the output row count and cost of a sequential scan vs an index
+  // scan over `table` using `catalog` stats (if present).
+  [[nodiscard]] static double EstimateSeqScanRows(const TableCatalogEntry& table,
+                                                  const Catalog* catalog);
+  [[nodiscard]] static double EstimateSeqScanCost(double table_rows) noexcept;
+  [[nodiscard]] static double EstimateIndexScanCost(double est_rows,
+                                                    bool no_extra_lookup) noexcept;
+
+  // Resolves column stat sources for any `LogicalPlanNode` schema by walking
+  // down through filters, projections, aggregates, and joins.
+  [[nodiscard]] static std::vector<ColumnStatSource> ResolveLogicalColumnSources(
+      const LogicalPlanNode& node, const Catalog* catalog);
+
+  // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
+  // and `PhysicalPlanNode` annotation).
+  [[nodiscard]] static CostEstimate EstimateLogicalPlan(
+      const LogicalPlanNode& node, const Catalog* catalog);
+
+  // Estimates join output cardinality and step cost given already-estimated
+  // left/right inputs and column stat sources for `left || right`.
+  [[nodiscard]] static CostEstimate EstimateJoinStep(
+      JoinType join_type, const CostEstimate& left_est,
+      const CostEstimate& right_est, const BoundExpr* condition,
+      const std::vector<ColumnStatSource>& combined_sources,
+      bool is_hash_join);
+
+  // Estimates physical node `(rows, cost)` given already-costed `node.children`.
+  [[nodiscard]] static CostEstimate EstimatePhysicalNode(
+      const PhysicalPlanNode& node, const Catalog* catalog);
+};
+
+}  // namespace rocksql

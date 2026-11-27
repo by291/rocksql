@@ -26,6 +26,9 @@ add_library(rocksql_core STATIC
   src/binder/binder.cpp
   src/planner/planner.cpp
   src/planner/explain.cpp
+  src/optimizer/rbo.cpp
+  src/optimizer/cost_model.cpp
+  src/optimizer/join_order.cpp
   src/execution/vector.cpp
   src/execution/data_chunk.cpp
   src/execution/expression_executor.cpp
@@ -135,6 +138,11 @@ if(BUILD_TESTING)
   target_link_libraries(m2_planner_explain_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m2_planner_explain_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m2_planner_explain_test COMMAND m2_planner_explain_test)
+
+  add_executable(m3_optimizer_test tests/unit/m3_optimizer_test.cpp)
+  target_link_libraries(m3_optimizer_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m3_optimizer_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m3_optimizer_test COMMAND m3_optimizer_test)
 
   add_executable(vector_exec_test tests/unit/vector_exec_test.cpp)
   target_link_libraries(vector_exec_test PRIVATE rocksql_core GTest::gtest_main)

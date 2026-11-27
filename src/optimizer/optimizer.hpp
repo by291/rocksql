@@ -1,0 +1,110 @@
+#pragma once
+
+// =============================================================================
+// optimizer/optimizer.hpp — RBO Passes, Join Reordering & Shared Expr Helpers
+// =============================================================================
+//
+// Declares the 5-pass logical optimizer pipeline (`Optimizer::Optimize`) plus
+// shared `BoundExpr` inspection/rewriting utilities shared between
+// `rbo.cpp`, `join_order.cpp`, `cost_model.cpp`, and `planner.cpp` so zero
+// expression-walking logic is duplicated across translation units.
+// =============================================================================
+
+#include <cstdint>
+#include <memory>
+#include <set>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "catalog/catalog.hpp"
+#include "planner/logical_plan.hpp"
+
+namespace rocksql {
+
+// -----------------------------------------------------------------------------
+// Shared BoundExpr Inspection, Equality & Remapping Utilities
+// -----------------------------------------------------------------------------
+
+// Compares two IEEE-754 doubles using PostgreSQL total order
+// (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`).
+[[nodiscard]] int CompareFloat8Pg(double a, double b) noexcept;
+
+// Total SQL value comparison over two non-NULL values of identical `LogicalType`.
+[[nodiscard]] int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept;
+
+// Structural equality over two `BoundExpr` subtrees (used for aggregate/group-by
+// expression matching and projection column reuse).
+[[nodiscard]] bool BoundExprStructEquals(const BoundExpr& a,
+                                         const BoundExpr& b) noexcept;
+
+// Collects all 0-based `BoundColumnRefExpr::col_idx` values inside `expr`.
+void CollectReferencedColumns(const BoundExpr* expr,
+                              std::set<uint32_t>* out_cols);
+
+// Remaps every `BoundColumnRefExpr::col_idx` inside `expr` via `old_to_new`.
+void RemapColumnIndices(BoundExpr* expr,
+                        const std::vector<uint32_t>& old_to_new);
+
+// Shifts every `BoundColumnRefExpr::col_idx` inside `expr` by `delta`.
+void ShiftColumnIndices(BoundExpr* expr, int32_t delta);
+
+// Flattens top-level `BoolOp::AND` trees into a flat list of conjuncts.
+void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
+                         std::vector<std::unique_ptr<BoundExpr>>* out);
+
+// Flattens const `BoundExpr*` `BoolOp::AND` trees without cloning or moving.
+void CollectAndConjunctViews(const BoundExpr* expr,
+                             std::vector<const BoundExpr*>* out);
+
+// Combines non-empty conjuncts into `conjuncts[0]` or `BoolOp::AND(...)`.
+// Returns `nullptr` when `conjuncts` is empty.
+[[nodiscard]] std::unique_ptr<BoundExpr> CombineAndConjuncts(
+    std::vector<std::unique_ptr<BoundExpr>> conjuncts);
+
+// Clones an expression list cleanly.
+[[nodiscard]] std::vector<std::unique_ptr<BoundExpr>> CloneExprList(
+    const std::vector<std::unique_ptr<BoundExpr>>& src);
+
+// Unwraps implicit `BoundCastExpr` wrappers to inspect an underlying
+// `BoundColumnRefExpr`, or returns `nullptr` if not a column ref (or cast of one).
+[[nodiscard]] const BoundColumnRefExpr* UnwrapCastColumnRef(
+    const BoundExpr* expr) noexcept;
+
+// Constant folding & boolean simplification over a single `BoundExpr` subtree
+// (used by `rbo.cpp`).
+[[nodiscard]] std::unique_ptr<BoundExpr> FoldConstantExpr(
+    std::unique_ptr<BoundExpr> expr);
+
+// -----------------------------------------------------------------------------
+// Optimizer Passes (RBO + Join Ordering + CBO Access Path Selection)
+// -----------------------------------------------------------------------------
+
+class Optimizer {
+ public:
+  // Executes all 5 optimization passes in order:
+  //   1. Constant folding & boolean simplification
+  //   2. Predicate pushdown across Projections and Joins
+  //   3. Subset DP / greedy join ordering
+  //   4. Stats-aware access-path selection (`SeqScan` vs `IndexScan`)
+  //   5. Top-down multi-table column pruning & covering recomputation
+  [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
+      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+};
+
+// Individual pass entrypoints implemented across `rbo.cpp` and `join_order.cpp`:
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
+    std::unique_ptr<LogicalPlanNode> plan);
+
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan);
+
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+
+void PruneColumnsInPlan(LogicalPlanNode* root);
+void FinalizeCoveringFlags(LogicalPlanNode* node);
+
+}  // namespace rocksql

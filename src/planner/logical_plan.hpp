@@ -5,23 +5,24 @@
 // =============================================================================
 //
 // Represents high-level relational algebra trees produced from `BoundStatement`
-// and transformed by rule-based optimizer passes (`OptimizeLogicalPlan`) before
-// 1:1 lowering into `PhysicalPlanNode`.
+// and transformed by rule-based and cost-based optimizer passes
+// (`OptimizeLogicalPlan`) before 1:1 lowering into `PhysicalPlanNode`.
 //
-// Logical Plan Shapes:
-//   - `SELECT ... FROM t [WHERE p]`:
-//       `LogicalGet(t) | LogicalIndexScan(t)` -> `[LogicalFilter(p)]`
-//       -> `LogicalProjection(exprs)`
+// Logical Plan Shapes (M1–M3):
+//   - `SELECT ... FROM t_or_join [WHERE p] [GROUP BY ...] [HAVING ...]
+//                [ORDER BY ...] [LIMIT/OFFSET ...]`:
+//       `Scan/Join -> [Filter(WHERE)] -> [Aggregate] -> [Filter(HAVING)]
+//        -> Projection -> [Distinct] -> [Sort] -> [Top Projection] -> [Limit]`
 //   - `SELECT exprs [WHERE p]` (no FROM):
-//       `LogicalValues(1 empty row)` -> `[LogicalFilter(p)]` -> `LogicalProjection`
+//       `LogicalValues(1 empty row) -> [Filter(p)] -> Projection -> ...`
 //   - `INSERT INTO t VALUES ...`:
-//       `LogicalValues(aligned rows)` -> `LogicalInsert(t)`
+//       `LogicalValues(aligned rows) -> LogicalInsert(t)`
 //   - `UPDATE t SET ... [WHERE p]`:
-//       `LogicalGet(t, full) | LogicalIndexScan(t, full)` -> `[LogicalFilter(p)]`
-//       -> `LogicalUpdate(t, assignments)`
+//       `LogicalGet(t, full) | LogicalIndexScan(t, full) -> [LogicalFilter(p)]
+//        -> LogicalUpdate(t, assignments)`
 //   - `DELETE FROM t [WHERE p]`:
-//       `LogicalGet(t, full) | LogicalIndexScan(t, full)` -> `[LogicalFilter(p)]`
-//       -> `LogicalDelete(t)`
+//       `LogicalGet(t, full) | LogicalIndexScan(t, full) -> [LogicalFilter(p)]
+//        -> LogicalDelete(t)`
 // =============================================================================
 
 #include <cstdint>
@@ -57,7 +58,7 @@ struct IndexKeyBound {
   bool operator==(const IndexKeyBound&) const = default;
 };
 
-// Access-path specification selected by the Planner's index-selection RBO:
+// Access-path specification selected by the Planner/Optimizer:
 //   - `index == std::nullopt`: Primary Key scan on `table->pk_col_indices`.
 //   - `index.has_value()`: Secondary or unique index scan on `*index`.
 //   - `eq_prefix_values`: Non-NULL constants matching leading key columns
@@ -84,13 +85,18 @@ struct IndexScanSpec {
   bool operator==(const IndexScanSpec&) const = default;
 };
 
-// Discriminator for logical plan operators.
+// Discriminator for logical plan operators across M1, M2, and M3.
 enum class LogicalPlanKind {
   GET,
   INDEX_SCAN,
   VALUES,
   FILTER,
   PROJECTION,
+  JOIN,
+  AGGREGATE,
+  SORT,
+  LIMIT,
+  DISTINCT,
   INSERT,
   UPDATE,
   DELETE
@@ -126,7 +132,7 @@ struct LogicalGet : LogicalPlanNode {
         projected_col_indices(std::move(col_indices)) {}
 };
 
-// Index-backed point or range scan source produced by `SelectIndexesInPlan`.
+// Index-backed point or range scan source produced by index selection.
 // `projected_col_indices` holds sorted 0-based column indices into
 // `table->columns` (`[0 .. table->columns.size() - 1]` under UPDATE/DELETE).
 struct LogicalIndexScan : LogicalPlanNode {
@@ -144,8 +150,8 @@ struct LogicalIndexScan : LogicalPlanNode {
         projected_col_indices(std::move(col_indices)) {}
 };
 
-// Inline scalar tuple generator (used for `INSERT VALUES` and table-less
-// `SELECT`). Each row contains `schema.size()` bound scalar expressions.
+// Inline scalar tuple generator (used for `INSERT VALUES`, table-less
+// `SELECT`, and `WHERE FALSE` short-circuited empty relations).
 struct LogicalValues : LogicalPlanNode {
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
 
@@ -176,6 +182,92 @@ struct LogicalProjection : LogicalPlanNode {
                     std::unique_ptr<LogicalPlanNode> child)
       : LogicalPlanNode(LogicalPlanKind::PROJECTION, std::move(out_schema)),
         expressions(std::move(exprs)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Binary relational join node.
+// `children[0]` is left input, `children[1]` is right input, and output
+// `schema` is `left->schema || right->schema`. `condition` is `nullptr` only
+// for `JoinType::CROSS`.
+struct LogicalJoin : LogicalPlanNode {
+  JoinType join_type;
+  std::unique_ptr<BoundExpr> condition;
+
+  LogicalJoin(JoinType jt, std::unique_ptr<BoundExpr> cond,
+              std::unique_ptr<LogicalPlanNode> left,
+              std::unique_ptr<LogicalPlanNode> right)
+      : LogicalPlanNode(LogicalPlanKind::JOIN,
+                        ConcatSchemas(left->schema, right->schema)),
+        join_type(jt),
+        condition(std::move(cond)) {
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
+  }
+
+  [[nodiscard]] static std::vector<ColumnSchema> ConcatSchemas(
+      const std::vector<ColumnSchema>& lhs,
+      const std::vector<ColumnSchema>& rhs) {
+    std::vector<ColumnSchema> out;
+    out.reserve(lhs.size() + rhs.size());
+    out.insert(out.end(), lhs.begin(), lhs.end());
+    out.insert(out.end(), rhs.begin(), rhs.end());
+    return out;
+  }
+};
+
+// Grouping & aggregation operator.
+// Evaluates `group_by[0..g-1]` and `aggregates[0..a-1]` over `children[0]`,
+// producing flat output columns `[group_by_0..g-1, agg_0..a-1]`.
+// All downstream `HAVING`, `Projection`, and `ORDER BY` expressions are
+// rewritten during `CreateLogicalPlan` to reference these output slots directly
+// via `BoundColumnRefExpr`, ensuring `BoundAggExpr` never enters scalar
+// `ExpressionExecutor`.
+struct LogicalAggregate : LogicalPlanNode {
+  std::vector<std::unique_ptr<BoundExpr>> group_by;
+  std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+
+  LogicalAggregate(std::vector<std::unique_ptr<BoundExpr>> gb,
+                   std::vector<std::unique_ptr<BoundAggExpr>> aggs,
+                   std::vector<ColumnSchema> out_schema,
+                   std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::AGGREGATE, std::move(out_schema)),
+        group_by(std::move(gb)),
+        aggregates(std::move(aggs)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Relational order-by sorting operator preserving `child->schema`.
+struct LogicalSort : LogicalPlanNode {
+  std::vector<BoundOrderByItem> order_by;
+
+  LogicalSort(std::vector<BoundOrderByItem> items,
+              std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::SORT, child->schema),
+        order_by(std::move(items)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Row count limit and offset slicing operator preserving `child->schema`.
+struct LogicalLimit : LogicalPlanNode {
+  std::optional<int64_t> limit;
+  std::optional<int64_t> offset;
+
+  LogicalLimit(std::optional<int64_t> lim, std::optional<int64_t> off,
+               std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::LIMIT, child->schema),
+        limit(lim),
+        offset(off) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Duplicate-elimination operator across all columns of `child->schema`.
+struct LogicalDistinct : LogicalPlanNode {
+  explicit LogicalDistinct(std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::DISTINCT, child->schema) {
     children.push_back(std::move(child));
   }
 };

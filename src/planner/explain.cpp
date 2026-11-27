@@ -1,11 +1,13 @@
 // =============================================================================
-// planner/explain.cpp — Physical Plan EXPLAIN Tree Formatter
+// planner/explain.cpp — Physical Plan EXPLAIN & EXPLAIN ANALYZE Tree Formatter
 // =============================================================================
 
 #include "planner/explain.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -121,6 +123,22 @@ const char* AggFuncName(AggFuncKind fn) noexcept {
       return "MIN";
     case AggFuncKind::MAX:
       return "MAX";
+  }
+  return "UNKNOWN";
+}
+
+const char* JoinTypeLabel(JoinType jt) noexcept {
+  switch (jt) {
+    case JoinType::INNER:
+      return "INNER";
+    case JoinType::LEFT:
+      return "LEFT";
+    case JoinType::RIGHT:
+      return "RIGHT";
+    case JoinType::FULL:
+      return "FULL";
+    case JoinType::CROSS:
+      return "CROSS";
   }
   return "UNKNOWN";
 }
@@ -395,6 +413,96 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
       return out;
     }
 
+    case PhysicalPlanKind::HASH_JOIN: {
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
+      const std::vector<ColumnSchema>* build_schema =
+          (hj.children.size() > 0 && hj.children[0] != nullptr)
+              ? &hj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* probe_schema =
+          (hj.children.size() > 1 && hj.children[1] != nullptr)
+              ? &hj.children[1]->schema
+              : nullptr;
+      std::string out =
+          std::string("HashJoin [") + JoinTypeLabel(hj.join_type) + "] (keys=[";
+      for (size_t i = 0;
+           i < hj.build_keys.size() && i < hj.probe_keys.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += FormatBoundExpr(hj.build_keys[i].get(), build_schema) + " = " +
+               FormatBoundExpr(hj.probe_keys[i].get(), probe_schema);
+      }
+      out += "]";
+      if (hj.residual_condition != nullptr) {
+        out += ", cond=" +
+               FormatBoundExpr(hj.residual_condition.get(), &hj.schema);
+      }
+      out += hj.output_build_first ? ", build_first=true)"
+                                   : ", build_first=false)";
+      return out;
+    }
+
+    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
+      const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
+      std::string out = std::string("NestedLoopJoin [") +
+                        JoinTypeLabel(nlj.join_type) + "]";
+      if (nlj.condition != nullptr) {
+        out += " (cond=" + FormatBoundExpr(nlj.condition.get(), &nlj.schema) +
+               ")";
+      }
+      return out;
+    }
+
+    case PhysicalPlanKind::HASH_AGG: {
+      const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
+      std::string out = "HashAgg (group_by=[";
+      for (size_t i = 0; i < agg.group_by.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += FormatBoundExpr(agg.group_by[i].get(), child_schema);
+      }
+      out += "], aggs=[";
+      for (size_t i = 0; i < agg.aggregates.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += FormatBoundExpr(agg.aggregates[i].get(), child_schema);
+      }
+      out += "])";
+      return out;
+    }
+
+    case PhysicalPlanKind::SORT: {
+      const auto& sort = static_cast<const PhysicalSortNode&>(node);
+      std::string out = "Sort (keys=[";
+      for (size_t i = 0; i < sort.order_by.size(); ++i) {
+        if (i > 0) out += ", ";
+        const auto& ob = sort.order_by[i];
+        out += FormatBoundExpr(ob.expr.get(), child_schema);
+        out += ob.is_desc ? " DESC" : " ASC";
+        out += ob.nulls_first ? " NULLS FIRST" : " NULLS LAST";
+      }
+      out += "])";
+      return out;
+    }
+
+    case PhysicalPlanKind::LIMIT: {
+      const auto& lim = static_cast<const PhysicalLimitNode&>(node);
+      std::string out = "Limit (";
+      bool need_comma = false;
+      if (lim.limit.has_value()) {
+        out += "limit=" + std::to_string(*lim.limit);
+        need_comma = true;
+      }
+      if (lim.offset.has_value()) {
+        if (need_comma) out += ", ";
+        out += "offset=" + std::to_string(*lim.offset);
+      }
+      out.push_back(')');
+      return out;
+    }
+
+    case PhysicalPlanKind::DISTINCT:
+      return "Distinct";
+
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       return "Values (rows=" + std::to_string(vals.rows.size()) + ")";
@@ -439,30 +547,59 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
   return "<unknown>";
 }
 
+const OperatorTelemetry* FindTelemetry(
+    const PhysicalPlanNode* node,
+    const std::vector<OperatorTelemetry>* actual_stats) noexcept {
+  if (actual_stats == nullptr || node == nullptr) {
+    return nullptr;
+  }
+  for (const OperatorTelemetry& t : *actual_stats) {
+    if (t.plan_node == node) {
+      return &t;
+    }
+  }
+  return nullptr;
+}
+
 void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
+                     const std::vector<OperatorTelemetry>* actual_stats,
                      std::ostringstream* out) {
   if (depth > 0) {
     *out << '\n' << std::string(depth * 2, ' ') << "-> ";
   }
-  *out << FormatNodeLine(node);
+
+  const uint64_t est_rows = static_cast<uint64_t>(
+      std::llround(node.estimated_rows < 0.0 ? 0.0 : node.estimated_rows));
+  *out << FormatNodeLine(node) << " (cost=" << std::fixed
+       << std::setprecision(2) << node.estimated_cost << " rows=" << est_rows
+       << ")";
+
+  if (const OperatorTelemetry* tel = FindTelemetry(&node, actual_stats)) {
+    *out << " (actual rows=" << tel->actual_rows << " time=" << std::fixed
+         << std::setprecision(2) << tel->elapsed_ms << "ms)";
+  }
 
   for (const auto& child : node.children) {
     if (child != nullptr) {
-      AppendPlanLines(*child, depth + 1, out);
+      AppendPlanLines(*child, depth + 1, actual_stats, out);
     }
   }
 }
 
 }  // namespace
 
-std::string FormatExplainTree(const PhysicalPlanNode& plan) {
+std::string FormatExplainTree(
+    const PhysicalPlanNode& plan,
+    const std::vector<OperatorTelemetry>* actual_stats) {
   std::ostringstream out;
-  AppendPlanLines(plan, 0, &out);
+  AppendPlanLines(plan, 0, actual_stats, &out);
   return out.str();
 }
 
-std::string Planner::FormatExplain(const PhysicalPlanNode& plan) {
-  return FormatExplainTree(plan);
+std::string Planner::FormatExplain(
+    const PhysicalPlanNode& plan,
+    const std::vector<OperatorTelemetry>* actual_stats) {
+  return FormatExplainTree(plan, actual_stats);
 }
 
 }  // namespace rocksql

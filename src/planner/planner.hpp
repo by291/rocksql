@@ -1,13 +1,15 @@
 #pragma once
 
 // =============================================================================
-// planner/planner.hpp — Logical Plan Builder, RBO Passes, Lowering & EXPLAIN
+// planner/planner.hpp — Logical Plan Builder, Optimizer Entry, Lowering & EXPLAIN
 // =============================================================================
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "binder/bound_stmt.hpp"
+#include "catalog/catalog.hpp"
 #include "common/status.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
@@ -18,32 +20,41 @@ class Planner {
  public:
   // Translates a bound DML/query statement (`SELECT`, `INSERT`, `UPDATE`, or
   // `DELETE`) into an initial unoptimized `LogicalPlanNode` tree.
-  // DDL, transaction control, `EXPLAIN`, and `VACUUM` statements do not produce
-  // query plans and return `Status::Error(SqlState::INTERNAL_ERROR, ...)`.
+  // DDL, transaction control, `EXPLAIN`, `VACUUM`, and `ANALYZE` statements do
+  // not produce query plans and return `Status::Error(...)`.
   [[nodiscard]] static Result<std::unique_ptr<LogicalPlanNode>>
   CreateLogicalPlan(const BoundStatement& stmt);
 
-  // Applies M1/M2 rule-based optimizations in order and returns the optimized
-  // tree:
-  //   1. Safe constant folding over constant expression subtrees (preserving
-  //      overflows, division by zero, and invalid casts for runtime reporting).
-  //   2. Index Selection RBO: matches non-NULL constant equality/range
-  //      predicates on leading PK/secondary index key columns, selects the best
-  //      access path, replaces `LogicalGet` with `LogicalIndexScan`, and
-  //      removes fully enforced `LogicalFilter`s.
-  //   3. Top-down column pruning into `LogicalGet` / `LogicalIndexScan` under
-  //      `LogicalProjection` (preserving full table rows under `UPDATE` and
-  //      `DELETE`), followed by exact `spec.is_covering` computation.
+  // Applies M1–M3 rule-based and cost-based optimizations in order:
+  //   1. Constant folding & boolean simplification (`WHERE FALSE`
+  //      short-circuits, `x AND TRUE -> x`, `x OR FALSE -> x`, preserving
+  //      runtime errors).
+  //   2. Predicate pushdown across Projections and Joins (respecting INNER,
+  //      CROSS->INNER upgrade, LEFT, RIGHT, and FULL outer-join soundness).
+  //   3. Subset DP join ordering (2..8 tables; greedy fallback > 8; outer joins
+  //      as optimization barriers).
+  //   4. Stats-aware access-path costing & index selection (`SeqScan` vs
+  //      `IndexScan` when `catalog` provides `TableStats`; M2 RBO fallback when
+  //      `catalog == nullptr` or stats are absent).
+  //   5. Top-down multi-table column pruning, `col_idx` remapping, and exact
+  //      `spec.is_covering` recomputation.
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
-      std::unique_ptr<LogicalPlanNode> plan);
+      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog = nullptr);
 
-  // Lowers an optimized `LogicalPlanNode` tree 1:1 into `PhysicalPlanNode`.
+  // Lowers an optimized `LogicalPlanNode` tree 1:1 into `PhysicalPlanNode`,
+  // splitting hash join equi-keys vs residual conditions, choosing the smaller
+  // input as HashJoin Build side (`children[0]`), and annotating every node
+  // with `estimated_rows` and `estimated_cost`.
   [[nodiscard]] static Result<std::unique_ptr<PhysicalPlanNode>>
-  CreatePhysicalPlan(const LogicalPlanNode& logical);
+  CreatePhysicalPlan(const LogicalPlanNode& logical,
+                     const Catalog* catalog = nullptr);
 
   // Formats an optimized `PhysicalPlanNode` tree as a human-readable indented
-  // multi-line execution plan for `EXPLAIN`.
-  [[nodiscard]] static std::string FormatExplain(const PhysicalPlanNode& plan);
+  // multi-line execution plan for `EXPLAIN` (and `EXPLAIN ANALYZE` when
+  // `actual_stats` is non-null).
+  [[nodiscard]] static std::string FormatExplain(
+      const PhysicalPlanNode& plan,
+      const std::vector<OperatorTelemetry>* actual_stats = nullptr);
 };
 
 }  // namespace rocksql

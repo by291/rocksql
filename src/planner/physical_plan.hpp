@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// planner/physical_plan.hpp — Physical Execution Plan Tree
+// planner/physical_plan.hpp — Physical Execution Plan Tree & Telemetry
 // =============================================================================
 //
 // Lowered 1:1 from an optimized `LogicalPlanNode` tree by
@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -21,24 +22,44 @@
 
 namespace rocksql {
 
-// Discriminator for physical plan nodes across M1 and M2.
+struct PhysicalPlanNode;
+
+// Per-operator runtime execution telemetry collected by `PipelineExecutor`
+// when `collect_telemetry == true` (`EXPLAIN ANALYZE`) and formatted by
+// `Planner::FormatExplain`.
+struct OperatorTelemetry {
+  const PhysicalPlanNode* plan_node = nullptr;
+  uint64_t actual_rows = 0;
+  double elapsed_ms = 0.0;
+};
+
+// Discriminator for physical plan nodes across M1, M2, and M3.
 enum class PhysicalPlanKind {
   SEQ_SCAN,
   INDEX_SCAN,
   VALUES,
   FILTER,
   PROJECTION,
+  HASH_JOIN,
+  NESTED_LOOP_JOIN,
+  HASH_AGG,
+  SORT,
+  LIMIT,
+  DISTINCT,
   INSERT,
   UPDATE,
   DELETE
 };
 
 // Base class for all physical plan nodes. Each node carries its output
-// `schema` and ordered child physical plans.
+// `schema`, ordered child physical plans, and CBO estimates (`estimated_rows`,
+// `estimated_cost`).
 struct PhysicalPlanNode {
   PhysicalPlanKind kind;
   std::vector<ColumnSchema> schema;
   std::vector<std::unique_ptr<PhysicalPlanNode>> children;
+  double estimated_rows = 0.0;
+  double estimated_cost = 0.0;
 
   PhysicalPlanNode(PhysicalPlanKind k, std::vector<ColumnSchema> out_schema)
       : kind(k), schema(std::move(out_schema)) {}
@@ -113,6 +134,120 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
                          std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::PROJECTION, std::move(out_schema)),
         expressions(std::move(exprs)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Hash join physical operator with explicit Build/Probe orientation:
+//   - `children[0]` is ALWAYS the Build side (materialized into the hash
+//     table, chosen by CBO as the smaller estimated input).
+//   - `children[1]` is ALWAYS the Probe side (streamed against the hash table).
+//   - `build_keys` evaluate against `children[0]->schema`; `probe_keys`
+//     evaluate against `children[1]->schema` (aligned 1:1 with matching types).
+//   - `join_type` follows `(children[0], children[1])` semantics: `LEFT` means
+//     `children[0]` (Build) is outer-preserved, `RIGHT` means `children[1]`
+//     (Probe) is outer-preserved, `FULL` preserves both, `INNER` neither.
+//     When logical right was chosen as Build, `Planner` flips `LEFT <-> RIGHT`
+//     and sets `output_build_first = false`.
+//   - When `output_build_first == true`, `schema` is `build || probe`; when
+//     `false`, `schema` is `probe || build` (preserving logical `left || right`).
+//   - `residual_condition` (optional non-equi filter) evaluates against
+//     `PhysicalHashJoinNode::schema`.
+struct PhysicalHashJoinNode : PhysicalPlanNode {
+  JoinType join_type;
+  std::vector<std::unique_ptr<BoundExpr>> build_keys;
+  std::vector<std::unique_ptr<BoundExpr>> probe_keys;
+  std::unique_ptr<BoundExpr> residual_condition;
+  bool output_build_first = true;
+
+  PhysicalHashJoinNode(JoinType jt,
+                       std::vector<std::unique_ptr<BoundExpr>> b_keys,
+                       std::vector<std::unique_ptr<BoundExpr>> p_keys,
+                       std::unique_ptr<BoundExpr> residual,
+                       bool build_first,
+                       std::vector<ColumnSchema> out_schema,
+                       std::unique_ptr<PhysicalPlanNode> build_child,
+                       std::unique_ptr<PhysicalPlanNode> probe_child)
+      : PhysicalPlanNode(PhysicalPlanKind::HASH_JOIN, std::move(out_schema)),
+        join_type(jt),
+        build_keys(std::move(b_keys)),
+        probe_keys(std::move(p_keys)),
+        residual_condition(std::move(residual)),
+        output_build_first(build_first) {
+    children.push_back(std::move(build_child));
+    children.push_back(std::move(probe_child));
+  }
+};
+
+// Nested-loop join physical operator for `CROSS` and non-equi joins.
+// `children[0]` is `left_probe`, `children[1]` is `right_build`; `schema` is
+// `left || right` and `condition` evaluates against `schema` (`nullptr` for
+// unconditional `CROSS JOIN`).
+struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
+  JoinType join_type;
+  std::unique_ptr<BoundExpr> condition;
+
+  PhysicalNestedLoopJoinNode(JoinType jt, std::unique_ptr<BoundExpr> cond,
+                             std::unique_ptr<PhysicalPlanNode> left_probe,
+                             std::unique_ptr<PhysicalPlanNode> right_build)
+      : PhysicalPlanNode(PhysicalPlanKind::NESTED_LOOP_JOIN,
+                         LogicalJoin::ConcatSchemas(left_probe->schema,
+                                                    right_build->schema)),
+        join_type(jt),
+        condition(std::move(cond)) {
+    children.push_back(std::move(left_probe));
+    children.push_back(std::move(right_build));
+  }
+};
+
+// Hash-based grouping & aggregation physical breaker (`group_by` and
+// `aggregates` evaluate against `children[0]->schema`).
+struct PhysicalHashAggNode : PhysicalPlanNode {
+  std::vector<std::unique_ptr<BoundExpr>> group_by;
+  std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+
+  PhysicalHashAggNode(std::vector<std::unique_ptr<BoundExpr>> gb,
+                      std::vector<std::unique_ptr<BoundAggExpr>> aggs,
+                      std::vector<ColumnSchema> out_schema,
+                      std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::HASH_AGG, std::move(out_schema)),
+        group_by(std::move(gb)),
+        aggregates(std::move(aggs)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Blocking sort physical breaker (`order_by` keys evaluate against
+// `children[0]->schema`).
+struct PhysicalSortNode : PhysicalPlanNode {
+  std::vector<BoundOrderByItem> order_by;
+
+  PhysicalSortNode(std::vector<BoundOrderByItem> items,
+                   std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::SORT, child->schema),
+        order_by(std::move(items)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Streaming LIMIT / OFFSET slicing operator.
+struct PhysicalLimitNode : PhysicalPlanNode {
+  std::optional<int64_t> limit;
+  std::optional<int64_t> offset;
+
+  PhysicalLimitNode(std::optional<int64_t> lim, std::optional<int64_t> off,
+                    std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::LIMIT, child->schema),
+        limit(lim),
+        offset(off) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Hash-based duplicate elimination physical breaker across `children[0]->schema`.
+struct PhysicalDistinctNode : PhysicalPlanNode {
+  explicit PhysicalDistinctNode(std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::DISTINCT, child->schema) {
     children.push_back(std::move(child));
   }
 };
