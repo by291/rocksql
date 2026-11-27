@@ -2435,6 +2435,32 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
             new_on_preds.push_back(std::move(p));
           }
         }
+      } else if (join->join_type == JoinType::SEMI ||
+                 join->join_type == JoinType::ANTI) {
+        // SEMI / ANTI schema contains left columns ONLY:
+        //   - WHERE left-only predicates push safely into `left` (NEVER right).
+        //   - ON right-only predicates push safely into `right` (reducing the
+        //     hash build input before matching); left-only and cross-side ON
+        //     predicates MUST stay in `join->condition`.
+        for (auto& p : incoming_preds) {
+          const auto [uses_left, uses_right] =
+              ClassifySides(p.get(), left_cols);
+          if (uses_left && !uses_right) {
+            left_push.push_back(std::move(p));
+          } else {
+            stay_above.push_back(std::move(p));
+          }
+        }
+        for (auto& p : on_preds) {
+          const auto [uses_left, uses_right] =
+              ClassifySides(p.get(), left_cols);
+          if (!uses_left && uses_right) {
+            ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
+            right_push.push_back(std::move(p));
+          } else {
+            new_on_preds.push_back(std::move(p));
+          }
+        }
       } else {
         // JoinType::FULL: neither WHERE nor ON predicates may drop rows
         // before the outer join runs.
@@ -2450,8 +2476,9 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                                             std::move(left_push));
       join->children[1] = PushDownRecursive(std::move(join->children[1]),
                                             std::move(right_push));
-      join->schema = LogicalJoin::ConcatSchemas(join->children[0]->schema,
-                                                join->children[1]->schema);
+      join->schema = LogicalJoin::JoinOutputSchema(
+          join->join_type, join->children[0]->schema,
+          join->children[1]->schema);
 
       join->condition = CombineAndConjuncts(std::move(new_on_preds));
       if (join->condition == nullptr && had_on_cond &&
@@ -2921,6 +2948,9 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         return node;
       }
       const size_t left_w = join.children[0]->schema.size();
+      const bool is_semi_anti =
+          (join.join_type == JoinType::SEMI ||
+           join.join_type == JoinType::ANTI);
       std::set<uint32_t> left_needed;
       std::set<uint32_t> right_needed;
 
@@ -2941,8 +2971,13 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       CollectReferencedColumns(join.condition.get(), &cond_refs);
       split_refs(cond_refs);
 
+      const bool left_preserve_all = is_semi_anti && preserve_all_columns;
       join.children[0] = SelectIndexesInSubtree(
-          std::move(join.children[0]), &left_needed, false, catalog);
+          std::move(join.children[0]),
+          left_preserve_all && parent_needed_positions == nullptr
+              ? nullptr
+              : &left_needed,
+          left_preserve_all, catalog);
       join.children[1] = SelectIndexesInSubtree(
           std::move(join.children[1]), &right_needed, false, catalog);
       return node;
@@ -3176,6 +3211,9 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
       }
       const size_t old_left_w = join.children[0]->schema.size();
       const size_t old_right_w = join.children[1]->schema.size();
+      const bool is_semi_anti =
+          (join.join_type == JoinType::SEMI ||
+           join.join_type == JoinType::ANTI);
 
       std::set<uint32_t> left_needed;
       std::set<uint32_t> right_needed;
@@ -3192,7 +3230,9 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
 
       if (preserve_all) {
         for (uint32_t i = 0; i < old_left_w; ++i) left_needed.insert(i);
-        for (uint32_t j = 0; j < old_right_w; ++j) right_needed.insert(j);
+        if (!is_semi_anti) {
+          for (uint32_t j = 0; j < old_right_w; ++j) right_needed.insert(j);
+        }
       } else {
         add_cols(needed_positions);
       }
@@ -3202,23 +3242,29 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
 
       auto left_remap =
           PruneSubtree(join.children[0].get(), left_needed, preserve_all);
-      auto right_remap =
-          PruneSubtree(join.children[1].get(), right_needed, preserve_all);
+      // Right child of SEMI/ANTI only supplies columns referenced by
+      // `join.condition`, even under `UPDATE`/`DELETE` `preserve_all`.
+      auto right_remap = PruneSubtree(
+          join.children[1].get(), right_needed,
+          is_semi_anti ? false : preserve_all);
 
       const uint32_t new_left_w =
           static_cast<uint32_t>(join.children[0]->schema.size());
-      std::vector<uint32_t> join_remap(old_left_w + old_right_w, 0);
+      std::vector<uint32_t> cond_remap(old_left_w + old_right_w, 0);
       for (size_t i = 0; i < old_left_w && i < left_remap.size(); ++i) {
-        join_remap[i] = left_remap[i];
+        cond_remap[i] = left_remap[i];
       }
       for (size_t j = 0; j < old_right_w && j < right_remap.size(); ++j) {
-        join_remap[old_left_w + j] = new_left_w + right_remap[j];
+        cond_remap[old_left_w + j] = new_left_w + right_remap[j];
       }
 
-      join.schema = LogicalJoin::ConcatSchemas(join.children[0]->schema,
-                                               join.children[1]->schema);
-      RemapColumnIndices(join.condition.get(), join_remap);
-      return join_remap;
+      join.schema = LogicalJoin::JoinOutputSchema(
+          join.join_type, join.children[0]->schema, join.children[1]->schema);
+      RemapColumnIndices(join.condition.get(), cond_remap);
+      if (is_semi_anti) {
+        return left_remap;
+      }
+      return cond_remap;
     }
 
     case LogicalPlanKind::PROJECTION: {
@@ -3433,16 +3479,20 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   // Pass 1: Constant folding & boolean simplification.
   plan = FoldConstantsAndSimplifyPlan(std::move(plan));
 
-  // Pass 2: Predicate pushdown across Projections and Joins.
+  // Pass 2: Subquery decorrelation (uncorrelated IN / correlated EXISTS /
+  // NOT EXISTS -> SEMI / ANTI joins) before pushdown and join ordering.
+  plan = DecorrelateSubqueries(std::move(plan));
+
+  // Pass 3: Predicate pushdown across Projections and Joins.
   plan = PushDownPredicatesInPlan(std::move(plan));
 
-  // Pass 3: Subset DP / greedy join ordering for INNER/CROSS subtrees.
+  // Pass 4: Subset DP / greedy join ordering for INNER/CROSS subtrees.
   plan = ReorderJoinsInPlan(std::move(plan), catalog);
 
-  // Pass 4: Stats-aware access-path selection (`SeqScan` vs `IndexScan`).
+  // Pass 5: Stats-aware access-path selection (`SeqScan` vs `IndexScan`).
   plan = SelectIndexesInPlan(std::move(plan), catalog);
 
-  // Pass 5: Top-down multi-table column pruning & exact covering computation.
+  // Pass 6: Top-down multi-table column pruning & exact covering computation.
   PruneColumnsInPlan(plan.get());
   FinalizeCoveringFlags(plan.get());
 

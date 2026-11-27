@@ -698,29 +698,33 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
         return OptimizeInnerJoinRegion(std::move(node), catalog);
       }
 
-      // Outer joins (`LEFT`, `RIGHT`, `FULL`) are optimization barriers:
-      // optimize left and right subtrees independently and propagate combined
-      // column permutations upward.
+      // Outer joins (`LEFT`, `RIGHT`, `FULL`) and semi/anti joins (`SEMI`,
+      // `ANTI`) are optimization barriers: optimize left and right subtrees
+      // independently and propagate column permutations upward.
       auto l_res = OptimizeNodeWithRemap(std::move(join.children[0]), catalog);
       auto r_res = OptimizeNodeWithRemap(std::move(join.children[1]), catalog);
 
       const uint32_t left_w = static_cast<uint32_t>(l_res.node->schema.size());
       const size_t right_w = r_res.node->schema.size();
 
-      std::vector<uint32_t> combined_remap(left_w + right_w, 0);
+      std::vector<uint32_t> cond_remap(left_w + right_w, 0);
       for (size_t i = 0; i < left_w && i < l_res.old_to_new.size(); ++i) {
-        combined_remap[i] = l_res.old_to_new[i];
+        cond_remap[i] = l_res.old_to_new[i];
       }
       for (size_t j = 0; j < right_w && j < r_res.old_to_new.size(); ++j) {
-        combined_remap[left_w + j] = left_w + r_res.old_to_new[j];
+        cond_remap[left_w + j] = left_w + r_res.old_to_new[j];
       }
 
       join.children[0] = std::move(l_res.node);
       join.children[1] = std::move(r_res.node);
-      join.schema = LogicalJoin::ConcatSchemas(join.children[0]->schema,
-                                               join.children[1]->schema);
-      RemapColumnIndices(join.condition.get(), combined_remap);
-      return ReorderResult{std::move(node), std::move(combined_remap)};
+      join.schema = LogicalJoin::JoinOutputSchema(
+          join.join_type, join.children[0]->schema, join.children[1]->schema);
+      RemapColumnIndices(join.condition.get(), cond_remap);
+      if (join.join_type == JoinType::SEMI ||
+          join.join_type == JoinType::ANTI) {
+        return ReorderResult{std::move(node), std::move(l_res.old_to_new)};
+      }
+      return ReorderResult{std::move(node), std::move(cond_remap)};
     }
 
     case LogicalPlanKind::FILTER: {

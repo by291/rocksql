@@ -705,10 +705,10 @@ class HashJoinBuildSink final : public PhysicalSink {
   const ExecContext* exec_ctx_ = nullptr;
 };
 
-// Streaming hash-probe operator supporting `INNER`, `LEFT`, `RIGHT`, and `FULL`
-// semantics, `output_build_first` column ordering, optional `residual_condition`
-// filtering, and unbounded > `kStandardVectorSize` fan-out via
-// `OperatorResult::HAVE_MORE_OUTPUT`.
+// Streaming hash-probe operator supporting `INNER`, `LEFT`, `RIGHT`, `FULL`,
+// `SEMI`, and `ANTI` semantics, `output_build_first` column ordering, optional
+// `residual_condition` filtering, and unbounded > `kStandardVectorSize` fan-out
+// via `OperatorResult::HAVE_MORE_OUTPUT`.
 class HashJoinProbeOp final : public PhysicalOperator {
  public:
   HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
@@ -725,6 +725,8 @@ class HashJoinProbeOp final : public PhysicalOperator {
                                                DataChunk* output) override;
 
  private:
+  [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
+                                                        DataChunk* output);
   void ResetInputCursor() noexcept;
 
   std::shared_ptr<HashJoinState> state_;
@@ -819,9 +821,10 @@ class NestedLoopBuildSink final : public PhysicalSink {
   std::shared_ptr<NestedLoopJoinState> state_;
 };
 
-// Streaming nested-loop probe operator evaluating `CROSS` or arbitrary non-equi
-// `condition` predicates over `(left_input, right_rows)` pairs with
-// `HAVE_MORE_OUTPUT` pagination across batches exceeding `kStandardVectorSize`.
+// Streaming nested-loop probe operator evaluating `CROSS`, `SEMI`, `ANTI`,
+// or arbitrary non-equi `condition` predicates over `(left_input, right_rows)`
+// pairs with `HAVE_MORE_OUTPUT` pagination across batches exceeding
+// `kStandardVectorSize`.
 class NestedLoopProbeOp final : public PhysicalOperator {
  public:
   NestedLoopProbeOp(std::shared_ptr<NestedLoopJoinState> state,
@@ -837,6 +840,8 @@ class NestedLoopProbeOp final : public PhysicalOperator {
                                                DataChunk* output) override;
 
  private:
+  [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
+                                                        DataChunk* output);
   void ResetInputCursor() noexcept;
 
   std::shared_ptr<NestedLoopJoinState> state_;

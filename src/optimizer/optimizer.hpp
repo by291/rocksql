@@ -94,14 +94,22 @@ void CollectAndConjunctViews(const BoundExpr* expr,
 
 class Optimizer {
  public:
-  // Executes all 5 optimization passes in order:
+  // Executes all optimization passes in order:
   //   1. Constant folding & boolean simplification
-  //   2. Predicate pushdown across Projections and Joins
-  //   3. Subset DP / greedy join ordering
-  //   4. Stats-aware access-path selection (`SeqScan` vs `IndexScan`)
-  //   5. Top-down multi-table column pruning & covering recomputation
+  //   2. Subquery decorrelation (`IN` / correlated `EXISTS` / `NOT EXISTS`
+  //      -> `SEMI` / `ANTI` joins)
+  //   3. Predicate pushdown across Projections and Joins
+  //   4. Subset DP / greedy join ordering
+  //   5. Stats-aware access-path selection (`SeqScan` vs `IndexScan`)
+  //   6. Top-down multi-table column pruning & covering recomputation
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
       std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+
+  // Rewrites eligible top-level `LogicalFilter` subquery conjuncts into
+  // `JoinType::SEMI` and `JoinType::ANTI` `LogicalJoin` nodes while preserving
+  // `NOT IN` and complex correlated forms on `SubqueryExecutor`.
+  [[nodiscard]] static std::unique_ptr<LogicalPlanNode> DecorrelateSubqueries(
+      std::unique_ptr<LogicalPlanNode> plan);
 };
 
 // Individual pass entrypoints implemented across `rbo.cpp` and `join_order.cpp`:

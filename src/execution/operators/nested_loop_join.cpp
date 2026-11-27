@@ -98,7 +98,19 @@ NestedLoopProbeOp::NestedLoopProbeOp(
       condition_(std::move(condition)),
       exec_ctx_(exec_ctx) {
   if (state_ != nullptr && condition_ != nullptr) {
-    cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
+    if (state_->join_type == JoinType::SEMI ||
+        state_->join_type == JoinType::ANTI) {
+      std::vector<LogicalType> cand_types;
+      cand_types.reserve(state_->left_types.size() +
+                         state_->right_types.size());
+      cand_types.insert(cand_types.end(), state_->left_types.begin(),
+                        state_->left_types.end());
+      cand_types.insert(cand_types.end(), state_->right_types.begin(),
+                        state_->right_types.end());
+      cand_chunk_.Initialize(cand_types, kStandardVectorSize);
+    } else {
+      cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
+    }
   }
 }
 
@@ -107,6 +119,113 @@ void NestedLoopProbeOp::ResetInputCursor() noexcept {
   left_cursor_ = 0;
   right_cursor_ = 0;
   left_matched_.clear();
+}
+
+Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
+    const DataChunk& input, DataChunk* output) {
+  const size_t input_count = input.size();
+  const bool is_semi = (state_->join_type == JoinType::SEMI);
+
+  // Empty build side: SEMI emits 0 rows; ANTI emits every left row once.
+  if (state_->right_rows.empty()) {
+    if (is_semi) {
+      output->SetCardinality(0);
+    } else {
+      for (size_t r = 0; r < input_count; ++r) {
+        CopyChunkRowToChunk(input, r, output, r, 0);
+      }
+      output->SetCardinality(input_count);
+    }
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Unconditional non-empty build side: every left row matches at least once.
+  if (condition_ == nullptr) {
+    if (is_semi) {
+      for (size_t r = 0; r < input_count; ++r) {
+        CopyChunkRowToChunk(input, r, output, r, 0);
+      }
+      output->SetCardinality(input_count);
+    } else {
+      output->SetCardinality(0);
+    }
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  const size_t left_cols = state_->left_types.size();
+  std::vector<uint8_t> matched(input_count, 0);
+  size_t l_cursor = 0;
+  size_t r_cursor = 0;
+
+  while (l_cursor < input_count) {
+    cand_left_rows_.clear();
+    cand_right_indices_.clear();
+
+    while (l_cursor < input_count &&
+           cand_left_rows_.size() < kStandardVectorSize) {
+      if (matched[l_cursor] != 0) {
+        ++l_cursor;
+        r_cursor = 0;
+        continue;
+      }
+
+      const size_t avail = state_->right_rows.size() - r_cursor;
+      const size_t take =
+          std::min(avail, kStandardVectorSize - cand_left_rows_.size());
+      for (size_t i = 0; i < take; ++i) {
+        cand_left_rows_.push_back(l_cursor);
+        cand_right_indices_.push_back(r_cursor + i);
+      }
+      r_cursor += take;
+
+      if (r_cursor == state_->right_rows.size()) {
+        ++l_cursor;
+        r_cursor = 0;
+      }
+    }
+
+    if (cand_left_rows_.empty()) {
+      break;
+    }
+
+    cand_chunk_.Reset();
+    const size_t cand_count = cand_left_rows_.size();
+    for (size_t i = 0; i < cand_count; ++i) {
+      CopyChunkRowToChunk(input, cand_left_rows_[i], &cand_chunk_, i, 0);
+      WriteRowValuesToChunk(state_->right_rows[cand_right_indices_[i]],
+                            &cand_chunk_, i, left_cols);
+    }
+    cand_chunk_.SetCardinality(cand_count);
+
+    SelectionVector sel;
+    auto sel_res =
+        ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+    if (!sel_res.ok()) {
+      ResetInputCursor();
+      return sel_res.status();
+    }
+
+    const size_t matched_count = sel_res.value();
+    for (size_t i = 0; i < matched_count; ++i) {
+      matched[cand_left_rows_[sel.indices[i]]] = 1;
+    }
+  }
+
+  size_t out_row = 0;
+  for (size_t r = 0; r < input_count; ++r) {
+    const bool is_match = (matched[r] != 0);
+    const bool emit = is_semi ? is_match : !is_match;
+    if (emit) {
+      CopyChunkRowToChunk(input, r, output, out_row, 0);
+      ++out_row;
+    }
+  }
+
+  output->SetCardinality(out_row);
+  ResetInputCursor();
+  return OperatorResult::NEED_MORE_INPUT;
 }
 
 Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
@@ -137,6 +256,11 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
     ResetInputCursor();
     output->SetCardinality(0);
     return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (state_->join_type == JoinType::SEMI ||
+      state_->join_type == JoinType::ANTI) {
+    return ExecuteSemiAnti(input, output);
   }
 
   const size_t left_cols = state_->left_types.size();

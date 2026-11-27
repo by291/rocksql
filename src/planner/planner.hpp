@@ -25,18 +25,21 @@ class Planner {
   [[nodiscard]] static Result<std::unique_ptr<LogicalPlanNode>>
   CreateLogicalPlan(const BoundStatement& stmt);
 
-  // Applies M1–M3 rule-based and cost-based optimizations in order:
+  // Applies M1–M4 rule-based and cost-based optimizations in order:
   //   1. Constant folding & boolean simplification (`WHERE FALSE`
   //      short-circuits, `x AND TRUE -> x`, `x OR FALSE -> x`, preserving
   //      runtime errors).
-  //   2. Predicate pushdown across Projections and Joins (respecting INNER,
-  //      CROSS->INNER upgrade, LEFT, RIGHT, and FULL outer-join soundness).
-  //   3. Subset DP join ordering (2..8 tables; greedy fallback > 8; outer joins
-  //      as optimization barriers).
-  //   4. Stats-aware access-path costing & index selection (`SeqScan` vs
+  //   2. Subquery decorrelation (uncorrelated `IN` -> `SEMI`, correlated
+  //      `EXISTS` / `NOT EXISTS` -> `SEMI` / `ANTI`; preserving `NOT IN` on
+  //      three-valued `SubqueryExecutor`).
+  //   3. Predicate pushdown across Projections and Joins (respecting INNER,
+  //      CROSS->INNER upgrade, LEFT, RIGHT, FULL, SEMI, and ANTI soundness).
+  //   4. Subset DP join ordering (2..8 tables; greedy fallback > 8; outer and
+  //      SEMI/ANTI joins as optimization barriers).
+  //   5. Stats-aware access-path costing & index selection (`SeqScan` vs
   //      `IndexScan` when `catalog` provides `TableStats`; M2 RBO fallback when
   //      `catalog == nullptr` or stats are absent).
-  //   5. Top-down multi-table column pruning, `col_idx` remapping, and exact
+  //   6. Top-down multi-table column pruning, `col_idx` remapping, and exact
   //      `spec.is_covering` recomputation.
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
       std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog = nullptr);

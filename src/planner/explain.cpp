@@ -140,6 +140,10 @@ const char* JoinTypeLabel(JoinType jt) noexcept {
       return "FULL";
     case JoinType::CROSS:
       return "CROSS";
+    case JoinType::SEMI:
+      return "SEMI";
+    case JoinType::ANTI:
+      return "ANTI";
   }
   return "UNKNOWN";
 }
@@ -443,6 +447,22 @@ std::string FormatIndexConditions(const TableCatalogEntry* table,
   return out;
 }
 
+// Concatenates `[lhs || rhs]` column schemas for formatting `SEMI`/`ANTI`
+// join predicates whose coordinates span both children even though output
+// `schema` exposes the left/probe side only.
+std::vector<ColumnSchema> CombineSchemasForExplain(
+    const std::vector<ColumnSchema>* lhs,
+    const std::vector<ColumnSchema>* rhs) {
+  std::vector<ColumnSchema> combined;
+  if (lhs != nullptr) {
+    combined.insert(combined.end(), lhs->begin(), lhs->end());
+  }
+  if (rhs != nullptr) {
+    combined.insert(combined.end(), rhs->begin(), rhs->end());
+  }
+  return combined;
+}
+
 std::string FormatNodeLine(const PhysicalPlanNode& node) {
   const std::vector<ColumnSchema>* child_schema =
       (!node.children.empty() && node.children[0] != nullptr)
@@ -526,8 +546,15 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
       }
       out += "]";
       if (hj.residual_condition != nullptr) {
-        out += ", cond=" +
-               FormatBoundExpr(hj.residual_condition.get(), &hj.schema);
+        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
+          const std::vector<ColumnSchema> cond_schema =
+              CombineSchemasForExplain(probe_schema, build_schema);
+          out += ", cond=" +
+                 FormatBoundExpr(hj.residual_condition.get(), &cond_schema);
+        } else {
+          out += ", cond=" +
+                 FormatBoundExpr(hj.residual_condition.get(), &hj.schema);
+        }
       }
       out += hj.output_build_first ? ", build_first=true)"
                                    : ", build_first=false)";
@@ -539,8 +566,24 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
       std::string out = std::string("NestedLoopJoin [") +
                         JoinTypeLabel(nlj.join_type) + "]";
       if (nlj.condition != nullptr) {
-        out += " (cond=" + FormatBoundExpr(nlj.condition.get(), &nlj.schema) +
-               ")";
+        if (nlj.join_type == JoinType::SEMI ||
+            nlj.join_type == JoinType::ANTI) {
+          const std::vector<ColumnSchema>* left_schema =
+              (nlj.children.size() > 0 && nlj.children[0] != nullptr)
+                  ? &nlj.children[0]->schema
+                  : nullptr;
+          const std::vector<ColumnSchema>* right_schema =
+              (nlj.children.size() > 1 && nlj.children[1] != nullptr)
+                  ? &nlj.children[1]->schema
+                  : nullptr;
+          const std::vector<ColumnSchema> cond_schema =
+              CombineSchemasForExplain(left_schema, right_schema);
+          out += " (cond=" + FormatBoundExpr(nlj.condition.get(), &cond_schema) +
+                 ")";
+        } else {
+          out += " (cond=" + FormatBoundExpr(nlj.condition.get(), &nlj.schema) +
+                 ")";
+        }
       }
       return out;
     }

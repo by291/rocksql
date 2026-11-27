@@ -140,8 +140,10 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
 
 // Hash join physical operator with explicit Build/Probe orientation:
 //   - `children[0]` is ALWAYS the Build side (materialized into the hash
-//     table, chosen by CBO as the smaller estimated input).
-//   - `children[1]` is ALWAYS the Probe side (streamed against the hash table).
+//     table, chosen by CBO as the smaller estimated input for INNER/OUTER, and
+//     ALWAYS the subquery/right side for `SEMI` / `ANTI`).
+//   - `children[1]` is ALWAYS the Probe side (streamed against the hash table;
+//     ALWAYS the outer/left side for `SEMI` / `ANTI`).
 //   - `build_keys` evaluate against `children[0]->schema`; `probe_keys`
 //     evaluate against `children[1]->schema` (aligned 1:1 with matching types).
 //   - `join_type` follows `(children[0], children[1])` semantics: `LEFT` means
@@ -149,9 +151,12 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
 //     (Probe) is outer-preserved, `FULL` preserves both, `INNER` neither.
 //     When logical right was chosen as Build, `Planner` flips `LEFT <-> RIGHT`
 //     and sets `output_build_first = false`.
-//   - When `output_build_first == true`, `schema` is `build || probe`; when
-//     `false`, `schema` is `probe || build` (preserving logical `left || right`).
-//   - `residual_condition` (optional non-equi filter) evaluates against
+//   - For `SEMI` and `ANTI`, `output_build_first` is ALWAYS `false`, `schema`
+//     is `children[1]->schema` (`probe`) ONLY, and `residual_condition`
+//     evaluates against `[probe_cols..., build_cols...]` (logical `left || right`).
+//   - For other join types, when `output_build_first == true`, `schema` is
+//     `build || probe`; when `false`, `schema` is `probe || build` (preserving
+//     logical `left || right`) and `residual_condition` evaluates against
 //     `PhysicalHashJoinNode::schema`.
 struct PhysicalHashJoinNode : PhysicalPlanNode {
   JoinType join_type;
@@ -181,7 +186,8 @@ struct PhysicalHashJoinNode : PhysicalPlanNode {
 
 // Nested-loop join physical operator for `CROSS` and non-equi joins.
 // `children[0]` is `left_probe`, `children[1]` is `right_build`; `schema` is
-// `left || right` and `condition` evaluates against `schema` (`nullptr` for
+// `left` ONLY for `SEMI` / `ANTI` and `left || right` otherwise, while
+// `condition` ALWAYS evaluates against `left || right` (`nullptr` for
 // unconditional `CROSS JOIN`).
 struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
   JoinType join_type;
@@ -191,8 +197,8 @@ struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
                              std::unique_ptr<PhysicalPlanNode> left_probe,
                              std::unique_ptr<PhysicalPlanNode> right_build)
       : PhysicalPlanNode(PhysicalPlanKind::NESTED_LOOP_JOIN,
-                         LogicalJoin::ConcatSchemas(left_probe->schema,
-                                                    right_build->schema)),
+                         LogicalJoin::JoinOutputSchema(jt, left_probe->schema,
+                                                       right_build->schema)),
         join_type(jt),
         condition(std::move(cond)) {
     children.push_back(std::move(left_probe));

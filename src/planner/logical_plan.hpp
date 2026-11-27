@@ -203,9 +203,11 @@ struct LogicalSubquery : LogicalPlanNode {
 };
 
 // Binary relational join node.
-// `children[0]` is left input, `children[1]` is right input, and output
-// `schema` is `left->schema || right->schema`. `condition` is `nullptr` only
-// for `JoinType::CROSS`.
+// `children[0]` is left input, `children[1]` is right input. For `SEMI` and
+// `ANTI`, output `schema` is `left->schema` ONLY (while `condition` still
+// evaluates over `left || right` coordinates). For all other join types,
+// output `schema` is `left->schema || right->schema`. `condition` is `nullptr`
+// only for `JoinType::CROSS`.
 struct LogicalJoin : LogicalPlanNode {
   JoinType join_type;
   std::unique_ptr<BoundExpr> condition;
@@ -214,7 +216,7 @@ struct LogicalJoin : LogicalPlanNode {
               std::unique_ptr<LogicalPlanNode> left,
               std::unique_ptr<LogicalPlanNode> right)
       : LogicalPlanNode(LogicalPlanKind::JOIN,
-                        ConcatSchemas(left->schema, right->schema)),
+                        JoinOutputSchema(jt, left->schema, right->schema)),
         join_type(jt),
         condition(std::move(cond)) {
     children.push_back(std::move(left));
@@ -229,6 +231,15 @@ struct LogicalJoin : LogicalPlanNode {
     out.insert(out.end(), lhs.begin(), lhs.end());
     out.insert(out.end(), rhs.begin(), rhs.end());
     return out;
+  }
+
+  [[nodiscard]] static std::vector<ColumnSchema> JoinOutputSchema(
+      JoinType jt, const std::vector<ColumnSchema>& lhs,
+      const std::vector<ColumnSchema>& rhs) {
+    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+      return lhs;
+    }
+    return ConcatSchemas(lhs, rhs);
   }
 };
 

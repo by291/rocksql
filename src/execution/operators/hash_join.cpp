@@ -165,7 +165,21 @@ HashJoinProbeOp::HashJoinProbeOp(
       residual_condition_(std::move(residual_condition)),
       exec_ctx_(exec_ctx) {
   if (state_ != nullptr && residual_condition_ != nullptr) {
-    cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
+    if (state_->join_type == JoinType::SEMI ||
+        state_->join_type == JoinType::ANTI) {
+      // SEMI/ANTI `output_types` holds `probe_types` ONLY, whereas
+      // `residual_condition_` evaluates against `[probe_cols..., build_cols...]`.
+      std::vector<LogicalType> cand_types;
+      cand_types.reserve(state_->probe_types.size() +
+                         state_->build_types.size());
+      cand_types.insert(cand_types.end(), state_->probe_types.begin(),
+                        state_->probe_types.end());
+      cand_types.insert(cand_types.end(), state_->build_types.begin(),
+                        state_->build_types.end());
+      cand_chunk_.Initialize(cand_types, kStandardVectorSize);
+    } else {
+      cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
+    }
   }
 }
 
@@ -175,6 +189,140 @@ void HashJoinProbeOp::ResetInputCursor() noexcept {
   bucket_pos_ = 0;
   probe_buckets_.clear();
   probe_matched_.clear();
+}
+
+Result<OperatorResult> HashJoinProbeOp::ExecuteSemiAnti(const DataChunk& input,
+                                                        DataChunk* output) {
+  const size_t input_count = input.size();
+  const bool is_semi = (state_->join_type == JoinType::SEMI);
+
+  std::vector<Vector> key_vecs;
+  if (Status st =
+          EvaluateKeyExpressions(probe_keys_, input, &key_vecs, exec_ctx_);
+      !st.ok()) {
+    return st;
+  }
+
+  // Fast path without residual predicate: O(1) bucket presence check per probe
+  // row, emitting each qualifying probe row at most once (ignoring build
+  // duplicates). NULL probe keys never match (`SEMI` skips; `ANTI` emits).
+  if (residual_condition_ == nullptr) {
+    std::string key_buf;
+    size_t out_row = 0;
+
+    for (size_t r = 0; r < input_count; ++r) {
+      bool has_match = false;
+      if (!RowHasNullKey(key_vecs, r) && !state_->buckets.empty()) {
+        EncodeVectorTupleKey(key_vecs, r, &key_buf);
+        auto it = state_->buckets.find(key_buf);
+        has_match = (it != state_->buckets.end() && !it->second.empty());
+      }
+
+      const bool emit = is_semi ? has_match : !has_match;
+      if (emit) {
+        CopyChunkRowToChunk(input, r, output, out_row, 0);
+        ++out_row;
+      }
+    }
+
+    output->SetCardinality(out_row);
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Residual-filter path: resolve each probe row's candidate build bucket,
+  // then evaluate `(probe_row, build_row)` candidates in bounded
+  // `kStandardVectorSize` rounds against `cand_chunk_` (`probe || build`)
+  // until each probe row finds a qualifying match or exhausts its bucket.
+  const size_t probe_cols = state_->probe_types.size();
+  std::vector<const std::vector<size_t>*> buckets(input_count, nullptr);
+  if (!state_->buckets.empty()) {
+    std::string key_buf;
+    for (size_t r = 0; r < input_count; ++r) {
+      if (RowHasNullKey(key_vecs, r)) {
+        continue;
+      }
+      EncodeVectorTupleKey(key_vecs, r, &key_buf);
+      auto it = state_->buckets.find(key_buf);
+      if (it != state_->buckets.end()) {
+        buckets[r] = &it->second;
+      }
+    }
+  }
+
+  std::vector<uint8_t> matched(input_count, 0);
+  size_t p_cursor = 0;
+  size_t b_pos = 0;
+
+  while (p_cursor < input_count) {
+    cand_build_indices_.clear();
+    cand_probe_rows_.clear();
+
+    while (p_cursor < input_count &&
+           cand_build_indices_.size() < kStandardVectorSize) {
+      if (matched[p_cursor] != 0 || buckets[p_cursor] == nullptr ||
+          buckets[p_cursor]->empty()) {
+        ++p_cursor;
+        b_pos = 0;
+        continue;
+      }
+
+      const std::vector<size_t>& bucket = *buckets[p_cursor];
+      const size_t avail = bucket.size() - b_pos;
+      const size_t take =
+          std::min(avail, kStandardVectorSize - cand_build_indices_.size());
+      for (size_t i = 0; i < take; ++i) {
+        cand_build_indices_.push_back(bucket[b_pos + i]);
+        cand_probe_rows_.push_back(p_cursor);
+      }
+      b_pos += take;
+
+      if (b_pos == bucket.size()) {
+        ++p_cursor;
+        b_pos = 0;
+      }
+    }
+
+    if (cand_build_indices_.empty()) {
+      break;
+    }
+
+    cand_chunk_.Reset();
+    const size_t cand_count = cand_build_indices_.size();
+    for (size_t i = 0; i < cand_count; ++i) {
+      CopyChunkRowToChunk(input, cand_probe_rows_[i], &cand_chunk_, i, 0);
+      WriteRowValuesToChunk(state_->build_rows[cand_build_indices_[i]],
+                            &cand_chunk_, i, probe_cols);
+    }
+    cand_chunk_.SetCardinality(cand_count);
+
+    SelectionVector sel;
+    auto sel_res = ExpressionExecutor::Select(*residual_condition_, cand_chunk_,
+                                              &sel, exec_ctx_);
+    if (!sel_res.ok()) {
+      ResetInputCursor();
+      return sel_res.status();
+    }
+
+    const size_t matched_count = sel_res.value();
+    for (size_t i = 0; i < matched_count; ++i) {
+      matched[cand_probe_rows_[sel.indices[i]]] = 1;
+    }
+  }
+
+  size_t out_row = 0;
+  for (size_t r = 0; r < input_count; ++r) {
+    const bool is_match = (matched[r] != 0);
+    const bool emit = is_semi ? is_match : !is_match;
+    if (emit) {
+      CopyChunkRowToChunk(input, r, output, out_row, 0);
+      ++out_row;
+    }
+  }
+
+  output->SetCardinality(out_row);
+  ResetInputCursor();
+  return OperatorResult::NEED_MORE_INPUT;
 }
 
 Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
@@ -205,6 +353,11 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
     ResetInputCursor();
     output->SetCardinality(0);
     return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (state_->join_type == JoinType::SEMI ||
+      state_->join_type == JoinType::ANTI) {
+    return ExecuteSemiAnti(input, output);
   }
 
   const size_t build_cols = state_->build_types.size();

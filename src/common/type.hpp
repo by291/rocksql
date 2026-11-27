@@ -41,13 +41,15 @@ enum class TypeId : uint8_t {
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
-// plans, and Execution operators.
+// plans, and Execution operators (`SEMI` and `ANTI` emit left-only schemas).
 enum class JoinType {
   INNER,
   LEFT,
   RIGHT,
   FULL,
-  CROSS
+  CROSS,
+  SEMI,
+  ANTI
 };
 
 // Represents a SQL column or expression type together with PostgreSQL metadata

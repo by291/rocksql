@@ -460,6 +460,9 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       }
       auto build_srcs = ResolvePhysicalColumnSources(*hj.children[0], catalog);
       auto probe_srcs = ResolvePhysicalColumnSources(*hj.children[1], catalog);
+      if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
+        return probe_srcs;
+      }
       std::vector<ColumnStatSource> out;
       out.reserve(build_srcs.size() + probe_srcs.size());
       if (hj.output_build_first) {
@@ -479,6 +482,9 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
         return std::vector<ColumnStatSource>(nlj.schema.size());
       }
       auto l_srcs = ResolvePhysicalColumnSources(*nlj.children[0], catalog);
+      if (nlj.join_type == JoinType::SEMI || nlj.join_type == JoinType::ANTI) {
+        return l_srcs;
+      }
       auto r_srcs = ResolvePhysicalColumnSources(*nlj.children[1], catalog);
       l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
       return l_srcs;
@@ -741,6 +747,10 @@ std::vector<ColumnStatSource> CostModel::ResolveLogicalColumnSources(
         return std::vector<ColumnStatSource>(join.schema.size());
       }
       auto l_srcs = ResolveLogicalColumnSources(*join.children[0], catalog);
+      if (join.join_type == JoinType::SEMI ||
+          join.join_type == JoinType::ANTI) {
+        return l_srcs;
+      }
       auto r_srcs = ResolveLogicalColumnSources(*join.children[1], catalog);
       l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
       return l_srcs;
@@ -764,7 +774,13 @@ CostEstimate CostModel::EstimateJoinStep(
 
   double out_rows = 0.0;
   if (join_type == JoinType::CROSS || condition == nullptr) {
-    out_rows = l_rows * r_rows;
+    if (join_type == JoinType::SEMI) {
+      out_rows = (r_rows > 0.0) ? l_rows : 0.0;
+    } else if (join_type == JoinType::ANTI) {
+      out_rows = (r_rows > 0.0) ? 0.0 : l_rows;
+    } else {
+      out_rows = l_rows * r_rows;
+    }
   } else {
     // Split AND conjuncts into equi-join keys and residual filter predicates.
     std::vector<const BoundExpr*> conjuncts;
@@ -841,13 +857,21 @@ CostEstimate CostModel::EstimateJoinStep(
       case JoinType::FULL:
         out_rows = std::max(std::max(l_rows, r_rows), inner_rows);
         break;
+      case JoinType::SEMI:
+        out_rows = std::min(l_rows, std::max(0.0, inner_rows));
+        break;
+      case JoinType::ANTI:
+        out_rows = std::max(0.0, l_rows - std::min(l_rows, std::max(0.0, inner_rows)));
+        break;
     }
   }
 
   double step_cost = 0.0;
   if (is_hash_join) {
-    const double build_rows = std::min(l_rows, r_rows);
-    const double probe_rows = std::max(l_rows, r_rows);
+    const bool is_semi_anti =
+        (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
+    const double build_rows = is_semi_anti ? r_rows : std::min(l_rows, r_rows);
+    const double probe_rows = is_semi_anti ? l_rows : std::max(l_rows, r_rows);
     step_cost = left_est.cost + right_est.cost + build_rows * 1.5 +
                 probe_rows * 1.0 + out_rows * 0.2;
   } else {
@@ -1169,8 +1193,20 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
 
       if (hj.residual_condition != nullptr) {
-        const auto out_srcs = ResolvePhysicalColumnSources(hj, catalog);
-        total_sel *= EstimateSelectivity(hj.residual_condition.get(), out_srcs);
+        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
+          std::vector<ColumnStatSource> cond_srcs;
+          cond_srcs.reserve(probe_srcs.size() + build_srcs.size());
+          cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                           probe_srcs.end());
+          cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                           build_srcs.end());
+          total_sel *=
+              EstimateSelectivity(hj.residual_condition.get(), cond_srcs);
+        } else {
+          const auto out_srcs = ResolvePhysicalColumnSources(hj, catalog);
+          total_sel *=
+              EstimateSelectivity(hj.residual_condition.get(), out_srcs);
+        }
       }
 
       const double inner_rows = b_est.rows * p_est.rows * total_sel;
@@ -1181,6 +1217,11 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         out_rows = std::max(p_est.rows, inner_rows);
       } else if (hj.join_type == JoinType::FULL) {
         out_rows = std::max(std::max(b_est.rows, p_est.rows), inner_rows);
+      } else if (hj.join_type == JoinType::SEMI) {
+        out_rows = std::min(p_est.rows, std::max(0.0, inner_rows));
+      } else if (hj.join_type == JoinType::ANTI) {
+        out_rows = std::max(
+            0.0, p_est.rows - std::min(p_est.rows, std::max(0.0, inner_rows)));
       }
 
       const double cost = b_est.cost + p_est.cost + b_est.rows * 1.5 +
@@ -1198,7 +1239,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                nlj.children[0]->estimated_cost};
       const CostEstimate r_est{nlj.children[1]->estimated_rows,
                                nlj.children[1]->estimated_cost};
-      auto combined = ResolvePhysicalColumnSources(nlj, catalog);
+      auto combined = ResolvePhysicalColumnSources(*nlj.children[0], catalog);
+      auto r_srcs = ResolvePhysicalColumnSources(*nlj.children[1], catalog);
+      combined.insert(combined.end(), r_srcs.begin(), r_srcs.end());
       return EstimateJoinStep(nlj.join_type, l_est, r_est, nlj.condition.get(),
                               combined, /*is_hash_join=*/false);
     }

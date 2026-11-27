@@ -747,6 +747,8 @@ JoinType FlipOuterJoinType(JoinType jt) noexcept {
     case JoinType::INNER:
     case JoinType::FULL:
     case JoinType::CROSS:
+    case JoinType::SEMI:
+    case JoinType::ANTI:
       return jt;
   }
   return jt;
@@ -873,7 +875,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
           if (c == nullptr) continue;
           if (c->kind == BoundExprKind::BINARY) {
             const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-            if (bin.op == BinaryOp::EQ) {
+            if (bin.op == BinaryOp::EQ &&
+                bin.left != nullptr && bin.right != nullptr &&
+                bin.left->return_type == bin.right->return_type) {
               if (ExprUsesOnlySide(bin.left.get(), left_cols, true) &&
                   ExprUsesOnlySide(bin.right.get(), left_cols, false)) {
                 auto lk = bin.left->Clone();
@@ -905,12 +909,18 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
             join.condition ? join.condition->Clone() : nullptr,
             std::move(left_phys), std::move(right_phys));
       } else {
-        // Choose the smaller estimated input as `children[0]` (Build side).
-        // When swapping right -> build, flip `LEFT <-> RIGHT` so `join_type`
-        // preserves `(children[0], children[1])` semantics and set
-        // `output_build_first = false` so output remains `left || right`.
+        const bool is_semi_anti =
+            (join.join_type == JoinType::SEMI ||
+             join.join_type == JoinType::ANTI);
+
+        // For `SEMI` / `ANTI`, `children[0]` is ALWAYS Build (subquery / logical
+        // right), `children[1]` is ALWAYS Probe (outer / logical left),
+        // `output_build_first = false`, and `schema` is `probe->schema` ONLY.
+        // For `INNER` / `OUTER`, choose the smaller estimated input as Build.
         const bool build_is_left =
-            (left_phys->estimated_rows <= right_phys->estimated_rows);
+            is_semi_anti
+                ? false
+                : (left_phys->estimated_rows <= right_phys->estimated_rows);
 
         JoinType phys_jt = join.join_type;
         bool output_build_first = true;
@@ -930,7 +940,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
           probe_child = std::move(left_phys);
           build_keys = std::move(right_keys);
           probe_keys = std::move(left_keys);
-          phys_jt = FlipOuterJoinType(join.join_type);
+          phys_jt = is_semi_anti ? join.join_type
+                                 : FlipOuterJoinType(join.join_type);
           output_build_first = false;
         }
 
