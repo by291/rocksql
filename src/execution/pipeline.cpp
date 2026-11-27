@@ -749,22 +749,32 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
       *pipeline_finished = true;
     }
 
+    // Track downstream early termination separately from this operator's own
+    // `FINISHED` signal: an upstream `FINISHED` (e.g., `PhysicalLimit` reaching
+    // limit 0 after emitting its last slice) must NOT abort `HAVE_MORE_OUTPUT`
+    // fan-out loops in downstream operators while draining that final batch.
+    bool downstream_finished = false;
+
     // Critical Multi-Batch Invariant (Review Focus #4):
     // A selective operator (`PhysicalFilter`) or `LIMIT 0` can return with
     // `out_chunk.size() == 0`. Skip downstream operators and `sink_->Consume()`
     // for empty chunks.
     if (out_chunk.size() > 0) {
       if (Status st = PushThroughOperators(op_idx + 1, out_chunk, op_chunks,
-                                           pipeline_finished);
+                                           &downstream_finished);
           !st.ok()) {
         return st;
       }
     }
 
-    // Continue calling `Execute(same_input, &out_chunk)` ONLY while the
+    if (downstream_finished) {
+      *pipeline_finished = true;
+    }
+
+    // Continue calling `Execute(same_input, &out_chunk)` ONLY while this
     // operator returned `HAVE_MORE_OUTPUT` and no downstream stage triggered
-    // early termination (`*pipeline_finished`).
-    if (status_tag != OperatorResult::HAVE_MORE_OUTPUT || *pipeline_finished) {
+    // early termination (`downstream_finished`).
+    if (status_tag != OperatorResult::HAVE_MORE_OUTPUT || downstream_finished) {
       break;
     }
   }

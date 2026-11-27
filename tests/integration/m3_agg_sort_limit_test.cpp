@@ -514,6 +514,33 @@ TEST(M3AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
     EXPECT_EQ(sink_ptr->rows()[4][0].GetInt4(), 200);
   }
 
+  // Regression: upstream `PhysicalLimit` returning `OperatorResult::FINISHED`
+  // with its final non-empty slice MUST still allow a downstream fan-out
+  // operator (`FanOutDuplicateOp`) to complete all `HAVE_MORE_OUTPUT` rounds.
+  {
+    auto src = std::make_unique<SingleBatchInt4Source>(5);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<PhysicalLimit>(
+        /*limit=*/2, /*offset=*/0,
+        std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+    ops.push_back(std::make_unique<FanOutDuplicateOp>(3));
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+
+    Pipeline pipe(std::move(src), std::move(ops), std::move(sink));
+    ASSERT_TRUE(pipe.Execute().ok());
+
+    // Limit slices [0, 1] and returns FINISHED; FanOutDuplicateOp(3) emits
+    // [0, 1], [100, 101], [200, 201].
+    ASSERT_EQ(sink_ptr->rows().size(), 6u);
+    EXPECT_EQ(sink_ptr->rows()[0][0].GetInt4(), 0);
+    EXPECT_EQ(sink_ptr->rows()[1][0].GetInt4(), 1);
+    EXPECT_EQ(sink_ptr->rows()[2][0].GetInt4(), 100);
+    EXPECT_EQ(sink_ptr->rows()[3][0].GetInt4(), 101);
+    EXPECT_EQ(sink_ptr->rows()[4][0].GetInt4(), 200);
+    EXPECT_EQ(sink_ptr->rows()[5][0].GetInt4(), 201);
+  }
+
   // Joins remain cleanly rejected with 0A000 until Task 7.
   ScopedTempDir tmp("rocksql_m3_join_stub");
   DbConfig cfg;
