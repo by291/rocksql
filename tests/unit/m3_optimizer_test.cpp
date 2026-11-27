@@ -492,6 +492,42 @@ TEST(M3OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTabl
               "med");
   }
 
+  // 2c. Mixing inner join and cross-joined table (`big, med, small WHERE
+  //     big.k = med.bk`): DP must track `is_connected` and form `(big JOIN
+  //     med) CROSS small` (`NestedLoopJoin` on top, `HashJoin` below) rather
+  //     than a premature `big JOIN (med CROSS small)`.
+  for (const char* mix_sql : {
+           "SELECT big.id, small.id FROM big, med, small WHERE big.k = med.bk",
+           "SELECT big.id, small.id FROM small, big, med WHERE big.k = med.bk",
+       }) {
+    auto stmts = Parser::Parse(mix_sql).value();
+    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    auto log = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound).value(), db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()).value();
+
+    ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION) << mix_sql;
+    ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN)
+        << mix_sql;
+    const auto* nlj =
+        static_cast<const PhysicalNestedLoopJoinNode*>(phys->children[0].get());
+    EXPECT_EQ(nlj->join_type, JoinType::CROSS) << mix_sql;
+
+    const PhysicalHashJoinNode* hj = nullptr;
+    const PhysicalSeqScanNode* cross_scan = nullptr;
+    for (const auto& ch : nlj->children) {
+      if (ch->kind == PhysicalPlanKind::HASH_JOIN) {
+        hj = static_cast<const PhysicalHashJoinNode*>(ch.get());
+      } else if (ch->kind == PhysicalPlanKind::SEQ_SCAN) {
+        cross_scan = static_cast<const PhysicalSeqScanNode*>(ch.get());
+      }
+    }
+    ASSERT_NE(hj, nullptr) << mix_sql;
+    ASSERT_NE(cross_scan, nullptr) << mix_sql;
+    EXPECT_EQ(cross_scan->table->table_name, "small") << mix_sql;
+    EXPECT_EQ(hj->join_type, JoinType::INNER) << mix_sql;
+  }
+
   // 3. > 8 tables triggers greedy join ordering cleanly without exponential blowup.
   {
     for (int i = 0; i < 10; ++i) {

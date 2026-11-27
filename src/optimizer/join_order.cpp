@@ -283,6 +283,7 @@ void CollectInnerJoinRegion(
 
 struct PlanTreeShape {
   bool is_leaf = true;
+  bool is_connected = true;
   size_t leaf_id = 0;
   int left_idx = -1;
   int right_idx = -1;
@@ -472,13 +473,17 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
         continue;  // Single-relation base case.
       }
 
-      // First pass: evaluate connected splits; second pass (fallback only if
-      // `mask` has no connected split): allow Cartesian cross-product splits.
+      // First pass: evaluate connected splits where BOTH sub-plans are already
+      // connected and at least one join edge spans `(left, right)`.
+      // Second pass (fallback only if `mask` has no fully connected split):
+      // minimize total cost across all splits, avoiding premature cross
+      // products inside an otherwise connected join tree.
       for (int pass = 0; pass < 2 && dp_shape[mask] < 0; ++pass) {
         const bool require_connected = (pass == 0);
         double best_cost = std::numeric_limits<double>::infinity();
         int best_left = -1;
         int best_right = -1;
+        bool best_connected = false;
         CostEstimate best_est{};
 
         for (uint32_t sub = (mask - 1u) & mask; sub > 0;
@@ -500,11 +505,14 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
             std::swap(l_idx, r_idx);
           }
 
-          bool connected = false;
+          const PlanTreeShape& l_shape = shapes[static_cast<size_t>(l_idx)];
+          const PlanTreeShape& r_shape = shapes[static_cast<size_t>(r_idx)];
+          bool edge_bridges = false;
           const CostEstimate join_est = EvaluateJoinSplit(
-              shapes[static_cast<size_t>(l_idx)],
-              shapes[static_cast<size_t>(r_idx)], leaves, edges, &connected);
-          if (require_connected && !connected) {
+              l_shape, r_shape, leaves, edges, &edge_bridges);
+          const bool split_connected =
+              l_shape.is_connected && r_shape.is_connected && edge_bridges;
+          if (require_connected && !split_connected) {
             continue;
           }
 
@@ -512,6 +520,7 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
             best_cost = join_est.cost;
             best_left = l_idx;
             best_right = r_idx;
+            best_connected = split_connected;
             best_est = join_est;
           }
         }
@@ -519,6 +528,7 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
         if (best_left >= 0 && best_right >= 0) {
           PlanTreeShape combined;
           combined.is_leaf = false;
+          combined.is_connected = best_connected;
           combined.left_idx = best_left;
           combined.right_idx = best_right;
           combined.est = best_est;
@@ -571,10 +581,12 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
           if (shapes[rj].est.rows < shapes[li].est.rows) {
             std::swap(li, rj);
           }
-          bool connected = false;
+          bool edge_bridges = false;
           const CostEstimate je = EvaluateJoinSplit(
-              shapes[li], shapes[rj], leaves, edges, &connected);
-          if (connected && je.cost < best_connected_cost) {
+              shapes[li], shapes[rj], leaves, edges, &edge_bridges);
+          const bool split_connected =
+              shapes[li].is_connected && shapes[rj].is_connected && edge_bridges;
+          if (split_connected && je.cost < best_connected_cost) {
             found_connected = true;
             best_connected_cost = je.cost;
             best_ci = i;
@@ -602,6 +614,7 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
 
       PlanTreeShape combined;
       combined.is_leaf = false;
+      combined.is_connected = found_connected;
       combined.left_idx = static_cast<int>(li);
       combined.right_idx = static_cast<int>(rj);
       combined.est = pick_est;
