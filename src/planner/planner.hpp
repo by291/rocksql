@@ -51,10 +51,12 @@ class Planner {
 
   // Formats an optimized `PhysicalPlanNode` tree as a human-readable indented
   // multi-line execution plan for `EXPLAIN` (and `EXPLAIN ANALYZE` when
-  // `actual_stats` is non-null).
+  // `actual_stats` is non-null, optionally appending total `Execution Time`
+  // when `total_elapsed_ms >= 0.0`).
   [[nodiscard]] static std::string FormatExplain(
       const PhysicalPlanNode& plan,
-      const std::vector<OperatorTelemetry>* actual_stats = nullptr);
+      const std::vector<OperatorTelemetry>* actual_stats = nullptr,
+      double total_elapsed_ms = -1.0);
 };
 
 }  // namespace rocksql

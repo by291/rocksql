@@ -35,7 +35,7 @@
 //     immediately with `0A000` inside `IN_TXN` so a session never attempts to
 //     upgrade its held shared `txn_schema_lock_` to an exclusive lock (which
 //     would deadlock) or run non-transactional maintenance inside a txn block.
-//   - Inside `IN_TXN`, `EXPLAIN` and DML/SELECT reuse the already-held
+//   - Inside `IN_TXN`, `EXPLAIN [ANALYZE]` and DML/SELECT reuse the already-held
 //     `txn_schema_lock_` without re-locking `schema_lock_`.
 //   - Member declaration order places `txn_schema_lock_` BEFORE `active_txn_`,
 //     and `~Session()` explicitly aborts and resets `active_txn_` BEFORE
@@ -120,8 +120,8 @@ class Session {
 
   [[nodiscard]] Result<QueryResult> ExecuteDdl(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);
-  [[nodiscard]] Result<QueryResult> ExecuteExplain(
-      const ast::Statement& stmt) const;
+  [[nodiscard]] Result<QueryResult> ExecuteExplain(const ast::Statement& stmt,
+                                                   Transaction* active_txn);
   [[nodiscard]] Result<QueryResult> ExecutePlanInTxn(const ast::Statement& stmt,
                                                      Transaction* txn);
 

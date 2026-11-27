@@ -590,16 +590,24 @@ void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
 
 std::string FormatExplainTree(
     const PhysicalPlanNode& plan,
-    const std::vector<OperatorTelemetry>* actual_stats) {
+    const std::vector<OperatorTelemetry>* actual_stats,
+    double total_elapsed_ms) {
   std::ostringstream out;
   AppendPlanLines(plan, 0, actual_stats, &out);
+
+  if (actual_stats != nullptr && total_elapsed_ms >= 0.0) {
+    out << "\nExecution Time: " << std::fixed << std::setprecision(2)
+        << total_elapsed_ms << " ms";
+  }
+
   return out.str();
 }
 
 std::string Planner::FormatExplain(
     const PhysicalPlanNode& plan,
-    const std::vector<OperatorTelemetry>* actual_stats) {
-  return FormatExplainTree(plan, actual_stats);
+    const std::vector<OperatorTelemetry>* actual_stats,
+    double total_elapsed_ms) {
+  return FormatExplainTree(plan, actual_stats, total_elapsed_ms);
 }
 
 }  // namespace rocksql

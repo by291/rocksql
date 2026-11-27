@@ -20,9 +20,12 @@ namespace rocksql {
 
 // Formats `plan` as an indented multi-line execution plan tree (2 spaces per
 // depth level, `"-> "` prefix on child operators), including CBO cost/row
-// estimates and optional `actual_stats` (`actual rows=.. time=..ms`).
+// estimates, optional `actual_stats` (`actual rows=.. time=..ms`), and
+// optional total execution time (`Execution Time: .. ms` when
+// `total_elapsed_ms >= 0.0`).
 [[nodiscard]] std::string FormatExplainTree(
     const PhysicalPlanNode& plan,
-    const std::vector<OperatorTelemetry>* actual_stats = nullptr);
+    const std::vector<OperatorTelemetry>* actual_stats = nullptr,
+    double total_elapsed_ms = -1.0);
 
 }  // namespace rocksql

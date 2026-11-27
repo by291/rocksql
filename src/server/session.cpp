@@ -5,6 +5,7 @@
 #include "server/session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -211,6 +212,73 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   return stats;
 }
 
+// Lowers a bound DML/SELECT statement through M1-M3 logical optimization (using
+// persisted CBO statistics when `catalog` is non-null) into a `PhysicalPlanNode`
+// tree ready for `EXPLAIN` formatting or `PipelineBuilder::BuildExecutor`.
+Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
+    const BoundStatement& bound, const Catalog* catalog) {
+  auto logical_res = Planner::CreateLogicalPlan(bound);
+  if (!logical_res.ok()) {
+    return logical_res.status();
+  }
+
+  std::unique_ptr<LogicalPlanNode> optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical_res).value(), catalog);
+
+  return Planner::CreatePhysicalPlan(*optimized, catalog);
+}
+
+// Lowers `physical_plan` into a multi-pipeline `PipelineExecutor`, executes all
+// stages in topological order inside `txn`, rolls back only `stmt_write_set_`
+// on runtime failure, and promotes statement writes into `txn_write_set_` on
+// success.
+Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
+    const PhysicalPlanNode& physical_plan, Transaction* txn, Catalog* catalog,
+    bool collect_telemetry, double* out_elapsed_ms) {
+  auto exec_res = PipelineBuilder::BuildExecutor(physical_plan, txn, catalog,
+                                                 collect_telemetry);
+  if (!exec_res.ok()) {
+    return exec_res.status();
+  }
+  std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
+
+  const auto t0 = std::chrono::steady_clock::now();
+  Status exec_st = exec->Execute();
+  const auto t1 = std::chrono::steady_clock::now();
+  if (!exec_st.ok()) {
+    txn->RollbackStatement();
+    return exec_st;
+  }
+
+  if (out_elapsed_ms != nullptr) {
+    *out_elapsed_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+  }
+
+  // Promote buffered `stmt_write_set_` writes into `txn_write_set_` so
+  // subsequent statements in an explicit transaction observe their own writes
+  // while leaving `txn` open until `COMMIT` / `ROLLBACK`.
+  txn->CommitStatement();
+  return exec;
+}
+
+QueryResult FormatExplainQueryResult(const std::string& plan_text) {
+  QueryResult result;
+  result.command_tag = "EXPLAIN";
+  result.columns.push_back(
+      ColumnSchema{"QUERY PLAN", LogicalType{TypeId::TEXT}});
+
+  // Split indented multi-line physical plan text into 1-column `TEXT` rows,
+  // matching PostgreSQL's `EXPLAIN` output framing.
+  std::istringstream lines(plan_text);
+  std::string line;
+  while (std::getline(lines, line)) {
+    result.rows.push_back({Value::MakeText(std::move(line))});
+  }
+
+  return result;
+}
+
 }  // namespace
 
 Session::Session(Database* db) : db_(db) {}
@@ -399,11 +467,11 @@ Result<QueryResult> Session::ExecuteInIdleState(const ast::Statement& stmt) {
   }
 
   // ---------------------------------------------------------------------------
-  // `EXPLAIN` (Bind -> Optimize -> Physical Plan Formatting Only)
+  // `EXPLAIN [ANALYZE]` (Plan Formatting & Optional Telemetry Execution)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
     auto schema_lock = catalog->AcquireSchemaSharedLock();
-    return ExecuteExplain(stmt);
+    return ExecuteExplain(stmt, /*active_txn=*/nullptr);
   }
 
   // ---------------------------------------------------------------------------
@@ -494,10 +562,16 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   }
 
   // ---------------------------------------------------------------------------
-  // `EXPLAIN` Inside `IN_TXN` (Reuses Held `txn_schema_lock_`)
+  // `EXPLAIN [ANALYZE]` Inside `IN_TXN` (Reuses Held `txn_schema_lock_`)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
-    auto explain_res = ExecuteExplain(stmt);
+    if (!active_txn_) {
+      txn_state_ = TxnState::FAILED_TXN;
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Session missing active transaction");
+    }
+
+    auto explain_res = ExecuteExplain(stmt, active_txn_.get());
     if (!explain_res.ok()) {
       txn_state_ = TxnState::FAILED_TXN;
       return explain_res.status();
@@ -648,8 +722,10 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   return QueryResult{.command_tag = "ANALYZE"};
 }
 
-Result<QueryResult> Session::ExecuteExplain(const ast::Statement& stmt) const {
-  const Catalog* catalog = db_->catalog();
+Result<QueryResult> Session::ExecuteExplain(const ast::Statement& stmt,
+                                            Transaction* active_txn) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
 
   auto bound_res = Binder::Bind(stmt, *catalog);
   if (!bound_res.ok()) {
@@ -661,45 +737,60 @@ Result<QueryResult> Session::ExecuteExplain(const ast::Statement& stmt) const {
   }
 
   const auto& explain = static_cast<const BoundExplain&>(*bound_res.value());
-  if (explain.analyze) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "feature not supported: EXPLAIN ANALYZE execution not yet implemented");
-  }
   if (explain.inner == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::ExecuteExplain missing inner statement");
   }
 
-  auto logical_res = Planner::CreateLogicalPlan(*explain.inner);
-  if (!logical_res.ok()) {
-    return logical_res.status();
-  }
-
-  std::unique_ptr<LogicalPlanNode> optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical_res).value());
-
-  auto physical_res = Planner::CreatePhysicalPlan(*optimized);
+  auto physical_res = BuildPhysicalPlan(*explain.inner, catalog);
   if (!physical_res.ok()) {
     return physical_res.status();
   }
+  const PhysicalPlanNode& physical_plan = *physical_res.value();
 
-  const std::string plan_text = Planner::FormatExplain(*physical_res.value());
-
-  QueryResult result;
-  result.command_tag = "EXPLAIN";
-  result.columns.push_back(
-      ColumnSchema{"QUERY PLAN", LogicalType{TypeId::TEXT}});
-
-  // Split indented multi-line physical plan text into 1-column `TEXT` rows,
-  // matching PostgreSQL's `EXPLAIN` output framing.
-  std::istringstream lines(plan_text);
-  std::string line;
-  while (std::getline(lines, line)) {
-    result.rows.push_back({Value::MakeText(std::move(line))});
+  if (!explain.analyze) {
+    return FormatExplainQueryResult(Planner::FormatExplain(physical_plan));
   }
 
-  return result;
+  // `EXPLAIN ANALYZE`: execute the inner plan with per-operator telemetry inside
+  // the active explicit transaction (leaving it open for subsequent COMMIT or
+  // ROLLBACK) or inside a dedicated auto-commit transaction (committing DML
+  // changes immediately upon completion, matching PostgreSQL).
+  Transaction* run_txn = active_txn;
+  std::unique_ptr<Transaction> owned_txn;
+  if (run_txn == nullptr) {
+    owned_txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
+    if (!owned_txn) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Session::ExecuteExplain failed to begin transaction");
+    }
+    run_txn = owned_txn.get();
+  } else {
+    // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
+    txn_mgr->BeginStatement(run_txn);
+  }
+
+  double elapsed_ms = 0.0;
+  auto exec_res = ExecutePhysicalPlanInTxn(
+      physical_plan, run_txn, catalog, /*collect_telemetry=*/true, &elapsed_ms);
+  if (!exec_res.ok()) {
+    if (owned_txn) {
+      txn_mgr->Abort(owned_txn.get());
+    }
+    return exec_res.status();
+  }
+
+  if (owned_txn) {
+    if (Status commit_st = txn_mgr->Commit(owned_txn.get()); !commit_st.ok()) {
+      txn_mgr->Abort(owned_txn.get());
+      return commit_st;
+    }
+  }
+
+  const std::string plan_text = Planner::FormatExplain(
+      physical_plan, &exec_res.value()->telemetry(), elapsed_ms);
+  return FormatExplainQueryResult(plan_text);
 }
 
 Result<QueryResult> Session::ExecutePlanInTxn(const ast::Statement& stmt,
@@ -712,67 +803,43 @@ Result<QueryResult> Session::ExecutePlanInTxn(const ast::Statement& stmt,
   }
   const BoundStatement& bound = *bound_res.value();
 
-  auto logical_res = Planner::CreateLogicalPlan(bound);
-  if (!logical_res.ok()) {
-    return logical_res.status();
-  }
-
-  std::unique_ptr<LogicalPlanNode> optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical_res).value());
-
-  auto physical_res = Planner::CreatePhysicalPlan(*optimized);
+  auto physical_res = BuildPhysicalPlan(bound, catalog);
   if (!physical_res.ok()) {
     return physical_res.status();
   }
   const PhysicalPlanNode& physical_plan = *physical_res.value();
 
-  auto pipeline_res = PipelineBuilder::Build(physical_plan, txn, catalog);
-  if (!pipeline_res.ok()) {
-    return pipeline_res.status();
+  auto exec_res = ExecutePhysicalPlanInTxn(
+      physical_plan, txn, catalog, /*collect_telemetry=*/false, nullptr);
+  if (!exec_res.ok()) {
+    return exec_res.status();
   }
-  std::unique_ptr<Pipeline> pipeline = std::move(pipeline_res).value();
-
-  if (Status exec_st = pipeline->Execute(); !exec_st.ok()) {
-    txn->RollbackStatement();
-    return exec_st;
-  }
-
-  // Promote buffered `stmt_write_set_` writes into `txn_write_set_` so
-  // subsequent statements in an explicit transaction observe their own writes
-  // while leaving `txn` open until `COMMIT` / `ROLLBACK`.
-  txn->CommitStatement();
+  std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
 
   QueryResult result;
   if (physical_plan.kind == PhysicalPlanKind::INSERT) {
-    const auto* insert_sink =
-        static_cast<const PhysicalInsert*>(pipeline->sink());
-    const uint64_t affected = insert_sink->rows_inserted();
+    const uint64_t affected = exec->rows_affected();
     result.command_tag = "INSERT 0 " + std::to_string(affected);
     result.rows_affected = affected;
     return result;
   }
 
   if (physical_plan.kind == PhysicalPlanKind::UPDATE) {
-    const auto* update_sink =
-        static_cast<const PhysicalUpdate*>(pipeline->sink());
-    const uint64_t affected = update_sink->rows_updated();
+    const uint64_t affected = exec->rows_affected();
     result.command_tag = "UPDATE " + std::to_string(affected);
     result.rows_affected = affected;
     return result;
   }
 
   if (physical_plan.kind == PhysicalPlanKind::DELETE) {
-    const auto* delete_sink =
-        static_cast<const PhysicalDelete*>(pipeline->sink());
-    const uint64_t affected = delete_sink->rows_deleted();
+    const uint64_t affected = exec->rows_affected();
     result.command_tag = "DELETE " + std::to_string(affected);
     result.rows_affected = affected;
     return result;
   }
 
-  auto* result_sink = static_cast<QueryResultSink*>(pipeline->sink());
   result.columns = physical_plan.schema;
-  result.rows = result_sink->TakeRows();
+  result.rows = exec->TakeResultRows();
   result.command_tag = "SELECT " + std::to_string(result.rows.size());
   return result;
 }
