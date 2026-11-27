@@ -1832,6 +1832,12 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
     case BoundExprKind::SCALAR_FUNC:
       return EvalScalarFunc(static_cast<const BoundScalarFuncExpr&>(expr),
                             chunk, out);
+
+    case BoundExprKind::AGGREGATE:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "feature not supported: aggregate expression evaluation requires "
+          "HashAgg operator");
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

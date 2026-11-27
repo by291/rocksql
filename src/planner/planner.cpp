@@ -631,6 +631,14 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
       }
       return expr;
     }
+
+    case BoundExprKind::AGGREGATE: {
+      auto& agg = static_cast<BoundAggExpr&>(*expr);
+      if (agg.arg != nullptr) {
+        agg.arg = FoldConstantExpr(std::move(agg.arg));
+      }
+      return expr;
+    }
   }
 
   return expr;
@@ -756,6 +764,11 @@ void CollectReferencedColumns(const BoundExpr* expr,
         CollectReferencedColumns(arg.get(), out_cols);
       }
       return;
+
+    case BoundExprKind::AGGREGATE:
+      CollectReferencedColumns(
+          static_cast<const BoundAggExpr&>(*expr).arg.get(), out_cols);
+      return;
   }
 }
 
@@ -825,6 +838,11 @@ void RemapColumnIndices(BoundExpr* expr,
       for (auto& arg : static_cast<BoundScalarFuncExpr&>(*expr).args) {
         RemapColumnIndices(arg.get(), old_to_new);
       }
+      return;
+
+    case BoundExprKind::AGGREGATE:
+      RemapColumnIndices(static_cast<BoundAggExpr&>(*expr).arg.get(),
+                         old_to_new);
       return;
   }
 }
@@ -1504,6 +1522,11 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
           SqlState::INTERNAL_ERROR,
           "Planner::CreateLogicalPlan: DDL/control statements have no query plan");
 
+    case BoundStmtKind::ANALYZE:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "feature not supported: ANALYZE execution not yet implemented");
+
     case BoundStmtKind::INSERT: {
       const auto& ins = static_cast<const BoundInsert&>(stmt);
       const uint32_t user_col_count = UserColumnCount(*ins.table);
@@ -1555,22 +1578,42 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     case BoundStmtKind::SELECT: {
       const auto& sel = static_cast<const BoundSelect&>(stmt);
 
+      // Ruling M3-2 placeholder guard until Task 5 implements M3 joins,
+      // aggregation, sorting, distinct, and limit operators in Planner.
+      if ((sel.from_ref != nullptr &&
+           sel.from_ref->kind != BoundTableRefKind::BASE_TABLE) ||
+          sel.is_distinct || !sel.group_by.empty() || !sel.aggregates.empty() ||
+          sel.having_expr != nullptr || !sel.order_by.empty() ||
+          sel.limit.has_value() || sel.offset.has_value()) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 SELECT relational operators not yet "
+            "implemented in Planner");
+      }
+
+      std::shared_ptr<const TableCatalogEntry> single_table = sel.table;
+      if (single_table == nullptr && sel.from_ref != nullptr &&
+          sel.from_ref->kind == BoundTableRefKind::BASE_TABLE) {
+        single_table =
+            static_cast<const BoundBaseTableRef&>(*sel.from_ref).table;
+      }
+
       // Build leaf source: LogicalGet for table scans, or a 1-row empty
       // LogicalValues for table-less queries (`SELECT 1 + 1`).
       std::unique_ptr<LogicalPlanNode> cur;
-      if (sel.table != nullptr) {
-        const uint32_t user_col_count = UserColumnCount(*sel.table);
+      if (single_table != nullptr) {
+        const uint32_t user_col_count = UserColumnCount(*single_table);
         std::vector<uint32_t> col_indices;
         std::vector<ColumnSchema> scan_schema;
         col_indices.reserve(user_col_count);
         scan_schema.reserve(user_col_count);
         for (uint32_t i = 0; i < user_col_count; ++i) {
-          const ColumnDef& col = sel.table->columns[i];
+          const ColumnDef& col = single_table->columns[i];
           col_indices.push_back(i);
           scan_schema.push_back(ColumnSchema{col.name, col.type});
         }
         cur = std::make_unique<LogicalGet>(
-            sel.table, std::move(col_indices), std::move(scan_schema));
+            single_table, std::move(col_indices), std::move(scan_schema));
       } else {
         std::vector<std::vector<std::unique_ptr<BoundExpr>>> one_empty_row(1);
         cur = std::make_unique<LogicalValues>(

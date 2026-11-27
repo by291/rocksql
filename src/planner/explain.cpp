@@ -108,6 +108,23 @@ const char* ScalarFuncName(ScalarFuncKind fn) noexcept {
   return "UNKNOWN";
 }
 
+const char* AggFuncName(AggFuncKind fn) noexcept {
+  switch (fn) {
+    case AggFuncKind::COUNT_STAR:
+    case AggFuncKind::COUNT:
+      return "COUNT";
+    case AggFuncKind::SUM:
+      return "SUM";
+    case AggFuncKind::AVG:
+      return "AVG";
+    case AggFuncKind::MIN:
+      return "MIN";
+    case AggFuncKind::MAX:
+      return "MAX";
+  }
+  return "UNKNOWN";
+}
+
 // Formats a bound expression tree into readable SQL-like syntax. When
 // `BoundColumnRefExpr::col_name` is empty (e.g., programmatically constructed
 // expressions), falls back to `input_schema[col_idx].name`.
@@ -229,6 +246,15 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       }
       out.push_back(')');
       return out;
+    }
+
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      if (agg.func == AggFuncKind::COUNT_STAR) {
+        return "COUNT(*)";
+      }
+      return std::string(AggFuncName(agg.func)) + "(" +
+             FormatBoundExpr(agg.arg.get(), input_schema, false) + ")";
     }
   }
 

@@ -159,7 +159,7 @@ TEST(M3ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
       "CREATE TABLE bad (ts TIMESTAMPTZ)",
       "CREATE TABLE bad (ts TIMESTAMP WITH TIME ZONE)",
       "SELECT 'a'::TIMESTAMPTZ",
-      "SELECT SUM(1)",
+      "SELECT STDDEV(1)",
       "SELECT ABS(1) OVER ()",
       "SELECT COUNT(DISTINCT 1)",
       "SELECT ABS(1 ORDER BY 1)",

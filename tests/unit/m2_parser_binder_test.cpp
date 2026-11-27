@@ -188,13 +188,13 @@ TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
       "RELEASE SAVEPOINT sp1",
       "ROLLBACK TO SAVEPOINT sp1",
       "PREPARE TRANSACTION 'tx1'",
-      "EXPLAIN ANALYZE SELECT 1",
+      "EXPLAIN (VERBOSE) SELECT 1",
       "EXPLAIN (FORMAT JSON) SELECT 1",
       "EXPLAIN CREATE TABLE t2 AS SELECT 1",
       "VACUUM FULL",
       "VACUUM t",
-      "ANALYZE",
-      "ANALYZE t",
+      "ANALYZE t1, t2",
+      "ANALYZE t(id)",
   };
   for (const char* sql : unsupported_sqls) {
     auto res = Parser::Parse(sql);

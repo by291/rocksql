@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,7 @@
 
 namespace rocksql {
 
-// Discriminator for bound SQL statements across M1 and M2.
+// Discriminator for bound SQL statements across M1, M2, and M3.
 enum class BoundStmtKind {
   CREATE_TABLE,
   DROP_TABLE,
@@ -34,7 +35,8 @@ enum class BoundStmtKind {
   UPDATE,
   DELETE,
   EXPLAIN,
-  VACUUM
+  VACUUM,
+  ANALYZE
 };
 
 // Base class for all bound statements.
@@ -98,13 +100,88 @@ struct BoundSelectItem {
   std::unique_ptr<BoundExpr> expr;
 };
 
-// Bound `SELECT target_list [FROM table] [WHERE predicate]`.
-// When the query omits `FROM`, `table` is `nullptr` and expressions may not
-// contain column references.
+// Discriminator for bound `FROM`-clause table expressions.
+enum class BoundTableRefKind {
+  BASE_TABLE,
+  JOIN
+};
+
+// Base class for bound `FROM` trees giving every joined column a flat 0-based
+// `col_idx` in the combined `FROM` schema.
+struct BoundTableRef {
+  BoundTableRefKind kind;
+
+  explicit BoundTableRef(BoundTableRefKind k) noexcept : kind(k) {}
+  virtual ~BoundTableRef() = default;
+
+  BoundTableRef(const BoundTableRef&) = delete;
+  BoundTableRef& operator=(const BoundTableRef&) = delete;
+  BoundTableRef(BoundTableRef&&) = delete;
+  BoundTableRef& operator=(BoundTableRef&&) = delete;
+};
+
+// Leaf table binding in a `FROM` tree. User columns occupy flat indices
+// `[col_offset, col_offset + user_col_count - 1]` in the combined `FROM` row.
+struct BoundBaseTableRef : BoundTableRef {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::string alias;
+  uint32_t col_offset = 0;
+
+  BoundBaseTableRef(std::shared_ptr<const TableCatalogEntry> tbl,
+                    std::string tbl_alias, uint32_t offset)
+      : BoundTableRef(BoundTableRefKind::BASE_TABLE),
+        table(std::move(tbl)),
+        alias(std::move(tbl_alias)),
+        col_offset(offset) {}
+};
+
+// Binary relational join node inside a bound `FROM` tree.
+// `condition` is `nullptr` only for `JoinType::CROSS`.
+struct BoundJoinRef : BoundTableRef {
+  JoinType join_type;
+  std::unique_ptr<BoundTableRef> left;
+  std::unique_ptr<BoundTableRef> right;
+  std::unique_ptr<BoundExpr> condition;
+
+  BoundJoinRef(JoinType jt, std::unique_ptr<BoundTableRef> lhs,
+               std::unique_ptr<BoundTableRef> rhs,
+               std::unique_ptr<BoundExpr> cond)
+      : BoundTableRef(BoundTableRefKind::JOIN),
+        join_type(jt),
+        left(std::move(lhs)),
+        right(std::move(rhs)),
+        condition(std::move(cond)) {}
+};
+
+// Single bound `ORDER BY` sort key with resolved `is_desc` and `nulls_first`.
+struct BoundOrderByItem {
+  std::unique_ptr<BoundExpr> expr;
+  bool is_desc = false;
+  bool nulls_first = false;
+};
+
+// Bound `SELECT [DISTINCT] target_list [FROM from_ref] [WHERE ...]
+//              [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
+//
+// Compatibility & Invariants:
+//   - When the query omits `FROM`, `table` and `from_ref` are both `nullptr`.
+//   - When `from_ref` is a single `BoundBaseTableRef`, `table` is ALSO set to
+//     that table so M1/M2 single-table planners and tests keep working cleanly.
+//   - When `from_ref` is a `BoundJoinRef` multi-table tree, `table` is `nullptr`.
+//   - `aggregates` contains the deduplicated set of all `BoundAggExpr` nodes
+//     referenced across `select_list`, `having_expr`, and `order_by`.
 struct BoundSelect : BoundStatement {
   std::shared_ptr<const TableCatalogEntry> table;
+  std::unique_ptr<BoundTableRef> from_ref;
   std::vector<BoundSelectItem> select_list;
   std::unique_ptr<BoundExpr> where_expr;
+  bool is_distinct = false;
+  std::vector<std::unique_ptr<BoundExpr>> group_by;
+  std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+  std::unique_ptr<BoundExpr> having_expr;
+  std::vector<BoundOrderByItem> order_by;
+  std::optional<int64_t> limit;
+  std::optional<int64_t> offset;
 
   BoundSelect() noexcept : BoundStatement(BoundStmtKind::SELECT) {}
 };
@@ -176,17 +253,30 @@ struct BoundDelete : BoundStatement {
   BoundDelete() noexcept : BoundStatement(BoundStmtKind::DELETE) {}
 };
 
-// Bound `EXPLAIN <SELECT | INSERT | UPDATE | DELETE>`.
+// Bound `EXPLAIN [ANALYZE] <SELECT | INSERT | UPDATE | DELETE>`.
 struct BoundExplain : BoundStatement {
   std::unique_ptr<BoundStatement> inner;
+  bool analyze = false;
 
-  explicit BoundExplain(std::unique_ptr<BoundStatement> inner_stmt)
-      : BoundStatement(BoundStmtKind::EXPLAIN), inner(std::move(inner_stmt)) {}
+  explicit BoundExplain(std::unique_ptr<BoundStatement> inner_stmt,
+                        bool analyze_flag = false)
+      : BoundStatement(BoundStmtKind::EXPLAIN),
+        inner(std::move(inner_stmt)),
+        analyze(analyze_flag) {}
 };
 
 // Bound `VACUUM`.
 struct BoundVacuum : BoundStatement {
   BoundVacuum() noexcept : BoundStatement(BoundStmtKind::VACUUM) {}
+};
+
+// Bound `ANALYZE [table]`. `table == std::nullopt` analyzes all tables.
+struct BoundAnalyze : BoundStatement {
+  std::optional<std::shared_ptr<const TableCatalogEntry>> table;
+
+  BoundAnalyze() noexcept : BoundStatement(BoundStmtKind::ANALYZE) {}
+  explicit BoundAnalyze(std::shared_ptr<const TableCatalogEntry> tbl)
+      : BoundStatement(BoundStmtKind::ANALYZE), table(std::move(tbl)) {}
 };
 
 }  // namespace rocksql

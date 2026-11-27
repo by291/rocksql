@@ -32,6 +32,7 @@ enum class SqlState {
   UNDEFINED_COLUMN,             // 42703: undefined_column
   UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
   DUPLICATE_OBJECT,             // 42710: duplicate_object (e.g. existing index)
+  DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
   GROUPING_ERROR,               // 42803: grouping_error
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
@@ -66,6 +67,8 @@ enum class SqlState {
       return "42704";
     case SqlState::DUPLICATE_OBJECT:
       return "42710";
+    case SqlState::DUPLICATE_ALIAS:
+      return "42712";
     case SqlState::GROUPING_ERROR:
       return "42803";
     case SqlState::UNDEFINED_FUNCTION:

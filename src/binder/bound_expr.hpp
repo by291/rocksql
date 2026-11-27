@@ -35,7 +35,8 @@ enum class BoundExprKind {
   CAST,
   CASE,
   COALESCE,
-  SCALAR_FUNC
+  SCALAR_FUNC,
+  AGGREGATE
 };
 
 // Bound unary arithmetic operators.
@@ -72,6 +73,16 @@ enum class ScalarFuncKind {
   LOWER,
   UPPER,
   LENGTH
+};
+
+// Supported aggregate functions resolved by Binder.
+enum class AggFuncKind {
+  COUNT_STAR,
+  COUNT,
+  SUM,
+  AVG,
+  MIN,
+  MAX
 };
 
 // Bound SQL three-valued boolean connectives.
@@ -323,6 +334,28 @@ struct BoundScalarFuncExpr : BoundExpr {
     }
     return std::make_unique<BoundScalarFuncExpr>(func, return_type,
                                                  std::move(cloned));
+  }
+};
+
+// Bound aggregate invocation (`COUNT(*)`, `COUNT(x)`, `SUM(x)`, `AVG(x)`,
+// `MIN(x)`, `MAX(x)`). `arg` is `nullptr` only when `func == COUNT_STAR`.
+struct BoundAggExpr : BoundExpr {
+  AggFuncKind func;
+  std::unique_ptr<BoundExpr> arg;
+
+  BoundAggExpr(AggFuncKind fn, LogicalType ret_type,
+               std::unique_ptr<BoundExpr> operand)
+      : BoundExpr(BoundExprKind::AGGREGATE, ret_type),
+        func(fn),
+        arg(std::move(operand)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundAggExpr> CloneAgg() const {
+    return std::make_unique<BoundAggExpr>(func, return_type,
+                                          arg ? arg->Clone() : nullptr);
+  }
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    return CloneAgg();
   }
 };
 

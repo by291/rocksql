@@ -33,7 +33,7 @@
 //   - Boolean logic (`AND`, `OR`, `NOT`), null predicates (`IS [NOT] NULL`)
 //   - Explicit casts (`expr::type`, `CAST(expr AS type)`)
 //   - Desugared `BETWEEN` / `NOT BETWEEN` and `IN` / `NOT IN` predicates
-// M3 Expression Coverage:
+// M3 Expression & Relational Statement Coverage:
 //   - `NUMERIC`/`DECIMAL[(p[,s])]`, `DATE`, `TIMESTAMP` type names
 //   - `LIKE` / `NOT LIKE` / `ILIKE` / `NOT ILIKE`
 //   - `IS DISTINCT FROM` / `IS NOT DISTINCT FROM`
@@ -41,6 +41,10 @@
 //   - `CASE [arg] WHEN cond THEN res ... [ELSE default] END`
 //   - `COALESCE(a, b, ...)`, `NULLIF(a, b)`
 //   - Scalar built-ins (`ABS`, `LOWER`, `UPPER`, `LENGTH`/`CHAR_LENGTH`)
+//   - Aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
+//   - Joins (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, comma-joins, `ON`, `USING`)
+//   - `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`
+//   - `ANALYZE [table]` and `EXPLAIN [ANALYZE] <stmt>`
 // =============================================================================
 
 #include <memory>
@@ -54,6 +58,8 @@
 #include "txn/txn.hpp"
 
 namespace rocksql::ast {
+
+using JoinType = rocksql::JoinType;
 
 // Discriminator for unbound expression AST nodes.
 enum class ExprKind {
@@ -241,16 +247,21 @@ struct CoalesceExpr : Expr {
       : Expr(ExprKind::COALESCE), args(std::move(operands)) {}
 };
 
-// Unbound scalar function call (`ABS`, `LOWER`, `UPPER`, `LENGTH`, `NULLIF`).
+// Unbound scalar or aggregate function call (`ABS`, `LOWER`, `UPPER`, `LENGTH`,
+// `NULLIF`, `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
 // `func_name` is ASCII-lowercased and stripped of `pg_catalog.` schema prefix.
+// `agg_star == true` represents `*` wildcard argument (`COUNT(*)`).
 struct FuncCallExpr : Expr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
+  bool agg_star = false;
 
-  FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments)
+  FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
+               bool is_agg_star = false)
       : Expr(ExprKind::FUNC_CALL),
         func_name(std::move(name)),
-        args(std::move(arguments)) {}
+        args(std::move(arguments)),
+        agg_star(is_agg_star) {}
 };
 
 // Discriminator for top-level SQL statement AST nodes.
@@ -267,7 +278,8 @@ enum class StmtKind {
   UPDATE,
   DELETE,
   EXPLAIN,
-  VACUUM
+  VACUUM,
+  ANALYZE
 };
 
 // Base class for all top-level SQL statements produced by `Parser::Parse`.
@@ -330,18 +342,87 @@ struct TargetEntry {
   std::string alias;
 };
 
-// Table reference in a `SELECT` `FROM` clause with optional schema and alias.
+// Table reference in a `SELECT`/`UPDATE`/`DELETE` clause with optional schema
+// and alias.
 struct TableRef {
   std::string schema_name;
   std::string table_name;
   std::string alias;
 };
 
-// `SELECT targets [FROM from_table] [WHERE where_clause]`.
+// Discriminator for unbound `FROM`-clause table expressions.
+enum class TableExprKind {
+  TABLE_REF,
+  JOIN
+};
+
+// Base class for unbound `FROM` tree nodes (`TableRefExpr` or `JoinTableExpr`).
+struct TableExpr {
+  TableExprKind kind;
+
+  explicit TableExpr(TableExprKind k) noexcept : kind(k) {}
+  virtual ~TableExpr() = default;
+
+  TableExpr(const TableExpr&) = delete;
+  TableExpr& operator=(const TableExpr&) = delete;
+  TableExpr(TableExpr&&) = delete;
+  TableExpr& operator=(TableExpr&&) = delete;
+};
+
+// Leaf table reference inside a `FROM` tree (`[schema.]table [AS alias]`).
+struct TableRefExpr : TableExpr {
+  TableRef ref;
+
+  explicit TableRefExpr(TableRef table_ref)
+      : TableExpr(TableExprKind::TABLE_REF), ref(std::move(table_ref)) {}
+};
+
+// Binary relational join node (`left <JoinType> right [ON cond | USING (...)]`).
+// Comma-separated `FROM a, b, c` entries are folded left-deep into
+// `JoinTableExpr(JoinType::CROSS, ...)`.
+struct JoinTableExpr : TableExpr {
+  JoinType join_type;
+  std::unique_ptr<TableExpr> left;
+  std::unique_ptr<TableExpr> right;
+  std::unique_ptr<Expr> condition;
+  std::vector<std::string> using_cols;
+
+  JoinTableExpr(JoinType jt, std::unique_ptr<TableExpr> lhs,
+                std::unique_ptr<TableExpr> rhs,
+                std::unique_ptr<Expr> on_cond = nullptr,
+                std::vector<std::string> using_columns = {})
+      : TableExpr(TableExprKind::JOIN),
+        join_type(jt),
+        left(std::move(lhs)),
+        right(std::move(rhs)),
+        condition(std::move(on_cond)),
+        using_cols(std::move(using_columns)) {}
+};
+
+// Single `ORDER BY` sort specification.
+// `nulls_first == std::nullopt` indicates PostgreSQL default (`DESC -> true`,
+// `ASC -> false`).
+struct OrderByItem {
+  std::unique_ptr<Expr> expr;
+  bool is_desc = false;
+  std::optional<bool> nulls_first;
+};
+
+// `SELECT [DISTINCT] targets [FROM from_expr] [WHERE ...] [GROUP BY ...]
+//         [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
+// `from_table` remains populated when `from_expr` is a single plain `TableRef`
+// for M1/M2 compatibility.
 struct SelectStmt : Statement {
   std::vector<TargetEntry> targets;
   std::optional<TableRef> from_table;
+  std::unique_ptr<TableExpr> from_expr;
   std::unique_ptr<Expr> where_clause;
+  bool distinct = false;
+  std::vector<std::unique_ptr<Expr>> group_by;
+  std::unique_ptr<Expr> having;
+  std::vector<OrderByItem> order_by;
+  std::unique_ptr<Expr> limit;
+  std::unique_ptr<Expr> offset;
 
   SelectStmt() noexcept : Statement(StmtKind::SELECT) {}
 };
@@ -417,8 +498,9 @@ struct DeleteStmt : Statement {
   DeleteStmt() noexcept : Statement(StmtKind::DELETE) {}
 };
 
-// `EXPLAIN <SELECT | INSERT | UPDATE | DELETE>`.
+// `EXPLAIN [ANALYZE] <SELECT | INSERT | UPDATE | DELETE>`.
 struct ExplainStmt : Statement {
+  bool analyze = false;
   std::unique_ptr<Statement> inner;
 
   ExplainStmt() noexcept : Statement(StmtKind::EXPLAIN) {}
@@ -427,6 +509,14 @@ struct ExplainStmt : Statement {
 // Bare `VACUUM;` triggering on-demand MVCC version and tombstone reclamation.
 struct VacuumStmt : Statement {
   VacuumStmt() noexcept : Statement(StmtKind::VACUUM) {}
+};
+
+// `ANALYZE [table];` collecting persistent table and column statistics.
+// When `table == std::nullopt`, all tables in the database are analyzed.
+struct AnalyzeStmt : Statement {
+  std::optional<TableRef> table;
+
+  AnalyzeStmt() noexcept : Statement(StmtKind::ANALYZE) {}
 };
 
 }  // namespace rocksql::ast

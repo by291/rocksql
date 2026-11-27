@@ -37,6 +37,8 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
       return "DROP INDEX";
     case ast::StmtKind::VACUUM:
       return "VACUUM";
+    case ast::StmtKind::ANALYZE:
+      return "ANALYZE";
     default:
       return "statement";
   }
@@ -427,6 +429,11 @@ Result<QueryResult> Session::ExecuteExplain(const ast::Statement& stmt) const {
   }
 
   const auto& explain = static_cast<const BoundExplain&>(*bound_res.value());
+  if (explain.analyze) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: EXPLAIN ANALYZE execution not yet implemented");
+  }
   if (explain.inner == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::ExecuteExplain missing inner statement");

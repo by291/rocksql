@@ -40,6 +40,16 @@ enum class TypeId : uint8_t {
   TIMESTAMP
 };
 
+// Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
+// plans, and Execution operators.
+enum class JoinType {
+  INNER,
+  LEFT,
+  RIGHT,
+  FULL,
+  CROSS
+};
+
 // Represents a SQL column or expression type together with PostgreSQL metadata
 // and optional fixed-point modifiers (`precision`, `scale` for `NUMERIC`).
 // Aggregate initialization `LogicalType{TypeId::INT4}` and `{TypeId::INT4}` is

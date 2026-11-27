@@ -537,8 +537,8 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
       for (const auto& arg : e.args) {
         cloned_args.push_back(arg ? CloneExpr(*arg) : nullptr);
       }
-      return std::make_unique<ast::FuncCallExpr>(e.func_name,
-                                                 std::move(cloned_args));
+      return std::make_unique<ast::FuncCallExpr>(
+          e.func_name, std::move(cloned_args), e.agg_star);
     }
   }
   return nullptr;
@@ -1168,12 +1168,11 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(const json& nullif_expr) {
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
-  // Task 2 supports scalar built-in functions only; aggregates (`COUNT(*)`,
-  // `DISTINCT`, `ORDER BY`, `FILTER`, `WITHIN GROUP`) and window calls (`OVER`)
-  // belong to Task 3+ and are rejected explicitly with 0A000.
+  // M3 supports scalar built-ins plus COUNT(*), COUNT(x), SUM(x), AVG(x),
+  // MIN(x), MAX(x). Aggregate modifiers (DISTINCT, FILTER, ORDER BY, WITHIN
+  // GROUP), VARIADIC, and window functions (OVER) remain M4+ and return 0A000.
   auto agg_star = ReadBoolField(fc, "agg_star", false);
   if (!agg_star.ok()) return agg_star.status();
-  if (agg_star.value()) return Unsupported("aggregate function (*)");
 
   auto agg_distinct = ReadBoolField(fc, "agg_distinct", false);
   if (!agg_distinct.ok()) return agg_distinct.status();
@@ -1223,14 +1222,24 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
   }
 
   const std::string func_name = ToLowerAscii(raw_name);
-  if (func_name != "abs" && func_name != "lower" && func_name != "upper" &&
-      func_name != "length" && func_name != "char_length" &&
-      func_name != "character_length" && func_name != "nullif") {
+  const bool is_known_scalar =
+      (func_name == "abs" || func_name == "lower" || func_name == "upper" ||
+       func_name == "length" || func_name == "char_length" ||
+       func_name == "character_length" || func_name == "nullif");
+  const bool is_known_agg =
+      (func_name == "count" || func_name == "sum" || func_name == "avg" ||
+       func_name == "min" || func_name == "max");
+
+  if (!is_known_scalar && !is_known_agg) {
     return Unsupported("function '" + func_name + "'");
   }
 
   std::vector<std::unique_ptr<ast::Expr>> args;
   if (HasNonEmptyArray(fc, "args")) {
+    if (agg_star.value()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "cannot mix '*' with arguments in function call");
+    }
     args.reserve(fc["args"].size());
     for (const auto& a_node : fc["args"]) {
       auto a_res = ParseExpr(a_node);
@@ -1239,7 +1248,8 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
     }
   }
 
-  return std::make_unique<ast::FuncCallExpr>(func_name, std::move(args));
+  return std::make_unique<ast::FuncCallExpr>(func_name, std::move(args),
+                                             agg_star.value());
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
@@ -1683,20 +1693,102 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(const json& stmt) {
   return out;
 }
 
-Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
-  // Reject every non-M1 SELECT clause explicitly with 0A000 so unsupported
-  // features are never silently dropped.
-  if (HasNonEmptyArray(stmt, "distinctClause")) {
-    return Unsupported("SELECT DISTINCT");
+// Recursively converts a `FROM`-clause item (`RangeVar` or `JoinExpr`) into
+// `ast::TableExpr`. Rejects subqueries, table functions, `NATURAL JOIN`, and
+// aliases attached directly to parenthesized `JoinExpr`s with `0A000`.
+Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(const json& node) {
+  auto unwrapped = UnwrapNode(node);
+  if (!unwrapped.ok()) return unwrapped.status();
+  const auto [tag, payload] = unwrapped.value();
+
+  if (tag == "RangeVar") {
+    auto ref = ParseRangeVar(*payload, /*allow_alias=*/true);
+    if (!ref.ok()) return ref.status();
+    return std::make_unique<ast::TableRefExpr>(std::move(ref.value()));
   }
+
+  if (tag == "JoinExpr") {
+    const json& join = *payload;
+
+    auto is_natural = ReadBoolField(join, "isNatural", false);
+    if (!is_natural.ok()) return is_natural.status();
+    if (is_natural.value()) {
+      return Unsupported("NATURAL JOIN");
+    }
+
+    if (HasField(join, "alias")) {
+      return Unsupported("alias on JOIN expression");
+    }
+    if (HasField(join, "join_using_alias")) {
+      return Unsupported("JOIN USING alias");
+    }
+
+    if (!HasField(join, "larg") || !HasField(join, "rarg")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: JoinExpr missing larg or rarg");
+    }
+
+    auto left = ParseTableExpr(join["larg"]);
+    if (!left.ok()) return left.status();
+    auto right = ParseTableExpr(join["rarg"]);
+    if (!right.ok()) return right.status();
+
+    const bool has_quals = HasField(join, "quals");
+    const bool has_using = HasNonEmptyArray(join, "usingClause");
+    if (has_quals && has_using) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "cannot specify both ON and USING in JOIN");
+    }
+
+    auto jtype_str = ReadStringField(join, "jointype", "");
+    if (!jtype_str.ok()) return jtype_str.status();
+
+    ast::JoinType jtype;
+    if (jtype_str.value() == "JOIN_INNER") {
+      // PostgreSQL emits `jointype: "JOIN_INNER"` with neither `quals` nor
+      // `usingClause` for `a CROSS JOIN b`.
+      jtype = (!has_quals && !has_using) ? ast::JoinType::CROSS
+                                         : ast::JoinType::INNER;
+    } else if (jtype_str.value() == "JOIN_LEFT") {
+      jtype = ast::JoinType::LEFT;
+    } else if (jtype_str.value() == "JOIN_RIGHT") {
+      jtype = ast::JoinType::RIGHT;
+    } else if (jtype_str.value() == "JOIN_FULL") {
+      jtype = ast::JoinType::FULL;
+    } else {
+      return Unsupported("join type '" + jtype_str.value() + "'");
+    }
+
+    std::unique_ptr<ast::Expr> cond;
+    if (has_quals) {
+      auto cond_res = ParseExpr(join["quals"]);
+      if (!cond_res.ok()) return cond_res.status();
+      cond = std::move(cond_res.value());
+    }
+
+    std::vector<std::string> using_cols;
+    if (has_using) {
+      using_cols.reserve(join["usingClause"].size());
+      for (const auto& u_node : join["usingClause"]) {
+        auto col_name = ExtractPgStringNode(u_node);
+        if (!col_name.ok()) return col_name.status();
+        using_cols.push_back(std::move(col_name.value()));
+      }
+    }
+
+    return std::make_unique<ast::JoinTableExpr>(
+        jtype, std::move(left.value()), std::move(right.value()),
+        std::move(cond), std::move(using_cols));
+  }
+
+  return Unsupported("FROM item '" + std::string(tag) + "'");
+}
+
+Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
+  // Reject M4+ SELECT clauses explicitly with 0A000 so unsupported features
+  // are never silently dropped.
   if (HasField(stmt, "intoClause")) {
     return Unsupported("SELECT ... INTO");
-  }
-  if (HasNonEmptyArray(stmt, "groupClause")) {
-    return Unsupported("GROUP BY");
-  }
-  if (HasField(stmt, "havingClause")) {
-    return Unsupported("HAVING");
   }
   if (HasNonEmptyArray(stmt, "windowClause")) {
     return Unsupported("WINDOW clause");
@@ -1704,17 +1796,23 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
   if (HasNonEmptyArray(stmt, "valuesLists")) {
     return Unsupported("standalone VALUES query");
   }
-  if (HasNonEmptyArray(stmt, "sortClause")) {
-    return Unsupported("ORDER BY");
-  }
-  if (HasField(stmt, "limitCount") || HasField(stmt, "limitOffset")) {
-    return Unsupported("LIMIT / OFFSET");
-  }
   if (HasNonEmptyArray(stmt, "lockingClause")) {
     return Unsupported("FOR UPDATE / FOR SHARE");
   }
   if (HasField(stmt, "withClause")) {
     return Unsupported("WITH (CTE)");
+  }
+
+  auto group_distinct = ReadBoolField(stmt, "groupDistinct", false);
+  if (!group_distinct.ok()) return group_distinct.status();
+  if (group_distinct.value()) {
+    return Unsupported("GROUP BY DISTINCT");
+  }
+
+  auto limit_option = ReadStringField(stmt, "limitOption", "");
+  if (!limit_option.ok()) return limit_option.status();
+  if (limit_option.value() == "LIMIT_OPTION_WITH_TIES") {
+    return Unsupported("LIMIT / FETCH WITH TIES");
   }
 
   auto setop = ReadStringField(stmt, "op", "");
@@ -1725,6 +1823,17 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
   }
 
   auto out = std::make_unique<ast::SelectStmt>();
+
+  // `distinctClause`: `SELECT DISTINCT` encodes as `[{}]` (1 empty Node),
+  // whereas `SELECT DISTINCT ON (expr, ...)` puts non-empty exprs in the array.
+  if (HasNonEmptyArray(stmt, "distinctClause")) {
+    const auto& dc = stmt["distinctClause"];
+    if (dc.size() == 1 && dc[0].is_object() && dc[0].empty()) {
+      out->distinct = true;
+    } else {
+      return Unsupported("SELECT DISTINCT ON");
+    }
+  }
 
   // Target list (`SELECT expr [AS alias], ...`).
   if (!HasNonEmptyArray(stmt, "targetList")) {
@@ -1759,23 +1868,25 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
         ast::TargetEntry{std::move(expr.value()), std::move(alias.value())});
   }
 
-  // Optional `FROM` clause: at most one plain `RangeVar` table in M1.
+  // Optional `FROM` clause: 1+ `RangeVar` or `JoinExpr` items, folding
+  // comma-separated items (`FROM a, b, c`) left-deep as `JoinType::CROSS`.
   if (HasNonEmptyArray(stmt, "fromClause")) {
     const auto& from_arr = stmt["fromClause"];
-    if (from_arr.size() > 1) {
-      return Unsupported("comma joins / multiple FROM tables");
+    auto root_from = ParseTableExpr(from_arr[0]);
+    if (!root_from.ok()) return root_from.status();
+    std::unique_ptr<ast::TableExpr> cur = std::move(root_from.value());
+
+    for (size_t i = 1; i < from_arr.size(); ++i) {
+      auto next = ParseTableExpr(from_arr[i]);
+      if (!next.ok()) return next.status();
+      cur = std::make_unique<ast::JoinTableExpr>(
+          ast::JoinType::CROSS, std::move(cur), std::move(next.value()));
     }
 
-    auto f_unwrapped = UnwrapNode(from_arr[0]);
-    if (!f_unwrapped.ok()) return f_unwrapped.status();
-    const auto [tag, payload] = f_unwrapped.value();
-    if (tag != "RangeVar") {
-      return Unsupported("FROM item '" + std::string(tag) + "'");
+    if (from_arr.size() == 1 && cur->kind == ast::TableExprKind::TABLE_REF) {
+      out->from_table = static_cast<const ast::TableRefExpr&>(*cur).ref;
     }
-
-    auto ref = ParseRangeVar(*payload, /*allow_alias=*/true);
-    if (!ref.ok()) return ref.status();
-    out->from_table = std::move(ref.value());
+    out->from_expr = std::move(cur);
   }
 
   // Optional `WHERE` predicate.
@@ -1783,6 +1894,90 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
     auto where_expr = ParseExpr(stmt["whereClause"]);
     if (!where_expr.ok()) return where_expr.status();
     out->where_clause = std::move(where_expr.value());
+  }
+
+  // Optional `GROUP BY` list (rejecting GROUPING SETS / ROLLUP / CUBE).
+  if (HasNonEmptyArray(stmt, "groupClause")) {
+    const auto& grp_arr = stmt["groupClause"];
+    out->group_by.reserve(grp_arr.size());
+    for (const auto& g_node : grp_arr) {
+      auto g_unwrapped = UnwrapNode(g_node);
+      if (!g_unwrapped.ok()) return g_unwrapped.status();
+      if (g_unwrapped.value().first == "GroupingSet") {
+        return Unsupported("GROUPING SETS / ROLLUP / CUBE");
+      }
+      auto g_expr = ParseExpr(g_node);
+      if (!g_expr.ok()) return g_expr.status();
+      out->group_by.push_back(std::move(g_expr.value()));
+    }
+  }
+
+  // Optional `HAVING` predicate.
+  if (HasField(stmt, "havingClause")) {
+    auto having_expr = ParseExpr(stmt["havingClause"]);
+    if (!having_expr.ok()) return having_expr.status();
+    out->having = std::move(having_expr.value());
+  }
+
+  // Optional `ORDER BY` sort specification list.
+  if (HasNonEmptyArray(stmt, "sortClause")) {
+    const auto& sort_arr = stmt["sortClause"];
+    out->order_by.reserve(sort_arr.size());
+    for (const auto& s_node : sort_arr) {
+      auto s_unwrapped = UnwrapNode(s_node);
+      if (!s_unwrapped.ok()) return s_unwrapped.status();
+      if (s_unwrapped.value().first != "SortBy") {
+        return Unsupported("unexpected node in ORDER BY");
+      }
+      const json& sb = *s_unwrapped.value().second;
+
+      auto dir_res = ReadStringField(sb, "sortby_dir", "");
+      if (!dir_res.ok()) return dir_res.status();
+      bool is_desc = false;
+      if (dir_res.value() == "SORTBY_DESC") {
+        is_desc = true;
+      } else if (dir_res.value().empty() ||
+                 dir_res.value() == "SORTBY_DEFAULT" ||
+                 dir_res.value() == "SORTBY_ASC") {
+        is_desc = false;
+      } else {
+        return Unsupported("ORDER BY ... USING operator");
+      }
+
+      auto nulls_res = ReadStringField(sb, "sortby_nulls", "");
+      if (!nulls_res.ok()) return nulls_res.status();
+      std::optional<bool> nulls_first;
+      if (nulls_res.value() == "SORTBY_NULLS_FIRST") {
+        nulls_first = true;
+      } else if (nulls_res.value() == "SORTBY_NULLS_LAST") {
+        nulls_first = false;
+      } else if (!nulls_res.value().empty() &&
+                 nulls_res.value() != "SORTBY_NULLS_DEFAULT") {
+        return Unsupported("unknown ORDER BY NULLS directive");
+      }
+
+      if (!HasField(sb, "node")) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: SortBy missing node");
+      }
+      auto expr_res = ParseExpr(sb["node"]);
+      if (!expr_res.ok()) return expr_res.status();
+
+      out->order_by.push_back(ast::OrderByItem{
+          std::move(expr_res.value()), is_desc, nulls_first});
+    }
+  }
+
+  // Optional `LIMIT` and `OFFSET` expressions.
+  if (HasField(stmt, "limitCount")) {
+    auto lim_res = ParseExpr(stmt["limitCount"]);
+    if (!lim_res.ok()) return lim_res.status();
+    out->limit = std::move(lim_res.value());
+  }
+  if (HasField(stmt, "limitOffset")) {
+    auto off_res = ParseExpr(stmt["limitOffset"]);
+    if (!off_res.ok()) return off_res.status();
+    out->offset = std::move(off_res.value());
   }
 
   return out;
@@ -2151,13 +2346,95 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(const json& stmt) {
 
 Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(const json& node);
 
-// Parses `ExplainStmt` (`EXPLAIN <SELECT | INSERT | UPDATE | DELETE>`).
-// Rejects all M3+ options (`ANALYZE`, `FORMAT JSON`, `BUFFERS`, etc.) and any
+Result<bool> ParseBooleanKeyword(std::string_view text) {
+  const std::string low = ToLowerAscii(text);
+  if (low == "true" || low == "t" || low == "on" || low == "yes" ||
+      low == "1") {
+    return true;
+  }
+  if (low == "false" || low == "f" || low == "off" || low == "no" ||
+      low == "0") {
+    return false;
+  }
+  return Status::Error(SqlState::SYNTAX_ERROR,
+                       "option requires a Boolean value");
+}
+
+Result<bool> ParseDefElemBoolean(const json& de) {
+  if (!HasField(de, "arg")) {
+    return true;
+  }
+  auto arg_unwrapped = UnwrapNode(de["arg"]);
+  if (!arg_unwrapped.ok()) return arg_unwrapped.status();
+  const auto [tag, payload] = arg_unwrapped.value();
+
+  if (tag == "Integer") {
+    auto ival = ReadInt32Field(*payload, "ival", 0);
+    if (!ival.ok()) return ival.status();
+    return ival.value() != 0;
+  }
+  if (tag == "Boolean") {
+    return ReadBoolField(*payload, "boolval", false);
+  }
+  if (tag == "String") {
+    auto s = ReadStringField(*payload, "sval", "");
+    if (!s.ok()) return s.status();
+    return ParseBooleanKeyword(s.value());
+  }
+  if (tag == "A_Const") {
+    if (HasField(*payload, "boolval")) {
+      return ReadBoolField((*payload)["boolval"], "boolval", false);
+    }
+    if (HasField(*payload, "ival")) {
+      auto ival = ReadInt32Field((*payload)["ival"], "ival", 0);
+      if (!ival.ok()) return ival.status();
+      return ival.value() != 0;
+    }
+    if (HasField(*payload, "sval")) {
+      auto s = ReadStringField((*payload)["sval"], "sval", "");
+      if (!s.ok()) return s.status();
+      return ParseBooleanKeyword(s.value());
+    }
+  }
+
+  return Status::Error(SqlState::SYNTAX_ERROR,
+                       "option requires a Boolean value");
+}
+
+// Parses `ExplainStmt` (`EXPLAIN [ANALYZE] <SELECT | INSERT | UPDATE | DELETE>`).
+// Allows only the `"analyze"` option (with optional Boolean argument) and
+// rejects all other options (`VERBOSE`, `FORMAT`, `BUFFERS`, etc.) and any
 // non-DML/non-query inner statement with `0A000`.
 Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(const json& stmt) {
+  bool analyze = false;
+  bool saw_analyze = false;
+
   if (HasNonEmptyArray(stmt, "options")) {
-    return Unsupported("EXPLAIN options (ANALYZE, FORMAT, etc.)");
+    for (const auto& opt_node : stmt["options"]) {
+      auto unwrapped = UnwrapNode(opt_node);
+      if (!unwrapped.ok()) return unwrapped.status();
+      if (unwrapped.value().first != "DefElem") {
+        return Unsupported("unexpected EXPLAIN option node");
+      }
+      const json& de = *unwrapped.value().second;
+      auto defname = ReadStringField(de, "defname", "");
+      if (!defname.ok()) return defname.status();
+
+      if (ToLowerAscii(defname.value()) == "analyze") {
+        if (saw_analyze) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "conflicting or redundant options");
+        }
+        auto flag = ParseDefElemBoolean(de);
+        if (!flag.ok()) return flag.status();
+        analyze = flag.value();
+        saw_analyze = true;
+      } else {
+        return Unsupported("EXPLAIN option '" + defname.value() + "'");
+      }
+    }
   }
+
   if (!HasField(stmt, "query")) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: ExplainStmt missing query");
@@ -2173,20 +2450,54 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(const json& stmt) {
   }
 
   auto out = std::make_unique<ast::ExplainStmt>();
+  out->analyze = analyze;
   out->inner = std::move(inner.value());
   return out;
 }
 
 // Parses `VacuumStmt`.
 // In `libpg-query`, `VACUUM` sets `is_vacuumcmd: true` whereas standalone
-// `ANALYZE` leaves `is_vacuumcmd` false/omitted. M2 accepts bare `VACUUM;`
-// only and rejects `ANALYZE`, `VACUUM FULL`/options, and table-scoped `VACUUM t`.
+// `ANALYZE` leaves `is_vacuumcmd` false/omitted:
+//   - `VACUUM;`: bare command only (rejects options and table list with 0A000).
+//   - `ANALYZE [table];`: empty `rels` analyzes all tables; 1 `VacuumRelation`
+//     analyzes that table; >1 tables, `va_cols` column list, or options -> 0A000.
 Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(const json& stmt) {
   auto is_vacuum = ReadBoolField(stmt, "is_vacuumcmd", false);
   if (!is_vacuum.ok()) return is_vacuum.status();
+
   if (!is_vacuum.value()) {
-    return Unsupported("ANALYZE statement");
+    if (HasNonEmptyArray(stmt, "options")) {
+      return Unsupported("ANALYZE options");
+    }
+    auto out = std::make_unique<ast::AnalyzeStmt>();
+    if (!HasNonEmptyArray(stmt, "rels")) {
+      return out;
+    }
+
+    const auto& rels = stmt["rels"];
+    if (rels.size() > 1) {
+      return Unsupported("ANALYZE multiple tables");
+    }
+
+    auto vrel_unwrapped = UnwrapNode(rels[0]);
+    if (!vrel_unwrapped.ok()) return vrel_unwrapped.status();
+    if (vrel_unwrapped.value().first != "VacuumRelation") {
+      return Unsupported("unexpected node in ANALYZE relation list");
+    }
+    const json& vrel = *vrel_unwrapped.value().second;
+    if (HasNonEmptyArray(vrel, "va_cols")) {
+      return Unsupported("ANALYZE column list");
+    }
+    if (!HasField(vrel, "relation")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: VacuumRelation missing relation");
+    }
+    auto rel = ParseRangeVar(vrel["relation"], /*allow_alias=*/false);
+    if (!rel.ok()) return rel.status();
+    out->table = std::move(rel.value());
+    return out;
   }
+
   if (HasNonEmptyArray(stmt, "options")) {
     return Unsupported("VACUUM options (FULL, FREEZE, ANALYZE, etc.)");
   }
