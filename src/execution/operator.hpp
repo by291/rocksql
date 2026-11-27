@@ -29,7 +29,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
@@ -57,11 +61,19 @@ enum class SourceResult {
 };
 
 // Status returned by `PhysicalOperator::Execute`.
-//   - NEED_MORE_INPUT: Processed `input` into `output` (possibly 0 rows after a
-//     selective filter); pipeline continues pulling from upstream.
-//   - FINISHED: Operator triggered early pipeline termination (e.g., LIMIT 0).
+//   - NEED_MORE_INPUT: Finished processing `input` into `output` (possibly 0
+//     rows after a selective filter); pipeline forwards any non-empty `output`
+//     downstream and continues pulling from upstream.
+//   - HAVE_MORE_OUTPUT: Emitted one batch into `output` AND still holds
+//     buffered output for the same `input` chunk (e.g., streaming fan-out
+//     operators such as `HashJoinProbe`). Pipeline forwards `output`
+//     downstream and re-invokes `Execute(same_input, ...)` until it returns
+//     `NEED_MORE_INPUT` or `FINISHED`.
+//   - FINISHED: Operator triggered early pipeline termination (e.g., LIMIT).
+//     Pipeline forwards any non-empty `output` downstream and stops pulling.
 enum class OperatorResult {
   NEED_MORE_INPUT,
+  HAVE_MORE_OUTPUT,
   FINISHED,
 };
 
@@ -367,6 +379,242 @@ class PhysicalDelete final : public PhysicalSink {
   std::shared_ptr<const TableCatalogEntry> table_;
   Transaction* txn_ = nullptr;
   uint64_t rows_deleted_ = 0;
+};
+
+// =============================================================================
+// PostgreSQL Tuple Key Encoding & Value Ordering Helpers
+// =============================================================================
+//
+// Shared across `HashAgg`, `Distinct`, `Sort`, and `HashJoin`:
+//   - `AppendCanonicalKey` / `AppendCanonicalVectorKey` / `EncodeTupleKey` /
+//     `EncodeVectorTupleKey` delegate to `KeyCodec::EncodeValueAsc`, producing
+//     prefix-free canonical byte strings matching PostgreSQL grouping and
+//     distinctness (`NULL == NULL`, `FLOAT8` `-0.0 == +0.0` and `NaN == NaN`,
+//     embedded `\0`-safe `TEXT`, exact `NUMERIC`, `DATE`, `TIMESTAMP`, `BOOLEAN`).
+//   - `CompareNonNullPgValues` and `CompareSortValues` implement PostgreSQL
+//     total ordering (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`,
+//     and explicit `NULLS FIRST` / `NULLS LAST` independent of `ASC` / `DESC`).
+
+[[nodiscard]] int CompareNonNullPgValues(const Value& a,
+                                         const Value& b) noexcept;
+
+[[nodiscard]] int CompareSortValues(const Value& a, const Value& b,
+                                    bool is_desc, bool nulls_first) noexcept;
+
+void AppendCanonicalKey(const Value& val, std::string* out);
+
+void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
+                              std::string* out);
+
+void EncodeTupleKey(const DataChunk& chunk, size_t row_idx, std::string* out);
+
+void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
+                          std::string* out);
+
+// Extracts one row from `chunk` at `row_idx`, normalizing untyped `SQL_NULL`
+// slots to `schema_types[col]`.
+[[nodiscard]] std::vector<Value> ExtractChunkRow(
+    const DataChunk& chunk, size_t row_idx,
+    std::span<const LogicalType> schema_types);
+
+// Streams up to `kStandardVectorSize` rows starting at `*cursor` from `rows`
+// into `chunk`, advancing `*cursor` and returning `HAVE_MORE_OUTPUT` or
+// `FINISHED`.
+[[nodiscard]] Result<SourceResult> EmitMaterializedRows(
+    const std::vector<std::vector<Value>>& rows, size_t col_count,
+    size_t* cursor, DataChunk* chunk);
+
+// =============================================================================
+// Milestone 3 Concrete Physical Operators
+// =============================================================================
+
+// Streaming `LIMIT` / `OFFSET` slicing operator using zero-copy
+// `SelectionVector` views (`Reference` / `ReferenceAndSlice`) and returning
+// `OperatorResult::FINISHED` as soon as `remaining_limit_ == 0`.
+class PhysicalLimit final : public PhysicalOperator {
+ public:
+  PhysicalLimit(std::optional<int64_t> limit, std::optional<int64_t> offset,
+                std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  int64_t remaining_offset_ = 0;
+  std::optional<int64_t> remaining_limit_;
+  std::vector<LogicalType> output_types_;
+};
+
+// Shared materialization and sort-permutation buffer owned jointly by
+// `SortSink` (child pipeline tail) and `SortSource` (parent pipeline head).
+struct SortState {
+  std::vector<bool> is_desc;
+  std::vector<bool> nulls_first;
+  std::vector<std::vector<Value>> payload_rows;
+  std::vector<std::vector<Value>> sort_keys;
+  bool finalized = false;
+};
+
+// Blocking sort sink evaluating `order_by` key expressions, buffering incoming
+// rows, and computing a stable PG-ordered permutation in `Finalize()`.
+class SortSink final : public PhysicalSink {
+ public:
+  SortSink(std::shared_ptr<SortState> state,
+           std::vector<BoundOrderByItem> order_by,
+           std::vector<LogicalType> schema_types);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<SortState> state_;
+  std::vector<BoundOrderByItem> order_by_;
+  std::vector<LogicalType> schema_types_;
+};
+
+// Streaming source emitting sorted tuples from `SortState` in batches of at
+// most `kStandardVectorSize` (`1024`) rows.
+class SortSource final : public PhysicalSource {
+ public:
+  SortSource(std::shared_ptr<SortState> state,
+             std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<SortState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
+};
+
+// Shared deduplication state owned jointly by `DistinctSink` and
+// `DistinctSource`, retaining first-seen row order under PostgreSQL
+// distinctness (`NULL == NULL`, `-0.0 == +0.0`, `NaN == NaN`).
+struct DistinctState {
+  std::unordered_set<std::string> seen_keys;
+  std::vector<std::vector<Value>> rows;
+  bool finalized = false;
+};
+
+// Blocking duplicate-elimination sink hashing full canonicalized row keys.
+class DistinctSink final : public PhysicalSink {
+ public:
+  DistinctSink(std::shared_ptr<DistinctState> state,
+               std::vector<LogicalType> schema_types);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<DistinctState> state_;
+  std::vector<LogicalType> schema_types_;
+};
+
+// Streaming source emitting deduplicated rows from `DistinctState` in batches
+// of at most `kStandardVectorSize` (`1024`) rows.
+class DistinctSource final : public PhysicalSource {
+ public:
+  DistinctSource(std::shared_ptr<DistinctState> state,
+                 std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<DistinctState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
+};
+
+// Descriptor for a single aggregate function inside `PhysicalHashAgg`.
+struct HashAggSpec {
+  AggFuncKind func = AggFuncKind::COUNT_STAR;
+  LogicalType arg_type{TypeId::INVALID};
+  LogicalType return_type{TypeId::INVALID};
+};
+
+// Per-aggregate accumulator supporting `COUNT(*)`, `COUNT(x)`, `SUM(x)`,
+// `AVG(x)`, `MIN(x)`, and `MAX(x)` across all RockSQL scalar types.
+struct HashAggAccumulator {
+  int64_t count = 0;
+  bool has_value = false;
+  int64_t int_sum = 0;
+  Int128 int128_sum = 0;
+  double float_sum = 0.0;
+  bool num_neg = false;
+  UInt128 num_mag_hi = 0;
+  UInt128 num_mag_lo = 0;
+  std::optional<Value> min_max_val;
+};
+
+// Per-group state tracking the group's output key columns and aggregate states.
+struct HashAggGroupState {
+  std::vector<Value> group_values;
+  std::vector<HashAggAccumulator> aggs;
+};
+
+// Shared aggregation hash table and finalized output rows passed from
+// `HashAggSink` (child pipeline) to `HashAggSource` (parent pipeline).
+struct HashAggState {
+  std::vector<LogicalType> output_types;
+  size_t num_group_cols = 0;
+  std::vector<HashAggSpec> agg_specs;
+  std::unordered_map<std::string, size_t> group_index;
+  std::vector<HashAggGroupState> groups;
+  std::vector<std::vector<Value>> result_rows;
+  bool finalized = false;
+};
+
+// Blocking hash-aggregation sink grouping rows via canonicalized PG keys and
+// finalizing all groups (including 0-input-row global aggregates) in
+// `Finalize()`.
+class HashAggSink final : public PhysicalSink {
+ public:
+  HashAggSink(std::shared_ptr<HashAggState> state,
+              std::vector<std::unique_ptr<BoundExpr>> group_by,
+              std::vector<std::unique_ptr<BoundAggExpr>> aggregates);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<HashAggState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> group_by_;
+  std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
+};
+
+// Streaming source emitting finalized `[group_by..., aggregates...]` tuples from
+// `HashAggState` in batches of at most `kStandardVectorSize` (`1024`) rows.
+class HashAggSource final : public PhysicalSource {
+ public:
+  HashAggSource(std::shared_ptr<HashAggState> state,
+                std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<HashAggState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
 };
 
 }  // namespace rocksql

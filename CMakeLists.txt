@@ -41,6 +41,10 @@ add_library(rocksql_core STATIC
   src/execution/operators/index_scan.cpp
   src/execution/operators/update.cpp
   src/execution/operators/delete.cpp
+  src/execution/operators/limit.cpp
+  src/execution/operators/sort.cpp
+  src/execution/operators/distinct.cpp
+  src/execution/operators/hash_agg.cpp
   src/server/database.cpp
   src/server/session.cpp
   src/server/pg_wire.cpp
@@ -163,6 +167,11 @@ if(BUILD_TESTING)
   target_link_libraries(m2_txn_concurrency_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m2_txn_concurrency_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m2_txn_concurrency_test COMMAND m2_txn_concurrency_test)
+
+  add_executable(m3_agg_sort_limit_test tests/integration/m3_agg_sort_limit_test.cpp)
+  target_link_libraries(m3_agg_sort_limit_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m3_agg_sort_limit_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m3_agg_sort_limit_test COMMAND m3_agg_sort_limit_test)
 
   add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
   target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)
