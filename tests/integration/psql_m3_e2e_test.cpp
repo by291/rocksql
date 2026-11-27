@@ -30,6 +30,24 @@ using namespace rocksql;
 
 namespace {
 
+// RAII socket file descriptor guard so early ASSERT_* exits never leak FDs.
+struct ScopedFd {
+  int fd = -1;
+
+  explicit ScopedFd(int f) noexcept : fd(f) {}
+  ~ScopedFd() { Close(); }
+
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+
+  void Close() noexcept {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+};
+
 std::string FindPsqlBinary() {
   const std::vector<std::string> candidates = {
       "/opt/homebrew/opt/postgresql@18/bin/psql",
@@ -414,8 +432,9 @@ TEST(PsqlM3E2ETest, WireReadyForQueryAfterExplainAnalyzeError) {
   ASSERT_TRUE(srv.Start().ok());
   const uint16_t port = srv.bound_port();
 
-  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(fd, 0);
+  ScopedFd sock(::socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_GE(sock.fd, 0);
+  const int fd = sock.fd;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -501,7 +520,7 @@ TEST(PsqlM3E2ETest, WireReadyForQueryAfterExplainAnalyzeError) {
   uint32_t x_len = htonl(4);
   ASSERT_EQ(::write(fd, &x_type, 1), 1);
   ASSERT_EQ(::write(fd, &x_len, 4), 4);
-  ::close(fd);
+  sock.Close();
 
   srv.Stop();
 }

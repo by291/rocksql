@@ -206,18 +206,43 @@ TEST(M3ParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
 
-    // a(3) + b(3) + c(2) = 8 cols from *, plus b.* (3), plus c.label (1) = 12
-    ASSERT_EQ(sel->select_list.size(), 12u);
-    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[0].expr.get())
+    // a JOIN b USING (id, k) coalesces (id, k) once in USING order followed by
+    // remaining left (a.aval) and right (b.bval) columns: 4 cols, plus c(2) = 6
+    // cols from *, plus b.* (3), plus c.label (1) = 10.
+    ASSERT_EQ(sel->select_list.size(), 10u);
+    EXPECT_EQ(sel->select_list[0].name, "id");
+    EXPECT_EQ(sel->select_list[0].expr->kind, BoundExprKind::CAST);
+    EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::INT8});
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(
+                  static_cast<const BoundCastExpr*>(sel->select_list[0].expr.get())
+                      ->arg.get())
                   ->col_idx,
               0u);
+    EXPECT_EQ(sel->select_list[1].name, "k");
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[1].expr.get())
+                  ->col_idx,
+              1u);
+    EXPECT_EQ(sel->select_list[2].name, "aval");
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[2].expr.get())
+                  ->col_idx,
+              2u);
+    EXPECT_EQ(sel->select_list[3].name, "bval");
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[3].expr.get())
                   ->col_idx,
-              3u);
-    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[7].expr.get())
+              5u);
+    EXPECT_EQ(sel->select_list[4].name, "cid");
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[4].expr.get())
+                  ->col_idx,
+              6u);
+    EXPECT_EQ(sel->select_list[5].name, "label");
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[5].expr.get())
                   ->col_idx,
               7u);
-    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[11].expr.get())
+    // b.* still exposes all 3 uncoalesced columns of b (offsets 3..5)
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[6].expr.get())
+                  ->col_idx,
+              3u);
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[9].expr.get())
                   ->col_idx,
               7u);
 
@@ -288,6 +313,83 @@ TEST(M3ParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
     auto b = Binder::Bind(*p[0], *env.catalog);
     EXPECT_FALSE(b.ok());
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_COLUMN);
+  }
+
+  // JOIN ... USING coalescing semantics across RIGHT, FULL, chained USING,
+  // ORDER BY, and error cases.
+  ASSERT_TRUE(env.catalog
+                  ->CreateTable({"public",
+                                 "d",
+                                 {{0, "id", {TypeId::INT4}, false},
+                                  {1, "dval", {TypeId::TEXT}, true}},
+                                 {"id"},
+                                 false})
+                  .ok());
+
+  // FULL OUTER JOIN USING coalesces unqualified `id` to COALESCE(a.id, b.id),
+  // while qualified a.id / b.id retain their individual side column refs and
+  // ORDER BY id disambiguates cleanly via FROM scope.
+  {
+    auto p = Parser::Parse(
+        "SELECT id, a.id, b.id FROM a FULL OUTER JOIN b USING (id) ORDER BY id")
+                 .value();
+    auto b = Binder::Bind(*p[0], *env.catalog);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    ASSERT_EQ(sel->select_list.size(), 3u);
+    EXPECT_EQ(sel->select_list[0].expr->kind, BoundExprKind::COALESCE);
+    EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::INT8});
+    EXPECT_EQ(sel->select_list[1].expr->kind, BoundExprKind::COLUMN_REF);
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[1].expr.get())
+                  ->col_idx,
+              0u);
+    EXPECT_EQ(sel->select_list[2].expr->kind, BoundExprKind::COLUMN_REF);
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[2].expr.get())
+                  ->col_idx,
+              3u);
+    ASSERT_EQ(sel->order_by.size(), 1u);
+    EXPECT_EQ(sel->order_by[0].expr->kind, BoundExprKind::COALESCE);
+  }
+
+  // RIGHT JOIN USING binds unqualified `id` to right side `b.id` (col 3).
+  {
+    auto p = Parser::Parse(
+        "SELECT id, aval, bval FROM a RIGHT JOIN b USING (id)").value();
+    auto b = Binder::Bind(*p[0], *env.catalog);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    ASSERT_EQ(sel->select_list.size(), 3u);
+    EXPECT_EQ(sel->select_list[0].expr->kind, BoundExprKind::COLUMN_REF);
+    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[0].expr.get())
+                  ->col_idx,
+              3u);
+  }
+
+  // Chained USING: a LEFT JOIN b USING (id) LEFT JOIN d USING (id)
+  {
+    auto p = Parser::Parse(
+        "SELECT id, aval, bval, dval "
+        "FROM a LEFT JOIN b USING (id) LEFT JOIN d USING (id)")
+                 .value();
+    auto b = Binder::Bind(*p[0], *env.catalog);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    ASSERT_EQ(sel->select_list.size(), 4u);
+    EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::INT8});
+  }
+
+  // Duplicate column in USING (id, id) -> 42601; ambiguous uncoalesced column
+  // on left side of USING -> 42702.
+  {
+    auto dup = Parser::Parse("SELECT * FROM a JOIN b USING (id, id)").value();
+    EXPECT_EQ(Binder::Bind(*dup[0], *env.catalog).status().sql_state(),
+              SqlState::SYNTAX_ERROR);
+
+    auto amb_using =
+        Parser::Parse("SELECT * FROM a JOIN b ON a.id = b.id JOIN d USING (id)")
+            .value();
+    EXPECT_EQ(Binder::Bind(*amb_using[0], *env.catalog).status().sql_state(),
+              SqlState::AMBIGUOUS_COLUMN);
   }
 }
 

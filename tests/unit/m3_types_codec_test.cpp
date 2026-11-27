@@ -613,3 +613,39 @@ TEST(M3TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
                 .value.ToPgText(),
             "-4.25");
 }
+
+TEST(M3TypesCodecTest, DateToTimestampOverflowReturnsNumericOutOfRange) {
+  // Max days whose product with kUsecsPerDay (86,400,000,000) fits in int64_t
+  // is +-106,751,991. One day beyond must fail cleanly with SQLSTATE 22003
+  // rather than signed integer overflow UB.
+  constexpr int32_t kMaxSafeDays = 106'751'991;
+
+  auto pos_ok = Value::MakeDate(kMaxSafeDays).CastTo({TypeId::TIMESTAMP});
+  ASSERT_TRUE(pos_ok.ok()) << pos_ok.status().message();
+  EXPECT_EQ(pos_ok.value().GetTimestamp(),
+            static_cast<int64_t>(kMaxSafeDays) * 86'400'000'000LL);
+
+  auto neg_ok = Value::MakeDate(-kMaxSafeDays).CastTo({TypeId::TIMESTAMP});
+  ASSERT_TRUE(neg_ok.ok()) << neg_ok.status().message();
+  EXPECT_EQ(neg_ok.value().GetTimestamp(),
+            static_cast<int64_t>(-kMaxSafeDays) * 86'400'000'000LL);
+
+  auto pos_ov = Value::MakeDate(kMaxSafeDays + 1).CastTo({TypeId::TIMESTAMP});
+  EXPECT_FALSE(pos_ov.ok());
+  EXPECT_EQ(pos_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+  auto neg_ov =
+      Value::MakeDate(-(kMaxSafeDays + 1)).CastTo({TypeId::TIMESTAMP});
+  EXPECT_FALSE(neg_ov.ok());
+  EXPECT_EQ(neg_ov.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+  auto extreme_pos =
+      Value::MakeDate(2'000'000'000).CastTo({TypeId::TIMESTAMP});
+  EXPECT_FALSE(extreme_pos.ok());
+  EXPECT_EQ(extreme_pos.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+  auto extreme_neg =
+      Value::MakeDate(-2'000'000'000).CastTo({TypeId::TIMESTAMP});
+  EXPECT_FALSE(extreme_neg.ok());
+  EXPECT_EQ(extreme_neg.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+}

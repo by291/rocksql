@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -200,6 +201,29 @@ TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
         "1\n");
     auto res = SltRunner::RunFile(script.path());
     EXPECT_FALSE(res.ok());
+  }
+
+  {
+    TempSltScript script(
+        "lowercase_sqlstate",
+        "statement error 22p02\n"
+        "SELECT 'bad'::INT4\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
+  }
+
+  {
+    TempSltScript script(
+        "non_tabular_query",
+        "query I nosort\n"
+        "CREATE TABLE nt (id INT PRIMARY KEY)\n"
+        "----\n"
+        "0\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_NE(res.status().message().find("0 columns"), std::string::npos)
+        << res.status().message();
   }
 
   {

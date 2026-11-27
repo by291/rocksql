@@ -177,7 +177,8 @@ double EstimateRangeFraction(const ColumnStats& cs,
   double frac = std::max(0.0, hi_frac - lo_frac);
   // Add a single-bucket width for closed endpoints on discrete/bounded domains
   // so `col <= min` or `col >= 1 AND col <= 1` never degenerates to 0.0.
-  if (low_inc || high_inc) {
+  if ((low_val.has_value() && low_inc) ||
+      (high_val.has_value() && high_inc)) {
     frac = std::min(1.0, frac + point_sel);
   }
   return std::clamp(non_null * frac, 0.0, 1.0);
@@ -191,8 +192,6 @@ struct ColumnIntervalAccum {
   bool has_high = false;
   double high_val = 0.0;
   bool high_inc = true;
-
-  bool saw_non_numeric_range = false;
 };
 
 double EstimateEqualitySelectivity(

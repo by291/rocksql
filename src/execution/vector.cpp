@@ -327,6 +327,8 @@ void Vector::SetValue(size_t idx, const Value& v) {
   }
 
   assert(v.Type().id == type_.id && "Vector::SetValue type mismatch");
+  assert((type_.id != TypeId::NUMERIC || v.Type().scale == type_.scale) &&
+         "Vector::SetValue NUMERIC scale mismatch");
   switch (type_.id) {
     case TypeId::BOOLEAN:
       SetBool(phys, v.GetBool());

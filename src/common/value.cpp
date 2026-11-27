@@ -1071,8 +1071,13 @@ Result<Value> Value::CastTo(LogicalType target) const {
 
     case TypeId::DATE: {
       if (target.id == TypeId::TIMESTAMP) {
-        return Value::MakeTimestamp(static_cast<int64_t>(GetDate()) *
-                                    kUsecsPerDay);
+        int64_t usecs = 0;
+        if (__builtin_mul_overflow(static_cast<int64_t>(GetDate()),
+                                   kUsecsPerDay, &usecs)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "timestamp out of range");
+        }
+        return Value::MakeTimestamp(usecs);
       }
       break;
     }

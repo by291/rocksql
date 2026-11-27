@@ -49,6 +49,16 @@ struct TableBinding {
   uint32_t user_col_count = 0;
 };
 
+// Single unqualified-visible output column in a `FROM` scope.
+// Base tables and `ON`/`CROSS` joins expose each underlying column directly,
+// whereas `JOIN ... USING (c1, ...)` coalesces matched common columns once in
+// PostgreSQL `USING` order while keeping all raw `TableBinding`s in
+// `BindContext::tables` so qualified `t.col` and `t.*` still see each side.
+struct OutputColumnBinding {
+  std::string name;
+  std::shared_ptr<const BoundExpr> expr;
+};
+
 // Active binding scope holding 0, 1, or N joined table bindings plus
 // aggregation rules for the current SQL clause:
 //   - `allow_aggregates`: true only in `SELECT` target list, `HAVING`, and
@@ -59,6 +69,7 @@ struct TableBinding {
 //     across `SELECT`, `HAVING`, and `ORDER BY` into `BoundSelect::aggregates`.
 struct BindContext {
   std::vector<TableBinding> tables;
+  std::vector<OutputColumnBinding> columns;
   uint32_t total_user_cols = 0;
   bool allow_aggregates = false;
   bool inside_aggregate = false;
@@ -84,6 +95,32 @@ Status AddTableBinding(BindContext* ctx, TableBinding binding) {
   }
   ctx->total_user_cols += binding.user_col_count;
   ctx->tables.push_back(std::move(binding));
+  return Status::Ok();
+}
+
+// Registers a base table binding in `ctx` and populates its user-visible
+// columns (`[0, user_col_count - 1]`, excluding hidden `_rowid`) into
+// `ctx->columns` for unqualified lookup and `*` expansion.
+Status AddBaseTableBinding(BindContext* ctx, TableBinding binding) {
+  std::vector<OutputColumnBinding> base_cols;
+  base_cols.reserve(binding.user_col_count);
+  for (uint32_t i = 0; i < binding.user_col_count; ++i) {
+    const ColumnDef& col = binding.table->columns[i];
+    base_cols.push_back(OutputColumnBinding{
+        col.name,
+        std::make_shared<BoundColumnRefExpr>(binding.col_offset + i, col.type,
+                                             col.name),
+    });
+  }
+
+  Status st = AddTableBinding(ctx, std::move(binding));
+  if (!st.ok()) {
+    return st;
+  }
+
+  for (OutputColumnBinding& col : base_cols) {
+    ctx->columns.push_back(std::move(col));
+  }
   return Status::Ok();
 }
 
@@ -159,33 +196,27 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
                                                 col.type, col.name);
   }
 
-  const TableBinding* matched_binding = nullptr;
-  uint32_t matched_col_idx = 0;
+  const OutputColumnBinding* matched_col = nullptr;
 
-  for (const TableBinding& b : ctx.tables) {
-    const std::optional<uint32_t> col_idx =
-        b.table->FindColumnIndex(col_ref.column_name);
-    if (!col_idx.has_value() || *col_idx >= b.user_col_count) {
+  for (const OutputColumnBinding& col : ctx.columns) {
+    if (col.name != col_ref.column_name) {
       continue;
     }
-    if (matched_binding != nullptr) {
+    if (matched_col != nullptr) {
       return Status::Error(
           SqlState::AMBIGUOUS_COLUMN,
           "column reference \"" + col_ref.column_name + "\" is ambiguous");
     }
-    matched_binding = &b;
-    matched_col_idx = *col_idx;
+    matched_col = &col;
   }
 
-  if (matched_binding == nullptr) {
+  if (matched_col == nullptr) {
     return Status::Error(
         SqlState::UNDEFINED_COLUMN,
         "column \"" + col_ref.column_name + "\" does not exist");
   }
 
-  const ColumnDef& col = matched_binding->table->columns[matched_col_idx];
-  return std::make_unique<BoundColumnRefExpr>(
-      matched_binding->col_offset + matched_col_idx, col.type, col.name);
+  return matched_col->expr->Clone();
 }
 
 // Checks whether an explicit `CAST(src AS dst)` / `src::dst` conversion is
@@ -1701,7 +1732,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
 
     const uint32_t offset = out_ctx->total_user_cols;
     const uint32_t ucols = UserColumnCount(*table);
-    Status st = AddTableBinding(
+    Status st = AddBaseTableBinding(
         out_ctx, TableBinding{table, table->schema_name, table->table_name,
                               tr.alias, offset, ucols});
     if (!st.ok()) {
@@ -1749,6 +1780,16 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
     if (!st.ok()) return st;
   }
 
+  // Default visible column list for `ON` / `CROSS` joins (and during `ON`
+  // predicate binding): left output columns followed by right output columns.
+  join_ctx.columns.reserve(left_ctx.columns.size() + right_ctx.columns.size());
+  for (const OutputColumnBinding& c : left_ctx.columns) {
+    join_ctx.columns.push_back(c);
+  }
+  for (const OutputColumnBinding& c : right_ctx.columns) {
+    join_ctx.columns.push_back(c);
+  }
+
   std::unique_ptr<BoundExpr> bound_cond;
   if (join.condition != nullptr) {
     auto cond_res =
@@ -1758,10 +1799,28 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
     }
     bound_cond = std::move(cond_res.value());
   } else if (!join.using_cols.empty()) {
-    // Desugar `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`.
+    // Desugar `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`
+    // and coalesce common columns in `join_ctx.columns` per PostgreSQL rules:
+    //   1. `c1, c2, ...` in listed `USING` order (`left` for INNER/LEFT,
+    //      `right` for RIGHT, `COALESCE(left, right)` for FULL, cast to the
+    //      common supertype when operand types differ)
+    //   2. Remaining non-USING columns from `left_ctx.columns`
+    //   3. Remaining non-USING columns from `right_ctx.columns`
     std::vector<std::unique_ptr<BoundExpr>> eqs;
     eqs.reserve(join.using_cols.size());
+    std::vector<OutputColumnBinding> coalesced_cols;
+    coalesced_cols.reserve(join.using_cols.size());
+    std::unordered_set<std::string_view> using_set;
+    using_set.reserve(join.using_cols.size());
+
     for (const std::string& col_name : join.using_cols) {
+      if (!using_set.insert(col_name).second) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "column name \"" + col_name +
+                "\" appears more than once in USING clause");
+      }
+
       const ast::ColumnRefExpr ref(col_name);
       auto l_col = ResolveColumnRef(ref, left_ctx);
       if (!l_col.ok()) {
@@ -1771,26 +1830,69 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
       if (!r_col.ok()) {
         return r_col.status();
       }
+
+      std::unique_ptr<BoundExpr> l_expr = std::move(l_col.value());
+      std::unique_ptr<BoundExpr> r_expr = std::move(r_col.value());
+
+      const LogicalType common_type =
+          CommonSuperType(l_expr->return_type, r_expr->return_type);
+      std::unique_ptr<BoundExpr> merged_expr;
+      if (common_type.id != TypeId::INVALID) {
+        if (join.join_type == JoinType::FULL) {
+          std::vector<std::unique_ptr<BoundExpr>> coalesce_args;
+          coalesce_args.reserve(2);
+          coalesce_args.push_back(EnsureCast(l_expr->Clone(), common_type));
+          coalesce_args.push_back(EnsureCast(r_expr->Clone(), common_type));
+          merged_expr = std::make_unique<BoundCoalesceExpr>(
+              common_type, std::move(coalesce_args));
+        } else if (join.join_type == JoinType::RIGHT) {
+          merged_expr = EnsureCast(r_expr->Clone(), common_type);
+        } else {
+          merged_expr = EnsureCast(l_expr->Clone(), common_type);
+        }
+      }
+
       auto eq_res = BindComparisonPair(
-          BinaryOp::EQ, "=", std::move(l_col.value()),
-          std::move(r_col.value()), nullptr, nullptr);
+          BinaryOp::EQ, "=", std::move(l_expr), std::move(r_expr),
+          nullptr, nullptr);
       if (!eq_res.ok()) {
         return eq_res.status();
       }
       eqs.push_back(std::move(eq_res.value()));
+      coalesced_cols.push_back(OutputColumnBinding{
+          col_name, std::shared_ptr<const BoundExpr>(std::move(merged_expr))});
     }
+
     if (eqs.size() == 1) {
       bound_cond = std::move(eqs[0]);
     } else {
       bound_cond =
           std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(eqs));
     }
+
+    join_ctx.columns.clear();
+    for (OutputColumnBinding& c : coalesced_cols) {
+      join_ctx.columns.push_back(std::move(c));
+    }
+    for (const OutputColumnBinding& c : left_ctx.columns) {
+      if (!using_set.contains(c.name)) {
+        join_ctx.columns.push_back(c);
+      }
+    }
+    for (const OutputColumnBinding& c : right_ctx.columns) {
+      if (!using_set.contains(c.name)) {
+        join_ctx.columns.push_back(c);
+      }
+    }
   }
 
-  // Merge all validated bindings into the caller's `out_ctx`.
+  // Merge all validated bindings and visible output columns into `out_ctx`.
   for (const TableBinding& b : join_ctx.tables) {
     Status st = AddTableBinding(out_ctx, b);
     if (!st.ok()) return st;
+  }
+  for (OutputColumnBinding& c : join_ctx.columns) {
+    out_ctx->columns.push_back(std::move(c));
   }
 
   return std::make_unique<BoundJoinRef>(
@@ -2118,7 +2220,7 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
       return table_res.status();
     }
     std::shared_ptr<const TableCatalogEntry> tbl = std::move(table_res.value());
-    Status st = AddTableBinding(
+    Status st = AddBaseTableBinding(
         &ctx, TableBinding{tbl, tbl->schema_name, tbl->table_name,
                            stmt.from_table->alias, 0, UserColumnCount(*tbl)});
     if (!st.ok()) {
@@ -2139,9 +2241,11 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
   bound->where_expr = std::move(where_res.value());
 
   // 2. Bind `SELECT` target list and expand `*` / `t.*` / `s.t.*` in FROM
-  //    order (excluding hidden `_rowid`), collecting aggregates.
+  //    order (excluding hidden `_rowid`, and coalescing `USING` columns in
+  //    unqualified `*`), collecting aggregates.
   ctx.allow_aggregates = true;
   ctx.collected_aggs = &bound->aggregates;
+  std::vector<bool> select_has_explicit_alias;
 
   for (const ast::TargetEntry& target : stmt.targets) {
     if (target.expr->kind == ast::ExprKind::STAR) {
@@ -2166,17 +2270,15 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
               std::make_unique<BoundColumnRefExpr>(b.col_offset + i, col.type,
                                                    col.name),
           });
+          select_has_explicit_alias.push_back(false);
         }
       } else {
-        for (const TableBinding& b : ctx.tables) {
-          for (uint32_t i = 0; i < b.user_col_count; ++i) {
-            const ColumnDef& col = b.table->columns[i];
-            bound->select_list.push_back(BoundSelectItem{
-                col.name,
-                std::make_unique<BoundColumnRefExpr>(b.col_offset + i, col.type,
-                                                     col.name),
-            });
-          }
+        for (const OutputColumnBinding& col : ctx.columns) {
+          bound->select_list.push_back(BoundSelectItem{
+              col.name,
+              col.expr->Clone(),
+          });
+          select_has_explicit_alias.push_back(false);
         }
       }
       continue;
@@ -2191,6 +2293,7 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
         InferOutputColumnName(target),
         std::move(bound_expr.value()),
     });
+    select_has_explicit_alias.push_back(!target.alias.empty());
   }
 
   // 3. Bind `GROUP BY` (disallowing aggregates; resolving integer ordinals
@@ -2300,12 +2403,36 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
       if (cr.schema_name.empty() && cr.table_name.empty()) {
         auto alias_res = FindUniqueSelectAliasExpr(
             bound->select_list, cr.column_name, "ORDER BY");
-        if (!alias_res.ok()) {
-          return alias_res.status();
-        }
-        if (alias_res.value() != nullptr) {
+        if (alias_res.ok()) {
+          if (alias_res.value() != nullptr) {
+            bound->order_by.push_back(BoundOrderByItem{
+                alias_res.value()->Clone(),
+                ob.is_desc,
+                nulls_first,
+            });
+            continue;
+          }
+        } else {
+          // If inferred target names collide without explicit `AS` aliases
+          // (e.g. `SELECT id, a.id, b.id FROM a FULL JOIN b USING (id) ORDER BY id`),
+          // allow unambiguous `FROM`-scope column resolution to disambiguate.
+          bool any_explicit_alias = false;
+          for (size_t i = 0; i < bound->select_list.size(); ++i) {
+            if (bound->select_list[i].name == cr.column_name &&
+                select_has_explicit_alias[i]) {
+              any_explicit_alias = true;
+              break;
+            }
+          }
+          if (any_explicit_alias) {
+            return alias_res.status();
+          }
+          auto from_col = BindExpr(*ob.expr, ctx);
+          if (!from_col.ok()) {
+            return alias_res.status();
+          }
           bound->order_by.push_back(BoundOrderByItem{
-              alias_res.value()->Clone(),
+              std::move(from_col.value()),
               ob.is_desc,
               nulls_first,
           });
@@ -2445,7 +2572,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   const uint32_t user_col_count = UserColumnCount(*table);
 
   BindContext ctx;
-  Status ctx_st = AddTableBinding(
+  Status ctx_st = AddBaseTableBinding(
       &ctx, TableBinding{table, table->schema_name, table->table_name,
                          stmt.target.alias, 0, user_col_count});
   if (!ctx_st.ok()) {
@@ -2510,7 +2637,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
 
   BindContext ctx;
-  Status ctx_st = AddTableBinding(
+  Status ctx_st = AddBaseTableBinding(
       &ctx, TableBinding{table, table->schema_name, table->table_name,
                          stmt.target.alias, 0, UserColumnCount(*table)});
   if (!ctx_st.ok()) {

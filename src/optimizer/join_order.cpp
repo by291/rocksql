@@ -120,9 +120,7 @@ void RewriteExprColRefs(BoundExpr* expr, const Fn& map_fn) {
 
 struct JoinEdge {
   std::unique_ptr<BoundExpr> expr;
-  std::vector<LeafSlotMapping> slots;  // indexed by position in `expr` or via map
   std::set<size_t> touched_leaves;
-  uint32_t dp_mask = 0;
   bool is_equi = false;
 };
 
@@ -438,9 +436,6 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
     for (uint32_t enc : enc_cols) {
       const size_t lid = static_cast<size_t>(enc >> 16);
       edge.touched_leaves.insert(lid);
-      if (lid < 31) {
-        edge.dp_mask |= (1u << lid);
-      }
     }
     edge.is_equi = IsEquiJoinEdge(*e);
     edge.expr = std::move(e);

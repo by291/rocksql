@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -51,9 +52,15 @@ class ScopedTempDbDir {
     const std::string dir_name =
         "rocksql_slt_" + stem + "_" + std::to_string(::getpid()) + "_" +
         std::to_string(seq.fetch_add(1));
-    path_ = std::filesystem::temp_directory_path() / dir_name;
 
     std::error_code ec;
+    std::filesystem::path base_tmp = std::filesystem::temp_directory_path(ec);
+    if (ec || base_tmp.empty()) {
+      base_tmp = std::filesystem::path("/tmp");
+      ec.clear();
+    }
+    path_ = base_tmp / dir_name;
+
     std::filesystem::remove_all(path_, ec);
   }
 
@@ -126,8 +133,9 @@ bool IsValidSqlStateToken(std::string_view token) noexcept {
     return false;
   }
   for (char ch : token) {
-    const auto uch = static_cast<unsigned char>(ch);
-    if (!std::isalnum(uch)) {
+    const bool is_upper = (ch >= 'A' && ch <= 'Z');
+    const bool is_digit = (ch >= '0' && ch <= '9');
+    if (!is_upper && !is_digit) {
       return false;
     }
   }
@@ -454,12 +462,19 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
       }
 
       const std::vector<QueryResult>& results = exec_res.value();
-      if (results.size() != 1 || results[0].columns.empty()) {
+      if (results.size() != 1) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             FormatLocation(file_label, directive_line) +
                 ": query must produce exactly 1 tabular QueryResult (got " +
                 std::to_string(results.size()) + " statements)\nSQL:\n" + sql);
+      }
+      if (results[0].columns.empty()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": query produced a non-tabular QueryResult with 0 columns "
+                "(command tag '" + results[0].command_tag + "')\nSQL:\n" + sql);
       }
 
       const QueryResult& qr = results[0];

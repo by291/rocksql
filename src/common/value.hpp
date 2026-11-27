@@ -75,7 +75,7 @@ class Value {
 
   [[nodiscard]] static Value MakeNumeric(Int128 scaled, uint8_t precision,
                                          uint8_t scale) {
-    assert(precision <= LogicalType::kMaxNumericPrecision &&
+    assert(precision >= 1 && precision <= LogicalType::kMaxNumericPrecision &&
            scale <= precision && "Invalid NUMERIC(precision, scale)");
     return Value(LogicalType::Numeric(precision, scale), scaled);
   }

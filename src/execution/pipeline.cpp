@@ -298,10 +298,20 @@ Status BuildPipelineChain(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: PhysicalHashJoinNode expected 2 children");
       }
-      if (hj.build_keys.size() != hj.probe_keys.size()) {
+      if (hj.build_keys.empty() ||
+          hj.build_keys.size() != hj.probe_keys.size()) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "PipelineBuilder: PhysicalHashJoinNode key arity mismatch");
+            "PipelineBuilder: PhysicalHashJoinNode requires non-empty matching "
+            "build/probe keys");
+      }
+      for (size_t i = 0; i < hj.build_keys.size(); ++i) {
+        if (hj.build_keys[i] == nullptr || hj.probe_keys[i] == nullptr ||
+            hj.build_keys[i]->return_type != hj.probe_keys[i]->return_type) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PipelineBuilder: PhysicalHashJoinNode key type mismatch");
+        }
       }
 
       auto state = std::make_shared<HashJoinState>();

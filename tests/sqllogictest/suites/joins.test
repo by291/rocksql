@@ -309,10 +309,88 @@ ORDER BY a.id
 ----
 1	1
 
+query ITT nosort
+SELECT id, aval, bval
+FROM a INNER JOIN b USING (id)
+ORDER BY id
+----
+1	a1	b1
+2	a2	b1b
+3	a3	b3
+
+query IITIT nosort
+SELECT *
+FROM a JOIN b USING (id)
+ORDER BY id
+----
+1	10	a1	10	b1
+2	20	a2	10	b1b
+3	NULL	a3	30	b3
+
+query IITT nosort
+SELECT *
+FROM a JOIN b USING (id, k)
+ORDER BY id
+----
+1	10	a1	b1
+
+query ITTT nosort
+SELECT id, aval, bval, cval
+FROM a LEFT JOIN b USING (id) LEFT JOIN c USING (id)
+ORDER BY id
+----
+1	a1	b1	c1
+2	a2	b1b	c3
+3	a3	b3	NULL
+
+statement ok
+CREATE TABLE u_l (id INT PRIMARY KEY, lval TEXT)
+
+statement ok
+CREATE TABLE u_r (id INT PRIMARY KEY, rval TEXT)
+
+statement ok
+INSERT INTO u_l VALUES (1, 'l1'), (3, 'l3')
+
+statement ok
+INSERT INTO u_r VALUES (2, 'r2'), (3, 'r3')
+
+query III nosort
+SELECT id, u_l.id, u_r.id
+FROM u_l FULL OUTER JOIN u_r USING (id)
+ORDER BY id
+----
+1	1	NULL
+2	NULL	2
+3	3	3
+
+query ITT nosort
+SELECT *
+FROM u_l FULL OUTER JOIN u_r USING (id)
+ORDER BY id
+----
+1	l1	NULL
+2	NULL	r2
+3	l3	r3
+
+query ITT nosort
+SELECT id, lval, rval
+FROM u_l RIGHT JOIN u_r USING (id)
+ORDER BY id
+----
+2	NULL	r2
+3	l3	r3
+
 # 11. Join scoping & semantic error SQLSTATEs
 
 statement error 42702
 SELECT id FROM a JOIN b ON a.k = b.k
+
+statement error 42702
+SELECT id FROM a JOIN b ON a.id = b.id JOIN c USING (id)
+
+statement error 42601
+SELECT * FROM a JOIN b USING (id, id)
 
 statement error 42712
 SELECT * FROM a x JOIN b x ON x.id = x.id
