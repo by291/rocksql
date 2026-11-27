@@ -16,11 +16,17 @@
 
 #include <rocksdb/write_batch.h>
 
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/vector.hpp"
+#include "planner/logical_plan.hpp"
+#include "planner/planner.hpp"
 #include "server/pg_wire.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -521,4 +527,89 @@ TEST(M3TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
   }
   ::close(fds[0]);
   ::close(fds[1]);
+}
+
+TEST(M3TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
+  const LogicalType num_type = LogicalType::Numeric(10, 2);
+
+  // 1. Flat DataChunk evaluation across positive, negative, zero, and NULL rows.
+  DataChunk chunk;
+  chunk.Initialize(std::vector<LogicalType>{num_type}, 4);
+  chunk.data(0).SetValue(0, Value::ParseFromText(num_type, "12.34").value());
+  chunk.data(0).SetValue(1, Value::ParseFromText(num_type, "-5.50").value());
+  chunk.data(0).SetValue(2, Value::ParseFromText(num_type, "0.00").value());
+  chunk.data(0).SetValue(3, Value::Null(num_type));
+  chunk.SetCardinality(4);
+
+  BoundUnaryExpr unary_plus(
+      UnaryOp::PLUS, num_type,
+      std::make_unique<BoundColumnRefExpr>(0, num_type));
+  Vector out_plus(num_type, 4);
+  Status st_plus = ExpressionExecutor::Evaluate(unary_plus, chunk, &out_plus);
+  ASSERT_TRUE(st_plus.ok()) << st_plus.message();
+  EXPECT_EQ(out_plus.GetValue(0).ToPgText(), "12.34");
+  EXPECT_EQ(out_plus.GetValue(1).ToPgText(), "-5.50");
+  EXPECT_EQ(out_plus.GetValue(2).ToPgText(), "0.00");
+  EXPECT_TRUE(out_plus.GetValue(3).IsNull());
+  EXPECT_EQ(out_plus.GetValue(3).Type(), num_type);
+
+  BoundUnaryExpr unary_minus(
+      UnaryOp::MINUS, num_type,
+      std::make_unique<BoundColumnRefExpr>(0, num_type));
+  Vector out_minus(num_type, 4);
+  Status st_minus =
+      ExpressionExecutor::Evaluate(unary_minus, chunk, &out_minus);
+  ASSERT_TRUE(st_minus.ok()) << st_minus.message();
+  EXPECT_EQ(out_minus.GetValue(0).ToPgText(), "-12.34");
+  EXPECT_EQ(out_minus.GetValue(1).ToPgText(), "5.50");
+  EXPECT_EQ(out_minus.GetValue(2).ToPgText(), "0.00");
+  EXPECT_TRUE(out_minus.GetValue(3).IsNull());
+  EXPECT_EQ(out_minus.GetValue(3).Type(), num_type);
+
+  // 2. Constant vector evaluation for unary +/- on NUMERIC (including NULL).
+  BoundUnaryExpr const_minus(
+      UnaryOp::MINUS, num_type,
+      std::make_unique<BoundConstantExpr>(
+          Value::ParseFromText(num_type, "99.95").value()));
+  Vector out_const(num_type, 4);
+  ASSERT_TRUE(ExpressionExecutor::Evaluate(const_minus, chunk, &out_const).ok());
+  EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
+  EXPECT_EQ(out_const.GetValue(0).ToPgText(), "-99.95");
+
+  BoundUnaryExpr const_null_minus(
+      UnaryOp::MINUS, num_type,
+      std::make_unique<BoundConstantExpr>(Value::Null(num_type)));
+  ASSERT_TRUE(
+      ExpressionExecutor::Evaluate(const_null_minus, chunk, &out_const).ok());
+  EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
+  EXPECT_TRUE(out_const.GetValue(0).IsNull());
+  EXPECT_EQ(out_const.GetValue(0).Type(), num_type);
+
+  // 3. Planner constant folding for unary + and - on NUMERIC(10, 2).
+  BoundSelect sel;
+  sel.select_list.push_back(BoundSelectItem{
+      "pos", std::make_unique<BoundUnaryExpr>(
+                 UnaryOp::PLUS, num_type,
+                 std::make_unique<BoundConstantExpr>(
+                     Value::ParseFromText(num_type, "4.25").value()))});
+  sel.select_list.push_back(BoundSelectItem{
+      "neg", std::make_unique<BoundUnaryExpr>(
+                 UnaryOp::MINUS, num_type,
+                 std::make_unique<BoundConstantExpr>(
+                     Value::ParseFromText(num_type, "4.25").value()))});
+
+  auto lplan = Planner::CreateLogicalPlan(sel);
+  ASSERT_TRUE(lplan.ok()) << lplan.status().message();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(lplan).value());
+  ASSERT_EQ(opt->kind, LogicalPlanKind::PROJECTION);
+  const auto& proj = static_cast<const LogicalProjection&>(*opt);
+  ASSERT_EQ(proj.expressions.size(), 2u);
+  ASSERT_EQ(proj.expressions[0]->kind, BoundExprKind::CONSTANT);
+  ASSERT_EQ(proj.expressions[1]->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*proj.expressions[0])
+                .value.ToPgText(),
+            "4.25");
+  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*proj.expressions[1])
+                .value.ToPgText(),
+            "-4.25");
 }

@@ -420,10 +420,20 @@ Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
         case TypeId::FLOAT8:
           dst->SetFloat8(out_idx, arg_vec.GetFloat8(in_idx));
           return Status::Ok();
-        default:
+        case TypeId::NUMERIC:
+          dst->SetNumeric(out_idx, arg_vec.GetNumeric(in_idx));
+          return Status::Ok();
+        case TypeId::BOOLEAN:
+        case TypeId::TEXT:
+        case TypeId::DATE:
+        case TypeId::TIMESTAMP:
+        case TypeId::SQL_NULL:
+        case TypeId::INVALID:
           return Status::Error(SqlState::UNDEFINED_FUNCTION,
                                "unary '+' requires numeric type");
       }
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "unary '+' requires numeric type");
     }
 
     switch (unary.return_type.id) {
@@ -448,10 +458,29 @@ Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
       case TypeId::FLOAT8:
         dst->SetFloat8(out_idx, -arg_vec.GetFloat8(in_idx));
         return Status::Ok();
-      default:
+      case TypeId::NUMERIC: {
+        // Valid NUMERIC(p, s) satisfies |scaled| < 10^38 < 2^127 - 1, so -v
+        // cannot overflow Int128; guard kMinInt128 defensively anyway.
+        constexpr Int128 kMinInt128 = static_cast<Int128>(UInt128{1} << 127);
+        const Int128 v = arg_vec.GetNumeric(in_idx);
+        if (v == kMinInt128) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "numeric out of range");
+        }
+        dst->SetNumeric(out_idx, -v);
+        return Status::Ok();
+      }
+      case TypeId::BOOLEAN:
+      case TypeId::TEXT:
+      case TypeId::DATE:
+      case TypeId::TIMESTAMP:
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
         return Status::Error(SqlState::UNDEFINED_FUNCTION,
                              "unary '-' requires numeric type");
     }
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "unary '-' requires numeric type");
   };
 
   if (arg_vec.vector_type() == VectorType::CONSTANT) {
