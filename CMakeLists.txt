@@ -45,6 +45,8 @@ add_library(rocksql_core STATIC
   src/execution/operators/sort.cpp
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg.cpp
+  src/execution/operators/hash_join.cpp
+  src/execution/operators/nested_loop_join.cpp
   src/server/database.cpp
   src/server/session.cpp
   src/server/pg_wire.cpp
@@ -172,6 +174,11 @@ if(BUILD_TESTING)
   target_link_libraries(m3_agg_sort_limit_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m3_agg_sort_limit_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m3_agg_sort_limit_test COMMAND m3_agg_sort_limit_test)
+
+  add_executable(m3_join_exec_test tests/integration/m3_join_exec_test.cpp)
+  target_link_libraries(m3_join_exec_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m3_join_exec_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m3_join_exec_test COMMAND m3_join_exec_test)
 
   add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
   target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)

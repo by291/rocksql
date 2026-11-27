@@ -284,13 +284,187 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
-    case PhysicalPlanKind::HASH_JOIN:
-    case PhysicalPlanKind::NESTED_LOOP_JOIN:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          allow_m3 ? "feature not supported: join execution not yet implemented"
-                   : "feature not supported: M3 physical operator execution "
-                     "not yet implemented");
+    case PhysicalPlanKind::HASH_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 physical operator execution not yet "
+            "implemented");
+      }
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
+      if (hj.children.size() != 2 || hj.children[0] == nullptr ||
+          hj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalHashJoinNode expected 2 children");
+      }
+      if (hj.build_keys.size() != hj.probe_keys.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalHashJoinNode key arity mismatch");
+      }
+
+      auto state = std::make_shared<HashJoinState>();
+      state->join_type = hj.join_type;
+      state->build_outer =
+          (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL);
+      state->probe_outer =
+          (hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
+      state->output_build_first = hj.output_build_first;
+      state->build_types = ExtractSchemaTypes(hj.children[0]->schema);
+      state->probe_types = ExtractSchemaTypes(hj.children[1]->schema);
+      state->output_types = ExtractSchemaTypes(hj.schema);
+
+      // 1. Lower `children[0]` (Build) completely first so its hash-table
+      //    pipeline finishes executing before any probe stage starts.
+      std::unique_ptr<PhysicalSource> build_src;
+      const PhysicalPlanNode* build_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
+      std::vector<const PhysicalPlanNode*> build_op_plans;
+      if (Status st = BuildPipelineChain(*hj.children[0], txn, allow_m3,
+                                         telemetry, pipelines, &build_src,
+                                         &build_src_plan, &build_ops,
+                                         &build_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      pipelines->push_back(std::make_unique<Pipeline>(
+          std::move(build_src), std::move(build_ops),
+          std::make_unique<HashJoinBuildSink>(state,
+                                              CloneBoundExprs(hj.build_keys)),
+          build_src_plan, std::move(build_op_plans), &node, telemetry));
+
+      std::unique_ptr<BoundExpr> residual =
+          hj.residual_condition ? hj.residual_condition->Clone() : nullptr;
+
+      // 2. Lower `children[1]` (Probe):
+      //    - When `!build_outer`, stream probe chunks directly through
+      //      `HashJoinProbeOp` into downstream operators on the same pipeline.
+      //    - When `build_outer`, terminate the probe pipeline in
+      //      `HashJoinProbeSink` and return `HashJoinUnmatchedSource` as the
+      //      downstream pipeline head so matched probe tuples AND unmatched
+      //      build tuples flow uniformly to all parent operators.
+      if (!state->build_outer) {
+        if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
+                                           telemetry, pipelines, out_source,
+                                           out_source_plan, out_operators,
+                                           out_op_plans);
+            !st.ok()) {
+          return st;
+        }
+        out_operators->push_back(std::make_unique<HashJoinProbeOp>(
+            std::move(state), CloneBoundExprs(hj.probe_keys),
+            std::move(residual)));
+        record_op_plan(&node);
+        return Status::Ok();
+      }
+
+      std::unique_ptr<PhysicalSource> probe_src;
+      const PhysicalPlanNode* probe_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> probe_ops;
+      std::vector<const PhysicalPlanNode*> probe_op_plans;
+      if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
+                                         telemetry, pipelines, &probe_src,
+                                         &probe_src_plan, &probe_ops,
+                                         &probe_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      emit_breaker(
+          std::make_unique<HashJoinProbeSink>(
+              state, CloneBoundExprs(hj.probe_keys), std::move(residual)),
+          std::make_unique<HashJoinUnmatchedSource>(state, state->output_types),
+          std::move(probe_src), probe_src_plan, std::move(probe_ops),
+          std::move(probe_op_plans));
+      return Status::Ok();
+    }
+
+    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 physical operator execution not yet "
+            "implemented");
+      }
+      const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
+      if (nlj.children.size() != 2 || nlj.children[0] == nullptr ||
+          nlj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalNestedLoopJoinNode expected 2 children");
+      }
+
+      auto state = std::make_shared<NestedLoopJoinState>();
+      state->join_type = nlj.join_type;
+      state->left_outer =
+          (nlj.join_type == JoinType::LEFT || nlj.join_type == JoinType::FULL);
+      state->right_outer =
+          (nlj.join_type == JoinType::RIGHT || nlj.join_type == JoinType::FULL);
+      state->left_types = ExtractSchemaTypes(nlj.children[0]->schema);
+      state->right_types = ExtractSchemaTypes(nlj.children[1]->schema);
+      state->output_types = ExtractSchemaTypes(nlj.schema);
+
+      // 1. Materialize `children[1]` (right_build) in a prior pipeline.
+      std::unique_ptr<PhysicalSource> right_src;
+      const PhysicalPlanNode* right_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> right_ops;
+      std::vector<const PhysicalPlanNode*> right_op_plans;
+      if (Status st = BuildPipelineChain(*nlj.children[1], txn, allow_m3,
+                                         telemetry, pipelines, &right_src,
+                                         &right_src_plan, &right_ops,
+                                         &right_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      pipelines->push_back(std::make_unique<Pipeline>(
+          std::move(right_src), std::move(right_ops),
+          std::make_unique<NestedLoopBuildSink>(state), right_src_plan,
+          std::move(right_op_plans), &node, telemetry));
+
+      std::unique_ptr<BoundExpr> cond =
+          nlj.condition ? nlj.condition->Clone() : nullptr;
+
+      // 2. Lower `children[0]` (left_probe), streaming inline when
+      //    `!right_outer` or breaking into `NestedLoopUnmatchedSource` when
+      //    `right_outer` is enabled.
+      if (!state->right_outer) {
+        if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
+                                           telemetry, pipelines, out_source,
+                                           out_source_plan, out_operators,
+                                           out_op_plans);
+            !st.ok()) {
+          return st;
+        }
+        out_operators->push_back(
+            std::make_unique<NestedLoopProbeOp>(std::move(state),
+                                                std::move(cond)));
+        record_op_plan(&node);
+        return Status::Ok();
+      }
+
+      std::unique_ptr<PhysicalSource> left_src;
+      const PhysicalPlanNode* left_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> left_ops;
+      std::vector<const PhysicalPlanNode*> left_op_plans;
+      if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
+                                         telemetry, pipelines, &left_src,
+                                         &left_src_plan, &left_ops,
+                                         &left_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      emit_breaker(
+          std::make_unique<NestedLoopProbeSink>(state, std::move(cond)),
+          std::make_unique<NestedLoopUnmatchedSource>(state,
+                                                      state->output_types),
+          std::move(left_src), left_src_plan, std::move(left_ops),
+          std::move(left_op_plans));
+      return Status::Ok();
+    }
 
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
@@ -398,7 +572,9 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::HASH_AGG:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::LIMIT:
-    case PhysicalPlanKind::DISTINCT: {
+    case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::HASH_JOIN:
+    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(plan, txn, allow_m3, telemetry,
                                          pipelines, &out->source,
                                          &out->source_plan, &out->ops,
@@ -412,14 +588,6 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       out->sink_plan = nullptr;
       return Status::Ok();
     }
-
-    case PhysicalPlanKind::HASH_JOIN:
-    case PhysicalPlanKind::NESTED_LOOP_JOIN:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          allow_m3 ? "feature not supported: join execution not yet implemented"
-                   : "feature not supported: M3 physical operator execution "
-                     "not yet implemented");
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
@@ -609,6 +777,91 @@ Result<SourceResult> EmitMaterializedRows(
   *cursor += batch;
   chunk->SetCardinality(batch);
   return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+void WriteRowValuesToChunk(std::span<const Value> row, DataChunk* dst,
+                           size_t dst_row, size_t dst_col_offset) {
+  assert(dst != nullptr);
+  const size_t col_count = row.size();
+  for (size_t c = 0; c < col_count; ++c) {
+    if (row[c].IsNull()) {
+      dst->data(dst_col_offset + c).SetNull(dst_row);
+    } else {
+      dst->data(dst_col_offset + c).SetValue(dst_row, row[c]);
+    }
+  }
+}
+
+void CopyChunkRowToChunk(const DataChunk& src, size_t src_row, DataChunk* dst,
+                         size_t dst_row, size_t dst_col_offset) {
+  assert(dst != nullptr);
+  const size_t col_count = src.column_count();
+  for (size_t c = 0; c < col_count; ++c) {
+    const Vector& src_col = src.data(c);
+    if (src_col.IsNull(src_row)) {
+      dst->data(dst_col_offset + c).SetNull(dst_row);
+    } else {
+      dst->data(dst_col_offset + c).SetValue(dst_row, src_col.GetValue(src_row));
+    }
+  }
+}
+
+void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
+                      size_t col_count) {
+  assert(dst != nullptr);
+  for (size_t c = 0; c < col_count; ++c) {
+    dst->data(dst_col_offset + c).SetNull(dst_row);
+  }
+}
+
+Status CollectProbeOperatorChunks(PhysicalOperator* probe_op,
+                                  const DataChunk& input,
+                                  std::span<const LogicalType> output_types,
+                                  std::vector<DataChunk>* out_chunks) {
+  if (probe_op == nullptr || out_chunks == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CollectProbeOperatorChunks called with null pointer");
+  }
+
+  DataChunk out_chunk;
+  out_chunk.Initialize(output_types, kStandardVectorSize);
+
+  while (true) {
+    auto res = probe_op->Execute(input, &out_chunk);
+    if (!res.ok()) {
+      return res.status();
+    }
+
+    if (out_chunk.size() > 0) {
+      out_chunks->push_back(std::move(out_chunk));
+      if (res.value() == OperatorResult::HAVE_MORE_OUTPUT) {
+        out_chunk.Initialize(output_types, kStandardVectorSize);
+      }
+    }
+
+    if (res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+      break;
+    }
+  }
+
+  return Status::Ok();
+}
+
+bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks, size_t* cursor,
+                            DataChunk* dst) {
+  assert(chunks != nullptr && cursor != nullptr && dst != nullptr);
+  if (*cursor >= chunks->size()) {
+    return false;
+  }
+
+  DataChunk& src = (*chunks)[(*cursor)++];
+  for (size_t c = 0; c < dst->column_count(); ++c) {
+    dst->data(c).Reference(src.data(c));
+  }
+  dst->SetCardinality(src.size());
+  src = DataChunk{};
+  return true;
 }
 
 // =============================================================================

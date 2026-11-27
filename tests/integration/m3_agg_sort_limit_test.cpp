@@ -541,7 +541,8 @@ TEST(M3AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
     EXPECT_EQ(sink_ptr->rows()[5][0].GetInt4(), 201);
   }
 
-  // Joins remain cleanly rejected with 0A000 until Task 7.
+  // M1/M2 single-pipeline `PipelineBuilder::Build` rejects joins with 0A000,
+  // while M3 `PipelineBuilder::BuildExecutor` executes them cleanly.
   ScopedTempDir tmp("rocksql_m3_join_stub");
   DbConfig cfg;
   cfg.data_dir = tmp.path.string();
@@ -551,10 +552,24 @@ TEST(M3AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
   ASSERT_TRUE(s->Execute("CREATE TABLE a (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s->Execute("CREATE TABLE b (id INT PRIMARY KEY)").ok());
 
+  {
+    auto stmts = Parser::Parse("SELECT a.id FROM a JOIN b ON a.id = b.id").value();
+    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    auto log = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound).value(), db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()).value();
+    auto txn = db->txn_manager()->Begin();
+    auto single_pipe =
+        PipelineBuilder::Build(*phys, txn.get(), db->catalog());
+    EXPECT_FALSE(single_pipe.ok());
+    EXPECT_EQ(single_pipe.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    db->txn_manager()->Abort(txn.get());
+  }
+
   auto join_res = RunSqlViaExecutor(
       db.get(), "SELECT a.id FROM a JOIN b ON a.id = b.id");
-  EXPECT_FALSE(join_res.ok());
-  EXPECT_EQ(join_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+  ASSERT_TRUE(join_res.ok()) << join_res.status().message();
+  EXPECT_TRUE(join_res.value().rows.empty());
 
   // Verify DML via BuildExecutor records rows_affected() & telemetry accurately.
   {

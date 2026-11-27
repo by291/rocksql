@@ -1,0 +1,350 @@
+// =============================================================================
+// execution/operators/nested_loop_join.cpp — Vectorized Nested-Loop Join
+// =============================================================================
+//
+// Implements `PhysicalNestedLoopJoin` (`CROSS`, `INNER`, `LEFT`, `RIGHT`,
+// `FULL`) for unconditional Cartesian products and non-equi predicates:
+//
+//   1. `NestedLoopBuildSink` (`children[1]` right side):
+//      Materializes all right-side tuples (including 0-column pruned chunks so
+//      cardinality is preserved accurately for `COUNT(*)` / `SELECT a.id`),
+//      allocating `right_matched` flags when `right_outer == true`.
+//
+//   2. `NestedLoopProbeOp` (inline streaming probe for `CROSS` / `INNER` /
+//      `LEFT`) and `NestedLoopProbeSink` (probe collector when `right_outer ==
+//      true`):
+//      Pairs incoming `left_input` batches (`<= 1024` rows) against materialized
+//      `right_rows` in bounded `kStandardVectorSize` candidate rounds using
+//      `OperatorResult::HAVE_MORE_OUTPUT`, evaluates `condition` via
+//      `ExpressionExecutor::Select` when present, tracks `left_matched_` and
+//      `right_matched`, and handles empty left/right outer-join cases.
+//
+//   3. `NestedLoopUnmatchedSource` (when `right_outer == true`, i.e., `RIGHT`
+//      or `FULL`):
+//      Drains probe-phase batches followed by every unmatched right-side row
+//      NULL-padded on left columns.
+// =============================================================================
+
+#include "execution/operator.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "execution/expression_executor.hpp"
+
+namespace rocksql {
+
+// -----------------------------------------------------------------------------
+// NestedLoopBuildSink
+// -----------------------------------------------------------------------------
+
+NestedLoopBuildSink::NestedLoopBuildSink(
+    std::shared_ptr<NestedLoopJoinState> state)
+    : state_(std::move(state)) {}
+
+Result<SinkResult> NestedLoopBuildSink::Consume(const DataChunk& chunk) {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopBuildSink::Consume called with null state");
+  }
+
+  if (chunk.column_count() != state_->right_types.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopBuildSink::Consume: chunk column count mismatch");
+  }
+
+  const size_t row_count = chunk.size();
+  if (row_count == 0) {
+    return SinkResult::NEED_MORE_INPUT;
+  }
+
+  state_->right_rows.reserve(state_->right_rows.size() + row_count);
+  for (size_t r = 0; r < row_count; ++r) {
+    state_->right_rows.push_back(
+        ExtractChunkRow(chunk, r, state_->right_types));
+  }
+  if (state_->right_outer) {
+    state_->right_matched.resize(state_->right_rows.size(), 0);
+  }
+
+  return SinkResult::NEED_MORE_INPUT;
+}
+
+Status NestedLoopBuildSink::Finalize() {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopBuildSink::Finalize called with null state");
+  }
+
+  state_->build_finalized = true;
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// NestedLoopProbeOp
+// -----------------------------------------------------------------------------
+
+NestedLoopProbeOp::NestedLoopProbeOp(
+    std::shared_ptr<NestedLoopJoinState> state,
+    std::unique_ptr<BoundExpr> condition)
+    : state_(std::move(state)), condition_(std::move(condition)) {
+  if (state_ != nullptr && condition_ != nullptr) {
+    cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
+  }
+}
+
+void NestedLoopProbeOp::ResetInputCursor() noexcept {
+  has_active_input_ = false;
+  left_cursor_ = 0;
+  right_cursor_ = 0;
+  left_matched_.clear();
+}
+
+Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
+                                                  DataChunk* output) {
+  if (output == nullptr || state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopProbeOp::Execute called with null output or state");
+  }
+
+  if (!state_->build_finalized) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopProbeOp::Execute called before build phase finalized");
+  }
+
+  if (input.column_count() != state_->left_types.size() ||
+      output->column_count() != state_->output_types.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopProbeOp::Execute: input/output column count mismatch");
+  }
+
+  output->Reset();
+
+  const size_t input_count = input.size();
+  if (input_count == 0) {
+    ResetInputCursor();
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  const size_t left_cols = state_->left_types.size();
+  const size_t right_cols = state_->right_types.size();
+
+  // Fast path when the materialized right side is completely empty:
+  //   - `CROSS` / `INNER` / `RIGHT` emit 0 rows for every left batch.
+  //   - `LEFT` / `FULL` emit every left row once padded with NULL right cols.
+  if (state_->right_rows.empty()) {
+    if (!state_->left_outer) {
+      ResetInputCursor();
+      output->SetCardinality(0);
+      return OperatorResult::NEED_MORE_INPUT;
+    }
+
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyChunkRowToChunk(input, r, output, r, 0);
+      NullPadChunkCols(output, r, left_cols, right_cols);
+    }
+    output->SetCardinality(input_count);
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (!has_active_input_) {
+    left_cursor_ = 0;
+    right_cursor_ = 0;
+    left_matched_.assign(input_count, 0);
+    has_active_input_ = true;
+  }
+
+  size_t out_row = 0;
+  while (left_cursor_ < input_count) {
+    cand_left_rows_.clear();
+    cand_right_indices_.clear();
+    finished_left_rows_.clear();
+
+    while (left_cursor_ < input_count &&
+           cand_left_rows_.size() < kStandardVectorSize) {
+      const size_t avail = state_->right_rows.size() - right_cursor_;
+      const size_t take =
+          std::min(avail, kStandardVectorSize - cand_left_rows_.size());
+      for (size_t i = 0; i < take; ++i) {
+        cand_left_rows_.push_back(left_cursor_);
+        cand_right_indices_.push_back(right_cursor_ + i);
+      }
+      right_cursor_ += take;
+
+      if (right_cursor_ == state_->right_rows.size()) {
+        if (state_->left_outer) {
+          finished_left_rows_.push_back(left_cursor_);
+        }
+        ++left_cursor_;
+        right_cursor_ = 0;
+      }
+    }
+
+    out_row = 0;
+    const size_t cand_count = cand_left_rows_.size();
+
+    if (condition_ == nullptr) {
+      for (size_t i = 0; i < cand_count; ++i) {
+        const size_t l_row = cand_left_rows_[i];
+        const size_t r_idx = cand_right_indices_[i];
+        left_matched_[l_row] = 1;
+        if (state_->right_outer) {
+          state_->right_matched[r_idx] = 1;
+        }
+        CopyChunkRowToChunk(input, l_row, output, out_row, 0);
+        WriteRowValuesToChunk(state_->right_rows[r_idx], output, out_row,
+                              left_cols);
+        ++out_row;
+      }
+    } else {
+      cand_chunk_.Reset();
+      for (size_t i = 0; i < cand_count; ++i) {
+        CopyChunkRowToChunk(input, cand_left_rows_[i], &cand_chunk_, i, 0);
+        WriteRowValuesToChunk(state_->right_rows[cand_right_indices_[i]],
+                              &cand_chunk_, i, left_cols);
+      }
+      cand_chunk_.SetCardinality(cand_count);
+
+      SelectionVector sel;
+      auto sel_res = ExpressionExecutor::Select(*condition_, cand_chunk_, &sel);
+      if (!sel_res.ok()) {
+        ResetInputCursor();
+        return sel_res.status();
+      }
+
+      const size_t matched_count = sel_res.value();
+      for (size_t i = 0; i < matched_count; ++i) {
+        const uint32_t cand_idx = sel.indices[i];
+        const size_t l_row = cand_left_rows_[cand_idx];
+        const size_t r_idx = cand_right_indices_[cand_idx];
+        left_matched_[l_row] = 1;
+        if (state_->right_outer) {
+          state_->right_matched[r_idx] = 1;
+        }
+        CopyChunkRowToChunk(cand_chunk_, cand_idx, output, out_row, 0);
+        ++out_row;
+      }
+
+      for (size_t l_row : finished_left_rows_) {
+        if (left_matched_[l_row] == 0) {
+          CopyChunkRowToChunk(input, l_row, output, out_row, 0);
+          NullPadChunkCols(output, out_row, left_cols, right_cols);
+          ++out_row;
+        }
+      }
+    }
+
+    output->SetCardinality(out_row);
+    if (out_row > 0) {
+      break;
+    }
+  }
+
+  if (left_cursor_ < input_count) {
+    return OperatorResult::HAVE_MORE_OUTPUT;
+  }
+
+  ResetInputCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+// -----------------------------------------------------------------------------
+// NestedLoopProbeSink
+// -----------------------------------------------------------------------------
+
+NestedLoopProbeSink::NestedLoopProbeSink(
+    std::shared_ptr<NestedLoopJoinState> state,
+    std::unique_ptr<BoundExpr> condition)
+    : state_(state), probe_op_(std::move(state), std::move(condition)) {}
+
+Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopProbeSink::Consume called with null state");
+  }
+
+  if (Status st = CollectProbeOperatorChunks(
+          &probe_op_, chunk, state_->output_types, &state_->probe_output_chunks);
+      !st.ok()) {
+    return st;
+  }
+
+  return SinkResult::NEED_MORE_INPUT;
+}
+
+Status NestedLoopProbeSink::Finalize() {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopProbeSink::Finalize called with null state");
+  }
+
+  state_->probe_finalized = true;
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// NestedLoopUnmatchedSource
+// -----------------------------------------------------------------------------
+
+NestedLoopUnmatchedSource::NestedLoopUnmatchedSource(
+    std::shared_ptr<NestedLoopJoinState> state,
+    std::vector<LogicalType> output_types)
+    : state_(std::move(state)), output_types_(std::move(output_types)) {}
+
+Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
+  if (chunk == nullptr || state_ == nullptr || !state_->build_finalized ||
+      !state_->probe_finalized) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopUnmatchedSource::GetData called with unfinalized state");
+  }
+
+  if (chunk->column_count() != output_types_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "NestedLoopUnmatchedSource::GetData: chunk column count mismatch");
+  }
+
+  chunk->Reset();
+
+  if (DrainBufferedDataChunk(&state_->probe_output_chunks, &probe_chunk_cursor_,
+                             chunk)) {
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  const size_t left_cols = state_->left_types.size();
+  size_t out_row = 0;
+  while (right_cursor_ < state_->right_rows.size() &&
+         out_row < kStandardVectorSize) {
+    const size_t r_idx = right_cursor_++;
+    if (state_->right_matched[r_idx] != 0) {
+      continue;
+    }
+
+    NullPadChunkCols(chunk, out_row, 0, left_cols);
+    WriteRowValuesToChunk(state_->right_rows[r_idx], chunk, out_row, left_cols);
+    ++out_row;
+  }
+
+  if (out_row == 0) {
+    return SourceResult::FINISHED;
+  }
+
+  chunk->SetCardinality(out_row);
+  return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+}  // namespace rocksql
