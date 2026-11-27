@@ -334,6 +334,43 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       return Status::Ok();
     }
 
+    case TypeId::NUMERIC: {
+      if (left_vec.type() != right_vec.type()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in binary op");
+      }
+      if (!IsComparisonOp(op)) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "NUMERIC arithmetic operators are not yet implemented");
+      }
+      out->SetBool(out_idx, ApplyComparison(op, left_vec.GetNumeric(row_idx),
+                                            right_vec.GetNumeric(row_idx)));
+      return Status::Ok();
+    }
+
+    case TypeId::DATE: {
+      if (!IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for DATE");
+      }
+      out->SetBool(out_idx, ApplyComparison(op, left_vec.GetDate(row_idx),
+                                            right_vec.GetDate(row_idx)));
+      return Status::Ok();
+    }
+
+    case TypeId::TIMESTAMP: {
+      if (!IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for TIMESTAMP");
+      }
+      out->SetBool(out_idx,
+                   ApplyComparison(op, left_vec.GetTimestamp(row_idx),
+                                   right_vec.GetTimestamp(row_idx)));
+      return Status::Ok();
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,

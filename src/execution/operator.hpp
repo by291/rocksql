@@ -301,8 +301,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   std::vector<uint32_t> projected_col_indices_;
   std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> output_types_;
-  std::vector<TypeId> pk_types_;
-  std::vector<TypeId> idx_types_;
+  std::vector<LogicalType> pk_types_;
+  std::vector<LogicalType> idx_types_;
   std::vector<bool> idx_is_desc_;
   std::vector<CoveringSlot> covering_slots_;
   const Transaction* txn_ = nullptr;

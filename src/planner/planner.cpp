@@ -338,6 +338,36 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
       return std::make_unique<BoundConstantExpr>(Value::MakeBool(
           ApplyComparison(bin.op, lval.GetText(), rval.GetText())));
 
+    case TypeId::NUMERIC:
+      if (lval.Type() != rval.Type()) {
+        return nullptr;
+      }
+      if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
+          bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
+          bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
+        return std::make_unique<BoundConstantExpr>(Value::MakeBool(
+            ApplyComparison(bin.op, lval.GetNumeric(), rval.GetNumeric())));
+      }
+      return nullptr;
+
+    case TypeId::DATE:
+      if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
+          bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
+          bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
+        return std::make_unique<BoundConstantExpr>(Value::MakeBool(
+            ApplyComparison(bin.op, lval.GetDate(), rval.GetDate())));
+      }
+      return nullptr;
+
+    case TypeId::TIMESTAMP:
+      if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
+          bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
+          bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
+        return std::make_unique<BoundConstantExpr>(Value::MakeBool(
+            ApplyComparison(bin.op, lval.GetTimestamp(), rval.GetTimestamp())));
+      }
+      return nullptr;
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return nullptr;
@@ -701,6 +731,21 @@ int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
       const std::string& sa = a.GetText();
       const std::string& sb = b.GetText();
       return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+    }
+    case TypeId::NUMERIC: {
+      const Int128 na = a.GetNumeric();
+      const Int128 nb = b.GetNumeric();
+      return (na < nb) ? -1 : ((na > nb) ? 1 : 0);
+    }
+    case TypeId::DATE: {
+      const int32_t da = a.GetDate();
+      const int32_t db = b.GetDate();
+      return (da < db) ? -1 : ((da > db) ? 1 : 0);
+    }
+    case TypeId::TIMESTAMP: {
+      const int64_t ta = a.GetTimestamp();
+      const int64_t tb = b.GetTimestamp();
+      return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
     }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

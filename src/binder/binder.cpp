@@ -116,10 +116,22 @@ bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
     case TypeId::INT4:
     case TypeId::INT8:
       return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
-             dst.id == TypeId::FLOAT8 || dst.id == TypeId::BOOLEAN;
+             dst.id == TypeId::FLOAT8 || dst.id == TypeId::BOOLEAN ||
+             dst.id == TypeId::NUMERIC;
 
     case TypeId::FLOAT8:
-      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8;
+      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
+             dst.id == TypeId::NUMERIC;
+
+    case TypeId::NUMERIC:
+      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
+             dst.id == TypeId::FLOAT8 || dst.id == TypeId::NUMERIC;
+
+    case TypeId::DATE:
+      return dst.id == TypeId::TIMESTAMP;
+
+    case TypeId::TIMESTAMP:
+      return dst.id == TypeId::DATE;
 
     case TypeId::TEXT:
     case TypeId::SQL_NULL:
@@ -483,9 +495,15 @@ Result<std::unique_ptr<BoundExpr>> CoerceForAssignment(
     return EnsureCast(std::move(expr), target_type);
   }
 
-  // Numeric types assign across INT4 <-> INT8 <-> FLOAT8 (checked at runtime /
-  // constant-folding time for narrowing range violations -> 22003).
+  // Numeric types assign across INT4 <-> INT8 <-> NUMERIC <-> FLOAT8 (checked
+  // at runtime / constant-folding time for narrowing range violations -> 22003).
   if (src_type.IsNumeric() && target_type.IsNumeric()) {
+    return EnsureCast(std::move(expr), target_type);
+  }
+
+  // DATE <-> TIMESTAMP assignment coercion (matches PostgreSQL assignment rules).
+  if ((src_type.id == TypeId::DATE && target_type.id == TypeId::TIMESTAMP) ||
+      (src_type.id == TypeId::TIMESTAMP && target_type.id == TypeId::DATE)) {
     return EnsureCast(std::move(expr), target_type);
   }
 

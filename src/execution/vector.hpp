@@ -8,9 +8,10 @@
 //
 //   1. `FLAT`:
 //      Contiguous typed array of `capacity` values (`uint8_t` for BOOLEAN,
-//      `int32_t` for INT4, `int64_t` for INT8, `double` for FLOAT8,
-//      `std::string_view` for TEXT) paired with a `ValidityMask` and a
-//      `StringHeap` arena owning variable-length `TEXT` bytes.
+//      `int32_t` for INT4/DATE, `int64_t` for INT8/TIMESTAMP, `double` for
+//      FLOAT8, `Int128` for NUMERIC, `std::string_view` for TEXT) paired with
+//      a `ValidityMask` and a `StringHeap` arena owning variable-length `TEXT`
+//      bytes.
 //
 //   2. `CONSTANT`:
 //      Single broadcast scalar stored at physical index `0`. Every logical row
@@ -113,7 +114,8 @@ struct VectorBuffer {
       std::vector<int32_t>,
       std::vector<int64_t>,
       std::vector<double>,
-      std::vector<std::string_view>>;
+      std::vector<std::string_view>,
+      std::vector<Int128>>;
 
   VectorBuffer(LogicalType col_type, size_t cap);
 
@@ -215,8 +217,9 @@ class Vector {
   // --- Typed Fast-Path Getters & Setters -------------------------------------
 
   // Direct pointer to the underlying flat/constant storage array.
-  // Physical element types: `uint8_t` (BOOLEAN), `int32_t` (INT4),
-  // `int64_t` (INT8), `double` (FLOAT8), `std::string_view` (TEXT).
+  // Physical element types: `uint8_t` (BOOLEAN), `int32_t` (INT4/DATE),
+  // `int64_t` (INT8/TIMESTAMP), `double` (FLOAT8), `Int128` (NUMERIC),
+  // `std::string_view` (TEXT).
   template <typename T>
   [[nodiscard]] T* GetData() {
     assert(vector_type_ != VectorType::DICTIONARY);
@@ -239,6 +242,9 @@ class Vector {
   [[nodiscard]] int64_t GetInt8(size_t idx) const noexcept;
   [[nodiscard]] double GetFloat8(size_t idx) const noexcept;
   [[nodiscard]] std::string_view GetText(size_t idx) const noexcept;
+  [[nodiscard]] Int128 GetNumeric(size_t idx) const noexcept;
+  [[nodiscard]] int32_t GetDate(size_t idx) const noexcept;
+  [[nodiscard]] int64_t GetTimestamp(size_t idx) const noexcept;
 
   // Fast-path writers for FLAT (at `idx`) or CONSTANT (at `idx == 0`).
   void SetNull(size_t idx);
@@ -247,6 +253,9 @@ class Vector {
   void SetInt8(size_t idx, int64_t val);
   void SetFloat8(size_t idx, double val);
   void SetText(size_t idx, std::string_view val);
+  void SetNumeric(size_t idx, Int128 val);
+  void SetDate(size_t idx, int32_t val);
+  void SetTimestamp(size_t idx, int64_t val);
 
   // Copies `val` into the underlying `StringHeap` for manual `GetData` writes.
   [[nodiscard]] std::string_view AddString(std::string_view val);

@@ -68,19 +68,48 @@ bool ParseNonNegativeInt64(std::string_view sv, int64_t* out) noexcept {
   return true;
 }
 
-bool IsValidColumnStorageType(TypeId id) noexcept {
-  switch (id) {
+bool IsValidColumnStorageType(LogicalType type) noexcept {
+  switch (type.id) {
     case TypeId::BOOLEAN:
     case TypeId::INT4:
     case TypeId::INT8:
     case TypeId::FLOAT8:
     case TypeId::TEXT:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
       return true;
+    case TypeId::NUMERIC:
+      return LogicalType::IsValidNumericSpec(type.precision, type.scale);
     case TypeId::INVALID:
     case TypeId::SQL_NULL:
       return false;
   }
   return false;
+}
+
+std::string_view CatalogTypeString(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::BOOLEAN:
+      return "BOOLEAN";
+    case TypeId::INT4:
+      return "INT4";
+    case TypeId::INT8:
+      return "INT8";
+    case TypeId::FLOAT8:
+      return "FLOAT8";
+    case TypeId::TEXT:
+      return "TEXT";
+    case TypeId::NUMERIC:
+      return "NUMERIC";
+    case TypeId::DATE:
+      return "DATE";
+    case TypeId::TIMESTAMP:
+      return "TIMESTAMP";
+    case TypeId::INVALID:
+    case TypeId::SQL_NULL:
+      return "INVALID";
+  }
+  return "INVALID";
 }
 
 Result<LogicalType> TypeFromCatalogString(std::string_view s) {
@@ -98,6 +127,15 @@ Result<LogicalType> TypeFromCatalogString(std::string_view s) {
   }
   if (s == "TEXT") {
     return LogicalType{TypeId::TEXT};
+  }
+  if (s == "NUMERIC") {
+    return LogicalType{TypeId::NUMERIC};
+  }
+  if (s == "DATE") {
+    return LogicalType{TypeId::DATE};
+  }
+  if (s == "TIMESTAMP") {
+    return LogicalType{TypeId::TIMESTAMP};
   }
   return Status::Error(
       SqlState::INTERNAL_ERROR,
@@ -154,12 +192,17 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
   try {
     nlohmann::json cols = nlohmann::json::array();
     for (const ColumnDef& col : entry.columns) {
-      cols.push_back({
+      nlohmann::json col_obj = {
           {"col_id", col.col_id},
           {"name", col.name},
-          {"type", col.type.Name()},
+          {"type", CatalogTypeString(col.type.id)},
           {"nullable", col.nullable},
-      });
+      };
+      if (col.type.id == TypeId::NUMERIC) {
+        col_obj["precision"] = col.type.precision;
+        col_obj["scale"] = col.type.scale;
+      }
+      cols.push_back(std::move(col_obj));
     }
 
     nlohmann::json indexes = nlohmann::json::array();
@@ -398,10 +441,40 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
         return col_type.status();
       }
 
+      // Backward-compatible optional precision/scale fields (default 0 for
+      // M1/M2 JSON payloads; NUMERIC requires 1 <= precision <= 38, scale <= precision).
+      uint8_t precision = 0;
+      uint8_t scale = 0;
+      if (col_json.contains("precision")) {
+        auto p_res = ReadJsonUintField<uint8_t>(col_json, "precision", 0u, 255u);
+        if (!p_res.ok()) {
+          return p_res.status();
+        }
+        precision = p_res.value();
+      }
+      if (col_json.contains("scale")) {
+        auto s_res = ReadJsonUintField<uint8_t>(col_json, "scale", 0u, 255u);
+        if (!s_res.ok()) {
+          return s_res.status();
+        }
+        scale = s_res.value();
+      }
+
+      LogicalType resolved_type = col_type.value();
+      if (resolved_type.id == TypeId::NUMERIC) {
+        if (!LogicalType::IsValidNumericSpec(precision, scale)) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid NUMERIC precision/scale in JSON table metadata");
+        }
+        resolved_type.precision = precision;
+        resolved_type.scale = scale;
+      }
+
       ColumnDef col{
           col_id.value(),
           col_json["name"].get<std::string>(),
-          col_type.value(),
+          resolved_type,
           col_json["nullable"].get<bool>(),
       };
       if (col.name.empty()) {
@@ -511,7 +584,7 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
       return Status::Error(SqlState::SYNTAX_ERROR,
                            "column name cannot be empty");
     }
-    if (!IsValidColumnStorageType(src.type.id)) {
+    if (!IsValidColumnStorageType(src.type)) {
       return Status::Error(SqlState::SYNTAX_ERROR,
                            "column \"" + src.name + "\" has unsupported type");
     }

@@ -36,6 +36,12 @@ void AppendUint64LE(uint64_t value, std::string* out) {
   }
 }
 
+void AppendUint128LE(UInt128 value, std::string* out) {
+  for (size_t i = 0; i < 16; ++i) {
+    out->push_back(static_cast<char>((value >> (i * 8)) & UInt128{0xFFu}));
+  }
+}
+
 uint16_t ReadUint16LE(const char* src) {
   return static_cast<uint16_t>(static_cast<uint8_t>(src[0])) |
          static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(src[1])) << 8);
@@ -53,6 +59,14 @@ uint64_t ReadUint64LE(const char* src) {
   uint64_t value = 0;
   for (size_t i = 0; i < 8; ++i) {
     value |= static_cast<uint64_t>(static_cast<uint8_t>(src[i])) << (i * 8);
+  }
+  return value;
+}
+
+UInt128 ReadUint128LE(const char* src) {
+  UInt128 value = 0;
+  for (size_t i = 0; i < 16; ++i) {
+    value |= static_cast<UInt128>(static_cast<uint8_t>(src[i])) << (i * 8);
   }
   return value;
 }
@@ -80,6 +94,18 @@ void AppendColumnPayload(const Value& val, std::string* out) {
       out->append(val.GetText());
       return;
 
+    case TypeId::NUMERIC:
+      AppendUint128LE(static_cast<UInt128>(val.GetNumeric()), out);
+      return;
+
+    case TypeId::DATE:
+      AppendUint32LE(static_cast<uint32_t>(val.GetDate()), out);
+      return;
+
+    case TypeId::TIMESTAMP:
+      AppendUint64LE(static_cast<uint64_t>(val.GetTimestamp()), out);
+      return;
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       assert(false && "Non-null column cannot have SQL_NULL or INVALID TypeId");
@@ -87,8 +113,8 @@ void AppendColumnPayload(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> DecodeColumnPayload(TypeId type, std::string_view cell) {
-  switch (type) {
+Result<Value> DecodeColumnPayload(LogicalType type, std::string_view cell) {
+  switch (type.id) {
     case TypeId::BOOLEAN: {
       if (cell.size() != 1) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -128,6 +154,30 @@ Result<Value> DecodeColumnPayload(TypeId type, std::string_view cell) {
 
     case TypeId::TEXT:
       return Value::MakeText(std::string(cell));
+
+    case TypeId::NUMERIC:
+      if (cell.size() != 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid NUMERIC payload length");
+      }
+      return Value::MakeNumeric(
+          static_cast<Int128>(ReadUint128LE(cell.data())), type.precision,
+          type.scale);
+
+    case TypeId::DATE:
+      if (cell.size() != 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid DATE payload length");
+      }
+      return Value::MakeDate(static_cast<int32_t>(ReadUint32LE(cell.data())));
+
+    case TypeId::TIMESTAMP:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid TIMESTAMP payload length");
+      }
+      return Value::MakeTimestamp(
+          static_cast<int64_t>(ReadUint64LE(cell.data())));
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -248,7 +298,7 @@ Result<std::vector<Value>> RowCodec::DecodeRow(
 
     const std::string_view cell =
         raw_val.substr(header_size + start_off, end_off - start_off);
-    auto decoded = DecodeColumnPayload(schema[col_idx].id, cell);
+    auto decoded = DecodeColumnPayload(schema[col_idx], cell);
     if (!decoded.ok()) {
       return decoded.status();
     }

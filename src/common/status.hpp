@@ -28,13 +28,16 @@ enum class SqlState {
   SYNTAX_ERROR,                 // 42601: syntax_error
   UNDEFINED_TABLE,              // 42P01: undefined_table
   DUPLICATE_TABLE,              // 42P07: duplicate_table
+  AMBIGUOUS_COLUMN,             // 42702: ambiguous_column
   UNDEFINED_COLUMN,             // 42703: undefined_column
   UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
   DUPLICATE_OBJECT,             // 42710: duplicate_object (e.g. existing index)
+  GROUPING_ERROR,               // 42803: grouping_error
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
   UNIQUE_VIOLATION,             // 23505: unique_violation
   NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
+  INVALID_DATETIME_FORMAT,      // 22007: invalid_datetime_format
   DIVISION_BY_ZERO,             // 22012: division_by_zero
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
   ACTIVE_SQL_TRANSACTION,       // 25001: active_sql_transaction
@@ -55,12 +58,16 @@ enum class SqlState {
       return "42P01";
     case SqlState::DUPLICATE_TABLE:
       return "42P07";
+    case SqlState::AMBIGUOUS_COLUMN:
+      return "42702";
     case SqlState::UNDEFINED_COLUMN:
       return "42703";
     case SqlState::UNDEFINED_OBJECT:
       return "42704";
     case SqlState::DUPLICATE_OBJECT:
       return "42710";
+    case SqlState::GROUPING_ERROR:
+      return "42803";
     case SqlState::UNDEFINED_FUNCTION:
       return "42883";
     case SqlState::NOT_NULL_VIOLATION:
@@ -69,6 +76,8 @@ enum class SqlState {
       return "23505";
     case SqlState::NUMERIC_OUT_OF_RANGE:
       return "22003";
+    case SqlState::INVALID_DATETIME_FORMAT:
+      return "22007";
     case SqlState::DIVISION_BY_ZERO:
       return "22012";
     case SqlState::INVALID_TEXT_REPRESENTATION:

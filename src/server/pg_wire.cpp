@@ -209,11 +209,14 @@ constexpr int16_t PgTypeSize(LogicalType type) noexcept {
     case TypeId::BOOLEAN:
       return 1;
     case TypeId::INT4:
+    case TypeId::DATE:
       return 4;
     case TypeId::INT8:
     case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
       return 8;
     case TypeId::TEXT:
+    case TypeId::NUMERIC:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return -1;

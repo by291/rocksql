@@ -75,6 +75,24 @@ int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
       return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
     }
 
+    case TypeId::NUMERIC: {
+      const Int128 na = a.GetNumeric();
+      const Int128 nb = b.GetNumeric();
+      return (na < nb) ? -1 : ((na > nb) ? 1 : 0);
+    }
+
+    case TypeId::DATE: {
+      const int32_t da = a.GetDate();
+      const int32_t db = b.GetDate();
+      return (da < db) ? -1 : ((da > db) ? 1 : 0);
+    }
+
+    case TypeId::TIMESTAMP: {
+      const int64_t ta = a.GetTimestamp();
+      const int64_t tb = b.GetTimestamp();
+      return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return 0;
@@ -258,7 +276,7 @@ PhysicalIndexScan::PhysicalIndexScan(
   pk_types_.reserve(table_->pk_col_indices.size());
   for (uint32_t pk_col : table_->pk_col_indices) {
     if (pk_col < table_->columns.size()) {
-      pk_types_.push_back(table_->columns[pk_col].type.id);
+      pk_types_.push_back(table_->columns[pk_col].type);
     }
   }
 
@@ -269,9 +287,9 @@ PhysicalIndexScan::PhysicalIndexScan(
 
     for (const IndexColumnDef& kc : idx.key_columns) {
       if (kc.col_idx < table_->columns.size()) {
-        idx_types_.push_back(table_->columns[kc.col_idx].type.id);
+        idx_types_.push_back(table_->columns[kc.col_idx].type);
       } else {
-        idx_types_.push_back(TypeId::INVALID);
+        idx_types_.push_back(LogicalType{TypeId::INVALID});
       }
       idx_is_desc_.push_back(kc.is_desc);
     }

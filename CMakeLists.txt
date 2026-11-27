@@ -66,6 +66,11 @@ if(BUILD_TESTING)
   target_compile_options(common_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME common_test COMMAND common_test)
 
+  add_executable(m3_types_codec_test tests/unit/m3_types_codec_test.cpp)
+  target_link_libraries(m3_types_codec_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m3_types_codec_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m3_types_codec_test COMMAND m3_types_codec_test)
+
   add_executable(storage_codec_test tests/unit/storage_codec_test.cpp)
   target_link_libraries(storage_codec_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(storage_codec_test PRIVATE -Wall -Wextra -Wpedantic)

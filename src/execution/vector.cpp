@@ -15,13 +15,17 @@ VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
     case TypeId::BOOLEAN:
       return std::vector<uint8_t>(capacity, 0);
     case TypeId::INT4:
+    case TypeId::DATE:
       return std::vector<int32_t>(capacity, 0);
     case TypeId::INT8:
+    case TypeId::TIMESTAMP:
       return std::vector<int64_t>(capacity, 0);
     case TypeId::FLOAT8:
       return std::vector<double>(capacity, 0.0);
     case TypeId::TEXT:
       return std::vector<std::string_view>(capacity);
+    case TypeId::NUMERIC:
+      return std::vector<Int128>(capacity, 0);
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return std::monostate{};
@@ -227,16 +231,22 @@ void Vector::Flatten(size_t count) {
             std::get<std::vector<uint8_t>>(buffer_->data)[phys];
         break;
       case TypeId::INT4:
+      case TypeId::DATE:
         std::get<std::vector<int32_t>>(flat_buf->data)[i] =
             std::get<std::vector<int32_t>>(buffer_->data)[phys];
         break;
       case TypeId::INT8:
+      case TypeId::TIMESTAMP:
         std::get<std::vector<int64_t>>(flat_buf->data)[i] =
             std::get<std::vector<int64_t>>(buffer_->data)[phys];
         break;
       case TypeId::FLOAT8:
         std::get<std::vector<double>>(flat_buf->data)[i] =
             std::get<std::vector<double>>(buffer_->data)[phys];
+        break;
+      case TypeId::NUMERIC:
+        std::get<std::vector<Int128>>(flat_buf->data)[i] =
+            std::get<std::vector<Int128>>(buffer_->data)[phys];
         break;
       case TypeId::TEXT: {
         const std::string_view sv =
@@ -288,6 +298,16 @@ Value Vector::GetValue(size_t idx) const {
           std::get<std::vector<std::string_view>>(buffer_->data)[phys];
       return Value::MakeText(std::string(sv));
     }
+    case TypeId::NUMERIC:
+      return Value::MakeNumeric(
+          std::get<std::vector<Int128>>(buffer_->data)[phys], type_.precision,
+          type_.scale);
+    case TypeId::DATE:
+      return Value::MakeDate(
+          std::get<std::vector<int32_t>>(buffer_->data)[phys]);
+    case TypeId::TIMESTAMP:
+      return Value::MakeTimestamp(
+          std::get<std::vector<int64_t>>(buffer_->data)[phys]);
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null(type_);
@@ -323,6 +343,15 @@ void Vector::SetValue(size_t idx, const Value& v) {
     case TypeId::TEXT:
       SetText(phys, v.GetText());
       break;
+    case TypeId::NUMERIC:
+      SetNumeric(phys, v.GetNumeric());
+      break;
+    case TypeId::DATE:
+      SetDate(phys, v.GetDate());
+      break;
+    case TypeId::TIMESTAMP:
+      SetTimestamp(phys, v.GetTimestamp());
+      break;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       buffer_->validity.SetInvalid(phys);
@@ -355,6 +384,21 @@ std::string_view Vector::GetText(size_t idx) const noexcept {
   assert(type_.id == TypeId::TEXT);
   return std::get<std::vector<std::string_view>>(
       buffer_->data)[PhysicalIndex(idx)];
+}
+
+Int128 Vector::GetNumeric(size_t idx) const noexcept {
+  assert(type_.id == TypeId::NUMERIC);
+  return std::get<std::vector<Int128>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+int32_t Vector::GetDate(size_t idx) const noexcept {
+  assert(type_.id == TypeId::DATE);
+  return std::get<std::vector<int32_t>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+int64_t Vector::GetTimestamp(size_t idx) const noexcept {
+  assert(type_.id == TypeId::TIMESTAMP);
+  return std::get<std::vector<int64_t>>(buffer_->data)[PhysicalIndex(idx)];
 }
 
 void Vector::SetNull(size_t idx) {
@@ -404,6 +448,31 @@ void Vector::SetText(size_t idx, std::string_view val) {
       buffer_->string_heap.AddString(val);
 }
 
+void Vector::SetNumeric(size_t idx, Int128 val) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::NUMERIC);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<Int128>>(buffer_->data)[phys] = val;
+}
+
+void Vector::SetDate(size_t idx, int32_t val) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::DATE);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<int32_t>>(buffer_->data)[phys] = val;
+}
+
+void Vector::SetTimestamp(size_t idx, int64_t val) {
+  assert(vector_type_ != VectorType::DICTIONARY &&
+         type_.id == TypeId::TIMESTAMP);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<int64_t>>(buffer_->data)[phys] = val;
+}
+
 std::string_view Vector::AddString(std::string_view val) {
   DetachForWrite();
   return buffer_->string_heap.AddString(val);
@@ -429,16 +498,22 @@ void Vector::DetachForWrite() {
             std::get<std::vector<uint8_t>>(buffer_->data)[i];
         break;
       case TypeId::INT4:
+      case TypeId::DATE:
         std::get<std::vector<int32_t>>(cloned->data)[i] =
             std::get<std::vector<int32_t>>(buffer_->data)[i];
         break;
       case TypeId::INT8:
+      case TypeId::TIMESTAMP:
         std::get<std::vector<int64_t>>(cloned->data)[i] =
             std::get<std::vector<int64_t>>(buffer_->data)[i];
         break;
       case TypeId::FLOAT8:
         std::get<std::vector<double>>(cloned->data)[i] =
             std::get<std::vector<double>>(buffer_->data)[i];
+        break;
+      case TypeId::NUMERIC:
+        std::get<std::vector<Int128>>(cloned->data)[i] =
+            std::get<std::vector<Int128>>(buffer_->data)[i];
         break;
       case TypeId::TEXT: {
         const std::string_view sv =

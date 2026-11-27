@@ -45,6 +45,9 @@ std::string FormatValue(const Value& val) {
     case TypeId::INT4:
     case TypeId::INT8:
     case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return val.ToPgText();

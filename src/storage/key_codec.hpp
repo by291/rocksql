@@ -17,7 +17,11 @@
 //
 //   2. Per-Type Ascending Payloads (following `0x00` non-NULL marker):
 //        - BOOLEAN: `[0x00]` (false) or `[0x01]` (true)
-//        - INT4 / INT8: sign-bit XOR'd big-endian (`val ^ (1 << (bits - 1))`)
+//        - INT4 / DATE / INT8 / TIMESTAMP: sign-bit XOR'd big-endian
+//          (`val ^ (1 << (bits - 1))`) across 4 bytes (INT4/DATE) or 8 bytes
+//          (INT8/TIMESTAMP)
+//        - NUMERIC: 16-byte sign-bit XOR'd big-endian `Int128`
+//          (`static_cast<UInt128>(val) ^ (UInt128{1} << 127)`)
 //        - FLOAT8: `-0.0` canonicalized to `+0.0`, all `NaN`s canonicalized to
 //          positive quiet NaN (`> +Inf`); sign-bit 1 -> `~bits`, sign-bit 0 ->
 //          `bits ^ (1ULL << 63)`, written big-endian
@@ -98,9 +102,15 @@ class KeyCodec {
   static void EncodeValueAsc(const Value& val, std::string* out);
 
   // Decodes one MemComparable ascending value of `type` starting at `*cursor`
-  // and advances `*cursor` past the consumed bytes.
-  [[nodiscard]] static Result<Value> DecodeValueAsc(TypeId type,
+  // and advances `*cursor` past the consumed bytes. The `LogicalType` overload
+  // preserves parameterized metadata such as `NUMERIC(precision, scale)`.
+  [[nodiscard]] static Result<Value> DecodeValueAsc(LogicalType type,
                                                     std::string_view* cursor);
+
+  [[nodiscard]] static Result<Value> DecodeValueAsc(TypeId type,
+                                                    std::string_view* cursor) {
+    return DecodeValueAsc(LogicalType{type}, cursor);
+  }
 
   // Appends the MemComparable descending encoding of `val` (all bytes produced
   // by `EncodeValueAsc` bitwise-inverted, yielding PG `DESC NULLS FIRST`) to
@@ -109,8 +119,13 @@ class KeyCodec {
 
   // Decodes one MemComparable descending value of `type` starting at `*cursor`
   // by un-inverting its exact byte span and delegating to `DecodeValueAsc`.
-  [[nodiscard]] static Result<Value> DecodeValueDesc(TypeId type,
+  [[nodiscard]] static Result<Value> DecodeValueDesc(LogicalType type,
                                                      std::string_view* cursor);
+
+  [[nodiscard]] static Result<Value> DecodeValueDesc(TypeId type,
+                                                     std::string_view* cursor) {
+    return DecodeValueDesc(LogicalType{type}, cursor);
+  }
 
   // Builds the 6-byte table keyspace prefix `[0x01][table_id BE][0x00]`.
   [[nodiscard]] static std::string EncodeTablePrefix(uint32_t table_id);
@@ -122,6 +137,9 @@ class KeyCodec {
 
   // Decodes the table primary-key columns from a table `logical_key` following
   // its 6-byte prefix `[0x01][table_id BE][0x00]`.
+  [[nodiscard]] static Result<std::vector<Value>> DecodeTablePkValues(
+      std::string_view logical_key, std::span<const LogicalType> pk_types);
+
   [[nodiscard]] static Result<std::vector<Value>> DecodeTablePkValues(
       std::string_view logical_key, std::span<const TypeId> pk_types);
 
@@ -195,6 +213,23 @@ class KeyCodec {
 
   // Decodes both the indexed column values and the primary key column values
   // from a secondary/unique index `(logical_key, encoded_val)` pair.
+  // The `LogicalType` overloads preserve `NUMERIC(precision, scale)`.
+  [[nodiscard]] static Result<DecodedIndexEntry> DecodeIndexEntry(
+      std::string_view logical_key, std::string_view encoded_val,
+      bool is_unique, std::span<const LogicalType> idx_types,
+      std::span<const bool> is_desc, std::span<const LogicalType> pk_types);
+
+  template <std::same_as<std::vector<bool>> VecBool>
+  [[nodiscard]] static Result<DecodedIndexEntry> DecodeIndexEntry(
+      std::string_view logical_key, std::string_view encoded_val,
+      bool is_unique, std::span<const LogicalType> idx_types,
+      const VecBool& is_desc, std::span<const LogicalType> pk_types) {
+    return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
+      return DecodeIndexEntry(logical_key, encoded_val, is_unique, idx_types,
+                              desc_span, pk_types);
+    });
+  }
+
   [[nodiscard]] static Result<DecodedIndexEntry> DecodeIndexEntry(
       std::string_view logical_key, std::string_view encoded_val,
       bool is_unique, std::span<const TypeId> idx_types,

@@ -30,6 +30,12 @@ void AppendUint64BE(uint64_t value, std::string* out) {
   }
 }
 
+void AppendUint128BE(UInt128 value, std::string* out) {
+  for (int shift = 120; shift >= 0; shift -= 8) {
+    out->push_back(static_cast<char>((value >> shift) & UInt128{0xFFu}));
+  }
+}
+
 uint32_t ReadUint32BE(const char* src) {
   uint32_t value = 0;
   for (size_t i = 0; i < 4; ++i) {
@@ -42,6 +48,14 @@ uint64_t ReadUint64BE(const char* src) {
   uint64_t value = 0;
   for (size_t i = 0; i < 8; ++i) {
     value = (value << 8) | static_cast<uint8_t>(src[i]);
+  }
+  return value;
+}
+
+UInt128 ReadUint128BE(const char* src) {
+  UInt128 value = 0;
+  for (size_t i = 0; i < 16; ++i) {
+    value = (value << 8) | static_cast<UInt128>(static_cast<uint8_t>(src[i]));
   }
   return value;
 }
@@ -125,7 +139,7 @@ void AppendOrderedValue(const Value& val, bool is_desc, std::string* out) {
   }
 }
 
-Result<Value> DecodeOrderedValue(TypeId type, bool is_desc,
+Result<Value> DecodeOrderedValue(LogicalType type, bool is_desc,
                                  std::string_view* cursor) {
   if (is_desc) {
     return KeyCodec::DecodeValueDesc(type, cursor);
@@ -136,7 +150,7 @@ Result<Value> DecodeOrderedValue(TypeId type, bool is_desc,
 // Decodes a sequence of encoded column values using per-column `is_desc` flags
 // (or all-ascending order when `is_desc` is empty).
 Result<std::vector<Value>> DecodeOrderedValues(
-    std::span<const TypeId> types, std::span<const bool> is_desc,
+    std::span<const LogicalType> types, std::span<const bool> is_desc,
     std::string_view* cursor) {
   std::vector<Value> values;
   values.reserve(types.size());
@@ -151,6 +165,15 @@ Result<std::vector<Value>> DecodeOrderedValues(
   }
 
   return values;
+}
+
+std::vector<LogicalType> ToLogicalTypes(std::span<const TypeId> types) {
+  std::vector<LogicalType> out;
+  out.reserve(types.size());
+  for (TypeId t : types) {
+    out.push_back(LogicalType{t});
+  }
+  return out;
 }
 
 }  // namespace
@@ -219,6 +242,33 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       EncodeTextChunks(val.GetText(), out);
       return;
 
+    case TypeId::NUMERIC: {
+      // Flipping bit 127 maps signed two's-complement Int128 [-2^127 .. 2^127-1]
+      // monotonically onto unsigned [0 .. 2^128-1]. Because every value within
+      // a NUMERIC(p, s) column shares the exact same scale `s`, unsigned BE
+      // `memcmp` order matches exact decimal order across negatives, 0, and positives.
+      const UInt128 u =
+          static_cast<UInt128>(val.GetNumeric()) ^ (UInt128{1} << 127);
+      AppendUint128BE(u, out);
+      return;
+    }
+
+    case TypeId::DATE: {
+      // DATE stores days since 2000-01-01 as signed int32_t -> 4-byte sign flip.
+      const uint32_t u =
+          static_cast<uint32_t>(val.GetDate()) ^ (uint32_t{1} << 31);
+      AppendUint32BE(u, out);
+      return;
+    }
+
+    case TypeId::TIMESTAMP: {
+      // TIMESTAMP stores microseconds since 2000-01-01 as signed int64_t -> 8-byte sign flip.
+      const uint64_t u =
+          static_cast<uint64_t>(val.GetTimestamp()) ^ (uint64_t{1} << 63);
+      AppendUint64BE(u, out);
+      return;
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       assert(false && "Non-null Value cannot have SQL_NULL or INVALID TypeId");
@@ -226,7 +276,8 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> KeyCodec::DecodeValueAsc(TypeId type, std::string_view* cursor) {
+Result<Value> KeyCodec::DecodeValueAsc(LogicalType type,
+                                       std::string_view* cursor) {
   if (cursor == nullptr || cursor->empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "KeyCodec::DecodeValueAsc: empty key cursor");
@@ -244,7 +295,7 @@ Result<Value> KeyCodec::DecodeValueAsc(TypeId type, std::string_view* cursor) {
         "KeyCodec::DecodeValueAsc: invalid nullability prefix byte");
   }
 
-  switch (type) {
+  switch (type.id) {
     case TypeId::BOOLEAN: {
       if (cursor->empty()) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -307,6 +358,37 @@ Result<Value> KeyCodec::DecodeValueAsc(TypeId type, std::string_view* cursor) {
       return Value::MakeText(std::move(text).value());
     }
 
+    case TypeId::NUMERIC: {
+      if (cursor->size() < 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeValueAsc: truncated NUMERIC");
+      }
+      const UInt128 u = ReadUint128BE(cursor->data()) ^ (UInt128{1} << 127);
+      cursor->remove_prefix(16);
+      return Value::MakeNumeric(static_cast<Int128>(u), type.precision,
+                                type.scale);
+    }
+
+    case TypeId::DATE: {
+      if (cursor->size() < 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeValueAsc: truncated DATE");
+      }
+      const uint32_t u = ReadUint32BE(cursor->data()) ^ (uint32_t{1} << 31);
+      cursor->remove_prefix(4);
+      return Value::MakeDate(static_cast<int32_t>(u));
+    }
+
+    case TypeId::TIMESTAMP: {
+      if (cursor->size() < 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeValueAsc: truncated TIMESTAMP");
+      }
+      const uint64_t u = ReadUint64BE(cursor->data()) ^ (uint64_t{1} << 63);
+      cursor->remove_prefix(8);
+      return Value::MakeTimestamp(static_cast<int64_t>(u));
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(
@@ -334,7 +416,8 @@ void KeyCodec::EncodeValueDesc(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> KeyCodec::DecodeValueDesc(TypeId type, std::string_view* cursor) {
+Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
+                                        std::string_view* cursor) {
   if (cursor == nullptr || cursor->empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "KeyCodec::DecodeValueDesc: empty key cursor");
@@ -361,18 +444,24 @@ Result<Value> KeyCodec::DecodeValueDesc(TypeId type, std::string_view* cursor) {
   // Determine the exact encoded byte length of this single column so composite
   // key boundaries are respected and only this column's bytes are un-inverted.
   size_t encoded_len = 0;
-  switch (type) {
+  switch (type.id) {
     case TypeId::BOOLEAN:
       encoded_len = 1 + 1;
       break;
 
     case TypeId::INT4:
+    case TypeId::DATE:
       encoded_len = 1 + 4;
       break;
 
     case TypeId::INT8:
     case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
       encoded_len = 1 + 8;
+      break;
+
+    case TypeId::NUMERIC:
+      encoded_len = 1 + 16;
       break;
 
     case TypeId::TEXT: {
@@ -451,7 +540,7 @@ std::string KeyCodec::EncodeTableLogicalKey(uint32_t table_id,
 }
 
 Result<std::vector<Value>> KeyCodec::DecodeTablePkValues(
-    std::string_view logical_key, std::span<const TypeId> pk_types) {
+    std::string_view logical_key, std::span<const LogicalType> pk_types) {
   if (logical_key.size() < kTablePrefixBytes ||
       static_cast<uint8_t>(logical_key[0]) != kTablePrefix ||
       logical_key[kTablePrefixBytes - 1] != '\x00') {
@@ -473,6 +562,12 @@ Result<std::vector<Value>> KeyCodec::DecodeTablePkValues(
   }
 
   return pk_vals;
+}
+
+Result<std::vector<Value>> KeyCodec::DecodeTablePkValues(
+    std::string_view logical_key, std::span<const TypeId> pk_types) {
+  const std::vector<LogicalType> logical_pk = ToLogicalTypes(pk_types);
+  return DecodeTablePkValues(logical_key, logical_pk);
 }
 
 std::string KeyCodec::EncodeIndexPrefix(uint32_t table_id,
@@ -584,8 +679,8 @@ std::string KeyCodec::EncodeIndexValue(bool is_unique_non_null,
 
 Result<KeyCodec::DecodedIndexEntry> KeyCodec::DecodeIndexEntry(
     std::string_view logical_key, std::string_view encoded_val, bool is_unique,
-    std::span<const TypeId> idx_types, std::span<const bool> is_desc,
-    std::span<const TypeId> pk_types) {
+    std::span<const LogicalType> idx_types, std::span<const bool> is_desc,
+    std::span<const LogicalType> pk_types) {
   if (idx_types.size() != is_desc.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -668,6 +763,16 @@ Result<KeyCodec::DecodedIndexEntry> KeyCodec::DecodeIndexEntry(
       std::move(idx_vals).value(),
       std::move(pk_vals).value(),
   };
+}
+
+Result<KeyCodec::DecodedIndexEntry> KeyCodec::DecodeIndexEntry(
+    std::string_view logical_key, std::string_view encoded_val, bool is_unique,
+    std::span<const TypeId> idx_types, std::span<const bool> is_desc,
+    std::span<const TypeId> pk_types) {
+  const std::vector<LogicalType> logical_idx = ToLogicalTypes(idx_types);
+  const std::vector<LogicalType> logical_pk = ToLogicalTypes(pk_types);
+  return DecodeIndexEntry(logical_key, encoded_val, is_unique, logical_idx,
+                          is_desc, logical_pk);
 }
 
 std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {
