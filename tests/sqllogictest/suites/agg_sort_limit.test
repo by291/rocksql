@@ -1,0 +1,233 @@
+# =============================================================================
+# agg_sort_limit.test — Aggregates, GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT
+# =============================================================================
+
+statement ok
+CREATE TABLE sales (
+  id INT PRIMARY KEY,
+  region TEXT,
+  rep TEXT,
+  qty INT,
+  amt NUMERIC(10, 2),
+  flt DOUBLE PRECISION,
+  sale_date DATE,
+  active BOOLEAN
+)
+
+# 1. Empty table: ungrouped global aggregate emits 1 row; grouped emits 0 rows
+
+query IIIIRRRTT nosort
+SELECT
+  COUNT(*),
+  COUNT(amt),
+  SUM(qty),
+  MIN(qty),
+  AVG(qty),
+  SUM(amt),
+  AVG(amt),
+  MIN(sale_date),
+  MAX(active)
+FROM sales
+----
+0	0	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+query TI nosort
+SELECT region, COUNT(*)
+FROM sales
+GROUP BY region
+----
+
+# 2. Populate rows including NULL group, negative/repeating decimals, and dates
+
+statement ok
+INSERT INTO sales VALUES
+  (1, 'east', 'Alice', 2, 10.00,  1.5, '2026-01-05', true),
+  (2, 'east', 'Bob',   3, 20.00,  2.5, '2026-01-10', false),
+  (3, 'west', 'Carol', 5, 30.00,  4.0, '2026-02-01', true),
+  (4, NULL,   'Dave',  1,  1.00,  NULL, '2025-12-31', NULL),
+  (5, NULL,   'Eve',   4,  2.00,  NULL, NULL,         false),
+  (6, 'west', NULL,    NULL, NULL, NULL, NULL,        NULL)
+
+# 3. Global aggregates across INT, NUMERIC, FLOAT8, DATE, TEXT, BOOLEAN
+
+query IIIRRRTTTTTT nosort
+SELECT
+  COUNT(*),
+  COUNT(amt),
+  SUM(qty),
+  AVG(qty),
+  SUM(amt),
+  AVG(amt),
+  MIN(sale_date),
+  MAX(sale_date),
+  MIN(active),
+  MAX(active),
+  MIN(rep),
+  MAX(rep)
+FROM sales
+----
+6	5	15	3	63.00	12.600000	2025-12-31	2026-02-01	f	t	Alice	Eve
+
+# Repeating decimal AVG(NUMERIC) rounds half away from zero to scale 6: (20+1+2)/3 = 7.666667
+query R nosort
+SELECT AVG(amt)
+FROM sales
+WHERE id IN (2, 4, 5)
+----
+7.666667
+
+# All-NULL group returns COUNT(*)=1, COUNT(col)=0, SUM/AVG/MIN/MAX=NULL
+query IIIRRR nosort
+SELECT COUNT(*), COUNT(amt), SUM(qty), AVG(qty), SUM(amt), AVG(amt)
+FROM sales
+WHERE id = 6
+----
+1	0	NULL	NULL	NULL	NULL
+
+# 4. GROUP BY (including NULL group, ordinal, alias) + HAVING + ORDER BY
+
+query TII nosort
+SELECT region, COUNT(*), SUM(qty)
+FROM sales
+GROUP BY region
+ORDER BY region ASC NULLS FIRST
+----
+NULL	2	5
+east	2	5
+west	2	5
+
+query TII nosort
+SELECT COALESCE(region, 'unknown') AS reg_lbl, COUNT(*) AS cnt, COUNT(amt) AS paid_cnt
+FROM sales
+GROUP BY reg_lbl
+HAVING COUNT(amt) = 2
+ORDER BY 1 DESC
+----
+unknown	2	2
+east	2	2
+
+query TI nosort
+SELECT region, COUNT(*)
+FROM sales
+GROUP BY 1
+HAVING SUM(amt) >= 30.00
+ORDER BY region ASC
+----
+east	2
+west	2
+
+# 5. ORDER BY directions, NULLS FIRST / NULLS LAST, and sorting by non-selected column
+
+query II nosort
+SELECT id, qty
+FROM sales
+ORDER BY qty DESC NULLS LAST, id ASC
+----
+3	5
+5	4
+2	3
+1	2
+4	1
+6	NULL
+
+query IT nosort
+SELECT id, region
+FROM sales
+ORDER BY region DESC NULLS FIRST, id ASC
+----
+4	NULL
+5	NULL
+3	west
+6	west
+1	east
+2	east
+
+query I nosort
+SELECT id
+FROM sales
+ORDER BY amt ASC NULLS FIRST, id DESC
+----
+6
+4
+5
+1
+2
+3
+
+# 6. LIMIT / OFFSET edge cases & SELECT DISTINCT
+
+query I nosort
+SELECT id FROM sales ORDER BY id LIMIT 2 OFFSET 2
+----
+3
+4
+
+query I nosort
+SELECT id FROM sales ORDER BY id LIMIT 0
+----
+
+query I nosort
+SELECT id FROM sales ORDER BY id LIMIT ALL OFFSET 4
+----
+5
+6
+
+query I nosort
+SELECT id FROM sales ORDER BY id LIMIT 5 OFFSET 100
+----
+
+query T nosort
+SELECT DISTINCT region
+FROM sales
+ORDER BY region ASC NULLS FIRST
+----
+NULL
+east
+west
+
+# 7. Combined JOIN + WHERE + GROUP BY + HAVING + ORDER BY + LIMIT + OFFSET
+
+statement ok
+CREATE TABLE teams (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE deals (id INT PRIMARY KEY, team_id INT, rev NUMERIC(10, 2))
+
+statement ok
+INSERT INTO teams VALUES (1, 'Core'), (2, 'Growth'), (3, 'Labs'), (4, 'Ops')
+
+statement ok
+INSERT INTO deals VALUES
+  (10, 1, 100.00),
+  (11, 1, 150.00),
+  (12, 2, 250.00),
+  (13, 3, 25.00),
+  (14, 4, NULL)
+
+query TIIR nosort
+SELECT
+  t.name AS team_name,
+  COUNT(*) AS deal_rows,
+  COUNT(d.rev) AS priced_deals,
+  COALESCE(SUM(d.rev), 0) AS total_rev
+FROM teams t
+LEFT JOIN deals d ON t.id = d.team_id
+WHERE t.id >= 1
+GROUP BY t.id, t.name
+HAVING COUNT(*) >= 1
+ORDER BY total_rev DESC NULLS LAST, team_name ASC
+LIMIT 2 OFFSET 1
+----
+Growth	1	1	250.00
+Labs	1	1	25.00
+
+# 8. Aggregate & LIMIT validation errors
+
+statement error 42803
+SELECT region, COUNT(*) FROM sales
+
+statement error 42803
+SELECT COUNT(*) FROM sales WHERE COUNT(*) > 0
+
+statement error 22003
+SELECT id FROM sales LIMIT -1

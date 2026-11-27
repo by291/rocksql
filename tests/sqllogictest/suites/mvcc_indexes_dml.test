@@ -1,0 +1,314 @@
+# =============================================================================
+# mvcc_indexes_dml.test — Indexes, DML, MVCC Txns, ANALYZE, EXPLAIN [ANALYZE]
+# =============================================================================
+
+# 1. Table creation, ASC/DESC/composite/UNIQUE secondary indexes, IF NOT EXISTS
+
+statement ok
+CREATE TABLE items (
+  id INT PRIMARY KEY,
+  grp INT,
+  score INT,
+  code TEXT,
+  note TEXT NOT NULL
+)
+
+statement ok
+CREATE INDEX idx_grp_score_desc ON items (grp ASC, score DESC)
+
+statement ok
+CREATE UNIQUE INDEX idx_code_uniq ON items (code)
+
+statement ok
+CREATE INDEX IF NOT EXISTS idx_grp_score_desc ON items (grp ASC, score DESC)
+
+statement error 42710
+CREATE INDEX idx_code_uniq ON items (code)
+
+# Multiple NULLs in UNIQUE index succeed; duplicate non-NULL fails with 23505; NOT NULL fails 23502
+
+statement ok
+INSERT INTO items VALUES
+  (1, 10, 100, NULL,  'n1'),
+  (2, 10, 200, NULL,  'n2'),
+  (3, 10, 300, 'c3',  'n3'),
+  (4, 20, 50,  'c4',  'n4')
+
+statement error 23505
+INSERT INTO items VALUES (5, 20, 60, 'c3', 'dup_code')
+
+statement error 23505
+INSERT INTO items VALUES (1, 20, 60, 'c5', 'dup_pk')
+
+statement error 23502
+INSERT INTO items VALUES (6, 20, 60, 'c6', NULL)
+
+# 2. Covering vs non-covering IndexScan and DESC range ordering
+
+query II nosort
+SELECT id, score
+FROM items
+WHERE grp = 10 AND score >= 100 AND score <= 250
+----
+2	200
+1	100
+
+query IT nosort
+SELECT id, note
+FROM items
+WHERE code = 'c3'
+----
+3	n3
+
+# 3. Halloween-safe UPDATE & DELETE index maintenance (stale key removal + embedded PK refresh)
+
+statement ok
+UPDATE items SET id = id + 100
+
+query I nosort
+SELECT id FROM items WHERE code = 'c3'
+----
+103
+
+statement ok
+UPDATE items SET code = 'c3_new' WHERE id = 103
+
+query I nosort
+SELECT id FROM items WHERE code = 'c3'
+----
+
+query IT nosort
+SELECT id, note FROM items WHERE code = 'c3_new'
+----
+103	n3
+
+statement ok
+DELETE FROM items WHERE code = 'c4'
+
+query I nosort
+SELECT id FROM items WHERE code = 'c4'
+----
+
+query I nosort
+SELECT COUNT(*) FROM items
+----
+3
+
+# Hidden-_rowid table with secondary index UPDATE & DELETE maintenance
+
+statement ok
+CREATE TABLE audit_logs (tag TEXT, msg TEXT)
+
+statement ok
+CREATE INDEX idx_audit_tag ON audit_logs (tag)
+
+statement ok
+INSERT INTO audit_logs VALUES ('err', 'disk full'), ('info', 'boot')
+
+statement ok
+UPDATE audit_logs SET tag = 'warn' WHERE tag = 'err'
+
+query T nosort
+SELECT msg FROM audit_logs WHERE tag = 'err'
+----
+
+query T nosort
+SELECT msg FROM audit_logs WHERE tag = 'warn'
+----
+disk full
+
+statement ok
+DELETE FROM audit_logs WHERE tag = 'warn'
+
+query TT nosort
+SELECT tag, msg FROM audit_logs
+----
+info	boot
+
+# 4. DROP INDEX [IF EXISTS] and missing object error 42704
+
+statement ok
+DROP INDEX idx_audit_tag
+
+statement ok
+DROP INDEX IF EXISTS idx_audit_tag
+
+statement error 42704
+DROP INDEX idx_audit_tag
+
+# 5. Explicit MVCC transactions: BEGIN / COMMIT / ROLLBACK & 25P02 aborted recovery
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO items VALUES (200, 30, 999, 'c200', 'temp_row')
+
+query I nosort
+SELECT COUNT(*) FROM items
+----
+4
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT COUNT(*) FROM items
+----
+3
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO items VALUES (201, 30, 500, 'c201', 'committed_row')
+
+statement ok
+COMMIT
+
+query IT nosort
+SELECT id, note FROM items WHERE id = 201
+----
+201	committed_row
+
+# Runtime / constraint error inside BEGIN aborts txn -> 25P02 -> ROLLBACK cleans up
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO items VALUES (202, 30, 600, 'c202', 'should_rollback')
+
+statement error 23505
+INSERT INTO items VALUES (201, 30, 700, 'c_dup', 'dup_pk')
+
+statement error 25P02
+SELECT id FROM items
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT id FROM items WHERE id = 202
+----
+
+# Nested BEGIN fails with 25001 -> aborted block -> ROLLBACK
+
+statement ok
+BEGIN
+
+statement error 25001
+BEGIN
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK
+
+# DDL and ANALYZE disallowed inside BEGIN -> 0A000 -> 25P02 -> ROLLBACK
+
+statement ok
+BEGIN
+
+statement error 0A000
+ANALYZE items
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK
+
+# 6. ANALYZE, CBO EXPLAIN plans, and EXPLAIN ANALYZE (with DML & txn rollback)
+
+query T nosort
+EXPLAIN SELECT id, score FROM items WHERE grp = 10
+----
+Projection (id, score) (cost=377.00 rows=300)
+  -> IndexScan on items using idx_grp_score_desc (range, covering=true, cond=[grp = 10], cols=[id, score]) (cost=362.00 rows=300)
+
+query T nosort
+EXPLAIN SELECT id, note FROM items WHERE code = 'c3_new'
+----
+Projection (id, note) (cost=6.05 rows=1)
+  -> IndexScan on items using idx_code_uniq (point, covering=false, cond=[code = 'c3_new'], cols=[id, note]) (cost=6.00 rows=1)
+
+statement ok
+CREATE TABLE big_tbl (id INT PRIMARY KEY, grp INT)
+
+statement ok
+CREATE TABLE tiny_tbl (id INT PRIMARY KEY, label TEXT)
+
+statement ok
+INSERT INTO big_tbl VALUES
+  (1, 1), (2, 2), (3, 1), (4, 2), (5, 1),
+  (6, 2), (7, 1), (8, 2), (9, 1), (10, 2)
+
+statement ok
+INSERT INTO tiny_tbl VALUES (1, 'one'), (2, 'two')
+
+statement ok
+ANALYZE
+
+query T nosort
+EXPLAIN SELECT id, note FROM items WHERE code = 'c3_new'
+----
+Projection (id, note) (cost=4.45 rows=1)
+  -> Filter (cond=code = 'c3_new') (cost=4.40 rows=1)
+    -> SeqScan on items (cols=[id, code, note]) (cost=4.00 rows=4)
+
+query T nosort
+EXPLAIN SELECT grp FROM big_tbl WHERE id = 5
+----
+Projection (grp) (cost=3.25 rows=1)
+  -> IndexScan on big_tbl using PRIMARY (point, covering=false, cond=[id = 5], cols=[grp]) (cost=3.20 rows=1)
+
+query T nosort
+EXPLAIN SELECT b.id, t.label
+FROM big_tbl b LEFT JOIN tiny_tbl t ON b.grp = t.id
+----
+Projection (id, label) (cost=27.50 rows=10)
+  -> HashJoin [RIGHT] (keys=[id = grp], build_first=false) (cost=27.00 rows=10)
+    -> SeqScan on tiny_tbl (cols=[id, label]) (cost=2.00 rows=2)
+    -> SeqScan on big_tbl (cols=[id, grp]) (cost=10.00 rows=10)
+
+statement ok
+EXPLAIN ANALYZE
+SELECT b.id, t.label
+FROM big_tbl b LEFT JOIN tiny_tbl t ON b.grp = t.id
+ORDER BY b.id
+LIMIT 3
+
+statement ok
+BEGIN
+
+statement ok
+EXPLAIN ANALYZE INSERT INTO tiny_tbl VALUES (3, 'three')
+
+statement ok
+EXPLAIN ANALYZE UPDATE tiny_tbl SET label = 'THREE' WHERE id = 3
+
+query T nosort
+SELECT label FROM tiny_tbl WHERE id = 3
+----
+THREE
+
+statement ok
+ROLLBACK
+
+query T nosort
+SELECT label FROM tiny_tbl WHERE id = 3
+----
+
+statement ok
+BEGIN
+
+statement error 22012
+EXPLAIN ANALYZE SELECT 1 / 0
+
+statement error 25P02
+SELECT 1
+
+statement ok
+ROLLBACK

@@ -1,0 +1,200 @@
+# =============================================================================
+# basic_types_expr.test — Data Types, Casts, Expressions, NULL Logic & Built-ins
+# =============================================================================
+
+# 1. All 8 built-in types round-trip & PostgreSQL text formatting
+
+statement ok
+CREATE TABLE all_types (
+  id INT PRIMARY KEY,
+  flag BOOLEAN,
+  big BIGINT,
+  flt DOUBLE PRECISION,
+  txt TEXT,
+  num NUMERIC(10, 2),
+  dt DATE,
+  ts TIMESTAMP
+)
+
+statement ok
+INSERT INTO all_types VALUES
+  (1, true,  9000000000,  1.5, 'Alpha',  12.30, '2026-01-15', '2026-01-15 09:30:00'),
+  (2, false, -5000000000, -2.25, 'beta_1', -0.05, '2024-02-29', '2024-02-29 23:59:59.250000'),
+  (3, NULL,  NULL,        NULL, NULL,    NULL,  NULL,         NULL)
+
+query ITIRTRTT nosort
+SELECT id, flag, big, flt, txt, num, dt, ts
+FROM all_types
+ORDER BY id
+----
+1	t	9000000000	1.5	Alpha	12.30	2026-01-15	2026-01-15 09:30:00
+2	f	-5000000000	-2.25	beta_1	-0.05	2024-02-29	2024-02-29 23:59:59.25
+3	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# 2. Arithmetic, exact NUMERIC(p,s) scale rules, DATE arithmetic, and explicit casts
+
+query IRR nosort
+SELECT
+  10 + 2 * 3 - 4 / 2,
+  0.10::NUMERIC(10, 2) + 0.20::NUMERIC(10, 2),
+  (10.50::NUMERIC(10, 2) / 3.00::NUMERIC(4, 2))
+----
+14	0.30	3.500000
+
+query RRIR nosort
+SELECT
+  2 * '1.25'::NUMERIC(10, 2),
+  '10.50'::NUMERIC(10, 2) % '4.00'::NUMERIC(4, 2),
+  17 % 5,
+  (1 + 1.5::FLOAT8)
+----
+2.50	2.50	2	2.5
+
+query TTTIT nosort
+SELECT
+  ('2026-02-28'::DATE + 1)::TEXT,
+  (2 + '2026-02-28'::DATE)::TEXT,
+  ('2026-03-01'::DATE - 1)::TEXT,
+  '2026-03-01'::DATE - '2026-02-28'::DATE,
+  (42)::TEXT || '!'
+----
+2026-03-01	2026-03-02	2026-02-28	1	42!
+
+query IRTTT nosort
+SELECT
+  '123'::INT4 + 1,
+  '3.5'::FLOAT8 * 2.0::FLOAT8,
+  't'::BOOLEAN,
+  '2025-12-31'::DATE,
+  '2025-12-31 01:02:03.500'::TIMESTAMP
+----
+124	7	t	2025-12-31	2025-12-31 01:02:03.5
+
+# 3. Three-valued NULL logic, BETWEEN, IN, and IS [NOT] DISTINCT FROM
+
+query TTTTTTTT nosort
+SELECT
+  TRUE AND NULL,
+  FALSE AND NULL,
+  TRUE OR NULL,
+  FALSE OR NULL,
+  NOT (NULL::BOOLEAN),
+  (NULL::INT4) = 1,
+  (NULL::INT4) IS NULL,
+  (NULL::INT4) IS NOT NULL
+----
+NULL	f	t	NULL	NULL	NULL	t	f
+
+query TTTTTT nosort
+SELECT
+  5 BETWEEN 1 AND 5,
+  6 NOT BETWEEN 1 AND 5,
+  3 IN (1, 3, 5),
+  3 NOT IN (1, NULL),
+  (NULL::INT4) IS DISTINCT FROM NULL,
+  (NULL::INT4) IS NOT DISTINCT FROM NULL
+----
+t	t	t	NULL	f	t
+
+query TTTT nosort
+SELECT
+  (NULL::INT4) IS DISTINCT FROM 1,
+  (-0.0::FLOAT8) IS NOT DISTINCT FROM (0.0::FLOAT8),
+  ('NaN'::FLOAT8) IS NOT DISTINCT FROM ('NaN'::FLOAT8),
+  ('NaN'::FLOAT8) IS DISTINCT FROM (1.0::FLOAT8)
+----
+t	t	t	t
+
+# 4. CASE WHEN (searched & simple), short-circuiting, COALESCE, NULLIF
+
+statement ok
+CREATE TABLE expr_rows (id INT PRIMARY KEY, x INT, tag TEXT)
+
+statement ok
+INSERT INTO expr_rows VALUES
+  (1, 0, '100% real_deal\ok'),
+  (2, 5, 'Cafe'),
+  (3, NULL, NULL),
+  (4, -2, 'alpha_Beta')
+
+query IITIT nosort
+SELECT
+  id,
+  CASE WHEN x IS NULL THEN -99 WHEN x = 0 THEN 0 ELSE 10 / x END,
+  CASE x WHEN 0 THEN 'zero' WHEN 5 THEN 'five' ELSE 'other' END,
+  COALESCE(x, 1 / 1, 1 / 0),
+  COALESCE(tag, 'missing')
+FROM expr_rows
+ORDER BY id
+----
+1	0	zero	0	100% real_deal\ok
+2	2	five	5	Cafe
+3	-99	other	1	missing
+4	-5	other	-2	alpha_Beta
+
+query II nosort
+SELECT NULLIF(5, 5), NULLIF(5, 6)
+----
+NULL	5
+
+# 5. LIKE / NOT LIKE / ILIKE / NOT ILIKE, || concatenation, and scalar built-ins
+
+query TTTTTT nosort
+SELECT
+  tag LIKE '100\% real\_deal\\ok',
+  tag NOT LIKE '100\% real\_deal\\ok',
+  tag ILIKE '100\% REAL\_DEAL\\OK',
+  tag NOT ILIKE 'NOPE%',
+  'ab' LIKE '_',
+  'a' LIKE NULL
+FROM expr_rows
+WHERE id = 1
+----
+t	f	t	t	f	NULL
+
+query TTTTIIIR nosort
+SELECT
+  LOWER(tag),
+  UPPER(tag),
+  LOWER(tag) || '!',
+  'hi' || NULL,
+  LENGTH(tag),
+  CHAR_LENGTH('hello'),
+  ABS(-42),
+  ABS(-1.25::NUMERIC(6, 2))
+FROM expr_rows
+WHERE id = 4
+----
+alpha_beta	ALPHA_BETA	alpha_beta!	NULL	10	5	42	1.25
+
+# 6. Checked runtime & parse-time error SQLSTATEs (22003, 22012, 22P02, 22007, 42883)
+
+statement error 22012
+SELECT 10 / 0
+
+statement error 22012
+SELECT 10 % 0
+
+statement error 22012
+SELECT 10.00::NUMERIC(6, 2) / 0.00::NUMERIC(4, 2)
+
+statement error 22012
+SELECT 1.0::FLOAT8 / 0.0::FLOAT8
+
+statement error 22003
+SELECT 2147483647 + 1
+
+statement error 22003
+SELECT ABS((-2147483648)::INT4)
+
+statement error 22003
+SELECT '99.99'::NUMERIC(4, 2) + '0.01'::NUMERIC(4, 2)
+
+statement error 22P02
+SELECT 'not_an_int'::INT4
+
+statement error 22007
+SELECT '2026-02-30'::DATE
+
+statement error 42883
+SELECT 1 || 2

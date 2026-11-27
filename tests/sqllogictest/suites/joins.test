@@ -1,0 +1,324 @@
+# =============================================================================
+# joins.test — INNER, LEFT, RIGHT, FULL OUTER, CROSS, Multi-Way & Edge Joins
+# =============================================================================
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, k INT, aval TEXT)
+
+statement ok
+CREATE TABLE b (id INT PRIMARY KEY, k INT, bval TEXT)
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, bid INT, cval TEXT)
+
+statement ok
+CREATE TABLE empty_t (id INT PRIMARY KEY, k INT)
+
+statement ok
+INSERT INTO a VALUES
+  (1, 10, 'a1'),
+  (2, 20, 'a2'),
+  (3, NULL, 'a3')
+
+statement ok
+INSERT INTO b VALUES
+  (1, 10, 'b1'),
+  (2, 10, 'b1b'),
+  (3, 30, 'b3'),
+  (4, NULL, 'b4')
+
+statement ok
+INSERT INTO c VALUES
+  (1, 1, 'c1'),
+  (2, 3, 'c3')
+
+# 1. INNER JOIN (NULL join keys never match NULL)
+
+query II nosort
+SELECT a.id, b.id
+FROM a INNER JOIN b ON a.k = b.k
+ORDER BY b.id
+----
+1	1
+1	2
+
+# 2. LEFT OUTER JOIN
+
+query IT nosort
+SELECT a.id, b.bval
+FROM a LEFT JOIN b ON a.k = b.k
+ORDER BY a.id, b.id NULLS LAST
+----
+1	b1
+1	b1b
+2	NULL
+3	NULL
+
+# 3. RIGHT OUTER JOIN
+
+query TI nosort
+SELECT a.aval, b.id
+FROM a RIGHT JOIN b ON a.k = b.k
+ORDER BY b.id
+----
+a1	1
+a1	2
+NULL	3
+NULL	4
+
+# 4. FULL OUTER JOIN
+
+query II nosort
+SELECT a.id, b.id
+FROM a FULL OUTER JOIN b ON a.k = b.k
+ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST
+----
+1	1
+1	2
+2	NULL
+3	NULL
+NULL	3
+NULL	4
+
+# 5. CROSS JOIN and comma join
+
+query II rowsort
+SELECT a.id, b.id
+FROM a CROSS JOIN b
+WHERE a.id <= 2 AND b.id <= 2
+----
+1	1
+1	2
+2	1
+2	2
+
+query II nosort
+SELECT a.id, b.id
+FROM a, b
+WHERE a.k = b.k
+ORDER BY b.id
+----
+1	1
+1	2
+
+# 6. Non-equi NestedLoopJoin (INNER, LEFT, RIGHT, FULL)
+
+query II nosort
+SELECT a.id, b.id
+FROM a INNER JOIN b ON a.k < b.k
+ORDER BY a.id, b.id
+----
+1	3
+2	3
+
+query II nosort
+SELECT a.id, b.id
+FROM a LEFT JOIN b ON a.k > 100 + b.k
+ORDER BY a.id
+----
+1	NULL
+2	NULL
+3	NULL
+
+query II nosort
+SELECT a.id, b.id
+FROM a RIGHT JOIN b ON a.k > 100 + b.k
+ORDER BY b.id
+----
+NULL	1
+NULL	2
+NULL	3
+NULL	4
+
+query II nosort
+SELECT a.id, b.id
+FROM a FULL OUTER JOIN b ON a.k > 100 + b.k
+ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST
+----
+1	NULL
+2	NULL
+3	NULL
+NULL	1
+NULL	2
+NULL	3
+NULL	4
+
+# 7. Residual filter on HashJoin across LEFT/RIGHT/FULL and CBO build-side flip
+
+statement ok
+CREATE TABLE big_l (id INT PRIMARY KEY, k INT, tag TEXT)
+
+statement ok
+CREATE TABLE small_r (id INT PRIMARY KEY, k INT, tag TEXT)
+
+statement ok
+INSERT INTO big_l VALUES
+  (1, 10, 'l1'),
+  (2, 10, 'l2'),
+  (3, 20, 'l3'),
+  (4, NULL, 'l4'),
+  (5, 40, 'l5'),
+  (6, 50, 'l6'),
+  (7, 60, 'l7'),
+  (8, 70, 'l8')
+
+statement ok
+INSERT INTO small_r VALUES
+  (2, 10, 'r2'),
+  (3, 10, 'r3'),
+  (5, 30, 'r5'),
+  (6, NULL, 'r6')
+
+statement ok
+ANALYZE big_l
+
+statement ok
+ANALYZE small_r
+
+query II nosort
+SELECT big_l.id, small_r.id
+FROM big_l LEFT JOIN small_r
+  ON big_l.k = small_r.k AND big_l.id < small_r.id
+WHERE big_l.id <= 4
+ORDER BY big_l.id ASC, small_r.id ASC NULLS LAST
+----
+1	2
+1	3
+2	3
+3	NULL
+4	NULL
+
+query II nosort
+SELECT big_l.id, small_r.id
+FROM big_l RIGHT JOIN small_r
+  ON big_l.k = small_r.k AND big_l.id > small_r.id
+ORDER BY small_r.id ASC
+----
+NULL	2
+NULL	3
+NULL	5
+NULL	6
+
+query II nosort
+SELECT big_l.id, small_r.id
+FROM big_l FULL OUTER JOIN small_r
+  ON big_l.k = small_r.k AND big_l.id = small_r.id
+WHERE COALESCE(big_l.id, 0) <= 4
+ORDER BY big_l.id ASC NULLS LAST, small_r.id ASC NULLS LAST
+----
+1	NULL
+2	2
+3	NULL
+4	NULL
+NULL	3
+NULL	5
+NULL	6
+
+# 8. 3-way joins (left-deep and right-nested outer) & self-join
+
+query IIT nosort
+SELECT a.id, b.id, c.cval
+FROM a JOIN b ON a.k = b.k JOIN c ON b.id = c.bid
+ORDER BY a.id, b.id, c.id
+----
+1	1	c1
+
+query IIT nosort
+SELECT a.id, b.id, c.cval
+FROM a LEFT JOIN (b JOIN c ON b.id = c.bid) ON a.k = b.k
+ORDER BY a.id, b.id NULLS LAST
+----
+1	1	c1
+2	NULL	NULL
+3	NULL	NULL
+
+query II nosort
+SELECT a1.id, a2.id
+FROM a a1 JOIN a a2 ON a1.k = a2.k
+ORDER BY a1.id
+----
+1	1
+2	2
+
+# 9. Empty-table join edge cases
+
+query I nosort
+SELECT COUNT(*) FROM empty_t INNER JOIN b ON empty_t.k = b.k
+----
+0
+
+query I nosort
+SELECT COUNT(*) FROM empty_t LEFT JOIN b ON empty_t.k = b.k
+----
+0
+
+query I nosort
+SELECT COUNT(*) FROM empty_t RIGHT JOIN b ON empty_t.k = b.k
+----
+4
+
+query I nosort
+SELECT COUNT(*) FROM empty_t FULL JOIN b ON empty_t.k = b.k
+----
+4
+
+query I nosort
+SELECT COUNT(*) FROM b LEFT JOIN empty_t ON b.k = empty_t.k
+----
+4
+
+query I nosort
+SELECT COUNT(*) FROM b RIGHT JOIN empty_t ON b.k = empty_t.k
+----
+0
+
+query I nosort
+SELECT COUNT(*) FROM empty_t CROSS JOIN b
+----
+0
+
+query I nosort
+SELECT COUNT(*) FROM empty_t e1 FULL JOIN empty_t e2 ON e1.k = e2.k
+----
+0
+
+# 10. Composite equi-keys with partial NULLs & JOIN USING
+
+statement ok
+CREATE TABLE ck_l (id INT PRIMARY KEY, k1 INT, k2 INT)
+
+statement ok
+CREATE TABLE ck_r (id INT PRIMARY KEY, k1 BIGINT, k2 INT)
+
+statement ok
+INSERT INTO ck_l VALUES (1, 10, NULL), (2, 10, 20)
+
+statement ok
+INSERT INTO ck_r VALUES (10, 10, NULL), (20, 10, 20)
+
+query II nosort
+SELECT ck_l.id, ck_r.id
+FROM ck_l JOIN ck_r ON ck_l.k1 = ck_r.k1 AND ck_l.k2 = ck_r.k2
+----
+2	20
+
+query II nosort
+SELECT a.id, b.id
+FROM a JOIN b USING (id, k)
+ORDER BY a.id
+----
+1	1
+
+# 11. Join scoping & semantic error SQLSTATEs
+
+statement error 42702
+SELECT id FROM a JOIN b ON a.k = b.k
+
+statement error 42712
+SELECT * FROM a x JOIN b x ON x.id = x.id
+
+statement error 42P01
+SELECT * FROM a, b JOIN c ON a.id = c.bid
+
+statement error 22012
+SELECT a.id FROM a JOIN b ON a.id = b.id / 0

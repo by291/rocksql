@@ -199,4 +199,15 @@ if(BUILD_TESTING)
   target_link_libraries(psql_m3_e2e_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(psql_m3_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME psql_m3_e2e_test COMMAND psql_m3_e2e_test)
+
+  add_executable(sqllogictest_suite
+    tests/sqllogictest/slt_runner.cpp
+    tests/sqllogictest/slt_test.cpp
+  )
+  target_link_libraries(sqllogictest_suite PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(sqllogictest_suite PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_definitions(sqllogictest_suite PRIVATE
+    ROCKSQL_SLT_SUITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/sqllogictest/suites"
+  )
+  add_test(NAME sqllogictest_suite COMMAND sqllogictest_suite)
 endif()
