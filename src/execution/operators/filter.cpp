@@ -12,9 +12,11 @@
 namespace rocksql {
 
 PhysicalFilter::PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
-                               std::vector<LogicalType> output_types)
+                               std::vector<LogicalType> output_types,
+                               const ExecContext* exec_ctx)
     : predicate_(std::move(predicate)),
-      output_types_(std::move(output_types)) {}
+      output_types_(std::move(output_types)),
+      exec_ctx_(exec_ctx) {}
 
 Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
                                              DataChunk* output) {
@@ -41,7 +43,8 @@ Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
   // Evaluate SQL three-valued boolean predicate: only rows evaluating strictly
   // to non-NULL `true` enter `sel`; `false` and `NULL` are excluded.
   SelectionVector sel;
-  auto matched_res = ExpressionExecutor::Select(*predicate_, input, &sel);
+  auto matched_res =
+      ExpressionExecutor::Select(*predicate_, input, &sel, exec_ctx_);
   if (!matched_res.ok()) {
     return matched_res.status();
   }

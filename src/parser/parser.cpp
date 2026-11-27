@@ -256,15 +256,16 @@ Result<int32_t> ParseTypeModInt(const json& mod_node) {
 // Normalizes PostgreSQL `TypeName` nodes to RockSQL `LogicalType`s.
 // `libpg-query` maps SQL aliases in `TypeName.names` (often schema-qualified
 // with `"pg_catalog"`, e.g. `["pg_catalog", "int4"]` for `INT`/`INTEGER`):
-//   - int / integer / int4              -> TypeId::INT4
-//   - bigint / int8                     -> TypeId::INT8
-//   - double precision / float / float8 -> TypeId::FLOAT8
-//   - bool / boolean                    -> TypeId::BOOLEAN
-//   - text / varchar / bpchar / char    -> TypeId::TEXT
-//   - numeric / decimal [(p[, s])]      -> TypeId::NUMERIC(p, s) (default 18,6)
-//   - date                              -> TypeId::DATE
-//   - timestamp                         -> TypeId::TIMESTAMP
-//   - timestamptz                       -> 0A000 (not supported in M3)
+//   - int / integer / int4 / int2 / smallint   -> TypeId::INT4
+//   - bigint / int8 / oid                      -> TypeId::INT8
+//   - double precision / float / float8 /
+//     float4 / real                            -> TypeId::FLOAT8
+//   - bool / boolean                           -> TypeId::BOOLEAN
+//   - text / name / varchar / bpchar / char    -> TypeId::TEXT
+//   - numeric / decimal [(p[, s])]             -> TypeId::NUMERIC(p, s)
+//   - date                                     -> TypeId::DATE
+//   - timestamp                                -> TypeId::TIMESTAMP
+//   - timestamptz / bytea / arrays / etc.      -> 0A000 (not supported)
 Result<LogicalType> ParseTypeName(const json& type_name) {
   if (!type_name.is_object()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -308,16 +309,18 @@ Result<LogicalType> ParseTypeName(const json& type_name) {
 
   const bool has_typmods = HasNonEmptyArray(type_name, "typmods");
 
-  if (raw_name == "int4" || raw_name == "int" || raw_name == "integer") {
+  if (raw_name == "int4" || raw_name == "int" || raw_name == "integer" ||
+      raw_name == "int2" || raw_name == "smallint") {
     if (has_typmods) return Unsupported("type modifiers on INT4");
     return LogicalType{TypeId::INT4};
   }
-  if (raw_name == "int8" || raw_name == "bigint") {
-    if (has_typmods) return Unsupported("type modifiers on INT8");
+  if (raw_name == "int8" || raw_name == "bigint" || raw_name == "oid") {
+    if (has_typmods) return Unsupported("type modifiers on INT8/OID");
     return LogicalType{TypeId::INT8};
   }
   if (raw_name == "float8" || raw_name == "float" ||
-      raw_name == "double precision") {
+      raw_name == "double precision" || raw_name == "float4" ||
+      raw_name == "real") {
     if (has_typmods) return Unsupported("type modifiers on FLOAT8");
     return LogicalType{TypeId::FLOAT8};
   }
@@ -325,8 +328,8 @@ Result<LogicalType> ParseTypeName(const json& type_name) {
     if (has_typmods) return Unsupported("type modifiers on BOOLEAN");
     return LogicalType{TypeId::BOOLEAN};
   }
-  if (raw_name == "text") {
-    if (has_typmods) return Unsupported("type modifiers on TEXT");
+  if (raw_name == "text" || raw_name == "name") {
+    if (has_typmods) return Unsupported("type modifiers on TEXT/NAME");
     return LogicalType{TypeId::TEXT};
   }
   if (raw_name == "varchar" || raw_name == "bpchar" || raw_name == "char" ||
@@ -468,6 +471,10 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
       const auto& e = static_cast<const ast::LiteralExpr&>(expr);
       return std::make_unique<ast::LiteralExpr>(e.value);
     }
+    case ast::ExprKind::PARAM: {
+      const auto& e = static_cast<const ast::ParamExpr&>(expr);
+      return std::make_unique<ast::ParamExpr>(e.param_idx);
+    }
     case ast::ExprKind::COLUMN_REF: {
       const auto& e = static_cast<const ast::ColumnRefExpr&>(expr);
       return std::make_unique<ast::ColumnRefExpr>(
@@ -602,6 +609,23 @@ Result<std::unique_ptr<ast::Expr>> ParseAConst(const json& a_const) {
 
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "Parser: A_Const node missing literal payload");
+}
+
+// Converts a PostgreSQL `ParamRef` (`$1`, `$2`, ...) into `ast::ParamExpr`.
+// Protobuf-JSON omits `"number"` when equal to `0` (`$0`), so missing `"number"`
+// defaults to `0` and is rejected cleanly with SQLSTATE `42601`.
+Result<std::unique_ptr<ast::Expr>> ParseParamRef(const json& param_ref) {
+  auto number = ReadInt32Field(param_ref, "number", 0);
+  if (!number.ok()) {
+    return number.status();
+  }
+  if (number.value() <= 0) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "there is no parameter $" + std::to_string(number.value()));
+  }
+  return std::make_unique<ast::ParamExpr>(
+      static_cast<uint32_t>(number.value()));
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseColumnRef(const json& col_ref) {
@@ -1258,6 +1282,7 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   const auto [tag, payload] = unwrapped.value();
 
   if (tag == "A_Const") return ParseAConst(*payload);
+  if (tag == "ParamRef") return ParseParamRef(*payload);
   if (tag == "ColumnRef") return ParseColumnRef(*payload);
   if (tag == "A_Expr") return ParseAExpr(*payload);
   if (tag == "BoolExpr") return ParseBoolExpr(*payload);

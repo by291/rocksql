@@ -157,6 +157,11 @@ std::string FormatBoundExpr(const BoundExpr* expr,
     case BoundExprKind::CONSTANT:
       return FormatValue(static_cast<const BoundConstantExpr&>(*expr).value);
 
+    case BoundExprKind::PARAM:
+      return "$" +
+             std::to_string(
+                 static_cast<const BoundParamExpr&>(*expr).param_idx);
+
     case BoundExprKind::COLUMN_REF: {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
       if (!ref.col_name.empty()) {

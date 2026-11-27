@@ -20,6 +20,7 @@
 #include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
 #include "execution/vector.hpp"
 
 namespace rocksql {
@@ -27,17 +28,20 @@ namespace rocksql {
 class ExpressionExecutor {
  public:
   // Evaluates `expr` across all `chunk.size()` rows into `out`.
-  // Handles `FLAT`, `CONSTANT`, and `DICTIONARY` input vectors uniformly.
+  // Handles `FLAT`, `CONSTANT`, and `DICTIONARY` input vectors uniformly, and
+  // resolves `BoundParamExpr` nodes from `ctx->params` when supplied.
   [[nodiscard]] static Status Evaluate(const BoundExpr& expr,
                                        const DataChunk& chunk,
-                                       Vector* out);
+                                       Vector* out,
+                                       const ExecContext* ctx = nullptr);
 
   // Evaluates boolean (or `SQL_NULL`) `predicate` across `chunk` and populates
   // `sel->indices` with the logical indices `[0 .. chunk.size() - 1]` of rows
   // that are valid (non-NULL) AND `true`. Returns the number of matched rows.
   [[nodiscard]] static Result<size_t> Select(const BoundExpr& predicate,
                                              const DataChunk& chunk,
-                                             SelectionVector* sel);
+                                             SelectionVector* sel,
+                                             const ExecContext* ctx = nullptr);
 };
 
 }  // namespace rocksql

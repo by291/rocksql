@@ -135,6 +135,11 @@ if(BUILD_TESTING)
   target_compile_options(m3_parser_binder_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m3_parser_binder_test COMMAND m3_parser_binder_test)
 
+  add_executable(m4_params_test tests/unit/m4_params_test.cpp)
+  target_link_libraries(m4_params_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m4_params_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m4_params_test COMMAND m4_params_test)
+
   add_executable(m3_stats_analyze_test tests/unit/m3_stats_analyze_test.cpp)
   target_link_libraries(m3_stats_analyze_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m3_stats_analyze_test PRIVATE -Wall -Wextra -Wpedantic)

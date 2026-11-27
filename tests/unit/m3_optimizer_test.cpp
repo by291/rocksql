@@ -43,6 +43,7 @@ bool ContainsAggregateExpr(const BoundExpr* expr) {
   }
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
     case BoundExprKind::COLUMN_REF:
       return false;
     case BoundExprKind::AGGREGATE:

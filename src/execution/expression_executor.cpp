@@ -1006,7 +1006,7 @@ void CopyVectorElement(const Vector& src, size_t src_idx, Vector* dst,
 // -----------------------------------------------------------------------------
 
 Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
-                 Vector* out) {
+                 Vector* out, const ExecContext* ctx) {
   if (unary.arg == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundUnaryExpr missing operand");
@@ -1019,7 +1019,7 @@ Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
   }
 
   Vector arg_vec(unary.arg->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*unary.arg, chunk, &arg_vec);
+  Status st = ExpressionExecutor::Evaluate(*unary.arg, chunk, &arg_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1125,7 +1125,7 @@ Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
 }
 
 Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
-                  Vector* out) {
+                  Vector* out, const ExecContext* ctx) {
   if (bin.left == nullptr || bin.right == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundBinaryExpr missing operand");
@@ -1138,13 +1138,13 @@ Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
   }
 
   Vector left_vec(bin.left->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*bin.left, chunk, &left_vec);
+  Status st = ExpressionExecutor::Evaluate(*bin.left, chunk, &left_vec, ctx);
   if (!st.ok()) {
     return st;
   }
 
   Vector right_vec(bin.right->return_type, count);
-  st = ExpressionExecutor::Evaluate(*bin.right, chunk, &right_vec);
+  st = ExpressionExecutor::Evaluate(*bin.right, chunk, &right_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1209,7 +1209,7 @@ Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
 }
 
 Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
-                Vector* out) {
+                Vector* out, const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
     out->Reset(0);
@@ -1223,8 +1223,8 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
     }
 
     Vector arg_vec(bool_expr.args[0]->return_type, count);
-    Status st =
-        ExpressionExecutor::Evaluate(*bool_expr.args[0], chunk, &arg_vec);
+    Status st = ExpressionExecutor::Evaluate(*bool_expr.args[0], chunk,
+                                             &arg_vec, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -1267,7 +1267,7 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "BoundBoolExpr missing operand");
     }
-    return ExpressionExecutor::Evaluate(*bool_expr.args[0], chunk, out);
+    return ExpressionExecutor::Evaluate(*bool_expr.args[0], chunk, out, ctx);
   }
 
   out->Reset(count);
@@ -1294,7 +1294,8 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
 
     const size_t cur_count = cur_chunk->size();
     Vector arg_vec(arg_ptr->return_type, cur_count);
-    Status st = ExpressionExecutor::Evaluate(*arg_ptr, *cur_chunk, &arg_vec);
+    Status st =
+        ExpressionExecutor::Evaluate(*arg_ptr, *cur_chunk, &arg_vec, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -1343,7 +1344,7 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
 }
 
 Status EvalNullTest(const BoundNullTestExpr& nt, const DataChunk& chunk,
-                    Vector* out) {
+                    Vector* out, const ExecContext* ctx) {
   if (nt.arg == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundNullTestExpr missing operand");
@@ -1356,7 +1357,7 @@ Status EvalNullTest(const BoundNullTestExpr& nt, const DataChunk& chunk,
   }
 
   Vector arg_vec(nt.arg->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*nt.arg, chunk, &arg_vec);
+  Status st = ExpressionExecutor::Evaluate(*nt.arg, chunk, &arg_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1384,7 +1385,7 @@ Status EvalNullTest(const BoundNullTestExpr& nt, const DataChunk& chunk,
 }
 
 Status EvalCast(const BoundCastExpr& cast, const DataChunk& chunk,
-                Vector* out) {
+                Vector* out, const ExecContext* ctx) {
   if (cast.arg == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundCastExpr missing operand");
@@ -1397,7 +1398,7 @@ Status EvalCast(const BoundCastExpr& cast, const DataChunk& chunk,
   }
 
   Vector arg_vec(cast.arg->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*cast.arg, chunk, &arg_vec);
+  Status st = ExpressionExecutor::Evaluate(*cast.arg, chunk, &arg_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1440,7 +1441,8 @@ Status EvalCast(const BoundCastExpr& cast, const DataChunk& chunk,
 //     10 / x END` never trigger 22012 on rows where `x = 0`).
 //   - `ELSE` runs ONLY on rows left undecided after all `WHEN`s (defaulting to
 //     `NULL` when `else_expr == nullptr`).
-Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out) {
+Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out,
+                const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
     out->Reset(0);
@@ -1468,7 +1470,8 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out) {
 
     const size_t cur_count = cur_chunk->size();
     Vector cond_vec(w.cond->return_type, cur_count);
-    Status st = ExpressionExecutor::Evaluate(*w.cond, *cur_chunk, &cond_vec);
+    Status st =
+        ExpressionExecutor::Evaluate(*w.cond, *cur_chunk, &cond_vec, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -1488,7 +1491,7 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out) {
     if (!matched_orig.empty()) {
       if (matched_orig.size() == count) {
         Vector res_vec(cs.return_type, count);
-        st = ExpressionExecutor::Evaluate(*w.result, chunk, &res_vec);
+        st = ExpressionExecutor::Evaluate(*w.result, chunk, &res_vec, ctx);
         if (!st.ok()) {
           return st;
         }
@@ -1502,7 +1505,8 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out) {
         match_chunk.Slice(match_sel, match_sel.size());
 
         Vector res_vec(cs.return_type, match_sel.size());
-        st = ExpressionExecutor::Evaluate(*w.result, match_chunk, &res_vec);
+        st = ExpressionExecutor::Evaluate(*w.result, match_chunk, &res_vec,
+                                          ctx);
         if (!st.ok()) {
           return st;
         }
@@ -1541,8 +1545,8 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out) {
   }
 
   Vector else_vec(cs.return_type, rem_count);
-  Status st =
-      ExpressionExecutor::Evaluate(*cs.else_expr, *cur_chunk, &else_vec);
+  Status st = ExpressionExecutor::Evaluate(*cs.else_expr, *cur_chunk,
+                                           &else_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1558,7 +1562,7 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out) {
 // Evaluates `COALESCE(arg0, arg1, ...)` with per-row short-circuiting so
 // remaining arguments are never evaluated on rows that already yielded non-NULL.
 Status EvalCoalesce(const BoundCoalesceExpr& co, const DataChunk& chunk,
-                    Vector* out) {
+                    Vector* out, const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
     out->Reset(0);
@@ -1584,7 +1588,8 @@ Status EvalCoalesce(const BoundCoalesceExpr& co, const DataChunk& chunk,
 
     const size_t cur_count = cur_chunk->size();
     Vector arg_vec(co.return_type, cur_count);
-    Status st = ExpressionExecutor::Evaluate(*arg_ptr, *cur_chunk, &arg_vec);
+    Status st =
+        ExpressionExecutor::Evaluate(*arg_ptr, *cur_chunk, &arg_vec, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -1621,7 +1626,7 @@ Status EvalCoalesce(const BoundCoalesceExpr& co, const DataChunk& chunk,
 
 // Evaluates scalar built-in functions (`ABS`, `LOWER`, `UPPER`, `LENGTH`).
 Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
-                      Vector* out) {
+                      Vector* out, const ExecContext* ctx) {
   if (sf.args.size() != 1 || sf.args[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundScalarFuncExpr expects 1 argument");
@@ -1634,7 +1639,7 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
   }
 
   Vector arg_vec(sf.args[0]->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*sf.args[0], chunk, &arg_vec);
+  Status st = ExpressionExecutor::Evaluate(*sf.args[0], chunk, &arg_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1751,7 +1756,8 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
 
 Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
                                     const DataChunk& chunk,
-                                    Vector* out) {
+                                    Vector* out,
+                                    const ExecContext* ctx) {
   if (out == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ExpressionExecutor::Evaluate: out vector is null");
@@ -1777,6 +1783,61 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
       } else {
         out->SetConstant(c.value);
       }
+      return Status::Ok();
+    }
+
+    case BoundExprKind::PARAM: {
+      const auto& param = static_cast<const BoundParamExpr&>(expr);
+      if (ctx == nullptr || ctx->params == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: missing ExecContext parameters for $" +
+                std::to_string(param.param_idx));
+      }
+      if (param.param_idx == 0 || param.param_idx > ctx->params->size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: parameter $" +
+                std::to_string(param.param_idx) + " index out of bounds");
+      }
+
+      const Value& val = (*ctx->params)[param.param_idx - 1];
+      if (!val.IsNull() && val.Type() != expr.return_type) {
+        if (val.Type().id == TypeId::NUMERIC &&
+            expr.return_type.id == TypeId::NUMERIC) {
+          auto rescaled = val.CastTo(expr.return_type);
+          if (!rescaled.ok()) {
+            return rescaled.status();
+          }
+          if (chunk.size() == 0) {
+            out->Reset(0);
+            return Status::Ok();
+          }
+          out->SetConstant(std::move(rescaled.value()));
+          return Status::Ok();
+        }
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "parameter $" + std::to_string(param.param_idx) +
+                " expected type " + expr.return_type.Name() + ", got " +
+                val.Type().Name());
+      }
+
+      if (chunk.size() == 0) {
+        out->Reset(0);
+        return Status::Ok();
+      }
+
+      if (val.IsNull()) {
+        if (out->type().id != TypeId::SQL_NULL) {
+          out->SetConstant(Value::Null(out->type()));
+        } else {
+          out->SetConstant(Value::Null());
+        }
+        return Status::Ok();
+      }
+
+      out->SetConstant(val);
       return Status::Ok();
     }
 
@@ -1807,31 +1868,36 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
     }
 
     case BoundExprKind::UNARY:
-      return EvalUnary(static_cast<const BoundUnaryExpr&>(expr), chunk, out);
+      return EvalUnary(static_cast<const BoundUnaryExpr&>(expr), chunk, out,
+                       ctx);
 
     case BoundExprKind::BINARY:
-      return EvalBinary(static_cast<const BoundBinaryExpr&>(expr), chunk, out);
+      return EvalBinary(static_cast<const BoundBinaryExpr&>(expr), chunk, out,
+                        ctx);
 
     case BoundExprKind::BOOL:
-      return EvalBool(static_cast<const BoundBoolExpr&>(expr), chunk, out);
+      return EvalBool(static_cast<const BoundBoolExpr&>(expr), chunk, out,
+                      ctx);
 
     case BoundExprKind::NULL_TEST:
       return EvalNullTest(static_cast<const BoundNullTestExpr&>(expr), chunk,
-                          out);
+                          out, ctx);
 
     case BoundExprKind::CAST:
-      return EvalCast(static_cast<const BoundCastExpr&>(expr), chunk, out);
+      return EvalCast(static_cast<const BoundCastExpr&>(expr), chunk, out,
+                      ctx);
 
     case BoundExprKind::CASE:
-      return EvalCase(static_cast<const BoundCaseExpr&>(expr), chunk, out);
+      return EvalCase(static_cast<const BoundCaseExpr&>(expr), chunk, out,
+                      ctx);
 
     case BoundExprKind::COALESCE:
       return EvalCoalesce(static_cast<const BoundCoalesceExpr&>(expr), chunk,
-                          out);
+                          out, ctx);
 
     case BoundExprKind::SCALAR_FUNC:
       return EvalScalarFunc(static_cast<const BoundScalarFuncExpr&>(expr),
-                            chunk, out);
+                            chunk, out, ctx);
 
     case BoundExprKind::AGGREGATE:
       return Status::Error(
@@ -1846,7 +1912,8 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
 
 Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
                                           const DataChunk& chunk,
-                                          SelectionVector* sel) {
+                                          SelectionVector* sel,
+                                          const ExecContext* ctx) {
   if (sel == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ExpressionExecutor::Select: sel is null");
@@ -1866,7 +1933,7 @@ Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
   }
 
   Vector pred_vec(LogicalType{TypeId::BOOLEAN}, count);
-  Status st = Evaluate(predicate, chunk, &pred_vec);
+  Status st = Evaluate(predicate, chunk, &pred_vec, ctx);
   if (!st.ok()) {
     return st;
   }

@@ -56,6 +56,7 @@ void RewriteExprColRefs(BoundExpr* expr, const Fn& map_fn) {
 
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
       return;
 
     case BoundExprKind::COLUMN_REF: {

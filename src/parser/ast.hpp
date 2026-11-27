@@ -64,6 +64,7 @@ using JoinType = rocksql::JoinType;
 // Discriminator for unbound expression AST nodes.
 enum class ExprKind {
   LITERAL,
+  PARAM,
   COLUMN_REF,
   UNARY_OP,
   BINARY_OP,
@@ -135,6 +136,14 @@ struct LiteralExpr : Expr {
 
   explicit LiteralExpr(Value v)
       : Expr(ExprKind::LITERAL), value(std::move(v)) {}
+};
+
+// Positional query parameter reference (`$1`, `$2`, ...; 1-based index).
+struct ParamExpr : Expr {
+  uint32_t param_idx = 0;
+
+  explicit ParamExpr(uint32_t idx) noexcept
+      : Expr(ExprKind::PARAM), param_idx(idx) {}
 };
 
 // Column identifier with optional table/alias and schema qualifiers.

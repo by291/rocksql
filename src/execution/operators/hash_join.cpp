@@ -44,7 +44,7 @@ namespace {
 
 Status EvaluateKeyExpressions(
     const std::vector<std::unique_ptr<BoundExpr>>& keys, const DataChunk& chunk,
-    std::vector<Vector>* out_vecs) {
+    std::vector<Vector>* out_vecs, const ExecContext* ctx) {
   out_vecs->clear();
   out_vecs->reserve(keys.size());
   const size_t row_count = chunk.size();
@@ -55,8 +55,8 @@ Status EvaluateKeyExpressions(
                            "HashJoin encountered null join key expression");
     }
     out_vecs->emplace_back(key_expr->return_type, row_count);
-    if (Status st =
-            ExpressionExecutor::Evaluate(*key_expr, chunk, &out_vecs->back());
+    if (Status st = ExpressionExecutor::Evaluate(*key_expr, chunk,
+                                                 &out_vecs->back(), ctx);
         !st.ok()) {
       return st;
     }
@@ -82,8 +82,11 @@ bool RowHasNullKey(const std::vector<Vector>& key_vecs,
 
 HashJoinBuildSink::HashJoinBuildSink(
     std::shared_ptr<HashJoinState> state,
-    std::vector<std::unique_ptr<BoundExpr>> build_keys)
-    : state_(std::move(state)), build_keys_(std::move(build_keys)) {}
+    std::vector<std::unique_ptr<BoundExpr>> build_keys,
+    const ExecContext* exec_ctx)
+    : state_(std::move(state)),
+      build_keys_(std::move(build_keys)),
+      exec_ctx_(exec_ctx) {}
 
 Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
@@ -103,7 +106,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   }
 
   std::vector<Vector> key_vecs;
-  if (Status st = EvaluateKeyExpressions(build_keys_, chunk, &key_vecs);
+  if (Status st = EvaluateKeyExpressions(build_keys_, chunk, &key_vecs,
+                                         exec_ctx_);
       !st.ok()) {
     return st;
   }
@@ -154,10 +158,12 @@ Status HashJoinBuildSink::Finalize() {
 HashJoinProbeOp::HashJoinProbeOp(
     std::shared_ptr<HashJoinState> state,
     std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-    std::unique_ptr<BoundExpr> residual_condition)
+    std::unique_ptr<BoundExpr> residual_condition,
+    const ExecContext* exec_ctx)
     : state_(std::move(state)),
       probe_keys_(std::move(probe_keys)),
-      residual_condition_(std::move(residual_condition)) {
+      residual_condition_(std::move(residual_condition)),
+      exec_ctx_(exec_ctx) {
   if (state_ != nullptr && residual_condition_ != nullptr) {
     cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
   }
@@ -210,7 +216,8 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
   // join keys once and resolve each row's matching build bucket pointer.
   if (!has_active_input_) {
     std::vector<Vector> key_vecs;
-    if (Status st = EvaluateKeyExpressions(probe_keys_, input, &key_vecs);
+    if (Status st = EvaluateKeyExpressions(probe_keys_, input, &key_vecs,
+                                           exec_ctx_);
         !st.ok()) {
       return st;
     }
@@ -313,8 +320,8 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
         cand_chunk_.SetCardinality(cand_count);
 
         SelectionVector sel;
-        auto sel_res =
-            ExpressionExecutor::Select(*residual_condition_, cand_chunk_, &sel);
+        auto sel_res = ExpressionExecutor::Select(*residual_condition_,
+                                                  cand_chunk_, &sel, exec_ctx_);
         if (!sel_res.ok()) {
           ResetInputCursor();
           return sel_res.status();
@@ -372,10 +379,11 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
 HashJoinProbeSink::HashJoinProbeSink(
     std::shared_ptr<HashJoinState> state,
     std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-    std::unique_ptr<BoundExpr> residual_condition)
+    std::unique_ptr<BoundExpr> residual_condition,
+    const ExecContext* exec_ctx)
     : state_(state),
       probe_op_(std::move(state), std::move(probe_keys),
-                std::move(residual_condition)) {}
+                std::move(residual_condition), exec_ctx) {}
 
 Result<SinkResult> HashJoinProbeSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {

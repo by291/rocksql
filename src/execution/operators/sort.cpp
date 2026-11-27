@@ -20,10 +20,12 @@ namespace rocksql {
 
 SortSink::SortSink(std::shared_ptr<SortState> state,
                    std::vector<BoundOrderByItem> order_by,
-                   std::vector<LogicalType> schema_types)
+                   std::vector<LogicalType> schema_types,
+                   const ExecContext* exec_ctx)
     : state_(std::move(state)),
       order_by_(std::move(order_by)),
-      schema_types_(std::move(schema_types)) {
+      schema_types_(std::move(schema_types)),
+      exec_ctx_(exec_ctx) {
   if (state_ != nullptr) {
     state_->is_desc.reserve(order_by_.size());
     state_->nulls_first.reserve(order_by_.size());
@@ -60,8 +62,8 @@ Result<SinkResult> SortSink::Consume(const DataChunk& chunk) {
                            "SortSink::Consume encountered null order_by expr");
     }
     key_vecs.emplace_back(ob.expr->return_type, row_count);
-    if (Status st =
-            ExpressionExecutor::Evaluate(*ob.expr, chunk, &key_vecs.back());
+    if (Status st = ExpressionExecutor::Evaluate(*ob.expr, chunk,
+                                                 &key_vecs.back(), exec_ctx_);
         !st.ok()) {
       return st;
     }

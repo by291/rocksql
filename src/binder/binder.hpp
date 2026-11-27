@@ -11,18 +11,21 @@
 // =============================================================================
 
 #include <memory>
+#include <vector>
 
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/status.hpp"
+#include "common/type.hpp"
 #include "parser/ast.hpp"
 
 namespace rocksql {
 
 class Binder {
  public:
-  // Binds an unbound `ast::Statement` against `catalog`.
-  // Returns PostgreSQL-aligned SQLSTATE errors on semantic failures:
+  // Binds an unbound `ast::Statement` against `catalog` (Simple Query mode).
+  // Rejects any `$n` positional parameters with SQLSTATE `42P18`
+  // (`INDETERMINATE_DATATYPE`) alongside all standard semantic checks:
   //   - `42P01` (`UNDEFINED_TABLE`): unknown table or FROM/UPDATE/DELETE alias
   //   - `42702` (`AMBIGUOUS_COLUMN`): ambiguous unqualified column or ORDER BY alias
   //   - `42703` (`UNDEFINED_COLUMN`): unknown column, hidden `_rowid`, or no FROM
@@ -37,6 +40,20 @@ class Binder {
   //     non-constant LIMIT/OFFSET
   [[nodiscard]] static Result<std::unique_ptr<BoundStatement>> Bind(
       const ast::Statement& stmt, const Catalog& catalog);
+
+  // Binds `stmt` with positional parameter type resolution (`$1..$n`).
+  //   - `param_type_hints` provides 0-indexed caller hints (`SQL_NULL` means
+  //     unspecified OID 0, allowing Binder to infer the type from SQL context).
+  //   - Resolves every parameter slot `1..N` (`N = max(hints.size(), max_ref)`)
+  //     via contextual inference and `CommonSuperType` unification, rejecting
+  //     unresolved parameters or index gaps with `42P18`
+  //     (`INDETERMINATE_DATATYPE`) and type conflicts with `42883`.
+  //   - Populates `*out_param_types` (when non-null) with the final resolved
+  //     `LogicalType` per parameter slot.
+  [[nodiscard]] static Result<std::unique_ptr<BoundStatement>> BindWithParams(
+      const ast::Statement& stmt, const Catalog& catalog,
+      const std::vector<LogicalType>& param_type_hints,
+      std::vector<LogicalType>* out_param_types);
 };
 
 }  // namespace rocksql

@@ -92,8 +92,11 @@ Status NestedLoopBuildSink::Finalize() {
 
 NestedLoopProbeOp::NestedLoopProbeOp(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition)
-    : state_(std::move(state)), condition_(std::move(condition)) {
+    std::unique_ptr<BoundExpr> condition,
+    const ExecContext* exec_ctx)
+    : state_(std::move(state)),
+      condition_(std::move(condition)),
+      exec_ctx_(exec_ctx) {
   if (state_ != nullptr && condition_ != nullptr) {
     cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
   }
@@ -217,7 +220,8 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
       cand_chunk_.SetCardinality(cand_count);
 
       SelectionVector sel;
-      auto sel_res = ExpressionExecutor::Select(*condition_, cand_chunk_, &sel);
+      auto sel_res = ExpressionExecutor::Select(*condition_, cand_chunk_, &sel,
+                                                exec_ctx_);
       if (!sel_res.ok()) {
         ResetInputCursor();
         return sel_res.status();
@@ -265,8 +269,10 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
 NestedLoopProbeSink::NestedLoopProbeSink(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition)
-    : state_(state), probe_op_(std::move(state), std::move(condition)) {}
+    std::unique_ptr<BoundExpr> condition,
+    const ExecContext* exec_ctx)
+    : state_(state),
+      probe_op_(std::move(state), std::move(condition), exec_ctx) {}
 
 Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {

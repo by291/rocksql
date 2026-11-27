@@ -181,7 +181,8 @@ std::unique_ptr<BoundExpr> RewriteAggOutputRefs(
     }
   }
 
-  if (expr.kind != BoundExprKind::CONSTANT) {
+  if (expr.kind != BoundExprKind::CONSTANT &&
+      expr.kind != BoundExprKind::PARAM) {
     for (size_t i = 0; i < group_by.size(); ++i) {
       if (group_by[i] != nullptr && BoundExprStructEquals(expr, *group_by[i])) {
         const uint32_t slot = static_cast<uint32_t>(i);
@@ -193,6 +194,7 @@ std::unique_ptr<BoundExpr> RewriteAggOutputRefs(
 
   switch (expr.kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
     case BoundExprKind::COLUMN_REF:
     case BoundExprKind::AGGREGATE:
       return expr.Clone();
@@ -306,7 +308,8 @@ std::unique_ptr<BoundExpr> RewriteExprOnProjection(
     const std::vector<std::unique_ptr<BoundExpr>>& proj_exprs,
     const std::vector<ColumnSchema>& proj_schema, size_t select_count,
     bool* all_resolved) {
-  if (expr.kind != BoundExprKind::CONSTANT) {
+  if (expr.kind != BoundExprKind::CONSTANT &&
+      expr.kind != BoundExprKind::PARAM) {
     for (size_t k = 0; k < select_count; ++k) {
       if (proj_exprs[k] != nullptr &&
           BoundExprStructEquals(expr, *proj_exprs[k])) {
@@ -319,6 +322,7 @@ std::unique_ptr<BoundExpr> RewriteExprOnProjection(
 
   switch (expr.kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
       return expr.Clone();
 
     case BoundExprKind::COLUMN_REF:

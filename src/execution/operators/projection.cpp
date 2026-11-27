@@ -13,9 +13,11 @@ namespace rocksql {
 
 PhysicalProjection::PhysicalProjection(
     std::vector<std::unique_ptr<BoundExpr>> expressions,
-    std::vector<LogicalType> output_types)
+    std::vector<LogicalType> output_types,
+    const ExecContext* exec_ctx)
     : expressions_(std::move(expressions)),
-      output_types_(std::move(output_types)) {}
+      output_types_(std::move(output_types)),
+      exec_ctx_(exec_ctx) {}
 
 Result<OperatorResult> PhysicalProjection::Execute(const DataChunk& input,
                                                  DataChunk* output) {
@@ -46,7 +48,7 @@ Result<OperatorResult> PhysicalProjection::Execute(const DataChunk& input,
           "PhysicalProjection::Execute encountered null expression");
     }
     if (Status st = ExpressionExecutor::Evaluate(*expressions_[c], input,
-                                                 &output->data(c));
+                                                 &output->data(c), exec_ctx_);
         !st.ok()) {
       return st;
     }

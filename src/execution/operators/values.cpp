@@ -14,8 +14,11 @@ namespace rocksql {
 
 PhysicalValues::PhysicalValues(
     std::vector<LogicalType> output_types,
-    std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows)
-    : output_types_(std::move(output_types)), rows_(std::move(rows)) {
+    std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows,
+    const ExecContext* exec_ctx)
+    : output_types_(std::move(output_types)),
+      rows_(std::move(rows)),
+      exec_ctx_(exec_ctx) {
   // Single-row zero-column dummy chunk used by `ExpressionExecutor::Evaluate`
   // when evaluating non-constant expressions inside `INSERT VALUES` tuples
   // (e.g., `1 / 0` or checked casts left unfolded by Planner).
@@ -71,8 +74,8 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
         chunk->data(c).SetValue(out_row, val);
       } else {
         eval_vecs[c].Reset(1);
-        if (Status st = ExpressionExecutor::Evaluate(*cell, one_row_dummy_,
-                                                     &eval_vecs[c]);
+        if (Status st = ExpressionExecutor::Evaluate(
+                *cell, one_row_dummy_, &eval_vecs[c], exec_ctx_);
             !st.ok()) {
           return st;
         }

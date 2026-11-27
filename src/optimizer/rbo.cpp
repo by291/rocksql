@@ -130,6 +130,10 @@ bool BoundExprStructEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       return static_cast<const BoundColumnRefExpr&>(a).col_idx ==
              static_cast<const BoundColumnRefExpr&>(b).col_idx;
 
+    case BoundExprKind::PARAM:
+      return static_cast<const BoundParamExpr&>(a).param_idx ==
+             static_cast<const BoundParamExpr&>(b).param_idx;
+
     case BoundExprKind::UNARY: {
       const auto& ua = static_cast<const BoundUnaryExpr&>(a);
       const auto& ub = static_cast<const BoundUnaryExpr&>(b);
@@ -236,6 +240,7 @@ void CollectReferencedColumns(const BoundExpr* expr,
 
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
       return;
 
     case BoundExprKind::COLUMN_REF:
@@ -309,6 +314,7 @@ void RemapColumnIndices(BoundExpr* expr,
 
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
       return;
 
     case BoundExprKind::COLUMN_REF: {
@@ -383,6 +389,7 @@ void ShiftColumnIndices(BoundExpr* expr, int32_t delta) {
 
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
       return;
 
     case BoundExprKind::COLUMN_REF: {
@@ -568,6 +575,8 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
     case BoundExprKind::CONSTANT:
     case BoundExprKind::COLUMN_REF:
       return false;
+    case BoundExprKind::PARAM:
+      return true;
     case BoundExprKind::UNARY: {
       const auto& u = static_cast<const BoundUnaryExpr&>(*expr);
       return u.op == UnaryOp::MINUS || MayRaiseRuntimeError(u.arg.get());
@@ -961,6 +970,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
 
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
     case BoundExprKind::COLUMN_REF:
       return expr;
 
@@ -1251,6 +1261,7 @@ std::unique_ptr<BoundExpr> SubstituteColumnRefs(
 
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
       return expr;
 
     case BoundExprKind::COLUMN_REF: {

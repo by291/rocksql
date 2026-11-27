@@ -75,10 +75,12 @@ EncodedIndexRecord EncodeIndexFromRow(uint32_t table_id,
 
 PhysicalUpdate::PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
                                std::vector<BoundUpdateAssignment> assignments,
-                               Transaction* txn)
+                               Transaction* txn,
+                               const ExecContext* exec_ctx)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
-      txn_(txn) {}
+      txn_(txn),
+      exec_ctx_(exec_ctx) {}
 
 Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   if (table_ == nullptr || txn_ == nullptr) {
@@ -112,7 +114,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     const LogicalType target_type = table_->columns[assign.col_idx].type;
     assigned_vecs.emplace_back(target_type, row_count);
     if (Status st = ExpressionExecutor::Evaluate(*assign.value, chunk,
-                                                 &assigned_vecs.back());
+                                                 &assigned_vecs.back(),
+                                                 exec_ctx_);
         !st.ok()) {
       return st;
     }

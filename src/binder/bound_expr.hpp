@@ -27,6 +27,7 @@ namespace rocksql {
 // Discriminator for bound expression nodes.
 enum class BoundExprKind {
   CONSTANT,
+  PARAM,
   COLUMN_REF,
   UNARY,
   BINARY,
@@ -130,6 +131,20 @@ struct BoundConstantExpr : BoundExpr {
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundConstantExpr>(value);
+  }
+};
+
+// Bound positional query parameter (`$1`, `$2`, ...; 1-based `param_idx`).
+// Its `return_type` is resolved by `Binder::BindWithParams` from caller hints
+// and contextual SQL type inference, then evaluated via `ExecContext::params`.
+struct BoundParamExpr : BoundExpr {
+  uint32_t param_idx = 0;
+
+  BoundParamExpr(uint32_t idx, LogicalType type) noexcept
+      : BoundExpr(BoundExprKind::PARAM, type), param_idx(idx) {}
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    return std::make_unique<BoundParamExpr>(param_idx, return_type);
   }
 };
 

@@ -35,15 +35,21 @@ enum class SqlState {
   DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
   GROUPING_ERROR,               // 42803: grouping_error
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
+  INDETERMINATE_DATATYPE,       // 42P18: indeterminate_datatype (unbound/unresolved $n)
+  CARDINALITY_VIOLATION,        // 21000: cardinality_violation (scalar subquery > 1 row)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
   UNIQUE_VIOLATION,             // 23505: unique_violation
   NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
   INVALID_DATETIME_FORMAT,      // 22007: invalid_datetime_format
   DIVISION_BY_ZERO,             // 22012: division_by_zero
+  INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
   ACTIVE_SQL_TRANSACTION,       // 25001: active_sql_transaction
   IN_FAILED_SQL_TRANSACTION,    // 25P02: in_failed_sql_transaction
+  INVALID_SQL_STATEMENT_NAME,   // 26000: invalid_sql_statement_name
+  INVALID_CURSOR_NAME,          // 34000: invalid_cursor_name
   SERIALIZATION_FAILURE,        // 40001: serialization_failure (MVCC write-write conflict)
+  PROTOCOL_VIOLATION,           // 08P01: protocol_violation
   FEATURE_NOT_SUPPORTED,        // 0A000: feature_not_supported
   INTERNAL_ERROR                // XX000: internal_error
 };
@@ -73,6 +79,10 @@ enum class SqlState {
       return "42803";
     case SqlState::UNDEFINED_FUNCTION:
       return "42883";
+    case SqlState::INDETERMINATE_DATATYPE:
+      return "42P18";
+    case SqlState::CARDINALITY_VIOLATION:
+      return "21000";
     case SqlState::NOT_NULL_VIOLATION:
       return "23502";
     case SqlState::UNIQUE_VIOLATION:
@@ -83,14 +93,22 @@ enum class SqlState {
       return "22007";
     case SqlState::DIVISION_BY_ZERO:
       return "22012";
+    case SqlState::INVALID_REGULAR_EXPRESSION:
+      return "2201B";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
     case SqlState::ACTIVE_SQL_TRANSACTION:
       return "25001";
     case SqlState::IN_FAILED_SQL_TRANSACTION:
       return "25P02";
+    case SqlState::INVALID_SQL_STATEMENT_NAME:
+      return "26000";
+    case SqlState::INVALID_CURSOR_NAME:
+      return "34000";
     case SqlState::SERIALIZATION_FAILURE:
       return "40001";
+    case SqlState::PROTOCOL_VIOLATION:
+      return "08P01";
     case SqlState::FEATURE_NOT_SUPPORTED:
       return "0A000";
     case SqlState::INTERNAL_ERROR:

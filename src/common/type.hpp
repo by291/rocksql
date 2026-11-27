@@ -109,6 +109,49 @@ struct LogicalType {
     return 0;
   }
 
+  // Inverse mapping from PostgreSQL `pg_type.oid` (received in Extended Query
+  // `Parse` parameter type hints) to RockSQL `LogicalType`.
+  //   - `0` -> `SQL_NULL` (unspecified parameter type hint; inferred by Binder)
+  //   - `20`, `26` (`oid`) -> `INT8` (Ruling M4-1: unsigned 32-bit PG OIDs fit
+  //     losslessly in signed 64-bit `INT8`)
+  //   - `21` (`int2`), `23` (`int4`) -> `INT4`
+  //   - `18` (`char`), `19` (`name`), `25` (`text`), `1042` (`bpchar`),
+  //     `1043` (`varchar`) -> `TEXT`
+  //   - `700` (`float4`), `701` (`float8`) -> `FLOAT8`
+  //   - `1082` -> `DATE`, `1114` -> `TIMESTAMP`, `1700` -> `NUMERIC(18, 6)`
+  //   - Any unsupported OID -> `INVALID`
+  [[nodiscard]] static constexpr LogicalType FromPgOid(uint32_t oid) noexcept {
+    switch (oid) {
+      case 0:
+        return LogicalType{TypeId::SQL_NULL};
+      case 16:
+        return LogicalType{TypeId::BOOLEAN};
+      case 20:
+      case 26:
+        return LogicalType{TypeId::INT8};
+      case 21:
+      case 23:
+        return LogicalType{TypeId::INT4};
+      case 18:
+      case 19:
+      case 25:
+      case 1042:
+      case 1043:
+        return LogicalType{TypeId::TEXT};
+      case 700:
+      case 701:
+        return LogicalType{TypeId::FLOAT8};
+      case 1082:
+        return LogicalType{TypeId::DATE};
+      case 1114:
+        return LogicalType{TypeId::TIMESTAMP};
+      case 1700:
+        return Numeric();
+      default:
+        return LogicalType{TypeId::INVALID};
+    }
+  }
+
   // Canonical human-readable type name for diagnostics, EXPLAIN, and logs.
   [[nodiscard]] std::string Name() const {
     switch (id) {

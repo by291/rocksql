@@ -101,7 +101,7 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
 //     guarantees topological execution order across arbitrarily nested DAGs.
 Status BuildPipelineChain(
     const PhysicalPlanNode& node, const Transaction* txn, bool allow_m3,
-    detail::PipelineTelemetryTable* telemetry,
+    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     std::vector<std::unique_ptr<Pipeline>>* pipelines,
     std::unique_ptr<PhysicalSource>* out_source,
     const PhysicalPlanNode** out_source_plan,
@@ -155,7 +155,7 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       *out_source = std::make_unique<PhysicalValues>(
-          ExtractSchemaTypes(vals.schema), CloneBoundRows(vals.rows));
+          ExtractSchemaTypes(vals.schema), CloneBoundRows(vals.rows), exec_ctx);
       record_source_plan(&node);
       return Status::Ok();
     }
@@ -169,13 +169,15 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalFilterNode missing child or predicate");
       }
       if (Status st = BuildPipelineChain(
-              *filter.children[0], txn, allow_m3, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              *filter.children[0], txn, allow_m3, exec_ctx, telemetry,
+              pipelines, out_source, out_source_plan, out_operators,
+              out_op_plans);
           !st.ok()) {
         return st;
       }
       out_operators->push_back(std::make_unique<PhysicalFilter>(
-          filter.predicate->Clone(), ExtractSchemaTypes(filter.schema)));
+          filter.predicate->Clone(), ExtractSchemaTypes(filter.schema),
+          exec_ctx));
       record_op_plan(&node);
       return Status::Ok();
     }
@@ -188,13 +190,14 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalProjectionNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *proj.children[0], txn, allow_m3, telemetry, pipelines,
+              *proj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans);
           !st.ok()) {
         return st;
       }
       out_operators->push_back(std::make_unique<PhysicalProjection>(
-          CloneBoundExprs(proj.expressions), ExtractSchemaTypes(proj.schema)));
+          CloneBoundExprs(proj.expressions), ExtractSchemaTypes(proj.schema),
+          exec_ctx));
       record_op_plan(&node);
       return Status::Ok();
     }
@@ -213,8 +216,8 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalLimitNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *lim.children[0], txn, allow_m3, telemetry, pipelines, out_source,
-              out_source_plan, out_operators, out_op_plans);
+              *lim.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              out_source, out_source_plan, out_operators, out_op_plans);
           !st.ok()) {
         return st;
       }
@@ -244,7 +247,7 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> child_ops;
       std::vector<const PhysicalPlanNode*> child_op_plans;
       if (Status st = BuildPipelineChain(
-              *node.children[0], txn, allow_m3, telemetry, pipelines,
+              *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &child_src, &child_src_plan, &child_ops, &child_op_plans);
           !st.ok()) {
         return st;
@@ -257,7 +260,8 @@ Status BuildPipelineChain(
         state->output_types = out_types;
         emit_breaker(
             std::make_unique<HashAggSink>(state, CloneBoundExprs(agg.group_by),
-                                          CloneBoundAggs(agg.aggregates)),
+                                          CloneBoundAggs(agg.aggregates),
+                                          exec_ctx),
             std::make_unique<HashAggSource>(std::move(state),
                                             std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
@@ -267,7 +271,7 @@ Status BuildPipelineChain(
         auto state = std::make_shared<SortState>();
         emit_breaker(
             std::make_unique<SortSink>(state, CloneOrderBy(sort.order_by),
-                                       out_types),
+                                       out_types, exec_ctx),
             std::make_unique<SortSource>(std::move(state),
                                          std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
@@ -332,9 +336,9 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
       std::vector<const PhysicalPlanNode*> build_op_plans;
       if (Status st = BuildPipelineChain(*hj.children[0], txn, allow_m3,
-                                         telemetry, pipelines, &build_src,
-                                         &build_src_plan, &build_ops,
-                                         &build_op_plans);
+                                         exec_ctx, telemetry, pipelines,
+                                         &build_src, &build_src_plan,
+                                         &build_ops, &build_op_plans);
           !st.ok()) {
         return st;
       }
@@ -342,7 +346,8 @@ Status BuildPipelineChain(
       pipelines->push_back(std::make_unique<Pipeline>(
           std::move(build_src), std::move(build_ops),
           std::make_unique<HashJoinBuildSink>(state,
-                                              CloneBoundExprs(hj.build_keys)),
+                                              CloneBoundExprs(hj.build_keys),
+                                              exec_ctx),
           build_src_plan, std::move(build_op_plans), &node, telemetry));
 
       std::unique_ptr<BoundExpr> residual =
@@ -357,15 +362,15 @@ Status BuildPipelineChain(
       //      build tuples flow uniformly to all parent operators.
       if (!state->build_outer) {
         if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
-                                           telemetry, pipelines, out_source,
-                                           out_source_plan, out_operators,
-                                           out_op_plans);
+                                           exec_ctx, telemetry, pipelines,
+                                           out_source, out_source_plan,
+                                           out_operators, out_op_plans);
             !st.ok()) {
           return st;
         }
         out_operators->push_back(std::make_unique<HashJoinProbeOp>(
             std::move(state), CloneBoundExprs(hj.probe_keys),
-            std::move(residual)));
+            std::move(residual), exec_ctx));
         record_op_plan(&node);
         return Status::Ok();
       }
@@ -375,16 +380,17 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> probe_ops;
       std::vector<const PhysicalPlanNode*> probe_op_plans;
       if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
-                                         telemetry, pipelines, &probe_src,
-                                         &probe_src_plan, &probe_ops,
-                                         &probe_op_plans);
+                                         exec_ctx, telemetry, pipelines,
+                                         &probe_src, &probe_src_plan,
+                                         &probe_ops, &probe_op_plans);
           !st.ok()) {
         return st;
       }
 
       emit_breaker(
           std::make_unique<HashJoinProbeSink>(
-              state, CloneBoundExprs(hj.probe_keys), std::move(residual)),
+              state, CloneBoundExprs(hj.probe_keys), std::move(residual),
+              exec_ctx),
           std::make_unique<HashJoinUnmatchedSource>(state, state->output_types),
           std::move(probe_src), probe_src_plan, std::move(probe_ops),
           std::move(probe_op_plans));
@@ -422,9 +428,9 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> right_ops;
       std::vector<const PhysicalPlanNode*> right_op_plans;
       if (Status st = BuildPipelineChain(*nlj.children[1], txn, allow_m3,
-                                         telemetry, pipelines, &right_src,
-                                         &right_src_plan, &right_ops,
-                                         &right_op_plans);
+                                         exec_ctx, telemetry, pipelines,
+                                         &right_src, &right_src_plan,
+                                         &right_ops, &right_op_plans);
           !st.ok()) {
         return st;
       }
@@ -442,15 +448,15 @@ Status BuildPipelineChain(
       //    `right_outer` is enabled.
       if (!state->right_outer) {
         if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
-                                           telemetry, pipelines, out_source,
-                                           out_source_plan, out_operators,
-                                           out_op_plans);
+                                           exec_ctx, telemetry, pipelines,
+                                           out_source, out_source_plan,
+                                           out_operators, out_op_plans);
             !st.ok()) {
           return st;
         }
         out_operators->push_back(
             std::make_unique<NestedLoopProbeOp>(std::move(state),
-                                                std::move(cond)));
+                                                std::move(cond), exec_ctx));
         record_op_plan(&node);
         return Status::Ok();
       }
@@ -460,15 +466,16 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> left_ops;
       std::vector<const PhysicalPlanNode*> left_op_plans;
       if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
-                                         telemetry, pipelines, &left_src,
-                                         &left_src_plan, &left_ops,
+                                         exec_ctx, telemetry, pipelines,
+                                         &left_src, &left_src_plan, &left_ops,
                                          &left_op_plans);
           !st.ok()) {
         return st;
       }
 
       emit_breaker(
-          std::make_unique<NestedLoopProbeSink>(state, std::move(cond)),
+          std::make_unique<NestedLoopProbeSink>(state, std::move(cond),
+                                                exec_ctx),
           std::make_unique<NestedLoopUnmatchedSource>(state,
                                                       state->output_types),
           std::move(left_src), left_src_plan, std::move(left_ops),
@@ -503,6 +510,7 @@ struct RootPipelineComponents {
 
 Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
                            Catalog* catalog, bool allow_m3,
+                           const ExecContext* exec_ctx,
                            detail::PipelineTelemetryTable* telemetry,
                            std::vector<std::unique_ptr<Pipeline>>* pipelines,
                            RootPipelineComponents* out) {
@@ -515,7 +523,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             "PipelineBuilder: PhysicalInsertNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *ins.children[0], txn, allow_m3, telemetry, pipelines,
+              *ins.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans);
           !st.ok()) {
         return st;
@@ -535,7 +543,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             "PipelineBuilder: PhysicalUpdateNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *upd.children[0], txn, allow_m3, telemetry, pipelines,
+              *upd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans);
           !st.ok()) {
         return st;
@@ -546,8 +554,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
         assigns.push_back(BoundUpdateAssignment{
             a.col_idx, a.value ? a.value->Clone() : nullptr});
       }
-      auto s =
-          std::make_unique<PhysicalUpdate>(upd.table, std::move(assigns), txn);
+      auto s = std::make_unique<PhysicalUpdate>(upd.table, std::move(assigns),
+                                                txn, exec_ctx);
       out->update_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;
@@ -562,7 +570,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             "PipelineBuilder: PhysicalDeleteNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *del.children[0], txn, allow_m3, telemetry, pipelines,
+              *del.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans);
           !st.ok()) {
         return st;
@@ -585,10 +593,9 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::DISTINCT:
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
-      if (Status st = BuildPipelineChain(plan, txn, allow_m3, telemetry,
-                                         pipelines, &out->source,
-                                         &out->source_plan, &out->ops,
-                                         &out->op_plans);
+      if (Status st = BuildPipelineChain(
+              plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,
+              &out->source_plan, &out->ops, &out->op_plans);
           !st.ok()) {
         return st;
       }
@@ -1214,10 +1221,11 @@ const std::vector<OperatorTelemetry>& PipelineExecutor::telemetry()
 // =============================================================================
 
 Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
-    const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog) {
+    const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
+    const ExecContext* exec_ctx) {
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/false,
-                                      /*telemetry=*/nullptr,
+                                      exec_ctx, /*telemetry=*/nullptr,
                                       /*pipelines=*/nullptr, &root);
       !st.ok()) {
     return st;
@@ -1228,7 +1236,7 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
 
 Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
-    bool collect_telemetry) {
+    bool collect_telemetry, const ExecContext* exec_ctx) {
   std::unique_ptr<detail::PipelineTelemetryTable> telemetry;
   if (collect_telemetry) {
     telemetry = std::make_unique<detail::PipelineTelemetryTable>();
@@ -1238,7 +1246,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   std::vector<std::unique_ptr<Pipeline>> pipelines;
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/true,
-                                      telemetry.get(), &pipelines, &root);
+                                      exec_ctx, telemetry.get(), &pipelines,
+                                      &root);
       !st.ok()) {
     return st;
   }

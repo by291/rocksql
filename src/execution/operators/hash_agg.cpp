@@ -398,10 +398,12 @@ Result<Value> FinalizeAccumulator(const HashAggSpec& spec,
 
 HashAggSink::HashAggSink(std::shared_ptr<HashAggState> state,
                          std::vector<std::unique_ptr<BoundExpr>> group_by,
-                         std::vector<std::unique_ptr<BoundAggExpr>> aggregates)
+                         std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+                         const ExecContext* exec_ctx)
     : state_(std::move(state)),
       group_by_(std::move(group_by)),
-      aggregates_(std::move(aggregates)) {
+      aggregates_(std::move(aggregates)),
+      exec_ctx_(exec_ctx) {
   if (state_ != nullptr) {
     state_->num_group_cols = group_by_.size();
     state_->agg_specs.reserve(aggregates_.size());
@@ -444,7 +446,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
                            "HashAggSink encountered null group_by expression");
     }
     gb_vecs.emplace_back(gb->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*gb, chunk, &gb_vecs.back());
+    if (Status st = ExpressionExecutor::Evaluate(*gb, chunk, &gb_vecs.back(),
+                                                 exec_ctx_);
         !st.ok()) {
       return st;
     }
@@ -466,8 +469,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
                            "HashAggSink: aggregate missing argument expr");
     }
     arg_vecs[j].emplace(agg->arg->return_type, row_count);
-    if (Status st =
-            ExpressionExecutor::Evaluate(*agg->arg, chunk, &*arg_vecs[j]);
+    if (Status st = ExpressionExecutor::Evaluate(*agg->arg, chunk, &*arg_vecs[j],
+                                                 exec_ctx_);
         !st.ok()) {
       return st;
     }

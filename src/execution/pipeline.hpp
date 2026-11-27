@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "execution/exec_context.hpp"
 #include "execution/operator.hpp"
 #include "planner/physical_plan.hpp"
 
@@ -167,14 +168,15 @@ class PipelineBuilder {
   // Builds a single linear M1/M2 `Pipeline` for `plan`. Multi-pipeline M3
   // plans return `FEATURE_NOT_SUPPORTED` (`0A000`); use `BuildExecutor` instead.
   [[nodiscard]] static Result<std::unique_ptr<Pipeline>> Build(
-      const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog);
+      const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
+      const ExecContext* exec_ctx = nullptr);
 
   // Lowers an M1/M2/M3 `PhysicalPlanNode` tree into a topologically ordered
   // `PipelineExecutor` DAG, optionally enabling `OperatorTelemetry` timing
   // and row counting (`collect_telemetry == true` for `EXPLAIN ANALYZE`).
   [[nodiscard]] static Result<std::unique_ptr<PipelineExecutor>> BuildExecutor(
       const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
-      bool collect_telemetry = false);
+      bool collect_telemetry = false, const ExecContext* exec_ctx = nullptr);
 };
 
 }  // namespace rocksql

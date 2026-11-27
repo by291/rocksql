@@ -43,6 +43,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
@@ -169,7 +170,8 @@ class PhysicalSeqScan final : public PhysicalSource {
 class PhysicalValues final : public PhysicalSource {
  public:
   PhysicalValues(std::vector<LogicalType> output_types,
-                 std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows);
+                 std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows,
+                 const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -181,6 +183,7 @@ class PhysicalValues final : public PhysicalSource {
  private:
   std::vector<LogicalType> output_types_;
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows_;
+  const ExecContext* exec_ctx_ = nullptr;
   DataChunk one_row_dummy_;
   size_t row_cursor_ = 0;
 };
@@ -190,7 +193,8 @@ class PhysicalValues final : public PhysicalSource {
 class PhysicalFilter final : public PhysicalOperator {
  public:
   PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
-                 std::vector<LogicalType> output_types);
+                 std::vector<LogicalType> output_types,
+                 const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -203,6 +207,7 @@ class PhysicalFilter final : public PhysicalOperator {
  private:
   std::unique_ptr<BoundExpr> predicate_;
   std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Vectorized expression projection evaluating each output `BoundExpr` over the
@@ -210,7 +215,8 @@ class PhysicalFilter final : public PhysicalOperator {
 class PhysicalProjection final : public PhysicalOperator {
  public:
   PhysicalProjection(std::vector<std::unique_ptr<BoundExpr>> expressions,
-                     std::vector<LogicalType> output_types);
+                     std::vector<LogicalType> output_types,
+                     const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -223,6 +229,7 @@ class PhysicalProjection final : public PhysicalOperator {
  private:
   std::vector<std::unique_ptr<BoundExpr>> expressions_;
   std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Pipeline sink validating `NOT NULL` (`23502`) and primary key uniqueness
@@ -339,7 +346,8 @@ class PhysicalUpdate final : public PhysicalSink {
  public:
   PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
                  std::vector<BoundUpdateAssignment> assignments,
-                 Transaction* txn);
+                 Transaction* txn,
+                 const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -357,6 +365,7 @@ class PhysicalUpdate final : public PhysicalSink {
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<BoundUpdateAssignment> assignments_;
   Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
   std::vector<PendingUpdateRow> pending_updates_;
   uint64_t rows_updated_ = 0;
 };
@@ -493,7 +502,8 @@ class SortSink final : public PhysicalSink {
  public:
   SortSink(std::shared_ptr<SortState> state,
            std::vector<BoundOrderByItem> order_by,
-           std::vector<LogicalType> schema_types);
+           std::vector<LogicalType> schema_types,
+           const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -502,6 +512,7 @@ class SortSink final : public PhysicalSink {
   std::shared_ptr<SortState> state_;
   std::vector<BoundOrderByItem> order_by_;
   std::vector<LogicalType> schema_types_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Streaming source emitting sorted tuples from `SortState` in batches of at
@@ -613,7 +624,8 @@ class HashAggSink final : public PhysicalSink {
  public:
   HashAggSink(std::shared_ptr<HashAggState> state,
               std::vector<std::unique_ptr<BoundExpr>> group_by,
-              std::vector<std::unique_ptr<BoundAggExpr>> aggregates);
+              std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+              const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -622,6 +634,7 @@ class HashAggSink final : public PhysicalSink {
   std::shared_ptr<HashAggState> state_;
   std::vector<std::unique_ptr<BoundExpr>> group_by_;
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Streaming source emitting finalized `[group_by..., aggregates...]` tuples from
@@ -680,7 +693,8 @@ struct HashJoinState {
 class HashJoinBuildSink final : public PhysicalSink {
  public:
   HashJoinBuildSink(std::shared_ptr<HashJoinState> state,
-                    std::vector<std::unique_ptr<BoundExpr>> build_keys);
+                    std::vector<std::unique_ptr<BoundExpr>> build_keys,
+                    const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -688,6 +702,7 @@ class HashJoinBuildSink final : public PhysicalSink {
  private:
   std::shared_ptr<HashJoinState> state_;
   std::vector<std::unique_ptr<BoundExpr>> build_keys_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Streaming hash-probe operator supporting `INNER`, `LEFT`, `RIGHT`, and `FULL`
@@ -698,7 +713,8 @@ class HashJoinProbeOp final : public PhysicalOperator {
  public:
   HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
                   std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-                  std::unique_ptr<BoundExpr> residual_condition);
+                  std::unique_ptr<BoundExpr> residual_condition,
+                  const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -714,6 +730,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
   std::shared_ptr<HashJoinState> state_;
   std::vector<std::unique_ptr<BoundExpr>> probe_keys_;
   std::unique_ptr<BoundExpr> residual_condition_;
+  const ExecContext* exec_ctx_ = nullptr;
 
   bool has_active_input_ = false;
   size_t probe_cursor_ = 0;
@@ -737,7 +754,8 @@ class HashJoinProbeSink final : public PhysicalSink {
  public:
   HashJoinProbeSink(std::shared_ptr<HashJoinState> state,
                     std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-                    std::unique_ptr<BoundExpr> residual_condition);
+                    std::unique_ptr<BoundExpr> residual_condition,
+                    const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -807,7 +825,8 @@ class NestedLoopBuildSink final : public PhysicalSink {
 class NestedLoopProbeOp final : public PhysicalOperator {
  public:
   NestedLoopProbeOp(std::shared_ptr<NestedLoopJoinState> state,
-                    std::unique_ptr<BoundExpr> condition);
+                    std::unique_ptr<BoundExpr> condition,
+                    const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -822,6 +841,7 @@ class NestedLoopProbeOp final : public PhysicalOperator {
 
   std::shared_ptr<NestedLoopJoinState> state_;
   std::unique_ptr<BoundExpr> condition_;
+  const ExecContext* exec_ctx_ = nullptr;
 
   bool has_active_input_ = false;
   size_t left_cursor_ = 0;
@@ -838,7 +858,8 @@ class NestedLoopProbeOp final : public PhysicalOperator {
 class NestedLoopProbeSink final : public PhysicalSink {
  public:
   NestedLoopProbeSink(std::shared_ptr<NestedLoopJoinState> state,
-                      std::unique_ptr<BoundExpr> condition);
+                      std::unique_ptr<BoundExpr> condition,
+                      const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;

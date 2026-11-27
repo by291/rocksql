@@ -423,7 +423,7 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
 
   // Additional unsupported constructs -> FEATURE_NOT_SUPPORTED
   const char* extra_unsup[] = {
-      "CREATE TABLE t (a FLOAT(24))",
+      "CREATE TABLE t (a BYTEA)",
       "SELECT ARRAY[1, 2]",
       "SELECT 1 IN (SELECT 1)",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
