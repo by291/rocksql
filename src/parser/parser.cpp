@@ -461,6 +461,70 @@ Result<ast::TableRef> ParseRangeVar(const json& rv, bool allow_alias) {
 
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node);
 
+std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr);
+std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st);
+
+std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
+  switch (node.kind) {
+    case ast::TableExprKind::TABLE_REF:
+      return std::make_unique<ast::TableRefExpr>(
+          static_cast<const ast::TableRefExpr&>(node).ref);
+
+    case ast::TableExprKind::JOIN: {
+      const auto& j = static_cast<const ast::JoinTableExpr&>(node);
+      return std::make_unique<ast::JoinTableExpr>(
+          j.join_type, j.left ? CloneTableExpr(*j.left) : nullptr,
+          j.right ? CloneTableExpr(*j.right) : nullptr,
+          j.condition ? CloneExpr(*j.condition) : nullptr, j.using_cols);
+    }
+
+    case ast::TableExprKind::SUBQUERY: {
+      const auto& s = static_cast<const ast::SubqueryTableExpr&>(node);
+      return std::make_unique<ast::SubqueryTableExpr>(
+          s.query ? CloneSelectStmt(*s.query) : nullptr, s.alias,
+          s.col_aliases);
+    }
+  }
+  return nullptr;
+}
+
+std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
+  auto copy = std::make_unique<ast::SelectStmt>();
+  copy->ctes.reserve(st.ctes.size());
+  for (const auto& cte : st.ctes) {
+    copy->ctes.push_back(ast::CteDef{
+        cte.name, cte.col_aliases,
+        cte.query ? CloneSelectStmt(*cte.query) : nullptr});
+  }
+  copy->targets.reserve(st.targets.size());
+  for (const auto& t : st.targets) {
+    copy->targets.push_back(ast::TargetEntry{
+        t.expr ? CloneExpr(*t.expr) : nullptr,
+        t.alias,
+    });
+  }
+  copy->from_table = st.from_table;
+  copy->from_expr = st.from_expr ? CloneTableExpr(*st.from_expr) : nullptr;
+  copy->where_clause = st.where_clause ? CloneExpr(*st.where_clause) : nullptr;
+  copy->distinct = st.distinct;
+  copy->group_by.reserve(st.group_by.size());
+  for (const auto& g : st.group_by) {
+    copy->group_by.push_back(g ? CloneExpr(*g) : nullptr);
+  }
+  copy->having = st.having ? CloneExpr(*st.having) : nullptr;
+  copy->order_by.reserve(st.order_by.size());
+  for (const auto& ob : st.order_by) {
+    copy->order_by.push_back(ast::OrderByItem{
+        ob.expr ? CloneExpr(*ob.expr) : nullptr,
+        ob.is_desc,
+        ob.nulls_first,
+    });
+  }
+  copy->limit = st.limit ? CloneExpr(*st.limit) : nullptr;
+  copy->offset = st.offset ? CloneExpr(*st.offset) : nullptr;
+  return copy;
+}
+
 // Deep-copies an unbound expression subtree.
 // Used when desugaring SQL syntactic sugar (`x BETWEEN low AND high`,
 // `x IN (v1, v2, ...)`) whose left-hand side appears multiple times in the
@@ -546,6 +610,12 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
       }
       return std::make_unique<ast::FuncCallExpr>(
           e.func_name, std::move(cloned_args), e.agg_star);
+    }
+    case ast::ExprKind::SUBQUERY: {
+      const auto& e = static_cast<const ast::SubqueryExpr&>(expr);
+      return std::make_unique<ast::SubqueryExpr>(
+          e.sub_kind, e.test_expr ? CloneExpr(*e.test_expr) : nullptr,
+          e.subquery ? CloneSelectStmt(*e.subquery) : nullptr);
     }
   }
   return nullptr;
@@ -1276,6 +1346,89 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
                                              agg_star.value());
 }
 
+Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(const json& stmt);
+
+// Parses PostgreSQL `SubLink` expression subqueries:
+//   - `EXISTS_SUBLINK` -> `SubqueryKind::EXISTS`
+//   - `ANY_SUBLINK` with empty `operName` (`IN`) or `"="` (`= ANY`) ->
+//     `SubqueryKind::IN_SUBQUERY`
+//   - `EXPR_SUBLINK` -> `SubqueryKind::SCALAR`
+// Rejects `ALL_SUBLINK`, `ARRAY_SUBLINK`, `ROWCOMPARE_SUBLINK`,
+// `MULTIEXPR_SUBLINK`, and non-`=` `ANY_SUBLINK` operators with SQLSTATE `0A000`.
+Result<std::unique_ptr<ast::Expr>> ParseSubLink(const json& sublink) {
+  auto type_res = ReadStringField(sublink, "subLinkType", "");
+  if (!type_res.ok()) return type_res.status();
+  const std::string& sub_type = type_res.value();
+
+  ast::SubqueryKind sub_kind;
+  std::unique_ptr<ast::Expr> test_expr;
+
+  if (sub_type == "EXISTS_SUBLINK") {
+    sub_kind = ast::SubqueryKind::EXISTS;
+    if (HasField(sublink, "testexpr")) {
+      return Unsupported("EXISTS subquery with testexpr");
+    }
+  } else if (sub_type == "EXPR_SUBLINK") {
+    sub_kind = ast::SubqueryKind::SCALAR;
+    if (HasField(sublink, "testexpr")) {
+      return Unsupported("scalar subquery with testexpr");
+    }
+  } else if (sub_type == "ANY_SUBLINK") {
+    if (HasNonEmptyArray(sublink, "operName")) {
+      const auto& op_arr = sublink["operName"];
+      std::string op_name;
+      if (op_arr.size() == 1) {
+        auto s = ExtractPgStringNode(op_arr[0]);
+        if (!s.ok()) return s.status();
+        op_name = std::move(s.value());
+      } else if (op_arr.size() == 2) {
+        auto sch = ExtractPgStringNode(op_arr[0]);
+        if (!sch.ok()) return sch.status();
+        auto op = ExtractPgStringNode(op_arr[1]);
+        if (!op.ok()) return op.status();
+        if (sch.value() != "pg_catalog") {
+          return Unsupported("ANY subquery operator '" + sch.value() + "." +
+                             op.value() + "'");
+        }
+        op_name = std::move(op.value());
+      } else {
+        return Unsupported("multi-part ANY subquery operator");
+      }
+
+      if (op_name != "=") {
+        return Unsupported("ANY subquery operator '" + op_name + "'");
+      }
+    }
+
+    if (!HasField(sublink, "testexpr")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: ANY_SUBLINK missing testexpr");
+    }
+    auto test_res = ParseExpr(sublink["testexpr"]);
+    if (!test_res.ok()) return test_res.status();
+    test_expr = std::move(test_res.value());
+    sub_kind = ast::SubqueryKind::IN_SUBQUERY;
+  } else {
+    return Unsupported("subquery link type '" + sub_type + "'");
+  }
+
+  if (!HasField(sublink, "subselect")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: SubLink missing subselect");
+  }
+  auto sub_unwrapped = UnwrapNode(sublink["subselect"]);
+  if (!sub_unwrapped.ok()) return sub_unwrapped.status();
+  if (sub_unwrapped.value().first != "SelectStmt") {
+    return Unsupported("non-SELECT subquery expression");
+  }
+
+  auto inner_sel = ParseSelectStmtNode(*sub_unwrapped.value().second);
+  if (!inner_sel.ok()) return inner_sel.status();
+
+  return std::make_unique<ast::SubqueryExpr>(
+      sub_kind, std::move(test_expr), std::move(inner_sel.value()));
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   auto unwrapped = UnwrapNode(node);
   if (!unwrapped.ok()) return unwrapped.status();
@@ -1292,6 +1445,7 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node) {
   if (tag == "CoalesceExpr") return ParseCoalesceExpr(*payload);
   if (tag == "NullIfExpr") return ParseNullIfExpr(*payload);
   if (tag == "FuncCall") return ParseFuncCall(*payload);
+  if (tag == "SubLink") return ParseSubLink(*payload);
 
   return Unsupported("expression node '" + std::string(tag) + "'");
 }

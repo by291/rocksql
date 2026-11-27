@@ -270,7 +270,7 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "WITH RECURSIVE cte AS (SELECT 1) SELECT * FROM cte",
       "SELECT * FROM a NATURAL JOIN b",
       "SELECT * FROM LATERAL (SELECT 1) sub",
-      "SELECT (SELECT 1)",
+      "SELECT ARRAY(SELECT 1)",
       "SELECT COUNT(DISTINCT id) FROM t",
       "SELECT 1 UNION SELECT 2",
       "ALTER TABLE t ADD COLUMN x INT",
@@ -425,7 +425,7 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
   const char* extra_unsup[] = {
       "CREATE TABLE t (a BYTEA)",
       "SELECT ARRAY[1, 2]",
-      "SELECT 1 IN (SELECT 1)",
+      "SELECT 1 > ALL (SELECT 1)",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 'abc' SIMILAR TO 'a%'",
       "SELECT ROW_NUMBER() OVER ()",

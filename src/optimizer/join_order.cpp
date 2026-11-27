@@ -57,6 +57,7 @@ void RewriteExprColRefs(BoundExpr* expr, const Fn& map_fn) {
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
     case BoundExprKind::PARAM:
+    case BoundExprKind::OUTER_COLUMN_REF:
       return;
 
     case BoundExprKind::COLUMN_REF: {
@@ -116,6 +117,21 @@ void RewriteExprColRefs(BoundExpr* expr, const Fn& map_fn) {
     case BoundExprKind::AGGREGATE:
       RewriteExprColRefs(static_cast<BoundAggExpr&>(*expr).arg.get(), map_fn);
       return;
+
+    case BoundExprKind::SUBQUERY: {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
+      RewriteExprColRefs(sub.test_expr.get(), map_fn);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        RewriteSelectOuterColRefs(
+            sub.subquery.get(), /*target_depth=*/1,
+            [&map_fn](uint32_t old_idx) -> uint32_t {
+              return map_fn(old_idx);
+            });
+        RefreshSubqueryOuterRefs(&sub);
+        sub.ReassignSubqueryId();
+      }
+      return;
+    }
   }
 }
 

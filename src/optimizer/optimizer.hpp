@@ -11,11 +11,13 @@
 // =============================================================================
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "planner/logical_plan.hpp"
 
@@ -47,6 +49,17 @@ void RemapColumnIndices(BoundExpr* expr,
 
 // Shifts every `BoundColumnRefExpr::col_idx` inside `expr` by `delta`.
 void ShiftColumnIndices(BoundExpr* expr, int32_t delta);
+
+// Recomputes `BoundSubqueryExpr::outer_col_indices` (depth-1 outer refs in the
+// immediate enclosing FROM schema) and `is_correlated` from `sub->subquery`.
+void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub);
+
+// Applies `map_fn(old_col)` to every `BoundOuterColRefExpr::outer_col_idx` at
+// `target_depth` inside `sel` (including derived tables at `target_depth` and
+// nested expression subqueries at `target_depth + 1`).
+void RewriteSelectOuterColRefs(
+    BoundSelect* sel, uint32_t target_depth,
+    const std::function<uint32_t(uint32_t)>& map_fn);
 
 // Flattens top-level `BoolOp::AND` trees into a flat list of conjuncts.
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,

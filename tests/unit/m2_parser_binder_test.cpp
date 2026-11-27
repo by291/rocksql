@@ -261,7 +261,7 @@ TEST(M2ParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring) {
       "WITH cte AS (SELECT 1) DELETE FROM items",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 1 NOT BETWEEN SYMMETRIC 0 AND 2",
-      "SELECT 1 IN (SELECT 1)",
+      "SELECT 1 > ANY (SELECT 1)",
   };
   for (const char* sql : unsup_dml_ddl) {
     auto res = Parser::Parse(sql);

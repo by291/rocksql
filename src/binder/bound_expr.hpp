@@ -29,6 +29,7 @@ enum class BoundExprKind {
   CONSTANT,
   PARAM,
   COLUMN_REF,
+  OUTER_COLUMN_REF,
   UNARY,
   BINARY,
   BOOL,
@@ -37,8 +38,18 @@ enum class BoundExprKind {
   CASE,
   COALESCE,
   SCALAR_FUNC,
-  AGGREGATE
+  AGGREGATE,
+  SUBQUERY
 };
+
+// Supported expression subquery forms (`EXISTS`, `IN`, scalar `(SELECT ...)`).
+enum class SubqueryKind {
+  EXISTS,
+  IN_SUBQUERY,
+  SCALAR
+};
+
+struct BoundSelect;
 
 // Bound unary arithmetic operators.
 enum class UnaryOp {
@@ -162,6 +173,28 @@ struct BoundColumnRefExpr : BoundExpr {
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundColumnRefExpr>(col_idx, return_type, col_name);
+  }
+};
+
+// Resolved reference to an enclosing query's FROM-schema column inside a
+// correlated subquery (`outer_depth` is 1-based: 1 = immediate parent query,
+// 2 = grandparent query, etc.). `outer_col_idx` tracks the 0-based flat slot
+// in that ancestor's schema and is updated by column pruning & join reordering.
+struct BoundOuterColRefExpr : BoundExpr {
+  uint32_t outer_depth = 1;
+  uint32_t outer_col_idx = 0;
+  std::string col_name;
+
+  BoundOuterColRefExpr(uint32_t depth, uint32_t idx, LogicalType type,
+                       std::string name = {})
+      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
+        outer_depth(depth),
+        outer_col_idx(idx),
+        col_name(std::move(name)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    return std::make_unique<BoundOuterColRefExpr>(outer_depth, outer_col_idx,
+                                                 return_type, col_name);
   }
 };
 
@@ -372,6 +405,41 @@ struct BoundAggExpr : BoundExpr {
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return CloneAgg();
   }
+};
+
+// Bound expression subquery (`EXISTS (SELECT ...)`, `test_expr IN (SELECT ...)`,
+// or scalar `(SELECT ...)`).
+//   - `outer_col_indices` records the sorted, deduplicated 0-based column
+//     indices in the immediate enclosing FROM schema that `subquery` reads
+//     (at depth 1 directly, or via nested depth-k subqueries) so RBO column
+//     pruning always retains them.
+//   - `is_correlated` is true whenever `subquery` contains any
+//     `BoundOuterColRefExpr` referencing ANY ancestor (`outer_depth >= 1`
+//     relative to `subquery`), preventing unsafe global caching when a nested
+//     subquery skips its immediate parent and references a grandparent!
+//   - `subquery_id` identifies this subquery instance for per-execution compiled
+//     plan and uncorrelated result caching (defined out-of-line in binder.cpp
+//     so `BoundSelect` does not create circular header includes).
+struct BoundSubqueryExpr : BoundExpr {
+  SubqueryKind sub_kind;
+  std::unique_ptr<BoundExpr> test_expr;
+  std::unique_ptr<BoundSelect> subquery;
+  std::vector<uint32_t> outer_col_indices;
+  bool is_correlated = false;
+  uint64_t subquery_id = 0;
+
+  BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
+                    std::unique_ptr<BoundExpr> test,
+                    std::unique_ptr<BoundSelect> sub,
+                    std::vector<uint32_t> outer_cols,
+                    bool correlated = false, uint64_t id = 0);
+  ~BoundSubqueryExpr() override;
+
+  // Assigns a fresh unique `subquery_id` after an optimizer rewrite mutates a
+  // cloned correlated subquery's outer column indices differently from siblings.
+  void ReassignSubqueryId() noexcept;
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override;
 };
 
 }  // namespace rocksql

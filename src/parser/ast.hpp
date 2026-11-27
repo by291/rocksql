@@ -50,6 +50,7 @@
 //   - Positional query parameters (`$1`, `$2`, ...)
 //   - Derived tables (`FROM (SELECT ...) AS alias [(col_aliases...)]`)
 //   - Non-recursive CTEs (`WITH name [(col_aliases...)] AS (SELECT ...)`)
+//   - Expression subqueries (`EXISTS`, `IN`, scalar `(SELECT ...)`)
 // =============================================================================
 
 #include <memory>
@@ -79,8 +80,18 @@ enum class ExprKind {
   STAR,
   CASE,
   COALESCE,
-  FUNC_CALL
+  FUNC_CALL,
+  SUBQUERY
 };
+
+// Supported expression subquery forms parsed from PostgreSQL `SubLink`.
+enum class SubqueryKind {
+  EXISTS,
+  IN_SUBQUERY,
+  SCALAR
+};
+
+struct SelectStmt;
 
 // Unary arithmetic operators supported in M1.
 enum class UnaryOp {
@@ -276,6 +287,18 @@ struct FuncCallExpr : Expr {
         func_name(std::move(name)),
         args(std::move(arguments)),
         agg_star(is_agg_star) {}
+};
+
+// Unbound expression subquery (`EXISTS (SELECT ...)`, `test IN (SELECT ...)`,
+// or scalar `(SELECT ...)`). `test_expr` is non-null only for `IN_SUBQUERY`.
+struct SubqueryExpr : Expr {
+  SubqueryKind sub_kind;
+  std::unique_ptr<Expr> test_expr;
+  std::unique_ptr<SelectStmt> subquery;
+
+  SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
+               std::unique_ptr<SelectStmt> sub);
+  ~SubqueryExpr() override;
 };
 
 // Discriminator for top-level SQL statement AST nodes.
@@ -507,6 +530,15 @@ inline CteDef& CteDef::operator=(CteDef&&) noexcept = default;
 inline SelectStmt::SelectStmt() noexcept : Statement(StmtKind::SELECT) {}
 
 inline SelectStmt::~SelectStmt() = default;
+
+inline SubqueryExpr::SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
+                                  std::unique_ptr<SelectStmt> sub)
+    : Expr(ExprKind::SUBQUERY),
+      sub_kind(k),
+      test_expr(std::move(test)),
+      subquery(std::move(sub)) {}
+
+inline SubqueryExpr::~SubqueryExpr() = default;
 
 // `BEGIN [ISOLATION LEVEL REPEATABLE READ | READ COMMITTED]` /
 // `START TRANSACTION ...`. Defaults to `REPEATABLE_READ` (Snapshot Isolation)

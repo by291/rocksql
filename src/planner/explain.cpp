@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 
@@ -148,7 +149,68 @@ const char* JoinTypeLabel(JoinType jt) noexcept {
 // expressions), falls back to `input_schema[col_idx].name`.
 std::string FormatBoundExpr(const BoundExpr* expr,
                             const std::vector<ColumnSchema>* input_schema,
-                            bool parenthesize_compound = false) {
+                            bool parenthesize_compound = false);
+
+std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
+  if (ref == nullptr) {
+    return "<none>";
+  }
+  switch (ref->kind) {
+    case BoundTableRefKind::BASE_TABLE: {
+      const auto& b = static_cast<const BoundBaseTableRef&>(*ref);
+      const std::string tbl = b.table ? b.table->table_name : "<unknown>";
+      return b.alias.empty() ? tbl : (tbl + " " + b.alias);
+    }
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
+      return "(" + (s.subquery ? std::string("SELECT ...") : std::string("?")) +
+             ") " + s.alias;
+    }
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(*ref);
+      return FormatBoundTableRefSummary(j.left.get()) + " " +
+             JoinTypeLabel(j.join_type) + " JOIN " +
+             FormatBoundTableRefSummary(j.right.get());
+    }
+  }
+  return "<unknown>";
+}
+
+std::string FormatBoundSelectSummary(const BoundSelect* sel) {
+  if (sel == nullptr) {
+    return "<null>";
+  }
+  std::string out = "SELECT ";
+  if (sel->is_distinct) {
+    out += "DISTINCT ";
+  }
+  for (size_t i = 0; i < sel->select_list.size(); ++i) {
+    if (i > 0) out += ", ";
+    out += FormatBoundExpr(sel->select_list[i].expr.get(), nullptr);
+  }
+  if (sel->from_ref != nullptr) {
+    out += " FROM " + FormatBoundTableRefSummary(sel->from_ref.get());
+  } else if (sel->table != nullptr) {
+    out += " FROM " + sel->table->table_name;
+  }
+  if (sel->where_expr != nullptr) {
+    out += " WHERE " + FormatBoundExpr(sel->where_expr.get(), nullptr);
+  }
+  if (!sel->group_by.empty()) {
+    out += " GROUP BY ...";
+  }
+  if (sel->having_expr != nullptr) {
+    out += " HAVING " + FormatBoundExpr(sel->having_expr.get(), nullptr);
+  }
+  if (sel->limit.has_value()) {
+    out += " LIMIT " + std::to_string(*sel->limit);
+  }
+  return out;
+}
+
+std::string FormatBoundExpr(const BoundExpr* expr,
+                            const std::vector<ColumnSchema>* input_schema,
+                            bool parenthesize_compound) {
   if (expr == nullptr) {
     return "<null>";
   }
@@ -171,6 +233,15 @@ std::string FormatBoundExpr(const BoundExpr* expr,
         return (*input_schema)[ref.col_idx].name;
       }
       return "$" + std::to_string(ref.col_idx);
+    }
+
+    case BoundExprKind::OUTER_COLUMN_REF: {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
+      if (!oref.col_name.empty()) {
+        return "outer#" + oref.col_name;
+      }
+      return "outer#$" + std::to_string(oref.outer_depth) + "." +
+             std::to_string(oref.outer_col_idx);
     }
 
     case BoundExprKind::UNARY: {
@@ -278,6 +349,21 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       }
       return std::string(AggFuncName(agg.func)) + "(" +
              FormatBoundExpr(agg.arg.get(), input_schema, false) + ")";
+    }
+
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+      const std::string sub_str = FormatBoundSelectSummary(sub.subquery.get());
+      switch (sub.sub_kind) {
+        case SubqueryKind::EXISTS:
+          return "EXISTS(" + sub_str + ")";
+        case SubqueryKind::IN_SUBQUERY:
+          return FormatBoundExpr(sub.test_expr.get(), input_schema, true) +
+                 " IN(" + sub_str + ")";
+        case SubqueryKind::SCALAR:
+          return "SCALAR(" + sub_str + ")";
+      }
+      return "<unknown-subquery>";
     }
   }
 

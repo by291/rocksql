@@ -655,7 +655,8 @@ TEST(M4ParamsTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) {
 
     // Mismatched runtime Value type -> 42883 / 22P02.
     std::vector<Value> bad_params = {Value::MakeText("not_an_int")};
-    ExecContext bad_ctx{&bad_params};
+    ExecContext bad_ctx;
+    bad_ctx.params = &bad_params;
     auto exec_bad = PipelineBuilder::BuildExecutor(
         *phys, txn.get(), env.catalog.get(), false, &bad_ctx);
     ASSERT_TRUE(exec_bad.ok());

@@ -90,11 +90,22 @@ class Pipeline {
 
   [[nodiscard]] PhysicalSink* sink() const noexcept { return sink_.get(); }
 
+  // Binds the effective `ExecContext` owned by this standalone pipeline so its
+  // raw `exec_ctx_` pointers inside `source_` / `operators_` / `sink_` outlive
+  // every stage component cleanly.
+  void SetOwnedExecContext(std::shared_ptr<ExecContext> exec_ctx) noexcept {
+    owned_exec_ctx_ = std::move(exec_ctx);
+  }
+
  private:
   [[nodiscard]] Status PushThroughOperators(size_t op_idx,
                                             const DataChunk& input,
                                             std::vector<DataChunk>* op_chunks,
                                             bool* pipeline_finished);
+
+  // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
+  // `ExecContext` throughout construction and destruction.
+  std::shared_ptr<ExecContext> owned_exec_ctx_;
 
   std::unique_ptr<PhysicalSource> source_;
   std::vector<std::unique_ptr<PhysicalOperator>> operators_;
@@ -111,6 +122,7 @@ class PipelineExecutor {
  public:
   PipelineExecutor(std::vector<std::unique_ptr<Pipeline>> pipelines,
                    std::unique_ptr<detail::PipelineTelemetryTable> telemetry,
+                   std::shared_ptr<ExecContext> exec_ctx,
                    PhysicalPlanKind root_kind,
                    const PhysicalPlanNode* root_plan_node,
                    QueryResultSink* result_sink, PhysicalInsert* insert_sink,
@@ -150,6 +162,10 @@ class PipelineExecutor {
   }
 
  private:
+  // Declared BEFORE `pipelines_` so the effective `ExecContext` (referenced by
+  // raw pointers inside every stage's operators) is destroyed strictly LAST.
+  std::shared_ptr<ExecContext> exec_ctx_;
+
   std::vector<std::unique_ptr<Pipeline>> pipelines_;
   std::unique_ptr<detail::PipelineTelemetryTable> telemetry_;
   PhysicalPlanKind root_kind_;

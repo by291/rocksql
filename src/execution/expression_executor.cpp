@@ -9,10 +9,17 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "execution/pipeline.hpp"
+#include "planner/planner.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -1752,6 +1759,333 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
   return Status::Ok();
 }
 
+// Broadcasts a scalar `Value` into `out`, preserving `out->type()` when `val`
+// is an untyped SQL NULL (`SQL_NULL`) inside a typed expression context.
+void SetConstantPreservingType(Vector* out, const Value& val) {
+  if (val.IsNull()) {
+    if (out->type().id != TypeId::SQL_NULL) {
+      out->SetConstant(Value::Null(out->type()));
+    } else {
+      out->SetConstant(Value::Null());
+    }
+    return;
+  }
+  out->SetConstant(val);
+}
+
+// Looks up or compiles the optimized immutable `PhysicalPlanNode` for `sub` in
+// `ctx->subquery_cache` so correlated outer loops plan the subquery once.
+Result<std::shared_ptr<const PhysicalPlanNode>> GetOrCompileSubqueryPlan(
+    const BoundSubqueryExpr& sub, const ExecContext* ctx) {
+  if (sub.subquery == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ExpressionExecutor: BoundSubqueryExpr missing query");
+  }
+  if (ctx == nullptr || ctx->txn == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExpressionExecutor: ExecContext missing txn/catalog for subquery");
+  }
+
+  if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
+    auto it = ctx->subquery_cache->compiled_plans.find(sub.subquery_id);
+    if (it != ctx->subquery_cache->compiled_plans.end()) {
+      return it->second;
+    }
+  }
+
+  auto logical_res = Planner::CreateLogicalPlan(*sub.subquery);
+  if (!logical_res.ok()) {
+    return logical_res.status();
+  }
+
+  auto opt_logical = Planner::OptimizeLogicalPlan(
+      std::move(logical_res).value(), ctx->catalog);
+
+  auto phys_res = Planner::CreatePhysicalPlan(*opt_logical, ctx->catalog);
+  if (!phys_res.ok()) {
+    return phys_res.status();
+  }
+
+  std::shared_ptr<const PhysicalPlanNode> shared_plan(
+      std::move(phys_res).value());
+  if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
+    ctx->subquery_cache->compiled_plans.emplace(sub.subquery_id, shared_plan);
+  }
+  return shared_plan;
+}
+
+// Executes a compiled subquery physical plan under `ctx` and collects its
+// materialized result rows.
+Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
+    const PhysicalPlanNode& plan, const ExecContext* ctx) {
+  auto exec_res = PipelineBuilder::BuildExecutor(
+      plan, ctx->txn, ctx->catalog, /*collect_telemetry=*/false, ctx);
+  if (!exec_res.ok()) {
+    return exec_res.status();
+  }
+  if (Status st = exec_res.value()->Execute(); !st.ok()) {
+    return st;
+  }
+  return exec_res.value()->TakeResultRows();
+}
+
+// Reduces raw subquery result rows into EXISTS / SCALAR / IN_SUBQUERY form,
+// enforcing PostgreSQL's 21000 cardinality check for multi-row scalar queries
+// and canonicalizing IN RHS keys via `KeyCodec::EncodeValueAsc`.
+Result<CachedSubqueryResult> MaterializeSubqueryResult(
+    SubqueryKind kind, LogicalType expected_scalar_type,
+    const std::vector<std::vector<Value>>& rows) {
+  CachedSubqueryResult res;
+  switch (kind) {
+    case SubqueryKind::EXISTS:
+      res.exists = !rows.empty();
+      return res;
+
+    case SubqueryKind::SCALAR: {
+      if (rows.empty()) {
+        res.scalar_value = (expected_scalar_type.id == TypeId::SQL_NULL)
+                               ? Value::Null()
+                               : Value::Null(expected_scalar_type);
+        return res;
+      }
+      if (rows.size() > 1) {
+        return Status::Error(
+            SqlState::CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression");
+      }
+      if (rows[0].size() != 1) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: scalar subquery returned wrong column count");
+      }
+      res.scalar_value = rows[0][0];
+      if (!res.scalar_value.IsNull() &&
+          expected_scalar_type.id == TypeId::NUMERIC &&
+          res.scalar_value.Type().id == TypeId::NUMERIC &&
+          res.scalar_value.Type() != expected_scalar_type) {
+        auto cast_res = res.scalar_value.CastTo(expected_scalar_type);
+        if (!cast_res.ok()) {
+          return cast_res.status();
+        }
+        res.scalar_value = std::move(cast_res).value();
+      }
+      return res;
+    }
+
+    case SubqueryKind::IN_SUBQUERY: {
+      res.is_empty = rows.empty();
+      std::string key;
+      for (const auto& row : rows) {
+        if (row.size() != 1) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ExpressionExecutor: IN subquery returned wrong column count");
+        }
+        if (row[0].IsNull()) {
+          res.has_null = true;
+        } else {
+          key.clear();
+          KeyCodec::EncodeValueAsc(row[0], &key);
+          res.encoded_keys.insert(key);
+        }
+      }
+      return res;
+    }
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "ExpressionExecutor: unknown SubqueryKind");
+}
+
+// Evaluates SQL 3-valued `test_val IN rhs`:
+//   - empty RHS             -> FALSE (even when `test_val` is NULL)
+//   - non-empty & test NULL -> NULL
+//   - canonical key match   -> TRUE
+//   - otherwise             -> `rhs.has_null ? NULL : FALSE`
+void WriteInResultAtRow(const CachedSubqueryResult& rhs, const Vector& test_vec,
+                        size_t test_row, Vector* out, size_t out_row,
+                        std::string* scratch_key) {
+  if (rhs.is_empty) {
+    out->SetBool(out_row, false);
+    return;
+  }
+  if (test_vec.IsNull(test_row)) {
+    out->SetNull(out_row);
+    return;
+  }
+
+  scratch_key->clear();
+  KeyCodec::EncodeValueAsc(test_vec.GetValue(test_row), scratch_key);
+  if (rhs.encoded_keys.contains(*scratch_key)) {
+    out->SetBool(out_row, true);
+    return;
+  }
+
+  if (rhs.has_null) {
+    out->SetNull(out_row);
+  } else {
+    out->SetBool(out_row, false);
+  }
+}
+
+Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
+                    Vector* out, const ExecContext* ctx) {
+  const size_t count = chunk.size();
+  if (count == 0) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  auto plan_res = GetOrCompileSubqueryPlan(sub, ctx);
+  if (!plan_res.ok()) {
+    return plan_res.status();
+  }
+  const std::shared_ptr<const PhysicalPlanNode>& sub_plan = plan_res.value();
+
+  Vector test_vec(
+      sub.test_expr ? sub.test_expr->return_type : LogicalType{TypeId::BOOLEAN},
+      count);
+  if (sub.sub_kind == SubqueryKind::IN_SUBQUERY) {
+    if (sub.test_expr == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "BoundSubqueryExpr(IN_SUBQUERY) missing test_expr");
+    }
+    if (Status st = ExpressionExecutor::Evaluate(*sub.test_expr, chunk,
+                                                 &test_vec, ctx);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  // Fast path: globally uncorrelated subqueries execute at most once per
+  // query and cache their reduced outcome in `ctx->subquery_cache` (keyed by
+  // `subquery_id`, gated strictly on `!sub.is_correlated` so subqueries that
+  // skip an immediate parent to reference a grandparent are never mis-cached).
+  if (!sub.is_correlated) {
+    CachedSubqueryResult computed;
+    const CachedSubqueryResult* rhs = nullptr;
+
+    if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
+      auto it =
+          ctx->subquery_cache->uncorrelated_results.find(sub.subquery_id);
+      if (it != ctx->subquery_cache->uncorrelated_results.end()) {
+        rhs = &it->second;
+      }
+    }
+
+    if (rhs == nullptr) {
+      ExecContext uncorr_ctx;
+      uncorr_ctx.params = ctx->params;
+      uncorr_ctx.txn = ctx->txn;
+      uncorr_ctx.catalog = ctx->catalog;
+      // Preserve `subquery_cache` across nested uncorrelated subqueries, while
+      // clearing `outer_rows` since `!sub.is_correlated` binds zero outer refs.
+      uncorr_ctx.subquery_cache = ctx->subquery_cache;
+
+      auto rows_res = RunSubqueryPlan(*sub_plan, &uncorr_ctx);
+      if (!rows_res.ok()) {
+        return rows_res.status();
+      }
+      auto mat_res = MaterializeSubqueryResult(sub.sub_kind, sub.return_type,
+                                               rows_res.value());
+      if (!mat_res.ok()) {
+        return mat_res.status();
+      }
+      computed = std::move(mat_res).value();
+
+      if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
+        auto [ins_it, inserted] =
+            ctx->subquery_cache->uncorrelated_results.emplace(
+                sub.subquery_id, std::move(computed));
+        (void)inserted;
+        rhs = &ins_it->second;
+      } else {
+        rhs = &computed;
+      }
+    }
+
+    if (sub.sub_kind == SubqueryKind::EXISTS) {
+      out->SetConstant(Value::MakeBool(rhs->exists));
+      return Status::Ok();
+    }
+    if (sub.sub_kind == SubqueryKind::SCALAR) {
+      SetConstantPreservingType(out, rhs->scalar_value);
+      return Status::Ok();
+    }
+
+    if (rhs->is_empty) {
+      out->SetConstant(Value::MakeBool(false));
+      return Status::Ok();
+    }
+
+    std::string scratch_key;
+    if (test_vec.vector_type() == VectorType::CONSTANT) {
+      Vector tmp(LogicalType{TypeId::BOOLEAN}, 1);
+      WriteInResultAtRow(*rhs, test_vec, 0, &tmp, 0, &scratch_key);
+      out->SetConstant(tmp.GetValue(0));
+      return Status::Ok();
+    }
+
+    out->Reset(count);
+    for (size_t i = 0; i < count; ++i) {
+      WriteInResultAtRow(*rhs, test_vec, i, out, i, &scratch_key);
+    }
+    return Status::Ok();
+  }
+
+  // Correlated path: append the current chunk's row onto the outer-row scope
+  // stack and run the precompiled plan per outer row.
+  std::vector<std::vector<Value>> outer_stack;
+  if (ctx->outer_rows != nullptr) {
+    outer_stack.reserve(ctx->outer_rows->size() + 1);
+    outer_stack.insert(outer_stack.end(), ctx->outer_rows->begin(),
+                       ctx->outer_rows->end());
+  }
+  outer_stack.emplace_back();
+
+  const std::vector<LogicalType> chunk_types = chunk.types();
+
+  ExecContext row_ctx;
+  row_ctx.params = ctx->params;
+  row_ctx.txn = ctx->txn;
+  row_ctx.catalog = ctx->catalog;
+  row_ctx.outer_rows = &outer_stack;
+  row_ctx.subquery_cache = ctx->subquery_cache;
+
+  out->Reset(count);
+  std::string scratch_key;
+
+  for (size_t r = 0; r < count; ++r) {
+    outer_stack.back() = ExtractChunkRow(chunk, r, chunk_types);
+
+    auto rows_res = RunSubqueryPlan(*sub_plan, &row_ctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
+    }
+    auto mat_res = MaterializeSubqueryResult(sub.sub_kind, sub.return_type,
+                                             rows_res.value());
+    if (!mat_res.ok()) {
+      return mat_res.status();
+    }
+
+    const CachedSubqueryResult& row_res = mat_res.value();
+    switch (sub.sub_kind) {
+      case SubqueryKind::EXISTS:
+        out->SetBool(r, row_res.exists);
+        break;
+      case SubqueryKind::SCALAR:
+        out->SetValue(r, row_res.scalar_value);
+        break;
+      case SubqueryKind::IN_SUBQUERY:
+        WriteInResultAtRow(row_res, test_vec, r, out, r, &scratch_key);
+        break;
+    }
+  }
+
+  return Status::Ok();
+}
+
 }  // namespace
 
 Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
@@ -1867,6 +2201,58 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
       return Status::Ok();
     }
 
+    case BoundExprKind::OUTER_COLUMN_REF: {
+      const auto& outer = static_cast<const BoundOuterColRefExpr&>(expr);
+      if (ctx == nullptr || ctx->outer_rows == nullptr ||
+          outer.outer_depth == 0 ||
+          outer.outer_depth > ctx->outer_rows->size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: missing/out-of-range outer_rows for outer "
+            "column '" +
+                outer.col_name + "'");
+      }
+
+      const std::vector<Value>& frame =
+          (*ctx->outer_rows)[ctx->outer_rows->size() - outer.outer_depth];
+      if (outer.outer_col_idx >= frame.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: BoundOuterColRefExpr outer_col_idx out of "
+            "bounds for '" +
+                outer.col_name + "'");
+      }
+
+      const Value& val = frame[outer.outer_col_idx];
+      if (!val.IsNull() && val.Type() != expr.return_type) {
+        if (val.Type().id == TypeId::NUMERIC &&
+            expr.return_type.id == TypeId::NUMERIC) {
+          auto rescaled = val.CastTo(expr.return_type);
+          if (!rescaled.ok()) {
+            return rescaled.status();
+          }
+          if (chunk.size() == 0) {
+            out->Reset(0);
+            return Status::Ok();
+          }
+          out->SetConstant(rescaled.value());
+          return Status::Ok();
+        }
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: BoundOuterColRefExpr type mismatch for '" +
+                outer.col_name + "'");
+      }
+
+      if (chunk.size() == 0) {
+        out->Reset(0);
+        return Status::Ok();
+      }
+
+      SetConstantPreservingType(out, val);
+      return Status::Ok();
+    }
+
     case BoundExprKind::UNARY:
       return EvalUnary(static_cast<const BoundUnaryExpr&>(expr), chunk, out,
                        ctx);
@@ -1904,6 +2290,10 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
           SqlState::FEATURE_NOT_SUPPORTED,
           "feature not supported: aggregate expression evaluation requires "
           "HashAgg operator");
+
+    case BoundExprKind::SUBQUERY:
+      return EvalSubquery(static_cast<const BoundSubqueryExpr&>(expr), chunk,
+                          out, ctx);
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

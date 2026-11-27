@@ -18,7 +18,37 @@
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
+
+SubqueryExecCache::SubqueryExecCache() = default;
+SubqueryExecCache::~SubqueryExecCache() = default;
+
 namespace {
+
+// Materializes a shared effective `ExecContext` carrying `txn`, `catalog`,
+// inherited `params` / `outer_rows`, and a statement-scoped `SubqueryExecCache`.
+// Reuses the caller's `subquery_cache` when already present so nested
+// correlated subqueries share one compiled-plan and uncorrelated-result cache.
+std::shared_ptr<ExecContext> MakeEffectiveExecContext(
+    Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx) {
+  auto effective = std::make_shared<ExecContext>();
+  if (caller_ctx != nullptr) {
+    effective->params = caller_ctx->params;
+    effective->outer_rows = caller_ctx->outer_rows;
+    effective->subquery_cache = caller_ctx->subquery_cache;
+  }
+
+  effective->txn =
+      (txn != nullptr) ? txn : (caller_ctx != nullptr ? caller_ctx->txn : nullptr);
+  effective->catalog =
+      (catalog != nullptr)
+          ? catalog
+          : (caller_ctx != nullptr ? caller_ctx->catalog : nullptr);
+
+  if (effective->subquery_cache == nullptr) {
+    effective->subquery_cache = std::make_shared<SubqueryExecCache>();
+  }
+  return effective;
+}
 
 std::vector<LogicalType> ExtractSchemaTypes(
     std::span<const ColumnSchema> schema) {
@@ -1139,10 +1169,12 @@ Status Pipeline::Execute() {
 PipelineExecutor::PipelineExecutor(
     std::vector<std::unique_ptr<Pipeline>> pipelines,
     std::unique_ptr<detail::PipelineTelemetryTable> telemetry,
-    PhysicalPlanKind root_kind, const PhysicalPlanNode* root_plan_node,
-    QueryResultSink* result_sink, PhysicalInsert* insert_sink,
-    PhysicalUpdate* update_sink, PhysicalDelete* delete_sink)
-    : pipelines_(std::move(pipelines)),
+    std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
+    const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
+    PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
+    PhysicalDelete* delete_sink)
+    : exec_ctx_(std::move(exec_ctx)),
+      pipelines_(std::move(pipelines)),
       telemetry_(std::move(telemetry)),
       root_kind_(root_kind),
       root_plan_node_(root_plan_node),
@@ -1223,20 +1255,29 @@ const std::vector<OperatorTelemetry>& PipelineExecutor::telemetry()
 Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
     const ExecContext* exec_ctx) {
+  std::shared_ptr<ExecContext> effective_ctx =
+      MakeEffectiveExecContext(txn, catalog, exec_ctx);
+
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/false,
-                                      exec_ctx, /*telemetry=*/nullptr,
+                                      effective_ctx.get(), /*telemetry=*/nullptr,
                                       /*pipelines=*/nullptr, &root);
       !st.ok()) {
     return st;
   }
-  return std::make_unique<Pipeline>(
+
+  auto pipeline = std::make_unique<Pipeline>(
       std::move(root.source), std::move(root.ops), std::move(root.sink));
+  pipeline->SetOwnedExecContext(std::move(effective_ctx));
+  return pipeline;
 }
 
 Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
     bool collect_telemetry, const ExecContext* exec_ctx) {
+  std::shared_ptr<ExecContext> effective_ctx =
+      MakeEffectiveExecContext(txn, catalog, exec_ctx);
+
   std::unique_ptr<detail::PipelineTelemetryTable> telemetry;
   if (collect_telemetry) {
     telemetry = std::make_unique<detail::PipelineTelemetryTable>();
@@ -1246,8 +1287,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   std::vector<std::unique_ptr<Pipeline>> pipelines;
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/true,
-                                      exec_ctx, telemetry.get(), &pipelines,
-                                      &root);
+                                      effective_ctx.get(), telemetry.get(),
+                                      &pipelines, &root);
       !st.ok()) {
     return st;
   }
@@ -1258,8 +1299,9 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       telemetry.get()));
 
   return std::make_unique<PipelineExecutor>(
-      std::move(pipelines), std::move(telemetry), plan.kind, &plan,
-      root.result_sink, root.insert_sink, root.update_sink, root.delete_sink);
+      std::move(pipelines), std::move(telemetry), std::move(effective_ctx),
+      plan.kind, &plan, root.result_sink, root.insert_sink, root.update_sink,
+      root.delete_sink);
 }
 
 }  // namespace rocksql

@@ -1,33 +1,93 @@
 #pragma once
 
 // =============================================================================
-// execution/exec_context.hpp — Per-Execution Runtime Context
+// execution/exec_context.hpp — Per-Execution Runtime Context & Subquery Cache
 // =============================================================================
 //
-// Carries execution-scoped runtime state (positional query parameters `$1..$n`
-// in Task 1, extended in Task 4 with correlated outer-row bindings and
-// `SubqueryExecutor*`) down through `PipelineBuilder`, physical operators, and
-// `ExpressionExecutor`.
+// Carries execution-scoped runtime state down through `PipelineBuilder`,
+// physical operators, and `ExpressionExecutor`:
+//   - Positional query parameters `$1..$n` (`params`)
+//   - Active statement `Transaction*` and `Catalog*` snapshot for subqueries
+//   - Correlated enclosing-query row stack (`outer_rows`)
+//   - Shared per-statement compiled plan and uncorrelated subquery cache
+//     (`subquery_cache`)
 //
-// Kept as a lightweight non-owning struct so unparameterized statements can
-// pass `nullptr` with zero allocation overhead.
+// `ExecContext` intentionally remains an aggregate with `params` first so
+// parameterized unit tests and simple callers can brace-initialize `{&params}`
+// or pass `nullptr` with zero allocation overhead.
 // =============================================================================
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/value.hpp"
 
 namespace rocksql {
 
-// Per-execution runtime state threaded into `PipelineBuilder::BuildExecutor`
-// and `ExpressionExecutor::{Evaluate, Select}`.
+class Catalog;
+struct PhysicalPlanNode;
+class Transaction;
+
+// Materialized outcome of a globally uncorrelated expression subquery cached
+// once per query execution in `SubqueryExecCache::uncorrelated_results`.
+struct CachedSubqueryResult {
+  bool exists = false;
+  Value scalar_value = Value::Null();
+  bool is_empty = true;
+  bool has_null = false;
+  std::unordered_set<std::string> encoded_keys;
+};
+
+// Statement-scoped cache shared across root operators and nested subqueries:
+//   - `compiled_plans`: caches lowered immutable physical plan trees keyed by
+//     `BoundSubqueryExpr::subquery_id` so correlated outer loops never repeat
+//     logical planning, optimization, or physical lowering per row.
+//   - `uncorrelated_results`: caches materialized outcomes of globally
+//     uncorrelated subqueries (`!sub.is_correlated`) once per statement.
 //
-// Lifetime: the caller must keep `*params` alive for the entire duration of
-// `Pipeline::Execute()` / `PipelineExecutor::Execute()`.
+// Defined out-of-line in `pipeline.cpp` where `PhysicalPlanNode` is complete
+// so callers including `exec_context.hpp` do not drag in planner headers.
+struct SubqueryExecCache {
+  SubqueryExecCache();
+  ~SubqueryExecCache();
+
+  SubqueryExecCache(const SubqueryExecCache&) = delete;
+  SubqueryExecCache& operator=(const SubqueryExecCache&) = delete;
+
+  std::unordered_map<uint64_t, std::shared_ptr<const PhysicalPlanNode>>
+      compiled_plans;
+  std::unordered_map<uint64_t, CachedSubqueryResult> uncorrelated_results;
+};
+
+// Per-execution runtime state threaded into `PipelineBuilder`, physical
+// operators, and `ExpressionExecutor::{Evaluate, Select}`.
+//
+// Lifetime: `PipelineExecutor` / `Pipeline` retains a shared effective copy of
+// `ExecContext` for the duration of execution so raw pointers to it held by
+// operators remain valid across the entire statement. Callers must still keep
+// `*params` (and `*outer_rows` if supplied directly) alive during `Execute()`.
 struct ExecContext {
   // 0-indexed array of bound parameter values (`(*params)[i]` corresponds to
   // 1-based positional SQL parameter `$(i + 1)`).
   const std::vector<Value>* params = nullptr;
+
+  // Active transaction and catalog snapshot used when executing subqueries.
+  Transaction* txn = nullptr;
+  Catalog* catalog = nullptr;
+
+  // Correlated outer-row scope stack ordered from outermost ancestor at
+  // index `0` to the immediate enclosing row at `outer_rows->back()`.
+  // 1-based `BoundOuterColRefExpr::outer_depth` indexes from the back via
+  // `(*outer_rows)[outer_rows->size() - outer_depth]`.
+  const std::vector<std::vector<Value>>* outer_rows = nullptr;
+
+  // Shared per-statement cache for compiled subquery plans and uncorrelated
+  // results; lazily populated by `PipelineBuilder`.
+  std::shared_ptr<SubqueryExecCache> subquery_cache;
 };
 
 }  // namespace rocksql

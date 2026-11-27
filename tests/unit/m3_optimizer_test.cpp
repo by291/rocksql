@@ -45,9 +45,13 @@ bool ContainsAggregateExpr(const BoundExpr* expr) {
     case BoundExprKind::CONSTANT:
     case BoundExprKind::PARAM:
     case BoundExprKind::COLUMN_REF:
+    case BoundExprKind::OUTER_COLUMN_REF:
       return false;
     case BoundExprKind::AGGREGATE:
       return true;
+    case BoundExprKind::SUBQUERY:
+      return ContainsAggregateExpr(
+          static_cast<const BoundSubqueryExpr&>(*expr).test_expr.get());
     case BoundExprKind::UNARY:
       return ContainsAggregateExpr(
           static_cast<const BoundUnaryExpr&>(*expr).arg.get());

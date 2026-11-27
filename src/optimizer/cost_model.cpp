@@ -567,6 +567,8 @@ double CostModel::EstimateSelectivity(
           static_cast<const BoundBinaryExpr&>(*predicate), col_sources);
 
     case BoundExprKind::PARAM:
+    case BoundExprKind::OUTER_COLUMN_REF:
+    case BoundExprKind::SUBQUERY:
     case BoundExprKind::CAST:
     case BoundExprKind::CASE:
     case BoundExprKind::COALESCE:

@@ -5,11 +5,13 @@
 #include "binder/binder.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,6 +21,79 @@
 
 namespace rocksql {
 namespace {
+
+uint64_t NextBoundSubqueryId() noexcept {
+  static std::atomic<uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src);
+
+std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
+  switch (ref.kind) {
+    case BoundTableRefKind::BASE_TABLE: {
+      const auto& b = static_cast<const BoundBaseTableRef&>(ref);
+      return std::make_unique<BoundBaseTableRef>(b.table, b.alias,
+                                                 b.col_offset);
+    }
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& s = static_cast<const BoundSubqueryTableRef&>(ref);
+      return std::make_unique<BoundSubqueryTableRef>(
+          s.subquery ? CloneBoundSelect(*s.subquery) : nullptr, s.alias,
+          s.col_names, s.col_offset);
+    }
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(ref);
+      return std::make_unique<BoundJoinRef>(
+          j.join_type, j.left ? CloneBoundTableRef(*j.left) : nullptr,
+          j.right ? CloneBoundTableRef(*j.right) : nullptr,
+          j.condition ? j.condition->Clone() : nullptr);
+    }
+  }
+  return nullptr;
+}
+
+std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
+  auto copy = std::make_unique<BoundSelect>();
+  copy->table = src.table;
+  copy->from_ref = src.from_ref ? CloneBoundTableRef(*src.from_ref) : nullptr;
+
+  copy->select_list.reserve(src.select_list.size());
+  for (const BoundSelectItem& item : src.select_list) {
+    copy->select_list.push_back(BoundSelectItem{
+        item.name,
+        item.expr ? item.expr->Clone() : nullptr,
+    });
+  }
+
+  copy->where_expr = src.where_expr ? src.where_expr->Clone() : nullptr;
+  copy->is_distinct = src.is_distinct;
+
+  copy->group_by.reserve(src.group_by.size());
+  for (const auto& gb : src.group_by) {
+    copy->group_by.push_back(gb ? gb->Clone() : nullptr);
+  }
+
+  copy->aggregates.reserve(src.aggregates.size());
+  for (const auto& agg : src.aggregates) {
+    copy->aggregates.push_back(agg ? agg->CloneAgg() : nullptr);
+  }
+
+  copy->having_expr = src.having_expr ? src.having_expr->Clone() : nullptr;
+
+  copy->order_by.reserve(src.order_by.size());
+  for (const BoundOrderByItem& ob : src.order_by) {
+    copy->order_by.push_back(BoundOrderByItem{
+        ob.expr ? ob.expr->Clone() : nullptr,
+        ob.is_desc,
+        ob.nulls_first,
+    });
+  }
+
+  copy->limit = src.limit;
+  copy->offset = src.offset;
+  return copy;
+}
 
 // Tracks positional query parameter ($1..$n) types across binding passes.
 //   - `param_types[i]` stores the current type for parameter `$(i + 1)` (with
@@ -138,6 +213,8 @@ struct OutputColumnBinding {
   std::shared_ptr<const BoundExpr> expr;
 };
 
+struct CteScope;
+
 // Active binding scope holding 0, 1, or N joined relation bindings plus
 // aggregation rules for the current SQL clause:
 //   - `allow_aggregates`: true only in `SELECT` target list, `HAVING`, and
@@ -146,6 +223,9 @@ struct OutputColumnBinding {
 //   - `inside_aggregate`: prevents nested aggregates like `SUM(COUNT(*))` (`42803`).
 //   - `collected_aggs`: optional sink deduplicating every `BoundAggExpr` seen
 //     across `SELECT`, `HAVING`, and `ORDER BY` into `BoundSelect::aggregates`.
+//   - `parent`: optional enclosing `BindContext` for correlated subqueries.
+//   - `cte_scope` / `catalog`: lexical CTE and catalog context inherited by
+//     expression subqueries (`EXISTS`, `IN`, scalar).
 struct BindContext {
   std::vector<TableBinding> tables;
   std::vector<OutputColumnBinding> columns;
@@ -154,6 +234,9 @@ struct BindContext {
   bool inside_aggregate = false;
   std::vector<std::unique_ptr<BoundAggExpr>>* collected_aggs = nullptr;
   ParamBindState* params = nullptr;
+  const BindContext* parent = nullptr;
+  const CteScope* cte_scope = nullptr;
+  const Catalog* catalog = nullptr;
 };
 
 std::string_view EffectiveBindingName(const TableBinding& b) noexcept {
@@ -261,63 +344,135 @@ Result<const TableBinding*> ResolveTableBinding(std::string_view schema_qual,
   return match;
 }
 
+// Rewrites an unqualified outer `OutputColumnBinding::expr` (a direct
+// `BoundColumnRefExpr`, or a `CAST`/`COALESCE` produced by `JOIN ... USING`)
+// into `BoundOuterColRefExpr` at correlation depth `outer_depth`.
+std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
+                                                 uint32_t outer_depth) {
+  switch (expr.kind) {
+    case BoundExprKind::COLUMN_REF: {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(expr);
+      return std::make_unique<BoundOuterColRefExpr>(
+          outer_depth, ref.col_idx, ref.return_type, ref.col_name);
+    }
+
+    case BoundExprKind::CAST: {
+      const auto& c = static_cast<const BoundCastExpr&>(expr);
+      return std::make_unique<BoundCastExpr>(
+          c.arg ? LiftExprForOuterDepth(*c.arg, outer_depth) : nullptr,
+          c.return_type);
+    }
+
+    case BoundExprKind::COALESCE: {
+      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
+      std::vector<std::unique_ptr<BoundExpr>> args;
+      args.reserve(co.args.size());
+      for (const auto& a : co.args) {
+        args.push_back(a ? LiftExprForOuterDepth(*a, outer_depth) : nullptr);
+      }
+      return std::make_unique<BoundCoalesceExpr>(co.return_type,
+                                                 std::move(args));
+    }
+
+    default:
+      return expr.Clone();
+  }
+}
+
 // Resolves a qualified (`t.col` / `s.t.col`) or unqualified (`col`) column
-// reference across all `TableBinding`s in `ctx`, excluding hidden `_rowid`.
+// reference across `ctx`, walking `ctx.parent` outward when not found in the
+// local scope (emitting `BoundOuterColRefExpr` for outer correlations).
 // Returns `42P01` on unknown qualifier, `42702` on ambiguous column
 // references, and `42703` on missing or hidden `_rowid`.
 Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
     const ast::ColumnRefExpr& col_ref, const BindContext& ctx) {
   if (!col_ref.schema_name.empty() || !col_ref.table_name.empty()) {
-    auto b_res =
-        ResolveTableBinding(col_ref.schema_name, col_ref.table_name, ctx);
-    if (!b_res.ok()) {
-      return b_res.status();
+    std::optional<Status> innermost_table_err;
+    const BindContext* cur = &ctx;
+    uint32_t depth = 0;
+
+    while (cur != nullptr) {
+      auto b_res =
+          ResolveTableBinding(col_ref.schema_name, col_ref.table_name, *cur);
+      if (!b_res.ok()) {
+        if (!innermost_table_err.has_value()) {
+          innermost_table_err = b_res.status();
+        }
+        // Only walk outward when no matching table existed in this scope;
+        // duplicate/ambiguous table references fail immediately.
+        if (b_res.status().sql_state() == SqlState::UNDEFINED_TABLE &&
+            cur->parent != nullptr) {
+          cur = cur->parent;
+          ++depth;
+          continue;
+        }
+        return *innermost_table_err;
+      }
+
+      // Matching table found in `cur`: column errors here MUST NOT fall back
+      // to shadowed outer tables of the same alias.
+      const TableBinding& b = *b_res.value();
+      std::optional<uint32_t> matched_idx;
+      for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
+        if (b.columns[i].name != col_ref.column_name) {
+          continue;
+        }
+        if (matched_idx.has_value()) {
+          return Status::Error(
+              SqlState::AMBIGUOUS_COLUMN,
+              "column reference \"" + col_ref.column_name + "\" is ambiguous");
+        }
+        matched_idx = i;
+      }
+      if (!matched_idx.has_value()) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column " + col_ref.table_name + "." + col_ref.column_name +
+                " does not exist");
+      }
+
+      const BoundRelationColumn& col = b.columns[*matched_idx];
+      if (depth == 0) {
+        return std::make_unique<BoundColumnRefExpr>(b.col_offset + *matched_idx,
+                                                    col.type, col.name);
+      }
+      return std::make_unique<BoundOuterColRefExpr>(
+          depth, b.col_offset + *matched_idx, col.type, col.name);
     }
-    const TableBinding& b = *b_res.value();
-    std::optional<uint32_t> matched_idx;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
-      if (b.columns[i].name != col_ref.column_name) {
+
+    return *innermost_table_err;
+  }
+
+  const BindContext* cur = &ctx;
+  uint32_t depth = 0;
+  while (cur != nullptr) {
+    const OutputColumnBinding* matched_col = nullptr;
+    for (const OutputColumnBinding& col : cur->columns) {
+      if (col.name != col_ref.column_name) {
         continue;
       }
-      if (matched_idx.has_value()) {
+      if (matched_col != nullptr) {
         return Status::Error(
             SqlState::AMBIGUOUS_COLUMN,
             "column reference \"" + col_ref.column_name + "\" is ambiguous");
       }
-      matched_idx = i;
+      matched_col = &col;
     }
-    if (!matched_idx.has_value()) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "column " + col_ref.table_name + "." + col_ref.column_name +
-              " does not exist");
-    }
-    const BoundRelationColumn& col = b.columns[*matched_idx];
-    return std::make_unique<BoundColumnRefExpr>(b.col_offset + *matched_idx,
-                                                col.type, col.name);
-  }
 
-  const OutputColumnBinding* matched_col = nullptr;
-
-  for (const OutputColumnBinding& col : ctx.columns) {
-    if (col.name != col_ref.column_name) {
-      continue;
-    }
     if (matched_col != nullptr) {
-      return Status::Error(
-          SqlState::AMBIGUOUS_COLUMN,
-          "column reference \"" + col_ref.column_name + "\" is ambiguous");
+      if (depth == 0) {
+        return matched_col->expr->Clone();
+      }
+      return LiftExprForOuterDepth(*matched_col->expr, depth);
     }
-    matched_col = &col;
+
+    cur = cur->parent;
+    ++depth;
   }
 
-  if (matched_col == nullptr) {
-    return Status::Error(
-        SqlState::UNDEFINED_COLUMN,
-        "column \"" + col_ref.column_name + "\" does not exist");
-  }
-
-  return matched_col->expr->Clone();
+  return Status::Error(
+      SqlState::UNDEFINED_COLUMN,
+      "column \"" + col_ref.column_name + "\" does not exist");
 }
 
 // Checks whether an explicit `CAST(src AS dst)` / `src::dst` conversion is
@@ -682,7 +837,98 @@ std::string InferOutputColumnName(const ast::TargetEntry& target) {
   if (cur != nullptr && cur->kind == ast::ExprKind::FUNC_CALL) {
     return static_cast<const ast::FuncCallExpr*>(cur)->func_name;
   }
+  if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
+    return (static_cast<const ast::SubqueryExpr*>(cur)->sub_kind ==
+            ast::SubqueryKind::EXISTS)
+               ? "exists"
+               : "?column?";
+  }
   return "?column?";
+}
+
+bool NullableBoundExprEquals(const BoundExpr* a, const BoundExpr* b) noexcept;
+bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept;
+
+bool BoundTableRefEquals(const BoundTableRef* a,
+                         const BoundTableRef* b) noexcept {
+  if (a == nullptr || b == nullptr) {
+    return a == b;
+  }
+  if (a->kind != b->kind) {
+    return false;
+  }
+  switch (a->kind) {
+    case BoundTableRefKind::BASE_TABLE: {
+      const auto& ba = static_cast<const BoundBaseTableRef&>(*a);
+      const auto& bb = static_cast<const BoundBaseTableRef&>(*b);
+      return ba.table == bb.table && ba.alias == bb.alias &&
+             ba.col_offset == bb.col_offset;
+    }
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& sa = static_cast<const BoundSubqueryTableRef&>(*a);
+      const auto& sb = static_cast<const BoundSubqueryTableRef&>(*b);
+      if (sa.alias != sb.alias || sa.col_offset != sb.col_offset ||
+          sa.col_names != sb.col_names) {
+        return false;
+      }
+      if (sa.subquery == nullptr || sb.subquery == nullptr) {
+        return sa.subquery == sb.subquery;
+      }
+      return BoundSelectEquals(*sa.subquery, *sb.subquery);
+    }
+    case BoundTableRefKind::JOIN: {
+      const auto& ja = static_cast<const BoundJoinRef&>(*a);
+      const auto& jb = static_cast<const BoundJoinRef&>(*b);
+      return ja.join_type == jb.join_type &&
+             BoundTableRefEquals(ja.left.get(), jb.left.get()) &&
+             BoundTableRefEquals(ja.right.get(), jb.right.get()) &&
+             NullableBoundExprEquals(ja.condition.get(), jb.condition.get());
+    }
+  }
+  return false;
+}
+
+bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
+  if (a.table != b.table || a.is_distinct != b.is_distinct ||
+      a.limit != b.limit || a.offset != b.offset ||
+      a.select_list.size() != b.select_list.size() ||
+      a.group_by.size() != b.group_by.size() ||
+      a.aggregates.size() != b.aggregates.size() ||
+      a.order_by.size() != b.order_by.size()) {
+    return false;
+  }
+  if (!BoundTableRefEquals(a.from_ref.get(), b.from_ref.get()) ||
+      !NullableBoundExprEquals(a.where_expr.get(), b.where_expr.get()) ||
+      !NullableBoundExprEquals(a.having_expr.get(), b.having_expr.get())) {
+    return false;
+  }
+  for (size_t i = 0; i < a.select_list.size(); ++i) {
+    if (a.select_list[i].name != b.select_list[i].name ||
+        !NullableBoundExprEquals(a.select_list[i].expr.get(),
+                                 b.select_list[i].expr.get())) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.group_by.size(); ++i) {
+    if (!NullableBoundExprEquals(a.group_by[i].get(), b.group_by[i].get())) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.aggregates.size(); ++i) {
+    if (!NullableBoundExprEquals(a.aggregates[i].get(),
+                                 b.aggregates[i].get())) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.order_by.size(); ++i) {
+    if (a.order_by[i].is_desc != b.order_by[i].is_desc ||
+        a.order_by[i].nulls_first != b.order_by[i].nulls_first ||
+        !NullableBoundExprEquals(a.order_by[i].expr.get(),
+                                 b.order_by[i].expr.get())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Structural equality over two bound expression trees.
@@ -722,6 +968,13 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
     case BoundExprKind::COLUMN_REF:
       return static_cast<const BoundColumnRefExpr&>(a).col_idx ==
              static_cast<const BoundColumnRefExpr&>(b).col_idx;
+
+    case BoundExprKind::OUTER_COLUMN_REF: {
+      const auto& oa = static_cast<const BoundOuterColRefExpr&>(a);
+      const auto& ob = static_cast<const BoundOuterColRefExpr&>(b);
+      return oa.outer_depth == ob.outer_depth &&
+             oa.outer_col_idx == ob.outer_col_idx;
+    }
 
     case BoundExprKind::PARAM:
       return static_cast<const BoundParamExpr&>(a).param_idx ==
@@ -820,6 +1073,19 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       return aa.func == ab.func &&
              NullableBoundExprEquals(aa.arg.get(), ab.arg.get());
     }
+
+    case BoundExprKind::SUBQUERY: {
+      const auto& sa = static_cast<const BoundSubqueryExpr&>(a);
+      const auto& sb = static_cast<const BoundSubqueryExpr&>(b);
+      if (sa.sub_kind != sb.sub_kind ||
+          !NullableBoundExprEquals(sa.test_expr.get(), sb.test_expr.get())) {
+        return false;
+      }
+      if (sa.subquery == nullptr || sb.subquery == nullptr) {
+        return sa.subquery == sb.subquery;
+      }
+      return BoundSelectEquals(*sa.subquery, *sb.subquery);
+    }
   }
 
   return false;
@@ -833,9 +1099,13 @@ bool ContainsAggregate(const BoundExpr* expr) noexcept {
     case BoundExprKind::CONSTANT:
     case BoundExprKind::PARAM:
     case BoundExprKind::COLUMN_REF:
+    case BoundExprKind::OUTER_COLUMN_REF:
       return false;
     case BoundExprKind::AGGREGATE:
       return true;
+    case BoundExprKind::SUBQUERY:
+      return ContainsAggregate(
+          static_cast<const BoundSubqueryExpr&>(*expr).test_expr.get());
     case BoundExprKind::UNARY:
       return ContainsAggregate(static_cast<const BoundUnaryExpr&>(*expr).arg.get());
     case BoundExprKind::BINARY: {
@@ -887,6 +1157,8 @@ bool ContainsColumnRef(const BoundExpr* expr) noexcept {
     case BoundExprKind::PARAM:
       return false;
     case BoundExprKind::COLUMN_REF:
+    case BoundExprKind::OUTER_COLUMN_REF:
+    case BoundExprKind::SUBQUERY:
       return true;
     case BoundExprKind::UNARY:
       return ContainsColumnRef(static_cast<const BoundUnaryExpr&>(*expr).arg.get());
@@ -941,7 +1213,11 @@ bool ContainsParam(const BoundExpr* expr) noexcept {
       return true;
     case BoundExprKind::CONSTANT:
     case BoundExprKind::COLUMN_REF:
+    case BoundExprKind::OUTER_COLUMN_REF:
       return false;
+    case BoundExprKind::SUBQUERY:
+      return ContainsParam(
+          static_cast<const BoundSubqueryExpr&>(*expr).test_expr.get());
     case BoundExprKind::UNARY:
       return ContainsParam(static_cast<const BoundUnaryExpr&>(*expr).arg.get());
     case BoundExprKind::BINARY: {
@@ -996,6 +1272,181 @@ void RecordUniqueAggregate(const BoundAggExpr& agg,
     }
   }
   out->push_back(agg.CloneAgg());
+}
+
+// Forward declarations for recursive subquery expression binding and outer
+// correlation collection.
+Result<std::unique_ptr<BoundSelect>> BindSelectNode(
+    const ast::SelectStmt& stmt, const Catalog& catalog,
+    ParamBindState* params, const CteScope* outer_cte_scope,
+    const BindContext* parent_ctx);
+
+void CollectOuterRefsFromSelect(const BoundSelect& sel, uint32_t target_depth,
+                                std::set<uint32_t>* out_cols,
+                                bool* out_any_outer_ref);
+
+void CollectOuterRefsFromExpr(const BoundExpr* expr, uint32_t target_depth,
+                              std::set<uint32_t>* out_cols,
+                              bool* out_any_outer_ref) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  switch (expr->kind) {
+    case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
+    case BoundExprKind::COLUMN_REF:
+      return;
+
+    case BoundExprKind::OUTER_COLUMN_REF: {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
+      if (oref.outer_depth == target_depth) {
+        out_cols->insert(oref.outer_col_idx);
+        *out_any_outer_ref = true;
+      } else if (oref.outer_depth > target_depth) {
+        *out_any_outer_ref = true;
+      }
+      return;
+    }
+
+    case BoundExprKind::UNARY:
+      CollectOuterRefsFromExpr(
+          static_cast<const BoundUnaryExpr&>(*expr).arg.get(), target_depth,
+          out_cols, out_any_outer_ref);
+      return;
+
+    case BoundExprKind::BINARY: {
+      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
+      CollectOuterRefsFromExpr(b.left.get(), target_depth, out_cols,
+                               out_any_outer_ref);
+      CollectOuterRefsFromExpr(b.right.get(), target_depth, out_cols,
+                               out_any_outer_ref);
+      return;
+    }
+
+    case BoundExprKind::BOOL:
+      for (const auto& a : static_cast<const BoundBoolExpr&>(*expr).args) {
+        CollectOuterRefsFromExpr(a.get(), target_depth, out_cols,
+                                 out_any_outer_ref);
+      }
+      return;
+
+    case BoundExprKind::NULL_TEST:
+      CollectOuterRefsFromExpr(
+          static_cast<const BoundNullTestExpr&>(*expr).arg.get(), target_depth,
+          out_cols, out_any_outer_ref);
+      return;
+
+    case BoundExprKind::CAST:
+      CollectOuterRefsFromExpr(
+          static_cast<const BoundCastExpr&>(*expr).arg.get(), target_depth,
+          out_cols, out_any_outer_ref);
+      return;
+
+    case BoundExprKind::CASE: {
+      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
+      for (const auto& w : cs.whens) {
+        CollectOuterRefsFromExpr(w.cond.get(), target_depth, out_cols,
+                                 out_any_outer_ref);
+        CollectOuterRefsFromExpr(w.result.get(), target_depth, out_cols,
+                                 out_any_outer_ref);
+      }
+      CollectOuterRefsFromExpr(cs.else_expr.get(), target_depth, out_cols,
+                               out_any_outer_ref);
+      return;
+    }
+
+    case BoundExprKind::COALESCE:
+      for (const auto& a :
+           static_cast<const BoundCoalesceExpr&>(*expr).args) {
+        CollectOuterRefsFromExpr(a.get(), target_depth, out_cols,
+                                 out_any_outer_ref);
+      }
+      return;
+
+    case BoundExprKind::SCALAR_FUNC:
+      for (const auto& a :
+           static_cast<const BoundScalarFuncExpr&>(*expr).args) {
+        CollectOuterRefsFromExpr(a.get(), target_depth, out_cols,
+                                 out_any_outer_ref);
+      }
+      return;
+
+    case BoundExprKind::AGGREGATE:
+      CollectOuterRefsFromExpr(
+          static_cast<const BoundAggExpr&>(*expr).arg.get(), target_depth,
+          out_cols, out_any_outer_ref);
+      return;
+
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+      CollectOuterRefsFromExpr(sub.test_expr.get(), target_depth, out_cols,
+                               out_any_outer_ref);
+      if (sub.subquery != nullptr) {
+        CollectOuterRefsFromSelect(*sub.subquery, target_depth + 1, out_cols,
+                                   out_any_outer_ref);
+      }
+      return;
+    }
+  }
+}
+
+void CollectOuterRefsFromTableRef(const BoundTableRef* ref,
+                                  uint32_t target_depth,
+                                  std::set<uint32_t>* out_cols,
+                                  bool* out_any_outer_ref) {
+  if (ref == nullptr) {
+    return;
+  }
+  switch (ref->kind) {
+    case BoundTableRefKind::BASE_TABLE:
+      return;
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
+      if (s.subquery != nullptr) {
+        CollectOuterRefsFromSelect(*s.subquery, target_depth, out_cols,
+                                   out_any_outer_ref);
+      }
+      return;
+    }
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(*ref);
+      CollectOuterRefsFromTableRef(j.left.get(), target_depth, out_cols,
+                                   out_any_outer_ref);
+      CollectOuterRefsFromTableRef(j.right.get(), target_depth, out_cols,
+                                   out_any_outer_ref);
+      CollectOuterRefsFromExpr(j.condition.get(), target_depth, out_cols,
+                               out_any_outer_ref);
+      return;
+    }
+  }
+}
+
+void CollectOuterRefsFromSelect(const BoundSelect& sel, uint32_t target_depth,
+                                std::set<uint32_t>* out_cols,
+                                bool* out_any_outer_ref) {
+  CollectOuterRefsFromTableRef(sel.from_ref.get(), target_depth, out_cols,
+                               out_any_outer_ref);
+  CollectOuterRefsFromExpr(sel.where_expr.get(), target_depth, out_cols,
+                           out_any_outer_ref);
+  for (const BoundSelectItem& item : sel.select_list) {
+    CollectOuterRefsFromExpr(item.expr.get(), target_depth, out_cols,
+                             out_any_outer_ref);
+  }
+  for (const auto& gb : sel.group_by) {
+    CollectOuterRefsFromExpr(gb.get(), target_depth, out_cols,
+                             out_any_outer_ref);
+  }
+  for (const auto& agg : sel.aggregates) {
+    CollectOuterRefsFromExpr(agg.get(), target_depth, out_cols,
+                             out_any_outer_ref);
+  }
+  CollectOuterRefsFromExpr(sel.having_expr.get(), target_depth, out_cols,
+                           out_any_outer_ref);
+  for (const BoundOrderByItem& ob : sel.order_by) {
+    CollectOuterRefsFromExpr(ob.expr.get(), target_depth, out_cols,
+                             out_any_outer_ref);
+  }
 }
 
 // Recursively binds an unbound AST expression in `ctx`.
@@ -1799,6 +2250,105 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(
           SqlState::UNDEFINED_FUNCTION,
           "function " + fc.func_name + "() does not exist");
     }
+
+    case ast::ExprKind::SUBQUERY: {
+      const auto& sub_ast = static_cast<const ast::SubqueryExpr&>(expr);
+      if (ctx.catalog == nullptr || sub_ast.subquery == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Binder: SubqueryExpr missing catalog or subquery");
+      }
+
+      auto sub_res = BindSelectNode(*sub_ast.subquery, *ctx.catalog, ctx.params,
+                                    ctx.cte_scope, &ctx);
+      if (!sub_res.ok()) {
+        return sub_res.status();
+      }
+      std::unique_ptr<BoundSelect> bound_sub = std::move(sub_res.value());
+
+      std::set<uint32_t> outer_cols_set;
+      bool is_correlated = false;
+      CollectOuterRefsFromSelect(*bound_sub, /*target_depth=*/1,
+                                 &outer_cols_set, &is_correlated);
+      std::vector<uint32_t> outer_cols(outer_cols_set.begin(),
+                                       outer_cols_set.end());
+
+      if (sub_ast.sub_kind == ast::SubqueryKind::EXISTS) {
+        return std::make_unique<BoundSubqueryExpr>(
+            SubqueryKind::EXISTS, LogicalType{TypeId::BOOLEAN}, nullptr,
+            std::move(bound_sub), std::move(outer_cols), is_correlated);
+      }
+
+      if (bound_sub->select_list.size() != 1) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "subquery must return only one column");
+      }
+
+      if (sub_ast.sub_kind == ast::SubqueryKind::SCALAR) {
+        const LogicalType ret_type = bound_sub->select_list[0].expr->return_type;
+        return std::make_unique<BoundSubqueryExpr>(
+            SubqueryKind::SCALAR, ret_type, nullptr, std::move(bound_sub),
+            std::move(outer_cols), is_correlated);
+      }
+
+      // SubqueryKind::IN_SUBQUERY: bind `test_expr` in `ctx`, propagate `$n`
+      // parameter types, coerce bare string literals, and unify both sides to
+      // `CommonSuperType` so runtime KeyCodec equality sees identical types.
+      if (sub_ast.test_expr == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Binder: IN subquery missing test_expr");
+      }
+
+      auto test_res = BindExpr(*sub_ast.test_expr, ctx);
+      if (!test_res.ok()) {
+        return test_res.status();
+      }
+      std::unique_ptr<BoundExpr> bound_test = std::move(test_res.value());
+      std::unique_ptr<BoundExpr>& inner_expr = bound_sub->select_list[0].expr;
+
+      const LogicalType test_t = bound_test->return_type;
+      const LogicalType inner_t = inner_expr->return_type;
+      if (test_t.id == TypeId::SQL_NULL && inner_t.id != TypeId::SQL_NULL) {
+        PropagateParamType(bound_test.get(), inner_t, ctx.params,
+                           /*allow_widen=*/true);
+      } else if (inner_t.id == TypeId::SQL_NULL &&
+                 test_t.id != TypeId::SQL_NULL) {
+        PropagateParamType(inner_expr.get(), test_t, ctx.params,
+                           /*allow_widen=*/true);
+      } else if (test_t.id != TypeId::SQL_NULL &&
+                 inner_t.id != TypeId::SQL_NULL) {
+        PropagateParamType(bound_test.get(), inner_t, ctx.params,
+                           /*allow_widen=*/true);
+        if (!IsStringLiteral(*sub_ast.test_expr)) {
+          PropagateParamType(inner_expr.get(), test_t, ctx.params,
+                             /*allow_widen=*/true);
+        }
+      }
+
+      if (inner_expr->return_type.id != TypeId::TEXT &&
+          inner_expr->return_type.id != TypeId::SQL_NULL &&
+          IsStringLiteral(*sub_ast.test_expr)) {
+        bound_test = EnsureCast(std::move(bound_test), inner_expr->return_type);
+      }
+
+      const LogicalType common =
+          CommonSuperType(bound_test->return_type, inner_expr->return_type);
+      if (common.id == TypeId::INVALID) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "operator does not exist: " + bound_test->return_type.Name() +
+                " = " + inner_expr->return_type.Name());
+      }
+
+      if (common.id != TypeId::SQL_NULL) {
+        bound_test = EnsureCast(std::move(bound_test), common);
+        inner_expr = EnsureCast(std::move(inner_expr), common);
+      }
+
+      return std::make_unique<BoundSubqueryExpr>(
+          SubqueryKind::IN_SUBQUERY, LogicalType{TypeId::BOOLEAN},
+          std::move(bound_test), std::move(bound_sub), std::move(outer_cols),
+          is_correlated);
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1986,6 +2536,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
   // VALUES rows have no FROM table in scope; any ColumnRef fails with 42703.
   BindContext empty_ctx{};
   empty_ctx.params = params;
+  empty_ctx.catalog = &catalog;
 
   for (const auto& ast_row : stmt.values_rows) {
     if (ast_row.size() != target_col_indices.size()) {
@@ -2071,10 +2622,6 @@ struct CteScope {
   std::unordered_map<std::string, CteBindingEntry> entries;
 };
 
-Result<std::unique_ptr<BoundSelect>> BindSelectNode(
-    const ast::SelectStmt& stmt, const Catalog& catalog,
-    ParamBindState* params, const CteScope* outer_cte_scope);
-
 // Resolves effective `(name, type)` output columns for a bound derived table or
 // CTE, applying optional `col_aliases` overrides and rejecting excess aliases
 // with SQLSTATE `42601`.
@@ -2115,8 +2662,8 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
     const ast::SelectStmt& query, const std::vector<std::string>& col_aliases,
     std::string alias, std::string_view err_label, bool is_cte,
     const Catalog& catalog, ParamBindState* params, const CteScope* scope,
-    BindContext* out_ctx) {
-  auto sub_res = BindSelectNode(query, catalog, params, scope);
+    const BindContext* parent_ctx, BindContext* out_ctx) {
+  auto sub_res = BindSelectNode(query, catalog, params, scope, parent_ctx);
   if (!sub_res.ok()) {
     return sub_res.status();
   }
@@ -2145,8 +2692,12 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
 // validating `ON` / `USING` join conditions inside the join's own subtree scope.
 Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
-    const CteScope* cte_scope, BindContext* out_ctx) {
+    const CteScope* cte_scope, const BindContext* parent_ctx,
+    BindContext* out_ctx) {
   out_ctx->params = params;
+  out_ctx->parent = parent_ctx;
+  out_ctx->cte_scope = cte_scope;
+  out_ctx->catalog = &catalog;
   if (node.kind == ast::TableExprKind::TABLE_REF) {
     const auto& tr = static_cast<const ast::TableRefExpr&>(node).ref;
 
@@ -2161,7 +2712,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
         auto sub_res = BindSubqueryRelation(
             *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
             entry.def->name, /*is_cte=*/true, catalog, params,
-            entry.visible_scope.get(), out_ctx);
+            entry.visible_scope.get(), parent_ctx, out_ctx);
         if (!sub_res.ok()) return sub_res.status();
         return std::move(sub_res.value());
       }
@@ -2199,7 +2750,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     auto sub_res = BindSubqueryRelation(*sub_ast.query, sub_ast.col_aliases,
                                         sub_ast.alias, sub_ast.alias,
                                         /*is_cte=*/false, catalog, params,
-                                        cte_scope, out_ctx);
+                                        cte_scope, parent_ctx, out_ctx);
     if (!sub_res.ok()) return sub_res.status();
     return std::move(sub_res.value());
   }
@@ -2215,8 +2766,11 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
   BindContext left_ctx;
   left_ctx.total_user_cols = out_ctx->total_user_cols;
   left_ctx.params = params;
-  auto left_res =
-      BindTableExpr(*join.left, catalog, params, cte_scope, &left_ctx);
+  left_ctx.parent = parent_ctx;
+  left_ctx.cte_scope = cte_scope;
+  left_ctx.catalog = &catalog;
+  auto left_res = BindTableExpr(*join.left, catalog, params, cte_scope,
+                                parent_ctx, &left_ctx);
   if (!left_res.ok()) {
     return left_res.status();
   }
@@ -2224,8 +2778,11 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
   BindContext right_ctx;
   right_ctx.total_user_cols = left_ctx.total_user_cols;
   right_ctx.params = params;
-  auto right_res =
-      BindTableExpr(*join.right, catalog, params, cte_scope, &right_ctx);
+  right_ctx.parent = parent_ctx;
+  right_ctx.cte_scope = cte_scope;
+  right_ctx.catalog = &catalog;
+  auto right_res = BindTableExpr(*join.right, catalog, params, cte_scope,
+                                 parent_ctx, &right_ctx);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -2237,6 +2794,9 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
   join_ctx.total_user_cols = out_ctx->total_user_cols;
   join_ctx.allow_aggregates = false;
   join_ctx.params = params;
+  join_ctx.parent = parent_ctx;
+  join_ctx.cte_scope = cte_scope;
+  join_ctx.catalog = &catalog;
   for (const TableBinding& b : left_ctx.tables) {
     Status st = AddTableBinding(&join_ctx, b);
     if (!st.ok()) return st;
@@ -2368,7 +2928,184 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
 
 // Validates that every non-aggregated sub-expression in `expr` appears
 // structurally in `group_by` (checked via `BoundExprEquals`) rather than
-// referencing an ungrouped `BoundColumnRefExpr`.
+// referencing an ungrouped `BoundColumnRefExpr`. For nested `BoundSubqueryExpr`,
+// validates `test_expr` normally and checks any `BoundOuterColRefExpr` whose
+// `outer_depth == target_depth` against `group_by`.
+Status ValidateGroupedExpr(const BoundExpr* expr,
+                           const std::vector<std::unique_ptr<BoundExpr>>& group_by);
+
+Status ValidateGroupedSubquerySelect(
+    const BoundSelect& sel, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by);
+
+Status ValidateGroupedSubqueryExprTree(
+    const BoundExpr* expr, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
+  if (expr == nullptr) {
+    return Status::Ok();
+  }
+  switch (expr->kind) {
+    case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
+    case BoundExprKind::COLUMN_REF:
+      return Status::Ok();
+
+    case BoundExprKind::OUTER_COLUMN_REF: {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
+      if (oref.outer_depth == target_depth) {
+        const BoundColumnRefExpr as_local(oref.outer_col_idx, oref.return_type,
+                                          oref.col_name);
+        return ValidateGroupedExpr(&as_local, group_by);
+      }
+      return Status::Ok();
+    }
+
+    case BoundExprKind::UNARY:
+      return ValidateGroupedSubqueryExprTree(
+          static_cast<const BoundUnaryExpr&>(*expr).arg.get(), target_depth,
+          group_by);
+
+    case BoundExprKind::BINARY: {
+      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
+      Status st = ValidateGroupedSubqueryExprTree(b.left.get(), target_depth,
+                                                  group_by);
+      if (!st.ok()) return st;
+      return ValidateGroupedSubqueryExprTree(b.right.get(), target_depth,
+                                             group_by);
+    }
+
+    case BoundExprKind::BOOL:
+      for (const auto& a : static_cast<const BoundBoolExpr&>(*expr).args) {
+        Status st =
+            ValidateGroupedSubqueryExprTree(a.get(), target_depth, group_by);
+        if (!st.ok()) return st;
+      }
+      return Status::Ok();
+
+    case BoundExprKind::NULL_TEST:
+      return ValidateGroupedSubqueryExprTree(
+          static_cast<const BoundNullTestExpr&>(*expr).arg.get(), target_depth,
+          group_by);
+
+    case BoundExprKind::CAST:
+      return ValidateGroupedSubqueryExprTree(
+          static_cast<const BoundCastExpr&>(*expr).arg.get(), target_depth,
+          group_by);
+
+    case BoundExprKind::CASE: {
+      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
+      for (const auto& w : cs.whens) {
+        Status st = ValidateGroupedSubqueryExprTree(w.cond.get(), target_depth,
+                                                    group_by);
+        if (!st.ok()) return st;
+        st = ValidateGroupedSubqueryExprTree(w.result.get(), target_depth,
+                                             group_by);
+        if (!st.ok()) return st;
+      }
+      return ValidateGroupedSubqueryExprTree(cs.else_expr.get(), target_depth,
+                                             group_by);
+    }
+
+    case BoundExprKind::COALESCE:
+      for (const auto& a :
+           static_cast<const BoundCoalesceExpr&>(*expr).args) {
+        Status st =
+            ValidateGroupedSubqueryExprTree(a.get(), target_depth, group_by);
+        if (!st.ok()) return st;
+      }
+      return Status::Ok();
+
+    case BoundExprKind::SCALAR_FUNC:
+      for (const auto& a :
+           static_cast<const BoundScalarFuncExpr&>(*expr).args) {
+        Status st =
+            ValidateGroupedSubqueryExprTree(a.get(), target_depth, group_by);
+        if (!st.ok()) return st;
+      }
+      return Status::Ok();
+
+    case BoundExprKind::AGGREGATE:
+      return ValidateGroupedSubqueryExprTree(
+          static_cast<const BoundAggExpr&>(*expr).arg.get(), target_depth,
+          group_by);
+
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+      Status st = ValidateGroupedSubqueryExprTree(sub.test_expr.get(),
+                                                  target_depth, group_by);
+      if (!st.ok()) return st;
+      if (sub.subquery != nullptr) {
+        return ValidateGroupedSubquerySelect(*sub.subquery, target_depth + 1,
+                                             group_by);
+      }
+      return Status::Ok();
+    }
+  }
+  return Status::Ok();
+}
+
+Status ValidateGroupedSubqueryTableRef(
+    const BoundTableRef* ref, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
+  if (ref == nullptr) {
+    return Status::Ok();
+  }
+  switch (ref->kind) {
+    case BoundTableRefKind::BASE_TABLE:
+      return Status::Ok();
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
+      return s.subquery ? ValidateGroupedSubquerySelect(*s.subquery,
+                                                      target_depth, group_by)
+                        : Status::Ok();
+    }
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(*ref);
+      Status st = ValidateGroupedSubqueryTableRef(j.left.get(), target_depth,
+                                                  group_by);
+      if (!st.ok()) return st;
+      st = ValidateGroupedSubqueryTableRef(j.right.get(), target_depth,
+                                           group_by);
+      if (!st.ok()) return st;
+      return ValidateGroupedSubqueryExprTree(j.condition.get(), target_depth,
+                                             group_by);
+    }
+  }
+  return Status::Ok();
+}
+
+Status ValidateGroupedSubquerySelect(
+    const BoundSelect& sel, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
+  Status st = ValidateGroupedSubqueryTableRef(sel.from_ref.get(), target_depth,
+                                              group_by);
+  if (!st.ok()) return st;
+  st = ValidateGroupedSubqueryExprTree(sel.where_expr.get(), target_depth,
+                                       group_by);
+  if (!st.ok()) return st;
+  for (const BoundSelectItem& item : sel.select_list) {
+    st = ValidateGroupedSubqueryExprTree(item.expr.get(), target_depth,
+                                         group_by);
+    if (!st.ok()) return st;
+  }
+  for (const auto& gb : sel.group_by) {
+    st = ValidateGroupedSubqueryExprTree(gb.get(), target_depth, group_by);
+    if (!st.ok()) return st;
+  }
+  for (const auto& agg : sel.aggregates) {
+    st = ValidateGroupedSubqueryExprTree(agg.get(), target_depth, group_by);
+    if (!st.ok()) return st;
+  }
+  st = ValidateGroupedSubqueryExprTree(sel.having_expr.get(), target_depth,
+                                       group_by);
+  if (!st.ok()) return st;
+  for (const BoundOrderByItem& ob : sel.order_by) {
+    st = ValidateGroupedSubqueryExprTree(ob.expr.get(), target_depth, group_by);
+    if (!st.ok()) return st;
+  }
+  return Status::Ok();
+}
+
 Status ValidateGroupedExpr(const BoundExpr* expr,
                            const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
   if (expr == nullptr) {
@@ -2386,6 +3123,7 @@ Status ValidateGroupedExpr(const BoundExpr* expr,
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
     case BoundExprKind::PARAM:
+    case BoundExprKind::OUTER_COLUMN_REF:
       return Status::Ok();
 
     case BoundExprKind::COLUMN_REF: {
@@ -2452,6 +3190,17 @@ Status ValidateGroupedExpr(const BoundExpr* expr,
 
     case BoundExprKind::AGGREGATE:
       return Status::Ok();
+
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+      Status st = ValidateGroupedExpr(sub.test_expr.get(), group_by);
+      if (!st.ok()) return st;
+      if (sub.subquery != nullptr) {
+        return ValidateGroupedSubquerySelect(*sub.subquery, /*target_depth=*/1,
+                                             group_by);
+      }
+      return Status::Ok();
+    }
   }
 
   return Status::Ok();
@@ -2665,7 +3414,8 @@ Result<const BoundExpr*> FindUniqueSelectAliasExpr(
 
 Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     const ast::SelectStmt& stmt, const Catalog& catalog,
-    ParamBindState* params, const CteScope* outer_cte_scope) {
+    ParamBindState* params, const CteScope* outer_cte_scope,
+    const BindContext* parent_ctx) {
   // Build lexical CTE scope in definition order:
   //   - Duplicate CTE names in the same `WITH` fail with `42712`.
   //   - Each CTE body is validated immediately against `cte_visible_scope`
@@ -2693,7 +3443,7 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 
       auto cte_visible_scope = std::make_shared<CteScope>(local_cte_scope);
       auto cte_bound_res = BindSelectNode(*cte.query, catalog, params,
-                                          cte_visible_scope.get());
+                                          cte_visible_scope.get(), parent_ctx);
       if (!cte_bound_res.ok()) {
         return cte_bound_res.status();
       }
@@ -2717,9 +3467,12 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 
   BindContext ctx;
   ctx.params = params;
+  ctx.parent = parent_ctx;
+  ctx.cte_scope = &local_cte_scope;
+  ctx.catalog = &catalog;
   if (stmt.from_expr != nullptr) {
     auto from_res = BindTableExpr(*stmt.from_expr, catalog, params,
-                                  &local_cte_scope, &ctx);
+                                  &local_cte_scope, parent_ctx, &ctx);
     if (!from_res.ok()) {
       return from_res.status();
     }
@@ -2740,7 +3493,7 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
         auto sub_res = BindSubqueryRelation(
             *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
             entry.def->name, /*is_cte=*/true, catalog, params,
-            entry.visible_scope.get(), &ctx);
+            entry.visible_scope.get(), parent_ctx, &ctx);
         if (!sub_res.ok()) {
           return sub_res.status();
         }
@@ -3025,7 +3778,8 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 Result<std::unique_ptr<BoundStatement>> BindSelect(
     const ast::SelectStmt& stmt, const Catalog& catalog,
     ParamBindState* params) {
-  auto res = BindSelectNode(stmt, catalog, params, /*outer_cte_scope=*/nullptr);
+  auto res = BindSelectNode(stmt, catalog, params, /*outer_cte_scope=*/nullptr,
+                            /*parent_ctx=*/nullptr);
   if (!res.ok()) return res.status();
   return std::move(res.value());
 }
@@ -3121,6 +3875,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 
   BindContext ctx;
   ctx.params = params;
+  ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
                          stmt.target.alias, 0, MakeBaseTableColumns(*table)});
@@ -3189,6 +3944,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
 
   BindContext ctx;
   ctx.params = params;
+  ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
                          stmt.target.alias, 0, MakeBaseTableColumns(*table)});
@@ -3311,6 +4067,32 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 }
 
 }  // namespace
+
+BoundSubqueryExpr::BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
+                                     std::unique_ptr<BoundExpr> test,
+                                     std::unique_ptr<BoundSelect> sub,
+                                     std::vector<uint32_t> outer_cols,
+                                     bool correlated, uint64_t id)
+    : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
+      sub_kind(kind_in),
+      test_expr(std::move(test)),
+      subquery(std::move(sub)),
+      outer_col_indices(std::move(outer_cols)),
+      is_correlated(correlated),
+      subquery_id(id != 0 ? id : NextBoundSubqueryId()) {}
+
+BoundSubqueryExpr::~BoundSubqueryExpr() = default;
+
+void BoundSubqueryExpr::ReassignSubqueryId() noexcept {
+  subquery_id = NextBoundSubqueryId();
+}
+
+std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
+  return std::make_unique<BoundSubqueryExpr>(
+      sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
+      subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_indices,
+      is_correlated, subquery_id);
+}
 
 Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
                                                      const Catalog& catalog) {
