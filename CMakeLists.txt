@@ -185,6 +185,11 @@ if(BUILD_TESTING)
   target_compile_options(m3_join_exec_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m3_join_exec_test COMMAND m3_join_exec_test)
 
+  add_executable(m4_cte_derived_test tests/integration/m4_cte_derived_test.cpp)
+  target_link_libraries(m4_cte_derived_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(m4_cte_derived_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME m4_cte_derived_test COMMAND m4_cte_derived_test)
+
   add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
   target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(pg_wire_test PRIVATE -Wall -Wextra -Wpedantic)

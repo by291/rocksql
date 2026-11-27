@@ -1718,9 +1718,12 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(const json& stmt) {
   return out;
 }
 
-// Recursively converts a `FROM`-clause item (`RangeVar` or `JoinExpr`) into
-// `ast::TableExpr`. Rejects subqueries, table functions, `NATURAL JOIN`, and
-// aliases attached directly to parenthesized `JoinExpr`s with `0A000`.
+Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(const json& stmt);
+
+// Recursively converts a `FROM`-clause item (`RangeVar`, `RangeSubselect`, or
+// `JoinExpr`) into `ast::TableExpr`. Rejects `LATERAL`, table functions,
+// `NATURAL JOIN`, and aliases attached directly to parenthesized `JoinExpr`s
+// with `0A000`, and requires an explicit alias on `RangeSubselect` (`42601`).
 Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(const json& node) {
   auto unwrapped = UnwrapNode(node);
   if (!unwrapped.ok()) return unwrapped.status();
@@ -1730,6 +1733,55 @@ Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(const json& node) {
     auto ref = ParseRangeVar(*payload, /*allow_alias=*/true);
     if (!ref.ok()) return ref.status();
     return std::make_unique<ast::TableRefExpr>(std::move(ref.value()));
+  }
+
+  if (tag == "RangeSubselect") {
+    const json& sub = *payload;
+
+    auto lateral = ReadBoolField(sub, "lateral", false);
+    if (!lateral.ok()) return lateral.status();
+    if (lateral.value()) {
+      return Unsupported("LATERAL subquery");
+    }
+
+    if (!HasField(sub, "alias")) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "subquery in FROM must have an alias");
+    }
+    const json& alias_obj = sub["alias"];
+    auto alias_name = ReadStringField(alias_obj, "aliasname", "");
+    if (!alias_name.ok()) return alias_name.status();
+    if (alias_name.value().empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "subquery in FROM must have an alias");
+    }
+
+    std::vector<std::string> col_aliases;
+    if (HasNonEmptyArray(alias_obj, "colnames")) {
+      col_aliases.reserve(alias_obj["colnames"].size());
+      for (const auto& col_node : alias_obj["colnames"]) {
+        auto col_name = ExtractPgStringNode(col_node);
+        if (!col_name.ok()) return col_name.status();
+        col_aliases.push_back(std::move(col_name.value()));
+      }
+    }
+
+    if (!HasField(sub, "subquery")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: RangeSubselect missing subquery");
+    }
+    auto sub_unwrapped = UnwrapNode(sub["subquery"]);
+    if (!sub_unwrapped.ok()) return sub_unwrapped.status();
+    if (sub_unwrapped.value().first != "SelectStmt") {
+      return Unsupported("non-SELECT subquery in FROM");
+    }
+
+    auto inner_sel = ParseSelectStmtNode(*sub_unwrapped.value().second);
+    if (!inner_sel.ok()) return inner_sel.status();
+
+    return std::make_unique<ast::SubqueryTableExpr>(
+        std::move(inner_sel.value()), std::move(alias_name.value()),
+        std::move(col_aliases));
   }
 
   if (tag == "JoinExpr") {
@@ -1809,7 +1861,97 @@ Result<std::unique_ptr<ast::TableExpr>> ParseTableExpr(const json& node) {
   return Unsupported("FROM item '" + std::string(tag) + "'");
 }
 
-Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
+// Parses `SelectStmt.withClause` into non-recursive `ast::CteDef` entries.
+// Rejects `WITH RECURSIVE`, `SEARCH`/`CYCLE` clauses, `MATERIALIZED` hints,
+// and non-`SELECT` (DML) CTE bodies with SQLSTATE `0A000`.
+Status ParseWithClause(const json& with_clause,
+                       std::vector<ast::CteDef>* out_ctes) {
+  if (!with_clause.is_object()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: malformed WithClause object");
+  }
+
+  auto recursive = ReadBoolField(with_clause, "recursive", false);
+  if (!recursive.ok()) return recursive.status();
+  if (recursive.value()) {
+    return Unsupported("WITH RECURSIVE");
+  }
+
+  if (!HasNonEmptyArray(with_clause, "ctes")) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: WithClause missing ctes array");
+  }
+
+  const auto& ctes = with_clause["ctes"];
+  out_ctes->reserve(ctes.size());
+
+  for (const auto& cte_node : ctes) {
+    auto unwrapped = UnwrapNode(cte_node);
+    if (!unwrapped.ok()) return unwrapped.status();
+    if (unwrapped.value().first != "CommonTableExpr") {
+      return Unsupported("unexpected node inside WithClause.ctes");
+    }
+    const json& cte = *unwrapped.value().second;
+
+    auto cte_recursive = ReadBoolField(cte, "cterecursive", false);
+    if (!cte_recursive.ok()) return cte_recursive.status();
+    if (cte_recursive.value()) {
+      return Unsupported("WITH RECURSIVE");
+    }
+
+    if (HasField(cte, "search_clause")) {
+      return Unsupported("CTE SEARCH clause");
+    }
+    if (HasField(cte, "cycle_clause")) {
+      return Unsupported("CTE CYCLE clause");
+    }
+
+    auto materialized = ReadStringField(cte, "ctematerialized", "");
+    if (!materialized.ok()) return materialized.status();
+    if (!materialized.value().empty() &&
+        materialized.value() != "CTEMaterializeDefault") {
+      return Unsupported("MATERIALIZED / NOT MATERIALIZED CTE modifier");
+    }
+
+    auto ctename = ReadStringField(cte, "ctename", "");
+    if (!ctename.ok()) return ctename.status();
+    if (ctename.value().empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: CommonTableExpr missing ctename");
+    }
+
+    std::vector<std::string> col_aliases;
+    if (HasNonEmptyArray(cte, "aliascolnames")) {
+      col_aliases.reserve(cte["aliascolnames"].size());
+      for (const auto& col_node : cte["aliascolnames"]) {
+        auto col_name = ExtractPgStringNode(col_node);
+        if (!col_name.ok()) return col_name.status();
+        col_aliases.push_back(std::move(col_name.value()));
+      }
+    }
+
+    if (!HasField(cte, "ctequery")) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: CommonTableExpr missing ctequery");
+    }
+    auto query_unwrapped = UnwrapNode(cte["ctequery"]);
+    if (!query_unwrapped.ok()) return query_unwrapped.status();
+    if (query_unwrapped.value().first != "SelectStmt") {
+      return Unsupported("non-SELECT CTE body");
+    }
+
+    auto cte_query = ParseSelectStmtNode(*query_unwrapped.value().second);
+    if (!cte_query.ok()) return cte_query.status();
+
+    out_ctes->push_back(ast::CteDef{std::move(ctename.value()),
+                                    std::move(col_aliases),
+                                    std::move(cte_query.value())});
+  }
+
+  return Status::Ok();
+}
+
+Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(const json& stmt) {
   // Reject M4+ SELECT clauses explicitly with 0A000 so unsupported features
   // are never silently dropped.
   if (HasField(stmt, "intoClause")) {
@@ -1823,9 +1965,6 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
   }
   if (HasNonEmptyArray(stmt, "lockingClause")) {
     return Unsupported("FOR UPDATE / FOR SHARE");
-  }
-  if (HasField(stmt, "withClause")) {
-    return Unsupported("WITH (CTE)");
   }
 
   auto group_distinct = ReadBoolField(stmt, "groupDistinct", false);
@@ -1848,6 +1987,11 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
   }
 
   auto out = std::make_unique<ast::SelectStmt>();
+
+  if (HasField(stmt, "withClause")) {
+    Status w_st = ParseWithClause(stmt["withClause"], &out->ctes);
+    if (!w_st.ok()) return w_st;
+  }
 
   // `distinctClause`: `SELECT DISTINCT` encodes as `[{}]` (1 empty Node),
   // whereas `SELECT DISTINCT ON (expr, ...)` puts non-empty exprs in the array.
@@ -2006,6 +2150,12 @@ Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
   }
 
   return out;
+}
+
+Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(const json& stmt) {
+  auto res = ParseSelectStmtNode(stmt);
+  if (!res.ok()) return res.status();
+  return std::move(res.value());
 }
 
 // Parses `TransactionStmt`:

@@ -1135,6 +1135,7 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
   switch (node->kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::INSERT:
@@ -1356,6 +1357,31 @@ std::pair<bool, bool> ClassifySides(const BoundExpr* expr, size_t left_cols) {
   return {uses_left, uses_right};
 }
 
+bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return true;
+  }
+  switch (node->kind) {
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::AGGREGATE:
+      return true;
+
+    case LogicalPlanKind::SUBQUERY:
+      // Stop inspecting at nested subquery boundaries; each LogicalSubquery
+      // decides independently when `PushDownRecursive` reaches it.
+      return false;
+
+    default:
+      for (const auto& child : node->children) {
+        if (HasSubqueryPushdownBarrier(child.get())) {
+          return true;
+        }
+      }
+      return false;
+  }
+}
+
 std::unique_ptr<LogicalPlanNode> WrapWithFilterIfNonEmpty(
     std::unique_ptr<LogicalPlanNode> node,
     std::vector<std::unique_ptr<BoundExpr>> preds) {
@@ -1412,6 +1438,29 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                                              std::move(pushed));
       }
       return node;
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      auto sub = std::unique_ptr<LogicalSubquery>(
+          static_cast<LogicalSubquery*>(node.release()));
+      if (sub->children.empty() || sub->children[0] == nullptr) {
+        return WrapWithFilterIfNonEmpty(std::move(sub),
+                                         std::move(incoming_preds));
+      }
+
+      // Push outer predicates into the subquery ONLY when no blocking operator
+      // (`LIMIT`, `DISTINCT`, `AGGREGATE`) lies inside its top SPJ pipeline.
+      if (incoming_preds.empty() ||
+          HasSubqueryPushdownBarrier(sub->children[0].get())) {
+        sub->children[0] =
+            PushDownRecursive(std::move(sub->children[0]), {});
+        return WrapWithFilterIfNonEmpty(std::move(sub),
+                                         std::move(incoming_preds));
+      }
+
+      sub->children[0] = PushDownRecursive(std::move(sub->children[0]),
+                                           std::move(incoming_preds));
+      return sub;
     }
 
     case LogicalPlanKind::SORT:
@@ -1941,6 +1990,16 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       return node;
     }
 
+    case LogicalPlanKind::SUBQUERY: {
+      auto& sub = static_cast<LogicalSubquery&>(*node);
+      if (!sub.children.empty() && sub.children[0] != nullptr) {
+        sub.children[0] = SelectIndexesInSubtree(
+            std::move(sub.children[0]), parent_needed_positions,
+            preserve_all_columns, catalog);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
       std::set<uint32_t> needed;
@@ -2318,6 +2377,77 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
         RemapColumnIndices(expr.get(), child_remap);
       }
       return IdentityRemap(proj.schema.size());
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      auto& sub = static_cast<LogicalSubquery&>(*node);
+      if (sub.children.empty() || sub.children[0] == nullptr) {
+        return IdentityRemap(sub.schema.size());
+      }
+
+      const size_t prev_width = sub.schema.size();
+      if (!preserve_all &&
+          sub.children[0]->kind == LogicalPlanKind::PROJECTION) {
+        auto& proj = static_cast<LogicalProjection&>(*sub.children[0]);
+        if (proj.schema.size() == prev_width &&
+            proj.expressions.size() == prev_width) {
+          std::vector<uint32_t> old_to_new(prev_width, 0);
+          std::vector<std::unique_ptr<BoundExpr>> new_exprs;
+          std::vector<ColumnSchema> new_proj_schema;
+          std::vector<ColumnSchema> new_sub_schema;
+          new_exprs.reserve(needed_positions.size());
+          new_proj_schema.reserve(needed_positions.size());
+          new_sub_schema.reserve(needed_positions.size());
+
+          std::set<uint32_t> child_needed;
+          uint32_t next_slot = 0;
+          for (uint32_t old_pos : needed_positions) {
+            if (old_pos >= prev_width) {
+              continue;
+            }
+            old_to_new[old_pos] = next_slot++;
+            CollectReferencedColumns(proj.expressions[old_pos].get(),
+                                     &child_needed);
+            new_exprs.push_back(std::move(proj.expressions[old_pos]));
+            new_proj_schema.push_back(std::move(proj.schema[old_pos]));
+            new_sub_schema.push_back(std::move(sub.schema[old_pos]));
+          }
+
+          proj.expressions = std::move(new_exprs);
+          proj.schema = std::move(new_proj_schema);
+          sub.schema = std::move(new_sub_schema);
+
+          if (!proj.children.empty() && proj.children[0] != nullptr) {
+            auto child_remap =
+                PruneSubtree(proj.children[0].get(), child_needed, false);
+            for (auto& expr : proj.expressions) {
+              RemapColumnIndices(expr.get(), child_remap);
+            }
+          }
+          return old_to_new;
+        }
+      }
+
+      // Blocking/non-projection boundary (`DISTINCT`, `LIMIT`, `AGGREGATE`,
+      // `SORT`, etc.): preserve all subquery output columns while still
+      // pruning unused underlying table columns inside the subquery tree.
+      std::set<uint32_t> all_cols;
+      for (uint32_t i = 0;
+           i < static_cast<uint32_t>(sub.children[0]->schema.size()); ++i) {
+        all_cols.insert(i);
+      }
+      auto child_remap =
+          PruneSubtree(sub.children[0].get(), all_cols, preserve_all);
+      if (child_remap.size() == prev_width &&
+          sub.children[0]->schema.size() == prev_width) {
+        std::vector<ColumnSchema> new_schema(prev_width);
+        for (size_t i = 0; i < prev_width; ++i) {
+          new_schema[child_remap[i]] = std::move(sub.schema[i]);
+        }
+        sub.schema = std::move(new_schema);
+        return child_remap;
+      }
+      return IdentityRemap(prev_width);
     }
 
     case LogicalPlanKind::AGGREGATE: {

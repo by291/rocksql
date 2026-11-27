@@ -689,6 +689,7 @@ std::vector<ColumnStatSource> CostModel::ResolveLogicalColumnSources(
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
@@ -911,6 +912,13 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           EstimateLogicalPlan(*proj.children[0], catalog);
       return CostEstimate{child_est.rows,
                           child_est.cost + child_est.rows * 0.05};
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      if (node.children.empty() || node.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0};
+      }
+      return EstimateLogicalPlan(*node.children[0], catalog);
     }
 
     case LogicalPlanKind::JOIN: {

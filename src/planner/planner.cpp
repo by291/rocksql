@@ -100,18 +100,48 @@ uint32_t MinBaseColOffset(const BoundTableRef& ref) noexcept {
   if (cur != nullptr && cur->kind == BoundTableRefKind::BASE_TABLE) {
     return static_cast<const BoundBaseTableRef*>(cur)->col_offset;
   }
+  if (cur != nullptr && cur->kind == BoundTableRefKind::SUBQUERY) {
+    return static_cast<const BoundSubqueryTableRef*>(cur)->col_offset;
+  }
   return 0;
 }
 
-std::unique_ptr<LogicalPlanNode> BuildFromPlan(const BoundTableRef& ref) {
+Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
+    const BoundTableRef& ref) {
   if (ref.kind == BoundTableRefKind::BASE_TABLE) {
     const auto& bref = static_cast<const BoundBaseTableRef&>(ref);
     return MakeUserTableGet(bref.table);
   }
 
+  if (ref.kind == BoundTableRefKind::SUBQUERY) {
+    const auto& sref = static_cast<const BoundSubqueryTableRef&>(ref);
+    if (sref.subquery == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Planner: BoundSubqueryTableRef missing subquery");
+    }
+
+    auto child_res = Planner::CreateLogicalPlan(*sref.subquery);
+    if (!child_res.ok()) {
+      return child_res.status();
+    }
+
+    std::unique_ptr<LogicalPlanNode> child = std::move(child_res.value());
+    std::vector<ColumnSchema> out_schema = child->schema;
+    for (size_t i = 0; i < out_schema.size() && i < sref.col_names.size();
+         ++i) {
+      out_schema[i].name = sref.col_names[i];
+    }
+
+    return std::make_unique<LogicalSubquery>(sref.alias, std::move(out_schema),
+                                             std::move(child));
+  }
+
   const auto& jref = static_cast<const BoundJoinRef&>(ref);
-  auto left = BuildFromPlan(*jref.left);
-  auto right = BuildFromPlan(*jref.right);
+  auto left_res = BuildFromPlan(*jref.left);
+  if (!left_res.ok()) return left_res.status();
+  auto right_res = BuildFromPlan(*jref.right);
+  if (!right_res.ok()) return right_res.status();
+
   std::unique_ptr<BoundExpr> cond =
       jref.condition ? jref.condition->Clone() : nullptr;
 
@@ -124,7 +154,8 @@ std::unique_ptr<LogicalPlanNode> BuildFromPlan(const BoundTableRef& ref) {
   }
 
   return std::make_unique<LogicalJoin>(jref.join_type, std::move(cond),
-                                       std::move(left), std::move(right));
+                                       std::move(left_res.value()),
+                                       std::move(right_res.value()));
 }
 
 std::string InferAggLabel(const BoundAggExpr& agg,
@@ -523,6 +554,26 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::SUBQUERY: {
+      const auto& sub = static_cast<const LogicalSubquery&>(logical);
+      if (sub.children.size() != 1 || sub.children[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalSubquery expected 1 child");
+      }
+
+      // Lower transparently to the child's physical plan while updating the
+      // top operator's schema column names to match derived-table/CTE aliases.
+      auto child = LowerLogicalNode(*sub.children[0], catalog);
+      if (!child.ok()) return child.status();
+
+      phys = std::move(child.value());
+      for (size_t i = 0; i < phys->schema.size() && i < sub.schema.size();
+           ++i) {
+        phys->schema[i].name = sub.schema[i].name;
+      }
+      return phys;
+    }
+
     case LogicalPlanKind::JOIN: {
       const auto& join = static_cast<const LogicalJoin&>(logical);
       if (join.children.size() < 2 || join.children[0] == nullptr ||
@@ -806,10 +857,14 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     case BoundStmtKind::SELECT: {
       const auto& sel = static_cast<const BoundSelect&>(stmt);
 
-      // 1. Build `FROM` tree (single scan, join tree, or 1-row empty Values).
+      // 1. Build `FROM` tree (single scan, subquery, join tree, or 1-row empty Values).
       std::unique_ptr<LogicalPlanNode> cur;
       if (sel.from_ref != nullptr) {
-        cur = BuildFromPlan(*sel.from_ref);
+        auto from_res = BuildFromPlan(*sel.from_ref);
+        if (!from_res.ok()) {
+          return from_res.status();
+        }
+        cur = std::move(from_res.value());
       } else if (sel.table != nullptr) {
         cur = MakeUserTableGet(sel.table);
       } else {

@@ -45,6 +45,11 @@
 //   - Joins (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, comma-joins, `ON`, `USING`)
 //   - `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`
 //   - `ANALYZE [table]` and `EXPLAIN [ANALYZE] <stmt>`
+//
+// M4 Statement & Subquery Coverage:
+//   - Positional query parameters (`$1`, `$2`, ...)
+//   - Derived tables (`FROM (SELECT ...) AS alias [(col_aliases...)]`)
+//   - Non-recursive CTEs (`WITH name [(col_aliases...)] AS (SELECT ...)`)
 // =============================================================================
 
 #include <memory>
@@ -359,13 +364,17 @@ struct TableRef {
   std::string alias;
 };
 
+struct SelectStmt;
+
 // Discriminator for unbound `FROM`-clause table expressions.
 enum class TableExprKind {
   TABLE_REF,
+  SUBQUERY,
   JOIN
 };
 
-// Base class for unbound `FROM` tree nodes (`TableRefExpr` or `JoinTableExpr`).
+// Base class for unbound `FROM` tree nodes (`TableRefExpr`, `SubqueryTableExpr`,
+// or `JoinTableExpr`).
 struct TableExpr {
   TableExprKind kind;
 
@@ -384,6 +393,19 @@ struct TableRefExpr : TableExpr {
 
   explicit TableRefExpr(TableRef table_ref)
       : TableExpr(TableExprKind::TABLE_REF), ref(std::move(table_ref)) {}
+};
+
+// Derived table inside a `FROM` tree:
+// `(SELECT ...) AS alias [(col_alias0, col_alias1, ...)]`.
+struct SubqueryTableExpr : TableExpr {
+  std::unique_ptr<SelectStmt> query;
+  std::string alias;
+  std::vector<std::string> col_aliases;
+
+  SubqueryTableExpr(std::unique_ptr<SelectStmt> sub_query,
+                    std::string sub_alias,
+                    std::vector<std::string> sub_col_aliases = {});
+  ~SubqueryTableExpr() override;
 };
 
 // Binary relational join node (`left <JoinType> right [ON cond | USING (...)]`).
@@ -408,6 +430,24 @@ struct JoinTableExpr : TableExpr {
         using_cols(std::move(using_columns)) {}
 };
 
+// Single non-recursive Common Table Expression inside a `WITH` clause:
+// `name [(col_alias0, ...)] AS (SELECT ...)`.
+struct CteDef {
+  std::string name;
+  std::vector<std::string> col_aliases;
+  std::unique_ptr<SelectStmt> query;
+
+  CteDef() noexcept;
+  CteDef(std::string cte_name, std::vector<std::string> cte_col_aliases,
+         std::unique_ptr<SelectStmt> cte_query);
+  ~CteDef();
+
+  CteDef(const CteDef&) = delete;
+  CteDef& operator=(const CteDef&) = delete;
+  CteDef(CteDef&&) noexcept;
+  CteDef& operator=(CteDef&&) noexcept;
+};
+
 // Single `ORDER BY` sort specification.
 // `nulls_first == std::nullopt` indicates PostgreSQL default (`DESC -> true`,
 // `ASC -> false`).
@@ -417,11 +457,13 @@ struct OrderByItem {
   std::optional<bool> nulls_first;
 };
 
-// `SELECT [DISTINCT] targets [FROM from_expr] [WHERE ...] [GROUP BY ...]
-//         [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
+// `[WITH ctes...] SELECT [DISTINCT] targets [FROM from_expr] [WHERE ...]
+//                 [GROUP BY ...] [HAVING ...] [ORDER BY ...]
+//                 [LIMIT ...] [OFFSET ...]`.
 // `from_table` remains populated when `from_expr` is a single plain `TableRef`
 // for M1/M2 compatibility.
 struct SelectStmt : Statement {
+  std::vector<CteDef> ctes;
   std::vector<TargetEntry> targets;
   std::optional<TableRef> from_table;
   std::unique_ptr<TableExpr> from_expr;
@@ -433,8 +475,38 @@ struct SelectStmt : Statement {
   std::unique_ptr<Expr> limit;
   std::unique_ptr<Expr> offset;
 
-  SelectStmt() noexcept : Statement(StmtKind::SELECT) {}
+  SelectStmt() noexcept;
+  ~SelectStmt() override;
 };
+
+inline SubqueryTableExpr::SubqueryTableExpr(
+    std::unique_ptr<SelectStmt> sub_query, std::string sub_alias,
+    std::vector<std::string> sub_col_aliases)
+    : TableExpr(TableExprKind::SUBQUERY),
+      query(std::move(sub_query)),
+      alias(std::move(sub_alias)),
+      col_aliases(std::move(sub_col_aliases)) {}
+
+inline SubqueryTableExpr::~SubqueryTableExpr() = default;
+
+inline CteDef::CteDef() noexcept = default;
+
+inline CteDef::CteDef(std::string cte_name,
+                      std::vector<std::string> cte_col_aliases,
+                      std::unique_ptr<SelectStmt> cte_query)
+    : name(std::move(cte_name)),
+      col_aliases(std::move(cte_col_aliases)),
+      query(std::move(cte_query)) {}
+
+inline CteDef::~CteDef() = default;
+
+inline CteDef::CteDef(CteDef&&) noexcept = default;
+
+inline CteDef& CteDef::operator=(CteDef&&) noexcept = default;
+
+inline SelectStmt::SelectStmt() noexcept : Statement(StmtKind::SELECT) {}
+
+inline SelectStmt::~SelectStmt() = default;
 
 // `BEGIN [ISOLATION LEVEL REPEATABLE READ | READ COMMITTED]` /
 // `START TRANSACTION ...`. Defaults to `REPEATABLE_READ` (Snapshot Isolation)

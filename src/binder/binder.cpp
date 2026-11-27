@@ -111,29 +111,34 @@ std::string NormalizeSchemaName(std::string_view schema) {
                         : std::string(schema);
 }
 
-// Single table entry within a `FROM` / `UPDATE` / `DELETE` binding scope.
-// Its user columns occupy flat indices `[col_offset, col_offset +
-// user_col_count - 1]` in the combined `FROM` row schema.
+struct BoundRelationColumn {
+  std::string name;
+  LogicalType type;
+};
+
+// Single relation entry within a `FROM` / `UPDATE` / `DELETE` binding scope
+// (either a catalog base table or a bound derived table / CTE).
+// Its user-visible columns occupy flat indices `[col_offset, col_offset +
+// columns.size() - 1]` in the combined `FROM` row schema.
 struct TableBinding {
-  std::shared_ptr<const TableCatalogEntry> table;
   std::string schema_name;
   std::string table_name;
   std::string alias;
   uint32_t col_offset = 0;
-  uint32_t user_col_count = 0;
+  std::vector<BoundRelationColumn> columns;
 };
 
 // Single unqualified-visible output column in a `FROM` scope.
-// Base tables and `ON`/`CROSS` joins expose each underlying column directly,
-// whereas `JOIN ... USING (c1, ...)` coalesces matched common columns once in
-// PostgreSQL `USING` order while keeping all raw `TableBinding`s in
-// `BindContext::tables` so qualified `t.col` and `t.*` still see each side.
+// Base tables, subqueries, and `ON`/`CROSS` joins expose each underlying
+// column directly, whereas `JOIN ... USING (c1, ...)` coalesces matched common
+// columns once in PostgreSQL `USING` order while keeping all raw `TableBinding`s
+// in `BindContext::tables` so qualified `t.col` and `t.*` still see each side.
 struct OutputColumnBinding {
   std::string name;
   std::shared_ptr<const BoundExpr> expr;
 };
 
-// Active binding scope holding 0, 1, or N joined table bindings plus
+// Active binding scope holding 0, 1, or N joined relation bindings plus
 // aggregation rules for the current SQL clause:
 //   - `allow_aggregates`: true only in `SELECT` target list, `HAVING`, and
 //     `ORDER BY`; false in `JOIN ON`, `WHERE`, `GROUP BY`, `LIMIT`, `OFFSET`,
@@ -156,6 +161,18 @@ std::string_view EffectiveBindingName(const TableBinding& b) noexcept {
                           : std::string_view(b.table_name);
 }
 
+std::vector<BoundRelationColumn> MakeBaseTableColumns(
+    const TableCatalogEntry& table) {
+  const uint32_t user_col_count = UserColumnCount(table);
+  std::vector<BoundRelationColumn> cols;
+  cols.reserve(user_col_count);
+  for (uint32_t i = 0; i < user_col_count; ++i) {
+    cols.push_back(
+        BoundRelationColumn{table.columns[i].name, table.columns[i].type});
+  }
+  return cols;
+}
+
 // Registers a table binding in `ctx`, rejecting duplicate effective table
 // names or aliases in the same `FROM` scope with SQLSTATE `42712` (matching PG).
 Status AddTableBinding(BindContext* ctx, TableBinding binding) {
@@ -168,20 +185,19 @@ Status AddTableBinding(BindContext* ctx, TableBinding binding) {
               "\" specified more than once");
     }
   }
-  ctx->total_user_cols += binding.user_col_count;
+  ctx->total_user_cols += static_cast<uint32_t>(binding.columns.size());
   ctx->tables.push_back(std::move(binding));
   return Status::Ok();
 }
 
-// Registers a base table binding in `ctx` and populates its user-visible
-// columns (`[0, user_col_count - 1]`, excluding hidden `_rowid`) into
-// `ctx->columns` for unqualified lookup and `*` expansion.
-Status AddBaseTableBinding(BindContext* ctx, TableBinding binding) {
-  std::vector<OutputColumnBinding> base_cols;
-  base_cols.reserve(binding.user_col_count);
-  for (uint32_t i = 0; i < binding.user_col_count; ++i) {
-    const ColumnDef& col = binding.table->columns[i];
-    base_cols.push_back(OutputColumnBinding{
+// Registers a base-table, CTE, or derived-table binding in `ctx` and populates
+// its visible columns into `ctx->columns` for unqualified lookup and `*`.
+Status AddRelationBinding(BindContext* ctx, TableBinding binding) {
+  std::vector<OutputColumnBinding> out_cols;
+  out_cols.reserve(binding.columns.size());
+  for (uint32_t i = 0; i < static_cast<uint32_t>(binding.columns.size()); ++i) {
+    const BoundRelationColumn& col = binding.columns[i];
+    out_cols.push_back(OutputColumnBinding{
         col.name,
         std::make_shared<BoundColumnRefExpr>(binding.col_offset + i, col.type,
                                              col.name),
@@ -193,7 +209,7 @@ Status AddBaseTableBinding(BindContext* ctx, TableBinding binding) {
     return st;
   }
 
-  for (OutputColumnBinding& col : base_cols) {
+  for (OutputColumnBinding& col : out_cols) {
     ctx->columns.push_back(std::move(col));
   }
   return Status::Ok();
@@ -247,8 +263,8 @@ Result<const TableBinding*> ResolveTableBinding(std::string_view schema_qual,
 
 // Resolves a qualified (`t.col` / `s.t.col`) or unqualified (`col`) column
 // reference across all `TableBinding`s in `ctx`, excluding hidden `_rowid`.
-// Returns `42P01` on unknown qualifier, `42702` on ambiguous unqualified
-// column across joined tables, and `42703` on missing or hidden `_rowid`.
+// Returns `42P01` on unknown qualifier, `42702` on ambiguous column
+// references, and `42703` on missing or hidden `_rowid`.
 Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
     const ast::ColumnRefExpr& col_ref, const BindContext& ctx) {
   if (!col_ref.schema_name.empty() || !col_ref.table_name.empty()) {
@@ -258,16 +274,26 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
       return b_res.status();
     }
     const TableBinding& b = *b_res.value();
-    const std::optional<uint32_t> col_idx =
-        b.table->FindColumnIndex(col_ref.column_name);
-    if (!col_idx.has_value() || *col_idx >= b.user_col_count) {
+    std::optional<uint32_t> matched_idx;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
+      if (b.columns[i].name != col_ref.column_name) {
+        continue;
+      }
+      if (matched_idx.has_value()) {
+        return Status::Error(
+            SqlState::AMBIGUOUS_COLUMN,
+            "column reference \"" + col_ref.column_name + "\" is ambiguous");
+      }
+      matched_idx = i;
+    }
+    if (!matched_idx.has_value()) {
       return Status::Error(
           SqlState::UNDEFINED_COLUMN,
           "column " + col_ref.table_name + "." + col_ref.column_name +
               " does not exist");
     }
-    const ColumnDef& col = b.table->columns[*col_idx];
-    return std::make_unique<BoundColumnRefExpr>(b.col_offset + *col_idx,
+    const BoundRelationColumn& col = b.columns[*matched_idx];
+    return std::make_unique<BoundColumnRefExpr>(b.col_offset + *matched_idx,
                                                 col.type, col.name);
   }
 
@@ -2030,16 +2056,117 @@ Result<std::unique_ptr<BoundExpr>> BindBooleanPredicate(
   return pred;
 }
 
+// Lexical CTE scope carried across `SelectStmt`, nested derived tables,
+// and chained CTEs. Each entry snapshots `visible_scope` (the scope active
+// before that CTE was introduced) so re-binding a CTE referenced inside a
+// shadowing inner `WITH` still sees its lexical definition environment.
+struct CteScope;
+
+struct CteBindingEntry {
+  const ast::CteDef* def = nullptr;
+  std::shared_ptr<const CteScope> visible_scope;
+};
+
+struct CteScope {
+  std::unordered_map<std::string, CteBindingEntry> entries;
+};
+
+Result<std::unique_ptr<BoundSelect>> BindSelectNode(
+    const ast::SelectStmt& stmt, const Catalog& catalog,
+    ParamBindState* params, const CteScope* outer_cte_scope);
+
+// Resolves effective `(name, type)` output columns for a bound derived table or
+// CTE, applying optional `col_aliases` overrides and rejecting excess aliases
+// with SQLSTATE `42601`.
+Result<std::pair<std::vector<BoundRelationColumn>, std::vector<std::string>>>
+BuildSubqueryOutputColumns(const BoundSelect& sub,
+                           const std::vector<std::string>& col_aliases,
+                           std::string_view rel_label, bool is_cte) {
+  if (col_aliases.size() > sub.select_list.size()) {
+    const std::string kind = is_cte ? "WITH query" : "table";
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        kind + " \"" + std::string(rel_label) + "\" has " +
+            std::to_string(sub.select_list.size()) +
+            " columns available but " + std::to_string(col_aliases.size()) +
+            " columns specified");
+  }
+
+  std::vector<BoundRelationColumn> rel_cols;
+  std::vector<std::string> col_names;
+  rel_cols.reserve(sub.select_list.size());
+  col_names.reserve(sub.select_list.size());
+
+  for (size_t i = 0; i < sub.select_list.size(); ++i) {
+    std::string name =
+        (i < col_aliases.size()) ? col_aliases[i] : sub.select_list[i].name;
+    rel_cols.push_back(
+        BoundRelationColumn{name, sub.select_list[i].expr->return_type});
+    col_names.push_back(std::move(name));
+  }
+
+  return std::pair{std::move(rel_cols), std::move(col_names)};
+}
+
+// Binds an unqualified CTE reference or derived table into a fresh
+// `BoundSubqueryTableRef` at `out_ctx->total_user_cols` and registers its
+// columns into `out_ctx`.
+Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
+    const ast::SelectStmt& query, const std::vector<std::string>& col_aliases,
+    std::string alias, std::string_view err_label, bool is_cte,
+    const Catalog& catalog, ParamBindState* params, const CteScope* scope,
+    BindContext* out_ctx) {
+  auto sub_res = BindSelectNode(query, catalog, params, scope);
+  if (!sub_res.ok()) {
+    return sub_res.status();
+  }
+  std::unique_ptr<BoundSelect> sub = std::move(sub_res.value());
+
+  auto cols_res =
+      BuildSubqueryOutputColumns(*sub, col_aliases, err_label, is_cte);
+  if (!cols_res.ok()) {
+    return cols_res.status();
+  }
+  auto [rel_cols, col_names] = std::move(cols_res.value());
+
+  const uint32_t offset = out_ctx->total_user_cols;
+  Status st = AddRelationBinding(
+      out_ctx, TableBinding{"", "", alias, offset, std::move(rel_cols)});
+  if (!st.ok()) {
+    return st;
+  }
+
+  return std::make_unique<BoundSubqueryTableRef>(
+      std::move(sub), std::move(alias), std::move(col_names), offset);
+}
+
 // Recursively binds a `FROM`-clause `ast::TableExpr` tree into a `BoundTableRef`
 // tree, tracking flat 0-based `col_offset`s across joined relations and
 // validating `ON` / `USING` join conditions inside the join's own subtree scope.
-Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
-                                                     const Catalog& catalog,
-                                                     ParamBindState* params,
-                                                     BindContext* out_ctx) {
+Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
+    const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
+    const CteScope* cte_scope, BindContext* out_ctx) {
   out_ctx->params = params;
   if (node.kind == ast::TableExprKind::TABLE_REF) {
     const auto& tr = static_cast<const ast::TableRefExpr&>(node).ref;
+
+    // Unqualified table references check lexical CTE scope first so CTEs
+    // shadow base tables of the same name while explicit `schema.tbl` bypasses
+    // CTE scope and targets catalog tables directly (matching PostgreSQL).
+    if (tr.schema_name.empty() && cte_scope != nullptr) {
+      const auto it = cte_scope->entries.find(tr.table_name);
+      if (it != cte_scope->entries.end()) {
+        const CteBindingEntry& entry = it->second;
+        std::string eff_alias = !tr.alias.empty() ? tr.alias : tr.table_name;
+        auto sub_res = BindSubqueryRelation(
+            *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
+            entry.def->name, /*is_cte=*/true, catalog, params,
+            entry.visible_scope.get(), out_ctx);
+        if (!sub_res.ok()) return sub_res.status();
+        return std::move(sub_res.value());
+      }
+    }
+
     auto table_res = catalog.GetTable(tr.schema_name, tr.table_name);
     if (!table_res.ok()) {
       return table_res.status();
@@ -2047,16 +2174,34 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
     std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
 
     const uint32_t offset = out_ctx->total_user_cols;
-    const uint32_t ucols = UserColumnCount(*table);
-    Status st = AddBaseTableBinding(
-        out_ctx, TableBinding{table, table->schema_name, table->table_name,
-                              tr.alias, offset, ucols});
+    Status st = AddRelationBinding(
+        out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
+                              offset, MakeBaseTableColumns(*table)});
     if (!st.ok()) {
       return st;
     }
 
     return std::make_unique<BoundBaseTableRef>(std::move(table), tr.alias,
                                                offset);
+  }
+
+  if (node.kind == ast::TableExprKind::SUBQUERY) {
+    const auto& sub_ast = static_cast<const ast::SubqueryTableExpr&>(node);
+    if (sub_ast.alias.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "subquery in FROM must have an alias");
+    }
+    if (sub_ast.query == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Binder: SubqueryTableExpr missing query");
+    }
+
+    auto sub_res = BindSubqueryRelation(*sub_ast.query, sub_ast.col_aliases,
+                                        sub_ast.alias, sub_ast.alias,
+                                        /*is_cte=*/false, catalog, params,
+                                        cte_scope, out_ctx);
+    if (!sub_res.ok()) return sub_res.status();
+    return std::move(sub_res.value());
   }
 
   const auto& join = static_cast<const ast::JoinTableExpr&>(node);
@@ -2070,7 +2215,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
   BindContext left_ctx;
   left_ctx.total_user_cols = out_ctx->total_user_cols;
   left_ctx.params = params;
-  auto left_res = BindTableExpr(*join.left, catalog, params, &left_ctx);
+  auto left_res =
+      BindTableExpr(*join.left, catalog, params, cte_scope, &left_ctx);
   if (!left_res.ok()) {
     return left_res.status();
   }
@@ -2078,7 +2224,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(const ast::TableExpr& node,
   BindContext right_ctx;
   right_ctx.total_user_cols = left_ctx.total_user_cols;
   right_ctx.params = params;
-  auto right_res = BindTableExpr(*join.right, catalog, params, &right_ctx);
+  auto right_res =
+      BindTableExpr(*join.right, catalog, params, cte_scope, &right_ctx);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -2516,16 +2663,63 @@ Result<const BoundExpr*> FindUniqueSelectAliasExpr(
                                  : nullptr;
 }
 
-Result<std::unique_ptr<BoundStatement>> BindSelect(
+Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     const ast::SelectStmt& stmt, const Catalog& catalog,
-    ParamBindState* params) {
+    ParamBindState* params, const CteScope* outer_cte_scope) {
+  // Build lexical CTE scope in definition order:
+  //   - Duplicate CTE names in the same `WITH` fail with `42712`.
+  //   - Each CTE body is validated immediately against `cte_visible_scope`
+  //     (outer CTEs + strictly earlier CTEs in this `WITH`, never itself or
+  //     later CTEs) so unreferenced invalid CTEs and forward refs fail cleanly.
+  CteScope local_cte_scope;
+  if (outer_cte_scope != nullptr) {
+    local_cte_scope = *outer_cte_scope;
+  }
+
+  if (!stmt.ctes.empty()) {
+    std::unordered_set<std::string_view> seen_in_with;
+    seen_in_with.reserve(stmt.ctes.size());
+
+    for (const ast::CteDef& cte : stmt.ctes) {
+      if (!seen_in_with.insert(cte.name).second) {
+        return Status::Error(
+            SqlState::DUPLICATE_ALIAS,
+            "WITH query name \"" + cte.name + "\" specified more than once");
+      }
+      if (cte.query == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Binder: CteDef missing query");
+      }
+
+      auto cte_visible_scope = std::make_shared<CteScope>(local_cte_scope);
+      auto cte_bound_res = BindSelectNode(*cte.query, catalog, params,
+                                          cte_visible_scope.get());
+      if (!cte_bound_res.ok()) {
+        return cte_bound_res.status();
+      }
+
+      if (cte.col_aliases.size() > cte_bound_res.value()->select_list.size()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "WITH query \"" + cte.name + "\" has " +
+                std::to_string(cte_bound_res.value()->select_list.size()) +
+                " columns available but " +
+                std::to_string(cte.col_aliases.size()) + " columns specified");
+      }
+
+      local_cte_scope.entries[cte.name] =
+          CteBindingEntry{&cte, std::move(cte_visible_scope)};
+    }
+  }
+
   auto bound = std::make_unique<BoundSelect>();
   bound->is_distinct = stmt.distinct;
 
   BindContext ctx;
   ctx.params = params;
   if (stmt.from_expr != nullptr) {
-    auto from_res = BindTableExpr(*stmt.from_expr, catalog, params, &ctx);
+    auto from_res = BindTableExpr(*stmt.from_expr, catalog, params,
+                                  &local_cte_scope, &ctx);
     if (!from_res.ok()) {
       return from_res.status();
     }
@@ -2536,21 +2730,43 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
     }
   } else if (stmt.from_table.has_value()) {
     // Fallback for any AST constructed programmatically with `from_table` only.
-    auto table_res = catalog.GetTable(stmt.from_table->schema_name,
-                                      stmt.from_table->table_name);
-    if (!table_res.ok()) {
-      return table_res.status();
+    if (stmt.from_table->schema_name.empty()) {
+      const auto it = local_cte_scope.entries.find(stmt.from_table->table_name);
+      if (it != local_cte_scope.entries.end()) {
+        const CteBindingEntry& entry = it->second;
+        std::string eff_alias = !stmt.from_table->alias.empty()
+                                    ? stmt.from_table->alias
+                                    : stmt.from_table->table_name;
+        auto sub_res = BindSubqueryRelation(
+            *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
+            entry.def->name, /*is_cte=*/true, catalog, params,
+            entry.visible_scope.get(), &ctx);
+        if (!sub_res.ok()) {
+          return sub_res.status();
+        }
+        bound->from_ref = std::move(sub_res.value());
+      }
     }
-    std::shared_ptr<const TableCatalogEntry> tbl = std::move(table_res.value());
-    Status st = AddBaseTableBinding(
-        &ctx, TableBinding{tbl, tbl->schema_name, tbl->table_name,
-                           stmt.from_table->alias, 0, UserColumnCount(*tbl)});
-    if (!st.ok()) {
-      return st;
+
+    if (bound->from_ref == nullptr) {
+      auto table_res = catalog.GetTable(stmt.from_table->schema_name,
+                                        stmt.from_table->table_name);
+      if (!table_res.ok()) {
+        return table_res.status();
+      }
+      std::shared_ptr<const TableCatalogEntry> tbl =
+          std::move(table_res.value());
+      Status st = AddRelationBinding(
+          &ctx, TableBinding{tbl->schema_name, tbl->table_name,
+                             stmt.from_table->alias, 0,
+                             MakeBaseTableColumns(*tbl)});
+      if (!st.ok()) {
+        return st;
+      }
+      bound->table = tbl;
+      bound->from_ref = std::make_unique<BoundBaseTableRef>(
+          std::move(tbl), stmt.from_table->alias, 0);
     }
-    bound->table = tbl;
-    bound->from_ref = std::make_unique<BoundBaseTableRef>(
-        std::move(tbl), stmt.from_table->alias, 0);
   }
 
   // 1. Bind `WHERE` before target expressions, disallowing aggregates (42803).
@@ -2585,8 +2801,9 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
           return b_res.status();
         }
         const TableBinding& b = *b_res.value();
-        for (uint32_t i = 0; i < b.user_col_count; ++i) {
-          const ColumnDef& col = b.table->columns[i];
+        for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size());
+             ++i) {
+          const BoundRelationColumn& col = b.columns[i];
           bound->select_list.push_back(BoundSelectItem{
               col.name,
               std::make_unique<BoundColumnRefExpr>(b.col_offset + i, col.type,
@@ -2805,6 +3022,14 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(
   return bound;
 }
 
+Result<std::unique_ptr<BoundStatement>> BindSelect(
+    const ast::SelectStmt& stmt, const Catalog& catalog,
+    ParamBindState* params) {
+  auto res = BindSelectNode(stmt, catalog, params, /*outer_cte_scope=*/nullptr);
+  if (!res.ok()) return res.status();
+  return std::move(res.value());
+}
+
 // Binds `CREATE [UNIQUE] INDEX` against `catalog`:
 //   - Resolves target table (`42P01` if absent).
 //   - Resolves every index column name to a 0-based user column index,
@@ -2896,9 +3121,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 
   BindContext ctx;
   ctx.params = params;
-  Status ctx_st = AddBaseTableBinding(
-      &ctx, TableBinding{table, table->schema_name, table->table_name,
-                         stmt.target.alias, 0, user_col_count});
+  Status ctx_st = AddRelationBinding(
+      &ctx, TableBinding{table->schema_name, table->table_name,
+                         stmt.target.alias, 0, MakeBaseTableColumns(*table)});
   if (!ctx_st.ok()) {
     return ctx_st;
   }
@@ -2964,9 +3189,9 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
 
   BindContext ctx;
   ctx.params = params;
-  Status ctx_st = AddBaseTableBinding(
-      &ctx, TableBinding{table, table->schema_name, table->table_name,
-                         stmt.target.alias, 0, UserColumnCount(*table)});
+  Status ctx_st = AddRelationBinding(
+      &ctx, TableBinding{table->schema_name, table->table_name,
+                         stmt.target.alias, 0, MakeBaseTableColumns(*table)});
   if (!ctx_st.ok()) {
     return ctx_st;
   }

@@ -100,9 +100,12 @@ struct BoundSelectItem {
   std::unique_ptr<BoundExpr> expr;
 };
 
+struct BoundSelect;
+
 // Discriminator for bound `FROM`-clause table expressions.
 enum class BoundTableRefKind {
   BASE_TABLE,
+  SUBQUERY,
   JOIN
 };
 
@@ -133,6 +136,22 @@ struct BoundBaseTableRef : BoundTableRef {
         table(std::move(tbl)),
         alias(std::move(tbl_alias)),
         col_offset(offset) {}
+};
+
+// Derived-table or non-recursive CTE binding in a `FROM` tree.
+// Output columns occupy flat indices `[col_offset, col_offset +
+// col_names.size() - 1]` in the combined `FROM` row, with optional column alias
+// overrides already resolved in `col_names`.
+struct BoundSubqueryTableRef : BoundTableRef {
+  std::unique_ptr<BoundSelect> subquery;
+  std::string alias;
+  std::vector<std::string> col_names;
+  uint32_t col_offset = 0;
+
+  BoundSubqueryTableRef(std::unique_ptr<BoundSelect> sub,
+                        std::string sub_alias, std::vector<std::string> cols,
+                        uint32_t offset);
+  ~BoundSubqueryTableRef() override;
 };
 
 // Binary relational join node inside a bound `FROM` tree.
@@ -167,7 +186,8 @@ struct BoundOrderByItem {
 //   - When the query omits `FROM`, `table` and `from_ref` are both `nullptr`.
 //   - When `from_ref` is a single `BoundBaseTableRef`, `table` is ALSO set to
 //     that table so M1/M2 single-table planners and tests keep working cleanly.
-//   - When `from_ref` is a `BoundJoinRef` multi-table tree, `table` is `nullptr`.
+//   - When `from_ref` is a `BoundJoinRef` or `BoundSubqueryTableRef`, `table`
+//     is `nullptr`.
 //   - `aggregates` contains the deduplicated set of all `BoundAggExpr` nodes
 //     referenced across `select_list`, `having_expr`, and `order_by`.
 struct BoundSelect : BoundStatement {
@@ -183,8 +203,25 @@ struct BoundSelect : BoundStatement {
   std::optional<int64_t> limit;
   std::optional<int64_t> offset;
 
-  BoundSelect() noexcept : BoundStatement(BoundStmtKind::SELECT) {}
+  BoundSelect() noexcept;
+  ~BoundSelect() override;
 };
+
+inline BoundSubqueryTableRef::BoundSubqueryTableRef(
+    std::unique_ptr<BoundSelect> sub, std::string sub_alias,
+    std::vector<std::string> cols, uint32_t offset)
+    : BoundTableRef(BoundTableRefKind::SUBQUERY),
+      subquery(std::move(sub)),
+      alias(std::move(sub_alias)),
+      col_names(std::move(cols)),
+      col_offset(offset) {}
+
+inline BoundSubqueryTableRef::~BoundSubqueryTableRef() = default;
+
+inline BoundSelect::BoundSelect() noexcept
+    : BoundStatement(BoundStmtKind::SELECT) {}
+
+inline BoundSelect::~BoundSelect() = default;
 
 // Bound `BEGIN` / `START TRANSACTION` with validated isolation level.
 struct BoundBegin : BoundStatement {

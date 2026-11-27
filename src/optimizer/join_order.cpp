@@ -734,6 +734,31 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
       return ReorderResult{std::move(node), IdentityPerm(w)};
     }
 
+    case LogicalPlanKind::SUBQUERY: {
+      auto& sub = static_cast<LogicalSubquery&>(*node);
+      if (sub.children.empty() || sub.children[0] == nullptr) {
+        return ReorderResult{std::move(node), IdentityPerm(sub.schema.size())};
+      }
+
+      // Optimize any joins inside the derived table / CTE independently while
+      // presenting the subquery itself as an opaque leaf relation to enclosing
+      // join-ordering passes.
+      auto c_res = OptimizeNodeWithRemap(std::move(sub.children[0]), catalog);
+      sub.children[0] = std::move(c_res.node);
+
+      const size_t w = sub.children[0]->schema.size();
+      if (c_res.old_to_new.size() == sub.schema.size() &&
+          sub.schema.size() == w) {
+        std::vector<ColumnSchema> new_schema(w);
+        for (size_t i = 0; i < w; ++i) {
+          new_schema[c_res.old_to_new[i]] = sub.schema[i];
+        }
+        sub.schema = std::move(new_schema);
+        return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
+      }
+      return ReorderResult{std::move(node), IdentityPerm(sub.schema.size())};
+    }
+
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
       if (!agg.children.empty() && agg.children[0] != nullptr) {

@@ -85,13 +85,14 @@ struct IndexScanSpec {
   bool operator==(const IndexScanSpec&) const = default;
 };
 
-// Discriminator for logical plan operators across M1, M2, and M3.
+// Discriminator for logical plan operators across M1–M4.
 enum class LogicalPlanKind {
   GET,
   INDEX_SCAN,
   VALUES,
   FILTER,
   PROJECTION,
+  SUBQUERY,
   JOIN,
   AGGREGATE,
   SORT,
@@ -182,6 +183,21 @@ struct LogicalProjection : LogicalPlanNode {
                     std::unique_ptr<LogicalPlanNode> child)
       : LogicalPlanNode(LogicalPlanKind::PROJECTION, std::move(out_schema)),
         expressions(std::move(exprs)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Derived-table or non-recursive CTE boundary wrapping an inner `SELECT`
+// logical plan (`children[0]`) with its outer `alias` and renamed `schema`.
+// Lowered transparently in `CreatePhysicalPlan` to `children[0]` with updated
+// column names so zero extra runtime materialization occurs.
+struct LogicalSubquery : LogicalPlanNode {
+  std::string alias;
+
+  LogicalSubquery(std::string sub_alias, std::vector<ColumnSchema> out_schema,
+                  std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::SUBQUERY, std::move(out_schema)),
+        alias(std::move(sub_alias)) {
     children.push_back(std::move(child));
   }
 };
