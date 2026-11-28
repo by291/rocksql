@@ -45,99 +45,6 @@ struct LeafSlotMapping {
   uint32_t local_col = 0;
 };
 
-// Rewrites every `BoundColumnRefExpr::col_idx` in `expr` using a lookup
-// function `uint32_t(uint32_t old_col)` so expressions can switch between
-// region-flat indices, `(leaf_id, local_col)` tags, and reordered schemas.
-template <typename Fn>
-void RewriteExprColRefs(BoundExpr* expr, const Fn& map_fn) {
-  if (expr == nullptr) {
-    return;
-  }
-
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return;
-
-    case BoundExprKind::COLUMN_REF: {
-      auto& ref = static_cast<BoundColumnRefExpr&>(*expr);
-      ref.col_idx = map_fn(ref.col_idx);
-      return;
-    }
-
-    case BoundExprKind::UNARY:
-      RewriteExprColRefs(static_cast<BoundUnaryExpr&>(*expr).arg.get(), map_fn);
-      return;
-
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      RewriteExprColRefs(b.left.get(), map_fn);
-      RewriteExprColRefs(b.right.get(), map_fn);
-      return;
-    }
-
-    case BoundExprKind::BOOL:
-      for (auto& a : static_cast<BoundBoolExpr&>(*expr).args) {
-        RewriteExprColRefs(a.get(), map_fn);
-      }
-      return;
-
-    case BoundExprKind::NULL_TEST:
-      RewriteExprColRefs(static_cast<BoundNullTestExpr&>(*expr).arg.get(),
-                         map_fn);
-      return;
-
-    case BoundExprKind::CAST:
-      RewriteExprColRefs(static_cast<BoundCastExpr&>(*expr).arg.get(), map_fn);
-      return;
-
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        RewriteExprColRefs(w.cond.get(), map_fn);
-        RewriteExprColRefs(w.result.get(), map_fn);
-      }
-      RewriteExprColRefs(cs.else_expr.get(), map_fn);
-      return;
-    }
-
-    case BoundExprKind::COALESCE:
-      for (auto& a : static_cast<BoundCoalesceExpr&>(*expr).args) {
-        RewriteExprColRefs(a.get(), map_fn);
-      }
-      return;
-
-    case BoundExprKind::SCALAR_FUNC:
-      for (auto& a : static_cast<BoundScalarFuncExpr&>(*expr).args) {
-        RewriteExprColRefs(a.get(), map_fn);
-      }
-      return;
-
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      RewriteExprColRefs(agg.arg.get(), map_fn);
-      RewriteExprColRefs(agg.delim.get(), map_fn);
-      return;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      RewriteExprColRefs(sub.test_expr.get(), map_fn);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        RewriteSelectOuterColRefs(
-            sub.subquery.get(), /*target_depth=*/1,
-            [&map_fn](uint32_t old_idx) -> uint32_t {
-              return map_fn(old_idx);
-            });
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-      return;
-    }
-  }
-}
-
 struct JoinEdge {
   std::unique_ptr<BoundExpr> expr;
   std::set<size_t> touched_leaves;
@@ -145,10 +52,10 @@ struct JoinEdge {
 };
 
 // Rewrites `expr` into encoded column indices `(leaf_id << 16) | local_col`
-// so `JoinEdge` remains completely invariant to leaf permutations!
+// so `JoinEdge` remains completely invariant to leaf permutations.
 void EncodeLeafSlotCoords(BoundExpr* expr,
                           const std::vector<LeafSlotMapping>& flat_to_leaf) {
-  RewriteExprColRefs(expr, [&](uint32_t old_col) -> uint32_t {
+  RewriteColumnIndices(expr, [&](uint32_t old_col) -> uint32_t {
     const LeafSlotMapping& m = flat_to_leaf[old_col];
     return static_cast<uint32_t>((m.leaf_id << 16) | m.local_col);
   });
@@ -158,7 +65,7 @@ std::unique_ptr<BoundExpr> DecodeAndMaterializeEdgeExpr(
     const BoundExpr& encoded_expr,
     const std::vector<uint32_t>& leaf_offsets) {
   std::unique_ptr<BoundExpr> cloned = encoded_expr.Clone();
-  RewriteExprColRefs(cloned.get(), [&](uint32_t encoded) -> uint32_t {
+  RewriteColumnIndices(cloned.get(), [&](uint32_t encoded) -> uint32_t {
     const size_t leaf_id = static_cast<size_t>(encoded >> 16);
     const uint32_t local_col = encoded & 0xFFFFu;
     return leaf_offsets[leaf_id] + local_col;

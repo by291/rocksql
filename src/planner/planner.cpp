@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
 
@@ -239,55 +240,46 @@ std::string InferAggLabel(const BoundAggExpr& agg,
 // For `BoundSubqueryExpr`s in `SELECT` / `HAVING` / `ORDER BY`, any
 // `BoundOuterColRefExpr` at `target_depth == 1` referencing a grouped outer
 // column is rewritten to that `group_by[i]` slot in `agg_schema`.
-std::unique_ptr<BoundExpr> RewriteAggSubqueryExpr(
-    const BoundExpr& expr, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& group_by,
-    const std::vector<ColumnSchema>& agg_schema);
-
 void RewriteAggSubquerySelect(
     BoundSelect* sel, uint32_t target_depth,
     const std::vector<std::unique_ptr<BoundExpr>>& group_by,
     const std::vector<ColumnSchema>& agg_schema);
 
-void RewriteAggSubqueryTableRef(
-    BoundTableRef* ref, uint32_t target_depth,
+void RewriteAggSubqueryExprInPlace(
+    std::unique_ptr<BoundExpr>& slot, uint32_t target_depth,
     const std::vector<std::unique_ptr<BoundExpr>>& group_by,
     const std::vector<ColumnSchema>& agg_schema) {
-  if (ref == nullptr) {
-    return;
-  }
-  switch (ref->kind) {
-    case BoundTableRefKind::BASE_TABLE:
-    case BoundTableRefKind::VIRTUAL_TABLE:
-      return;
-    case BoundTableRefKind::SUBQUERY: {
-      auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
-      RewriteAggSubquerySelect(s.subquery.get(), target_depth, group_by,
-                               agg_schema);
-      return;
-    }
-    case BoundTableRefKind::JOIN: {
-      auto& j = static_cast<BoundJoinRef&>(*ref);
-      RewriteAggSubqueryTableRef(j.left.get(), target_depth, group_by,
-                                 agg_schema);
-      RewriteAggSubqueryTableRef(j.right.get(), target_depth, group_by,
-                                 agg_schema);
-      if (j.condition != nullptr) {
-        j.condition = RewriteAggSubqueryExpr(*j.condition, target_depth,
-                                             group_by, agg_schema);
-      }
-      return;
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
-      for (auto& a : tf.args) {
-        if (a != nullptr) {
-          a = RewriteAggSubqueryExpr(*a, target_depth, group_by, agg_schema);
+  TransformBoundExpr(slot, [&](std::unique_ptr<BoundExpr>& node) {
+    if (node->kind == BoundExprKind::OUTER_COLUMN_REF) {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*node);
+      if (oref.outer_depth == target_depth) {
+        const BoundColumnRefExpr as_local(oref.outer_col_idx, oref.return_type,
+                                          oref.col_name);
+        for (size_t i = 0; i < group_by.size(); ++i) {
+          if (group_by[i] != nullptr &&
+              BoundExprEquals(as_local, *group_by[i])) {
+            const uint32_t idx = static_cast<uint32_t>(i);
+            node = std::make_unique<BoundOuterColRefExpr>(
+                target_depth, idx, agg_schema[idx].type, agg_schema[idx].name);
+            break;
+          }
         }
       }
-      return;
+      return VisitControl::SKIP_CHILDREN;
     }
-  }
+
+    if (node->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*node);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        RewriteAggSubquerySelect(sub.subquery.get(), target_depth + 1, group_by,
+                                 agg_schema);
+        RefreshSubqueryOuterRefs(&sub);
+        sub.ReassignSubqueryId();
+      }
+    }
+
+    return VisitControl::CONTINUE;
+  });
 }
 
 void RewriteAggSubquerySelect(
@@ -297,212 +289,10 @@ void RewriteAggSubquerySelect(
   if (sel == nullptr) {
     return;
   }
-  RewriteAggSubquerySelect(sel->set_left.get(), target_depth, group_by,
-                           agg_schema);
-  RewriteAggSubquerySelect(sel->set_right.get(), target_depth, group_by,
-                           agg_schema);
-  for (auto& row : sel->values_rows) {
-    for (auto& cell : row) {
-      if (cell != nullptr) {
-        cell = RewriteAggSubqueryExpr(*cell, target_depth, group_by, agg_schema);
-      }
-    }
-  }
-  RewriteAggSubqueryTableRef(sel->from_ref.get(), target_depth, group_by,
-                             agg_schema);
-  if (sel->where_expr != nullptr) {
-    sel->where_expr = RewriteAggSubqueryExpr(*sel->where_expr, target_depth,
-                                             group_by, agg_schema);
-  }
-  for (BoundSelectItem& item : sel->select_list) {
-    if (item.expr != nullptr) {
-      item.expr = RewriteAggSubqueryExpr(*item.expr, target_depth, group_by,
-                                         agg_schema);
-    }
-  }
-  for (auto& gb : sel->group_by) {
-    if (gb != nullptr) {
-      gb = RewriteAggSubqueryExpr(*gb, target_depth, group_by, agg_schema);
-    }
-  }
-  for (auto& agg : sel->aggregates) {
-    if (agg != nullptr) {
-      if (agg->arg != nullptr) {
-        agg->arg = RewriteAggSubqueryExpr(*agg->arg, target_depth, group_by,
-                                          agg_schema);
-      }
-      if (agg->delim != nullptr) {
-        agg->delim = RewriteAggSubqueryExpr(*agg->delim, target_depth, group_by,
-                                            agg_schema);
-      }
-    }
-  }
-  if (sel->having_expr != nullptr) {
-    sel->having_expr = RewriteAggSubqueryExpr(*sel->having_expr, target_depth,
-                                              group_by, agg_schema);
-  }
-  for (BoundOrderByItem& ob : sel->order_by) {
-    if (ob.expr != nullptr) {
-      ob.expr = RewriteAggSubqueryExpr(*ob.expr, target_depth, group_by,
-                                       agg_schema);
-    }
-  }
-}
 
-std::unique_ptr<BoundExpr> RewriteAggSubqueryExpr(
-    const BoundExpr& expr, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& group_by,
-    const std::vector<ColumnSchema>& agg_schema) {
-  switch (expr.kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-      return expr.Clone();
-
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      const auto& oref = static_cast<const BoundOuterColRefExpr&>(expr);
-      if (oref.outer_depth == target_depth) {
-        const BoundColumnRefExpr as_local(oref.outer_col_idx, oref.return_type,
-                                          oref.col_name);
-        for (size_t i = 0; i < group_by.size(); ++i) {
-          if (group_by[i] != nullptr &&
-              BoundExprStructEquals(as_local, *group_by[i])) {
-            const uint32_t slot = static_cast<uint32_t>(i);
-            return std::make_unique<BoundOuterColRefExpr>(
-                target_depth, slot, agg_schema[slot].type,
-                agg_schema[slot].name);
-          }
-        }
-      }
-      return expr.Clone();
-    }
-
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
-      return std::make_unique<BoundUnaryExpr>(
-          u.op, u.return_type,
-          u.arg ? RewriteAggSubqueryExpr(*u.arg, target_depth, group_by,
-                                         agg_schema)
-                : nullptr);
-    }
-
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
-      return std::make_unique<BoundBinaryExpr>(
-          b.op, b.return_type,
-          b.left ? RewriteAggSubqueryExpr(*b.left, target_depth, group_by,
-                                          agg_schema)
-                 : nullptr,
-          b.right ? RewriteAggSubqueryExpr(*b.right, target_depth, group_by,
-                                           agg_schema)
-                  : nullptr);
-    }
-
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(b.args.size());
-      for (const auto& a : b.args) {
-        args.push_back(a ? RewriteAggSubqueryExpr(*a, target_depth, group_by,
-                                                  agg_schema)
-                         : nullptr);
-      }
-      return std::make_unique<BoundBoolExpr>(b.op, std::move(args));
-    }
-
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
-      return std::make_unique<BoundNullTestExpr>(
-          nt.op, nt.arg ? RewriteAggSubqueryExpr(*nt.arg, target_depth,
-                                                 group_by, agg_schema)
-                        : nullptr);
-    }
-
-    case BoundExprKind::CAST: {
-      const auto& c = static_cast<const BoundCastExpr&>(expr);
-      return std::make_unique<BoundCastExpr>(
-          c.arg ? RewriteAggSubqueryExpr(*c.arg, target_depth, group_by,
-                                         agg_schema)
-                : nullptr,
-          c.return_type);
-    }
-
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(expr);
-      std::vector<BoundCaseWhen> whens;
-      whens.reserve(cs.whens.size());
-      for (const auto& w : cs.whens) {
-        whens.push_back(BoundCaseWhen{
-            w.cond ? RewriteAggSubqueryExpr(*w.cond, target_depth, group_by,
-                                            agg_schema)
-                   : nullptr,
-            w.result ? RewriteAggSubqueryExpr(*w.result, target_depth, group_by,
-                                              agg_schema)
-                     : nullptr,
-        });
-      }
-      return std::make_unique<BoundCaseExpr>(
-          cs.return_type, std::move(whens),
-          cs.else_expr ? RewriteAggSubqueryExpr(*cs.else_expr, target_depth,
-                                                group_by, agg_schema)
-                       : nullptr);
-    }
-
-    case BoundExprKind::COALESCE: {
-      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(co.args.size());
-      for (const auto& a : co.args) {
-        args.push_back(a ? RewriteAggSubqueryExpr(*a, target_depth, group_by,
-                                                  agg_schema)
-                         : nullptr);
-      }
-      return std::make_unique<BoundCoalesceExpr>(co.return_type,
-                                                 std::move(args));
-    }
-
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(sf.args.size());
-      for (const auto& a : sf.args) {
-        args.push_back(a ? RewriteAggSubqueryExpr(*a, target_depth, group_by,
-                                                  agg_schema)
-                         : nullptr);
-      }
-      return std::make_unique<BoundScalarFuncExpr>(sf.func, sf.return_type,
-                                                   std::move(args));
-    }
-
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(expr);
-      return std::make_unique<BoundAggExpr>(
-          agg.func, agg.return_type,
-          agg.arg ? RewriteAggSubqueryExpr(*agg.arg, target_depth, group_by,
-                                           agg_schema)
-                  : nullptr,
-          agg.delim ? RewriteAggSubqueryExpr(*agg.delim, target_depth, group_by,
-                                             agg_schema)
-                    : nullptr);
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto cloned = expr.Clone();
-      auto& sub = static_cast<BoundSubqueryExpr&>(*cloned);
-      if (sub.test_expr != nullptr) {
-        sub.test_expr = RewriteAggSubqueryExpr(*sub.test_expr, target_depth,
-                                               group_by, agg_schema);
-      }
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        RewriteAggSubquerySelect(sub.subquery.get(), target_depth + 1, group_by,
-                                 agg_schema);
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-      return cloned;
-    }
-  }
-  return expr.Clone();
+  VisitBoundSelectExprsMut(*sel, [&](std::unique_ptr<BoundExpr>& expr) {
+    RewriteAggSubqueryExprInPlace(expr, target_depth, group_by, agg_schema);
+  });
 }
 
 std::unique_ptr<BoundExpr> RewriteAggOutputRefs(
@@ -510,151 +300,47 @@ std::unique_ptr<BoundExpr> RewriteAggOutputRefs(
     const std::vector<std::unique_ptr<BoundExpr>>& group_by,
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggregates,
     const std::vector<ColumnSchema>& agg_schema) {
-  if (expr.kind == BoundExprKind::AGGREGATE) {
-    const size_t g = group_by.size();
-    for (size_t j = 0; j < aggregates.size(); ++j) {
-      if (aggregates[j] != nullptr &&
-          BoundExprStructEquals(expr, *aggregates[j])) {
-        const uint32_t slot = static_cast<uint32_t>(g + j);
-        return std::make_unique<BoundColumnRefExpr>(
-            slot, agg_schema[slot].type, agg_schema[slot].name);
+  std::unique_ptr<BoundExpr> copy = expr.Clone();
+  TransformBoundExpr(copy, [&](std::unique_ptr<BoundExpr>& node) {
+    if (node->kind == BoundExprKind::AGGREGATE) {
+      const size_t g = group_by.size();
+      for (size_t j = 0; j < aggregates.size(); ++j) {
+        if (aggregates[j] != nullptr &&
+            BoundExprEquals(*node, *aggregates[j])) {
+          const uint32_t slot = static_cast<uint32_t>(g + j);
+          node = std::make_unique<BoundColumnRefExpr>(
+              slot, agg_schema[slot].type, agg_schema[slot].name);
+          return VisitControl::SKIP_CHILDREN;
+        }
+      }
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    if (node->kind != BoundExprKind::CONSTANT &&
+        node->kind != BoundExprKind::PARAM) {
+      for (size_t i = 0; i < group_by.size(); ++i) {
+        if (group_by[i] != nullptr && BoundExprEquals(*node, *group_by[i])) {
+          const uint32_t slot = static_cast<uint32_t>(i);
+          node = std::make_unique<BoundColumnRefExpr>(
+              slot, agg_schema[slot].type, agg_schema[slot].name);
+          return VisitControl::SKIP_CHILDREN;
+        }
       }
     }
-  }
 
-  if (expr.kind != BoundExprKind::CONSTANT &&
-      expr.kind != BoundExprKind::PARAM) {
-    for (size_t i = 0; i < group_by.size(); ++i) {
-      if (group_by[i] != nullptr && BoundExprStructEquals(expr, *group_by[i])) {
-        const uint32_t slot = static_cast<uint32_t>(i);
-        return std::make_unique<BoundColumnRefExpr>(
-            slot, agg_schema[slot].type, agg_schema[slot].name);
-      }
-    }
-  }
-
-  switch (expr.kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-    case BoundExprKind::OUTER_COLUMN_REF:
-    case BoundExprKind::AGGREGATE:
-      return expr.Clone();
-
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
-      return std::make_unique<BoundUnaryExpr>(
-          u.op, u.return_type,
-          u.arg ? RewriteAggOutputRefs(*u.arg, group_by, aggregates, agg_schema)
-                : nullptr);
-    }
-
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
-      return std::make_unique<BoundBinaryExpr>(
-          b.op, b.return_type,
-          b.left
-              ? RewriteAggOutputRefs(*b.left, group_by, aggregates, agg_schema)
-              : nullptr,
-          b.right
-              ? RewriteAggOutputRefs(*b.right, group_by, aggregates, agg_schema)
-              : nullptr);
-    }
-
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(b.args.size());
-      for (const auto& a : b.args) {
-        args.push_back(a ? RewriteAggOutputRefs(*a, group_by, aggregates,
-                                                agg_schema)
-                         : nullptr);
-      }
-      return std::make_unique<BoundBoolExpr>(b.op, std::move(args));
-    }
-
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
-      return std::make_unique<BoundNullTestExpr>(
-          nt.op,
-          nt.arg ? RewriteAggOutputRefs(*nt.arg, group_by, aggregates,
-                                        agg_schema)
-                 : nullptr);
-    }
-
-    case BoundExprKind::CAST: {
-      const auto& c = static_cast<const BoundCastExpr&>(expr);
-      return std::make_unique<BoundCastExpr>(
-          c.arg ? RewriteAggOutputRefs(*c.arg, group_by, aggregates, agg_schema)
-                : nullptr,
-          c.return_type);
-    }
-
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(expr);
-      std::vector<BoundCaseWhen> whens;
-      whens.reserve(cs.whens.size());
-      for (const auto& w : cs.whens) {
-        whens.push_back(BoundCaseWhen{
-            w.cond ? RewriteAggOutputRefs(*w.cond, group_by, aggregates,
-                                          agg_schema)
-                   : nullptr,
-            w.result ? RewriteAggOutputRefs(*w.result, group_by, aggregates,
-                                            agg_schema)
-                     : nullptr,
-        });
-      }
-      return std::make_unique<BoundCaseExpr>(
-          cs.return_type, std::move(whens),
-          cs.else_expr ? RewriteAggOutputRefs(*cs.else_expr, group_by,
-                                              aggregates, agg_schema)
-                       : nullptr);
-    }
-
-    case BoundExprKind::COALESCE: {
-      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(co.args.size());
-      for (const auto& a : co.args) {
-        args.push_back(a ? RewriteAggOutputRefs(*a, group_by, aggregates,
-                                                agg_schema)
-                         : nullptr);
-      }
-      return std::make_unique<BoundCoalesceExpr>(co.return_type,
-                                                 std::move(args));
-    }
-
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(sf.args.size());
-      for (const auto& a : sf.args) {
-        args.push_back(a ? RewriteAggOutputRefs(*a, group_by, aggregates,
-                                                agg_schema)
-                         : nullptr);
-      }
-      return std::make_unique<BoundScalarFuncExpr>(sf.func, sf.return_type,
-                                                   std::move(args));
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto cloned = expr.Clone();
-      auto& sub = static_cast<BoundSubqueryExpr&>(*cloned);
-      if (sub.test_expr != nullptr) {
-        sub.test_expr = RewriteAggOutputRefs(*sub.test_expr, group_by,
-                                             aggregates, agg_schema);
-      }
+    if (node->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*node);
       if (sub.is_correlated && sub.subquery != nullptr) {
         RewriteAggSubquerySelect(sub.subquery.get(), /*target_depth=*/1,
                                  group_by, agg_schema);
         RefreshSubqueryOuterRefs(&sub);
         sub.ReassignSubqueryId();
       }
-      return cloned;
     }
-  }
 
-  return expr.Clone();
+    return VisitControl::CONTINUE;
+  });
+  return copy;
 }
 
 // Rewrites an `ORDER BY` expression into `LogicalProjection`'s output schema
@@ -666,147 +352,37 @@ std::unique_ptr<BoundExpr> RewriteExprOnProjection(
     const std::vector<std::unique_ptr<BoundExpr>>& proj_exprs,
     const std::vector<ColumnSchema>& proj_schema, size_t select_count,
     bool* all_resolved) {
-  if (expr.kind != BoundExprKind::CONSTANT &&
-      expr.kind != BoundExprKind::PARAM) {
-    for (size_t k = 0; k < select_count; ++k) {
-      if (proj_exprs[k] != nullptr &&
-          BoundExprStructEquals(expr, *proj_exprs[k])) {
-        return std::make_unique<BoundColumnRefExpr>(
-            static_cast<uint32_t>(k), proj_schema[k].type,
-            proj_schema[k].name);
+  std::unique_ptr<BoundExpr> copy = expr.Clone();
+  TransformBoundExpr(copy, [&](std::unique_ptr<BoundExpr>& node) {
+    if (node->kind != BoundExprKind::CONSTANT &&
+        node->kind != BoundExprKind::PARAM) {
+      for (size_t k = 0; k < select_count; ++k) {
+        if (proj_exprs[k] != nullptr &&
+            BoundExprEquals(*node, *proj_exprs[k])) {
+          node = std::make_unique<BoundColumnRefExpr>(
+              static_cast<uint32_t>(k), proj_schema[k].type,
+              proj_schema[k].name);
+          return VisitControl::SKIP_CHILDREN;
+        }
       }
     }
-  }
 
-  switch (expr.kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return expr.Clone();
-
-    case BoundExprKind::COLUMN_REF:
+    if (node->kind == BoundExprKind::COLUMN_REF ||
+        node->kind == BoundExprKind::AGGREGATE) {
       *all_resolved = false;
-      return expr.Clone();
-
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
-      return std::make_unique<BoundUnaryExpr>(
-          u.op, u.return_type,
-          u.arg ? RewriteExprOnProjection(*u.arg, proj_exprs, proj_schema,
-                                          select_count, all_resolved)
-                : nullptr);
+      return VisitControl::SKIP_CHILDREN;
     }
 
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
-      return std::make_unique<BoundBinaryExpr>(
-          b.op, b.return_type,
-          b.left ? RewriteExprOnProjection(*b.left, proj_exprs, proj_schema,
-                                           select_count, all_resolved)
-                 : nullptr,
-          b.right ? RewriteExprOnProjection(*b.right, proj_exprs, proj_schema,
-                                            select_count, all_resolved)
-                  : nullptr);
-    }
-
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(b.args.size());
-      for (const auto& a : b.args) {
-        args.push_back(a ? RewriteExprOnProjection(*a, proj_exprs, proj_schema,
-                                                 select_count, all_resolved)
-                         : nullptr);
-      }
-      return std::make_unique<BoundBoolExpr>(b.op, std::move(args));
-    }
-
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
-      return std::make_unique<BoundNullTestExpr>(
-          nt.op, nt.arg ? RewriteExprOnProjection(*nt.arg, proj_exprs,
-                                                  proj_schema, select_count,
-                                                  all_resolved)
-                        : nullptr);
-    }
-
-    case BoundExprKind::CAST: {
-      const auto& c = static_cast<const BoundCastExpr&>(expr);
-      return std::make_unique<BoundCastExpr>(
-          c.arg ? RewriteExprOnProjection(*c.arg, proj_exprs, proj_schema,
-                                          select_count, all_resolved)
-                : nullptr,
-          c.return_type);
-    }
-
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(expr);
-      std::vector<BoundCaseWhen> whens;
-      whens.reserve(cs.whens.size());
-      for (const auto& w : cs.whens) {
-        whens.push_back(BoundCaseWhen{
-            w.cond ? RewriteExprOnProjection(*w.cond, proj_exprs, proj_schema,
-                                             select_count, all_resolved)
-                   : nullptr,
-            w.result ? RewriteExprOnProjection(*w.result, proj_exprs,
-                                               proj_schema, select_count,
-                                               all_resolved)
-                     : nullptr,
-        });
-      }
-      return std::make_unique<BoundCaseExpr>(
-          cs.return_type, std::move(whens),
-          cs.else_expr ? RewriteExprOnProjection(*cs.else_expr, proj_exprs,
-                                                 proj_schema, select_count,
-                                                 all_resolved)
-                       : nullptr);
-    }
-
-    case BoundExprKind::COALESCE: {
-      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(co.args.size());
-      for (const auto& a : co.args) {
-        args.push_back(a ? RewriteExprOnProjection(*a, proj_exprs, proj_schema,
-                                                 select_count, all_resolved)
-                         : nullptr);
-      }
-      return std::make_unique<BoundCoalesceExpr>(co.return_type,
-                                                 std::move(args));
-    }
-
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(sf.args.size());
-      for (const auto& a : sf.args) {
-        args.push_back(a ? RewriteExprOnProjection(*a, proj_exprs, proj_schema,
-                                                 select_count, all_resolved)
-                         : nullptr);
-      }
-      return std::make_unique<BoundScalarFuncExpr>(sf.func, sf.return_type,
-                                                   std::move(args));
-    }
-
-    case BoundExprKind::AGGREGATE:
-      *all_resolved = false;
-      return expr.Clone();
-
-    case BoundExprKind::SUBQUERY: {
-      auto cloned = expr.Clone();
-      auto& sub = static_cast<BoundSubqueryExpr&>(*cloned);
-      if (sub.test_expr != nullptr) {
-        sub.test_expr = RewriteExprOnProjection(
-            *sub.test_expr, proj_exprs, proj_schema, select_count, all_resolved);
-      }
+    if (node->kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(*node);
       if (sub.is_correlated || !sub.outer_col_indices.empty()) {
         *all_resolved = false;
       }
-      return cloned;
     }
-  }
 
-  return expr.Clone();
+    return VisitControl::CONTINUE;
+  });
+  return copy;
 }
 
 JoinType FlipOuterJoinType(JoinType jt) noexcept {

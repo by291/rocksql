@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "planner/logical_plan.hpp"
@@ -34,14 +35,15 @@ namespace rocksql {
 // Total SQL value comparison over two non-NULL values of identical `LogicalType`.
 [[nodiscard]] int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept;
 
-// Structural equality over two `BoundExpr` subtrees (used for aggregate/group-by
-// expression matching and projection column reuse).
-[[nodiscard]] bool BoundExprStructEquals(const BoundExpr& a,
-                                         const BoundExpr& b) noexcept;
-
 // Collects all 0-based `BoundColumnRefExpr::col_idx` values inside `expr`.
 void CollectReferencedColumns(const BoundExpr* expr,
                               std::set<uint32_t>* out_cols);
+
+// Applies `map_fn(old_col) -> new_col` to every local
+// `BoundColumnRefExpr::col_idx` inside `expr` (and depth-1
+// `BoundOuterColRefExpr::outer_col_idx` inside nested correlated subqueries).
+void RewriteColumnIndices(BoundExpr* expr,
+                          const std::function<uint32_t(uint32_t)>& map_fn);
 
 // Remaps every `BoundColumnRefExpr::col_idx` inside `expr` via `old_to_new`.
 void RemapColumnIndices(BoundExpr* expr,

@@ -93,432 +93,6 @@ int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
   return 0;
 }
 
-namespace {
-
-bool NullableStructEquals(const BoundExpr* a, const BoundExpr* b) noexcept {
-  if (a == nullptr || b == nullptr) {
-    return a == b;
-  }
-  return BoundExprStructEquals(*a, *b);
-}
-
-bool BoundSelectStructEquals(const BoundSelect& a,
-                             const BoundSelect& b) noexcept;
-
-bool BoundTableRefStructEquals(const BoundTableRef* a,
-                               const BoundTableRef* b) noexcept {
-  if (a == nullptr || b == nullptr) {
-    return a == b;
-  }
-  if (a->kind != b->kind) {
-    return false;
-  }
-  switch (a->kind) {
-    case BoundTableRefKind::BASE_TABLE: {
-      const auto& ba = static_cast<const BoundBaseTableRef&>(*a);
-      const auto& bb = static_cast<const BoundBaseTableRef&>(*b);
-      return ba.table == bb.table && ba.alias == bb.alias &&
-             ba.col_offset == bb.col_offset;
-    }
-    case BoundTableRefKind::VIRTUAL_TABLE: {
-      const auto& va = static_cast<const BoundVirtualTableRef&>(*a);
-      const auto& vb = static_cast<const BoundVirtualTableRef&>(*b);
-      return va.virtual_kind == vb.virtual_kind &&
-             va.table_name == vb.table_name && va.alias == vb.alias &&
-             va.col_offset == vb.col_offset;
-    }
-    case BoundTableRefKind::SUBQUERY: {
-      const auto& sa = static_cast<const BoundSubqueryTableRef&>(*a);
-      const auto& sb = static_cast<const BoundSubqueryTableRef&>(*b);
-      if (sa.alias != sb.alias || sa.col_offset != sb.col_offset ||
-          sa.col_names != sb.col_names) {
-        return false;
-      }
-      if (sa.subquery == nullptr || sb.subquery == nullptr) {
-        return sa.subquery == sb.subquery;
-      }
-      return BoundSelectStructEquals(*sa.subquery, *sb.subquery);
-    }
-    case BoundTableRefKind::JOIN: {
-      const auto& ja = static_cast<const BoundJoinRef&>(*a);
-      const auto& jb = static_cast<const BoundJoinRef&>(*b);
-      return ja.join_type == jb.join_type &&
-             BoundTableRefStructEquals(ja.left.get(), jb.left.get()) &&
-             BoundTableRefStructEquals(ja.right.get(), jb.right.get()) &&
-             NullableStructEquals(ja.condition.get(), jb.condition.get());
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      const auto& ta = static_cast<const BoundTableFuncRef&>(*a);
-      const auto& tb = static_cast<const BoundTableFuncRef&>(*b);
-      if (ta.func_name != tb.func_name || ta.alias != tb.alias ||
-          ta.col_name != tb.col_name || ta.col_type != tb.col_type ||
-          ta.col_offset != tb.col_offset ||
-          ta.args.size() != tb.args.size()) {
-        return false;
-      }
-      for (size_t i = 0; i < ta.args.size(); ++i) {
-        if (!NullableStructEquals(ta.args[i].get(), tb.args[i].get())) {
-          return false;
-        }
-      }
-      return true;
-    }
-  }
-  return false;
-}
-
-bool BoundSelectStructEquals(const BoundSelect& a,
-                             const BoundSelect& b) noexcept {
-  if (a.set_op != b.set_op || a.table != b.table ||
-      a.is_distinct != b.is_distinct ||
-      a.limit != b.limit || a.offset != b.offset ||
-      a.values_rows.size() != b.values_rows.size() ||
-      a.select_list.size() != b.select_list.size() ||
-      a.group_by.size() != b.group_by.size() ||
-      a.aggregates.size() != b.aggregates.size() ||
-      a.order_by.size() != b.order_by.size()) {
-    return false;
-  }
-  if ((a.set_left == nullptr) != (b.set_left == nullptr) ||
-      (a.set_left != nullptr &&
-       !BoundSelectStructEquals(*a.set_left, *b.set_left)) ||
-      (a.set_right == nullptr) != (b.set_right == nullptr) ||
-      (a.set_right != nullptr &&
-       !BoundSelectStructEquals(*a.set_right, *b.set_right))) {
-    return false;
-  }
-  for (size_t r = 0; r < a.values_rows.size(); ++r) {
-    if (a.values_rows[r].size() != b.values_rows[r].size()) {
-      return false;
-    }
-    for (size_t c = 0; c < a.values_rows[r].size(); ++c) {
-      if (!NullableStructEquals(a.values_rows[r][c].get(),
-                                b.values_rows[r][c].get())) {
-        return false;
-      }
-    }
-  }
-  if (!BoundTableRefStructEquals(a.from_ref.get(), b.from_ref.get()) ||
-      !NullableStructEquals(a.where_expr.get(), b.where_expr.get()) ||
-      !NullableStructEquals(a.having_expr.get(), b.having_expr.get())) {
-    return false;
-  }
-  for (size_t i = 0; i < a.select_list.size(); ++i) {
-    if (a.select_list[i].name != b.select_list[i].name ||
-        !NullableStructEquals(a.select_list[i].expr.get(),
-                              b.select_list[i].expr.get())) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i < a.group_by.size(); ++i) {
-    if (!NullableStructEquals(a.group_by[i].get(), b.group_by[i].get())) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i < a.aggregates.size(); ++i) {
-    if (!NullableStructEquals(a.aggregates[i].get(), b.aggregates[i].get())) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i < a.order_by.size(); ++i) {
-    if (a.order_by[i].is_desc != b.order_by[i].is_desc ||
-        a.order_by[i].nulls_first != b.order_by[i].nulls_first ||
-        !NullableStructEquals(a.order_by[i].expr.get(),
-                              b.order_by[i].expr.get())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void CollectSubqueryOuterRefsRecursive(const BoundSelect& sel,
-                                       uint32_t target_depth,
-                                       std::set<uint32_t>* out_cols,
-                                       bool* out_any_outer_ref);
-
-void CollectExprOuterRefs(const BoundExpr* expr, uint32_t target_depth,
-                          std::set<uint32_t>* out_cols,
-                          bool* out_any_outer_ref) {
-  if (expr == nullptr) {
-    return;
-  }
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-      return;
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
-      if (oref.outer_depth == target_depth) {
-        out_cols->insert(oref.outer_col_idx);
-        *out_any_outer_ref = true;
-      } else if (oref.outer_depth > target_depth) {
-        *out_any_outer_ref = true;
-      }
-      return;
-    }
-    case BoundExprKind::UNARY:
-      CollectExprOuterRefs(static_cast<const BoundUnaryExpr&>(*expr).arg.get(),
-                           target_depth, out_cols, out_any_outer_ref);
-      return;
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
-      CollectExprOuterRefs(b.left.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      CollectExprOuterRefs(b.right.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      return;
-    }
-    case BoundExprKind::BOOL:
-      for (const auto& a : static_cast<const BoundBoolExpr&>(*expr).args) {
-        CollectExprOuterRefs(a.get(), target_depth, out_cols, out_any_outer_ref);
-      }
-      return;
-    case BoundExprKind::NULL_TEST:
-      CollectExprOuterRefs(
-          static_cast<const BoundNullTestExpr&>(*expr).arg.get(), target_depth,
-          out_cols, out_any_outer_ref);
-      return;
-    case BoundExprKind::CAST:
-      CollectExprOuterRefs(static_cast<const BoundCastExpr&>(*expr).arg.get(),
-                           target_depth, out_cols, out_any_outer_ref);
-      return;
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
-      for (const auto& w : cs.whens) {
-        CollectExprOuterRefs(w.cond.get(), target_depth, out_cols,
-                             out_any_outer_ref);
-        CollectExprOuterRefs(w.result.get(), target_depth, out_cols,
-                             out_any_outer_ref);
-      }
-      CollectExprOuterRefs(cs.else_expr.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      return;
-    }
-    case BoundExprKind::COALESCE:
-      for (const auto& a :
-           static_cast<const BoundCoalesceExpr&>(*expr).args) {
-        CollectExprOuterRefs(a.get(), target_depth, out_cols, out_any_outer_ref);
-      }
-      return;
-    case BoundExprKind::SCALAR_FUNC:
-      for (const auto& a :
-           static_cast<const BoundScalarFuncExpr&>(*expr).args) {
-        CollectExprOuterRefs(a.get(), target_depth, out_cols, out_any_outer_ref);
-      }
-      return;
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
-      CollectExprOuterRefs(agg.arg.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      CollectExprOuterRefs(agg.delim.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      return;
-    }
-    case BoundExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
-      CollectExprOuterRefs(sub.test_expr.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      if (sub.subquery != nullptr) {
-        CollectSubqueryOuterRefsRecursive(*sub.subquery, target_depth + 1,
-                                          out_cols, out_any_outer_ref);
-      }
-      return;
-    }
-  }
-}
-
-void CollectTableRefOuterRefs(const BoundTableRef* ref, uint32_t target_depth,
-                              std::set<uint32_t>* out_cols,
-                              bool* out_any_outer_ref) {
-  if (ref == nullptr) {
-    return;
-  }
-  switch (ref->kind) {
-    case BoundTableRefKind::BASE_TABLE:
-    case BoundTableRefKind::VIRTUAL_TABLE:
-      return;
-    case BoundTableRefKind::SUBQUERY: {
-      const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
-      if (s.subquery != nullptr) {
-        CollectSubqueryOuterRefsRecursive(*s.subquery, target_depth, out_cols,
-                                          out_any_outer_ref);
-      }
-      return;
-    }
-    case BoundTableRefKind::JOIN: {
-      const auto& j = static_cast<const BoundJoinRef&>(*ref);
-      CollectTableRefOuterRefs(j.left.get(), target_depth, out_cols,
-                               out_any_outer_ref);
-      CollectTableRefOuterRefs(j.right.get(), target_depth, out_cols,
-                               out_any_outer_ref);
-      CollectExprOuterRefs(j.condition.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-      return;
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
-      for (const auto& a : tf.args) {
-        CollectExprOuterRefs(a.get(), target_depth, out_cols,
-                             out_any_outer_ref);
-      }
-      return;
-    }
-  }
-}
-
-void CollectSubqueryOuterRefsRecursive(const BoundSelect& sel,
-                                       uint32_t target_depth,
-                                       std::set<uint32_t>* out_cols,
-                                       bool* out_any_outer_ref) {
-  if (sel.set_left != nullptr) {
-    CollectSubqueryOuterRefsRecursive(*sel.set_left, target_depth, out_cols,
-                                      out_any_outer_ref);
-  }
-  if (sel.set_right != nullptr) {
-    CollectSubqueryOuterRefsRecursive(*sel.set_right, target_depth, out_cols,
-                                      out_any_outer_ref);
-  }
-  for (const auto& row : sel.values_rows) {
-    for (const auto& cell : row) {
-      CollectExprOuterRefs(cell.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-    }
-  }
-  CollectTableRefOuterRefs(sel.from_ref.get(), target_depth, out_cols,
-                           out_any_outer_ref);
-  CollectExprOuterRefs(sel.where_expr.get(), target_depth, out_cols,
-                       out_any_outer_ref);
-  for (const BoundSelectItem& item : sel.select_list) {
-    CollectExprOuterRefs(item.expr.get(), target_depth, out_cols,
-                         out_any_outer_ref);
-  }
-  for (const auto& gb : sel.group_by) {
-    CollectExprOuterRefs(gb.get(), target_depth, out_cols, out_any_outer_ref);
-  }
-  for (const auto& agg : sel.aggregates) {
-    CollectExprOuterRefs(agg.get(), target_depth, out_cols, out_any_outer_ref);
-  }
-  CollectExprOuterRefs(sel.having_expr.get(), target_depth, out_cols,
-                       out_any_outer_ref);
-  for (const BoundOrderByItem& ob : sel.order_by) {
-    CollectExprOuterRefs(ob.expr.get(), target_depth, out_cols,
-                         out_any_outer_ref);
-  }
-}
-
-void RewriteExprOuterColRefs(BoundExpr* expr, uint32_t target_depth,
-                             const std::function<uint32_t(uint32_t)>& map_fn) {
-  if (expr == nullptr) {
-    return;
-  }
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-      return;
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      auto& oref = static_cast<BoundOuterColRefExpr&>(*expr);
-      if (oref.outer_depth == target_depth) {
-        oref.outer_col_idx = map_fn(oref.outer_col_idx);
-      }
-      return;
-    }
-    case BoundExprKind::UNARY:
-      RewriteExprOuterColRefs(static_cast<BoundUnaryExpr&>(*expr).arg.get(),
-                              target_depth, map_fn);
-      return;
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      RewriteExprOuterColRefs(b.left.get(), target_depth, map_fn);
-      RewriteExprOuterColRefs(b.right.get(), target_depth, map_fn);
-      return;
-    }
-    case BoundExprKind::BOOL:
-      for (auto& a : static_cast<BoundBoolExpr&>(*expr).args) {
-        RewriteExprOuterColRefs(a.get(), target_depth, map_fn);
-      }
-      return;
-    case BoundExprKind::NULL_TEST:
-      RewriteExprOuterColRefs(static_cast<BoundNullTestExpr&>(*expr).arg.get(),
-                              target_depth, map_fn);
-      return;
-    case BoundExprKind::CAST:
-      RewriteExprOuterColRefs(static_cast<BoundCastExpr&>(*expr).arg.get(),
-                              target_depth, map_fn);
-      return;
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        RewriteExprOuterColRefs(w.cond.get(), target_depth, map_fn);
-        RewriteExprOuterColRefs(w.result.get(), target_depth, map_fn);
-      }
-      RewriteExprOuterColRefs(cs.else_expr.get(), target_depth, map_fn);
-      return;
-    }
-    case BoundExprKind::COALESCE:
-      for (auto& a : static_cast<BoundCoalesceExpr&>(*expr).args) {
-        RewriteExprOuterColRefs(a.get(), target_depth, map_fn);
-      }
-      return;
-    case BoundExprKind::SCALAR_FUNC:
-      for (auto& a : static_cast<BoundScalarFuncExpr&>(*expr).args) {
-        RewriteExprOuterColRefs(a.get(), target_depth, map_fn);
-      }
-      return;
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      RewriteExprOuterColRefs(agg.arg.get(), target_depth, map_fn);
-      RewriteExprOuterColRefs(agg.delim.get(), target_depth, map_fn);
-      return;
-    }
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      RewriteExprOuterColRefs(sub.test_expr.get(), target_depth, map_fn);
-      if (sub.subquery != nullptr) {
-        RewriteSelectOuterColRefs(sub.subquery.get(), target_depth + 1, map_fn);
-      }
-      return;
-    }
-  }
-}
-
-void RewriteTableRefOuterColRefs(
-    BoundTableRef* ref, uint32_t target_depth,
-    const std::function<uint32_t(uint32_t)>& map_fn) {
-  if (ref == nullptr) {
-    return;
-  }
-  switch (ref->kind) {
-    case BoundTableRefKind::BASE_TABLE:
-    case BoundTableRefKind::VIRTUAL_TABLE:
-      return;
-    case BoundTableRefKind::SUBQUERY: {
-      auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
-      if (s.subquery != nullptr) {
-        RewriteSelectOuterColRefs(s.subquery.get(), target_depth, map_fn);
-      }
-      return;
-    }
-    case BoundTableRefKind::JOIN: {
-      auto& j = static_cast<BoundJoinRef&>(*ref);
-      RewriteTableRefOuterColRefs(j.left.get(), target_depth, map_fn);
-      RewriteTableRefOuterColRefs(j.right.get(), target_depth, map_fn);
-      RewriteExprOuterColRefs(j.condition.get(), target_depth, map_fn);
-      return;
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
-      for (auto& a : tf.args) {
-        RewriteExprOuterColRefs(a.get(), target_depth, map_fn);
-      }
-      return;
-    }
-  }
-}
-
-}  // namespace
-
 void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
   if (sub == nullptr) {
     return;
@@ -526,8 +100,8 @@ void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
   std::set<uint32_t> outer_cols;
   bool any_outer_ref = false;
   if (sub->subquery != nullptr) {
-    CollectSubqueryOuterRefsRecursive(*sub->subquery, /*target_depth=*/1,
-                                      &outer_cols, &any_outer_ref);
+    CollectSelectOuterRefs(*sub->subquery, /*target_depth=*/1, &outer_cols,
+                           &any_outer_ref);
   }
   sub->outer_col_indices.assign(outer_cols.begin(), outer_cols.end());
   sub->is_correlated = any_outer_ref;
@@ -539,449 +113,85 @@ void RewriteSelectOuterColRefs(
   if (sel == nullptr) {
     return;
   }
-  RewriteSelectOuterColRefs(sel->set_left.get(), target_depth, map_fn);
-  RewriteSelectOuterColRefs(sel->set_right.get(), target_depth, map_fn);
-  for (auto& row : sel->values_rows) {
-    for (auto& cell : row) {
-      RewriteExprOuterColRefs(cell.get(), target_depth, map_fn);
-    }
-  }
-  RewriteTableRefOuterColRefs(sel->from_ref.get(), target_depth, map_fn);
-  RewriteExprOuterColRefs(sel->where_expr.get(), target_depth, map_fn);
-  for (BoundSelectItem& item : sel->select_list) {
-    RewriteExprOuterColRefs(item.expr.get(), target_depth, map_fn);
-  }
-  for (auto& gb : sel->group_by) {
-    RewriteExprOuterColRefs(gb.get(), target_depth, map_fn);
-  }
-  for (auto& agg : sel->aggregates) {
-    RewriteExprOuterColRefs(agg.get(), target_depth, map_fn);
-  }
-  RewriteExprOuterColRefs(sel->having_expr.get(), target_depth, map_fn);
-  for (BoundOrderByItem& ob : sel->order_by) {
-    RewriteExprOuterColRefs(ob.expr.get(), target_depth, map_fn);
-  }
-}
 
-bool BoundExprStructEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
-  if (a.kind != b.kind || a.return_type != b.return_type) {
-    return false;
-  }
-
-  switch (a.kind) {
-    case BoundExprKind::CONSTANT: {
-      const Value& va = static_cast<const BoundConstantExpr&>(a).value;
-      const Value& vb = static_cast<const BoundConstantExpr&>(b).value;
-      if (va.IsNull() && vb.IsNull()) {
-        return true;
-      }
-      if (va.IsNull() != vb.IsNull()) {
-        return false;
-      }
-      if (va.Type().id == TypeId::FLOAT8 && vb.Type().id == TypeId::FLOAT8 &&
-          std::isnan(va.GetFloat8()) && std::isnan(vb.GetFloat8())) {
-        return true;
-      }
-      return va == vb;
-    }
-
-    case BoundExprKind::COLUMN_REF:
-      return static_cast<const BoundColumnRefExpr&>(a).col_idx ==
-             static_cast<const BoundColumnRefExpr&>(b).col_idx;
-
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      const auto& oa = static_cast<const BoundOuterColRefExpr&>(a);
-      const auto& ob = static_cast<const BoundOuterColRefExpr&>(b);
-      return oa.outer_depth == ob.outer_depth &&
-             oa.outer_col_idx == ob.outer_col_idx;
-    }
-
-    case BoundExprKind::PARAM:
-      return static_cast<const BoundParamExpr&>(a).param_idx ==
-             static_cast<const BoundParamExpr&>(b).param_idx;
-
-    case BoundExprKind::UNARY: {
-      const auto& ua = static_cast<const BoundUnaryExpr&>(a);
-      const auto& ub = static_cast<const BoundUnaryExpr&>(b);
-      return ua.op == ub.op &&
-             NullableStructEquals(ua.arg.get(), ub.arg.get());
-    }
-
-    case BoundExprKind::BINARY: {
-      const auto& ba = static_cast<const BoundBinaryExpr&>(a);
-      const auto& bb = static_cast<const BoundBinaryExpr&>(b);
-      return ba.op == bb.op &&
-             NullableStructEquals(ba.left.get(), bb.left.get()) &&
-             NullableStructEquals(ba.right.get(), bb.right.get());
-    }
-
-    case BoundExprKind::BOOL: {
-      const auto& ba = static_cast<const BoundBoolExpr&>(a);
-      const auto& bb = static_cast<const BoundBoolExpr&>(b);
-      if (ba.op != bb.op || ba.args.size() != bb.args.size()) {
-        return false;
-      }
-      for (size_t i = 0; i < ba.args.size(); ++i) {
-        if (!NullableStructEquals(ba.args[i].get(), bb.args[i].get())) {
-          return false;
+  VisitBoundSelectExprsMut(
+      *sel, [target_depth, &map_fn](std::unique_ptr<BoundExpr>& expr) {
+        if (expr == nullptr) {
+          return;
         }
-      }
-      return true;
-    }
-
-    case BoundExprKind::NULL_TEST: {
-      const auto& na = static_cast<const BoundNullTestExpr&>(a);
-      const auto& nb = static_cast<const BoundNullTestExpr&>(b);
-      return na.op == nb.op &&
-             NullableStructEquals(na.arg.get(), nb.arg.get());
-    }
-
-    case BoundExprKind::CAST:
-      return NullableStructEquals(
-          static_cast<const BoundCastExpr&>(a).arg.get(),
-          static_cast<const BoundCastExpr&>(b).arg.get());
-
-    case BoundExprKind::CASE: {
-      const auto& ca = static_cast<const BoundCaseExpr&>(a);
-      const auto& cb = static_cast<const BoundCaseExpr&>(b);
-      if (ca.whens.size() != cb.whens.size() ||
-          !NullableStructEquals(ca.else_expr.get(), cb.else_expr.get())) {
-        return false;
-      }
-      for (size_t i = 0; i < ca.whens.size(); ++i) {
-        if (!NullableStructEquals(ca.whens[i].cond.get(),
-                                  cb.whens[i].cond.get()) ||
-            !NullableStructEquals(ca.whens[i].result.get(),
-                                  cb.whens[i].result.get())) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case BoundExprKind::COALESCE: {
-      const auto& ca = static_cast<const BoundCoalesceExpr&>(a);
-      const auto& cb = static_cast<const BoundCoalesceExpr&>(b);
-      if (ca.args.size() != cb.args.size()) {
-        return false;
-      }
-      for (size_t i = 0; i < ca.args.size(); ++i) {
-        if (!NullableStructEquals(ca.args[i].get(), cb.args[i].get())) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sa = static_cast<const BoundScalarFuncExpr&>(a);
-      const auto& sb = static_cast<const BoundScalarFuncExpr&>(b);
-      if (sa.func != sb.func || sa.args.size() != sb.args.size()) {
-        return false;
-      }
-      for (size_t i = 0; i < sa.args.size(); ++i) {
-        if (!NullableStructEquals(sa.args[i].get(), sb.args[i].get())) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case BoundExprKind::AGGREGATE: {
-      const auto& aa = static_cast<const BoundAggExpr&>(a);
-      const auto& ab = static_cast<const BoundAggExpr&>(b);
-      return aa.func == ab.func &&
-             NullableStructEquals(aa.arg.get(), ab.arg.get()) &&
-             NullableStructEquals(aa.delim.get(), ab.delim.get());
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      const auto& sa = static_cast<const BoundSubqueryExpr&>(a);
-      const auto& sb = static_cast<const BoundSubqueryExpr&>(b);
-      if (sa.sub_kind != sb.sub_kind ||
-          !NullableStructEquals(sa.test_expr.get(), sb.test_expr.get())) {
-        return false;
-      }
-      if (sa.subquery == nullptr || sb.subquery == nullptr) {
-        return sa.subquery == sb.subquery;
-      }
-      return BoundSelectStructEquals(*sa.subquery, *sb.subquery);
-    }
-  }
-
-  return false;
+        VisitBoundExprMut(*expr, [target_depth, &map_fn](BoundExpr& node) {
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth == target_depth) {
+              oref.outer_col_idx = map_fn(oref.outer_col_idx);
+            }
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            auto& sub = static_cast<BoundSubqueryExpr&>(node);
+            if (sub.subquery != nullptr) {
+              RewriteSelectOuterColRefs(sub.subquery.get(), target_depth + 1,
+                                        map_fn);
+            }
+          }
+        });
+      });
 }
 
 void CollectReferencedColumns(const BoundExpr* expr,
                               std::set<uint32_t>* out_cols) {
+  if (expr == nullptr || out_cols == nullptr) {
+    return;
+  }
+
+  VisitBoundExpr(*expr, [out_cols](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      out_cols->insert(static_cast<const BoundColumnRefExpr&>(node).col_idx);
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      // `VisitBoundExpr` descends into `sub.test_expr` and stops at
+      // `sub.subquery`; incorporate cached immediate outer-scope column refs.
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      for (uint32_t c : sub.outer_col_indices) {
+        out_cols->insert(c);
+      }
+    }
+  });
+}
+
+void RewriteColumnIndices(BoundExpr* expr,
+                          const std::function<uint32_t(uint32_t)>& map_fn) {
   if (expr == nullptr) {
     return;
   }
 
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return;
-
-    case BoundExprKind::COLUMN_REF:
-      out_cols->insert(static_cast<const BoundColumnRefExpr&>(*expr).col_idx);
-      return;
-
-    case BoundExprKind::UNARY:
-      CollectReferencedColumns(
-          static_cast<const BoundUnaryExpr&>(*expr).arg.get(), out_cols);
-      return;
-
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
-      CollectReferencedColumns(b.left.get(), out_cols);
-      CollectReferencedColumns(b.right.get(), out_cols);
-      return;
+  VisitBoundExprMut(*expr, [&map_fn](BoundExpr& node) {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      auto& ref = static_cast<BoundColumnRefExpr&>(node);
+      ref.col_idx = map_fn(ref.col_idx);
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(node);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        RewriteSelectOuterColRefs(sub.subquery.get(), /*target_depth=*/1,
+                                  map_fn);
+        RefreshSubqueryOuterRefs(&sub);
+        sub.ReassignSubqueryId();
+      }
     }
-
-    case BoundExprKind::BOOL:
-      for (const auto& arg : static_cast<const BoundBoolExpr&>(*expr).args) {
-        CollectReferencedColumns(arg.get(), out_cols);
-      }
-      return;
-
-    case BoundExprKind::NULL_TEST:
-      CollectReferencedColumns(
-          static_cast<const BoundNullTestExpr&>(*expr).arg.get(), out_cols);
-      return;
-
-    case BoundExprKind::CAST:
-      CollectReferencedColumns(
-          static_cast<const BoundCastExpr&>(*expr).arg.get(), out_cols);
-      return;
-
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
-      for (const auto& w : cs.whens) {
-        CollectReferencedColumns(w.cond.get(), out_cols);
-        CollectReferencedColumns(w.result.get(), out_cols);
-      }
-      CollectReferencedColumns(cs.else_expr.get(), out_cols);
-      return;
-    }
-
-    case BoundExprKind::COALESCE:
-      for (const auto& arg :
-           static_cast<const BoundCoalesceExpr&>(*expr).args) {
-        CollectReferencedColumns(arg.get(), out_cols);
-      }
-      return;
-
-    case BoundExprKind::SCALAR_FUNC:
-      for (const auto& arg :
-           static_cast<const BoundScalarFuncExpr&>(*expr).args) {
-        CollectReferencedColumns(arg.get(), out_cols);
-      }
-      return;
-
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
-      CollectReferencedColumns(agg.arg.get(), out_cols);
-      CollectReferencedColumns(agg.delim.get(), out_cols);
-      return;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
-      CollectReferencedColumns(sub.test_expr.get(), out_cols);
-      for (uint32_t c : sub.outer_col_indices) {
-        out_cols->insert(c);
-      }
-      return;
-    }
-  }
+  });
 }
 
 void RemapColumnIndices(BoundExpr* expr,
                         const std::vector<uint32_t>& old_to_new) {
-  if (expr == nullptr) {
-    return;
-  }
-
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return;
-
-    case BoundExprKind::COLUMN_REF: {
-      auto& ref = static_cast<BoundColumnRefExpr&>(*expr);
-      if (ref.col_idx < old_to_new.size()) {
-        ref.col_idx = old_to_new[ref.col_idx];
-      }
-      return;
-    }
-
-    case BoundExprKind::UNARY:
-      RemapColumnIndices(static_cast<BoundUnaryExpr&>(*expr).arg.get(),
-                         old_to_new);
-      return;
-
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      RemapColumnIndices(b.left.get(), old_to_new);
-      RemapColumnIndices(b.right.get(), old_to_new);
-      return;
-    }
-
-    case BoundExprKind::BOOL:
-      for (auto& arg : static_cast<BoundBoolExpr&>(*expr).args) {
-        RemapColumnIndices(arg.get(), old_to_new);
-      }
-      return;
-
-    case BoundExprKind::NULL_TEST:
-      RemapColumnIndices(static_cast<BoundNullTestExpr&>(*expr).arg.get(),
-                         old_to_new);
-      return;
-
-    case BoundExprKind::CAST:
-      RemapColumnIndices(static_cast<BoundCastExpr&>(*expr).arg.get(),
-                         old_to_new);
-      return;
-
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        RemapColumnIndices(w.cond.get(), old_to_new);
-        RemapColumnIndices(w.result.get(), old_to_new);
-      }
-      RemapColumnIndices(cs.else_expr.get(), old_to_new);
-      return;
-    }
-
-    case BoundExprKind::COALESCE:
-      for (auto& arg : static_cast<BoundCoalesceExpr&>(*expr).args) {
-        RemapColumnIndices(arg.get(), old_to_new);
-      }
-      return;
-
-    case BoundExprKind::SCALAR_FUNC:
-      for (auto& arg : static_cast<BoundScalarFuncExpr&>(*expr).args) {
-        RemapColumnIndices(arg.get(), old_to_new);
-      }
-      return;
-
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      RemapColumnIndices(agg.arg.get(), old_to_new);
-      RemapColumnIndices(agg.delim.get(), old_to_new);
-      return;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      RemapColumnIndices(sub.test_expr.get(), old_to_new);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        RewriteSelectOuterColRefs(
-            sub.subquery.get(), /*target_depth=*/1,
-            [&old_to_new](uint32_t old_idx) -> uint32_t {
-              return (old_idx < old_to_new.size()) ? old_to_new[old_idx]
-                                                   : old_idx;
-            });
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-      return;
-    }
-  }
+  RewriteColumnIndices(expr, [&old_to_new](uint32_t old_idx) -> uint32_t {
+    return (old_idx < old_to_new.size()) ? old_to_new[old_idx] : old_idx;
+  });
 }
 
 void ShiftColumnIndices(BoundExpr* expr, int32_t delta) {
   if (expr == nullptr || delta == 0) {
     return;
   }
-
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return;
-
-    case BoundExprKind::COLUMN_REF: {
-      auto& ref = static_cast<BoundColumnRefExpr&>(*expr);
-      ref.col_idx =
-          static_cast<uint32_t>(static_cast<int32_t>(ref.col_idx) + delta);
-      return;
-    }
-
-    case BoundExprKind::UNARY:
-      ShiftColumnIndices(static_cast<BoundUnaryExpr&>(*expr).arg.get(), delta);
-      return;
-
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      ShiftColumnIndices(b.left.get(), delta);
-      ShiftColumnIndices(b.right.get(), delta);
-      return;
-    }
-
-    case BoundExprKind::BOOL:
-      for (auto& arg : static_cast<BoundBoolExpr&>(*expr).args) {
-        ShiftColumnIndices(arg.get(), delta);
-      }
-      return;
-
-    case BoundExprKind::NULL_TEST:
-      ShiftColumnIndices(static_cast<BoundNullTestExpr&>(*expr).arg.get(),
-                         delta);
-      return;
-
-    case BoundExprKind::CAST:
-      ShiftColumnIndices(static_cast<BoundCastExpr&>(*expr).arg.get(), delta);
-      return;
-
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        ShiftColumnIndices(w.cond.get(), delta);
-        ShiftColumnIndices(w.result.get(), delta);
-      }
-      ShiftColumnIndices(cs.else_expr.get(), delta);
-      return;
-    }
-
-    case BoundExprKind::COALESCE:
-      for (auto& arg : static_cast<BoundCoalesceExpr&>(*expr).args) {
-        ShiftColumnIndices(arg.get(), delta);
-      }
-      return;
-
-    case BoundExprKind::SCALAR_FUNC:
-      for (auto& arg : static_cast<BoundScalarFuncExpr&>(*expr).args) {
-        ShiftColumnIndices(arg.get(), delta);
-      }
-      return;
-
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      ShiftColumnIndices(agg.arg.get(), delta);
-      ShiftColumnIndices(agg.delim.get(), delta);
-      return;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      ShiftColumnIndices(sub.test_expr.get(), delta);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        RewriteSelectOuterColRefs(
-            sub.subquery.get(), /*target_depth=*/1,
-            [delta](uint32_t old_idx) -> uint32_t {
-              return static_cast<uint32_t>(static_cast<int32_t>(old_idx) +
-                                           delta);
-            });
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-      return;
-    }
-  }
+  RewriteColumnIndices(expr, [delta](uint32_t old_idx) -> uint32_t {
+    return static_cast<uint32_t>(static_cast<int32_t>(old_idx) + delta);
+  });
 }
 
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
@@ -1102,65 +312,27 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::COLUMN_REF:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return false;
-    case BoundExprKind::PARAM:
-    case BoundExprKind::SUBQUERY:
+
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::PARAM ||
+        node.kind == BoundExprKind::SUBQUERY ||
+        node.kind == BoundExprKind::CAST ||
+        node.kind == BoundExprKind::SCALAR_FUNC) {
       return true;
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(*expr);
-      return u.op == UnaryOp::MINUS || MayRaiseRuntimeError(u.arg.get());
     }
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
-      if (b.op == BinaryOp::ADD || b.op == BinaryOp::SUB ||
-          b.op == BinaryOp::MUL || b.op == BinaryOp::DIV ||
-          b.op == BinaryOp::MOD || b.op == BinaryOp::REGEX_MATCH ||
-          b.op == BinaryOp::REGEX_NOT_MATCH || b.op == BinaryOp::REGEX_IMATCH ||
-          b.op == BinaryOp::REGEX_NOT_IMATCH) {
-        return true;
-      }
-      return MayRaiseRuntimeError(b.left.get()) ||
-             MayRaiseRuntimeError(b.right.get());
+    if (node.kind == BoundExprKind::UNARY) {
+      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
     }
-    case BoundExprKind::BOOL:
-      for (const auto& a : static_cast<const BoundBoolExpr&>(*expr).args) {
-        if (MayRaiseRuntimeError(a.get())) return true;
-      }
-      return false;
-    case BoundExprKind::NULL_TEST:
-      return MayRaiseRuntimeError(
-          static_cast<const BoundNullTestExpr&>(*expr).arg.get());
-    case BoundExprKind::CAST:
-      return true;
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
-      for (const auto& w : cs.whens) {
-        if (MayRaiseRuntimeError(w.cond.get()) ||
-            MayRaiseRuntimeError(w.result.get())) {
-          return true;
-        }
-      }
-      return MayRaiseRuntimeError(cs.else_expr.get());
+    if (node.kind == BoundExprKind::BINARY) {
+      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
+      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
+             op == BinaryOp::MUL || op == BinaryOp::DIV ||
+             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
+             op == BinaryOp::REGEX_NOT_MATCH ||
+             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH;
     }
-    case BoundExprKind::COALESCE:
-      for (const auto& a :
-           static_cast<const BoundCoalesceExpr&>(*expr).args) {
-        if (MayRaiseRuntimeError(a.get())) return true;
-      }
-      return false;
-    case BoundExprKind::SCALAR_FUNC:
-      return true;
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
-      return MayRaiseRuntimeError(agg.arg.get()) ||
-             MayRaiseRuntimeError(agg.delim.get());
-    }
-  }
-  return false;
+    return false;
+  });
 }
 
 std::unique_ptr<BoundExpr> TryFoldViaExecutor(const BoundExpr& expr) {
@@ -1507,44 +679,44 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     return nullptr;
   }
 
+  // Fold all immediate children bottom-up within the current query scope
+  // (intentionally stopping at `BoundSubqueryExpr::subquery`).
+  ForEachChildExprMut(*expr, [](std::unique_ptr<BoundExpr>& child) {
+    child = FoldConstantExpr(std::move(child));
+  });
+
   switch (expr->kind) {
     case BoundExprKind::CONSTANT:
     case BoundExprKind::PARAM:
     case BoundExprKind::COLUMN_REF:
     case BoundExprKind::OUTER_COLUMN_REF:
+    case BoundExprKind::AGGREGATE:
+    case BoundExprKind::SUBQUERY:
       return expr;
 
     case BoundExprKind::UNARY: {
-      auto& u = static_cast<BoundUnaryExpr&>(*expr);
-      u.arg = FoldConstantExpr(std::move(u.arg));
-      if (auto folded = TryFoldUnary(u)) {
+      if (auto folded = TryFoldUnary(static_cast<const BoundUnaryExpr&>(*expr))) {
         return folded;
       }
       return expr;
     }
 
     case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      b.left = FoldConstantExpr(std::move(b.left));
-      b.right = FoldConstantExpr(std::move(b.right));
-      if (auto folded = TryFoldBinary(b)) {
+      if (auto folded =
+              TryFoldBinary(static_cast<const BoundBinaryExpr&>(*expr))) {
         return folded;
       }
       return expr;
     }
 
     case BoundExprKind::BOOL: {
-      auto bool_owner =
-          std::unique_ptr<BoundBoolExpr>(static_cast<BoundBoolExpr*>(expr.release()));
-      for (auto& arg : bool_owner->args) {
-        arg = FoldConstantExpr(std::move(arg));
-      }
+      auto bool_owner = std::unique_ptr<BoundBoolExpr>(
+          static_cast<BoundBoolExpr*>(expr.release()));
       return SimplifyBoolExpr(std::move(bool_owner));
     }
 
     case BoundExprKind::NULL_TEST: {
-      auto& nt = static_cast<BoundNullTestExpr&>(*expr);
-      nt.arg = FoldConstantExpr(std::move(nt.arg));
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
       if (nt.arg != nullptr && nt.arg->kind == BoundExprKind::CONSTANT) {
         const bool is_null =
             static_cast<const BoundConstantExpr&>(*nt.arg).value.IsNull();
@@ -1556,8 +728,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     }
 
     case BoundExprKind::CAST: {
-      auto& c = static_cast<BoundCastExpr&>(*expr);
-      c.arg = FoldConstantExpr(std::move(c.arg));
+      const auto& c = static_cast<const BoundCastExpr&>(*expr);
       if (c.arg != nullptr && c.arg->kind == BoundExprKind::CONSTANT) {
         const Value& src =
             static_cast<const BoundConstantExpr&>(*c.arg).value;
@@ -1572,14 +743,6 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
 
     case BoundExprKind::CASE: {
       auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        w.cond = FoldConstantExpr(std::move(w.cond));
-        w.result = FoldConstantExpr(std::move(w.result));
-      }
-      if (cs.else_expr != nullptr) {
-        cs.else_expr = FoldConstantExpr(std::move(cs.else_expr));
-      }
-
       bool all_false_or_null = true;
       for (auto& w : cs.whens) {
         if (w.cond == nullptr || w.cond->kind != BoundExprKind::CONSTANT) {
@@ -1611,10 +774,6 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
 
     case BoundExprKind::COALESCE: {
       auto& co = static_cast<BoundCoalesceExpr&>(*expr);
-      for (auto& arg : co.args) {
-        arg = FoldConstantExpr(std::move(arg));
-      }
-
       bool all_null = true;
       for (auto& arg : co.args) {
         if (arg == nullptr || arg->kind != BoundExprKind::CONSTANT) {
@@ -1634,12 +793,12 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     }
 
     case BoundExprKind::SCALAR_FUNC: {
-      auto& sf = static_cast<BoundScalarFuncExpr&>(*expr);
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(*expr);
       bool all_const = true;
-      for (auto& arg : sf.args) {
-        arg = FoldConstantExpr(std::move(arg));
+      for (const auto& arg : sf.args) {
         if (arg == nullptr || arg->kind != BoundExprKind::CONSTANT) {
           all_const = false;
+          break;
         }
       }
       // `pg_get_indexdef` and `pg_relation_is_publishable` require `Catalog*`
@@ -1650,25 +809,6 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
         if (auto folded = TryFoldViaExecutor(sf)) {
           return folded;
         }
-      }
-      return expr;
-    }
-
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      if (agg.arg != nullptr) {
-        agg.arg = FoldConstantExpr(std::move(agg.arg));
-      }
-      if (agg.delim != nullptr) {
-        agg.delim = FoldConstantExpr(std::move(agg.delim));
-      }
-      return expr;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      if (sub.test_expr != nullptr) {
-        sub.test_expr = FoldConstantExpr(std::move(sub.test_expr));
       }
       return expr;
     }
@@ -1824,298 +964,67 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
 namespace {
 
 void ShiftOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth,
-                              uint32_t depth_delta);
-
-void ShiftOuterDepthsInExpr(BoundExpr* expr, uint32_t min_depth,
-                            uint32_t depth_delta) {
-  if (expr == nullptr) {
-    return;
-  }
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-      return;
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      auto& oref = static_cast<BoundOuterColRefExpr&>(*expr);
-      if (oref.outer_depth >= min_depth) {
-        oref.outer_depth += depth_delta;
-      }
-      return;
-    }
-    case BoundExprKind::UNARY:
-      ShiftOuterDepthsInExpr(static_cast<BoundUnaryExpr&>(*expr).arg.get(),
-                             min_depth, depth_delta);
-      return;
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      ShiftOuterDepthsInExpr(b.left.get(), min_depth, depth_delta);
-      ShiftOuterDepthsInExpr(b.right.get(), min_depth, depth_delta);
-      return;
-    }
-    case BoundExprKind::BOOL:
-      for (auto& a : static_cast<BoundBoolExpr&>(*expr).args) {
-        ShiftOuterDepthsInExpr(a.get(), min_depth, depth_delta);
-      }
-      return;
-    case BoundExprKind::NULL_TEST:
-      ShiftOuterDepthsInExpr(static_cast<BoundNullTestExpr&>(*expr).arg.get(),
-                             min_depth, depth_delta);
-      return;
-    case BoundExprKind::CAST:
-      ShiftOuterDepthsInExpr(static_cast<BoundCastExpr&>(*expr).arg.get(),
-                             min_depth, depth_delta);
-      return;
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        ShiftOuterDepthsInExpr(w.cond.get(), min_depth, depth_delta);
-        ShiftOuterDepthsInExpr(w.result.get(), min_depth, depth_delta);
-      }
-      ShiftOuterDepthsInExpr(cs.else_expr.get(), min_depth, depth_delta);
-      return;
-    }
-    case BoundExprKind::COALESCE:
-      for (auto& a : static_cast<BoundCoalesceExpr&>(*expr).args) {
-        ShiftOuterDepthsInExpr(a.get(), min_depth, depth_delta);
-      }
-      return;
-    case BoundExprKind::SCALAR_FUNC:
-      for (auto& a : static_cast<BoundScalarFuncExpr&>(*expr).args) {
-        ShiftOuterDepthsInExpr(a.get(), min_depth, depth_delta);
-      }
-      return;
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
-      ShiftOuterDepthsInExpr(agg.arg.get(), min_depth, depth_delta);
-      ShiftOuterDepthsInExpr(agg.delim.get(), min_depth, depth_delta);
-      return;
-    }
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      ShiftOuterDepthsInExpr(sub.test_expr.get(), min_depth, depth_delta);
-      if (sub.subquery != nullptr) {
-        ShiftOuterDepthsInSelect(sub.subquery.get(), min_depth + 1,
-                                 depth_delta);
-      }
-      return;
-    }
-  }
-}
-
-void ShiftOuterDepthsInTableRef(BoundTableRef* ref, uint32_t min_depth,
-                                uint32_t depth_delta) {
-  if (ref == nullptr) {
-    return;
-  }
-  switch (ref->kind) {
-    case BoundTableRefKind::BASE_TABLE:
-    case BoundTableRefKind::VIRTUAL_TABLE:
-      return;
-    case BoundTableRefKind::SUBQUERY: {
-      auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
-      if (s.subquery != nullptr) {
-        ShiftOuterDepthsInSelect(s.subquery.get(), min_depth, depth_delta);
-      }
-      return;
-    }
-    case BoundTableRefKind::JOIN: {
-      auto& j = static_cast<BoundJoinRef&>(*ref);
-      ShiftOuterDepthsInTableRef(j.left.get(), min_depth, depth_delta);
-      ShiftOuterDepthsInTableRef(j.right.get(), min_depth, depth_delta);
-      ShiftOuterDepthsInExpr(j.condition.get(), min_depth, depth_delta);
-      return;
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
-      for (auto& a : tf.args) {
-        ShiftOuterDepthsInExpr(a.get(), min_depth, depth_delta);
-      }
-      return;
-    }
-  }
-}
-
-void ShiftOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth,
                               uint32_t depth_delta) {
   if (sel == nullptr) {
     return;
   }
-  ShiftOuterDepthsInSelect(sel->set_left.get(), min_depth, depth_delta);
-  ShiftOuterDepthsInSelect(sel->set_right.get(), min_depth, depth_delta);
-  for (auto& row : sel->values_rows) {
-    for (auto& cell : row) {
-      ShiftOuterDepthsInExpr(cell.get(), min_depth, depth_delta);
-    }
-  }
-  ShiftOuterDepthsInTableRef(sel->from_ref.get(), min_depth, depth_delta);
-  ShiftOuterDepthsInExpr(sel->where_expr.get(), min_depth, depth_delta);
-  for (BoundSelectItem& item : sel->select_list) {
-    ShiftOuterDepthsInExpr(item.expr.get(), min_depth, depth_delta);
-  }
-  for (auto& gb : sel->group_by) {
-    ShiftOuterDepthsInExpr(gb.get(), min_depth, depth_delta);
-  }
-  for (auto& agg : sel->aggregates) {
-    ShiftOuterDepthsInExpr(agg.get(), min_depth, depth_delta);
-  }
-  ShiftOuterDepthsInExpr(sel->having_expr.get(), min_depth, depth_delta);
-  for (BoundOrderByItem& ob : sel->order_by) {
-    ShiftOuterDepthsInExpr(ob.expr.get(), min_depth, depth_delta);
-  }
+
+  VisitBoundSelectExprsMut(
+      *sel, [min_depth, depth_delta](std::unique_ptr<BoundExpr>& expr) {
+        if (expr == nullptr) {
+          return;
+        }
+        VisitBoundExprMut(*expr, [min_depth, depth_delta](BoundExpr& node) {
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth >= min_depth) {
+              oref.outer_depth += depth_delta;
+            }
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            auto& sub = static_cast<BoundSubqueryExpr&>(node);
+            if (sub.subquery != nullptr) {
+              ShiftOuterDepthsInSelect(sub.subquery.get(), min_depth + 1,
+                                       depth_delta);
+            }
+          }
+        });
+      });
 }
 
 std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
                                                  uint32_t target_depth) {
-  switch (expr.kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-      return expr.Clone();
-    case BoundExprKind::COLUMN_REF: {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(expr);
-      return std::make_unique<BoundOuterColRefExpr>(
+  std::unique_ptr<BoundExpr> copy = expr.Clone();
+  TransformBoundExpr(copy, [target_depth](std::unique_ptr<BoundExpr>& slot) {
+    if (slot->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
+      slot = std::make_unique<BoundOuterColRefExpr>(
           target_depth, ref.col_idx, ref.return_type, ref.col_name);
+      return VisitControl::SKIP_CHILDREN;
     }
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      const auto& oref = static_cast<const BoundOuterColRefExpr&>(expr);
-      return std::make_unique<BoundOuterColRefExpr>(
-          oref.outer_depth + target_depth, oref.outer_col_idx, oref.return_type,
-          oref.col_name);
+
+    if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
+      static_cast<BoundOuterColRefExpr&>(*slot).outer_depth += target_depth;
+      return VisitControl::SKIP_CHILDREN;
     }
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
-      return std::make_unique<BoundUnaryExpr>(
-          u.op, u.return_type,
-          u.arg ? LiftExprForOuterDepth(*u.arg, target_depth) : nullptr);
-    }
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
-      return std::make_unique<BoundBinaryExpr>(
-          b.op, b.return_type,
-          b.left ? LiftExprForOuterDepth(*b.left, target_depth) : nullptr,
-          b.right ? LiftExprForOuterDepth(*b.right, target_depth) : nullptr);
-    }
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(b.args.size());
-      for (const auto& a : b.args) {
-        args.push_back(a ? LiftExprForOuterDepth(*a, target_depth) : nullptr);
-      }
-      return std::make_unique<BoundBoolExpr>(b.op, std::move(args));
-    }
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
-      return std::make_unique<BoundNullTestExpr>(
-          nt.op,
-          nt.arg ? LiftExprForOuterDepth(*nt.arg, target_depth) : nullptr);
-    }
-    case BoundExprKind::CAST: {
-      const auto& c = static_cast<const BoundCastExpr&>(expr);
-      return std::make_unique<BoundCastExpr>(
-          c.arg ? LiftExprForOuterDepth(*c.arg, target_depth) : nullptr,
-          c.return_type);
-    }
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(expr);
-      std::vector<BoundCaseWhen> whens;
-      whens.reserve(cs.whens.size());
-      for (const auto& w : cs.whens) {
-        whens.push_back(BoundCaseWhen{
-            w.cond ? LiftExprForOuterDepth(*w.cond, target_depth) : nullptr,
-            w.result ? LiftExprForOuterDepth(*w.result, target_depth) : nullptr,
-        });
-      }
-      return std::make_unique<BoundCaseExpr>(
-          cs.return_type, std::move(whens),
-          cs.else_expr ? LiftExprForOuterDepth(*cs.else_expr, target_depth)
-                       : nullptr);
-    }
-    case BoundExprKind::COALESCE: {
-      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(co.args.size());
-      for (const auto& a : co.args) {
-        args.push_back(a ? LiftExprForOuterDepth(*a, target_depth) : nullptr);
-      }
-      return std::make_unique<BoundCoalesceExpr>(co.return_type,
-                                                 std::move(args));
-    }
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.reserve(sf.args.size());
-      for (const auto& a : sf.args) {
-        args.push_back(a ? LiftExprForOuterDepth(*a, target_depth) : nullptr);
-      }
-      return std::make_unique<BoundScalarFuncExpr>(sf.func, sf.return_type,
-                                                   std::move(args));
-    }
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(expr);
-      return std::make_unique<BoundAggExpr>(
-          agg.func, agg.return_type,
-          agg.arg ? LiftExprForOuterDepth(*agg.arg, target_depth) : nullptr,
-          agg.delim ? LiftExprForOuterDepth(*agg.delim, target_depth) : nullptr);
-    }
-    case BoundExprKind::SUBQUERY: {
-      auto cloned = expr.Clone();
-      auto& sub = static_cast<BoundSubqueryExpr&>(*cloned);
-      if (sub.test_expr != nullptr) {
-        sub.test_expr = LiftExprForOuterDepth(*sub.test_expr, target_depth);
-      }
+
+    if (slot->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
       if (sub.subquery != nullptr) {
         ShiftOuterDepthsInSelect(sub.subquery.get(), /*min_depth=*/1,
                                  target_depth);
       }
       RefreshSubqueryOuterRefs(&sub);
       sub.ReassignSubqueryId();
-      return cloned;
     }
-  }
-  return expr.Clone();
+
+    return VisitControl::CONTINUE;
+  });
+  return copy;
 }
 
 std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
     std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
     const std::vector<std::unique_ptr<BoundExpr>>& mapping);
-
-void SubstituteSelectOuterRefs(
-    BoundSelect* sel, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping);
-
-void SubstituteTableRefOuterRefs(
-    BoundTableRef* ref, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
-  if (ref == nullptr) {
-    return;
-  }
-  switch (ref->kind) {
-    case BoundTableRefKind::BASE_TABLE:
-    case BoundTableRefKind::VIRTUAL_TABLE:
-      return;
-    case BoundTableRefKind::SUBQUERY: {
-      auto& s = static_cast<BoundSubqueryTableRef&>(*ref);
-      SubstituteSelectOuterRefs(s.subquery.get(), target_depth, mapping);
-      return;
-    }
-    case BoundTableRefKind::JOIN: {
-      auto& j = static_cast<BoundJoinRef&>(*ref);
-      SubstituteTableRefOuterRefs(j.left.get(), target_depth, mapping);
-      SubstituteTableRefOuterRefs(j.right.get(), target_depth, mapping);
-      j.condition = SubstituteSubqueryOuterRefs(std::move(j.condition),
-                                                target_depth, mapping);
-      return;
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
-      for (auto& a : tf.args) {
-        a = SubstituteSubqueryOuterRefs(std::move(a), target_depth, mapping);
-      }
-      return;
-    }
-  }
-}
 
 void SubstituteSelectOuterRefs(
     BoundSelect* sel, uint32_t target_depth,
@@ -2123,248 +1032,71 @@ void SubstituteSelectOuterRefs(
   if (sel == nullptr) {
     return;
   }
-  SubstituteSelectOuterRefs(sel->set_left.get(), target_depth, mapping);
-  SubstituteSelectOuterRefs(sel->set_right.get(), target_depth, mapping);
-  for (auto& row : sel->values_rows) {
-    for (auto& cell : row) {
-      cell = SubstituteSubqueryOuterRefs(std::move(cell), target_depth,
-                                         mapping);
-    }
-  }
-  SubstituteTableRefOuterRefs(sel->from_ref.get(), target_depth, mapping);
-  sel->where_expr = SubstituteSubqueryOuterRefs(std::move(sel->where_expr),
-                                                target_depth, mapping);
-  for (BoundSelectItem& item : sel->select_list) {
-    item.expr = SubstituteSubqueryOuterRefs(std::move(item.expr), target_depth,
-                                            mapping);
-  }
-  for (auto& gb : sel->group_by) {
-    gb = SubstituteSubqueryOuterRefs(std::move(gb), target_depth, mapping);
-  }
-  for (auto& agg : sel->aggregates) {
-    if (agg != nullptr) {
-      if (agg->arg != nullptr) {
-        agg->arg = SubstituteSubqueryOuterRefs(std::move(agg->arg),
-                                               target_depth, mapping);
-      }
-      if (agg->delim != nullptr) {
-        agg->delim = SubstituteSubqueryOuterRefs(std::move(agg->delim),
-                                                 target_depth, mapping);
-      }
-    }
-  }
-  sel->having_expr = SubstituteSubqueryOuterRefs(std::move(sel->having_expr),
-                                                 target_depth, mapping);
-  for (BoundOrderByItem& ob : sel->order_by) {
-    ob.expr = SubstituteSubqueryOuterRefs(std::move(ob.expr), target_depth,
-                                          mapping);
-  }
+
+  VisitBoundSelectExprsMut(
+      *sel, [target_depth, &mapping](std::unique_ptr<BoundExpr>& expr) {
+        expr = SubstituteSubqueryOuterRefs(std::move(expr), target_depth,
+                                           mapping);
+      });
 }
 
 std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
     std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
     const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
-  if (expr == nullptr) {
-    return nullptr;
-  }
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-      return expr;
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
-      if (oref.outer_depth == target_depth &&
-          oref.outer_col_idx < mapping.size() &&
-          mapping[oref.outer_col_idx] != nullptr) {
-        return LiftExprForOuterDepth(*mapping[oref.outer_col_idx],
-                                     target_depth);
-      }
-      return expr;
-    }
-    case BoundExprKind::UNARY: {
-      auto& u = static_cast<BoundUnaryExpr&>(*expr);
-      u.arg =
-          SubstituteSubqueryOuterRefs(std::move(u.arg), target_depth, mapping);
-      return expr;
-    }
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      b.left =
-          SubstituteSubqueryOuterRefs(std::move(b.left), target_depth, mapping);
-      b.right = SubstituteSubqueryOuterRefs(std::move(b.right), target_depth,
-                                            mapping);
-      return expr;
-    }
-    case BoundExprKind::BOOL: {
-      auto& b = static_cast<BoundBoolExpr&>(*expr);
-      for (auto& a : b.args) {
-        a = SubstituteSubqueryOuterRefs(std::move(a), target_depth, mapping);
-      }
-      return expr;
-    }
-    case BoundExprKind::NULL_TEST: {
-      auto& nt = static_cast<BoundNullTestExpr&>(*expr);
-      nt.arg = SubstituteSubqueryOuterRefs(std::move(nt.arg), target_depth,
-                                           mapping);
-      return expr;
-    }
-    case BoundExprKind::CAST: {
-      auto& c = static_cast<BoundCastExpr&>(*expr);
-      c.arg =
-          SubstituteSubqueryOuterRefs(std::move(c.arg), target_depth, mapping);
-      return expr;
-    }
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        w.cond = SubstituteSubqueryOuterRefs(std::move(w.cond), target_depth,
-                                             mapping);
-        w.result = SubstituteSubqueryOuterRefs(std::move(w.result),
-                                               target_depth, mapping);
-      }
-      cs.else_expr = SubstituteSubqueryOuterRefs(std::move(cs.else_expr),
-                                                 target_depth, mapping);
-      return expr;
-    }
-    case BoundExprKind::COALESCE: {
-      auto& co = static_cast<BoundCoalesceExpr&>(*expr);
-      for (auto& a : co.args) {
-        a = SubstituteSubqueryOuterRefs(std::move(a), target_depth, mapping);
-      }
-      return expr;
-    }
-    case BoundExprKind::SCALAR_FUNC: {
-      auto& sf = static_cast<BoundScalarFuncExpr&>(*expr);
-      for (auto& a : sf.args) {
-        a = SubstituteSubqueryOuterRefs(std::move(a), target_depth, mapping);
-      }
-      return expr;
-    }
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      agg.arg = SubstituteSubqueryOuterRefs(std::move(agg.arg), target_depth,
-                                            mapping);
-      agg.delim = SubstituteSubqueryOuterRefs(std::move(agg.delim),
-                                              target_depth, mapping);
-      return expr;
-    }
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      sub.test_expr = SubstituteSubqueryOuterRefs(std::move(sub.test_expr),
-                                                  target_depth, mapping);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        SubstituteSelectOuterRefs(sub.subquery.get(), target_depth + 1,
-                                  mapping);
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-      return expr;
-    }
-  }
+  TransformBoundExpr(
+      expr, [target_depth, &mapping](std::unique_ptr<BoundExpr>& slot) {
+        if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
+          const auto& oref = static_cast<const BoundOuterColRefExpr&>(*slot);
+          if (oref.outer_depth == target_depth &&
+              oref.outer_col_idx < mapping.size() &&
+              mapping[oref.outer_col_idx] != nullptr) {
+            slot = LiftExprForOuterDepth(*mapping[oref.outer_col_idx],
+                                         target_depth);
+          }
+          // Never descend into the freshly lifted substitution subtree.
+          return VisitControl::SKIP_CHILDREN;
+        }
+
+        if (slot->kind == BoundExprKind::SUBQUERY) {
+          auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
+          if (sub.is_correlated && sub.subquery != nullptr) {
+            SubstituteSelectOuterRefs(sub.subquery.get(), target_depth + 1,
+                                      mapping);
+            RefreshSubqueryOuterRefs(&sub);
+            sub.ReassignSubqueryId();
+          }
+        }
+
+        return VisitControl::CONTINUE;
+      });
   return expr;
 }
 
 std::unique_ptr<BoundExpr> SubstituteColumnRefs(
     std::unique_ptr<BoundExpr> expr,
     const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
-  if (expr == nullptr) {
-    return nullptr;
-  }
-
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return expr;
-
-    case BoundExprKind::COLUMN_REF: {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+  TransformBoundExpr(expr, [&mapping](std::unique_ptr<BoundExpr>& slot) {
+    if (slot->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
       if (ref.col_idx < mapping.size() && mapping[ref.col_idx] != nullptr) {
-        return mapping[ref.col_idx]->Clone();
+        slot = mapping[ref.col_idx]->Clone();
       }
-      return expr;
+      // Never descend into the replacement subtree (prevents double remapping).
+      return VisitControl::SKIP_CHILDREN;
     }
 
-    case BoundExprKind::UNARY: {
-      auto& u = static_cast<BoundUnaryExpr&>(*expr);
-      u.arg = SubstituteColumnRefs(std::move(u.arg), mapping);
-      return expr;
-    }
-
-    case BoundExprKind::BINARY: {
-      auto& b = static_cast<BoundBinaryExpr&>(*expr);
-      b.left = SubstituteColumnRefs(std::move(b.left), mapping);
-      b.right = SubstituteColumnRefs(std::move(b.right), mapping);
-      return expr;
-    }
-
-    case BoundExprKind::BOOL: {
-      auto& b = static_cast<BoundBoolExpr&>(*expr);
-      for (auto& a : b.args) {
-        a = SubstituteColumnRefs(std::move(a), mapping);
-      }
-      return expr;
-    }
-
-    case BoundExprKind::NULL_TEST: {
-      auto& nt = static_cast<BoundNullTestExpr&>(*expr);
-      nt.arg = SubstituteColumnRefs(std::move(nt.arg), mapping);
-      return expr;
-    }
-
-    case BoundExprKind::CAST: {
-      auto& c = static_cast<BoundCastExpr&>(*expr);
-      c.arg = SubstituteColumnRefs(std::move(c.arg), mapping);
-      return expr;
-    }
-
-    case BoundExprKind::CASE: {
-      auto& cs = static_cast<BoundCaseExpr&>(*expr);
-      for (auto& w : cs.whens) {
-        w.cond = SubstituteColumnRefs(std::move(w.cond), mapping);
-        w.result = SubstituteColumnRefs(std::move(w.result), mapping);
-      }
-      cs.else_expr = SubstituteColumnRefs(std::move(cs.else_expr), mapping);
-      return expr;
-    }
-
-    case BoundExprKind::COALESCE: {
-      auto& co = static_cast<BoundCoalesceExpr&>(*expr);
-      for (auto& a : co.args) {
-        a = SubstituteColumnRefs(std::move(a), mapping);
-      }
-      return expr;
-    }
-
-    case BoundExprKind::SCALAR_FUNC: {
-      auto& sf = static_cast<BoundScalarFuncExpr&>(*expr);
-      for (auto& a : sf.args) {
-        a = SubstituteColumnRefs(std::move(a), mapping);
-      }
-      return expr;
-    }
-
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(*expr);
-      agg.arg = SubstituteColumnRefs(std::move(agg.arg), mapping);
-      agg.delim = SubstituteColumnRefs(std::move(agg.delim), mapping);
-      return expr;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
-      sub.test_expr = SubstituteColumnRefs(std::move(sub.test_expr), mapping);
+    if (slot->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
       if (sub.is_correlated && sub.subquery != nullptr) {
         SubstituteSelectOuterRefs(sub.subquery.get(), /*target_depth=*/1,
                                   mapping);
         RefreshSubqueryOuterRefs(&sub);
         sub.ReassignSubqueryId();
       }
-      return expr;
     }
-  }
 
+    return VisitControl::CONTINUE;
+  });
   return expr;
 }
 

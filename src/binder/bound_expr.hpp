@@ -447,8 +447,9 @@ struct BoundAggExpr : BoundExpr {
 //     relative to `subquery`), preventing unsafe global caching when a nested
 //     subquery skips its immediate parent and references a grandparent!
 //   - `subquery_id` identifies this subquery instance for per-execution compiled
-//     plan and uncorrelated result caching (defined out-of-line in binder.cpp
-//     so `BoundSelect` does not create circular header includes).
+//     plan and uncorrelated result caching (defined out-of-line in
+//     `bound_expr_utils.cpp` so `BoundSelect` does not create circular header
+//     includes).
 struct BoundSubqueryExpr : BoundExpr {
   SubqueryKind sub_kind;
   std::unique_ptr<BoundExpr> test_expr;
