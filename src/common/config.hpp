@@ -14,6 +14,24 @@
 
 namespace rocksql {
 
+// Configuration knobs controlling `TxnManager`'s Leader-Follower group-commit
+// WAL batch coalescing pipeline.
+struct GroupCommitConfig {
+  // Optional microsecond wait window for a Leader to accumulate additional
+  // concurrent writers before sealing a batch. Default 0 = pure natural
+  // backlog coalescing with zero extra single-connection latency.
+  uint64_t delay_us = 0;
+
+  // Maximum number of DML transactions coalesced into one WriteBatch.
+  // Clamped to >= 1.
+  uint32_t max_batch_size = 64;
+
+  // Soft byte ceiling on estimated key+value payload per coalesced WriteBatch.
+  // A single transaction exceeding this ceiling still commits alone as a 1-txn
+  // batch. Clamped to >= 1.
+  uint64_t max_batch_bytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB
+};
+
 struct DbConfig {
   // Filesystem directory holding the single RocksDB instance (`cf_meta` +
   // `cf_data`).
@@ -72,6 +90,14 @@ struct DbConfig {
   // (`Catalog::schema_lock_`), failing with SQLSTATE `55P03` on expiration.
   // Sessions may override this via `SET [LOCAL] lock_timeout`.
   uint64_t lock_timeout_ms = 0;
+
+  // Group-commit WAL coalescing parameters forwarded to `TxnManager`.
+  // `group_commit_delay_us` in [0, 1000000] (0 disables artificial delay),
+  // `group_commit_max_batch_size` in [1, 10000], and
+  // `group_commit_max_batch_bytes` in [1, 1 GiB].
+  uint64_t group_commit_delay_us = 0;
+  uint32_t group_commit_max_batch_size = 64;
+  uint64_t group_commit_max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
 };
 
 }  // namespace rocksql

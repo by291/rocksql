@@ -44,6 +44,15 @@ WriteEntry MergeStatementEntry(const WriteEntry* existing,
   return incoming;
 }
 
+// Computes the estimated serialized WriteBatch footprint for one MVCC entry:
+// `logical_key` + 8-byte trailing `~commit_ts` suffix + encoded value (or
+// 1-byte tombstone). Maintained incrementally in `committed_bytes_` across all
+// `committed_` mutations so batch-byte sizing stays O(1).
+[[nodiscard]] size_t EntryEstimatedBytes(std::string_view logical_key,
+                                         const WriteEntry& entry) noexcept {
+  return logical_key.size() + entry.value.size() + sizeof(uint64_t);
+}
+
 }  // namespace
 
 // =============================================================================
@@ -179,13 +188,21 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
 
       auto it = committed_.find(key);
       if (it != committed_.end()) {
+        const size_t prev_bytes = EntryEstimatedBytes(it->first, it->second);
         it->second = MergeStatementEntry(&it->second, std::move(entry));
+        const size_t next_bytes = EntryEstimatedBytes(it->first, it->second);
+        assert(committed_bytes_ >= prev_bytes &&
+               "committed_bytes_ underflow on fast-path overwrite");
+        committed_bytes_ = (committed_bytes_ - prev_bytes) + next_bytes;
       } else {
+        committed_bytes_ += EntryEstimatedBytes(key, entry);
         committed_.emplace(key, std::move(entry));
       }
     }
     stmt_write_set_.clear();
     stmt_conflict_ts_overrides_.clear();
+    assert((!committed_.empty() || committed_bytes_ == 0) &&
+           "committed_bytes_ must be zero when committed_ is empty");
     return;
   }
 
@@ -206,13 +223,21 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
 
     auto committed_it = committed_.find(key);
     if (committed_it != committed_.end()) {
+      const size_t prev_bytes =
+          EntryEstimatedBytes(committed_it->first, committed_it->second);
       // Compute the merged WriteIntent BEFORE moving the old entry into
       // `rec.prev_entry`, so `MergeStatementEntry` sees the intact prior state.
       WriteEntry merged =
           MergeStatementEntry(&committed_it->second, std::move(entry));
       rec.prev_entry = std::move(committed_it->second);
       committed_it->second = std::move(merged);
+      const size_t next_bytes =
+          EntryEstimatedBytes(committed_it->first, committed_it->second);
+      assert(committed_bytes_ >= prev_bytes &&
+             "committed_bytes_ underflow on savepoint overwrite");
+      committed_bytes_ = (committed_bytes_ - prev_bytes) + next_bytes;
     } else {
+      committed_bytes_ += EntryEstimatedBytes(key, entry);
       committed_.emplace(key, std::move(entry));
     }
 
@@ -221,6 +246,8 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
 
   stmt_write_set_.clear();
   stmt_conflict_ts_overrides_.clear();
+  assert((!committed_.empty() || committed_bytes_ == 0) &&
+         "committed_bytes_ must be zero when committed_ is empty");
 }
 
 void TxnWriteBuffer::RollbackStatement() {
@@ -257,10 +284,26 @@ Status TxnWriteBuffer::RollbackToSavepoint(std::string_view name) {
     UndoRecord rec = std::move(undo_log_.back());
     undo_log_.pop_back();
 
+    auto committed_it = committed_.find(rec.key);
+    assert(committed_it != committed_.end() &&
+           "UndoRecord key missing from committed_ during savepoint rollback");
+    if (committed_it != committed_.end()) {
+      const size_t cur_bytes =
+          EntryEstimatedBytes(committed_it->first, committed_it->second);
+      assert(committed_bytes_ >= cur_bytes &&
+             "committed_bytes_ underflow during savepoint rollback");
+      committed_bytes_ -= cur_bytes;
+    }
+
     if (rec.prev_entry.has_value()) {
-      committed_.insert_or_assign(rec.key, std::move(*rec.prev_entry));
-    } else {
-      committed_.erase(rec.key);
+      committed_bytes_ += EntryEstimatedBytes(rec.key, *rec.prev_entry);
+      if (committed_it != committed_.end()) {
+        committed_it->second = std::move(*rec.prev_entry);
+      } else {
+        committed_.emplace(rec.key, std::move(*rec.prev_entry));
+      }
+    } else if (committed_it != committed_.end()) {
+      committed_.erase(committed_it);
     }
 
     if (rec.prev_conflict_ts.has_value()) {
@@ -272,6 +315,8 @@ Status TxnWriteBuffer::RollbackToSavepoint(std::string_view name) {
     min_write_conflict_ts_ = rec.prev_min_write_conflict_ts;
   }
 
+  assert((!committed_.empty() || committed_bytes_ == 0) &&
+         "committed_bytes_ must be zero when committed_ is empty");
   assert(min_write_conflict_ts_ == expected_min_ts &&
          "GC watermark mismatch after unwinding savepoint undo log");
   min_write_conflict_ts_ = expected_min_ts;
@@ -358,10 +403,13 @@ void TxnWriteBuffer::Clear() {
   stmt_write_set_.clear();
   stmt_conflict_ts_overrides_.clear();
   committed_.clear();
+  committed_bytes_ = 0;
   write_conflict_ts_.clear();
   min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
   undo_log_.clear();
   savepoints_.clear();
+  assert(committed_.empty() && committed_bytes_ == 0 &&
+         "committed_bytes_ must be zero after Clear()");
 }
 
 }  // namespace rocksql

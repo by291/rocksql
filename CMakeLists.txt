@@ -24,6 +24,7 @@ add_library(rocksql_core STATIC
   src/storage/rocks_engine.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
+  src/txn/commit_watermark_tracker.cpp
   src/txn/lock_manager.cpp
   src/txn/ssi_manager.cpp
   src/txn/txn_write_buffer.cpp
@@ -147,6 +148,7 @@ if(BUILD_TESTING)
     tests/unit/function_registry_test.cpp
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
+    tests/unit/commit_watermark_tracker_test.cpp
     tests/unit/txn_write_buffer_test.cpp
     tests/unit/txn_m1_test.cpp
     tests/unit/lock_manager_test.cpp

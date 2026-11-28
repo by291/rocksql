@@ -219,6 +219,13 @@ class TxnWriteBuffer {
     return committed_.size();
   }
 
+  // O(1) estimated RocksDB key+value payload bytes for all entries currently
+  // buffered in `committed_` (`sum of logical_key.size() + value.size() +
+  // sizeof(uint64_t)`), used by Group Commit batch-byte sizing.
+  [[nodiscard]] size_t EstimatedWriteBytes() const noexcept {
+    return committed_bytes_;
+  }
+
   // Earliest `stmt_read_ts` at which any active key in `committed_` was first
   // modified (`UINT64_MAX` when empty or rolled back before first write).
   [[nodiscard]] uint64_t MinWriteConflictTs() const noexcept {
@@ -262,6 +269,7 @@ class TxnWriteBuffer {
   WriteMap stmt_write_set_;
   ConflictTsMap stmt_conflict_ts_overrides_;
   WriteMap committed_;
+  size_t committed_bytes_ = 0;
   ConflictTsMap write_conflict_ts_;
   uint64_t min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
 

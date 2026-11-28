@@ -100,7 +100,10 @@ class ScopedClearRocksqlEnv {
         max_conns_("ROCKSQL_MAX_CONNECTIONS", nullptr),
         stmt_timeout_("ROCKSQL_STATEMENT_TIMEOUT_MS", nullptr),
         idle_in_txn_timeout_("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS", nullptr),
-        lock_timeout_("ROCKSQL_LOCK_TIMEOUT_MS", nullptr) {}
+        lock_timeout_("ROCKSQL_LOCK_TIMEOUT_MS", nullptr),
+        gc_delay_us_("ROCKSQL_GROUP_COMMIT_DELAY_US", nullptr),
+        gc_max_batch_size_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE", nullptr),
+        gc_max_batch_bytes_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -116,6 +119,9 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar stmt_timeout_;
   ScopedEnvVar idle_in_txn_timeout_;
   ScopedEnvVar lock_timeout_;
+  ScopedEnvVar gc_delay_us_;
+  ScopedEnvVar gc_max_batch_size_;
+  ScopedEnvVar gc_max_batch_bytes_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.
@@ -183,6 +189,9 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_EQ(cfg.statement_timeout_ms, 0u);
   EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0u);
   EXPECT_EQ(cfg.lock_timeout_ms, 0u);
+  EXPECT_EQ(cfg.group_commit_delay_us, 0u);
+  EXPECT_EQ(cfg.group_commit_max_batch_size, 64u);
+  EXPECT_EQ(cfg.group_commit_max_batch_bytes, 4ULL * 1024ULL * 1024ULL);
 }
 
 TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
@@ -531,6 +540,145 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   EXPECT_NE(logs.find("sqlstate=08P01"), std::string::npos);
   EXPECT_NE(logs.find("[warning] slow_query protocol=simple conn_id=42"),
             std::string::npos);
+}
+
+// -----------------------------------------------------------------------------
+// Group Commit Config & CLI Options
+// -----------------------------------------------------------------------------
+
+TEST(LoggingCliTest, GroupCommitDefaultsAndStructDefaults) {
+  ScopedClearRocksqlEnv clear_env;
+
+  const GroupCommitConfig gc_defaults;
+  EXPECT_EQ(gc_defaults.delay_us, 0u);
+  EXPECT_EQ(gc_defaults.max_batch_size, 64u);
+  EXPECT_EQ(gc_defaults.max_batch_bytes, 4ULL * 1024ULL * 1024ULL);
+
+  DbConfig cfg;
+  const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.group_commit_delay_us, 0u);
+  EXPECT_EQ(cfg.group_commit_max_batch_size, 64u);
+  EXPECT_EQ(cfg.group_commit_max_batch_bytes, 4ULL * 1024ULL * 1024ULL);
+}
+
+TEST(LoggingCliTest, GroupCommitCliFlagsHelpAndBounds) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig help_cfg;
+  const CliParseResult help_res = RunCli({"rocksql-server", "--help"}, &help_cfg);
+  EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
+  EXPECT_NE(help_res.message.find("--group-commit-delay-us"),
+            std::string::npos);
+  EXPECT_NE(help_res.message.find("--group-commit-max-batch-size"),
+            std::string::npos);
+  EXPECT_NE(help_res.message.find("--group-commit-max-batch-bytes"),
+            std::string::npos);
+
+  DbConfig lower_bounds;
+  ASSERT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us", "0",
+                    "--group-commit-max-batch-size=1",
+                    "--group-commit-max-batch-bytes", "1"},
+                   &lower_bounds)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(lower_bounds.group_commit_delay_us, 0u);
+  EXPECT_EQ(lower_bounds.group_commit_max_batch_size, 1u);
+  EXPECT_EQ(lower_bounds.group_commit_max_batch_bytes, 1u);
+
+  DbConfig upper_bounds;
+  ASSERT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us=1000000",
+                    "--group-commit-max-batch-size", "10000",
+                    "--group-commit-max-batch-bytes=1073741824"},
+                   &upper_bounds)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(upper_bounds.group_commit_delay_us, 1000000u);
+  EXPECT_EQ(upper_bounds.group_commit_max_batch_size, 10000u);
+  EXPECT_EQ(upper_bounds.group_commit_max_batch_bytes,
+            1024ULL * 1024ULL * 1024ULL);
+}
+
+TEST(LoggingCliTest, GroupCommitEnvFallbackAndCliPrecedence) {
+  ScopedClearRocksqlEnv clear_env;
+  ScopedEnvVar env_delay("ROCKSQL_GROUP_COMMIT_DELAY_US", "250");
+  ScopedEnvVar env_batch_size("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE", "128");
+  ScopedEnvVar env_batch_bytes("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES",
+                               "8388608");
+
+  DbConfig from_env;
+  ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+  EXPECT_EQ(from_env.group_commit_delay_us, 250u);
+  EXPECT_EQ(from_env.group_commit_max_batch_size, 128u);
+  EXPECT_EQ(from_env.group_commit_max_batch_bytes, 8388608u);
+
+  // Explicit CLI arguments must override environment variables.
+  DbConfig overridden;
+  ASSERT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us", "500",
+                    "--group-commit-max-batch-size=32"},
+                   &overridden)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(overridden.group_commit_delay_us, 500u);
+  EXPECT_EQ(overridden.group_commit_max_batch_size, 32u);
+  EXPECT_EQ(overridden.group_commit_max_batch_bytes, 8388608u);
+}
+
+TEST(LoggingCliTest, GroupCommitRejectsOutOfRangeValues) {
+  ScopedClearRocksqlEnv clear_env;
+  DbConfig cfg;
+
+  // delay_us must be in [0, 1000000].
+  EXPECT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us", "1000001"},
+                   &cfg)
+                .status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--group-commit-delay-us", "-1"}, &cfg)
+                .status,
+            CliParseStatus::ERROR);
+
+  // max_batch_size must be in [1, 10000].
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-max-batch-size", "0"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-max-batch-size", "10001"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-max-batch-size", "-1"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+
+  // max_batch_bytes must be in [1, 1 GiB].
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-max-batch-bytes", "0"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--group-commit-max-batch-bytes",
+                    "1073741825"},
+                   &cfg)
+                .status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--group-commit-max-batch-bytes", "-1"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+
+  // Out-of-range environment variables must also be rejected.
+  {
+    ScopedEnvVar bad_env("ROCKSQL_GROUP_COMMIT_DELAY_US", "1000001");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_env("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE", "0");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_env("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", "1073741825");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
 }
 
 }  // namespace

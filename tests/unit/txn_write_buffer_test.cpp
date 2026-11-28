@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 using namespace rocksql;
@@ -321,4 +322,103 @@ TEST(TxnWriteBufferTest, InsertUpdateIntentAndOuterSavepointRelease) {
   EXPECT_EQ(buf.SavepointDepth(), 0u);
   EXPECT_EQ(buf.UndoLogSize(), 0u);
   EXPECT_EQ(buf.MinWriteConflictTs(), std::numeric_limits<uint64_t>::max());
+}
+
+TEST(TxnWriteBufferTest,
+     EstimatedWriteBytesTracksCommitsOverwritesDeletesSavepointsAndClear) {
+  auto expected_entry_bytes = [](std::string_view key, size_t val_size) -> size_t {
+    return key.size() + val_size + sizeof(uint64_t);
+  };
+
+  const size_t tombstone_len = RowCodec::EncodeTombstone().size();
+
+  TxnWriteBuffer buf;
+  EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
+
+  // Staged statement writes must not count toward EstimatedWriteBytes() until
+  // CommitStatement().
+  buf.BufferPut("k1", "alpha", WriteIntent::INSERT);
+  buf.BufferDelete("k_tmp");
+  EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
+
+  buf.RollbackStatement();
+  EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
+
+  // Initial CommitStatement with two live puts.
+  buf.BufferPut("k1", "alpha", WriteIntent::INSERT);      // 2 + 5 + 8 = 15
+  buf.BufferPut("k2", "beta_long", WriteIntent::INSERT);  // 2 + 9 + 8 = 19
+  buf.CommitStatement(1, IsolationLevel::REPEATABLE_READ);
+  const size_t after_first_commit =
+      expected_entry_bytes("k1", 5) + expected_entry_bytes("k2", 9);
+  EXPECT_EQ(buf.EstimatedWriteBytes(), after_first_commit);
+
+  // Overwrite k1 with shorter value ("x") and insert k3 ("zz").
+  buf.BufferPut("k1", "x", WriteIntent::UPDATE_OR_DELETE);
+  buf.BufferPut("k3", "zz", WriteIntent::INSERT);
+  buf.CommitStatement(2, IsolationLevel::REPEATABLE_READ);
+  const size_t after_overwrite = expected_entry_bytes("k1", 1) +
+                                 expected_entry_bytes("k2", 9) +
+                                 expected_entry_bytes("k3", 2);
+  EXPECT_EQ(buf.EstimatedWriteBytes(), after_overwrite);
+
+  // Replace k2 with a deletion tombstone.
+  buf.BufferDelete("k2");
+  buf.CommitStatement(3, IsolationLevel::REPEATABLE_READ);
+  const size_t at_sp1 = expected_entry_bytes("k1", 1) +
+                        expected_entry_bytes("k2", tombstone_len) +
+                        expected_entry_bytes("k3", 2);
+  EXPECT_EQ(buf.EstimatedWriteBytes(), at_sp1);
+
+  // Savepoint sp1 -> overwrite k1 with larger payload and insert k4.
+  buf.Savepoint("sp1");
+  buf.BufferPut("k1", "very_long_replacement_value",
+                WriteIntent::UPDATE_OR_DELETE);  // len = 27
+  buf.BufferPut("k4", "v4", WriteIntent::INSERT);
+  buf.CommitStatement(4, IsolationLevel::REPEATABLE_READ);
+  const size_t at_sp2 = expected_entry_bytes("k1", 27) +
+                        expected_entry_bytes("k2", tombstone_len) +
+                        expected_entry_bytes("k3", 2) +
+                        expected_entry_bytes("k4", 2);
+  EXPECT_EQ(buf.EstimatedWriteBytes(), at_sp2);
+
+  // Inner savepoint sp2 -> delete k3 and overwrite k4.
+  buf.Savepoint("sp2");
+  buf.BufferDelete("k3");
+  buf.BufferPut("k4", "v4_updated", WriteIntent::UPDATE_OR_DELETE);  // len = 10
+  buf.CommitStatement(5, IsolationLevel::REPEATABLE_READ);
+  EXPECT_EQ(buf.EstimatedWriteBytes(),
+            expected_entry_bytes("k1", 27) +
+                expected_entry_bytes("k2", tombstone_len) +
+                expected_entry_bytes("k3", tombstone_len) +
+                expected_entry_bytes("k4", 10));
+
+  // Unwind to sp2 and verify exact byte restoration.
+  ASSERT_TRUE(buf.RollbackToSavepoint("sp2").ok());
+  EXPECT_EQ(buf.EstimatedWriteBytes(), at_sp2);
+
+  // Unwind to sp1 (erases k4, restores k1 = "x").
+  ASSERT_TRUE(buf.RollbackToSavepoint("sp1").ok());
+  EXPECT_EQ(buf.EstimatedWriteBytes(), at_sp1);
+
+  // ReleaseSavepoint keeps committed bytes intact.
+  buf.BufferPut("k5", "tail", WriteIntent::INSERT);
+  buf.CommitStatement(6, IsolationLevel::REPEATABLE_READ);
+  const size_t after_sp1_release = at_sp1 + expected_entry_bytes("k5", 4);
+  EXPECT_EQ(buf.EstimatedWriteBytes(), after_sp1_release);
+  ASSERT_TRUE(buf.ReleaseSavepoint("sp1").ok());
+  EXPECT_EQ(buf.EstimatedWriteBytes(), after_sp1_release);
+
+  // Clear resets EstimatedWriteBytes() to 0.
+  buf.Clear();
+  EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
+  EXPECT_TRUE(buf.Empty());
+
+  // Savepoint on an empty buffer followed by rollback restores exactly 0.
+  buf.Savepoint("sp_empty");
+  buf.BufferPut("solo", "payload", WriteIntent::INSERT);
+  buf.CommitStatement(7, IsolationLevel::REPEATABLE_READ);
+  EXPECT_EQ(buf.EstimatedWriteBytes(), expected_entry_bytes("solo", 7));
+  ASSERT_TRUE(buf.RollbackToSavepoint("sp_empty").ok());
+  EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
+  EXPECT_TRUE(buf.Empty());
 }

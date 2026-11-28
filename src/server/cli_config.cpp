@@ -8,13 +8,47 @@
 #include <fmt/format.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <string>
 
 #include "common/session_activity.hpp"
 #include "common/text_utils.hpp"
 
 namespace rocksql {
+namespace {
+
+// CLI11's `_process_env()` skips `add_result()` silently when an environment
+// variable fails an attached validator (e.g. `CLI::Range`), leaving
+// `opt->count() == 0` and falling back to the default without diagnostics.
+// Check that any non-empty group-commit env var was either consumed or
+// overridden by CLI/`--config`, failing loudly on out-of-range values.
+CliParseResult ValidateUnconsumedEnvVars(
+    std::initializer_list<const CLI::Option*> opts) {
+  for (const CLI::Option* opt : opts) {
+    if (opt == nullptr || opt->count() > 0) {
+      continue;
+    }
+    const std::string env_name = opt->get_envname();
+    if (env_name.empty()) {
+      continue;
+    }
+    const char* raw_val = std::getenv(env_name.c_str());
+    if (raw_val != nullptr && raw_val[0] != '\0') {
+      return CliParseResult{
+          .status = CliParseStatus::ERROR,
+          .message = fmt::format(
+              "Invalid value '{}' for environment variable {} ({})\n"
+              "Run with --help for usage.",
+              raw_val, env_name, opt->get_name()),
+      };
+    }
+  }
+  return CliParseResult{.status = CliParseStatus::OK};
+}
+
+}  // namespace
 
 CliParseResult ParseServerConfig(int argc, const char* const* argv,
                                  DbConfig* out_config) {
@@ -109,6 +143,39 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
       ->capture_default_str();
 
+  // Group-commit bounds keep WAL batching responsive and memory-bounded:
+  //   - delay_us in [0, 1_000_000]: caps single-commit coalescing wait at 1 s.
+  //   - max_batch_size in [1, 10_000]: prevents degenerate 0-sized batches or
+  //     unbounded leader validation loops.
+  //   - max_batch_bytes in [1, 1 GiB]: caps merged WriteBatch memory footprint
+  //     while still allowing single oversized transactions to commit solo.
+  constexpr uint64_t kMaxGroupCommitDelayUs = 1000000ULL;
+  constexpr uint32_t kMaxGroupCommitBatchSize = 10000U;
+  constexpr uint64_t kMaxGroupCommitBatchBytes = 1024ULL * 1024ULL * 1024ULL;
+
+  CLI::Option* opt_gc_delay =
+      app.add_option("--group-commit-delay-us", cfg.group_commit_delay_us,
+                     "Leader coalescing wait window in us (0 = no wait)")
+          ->envname("ROCKSQL_GROUP_COMMIT_DELAY_US")
+          ->check(CLI::Range(uint64_t{0}, kMaxGroupCommitDelayUs))
+          ->capture_default_str();
+
+  CLI::Option* opt_gc_batch_size =
+      app.add_option("--group-commit-max-batch-size",
+                     cfg.group_commit_max_batch_size,
+                     "Max DML transactions coalesced into one WriteBatch")
+          ->envname("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE")
+          ->check(CLI::Range(uint32_t{1}, kMaxGroupCommitBatchSize))
+          ->capture_default_str();
+
+  CLI::Option* opt_gc_batch_bytes =
+      app.add_option("--group-commit-max-batch-bytes",
+                     cfg.group_commit_max_batch_bytes,
+                     "Soft byte limit per coalesced WriteBatch")
+          ->envname("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES")
+          ->check(CLI::Range(uint64_t{1}, kMaxGroupCommitBatchBytes))
+          ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
@@ -126,6 +193,12 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
         .status = CliParseStatus::ERROR,
         .message = fmt::format("failed to parse CLI options: {}", ex.what()),
     };
+  }
+
+  const CliParseResult env_check = ValidateUnconsumedEnvVars(
+      {opt_gc_delay, opt_gc_batch_size, opt_gc_batch_bytes});
+  if (env_check.status != CliParseStatus::OK) {
+    return env_check;
   }
 
   cfg.port = static_cast<uint16_t>(port_value);
