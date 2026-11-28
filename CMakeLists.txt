@@ -42,7 +42,8 @@ add_library(rocksql_core STATIC
   src/function/string_functions.cpp
   src/function/array_functions.cpp
   src/function/pg_catalog_functions.cpp
-  src/planner/planner.cpp
+  src/planner/logical_planner.cpp
+  src/planner/physical_planner.cpp
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
   src/optimizer/constant_folding.cpp
