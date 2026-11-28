@@ -26,9 +26,15 @@ This directory holds RockSQL's Tier-3 end-to-end test suite, exercising a live
 
 ## Running the E2E Tests
 
-Run the entire E2E suite:
+Run the entire E2E suite via `pytest` or CTest:
 ```bash
 .venv/bin/pytest -v tests/e2e
+ctest --test-dir build -L e2e --timeout 60 --output-on-failure
+```
+
+Run all sandbox-safe C++ unit, integration, and `sqllogictest` suites (excluding `e2e`):
+```bash
+ctest --test-dir build -LE e2e --timeout 30 --output-on-failure
 ```
 
 Run a single module or test case:

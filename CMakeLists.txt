@@ -113,201 +113,88 @@ target_link_libraries(rocksql-server PRIVATE rocksql_core)
 target_compile_options(rocksql-server PRIVATE -Wall -Wextra -Wpedantic)
 
 if(BUILD_TESTING)
-  add_executable(common_test tests/unit/common_test.cpp)
-  target_link_libraries(common_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(common_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME common_test COMMAND common_test)
+  # ===========================================================================
+  # Three-Tier Testing Architecture
+  # ===========================================================================
+  # Tier 1a (unit):        `rocksql_unit_tests` (25 sources) — sandbox-safe C++
+  #                        subsystem tests (no TCP socket binding).
+  # Tier 1b (integration): `rocksql_integration_tests` (10 sources) — sandbox-safe
+  #                        embedded Database/Session end-to-end tests.
+  # Tier 2  (slt):         `sqllogictest_suite` — zero-recompile `.test` runner
+  #                        auto-discovering `tests/sqllogictest/suites/*.test`.
+  # Tier 3  (e2e):         `e2e_pytest` — live TCP `rocksql-server` tests via
+  #                        `pytest` + `psycopg` + `psql` in project `.venv/`.
+  #
+  # All C++ GoogleTest binaries use `DISCOVERY_MODE PRE_TEST` + `LABELS` so:
+  # - `ctest -R <TestName>` preserves fine-grained per-test filtering.
+  # - `ctest -LE e2e` runs all sandbox-safe C++ and SLT suites without TCP bind.
+  # - `ctest -L e2e` runs the live TCP Python E2E suite against rocksql-server.
+  include(GoogleTest)
 
-  add_executable(logging_cli_test tests/unit/logging_cli_test.cpp)
-  target_link_libraries(logging_cli_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(logging_cli_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME logging_cli_test COMMAND logging_cli_test)
+  # ---------------------------------------------------------------------------
+  # Tier 1a: Consolidated Unit Tests (`rocksql_unit_tests`)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_unit_tests
+    tests/unit/common_test.cpp
+    tests/unit/logging_cli_test.cpp
+    tests/unit/m3_types_codec_test.cpp
+    tests/unit/m3_expressions_test.cpp
+    tests/unit/function_registry_test.cpp
+    tests/unit/storage_codec_test.cpp
+    tests/unit/index_codec_range_test.cpp
+    tests/unit/txn_write_buffer_test.cpp
+    tests/unit/txn_m1_test.cpp
+    tests/unit/mvcc_gc_test.cpp
+    tests/unit/catalog_test.cpp
+    tests/unit/catalog_index_test.cpp
+    tests/unit/virtual_catalog_test.cpp
+    tests/unit/parser_test.cpp
+    tests/unit/binder_planner_test.cpp
+    tests/unit/m2_parser_binder_test.cpp
+    tests/unit/m3_parser_binder_test.cpp
+    tests/unit/m4_params_test.cpp
+    tests/unit/m3_stats_analyze_test.cpp
+    tests/unit/m2_planner_explain_test.cpp
+    tests/unit/m3_optimizer_test.cpp
+    tests/unit/vector_exec_test.cpp
+    tests/unit/pg_wire_test.cpp
+    tests/unit/m4_extended_wire_test.cpp
+    tests/unit/asio_server_test.cpp
+  )
+  target_link_libraries(rocksql_unit_tests PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(rocksql_unit_tests PRIVATE -Wall -Wextra -Wpedantic)
 
-  add_executable(m3_types_codec_test tests/unit/m3_types_codec_test.cpp)
-  target_link_libraries(m3_types_codec_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_types_codec_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_types_codec_test COMMAND m3_types_codec_test)
+  gtest_discover_tests(rocksql_unit_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "unit"
+  )
 
-  add_executable(m3_expressions_test tests/unit/m3_expressions_test.cpp)
-  target_link_libraries(m3_expressions_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_expressions_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_expressions_test COMMAND m3_expressions_test)
+  # ---------------------------------------------------------------------------
+  # Tier 1b: Consolidated Embedded Integration Tests (`rocksql_integration_tests`)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_integration_tests
+    tests/integration/embedded_m1_test.cpp
+    tests/integration/m2_dml_index_test.cpp
+    tests/integration/m2_txn_concurrency_test.cpp
+    tests/integration/txn_savepoint_readonly_test.cpp
+    tests/integration/m3_agg_sort_limit_test.cpp
+    tests/integration/m3_join_exec_test.cpp
+    tests/integration/m4_cte_derived_test.cpp
+    tests/integration/m4_subquery_exec_test.cpp
+    tests/integration/m4_decorrelate_test.cpp
+    tests/integration/m4_pg_catalog_test.cpp
+  )
+  target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
 
-  add_executable(function_registry_test tests/unit/function_registry_test.cpp)
-  target_link_libraries(function_registry_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(function_registry_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME function_registry_test COMMAND function_registry_test)
+  gtest_discover_tests(rocksql_integration_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "integration"
+  )
 
-  add_executable(storage_codec_test tests/unit/storage_codec_test.cpp)
-  target_link_libraries(storage_codec_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(storage_codec_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME storage_codec_test COMMAND storage_codec_test)
-
-  add_executable(index_codec_range_test tests/unit/index_codec_range_test.cpp)
-  target_link_libraries(index_codec_range_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(index_codec_range_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME index_codec_range_test COMMAND index_codec_range_test)
-
-  add_executable(txn_write_buffer_test tests/unit/txn_write_buffer_test.cpp)
-  target_link_libraries(txn_write_buffer_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(txn_write_buffer_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME txn_write_buffer_test COMMAND txn_write_buffer_test)
-
-  add_executable(txn_m1_test tests/unit/txn_m1_test.cpp)
-  target_link_libraries(txn_m1_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(txn_m1_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME txn_m1_test COMMAND txn_m1_test)
-
-  add_executable(mvcc_gc_test tests/unit/mvcc_gc_test.cpp)
-  target_link_libraries(mvcc_gc_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(mvcc_gc_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME mvcc_gc_test COMMAND mvcc_gc_test)
-
-  add_executable(catalog_test tests/unit/catalog_test.cpp)
-  target_link_libraries(catalog_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(catalog_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME catalog_test COMMAND catalog_test)
-
-  add_executable(catalog_index_test tests/unit/catalog_index_test.cpp)
-  target_link_libraries(catalog_index_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(catalog_index_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME catalog_index_test COMMAND catalog_index_test)
-
-  add_executable(virtual_catalog_test tests/unit/virtual_catalog_test.cpp)
-  target_link_libraries(virtual_catalog_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(virtual_catalog_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME virtual_catalog_test COMMAND virtual_catalog_test)
-
-  add_executable(parser_test tests/unit/parser_test.cpp)
-  target_link_libraries(parser_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(parser_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME parser_test COMMAND parser_test)
-
-  add_executable(binder_planner_test tests/unit/binder_planner_test.cpp)
-  target_link_libraries(binder_planner_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(binder_planner_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME binder_planner_test COMMAND binder_planner_test)
-
-  add_executable(m2_parser_binder_test tests/unit/m2_parser_binder_test.cpp)
-  target_link_libraries(m2_parser_binder_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m2_parser_binder_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m2_parser_binder_test COMMAND m2_parser_binder_test)
-
-  add_executable(m3_parser_binder_test tests/unit/m3_parser_binder_test.cpp)
-  target_link_libraries(m3_parser_binder_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_parser_binder_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_parser_binder_test COMMAND m3_parser_binder_test)
-
-  add_executable(m4_params_test tests/unit/m4_params_test.cpp)
-  target_link_libraries(m4_params_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m4_params_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m4_params_test COMMAND m4_params_test)
-
-  add_executable(m3_stats_analyze_test tests/unit/m3_stats_analyze_test.cpp)
-  target_link_libraries(m3_stats_analyze_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_stats_analyze_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_stats_analyze_test COMMAND m3_stats_analyze_test)
-
-  add_executable(m2_planner_explain_test tests/unit/m2_planner_explain_test.cpp)
-  target_link_libraries(m2_planner_explain_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m2_planner_explain_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m2_planner_explain_test COMMAND m2_planner_explain_test)
-
-  add_executable(m3_optimizer_test tests/unit/m3_optimizer_test.cpp)
-  target_link_libraries(m3_optimizer_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_optimizer_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_optimizer_test COMMAND m3_optimizer_test)
-
-  add_executable(vector_exec_test tests/unit/vector_exec_test.cpp)
-  target_link_libraries(vector_exec_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(vector_exec_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME vector_exec_test COMMAND vector_exec_test)
-
-  add_executable(embedded_m1_test tests/integration/embedded_m1_test.cpp)
-  target_link_libraries(embedded_m1_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(embedded_m1_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME embedded_m1_test COMMAND embedded_m1_test)
-
-  add_executable(m2_dml_index_test tests/integration/m2_dml_index_test.cpp)
-  target_link_libraries(m2_dml_index_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m2_dml_index_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m2_dml_index_test COMMAND m2_dml_index_test)
-
-  add_executable(m2_txn_concurrency_test tests/integration/m2_txn_concurrency_test.cpp)
-  target_link_libraries(m2_txn_concurrency_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m2_txn_concurrency_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m2_txn_concurrency_test COMMAND m2_txn_concurrency_test)
-
-  add_executable(txn_savepoint_readonly_test tests/integration/txn_savepoint_readonly_test.cpp)
-  target_link_libraries(txn_savepoint_readonly_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(txn_savepoint_readonly_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME txn_savepoint_readonly_test COMMAND txn_savepoint_readonly_test)
-
-  add_executable(m3_agg_sort_limit_test tests/integration/m3_agg_sort_limit_test.cpp)
-  target_link_libraries(m3_agg_sort_limit_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_agg_sort_limit_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_agg_sort_limit_test COMMAND m3_agg_sort_limit_test)
-
-  add_executable(m3_join_exec_test tests/integration/m3_join_exec_test.cpp)
-  target_link_libraries(m3_join_exec_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m3_join_exec_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m3_join_exec_test COMMAND m3_join_exec_test)
-
-  add_executable(m4_cte_derived_test tests/integration/m4_cte_derived_test.cpp)
-  target_link_libraries(m4_cte_derived_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m4_cte_derived_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m4_cte_derived_test COMMAND m4_cte_derived_test)
-
-  add_executable(m4_subquery_exec_test tests/integration/m4_subquery_exec_test.cpp)
-  target_link_libraries(m4_subquery_exec_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m4_subquery_exec_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m4_subquery_exec_test COMMAND m4_subquery_exec_test)
-
-  add_executable(m4_decorrelate_test tests/integration/m4_decorrelate_test.cpp)
-  target_link_libraries(m4_decorrelate_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m4_decorrelate_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m4_decorrelate_test COMMAND m4_decorrelate_test)
-
-  add_executable(m4_pg_catalog_test tests/integration/m4_pg_catalog_test.cpp)
-  target_link_libraries(m4_pg_catalog_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m4_pg_catalog_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m4_pg_catalog_test COMMAND m4_pg_catalog_test)
-
-  add_executable(pg_wire_test tests/unit/pg_wire_test.cpp)
-  target_link_libraries(pg_wire_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(pg_wire_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME pg_wire_test COMMAND pg_wire_test)
-
-  add_executable(m4_extended_wire_test tests/unit/m4_extended_wire_test.cpp)
-  target_link_libraries(m4_extended_wire_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(m4_extended_wire_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME m4_extended_wire_test COMMAND m4_extended_wire_test)
-
-  add_executable(asio_server_test tests/unit/asio_server_test.cpp)
-  target_link_libraries(asio_server_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(asio_server_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME asio_server_test COMMAND asio_server_test)
-
-  add_executable(psql_e2e_test tests/integration/psql_e2e_test.cpp)
-  target_link_libraries(psql_e2e_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(psql_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME psql_e2e_test COMMAND psql_e2e_test)
-
-  add_executable(psql_m2_e2e_test tests/integration/psql_m2_e2e_test.cpp)
-  target_link_libraries(psql_m2_e2e_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(psql_m2_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME psql_m2_e2e_test COMMAND psql_m2_e2e_test)
-
-  add_executable(psql_m3_e2e_test tests/integration/psql_m3_e2e_test.cpp)
-  target_link_libraries(psql_m3_e2e_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(psql_m3_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME psql_m3_e2e_test COMMAND psql_m3_e2e_test)
-
-  add_executable(psql_m4_e2e_test tests/integration/psql_m4_e2e_test.cpp)
-  target_link_libraries(psql_m4_e2e_test PRIVATE rocksql_core GTest::gtest_main)
-  target_compile_options(psql_m4_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME psql_m4_e2e_test COMMAND psql_m4_e2e_test)
-
+  # ---------------------------------------------------------------------------
+  # Tier 2: Auto-Discovered sqllogictest Suite (`sqllogictest_suite`)
+  # ---------------------------------------------------------------------------
   add_executable(sqllogictest_suite
     tests/sqllogictest/slt_runner.cpp
     tests/sqllogictest/slt_test.cpp
@@ -317,5 +204,24 @@ if(BUILD_TESTING)
   target_compile_definitions(sqllogictest_suite PRIVATE
     ROCKSQL_SLT_SUITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/sqllogictest/suites"
   )
-  add_test(NAME sqllogictest_suite COMMAND sqllogictest_suite)
+
+  gtest_discover_tests(sqllogictest_suite
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "slt"
+  )
+
+  # ---------------------------------------------------------------------------
+  # Tier 3: Live TCP PostgreSQL Wire & Driver E2E Suite (`e2e_pytest`)
+  # ---------------------------------------------------------------------------
+  # Points explicitly to project-local `.venv/bin/pytest` (provisioned via
+  # `scripts/setup-e2e-venv.sh`) so `ctest -L e2e` fails loudly if `.venv/` is
+  # missing rather than silently skipping or falling back to system Python.
+  add_test(
+    NAME e2e_pytest
+    COMMAND ${CMAKE_SOURCE_DIR}/.venv/bin/pytest -v ${CMAKE_SOURCE_DIR}/tests/e2e
+  )
+  set_tests_properties(e2e_pytest PROPERTIES
+    ENVIRONMENT "ROCKSQL_SERVER_BIN=$<TARGET_FILE:rocksql-server>"
+    LABELS "e2e"
+  )
 endif()
