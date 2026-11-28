@@ -229,11 +229,15 @@ class SsiManager {
     bool deferrable = false;
     bool safe_snapshot_exempt = false;
     bool doomed = false;
+    bool committing = false;
     State state = State::ACTIVE;
+    uint64_t pending_commit_ts = 0;
 
     std::unordered_map<uint32_t, TablePredLocks> pred_locks;
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table;
+    std::unordered_map<uint32_t, std::vector<std::string>>
+        pending_written_keys_by_table;
 
     // `in_conflicts`:  T_in  --rw--> this
     // `out_conflicts`: this  --rw--> T_out

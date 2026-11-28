@@ -114,8 +114,8 @@ TEST(SsiManagerTest, PointRangeMatchingPhantomDisjointAndEscalation) {
     ASSERT_TRUE(ssi.OnReadPoint(2, k05).ok());
     ASSERT_TRUE(ssi.OnReadPoint(2, k20).ok());
 
-    // T2 inserts k05? No, T2 writes k20 (outside T1's [k10, k20)) and T1 writes
-    // k05? Let T2 write k20 and T3 write k05: disjoint from T1!
+    // T2 writes k20 (at T1's exclusive upper bound), which is disjoint from
+    // T1's [k10, k20) and k25 locks, so T2 commits with zero conflicts.
     SsiPreparedCommit prep2;
     ASSERT_TRUE(ssi.ValidateCommit(2, 2, MakeWriteSet(10, {k20}), &prep2).ok());
     EXPECT_TRUE(prep2.new_in_conflicts.empty());
@@ -264,7 +264,7 @@ TEST(SsiManagerTest, TwoTxnWriteSkewBothOrdersAndPureValidateCommit) {
   const std::string k2 = MakeRowKey(10, 2);
 
   // Order A: T1 commits first, T2 fails ValidateCommit without polluting T1
-  // or innocent bystander T3.
+  // or overlapping peers T3 / T4 (even before OnAbort(2) is called).
   {
     SsiManager ssi;
     ssi.RegisterTxn(1, 101, 1, false, false);
@@ -273,24 +273,36 @@ TEST(SsiManagerTest, TwoTxnWriteSkewBothOrdersAndPureValidateCommit) {
 
     ASSERT_TRUE(ssi.OnReadPoint(1, k1).ok());
     ASSERT_TRUE(ssi.OnReadPoint(2, k2).ok());
-    ASSERT_TRUE(ssi.OnReadPoint(3, MakeRowKey(10, 3)).ok());
+    // T3 reads k1, directly overlapping T2's soon-to-be-rejected write {k1}.
+    ASSERT_TRUE(ssi.OnReadPoint(3, k1).ok());
 
     SsiPreparedCommit prep1;
     ASSERT_TRUE(ssi.ValidateCommit(1, 2, MakeWriteSet(10, {k2}), &prep1).ok());
     ssi.FinalizeCommit(1, 2, MakeWriteSet(10, {k2}), prep1);
 
-    // T2's ValidateCommit fails 40001 and must NOT mutate T1's state or doom T3.
+    // T4 (READ ONLY at read_ts=2) also reads k1, overlapping T2's rejected
+    // write {k1} while T2 holds min_committed_out_ts = 2.
+    ssi.RegisterTxn(4, 104, 2, /*declared_read_only=*/true, false);
+    ASSERT_TRUE(ssi.OnReadPoint(4, k1).ok());
+
+    // T2's ValidateCommit fails 40001 and must NOT mutate T1's state, pollute
+    // peer edges, or mark T2.committing = true.
     SsiPreparedCommit prep2;
     Status st2 = ssi.ValidateCommit(2, 3, MakeWriteSet(10, {k1}), &prep2);
     EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
-    ssi.OnAbort(2);
 
-    // T3 must still commit cleanly with zero lingering edges from failed T2.
+    // Before OnAbort(2) runs, both overlapping peers T4 and T3 must commit
+    // cleanly without spurious conflicts or Fekete false aborts.
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(4, 2).ok());
+
     SsiPreparedCommit prep3;
     ASSERT_TRUE(ssi.ValidateCommit(3, 3, MakeWriteSet(10, {MakeRowKey(10, 4)}),
                                    &prep3)
                     .ok());
+    EXPECT_TRUE(prep3.new_in_conflicts.empty());
     ssi.FinalizeCommit(3, 3, MakeWriteSet(10, {MakeRowKey(10, 4)}), prep3);
+
+    ssi.OnAbort(2);
     EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
   }
 
@@ -636,6 +648,80 @@ TEST(SsiManagerTest, FeketeReadOnlyAnomalyAndNonConflictOptimization) {
   }
 }
 
+TEST(SsiManagerTest, ValidateCommitFinalizeCommitReadOnlyWindow) {
+  const std::string kx = MakeRowKey(10, 1);
+  const std::string ky = MakeRowKey(10, 2);
+
+  // 1. Exact Fekete window interleaving:
+  //    T3 commits x at ts=2 while T2 (read_ts=1) already read x.
+  //    T2 passes ValidateCommit (ts=3, writing y) and is in RocksDB WriteBatch.
+  //    During that window:
+  //      - R_ro (read_ts=2 >= T3.commit_ts) reads x/y and calls
+  //        OnReadOnlyCommit -> MUST abort with 40001!
+  //      - R_ro_early (read_ts=1 < T3.commit_ts) reads y and calls
+  //        OnReadOnlyCommit -> MUST commit cleanly (cannot observe T3)!
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
+
+    ASSERT_TRUE(ssi.OnReadPoint(2, kx).ok());
+
+    SsiPreparedCommit prep3;
+    ASSERT_TRUE(ssi.ValidateCommit(3, 2, MakeWriteSet(10, {kx}), &prep3).ok());
+    ssi.FinalizeCommit(3, 2, MakeWriteSet(10, {kx}), prep3);
+
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(ssi.ValidateCommit(2, 3, MakeWriteSet(10, {ky}), &prep2).ok());
+
+    // Concurrent R_ro observing T3 (read_ts=2) reads y & commits read-only
+    // before T2.FinalizeCommit() executes -> caught by committing-window check!
+    ssi.RegisterTxn(10, 110, /*read_ts=*/2, /*declared_read_only=*/true,
+                    false);
+    ASSERT_TRUE(ssi.OnReadPoint(10, kx).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(10, ky).ok());
+    Status ro_st = ssi.OnReadOnlyCommit(10, /*current_global_ts=*/2);
+    EXPECT_EQ(ro_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+    // Concurrent R_ro_early (read_ts=1 < T2.min_committed_out_ts=2) commits
+    // cleanly during the same window.
+    ssi.RegisterTxn(11, 111, /*read_ts=*/1, /*declared_read_only=*/true,
+                    false);
+    ASSERT_TRUE(ssi.OnReadPoint(11, ky).ok());
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(11, /*current_global_ts=*/2).ok());
+
+    ssi.FinalizeCommit(2, 3, MakeWriteSet(10, {ky}), prep2);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 2. Simulated WriteBatch I/O failure after ValidateCommit: OnAbort(T2)
+  //    clears `committing` cleanly so a subsequent R_ro commits cleanly.
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
+
+    ASSERT_TRUE(ssi.OnReadPoint(2, kx).ok());
+
+    SsiPreparedCommit prep3;
+    ASSERT_TRUE(ssi.ValidateCommit(3, 2, MakeWriteSet(10, {kx}), &prep3).ok());
+    ssi.FinalizeCommit(3, 2, MakeWriteSet(10, {kx}), prep3);
+
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(ssi.ValidateCommit(2, 3, MakeWriteSet(10, {ky}), &prep2).ok());
+
+    // Simulate RocksDB WriteBatch failure -> TxnManager aborts T2.
+    ssi.OnAbort(2);
+
+    ssi.RegisterTxn(10, 110, /*read_ts=*/2, /*declared_read_only=*/true,
+                    false);
+    ASSERT_TRUE(ssi.OnReadPoint(10, kx).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(10, ky).ok());
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(10, /*current_global_ts=*/2).ok());
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+}
+
 TEST(SsiManagerTest, PostCommitRetentionAndAutomaticPruning) {
   SsiManager ssi;
   const std::string k1 = MakeRowKey(20, 1);
@@ -909,6 +995,35 @@ TEST(SsiManagerTest, AcquireSafeSnapshotZeroPollingWaitRetryAndInterrupts) {
       EXPECT_EQ(wait_status.sql_state(), SqlState::ADMIN_SHUTDOWN);
       activity.EndStatementExecution();
       ssi.OnAbort(4);
+    }
+
+    // 5d. Precedence: 57P01 (ADMIN_SHUTDOWN) wins over 57014 (QUERY_CANCELED)
+    //     when both RequestCancel / expired statement_timeout AND
+    //     RequestTerminate are active.
+    {
+      // Cancel + Terminate
+      SessionActivity cancel_term(305);
+      cancel_term.BeginStatementExecution(/*statement_timeout_ms=*/0);
+      ssi.RegisterTxn(5, 305, 1, true, true);
+      cancel_term.RequestCancel();
+      cancel_term.RequestTerminate();
+      Status st1 = ssi.AcquireSafeSnapshot(5, &cancel_term,
+                                           []() { return uint64_t{1}; });
+      EXPECT_EQ(st1.sql_state(), SqlState::ADMIN_SHUTDOWN);
+      cancel_term.EndStatementExecution();
+      ssi.OnAbort(5);
+
+      // Expired statement_timeout + Terminate
+      SessionActivity timeout_term(306);
+      timeout_term.BeginStatementExecution(/*statement_timeout_ms=*/5);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      timeout_term.RequestTerminate();
+      ssi.RegisterTxn(6, 306, 1, true, true);
+      Status st2 = ssi.AcquireSafeSnapshot(6, &timeout_term,
+                                           []() { return uint64_t{1}; });
+      EXPECT_EQ(st2.sql_state(), SqlState::ADMIN_SHUTDOWN);
+      timeout_term.EndStatementExecution();
+      ssi.OnAbort(6);
     }
 
     ssi.OnAbort(1);

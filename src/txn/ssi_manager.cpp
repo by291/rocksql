@@ -416,6 +416,30 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
     }
   }
 
+  // Close the `ValidateCommit -> WriteBatch -> FinalizeCommit` concurrency
+  // window for read-only commits (which do not acquire `commit_mutex_`):
+  // if an active RW transaction `T2` has already passed `ValidateCommit`
+  // (`T2.committing == true`) with an earlier committed out-conflict visible to
+  // `T` (`T2.min_committed_out_ts <= T.read_ts < T2.pending_commit_ts`) and
+  // `T` SIRead-locked one of `T2`'s pending writes, `T --rw--> T2 --rw--> T3`
+  // is already in flight and `T` must abort (`40001`).
+  for (const auto& [t2_id, t2] : state_->txns) {
+    if (t2_id == txn_id || t2.state != SsiTxn::State::ACTIVE ||
+        !t2.committing) {
+      continue;
+    }
+    if (t2.min_committed_out_ts != std::numeric_limits<uint64_t>::max() &&
+        t2.min_committed_out_ts <= txn.read_ts &&
+        txn.read_ts < t2.pending_commit_ts &&
+        HasPredicateOverlap(txn, t2.pending_written_keys_by_table)) {
+      EraseTxnAndCleanEdgesLocked(*state_, txn_id);
+      CleanupCommittedLocked(*state_);
+      lk.unlock();
+      state_->cv.notify_all();
+      return SerializationFailureError();
+    }
+  }
+
   // Retain the committed read-only record (and its SIRead locks!) until
   // `CleanupCommittedLocked` proves no active `SERIALIZABLE` txn can overlap.
   txn.state = SsiTxn::State::COMMITTED;
@@ -452,7 +476,7 @@ Status SsiManager::ValidateCommit(
     return Status::Ok();
   }
 
-  const SsiTxn& txn = it->second;
+  SsiTxn& txn = it->second;
   if (txn.doomed) {
     return SerializationFailureError();
   }
@@ -568,6 +592,14 @@ Status SsiManager::ValidateCommit(
     }
   }
 
+  // Validation passed: advertise pending commit keys/timestamp strictly AFTER
+  // all checks succeed so concurrent `OnReadOnlyCommit` calls running during
+  // RocksDB `WriteBatch` catch Fekete anomalies, while any `40001` path leaves
+  // `state_->txns` 100% unmutated.
+  txn.committing = true;
+  txn.pending_commit_ts = candidate_commit_ts;
+  txn.pending_written_keys_by_table = written_keys_by_table;
+
   return Status::Ok();
 }
 
@@ -637,6 +669,9 @@ void SsiManager::FinalizeCommit(
     }
   }
 
+  txn.committing = false;
+  txn.pending_commit_ts = 0;
+  txn.pending_written_keys_by_table.clear();
   txn.state = SsiTxn::State::COMMITTED;
   txn.committed_read_only = false;
   txn.commit_ts = commit_ts;
@@ -657,6 +692,9 @@ void SsiManager::OnAbort(uint64_t txn_id) {
     return;
   }
 
+  it->second.committing = false;
+  it->second.pending_commit_ts = 0;
+  it->second.pending_written_keys_by_table.clear();
   EraseTxnAndCleanEdgesLocked(*state_, txn_id);
   CleanupCommittedLocked(*state_);
 
@@ -675,11 +713,14 @@ Status SsiManager::AcquireSafeSnapshot(
 
   // Register `ScopedWaitCancelCallback` strictly BEFORE locking `state_->mu` so
   // `SessionActivity::mu_` and `state_->mu` are never nested and wakeups can
-  // never be lost between `CheckCancelled()` and `cv.wait()`.
+  // never be lost between `CheckCancelled()` and `cv.wait()`. Notify strictly
+  // outside `s->mu` after synchronizing on the mutex.
   ScopedWaitCancelCallback wait_guard(
       activity, [weak = std::weak_ptr<State>(state_)]() {
         if (auto s = weak.lock()) {
-          std::lock_guard<std::mutex> g(s->mu);
+          {
+            std::lock_guard<std::mutex> g(s->mu);
+          }
           s->cv.notify_all();
         }
       });
