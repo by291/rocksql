@@ -4395,6 +4395,17 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
                   " cannot be matched");
         }
       }
+
+      // Propagate the resolved UNION column type down into uncast/unhinted
+      // `$1..$n` parameter expressions on either side so fixed-point binding
+      // converges without leaving `SQL_NULL` parameters (`42P18`).
+      if (common.id != TypeId::SQL_NULL) {
+        PropagateParamType(bound->set_left->select_list[i].expr.get(), common,
+                           params, /*allow_widen=*/true);
+        PropagateParamType(bound->set_right->select_list[i].expr.get(), common,
+                           params, /*allow_widen=*/true);
+      }
+
       const std::string& col_name = bound->set_left->select_list[i].name;
       bound->select_list.push_back(BoundSelectItem{
           col_name,

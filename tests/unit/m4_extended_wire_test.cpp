@@ -609,6 +609,10 @@ TEST(M4ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   ASSERT_TRUE(sess->DescribeStatement("s_t").ok());
 
   // Failing Parse inside IN_TXN -> FAILED_TXN ('E'), 25P02 until ROLLBACK.
+  // Also ensure `25P02` rejections in `FAILED_TXN` do NOT clobber a previously
+  // active unnamed prepared statement `""` or unnamed portal `""`.
+  ASSERT_TRUE(sess->Parse("", "SELECT v + $1 FROM t WHERE id = 1", {}).ok());
+  ASSERT_TRUE(sess->Bind("", "", {}, {"5"}, {}).ok());
   ASSERT_TRUE(sess->Execute("BEGIN;").ok());
   EXPECT_EQ(sess->Parse("bad", "SELECT * FROM missing_tbl", {}).sql_state(),
             SqlState::UNDEFINED_TABLE);
@@ -617,13 +621,24 @@ TEST(M4ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
             SqlState::IN_FAILED_SQL_TRANSACTION);
   EXPECT_EQ(sess->Bind("p2", "s_t", {}, {"1"}, {}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
-  // Extended Query ROLLBACK recovers back to IDLE ('I').
+  EXPECT_EQ(sess->Parse("", "SELECT 1", {}).sql_state(),
+            SqlState::IN_FAILED_SQL_TRANSACTION);
+  EXPECT_EQ(sess->Bind("", "s_t", {}, {"1"}, {}).sql_state(),
+            SqlState::IN_FAILED_SQL_TRANSACTION);
+  ASSERT_TRUE(sess->DescribeStatement("").ok());
+  ASSERT_TRUE(sess->DescribePortal("").ok());
+  // Extended Query ROLLBACK recovers back to IDLE ('I') and preserves `""` stmt.
   ASSERT_TRUE(sess->Parse("rb", "ROLLBACK", {}).ok());
   ASSERT_TRUE(sess->Bind("p_rb", "rb", {}, {}, {}).ok());
   auto rb_res = sess->ExecutePortal("p_rb", 0);
   ASSERT_TRUE(rb_res.ok());
   EXPECT_EQ(rb_res.value().command_tag, "ROLLBACK");
   EXPECT_EQ(sess->TransactionStatusChar(), 'I');
+  ASSERT_TRUE(sess->Bind("", "", {}, {"5"}, {}).ok());
+  auto unnamed_res = sess->ExecutePortal("", 0);
+  ASSERT_TRUE(unnamed_res.ok());
+  ASSERT_EQ(unnamed_res.value().rows.size(), 1u);
+  EXPECT_EQ(unnamed_res.value().rows[0][0], Value::MakeInt4(105));
 
   // Failing Bind (22P02) inside IN_TXN -> FAILED_TXN ('E').
   ASSERT_TRUE(sess->Execute("BEGIN;").ok());

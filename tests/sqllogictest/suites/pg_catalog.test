@@ -104,10 +104,10 @@ ORDER BY oid
 16385	customers	r	2	5	t	2200	10
 16386	orders	r	2	3	t	2200	10
 16387	audit_log	r	2	2	f	2200	10
-24577	customers_pkey	i	403	1	f	2200	10
-24578	orders_pkey	i	403	1	f	2200	10
-32769	idx_cust_name	i	403	1	f	2200	10
-32770	idx_orders_cust_desc	i	403	1	f	2200	10
+100000001	customers_pkey	i	403	1	f	2200	10
+100000002	orders_pkey	i	403	1	f	2200	10
+1000000001	idx_cust_name	i	403	1	f	2200	10
+1000000002	idx_orders_cust_desc	i	403	1	f	2200	10
 
 # NUMERIC(10,2) encodes atttypmod = ((10 << 16) | 2) + 4 = 655366
 
@@ -140,10 +140,10 @@ SELECT indexrelid, indrelid, indnatts, indisunique, indisprimary, indkey, indopt
 FROM pg_catalog.pg_index
 ORDER BY indexrelid
 ----
-24577	16385	1	t	t	1	0
-24578	16386	1	t	t	1	0
-32769	16385	1	t	f	2	0
-32770	16386	1	f	f	2	1
+100000001	16385	1	t	t	1	0
+100000002	16386	1	t	t	1	0
+1000000001	16385	1	t	f	2	0
+1000000002	16386	1	f	f	2	1
 
 # -----------------------------------------------------------------------------
 # 3. Built-in Catalog Functions, Regclass/Regtype Casts & psql \dt / \d Queries
@@ -321,7 +321,7 @@ SELECT 'abc' COLLATE "en_US"
 # 5. Task 7 Array Subscript & Quantified = ANY / = ALL 3-Valued NULL Semantics
 # -----------------------------------------------------------------------------
 
-query TTTTTTTT nosort
+query TTTTTTTTT nosort
 SELECT
   ('{a,b,c}'::TEXT[])[1],
   ('{a,b,c}'::TEXT[])[3],
@@ -329,10 +329,23 @@ SELECT
   ('{a,b,c}'::TEXT[])[0],
   ('{a,b,c}'::TEXT[])[4],
   ('{a,b,c}'::TEXT[])[-1],
+  ('{a,b}'::TEXT[])[-2147483648],
   (NULL::TEXT[])[1],
   ('{a,b,c}'::TEXT[])[NULL]
 ----
-a	c	NULL	NULL	NULL	NULL	NULL	NULL
+a	c	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+query TTTTTTT nosort
+SELECT
+  ('{1.5,2.5}'::numeric[])[2],
+  ('{2026-01-01}'::date[])[1],
+  ('{2026-01-01 00:00:00}'::timestamp[])[1],
+  ('{users}'::regclass[])[1],
+  ('{int4}'::regtype[])[1],
+  ('{a,b}'::varchar[])[2],
+  1 OPERATOR(PG_CATALOG.=) ANY(SELECT 1)
+----
+2.5	2026-01-01	2026-01-01 00:00:00	users	int4	b	t
 
 query TTTT nosort
 SELECT
@@ -485,6 +498,9 @@ CREATE INDEX idx_bad ON pg_catalog.pg_class (oid)
 
 statement error 0A000
 DROP TABLE pg_catalog.pg_class
+
+statement error 0A000
+CREATE TABLE bad_numeric_arr (a NUMERIC[])
 
 statement error 0A000
 ANALYZE pg_catalog.pg_class

@@ -430,19 +430,23 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
                          "Session::Parse called on uninitialized Database");
   }
 
-  // Unnamed prepared statement is replaced even if the new Parse fails, so
-  // errors cannot leave an older unnamed statement silently active.
-  if (stmt_name.empty()) {
-    prepared_statements_.erase("");
-  }
-
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
-    return HandleParseError(parsed_res.status());
+    Status err = HandleParseError(parsed_res.status());
+    // Do not clobber a previously active unnamed statement when `25P02`
+    // rejects a command in an already-aborted transaction block.
+    if (stmt_name.empty() &&
+        err.sql_state() != SqlState::IN_FAILED_SQL_TRANSACTION) {
+      prepared_statements_.erase("");
+    }
+    return err;
   }
 
   const auto& stmts = parsed_res.value();
   if (stmts.size() > 1) {
+    if (stmt_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
+      prepared_statements_.erase("");
+    }
     return FailInTxn(Status::Error(
         SqlState::SYNTAX_ERROR,
         "cannot insert multiple commands into a prepared statement"));
@@ -454,6 +458,12 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
         "transaction block");
+  }
+
+  // Unnamed prepared statement is replaced even if subsequent binding fails,
+  // deferred until after the `FAILED_TXN` guard so `25P02` cannot clobber it.
+  if (stmt_name.empty()) {
+    prepared_statements_.erase("");
   }
 
   // Named statements cannot be silently overwritten without Close ('C').
@@ -547,12 +557,11 @@ Status Session::Bind(
                          "Session::Bind called on uninitialized Database");
   }
 
-  if (portal_name.empty()) {
-    portals_.erase("");
-  }
-
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
+    if (portal_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
+      portals_.erase("");
+    }
     return FailInTxn(Status::Error(
         SqlState::INVALID_SQL_STATEMENT_NAME,
         "prepared statement \"" + stmt_name + "\" does not exist"));
@@ -565,6 +574,12 @@ Status Session::Bind(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
         "transaction block");
+  }
+
+  // Defer clearing any active unnamed portal until after the `FAILED_TXN`
+  // guard so `25P02` errors cannot clobber it.
+  if (portal_name.empty()) {
+    portals_.erase("");
   }
 
   if (param_values.size() != stmt.param_types.size()) {

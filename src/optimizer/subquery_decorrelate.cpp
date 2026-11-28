@@ -587,8 +587,10 @@ bool TryDecorrelateUncorrelatedIn(std::unique_ptr<LogicalPlanNode>* current,
     return false;
   }
 
-  right_plan = Optimizer::DecorrelateSubqueries(std::move(right_plan));
+  // Match `Optimizer::Optimize` pass order: fold/simplify inner predicates
+  // before recursively decorrelating nested subqueries in `right_plan`.
   right_plan = FoldConstantsAndSimplifyPlan(std::move(right_plan));
+  right_plan = Optimizer::DecorrelateSubqueries(std::move(right_plan));
 
   const uint32_t left_cols = static_cast<uint32_t>((*current)->schema.size());
   auto rhs_ref = std::make_unique<BoundColumnRefExpr>(
@@ -688,8 +690,10 @@ bool TryDecorrelateCorrelatedExists(std::unique_ptr<LogicalPlanNode>* current,
 
   std::unique_ptr<LogicalPlanNode> right_plan =
       std::move(plan_res.value()->children[0]);
-  right_plan = Optimizer::DecorrelateSubqueries(std::move(right_plan));
+  // Match `Optimizer::Optimize` pass order: fold/simplify inner predicates
+  // before recursively decorrelating nested subqueries in `right_plan`.
   right_plan = FoldConstantsAndSimplifyPlan(std::move(right_plan));
+  right_plan = Optimizer::DecorrelateSubqueries(std::move(right_plan));
 
   const uint32_t left_cols = static_cast<uint32_t>((*current)->schema.size());
   std::vector<std::unique_ptr<BoundExpr>> join_conds;

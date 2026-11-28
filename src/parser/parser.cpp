@@ -368,12 +368,13 @@ Result<LogicalType> ParseTypeName(const json& type_name, bool allow_array = fals
                                  " must be at least 1");
       }
     }
-    return LogicalType{TypeId::TEXT};
+    return maybe_array_type(LogicalType{TypeId::TEXT});
   }
   if (raw_name == "numeric" || raw_name == "decimal") {
     if (!has_typmods) {
-      return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
-                                  LogicalType::kDefaultNumericScale);
+      return maybe_array_type(LogicalType::Numeric(
+          LogicalType::kDefaultNumericPrecision,
+          LogicalType::kDefaultNumericScale));
     }
 
     const auto& mods = type_name["typmods"];
@@ -401,16 +402,16 @@ Result<LogicalType> ParseTypeName(const json& type_name, bool allow_array = fals
               ", " + std::to_string(s_val) + ")");
     }
 
-    return LogicalType::Numeric(static_cast<uint8_t>(p_val),
-                                static_cast<uint8_t>(s_val));
+    return maybe_array_type(LogicalType::Numeric(static_cast<uint8_t>(p_val),
+                                                 static_cast<uint8_t>(s_val)));
   }
   if (raw_name == "date") {
     if (has_typmods) return Unsupported("type modifiers on DATE");
-    return LogicalType{TypeId::DATE};
+    return maybe_array_type(LogicalType{TypeId::DATE});
   }
   if (raw_name == "timestamp") {
     if (has_typmods) return Unsupported("type modifiers on TIMESTAMP");
-    return LogicalType{TypeId::TIMESTAMP};
+    return maybe_array_type(LogicalType{TypeId::TIMESTAMP});
   }
   if (raw_name == "timestamptz") {
     return Unsupported("TIMESTAMP WITH TIME ZONE / TIMESTAMPTZ");
@@ -1251,9 +1252,14 @@ Result<std::unique_ptr<ast::Expr>> ParseTypeCast(const json& type_cast) {
   auto target_type = ParseTypeName(type_cast["typeName"], /*allow_array=*/true);
   if (!target_type.ok()) return target_type.status();
 
+  // Only scalar `::regclass` / `::regtype` casts resolve catalog OIDs;
+  // array variants (`::regclass[]`, `::regtype[]`) remain PG array TEXT.
+  const bool is_array = HasNonEmptyArray(type_cast["typeName"], "arrayBounds");
   auto raw_res = ExtractBaseTypeName(type_cast["typeName"]);
-  const bool is_regclass = raw_res.ok() && raw_res.value() == "regclass";
-  const bool is_regtype = raw_res.ok() && raw_res.value() == "regtype";
+  const bool is_regclass =
+      !is_array && raw_res.ok() && raw_res.value() == "regclass";
+  const bool is_regtype =
+      !is_array && raw_res.ok() && raw_res.value() == "regtype";
 
   return std::make_unique<ast::TypeCastExpr>(
       std::move(arg.value()), target_type.value(), is_regclass, is_regtype);
@@ -1488,7 +1494,7 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(const json& sublink) {
         if (!sch.ok()) return sch.status();
         auto op = ExtractPgStringNode(op_arr[1]);
         if (!op.ok()) return op.status();
-        if (sch.value() != "pg_catalog") {
+        if (ToLowerAscii(sch.value()) != "pg_catalog") {
           return Unsupported("ANY subquery operator '" + sch.value() + "." +
                              op.value() + "'");
         }

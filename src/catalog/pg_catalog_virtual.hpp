@@ -19,6 +19,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -40,18 +41,20 @@ inline constexpr int64_t kHeapAmOid = 2;
 inline constexpr int64_t kBtreeAmOid = 403;
 inline constexpr int64_t kDefaultCollationOid = 100;
 
-// Maps internal RockSQL `table_id` and `index_id` sequences into distinct,
-// non-overlapping PostgreSQL user OID ranges (`>= 16384`).
+// Maps internal RockSQL `table_id` and `index_id` sequences into widely
+// separated, non-overlapping PostgreSQL user OID ranges (`>= 16384`) that avoid
+// collisions even past millions of objects while fitting in 32-bit PG OIDs and
+// `INT8`.
 [[nodiscard]] constexpr int64_t PgTableOid(uint32_t table_id) noexcept {
   return 16384 + static_cast<int64_t>(table_id);
 }
 
 [[nodiscard]] constexpr int64_t PgPkIndexOid(uint32_t table_id) noexcept {
-  return 24576 + static_cast<int64_t>(table_id);
+  return 100'000'000LL + static_cast<int64_t>(table_id);
 }
 
 [[nodiscard]] constexpr int64_t PgIndexOid(uint32_t index_id) noexcept {
-  return 32768 + static_cast<int64_t>(index_id);
+  return 1'000'000'000LL + static_cast<int64_t>(index_id);
 }
 
 // Encodes `NUMERIC(precision, scale)` into PostgreSQL's `pg_attribute.atttypmod`

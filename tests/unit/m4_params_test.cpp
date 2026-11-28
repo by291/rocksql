@@ -631,6 +631,94 @@ TEST(M4ParamsTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) {
     ASSERT_TRUE(wide_res.ok()) << wide_res.status().message();
     ASSERT_EQ(wide_res.value().size(), 1u);
     EXPECT_EQ(wide_res.value()[0][0], Value::MakeInt4(2));
+
+    // UNION / UNION ALL parameter inference and execution:
+    //   1) Column on left, bare $1 on right (`SELECT id ... UNION SELECT $1`)
+    {
+      std::vector<LogicalType> union_ptypes;
+      auto u_res = RunParameterizedSql(
+          env, "SELECT id FROM items UNION SELECT $1 ORDER BY 1", {},
+          {Value::MakeInt4(1)}, &union_ptypes);
+      ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+      ASSERT_EQ(u_res.value().size(), 3u);
+      EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(1));
+      EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(2));
+      EXPECT_EQ(u_res.value()[2][0], Value::MakeInt4(3));
+    }
+
+    //   2) Bare $1 on left, literal 42 on right (`SELECT $1 UNION ALL SELECT 42`)
+    {
+      std::vector<LogicalType> union_ptypes;
+      auto u_res = RunParameterizedSql(
+          env, "SELECT $1 UNION ALL SELECT 42", {},
+          {Value::MakeInt4(42)}, &union_ptypes);
+      ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+      ASSERT_EQ(u_res.value().size(), 2u);
+      EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(42));
+      EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(42));
+    }
+
+    //   3) `SELECT $1 UNION SELECT $2` with a concrete hint on $1 propagates to $2
+    {
+      std::vector<LogicalType> union_ptypes;
+      auto u_res = RunParameterizedSql(
+          env, "SELECT $1 UNION SELECT $2 ORDER BY 1",
+          {LogicalType{TypeId::INT4}, LogicalType{TypeId::SQL_NULL}},
+          {Value::MakeInt4(7), Value::MakeInt4(3)}, &union_ptypes);
+      ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{
+                                  LogicalType{TypeId::INT4},
+                                  LogicalType{TypeId::INT4}}));
+      ASSERT_EQ(u_res.value().size(), 2u);
+      EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(3));
+      EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(7));
+    }
+
+    //   4) `SELECT $1 UNION SELECT $2` inferred via peer column in either arm
+    {
+      std::vector<LogicalType> union_ptypes;
+      auto u_res = RunParameterizedSql(
+          env,
+          "SELECT $1 FROM items WHERE id = $1 UNION SELECT $2 ORDER BY 1",
+          {}, {Value::MakeInt4(2), Value::MakeInt4(9)}, &union_ptypes);
+      ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{
+                                  LogicalType{TypeId::INT4},
+                                  LogicalType{TypeId::INT4}}));
+      ASSERT_EQ(u_res.value().size(), 2u);
+      EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(2));
+      EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(9));
+    }
+    {
+      std::vector<LogicalType> union_ptypes;
+      auto u_res = RunParameterizedSql(
+          env,
+          "SELECT $1 UNION SELECT $2 FROM items WHERE id = $2 ORDER BY 1",
+          {}, {Value::MakeInt4(9), Value::MakeInt4(3)}, &union_ptypes);
+      ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{
+                                  LogicalType{TypeId::INT4},
+                                  LogicalType{TypeId::INT4}}));
+      ASSERT_EQ(u_res.value().size(), 2u);
+      EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(3));
+      EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(9));
+    }
+
+    //   5) Unary negation wrapping $1 inside UNION
+    {
+      std::vector<LogicalType> union_ptypes;
+      auto u_res = RunParameterizedSql(
+          env, "SELECT -$1 UNION SELECT id FROM items ORDER BY 1",
+          {}, {Value::MakeInt4(5)}, &union_ptypes);
+      ASSERT_TRUE(u_res.ok()) << u_res.status().message();
+      EXPECT_EQ(union_ptypes, (std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
+      ASSERT_EQ(u_res.value().size(), 3u);
+      EXPECT_EQ(u_res.value()[0][0], Value::MakeInt4(-5));
+      EXPECT_EQ(u_res.value()[1][0], Value::MakeInt4(2));
+      EXPECT_EQ(u_res.value()[2][0], Value::MakeInt4(3));
+    }
   }
 
   // 6. Runtime errors: missing ExecContext -> XX000; type mismatch -> 42883/22P02.

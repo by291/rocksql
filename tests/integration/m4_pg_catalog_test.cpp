@@ -22,6 +22,7 @@
 #include <string_view>
 #include <vector>
 
+#include "catalog/pg_catalog_virtual.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -157,12 +158,12 @@ TEST(M4PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexe
       "SELECT oid, relname, relkind, relam, relnatts, relhasindex, relnamespace "
       "FROM pg_catalog.pg_class ORDER BY oid");
   // Expected:
-  //   16385: users (r, am=2, natts=5, hasindex=true)
-  //   16386: logs  (r, am=2, natts=1, hasindex=true)
-  //   16387: plain (r, am=2, natts=1, hasindex=false)
-  //   24577: users_pkey (i, am=403, natts=1, hasindex=false)
-  //   32769: idx_users_name (i, am=403, natts=1, hasindex=false)
-  //   32770: idx_logs_msg_desc (i, am=403, natts=1, hasindex=false)
+  //   16385:      users (r, am=2, natts=5, hasindex=true)
+  //   16386:      logs  (r, am=2, natts=1, hasindex=true)
+  //   16387:      plain (r, am=2, natts=1, hasindex=false)
+  //   100000001:  users_pkey (i, am=403, natts=1, hasindex=false)
+  //   1000000001: idx_users_name (i, am=403, natts=1, hasindex=false)
+  //   1000000002: idx_logs_msg_desc (i, am=403, natts=1, hasindex=false)
   ASSERT_EQ(cls.rows.size(), 6u);
   EXPECT_EQ(cls.rows[0][0].GetInt8(), 16385);
   EXPECT_EQ(cls.rows[0][1].GetText(), "users");
@@ -180,18 +181,18 @@ TEST(M4PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexe
   EXPECT_EQ(cls.rows[2][1].GetText(), "plain");
   EXPECT_FALSE(cls.rows[2][5].GetBool());
 
-  EXPECT_EQ(cls.rows[3][0].GetInt8(), 24577);
+  EXPECT_EQ(cls.rows[3][0].GetInt8(), 100000001);
   EXPECT_EQ(cls.rows[3][1].GetText(), "users_pkey");
   EXPECT_EQ(cls.rows[3][2].GetText(), "i");
   EXPECT_EQ(cls.rows[3][3].GetInt8(), 403);
   EXPECT_EQ(cls.rows[3][4].GetInt4(), 1);
   EXPECT_FALSE(cls.rows[3][5].GetBool());
 
-  EXPECT_EQ(cls.rows[4][0].GetInt8(), 32769);
+  EXPECT_EQ(cls.rows[4][0].GetInt8(), 1000000001);
   EXPECT_EQ(cls.rows[4][1].GetText(), "idx_users_name");
   EXPECT_EQ(cls.rows[4][2].GetText(), "i");
 
-  EXPECT_EQ(cls.rows[5][0].GetInt8(), 32770);
+  EXPECT_EQ(cls.rows[5][0].GetInt8(), 1000000002);
   EXPECT_EQ(cls.rows[5][1].GetText(), "idx_logs_msg_desc");
   EXPECT_EQ(cls.rows[5][2].GetText(), "i");
 
@@ -236,20 +237,20 @@ TEST(M4PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexe
       "SELECT indexrelid, indrelid, indnatts, indisunique, indisprimary, indkey "
       "FROM pg_catalog.pg_index ORDER BY indexrelid");
   ASSERT_EQ(idx.rows.size(), 3u);
-  EXPECT_EQ(idx.rows[0][0].GetInt8(), 24577);
+  EXPECT_EQ(idx.rows[0][0].GetInt8(), 100000001);
   EXPECT_EQ(idx.rows[0][1].GetInt8(), 16385);
   EXPECT_EQ(idx.rows[0][2].GetInt4(), 1);
   EXPECT_TRUE(idx.rows[0][3].GetBool());
   EXPECT_TRUE(idx.rows[0][4].GetBool());
   EXPECT_EQ(idx.rows[0][5].GetText(), "1");
 
-  EXPECT_EQ(idx.rows[1][0].GetInt8(), 32769);
+  EXPECT_EQ(idx.rows[1][0].GetInt8(), 1000000001);
   EXPECT_EQ(idx.rows[1][1].GetInt8(), 16385);
   EXPECT_TRUE(idx.rows[1][3].GetBool());
   EXPECT_FALSE(idx.rows[1][4].GetBool());
   EXPECT_EQ(idx.rows[1][5].GetText(), "2");
 
-  EXPECT_EQ(idx.rows[2][0].GetInt8(), 32770);
+  EXPECT_EQ(idx.rows[2][0].GetInt8(), 1000000002);
   EXPECT_EQ(idx.rows[2][1].GetInt8(), 16386);
   EXPECT_FALSE(idx.rows[2][3].GetBool());
   EXPECT_FALSE(idx.rows[2][4].GetBool());
@@ -630,6 +631,13 @@ TEST(M4PgCatalogTest,
           << "SQL: " << sql << " -> " << res.status().message();
     }
   }
+}
+
+TEST(M4PgCatalogTest, VirtualOidRangesRemainDisjointAbove8191) {
+  EXPECT_NE(PgTableOid(10000), PgPkIndexOid(0));
+  EXPECT_NE(PgPkIndexOid(10000), PgIndexOid(0));
+  EXPECT_LT(PgTableOid(100000), PgPkIndexOid(0));
+  EXPECT_LT(PgPkIndexOid(100000), PgIndexOid(0));
 }
 
 }  // namespace

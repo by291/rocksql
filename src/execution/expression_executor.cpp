@@ -2194,9 +2194,13 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
         std::vector<std::optional<std::string>> elems;
         bool braced = false;
         ParsePgArrayText(arg_vecs[0].GetText(in_idx), &elems, &braced);
-        const int32_t zero_based = braced ? (idx - 1) : idx;
+        // Perform 1-based -> 0-based index adjustment in int64_t so
+        // `idx == INT32_MIN` cannot trigger signed 32-bit overflow UB.
+        const int64_t zero_based = braced
+                                       ? (static_cast<int64_t>(idx) - 1)
+                                       : static_cast<int64_t>(idx);
         if (zero_based < 0 ||
-            static_cast<size_t>(zero_based) >= elems.size() ||
+            static_cast<uint64_t>(zero_based) >= elems.size() ||
             !elems[static_cast<size_t>(zero_based)].has_value() ||
             sf.return_type.id == TypeId::SQL_NULL) {
           dst->SetNull(out_idx);
