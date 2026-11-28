@@ -22,6 +22,8 @@ add_library(rocksql_core STATIC
   src/txn/txn_iterator.cpp
   src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
+  src/catalog/catalog_codec.cpp
+  src/catalog/pg_catalog_virtual.cpp
   src/parser/parse_expr.cpp
   src/parser/parse_stmt.cpp
   src/binder/binder.cpp
@@ -46,6 +48,7 @@ add_library(rocksql_core STATIC
   src/execution/expr/scalar_functions.cpp
   src/execution/expr/subquery_executor.cpp
   src/execution/pipeline.cpp
+  src/execution/tuple_utils.cpp
   src/execution/operators/seq_scan.cpp
   src/execution/operators/virtual_scan.cpp
   src/execution/operators/filter.cpp
@@ -64,6 +67,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/union_table_func.cpp
   src/server/database.cpp
   src/server/session.cpp
+  src/server/session_extended.cpp
   src/server/pg_wire.cpp
   src/server/pg_server.cpp
 )

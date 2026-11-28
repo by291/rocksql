@@ -1,20 +1,24 @@
 // =============================================================================
 // catalog/catalog.cpp — Persistent JSON Catalog & Chunked Sequence Allocator
 // =============================================================================
+//
+// Manages transactional `cf_meta` persistence, lock hierarchy enforcement
+// (`schema_lock_ -> cache_mu_ -> {commit_mutex_, seq_mu_}`), secondary index
+// MVCC backfilling, and chunked `_rowid` sequence allocation. JSON schema/stats
+// serialization and structural validation live in `catalog/catalog_codec.{hpp,cpp}`.
+// =============================================================================
 
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
 
 #include <algorithm>
 #include <charconv>
-#include <cmath>
-#include <exception>
 #include <limits>
 #include <span>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
@@ -92,68 +96,6 @@ bool IsValidColumnStorageType(LogicalType type) noexcept {
   return false;
 }
 
-std::string_view CatalogTypeString(TypeId id) noexcept {
-  switch (id) {
-    case TypeId::BOOLEAN:
-      return "BOOLEAN";
-    case TypeId::INT4:
-      return "INT4";
-    case TypeId::INT8:
-      return "INT8";
-    case TypeId::FLOAT8:
-      return "FLOAT8";
-    case TypeId::TEXT:
-      return "TEXT";
-    case TypeId::NUMERIC:
-      return "NUMERIC";
-    case TypeId::DATE:
-      return "DATE";
-    case TypeId::TIMESTAMP:
-      return "TIMESTAMP";
-    case TypeId::INVALID:
-    case TypeId::SQL_NULL:
-      return "INVALID";
-  }
-  return "INVALID";
-}
-
-Result<LogicalType> TypeFromCatalogString(std::string_view s) {
-  if (s == "BOOLEAN") {
-    return LogicalType{TypeId::BOOLEAN};
-  }
-  if (s == "INT4") {
-    return LogicalType{TypeId::INT4};
-  }
-  if (s == "INT8") {
-    return LogicalType{TypeId::INT8};
-  }
-  if (s == "FLOAT8") {
-    return LogicalType{TypeId::FLOAT8};
-  }
-  if (s == "TEXT") {
-    return LogicalType{TypeId::TEXT};
-  }
-  if (s == "NUMERIC") {
-    return LogicalType{TypeId::NUMERIC};
-  }
-  if (s == "DATE") {
-    return LogicalType{TypeId::DATE};
-  }
-  if (s == "TIMESTAMP") {
-    return LogicalType{TypeId::TIMESTAMP};
-  }
-  return Status::Error(
-      SqlState::INTERNAL_ERROR,
-      "Catalog: unsupported or corrupt column type '" + std::string(s) + "'");
-}
-
-// Returns true iff `col_idx` refers to the synthesized hidden `_rowid` column.
-bool IsHiddenRowIdColumn(const TableCatalogEntry& table,
-                         uint32_t col_idx) noexcept {
-  return table.has_hidden_rowid && col_idx < table.columns.size() &&
-         table.columns[col_idx].name == Catalog::kHiddenRowIdColumnName;
-}
-
 // Validates index key column indices against `table` (bounds, hidden `_rowid`
 // exclusion, and duplicate-column rejection).
 Status ValidateIndexKeyColumns(const TableCatalogEntry& table,
@@ -171,7 +113,7 @@ Status ValidateIndexKeyColumns(const TableCatalogEntry& table,
 
   for (const IndexColumnDef& kc : key_columns) {
     if (kc.col_idx >= table.columns.size() ||
-        IsHiddenRowIdColumn(table, kc.col_idx)) {
+        catalog_detail::IsHiddenRowIdColumn(table, kc.col_idx)) {
       return Status::Error(
           SqlState::UNDEFINED_COLUMN,
           "index \"" + std::string(index_name) +
@@ -188,649 +130,6 @@ Status ValidateIndexKeyColumns(const TableCatalogEntry& table,
   }
 
   return Status::Ok();
-}
-
-// Serializes `entry` (including attached `indexes`) to compact JSON for
-// `cf_meta["table:<id>"]`. Catches any `nlohmann::json::exception` so raw
-// exceptions never cross the catalog module boundary.
-Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
-  try {
-    nlohmann::json cols = nlohmann::json::array();
-    for (const ColumnDef& col : entry.columns) {
-      nlohmann::json col_obj = {
-          {"col_id", col.col_id},
-          {"name", col.name},
-          {"type", CatalogTypeString(col.type.id)},
-          {"nullable", col.nullable},
-      };
-      if (col.type.id == TypeId::NUMERIC) {
-        col_obj["precision"] = col.type.precision;
-        col_obj["scale"] = col.type.scale;
-      }
-      cols.push_back(std::move(col_obj));
-    }
-
-    nlohmann::json indexes = nlohmann::json::array();
-    for (const IndexCatalogEntry& idx : entry.indexes) {
-      nlohmann::json key_cols = nlohmann::json::array();
-      for (const IndexColumnDef& kc : idx.key_columns) {
-        key_cols.push_back({
-            {"col_idx", kc.col_idx},
-            {"is_desc", kc.is_desc},
-        });
-      }
-      indexes.push_back({
-          {"index_id", idx.index_id},
-          {"table_id", idx.table_id},
-          {"schema_name", idx.schema_name},
-          {"index_name", idx.index_name},
-          {"is_unique", idx.is_unique},
-          {"key_columns", std::move(key_cols)},
-      });
-    }
-
-    nlohmann::json doc = {
-        {"table_id", entry.table_id},
-        {"schema_name", entry.schema_name},
-        {"table_name", entry.table_name},
-        {"schema_version", entry.schema_version},
-        {"has_hidden_rowid", entry.has_hidden_rowid},
-        {"pk_col_indices", entry.pk_col_indices},
-        {"columns", std::move(cols)},
-        {"indexes", std::move(indexes)},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: JSON serialization failed: ") + e.what());
-  }
-}
-
-// Reads a non-negative integer field from JSON object `obj` and verifies it
-// fits within `[min_val, max_val]`.
-template <typename UIntT>
-Result<UIntT> ReadJsonUintField(const nlohmann::json& obj, const char* field,
-                                UIntT min_val, UIntT max_val) {
-  const auto it = obj.find(field);
-  if (it == obj.end() ||
-      (!it->is_number_unsigned() &&
-       !(it->is_number_integer() && it->get<int64_t>() >= 0))) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: missing or non-integer field '") + field + "'");
-  }
-  const uint64_t raw = it->get<uint64_t>();
-  if (raw < static_cast<uint64_t>(min_val) ||
-      raw > static_cast<uint64_t>(max_val)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: out-of-range integer field '") + field + "'");
-  }
-  return static_cast<UIntT>(raw);
-}
-
-// Parses and validates one persisted `IndexCatalogEntry` JSON object.
-Result<IndexCatalogEntry> DeserializeIndexJson(
-    const nlohmann::json& idx_json, const TableCatalogEntry& table) {
-  if (!idx_json.is_object() ||
-      !idx_json.contains("schema_name") || !idx_json["schema_name"].is_string() ||
-      !idx_json.contains("index_name") || !idx_json["index_name"].is_string() ||
-      !idx_json.contains("is_unique") || !idx_json["is_unique"].is_boolean() ||
-      !idx_json.contains("key_columns") || !idx_json["key_columns"].is_array()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: malformed index definition in JSON table metadata");
-  }
-
-  auto index_id = ReadJsonUintField<uint32_t>(
-      idx_json, "index_id", 1u, std::numeric_limits<uint32_t>::max());
-  if (!index_id.ok()) {
-    return index_id.status();
-  }
-
-  auto idx_table_id = ReadJsonUintField<uint32_t>(
-      idx_json, "table_id", 1u, std::numeric_limits<uint32_t>::max());
-  if (!idx_table_id.ok()) {
-    return idx_table_id.status();
-  }
-  if (idx_table_id.value() != table.table_id) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: index table_id mismatch in JSON table metadata");
-  }
-
-  IndexCatalogEntry idx;
-  idx.index_id = index_id.value();
-  idx.table_id = idx_table_id.value();
-  idx.schema_name = idx_json["schema_name"].get<std::string>();
-  idx.index_name = idx_json["index_name"].get<std::string>();
-  idx.is_unique = idx_json["is_unique"].get<bool>();
-
-  if (idx.schema_name != table.schema_name || idx.index_name.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: persisted index has invalid schema or empty index_name");
-  }
-
-  const auto& key_cols_json = idx_json["key_columns"];
-  if (key_cols_json.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: persisted index has empty key_columns");
-  }
-
-  idx.key_columns.reserve(key_cols_json.size());
-  std::unordered_set<uint32_t> seen_cols;
-  for (const auto& kc_json : key_cols_json) {
-    if (!kc_json.is_object() ||
-        !kc_json.contains("is_desc") || !kc_json["is_desc"].is_boolean()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed key_column in persisted index metadata");
-    }
-
-    auto col_idx = ReadJsonUintField<uint32_t>(
-        kc_json, "col_idx", 0u,
-        static_cast<uint32_t>(table.columns.size() - 1));
-    if (!col_idx.ok()) {
-      return col_idx.status();
-    }
-    if (IsHiddenRowIdColumn(table, col_idx.value())) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted index references hidden _rowid column");
-    }
-    if (!seen_cols.insert(col_idx.value()).second) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted index contains duplicate column index");
-    }
-
-    idx.key_columns.push_back(IndexColumnDef{
-        col_idx.value(),
-        kc_json["is_desc"].get<bool>(),
-    });
-  }
-
-  return idx;
-}
-
-// Parses and validates a `TableCatalogEntry` JSON document loaded from
-// `cf_meta`. Backward-compatible with Milestone 1 JSON payloads where the
-// `"indexes"` field is absent (treated as an empty vector). Never throws
-// `nlohmann::json` exceptions.
-Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
-                                               uint32_t expected_table_id) {
-  try {
-    // Use `allow_exceptions = false` so syntax errors return `discarded()`
-    // rather than throwing parse_error.
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON table metadata for table_id " +
-              std::to_string(expected_table_id));
-    }
-
-    auto tid = ReadJsonUintField<uint32_t>(
-        doc, "table_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!tid.ok()) {
-      return tid.status();
-    }
-    if (tid.value() != expected_table_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: table_id mismatch between cf_meta key and JSON payload");
-    }
-
-    if (!doc.contains("schema_name") || !doc["schema_name"].is_string() ||
-        !doc.contains("table_name") || !doc["table_name"].is_string() ||
-        !doc.contains("has_hidden_rowid") ||
-        !doc["has_hidden_rowid"].is_boolean() ||
-        !doc.contains("columns") || !doc["columns"].is_array() ||
-        !doc.contains("pk_col_indices") || !doc["pk_col_indices"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: missing or malformed fields in JSON table metadata");
-    }
-
-    auto schema_ver = ReadJsonUintField<uint16_t>(
-        doc, "schema_version", 1u, std::numeric_limits<uint16_t>::max());
-    if (!schema_ver.ok()) {
-      return schema_ver.status();
-    }
-
-    TableCatalogEntry entry;
-    entry.table_id = tid.value();
-    entry.schema_name = doc["schema_name"].get<std::string>();
-    entry.table_name = doc["table_name"].get<std::string>();
-    entry.schema_version = schema_ver.value();
-    entry.has_hidden_rowid = doc["has_hidden_rowid"].get<bool>();
-
-    if (entry.schema_name.empty() || entry.table_name.empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted table has empty schema or table name");
-    }
-
-    const auto& cols_json = doc["columns"];
-    if (cols_json.empty()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: persisted table has zero columns");
-    }
-
-    entry.columns.reserve(cols_json.size());
-    std::unordered_set<std::string_view> seen_cols;
-    for (const auto& col_json : cols_json) {
-      if (!col_json.is_object() ||
-          !col_json.contains("name") || !col_json["name"].is_string() ||
-          !col_json.contains("type") || !col_json["type"].is_string() ||
-          !col_json.contains("nullable") || !col_json["nullable"].is_boolean()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed column definition in JSON table metadata");
-      }
-
-      auto col_id = ReadJsonUintField<uint32_t>(
-          col_json, "col_id", 0u, std::numeric_limits<uint32_t>::max());
-      if (!col_id.ok()) {
-        return col_id.status();
-      }
-
-      auto col_type =
-          TypeFromCatalogString(col_json["type"].get<std::string>());
-      if (!col_type.ok()) {
-        return col_type.status();
-      }
-
-      // Backward-compatible optional precision/scale fields (default 0 for
-      // M1/M2 JSON payloads; NUMERIC requires 1 <= precision <= 38, scale <= precision).
-      uint8_t precision = 0;
-      uint8_t scale = 0;
-      if (col_json.contains("precision")) {
-        auto p_res = ReadJsonUintField<uint8_t>(col_json, "precision", 0u, 255u);
-        if (!p_res.ok()) {
-          return p_res.status();
-        }
-        precision = p_res.value();
-      }
-      if (col_json.contains("scale")) {
-        auto s_res = ReadJsonUintField<uint8_t>(col_json, "scale", 0u, 255u);
-        if (!s_res.ok()) {
-          return s_res.status();
-        }
-        scale = s_res.value();
-      }
-
-      LogicalType resolved_type = col_type.value();
-      if (resolved_type.id == TypeId::NUMERIC) {
-        if (!LogicalType::IsValidNumericSpec(precision, scale)) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid NUMERIC precision/scale in JSON table metadata");
-        }
-        resolved_type.precision = precision;
-        resolved_type.scale = scale;
-      }
-
-      ColumnDef col{
-          col_id.value(),
-          col_json["name"].get<std::string>(),
-          resolved_type,
-          col_json["nullable"].get<bool>(),
-      };
-      if (col.name.empty()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Catalog: persisted column has empty name");
-      }
-      entry.columns.push_back(std::move(col));
-      if (!seen_cols.insert(entry.columns.back().name).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: persisted table contains duplicate column name");
-      }
-    }
-
-    const auto& pk_json = doc["pk_col_indices"];
-    if (pk_json.empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted table has empty pk_col_indices");
-    }
-
-    entry.pk_col_indices.reserve(pk_json.size());
-    std::unordered_set<uint32_t> seen_pk_idx;
-    for (const auto& idx_json : pk_json) {
-      if (!idx_json.is_number_unsigned() &&
-          !(idx_json.is_number_integer() && idx_json.get<int64_t>() >= 0)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: invalid pk_col_indices element in JSON table metadata");
-      }
-      const uint64_t raw_idx = idx_json.get<uint64_t>();
-      if (raw_idx >= entry.columns.size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: out-of-bounds pk_col_indices element in JSON metadata");
-      }
-      const uint32_t idx = static_cast<uint32_t>(raw_idx);
-      if (!seen_pk_idx.insert(idx).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: duplicate index in persisted pk_col_indices");
-      }
-      entry.pk_col_indices.push_back(idx);
-    }
-
-    // M1 table JSONs omit `"indexes"` completely; treat missing `"indexes"` as
-    // an empty index list while rejecting a present non-array `"indexes"`.
-    if (const auto indexes_it = doc.find("indexes"); indexes_it != doc.end()) {
-      if (!indexes_it->is_array()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed 'indexes' field in JSON table metadata");
-      }
-
-      entry.indexes.reserve(indexes_it->size());
-      for (const auto& idx_json : *indexes_it) {
-        auto parsed_idx = DeserializeIndexJson(idx_json, entry);
-        if (!parsed_idx.ok()) {
-          return parsed_idx.status();
-        }
-        entry.indexes.push_back(std::move(parsed_idx).value());
-      }
-    }
-
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing table JSON: ") +
-            e.what());
-  }
-}
-
-// Finds the column definition matching `col_id` inside `table.columns`, or
-// returns `nullptr` if no such column exists.
-const ColumnDef* FindColumnById(const TableCatalogEntry& table,
-                                uint32_t col_id) noexcept {
-  for (const ColumnDef& col : table.columns) {
-    if (col.col_id == col_id) {
-      return &col;
-    }
-  }
-  return nullptr;
-}
-
-// Validates and normalizes one optional stat boundary (`min_val` / `max_val`)
-// against `col.type`. SQL-NULL `Value` wrappers normalize to `std::nullopt`.
-Status ValidateStatBoundaryValue(const ColumnDef& col,
-                                 std::string_view field_name,
-                                 std::optional<Value>* val) {
-  if (!val->has_value()) {
-    return Status::Ok();
-  }
-  if ((*val)->IsNull()) {
-    val->reset();
-    return Status::Ok();
-  }
-  if ((*val)->Type().id != col.type.id) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: " + std::string(field_name) + " type mismatch for column '" +
-            col.name + "'");
-  }
-  return Status::Ok();
-}
-
-// Validates `stats` against `table`'s column definitions and normalizes any
-// SQL-NULL `Value` wrappers inside `min_val`/`max_val` to `std::nullopt` so
-// in-memory `TableStats` and JSON persistence stay identical.
-Status ValidateAndNormalizeTableStats(const TableStats& stats,
-                                      const TableCatalogEntry& table,
-                                      TableStats* out_normalized) {
-  TableStats normalized;
-  normalized.table_id = stats.table_id;
-  normalized.row_count = stats.row_count;
-  normalized.column_stats.reserve(stats.column_stats.size());
-
-  std::unordered_set<uint32_t> seen_col_ids;
-  seen_col_ids.reserve(stats.column_stats.size());
-
-  for (const ColumnStats& cs : stats.column_stats) {
-    const ColumnDef* col = FindColumnById(table, cs.col_id);
-    if (col == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: stats reference unknown col_id " +
-              std::to_string(cs.col_id) + " on table " +
-              std::to_string(table.table_id));
-    }
-    if (!seen_col_ids.insert(cs.col_id).second) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: duplicate col_id " + std::to_string(cs.col_id) +
-              " in TableStats");
-    }
-    if (!std::isfinite(cs.null_frac) || cs.null_frac < 0.0 ||
-        cs.null_frac > 1.0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: invalid null_frac in ColumnStats");
-    }
-
-    ColumnStats clean_cs = cs;
-    if (Status st =
-            ValidateStatBoundaryValue(*col, "min_val", &clean_cs.min_val);
-        !st.ok()) {
-      return st;
-    }
-    if (Status st =
-            ValidateStatBoundaryValue(*col, "max_val", &clean_cs.max_val);
-        !st.ok()) {
-      return st;
-    }
-
-    normalized.column_stats.push_back(std::move(clean_cs));
-  }
-
-  *out_normalized = std::move(normalized);
-  return Status::Ok();
-}
-
-// Encodes an optional stat boundary (`min_val` / `max_val`) as JSON `null` when
-// absent, or as its PostgreSQL text literal (`Value::ToPgText()`). Storing JSON
-// `null` vs string cleanly distinguishes SQL NULL from literal TEXT `"NULL"`
-// or `""`, while preserving exact `NUMERIC(p, s)` and `FLOAT8` `NaN` values.
-nlohmann::json SerializeStatOptionalValue(const std::optional<Value>& val) {
-  if (!val.has_value() || val->IsNull()) {
-    return nullptr;
-  }
-  return val->ToPgText();
-}
-
-// Serializes `stats` to compact JSON for `cf_meta["stats:<table_id>"]`.
-// Catches any `nlohmann::json::exception` so raw exceptions never escape.
-Result<std::string> SerializeTableStatsJson(const TableStats& stats) {
-  try {
-    nlohmann::json cols_json = nlohmann::json::array();
-    for (const ColumnStats& cs : stats.column_stats) {
-      cols_json.push_back({
-          {"col_id", cs.col_id},
-          {"null_frac", cs.null_frac},
-          {"ndv", cs.ndv},
-          {"min_val", SerializeStatOptionalValue(cs.min_val)},
-          {"max_val", SerializeStatOptionalValue(cs.max_val)},
-      });
-    }
-
-    nlohmann::json doc = {
-        {"table_id", stats.table_id},
-        {"row_count", stats.row_count},
-        {"column_stats", std::move(cols_json)},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: stats JSON serialization failed: ") + e.what());
-  }
-}
-
-// Re-parses a persisted `min_val` / `max_val` JSON field using `col.type`
-// (preserving parameterized `NUMERIC(precision, scale)` metadata).
-Result<std::optional<Value>> DeserializeStatOptionalValue(
-    const nlohmann::json& obj, const char* field, const ColumnDef& col) {
-  const auto it = obj.find(field);
-  if (it == obj.end() || it->is_null()) {
-    return std::optional<Value>{std::nullopt};
-  }
-  if (!it->is_string()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: persisted stat field '") + field +
-            "' must be string or null");
-  }
-
-  auto parsed = Value::ParseFromText(col.type, it->get<std::string>());
-  if (!parsed.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: corrupt stat value in '" + std::string(field) +
-            "' for column '" + col.name + "': " + parsed.status().message());
-  }
-  return std::optional<Value>{std::move(parsed).value()};
-}
-
-// Parses and validates a `TableStats` JSON payload loaded from `cf_meta` after
-// `table` (including column `LogicalType`s) has already been loaded. Never
-// throws `nlohmann::json` exceptions.
-Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
-                                             const TableCatalogEntry& table) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON stats metadata for table_id " +
-              std::to_string(table.table_id));
-    }
-
-    auto tid = ReadJsonUintField<uint32_t>(
-        doc, "table_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!tid.ok()) {
-      return tid.status();
-    }
-    if (tid.value() != table.table_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: stats table_id mismatch between cf_meta key and JSON payload");
-    }
-
-    auto row_count = ReadJsonUintField<uint64_t>(
-        doc, "row_count", 0u, std::numeric_limits<uint64_t>::max());
-    if (!row_count.ok()) {
-      return row_count.status();
-    }
-
-    if (!doc.contains("column_stats") || !doc["column_stats"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: missing or malformed 'column_stats' in JSON stats metadata");
-    }
-
-    TableStats stats;
-    stats.table_id = tid.value();
-    stats.row_count = row_count.value();
-
-    const auto& cols_json = doc["column_stats"];
-    stats.column_stats.reserve(cols_json.size());
-    std::unordered_set<uint32_t> seen_col_ids;
-
-    for (const auto& cs_json : cols_json) {
-      if (!cs_json.is_object()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed column_stats element in JSON stats metadata");
-      }
-
-      auto col_id = ReadJsonUintField<uint32_t>(
-          cs_json, "col_id", 0u, std::numeric_limits<uint32_t>::max());
-      if (!col_id.ok()) {
-        return col_id.status();
-      }
-      if (!seen_col_ids.insert(col_id.value()).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: duplicate col_id in persisted TableStats");
-      }
-
-      const ColumnDef* col = FindColumnById(table, col_id.value());
-      if (col == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: persisted stats reference unknown col_id " +
-                std::to_string(col_id.value()));
-      }
-
-      if (!cs_json.contains("null_frac") ||
-          !cs_json["null_frac"].is_number()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: missing or non-numeric 'null_frac' in persisted stats");
-      }
-      const double null_frac = cs_json["null_frac"].get<double>();
-      if (!std::isfinite(null_frac) || null_frac < 0.0 || null_frac > 1.0) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: out-of-range 'null_frac' in persisted stats");
-      }
-
-      auto ndv = ReadJsonUintField<uint64_t>(
-          cs_json, "ndv", 0u, std::numeric_limits<uint64_t>::max());
-      if (!ndv.ok()) {
-        return ndv.status();
-      }
-
-      auto min_val = DeserializeStatOptionalValue(cs_json, "min_val", *col);
-      if (!min_val.ok()) {
-        return min_val.status();
-      }
-
-      auto max_val = DeserializeStatOptionalValue(cs_json, "max_val", *col);
-      if (!max_val.ok()) {
-        return max_val.status();
-      }
-
-      stats.column_stats.push_back(ColumnStats{
-          col_id.value(),
-          null_frac,
-          ndv.value(),
-          std::move(min_val).value(),
-          std::move(max_val).value(),
-      });
-    }
-
-    return stats;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: stats JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing stats JSON: ") +
-            e.what());
-  }
 }
 
 // Validates `req` and constructs the normalized `TableCatalogEntry` (with
@@ -987,7 +286,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     const uint32_t table_id = static_cast<uint32_t>(parsed_id);
     const rocksdb::Slice val_slice = meta_iter->value();
     const std::string_view val(val_slice.data(), val_slice.size());
-    auto parsed_entry = DeserializeTableJson(val, table_id);
+    auto parsed_entry = catalog_detail::DeserializeTableJson(val, table_id);
     if (!parsed_entry.ok()) {
       return parsed_entry.status();
     }
@@ -1164,7 +463,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const rocksdb::Slice val_slice = meta_iter->value();
     const std::string_view val(val_slice.data(), val_slice.size());
-    auto parsed_stats = DeserializeTableStatsJson(val, *tbl_it->second);
+    auto parsed_stats =
+        catalog_detail::DeserializeTableStatsJson(val, *tbl_it->second);
     if (!parsed_stats.ok()) {
       return parsed_stats.status();
     }
@@ -1223,7 +523,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   const uint32_t assigned_id = next_table_id_;
   new_entry.table_id = assigned_id;
 
-  auto serialized = SerializeTableJson(new_entry);
+  auto serialized = catalog_detail::SerializeTableJson(new_entry);
   if (!serialized.ok()) {
     return serialized.status();
   }
@@ -1416,7 +716,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
 
   TableCatalogEntry updated_table = old_table;
   updated_table.indexes.push_back(new_index);
-  auto serialized_json = SerializeTableJson(updated_table);
+  auto serialized_json = catalog_detail::SerializeTableJson(updated_table);
   if (!serialized_json.ok()) {
     return serialized_json.status();
   }
@@ -1592,7 +892,7 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
         "Catalog::DropIndex failed to locate index entry on owning table");
   }
 
-  auto serialized = SerializeTableJson(updated_table);
+  auto serialized = catalog_detail::SerializeTableJson(updated_table);
   if (!serialized.ok()) {
     return serialized.status();
   }
@@ -1701,13 +1001,13 @@ Status Catalog::UpdateTableStats(const TableStats& stats) {
   }
 
   TableStats normalized;
-  if (Status st =
-          ValidateAndNormalizeTableStats(stats, *tbl_it->second, &normalized);
+  if (Status st = catalog_detail::ValidateAndNormalizeTableStats(
+          stats, *tbl_it->second, &normalized);
       !st.ok()) {
     return st;
   }
 
-  auto serialized = SerializeTableStatsJson(normalized);
+  auto serialized = catalog_detail::SerializeTableStatsJson(normalized);
   if (!serialized.ok()) {
     return serialized.status();
   }

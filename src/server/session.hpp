@@ -194,6 +194,9 @@ class Session {
     size_t row_cursor = 0;
   };
 
+  [[nodiscard]] static bool IsTxnEndStatement(
+      const ast::Statement& stmt) noexcept;
+
   [[nodiscard]] Status FailInTxn(Status err);
   [[nodiscard]] Status HandleParseError(Status err);
 

@@ -45,6 +45,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/tuple_utils.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
@@ -415,76 +416,6 @@ class PhysicalDelete final : public PhysicalSink {
   Transaction* txn_ = nullptr;
   uint64_t rows_deleted_ = 0;
 };
-
-// =============================================================================
-// PostgreSQL Tuple Key Encoding & Value Ordering Helpers
-// =============================================================================
-//
-// Shared across `HashAgg`, `Distinct`, `Sort`, and `HashJoin`:
-//   - `AppendCanonicalKey` / `AppendCanonicalVectorKey` / `EncodeTupleKey` /
-//     `EncodeVectorTupleKey` delegate to `KeyCodec::EncodeValueAsc`, producing
-//     prefix-free canonical byte strings matching PostgreSQL grouping and
-//     distinctness (`NULL == NULL`, `FLOAT8` `-0.0 == +0.0` and `NaN == NaN`,
-//     embedded `\0`-safe `TEXT`, exact `NUMERIC`, `DATE`, `TIMESTAMP`, `BOOLEAN`).
-//   - `CompareNonNullPgValues` and `CompareSortValues` implement PostgreSQL
-//     total ordering (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`,
-//     and explicit `NULLS FIRST` / `NULLS LAST` independent of `ASC` / `DESC`).
-
-[[nodiscard]] int CompareNonNullPgValues(const Value& a,
-                                         const Value& b) noexcept;
-
-[[nodiscard]] int CompareSortValues(const Value& a, const Value& b,
-                                    bool is_desc, bool nulls_first) noexcept;
-
-void AppendCanonicalKey(const Value& val, std::string* out);
-
-void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
-                              std::string* out);
-
-void EncodeTupleKey(const DataChunk& chunk, size_t row_idx, std::string* out);
-
-void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
-                          std::string* out);
-
-// Extracts one row from `chunk` at `row_idx`, normalizing untyped `SQL_NULL`
-// slots to `schema_types[col]`.
-[[nodiscard]] std::vector<Value> ExtractChunkRow(
-    const DataChunk& chunk, size_t row_idx,
-    std::span<const LogicalType> schema_types);
-
-// Streams up to `kStandardVectorSize` rows starting at `*cursor` from `rows`
-// into `chunk`, advancing `*cursor` and returning `HAVE_MORE_OUTPUT` or
-// `FINISHED`.
-[[nodiscard]] Result<SourceResult> EmitMaterializedRows(
-    const std::vector<std::vector<Value>>& rows, size_t col_count,
-    size_t* cursor, DataChunk* chunk);
-
-// Writes `row[0 .. row.size() - 1]` into `dst` at logical row `dst_row`,
-// starting at column `dst_col_offset`.
-void WriteRowValuesToChunk(std::span<const Value> row, DataChunk* dst,
-                           size_t dst_row, size_t dst_col_offset);
-
-// Copies all columns of `src` at logical row `src_row` into `dst` at logical
-// row `dst_row`, starting at column `dst_col_offset`.
-void CopyChunkRowToChunk(const DataChunk& src, size_t src_row, DataChunk* dst,
-                         size_t dst_row, size_t dst_col_offset);
-
-// Marks `[dst_col_offset .. dst_col_offset + col_count - 1]` NULL at `dst_row`.
-void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
-                      size_t col_count);
-
-// Pumps `probe_op->Execute(input, ...)` across all `HAVE_MORE_OUTPUT` rounds,
-// appending non-empty chunks into `*out_chunks`.
-[[nodiscard]] Status CollectProbeOperatorChunks(
-    PhysicalOperator* probe_op, const DataChunk& input,
-    std::span<const LogicalType> output_types,
-    std::vector<DataChunk>* out_chunks);
-
-// Pops the next chunk at `*cursor` from `chunks` into `dst` via zero-copy
-// vector references, releasing the drained chunk and returning `true` if a
-// chunk was produced.
-[[nodiscard]] bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks,
-                                          size_t* cursor, DataChunk* dst);
 
 // =============================================================================
 // Milestone 3 Concrete Physical Operators

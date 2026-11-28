@@ -1,0 +1,68 @@
+#pragma once
+
+// =============================================================================
+// catalog/catalog_codec.hpp — Private `cf_meta` JSON Serialization & Validation
+// =============================================================================
+//
+// Internal codec helpers used by `Catalog` to persist and validate table/index
+// schemas (`cf_meta["table:<table_id>"]`) and optimizer column statistics
+// (`cf_meta["stats:<table_id>"]`).
+//
+// Invariants:
+//   - All `nlohmann::json` exceptions are caught internally and converted to
+//     `Status::Error(SqlState::INTERNAL_ERROR, ...)`; raw exceptions never
+//     escape this module.
+//   - Backward-compatible with Milestone 1/2 payloads (optional `"indexes"` and
+//     optional `NUMERIC` `"precision"`/`"scale"` fields).
+// =============================================================================
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "catalog/catalog.hpp"
+#include "catalog/catalog_types.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+
+namespace rocksql::catalog_detail {
+
+// Returns the persistent catalog string token for scalar `TypeId`.
+[[nodiscard]] std::string_view TypeToCatalogString(TypeId id) noexcept;
+
+// Parses a persisted catalog type token into `LogicalType`.
+[[nodiscard]] Result<LogicalType> TypeFromCatalogString(std::string_view s);
+
+// Returns true iff `col_idx` refers to the synthesized hidden `_rowid` column.
+[[nodiscard]] inline bool IsHiddenRowIdColumn(const TableCatalogEntry& table,
+                                              uint32_t col_idx) noexcept {
+  return table.has_hidden_rowid && col_idx < table.columns.size() &&
+         table.columns[col_idx].name == Catalog::kHiddenRowIdColumnName;
+}
+
+// Serializes `entry` (including attached `indexes`) to compact JSON for
+// `cf_meta["table:<table_id>"]`.
+[[nodiscard]] Result<std::string> SerializeTableJson(
+    const TableCatalogEntry& entry);
+
+// Parses and validates a `TableCatalogEntry` JSON document loaded from
+// `cf_meta`, verifying `table_id == expected_table_id`.
+[[nodiscard]] Result<TableCatalogEntry> DeserializeTableJson(
+    std::string_view raw_json, uint32_t expected_table_id);
+
+// Validates `stats` against `table`'s column definitions and normalizes any
+// SQL-NULL `Value` wrappers inside `min_val`/`max_val` to `std::nullopt`.
+[[nodiscard]] Status ValidateAndNormalizeTableStats(
+    const TableStats& stats, const TableCatalogEntry& table,
+    TableStats* out_normalized);
+
+// Serializes `stats` to compact JSON for `cf_meta["stats:<table_id>"]`.
+[[nodiscard]] Result<std::string> SerializeTableStatsJson(
+    const TableStats& stats);
+
+// Parses and validates a `TableStats` JSON payload loaded from `cf_meta` after
+// `table` (including column `LogicalType`s) has already been loaded.
+[[nodiscard]] Result<TableStats> DeserializeTableStatsJson(
+    std::string_view raw_json, const TableCatalogEntry& table);
+
+}  // namespace rocksql::catalog_detail

@@ -1,0 +1,120 @@
+#pragma once
+
+// =============================================================================
+// execution/tuple_utils.hpp — Tuple Key Encoding, Ordering & Chunk Utilities
+// =============================================================================
+//
+// Shared value-ordering, canonical key-encoding, and row/DataChunk transfer
+// helpers consumed across `HashAgg`, `Distinct`, `Sort`, `HashJoin`,
+// `NestedLoopJoin`, `Union`, `QueryResultSink`, and correlated subquery
+// execution:
+//
+//   1. PostgreSQL Total Ordering (`CompareNonNullPgValues`, `CompareSortValues`):
+//      Matches PG ordering across all RockSQL scalar types (`-Inf < finite <
+//      +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`, explicit `NULLS FIRST` /
+//      `NULLS LAST` independent of `ASC` / `DESC`).
+//   2. Canonical Grouping/Join Keys (`AppendCanonicalKey`,
+//      `AppendCanonicalVectorKey`, `EncodeTupleKey`, `EncodeVectorTupleKey`):
+//      Delegates to `KeyCodec::EncodeValueAsc` for prefix-free byte keys
+//      matching PG distinctness (`NULL == NULL`, `-0.0 == +0.0`, `NaN == NaN`,
+//      embedded `\0`-safe `TEXT`, exact `NUMERIC`).
+//   3. Row & `DataChunk` Materialization / Transfer (`ExtractChunkRow`,
+//      `EmitMaterializedRows`, `WriteRowValuesToChunk`, `CopyChunkRowToChunk`,
+//      `NullPadChunkCols`, `CollectProbeOperatorChunks`,
+//      `DrainBufferedDataChunk`).
+// =============================================================================
+
+#include <cstddef>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+
+namespace rocksql {
+
+class PhysicalOperator;
+enum class SourceResult;
+
+// -----------------------------------------------------------------------------
+// PostgreSQL Total Value Ordering
+// -----------------------------------------------------------------------------
+
+// Compares two non-NULL `Value`s of identical `TypeId` using PostgreSQL total
+// order (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`).
+[[nodiscard]] int CompareNonNullPgValues(const Value& a,
+                                         const Value& b) noexcept;
+
+// Compares two possibly-NULL `Value`s obeying `is_desc` and explicit
+// `nulls_first` placement (NULL ordering is never flipped by `is_desc`).
+[[nodiscard]] int CompareSortValues(const Value& a, const Value& b,
+                                    bool is_desc, bool nulls_first) noexcept;
+
+// -----------------------------------------------------------------------------
+// Canonical Tuple Key Encoding
+// -----------------------------------------------------------------------------
+
+// Appends a canonical MemComparable key encoding of `val` into `*out`.
+void AppendCanonicalKey(const Value& val, std::string* out);
+
+// Appends a canonical MemComparable key encoding of `vec[row_idx]` into `*out`.
+void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
+                              std::string* out);
+
+// Clears `*out` and appends canonical encodings for every column of
+// `chunk` at `row_idx`.
+void EncodeTupleKey(const DataChunk& chunk, size_t row_idx, std::string* out);
+
+// Clears `*out` and appends canonical encodings for every `Vector` in `cols` at
+// `row_idx`.
+void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
+                          std::string* out);
+
+// -----------------------------------------------------------------------------
+// Row & `DataChunk` Materialization / Transfer Helpers
+// -----------------------------------------------------------------------------
+
+// Extracts one row from `chunk` at `row_idx`, normalizing untyped `SQL_NULL`
+// slots to `schema_types[col]`.
+[[nodiscard]] std::vector<Value> ExtractChunkRow(
+    const DataChunk& chunk, size_t row_idx,
+    std::span<const LogicalType> schema_types);
+
+// Streams up to `kStandardVectorSize` rows starting at `*cursor` from `rows`
+// into `chunk`, advancing `*cursor` and returning `HAVE_MORE_OUTPUT` or
+// `FINISHED`.
+[[nodiscard]] Result<SourceResult> EmitMaterializedRows(
+    const std::vector<std::vector<Value>>& rows, size_t col_count,
+    size_t* cursor, DataChunk* chunk);
+
+// Writes `row[0 .. row.size() - 1]` into `dst` at logical row `dst_row`,
+// starting at column `dst_col_offset`.
+void WriteRowValuesToChunk(std::span<const Value> row, DataChunk* dst,
+                           size_t dst_row, size_t dst_col_offset);
+
+// Copies all columns of `src` at logical row `src_row` into `dst` at logical
+// row `dst_row`, starting at column `dst_col_offset`.
+void CopyChunkRowToChunk(const DataChunk& src, size_t src_row, DataChunk* dst,
+                         size_t dst_row, size_t dst_col_offset);
+
+// Marks `[dst_col_offset .. dst_col_offset + col_count - 1]` NULL at `dst_row`.
+void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
+                      size_t col_count);
+
+// Pumps `probe_op->Execute(input, ...)` across all `HAVE_MORE_OUTPUT` rounds,
+// appending non-empty chunks into `*out_chunks`.
+[[nodiscard]] Status CollectProbeOperatorChunks(
+    PhysicalOperator* probe_op, const DataChunk& input,
+    std::span<const LogicalType> output_types,
+    std::vector<DataChunk>* out_chunks);
+
+// Pops the next chunk at `*cursor` from `chunks` into `dst` via zero-copy
+// vector references, releasing the drained chunk and returning `true` if a
+// chunk was produced.
+[[nodiscard]] bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks,
+                                          size_t* cursor, DataChunk* dst);
+
+}  // namespace rocksql
