@@ -19,22 +19,78 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/mvcc_gc.hpp"
 #include "txn/txn_iterator.hpp"
 
 namespace rocksql {
 namespace detail {
 
 // Tracks active transactions' `read_ts` values safely across `TxnManager` and
-// `Transaction` lifetimes. Acquiring `read_ts` and inserting into `active_read_ts`
-// under `mu` guarantees no active transaction can ever slip in with a snapshot
-// older than a concurrently computed GC watermark.
+// `Transaction` lifetimes, and continuously publishes `GcState::live_safe_gc_ts`
+// under `mu`.
+//
+// Concurrency Proof (No Overshoot):
+//   Every `TxnManager::Begin()` acquires `mu`, loads `global_ts_`, inserts
+//   `(txn_id, read_ts)` into `active_read_ts`, and updates `latest_global_ts`.
+//   Every watermark publication (`PublishWatermarkLocked()`) runs under the
+//   exact same `mu` using `min(latest_global_ts, active_read_ts...)` where
+//   `latest_global_ts <= global_ts_` by invariant:
+//     1. Any active reader that entered `mu` before `PublishWatermarkLocked()`
+//        is already present in `active_read_ts`, so `live_safe_gc_ts <= read_ts`.
+//     2. Any future `Begin()` entering `mu` after `PublishWatermarkLocked()`
+//        releases `mu` observes `global_ts_ >= latest_global_ts >=
+//        live_safe_gc_ts` (mutex unlock->lock happens-before).
+//   Consequently, `live_safe_gc_ts` can never overshoot any active or future
+//   snapshot, and `ActiveTxnRegistry` holds only `std::shared_ptr<GcState>`
+//   (no raw pointer back to `TxnManager`) so `~Transaction()` remains safe
+//   regardless of destruction order.
 struct ActiveTxnRegistry {
   std::mutex mu;
   std::unordered_map<uint64_t, uint64_t> active_read_ts;
+  uint64_t latest_global_ts = 0;
+  std::shared_ptr<GcState> gc_state;
+
+  // Computes `min(latest_global_ts, active_read_ts...)` and publishes it to
+  // `gc_state->live_safe_gc_ts` with `release` semantics while `mu` is held.
+  // Pairs with `acquire` loads in `GcState::EffectiveSafeGcTs()`.
+  void PublishWatermarkLocked() noexcept {
+    if (!gc_state) {
+      return;
+    }
+
+    uint64_t oldest = latest_global_ts;
+    for (const auto& [txn_id, read_ts] : active_read_ts) {
+      (void)txn_id;
+      oldest = std::min(oldest, read_ts);
+    }
+
+    gc_state->live_safe_gc_ts.store(oldest, std::memory_order_release);
+  }
+
+  void Initialize(uint64_t recovered_ts, std::shared_ptr<GcState> state) {
+    std::lock_guard<std::mutex> lock(mu);
+    gc_state = std::move(state);
+    latest_global_ts = recovered_ts;
+    PublishWatermarkLocked();
+  }
 
   void Unregister(uint64_t txn_id) {
     std::lock_guard<std::mutex> lock(mu);
     active_read_ts.erase(txn_id);
+    PublishWatermarkLocked();
+  }
+
+  void OnCommit(uint64_t txn_id, uint64_t commit_ts) {
+    std::lock_guard<std::mutex> lock(mu);
+    latest_global_ts = std::max(latest_global_ts, commit_ts);
+    active_read_ts.erase(txn_id);
+    PublishWatermarkLocked();
+  }
+
+  void OnExternalCommit(uint64_t commit_ts) {
+    std::lock_guard<std::mutex> lock(mu);
+    latest_global_ts = std::max(latest_global_ts, commit_ts);
+    PublishWatermarkLocked();
   }
 };
 
@@ -252,6 +308,12 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
     }
     global_ts_.store(DecodeUint64BE(*meta.value()), std::memory_order_release);
   }
+
+  // Publish the recovered timestamp (0 on a fresh DB) into `GcState` so
+  // background compactions transition from the safe boot value (0) to the
+  // true recovered watermark as soon as initialization succeeds.
+  registry_->Initialize(global_ts_.load(std::memory_order_relaxed),
+                        engine_->gc_state());
 }
 
 std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
@@ -265,6 +327,13 @@ std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
     std::lock_guard<std::mutex> lock(registry_->mu);
     read_ts = global_ts_.load(std::memory_order_acquire);
     registry_->active_read_ts.emplace(txn_id, read_ts);
+    // Keep `latest_global_ts` monotonically synced with the observed
+    // `global_ts_` under `mu`. Adding a reader at `global_ts_` cannot overshoot
+    // `live_safe_gc_ts` because `read_ts >= latest_global_ts >= live_safe_gc_ts`
+    // holds by invariant, and keeping `latest_global_ts` fresh prevents stale
+    // fallback if a concurrent commit already published `global_ts_`.
+    registry_->latest_global_ts =
+        std::max(registry_->latest_global_ts, read_ts);
   }
 
   return std::unique_ptr<Transaction>(
@@ -304,12 +373,15 @@ Status TxnManager::SetTransactionCharacteristics(
     // Refresh `read_ts_` and the GC watermark atomically under `registry_->mu`
     // so changing isolation level before the first query observes the latest
     // committed snapshot without racing ahead of concurrent `OldestActiveReadTs`
-    // calculations.
+    // calculations, and immediately advances `live_safe_gc_ts` if unpinned.
     std::lock_guard<std::mutex> lock(registry_->mu);
     const uint64_t refreshed_ts = global_ts_.load(std::memory_order_acquire);
     txn->read_ts_ = refreshed_ts;
+    registry_->latest_global_ts =
+        std::max(registry_->latest_global_ts, refreshed_ts);
     registry_->active_read_ts[txn->txn_id_] =
         std::min(refreshed_ts, txn->write_buffer_.MinWriteConflictTs());
+    registry_->PublishWatermarkLocked();
     txn->isolation_level_ = *iso;
   }
 
@@ -329,12 +401,15 @@ void TxnManager::BeginStatement(Transaction* txn) {
   std::lock_guard<std::mutex> lock(registry_->mu);
   const uint64_t new_read_ts = global_ts_.load(std::memory_order_acquire);
   txn->read_ts_ = new_read_ts;
+  registry_->latest_global_ts =
+      std::max(registry_->latest_global_ts, new_read_ts);
   // Pin the GC watermark to `min(new_read_ts, MinWriteConflictTs())` so
   // read-only READ COMMITTED transactions (or ones whose savepoint rollback
   // restored `MinWriteConflictTs()` to `UINT64_MAX`) advance freely while
   // write-bearing ones retain concurrent tombstones for conflict checks.
   registry_->active_read_ts[txn->txn_id_] =
       std::min(new_read_ts, txn->write_buffer_.MinWriteConflictTs());
+  registry_->PublishWatermarkLocked();
 }
 
 Status TxnManager::Commit(Transaction* txn) {
@@ -483,7 +558,9 @@ Status TxnManager::Commit(Transaction* txn) {
 
   global_ts_.store(commit_ts, std::memory_order_release);
   txn->state_ = Transaction::State::COMMITTED;
-  registry_->Unregister(txn->txn_id_);
+  // Atomically advance `latest_global_ts`, drop `txn_id_`, and publish the
+  // new `live_safe_gc_ts` under `registry_->mu` after `global_ts_` is visible.
+  registry_->OnCommit(txn->txn_id_, commit_ts);
   return Status::Ok();
 }
 
@@ -533,6 +610,9 @@ Status TxnManager::CommitExternalBatch(
   }
 
   global_ts_.store(commit_ts, std::memory_order_release);
+  // External batches (e.g., DDL index backfill) advance `global_ts_` without an
+  // active `Transaction`, so publish the new watermark explicitly.
+  registry_->OnExternalCommit(commit_ts);
   return Status::Ok();
 }
 

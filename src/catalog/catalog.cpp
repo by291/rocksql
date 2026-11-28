@@ -606,6 +606,12 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
     return st;
   }
 
+  // DDL `DeleteRange` writes range tombstones directly into `cf_data` without
+  // advancing `TxnManager::global_ts_`. Bump `ddl_delete_gen` so background
+  // `Database::GcLoop()` wakes on the next tick and compacts away the dropped
+  // table and index key ranges even on an otherwise idle database.
+  engine_->NotifyDataRangeDeleted();
+
   // Update in-memory structures only after the RocksDB batch commits cleanly.
   // Lock order: `cache_mu_` (held) -> `seq_mu_`.
   for (const IndexCatalogEntry& idx : entry->indexes) {
@@ -920,6 +926,12 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
   if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
     return st;
   }
+
+  // DDL `DeleteRange` writes range tombstones directly into `cf_data` without
+  // advancing `TxnManager::global_ts_`. Bump `ddl_delete_gen` so background
+  // `Database::GcLoop()` wakes on the next tick and compacts away the dropped
+  // index key range even on an otherwise idle database.
+  engine_->NotifyDataRangeDeleted();
 
   auto updated_ptr =
       std::make_shared<const TableCatalogEntry>(std::move(updated_table));

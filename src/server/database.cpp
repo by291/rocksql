@@ -91,15 +91,38 @@ Result<GcStats> Database::RunVacuum() { return RunVacuumInternal("vacuum"); }
 
 Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   // Serialize with the background GC loop so two sweeps never overlap or issue
-  // duplicate delete batches against `cf_data`.
+  // duplicate compactions against `cf_data`.
   std::lock_guard<std::mutex> lock(gc_run_mu_);
 
-  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
+  const std::shared_ptr<GcState> gc_state = engine_->gc_state();
+  // `acquire` load pairs with `release` increments in
+  // `RocksEngine::NotifyDataRangeDeleted()` after DDL `DeleteRange` commits.
+  const uint64_t current_ddl_gen =
+      gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire) : 0;
 
-  // `sync_wal = false`: GC deletions are idempotent storage cleanup of already-
-  // dead versions, so omitting per-sweep fsync avoids stalling writers while
-  // preserving correctness on crash recovery.
+  // Idle-zero-I/O fast path for background `GcLoop()` ticks: when no new
+  // commits, active-snapshot advances, or DDL range-deletes occurred since the
+  // last successful sweep, skip compaction completely so an idle DB incurs
+  // strictly zero RocksDB read/write I/O. Explicit `VACUUM` (`trigger !=
+  // "background"`) always executes unconditionally.
+  if (trigger == "background" && current_global_ts <= last_gc_global_ts_ &&
+      safe_gc_ts <= last_gc_safe_ts_ &&
+      current_ddl_gen <= last_gc_ddl_gen_) {
+    spdlog::debug(
+        "mvcc_gc_skipped trigger=background global_ts={} safe_gc_ts={} "
+        "ddl_delete_gen={}",
+        current_global_ts, safe_gc_ts, current_ddl_gen);
+    GcStats skipped{};
+    skipped.safe_gc_ts = safe_gc_ts;
+    return skipped;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // `sync_wal = false`: compaction writes immutable SSTs and MANIFEST entries
+  // atomically without issuing WAL fsyncs, avoiding writer stalls.
   auto res = MvccGc::RunOnce(engine_.get(), safe_gc_ts, /*sync_wal=*/false);
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
@@ -114,6 +137,13 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
         res.status().message());
     return res.status();
   }
+
+  // Advance tracked watermarks ONLY after `RunOnce()` succeeds, using the
+  // pre-sweep snapshots so any commit/snapshot-release/DDL that occurred while
+  // compaction was running is picked up on the next background tick.
+  last_gc_global_ts_ = std::max(last_gc_global_ts_, current_global_ts);
+  last_gc_safe_ts_ = std::max(last_gc_safe_ts_, safe_gc_ts);
+  last_gc_ddl_gen_ = std::max(last_gc_ddl_gen_, current_ddl_gen);
 
   const GcStats& stats = res.value();
   const bool reclaimed =

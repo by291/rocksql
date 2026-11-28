@@ -97,6 +97,15 @@ class Database {
   // creating a lock-order dependency with `gc_cv_mu_`.
   std::mutex gc_run_mu_;
 
+  // High-water marks observed on the most recent successful GC sweep (guarded
+  // by `gc_run_mu_`). Used by background `GcLoop()` ticks to skip idle passes
+  // with zero RocksDB I/O when neither commits (`global_ts_`), active-reader
+  // snapshots (`OldestActiveReadTs()`), nor DDL `DeleteRange` operations have
+  // advanced since the last sweep.
+  uint64_t last_gc_global_ts_ = 0;
+  uint64_t last_gc_safe_ts_ = 0;
+  uint64_t last_gc_ddl_gen_ = 0;
+
   // Declared AFTER `engine_`, `txn_manager_`, `catalog_`, and GC primitives so
   // `StopGcThread()` in `~Database()` (plus C++ reverse-order destruction)
   // guarantees `gc_thread_` finishes before any dependency is destroyed.
