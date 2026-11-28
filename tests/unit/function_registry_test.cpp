@@ -41,9 +41,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 21 built-in scalar functions must be registered with valid metadata
+  // All 25 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 21u);
+  EXPECT_EQ(all.size(), 25u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -104,6 +104,15 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::IMMUTABLE) << name;
     EXPECT_TRUE(IsConstantFoldable(fn->volatility)) << name;
+  }
+
+  // Volatile session & backend control functions must NEVER be constant-folded.
+  for (std::string_view name : {"pg_backend_pid", "pg_cancel_backend",
+                                "pg_terminate_backend", "pg_sleep"}) {
+    const ScalarFunction* fn = registry.LookupScalar(name);
+    ASSERT_NE(fn, nullptr) << name;
+    EXPECT_EQ(fn->volatility, FunctionVolatility::VOLATILE) << name;
+    EXPECT_FALSE(IsConstantFoldable(fn->volatility)) << name;
   }
 
   EXPECT_FALSE(IsConstantFoldable(FunctionVolatility::VOLATILE));
@@ -292,7 +301,7 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 18u);
+  EXPECT_EQ(user_facing_count, 22u);
 
   // Unknown functions still fail parse cleanly with FEATURE_NOT_SUPPORTED.
   auto unknown = Parser::Parse("SELECT stddev(1)");

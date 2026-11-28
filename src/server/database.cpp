@@ -27,16 +27,19 @@ constexpr uint64_t kMaxGcWaitIntervalMs = uint64_t{365} * 24 * 3600 * 1000;
 
 Database::Database(DbConfig config, std::unique_ptr<RocksEngine> engine,
                    std::unique_ptr<TxnManager> txn_manager,
+                   std::unique_ptr<SessionRegistry> session_registry,
                    std::unique_ptr<Catalog> catalog) noexcept
     : config_(std::move(config)),
       engine_(std::move(engine)),
       txn_manager_(std::move(txn_manager)),
+      session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)) {}
 
 Database::~Database() {
-  // Explicitly join the background GC worker BEFORE `catalog_`, `txn_manager_`,
-  // and `engine_` member destructors run (C++ destroys members after the
-  // destructor body completes, in reverse declaration order).
+  // Explicitly join the background GC worker BEFORE `catalog_`,
+  // `session_registry_`, `txn_manager_`, and `engine_` member destructors run
+  // (C++ destroys members after the destructor body completes, in reverse
+  // declaration order).
   StopGcThread();
 }
 
@@ -61,11 +64,18 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   }
   std::unique_ptr<Catalog> catalog = std::move(catalog_res).value();
 
+  // Wire `SessionRegistry` into `Catalog` before launching GC or returning `db`
+  // so virtual `pg_catalog.pg_stat_activity` scans always resolve the live
+  // registry safely.
+  auto session_registry = std::make_unique<SessionRegistry>();
+  catalog->SetSessionRegistry(session_registry.get());
+
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
-      config, std::move(engine), std::move(txn_manager), std::move(catalog)));
+      config, std::move(engine), std::move(txn_manager),
+      std::move(session_registry), std::move(catalog)));
 
   // Launch background GC only after all owned subsystems are fully constructed.
   db->StartGcThread();
@@ -84,7 +94,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 }
 
 std::unique_ptr<Session> Database::CreateSession(uint32_t conn_id) {
-  return std::make_unique<Session>(this, conn_id);
+  SessionInitInfo init;
+  init.conn_id = conn_id;
+  return CreateSession(std::move(init));
+}
+
+std::unique_ptr<Session> Database::CreateSession(SessionInitInfo init) {
+  return std::make_unique<Session>(this, std::move(init));
 }
 
 Result<GcStats> Database::RunVacuum() { return RunVacuumInternal("vacuum"); }

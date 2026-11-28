@@ -2,12 +2,14 @@
 // catalog/pg_catalog/live_tables.cpp — Live Catalog-Backed Virtual Relations
 // =============================================================================
 //
-// Defines the three live `pg_catalog` relations synthesized on demand from
-// `Catalog::ListTables()` and `Catalog::GetTableStats()`:
+// Defines the live `pg_catalog` relations synthesized on demand from
+// `Catalog::ListTables()`, `Catalog::GetTableStats()`, and
+// `Catalog::session_registry()`:
 //
-//   1. `pg_class`     — user tables, primary-key indexes, and secondary indexes
-//   2. `pg_attribute` — user-visible columns and PostgreSQL type/storage flags
-//   3. `pg_index`     — primary-key and secondary index key/ordering metadata
+//   1. `pg_class`         — user tables, primary-key indexes, secondary indexes
+//   2. `pg_attribute`     — user-visible columns and PostgreSQL type flags
+//   3. `pg_index`         — primary-key and secondary index key metadata
+//   4. `pg_stat_activity` — live session states, timestamps, XIDs, and queries
 //
 // Each relation keeps its `constexpr` column schema, row-count estimator, and
 // row synthesizer immediately adjacent so column alignment can be verified at
@@ -25,6 +27,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/session_activity.hpp"
 
 namespace rocksql::pg_catalog_detail {
 namespace {
@@ -425,6 +428,76 @@ std::vector<std::vector<Value>> MaterializePgIndex(
   return rows;
 }
 
+// =============================================================================
+// 4. pg_stat_activity
+// =============================================================================
+
+constexpr VirtualColumnDef kPgStatActivityCols[] = {
+    {"datid", LogicalType{TypeId::INT8}},
+    {"datname", LogicalType{TypeId::TEXT}},
+    {"pid", LogicalType{TypeId::INT4}},
+    {"usename", LogicalType{TypeId::TEXT}},
+    {"application_name", LogicalType{TypeId::TEXT}},
+    {"client_addr", LogicalType{TypeId::TEXT}},
+    {"backend_start", LogicalType{TypeId::TIMESTAMP}},
+    {"xact_start", LogicalType{TypeId::TIMESTAMP}},
+    {"query_start", LogicalType{TypeId::TIMESTAMP}},
+    {"state_change", LogicalType{TypeId::TIMESTAMP}},
+    {"state", LogicalType{TypeId::TEXT}},
+    {"backend_xid", LogicalType{TypeId::INT8}},
+    {"query", LogicalType{TypeId::TEXT}},
+};
+
+double EstimatePgStatActivityRows(const Catalog* catalog) noexcept {
+  if (catalog == nullptr || catalog->session_registry() == nullptr) {
+    return 1.0;
+  }
+  return std::max(1.0,
+                  static_cast<double>(catalog->session_registry()->Count()));
+}
+
+std::vector<std::vector<Value>> MaterializePgStatActivity(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr || catalog->session_registry() == nullptr) {
+    return rows;
+  }
+
+  // `SessionRegistry::Snapshot()` copies each `SessionActivity` outside
+  // `SessionRegistry::mu_` and returns rows deterministically sorted by `pid`.
+  const std::vector<SessionActivitySnapshot> snapshots =
+      catalog->session_registry()->Snapshot();
+  rows.reserve(snapshots.size());
+
+  for (const SessionActivitySnapshot& snap : snapshots) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt8(16384),
+        Value::MakeText(snap.database),
+        Value::MakeInt4(static_cast<int32_t>(snap.pid)),
+        Value::MakeText(snap.user),
+        Value::MakeText(snap.application_name),
+        snap.client_addr.empty() ? Value::Null(LogicalType{TypeId::TEXT})
+                                 : Value::MakeText(snap.client_addr),
+        Value::MakeTimestamp(snap.backend_start_pg_usecs),
+        snap.xact_start_pg_usecs.has_value()
+            ? Value::MakeTimestamp(*snap.xact_start_pg_usecs)
+            : Value::Null(LogicalType{TypeId::TIMESTAMP}),
+        snap.query_start_pg_usecs.has_value()
+            ? Value::MakeTimestamp(*snap.query_start_pg_usecs)
+            : Value::Null(LogicalType{TypeId::TIMESTAMP}),
+        Value::MakeTimestamp(snap.state_change_pg_usecs),
+        Value::MakeText(snap.state),
+        snap.backend_xid.has_value()
+            ? Value::MakeInt8(*snap.backend_xid)
+            : Value::Null(LogicalType{TypeId::INT8}),
+        Value::MakeText(snap.query),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -451,6 +524,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgIndexCols,
       .estimate_rows = &EstimateLiveCatalogRows,
       .materialize = &MaterializePgIndex,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_stat_activity",
+      .columns = kPgStatActivityCols,
+      .estimate_rows = &EstimatePgStatActivityRows,
+      .materialize = &MaterializePgStatActivity,
   });
 }
 

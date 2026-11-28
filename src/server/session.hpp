@@ -65,6 +65,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/session_activity.hpp"
 #include "common/shared_gate.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -76,10 +77,13 @@ namespace rocksql {
 
 class Database;
 struct ExecContext;
+struct SessionInitInfo;
 class Transaction;
 
 namespace ast {
+struct SetGucStmt;
 struct SetSessionCharacteristicsStmt;
+struct ShowGucStmt;
 struct Statement;
 }  // namespace ast
 
@@ -125,8 +129,10 @@ class Session {
   };
 
   explicit Session(Database* db, uint32_t conn_id = 0);
+  Session(Database* db, SessionInitInfo init);
 
-  // Aborts any active explicit transaction before releasing `txn_schema_lock_`.
+  // Aborts any active explicit transaction before releasing `txn_schema_lock_`
+  // and unregistering from `Database::session_registry()`.
   ~Session();
 
   Session(const Session&) = delete;
@@ -169,13 +175,74 @@ class Session {
   // `PROTOCOL_VIOLATION` (`08P01`) occurs prior to `Session` dispatch.
   void OnProtocolError() noexcept;
 
+  // Aborts any active explicit transaction and marks the session terminated
+  // upon `idle_in_transaction_session_timeout` expiration (called by both the
+  // wire timer in `PgConnection` and embedded entry guards).
+  void OnIdleInTransactionTimeout();
+
+  // Aborts any active explicit transaction and releases `txn_schema_lock_` on
+  // `pg_terminate_backend` or server shutdown (`57P01`).
+  void AbortForTermination();
+
   [[nodiscard]] TxnState txn_state() const noexcept { return txn_state_; }
   [[nodiscard]] uint32_t conn_id() const noexcept { return conn_id_; }
+  [[nodiscard]] uint64_t idle_in_txn_timeout_ms() const noexcept {
+    return gucs_.effective.idle_in_txn_timeout_ms;
+  }
+  [[nodiscard]] std::shared_ptr<SessionActivity> activity() const noexcept {
+    return activity_;
+  }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
 
  private:
+  // Mutable session GUC parameters managed transactionally across `BEGIN`,
+  // `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `COMMIT`, and `ROLLBACK`.
+  struct SessionGucs {
+    uint64_t statement_timeout_ms = 0;
+    uint64_t idle_in_txn_timeout_ms = 0;
+    std::string application_name;
+
+    bool operator==(const SessionGucs&) const = default;
+  };
+
+  // Transactional GUC invariant:
+  //   - `session` holds persistent `SET` values (surviving `COMMIT`).
+  //   - `effective` holds currently active values (`SET LOCAL` overrides ONLY
+  //     `effective`; `COMMIT` promotes `effective = session` to discard local
+  //     overrides while keeping `SET` changes).
+  //   - `txn_saved_gucs_` snapshots the full `{session, effective}` pair at
+  //     `BEGIN` so `ROLLBACK` or failed `COMMIT` reverts BOTH `SET` and `SET
+  //     LOCAL`, and `savepoint_gucs_` snapshots `{session, effective}` in
+  //     lockstep with `active_txn_`'s savepoint stack.
+  struct GucFrame {
+    SessionGucs session;
+    SessionGucs effective;
+  };
+
+  // RAII guard wrapping per-statement execution (`Session::Execute` loop,
+  // `Session::Parse`, and `Session::ExecutePortal`):
+  //   - Construction arms `statement_timeout` BEFORE publishing `"active"` +
+  //     `query` so any concurrent observer seeing `"active"` in
+  //     `pg_stat_activity` finds `query_active_ == true`.
+  //   - Destruction clears the statement deadline, syncs explicit-txn metadata,
+  //     transitions `pg_stat_activity.state` back to idle/idle-in-txn, and
+  //     refreshes `idle_in_txn_since_ns_`.
+  class ScopedStatementActivity {
+   public:
+    ScopedStatementActivity(Session* session, std::string_view sql_text);
+    ~ScopedStatementActivity();
+
+    ScopedStatementActivity(const ScopedStatementActivity&) = delete;
+    ScopedStatementActivity& operator=(const ScopedStatementActivity&) = delete;
+    ScopedStatementActivity(ScopedStatementActivity&&) = delete;
+    ScopedStatementActivity& operator=(ScopedStatementActivity&&) = delete;
+
+   private:
+    Session* session_ = nullptr;
+  };
+
   struct PreparedStatement {
     std::string sql;
     std::vector<uint32_t> param_oids;
@@ -207,6 +274,8 @@ class Session {
       const ast::Statement& stmt) noexcept;
   [[nodiscard]] static bool IsRollbackToSavepointStatement(
       const ast::Statement& stmt) noexcept;
+  [[nodiscard]] static bool IsLockFreeAdminSelect(const ast::Statement& stmt,
+                                                  const Catalog& catalog);
   [[nodiscard]] static Status CheckReadOnlyReject(const ast::Statement& stmt,
                                                   AccessMode mode);
 
@@ -219,6 +288,16 @@ class Session {
       std::string_view name);
   [[nodiscard]] QueryResult ApplySessionCharacteristics(
       const ast::SetSessionCharacteristicsStmt& stmt) noexcept;
+  [[nodiscard]] Result<QueryResult> ExecuteSetGuc(const ast::SetGucStmt& stmt);
+  [[nodiscard]] Result<QueryResult> ExecuteShowGuc(
+      const ast::ShowGucStmt& stmt) const;
+
+  [[nodiscard]] Status CheckSessionAliveAndIdleTimeout();
+  void RefreshIdleInTxnTimer() noexcept;
+  void OnNonQueryProtocolStepEnd() noexcept;
+  void SyncApplicationName() noexcept;
+  void SyncActivityTxnState() noexcept;
+  [[nodiscard]] std::string_view IdleStateName() const noexcept;
 
   [[nodiscard]] Result<QueryResult> ExecuteStatement(
       const ast::Statement& stmt,
@@ -260,18 +339,34 @@ class Session {
   uint32_t conn_id_ = 0;
   uint64_t last_txn_id_ = 0;
 
+  // Startup GUC baseline (`DbConfig` defaults + startup `application_name`)
+  // restored by `RESET <param>`, `SET ... = DEFAULT`, and `RESET ALL`.
+  SessionGucs reset_gucs_;
+
   // Session-level default transaction characteristics inherited by `BEGIN`
   // when options are omitted and used for auto-commit queries in `IDLE`.
   TxnCharacteristics session_default_txn_chars_;
 
-  // Transactional GUC rollback state for `SET SESSION CHARACTERISTICS`:
-  // - `txn_saved_session_chars_`: snapshot captured on `BEGIN` / chained
-  //   start, restored on full `ROLLBACK` or failed `COMMIT`.
-  // - `savepoint_session_chars_`: parallel stack indexed identically to
-  //   `active_txn_`'s savepoint stack so `ROLLBACK TO` reverts post-savepoint
-  //   `SET SESSION CHARACTERISTICS` changes while `RELEASE` keeps them live.
+  // Transactional GUC rollback state for `SET SESSION CHARACTERISTICS` and
+  // writable session GUCs (`statement_timeout`,
+  // `idle_in_transaction_session_timeout`, `application_name`):
+  // - `txn_saved_session_chars_` / `txn_saved_gucs_`: snapshots captured on
+  //   `BEGIN` / chained start, restored on full `ROLLBACK` or failed `COMMIT`.
+  // - `savepoint_session_chars_` / `savepoint_gucs_`: parallel stacks indexed
+  //   identically to `active_txn_`'s savepoint stack so `ROLLBACK TO` reverts
+  //   post-savepoint changes while `RELEASE` keeps them live.
+  GucFrame gucs_;
   std::optional<TxnCharacteristics> txn_saved_session_chars_;
   std::vector<TxnCharacteristics> savepoint_session_chars_;
+  std::optional<GucFrame> txn_saved_gucs_;
+  std::vector<GucFrame> savepoint_gucs_;
+
+  // Steady-clock timestamp (ns) when the session last finished work while
+  // `txn_state_ != IDLE` (`0` when `IDLE`), used for embedded lazy
+  // `idle_in_transaction_session_timeout` enforcement.
+  int64_t idle_in_txn_since_ns_ = 0;
+  uint64_t activity_txn_id_ = 0;
+  std::shared_ptr<SessionActivity> activity_;
 
   // Destruction order invariant (C++ destroys members in reverse order):
   // `active_txn_` MUST follow `txn_schema_lock_` so the transaction handle is

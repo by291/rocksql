@@ -9,23 +9,27 @@
 // RockSQL instance, and vends concurrent `Session` handles.
 //
 // Member Destruction Order Invariant:
-//   `Catalog` and `TxnManager` store non-owning `RocksEngine*` pointers, so
-//   `engine_` MUST be declared first to guarantee it is destroyed last.
-//   Similarly, the optional background GC worker thread uses `txn_manager_` and
-//   `engine_`, so `gc_thread_` (and its synchronization primitives) MUST be
-//   declared AFTER `catalog_`, and `~Database()` MUST explicitly signal
-//   `gc_stop_`, notify `gc_cv_`, and join `gc_thread_` BEFORE any owned
-//   subsystem begins tearing down.
+//   `Catalog` and `TxnManager` store non-owning `RocksEngine*` pointers, and
+//   `Catalog` also stores a non-owning `SessionRegistry*` pointer. Therefore
+//   `engine_` MUST be declared first and `session_registry_` MUST be declared
+//   BEFORE `catalog_` so neither `engine_` nor `session_registry_` ever dangles
+//   while `Catalog` tears down. Similarly, the optional background GC worker
+//   thread uses `txn_manager_` and `engine_`, so `gc_thread_` (and its
+//   synchronization primitives) MUST be declared AFTER `catalog_`, and
+//   `~Database()` MUST explicitly signal `gc_stop_`, notify `gc_cv_`, and join
+//   `gc_thread_` BEFORE any owned subsystem begins tearing down.
 // =============================================================================
 
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 
 #include "common/config.hpp"
+#include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "txn/mvcc_gc.hpp"
 
@@ -35,6 +39,16 @@ class Catalog;
 class RocksEngine;
 class Session;
 class TxnManager;
+
+// Session identity and wire metadata supplied when creating a `Session`.
+struct SessionInitInfo {
+  uint32_t conn_id = 0;
+  uint32_t secret_key = 0;
+  std::string user = "rocksql";
+  std::string database = "rocksql";
+  std::string application_name;
+  std::string client_addr;
+};
 
 class Database {
  public:
@@ -51,10 +65,11 @@ class Database {
       const DbConfig& config);
 
   // Creates an independent SQL execution session bound to this database.
-  // `conn_id` tags all structured logs emitted by the session (0 for embedded
-  // sessions, `backend_pid` for PostgreSQL wire connections). Safe to call
-  // concurrently from multiple threads.
+  // `conn_id` tags all structured logs emitted by the session (0 allocates a
+  // unique embedded PID >= 1,000,000; `backend_pid` for PostgreSQL wire
+  // connections). Safe to call concurrently from multiple threads.
   [[nodiscard]] std::unique_ptr<Session> CreateSession(uint32_t conn_id = 0);
+  [[nodiscard]] std::unique_ptr<Session> CreateSession(SessionInitInfo init);
 
   // Executes a synchronous MVCC garbage-collection sweep up to the oldest
   // active transaction snapshot (`txn_manager_->OldestActiveReadTs()`).
@@ -65,12 +80,16 @@ class Database {
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
   }
+  [[nodiscard]] SessionRegistry* session_registry() const noexcept {
+    return session_registry_.get();
+  }
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
   [[nodiscard]] const DbConfig& config() const noexcept { return config_; }
 
  private:
   Database(DbConfig config, std::unique_ptr<RocksEngine> engine,
            std::unique_ptr<TxnManager> txn_manager,
+           std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog) noexcept;
 
   [[nodiscard]] Result<GcStats> RunVacuumInternal(std::string_view trigger);
@@ -81,10 +100,11 @@ class Database {
 
   DbConfig config_;
 
-  // Declaration order ensures `catalog_` and `txn_manager_` are destroyed
-  // before `engine_`.
+  // Declaration order ensures `catalog_` is destroyed before `session_registry_`
+  // and both `catalog_` and `txn_manager_` are destroyed before `engine_`.
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<TxnManager> txn_manager_;
+  std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;
 
   // Protects `gc_stop_` and wakes `gc_cv_` immediately on shutdown so

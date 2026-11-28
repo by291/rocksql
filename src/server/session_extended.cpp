@@ -76,6 +76,15 @@ Status ValidateWireFormatCodes(const std::vector<int16_t>& formats,
   return Status::Ok();
 }
 
+template <typename Fn>
+struct ScopeExit {
+  Fn fn;
+  ~ScopeExit() { fn(); }
+};
+
+template <typename Fn>
+ScopeExit(Fn) -> ScopeExit<Fn>;
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -85,6 +94,7 @@ Status ValidateWireFormatCodes(const std::vector<int16_t>& formats,
 void Session::OnProtocolError() noexcept {
   if (txn_state_ == TxnState::IN_TXN) {
     txn_state_ = TxnState::FAILED_TXN;
+    OnNonQueryProtocolStepEnd();
   }
 }
 
@@ -106,6 +116,14 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return fail(Status::Error(SqlState::INTERNAL_ERROR,
                               "Session::Parse called on uninitialized Database"));
   }
+
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    return fail(std::move(alive_st));
+  }
+
+  // Arm statement timeout & `pg_stat_activity` state around `Parse` so
+  // `TryAcquireSchemaSharedLock` wakes promptly on timeout/cancel/terminate.
+  ScopedStatementActivity stmt_guard(this, sql);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
@@ -188,12 +206,48 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         "Session::Parse encountered null parsed statement")));
   }
 
-  // Acquire shared `schema_lock_` only when IDLE; inside IN_TXN (or FAILED_TXN)
+  if (stmts[0]->kind == ast::StmtKind::SET_GUC ||
+      stmts[0]->kind == ast::StmtKind::SHOW_GUC) {
+    for (size_t i = 0; i < param_hints.size(); ++i) {
+      if (param_hints[i].id == TypeId::SQL_NULL) {
+        return fail(FailInTxn(Status::Errorf(
+            SqlState::INDETERMINATE_DATATYPE,
+            "could not determine data type of parameter ${}", i + 1)));
+      }
+    }
+
+    entry.param_types = std::move(param_hints);
+    if (stmts[0]->kind == ast::StmtKind::SHOW_GUC) {
+      const auto& show_stmt = static_cast<const ast::ShowGucStmt&>(*stmts[0]);
+      entry.columns = {ColumnSchema{show_stmt.name, LogicalType{TypeId::TEXT}}};
+      entry.returns_rows = true;
+    }
+    prepared_statements_.insert_or_assign(stmt_name, std::move(entry));
+    return Status::Ok();
+  }
+
+  // Acquire shared `schema_lock_` only when IDLE and the statement may touch
+  // persistent user tables or catalog relations; inside IN_TXN (or FAILED_TXN)
   // `txn_schema_lock_` is already held.
   Catalog* catalog = db_->catalog();
   std::shared_lock<SharedGate> parse_schema_lock;
-  if (!txn_schema_lock_.owns_lock()) {
-    parse_schema_lock = catalog->AcquireSchemaSharedLock();
+  if (!txn_schema_lock_.owns_lock() &&
+      !IsLockFreeAdminSelect(*stmts[0], *catalog)) {
+    auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+    if (!lock_res.ok()) {
+      if (lock_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        AbortForTermination();
+      }
+      return fail(FailInTxn(lock_res.status()));
+    }
+    parse_schema_lock = std::move(lock_res).value();
+  } else if (activity_) {
+    if (Status st = activity_->CheckCancelled(); !st.ok()) {
+      if (st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        AbortForTermination();
+      }
+      return fail(FailInTxn(std::move(st)));
+    }
   }
 
   std::vector<LogicalType> resolved_params;
@@ -242,6 +296,12 @@ Status Session::Bind(
                 Status::Error(SqlState::INTERNAL_ERROR,
                               "Session::Bind called on uninitialized Database"));
   }
+
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    return fail(stmt_name, std::move(alive_st));
+  }
+
+  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
@@ -329,6 +389,14 @@ Status Session::Bind(
 
 Result<StatementDescription> Session::DescribeStatement(
     const std::string& stmt_name) {
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    LogQueryError("extended_describe", stmt_name,
+                  active_txn_ ? active_txn_->txn_id() : 0, alive_st, 0.0);
+    return alive_st;
+  }
+
+  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+
   const auto it = prepared_statements_.find(stmt_name);
   if (it == prepared_statements_.end()) {
     Status err = FailInTxn(Status::Errorf(
@@ -348,6 +416,14 @@ Result<StatementDescription> Session::DescribeStatement(
 
 Result<StatementDescription> Session::DescribePortal(
     const std::string& portal_name) {
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    LogQueryError("extended_describe", portal_name,
+                  active_txn_ ? active_txn_->txn_id() : 0, alive_st, 0.0);
+    return alive_st;
+  }
+
+  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
     Status err = FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
@@ -376,6 +452,13 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
     return err;
   }
+
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    LogQueryError("extended", portal_name, current_txn_id, alive_st, 0.0);
+    return alive_st;
+  }
+
+  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
 
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
@@ -425,6 +508,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     const bool is_txn_end = portal.is_txn_end;
     const bool is_rollback_to_savepoint = portal.is_rollback_to_savepoint;
 
+    ScopedStatementActivity stmt_guard(this, sql);
+
     auto parsed_res = Parser::Parse(sql);
     if (!parsed_res.ok()) {
       Status err = FailInTxn(parsed_res.status());
@@ -446,6 +531,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     ExecContext exec_ctx;
     exec_ctx.params = &bound_params;
+    exec_ctx.activity = activity_.get();
+    exec_ctx.session_registry = db_->session_registry();
 
     auto exec_res = ExecuteStatement(*stmts[0], &param_types, &exec_ctx);
     if (!exec_res.ok()) {
@@ -512,11 +599,19 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 }
 
 Status Session::CloseStatement(const std::string& stmt_name) {
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    return alive_st;
+  }
+  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
   prepared_statements_.erase(stmt_name);
   return Status::Ok();
 }
 
 Status Session::ClosePortal(const std::string& portal_name) {
+  if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
+    return alive_st;
+  }
+  ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
   portals_.erase(portal_name);
   return Status::Ok();
 }
@@ -525,6 +620,7 @@ void Session::Sync() {
   // Auto-commit transactions already complete per statement in `ExecutePortal`,
   // while explicit transactions, prepared statements, and suspended portals
   // persist across `Sync` per PG v3 semantics.
+  RefreshIdleInTxnTimer();
 }
 
 }  // namespace rocksql

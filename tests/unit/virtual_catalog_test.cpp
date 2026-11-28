@@ -43,8 +43,8 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 20 PostgreSQL compatibility virtual relations must be registered.
-  EXPECT_EQ(all.size(), 20u);
+  // All 21 PostgreSQL compatibility virtual relations must be registered.
+  EXPECT_EQ(all.size(), 21u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -139,6 +139,10 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_class"), nullptr),
       16.0);
+  EXPECT_DOUBLE_EQ(
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_stat_activity"),
+                               nullptr),
+      1.0);
 
   // Unknown lookup & nullptr table safety.
   EXPECT_EQ(LookupVirtualCatalogTable("pg_nonexistent"), nullptr);

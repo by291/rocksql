@@ -14,21 +14,29 @@
 //   - Live catalog-dependent helpers (`FunctionVolatility::CATALOG_DEPENDENT`,
 //     excluded from stateless RBO constant folding): `pg_get_indexdef`,
 //     `pg_relation_is_publishable`
+//   - Volatile session & backend control functions (`FunctionVolatility::VOLATILE`,
+//     never constant-folded): `pg_backend_pid()`, `pg_cancel_backend(pid)`,
+//     `pg_terminate_backend(pid)`, `pg_sleep(seconds)`
 // =============================================================================
 
 #include "function/function_helpers.hpp"
 #include "function/function_registry.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/session_activity.hpp"
 
 namespace rocksql::function_detail {
 namespace {
@@ -320,6 +328,200 @@ Status EvalPgRelationIsPublishableRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// Volatile Session & Backend Control Functions (VOLATILE)
+// -----------------------------------------------------------------------------
+
+// Evaluates `RowFn` unconditionally for every row in the chunk (never
+// collapsing `all_const` chunks into a single row evaluation) so `VOLATILE`
+// side-effectful functions like `pg_sleep` and `pg_cancel_backend` fire once
+// per input row.
+template <auto RowFn>
+Status RunVolatileRowLoop(const BoundScalarFuncExpr& sf,
+                          const std::vector<Vector>& arg_vecs,
+                          bool /*all_const*/, size_t count, Vector* out,
+                          const ExecContext* ctx) {
+  out->Reset(count);
+  for (size_t i = 0; i < count; ++i) {
+    Status st = RowFn(sf, arg_vecs, i, out, i, ctx);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
+Result<std::unique_ptr<BoundExpr>> BindZeroArgInt4Func(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& /*ctx*/, LogicalType /*expected_type*/) {
+  if (!fc.args.empty()) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + "() expects 0 arguments, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  return MakeScalarFunc(self, LogicalType{TypeId::INT4}, {});
+}
+
+Result<std::unique_ptr<BoundExpr>> BindUnaryInt4ToBoolFunc(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.args.size() != 1) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + " expects 1 argument, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  auto pid_res =
+      BindIntArg(fc.func_name, *fc.args[0], ctx, LogicalType{TypeId::INT4});
+  if (!pid_res.ok()) {
+    return pid_res.status();
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(pid_res.value()));
+  return MakeScalarFunc(self, LogicalType{TypeId::BOOLEAN}, std::move(args));
+}
+
+Result<std::unique_ptr<BoundExpr>> BindUnaryFloat8ToTextFunc(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.args.size() != 1) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + " expects 1 argument, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  const LogicalType target{TypeId::FLOAT8};
+  auto arg_res = binder_detail::BindExpr(*fc.args[0], ctx, target);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  const bool is_str_lit = (arg->return_type.id == TypeId::TEXT &&
+                           binder_detail::IsStringLiteral(*fc.args[0]));
+  if (!is_str_lit && !arg->return_type.IsNumeric() &&
+      arg->return_type.id != TypeId::SQL_NULL) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + " argument has incompatible type " +
+            arg->return_type.Name());
+  }
+
+  arg = binder_detail::EnsureCast(std::move(arg), target);
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg));
+  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
+Status EvalPgBackendPidRow(const BoundScalarFuncExpr& /*sf*/,
+                           const std::vector<Vector>& /*arg_vecs*/,
+                           size_t /*in_idx*/, Vector* dst, size_t out_idx,
+                           const ExecContext* ctx) {
+  const int32_t pid =
+      (ctx != nullptr && ctx->activity != nullptr)
+          ? static_cast<int32_t>(ctx->activity->pid())
+          : 0;
+  dst->SetInt4(out_idx, pid);
+  return Status::Ok();
+}
+
+Status EvalPgCancelBackendRow(const BoundScalarFuncExpr& /*sf*/,
+                              const std::vector<Vector>& arg_vecs,
+                              size_t in_idx, Vector* dst, size_t out_idx,
+                              const ExecContext* ctx) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const int32_t target_pid = arg_vecs[0].GetInt4(in_idx);
+  const bool cancelled =
+      (target_pid > 0 && ctx != nullptr && ctx->session_registry != nullptr)
+          ? ctx->session_registry->CancelByPid(static_cast<uint32_t>(target_pid))
+          : false;
+  dst->SetBool(out_idx, cancelled);
+  return Status::Ok();
+}
+
+Status EvalPgTerminateBackendRow(const BoundScalarFuncExpr& /*sf*/,
+                                 const std::vector<Vector>& arg_vecs,
+                                 size_t in_idx, Vector* dst, size_t out_idx,
+                                 const ExecContext* ctx) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const int32_t target_pid = arg_vecs[0].GetInt4(in_idx);
+  const bool terminated =
+      (target_pid > 0 && ctx != nullptr && ctx->session_registry != nullptr)
+          ? ctx->session_registry->TerminateByPid(
+                static_cast<uint32_t>(target_pid))
+          : false;
+  dst->SetBool(out_idx, terminated);
+  return Status::Ok();
+}
+
+Status EvalPgSleepRow(const BoundScalarFuncExpr& /*sf*/,
+                      const std::vector<Vector>& arg_vecs, size_t in_idx,
+                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  if (ctx != nullptr) {
+    if (Status st = ctx->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+
+  const double seconds = arg_vecs[0].GetFloat8(in_idx);
+  if (std::isnan(seconds) || seconds <= 0.0) {
+    dst->SetText(out_idx, "");
+    return Status::Ok();
+  }
+  if (std::isinf(seconds)) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "cannot sleep for an infinite amount of time");
+  }
+
+  // Cap sleep intervals at 100 years (~3.15e18 ns) and clamp against
+  // `time_point::max() - now` so extreme finite inputs like `1e300` can never
+  // overflow `duration_cast` or `steady_clock::time_point` arithmetic.
+  constexpr double kMaxSleepSeconds = 100.0 * 365.0 * 86400.0;
+  const double clamped_secs = std::min(seconds, kMaxSleepSeconds);
+  const auto sleep_dur =
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(clamped_secs));
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto max_delta = std::chrono::steady_clock::time_point::max() - now;
+  const auto wake_at = (sleep_dur >= max_delta)
+                           ? std::chrono::steady_clock::time_point::max()
+                           : (now + sleep_dur);
+
+  // Zero-polling OS condition-variable wait when wired to `SessionActivity`:
+  // wakes instantaneously on `CancelRequest`, `pg_cancel_backend`,
+  // `pg_terminate_backend`, server shutdown, or `statement_timeout`.
+  if (ctx != nullptr && ctx->activity != nullptr) {
+    Status st = ctx->activity->SleepUntilInterruptible(wake_at);
+    if (!st.ok()) {
+      return st;
+    }
+  } else {
+    std::this_thread::sleep_until(wake_at);
+  }
+
+  dst->SetText(out_idx, "");
+  return Status::Ok();
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -460,6 +662,51 @@ void RegisterPgCatalogFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .bind = &BindUnaryOidFunc<TypeId::BOOLEAN>,
       .eval = &RunScalarRowLoop<&EvalPgRelationIsPublishableRow>,
+  });
+
+  // --- Volatile Session & Backend Control Functions ---
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_backend_pid",
+      .explain_name = "pg_backend_pid",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 0,
+      .volatility = FunctionVolatility::VOLATILE,
+      .bind = &BindZeroArgInt4Func,
+      .eval = &RunScalarRowLoop<&EvalPgBackendPidRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_cancel_backend",
+      .explain_name = "pg_cancel_backend",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::VOLATILE,
+      .bind = &BindUnaryInt4ToBoolFunc,
+      .eval = &RunVolatileRowLoop<&EvalPgCancelBackendRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_terminate_backend",
+      .explain_name = "pg_terminate_backend",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::VOLATILE,
+      .bind = &BindUnaryInt4ToBoolFunc,
+      .eval = &RunVolatileRowLoop<&EvalPgTerminateBackendRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_sleep",
+      .explain_name = "pg_sleep",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::VOLATILE,
+      .bind = &BindUnaryFloat8ToTextFunc,
+      .eval = &RunVolatileRowLoop<&EvalPgSleepRow>,
   });
 }
 
