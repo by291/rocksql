@@ -329,12 +329,13 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.params = ctx->params;
       uncorr_ctx.txn = ctx->txn;
       uncorr_ctx.catalog = ctx->catalog;
-      // Preserve `subquery_cache` and cancellation/registry pointers across
-      // nested uncorrelated subqueries, while clearing `outer_rows` since
-      // `!sub.is_correlated` binds zero outer refs.
+      // Preserve `subquery_cache`, cancellation/registry pointers, and
+      // `lock_timeout_ms` across nested uncorrelated subqueries, while clearing
+      // `outer_rows` since `!sub.is_correlated` binds zero outer refs.
       uncorr_ctx.subquery_cache = ctx->subquery_cache;
       uncorr_ctx.activity = ctx->activity;
       uncorr_ctx.session_registry = ctx->session_registry;
+      uncorr_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
 
       auto rows_res = RunSubqueryPlan(*sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -408,6 +409,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   row_ctx.subquery_cache = ctx->subquery_cache;
   row_ctx.activity = ctx->activity;
   row_ctx.session_registry = ctx->session_registry;
+  row_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
 
   out->Reset(count);
   std::string scratch_key;

@@ -124,18 +124,19 @@ bool IsReadOnlyGuc(std::string_view name) noexcept {
 // `SharedGate` is writer-fair: once a DDL statement queues behind an open
 // transaction (`waiting_writers > 0`), every subsequent `IDLE` query that
 // acquires `Catalog::schema_lock_` also queues behind that DDL. To let
-// operators inspect `pg_catalog.pg_stat_activity` and invoke
-// `pg_cancel_backend()` / `pg_terminate_backend()` without deadlocking behind
-// a queued DDL writer, pure admin SELECTs that CANNOT touch any persistent
-// user table or catalog table map may execute without `schema_lock_`.
+// operators inspect `pg_catalog.pg_stat_activity` / `pg_catalog.pg_locks` and
+// invoke `pg_cancel_backend()` / `pg_terminate_backend()` without deadlocking
+// behind a queued DDL writer, pure admin SELECTs that CANNOT touch any
+// persistent user table or catalog table map may execute without `schema_lock_`.
 //
 // Strict Safety Invariants (ZERO TOCTOU):
 //   1. Table references may ONLY name an in-scope CTE or explicitly
-//      schema-qualified `pg_catalog.pg_stat_activity`. Unqualified
-//      `pg_stat_activity` is intentionally excluded because a concurrent
-//      `CREATE TABLE public.pg_stat_activity` could shadow it between this
-//      pre-check and `Binder::Bind`, causing a user-table scan without
-//      `schema_lock_`.
+//      schema-qualified `pg_catalog.pg_stat_activity` /
+//      `pg_catalog.pg_locks`. Unqualified `pg_stat_activity` / `pg_locks` are
+//      intentionally excluded because a concurrent
+//      `CREATE TABLE public.pg_stat_activity` (or `public.pg_locks`) could
+//      shadow them between this pre-check and `Binder::Bind`, causing a
+//      user-table scan without `schema_lock_`.
 //   2. `::regclass` casts and any scalar function marked
 //      `FunctionVolatility::CATALOG_DEPENDENT` (e.g. `pg_get_indexdef`,
 //      `pg_relation_is_publishable`) consult `Catalog` user-table metadata, so
@@ -252,10 +253,14 @@ bool IsLockFreeTableRef(const ast::TableRef& tr,
     return true;
   }
 
-  // Only explicitly schema-qualified `pg_catalog.pg_stat_activity` is
-  // guaranteed by `BindCatalogOrVirtualTable` to bypass `public.*` lookup and
-  // resolve strictly to the thread-safe `SessionRegistry` virtual table.
-  return tr.schema_name == "pg_catalog" && tr.table_name == "pg_stat_activity";
+  // Only explicitly schema-qualified `pg_catalog.pg_stat_activity` and
+  // `pg_catalog.pg_locks` are guaranteed by `BindCatalogOrVirtualTable` to
+  // bypass `public.*` lookup and resolve strictly to thread-safe live virtual
+  // snapshots (`SessionRegistry::Snapshot()` / `LockManager::Snapshot()`)
+  // without touching persistent user-table metadata — letting operators inspect
+  // blocking lock chains even while a DDL writer is queued on `schema_lock_`.
+  return tr.schema_name == "pg_catalog" &&
+         (tr.table_name == "pg_stat_activity" || tr.table_name == "pg_locks");
 }
 
 bool IsLockFreeTableExpr(const ast::TableExpr* te,
@@ -626,6 +631,7 @@ Session::Session(Database* db, SessionInitInfo init)
     reset_gucs_.statement_timeout_ms = db_->config().statement_timeout_ms;
     reset_gucs_.idle_in_txn_timeout_ms =
         db_->config().idle_in_transaction_timeout_ms;
+    reset_gucs_.lock_timeout_ms = db_->config().lock_timeout_ms;
     if (conn_id_ == 0 && db_->session_registry() != nullptr) {
       conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
     }
@@ -972,7 +978,8 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
     txn_schema_lock_.unlock();
   }
 
-  auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+  auto lock_res = catalog->TryAcquireSchemaSharedLock(
+      activity_.get(), gucs_.effective.lock_timeout_ms);
   if (!lock_res.ok()) {
     txn_state_ = TxnState::IDLE;
     idle_in_txn_since_ns_ = 0;
@@ -1114,8 +1121,9 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   const bool persist_session = !stmt.is_local;
   const bool apply_effective = (txn_state_ == TxnState::IN_TXN) || !stmt.is_local;
 
-  if (stmt.name == "statement_timeout") {
-    uint64_t new_val = reset_gucs_.statement_timeout_ms;
+  auto apply_timeout_guc = [&](uint64_t SessionGucs::* field)
+      -> Result<QueryResult> {
+    uint64_t new_val = reset_gucs_.*field;
     if (!stmt.is_default && !stmt.is_reset) {
       auto parsed = ParsePgTimeoutMs(stmt.value_text);
       if (!parsed.ok()) {
@@ -1124,30 +1132,24 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       new_val = parsed.value();
     }
     if (persist_session) {
-      gucs_.session.statement_timeout_ms = new_val;
+      gucs_.session.*field = new_val;
     }
     if (apply_effective) {
-      gucs_.effective.statement_timeout_ms = new_val;
+      gucs_.effective.*field = new_val;
     }
     return QueryResult{.command_tag = tag};
+  };
+
+  if (stmt.name == "statement_timeout") {
+    return apply_timeout_guc(&SessionGucs::statement_timeout_ms);
   }
 
   if (stmt.name == "idle_in_transaction_session_timeout") {
-    uint64_t new_val = reset_gucs_.idle_in_txn_timeout_ms;
-    if (!stmt.is_default && !stmt.is_reset) {
-      auto parsed = ParsePgTimeoutMs(stmt.value_text);
-      if (!parsed.ok()) {
-        return parsed.status();
-      }
-      new_val = parsed.value();
-    }
-    if (persist_session) {
-      gucs_.session.idle_in_txn_timeout_ms = new_val;
-    }
-    if (apply_effective) {
-      gucs_.effective.idle_in_txn_timeout_ms = new_val;
-    }
-    return QueryResult{.command_tag = tag};
+    return apply_timeout_guc(&SessionGucs::idle_in_txn_timeout_ms);
+  }
+
+  if (stmt.name == "lock_timeout") {
+    return apply_timeout_guc(&SessionGucs::lock_timeout_ms);
   }
 
   if (stmt.name == "application_name") {
@@ -1176,6 +1178,8 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = FormatPgTimeoutMs(gucs_.effective.statement_timeout_ms);
   } else if (stmt.name == "idle_in_transaction_session_timeout") {
     val = FormatPgTimeoutMs(gucs_.effective.idle_in_txn_timeout_ms);
+  } else if (stmt.name == "lock_timeout") {
+    val = FormatPgTimeoutMs(gucs_.effective.lock_timeout_ms);
   } else if (stmt.name == "application_name") {
     val = gucs_.effective.application_name;
   } else if (stmt.name == "server_version") {
@@ -1382,7 +1386,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
 
     // Pin shared `schema_lock_` BEFORE creating `active_txn_` so DDL can never
     // run mid-transaction, while concurrent explicit transactions share the lock.
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+    auto lock_res = catalog->TryAcquireSchemaSharedLock(
+        activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
       return lock_res.status();
     }
@@ -1514,7 +1519,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // takes `cache_mu_` uniquely under shared `schema_lock_` (`schema_lock_` ->
   // `cache_mu_`).
   if (stmt.kind == ast::StmtKind::ANALYZE) {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+    auto lock_res = catalog->TryAcquireSchemaSharedLock(
+        activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
       return lock_res.status();
     }
@@ -1532,7 +1538,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
       return ro_st;
     }
 
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+    auto lock_res = catalog->TryAcquireSchemaSharedLock(
+        activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
       return lock_res.status();
     }
@@ -1553,13 +1560,14 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // Hold `schema_lock_` SHARED across bind -> optimize -> plan -> execute ->
   // commit whenever the statement may touch persistent user tables or catalog
   // schema tables. Pure scalar queries (`pg_cancel_backend`,
-  // `pg_terminate_backend`, `pg_backend_pid`, `pg_sleep`) and `pg_stat_activity`
-  // scans never touch user table keyspaces, so skipping `schema_lock_` lets an
-  // admin session inspect `pg_stat_activity` and cancel a blocked DDL writer
-  // even while `waiting_writers > 0`.
+  // `pg_terminate_backend`, `pg_backend_pid`, `pg_sleep`) and
+  // `pg_stat_activity` / `pg_locks` scans never touch user table keyspaces, so
+  // skipping `schema_lock_` lets an admin session inspect live sessions and
+  // locks and cancel a blocked DDL writer even while `waiting_writers > 0`.
   std::shared_lock<SharedGate> schema_lock;
   if (!IsLockFreeAdminSelect(stmt)) {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+    auto lock_res = catalog->TryAcquireSchemaSharedLock(
+        activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
       return lock_res.status();
     }
@@ -1880,8 +1888,9 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
   // Acquire `schema_lock_` EXCLUSIVELY so no concurrent DML/SELECT transaction
   // reads or writes a table while its catalog definition, index metadata, or
   // keyspace range is modified. Lock order: `schema_lock_` -> `cache_mu_` ->
-  // `commit_mutex_`.
-  auto lock_res = catalog->TryAcquireSchemaExclusiveLock(activity_.get());
+  // `commit_mutex_`. Enforces `lock_timeout` (`55P03`) alongside cancellation.
+  auto lock_res = catalog->TryAcquireSchemaExclusiveLock(
+      activity_.get(), gucs_.effective.lock_timeout_ms);
   if (!lock_res.ok()) {
     return lock_res.status();
   }
@@ -2102,6 +2111,10 @@ Result<QueryResult> Session::ExecuteExplain(
   if (effective_ctx.session_registry == nullptr && db_ != nullptr) {
     effective_ctx.session_registry = db_->session_registry();
   }
+  // Thread the session's active `lock_timeout` GUC into row-locking operators
+  // (`PhysicalLockRows`, `PhysicalUpdate`, `PhysicalDelete`) during
+  // `EXPLAIN ANALYZE`.
+  effective_ctx.lock_timeout_ms = gucs_.effective.lock_timeout_ms;
 
   double elapsed_ms = 0.0;
   auto exec_res = ExecutePhysicalPlanInTxn(
@@ -2157,6 +2170,9 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   if (effective_ctx.session_registry == nullptr && db_ != nullptr) {
     effective_ctx.session_registry = db_->session_registry();
   }
+  // Thread the session's active `lock_timeout` GUC into row-locking operators
+  // (`PhysicalLockRows`, `PhysicalUpdate`, `PhysicalDelete`).
+  effective_ctx.lock_timeout_ms = gucs_.effective.lock_timeout_ms;
 
   auto exec_res = ExecutePhysicalPlanInTxn(
       physical_plan, txn, catalog, /*collect_telemetry=*/false, &effective_ctx,

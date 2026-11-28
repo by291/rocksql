@@ -213,6 +213,7 @@ TEST(CommonTest, DbConfigDefaults) {
   EXPECT_EQ(cfg.port, 15432);
   EXPECT_EQ(cfg.statement_timeout_ms, 0u);
   EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0u);
+  EXPECT_EQ(cfg.lock_timeout_ms, 0u);
 }
 
 TEST(TextUtilsTest, LikeAndUtf8) {

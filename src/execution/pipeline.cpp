@@ -44,10 +44,12 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->params = caller_ctx->params;
     effective->outer_rows = caller_ctx->outer_rows;
     effective->subquery_cache = caller_ctx->subquery_cache;
-    // Propagate session cancellation & registry state into every pipeline stage
-    // and operator (preserved across nested subqueries too).
+    // Propagate session cancellation, registry, and `lock_timeout` settings
+    // into every pipeline stage and operator (preserved across nested
+    // subqueries too).
     effective->activity = caller_ctx->activity;
     effective->session_registry = caller_ctx->session_registry;
+    effective->lock_timeout_ms = caller_ctx->lock_timeout_ms;
   }
 
   effective->txn =

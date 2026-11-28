@@ -64,11 +64,12 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   }
   std::unique_ptr<Catalog> catalog = std::move(catalog_res).value();
 
-  // Wire `SessionRegistry` into `Catalog` before launching GC or returning `db`
-  // so virtual `pg_catalog.pg_stat_activity` scans always resolve the live
-  // registry safely.
+  // Wire `SessionRegistry` and `LockManager` into `Catalog` before launching
+  // GC or returning `db` so virtual `pg_catalog.pg_stat_activity` and
+  // `pg_catalog.pg_locks` scans always resolve live subsystem pointers safely.
   auto session_registry = std::make_unique<SessionRegistry>();
   catalog->SetSessionRegistry(session_registry.get());
+  catalog->SetLockManager(txn_manager->lock_manager());
 
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();

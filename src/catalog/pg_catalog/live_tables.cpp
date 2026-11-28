@@ -3,13 +3,14 @@
 // =============================================================================
 //
 // Defines the live `pg_catalog` relations synthesized on demand from
-// `Catalog::ListTables()`, `Catalog::GetTableStats()`, and
-// `Catalog::session_registry()`:
+// `Catalog::ListTables()`, `Catalog::GetTableStats()`,
+// `Catalog::session_registry()`, and `Catalog::lock_manager()`:
 //
 //   1. `pg_class`         — user tables, primary-key indexes, secondary indexes
 //   2. `pg_attribute`     — user-visible columns and PostgreSQL type flags
 //   3. `pg_index`         — primary-key and secondary index key metadata
 //   4. `pg_stat_activity` — live session states, timestamps, XIDs, and queries
+//   5. `pg_locks`         — live granted and waiting row-level locks
 //
 // Each relation keeps its `constexpr` column schema, row-count estimator, and
 // row synthesizer immediately adjacent so column alignment can be verified at
@@ -28,6 +29,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/session_activity.hpp"
+#include "txn/lock_manager.hpp"
 
 namespace rocksql::pg_catalog_detail {
 namespace {
@@ -498,6 +500,67 @@ std::vector<std::vector<Value>> MaterializePgStatActivity(
   return rows;
 }
 
+// =============================================================================
+// 5. pg_locks
+// =============================================================================
+
+constexpr VirtualColumnDef kPgLocksCols[] = {
+    {"locktype", LogicalType{TypeId::TEXT}},
+    {"database", LogicalType{TypeId::INT8}},
+    {"relation", LogicalType{TypeId::INT8}},
+    {"transactionid", LogicalType{TypeId::INT8}},
+    {"pid", LogicalType{TypeId::INT4}},
+    {"mode", LogicalType{TypeId::TEXT}},
+    {"granted", LogicalType{TypeId::BOOLEAN}},
+    {"waitstart", LogicalType{TypeId::TIMESTAMP}},
+};
+
+double EstimatePgLocksRows(const Catalog* catalog) noexcept {
+  if (catalog == nullptr || catalog->lock_manager() == nullptr) {
+    return 1.0;
+  }
+  return std::max(
+      1.0, static_cast<double>(catalog->lock_manager()->Snapshot().size()));
+}
+
+std::vector<std::vector<Value>> MaterializePgLocks(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr || catalog->lock_manager() == nullptr) {
+    return rows;
+  }
+
+  // `LockManager::Snapshot()` captures a consistent, deterministically ordered
+  // view under `LockManager::State::mu` and releases it before returning.
+  const std::vector<LockSnapshotEntry> snapshots =
+      catalog->lock_manager()->Snapshot();
+  rows.reserve(snapshots.size());
+
+  for (const LockSnapshotEntry& entry : snapshots) {
+    // Align `relation` with `pg_class.oid` (`PgTableOid(table_id)` = 16384 +
+    // table_id) and `database` with `pg_stat_activity.datid` (`16384`) so
+    // `pg_locks` joins directly with `pg_class` and `pg_stat_activity`.
+    const std::vector<Value> full_row = {
+        Value::MakeText("tuple"),
+        Value::MakeInt8(16384),
+        Value::MakeInt8(PgTableOid(entry.table_id)),
+        Value::MakeInt8(static_cast<int64_t>(entry.txn_id)),
+        entry.session_pid != 0
+            ? Value::MakeInt4(static_cast<int32_t>(entry.session_pid))
+            : Value::Null(LogicalType{TypeId::INT4}),
+        Value::MakeText(entry.mode == RowLockMode::EXCLUSIVE ? "ExclusiveLock"
+                                                             : "ShareLock"),
+        Value::MakeBool(entry.granted),
+        entry.wait_start_pg_usecs.has_value()
+            ? Value::MakeTimestamp(*entry.wait_start_pg_usecs)
+            : Value::Null(LogicalType{TypeId::TIMESTAMP}),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -531,6 +594,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgStatActivityCols,
       .estimate_rows = &EstimatePgStatActivityRows,
       .materialize = &MaterializePgStatActivity,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_locks",
+      .columns = kPgLocksCols,
+      .estimate_rows = &EstimatePgLocksRows,
+      .materialize = &MaterializePgLocks,
   });
 }
 

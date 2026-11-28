@@ -65,6 +65,13 @@ struct DbConfig {
   // created sessions (0 disables). Bounded to `kMaxPgTimeoutMs` (`INT32_MAX`).
   // Sessions may override this via `SET [LOCAL] idle_in_transaction_session_timeout`.
   uint64_t idle_in_transaction_timeout_ms = 0;
+
+  // Default lock acquisition wait timeout in milliseconds for newly created
+  // sessions (0 disables). Bounded to `kMaxPgTimeoutMs` (`INT32_MAX`).
+  // Enforced on both row-level locks (`LockManager`) and DDL/schema locks
+  // (`Catalog::schema_lock_`), failing with SQLSTATE `55P03` on expiration.
+  // Sessions may override this via `SET [LOCAL] lock_timeout`.
+  uint64_t lock_timeout_ms = 0;
 };
 
 }  // namespace rocksql

@@ -233,7 +233,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   std::shared_lock<SharedGate> parse_schema_lock;
   if (!txn_schema_lock_.owns_lock() &&
       !IsLockFreeAdminSelect(*stmts[0])) {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
+    auto lock_res = catalog->TryAcquireSchemaSharedLock(
+        activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
       if (lock_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
         AbortForTermination();
@@ -533,6 +534,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     exec_ctx.params = &bound_params;
     exec_ctx.activity = activity_.get();
     exec_ctx.session_registry = db_->session_registry();
+    exec_ctx.lock_timeout_ms = gucs_.effective.lock_timeout_ms;
 
     auto exec_res = ExecuteStatement(*stmts[0], &param_types, &exec_ctx);
     if (!exec_res.ok()) {

@@ -202,6 +202,7 @@ class Session {
   struct SessionGucs {
     uint64_t statement_timeout_ms = 0;
     uint64_t idle_in_txn_timeout_ms = 0;
+    uint64_t lock_timeout_ms = 0;
     std::string application_name;
 
     bool operator==(const SessionGucs&) const = default;
@@ -348,7 +349,8 @@ class Session {
 
   // Transactional GUC rollback state for `SET SESSION CHARACTERISTICS` and
   // writable session GUCs (`statement_timeout`,
-  // `idle_in_transaction_session_timeout`, `application_name`):
+  // `idle_in_transaction_session_timeout`, `lock_timeout`,
+  // `application_name`):
   // - `txn_saved_session_chars_` / `txn_saved_gucs_`: snapshots captured on
   //   `BEGIN` / chained start, restored on full `ROLLBACK` or failed `COMMIT`.
   // - `savepoint_session_chars_` / `savepoint_gucs_`: parallel stacks indexed

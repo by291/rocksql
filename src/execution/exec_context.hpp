@@ -98,6 +98,11 @@ struct ExecContext {
   // (`nullptr` in standalone unit tests without a `Database`).
   SessionRegistry* session_registry = nullptr;
 
+  // Maximum milliseconds an operator may wait on a contended row lock (`0`
+  // disables `lock_timeout`), propagated from `Session`'s `lock_timeout` GUC
+  // and enforced by `LockManager::Acquire` with SQLSTATE `55P03`.
+  uint64_t lock_timeout_ms = 0;
+
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).
   // Performs ONLY lock-free atomic loads (zero syscalls) when

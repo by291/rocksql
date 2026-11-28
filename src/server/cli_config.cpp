@@ -103,6 +103,12 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
       ->capture_default_str();
 
+  app.add_option("--lock-timeout-ms", cfg.lock_timeout_ms,
+                 "Default lock wait timeout in ms (0 disables)")
+      ->envname("ROCKSQL_LOCK_TIMEOUT_MS")
+      ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
+      ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
