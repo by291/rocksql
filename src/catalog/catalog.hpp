@@ -175,6 +175,14 @@ class Catalog {
       uint64_t lock_timeout_ms, std::function<bool()> deadlock_check,
       std::unique_lock<SharedGate>* out_exclusive);
 
+  // Returns true iff a transaction is currently waiting inside
+  // `TryUpgradeSchemaLockToExclusive()` to upgrade its shared `schema_lock_`
+  // to exclusive ownership (exact happens-before signal for deterministic
+  // concurrency tests without fixed-duration sleeps).
+  [[nodiscard]] bool HasActiveSchemaLockUpgrader() const {
+    return schema_lock_.HasActiveUpgrader();
+  }
+
   // Attaches `Database::session_registry_` for live `pg_catalog.pg_stat_activity`
   // inspection. Standalone catalog instances keep this `nullptr`.
   void SetSessionRegistry(SessionRegistry* registry) noexcept {

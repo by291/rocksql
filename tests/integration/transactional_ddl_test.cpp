@@ -206,23 +206,18 @@ std::vector<int64_t> CollectCommittedKeylessRowIds(const RocksEngine* eng,
   return rowids;
 }
 
-// Polls lock-free `pg_catalog.pg_stat_activity` until `target_pid` enters
-// `expected_state`.
-bool WaitForSessionState(Session* observer, uint32_t target_pid,
-                         std::string_view expected_state) {
+// Polls `Catalog::HasActiveSchemaLockUpgrader()` until an explicit DDL
+// transaction has acquired `SharedGate::State::mu`, set `upgrader_active =
+// true`, and entered the wait loop — providing an exact happens-before signal
+// without racing against `ScopedStatementActivity` setting `state = "active"`.
+bool WaitForSchemaLockUpgrader(const Catalog* catalog) {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  const std::string sql =
-      "SELECT state FROM pg_catalog.pg_stat_activity WHERE pid = " +
-      std::to_string(target_pid);
   while (std::chrono::steady_clock::now() < deadline) {
-    auto res = observer->Execute(sql);
-    if (res.ok() && !res.value().empty() && !res.value()[0].rows.empty()) {
-      if (res.value()[0].rows[0][0].GetText() == expected_state) {
-        return true;
-      }
+    if (catalog != nullptr && catalog->HasActiveSchemaLockUpgrader()) {
+      return true;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return false;
 }
@@ -911,7 +906,7 @@ TEST(TransactionalDdlTest,
           s2->Execute("CREATE TABLE upg_t (id INT PRIMARY KEY)"));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s2->conn_id(), "active"));
+    ASSERT_TRUE(WaitForSchemaLockUpgrader(db->catalog()));
 
     // Lock-free admin views remain immediately readable while `s2` awaits
     // `s1`'s shared `schema_lock_` drain.
@@ -930,7 +925,7 @@ TEST(TransactionalDdlTest,
               std::chrono::milliseconds(2000));
 
     // `s2` cannot finish upgrading while `s1` holds shared `schema_lock_`.
-    EXPECT_EQ(upg_future.wait_for(std::chrono::milliseconds(30)),
+    EXPECT_EQ(upg_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     // Draining `s1` (`COMMIT`) wakes `s2` (`active_readers: 2 -> 1`) promptly.
@@ -1098,8 +1093,8 @@ TEST(TransactionalDdlTest,
           s1->Execute("CREATE TABLE cl2 (id INT PRIMARY KEY)"));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s1->conn_id(), "active"));
-    EXPECT_EQ(ddl_future.wait_for(std::chrono::milliseconds(30)),
+    ASSERT_TRUE(WaitForSchemaLockUpgrader(db->catalog()));
+    EXPECT_EQ(ddl_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     std::promise<Result<std::vector<QueryResult>>> upd_promise;
@@ -1167,7 +1162,7 @@ TEST(TransactionalDdlTest,
           s2->Execute("CREATE TABLE cancel_ddl (id INT PRIMARY KEY)"));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s2->conn_id(), "active"));
+    ASSERT_TRUE(WaitForSchemaLockUpgrader(db->catalog()));
     const auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE(obs->Execute("SELECT pg_cancel_backend(" +
                              std::to_string(s2->conn_id()) + ")")
@@ -1205,24 +1200,32 @@ TEST(TransactionalDdlTest,
     auto obs = db->CreateSession();
 
     ASSERT_TRUE(
-        s1->Execute("CREATE TABLE ro_base (id INT PRIMARY KEY)").ok());
+        s1->Execute("CREATE TABLE ro_base (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(s1->Execute("CREATE INDEX idx_ro_v ON ro_base(v)").ok());
 
-    // 1. `BEGIN READ ONLY` rejects all DDL with `25006` BEFORE attempting to
-    //    upgrade `schema_lock_` (never blocks on a concurrent shared reader).
+    // 1. `BEGIN READ ONLY` rejects all 4 DDL kinds with `25006` BEFORE
+    //    attempting to upgrade `schema_lock_` (never blocks on a concurrent
+    //    shared reader).
     {
       ASSERT_TRUE(s2->Execute("BEGIN; SELECT * FROM ro_base;").ok());
-      ASSERT_TRUE(s1->Execute("BEGIN READ ONLY").ok());
-
-      const auto t0 = std::chrono::steady_clock::now();
-      auto ro_res = s1->Execute("CREATE TABLE ro_t (id INT PRIMARY KEY)");
-      EXPECT_LT(std::chrono::steady_clock::now() - t0,
-                std::chrono::milliseconds(2000));
-      EXPECT_FALSE(ro_res.ok());
-      EXPECT_EQ(ro_res.status().sql_state(),
-                SqlState::READ_ONLY_SQL_TRANSACTION);
-      EXPECT_EQ(s1->TransactionStatusChar(), 'E');
-
-      ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+      for (const char* ddl_sql : {
+               "CREATE TABLE ro_t (id INT PRIMARY KEY)",
+               "DROP TABLE ro_base",
+               "CREATE INDEX idx_ro_bad ON ro_base(v)",
+               "DROP INDEX idx_ro_v",
+           }) {
+        ASSERT_TRUE(s1->Execute("BEGIN READ ONLY").ok());
+        const auto t0 = std::chrono::steady_clock::now();
+        auto ro_res = s1->Execute(ddl_sql);
+        EXPECT_LT(std::chrono::steady_clock::now() - t0,
+                  std::chrono::milliseconds(2000));
+        EXPECT_FALSE(ro_res.ok()) << ddl_sql;
+        EXPECT_EQ(ro_res.status().sql_state(),
+                  SqlState::READ_ONLY_SQL_TRANSACTION)
+            << ddl_sql;
+        EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+        ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+      }
       ASSERT_TRUE(s2->Execute("COMMIT").ok());
     }
 
@@ -1468,6 +1471,118 @@ TEST(TransactionalDdlTest,
                        ->GetMeta("table:" + std::to_string(doomed_tid))
                        .value()
                        .has_value());
+    }
+
+    // 9. Spec 4.5 edge cases:
+    //    (a) `IF NOT EXISTS` / `IF EXISTS` across all 4 DDL kinds inside
+    //        `BEGIN`, plus same-table `DROP INDEX idx; CREATE INDEX idx ...;`.
+    //    (b) Extended Query (`Parse` / `Bind` / `ExecutePortal`) inside an
+    //        uncommitted DDL transaction while holding `txn_schema_excl_lock_`
+    //        (exercises `Session::Parse`'s `!HoldsAnyTxnSchemaLock()` guard).
+    //    (c) Cancelled `DEFERRABLE` safe-snapshot wait recovering via
+    //        `ROLLBACK TO SAVEPOINT` (re-acquires `txn_schema_lock_` cleanly).
+    //    (d) `~Session()` disconnect cleanup while holding exclusive
+    //        `txn_schema_excl_lock_` and an uncommitted DDL overlay.
+    {
+      // 9a. `IF NOT EXISTS` / `IF EXISTS` & same-table index name reuse.
+      ASSERT_TRUE(s1->Execute("BEGIN").ok());
+      ASSERT_TRUE(
+          s1->Execute("CREATE TABLE IF NOT EXISTS ro_base (id INT PRIMARY KEY)")
+              .ok());
+      ASSERT_TRUE(s1->Execute("DROP TABLE IF EXISTS nonexistent_tbl").ok());
+      ASSERT_TRUE(
+          s1->Execute("CREATE INDEX IF NOT EXISTS idx_ro_v ON ro_base(v)")
+              .ok());
+      ASSERT_TRUE(s1->Execute("DROP INDEX IF EXISTS nonexistent_idx").ok());
+
+      ASSERT_TRUE(s1->Execute("INSERT INTO ro_base VALUES (1, 10), (2, 20)")
+                      .ok());
+      ASSERT_TRUE(s1->Execute("DROP INDEX idx_ro_v").ok());
+      ASSERT_TRUE(
+          s1->Execute("CREATE UNIQUE INDEX idx_ro_v ON ro_base(v)").ok());
+      ASSERT_TRUE(s1->Execute("COMMIT").ok());
+
+      EXPECT_EQ(
+          QueryInt4Scalar(obs.get(), "SELECT id FROM ro_base WHERE v = 20"), 2);
+
+      // 9b. Extended Query inside an uncommitted DDL txn (zero self-deadlock).
+      ASSERT_TRUE(s1->Execute("BEGIN").ok());
+      ASSERT_TRUE(
+          s1->Execute(
+                "CREATE TABLE ext_ddl (id INT PRIMARY KEY, k INT NOT NULL)")
+              .ok());
+      ASSERT_TRUE(s1->Execute("CREATE INDEX idx_ext_k ON ext_ddl(k)").ok());
+      ASSERT_TRUE(
+          s1->Execute("INSERT INTO ext_ddl VALUES (1, 77), (2, 88)").ok());
+
+      ASSERT_TRUE(
+          s1->Parse("q_ext_ddl", "SELECT id FROM ext_ddl WHERE k = $1", {})
+              .ok());
+      ASSERT_TRUE(s1->Bind("p_ext_ddl", "q_ext_ddl", {}, {"88"}, {}).ok());
+      auto ext_res = s1->ExecutePortal("p_ext_ddl", 0);
+      ASSERT_TRUE(ext_res.ok()) << ext_res.status().message();
+      ASSERT_EQ(ext_res.value().rows.size(), 1u);
+      EXPECT_EQ(ext_res.value().rows[0][0].GetInt4(), 2);
+      ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+      EXPECT_EQ(obs->Execute("SELECT * FROM ext_ddl").status().sql_state(),
+                SqlState::UNDEFINED_TABLE);
+
+      // 9c. Cancelled `DEFERRABLE` safe-snapshot wait + `ROLLBACK TO SAVEPOINT`
+      //     recovery re-acquiring shared `txn_schema_lock_`.
+      ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
+      EXPECT_EQ(
+          QueryInt4Scalar(s1.get(), "SELECT v FROM def_t WHERE id = 1"), 10);
+
+      ASSERT_TRUE(
+          s_ro->Execute(
+                  "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE")
+              .ok());
+      ASSERT_TRUE(s_ro->Execute("SAVEPOINT sp_def_recover").ok());
+
+      std::promise<Result<std::vector<QueryResult>>> cancel_def_p;
+      auto cancel_def_f = cancel_def_p.get_future();
+      std::thread cancel_def_t([&]() {
+        cancel_def_p.set_value(
+            s_ro->Execute("SELECT v FROM def_t WHERE id = 1"));
+      });
+      ASSERT_TRUE(
+          WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+      ASSERT_TRUE(obs->Execute("SELECT pg_cancel_backend(" +
+                               std::to_string(s_ro->conn_id()) + ")")
+                      .ok());
+      auto cancel_def_res = cancel_def_f.get();
+      cancel_def_t.join();
+      EXPECT_FALSE(cancel_def_res.ok());
+      EXPECT_EQ(cancel_def_res.status().sql_state(), SqlState::QUERY_CANCELED);
+      EXPECT_EQ(s_ro->TransactionStatusChar(), 'E');
+
+      // `ROLLBACK TO SAVEPOINT` recovers `'E' -> 'T'` and re-acquires shared
+      // `txn_schema_lock_`; once `s1` finishes, `s_ro`'s query succeeds.
+      ASSERT_TRUE(s_ro->Execute("ROLLBACK TO SAVEPOINT sp_def_recover").ok());
+      EXPECT_EQ(s_ro->TransactionStatusChar(), 'T');
+      ASSERT_TRUE(s1->Execute("COMMIT").ok());
+      EXPECT_EQ(
+          QueryInt4Scalar(s_ro.get(), "SELECT v FROM def_t WHERE id = 1"), 10);
+      ASSERT_TRUE(s_ro->Execute("COMMIT").ok());
+
+      // 9d. Abrupt `~Session()` disconnect while holding exclusive
+      //     `txn_schema_excl_lock_` with an uncommitted DDL overlay cleans up
+      //     both the overlay and exclusive lock immediately.
+      {
+        auto ephemeral_sess = db->CreateSession();
+        ASSERT_TRUE(ephemeral_sess->Execute("BEGIN").ok());
+        ASSERT_TRUE(
+            ephemeral_sess
+                ->Execute("CREATE TABLE disc_t (id INT PRIMARY KEY)")
+                .ok());
+        ASSERT_TRUE(
+            ephemeral_sess->Execute("INSERT INTO disc_t VALUES (1)").ok());
+      }  // `~Session()` runs here without explicit `ROLLBACK`.
+
+      EXPECT_EQ(obs->Execute("SELECT * FROM disc_t").status().sql_state(),
+                SqlState::UNDEFINED_TABLE);
+      EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT v FROM def_t WHERE id = 1"),
+                10);
     }
   }
 

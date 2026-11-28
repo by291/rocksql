@@ -325,6 +325,58 @@ statement ok tag=ROLLBACK
 ROLLBACK
 
 statement ok tag=BEGIN
+BEGIN READ ONLY
+
+statement error 25006
+CREATE INDEX idx_ro_items ON items (note)
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+statement ok tag=BEGIN
+BEGIN READ ONLY
+
+statement error 25006
+DROP INDEX idx_sp_k
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+# IF NOT EXISTS / IF EXISTS no-ops and same-table index recreation inside BEGIN
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=CREATE TABLE
+CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY)
+
+statement ok tag=DROP TABLE
+DROP TABLE IF EXISTS missing_tbl_in_txn
+
+statement ok tag=CREATE INDEX
+CREATE INDEX IF NOT EXISTS idx_sp_k ON other_tbl (k)
+
+statement ok tag=DROP INDEX
+DROP INDEX IF EXISTS missing_idx_in_txn
+
+statement ok tag=DROP INDEX
+DROP INDEX idx_sp_k
+
+statement ok tag=CREATE INDEX
+CREATE UNIQUE INDEX idx_sp_k ON other_tbl (k)
+
+statement ok tag=COMMIT
+COMMIT
+
+query I nosort
+SELECT id FROM other_tbl WHERE k = 77
+----
+1
+
+statement ok tag=BEGIN
 BEGIN
 
 statement ok tag=CREATE TABLE

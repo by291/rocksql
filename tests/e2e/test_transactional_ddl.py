@@ -393,6 +393,10 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
             query_substring="canceled_upg",
         )
         assert row[1] == "active"
+        # Allow the worker thread to enter `SharedGate::UpgradeSharedToExclusive`
+        # before sending wire `CancelRequest` (even if cancel arrives earlier,
+        # `SessionActivity::CheckCancelled()` still returns `57014` race-free).
+        time.sleep(0.05)
 
         upg.cancel()
         upg_worker.join(timeout=5.0)

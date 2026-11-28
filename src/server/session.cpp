@@ -2493,7 +2493,7 @@ Result<QueryResult> Session::ExecuteExplain(
       return lock_res.status();
     }
     owned_schema_lock = std::move(lock_res).value();
-  } else if (ast_analyze && !inner_lock_free_admin) {
+  } else if (ast_analyze) {
     // `IN_TXN` `EXPLAIN ANALYZE`: release `txn_schema_lock_` around
     // `AcquireSafeSnapshot` and re-acquire it strictly BEFORE `Binder::Bind`
     // and `BuildPhysicalPlan` so the physical plan never references stale
