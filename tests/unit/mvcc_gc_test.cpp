@@ -12,10 +12,14 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <rocksdb/compaction_filter.h>
+#include <rocksdb/slice.h>
 
 #include "common/config.hpp"
 #include "common/status.hpp"
@@ -73,6 +77,30 @@ std::string MakeRowKey(uint32_t table_id, int32_t pk) {
 
 std::string MakeRowVal(int32_t v) {
   return RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(v)});
+}
+
+rocksdb::CompactionFilter::Context MakeCompactionContext(
+    bool is_full_compaction, bool is_manual_compaction) {
+  rocksdb::CompactionFilter::Context ctx{};
+  ctx.is_full_compaction = is_full_compaction;
+  ctx.is_manual_compaction = is_manual_compaction;
+  ctx.input_start_level =
+      rocksdb::CompactionFilter::Context::kUnknownStartLevel;
+  ctx.column_family_id = 0;
+  ctx.reason = rocksdb::TableFileCreationReason::kCompaction;
+  return ctx;
+}
+
+rocksdb::CompactionFilter::Decision FilterEntry(
+    const rocksdb::CompactionFilter& filter, std::string_view raw_key,
+    std::string_view raw_val,
+    rocksdb::CompactionFilter::ValueType value_type =
+        rocksdb::CompactionFilter::ValueType::kValue) {
+  std::string new_value;
+  std::string skip_until;
+  return filter.FilterV2(
+      /*level=*/0, rocksdb::Slice(raw_key.data(), raw_key.size()), value_type,
+      rocksdb::Slice(raw_val.data(), raw_val.size()), &new_value, &skip_until);
 }
 
 }  // namespace
@@ -484,4 +512,202 @@ TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
     const auto elapsed = std::chrono::steady_clock::now() - start;
     EXPECT_LT(elapsed, std::chrono::seconds(2));
   }
+}
+
+TEST(MvccGcTest,
+     CompactionFilterPartialCompactionPreservesTopTombstoneToPreventZombieResurrection) {
+  using Decision = rocksdb::CompactionFilter::Decision;
+
+  auto state = std::make_shared<GcState>();
+  state->live_safe_gc_ts.store(20, std::memory_order_release);
+  auto factory = CreateMvccCompactionFilterFactory(state);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+  const std::string live = MakeRowVal(100);
+  const std::string tomb = RowCodec::EncodeTombstone();
+
+  {
+    auto filter = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/false,
+                              /*is_manual_compaction=*/false));
+    ASSERT_NE(filter, nullptr);
+
+    // k1:
+    //   ts=25 (> safe_ts=20)   -> kKeep (visible to future/newer snapshots)
+    //   ts=15 (top tombstone)   -> kKeep CRITICAL: partial compaction may sit
+    //                              above an older live SST!
+    //   ts=10 (older tombstone) -> kRemove (shadowed by ts=15 tombstone)
+    //   ts=5  (older live)      -> kRemove (shadowed by ts=15 tombstone)
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 25), live),
+              Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 15), tomb),
+              Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 10), tomb),
+              Decision::kRemove);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 5), live),
+              Decision::kRemove);
+
+    // k2:
+    //   ts=12 (live baseline)   -> kKeep
+    //   ts=8  (older live)      -> kRemove
+    //   ts=3  (older tombstone) -> kRemove
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k2, 12), live),
+              Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k2, 8), live),
+              Decision::kRemove);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k2, 3), tomb),
+              Decision::kRemove);
+  }
+
+  // Filter destructor flushes job-local counters into GcState.
+  EXPECT_EQ(state->total_compactions.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->total_keys_scanned.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 4u);
+  EXPECT_EQ(state->total_tombstones_deleted.load(std::memory_order_acquire), 2u);
+
+  // Background compaction must not increment manual-compaction counters.
+  EXPECT_EQ(state->manual_keys_scanned.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(state->manual_versions_deleted.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(state->manual_tombstones_deleted.load(std::memory_order_acquire), 0u);
+}
+
+TEST(MvccGcTest,
+     CompactionFilterFullCompactionReclaimsTopTombstoneAndOlderHistory) {
+  using Decision = rocksdb::CompactionFilter::Decision;
+
+  auto state = std::make_shared<GcState>();
+  state->live_safe_gc_ts.store(20, std::memory_order_release);
+  auto factory = CreateMvccCompactionFilterFactory(state);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string live = MakeRowVal(200);
+  const std::string tomb = RowCodec::EncodeTombstone();
+
+  {
+    auto filter = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/true));
+    ASSERT_NE(filter, nullptr);
+
+    // Because `is_full_compaction == true`, every SST in `cf_data` is part of
+    // this job, so the top tombstone at ts=15 can be safely dropped too.
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 25), live),
+              Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 15), tomb),
+              Decision::kRemove);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 5), live),
+              Decision::kRemove);
+  }
+
+  EXPECT_EQ(state->total_compactions.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->total_keys_scanned.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(state->total_tombstones_deleted.load(std::memory_order_acquire), 1u);
+
+  EXPECT_EQ(state->manual_keys_scanned.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->manual_versions_deleted.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(state->manual_tombstones_deleted.load(std::memory_order_acquire), 1u);
+}
+
+TEST(MvccGcTest, CompactionFilterOverrideAppliesOnlyToManualCompactions) {
+  using Decision = rocksdb::CompactionFilter::Decision;
+
+  auto state = std::make_shared<GcState>();
+  state->live_safe_gc_ts.store(5, std::memory_order_release);
+
+  // Without an override, both background and manual jobs see live_safe_gc_ts.
+  EXPECT_EQ(state->EffectiveSafeGcTs(/*is_manual_compaction=*/false), 5u);
+  EXPECT_EQ(state->EffectiveSafeGcTs(/*is_manual_compaction=*/true), 5u);
+
+  state->override_safe_gc_ts.store(20, std::memory_order_release);
+  EXPECT_EQ(state->EffectiveSafeGcTs(/*is_manual_compaction=*/false), 5u);
+  EXPECT_EQ(state->EffectiveSafeGcTs(/*is_manual_compaction=*/true), 20u);
+
+  auto factory = CreateMvccCompactionFilterFactory(state);
+  const std::string k = MakeRowKey(1, 9);
+  const std::string tomb = RowCodec::EncodeTombstone();
+
+  // Background compaction (even full) must ignore `override_safe_gc_ts == 20`
+  // and honor `live_safe_gc_ts == 5`, so ts=10 > 5 MUST be kept.
+  {
+    auto bg_filter = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/false));
+    ASSERT_NE(bg_filter, nullptr);
+    EXPECT_EQ(FilterEntry(*bg_filter, KeyCodec::EncodeMvccKey(k, 10), tomb),
+              Decision::kKeep);
+  }
+
+  // Manual full compaction applies `override_safe_gc_ts == 20`, so ts=10 <= 20
+  // is reclaimed.
+  {
+    auto manual_filter = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/true));
+    ASSERT_NE(manual_filter, nullptr);
+    EXPECT_EQ(FilterEntry(*manual_filter, KeyCodec::EncodeMvccKey(k, 10), tomb),
+              Decision::kRemove);
+  }
+
+  EXPECT_EQ(state->total_compactions.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->manual_versions_deleted.load(std::memory_order_acquire), 1u);
+}
+
+TEST(MvccGcTest, CompactionFilterHandlesMalformedKeysAndNonValueTypesSafely) {
+  using Decision = rocksdb::CompactionFilter::Decision;
+  using ValueType = rocksdb::CompactionFilter::ValueType;
+
+  auto state = std::make_shared<GcState>();
+  state->live_safe_gc_ts.store(20, std::memory_order_release);
+  auto factory = CreateMvccCompactionFilterFactory(state);
+
+  EXPECT_FALSE(factory->ShouldFilterTableFileCreation(
+      rocksdb::TableFileCreationReason::kFlush));
+  EXPECT_FALSE(factory->ShouldFilterTableFileCreation(
+      rocksdb::TableFileCreationReason::kRecovery));
+  EXPECT_FALSE(factory->ShouldFilterTableFileCreation(
+      rocksdb::TableFileCreationReason::kMisc));
+  EXPECT_TRUE(factory->ShouldFilterTableFileCreation(
+      rocksdb::TableFileCreationReason::kCompaction));
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string live = MakeRowVal(42);
+
+  {
+    auto filter = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/false));
+    ASSERT_NE(filter, nullptr);
+
+    // Non-kValue entries (e.g., MergeOperand) are preserved unconditionally.
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 15), live,
+                          ValueType::kMergeOperand),
+              Decision::kKeep);
+
+    // Malformed keys shorter than the 8-byte ~commit_ts suffix must neither
+    // throw nor corrupt tracking state for subsequent valid keys.
+    EXPECT_EQ(FilterEntry(*filter, "bad!", live), Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, "", ""), Decision::kKeep);
+
+    // Subsequent valid logical key starts cleanly: ts=10 kept as baseline,
+    // ts=5 dropped as shadowed.
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 10), live),
+              Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 5), live),
+              Decision::kRemove);
+
+    // If a malformed key follows a live baseline, tracking state resets so
+    // an entry arriving afterward is conservatively kept rather than treated as
+    // shadowed.
+    EXPECT_EQ(FilterEntry(*filter, "short", live), Decision::kKeep);
+    EXPECT_EQ(FilterEntry(*filter, KeyCodec::EncodeMvccKey(k1, 3), live),
+              Decision::kKeep);
+  }
+
+  EXPECT_EQ(state->total_compactions.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->total_keys_scanned.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(state->total_tombstones_deleted.load(std::memory_order_acquire), 0u);
 }
