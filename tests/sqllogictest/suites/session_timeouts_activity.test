@@ -1,0 +1,762 @@
+# =============================================================================
+# session_timeouts_activity.test — GUCs, Timeouts, Cancel & pg_stat_activity
+# =============================================================================
+#
+# Exercises Phase 1.3 session/transaction controls across embedded sessions:
+#   1. `SET` / `SET LOCAL` / `SHOW` / `RESET` / `RESET ALL` for
+#      `statement_timeout`, `idle_in_transaction_session_timeout`,
+#      `application_name`, and read-only aliases (`server_version`,
+#      `transaction_isolation`, `transaction_read_only`,
+#      `default_transaction_isolation`, `default_transaction_read_only`).
+#   2. Rejection SQLSTATEs: read-only `SET`/`RESET` (`0A000`), unknown GUC
+#      (`42704`), invalid timeout duration (`22023`), and `FAILED_TXN` (`25P02`).
+#   3. Transactional GUC rollback across `BEGIN` / `SAVEPOINT` /
+#      `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT` / `COMMIT` / `ROLLBACK` /
+#      `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN` / `RESET ALL`.
+#   4. `statement_timeout` interrupting `SELECT pg_sleep(2)` (`57014`) in both
+#      `IDLE` (`'I'`) and `IN_TXN` (`'E'`, recoverable via `ROLLBACK TO` /
+#      `ROLLBACK`), plus `SharedGate` DDL lock wait timeout.
+#   5. Multi-connection `pg_backend_pid()` and `pg_catalog.pg_stat_activity`
+#      visibility (`state`, `application_name`, `backend_xid`, `xact_start`,
+#      `disconnect` cleanup).
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Defaults, Read-Only SHOW Aliases & Writable GUC SET / SHOW / RESET
+# -----------------------------------------------------------------------------
+
+txn-state I
+
+query T nosort
+SHOW statement_timeout
+----
+0
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+0
+
+query T nosort
+SHOW server_version
+----
+16.0 (RockSQL)
+
+query T nosort
+SHOW transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW transaction_read_only
+----
+off
+
+query T nosort
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW default_transaction_read_only
+----
+off
+
+statement ok tag=SET
+SET statement_timeout = 150
+
+query T nosort
+SHOW statement_timeout
+----
+150ms
+
+statement ok tag=SET
+SET statement_timeout = '2s'
+
+query T nosort
+SHOW statement_timeout
+----
+2s
+
+statement ok tag=SET
+SET statement_timeout = '1min'
+
+query T nosort
+SHOW statement_timeout
+----
+1min
+
+statement ok tag=SET
+SET statement_timeout = '1h'
+
+query T nosort
+SHOW statement_timeout
+----
+1h
+
+statement ok tag=SET
+SET statement_timeout = '1d'
+
+query T nosort
+SHOW statement_timeout
+----
+1d
+
+statement ok tag=SET
+SET statement_timeout = ' 250 MS '
+
+query T nosort
+SHOW statement_timeout
+----
+250ms
+
+statement ok tag=SET
+SET statement_timeout TO DEFAULT
+
+query T nosort
+SHOW statement_timeout
+----
+0
+
+statement ok tag=SET
+SET idle_in_transaction_session_timeout = '500ms'
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+500ms
+
+statement ok tag=RESET
+RESET idle_in_transaction_session_timeout
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+0
+
+statement ok tag=SET
+SET application_name = 'slt_probe'
+
+query T nosort
+SHOW application_name
+----
+slt_probe
+
+statement ok tag=RESET
+RESET application_name
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid() AND application_name = ''
+----
+1
+
+# `SET LOCAL` outside a transaction block returns `SET` without persisting.
+
+statement ok tag=SET
+SET LOCAL statement_timeout = '75ms'
+
+query T nosort
+SHOW statement_timeout
+----
+0
+
+statement ok tag=SET
+SET LOCAL application_name = 'ignored_idle_local'
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid() AND application_name = ''
+----
+1
+
+# -----------------------------------------------------------------------------
+# 2. GUC Error Rejections (0A000, 42704, 22023, 25P02)
+# -----------------------------------------------------------------------------
+
+statement error 0A000
+SET server_version = '17.0'
+
+statement error 0A000
+RESET transaction_isolation
+
+statement error 0A000
+SET transaction_read_only = 'on'
+
+statement error 0A000
+RESET default_transaction_isolation
+
+statement error 0A000
+SET default_transaction_read_only = 'on'
+
+statement error 0A000
+SHOW ALL
+
+statement error 42704
+SET search_path = 'public'
+
+statement error 42704
+SHOW search_path
+
+statement error 42704
+RESET search_path
+
+statement error 22023
+SET statement_timeout = -1
+
+statement error 22023
+SET statement_timeout = 1.5
+
+statement error 22023
+SET statement_timeout = '10us'
+
+statement error 22023
+SET statement_timeout = '25d'
+
+statement error 22023
+SET statement_timeout = ''
+
+statement error 22023
+SET LOCAL idle_in_transaction_session_timeout = -5
+
+txn-state I
+
+# Inside an aborted transaction (`'E'`), SET/SHOW/RESET reject with `25P02`.
+
+statement ok tag=BEGIN
+BEGIN
+
+statement error 22023
+SET statement_timeout = -1
+
+txn-state E
+
+statement error 25P02
+SHOW statement_timeout
+
+statement error 25P02
+SET application_name = 'blocked'
+
+statement error 25P02
+RESET statement_timeout
+
+statement error 25P02
+RESET ALL
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+# -----------------------------------------------------------------------------
+# 3. Transactional GUC Rollback, Savepoints, AND CHAIN & RESET ALL
+# -----------------------------------------------------------------------------
+
+statement ok tag=CREATE TABLE
+CREATE TABLE guc_tbl (id INT PRIMARY KEY, v INT)
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY
+
+txn-state T
+
+query T nosort
+SHOW transaction_isolation
+----
+read committed
+
+query T nosort
+SHOW transaction_read_only
+----
+on
+
+statement ok tag=SET
+SET statement_timeout = '120ms'
+
+statement ok tag=SET
+SET LOCAL application_name = 'local_app'
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp1
+
+statement ok tag=SET
+SET statement_timeout = '5s'
+
+statement ok tag=SET
+SET application_name = 'sp1_app'
+
+query T nosort
+SHOW statement_timeout
+----
+5s
+
+query T nosort
+SHOW application_name
+----
+sp1_app
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp1
+
+query T nosort
+SHOW statement_timeout
+----
+120ms
+
+query T nosort
+SHOW application_name
+----
+local_app
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp2
+
+statement ok tag=SET
+SET LOCAL statement_timeout = '9s'
+
+statement ok tag=RELEASE
+RELEASE SAVEPOINT sp2
+
+query T nosort
+SHOW statement_timeout
+----
+9s
+
+# COMMIT persists `SET statement_timeout = '120ms'` and reverts `SET LOCAL`.
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+query T nosort
+SHOW statement_timeout
+----
+120ms
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid() AND application_name = ''
+----
+1
+
+# Full ROLLBACK reverts both `SET` and `SET LOCAL` mutations made inside txn.
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=SET
+SET statement_timeout = '999ms'
+
+statement ok tag=SET
+SET application_name = 'rolled_back_app'
+
+query T nosort
+SHOW application_name
+----
+rolled_back_app
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+query T nosort
+SHOW statement_timeout
+----
+120ms
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid() AND application_name = ''
+----
+1
+
+# COMMIT AND CHAIN persists `SET` while discarding `SET LOCAL`; ROLLBACK AND
+# CHAIN reverts mutations made in the chained transaction.
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=SET
+SET statement_timeout = '333ms'
+
+statement ok tag=SET
+SET LOCAL idle_in_transaction_session_timeout = '444ms'
+
+statement ok tag=COMMIT
+COMMIT AND CHAIN
+
+txn-state T
+
+query T nosort
+SHOW statement_timeout
+----
+333ms
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+0
+
+statement ok tag=SET
+SET statement_timeout = '777ms'
+
+statement ok tag=ROLLBACK
+ROLLBACK AND CHAIN
+
+txn-state T
+
+query T nosort
+SHOW statement_timeout
+----
+333ms
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+# RESET ALL resets all writable GUCs AND `session_default_txn_chars_`,
+# participating cleanly in SAVEPOINT / ROLLBACK TO SAVEPOINT.
+
+statement ok
+SET statement_timeout = '111ms';
+SET idle_in_transaction_session_timeout = '222ms';
+SET application_name = 'changed';
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY;
+
+statement ok
+BEGIN;
+SAVEPOINT sp_reset;
+RESET ALL;
+
+query T nosort
+SHOW statement_timeout
+----
+0
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+0
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid() AND application_name = ''
+----
+1
+
+query T nosort
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW default_transaction_read_only
+----
+off
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp_reset
+
+query T nosort
+SHOW statement_timeout
+----
+111ms
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+222ms
+
+query T nosort
+SHOW application_name
+----
+changed
+
+query T nosort
+SHOW default_transaction_isolation
+----
+read committed
+
+query T nosort
+SHOW default_transaction_read_only
+----
+on
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+statement ok tag=RESET
+RESET ALL
+
+query T nosort
+SHOW statement_timeout
+----
+0
+
+query T nosort
+SHOW idle_in_transaction_session_timeout
+----
+0
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid() AND application_name = ''
+----
+1
+
+query T nosort
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW default_transaction_read_only
+----
+off
+
+# -----------------------------------------------------------------------------
+# 4. statement_timeout Interruption (pg_sleep & Blocked DDL, IDLE & IN_TXN)
+# -----------------------------------------------------------------------------
+
+query TTTTT nosort
+SELECT pg_sleep(NULL) IS NULL,
+       pg_sleep(0) = '',
+       pg_sleep(-2.5) = '',
+       pg_sleep('NaN'::float8) = '',
+       pg_sleep(0.005) = ''
+----
+t	t	t	t	t
+
+statement error 22023
+SELECT pg_sleep('Infinity'::float8)
+
+# Auto-commit `IDLE`: intra-batch `SET statement_timeout` interrupts `pg_sleep(2)`
+# with `57014`, keeping transaction state `'I'` and session healthy.
+
+statement error 57014
+SET statement_timeout = '40ms'; SELECT pg_sleep(2);
+
+txn-state I
+
+query I nosort
+SELECT 42
+----
+42
+
+# Explicit `IN_TXN`: `statement_timeout` moves state `'T' -> 'E'`, recoverable
+# via `ROLLBACK TO SAVEPOINT` or `ROLLBACK`.
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=INSERT 0 1
+INSERT INTO guc_tbl VALUES (1, 10)
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp_exec
+
+statement ok tag=INSERT 0 1
+INSERT INTO guc_tbl VALUES (2, 20)
+
+statement error 57014
+SELECT pg_sleep(2)
+
+txn-state E
+
+statement error 25P02
+SELECT * FROM guc_tbl
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp_exec
+
+txn-state T
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+query II nosort
+SELECT id, v FROM guc_tbl ORDER BY id
+----
+1	10
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=INSERT 0 1
+INSERT INTO guc_tbl VALUES (3, 30)
+
+statement error 57014
+SELECT pg_sleep(2)
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+query I nosort
+SELECT COUNT(*) FROM guc_tbl WHERE id = 3
+----
+0
+
+# DDL blocked on `Catalog::schema_lock_` behind `s1`'s open transaction times
+# out at `statement_timeout = '40ms'` (`57014`) and succeeds once `s1` commits.
+
+connection s1
+
+statement ok
+BEGIN; SELECT COUNT(*) FROM guc_tbl;
+
+txn-state T
+
+connection default
+
+statement error 57014
+CREATE TABLE blocked_slt_tbl (id INT PRIMARY KEY)
+
+txn-state I
+
+connection s1
+
+statement ok
+COMMIT
+
+txn-state I
+
+connection default
+
+statement ok tag=RESET
+RESET statement_timeout
+
+statement ok tag=CREATE TABLE
+CREATE TABLE blocked_slt_tbl (id INT PRIMARY KEY)
+
+# -----------------------------------------------------------------------------
+# 5. Multi-Connection pg_backend_pid() & pg_catalog.pg_stat_activity
+# -----------------------------------------------------------------------------
+
+statement ok tag=SET
+SET application_name = 'slt_main'
+
+connection s1
+
+statement ok tag=SET
+SET application_name = 'slt_worker'
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=INSERT 0 1
+INSERT INTO guc_tbl VALUES (10, 100)
+
+txn-state T
+
+connection default
+
+query I nosort
+SELECT COUNT(*) FROM pg_catalog.pg_stat_activity
+----
+2
+
+query T nosort
+SELECT pg_backend_pid() > 0
+----
+t
+
+query ITTTTTTTTTIT nosort
+SELECT datid,
+       datname,
+       usename,
+       application_name,
+       client_addr,
+       backend_start IS NOT NULL,
+       xact_start,
+       query_start IS NOT NULL,
+       state_change IS NOT NULL,
+       state,
+       backend_xid,
+       query LIKE '%pg_stat_activity%'
+FROM pg_catalog.pg_stat_activity
+WHERE pid = pg_backend_pid()
+----
+16384	rocksql	rocksql	slt_main	NULL	t	NULL	t	t	active	NULL	t
+
+query TTTTTTT nosort
+SELECT application_name,
+       state,
+       pid <> pg_backend_pid(),
+       xact_start IS NOT NULL,
+       backend_xid IS NOT NULL,
+       backend_xid > 0,
+       query
+FROM pg_catalog.pg_stat_activity
+WHERE application_name = 'slt_worker'
+----
+slt_worker	idle in transaction	t	t	t	t	INSERT INTO guc_tbl VALUES (10, 100)
+
+# Failing statement inside `s1` transitions `state` to
+# `idle in transaction (aborted)` while retaining `backend_xid` until ROLLBACK.
+
+connection s1
+
+statement error 22012
+SELECT 1 / 0
+
+txn-state E
+
+connection default
+
+query TTT nosort
+SELECT state, xact_start IS NOT NULL, backend_xid IS NOT NULL
+FROM pg_catalog.pg_stat_activity
+WHERE application_name = 'slt_worker'
+----
+idle in transaction (aborted)	t	t
+
+connection s1
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+connection default
+
+query TTI nosort
+SELECT state, xact_start, backend_xid
+FROM pg_catalog.pg_stat_activity
+WHERE application_name = 'slt_worker'
+----
+idle	NULL	NULL
+
+disconnect s1
+
+query I nosort
+SELECT COUNT(*) FROM pg_catalog.pg_stat_activity
+----
+1
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_stat_activity
+WHERE application_name = 'slt_worker'
+----
+0
+
+query TTTT nosort
+SELECT pg_cancel_backend(NULL),
+       pg_cancel_backend(999999),
+       pg_terminate_backend(NULL),
+       pg_terminate_backend(999999)
+----
+NULL	f	NULL	f
