@@ -280,5 +280,24 @@ TEST(AsioServerTest, ConcurrentCoroutineSocketpairSessionsExecuteCleanly) {
   EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), int64_t{kClients * 5});
 }
 
+TEST(AsioServerTest, StopWithoutStartIsSafeAndIdempotent) {
+  // Construct `PgServer` without calling `Start()` so zero TCP sockets are
+  // bound, keeping `asio_server_test` 100% sandbox-safe even under network
+  // isolation while still verifying initial state and `Stop()` idempotency.
+  ScopedTempDir tmp("stop_without_start");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0);
+  EXPECT_FALSE(server.is_running());
+
+  server.Stop();
+  server.Stop();
+  EXPECT_FALSE(server.is_running());
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -24,7 +24,6 @@ from decimal import Decimal
 
 import psycopg
 import pytest
-
 from conftest import PgRawClient, RockSqlServer
 
 
@@ -93,6 +92,7 @@ def test_full_lifecycle_multi_statement_errors_ssl_and_restart(
     assert "\n2\n" in out1, out1
 
     rc2, out2 = server.run_psql("SELECT nonexistent FROM psql_users;\nSELECT 42;")
+    assert rc2 == 0, out2
     assert "ERROR" in out2, out2
     assert "42" in out2, out2
 
@@ -101,9 +101,10 @@ def test_full_lifecycle_multi_statement_errors_ssl_and_restart(
     server.restart()
 
     with server.connect(autocommit=True) as conn:
-        assert conn.execute(
-            "SELECT id, name FROM users ORDER BY id"
-        ).fetchall() == [(1, "alice"), (2, None)]
+        assert conn.execute("SELECT id, name FROM users ORDER BY id").fetchall() == [
+            (1, "alice"),
+            (2, None),
+        ]
 
     rc3, out3 = server.run_psql("SELECT id, name FROM psql_users WHERE id = 1;")
     assert rc3 == 0, out3
@@ -158,8 +159,7 @@ def test_single_packet_multi_statement_all_types_and_nulls(
     )
     assert rc_m3 == 0, out_m3
     assert (
-        "1|t|42|9000000000|1.5|alpha|123.45|2026-01-15|2026-01-15 09:30:00.5"
-        in out_m3
+        "1|t|42|9000000000|1.5|alpha|123.45|2026-01-15|2026-01-15 09:30:00.5" in out_m3
     ), out_m3
     assert "2|f|-7||||||" in out_m3, out_m3
 
@@ -196,8 +196,7 @@ def test_single_packet_multi_statement_all_types_and_nulls(
         # M1-M3 types (`None`, `bool`, `int4`, `int8`, `float8`, `str`,
         # `Decimal`, `date`, `datetime`) since RockSQL supports text format (0).
         conn.execute(
-            "INSERT INTO all_types VALUES "
-            "(%t, %t, %t, %t, %t, %t, %t, %t, %t)",
+            "INSERT INTO all_types VALUES (%t, %t, %t, %t, %t, %t, %t, %t, %t)",
             (
                 3,
                 True,
@@ -211,8 +210,7 @@ def test_single_packet_multi_statement_all_types_and_nulls(
             ),
         )
         conn.execute(
-            "INSERT INTO all_types VALUES "
-            "(%t, %t, %t, %t, %t, %t, %t, %t, %t)",
+            "INSERT INTO all_types VALUES (%t, %t, %t, %t, %t, %t, %t, %t, %t)",
             (4, False, None, None, None, None, None, None, None),
         )
         param_rows = conn.execute(
@@ -271,13 +269,11 @@ def test_concurrent_clients_and_unsupported_wire_message_recovery(
                     (worker_id,),
                 ).fetchone()
                 assert row == (worker_id, "ok")
-        except BaseException as exc:  # pragma: no cover - captured for thread rethrow
+        except BaseException as exc:  # noqa: BLE001 - captured for thread rethrow
             with lock:
                 errors.append(exc)
 
-    threads = [
-        threading.Thread(target=psycopg_worker, args=(i,)) for i in range(4)
-    ]
+    threads = [threading.Thread(target=psycopg_worker, args=(i,)) for i in range(4)]
     for t in threads:
         t.start()
     for t in threads:
@@ -299,13 +295,11 @@ def test_concurrent_clients_and_unsupported_wire_message_recovery(
             )
             assert rc == 0, out
             assert f"{worker_id}|ok" in out, out
-        except BaseException as exc:  # pragma: no cover - captured for thread rethrow
+        except BaseException as exc:  # noqa: BLE001 - captured for thread rethrow
             with lock:
                 errors.append(exc)
 
-    psql_threads = [
-        threading.Thread(target=psql_worker, args=(i,)) for i in range(4)
-    ]
+    psql_threads = [threading.Thread(target=psql_worker, args=(i,)) for i in range(4)]
     for t in psql_threads:
         t.start()
     for t in psql_threads:
@@ -336,9 +330,7 @@ def test_concurrent_clients_and_unsupported_wire_message_recovery(
         q_pkts, rfq_status2 = raw.read_until_ready()
         assert rfq_status2 == "I"
         data_rows = [
-            PgRawClient.decode_data_row(body)
-            for tag, body in q_pkts
-            if tag == "D"
+            PgRawClient.decode_data_row(body) for tag, body in q_pkts if tag == "D"
         ]
         assert data_rows == [["77"]]
 

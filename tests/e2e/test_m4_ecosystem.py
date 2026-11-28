@@ -1,0 +1,342 @@
+# =============================================================================
+# tests/e2e/test_m4_ecosystem.py — M4 Meta-Commands, Bind & Subqueries/CTEs E2E
+# =============================================================================
+#
+# Migrated from `tests/integration/psql_m4_e2e_test.cpp` (`PsqlMetaCommandsDtD
+# AndDi`, `PsqlExtendedQueryBindAndParameterizedDml`, and `PsqlSubqueriesCtes
+# AndDecorrelatedExplain`), exercising live PostgreSQL `psql` and native
+# `psycopg` (psycopg3):
+#   1. `psql` aligned meta-commands `\dt`, `\d <table>`, and `\di` backed by
+#      virtual `pg_catalog` relations and PostgreSQL metadata functions.
+#   2. Parameterized Extended Query DML via both `psql \bind` and native
+#      `psycopg3` (`%t` text parameters, wire `NULL` binding via `None`,
+#      `BEGIN ... ROLLBACK / COMMIT`, plus verifying `%s` binary `int` rejects
+#      cleanly with `0A000` without poisoning the session).
+#   3. Chained/reused `WITH` CTEs, derived tables, correlated scalar & `EXISTS`
+#      subqueries, NULL-safe `NOT IN`, and `EXPLAIN ANALYZE` (`HashJoin [SEMI]`,
+#      `HashJoin [ANTI]`, `actual rows=`).
+# =============================================================================
+
+from __future__ import annotations
+
+import datetime as dt
+from decimal import Decimal
+
+import psycopg
+import pytest
+from conftest import RockSqlServer
+from psycopg.pq import TransactionStatus
+
+
+def test_psql_meta_commands_dt_d_and_di(server: RockSqlServer) -> None:
+    """Verify live `psql` aligned output for `\\dt`, `\\d <table>`, and `\\di`."""
+    rc_ddl, out_ddl = server.run_psql(
+        "CREATE TABLE customers ("
+        "  id INT PRIMARY KEY,"
+        "  name TEXT NOT NULL,"
+        "  balance NUMERIC(10, 2),"
+        "  joined DATE"
+        ");\n"
+        "CREATE TABLE orders ("
+        "  id INT PRIMARY KEY,"
+        "  cust_id INT,"
+        "  amount NUMERIC(10, 2),"
+        "  created_at TIMESTAMP"
+        ");\n"
+        "CREATE INDEX idx_orders_cust ON orders (cust_id);\n"
+        "CREATE UNIQUE INDEX idx_cust_name ON customers (name);"
+    )
+    assert rc_ddl == 0, out_ddl
+
+    # 1. `\dt`: lists public.customers and public.orders with standard headers.
+    rc_dt, out_dt = server.run_psql("\\dt", aligned=True)
+    assert rc_dt == 0, out_dt
+    assert "ERROR" not in out_dt, out_dt
+    for expected in (
+        "Schema",
+        "Name",
+        "Type",
+        "public",
+        "customers",
+        "orders",
+        "table",
+    ):
+        assert expected in out_dt, out_dt
+
+    # 2. `\d customers`: columns, formatted types, Nullable, PK & index footer.
+    rc_d, out_d = server.run_psql("\\d customers", aligned=True)
+    assert rc_d == 0, out_d
+    assert "ERROR" not in out_d, out_d
+    for expected in (
+        "Column",
+        "Type",
+        "Nullable",
+        "id",
+        "integer",
+        "not null",
+        "name",
+        "text",
+        "balance",
+        "numeric(10,2)",
+        "joined",
+        "date",
+        "Indexes:",
+        "customers_pkey",
+        "PRIMARY KEY",
+        "idx_cust_name",
+        "UNIQUE",
+    ):
+        assert expected in out_d, out_d
+
+    # 3. `\di`: lists secondary and primary key indexes.
+    rc_di, out_di = server.run_psql("\\di", aligned=True)
+    assert rc_di == 0, out_di
+    assert "ERROR" not in out_di, out_di
+    for expected in ("idx_orders_cust", "idx_cust_name"):
+        assert expected in out_di, out_di
+
+
+def test_extended_query_parameterized_dml_and_bind(
+    server: RockSqlServer,
+) -> None:
+    """Verify Extended Query DML via both `psql \\bind` and native `psycopg3`."""
+    rc_seed, out_seed = server.run_psql(
+        "CREATE TABLE customers ("
+        "  id INT PRIMARY KEY,"
+        "  name TEXT NOT NULL,"
+        "  balance NUMERIC(10, 2),"
+        "  joined DATE"
+        ");\n"
+        "INSERT INTO customers VALUES "
+        "  (1, 'Alice', 100.50, '2026-01-15'),"
+        "  (2, 'Bob', 25.00, '2026-02-20');"
+    )
+    assert rc_seed == 0, out_seed
+
+    # 1. Parameterized SELECT and INSERT via `psql \bind` (Extended Query).
+    rc_bind1, out_bind1 = server.run_psql(
+        "SELECT id, name, balance FROM customers "
+        "WHERE id = $1 AND balance >= $2 \\bind 1 50.00 \\g\n"
+        "INSERT INTO customers VALUES ($1, $2, $3, $4) "
+        "\\bind 99 'Zoe' 12.34 '2026-11-27' \\g\n"
+        "SELECT id, name, balance, joined FROM customers "
+        "WHERE id = $1 \\bind 99 \\g"
+    )
+    assert rc_bind1 == 0, out_bind1
+    assert "1|Alice|100.50\n" in out_bind1, out_bind1
+    assert "INSERT 0 1" in out_bind1, out_bind1
+    assert "99|Zoe|12.34|2026-11-27\n" in out_bind1, out_bind1
+
+    # 2. NULL parameter handling via `psql \bind` (`psql` sends slash tokens
+    #    as text strings, so `NULLIF($n, '')` maps empty tokens to SQL NULL).
+    rc_null, out_null = server.run_psql(
+        "INSERT INTO customers VALUES "
+        "($1, $2, NULLIF($3, '')::NUMERIC(10, 2), NULLIF($4, '')::DATE) "
+        "\\bind 100 'NullRow' '' '' \\g\n"
+        "SELECT id, name, balance, joined FROM customers "
+        "WHERE id = $1 AND balance IS NULL \\bind 100 \\g"
+    )
+    assert rc_null == 0, out_null
+    assert "100|NullRow||\n" in out_null, out_null
+
+    # 3. Explicit BEGIN ... \bind ... ROLLBACK and BEGIN ... \bind ... COMMIT.
+    rc_txn, out_txn = server.run_psql(
+        "BEGIN;\n"
+        "INSERT INTO customers VALUES ($1, $2, $3, $4) "
+        "\\bind 201 'Temp' 5.00 '2026-11-27' \\g\n"
+        "SELECT id, name FROM customers WHERE id = $1 \\bind 201 \\g\n"
+        "ROLLBACK;\n"
+        "SELECT COUNT(*) FROM customers WHERE id = $1 \\bind 201 \\g\n"
+        "BEGIN;\n"
+        "INSERT INTO customers VALUES ($1, $2, $3, $4) "
+        "\\bind 202 'Committed' 77.77 '2026-11-27' \\g\n"
+        "COMMIT;\n"
+        "SELECT id, name, balance FROM customers WHERE id = $1 \\bind 202 \\g"
+    )
+    assert rc_txn == 0, out_txn
+    assert "201|Temp\n" in out_txn, out_txn
+    assert "ROLLBACK\n0\n" in out_txn, out_txn
+    assert "202|Committed|77.77\n" in out_txn, out_txn
+
+    # 4. Native `psycopg3` Extended Query parameterized SELECT / INSERT / NULL /
+    #    BEGIN-ROLLBACK-COMMIT. Uses `%t` (`PyFormat.TEXT`) because RockSQL
+    #    implements PG v3 text wire format (0), whereas `%s` (`PyFormat.AUTO`)
+    #    picks binary format (1) for Python `int`/`bool`/`float`.
+    with server.connect(autocommit=True) as conn:
+        assert conn.execute(
+            "SELECT id, name, balance FROM customers WHERE id = %t AND balance >= %t",
+            (1, Decimal("50.00")),
+        ).fetchall() == [(1, "Alice", Decimal("100.50"))]
+
+        conn.execute(
+            "INSERT INTO customers VALUES (%t, %t, %t, %t)",
+            (102, "PyParam", Decimal("45.67"), dt.date(2026, 11, 28)),
+        )
+        assert conn.execute(
+            "SELECT id, name, balance, joined FROM customers WHERE id = %t",
+            (102,),
+        ).fetchone() == (
+            102,
+            "PyParam",
+            Decimal("45.67"),
+            dt.date(2026, 11, 28),
+        )
+
+        # Wire-level SQL NULL (`None` -> length -1 in Bind) round-trip.
+        conn.execute(
+            "INSERT INTO customers VALUES (%t, %t, %t, %t)",
+            (103, "PyNull", None, None),
+        )
+        assert conn.execute(
+            "SELECT id, name, balance, joined FROM customers "
+            "WHERE id = %t AND balance IS NULL",
+            (103,),
+        ).fetchone() == (103, "PyNull", None, None)
+
+        # Explicit BEGIN / parameterized INSERT / ROLLBACK vs COMMIT.
+        conn.execute("BEGIN")
+        assert conn.info.transaction_status == TransactionStatus.INTRANS
+        conn.execute(
+            "INSERT INTO customers VALUES (%t, %t, %t, %t)",
+            (301, "PyTemp", Decimal("5.00"), dt.date(2026, 11, 28)),
+        )
+        assert conn.execute(
+            "SELECT id, name FROM customers WHERE id = %t",
+            (301,),
+        ).fetchone() == (301, "PyTemp")
+        conn.execute("ROLLBACK")
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert conn.execute(
+            "SELECT COUNT(*) FROM customers WHERE id = %t",
+            (301,),
+        ).fetchone() == (0,)
+
+        conn.execute("BEGIN")
+        conn.execute(
+            "INSERT INTO customers VALUES (%t, %t, %t, %t)",
+            (302, "PyCommitted", Decimal("88.88"), dt.date(2026, 11, 28)),
+        )
+        conn.execute("COMMIT")
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert conn.execute(
+            "SELECT id, name, balance FROM customers WHERE id = %t",
+            (302,),
+        ).fetchone() == (302, "PyCommitted", Decimal("88.88"))
+
+        # Passing an `int` with `%s` emits binary parameter format (1), which
+        # RockSQL must reject cleanly with `0A000` (`FeatureNotSupported`)
+        # without dropping the live session.
+        with pytest.raises(psycopg.errors.FeatureNotSupported) as bin_exc:
+            conn.execute("SELECT id FROM customers WHERE id = %s", (1,))
+        assert bin_exc.value.sqlstate == "0A000"
+        assert conn.execute(
+            "SELECT id FROM customers WHERE id = %t", (1,)
+        ).fetchone() == (1,)
+
+
+def test_subqueries_ctes_and_decorrelated_explain(
+    server: RockSqlServer,
+) -> None:
+    """Verify CTEs, derived tables, correlated/ANTI subqueries, and EXPLAIN."""
+    rc_seed, out_seed = server.run_psql(
+        "CREATE TABLE customers ("
+        "  id INT PRIMARY KEY,"
+        "  name TEXT NOT NULL,"
+        "  tier TEXT"
+        ");\n"
+        "CREATE TABLE orders ("
+        "  id INT PRIMARY KEY,"
+        "  cust_id INT,"
+        "  amount NUMERIC(10, 2)"
+        ");\n"
+        "INSERT INTO customers VALUES "
+        "  (1, 'Alice', 'gold'),"
+        "  (2, 'Bob', 'silver'),"
+        "  (3, 'Carol', 'bronze'),"
+        "  (4, 'Diana', 'gold');\n"
+        "INSERT INTO orders VALUES "
+        "  (10, 1, 150.00),"
+        "  (11, 1, 50.00),"
+        "  (12, 2, 80.00),"
+        "  (13, NULL, 999.00);"
+    )
+    assert rc_seed == 0, out_seed
+
+    cte_sql = (
+        "WITH cust_spend AS ("
+        "  SELECT c.id, c.name, c.tier, COALESCE(SUM(o.amount), 0) AS total "
+        "  FROM customers c LEFT JOIN orders o ON o.cust_id = c.id "
+        "  GROUP BY c.id, c.name, c.tier"
+        "), "
+        "vip AS ("
+        "  SELECT id, name, total FROM cust_spend WHERE total >= 80.00"
+        ") "
+        "SELECT v1.name, v2.name, sub.cnt "
+        "FROM vip v1 "
+        "JOIN vip v2 ON v1.id < v2.id "
+        "JOIN (SELECT COUNT(*) AS cnt FROM cust_spend WHERE total = 0) AS sub "
+        "  ON true "
+        "ORDER BY v1.id, v2.id"
+    )
+
+    # 1. Chained & reused WITH CTEs + derived table.
+    rc_cte, out_cte = server.run_psql(f"{cte_sql};")
+    assert rc_cte == 0, out_cte
+    assert "Alice|Bob|2\n" in out_cte, out_cte
+
+    # 2. Correlated scalar subquery, correlated EXISTS, and NULL-safe NOT IN.
+    scalar_exists_sql = (
+        "SELECT c.name, "
+        "  (SELECT COALESCE(SUM(o.amount), 0) FROM orders o "
+        "   WHERE o.cust_id = c.id) AS total_amt "
+        "FROM customers c "
+        "WHERE EXISTS (SELECT 1 FROM orders o "
+        "              WHERE o.cust_id = c.id AND o.amount >= 80.00) "
+        "ORDER BY c.id"
+    )
+    not_in_sql = (
+        "SELECT COUNT(*) AS not_in_cnt FROM customers c "
+        "WHERE c.id NOT IN (SELECT o.cust_id FROM orders o)"
+    )
+
+    rc_sub, out_sub = server.run_psql(f"{scalar_exists_sql};\n{not_in_sql};")
+    assert rc_sub == 0, out_sub
+    assert "Alice|200.00\nBob|80.00\n" in out_sub, out_sub
+    # Because `orders` contains (13, NULL, 999.00), SQL 3-valued NOT IN returns 0.
+    assert "\n0\n" in out_sub, out_sub
+
+    # 3. EXPLAIN ANALYZE verifying decorrelated HashJoin [SEMI] and [ANTI].
+    semi_ea_sql = (
+        "EXPLAIN ANALYZE "
+        "SELECT c.name FROM customers c "
+        "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id) "
+        "ORDER BY c.id"
+    )
+    anti_ea_sql = (
+        "EXPLAIN ANALYZE "
+        "SELECT c.name FROM customers c "
+        "WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id) "
+        "ORDER BY c.id"
+    )
+
+    rc_exp, out_exp = server.run_psql(f"{semi_ea_sql};\n{anti_ea_sql};")
+    assert rc_exp == 0, out_exp
+    assert "HashJoin [SEMI]" in out_exp, out_exp
+    assert "HashJoin [ANTI]" in out_exp, out_exp
+    assert "actual rows=" in out_exp, out_exp
+
+    # 4. Verify all M4 subquery/CTE queries & plans cleanly via psycopg3.
+    with server.connect(autocommit=True) as conn:
+        assert conn.execute(cte_sql).fetchall() == [("Alice", "Bob", 2)]
+        assert conn.execute(scalar_exists_sql).fetchall() == [
+            ("Alice", Decimal("200.00")),
+            ("Bob", Decimal("80.00")),
+        ]
+        assert conn.execute(not_in_sql).fetchone() == (0,)
+
+        semi_plan = "\n".join(row[0] for row in conn.execute(semi_ea_sql).fetchall())
+        anti_plan = "\n".join(row[0] for row in conn.execute(anti_ea_sql).fetchall())
+        assert "HashJoin [SEMI]" in semi_plan, semi_plan
+        assert "actual rows=" in semi_plan, semi_plan
+        assert "HashJoin [ANTI]" in anti_plan, anti_plan
+        assert "actual rows=" in anti_plan, anti_plan

@@ -37,6 +37,11 @@ Run a single module or test case:
 .venv/bin/pytest -v tests/e2e/test_m1_lifecycle.py -k ssl
 ```
 
+Lint and format-check all E2E Python files:
+```bash
+.venv/bin/ruff check tests/e2e && .venv/bin/ruff format --check tests/e2e
+```
+
 Override the server binary path if using a non-default build directory:
 ```bash
 ROCKSQL_SERVER_BIN=/path/to/rocksql-server .venv/bin/pytest -v tests/e2e

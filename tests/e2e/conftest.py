@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import psycopg
 import pytest
@@ -46,7 +46,9 @@ def find_server_binary() -> Path:
     falling back to `<repo>/build/rocksql-server`.
     """
     override = os.environ.get("ROCKSQL_SERVER_BIN")
-    candidate = Path(override) if override else (_REPO_ROOT / "build" / "rocksql-server")
+    candidate = (
+        Path(override) if override else (_REPO_ROOT / "build" / "rocksql-server")
+    )
 
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
         raise FileNotFoundError(
@@ -122,7 +124,7 @@ class RockSqlServer:
         self._stderr_eof = False
         self._last_returncode: int | None = None
 
-    def __enter__(self) -> RockSqlServer:
+    def __enter__(self) -> Self:
         if self._proc is None:
             self.start()
         return self
@@ -367,7 +369,7 @@ class PgRawClient:
         if host is not None and port is not None:
             self.connect(host, port, timeout=timeout)
 
-    def __enter__(self) -> PgRawClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
@@ -466,7 +468,9 @@ class PgRawClient:
             msg_type, body = self.read_packet()
             if msg_type == "Z":
                 if len(body) != 1:
-                    raise ValueError(f"Expected 1-byte ReadyForQuery status, got {body!r}")
+                    raise ValueError(
+                        f"Expected 1-byte ReadyForQuery status, got {body!r}"
+                    )
                 return packets, chr(body[0])
             packets.append((msg_type, body))
 
@@ -549,6 +553,21 @@ class PgRawClient:
     def send_terminate(self) -> None:
         """Send a Terminate ('X') packet."""
         self.send_packet("X")
+
+    def wait_for_peer_close(self, timeout: float = 2.0) -> bool:
+        """Return True once the peer closes or resets the socket with EOF."""
+        sock = self._require_sock()
+        prev_timeout = sock.gettimeout()
+        sock.settimeout(timeout)
+        try:
+            data = sock.recv(1)
+            return data == b""
+        except TimeoutError:
+            return False
+        except OSError:
+            return True
+        finally:
+            sock.settimeout(prev_timeout)
 
     def close(self) -> None:
         """Close the underlying TCP socket immediately (without sending 'X')."""
