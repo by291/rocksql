@@ -920,4 +920,9 @@ size_t SsiManager::TrackedTxnCount() const {
   return state_->txns.size();
 }
 
+size_t SsiManager::DeferrableWaiterCount() const {
+  std::lock_guard<std::mutex> lk(state_->mu);
+  return state_->active_deferrable_waiters;
+}
+
 }  // namespace rocksql

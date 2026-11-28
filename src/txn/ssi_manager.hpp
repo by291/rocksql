@@ -200,6 +200,13 @@ class SsiManager {
   // transactions in `state_->txns` (primarily for unit tests verifying cleanup).
   [[nodiscard]] size_t TrackedTxnCount() const;
 
+  // Returns the number of `READ ONLY DEFERRABLE` sessions currently inside
+  // `AcquireSafeSnapshot()` (having already acquired `state_->mu`, pinned their
+  // candidate snapshot `S`, built `wait_set`, and entered the wait loop).
+  // Provides an exact happens-before signal for deterministic concurrency tests
+  // without relying on fixed-duration sleeps.
+  [[nodiscard]] size_t DeferrableWaiterCount() const;
+
  private:
   struct KeyRange {
     std::string start;

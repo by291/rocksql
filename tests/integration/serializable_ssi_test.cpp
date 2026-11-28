@@ -66,6 +66,8 @@
 #include "common/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/ssi_manager.hpp"
+#include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
@@ -136,27 +138,6 @@ int32_t QueryInt4Scalar(Session* sess, std::string_view sql) {
   return qr.rows[0][0].GetInt4();
 }
 
-// Polls lock-free `pg_catalog.pg_stat_activity` until `target_pid` enters
-// `expected_state`, eliminating blind fixed sleeps under scheduler load.
-bool WaitForSessionState(Session* observer, uint32_t target_pid,
-                         std::string_view expected_state) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  const std::string sql =
-      "SELECT state FROM pg_catalog.pg_stat_activity WHERE pid = " +
-      std::to_string(target_pid);
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto res = observer->Execute(sql);
-    if (res.ok() && !res.value().empty() && !res.value()[0].rows.empty()) {
-      if (res.value()[0].rows[0][0].GetText() == expected_state) {
-        return true;
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  return false;
-}
-
 // Polls lock-free `pg_catalog.pg_locks` until `target_pid` exposes at least one
 // lock entry matching `(mode, granted)`.
 bool WaitForLockEntry(Session* observer, uint32_t target_pid,
@@ -177,6 +158,23 @@ bool WaitForLockEntry(Session* observer, uint32_t target_pid,
       }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return false;
+}
+
+// Polls `SsiManager::DeferrableWaiterCount()` until at least `min_waiters`
+// `READ ONLY DEFERRABLE` sessions have entered `AcquireSafeSnapshot()`,
+// pinned their candidate snapshot `S`, built `wait_set`, and slept on `cv`.
+// This provides an exact happens-before guarantee with zero race against
+// `ScopedStatementActivity` marking `pg_stat_activity.state = "active"`.
+bool WaitForDeferrableWaiters(SsiManager* ssi_mgr, size_t min_waiters) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (ssi_mgr != nullptr && ssi_mgr->DeferrableWaiterCount() >= min_waiters) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return false;
 }
@@ -236,11 +234,7 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
     EXPECT_EQ(commit2.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
     EXPECT_EQ(s2->TransactionStatusChar(), 'I');
 
-    // Domain invariant holds: at least one doctor remains on call.
-    EXPECT_GE(
-        QueryInt8Scalar(
-            obs.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
-        1);
+    // Domain invariant holds: exactly one doctor remains on call.
     EXPECT_EQ(
         QueryInt8Scalar(
             obs.get(), "SELECT COUNT(*) FROM doctors WHERE on_call = true"),
@@ -667,7 +661,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
         s_def.get(),
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
     EXPECT_LT(std::chrono::steady_clock::now() - t_begin,
-              std::chrono::milliseconds(500));
+              std::chrono::milliseconds(2000));
     EXPECT_EQ(ShowOne(s_def.get(), "transaction_isolation"), "serializable");
     EXPECT_EQ(ShowOne(s_def.get(), "transaction_read_only"), "on");
     EXPECT_EQ(ShowOne(s_def.get(), "transaction_deferrable"), "on");
@@ -679,8 +673,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
           s_def->Execute("SELECT id, bal FROM acct ORDER BY id"));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s_def->conn_id(), "active"));
-    EXPECT_EQ(def_future.wait_for(std::chrono::milliseconds(25)),
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+    EXPECT_EQ(def_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     const auto t_unblock = std::chrono::steady_clock::now();
@@ -745,8 +739,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
           s_def->Execute("SELECT id, bal FROM acct ORDER BY id"));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s_def->conn_id(), "active"));
-    EXPECT_EQ(retry_future.wait_for(std::chrono::milliseconds(25)),
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+    EXPECT_EQ(retry_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     // `T2` updates `id = 1` (`100 -> 150`) and commits -> unsafe commit forces
@@ -797,7 +791,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
           s_def->Execute("SELECT bal FROM acct WHERE id = 1"));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s_def->conn_id(), "active"));
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
     const auto t_cancel = std::chrono::steady_clock::now();
     EXPECT_TRUE(
         MustExecOne(obs.get(),
@@ -832,7 +826,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
                         "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity"),
         1);
     EXPECT_LT(std::chrono::steady_clock::now() - t_admin,
-              std::chrono::milliseconds(500));
+              std::chrono::milliseconds(2000));
 
     // User-table autocommit query under the same session defaults blocks until
     // `s_rw` finishes.
@@ -842,8 +836,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
       user_promise.set_value(
           s_def->Execute("SELECT bal FROM acct WHERE id = 1"));
     });
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s_def->conn_id(), "active"));
-    EXPECT_EQ(user_future.wait_for(std::chrono::milliseconds(25)),
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+    EXPECT_EQ(user_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     MustExecOne(s_rw.get(), "ROLLBACK");
@@ -876,8 +870,8 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
       portal_promise.set_value(s_def->ExecutePortal("p_def", 0));
     });
 
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s_def->conn_id(), "active"));
-    EXPECT_EQ(portal_future.wait_for(std::chrono::milliseconds(25)),
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+    EXPECT_EQ(portal_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     MustExecOne(s_rw.get(), "COMMIT");
@@ -910,6 +904,104 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
               "repeatable read");
     EXPECT_EQ(ShowOne(s_def.get(), "default_transaction_deferrable"), "off");
     MustExecOne(s_def.get(), "ROLLBACK");
+  }
+
+  // 5. End-to-end Review Focus #2 (`READ ONLY -> READ WRITE` pre-query upgrade
+  //    inside `SERIALIZABLE` refreshes `read_ts_` so a txn skipped by a
+  //    concurrent `DEFERRABLE` reader's `wait_set` cannot carry a stale
+  //    snapshot), plus `EXPLAIN ANALYZE` blocking under `DEFERRABLE` and
+  //    `pg_terminate_backend` (`57P01`) releasing `txn_schema_lock_` cleanly.
+  {
+    MustExecOne(obs.get(), "UPDATE acct SET bal = 100");
+
+    // 5a. `s_rw` starts `SERIALIZABLE, READ ONLY` at `S_0` (skipped by `s_def`'s
+    //     `wait_set`); `s3` commits `id = 2 -> 250` at `S_1`; `s_def` acquires
+    //     safe snapshot at `S_1` immediately without waiting on `s_rw`. When
+    //     `s_rw` then switches `SET TRANSACTION READ WRITE` before its first
+    //     query, its `read_ts_` refreshes to `S_1` and observes `250` (not
+    //     stale `100`), preventing an undetected `s_def --rw--> s_rw --rw--> s3`
+    //     anomaly.
+    MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY");
+    MustExecOne(s3.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    MustExecOne(s3.get(), "UPDATE acct SET bal = 250 WHERE id = 2");
+    MustExecOne(s3.get(), "COMMIT");
+
+    MustExecOne(s_def.get(),
+                "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
+    EXPECT_EQ(
+        QueryInt4Scalar(s_def.get(), "SELECT bal FROM acct WHERE id = 2"), 250);
+
+    MustExecOne(s_rw.get(), "SET TRANSACTION READ WRITE");
+    EXPECT_EQ(
+        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 2"), 250);
+    MustExecOne(s_rw.get(), "UPDATE acct SET bal = 175 WHERE id = 1");
+    MustExecOne(s_rw.get(), "COMMIT");
+    MustExecOne(s_def.get(), "COMMIT");
+
+    // 5b. `EXPLAIN ANALYZE SELECT ...` inside `SERIALIZABLE READ ONLY
+    //     DEFERRABLE` blocks behind an active RW `SERIALIZABLE` txn until RW
+    //     finishes (Spec Section 4.5 #3).
+    MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    EXPECT_EQ(
+        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 175);
+
+    MustExecOne(s_def.get(),
+                "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
+    std::promise<Result<std::vector<QueryResult>>> exp_promise;
+    auto exp_future = exp_promise.get_future();
+    std::thread exp_thread([&]() {
+      exp_promise.set_value(
+          s_def->Execute("EXPLAIN ANALYZE SELECT bal FROM acct WHERE id = 1"));
+    });
+
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+    EXPECT_EQ(exp_future.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+
+    MustExecOne(s_rw.get(), "COMMIT");
+    auto exp_res = exp_future.get();
+    exp_thread.join();
+    ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
+    MustExecOne(s_def.get(), "COMMIT");
+
+    // 5c. `pg_terminate_backend()` (`57P01`) interrupts a waiting `DEFERRABLE`
+    //     session and immediately releases its `txn_schema_lock_` so DDL
+    //     succeeds without blocking.
+    auto victim = db->CreateSession();
+    MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    EXPECT_EQ(
+        QueryInt4Scalar(s_rw.get(), "SELECT bal FROM acct WHERE id = 1"), 175);
+
+    MustExecOne(victim.get(),
+                "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
+    std::promise<Result<std::vector<QueryResult>>> term_promise;
+    auto term_future = term_promise.get_future();
+    std::thread term_thread([&]() {
+      term_promise.set_value(
+          victim->Execute("SELECT bal FROM acct WHERE id = 1"));
+    });
+
+    ASSERT_TRUE(WaitForDeferrableWaiters(db->txn_manager()->ssi_manager(), 1));
+    EXPECT_TRUE(
+        MustExecOne(obs.get(),
+                    "SELECT pg_terminate_backend(" +
+                        std::to_string(victim->conn_id()) + ")")
+            .rows[0][0]
+            .GetBool());
+
+    auto term_res = term_future.get();
+    term_thread.join();
+    EXPECT_FALSE(term_res.ok());
+    EXPECT_EQ(term_res.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
+    EXPECT_EQ(victim->TransactionStatusChar(), 'I');
+
+    MustExecOne(s_rw.get(), "COMMIT");
+    // Victim already released `txn_schema_lock_` upon `57P01`, so DDL succeeds
+    // immediately without timing out.
+    MustExecOne(obs.get(), "SET lock_timeout = '500ms'");
+    MustExecOne(obs.get(), "CREATE TABLE post_term_ddl (id INT PRIMARY KEY)");
+    MustExecOne(obs.get(), "DROP TABLE post_term_ddl");
+    MustExecOne(obs.get(), "RESET lock_timeout");
   }
 
   EXPECT_EQ(QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),

@@ -1025,6 +1025,18 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
     mgr.Abort(ser_nd.get());
   }
 
+  auto wait_for_deferrable_waiters = [&](size_t min_waiters) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (mgr.ssi_manager()->DeferrableWaiterCount() >= min_waiters) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+
   // 1. DEFERRABLE reader waits behind active RW SERIALIZABLE txn until it
   //    commits. Because `rw` has no outgoing rw-conflict, `def`'s initial
   //    snapshot S=1 is already safe; `def` becomes exempt and ignores 40001.
@@ -1044,8 +1056,9 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
       acquired.store(true, std::memory_order_release);
     });
 
-    // Brief yield to confirm waiter is sleeping while `rw` stays ACTIVE.
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    // Exact happens-before synchronization: once `DeferrableWaiterCount() >= 1`,
+    // `waiter` has pinned `S = 1`, built `wait_set = {rw}`, and slept on `cv`.
+    ASSERT_TRUE(wait_for_deferrable_waiters(1));
     EXPECT_FALSE(acquired.load(std::memory_order_acquire));
 
     rw->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE);
@@ -1094,7 +1107,7 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
       acquired.store(true, std::memory_order_release);
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_TRUE(wait_for_deferrable_waiters(1));
     EXPECT_FALSE(acquired.load(std::memory_order_acquire));
 
     // t_rw commits at ts=4 with min_committed_out_ts = 3 <= S (3), forcing
@@ -1126,7 +1139,7 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
       acquire_st = mgr.AcquireSafeSnapshot(def.get(), &def_activity);
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_TRUE(wait_for_deferrable_waiters(1));
     def_activity.RequestCancel();
     waiter.join();
     def_activity.EndStatementExecution();

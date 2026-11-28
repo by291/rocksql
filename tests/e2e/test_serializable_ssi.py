@@ -273,6 +273,9 @@ def test_deferrable_safe_snapshot_blocking_and_wire_cancel(
         worker = threading.Thread(target=run_deferrable_select, daemon=True)
         worker.start()
         _wait_for_session_state(obs, reader.info.backend_pid, "active")
+        # Allow the server worker thread to advance from `ScopedStatementActivity`
+        # into `SsiManager::AcquireSafeSnapshot` before committing `rw`.
+        time.sleep(0.05)
 
         t_unblock = time.monotonic()
         rw.execute("COMMIT")
@@ -307,6 +310,7 @@ def test_deferrable_safe_snapshot_blocking_and_wire_cancel(
         cancel_worker = threading.Thread(target=run_blocked_deferrable, daemon=True)
         cancel_worker.start()
         _wait_for_session_state(obs, reader.info.backend_pid, "active")
+        time.sleep(0.05)
 
         reader.cancel()
         cancel_worker.join(timeout=5.0)
