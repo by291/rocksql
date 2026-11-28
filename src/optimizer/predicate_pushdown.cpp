@@ -1,0 +1,584 @@
+// =============================================================================
+// optimizer/predicate_pushdown.cpp — Conjunct Utilities & Predicate Pushdown
+// =============================================================================
+//
+// Implements Pass 3 (`PushDownPredicatesInPlan`) along with the shared
+// `BoolOp::AND` conjunct utilities (`FlattenAndConjuncts`,
+// `CollectAndConjunctViews`, `CombineAndConjuncts`) and correlation-safe
+// column substitution (`optimizer_detail::SubstituteColumnRefs`).
+//
+// Outer-Join & Semi/Anti Pushdown Safety Invariants:
+//   - `INNER` / `CROSS`: both `WHERE` conjuncts and `ON` conjuncts commute
+//     freely. Left-only -> push to left child; right-only -> shift `col_idx`
+//     by `-= left_cols` and push to right child; cross-side -> attach to
+//     `LogicalJoin::condition`, upgrading `CROSS` -> `INNER`.
+//   - `LEFT`:
+//       * `WHERE` left-only -> push to left child.
+//       * `WHERE` right-only (e.g. `WHERE right.id IS NULL`) or cross-side ->
+//         MUST STAY ABOVE the `LEFT JOIN`, because pushing into `right` filters
+//         before NULL-padding and alters unmatched left rows.
+//       * `ON` right-only -> safe to push into `right` (nullable side).
+//       * `ON` left-only / cross-side -> MUST STAY in `ON`.
+//   - `RIGHT`: symmetric mirror of `LEFT` (`WHERE` right-only -> push to right;
+//     `WHERE` left-only / cross-side -> stay above; `ON` left-only -> push to
+//     left; `ON` right-only / cross-side -> stay in `ON`).
+//   - `SEMI` / `ANTI`: output schema exposes left columns ONLY; `WHERE`
+//     left-only -> push to `left` (never `right`), while `ON` right-only ->
+//     push into `right` (shrinking the hash build input before matching).
+//   - `FULL`: ALL `WHERE` conjuncts stay above; ALL `ON` conjuncts stay in `ON`.
+//   - `SUBQUERY` (derived tables / CTEs): outer predicates push through only
+//     when no blocking operator (`LIMIT`, `DISTINCT`, `AGGREGATE`, `UNION`) lies
+//     in the top SPJ pipeline inside the subquery.
+// =============================================================================
+
+#include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_internal.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <set>
+#include <utility>
+#include <vector>
+
+#include "binder/bound_expr_visitor.hpp"
+
+namespace rocksql {
+
+// =============================================================================
+// Shared Conjunct Splitting & Combining Utilities
+// =============================================================================
+
+void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
+                         std::vector<std::unique_ptr<BoundExpr>>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL) {
+    auto& b = static_cast<BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::AND) {
+      for (auto& arg : b.args) {
+        FlattenAndConjuncts(std::move(arg), out);
+      }
+      return;
+    }
+  }
+  out->push_back(std::move(expr));
+}
+
+void CollectAndConjunctViews(const BoundExpr* expr,
+                             std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::AND) {
+      for (const auto& arg : b.args) {
+        CollectAndConjunctViews(arg.get(), out);
+      }
+      return;
+    }
+  }
+  out->push_back(expr);
+}
+
+std::unique_ptr<BoundExpr> CombineAndConjuncts(
+    std::vector<std::unique_ptr<BoundExpr>> conjuncts) {
+  if (conjuncts.empty()) {
+    return nullptr;
+  }
+  if (conjuncts.size() == 1) {
+    return std::move(conjuncts[0]);
+  }
+  return std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(conjuncts));
+}
+
+// =============================================================================
+// Correlation-Safe Column Substitution Through Projections
+// =============================================================================
+
+namespace {
+
+void ShiftOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth,
+                              uint32_t depth_delta) {
+  if (sel == nullptr) {
+    return;
+  }
+
+  VisitBoundSelectExprsMut(
+      *sel, [min_depth, depth_delta](std::unique_ptr<BoundExpr>& expr) {
+        if (expr == nullptr) {
+          return;
+        }
+        VisitBoundExprMut(*expr, [min_depth, depth_delta](BoundExpr& node) {
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth >= min_depth) {
+              oref.outer_depth += depth_delta;
+            }
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            auto& sub = static_cast<BoundSubqueryExpr&>(node);
+            if (sub.subquery != nullptr) {
+              ShiftOuterDepthsInSelect(sub.subquery.get(), min_depth + 1,
+                                       depth_delta);
+            }
+          }
+        });
+      });
+}
+
+std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
+                                                 uint32_t target_depth) {
+  std::unique_ptr<BoundExpr> copy = expr.Clone();
+  TransformBoundExpr(copy, [target_depth](std::unique_ptr<BoundExpr>& slot) {
+    if (slot->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
+      slot = std::make_unique<BoundOuterColRefExpr>(
+          target_depth, ref.col_idx, ref.return_type, ref.col_name);
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
+      static_cast<BoundOuterColRefExpr&>(*slot).outer_depth += target_depth;
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    if (slot->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
+      if (sub.subquery != nullptr) {
+        ShiftOuterDepthsInSelect(sub.subquery.get(), /*min_depth=*/1,
+                                 target_depth);
+      }
+      RefreshSubqueryOuterRefs(&sub);
+      sub.ReassignSubqueryId();
+    }
+
+    return VisitControl::CONTINUE;
+  });
+  return copy;
+}
+
+std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
+    std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& mapping);
+
+void SubstituteSelectOuterRefs(
+    BoundSelect* sel, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
+  if (sel == nullptr) {
+    return;
+  }
+
+  VisitBoundSelectExprsMut(
+      *sel, [target_depth, &mapping](std::unique_ptr<BoundExpr>& expr) {
+        expr = SubstituteSubqueryOuterRefs(std::move(expr), target_depth,
+                                           mapping);
+      });
+}
+
+std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
+    std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
+  TransformBoundExpr(
+      expr, [target_depth, &mapping](std::unique_ptr<BoundExpr>& slot) {
+        if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
+          const auto& oref = static_cast<const BoundOuterColRefExpr&>(*slot);
+          if (oref.outer_depth == target_depth &&
+              oref.outer_col_idx < mapping.size() &&
+              mapping[oref.outer_col_idx] != nullptr) {
+            slot = LiftExprForOuterDepth(*mapping[oref.outer_col_idx],
+                                         target_depth);
+          }
+          // Never descend into the freshly lifted substitution subtree.
+          return VisitControl::SKIP_CHILDREN;
+        }
+
+        if (slot->kind == BoundExprKind::SUBQUERY) {
+          auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
+          if (sub.is_correlated && sub.subquery != nullptr) {
+            SubstituteSelectOuterRefs(sub.subquery.get(), target_depth + 1,
+                                      mapping);
+            RefreshSubqueryOuterRefs(&sub);
+            sub.ReassignSubqueryId();
+          }
+        }
+
+        return VisitControl::CONTINUE;
+      });
+  return expr;
+}
+
+}  // namespace
+
+namespace optimizer_detail {
+
+std::unique_ptr<BoundExpr> SubstituteColumnRefs(
+    std::unique_ptr<BoundExpr> expr,
+    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
+  TransformBoundExpr(expr, [&mapping](std::unique_ptr<BoundExpr>& slot) {
+    if (slot->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
+      if (ref.col_idx < mapping.size() && mapping[ref.col_idx] != nullptr) {
+        slot = mapping[ref.col_idx]->Clone();
+      }
+      // Never descend into the replacement subtree (prevents double remapping).
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    if (slot->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        SubstituteSelectOuterRefs(sub.subquery.get(), /*target_depth=*/1,
+                                  mapping);
+        RefreshSubqueryOuterRefs(&sub);
+        sub.ReassignSubqueryId();
+      }
+    }
+
+    return VisitControl::CONTINUE;
+  });
+  return expr;
+}
+
+}  // namespace optimizer_detail
+
+// =============================================================================
+// Pass 3: Predicate Pushdown Across Projections, Subqueries & Joins
+// =============================================================================
+
+namespace {
+
+std::pair<bool, bool> ClassifySides(const BoundExpr* expr, size_t left_cols) {
+  std::set<uint32_t> refs;
+  CollectReferencedColumns(expr, &refs);
+  bool uses_left = false;
+  bool uses_right = false;
+  for (uint32_t c : refs) {
+    if (c < left_cols) {
+      uses_left = true;
+    } else {
+      uses_right = true;
+    }
+  }
+  return {uses_left, uses_right};
+}
+
+bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return true;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::UNION:
+      return true;
+
+    case LogicalPlanKind::SUBQUERY:
+      // Stop inspecting at nested subquery boundaries; each LogicalSubquery
+      // decides independently when `PushDownRecursive` reaches it.
+      return false;
+
+    default:
+      for (const auto& child : node->children) {
+        if (HasSubqueryPushdownBarrier(child.get())) {
+          return true;
+        }
+      }
+      return false;
+  }
+}
+
+std::unique_ptr<LogicalPlanNode> WrapWithFilterIfNonEmpty(
+    std::unique_ptr<LogicalPlanNode> node,
+    std::vector<std::unique_ptr<BoundExpr>> preds) {
+  if (preds.empty() || node == nullptr) {
+    return node;
+  }
+  return std::make_unique<LogicalFilter>(CombineAndConjuncts(std::move(preds)),
+                                         std::move(node));
+}
+
+std::unique_ptr<LogicalPlanNode> PushDownRecursive(
+    std::unique_ptr<LogicalPlanNode> node,
+    std::vector<std::unique_ptr<BoundExpr>> incoming_preds);
+
+std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
+    std::unique_ptr<LogicalJoin> join,
+    std::vector<std::unique_ptr<BoundExpr>> incoming_preds) {
+  if (join->children.size() < 2 || join->children[0] == nullptr ||
+      join->children[1] == nullptr) {
+    return WrapWithFilterIfNonEmpty(std::move(join), std::move(incoming_preds));
+  }
+
+  const size_t left_cols = join->children[0]->schema.size();
+  const bool had_on_cond = (join->condition != nullptr);
+
+  std::vector<std::unique_ptr<BoundExpr>> on_preds;
+  FlattenAndConjuncts(std::move(join->condition), &on_preds);
+
+  std::vector<std::unique_ptr<BoundExpr>> left_push;
+  std::vector<std::unique_ptr<BoundExpr>> right_push;
+  std::vector<std::unique_ptr<BoundExpr>> new_on_preds;
+  std::vector<std::unique_ptr<BoundExpr>> stay_above;
+
+  if (join->join_type == JoinType::INNER ||
+      join->join_type == JoinType::CROSS) {
+    // Combine WHERE and ON conjuncts freely for INNER/CROSS joins.
+    std::vector<std::unique_ptr<BoundExpr>> all_preds;
+    all_preds.reserve(incoming_preds.size() + on_preds.size());
+    for (auto& p : incoming_preds) all_preds.push_back(std::move(p));
+    for (auto& p : on_preds) all_preds.push_back(std::move(p));
+
+    for (auto& p : all_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (uses_left && !uses_right) {
+        left_push.push_back(std::move(p));
+      } else if (!uses_left && uses_right) {
+        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
+        right_push.push_back(std::move(p));
+      } else if (uses_left && uses_right) {
+        new_on_preds.push_back(std::move(p));
+      } else {
+        stay_above.push_back(std::move(p));
+      }
+    }
+
+    if (!new_on_preds.empty()) {
+      join->join_type = JoinType::INNER;
+    }
+  } else if (join->join_type == JoinType::LEFT) {
+    // WHERE predicates: ONLY left-only may push down; right-only or cross-side
+    // MUST stay above the LEFT join.
+    for (auto& p : incoming_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (uses_left && !uses_right) {
+        left_push.push_back(std::move(p));
+      } else {
+        stay_above.push_back(std::move(p));
+      }
+    }
+    // ON predicates: right-only (nullable side) may push into right;
+    // left-only, cross-side, or constant stay in ON.
+    for (auto& p : on_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (!uses_left && uses_right) {
+        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
+        right_push.push_back(std::move(p));
+      } else {
+        new_on_preds.push_back(std::move(p));
+      }
+    }
+  } else if (join->join_type == JoinType::RIGHT) {
+    // Symmetric mirror of LEFT: WHERE right-only pushes into right;
+    // WHERE left-only/cross-side/constant stays above.
+    for (auto& p : incoming_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (!uses_left && uses_right) {
+        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
+        right_push.push_back(std::move(p));
+      } else {
+        stay_above.push_back(std::move(p));
+      }
+    }
+    // ON predicates: left-only (nullable side) may push into left;
+    // right-only, cross-side, or constant stay in ON.
+    for (auto& p : on_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (uses_left && !uses_right) {
+        left_push.push_back(std::move(p));
+      } else {
+        new_on_preds.push_back(std::move(p));
+      }
+    }
+  } else if (join->join_type == JoinType::SEMI ||
+             join->join_type == JoinType::ANTI) {
+    // SEMI / ANTI schema contains left columns ONLY:
+    //   - WHERE left-only predicates push safely into `left` (NEVER right).
+    //   - ON right-only predicates push safely into `right` (reducing the hash
+    //     build input before matching); left-only and cross-side ON predicates
+    //     MUST stay in `join->condition`.
+    for (auto& p : incoming_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (uses_left && !uses_right) {
+        left_push.push_back(std::move(p));
+      } else {
+        stay_above.push_back(std::move(p));
+      }
+    }
+    for (auto& p : on_preds) {
+      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      if (!uses_left && uses_right) {
+        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
+        right_push.push_back(std::move(p));
+      } else {
+        new_on_preds.push_back(std::move(p));
+      }
+    }
+  } else {
+    // JoinType::FULL: neither WHERE nor ON predicates may drop rows before the
+    // outer join runs.
+    for (auto& p : incoming_preds) {
+      stay_above.push_back(std::move(p));
+    }
+    for (auto& p : on_preds) {
+      new_on_preds.push_back(std::move(p));
+    }
+  }
+
+  join->children[0] =
+      PushDownRecursive(std::move(join->children[0]), std::move(left_push));
+  join->children[1] =
+      PushDownRecursive(std::move(join->children[1]), std::move(right_push));
+  join->schema = LogicalJoin::JoinOutputSchema(
+      join->join_type, join->children[0]->schema, join->children[1]->schema);
+
+  join->condition = CombineAndConjuncts(std::move(new_on_preds));
+  if (join->condition == nullptr && had_on_cond &&
+      join->join_type != JoinType::CROSS) {
+    // Preserve non-null ON condition on outer joins when all ON predicates
+    // pushed into the nullable side (`LEFT JOIN ... ON TRUE`).
+    join->condition =
+        std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
+  }
+
+  return WrapWithFilterIfNonEmpty(std::move(join), std::move(stay_above));
+}
+
+std::unique_ptr<LogicalPlanNode> PushDownRecursive(
+    std::unique_ptr<LogicalPlanNode> node,
+    std::vector<std::unique_ptr<BoundExpr>> incoming_preds) {
+  if (node == nullptr) {
+    return nullptr;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::FILTER: {
+      auto filter = std::unique_ptr<LogicalFilter>(
+          static_cast<LogicalFilter*>(node.release()));
+      if (filter->children.empty() || filter->children[0] == nullptr) {
+        return filter;
+      }
+
+      // Preserve `Filter(TRUE, Values)` for table-less `SELECT ... WHERE TRUE`
+      // tests when there are no additional incoming predicates.
+      if (filter->children[0]->kind == LogicalPlanKind::VALUES &&
+          incoming_preds.empty() && filter->predicate != nullptr &&
+          filter->predicate->kind == BoundExprKind::CONSTANT) {
+        return filter;
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> merged;
+      FlattenAndConjuncts(std::move(filter->predicate), &merged);
+      for (auto& p : incoming_preds) {
+        merged.push_back(std::move(p));
+      }
+      return PushDownRecursive(std::move(filter->children[0]),
+                               std::move(merged));
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      auto& proj = static_cast<LogicalProjection&>(*node);
+      if (!proj.children.empty() && proj.children[0] != nullptr) {
+        std::vector<std::unique_ptr<BoundExpr>> pushed;
+        pushed.reserve(incoming_preds.size());
+        for (auto& p : incoming_preds) {
+          auto sub = FoldConstantExpr(optimizer_detail::SubstituteColumnRefs(
+              std::move(p), proj.expressions));
+          pushed.push_back(std::move(sub));
+        }
+        proj.children[0] =
+            PushDownRecursive(std::move(proj.children[0]), std::move(pushed));
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      auto sub = std::unique_ptr<LogicalSubquery>(
+          static_cast<LogicalSubquery*>(node.release()));
+      if (sub->children.empty() || sub->children[0] == nullptr) {
+        return WrapWithFilterIfNonEmpty(std::move(sub),
+                                         std::move(incoming_preds));
+      }
+
+      // Push outer predicates into the subquery ONLY when no blocking operator
+      // (`LIMIT`, `DISTINCT`, `AGGREGATE`, `UNION`) lies inside its top SPJ
+      // pipeline.
+      if (incoming_preds.empty() ||
+          HasSubqueryPushdownBarrier(sub->children[0].get())) {
+        sub->children[0] =
+            PushDownRecursive(std::move(sub->children[0]), {});
+        return WrapWithFilterIfNonEmpty(std::move(sub),
+                                         std::move(incoming_preds));
+      }
+
+      sub->children[0] = PushDownRecursive(std::move(sub->children[0]),
+                                           std::move(incoming_preds));
+      return sub;
+    }
+
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::DISTINCT: {
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        node->children[0] = PushDownRecursive(std::move(node->children[0]),
+                                              std::move(incoming_preds));
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::LIMIT: {
+      // Aggregate and Limit act as predicate pushdown barriers.
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        node->children[0] = PushDownRecursive(std::move(node->children[0]), {});
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node),
+                                       std::move(incoming_preds));
+    }
+
+    case LogicalPlanKind::JOIN: {
+      auto join = std::unique_ptr<LogicalJoin>(
+          static_cast<LogicalJoin*>(node.release()));
+      return PushDownIntoJoin(std::move(join), std::move(incoming_preds));
+    }
+
+    case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::VALUES:
+      return WrapWithFilterIfNonEmpty(std::move(node),
+                                       std::move(incoming_preds));
+
+    case LogicalPlanKind::UNION: {
+      for (auto& ch : node->children) {
+        if (ch != nullptr) {
+          ch = PushDownRecursive(std::move(ch), {});
+        }
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node),
+                                       std::move(incoming_preds));
+    }
+
+    case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::DELETE:
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        node->children[0] = PushDownRecursive(std::move(node->children[0]), {});
+      }
+      return node;
+  }
+
+  return node;
+}
+
+}  // namespace
+
+std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan) {
+  return PushDownRecursive(std::move(plan), {});
+}
+
+}  // namespace rocksql

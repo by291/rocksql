@@ -27,7 +27,11 @@ add_library(rocksql_core STATIC
   src/binder/bound_expr_utils.cpp
   src/planner/planner.cpp
   src/planner/explain.cpp
-  src/optimizer/rbo.cpp
+  src/optimizer/optimizer.cpp
+  src/optimizer/constant_folding.cpp
+  src/optimizer/predicate_pushdown.cpp
+  src/optimizer/index_selection.cpp
+  src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
   src/optimizer/join_order.cpp
   src/optimizer/subquery_decorrelate.cpp
