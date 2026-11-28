@@ -1236,8 +1236,9 @@ TEST(LockManagerTest,
       upg_st = cat->TryUpgradeSchemaLockToExclusive(
           s1, &a1, 10'000,
           [&]() {
+            const bool has_waiter = lm->HasWaiterForHolder(kT1);
             checks.fetch_add(1, std::memory_order_release);
-            return lm->HasWaiterForHolder(kT1);
+            return has_waiter;
           },
           &excl1);
       upg_elapsed = std::chrono::steady_clock::now() - t0;
@@ -1273,6 +1274,27 @@ TEST(LockManagerTest,
 
     a1.EndStatementExecution();
     a2.EndStatementExecution();
+  }
+
+  // Out-of-order destruction & rebinding safety: destroying an attached
+  // `LockManager` BEFORE `Catalog`, rebinding via `SetLockManager(&lm2)`, and
+  // clearing via `SetLockManager(nullptr)` (or leaving `lm2` destroyed first)
+  // must never dereference a dangling `LockManager*`.
+  {
+    auto cat = Catalog::Load(eng.get(), false).value();
+    auto lm1 = std::make_unique<LockManager>();
+    cat->SetLockManager(lm1.get());
+    EXPECT_EQ(cat->lock_manager(), lm1.get());
+    lm1.reset();  // Destroy `lm1` while `cat` still points to it.
+
+    auto lm2 = std::make_unique<LockManager>();
+    cat->SetLockManager(lm2.get());
+    EXPECT_EQ(cat->lock_manager(), lm2.get());
+    cat->SetLockManager(nullptr);
+    EXPECT_EQ(cat->lock_manager(), nullptr);
+
+    cat->SetLockManager(lm2.get());
+    lm2.reset();  // Destroy `lm2` before `cat` tears down.
   }
 
   std::filesystem::remove_all(tmp);

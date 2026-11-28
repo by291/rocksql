@@ -662,8 +662,10 @@ TEST(SharedGateInterruptibleTest,
       upg_st = cat->TryUpgradeSchemaLockToExclusive(
           s1, &a1, 10'000,
           [&]() {
+            const bool deadlocked =
+                deadlock_flag.load(std::memory_order_acquire);
             checks.fetch_add(1, std::memory_order_release);
-            return deadlock_flag.load(std::memory_order_acquire);
+            return deadlocked;
           },
           &excl1);
       EXPECT_LT(std::chrono::steady_clock::now() - t0,
@@ -674,16 +676,9 @@ TEST(SharedGateInterruptibleTest,
       std::this_thread::yield();
     }
 
-    // Trigger external deadlock condition and wake via `NotifyWaiters()` on
-    // a standalone `SharedGate` and via `Catalog::SetLockManager` on `cat`.
-    deadlock_flag.store(true, std::memory_order_release);
-    // Use `LockManager` callback wiring on `Catalog` to confirm `NotifyWaiters`
-    // fires inside `Catalog` without exposing `schema_lock_`.
-    {
-      // Verify `TryUpgradeSchemaLockToExclusive` error preserved `s1` once we
-      // wake `a1` or re-test via `SharedGate::NotifyWaiters()` directly below.
-      a1.RequestCancel();
-    }
+    // Keep `deadlock_flag` false so `RequestCancel()` deterministically wins
+    // with `57014` and preserves `s1` while leaving `excl1` unowned.
+    a1.RequestCancel();
     upgrader.join();
     EXPECT_EQ(upg_st.sql_state(), SqlState::QUERY_CANCELED);
     EXPECT_TRUE(s1.owns_lock());
@@ -714,8 +709,10 @@ TEST(SharedGateInterruptibleTest,
       const auto t0 = std::chrono::steady_clock::now();
       gate_st = gate.UpgradeSharedToExclusiveInterruptible(
           nullptr, 10'000, [&]() {
+            const bool deadlocked =
+                cross_deadlocked.load(std::memory_order_acquire);
             gate_checks.fetch_add(1, std::memory_order_release);
-            return cross_deadlocked.load(std::memory_order_acquire);
+            return deadlocked;
           });
       gate_elapsed = std::chrono::steady_clock::now() - t0;
     });
