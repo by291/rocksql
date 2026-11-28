@@ -18,6 +18,7 @@ find_package(GTest CONFIG REQUIRED)
 
 add_library(rocksql_core STATIC
   src/common/logging.cpp
+  src/common/session_activity.cpp
   src/common/text_utils.cpp
   src/common/value.cpp
   src/storage/rocks_engine.cpp
@@ -116,7 +117,7 @@ if(BUILD_TESTING)
   # ===========================================================================
   # Three-Tier Testing Architecture
   # ===========================================================================
-  # Tier 1a (unit):        `rocksql_unit_tests` (25 sources) — sandbox-safe C++
+  # Tier 1a (unit):        `rocksql_unit_tests` (26 sources) — sandbox-safe C++
   #                        subsystem tests (no TCP socket binding).
   # Tier 1b (integration): `rocksql_integration_tests` (10 sources) — sandbox-safe
   #                        embedded Database/Session end-to-end tests.
@@ -136,6 +137,7 @@ if(BUILD_TESTING)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_unit_tests
     tests/unit/common_test.cpp
+    tests/unit/session_activity_test.cpp
     tests/unit/logging_cli_test.cpp
     tests/unit/m3_types_codec_test.cpp
     tests/unit/m3_expressions_test.cpp

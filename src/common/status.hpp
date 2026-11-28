@@ -46,18 +46,22 @@ enum class SqlState {
   INVALID_DATETIME_FORMAT,      // 22007: invalid_datetime_format
   DIVISION_BY_ZERO,             // 22012: division_by_zero
   INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
+  INVALID_PARAMETER_VALUE,      // 22023: invalid_parameter_value
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
-  ACTIVE_SQL_TRANSACTION,           // 25001: active_sql_transaction
-  READ_ONLY_SQL_TRANSACTION,        // 25006: read_only_sql_transaction
-  NO_ACTIVE_SQL_TRANSACTION,        // 25P01: no_active_sql_transaction
-  IN_FAILED_SQL_TRANSACTION,        // 25P02: in_failed_sql_transaction
-  INVALID_SQL_STATEMENT_NAME,       // 26000: invalid_sql_statement_name
-  INVALID_CURSOR_NAME,              // 34000: invalid_cursor_name
-  INVALID_SAVEPOINT_SPECIFICATION,  // 3B001: invalid_savepoint_specification
-  SERIALIZATION_FAILURE,        // 40001: serialization_failure (MVCC write-write conflict)
-  PROTOCOL_VIOLATION,           // 08P01: protocol_violation
-  FEATURE_NOT_SUPPORTED,        // 0A000: feature_not_supported
-  INTERNAL_ERROR                // XX000: internal_error
+  ACTIVE_SQL_TRANSACTION,               // 25001: active_sql_transaction
+  READ_ONLY_SQL_TRANSACTION,            // 25006: read_only_sql_transaction
+  NO_ACTIVE_SQL_TRANSACTION,            // 25P01: no_active_sql_transaction
+  IN_FAILED_SQL_TRANSACTION,            // 25P02: in_failed_sql_transaction
+  IDLE_IN_TRANSACTION_SESSION_TIMEOUT,  // 25P03: idle_in_transaction_session_timeout
+  INVALID_SQL_STATEMENT_NAME,           // 26000: invalid_sql_statement_name
+  INVALID_CURSOR_NAME,                  // 34000: invalid_cursor_name
+  INVALID_SAVEPOINT_SPECIFICATION,      // 3B001: invalid_savepoint_specification
+  SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
+  QUERY_CANCELED,                       // 57014: query_canceled
+  ADMIN_SHUTDOWN,                       // 57P01: admin_shutdown
+  PROTOCOL_VIOLATION,                   // 08P01: protocol_violation
+  FEATURE_NOT_SUPPORTED,                // 0A000: feature_not_supported
+  INTERNAL_ERROR                        // XX000: internal_error
 };
 
 // Maps a strongly-typed SqlState enum to its exact 5-character PostgreSQL code.
@@ -103,6 +107,8 @@ enum class SqlState {
       return "22012";
     case SqlState::INVALID_REGULAR_EXPRESSION:
       return "2201B";
+    case SqlState::INVALID_PARAMETER_VALUE:
+      return "22023";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
     case SqlState::ACTIVE_SQL_TRANSACTION:
@@ -113,6 +119,8 @@ enum class SqlState {
       return "25P01";
     case SqlState::IN_FAILED_SQL_TRANSACTION:
       return "25P02";
+    case SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT:
+      return "25P03";
     case SqlState::INVALID_SQL_STATEMENT_NAME:
       return "26000";
     case SqlState::INVALID_CURSOR_NAME:
@@ -121,6 +129,10 @@ enum class SqlState {
       return "3B001";
     case SqlState::SERIALIZATION_FAILURE:
       return "40001";
+    case SqlState::QUERY_CANCELED:
+      return "57014";
+    case SqlState::ADMIN_SHUTDOWN:
+      return "57P01";
     case SqlState::PROTOCOL_VIOLATION:
       return "08P01";
     case SqlState::FEATURE_NOT_SUPPORTED:

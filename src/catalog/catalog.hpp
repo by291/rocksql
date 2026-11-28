@@ -67,6 +67,8 @@
 namespace rocksql {
 
 class RocksEngine;
+class SessionActivity;
+class SessionRegistry;
 class TxnManager;
 
 class Catalog {
@@ -105,6 +107,26 @@ class Catalog {
 
   [[nodiscard]] std::unique_lock<SharedGate> AcquireSchemaExclusiveLock() {
     return std::unique_lock<SharedGate>(schema_lock_);
+  }
+
+  // Interruptible schema lock accessors wired to a `Session`'s active
+  // `SessionActivity`. Unblocks immediately on `CancelRequest`,
+  // `pg_cancel_backend`, `pg_terminate_backend`, server shutdown, or
+  // `statement_timeout`.
+  [[nodiscard]] Result<std::shared_lock<SharedGate>>
+  TryAcquireSchemaSharedLock(SessionActivity* activity) const;
+
+  [[nodiscard]] Result<std::unique_lock<SharedGate>>
+  TryAcquireSchemaExclusiveLock(SessionActivity* activity);
+
+  // Attaches `Database::session_registry_` for live `pg_catalog.pg_stat_activity`
+  // inspection. Standalone catalog instances keep this `nullptr`.
+  void SetSessionRegistry(SessionRegistry* registry) noexcept {
+    session_registry_ = registry;
+  }
+
+  [[nodiscard]] SessionRegistry* session_registry() const noexcept {
+    return session_registry_;
   }
 
   // Validates `req`, assigns a fresh `table_id`, forces `NOT NULL` on explicit
@@ -230,6 +252,7 @@ class Catalog {
 
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
+  SessionRegistry* session_registry_ = nullptr;
 
   // Transaction-level schema lock held externally by `Session` / callers.
   mutable SharedGate schema_lock_;

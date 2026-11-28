@@ -24,6 +24,7 @@
 #include <rocksdb/slice.h>
 #include <rocksdb/write_batch.h>
 
+#include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -240,6 +241,22 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
 
 Catalog::Catalog(RocksEngine* engine, bool sync_wal) noexcept
     : engine_(engine), sync_wal_(sync_wal) {}
+
+Result<std::shared_lock<SharedGate>> Catalog::TryAcquireSchemaSharedLock(
+    SessionActivity* activity) const {
+  if (Status st = schema_lock_.LockSharedInterruptible(activity); !st.ok()) {
+    return st;
+  }
+  return std::shared_lock<SharedGate>(schema_lock_, std::adopt_lock);
+}
+
+Result<std::unique_lock<SharedGate>> Catalog::TryAcquireSchemaExclusiveLock(
+    SessionActivity* activity) {
+  if (Status st = schema_lock_.LockExclusiveInterruptible(activity); !st.ok()) {
+    return st;
+  }
+  return std::unique_lock<SharedGate>(schema_lock_, std::adopt_lock);
+}
 
 Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
                                                bool sync_wal) {
