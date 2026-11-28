@@ -26,6 +26,9 @@
 #include "common/session_activity.hpp"
 #include "common/shared_gate.hpp"
 #include "common/status.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/pipeline.hpp"
+#include "planner/physical_plan.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace {
@@ -431,6 +434,134 @@ TEST(SharedGateInterruptibleTest, CatalogTryAcquireSchemaLocksAndRegistry) {
   s2.EndStatementExecution();
 
   std::filesystem::remove_all(tmp);
+}
+
+// -----------------------------------------------------------------------------
+// Pipeline & Nested-Loop Join Cooperative Cancellation Tests
+// -----------------------------------------------------------------------------
+
+namespace {
+
+std::unique_ptr<PhysicalTableFuncNode> MakeGenerateSeriesNode(int64_t stop) {
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt8(1)));
+  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt8(stop)));
+  std::vector<ColumnSchema> schema{
+      ColumnSchema{"v", LogicalType{TypeId::INT8}}};
+  return std::make_unique<PhysicalTableFuncNode>(
+      "generate_series", std::move(args), std::move(schema));
+}
+
+}  // namespace
+
+TEST(PipelineCancellationTest,
+     NestedLoopProbeOpAndSinkAbortPromptlyOnTimeoutAndCancel) {
+  // Helper building a 5000 x 5000 (25M pairs) nested-loop join with a constant
+  // FALSE predicate so `NestedLoopProbeOp` / `NestedLoopProbeSink` spins through
+  // candidate rounds without emitting early rows.
+  auto make_nlj_plan = [](JoinType jt) {
+    return std::make_unique<PhysicalNestedLoopJoinNode>(
+        jt, std::make_unique<BoundConstantExpr>(Value::MakeBool(false)),
+        MakeGenerateSeriesNode(5000), MakeGenerateSeriesNode(5000));
+  };
+
+  // 1. INNER join (`NestedLoopProbeOp::Execute`) times out at 25ms -> 57014.
+  {
+    SessionActivity activity(301);
+    ExecContext ctx;
+    ctx.activity = &activity;
+
+    auto plan = make_nlj_plan(JoinType::INNER);
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, /*txn=*/nullptr, /*catalog=*/nullptr,
+        /*collect_telemetry=*/false, &ctx);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+
+    activity.BeginStatementExecution(25);
+    const auto t0 = std::chrono::steady_clock::now();
+    Status st = exec_res.value()->Execute();
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    activity.EndStatementExecution();
+
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_NE(st.message().find("statement timeout"), std::string::npos);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  }
+
+  // 2. SEMI join (`NestedLoopProbeOp::ExecuteSemiAnti`) aborts immediately on
+  //    concurrent `RequestCancel()` -> 57014.
+  {
+    SessionActivity activity(302);
+    ExecContext ctx;
+    ctx.activity = &activity;
+
+    auto plan = make_nlj_plan(JoinType::SEMI);
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, /*txn=*/nullptr, /*catalog=*/nullptr,
+        /*collect_telemetry=*/false, &ctx);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+
+    activity.BeginStatementExecution(0);
+    std::thread canceller([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      activity.RequestCancel();
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    Status st = exec_res.value()->Execute();
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    canceller.join();
+    activity.EndStatementExecution();
+
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_NE(st.message().find("user request"), std::string::npos);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  }
+
+  // 3. RIGHT join (`NestedLoopProbeSink::Consume`) times out at 25ms -> 57014.
+  {
+    SessionActivity activity(303);
+    ExecContext ctx;
+    ctx.activity = &activity;
+
+    auto plan = make_nlj_plan(JoinType::RIGHT);
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, /*txn=*/nullptr, /*catalog=*/nullptr,
+        /*collect_telemetry=*/false, &ctx);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+
+    activity.BeginStatementExecution(25);
+    const auto t0 = std::chrono::steady_clock::now();
+    Status st = exec_res.value()->Execute();
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    activity.EndStatementExecution();
+
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  }
+
+  // 4. Standalone `PipelineBuilder::Build` respects pre-cancelled `ExecContext`.
+  {
+    SessionActivity activity(304);
+    ExecContext ctx;
+    ctx.activity = &activity;
+
+    auto plan = MakeGenerateSeriesNode(1'000'000);
+    auto pipe_res = PipelineBuilder::Build(*plan, /*txn=*/nullptr,
+                                           /*catalog=*/nullptr, &ctx);
+    ASSERT_TRUE(pipe_res.ok()) << pipe_res.status().message();
+
+    activity.BeginStatementExecution(0);
+    activity.RequestCancel();
+    Status st = pipe_res.value()->Execute();
+    activity.EndStatementExecution();
+
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+  }
 }
 
 }  // namespace

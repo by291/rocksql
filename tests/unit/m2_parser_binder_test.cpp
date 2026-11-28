@@ -382,14 +382,12 @@ TEST(M2ParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     EXPECT_EQ(bsc->access_mode, AccessMode::READ_ONLY);
   }
 
-  // 5. Unsupported PG transaction / GUC / 2PC variants -> 0A000.
+  // 5. Unsupported PG transaction / 2PC variants -> 0A000.
   const char* unsupported_sqls[] = {
       "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
       "SET TRANSACTION DEFERRABLE",
       "SET LOCAL TRANSACTION READ ONLY",
       "SET TRANSACTION SNAPSHOT '000003A1-1'",
-      "SET search_path TO public",
-      "RESET ALL",
       "PREPARE TRANSACTION 'tx1'",
       "COMMIT PREPARED 'tx1'",
       "ROLLBACK PREPARED 'tx1'",
@@ -399,6 +397,75 @@ TEST(M2ParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     EXPECT_FALSE(res.ok()) << sql;
     EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
         << sql << " -> " << res.status().message();
+  }
+}
+
+TEST(M2ParserBinderTest, ParsesSetShowResetGucStatementsAndRejections) {
+  auto ok_stmts = Parser::Parse(
+      "SET statement_timeout = 100;"
+      "SET statement_timeout = -1;"
+      "SET LOCAL statement_timeout = '2s';"
+      "SET SESSION idle_in_transaction_session_timeout = '500ms';"
+      "SET statement_timeout TO DEFAULT;"
+      "SET LOCAL statement_timeout TO DEFAULT;"
+      "RESET statement_timeout;"
+      "RESET ALL;"
+      "SET application_name = 'app';"
+      "SET application_name = true;"
+      "SET statement_timeout = 1.5;"
+      "SET search_path TO public;"
+      "SHOW statement_timeout;"
+      "SHOW TRANSACTION ISOLATION LEVEL;");
+  ASSERT_TRUE(ok_stmts.ok()) << ok_stmts.status().message();
+  ASSERT_EQ(ok_stmts.value().size(), 14u);
+
+  auto expect_set = [&](size_t idx, std::string_view name, bool is_local,
+                        bool is_default, bool is_reset, bool is_reset_all,
+                        std::string_view value_text) {
+    ASSERT_EQ(ok_stmts.value()[idx]->kind, ast::StmtKind::SET_GUC) << idx;
+    const auto* g = static_cast<const ast::SetGucStmt*>(
+        ok_stmts.value()[idx].get());
+    EXPECT_EQ(g->name, name) << idx;
+    EXPECT_EQ(g->is_local, is_local) << idx;
+    EXPECT_EQ(g->is_default, is_default) << idx;
+    EXPECT_EQ(g->is_reset, is_reset) << idx;
+    EXPECT_EQ(g->is_reset_all, is_reset_all) << idx;
+    EXPECT_EQ(g->value_text, value_text) << idx;
+  };
+
+  expect_set(0, "statement_timeout", false, false, false, false, "100");
+  expect_set(1, "statement_timeout", false, false, false, false, "-1");
+  expect_set(2, "statement_timeout", true, false, false, false, "2s");
+  expect_set(3, "idle_in_transaction_session_timeout", false, false, false,
+             false, "500ms");
+  expect_set(4, "statement_timeout", false, true, false, false, "");
+  expect_set(5, "statement_timeout", true, true, false, false, "");
+  expect_set(6, "statement_timeout", false, false, true, false, "");
+  expect_set(7, "", false, false, true, true, "");
+  expect_set(8, "application_name", false, false, false, false, "app");
+  expect_set(9, "application_name", false, false, false, false, "true");
+  expect_set(10, "statement_timeout", false, false, false, false, "1.5");
+  expect_set(11, "search_path", false, false, false, false, "public");
+
+  ASSERT_EQ(ok_stmts.value()[12]->kind, ast::StmtKind::SHOW_GUC);
+  EXPECT_EQ(static_cast<const ast::ShowGucStmt*>(ok_stmts.value()[12].get())
+                ->name,
+            "statement_timeout");
+
+  ASSERT_EQ(ok_stmts.value()[13]->kind, ast::StmtKind::SHOW_GUC);
+  EXPECT_EQ(static_cast<const ast::ShowGucStmt*>(ok_stmts.value()[13].get())
+                ->name,
+            "transaction_isolation");
+
+  for (const char* unsup_sql : {
+           "SHOW ALL",
+           "SET search_path TO public, pg_catalog",
+           "SET statement_timeout FROM CURRENT",
+       }) {
+    auto res = Parser::Parse(unsup_sql);
+    EXPECT_FALSE(res.ok()) << unsup_sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << unsup_sql << " -> " << res.status().message();
   }
 }
 

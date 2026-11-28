@@ -44,6 +44,10 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->params = caller_ctx->params;
     effective->outer_rows = caller_ctx->outer_rows;
     effective->subquery_cache = caller_ctx->subquery_cache;
+    // Propagate session cancellation & registry state into every pipeline stage
+    // and operator (preserved across nested subqueries too).
+    effective->activity = caller_ctx->activity;
+    effective->session_registry = caller_ctx->session_registry;
   }
 
   effective->txn =
@@ -169,7 +173,7 @@ Status BuildPipelineChain(
                           std::vector<const PhysicalPlanNode*> c_op_plans) {
     pipelines->push_back(std::make_unique<Pipeline>(
         std::move(child_src), std::move(c_ops), std::move(sink),
-        child_src_plan, std::move(c_op_plans), &node, telemetry));
+        child_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx));
     *out_source = std::move(source);
     record_source_plan(&node);
   };
@@ -251,7 +255,7 @@ Status BuildPipelineChain(
         pipelines->push_back(std::make_unique<Pipeline>(
             std::move(c_src), std::move(c_ops),
             std::make_unique<UnionSink>(state, /*mark_finalized=*/branch == 1),
-            c_src_plan, std::move(c_op_plans), &node, telemetry));
+            c_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx));
       }
 
       *out_source =
@@ -448,7 +452,8 @@ Status BuildPipelineChain(
           std::make_unique<HashJoinBuildSink>(state,
                                               CloneBoundExprs(hj.build_keys),
                                               exec_ctx),
-          build_src_plan, std::move(build_op_plans), &node, telemetry));
+          build_src_plan, std::move(build_op_plans), &node, telemetry,
+          exec_ctx));
 
       std::unique_ptr<BoundExpr> residual =
           hj.residual_condition ? hj.residual_condition->Clone() : nullptr;
@@ -538,7 +543,7 @@ Status BuildPipelineChain(
       pipelines->push_back(std::make_unique<Pipeline>(
           std::move(right_src), std::move(right_ops),
           std::make_unique<NestedLoopBuildSink>(state), right_src_plan,
-          std::move(right_op_plans), &node, telemetry));
+          std::move(right_op_plans), &node, telemetry, exec_ctx));
 
       std::unique_ptr<BoundExpr> cond =
           nlj.condition ? nlj.condition->Clone() : nullptr;
@@ -775,8 +780,10 @@ Pipeline::Pipeline(std::unique_ptr<PhysicalSource> source,
                    const PhysicalPlanNode* source_plan_node,
                    std::vector<const PhysicalPlanNode*> op_plan_nodes,
                    const PhysicalPlanNode* sink_plan_node,
-                   detail::PipelineTelemetryTable* telemetry)
-    : source_(std::move(source)),
+                   detail::PipelineTelemetryTable* telemetry,
+                   const ExecContext* exec_ctx)
+    : exec_ctx_(exec_ctx),
+      source_(std::move(source)),
       operators_(std::move(operators)),
       sink_(std::move(sink)),
       source_plan_node_(source_plan_node),
@@ -816,6 +823,16 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
   }
 
   while (true) {
+    // Check cooperative cancellation / statement deadline on every
+    // `HAVE_MORE_OUTPUT` fan-out batch so high-fanout operators (such as
+    // nested-loop or hash joins) abort without waiting for the entire input
+    // chunk to drain.
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
     // Reset `op_chunks[op_idx]` and all downstream chunks in reverse order so
     // any shared `VectorBuffer` references held downstream via `Reference()` /
     // `ReferenceAndSlice()` are dropped BEFORE `op_chunks[op_idx]` is reused.
@@ -909,6 +926,14 @@ Status Pipeline::Execute() {
   }
 
   while (true) {
+    // Check cooperative cancellation / statement deadline once per source batch
+    // before resetting buffers and pulling up to 1024 rows from `source_`.
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
     // Drop downstream shared references in reverse order before resetting
     // `source_chunk` to keep `buffer_.use_count() == 1` and avoid CoW clones.
     for (size_t i = op_chunks.size(); i-- > 0;) {
@@ -951,6 +976,14 @@ Status Pipeline::Execute() {
 
     if (source_finished || pipeline_finished) {
       break;
+    }
+  }
+
+  // Check cooperative cancellation before blocking sink finalization (e.g.
+  // `SortSink::Finalize` / `HashAggSink::Finalize` / `PhysicalUpdate::Finalize`).
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
     }
   }
 
@@ -999,6 +1032,13 @@ Status PipelineExecutor::Execute() {
     if (pipeline == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "PipelineExecutor encountered null pipeline");
+    }
+    // Check cooperative cancellation between topological pipeline stages so
+    // an already-cancelled query never starts the next dependency or root stage.
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
     }
     if (Status st = pipeline->Execute(); !st.ok()) {
       return st;
@@ -1101,7 +1141,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   pipelines.push_back(std::make_unique<Pipeline>(
       std::move(root.source), std::move(root.ops), std::move(root.sink),
       root.source_plan, std::move(root.op_plans), root.sink_plan,
-      telemetry.get()));
+      telemetry.get(), effective_ctx.get()));
 
   return std::make_unique<PipelineExecutor>(
       std::move(pipelines), std::move(telemetry), std::move(effective_ctx),

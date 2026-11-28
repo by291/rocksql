@@ -709,6 +709,13 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
           set_sess.isolation_level, set_sess.access_mode);
     }
 
+    case ast::StmtKind::SET_GUC:
+    case ast::StmtKind::SHOW_GUC:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "feature not supported: SET/SHOW/RESET GUC execution not yet "
+          "implemented");
+
     case ast::StmtKind::CREATE_INDEX:
       return BindCreateIndex(static_cast<const ast::CreateIndexStmt&>(stmt),
                              catalog);

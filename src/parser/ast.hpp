@@ -335,6 +335,8 @@ enum class StmtKind {
   RELEASE_SAVEPOINT,
   SET_TRANSACTION,
   SET_SESSION_CHARACTERISTICS,
+  SET_GUC,
+  SHOW_GUC,
   CREATE_INDEX,
   DROP_INDEX,
   UPDATE,
@@ -676,6 +678,34 @@ struct SetSessionCharacteristicsStmt : Statement {
       : Statement(StmtKind::SET_SESSION_CHARACTERISTICS),
         isolation_level(iso),
         access_mode(mode) {}
+};
+
+// `SET [SESSION | LOCAL] <name> = <value | DEFAULT>`, `RESET <name>`, or
+// `RESET ALL`.
+// Parameter `name` is normalized to ASCII lowercase (empty when
+// `is_reset_all == true`). Numeric/string/bool constants are captured verbatim
+// as `value_text` so `Session` validates parameter-specific syntax (e.g.
+// durations, negative values -> `22023`) and unknown GUC names (`42704`)
+// uniformly at execution time.
+struct SetGucStmt : Statement {
+  std::string name;
+  bool is_local = false;
+  bool is_default = false;
+  bool is_reset = false;
+  bool is_reset_all = false;
+  std::string value_text;
+
+  SetGucStmt() noexcept : Statement(StmtKind::SET_GUC) {}
+};
+
+// `SHOW <name>`.
+// Parameter `name` is normalized to ASCII lowercase (`SHOW ALL` is rejected at
+// parse time with `0A000` until multi-row parameter enumeration is added).
+struct ShowGucStmt : Statement {
+  std::string name;
+
+  explicit ShowGucStmt(std::string param_name)
+      : Statement(StmtKind::SHOW_GUC), name(std::move(param_name)) {}
 };
 
 // Single key column entry inside `CREATE INDEX ... (col [ASC | DESC], ...)`.

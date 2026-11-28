@@ -11,6 +11,7 @@
 #include <exception>
 #include <string>
 
+#include "common/session_activity.hpp"
 #include "common/text_utils.hpp"
 
 namespace rocksql {
@@ -85,6 +86,21 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   app.add_option("--max-connections", cfg.max_connections,
                  "Maximum concurrent client connections (0 = unlimited)")
       ->envname("ROCKSQL_MAX_CONNECTIONS")
+      ->capture_default_str();
+
+  // Timeout GUCs share PostgreSQL's `[0, kMaxPgTimeoutMs]` (`INT32_MAX` ms)
+  // millisecond ceiling so CLI/TOML defaults map 1:1 into `Session` GUCs.
+  app.add_option("--statement-timeout-ms", cfg.statement_timeout_ms,
+                 "Default per-statement timeout in ms (0 disables)")
+      ->envname("ROCKSQL_STATEMENT_TIMEOUT_MS")
+      ->check(CLI::Range(0ULL, kMaxPgTimeoutMs))
+      ->capture_default_str();
+
+  app.add_option("--idle-in-transaction-timeout-ms",
+                 cfg.idle_in_transaction_timeout_ms,
+                 "Default idle-in-transaction timeout in ms (0 disables)")
+      ->envname("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS")
+      ->check(CLI::Range(0ULL, kMaxPgTimeoutMs))
       ->capture_default_str();
 
   try {

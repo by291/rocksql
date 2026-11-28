@@ -833,6 +833,15 @@ Result<QueryResult> Session::ExecuteInIdleState(
         static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt));
   }
 
+  // Placeholder until Task 3 wires transactional GUC execution into Session.
+  if (stmt.kind == ast::StmtKind::SET_GUC ||
+      stmt.kind == ast::StmtKind::SHOW_GUC) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: SET/SHOW/RESET GUC execution not yet "
+        "implemented");
+  }
+
   // ---------------------------------------------------------------------------
   // DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`)
   // ---------------------------------------------------------------------------
@@ -1078,6 +1087,15 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   if (stmt.kind == ast::StmtKind::SET_SESSION_CHARACTERISTICS) {
     return ApplySessionCharacteristics(
         static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt));
+  }
+
+  // Placeholder until Task 3 wires transactional GUC execution into Session.
+  if (stmt.kind == ast::StmtKind::SET_GUC ||
+      stmt.kind == ast::StmtKind::SHOW_GUC) {
+    return FailInTxn(Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: SET/SHOW/RESET GUC execution not yet "
+        "implemented"));
   }
 
   // ---------------------------------------------------------------------------

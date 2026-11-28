@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/session_activity.hpp"
 #include "common/value.hpp"
 
 namespace rocksql {
@@ -88,6 +89,22 @@ struct ExecContext {
   // Shared per-statement cache for compiled subquery plans and uncorrelated
   // results; lazily populated by `PipelineBuilder`.
   std::shared_ptr<SubqueryExecCache> subquery_cache;
+
+  // Non-owning pointer to the owning session's cooperative cancellation,
+  // statement deadline, and wakeup state (`nullptr` in standalone unit tests).
+  SessionActivity* activity = nullptr;
+
+  // Non-owning pointer to the owning `Database`'s live session registry
+  // (`nullptr` in standalone unit tests without a `Database`).
+  SessionRegistry* session_registry = nullptr;
+
+  // Checks whether the active statement has been user-cancelled (`57014`),
+  // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).
+  // Performs ONLY lock-free atomic loads (zero syscalls) when
+  // `statement_timeout == 0` or `activity == nullptr`.
+  [[nodiscard]] Status CheckCancelled() const noexcept {
+    return (activity != nullptr) ? activity->CheckCancelled() : Status::Ok();
+  }
 };
 
 }  // namespace rocksql

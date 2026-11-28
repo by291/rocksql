@@ -55,6 +55,16 @@ struct DbConfig {
   // Maximum number of concurrent TCP client connections accepted by `PgServer`.
   // Set to 0 to disable the connection cap.
   uint32_t max_connections = 1024;
+
+  // Default per-statement execution timeout in milliseconds for newly created
+  // sessions (0 disables). Bounded to `kMaxPgTimeoutMs` (`INT32_MAX`). Sessions
+  // may override this dynamically via `SET [LOCAL] statement_timeout`.
+  uint64_t statement_timeout_ms = 0;
+
+  // Default idle-in-transaction session timeout in milliseconds for newly
+  // created sessions (0 disables). Bounded to `kMaxPgTimeoutMs` (`INT32_MAX`).
+  // Sessions may override this via `SET [LOCAL] idle_in_transaction_session_timeout`.
+  uint64_t idle_in_transaction_timeout_ms = 0;
 };
 
 }  // namespace rocksql

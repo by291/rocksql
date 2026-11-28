@@ -831,6 +831,7 @@ class NestedLoopProbeSink final : public PhysicalSink {
  private:
   std::shared_ptr<NestedLoopJoinState> state_;
   NestedLoopProbeOp probe_op_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Downstream source emitting probe-phase batches followed by unmatched right

@@ -69,14 +69,17 @@ class Pipeline {
 
   // Constructs a telemetry-aware pipeline stage used by `PipelineExecutor`.
   // Any `PhysicalPlanNode*` tag may be `nullptr` (e.g., `QueryResultSink` has
-  // no corresponding `PhysicalPlanNode`).
+  // no corresponding `PhysicalPlanNode`). `exec_ctx` is a non-owning pointer
+  // to the effective `ExecContext` owned by `PipelineExecutor` (or `nullptr`
+  // in standalone unit tests) used for cooperative cancellation checkpoints.
   Pipeline(std::unique_ptr<PhysicalSource> source,
            std::vector<std::unique_ptr<PhysicalOperator>> operators,
            std::unique_ptr<PhysicalSink> sink,
            const PhysicalPlanNode* source_plan_node,
            std::vector<const PhysicalPlanNode*> op_plan_nodes,
            const PhysicalPlanNode* sink_plan_node,
-           detail::PipelineTelemetryTable* telemetry);
+           detail::PipelineTelemetryTable* telemetry,
+           const ExecContext* exec_ctx = nullptr);
 
   Pipeline(const Pipeline&) = delete;
   Pipeline& operator=(const Pipeline&) = delete;
@@ -91,10 +94,17 @@ class Pipeline {
   [[nodiscard]] PhysicalSink* sink() const noexcept { return sink_.get(); }
 
   // Binds the effective `ExecContext` owned by this standalone pipeline so its
-  // raw `exec_ctx_` pointers inside `source_` / `operators_` / `sink_` outlive
-  // every stage component cleanly.
+  // raw `exec_ctx_` pointers inside `source_` / `operators_` / `sink_` and on
+  // the `Pipeline` itself outlive every stage component cleanly.
   void SetOwnedExecContext(std::shared_ptr<ExecContext> exec_ctx) noexcept {
     owned_exec_ctx_ = std::move(exec_ctx);
+    exec_ctx_ = owned_exec_ctx_.get();
+  }
+
+  // Attaches a non-owning `ExecContext` pointer (e.g. owned by
+  // `PipelineExecutor`) for cooperative cancellation checks inside `Execute()`.
+  void SetExecContext(const ExecContext* exec_ctx) noexcept {
+    exec_ctx_ = exec_ctx;
   }
 
  private:
@@ -106,6 +116,7 @@ class Pipeline {
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
   // `ExecContext` throughout construction and destruction.
   std::shared_ptr<ExecContext> owned_exec_ctx_;
+  const ExecContext* exec_ctx_ = nullptr;
 
   std::unique_ptr<PhysicalSource> source_;
   std::vector<std::unique_ptr<PhysicalOperator>> operators_;

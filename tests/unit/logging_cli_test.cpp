@@ -97,7 +97,9 @@ class ScopedClearRocksqlEnv {
         file_("ROCKSQL_LOG_FILE", nullptr),
         slow_("ROCKSQL_SLOW_QUERY_MS", nullptr),
         workers_("ROCKSQL_WORKER_THREADS", nullptr),
-        max_conns_("ROCKSQL_MAX_CONNECTIONS", nullptr) {}
+        max_conns_("ROCKSQL_MAX_CONNECTIONS", nullptr),
+        stmt_timeout_("ROCKSQL_STATEMENT_TIMEOUT_MS", nullptr),
+        idle_in_txn_timeout_("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -110,6 +112,8 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar slow_;
   ScopedEnvVar workers_;
   ScopedEnvVar max_conns_;
+  ScopedEnvVar stmt_timeout_;
+  ScopedEnvVar idle_in_txn_timeout_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.
@@ -174,6 +178,8 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_EQ(cfg.slow_query_ms, 200u);
   EXPECT_EQ(cfg.worker_threads, 0u);
   EXPECT_EQ(cfg.max_connections, 1024u);
+  EXPECT_EQ(cfg.statement_timeout_ms, 0u);
+  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0u);
 }
 
 TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
@@ -199,6 +205,9 @@ TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
           "--worker-threads=8",
           "--max-connections",
           "256",
+          "--statement-timeout-ms",
+          "1500",
+          "--idle-in-transaction-timeout-ms=2147483647",
       },
       &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
@@ -212,6 +221,8 @@ TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
   EXPECT_EQ(cfg.slow_query_ms, 50u);
   EXPECT_EQ(cfg.worker_threads, 8u);
   EXPECT_EQ(cfg.max_connections, 256u);
+  EXPECT_EQ(cfg.statement_timeout_ms, 1500u);
+  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 2147483647u);
 }
 
 TEST(CliConfigTest, HelpReturnsExitOkWithOptionDescriptions) {
@@ -222,6 +233,9 @@ TEST(CliConfigTest, HelpReturnsExitOkWithOptionDescriptions) {
   EXPECT_EQ(res.status, CliParseStatus::EXIT_OK);
   EXPECT_NE(res.message.find("--log-level"), std::string::npos);
   EXPECT_NE(res.message.find("--slow-query-ms"), std::string::npos);
+  EXPECT_NE(res.message.find("--statement-timeout-ms"), std::string::npos);
+  EXPECT_NE(res.message.find("--idle-in-transaction-timeout-ms"),
+            std::string::npos);
   EXPECT_NE(res.message.find("--config"), std::string::npos);
 }
 
@@ -240,6 +254,22 @@ TEST(CliConfigTest, RejectsInvalidPortLogLevelBoolAndUnknownFlags) {
             CliParseStatus::ERROR);
   EXPECT_EQ(RunCli({"rocksql-server", "--bogus-flag"}, &cfg).status,
             CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--statement-timeout-ms", "2147483648"},
+                   &cfg)
+                .status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--statement-timeout-ms", "-1"}, &cfg)
+                .status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--idle-in-transaction-timeout-ms",
+                    "2147483648"},
+                   &cfg)
+                .status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--idle-in-transaction-timeout-ms", "-5"},
+                   &cfg)
+                .status,
+            CliParseStatus::ERROR);
 }
 
 TEST(CliConfigTest, SupportsEnvFallbacksAndCliPrecedence) {
@@ -247,23 +277,31 @@ TEST(CliConfigTest, SupportsEnvFallbacksAndCliPrecedence) {
   ScopedEnvVar env_port("ROCKSQL_PORT", "25432");
   ScopedEnvVar env_level("ROCKSQL_LOG_LEVEL", "debug");
   ScopedEnvVar env_slow("ROCKSQL_SLOW_QUERY_MS", "125");
+  ScopedEnvVar env_stmt_timeout("ROCKSQL_STATEMENT_TIMEOUT_MS", "2500");
+  ScopedEnvVar env_idle_timeout("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+                                "6000");
 
   DbConfig from_env;
   ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
   EXPECT_EQ(from_env.port, 25432);
   EXPECT_EQ(from_env.log_level, "debug");
   EXPECT_EQ(from_env.slow_query_ms, 125u);
+  EXPECT_EQ(from_env.statement_timeout_ms, 2500u);
+  EXPECT_EQ(from_env.idle_in_transaction_timeout_ms, 6000u);
 
   // Explicit CLI arguments override environment variables.
   DbConfig overridden;
   ASSERT_EQ(
-      RunCli({"rocksql-server", "--port", "16432", "--log-level", "error"},
+      RunCli({"rocksql-server", "--port", "16432", "--log-level", "error",
+              "--statement-timeout-ms", "750"},
              &overridden)
           .status,
       CliParseStatus::OK);
   EXPECT_EQ(overridden.port, 16432);
   EXPECT_EQ(overridden.log_level, "error");
   EXPECT_EQ(overridden.slow_query_ms, 125u);
+  EXPECT_EQ(overridden.statement_timeout_ms, 750u);
+  EXPECT_EQ(overridden.idle_in_transaction_timeout_ms, 6000u);
 }
 
 TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
@@ -276,7 +314,9 @@ TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
         << "port = 26432\n"
         << "sync-wal = false\n"
         << "log-level = \"debug\"\n"
-        << "slow-query-ms = 75\n";
+        << "slow-query-ms = 75\n"
+        << "statement-timeout-ms = 3000\n"
+        << "idle-in-transaction-timeout-ms = 4500\n";
   }
 
   DbConfig cfg;
@@ -289,6 +329,8 @@ TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
   EXPECT_FALSE(cfg.sync_wal);
   EXPECT_EQ(cfg.log_level, "debug");
   EXPECT_EQ(cfg.slow_query_ms, 75u);
+  EXPECT_EQ(cfg.statement_timeout_ms, 3000u);
+  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 4500u);
 
   // Unknown config keys must fail loudly instead of silently being ignored.
   const fs::path bad_cfg = tmp.path() / "bad.toml";

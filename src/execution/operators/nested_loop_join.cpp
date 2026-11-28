@@ -160,6 +160,16 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
   size_t r_cursor = 0;
 
   while (l_cursor < input_count) {
+    // Check cooperative cancellation once per candidate batch round (<= 1024
+    // pairs) so selective SEMI/ANTI nested-loop joins abort promptly without
+    // finishing the entire input chunk.
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        ResetInputCursor();
+        return st;
+      }
+    }
+
     cand_left_rows_.clear();
     cand_right_indices_.clear();
 
@@ -294,6 +304,16 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
   size_t out_row = 0;
   while (left_cursor_ < input_count) {
+    // Check cooperative cancellation once per `kStandardVectorSize` candidate
+    // batch round so highly selective non-equi joins (where `out_row == 0`
+    // keeps looping internally) abort immediately on cancel or timeout.
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        ResetInputCursor();
+        return st;
+      }
+    }
+
     cand_left_rows_.clear();
     cand_right_indices_.clear();
     finished_left_rows_.clear();
@@ -396,13 +416,22 @@ NestedLoopProbeSink::NestedLoopProbeSink(
     std::unique_ptr<BoundExpr> condition,
     const ExecContext* exec_ctx)
     : state_(state),
-      probe_op_(std::move(state), std::move(condition), exec_ctx) {}
+      probe_op_(std::move(state), std::move(condition), exec_ctx),
+      exec_ctx_(exec_ctx) {}
 
 Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "NestedLoopProbeSink::Consume called with null state");
+  }
+
+  // Check cooperative cancellation before driving `probe_op_` across the next
+  // probe chunk (which also checks per `kStandardVectorSize` candidate round).
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
   }
 
   if (Status st = CollectProbeOperatorChunks(

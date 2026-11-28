@@ -1318,43 +1318,237 @@ Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
       PbEnumName(pg_query__transaction_stmt_kind__descriptor, stmt.kind)));
 }
 
+// Extracts a single constant GUC argument (`A_Const` integer, float/numeric
+// string, text, or boolean) as canonical string `value_text`.
+// Formatting signed integers explicitly (`std::to_string`) preserves negative
+// values such as `SET statement_timeout = -1` so `Session`'s `ParsePgTimeoutMs`
+// rejects them cleanly with SQLSTATE `22023` (`invalid_parameter_value`).
+Result<std::string> ExtractGucValueText(const PgQuery__Node* arg) {
+  if (arg == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: null argument node in SET statement");
+  }
+
+  if (arg->node_case == PG_QUERY__NODE__NODE_A_CONST &&
+      arg->a_const != nullptr) {
+    const PgQuery__AConst& c = *arg->a_const;
+    if (c.isnull) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "SET parameter value cannot be NULL");
+    }
+
+    switch (c.val_case) {
+      case PG_QUERY__A__CONST__VAL_IVAL:
+        if (c.ival == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: SET A_Const missing ival payload");
+        }
+        return std::to_string(static_cast<int64_t>(c.ival->ival));
+
+      case PG_QUERY__A__CONST__VAL_FVAL:
+        if (c.fval == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: SET A_Const missing fval payload");
+        }
+        return std::string(PbStr(c.fval->fval));
+
+      case PG_QUERY__A__CONST__VAL_SVAL:
+        if (c.sval == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: SET A_Const missing sval payload");
+        }
+        return std::string(PbStr(c.sval->sval));
+
+      case PG_QUERY__A__CONST__VAL_BOOLVAL:
+        if (c.boolval == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: SET A_Const missing boolval payload");
+        }
+        return c.boolval->boolval != 0 ? std::string("true")
+                                       : std::string("false");
+
+      case PG_QUERY__A__CONST__VAL_BSVAL:
+        return Unsupported("bit string literal in SET statement");
+
+      case PG_QUERY__A__CONST__VAL__NOT_SET:
+      default:
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: SET A_Const missing literal payload");
+    }
+  }
+
+  // Defensive fallbacks in case a grammar path emits raw scalar value nodes
+  // directly rather than wrapping them inside `A_Const`.
+  switch (arg->node_case) {
+    case PG_QUERY__NODE__NODE_INTEGER:
+      if (arg->integer != nullptr) {
+        return std::to_string(static_cast<int64_t>(arg->integer->ival));
+      }
+      break;
+
+    case PG_QUERY__NODE__NODE_FLOAT:
+      if (arg->float_ != nullptr) {
+        return std::string(PbStr(arg->float_->fval));
+      }
+      break;
+
+    case PG_QUERY__NODE__NODE_STRING:
+      if (arg->string != nullptr) {
+        return std::string(PbStr(arg->string->sval));
+      }
+      break;
+
+    case PG_QUERY__NODE__NODE_BOOLEAN:
+      if (arg->boolean != nullptr) {
+        return arg->boolean->boolval != 0 ? std::string("true")
+                                          : std::string("false");
+      }
+      break;
+
+    default:
+      break;
+  }
+
+  return Unsupported(fmt::format("non-constant expression '{}' in SET",
+                                 PbNodeTypeName(arg)));
+}
+
 // Parses `VariableSetStmt`:
-//   - PostgreSQL uses `VariableSetStmt` with `kind == VAR_SET_MULTI` and
-//     `is_local == false` for both `SET TRANSACTION ...` (`name ==
-//     "TRANSACTION"`) and `SET SESSION CHARACTERISTICS AS TRANSACTION ...`
-//     (`name == "SESSION CHARACTERISTICS"`), storing mode `DefElem`s in `args`.
-//   - All other `VariableSetStmt` forms (`SET LOCAL TRANSACTION`,
-//     `SET TRANSACTION SNAPSHOT`, `SET <guc> = ...`, `RESET ...`) are rejected
-//     with SQLSTATE `0A000` (`FEATURE_NOT_SUPPORTED`).
+//   - `VAR_SET_MULTI`:
+//       `SET TRANSACTION ...` (`name == "transaction"`, `!is_local`) and
+//       `SET SESSION CHARACTERISTICS AS TRANSACTION ...` (`name == "session
+//       characteristics"`, `!is_local`); rejects `SET LOCAL TRANSACTION` and
+//       unknown multi-option forms with `0A000`.
+//   - `VAR_SET_VALUE`:
+//       `SET [SESSION | LOCAL] <name> = <const>` -> `ast::SetGucStmt` with
+//       single `A_Const` formatted into `value_text`. Rejects multi-argument
+//       lists (e.g. `SET search_path = a, b`) and non-constant expressions.
+//   - `VAR_SET_DEFAULT`:
+//       `SET [SESSION | LOCAL] <name> TO DEFAULT` -> `ast::SetGucStmt` with
+//       `is_default = true`.
+//   - `VAR_RESET` / `VAR_RESET_ALL`:
+//       `RESET <name>` / `RESET ALL` -> `ast::SetGucStmt` with `is_reset = true`
+//       (and `is_reset_all = true`, empty `name` for `RESET ALL`).
 Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
     const PgQuery__VariableSetStmt& stmt) {
-  if (stmt.kind != PG_QUERY__VARIABLE_SET_KIND__VAR_SET_MULTI) {
-    const std::string_view var_name = PbStr(stmt.name);
-    return Unsupported(fmt::format(
-        "SET/RESET statement '{}'", var_name.empty() ? "<all>" : var_name));
-  }
-
-  if (stmt.is_local) {
-    return Unsupported("SET LOCAL TRANSACTION");
-  }
-
   const std::string lower_name = ToLowerAscii(PbStr(stmt.name));
-  if (lower_name != "transaction" && lower_name != "session characteristics") {
-    return Unsupported(fmt::format("SET multi-option '{}'", PbStr(stmt.name)));
-  }
 
-  std::optional<IsolationLevel> iso;
-  std::optional<AccessMode> mode;
-  Status st =
-      ParseTxnModeOptions(PbNodes(stmt.args, stmt.n_args), &iso, &mode);
-  if (!st.ok()) {
-    return st;
-  }
+  switch (stmt.kind) {
+    case PG_QUERY__VARIABLE_SET_KIND__VAR_SET_MULTI: {
+      if (stmt.is_local) {
+        return Unsupported("SET LOCAL TRANSACTION");
+      }
+      if (lower_name != "transaction" &&
+          lower_name != "session characteristics") {
+        return Unsupported(
+            fmt::format("SET multi-option '{}'", PbStr(stmt.name)));
+      }
 
-  if (lower_name == "transaction") {
-    return std::make_unique<ast::SetTransactionStmt>(iso, mode);
+      std::optional<IsolationLevel> iso;
+      std::optional<AccessMode> mode;
+      Status st =
+          ParseTxnModeOptions(PbNodes(stmt.args, stmt.n_args), &iso, &mode);
+      if (!st.ok()) {
+        return st;
+      }
+
+      if (lower_name == "transaction") {
+        return std::make_unique<ast::SetTransactionStmt>(iso, mode);
+      }
+      return std::make_unique<ast::SetSessionCharacteristicsStmt>(iso, mode);
+    }
+
+    case PG_QUERY__VARIABLE_SET_KIND__VAR_SET_VALUE: {
+      if (lower_name.empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: VariableSetStmt VAR_SET_VALUE missing name");
+      }
+
+      const auto args = PbNodes(stmt.args, stmt.n_args);
+      if (args.empty()) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "SET statement requires a parameter value");
+      }
+      if (args.size() != 1) {
+        return Unsupported("multi-argument SET statement");
+      }
+
+      auto val_res = ExtractGucValueText(args[0]);
+      if (!val_res.ok()) {
+        return val_res.status();
+      }
+
+      auto out = std::make_unique<ast::SetGucStmt>();
+      out->name = lower_name;
+      out->is_local = (stmt.is_local != 0);
+      out->value_text = std::move(val_res).value();
+      return out;
+    }
+
+    case PG_QUERY__VARIABLE_SET_KIND__VAR_SET_DEFAULT: {
+      if (lower_name.empty()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: VariableSetStmt VAR_SET_DEFAULT missing name");
+      }
+      if (!PbNodes(stmt.args, stmt.n_args).empty()) {
+        return Unsupported("arguments in SET ... TO DEFAULT");
+      }
+
+      auto out = std::make_unique<ast::SetGucStmt>();
+      out->name = lower_name;
+      out->is_local = (stmt.is_local != 0);
+      out->is_default = true;
+      return out;
+    }
+
+    case PG_QUERY__VARIABLE_SET_KIND__VAR_RESET: {
+      if (lower_name.empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: VariableSetStmt VAR_RESET missing name");
+      }
+      if (stmt.is_local) {
+        return Unsupported("LOCAL RESET");
+      }
+
+      auto out = std::make_unique<ast::SetGucStmt>();
+      out->name = lower_name;
+      out->is_reset = true;
+      return out;
+    }
+
+    case PG_QUERY__VARIABLE_SET_KIND__VAR_RESET_ALL: {
+      auto out = std::make_unique<ast::SetGucStmt>();
+      out->is_reset = true;
+      out->is_reset_all = true;
+      return out;
+    }
+
+    case PG_QUERY__VARIABLE_SET_KIND__VAR_SET_CURRENT:
+      return Unsupported("SET ... FROM CURRENT");
+
+    case PG_QUERY__VARIABLE_SET_KIND__VARIABLE_SET_KIND_UNDEFINED:
+    default:
+      return Unsupported(fmt::format(
+          "SET/RESET statement '{}'",
+          lower_name.empty() ? "<all>" : lower_name));
   }
-  return std::make_unique<ast::SetSessionCharacteristicsStmt>(iso, mode);
+}
+
+// Parses `VariableShowStmt` (`SHOW <name>`), normalizing `name` to lowercase
+// and rejecting `SHOW ALL` with `0A000` (multi-row parameter enumeration is
+// deferred).
+Result<std::unique_ptr<ast::Statement>> ParseVariableShowStmt(
+    const PgQuery__VariableShowStmt& stmt) {
+  std::string lower_name = ToLowerAscii(PbStr(stmt.name));
+  if (lower_name.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: VariableShowStmt missing name");
+  }
+  if (lower_name == "all") {
+    return Unsupported("SHOW ALL");
+  }
+  return std::make_unique<ast::ShowGucStmt>(std::move(lower_name));
 }
 
 Result<bool> ParseBooleanKeyword(std::string_view text) {
@@ -1575,6 +1769,10 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
     case PG_QUERY__NODE__NODE_VARIABLE_SET_STMT:
       if (node->variable_set_stmt == nullptr) break;
       return ParseVariableSetStmt(*node->variable_set_stmt);
+
+    case PG_QUERY__NODE__NODE_VARIABLE_SHOW_STMT:
+      if (node->variable_show_stmt == nullptr) break;
+      return ParseVariableShowStmt(*node->variable_show_stmt);
 
     case PG_QUERY__NODE__NODE_EXPLAIN_STMT:
       if (node->explain_stmt == nullptr) break;
