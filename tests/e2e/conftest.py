@@ -162,8 +162,13 @@ class RockSqlServer:
             self._stderr_eof = False
             self._last_returncode = None
 
-        # Use `--sync-wal false` and `--gc-interval-ms 0` for fast,
-        # deterministic test execution while keeping WAL enabled.
+        def _has_flag(flag: str) -> bool:
+            prefix = f"{flag}="
+            return any(arg == flag or arg.startswith(prefix) for arg in self.extra_args)
+
+        # Use `--sync-wal false` and `--gc-interval-ms 0` by default for fast,
+        # deterministic test execution while keeping WAL enabled, unless a
+        # caller explicitly overrides those flags via `extra_args`.
         cmd = [
             str(self.server_bin),
             "--host",
@@ -172,12 +177,12 @@ class RockSqlServer:
             "0",
             "--data-dir",
             str(self.data_dir),
-            "--sync-wal",
-            "false",
-            "--gc-interval-ms",
-            "0",
-            *self.extra_args,
         ]
+        if not _has_flag("--sync-wal"):
+            cmd.extend(["--sync-wal", "false"])
+        if not _has_flag("--gc-interval-ms"):
+            cmd.extend(["--gc-interval-ms", "0"])
+        cmd.extend(self.extra_args)
 
         proc = subprocess.Popen(
             cmd,

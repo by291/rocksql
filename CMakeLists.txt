@@ -123,7 +123,7 @@ if(BUILD_TESTING)
   # ===========================================================================
   # Tier 1a (unit):        `rocksql_unit_tests` (28 sources) — sandbox-safe C++
   #                        subsystem tests (no TCP socket binding).
-  # Tier 1b (integration): `rocksql_integration_tests` (14 sources) — sandbox-safe
+  # Tier 1b (integration): `rocksql_integration_tests` (15 sources) — sandbox-safe
   #                        embedded Database/Session end-to-end tests.
   # Tier 2  (slt):         `sqllogictest_suite` — zero-recompile `.test` runner
   #                        auto-discovering `tests/sqllogictest/suites/*.test`.
@@ -196,6 +196,7 @@ if(BUILD_TESTING)
     tests/integration/m4_decorrelate_test.cpp
     tests/integration/m4_pg_catalog_test.cpp
     tests/integration/transactional_ddl_test.cpp
+    tests/integration/group_commit_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
