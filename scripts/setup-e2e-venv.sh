@@ -3,7 +3,7 @@
 # scripts/setup-e2e-venv.sh — Provision Project-Local Python E2E Environment
 # =============================================================================
 #
-# Creates `<repo>/.venv` and installs pytest + psycopg[binary] from
+# Creates `<repo>/.venv` and installs pytest + psycopg[binary] + ruff from
 # `tests/e2e/requirements.txt`. Isolating E2E test dependencies inside `.venv/`
 # keeps system Python untouched and gives CTest / pytest a deterministic path.
 # =============================================================================
@@ -39,6 +39,7 @@ echo "Installing E2E Python dependencies from ${REQ_FILE}..."
 
 echo "Verifying installed packages..."
 "${VENV_DIR}/bin/pytest" --version
+"${VENV_DIR}/bin/ruff" --version
 "${VENV_DIR}/bin/python" -c "import psycopg; print('psycopg', psycopg.__version__)"
 
 echo "E2E environment ready at ${VENV_DIR}"

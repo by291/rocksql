@@ -205,6 +205,10 @@ if(BUILD_TESTING)
     ROCKSQL_SLT_SUITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/sqllogictest/suites"
   )
 
+  # Note: running `./build/sqllogictest_suite` directly discovers any newly
+  # added `.test` file under `suites/` with zero rebuild; `ctest -L slt` uses
+  # `PRE_TEST` discovery caching and refreshes automatically when reconfigured
+  # or when `build/sqllogictest_suite_*_tests.cmake` is removed.
   gtest_discover_tests(sqllogictest_suite
     DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS "slt"
@@ -218,7 +222,8 @@ if(BUILD_TESTING)
   # missing rather than silently skipping or falling back to system Python.
   add_test(
     NAME e2e_pytest
-    COMMAND ${CMAKE_SOURCE_DIR}/.venv/bin/pytest -v ${CMAKE_SOURCE_DIR}/tests/e2e
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/pytest -v ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   )
   set_tests_properties(e2e_pytest PROPERTIES
     ENVIRONMENT "ROCKSQL_SERVER_BIN=$<TARGET_FILE:rocksql-server>"

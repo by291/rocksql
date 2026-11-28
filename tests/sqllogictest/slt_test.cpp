@@ -469,10 +469,25 @@ TEST(SltRunnerSelfTest, StatementOkTagMatching) {
         "ROLLBACK TO SAVEPOINT sp1\n"
         "\n"
         "statement ok tag=COMMIT\n"
-        "COMMIT\n");
+        "COMMIT\n"
+        "\n"
+        "statement ok tag=INSERT 0 1\n"
+        "INSERT INTO tag_t VALUES (3); INSERT INTO tag_t VALUES (4)\n");
     auto res = SltRunner::RunFile(script.path());
     ASSERT_TRUE(res.ok()) << res.status().message();
-    EXPECT_EQ(res.value().statements_executed, 6u);
+    EXPECT_EQ(res.value().statements_executed, 7u);
+  }
+
+  {
+    TempSltScript script(
+        "tag_empty_query_fails",
+        "statement ok tag=SELECT 1\n"
+        ";\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_NE(res.status().message().find("<0 QueryResults>"),
+              std::string::npos)
+        << res.status().message();
   }
 
   {

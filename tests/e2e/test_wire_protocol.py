@@ -38,7 +38,9 @@ def test_ready_for_query_status_and_non_printable_message_type(
     """Verify `'I'`/`'T'`/`'E'` ReadyForQuery transitions and wire error framing."""
     with PgRawClient("127.0.0.1", server.port) as raw:
         # Startup ends with ReadyForQuery('I').
-        pkts = raw.startup(user="raw", database="rocksql")
+        raw.startup(user="raw", database="rocksql", drain=False)
+        pkts, rfq = raw.read_until_ready()
+        assert rfq == "I"
         assert any(tag == "R" for tag, _ in pkts)
 
         # BEGIN -> ReadyForQuery('T').
@@ -130,7 +132,9 @@ def test_ready_for_query_after_explain_analyze_error(
 ) -> None:
     """Verify ReadyForQuery `'I'`/`'T'`/`'E'` around EXPLAIN ANALYZE errors."""
     with PgRawClient("127.0.0.1", server.port) as raw:
-        raw.startup(user="raw", database="rocksql")
+        raw.startup(user="raw", database="rocksql", drain=False)
+        _, rfq = raw.read_until_ready()
+        assert rfq == "I"
 
         raw.send_simple_query("CREATE TABLE t (id INT PRIMARY KEY);")
         _, rfq = raw.read_until_ready()
@@ -187,7 +191,9 @@ def test_extended_query_portal_suspended_and_pipelined_error_recovery(
     assert rc_seed == 0, out_seed
 
     with PgRawClient("127.0.0.1", server.port) as raw:
-        raw.startup(user="probe", database="rocksql")
+        raw.startup(user="probe", database="rocksql", drain=False)
+        _, rfq = raw.read_until_ready()
+        assert rfq == "I"
 
         # 1. Pipeline Parse -> Describe('S') -> Bind -> Describe('P') ->
         #    Execute(max_rows=1) -> Sync.

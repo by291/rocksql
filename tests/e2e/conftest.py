@@ -97,7 +97,7 @@ class RockSqlServer:
         captured via a pipe without continuously draining it, the OS pipe
         buffer (~64 KiB) can fill under verbose logs or heavy queries and
         deadlock the server inside `write(STDERR_FILENO, ...)`. A daemon thread
-        drains stderr line-by-line into a bounded list protected by a
+        drains stderr line-by-line into a list protected by a
         `threading.Condition`, waking `start()` immediately either when
         `server_started ... port=<N>` appears or when stderr hits EOF on a
         premature crash.
@@ -212,25 +212,29 @@ class RockSqlServer:
                 self._cond.wait(timeout=min(remaining, 0.1))
 
         if self.port == 0:
-            # Wait briefly for stderr EOF -> process exit status propagation so
-            # an immediate crash is reported with its exit code rather than as
-            # a startup timeout.
-            reader.join(timeout=1.0)
-            try:
-                exited: int | None = proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                exited = proc.poll()
+            # Distinguish premature crash (EOF already observed or child exited)
+            # from a live hung process so timeouts stop immediately without
+            # burning extra seconds joining a still-open stderr pipe.
+            exited = proc.poll()
+            if exited is not None or self._stderr_eof:
+                reader.join(timeout=1.0)
+                if exited is None:
+                    try:
+                        exited = proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        exited = proc.poll()
 
             if exited is not None:
                 logs = self.stderr_log()
+                self._last_returncode = exited
                 self._cleanup_process_refs()
                 raise RuntimeError(
                     f"rocksql-server exited prematurely with code {exited} "
                     f"before reporting bound port.\n--- stderr ---\n{logs}"
                 )
 
-            logs = self.stderr_log()
             self.stop(timeout=5.0)
+            logs = self.stderr_log()
             raise TimeoutError(
                 f"rocksql-server did not emit `server_started ... port=<N>` "
                 f"within {startup_timeout:.1f}s.\n--- stderr ---\n{logs}"
@@ -244,6 +248,7 @@ class RockSqlServer:
                 pass
         self._proc = None
         self._reader_thread = None
+        self.port = 0
 
     def stop(self, timeout: float = 10.0) -> int:
         """Gracefully stop the server via SIGTERM, falling back to SIGKILL.
