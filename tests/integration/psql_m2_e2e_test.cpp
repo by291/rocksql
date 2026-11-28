@@ -343,3 +343,145 @@ TEST(PsqlM2E2ETest, WireReadyForQueryStatusCharsAndNonPrintableMessageType) {
 
   srv.Stop();
 }
+
+TEST(PsqlM2E2ETest, PsqlSavepointsReadOnlyAndChainE2E) {
+  ASSERT_FALSE(FindPsqlBinary().empty()) << "psql must be installed";
+
+  ScopedTempDir tmp("rocksql_psql_m2_sp_ro_chain");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  PgServer srv(db.get(), "127.0.0.1", 0);
+  ASSERT_TRUE(srv.Start().ok());
+  const uint16_t port = srv.bound_port();
+  ASSERT_NE(port, 0);
+
+  auto has_sequence = [](const std::string& output,
+                         const std::vector<std::string>& tokens)
+      -> testing::AssertionResult {
+    size_t pos = 0;
+    for (const std::string& token : tokens) {
+      const size_t found = output.find(token, pos);
+      if (found == std::string::npos) {
+        return testing::AssertionFailure()
+               << "Missing token '" << token << "' after offset " << pos
+               << " in output:\n"
+               << output;
+      }
+      pos = found + token.size();
+    }
+    return testing::AssertionSuccess();
+  };
+
+  // 1. Savepoint recovery from duplicate-key violation (23505):
+  //    pre-savepoint INSERT survives, post-savepoint INSERT is rolled back by
+  //    ROLLBACK TO SAVEPOINT s1, recovery INSERT + RELEASE SAVEPOINT + COMMIT
+  //    persist the expected rows and emit PG command tags.
+  auto [rc1, out1] = RunPsql(
+      port,
+      "\\set VERBOSITY verbose\n"
+      "CREATE TABLE sp_items (id INT PRIMARY KEY, label TEXT NOT NULL);\n"
+      "BEGIN;\n"
+      "INSERT INTO sp_items VALUES (1, 'one');\n"
+      "SAVEPOINT s1;\n"
+      "INSERT INTO sp_items VALUES (90, 'discarded');\n"
+      "INSERT INTO sp_items VALUES (1, 'dup');\n"
+      "ROLLBACK TO SAVEPOINT s1;\n"
+      "INSERT INTO sp_items VALUES (2, 'two');\n"
+      "RELEASE SAVEPOINT s1;\n"
+      "COMMIT;\n"
+      "SELECT id, label FROM sp_items ORDER BY id;\n"
+      "SELECT COUNT(*) FROM sp_items;");
+  EXPECT_EQ(rc1, 0) << out1;
+  EXPECT_TRUE(has_sequence(out1,
+                           {"CREATE TABLE", "BEGIN", "INSERT 0 1", "SAVEPOINT",
+                            "INSERT 0 1", "23505", "ROLLBACK", "INSERT 0 1",
+                            "RELEASE", "COMMIT", "1|one\n2|two\n", "2\n"}))
+      << out1;
+  EXPECT_EQ(out1.find("90|discarded"), std::string::npos) << out1;
+  EXPECT_EQ(out1.find("1|dup"), std::string::npos) << out1;
+
+  // 2. BEGIN READ ONLY allows reads, rejects INSERT with SQLSTATE 25006, and
+  //    recovers cleanly via ROLLBACK.
+  auto [rc2, out2] = RunPsql(
+      port,
+      "\\set VERBOSITY verbose\n"
+      "BEGIN READ ONLY;\n"
+      "SELECT id, label FROM sp_items ORDER BY id;\n"
+      "INSERT INTO sp_items VALUES (99, 'ro_fail');\n"
+      "ROLLBACK;\n"
+      "SELECT COUNT(*) FROM sp_items;");
+  EXPECT_EQ(rc2, 0) << out2;
+  EXPECT_TRUE(
+      has_sequence(out2, {"BEGIN", "1|one\n2|two\n", "25006",
+                          "cannot execute INSERT in a read-only transaction",
+                          "ROLLBACK", "2\n"}))
+      << out2;
+
+  // 3. SET TRANSACTION READ ONLY inside BEGIN emits "SET" and enforces
+  //    read-only mode (25006) for subsequent writes in the transaction.
+  auto [rc3, out3] = RunPsql(
+      port,
+      "\\set VERBOSITY verbose\n"
+      "BEGIN;\n"
+      "SET TRANSACTION READ ONLY;\n"
+      "SELECT id, label FROM sp_items ORDER BY id;\n"
+      "INSERT INTO sp_items VALUES (98, 'set_txn_ro');\n"
+      "ROLLBACK;\n"
+      "SELECT COUNT(*) FROM sp_items;");
+  EXPECT_EQ(rc3, 0) << out3;
+  EXPECT_TRUE(
+      has_sequence(out3, {"BEGIN", "SET", "1|one\n2|two\n", "25006",
+                          "cannot execute INSERT in a read-only transaction",
+                          "ROLLBACK", "2\n"}))
+      << out3;
+
+  // 4. SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY rejects auto-commit
+  //    DML on the session until READ WRITE re-enables writes.
+  auto [rc4, out4] = RunPsql(
+      port,
+      "\\set VERBOSITY verbose\n"
+      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;\n"
+      "INSERT INTO sp_items VALUES (97, 'sess_ro');\n"
+      "SELECT id, label FROM sp_items ORDER BY id;\n"
+      "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;\n"
+      "INSERT INTO sp_items VALUES (3, 'three');\n"
+      "SELECT id, label FROM sp_items ORDER BY id;");
+  EXPECT_EQ(rc4, 0) << out4;
+  EXPECT_TRUE(has_sequence(
+      out4, {"SET", "25006", "cannot execute INSERT in a read-only transaction",
+             "1|one\n2|two\n", "SET", "INSERT 0 1", "1|one\n2|two\n3|three\n"}))
+      << out4;
+
+  // 5. COMMIT AND CHAIN and ROLLBACK AND CHAIN inherit explicit READ COMMITTED
+  //    + READ ONLY attributes across chained transaction boundaries and emit
+  //    proper command tags while leaving the session clean after ROLLBACK.
+  auto [rc5, out5] = RunPsql(
+      port,
+      "\\set VERBOSITY verbose\n"
+      "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY;\n"
+      "SELECT id, label FROM sp_items ORDER BY id;\n"
+      "COMMIT AND CHAIN;\n"
+      "INSERT INTO sp_items VALUES (96, 'chain_ro_1');\n"
+      "ROLLBACK AND CHAIN;\n"
+      "SELECT id, label FROM sp_items ORDER BY id;\n"
+      "INSERT INTO sp_items VALUES (95, 'chain_ro_2');\n"
+      "ROLLBACK;\n"
+      "SELECT COUNT(*) FROM sp_items;");
+  EXPECT_EQ(rc5, 0) << out5;
+  EXPECT_TRUE(has_sequence(
+      out5, {"BEGIN", "1|one\n2|two\n3|three\n", "COMMIT", "25006",
+             "cannot execute INSERT in a read-only transaction", "ROLLBACK",
+             "1|one\n2|two\n3|three\n", "25006",
+             "cannot execute INSERT in a read-only transaction", "ROLLBACK",
+             "3\n"}))
+      << out5;
+
+  srv.Stop();
+}
