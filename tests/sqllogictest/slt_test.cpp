@@ -3,11 +3,12 @@
 // =============================================================================
 //
 // Verifies both:
-//   1. `SltRunner` negative/diagnostic behavior (bad SQLSTATE detection, row
-//      mismatch detection, column-type / column-count mismatch detection, and
-//      malformed grammar / `halt` handling) so the runner is proven not to
+//   1. `SltRunner` positive and negative/diagnostic behavior (bad SQLSTATE
+//      detection, row/column mismatches, malformed grammar, `halt`,
+//      multi-connection interleaving, `disconnect`, `txn-state`, `statement ok
+//      tag=...`, and `restart` durability) so the runner is proven not to
 //      silently accept broken tests.
-//   2. All six curated M1-M4 SQL regression suites under
+//   2. Auto-discovered SQL regression suites (`*.test`) under
 //      `tests/sqllogictest/suites/`.
 // =============================================================================
 
@@ -16,12 +17,15 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace rocksql {
 namespace {
@@ -61,8 +65,50 @@ class TempSltScript {
   std::filesystem::path path_;
 };
 
-std::filesystem::path SuitePath(std::string_view filename) {
-  return std::filesystem::path(ROCKSQL_SLT_SUITE_DIR) / filename;
+// Auto-discovers every `*.test` file in `ROCKSQL_SLT_SUITE_DIR` sorted by
+// filename so adding a new SQL regression suite requires zero C++ edits and
+// zero recompilation of `sqllogictest_suite`.
+std::vector<std::filesystem::path> DiscoverSltSuites() {
+  std::vector<std::filesystem::path> suites;
+  const std::filesystem::path suite_dir(ROCKSQL_SLT_SUITE_DIR);
+
+  std::error_code ec;
+  if (!std::filesystem::exists(suite_dir, ec) ||
+      !std::filesystem::is_directory(suite_dir, ec)) {
+    return suites;
+  }
+
+  for (const auto& entry :
+       std::filesystem::directory_iterator(suite_dir, ec)) {
+    if (entry.is_regular_file(ec) && entry.path().extension() == ".test") {
+      suites.push_back(entry.path());
+    }
+  }
+
+  std::sort(suites.begin(), suites.end(),
+            [](const std::filesystem::path& lhs,
+               const std::filesystem::path& rhs) {
+              return lhs.filename().string() < rhs.filename().string();
+            });
+  return suites;
+}
+
+// Sanitizes a `.test` file stem into valid GoogleTest identifier characters
+// (`[A-Za-z0-9_]`), replacing hyphens, dots, or spaces with `_` so
+// `INSTANTIATE_TEST_SUITE_P` produces clean, filterable test case names.
+std::string SanitizeSltSuiteName(
+    const testing::TestParamInfo<std::filesystem::path>& info) {
+  std::string name = info.param.stem().string();
+  for (char& ch : name) {
+    const auto uch = static_cast<unsigned char>(ch);
+    if (!std::isalnum(uch) && ch != '_') {
+      ch = '_';
+    }
+  }
+  if (name.empty()) {
+    name = "suite_" + std::to_string(info.index);
+  }
+  return name;
 }
 
 }  // namespace
@@ -253,54 +299,315 @@ TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
   }
 }
 
+TEST(SltRunnerSelfTest, MultiConnectionDisconnectAndTxnState) {
+  {
+    TempSltScript script(
+        "multi_conn_disconnect",
+        "statement ok\n"
+        "CREATE TABLE items (id INT PRIMARY KEY, v INT)\n"
+        "\n"
+        "statement ok\n"
+        "INSERT INTO items VALUES (1, 10)\n"
+        "\n"
+        "txn-state I\n"
+        "\n"
+        "connection s1\n"
+        "\n"
+        "txn-state I\n"
+        "\n"
+        "statement ok\n"
+        "BEGIN\n"
+        "\n"
+        "txn-state T\n"
+        "\n"
+        "statement ok\n"
+        "INSERT INTO items VALUES (2, 20)\n"
+        "\n"
+        "connection s2\n"
+        "\n"
+        "txn-state I\n"
+        "\n"
+        "query I nosort\n"
+        "SELECT id FROM items ORDER BY id\n"
+        "----\n"
+        "1\n"
+        "\n"
+        "connection s1\n"
+        "\n"
+        "query I nosort\n"
+        "SELECT id FROM items ORDER BY id\n"
+        "----\n"
+        "1\n"
+        "2\n"
+        "\n"
+        "statement error 22012\n"
+        "SELECT 1 / 0\n"
+        "\n"
+        "txn-state E\n"
+        "\n"
+        "connection s2\n"
+        "\n"
+        "disconnect s1\n"
+        "\n"
+        "query I nosort\n"
+        "SELECT id FROM items ORDER BY id\n"
+        "----\n"
+        "1\n"
+        "\n"
+        "statement ok\n"
+        "CREATE INDEX idx_items_v ON items (v)\n"
+        "\n"
+        "connection default\n"
+        "\n"
+        "statement ok\n"
+        "BEGIN\n"
+        "\n"
+        "statement ok\n"
+        "INSERT INTO items VALUES (3, 30)\n"
+        "\n"
+        "txn-state T\n"
+        "\n"
+        "disconnect default\n"
+        "\n"
+        "txn-state I\n"
+        "\n"
+        "query I nosort\n"
+        "SELECT id FROM items ORDER BY id\n"
+        "----\n"
+        "1\n");
+    auto res = SltRunner::RunFile(script.path());
+    ASSERT_TRUE(res.ok()) << res.status().message();
+  }
+
+  {
+    TempSltScript script(
+        "disconnect_active_falls_back_to_default",
+        "statement ok\n"
+        "CREATE TABLE t (id INT PRIMARY KEY)\n"
+        "\n"
+        "connection s3\n"
+        "\n"
+        "statement ok\n"
+        "BEGIN\n"
+        "\n"
+        "txn-state T\n"
+        "\n"
+        "disconnect s3\n"
+        "\n"
+        "txn-state I\n"
+        "\n"
+        "statement ok\n"
+        "INSERT INTO t VALUES (1)\n"
+        "\n"
+        "query I nosort\n"
+        "SELECT id FROM t\n"
+        "----\n"
+        "1\n");
+    auto res = SltRunner::RunFile(script.path());
+    ASSERT_TRUE(res.ok()) << res.status().message();
+  }
+
+  {
+    TempSltScript script(
+        "disconnect_default_twice_fails",
+        "statement ok\n"
+        "SELECT 1\n"
+        "\n"
+        "disconnect default\n"
+        "\n"
+        "disconnect default\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
+    EXPECT_NE(res.status().message().find(":6"), std::string::npos)
+        << res.status().message();
+  }
+
+  {
+    TempSltScript script(
+        "disconnect_unknown",
+        "disconnect unknown_conn\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
+    EXPECT_NE(res.status().message().find(":1"), std::string::npos)
+        << res.status().message();
+  }
+
+  {
+    TempSltScript script(
+        "txn_state_mismatch",
+        "txn-state T\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_NE(res.status().message().find(":1"), std::string::npos)
+        << res.status().message();
+    EXPECT_NE(res.status().message().find("T"), std::string::npos)
+        << res.status().message();
+    EXPECT_NE(res.status().message().find("I"), std::string::npos)
+        << res.status().message();
+  }
+}
+
+TEST(SltRunnerSelfTest, StatementOkTagMatching) {
+  {
+    TempSltScript script(
+        "tag_ok_matches",
+        "statement ok tag=CREATE TABLE\n"
+        "CREATE TABLE tag_t (id INT PRIMARY KEY)\n"
+        "\n"
+        "statement ok tag=INSERT 0 2\n"
+        "INSERT INTO tag_t VALUES (1), (2)\n"
+        "\n"
+        "statement ok tag=BEGIN\n"
+        "BEGIN\n"
+        "\n"
+        "statement ok tag=SAVEPOINT\n"
+        "SAVEPOINT sp1\n"
+        "\n"
+        "statement ok tag=ROLLBACK\n"
+        "ROLLBACK TO SAVEPOINT sp1\n"
+        "\n"
+        "statement ok tag=COMMIT\n"
+        "COMMIT\n");
+    auto res = SltRunner::RunFile(script.path());
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value().statements_executed, 6u);
+  }
+
+  {
+    TempSltScript script(
+        "tag_mismatch",
+        "statement ok\n"
+        "BEGIN\n"
+        "\n"
+        "statement ok tag=COMMIT\n"
+        "ROLLBACK\n");
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok());
+    EXPECT_NE(res.status().message().find(":4"), std::string::npos)
+        << res.status().message();
+    EXPECT_NE(res.status().message().find("COMMIT"), std::string::npos)
+        << res.status().message();
+    EXPECT_NE(res.status().message().find("ROLLBACK"), std::string::npos)
+        << res.status().message();
+  }
+
+  for (const char* bad_line : {
+           "statement ok tag=\nSELECT 1\n",
+           "statement ok tag=   \nSELECT 1\n",
+           "statement ok bogus\nSELECT 1\n",
+       }) {
+    TempSltScript script("malformed_tag", bad_line);
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok()) << bad_line;
+    EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR) << bad_line;
+    EXPECT_NE(res.status().message().find(":1"), std::string::npos)
+        << res.status().message();
+  }
+}
+
+TEST(SltRunnerSelfTest, RestartPersistsCommittedAndAbortsUncommitted) {
+  TempSltScript script(
+      "restart_durability",
+      "statement ok\n"
+      "CREATE TABLE durable (id INT PRIMARY KEY, label TEXT NOT NULL)\n"
+      "\n"
+      "statement ok\n"
+      "INSERT INTO durable VALUES (1, 'persisted')\n"
+      "\n"
+      "connection s2\n"
+      "\n"
+      "statement ok\n"
+      "BEGIN\n"
+      "\n"
+      "statement ok\n"
+      "INSERT INTO durable VALUES (2, 'uncommitted')\n"
+      "\n"
+      "txn-state T\n"
+      "\n"
+      "query I nosort\n"
+      "SELECT COUNT(*) FROM durable\n"
+      "----\n"
+      "2\n"
+      "\n"
+      "restart\n"
+      "\n"
+      "txn-state I\n"
+      "\n"
+      "query IT nosort\n"
+      "SELECT id, label FROM durable ORDER BY id\n"
+      "----\n"
+      "1\tpersisted\n"
+      "\n"
+      "connection s2\n"
+      "\n"
+      "txn-state I\n");
+  auto res = SltRunner::RunFile(script.path());
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  EXPECT_EQ(res.value().restarts_executed, 1u);
+}
+
+TEST(SltRunnerSelfTest, RejectsMalformedNewDirectives) {
+  for (const char* bad_script : {
+           "txn-state X\n",
+           "txn-state\n",
+           "txn-state I extra\n",
+           "connection\n",
+           "connection s1 s2\n",
+           "connection bad/name\n",
+           "disconnect\n",
+           "disconnect s1 s2\n",
+           "restart extra\n",
+       }) {
+    TempSltScript script("malformed_new_directive", bad_script);
+    auto res = SltRunner::RunFile(script.path());
+    EXPECT_FALSE(res.ok()) << bad_script;
+    EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR) << bad_script;
+    EXPECT_NE(res.status().message().find(":1"), std::string::npos)
+        << res.status().message();
+    EXPECT_EQ(res.status().message().find("unknown .test directive"),
+              std::string::npos)
+        << res.status().message();
+  }
+}
+
+TEST(SltRunnerSelfTest, DiscoversAllCuratedSuites) {
+  const std::vector<std::filesystem::path> suites = DiscoverSltSuites();
+  EXPECT_GE(suites.size(), 7u);
+
+  bool found_txn_suite = false;
+  for (const auto& path : suites) {
+    if (path.filename() == "txn_savepoint_readonly.test") {
+      found_txn_suite = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_txn_suite);
+}
+
 // -----------------------------------------------------------------------------
-// Curated M1-M4 SQL Regression Suites
+// Auto-Discovered SQL Regression Suites (`tests/sqllogictest/suites/*.test`)
 // -----------------------------------------------------------------------------
+//
+// Using `testing::TestWithParam<std::filesystem::path>` fed by
+// `DiscoverSltSuites()` eliminates any hardcoded per-suite `TEST(...)` list in
+// C++: dropping a new `.test` file into `tests/sqllogictest/suites/` makes it
+// runnable immediately with zero C++ edits and zero recompilation.
 
-TEST(SqllogictestSuite, BasicTypesExpr) {
-  auto res = SltRunner::RunFile(SuitePath("basic_types_expr.test"));
-  ASSERT_TRUE(res.ok()) << res.status().message();
-  EXPECT_GT(res.value().statements_executed, 0u);
-  EXPECT_GT(res.value().queries_executed, 0u);
-  EXPECT_GT(res.value().expected_errors_verified, 0u);
+class SqllogictestSuite
+    : public testing::TestWithParam<std::filesystem::path> {};
+
+TEST_P(SqllogictestSuite, RunSuite) {
+  const std::filesystem::path& suite_path = GetParam();
+  auto res = SltRunner::RunFile(suite_path);
+  ASSERT_TRUE(res.ok()) << suite_path << ": " << res.status().message();
+  EXPECT_GT(res.value().statements_executed + res.value().queries_executed, 0u)
+      << suite_path << " executed neither statements nor queries";
 }
 
-TEST(SqllogictestSuite, Joins) {
-  auto res = SltRunner::RunFile(SuitePath("joins.test"));
-  ASSERT_TRUE(res.ok()) << res.status().message();
-  EXPECT_GT(res.value().statements_executed, 0u);
-  EXPECT_GT(res.value().queries_executed, 0u);
-}
-
-TEST(SqllogictestSuite, AggSortLimit) {
-  auto res = SltRunner::RunFile(SuitePath("agg_sort_limit.test"));
-  ASSERT_TRUE(res.ok()) << res.status().message();
-  EXPECT_GT(res.value().statements_executed, 0u);
-  EXPECT_GT(res.value().queries_executed, 0u);
-}
-
-TEST(SqllogictestSuite, MvccIndexesDml) {
-  auto res = SltRunner::RunFile(SuitePath("mvcc_indexes_dml.test"));
-  ASSERT_TRUE(res.ok()) << res.status().message();
-  EXPECT_GT(res.value().statements_executed, 0u);
-  EXPECT_GT(res.value().queries_executed, 0u);
-  EXPECT_GT(res.value().expected_errors_verified, 0u);
-}
-
-TEST(SqllogictestSuite, SubqueriesCtes) {
-  auto res = SltRunner::RunFile(SuitePath("subqueries_ctes.test"));
-  ASSERT_TRUE(res.ok()) << res.status().message();
-  EXPECT_GT(res.value().statements_executed, 0u);
-  EXPECT_GT(res.value().queries_executed, 0u);
-  EXPECT_GT(res.value().expected_errors_verified, 0u);
-}
-
-TEST(SqllogictestSuite, PgCatalog) {
-  auto res = SltRunner::RunFile(SuitePath("pg_catalog.test"));
-  ASSERT_TRUE(res.ok()) << res.status().message();
-  EXPECT_GT(res.value().statements_executed, 0u);
-  EXPECT_GT(res.value().queries_executed, 0u);
-  EXPECT_GT(res.value().expected_errors_verified, 0u);
-}
+INSTANTIATE_TEST_SUITE_P(Suites, SqllogictestSuite,
+                         testing::ValuesIn(DiscoverSltSuites()),
+                         SanitizeSltSuiteName);
 
 }  // namespace rocksql

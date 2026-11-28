@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -142,6 +144,21 @@ bool IsValidSqlStateToken(std::string_view token) noexcept {
   return true;
 }
 
+// Connection identifiers in `.test` scripts are non-empty single tokens made
+// up of ASCII alphanumerics, '_', or '-' (e.g. `default`, `s1`, `writer_2`).
+bool IsValidConnectionName(std::string_view name) noexcept {
+  if (name.empty()) {
+    return false;
+  }
+  for (char ch : name) {
+    const auto uch = static_cast<unsigned char>(ch);
+    if (!std::isalnum(uch) && ch != '_' && ch != '-') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool IsValidColTypes(std::string_view col_types) noexcept {
   if (col_types.empty()) {
     return false;
@@ -240,8 +257,14 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
                                      ? slt_path.string()
                                      : slt_path.filename().string();
 
-  // Declaration order ensures `session` is destroyed before `db`, and `db` is
-  // closed before `temp_dir` cleans up the temporary RocksDB data directory.
+  // Declaration order encodes the strict teardown invariant across both normal
+  // completion and early error returns:
+  //   1. `sessions` is declared AFTER `db`, so C++ reverse destruction destroys
+  //      every `Session` first — aborting any active explicit transaction and
+  //      releasing `txn_schema_lock_` BEFORE `Database` tears down `Catalog`,
+  //      `TxnManager`, and `RocksEngine`.
+  //   2. `db` is declared AFTER `temp_dir`, so RocksDB closes cleanly before
+  //      `ScopedTempDbDir` deletes the underlying directory.
   ScopedTempDbDir temp_dir(slt_path);
 
   DbConfig cfg;
@@ -254,7 +277,26 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     return db_res.status();
   }
   std::unique_ptr<Database> db = std::move(db_res).value();
-  std::unique_ptr<Session> session = db->CreateSession();
+  std::unordered_map<std::string, std::unique_ptr<Session>> sessions;
+  std::string active_conn = "default";
+  uint32_t next_conn_id = 1;
+
+  // Lazily opens `active_conn` on demand instead of eagerly recreating
+  // `"default"` inside `disconnect` or `restart`. Eager recreation inside
+  // `disconnect default` would mask bugs where a script calls `disconnect
+  // default` twice without opening a session in between, whereas lazy creation
+  // keeps disconnected state observable while restoring `"default"` seamlessly
+  // on the next statement, query, or `txn-state`.
+  auto get_or_create_active_session = [&]() -> Session* {
+    auto it = sessions.find(active_conn);
+    if (it != sessions.end()) {
+      return it->second.get();
+    }
+    auto [inserted_it, inserted] =
+        sessions.emplace(active_conn, db->CreateSession(next_conn_id++));
+    (void)inserted;
+    return inserted_it->second.get();
+  };
 
   SltSummary summary;
   size_t line_idx = 0;
@@ -267,8 +309,9 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     }
 
     const size_t directive_line = line_idx + 1;
+    const std::string_view directive_line_sv = lines[line_idx];
     const std::vector<std::string_view> tokens =
-        SplitWhitespaceTokens(lines[line_idx]);
+        SplitWhitespaceTokens(directive_line_sv);
     ++line_idx;
 
     if (tokens.empty()) {
@@ -289,14 +332,166 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
     }
 
     // -------------------------------------------------------------------------
-    // `statement ok` | `statement error [SQLSTATE]`
+    // `connection <name>`
+    // -------------------------------------------------------------------------
+    if (tokens[0] == "connection") {
+      if (tokens.size() != 2) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": malformed connection directive (expected 'connection <name>')");
+      }
+      if (!IsValidConnectionName(tokens[1])) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": invalid connection name '" + std::string(tokens[1]) +
+                "' (allowed: alphanumeric, '_', '-')");
+      }
+
+      active_conn = std::string(tokens[1]);
+      (void)get_or_create_active_session();
+      continue;
+    }
+
+    // -------------------------------------------------------------------------
+    // `disconnect <name>`
+    // -------------------------------------------------------------------------
+    if (tokens[0] == "disconnect") {
+      if (tokens.size() != 2) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": malformed disconnect directive (expected 'disconnect <name>')");
+      }
+      if (!IsValidConnectionName(tokens[1])) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": invalid connection name '" + std::string(tokens[1]) + "'");
+      }
+
+      const std::string target(tokens[1]);
+      auto it = sessions.find(target);
+      if (it == sessions.end()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": disconnect target '" + target +
+                "' is not an open connection");
+      }
+
+      // Erasing destroys the `Session` immediately, aborting any uncommitted
+      // transaction and unlocking `txn_schema_lock_` so another connection can
+      // execute DDL without blocking.
+      sessions.erase(it);
+      if (active_conn == target) {
+        active_conn = "default";
+      }
+      continue;
+    }
+
+    // -------------------------------------------------------------------------
+    // `txn-state <I|T|E>`
+    // -------------------------------------------------------------------------
+    if (tokens[0] == "txn-state") {
+      if (tokens.size() != 2) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": malformed txn-state directive (expected 'txn-state <I|T|E>')");
+      }
+      if (tokens[1] != "I" && tokens[1] != "T" && tokens[1] != "E") {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": invalid txn-state '" + std::string(tokens[1]) +
+                "' (expected 'I', 'T', or 'E')");
+      }
+
+      const char expected_state = tokens[1][0];
+      const char actual_state =
+          get_or_create_active_session()->TransactionStatusChar();
+      if (actual_state != expected_state) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": txn-state mismatch on connection '" + active_conn +
+                "': expected '" + std::string(1, expected_state) +
+                "', actual '" + std::string(1, actual_state) + "'");
+      }
+      continue;
+    }
+
+    // -------------------------------------------------------------------------
+    // `restart`
+    // -------------------------------------------------------------------------
+    if (tokens[0] == "restart") {
+      if (tokens.size() != 1) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            FormatLocation(file_label, directive_line) +
+                ": unexpected arguments after 'restart' directive");
+      }
+
+      // Destroy all `Session` handles BEFORE resetting `db` so every active
+      // `Transaction` is aborted and every `txn_schema_lock_` is released prior
+      // to shutting down `Catalog`, `TxnManager`, and `RocksEngine`.
+      sessions.clear();
+      db.reset();
+
+      auto reopen_res = Database::Open(cfg);
+      if (!reopen_res.ok()) {
+        return Status::Error(
+            reopen_res.status().sql_state(),
+            FormatLocation(file_label, directive_line) +
+                ": restart failed to reopen database: " +
+                reopen_res.status().message());
+      }
+      db = std::move(reopen_res).value();
+      active_conn = "default";
+      ++summary.restarts_executed;
+      continue;
+    }
+
+    // -------------------------------------------------------------------------
+    // `statement ok [tag=<EXPECTED_TAG>]` | `statement error [SQLSTATE]`
     // -------------------------------------------------------------------------
     if (tokens[0] == "statement") {
       bool expect_ok = false;
+      std::optional<std::string> expected_tag;
       std::string expected_sqlstate;
 
-      if (tokens.size() == 2 && tokens[1] == "ok") {
+      if (tokens.size() >= 2 && tokens[1] == "ok") {
         expect_ok = true;
+        if (tokens.size() > 2) {
+          // Slice `directive_line_sv` directly after the `"ok"` token rather
+          // than joining `SplitWhitespaceTokens` so internal spaces in
+          // multi-word PostgreSQL tags (e.g., `"INSERT 0 2"`, `"CREATE TABLE"`)
+          // are preserved verbatim while outer padding is trimmed.
+          const size_t ok_end_offset = static_cast<size_t>(
+              (tokens[1].data() + tokens[1].size()) -
+              directive_line_sv.data());
+          std::string_view rest =
+              TrimAsciiSpacesAndTabs(directive_line_sv.substr(ok_end_offset));
+          if (!rest.starts_with("tag=")) {
+            return Status::Error(
+                SqlState::SYNTAX_ERROR,
+                FormatLocation(file_label, directive_line) +
+                    ": malformed statement ok directive (expected 'statement "
+                    "ok' or 'statement ok tag=<EXPECTED_TAG>')");
+          }
+          rest.remove_prefix(4);
+          const std::string_view tag_sv = TrimAsciiSpacesAndTabs(rest);
+          if (tag_sv.empty()) {
+            return Status::Error(
+                SqlState::SYNTAX_ERROR,
+                FormatLocation(file_label, directive_line) +
+                    ": empty command tag after 'tag=' in statement ok "
+                    "directive");
+          }
+          expected_tag = std::string(tag_sv);
+        }
       } else if (tokens.size() == 2 && tokens[1] == "error") {
         expect_ok = false;
       } else if (tokens.size() == 3 && tokens[1] == "error") {
@@ -313,8 +508,8 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
         return Status::Error(
             SqlState::SYNTAX_ERROR,
             FormatLocation(file_label, directive_line) +
-                ": malformed statement directive (expected 'statement ok' or "
-                "'statement error [SQLSTATE]')");
+                ": malformed statement directive (expected 'statement ok "
+                "[tag=<EXPECTED_TAG>]' or 'statement error [SQLSTATE]')");
       }
 
       std::string sql;
@@ -333,7 +528,7 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
                 ": missing SQL body after statement directive");
       }
 
-      auto exec_res = session->Execute(sql);
+      auto exec_res = get_or_create_active_session()->Execute(sql);
       ++summary.statements_executed;
 
       if (expect_ok) {
@@ -345,6 +540,27 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
               FormatLocation(file_label, directive_line) +
                   ": statement ok failed with SQLSTATE " + actual_state +
                   " (" + exec_res.status().message() + ")\nSQL:\n" + sql);
+        }
+
+        if (expected_tag.has_value()) {
+          const std::vector<QueryResult>& results = exec_res.value();
+          if (results.empty()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                FormatLocation(file_label, directive_line) +
+                    ": statement ok command tag mismatch\nExpected tag: '" +
+                    *expected_tag +
+                    "'\nActual tag:   <0 QueryResults>\nSQL:\n" + sql);
+          }
+          const std::string& actual_tag = results.back().command_tag;
+          if (actual_tag != *expected_tag) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                FormatLocation(file_label, directive_line) +
+                    ": statement ok command tag mismatch\nExpected tag: '" +
+                    *expected_tag + "'\nActual tag:   '" + actual_tag +
+                    "'\nSQL:\n" + sql);
+          }
         }
       } else {
         if (exec_res.ok()) {
@@ -450,7 +666,7 @@ Result<SltSummary> SltRunner::RunFile(const std::filesystem::path& slt_path) {
         ++line_idx;
       }
 
-      auto exec_res = session->Execute(sql);
+      auto exec_res = get_or_create_active_session()->Execute(sql);
       if (!exec_res.ok()) {
         const std::string actual_state(
             SqlStateCode(exec_res.status().sql_state()));

@@ -1,0 +1,824 @@
+# =============================================================================
+# txn_savepoint_readonly.test — Multi-Session MVCC, Savepoints, Read-Only & Restart
+# =============================================================================
+#
+# Exercises multi-session transaction isolation, write-write conflicts (40001),
+# concurrent duplicate inserts (23505), disconnect rollback unblocking DDL,
+# savepoint shadowing & FAILED_TXN recovery, READ ONLY / SET TRANSACTION /
+# SET SESSION CHARACTERISTICS transactional GUC rollback, COMMIT/ROLLBACK AND
+# CHAIN, command-tag verification, and RocksDB restart durability.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Setup & Command Tag Verification
+# -----------------------------------------------------------------------------
+
+txn-state I
+
+statement ok tag=CREATE TABLE
+CREATE TABLE acct (
+  id INT PRIMARY KEY,
+  bal INT NOT NULL,
+  code TEXT
+)
+
+statement ok tag=CREATE INDEX
+CREATE UNIQUE INDEX idx_acct_code ON acct (code)
+
+statement ok tag=INSERT 0 2
+INSERT INTO acct VALUES (1, 100, 'c1'), (2, 200, 'c2')
+
+# -----------------------------------------------------------------------------
+# 2. Multi-Session MVCC: Snapshot Isolation, 40001, 23505 & READ COMMITTED
+# -----------------------------------------------------------------------------
+
+connection s1
+
+txn-state I
+
+statement ok tag=BEGIN
+BEGIN
+
+txn-state T
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN
+
+txn-state T
+
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 150 WHERE id = 1
+
+connection s2
+
+# s2 stays isolated under default REPEATABLE READ and must not see s1's write.
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+100
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 250 WHERE id = 1
+
+connection s1
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+connection s2
+
+# s2 attempts to commit conflicting update on id=1 -> 40001 and resets to IDLE.
+statement error 40001
+COMMIT
+
+txn-state I
+
+# Concurrent duplicate INSERT on primary key -> 23505 on commit.
+connection s1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (10, 10, 'c10')
+
+connection s2
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (10, 99, 'c10_other')
+
+connection s1
+
+statement ok
+COMMIT
+
+connection s2
+
+statement error 23505
+COMMIT
+
+txn-state I
+
+# Concurrent duplicate INSERT on unique secondary index -> 23505 on commit.
+connection s1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (11, 11, 'shared_code')
+
+connection s2
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (12, 12, 'shared_code')
+
+connection s1
+
+statement ok
+COMMIT
+
+connection s2
+
+statement error 23505
+COMMIT
+
+txn-state I
+
+# READ COMMITTED refreshes snapshot between statements while still isolating
+# uncommitted writes.
+connection s2
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+150
+
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 175 WHERE id = 1
+
+connection s2
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+175
+
+statement ok
+COMMIT
+
+txn-state I
+
+# -----------------------------------------------------------------------------
+# 3. Disconnect Mid-Transaction Aborts Uncommitted Work & Unblocks DDL
+# -----------------------------------------------------------------------------
+
+connection transient
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (99, 999, 'temp_99')
+
+txn-state T
+
+connection default
+
+# Disconnecting `transient` must roll back row 99 and release txn_schema_lock_.
+disconnect transient
+
+query I nosort
+SELECT COUNT(*) FROM acct WHERE id = 99
+----
+0
+
+statement ok tag=CREATE INDEX
+CREATE INDEX idx_acct_bal ON acct (bal)
+
+statement ok tag=DROP INDEX
+DROP INDEX idx_acct_bal
+
+# Disconnecting `default` while holding an open write transaction rolls it back
+# and lazily recreates a fresh IDLE `default` session on the next command.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (98, 980, 'temp_98')
+
+txn-state T
+
+disconnect default
+
+txn-state I
+
+query I nosort
+SELECT COUNT(*) FROM acct WHERE id = 98
+----
+0
+
+# -----------------------------------------------------------------------------
+# 4. Savepoint Recovery, FAILED_TXN (25P02), Shadowing & READ COMMITTED GC
+# -----------------------------------------------------------------------------
+
+# Savepoint commands outside a transaction fail with 25P01 and stay IDLE.
+statement error 25P01
+SAVEPOINT sp_idle
+
+txn-state I
+
+statement error 25P01
+ROLLBACK TO sp_idle
+
+txn-state I
+
+statement error 25P01
+RELEASE sp_idle
+
+txn-state I
+
+# FAILED_TXN ('E') recovery across 23505, 42601, 23502, 22012, and 3B001.
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=INSERT 0 1
+INSERT INTO acct VALUES (20, 200, 'c20')
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp1
+
+statement error 23505
+INSERT INTO acct VALUES (1, 999, 'dup_pk')
+
+txn-state E
+
+statement error 25P02
+SELECT * FROM acct
+
+statement error 25P02
+SAVEPOINT sp_blocked
+
+statement error 25P02
+RELEASE sp1
+
+statement error 3B001
+ROLLBACK TO missing_sp
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp1
+
+txn-state T
+
+statement error 42601
+SELECT FROM WHERE
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK WORK TO SAVEPOINT sp1
+
+txn-state T
+
+statement error 23502
+INSERT INTO acct VALUES (21, NULL, 'c21')
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK TRANSACTION TO sp1
+
+txn-state T
+
+statement error 22012
+SELECT 1 / 0
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK TO sp1
+
+txn-state T
+
+statement ok tag=INSERT 0 1
+INSERT INTO acct VALUES (21, 210, 'c21')
+
+statement ok tag=RELEASE
+RELEASE SAVEPOINT sp1
+
+txn-state T
+
+statement error 3B001
+RELEASE sp1
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+# Duplicate savepoint name shadowing + repeatable ROLLBACK TO + RELEASE.
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO acct VALUES (30, 300, 'c30')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO acct VALUES (31, 310, 'c31')
+
+statement ok
+ROLLBACK TO a
+
+query I nosort
+SELECT id FROM acct WHERE id >= 30 ORDER BY id
+----
+30
+
+statement ok
+INSERT INTO acct VALUES (32, 320, 'c32')
+
+statement ok
+ROLLBACK TO a
+
+query I nosort
+SELECT id FROM acct WHERE id >= 30 ORDER BY id
+----
+30
+
+statement ok tag=RELEASE
+RELEASE a
+
+statement ok tag=ROLLBACK
+ROLLBACK TO a
+
+query I nosort
+SELECT id FROM acct WHERE id >= 30 ORDER BY id
+----
+
+statement ok
+COMMIT
+
+# DELETE -> SAVEPOINT a -> INSERT same key -> SAVEPOINT a -> UPDATE -> unwind.
+statement ok
+INSERT INTO acct VALUES (50, 500, 'c50')
+
+statement ok
+BEGIN
+
+statement ok tag=DELETE 1
+DELETE FROM acct WHERE id = 50
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO acct VALUES (50, 501, 'c50_v1')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+UPDATE acct SET bal = 502 WHERE id = 50
+
+query I nosort
+SELECT bal FROM acct WHERE id = 50
+----
+502
+
+statement ok
+ROLLBACK TO a
+
+query I nosort
+SELECT bal FROM acct WHERE id = 50
+----
+501
+
+statement ok
+RELEASE a
+
+statement ok
+ROLLBACK TO a
+
+query I nosort
+SELECT bal FROM acct WHERE id = 50
+----
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT bal FROM acct WHERE id = 50
+----
+
+# READ COMMITTED + SAVEPOINT: rolling back a post-savepoint write clears its
+# conflict check while preserving the pre-savepoint write conflict check.
+connection s1
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED
+
+statement ok
+UPDATE acct SET bal = 111 WHERE id = 1
+
+statement ok
+SAVEPOINT sp_rc
+
+statement ok
+UPDATE acct SET bal = 222 WHERE id = 2
+
+connection s2
+
+statement ok
+UPDATE acct SET bal = 400 WHERE id = 2
+
+connection s1
+
+statement ok
+ROLLBACK TO sp_rc
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+400
+
+connection s2
+
+statement ok
+UPDATE acct SET bal = 500 WHERE id = 1
+
+connection s1
+
+statement error 40001
+COMMIT
+
+txn-state I
+
+connection default
+
+# -----------------------------------------------------------------------------
+# 5. READ ONLY, SET TRANSACTION & SET SESSION CHARACTERISTICS GUC Rollback
+# -----------------------------------------------------------------------------
+
+statement ok
+BEGIN READ ONLY
+
+txn-state T
+
+statement ok
+SAVEPOINT sp_ro
+
+statement ok
+SELECT * FROM acct WHERE id = 1
+
+statement ok
+EXPLAIN INSERT INTO acct VALUES (70, 700, 'c70')
+
+statement ok
+EXPLAIN ANALYZE SELECT * FROM acct WHERE id = 1
+
+statement error 25006
+INSERT INTO acct VALUES (70, 700, 'c70')
+
+txn-state E
+
+statement ok
+ROLLBACK TO sp_ro
+
+txn-state T
+
+statement error 25006
+UPDATE acct SET bal = 0 WHERE id = 1
+
+txn-state E
+
+statement ok
+ROLLBACK TO sp_ro
+
+statement error 25006
+DELETE FROM acct WHERE id = 1
+
+txn-state E
+
+statement ok
+ROLLBACK TO sp_ro
+
+statement error 25006
+EXPLAIN ANALYZE INSERT INTO acct VALUES (70, 700, 'c70')
+
+txn-state E
+
+statement ok
+ROLLBACK TO sp_ro
+
+statement ok
+COMMIT
+
+txn-state I
+
+# SET TRANSACTION in IDLE emits SET; inside BEGIN before snapshot/savepoint
+# changes isolation/access mode; after query or savepoint fails with 25001.
+statement ok tag=SET
+SET TRANSACTION READ ONLY
+
+txn-state I
+
+statement ok
+BEGIN
+
+statement ok
+EXPLAIN SELECT * FROM acct WHERE id = 1
+
+statement ok tag=SET
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY
+
+connection s2
+
+statement ok
+UPDATE acct SET bal = 555 WHERE id = 1
+
+connection default
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+555
+
+statement error 25006
+INSERT INTO acct VALUES (71, 710, 'c71')
+
+txn-state E
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM acct WHERE id = 1
+
+statement error 25001
+SET TRANSACTION READ ONLY
+
+txn-state E
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT sp_set_txn
+
+statement error 25001
+SET TRANSACTION READ ONLY
+
+txn-state E
+
+statement ok
+ROLLBACK
+
+# SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY & transactional rollback.
+statement ok tag=SET
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+statement error 25006
+INSERT INTO acct VALUES (72, 720, 'c72')
+
+txn-state I
+
+statement error 25006
+CREATE TABLE blocked_ro (x INT)
+
+statement error 25006
+EXPLAIN ANALYZE INSERT INTO acct VALUES (72, 720, 'c72')
+
+statement ok
+BEGIN READ WRITE
+
+statement ok
+INSERT INTO acct VALUES (72, 720, 'c72')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement error 25006
+INSERT INTO acct VALUES (73, 730, 'c73')
+
+statement ok
+ROLLBACK
+
+statement ok tag=SET
+SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+
+# Uncommitted SET SESSION CHARACTERISTICS rolls back on ROLLBACK and ROLLBACK TO.
+statement ok
+BEGIN
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+statement ok
+INSERT INTO acct VALUES (73, 730, 'c73')
+
+statement ok
+ROLLBACK
+
+statement ok
+INSERT INTO acct VALUES (74, 740, 'c74')
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT sp_guc
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+statement ok
+ROLLBACK TO sp_guc
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO acct VALUES (75, 750, 'c75')
+
+statement ok
+BEGIN
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+statement ok
+COMMIT
+
+statement error 25006
+INSERT INTO acct VALUES (76, 760, 'c76')
+
+statement ok tag=SET
+SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+
+# -----------------------------------------------------------------------------
+# 6. COMMIT AND CHAIN & ROLLBACK AND CHAIN
+# -----------------------------------------------------------------------------
+
+statement error 25P01
+COMMIT AND CHAIN
+
+txn-state I
+
+statement error 25P01
+ROLLBACK AND CHAIN
+
+txn-state I
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY
+
+txn-state T
+
+statement ok
+SELECT bal FROM acct WHERE id = 1
+
+statement ok tag=COMMIT
+COMMIT AND CHAIN
+
+txn-state T
+
+connection s2
+
+statement ok
+UPDATE acct SET bal = 600 WHERE id = 1
+
+connection default
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+600
+
+statement error 25006
+INSERT INTO acct VALUES (80, 800, 'c80')
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK AND CHAIN
+
+txn-state T
+
+statement error 25006
+INSERT INTO acct VALUES (80, 800, 'c80')
+
+txn-state E
+
+statement ok tag=ROLLBACK
+COMMIT AND CHAIN
+
+txn-state T
+
+statement error 25006
+INSERT INTO acct VALUES (80, 800, 'c80')
+
+txn-state E
+
+statement ok
+ROLLBACK
+
+txn-state I
+
+# ROLLBACK AND CHAIN in 'T' discards writes and stays in 'T'.
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE
+
+statement ok
+INSERT INTO acct VALUES (81, 810, 'c81')
+
+statement ok tag=ROLLBACK
+ROLLBACK AND CHAIN
+
+txn-state T
+
+query I nosort
+SELECT COUNT(*) FROM acct WHERE id = 81
+----
+0
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+# COMMIT AND CHAIN hitting 40001 aborts cleanly to 'I' without starting a chain.
+statement ok
+BEGIN
+
+statement ok
+UPDATE acct SET bal = 700 WHERE id = 1
+
+connection s2
+
+statement ok
+UPDATE acct SET bal = 750 WHERE id = 1
+
+connection default
+
+statement error 40001
+COMMIT AND CHAIN
+
+txn-state I
+
+# -----------------------------------------------------------------------------
+# 7. Database Restart Durability & Uncommitted Cleanup
+# -----------------------------------------------------------------------------
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (90, 900, 'c90')
+
+statement ok
+COMMIT
+
+connection pre_restart_writer
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO acct VALUES (91, 910, 'uncommitted_91')
+
+txn-state T
+
+restart
+
+txn-state I
+
+query IIT nosort
+SELECT id, bal, code FROM acct WHERE id IN (1, 10, 11, 72, 74, 75, 90, 91) ORDER BY id
+----
+1	750	c1
+10	10	c10
+11	11	shared_code
+72	720	c72
+74	740	c74
+75	750	c75
+90	900	c90
+
+# Unique index persisted across restart still rejects duplicate code values.
+statement error 23505
+INSERT INTO acct VALUES (92, 920, 'c90')
