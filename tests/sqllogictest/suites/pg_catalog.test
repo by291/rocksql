@@ -1,0 +1,490 @@
+# =============================================================================
+# pg_catalog.test — Virtual pg_catalog, Metadata Functions, Regex & Array Ops
+# =============================================================================
+
+# Setup tables & indexes covering PKs, secondary/unique/DESC indexes, NUMERIC(10,2),
+# and a keyless table (verifying hidden _rowid exclusion)
+
+statement ok
+CREATE TABLE customers (
+  id INT PRIMARY KEY,
+  name TEXT NOT NULL,
+  balance NUMERIC(10, 2),
+  joined DATE,
+  active BOOLEAN
+)
+
+statement ok
+CREATE TABLE orders (
+  id INT PRIMARY KEY,
+  cust_id INT,
+  amount NUMERIC(10, 2)
+)
+
+statement ok
+CREATE TABLE audit_log (
+  msg TEXT,
+  sev INT
+)
+
+statement ok
+CREATE UNIQUE INDEX idx_cust_name ON customers (name)
+
+statement ok
+CREATE INDEX idx_orders_cust_desc ON orders (cust_id DESC)
+
+# -----------------------------------------------------------------------------
+# 1. Static & Compatibility Virtual Catalog Tables
+# -----------------------------------------------------------------------------
+
+query ITI nosort
+SELECT oid, nspname, nspowner
+FROM pg_catalog.pg_namespace
+ORDER BY oid
+----
+11	pg_catalog	10
+2200	public	10
+
+query ITT nosort
+SELECT oid, amname, amtype
+FROM pg_catalog.pg_am
+ORDER BY oid
+----
+2	heap	t
+403	btree	i
+
+query ITITT nosort
+SELECT oid, collname, collnamespace, collprovider, collisdeterministic
+FROM pg_catalog.pg_collation
+----
+100	default	11	c	t
+
+query ITTTTTTTTI nosort
+SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb,
+       rolcanlogin, rolreplication, rolbypassrls, rolconnlimit
+FROM pg_catalog.pg_roles
+----
+10	rocksql	t	t	t	t	t	f	t	-1
+
+query IT nosort
+SELECT oid, typname
+FROM pg_catalog.pg_type
+ORDER BY oid
+----
+16	bool
+18	char
+19	name
+20	int8
+23	int4
+25	text
+26	oid
+701	float8
+1082	date
+1114	timestamp
+1700	numeric
+
+query IIII nosort
+SELECT
+  (SELECT COUNT(*) FROM pg_catalog.pg_attrdef),
+  (SELECT COUNT(*) FROM pg_catalog.pg_constraint),
+  (SELECT COUNT(*) FROM pg_catalog.pg_inherits),
+  (SELECT COUNT(*) FROM pg_catalog.pg_tablespace)
+----
+0	0	0	0
+
+# -----------------------------------------------------------------------------
+# 2. Live pg_class, pg_attribute (_rowid excluded, NUMERIC typmod), pg_index
+# -----------------------------------------------------------------------------
+
+query ITTIITII nosort
+SELECT oid, relname, relkind, relam, relnatts, relhasindex, relnamespace, relowner
+FROM pg_catalog.pg_class
+ORDER BY oid
+----
+16385	customers	r	2	5	t	2200	10
+16386	orders	r	2	3	t	2200	10
+16387	audit_log	r	2	2	f	2200	10
+24577	customers_pkey	i	403	1	f	2200	10
+24578	orders_pkey	i	403	1	f	2200	10
+32769	idx_cust_name	i	403	1	f	2200	10
+32770	idx_orders_cust_desc	i	403	1	f	2200	10
+
+# NUMERIC(10,2) encodes atttypmod = ((10 << 16) | 2) + 4 = 655366
+
+query ITIITIT nosort
+SELECT attnum, attname, atttypid, atttypmod, attnotnull, attcollation,
+       pg_catalog.format_type(atttypid, atttypmod)
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 16385
+ORDER BY attnum
+----
+1	id	23	-1	t	0	integer
+2	name	25	-1	t	100	text
+3	balance	1700	655366	f	0	numeric(10,2)
+4	joined	1082	-1	f	0	date
+5	active	16	-1	f	0	boolean
+
+# Hidden _rowid column is excluded from keyless table pg_attribute
+
+query IT nosort
+SELECT attnum, attname
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 16387
+ORDER BY attnum
+----
+1	msg
+2	sev
+
+query IIITTTT nosort
+SELECT indexrelid, indrelid, indnatts, indisunique, indisprimary, indkey, indoption
+FROM pg_catalog.pg_index
+ORDER BY indexrelid
+----
+24577	16385	1	t	t	1	0
+24578	16386	1	t	t	1	0
+32769	16385	1	t	f	2	0
+32770	16386	1	f	f	2	1
+
+# -----------------------------------------------------------------------------
+# 3. Built-in Catalog Functions, Regclass/Regtype Casts & psql \dt / \d Queries
+# -----------------------------------------------------------------------------
+
+query TTTTTTTT nosort
+SELECT
+  current_schema(),
+  pg_catalog.current_schema(),
+  current_database(),
+  pg_catalog.current_database(),
+  version(),
+  pg_catalog.version(),
+  pg_get_userbyid(10),
+  pg_get_userbyid(NULL)
+----
+public	public	rocksql	rocksql	PostgreSQL 16.0 (RockSQL)	PostgreSQL 16.0 (RockSQL)	rocksql	NULL
+
+query TTTTITT nosort
+SELECT
+  pg_table_is_visible(16385),
+  pg_table_is_visible(NULL),
+  pg_get_expr(NULL, 16385),
+  pg_get_expr('x', 16385, true),
+  pg_partition_ancestors(16385),
+  pg_relation_is_publishable(16385),
+  pg_get_statisticsobjdef_columns(1)
+----
+t	NULL	NULL		16385	t	NULL
+
+query TTTTTTTTTT nosort
+SELECT
+  format_type(16, -1),
+  format_type(20, -1),
+  format_type(23, -1),
+  format_type(25, -1),
+  format_type(701, -1),
+  format_type(1082, -1),
+  format_type(1114, -1),
+  format_type(1700, -1),
+  format_type(1700, 655366),
+  format_type(NULL, -1)
+----
+boolean	bigint	integer	text	double precision	date	timestamp without time zone	numeric	numeric(10,2)	NULL
+
+query TTTTT nosort
+SELECT c2.relname,
+       i.indisprimary,
+       i.indisunique,
+       pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+       pg_catalog.pg_get_indexdef(i.indexrelid, 1, true)
+FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+WHERE c.oid = i.indrelid
+  AND i.indexrelid = c2.oid
+  AND c.relname IN ('customers', 'orders')
+ORDER BY i.indexrelid
+----
+customers_pkey	t	t	CREATE UNIQUE INDEX customers_pkey ON public.customers USING btree (id)	id
+orders_pkey	t	t	CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)	id
+idx_cust_name	f	t	CREATE UNIQUE INDEX idx_cust_name ON public.customers USING btree (name)	name
+idx_orders_cust_desc	f	f	CREATE INDEX idx_orders_cust_desc ON public.orders USING btree (cust_id DESC)	cust_id
+
+query TTTTIIII nosort
+SELECT
+  array_to_string('{a,NULL,b}', ','),
+  array_to_string('{a,NULL,b}', ',', 'NA'),
+  array_to_string('1 2', ','),
+  array_to_string(NULL, ','),
+  array_upper('{10,20,30}', 1),
+  array_upper('{}', 1),
+  array_upper('{10,20}', 2),
+  array_upper(NULL, 1)
+----
+a,b	a,NA,b	1 2	NULL	3	NULL	NULL	NULL
+
+query IIIIII nosort
+SELECT
+  '16385'::oid,
+  '16385'::regclass,
+  'customers'::regclass,
+  'public.customers'::regclass,
+  'int4'::regtype,
+  'numeric'::regtype
+----
+16385	16385	16385	16385	23	1700
+
+statement error 42P01
+SELECT 'no_such_table'::regclass
+
+# psql \dt and \d <table> metadata query shapes (OPERATOR & COLLATE)
+
+query TTTT nosort
+SELECT n.nspname AS "Schema",
+       c.relname AS "Name",
+       CASE c.relkind WHEN 'r' THEN 'table' ELSE c.relkind END AS "Type",
+       pg_catalog.pg_get_userbyid(c.relowner) AS "Owner"
+FROM pg_catalog.pg_class c
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', '')
+  AND n.nspname <> 'pg_catalog'
+  AND n.nspname !~ '^pg_toast'
+  AND n.nspname <> 'information_schema'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 1, 2
+----
+public	audit_log	table	rocksql
+public	customers	table	rocksql
+public	orders	table	rocksql
+
+query ITT nosort
+SELECT c.oid, n.nspname, c.relname
+FROM pg_catalog.pg_class c
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relname OPERATOR(pg_catalog.~) '^(customers)$' COLLATE pg_catalog.default
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 2, 3
+----
+16385	public	customers
+
+# -----------------------------------------------------------------------------
+# 4. Regex Operators (~, !~, ~*, !~*), COLLATE, NULLs & Invalid Regex 2201B
+# -----------------------------------------------------------------------------
+
+statement ok
+INSERT INTO audit_log VALUES
+  ('Alpha-1', 1),
+  ('beta-2',  2),
+  ('gamma-3', 3),
+  (NULL,      4)
+
+query TTTTTTTT nosort
+SELECT
+  'hello world' ~ 'wor',
+  'hello' ~ '^H',
+  'hello' ~* '^H',
+  'hello' !~ '^H',
+  'hello' !~* '^H',
+  'abc' OPERATOR(pg_catalog.~) '^a',
+  NULL ~ 'a',
+  'a' ~ NULL
+----
+t	f	t	t	f	t	NULL	NULL
+
+query TI nosort
+SELECT msg, sev
+FROM audit_log
+WHERE msg ~* '^alpha' OR msg !~ '[0-9]'
+ORDER BY sev
+----
+Alpha-1	1
+
+query TTT nosort
+SELECT
+  'abc' COLLATE pg_catalog.default,
+  'def' COLLATE "C",
+  'ghi' COLLATE "POSIX"
+----
+abc	def	ghi
+
+# Invalid regex patterns raise SQLSTATE 2201B; unsupported collate raises 0A000
+
+statement error 2201B
+SELECT 'abc' ~ '['
+
+statement error 2201B
+SELECT 'abc' ~* '(unclosed'
+
+statement error 2201B
+SELECT sev FROM audit_log WHERE msg ~ '(unclosed'
+
+statement error 0A000
+SELECT 'abc' COLLATE "en_US"
+
+# -----------------------------------------------------------------------------
+# 5. Task 7 Array Subscript & Quantified = ANY / = ALL 3-Valued NULL Semantics
+# -----------------------------------------------------------------------------
+
+query TTTTTTTT nosort
+SELECT
+  ('{a,b,c}'::TEXT[])[1],
+  ('{a,b,c}'::TEXT[])[3],
+  ('{a,NULL,c}'::TEXT[])[2],
+  ('{a,b,c}'::TEXT[])[0],
+  ('{a,b,c}'::TEXT[])[4],
+  ('{a,b,c}'::TEXT[])[-1],
+  (NULL::TEXT[])[1],
+  ('{a,b,c}'::TEXT[])[NULL]
+----
+a	c	NULL	NULL	NULL	NULL	NULL	NULL
+
+query TTTT nosort
+SELECT
+  ('{}'::TEXT[])[1],
+  10 = ('{10,20,30}'::INT[])[1],
+  ('{10,20,30}'::INT[])[2] = 25,
+  (SELECT t.arr[2] FROM (VALUES ('{alpha,beta,gamma}')) AS t(arr))
+----
+NULL	t	f	beta
+
+query T nosort
+SELECT (ARRAY(SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = 16385 ORDER BY attnum))[2]
+----
+name
+
+query TTTTTT nosort
+SELECT
+  10 = ANY('{10,20,NULL}'),
+  30 = ANY('{10,20,NULL}'),
+  30 = ANY('{10,20}'),
+  10 = ANY('{}'),
+  (NULL::INT4) = ANY('{10,20}'),
+  (NULL::INT4) = ANY('{}')
+----
+t	NULL	f	f	NULL	f
+
+query TTTTTTTT nosort
+SELECT
+  10 = ALL('{10,10}'),
+  10 = ALL('{10,20}'),
+  10 = ALL('{10,NULL}'),
+  20 = ALL('{10,NULL}'),
+  10 = ALL('{}'),
+  (NULL::INT4) = ALL('{10,20}'),
+  (NULL::INT4) = ALL('{}'),
+  'hello' ~ ANY('{^foo,^hel}')
+----
+t	f	NULL	f	t	NULL	t	t
+
+query I nosort
+SELECT sev
+FROM audit_log
+WHERE sev = ANY('{1,3,NULL}')
+ORDER BY sev
+----
+1
+3
+
+query I nosort
+SELECT sev
+FROM audit_log
+WHERE sev <> ALL('{2,NULL}')
+ORDER BY sev
+----
+
+# -----------------------------------------------------------------------------
+# 6. Shadowing, Live DDL Reflection (CREATE/DROP) & Write Rejections (0A000)
+# -----------------------------------------------------------------------------
+
+# CTE and public table shadowing of unqualified virtual catalog tables
+
+query T nosort
+WITH pg_namespace AS (SELECT 'cte_ns' AS nspname)
+SELECT nspname FROM pg_namespace
+----
+cte_ns
+
+query I nosort
+SELECT COUNT(*) FROM pg_catalog.pg_namespace
+----
+2
+
+statement ok
+CREATE TABLE pg_tablespace (id INT PRIMARY KEY, spcname TEXT)
+
+statement ok
+INSERT INTO pg_tablespace VALUES (1, 'user_ts')
+
+query T nosort
+SELECT spcname FROM pg_tablespace
+----
+user_ts
+
+query I nosort
+SELECT COUNT(*) FROM pg_catalog.pg_tablespace
+----
+0
+
+statement ok
+DROP TABLE pg_tablespace
+
+# Live DDL reflection: CREATE TABLE -> CREATE INDEX -> DROP INDEX -> DROP TABLE
+
+statement ok
+CREATE TABLE temp_rel (id INT PRIMARY KEY, code TEXT)
+
+statement ok
+CREATE INDEX idx_temp_code ON temp_rel (code)
+
+query TT nosort
+SELECT c.relname, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true)
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+WHERE c.relname = 'idx_temp_code'
+----
+idx_temp_code	CREATE INDEX idx_temp_code ON public.temp_rel USING btree (code)
+
+statement ok
+DROP INDEX idx_temp_code
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_class
+WHERE relname = 'idx_temp_code'
+----
+0
+
+statement ok
+DROP TABLE temp_rel
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_class
+WHERE relname IN ('temp_rel', 'temp_rel_pkey')
+----
+0
+
+# Unknown pg_catalog table fails with 42P01; writes targeting pg_catalog.* fail 0A000
+
+statement error 42P01
+SELECT * FROM pg_catalog.does_not_exist
+
+statement error 0A000
+INSERT INTO pg_catalog.pg_class (oid) VALUES (999)
+
+statement error 0A000
+INSERT INTO pg_class (oid) VALUES (999)
+
+statement error 0A000
+UPDATE pg_catalog.pg_namespace SET nspname = 'hacked'
+
+statement error 0A000
+DELETE FROM pg_catalog.pg_type
+
+statement error 0A000
+CREATE TABLE pg_catalog.custom (id INT PRIMARY KEY)
+
+statement error 0A000
+CREATE INDEX idx_bad ON pg_catalog.pg_class (oid)
+
+statement error 0A000
+DROP TABLE pg_catalog.pg_class
+
+statement error 0A000
+ANALYZE pg_catalog.pg_class

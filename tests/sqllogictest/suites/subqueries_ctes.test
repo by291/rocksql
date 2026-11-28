@@ -1,0 +1,895 @@
+# =============================================================================
+# subqueries_ctes.test — Derived Tables, CTEs, Subqueries, Decorrelation & Set/TVF SQL
+# =============================================================================
+
+# Setup base schema and deterministic seed rows
+
+statement ok
+CREATE TABLE dept (id INT PRIMARY KEY, name TEXT, title TEXT)
+
+statement ok
+CREATE TABLE emp (id INT PRIMARY KEY, name TEXT, dept TEXT, salary INT, bonus INT)
+
+statement ok
+CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, amount INT, status TEXT)
+
+statement ok
+CREATE TABLE items (id INT PRIMARY KEY, order_id INT, tag TEXT)
+
+statement ok
+CREATE TABLE empty_tbl (v INT)
+
+statement ok
+INSERT INTO dept VALUES
+  (1, 'eng', 'Engineering'),
+  (2, 'sales', 'Sales'),
+  (3, 'ops', 'Operations')
+
+statement ok
+INSERT INTO emp VALUES
+  (1, 'alice', 'eng',   120, 50),
+  (2, 'bob',   'eng',    80, 20),
+  (3, 'carol', 'sales', 150, 10),
+  (4, 'dave',  'sales',  90, 30),
+  (5, 'eve',   'eng',   200, 100)
+
+statement ok
+INSERT INTO orders VALUES
+  (10, 1,    150, 'paid'),
+  (11, 1,     80, 'paid'),
+  (12, 2,    200, 'pending'),
+  (13, 4,     40, 'paid'),
+  (14, NULL, 500, 'paid')
+
+statement ok
+INSERT INTO items VALUES
+  (100, 10, 'eng'),
+  (101, 11, 'sales'),
+  (102, 12, 'eng'),
+  (103, 13, 'sales')
+
+# -----------------------------------------------------------------------------
+# 1. Derived Tables: aliases, column alias lists, joins, aggregates, barriers
+# -----------------------------------------------------------------------------
+
+query TI nosort
+SELECT s.dept, s.total
+FROM (SELECT dept, SUM(salary) AS total FROM emp GROUP BY dept) s
+WHERE s.total > 250
+ORDER BY s.dept
+----
+eng	400
+
+query IT nosort
+SELECT x, y
+FROM (SELECT id, name FROM emp) AS e(x, y)
+WHERE x <= 2
+ORDER BY x
+----
+1	alice
+2	bob
+
+query IT nosort
+SELECT x, name
+FROM (SELECT id, name FROM emp) AS e(x)
+WHERE x = 3
+----
+3	carol
+
+query TI nosort
+SELECT d.name, sub.cnt
+FROM dept d
+LEFT JOIN (SELECT dept, COUNT(*) AS cnt FROM emp GROUP BY dept) sub
+  ON d.name = sub.dept
+ORDER BY d.id
+----
+eng	3
+sales	2
+ops	NULL
+
+query ITT nosort
+SELECT id, title, emp_name
+FROM (SELECT id, title FROM dept) d
+JOIN (SELECT id, name AS emp_name FROM emp) e USING (id)
+ORDER BY id
+----
+1	Engineering	alice
+2	Sales	bob
+3	Operations	carol
+
+# Pushdown safety: outer WHERE must NOT push below inner LIMIT
+
+query II nosort
+SELECT *
+FROM (SELECT id, salary FROM emp ORDER BY salary DESC LIMIT 2) top2
+WHERE top2.salary < 130
+----
+
+# Column pruning across derived table dropping leading columns
+
+query I nosort
+SELECT s.salary
+FROM (SELECT id, name, salary FROM emp) s
+ORDER BY s.salary
+----
+80
+90
+120
+150
+200
+
+# Derived table error SQLSTATEs: missing alias (42601), extra col aliases (42601),
+# LATERAL (0A000), schema-qualified alias (42P01), duplicate output col (42702)
+
+statement error 42601
+SELECT * FROM (SELECT 1)
+
+statement error 42601
+SELECT * FROM (SELECT id, name FROM emp) e(a, b, c)
+
+statement error 0A000
+SELECT * FROM LATERAL (SELECT 1 AS a) sub
+
+statement error 42P01
+SELECT public.sub.a FROM (SELECT 1 AS a) sub
+
+statement error 42702
+SELECT a FROM (SELECT 1 AS a, 2 AS a) sub
+
+# -----------------------------------------------------------------------------
+# 2. Non-Recursive CTEs (WITH): chained, reused twice, shadowing, errors
+# -----------------------------------------------------------------------------
+
+query TI nosort
+WITH hi AS (SELECT id, dept, salary FROM emp WHERE salary >= 100)
+SELECT dept, COUNT(*) AS cnt
+FROM hi
+GROUP BY dept
+ORDER BY dept
+----
+eng	2
+sales	1
+
+query TI nosort
+WITH a AS (SELECT id, dept, salary FROM emp WHERE salary >= 100),
+     b AS (SELECT dept, SUM(salary) AS total FROM a GROUP BY dept)
+SELECT dept, total
+FROM b
+WHERE total > 200
+ORDER BY dept
+----
+eng	320
+
+# Same CTE referenced twice with distinct aliases (and unused column pruned)
+
+query II nosort
+WITH c AS (SELECT id, dept, salary FROM emp)
+SELECT x.id, y.id
+FROM c x
+JOIN c y ON x.dept = y.dept AND x.id < y.id
+ORDER BY x.id, y.id
+----
+1	2
+1	5
+2	5
+3	4
+
+query IT nosort
+WITH c(a, b) AS (SELECT id, name FROM emp WHERE id <= 2)
+SELECT a, b
+FROM c
+ORDER BY a
+----
+1	alice
+2	bob
+
+# CTE shadowing base table vs schema-qualified public.emp, plus non-recursive
+# CTE reading the same-named base table
+
+query ITI nosort
+WITH emp AS (SELECT 999 AS id, 'shadow' AS name)
+SELECT e.id, e.name, p.id
+FROM emp e
+JOIN public.emp p ON p.id = 1
+----
+999	shadow	1
+
+query I nosort
+WITH emp AS (SELECT id + 10 AS id FROM emp WHERE id = 1)
+SELECT id
+FROM emp
+----
+11
+
+# Lexical scoping with nested WITH inside derived tables
+
+query II nosort
+WITH a AS (SELECT 1 AS x),
+     b AS (SELECT x FROM a)
+SELECT sub.x, inner_a.x
+FROM (WITH a AS (SELECT 2 AS x) SELECT x FROM b) sub
+JOIN (WITH a AS (SELECT 2 AS x) SELECT x FROM a) inner_a ON true
+----
+1	2
+
+# CTE error SQLSTATEs: duplicate CTE (42712), duplicate unaliased ref (42712),
+# WITH RECURSIVE (0A000), DML CTEs (0A000), forward/self/schema-qual refs (42P01)
+
+statement error 42712
+WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a
+
+statement error 42712
+WITH c AS (SELECT id FROM emp) SELECT * FROM c JOIN c ON true
+
+statement error 0A000
+WITH RECURSIVE r AS (SELECT 1 AS x) SELECT * FROM r
+
+statement error 0A000
+WITH d AS (INSERT INTO dept VALUES (9, 'x', 'X')) SELECT 1
+
+statement error 0A000
+WITH d AS (UPDATE dept SET name = 'x') SELECT 1
+
+statement error 0A000
+WITH d AS (DELETE FROM dept) SELECT 1
+
+statement error 42P01
+WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a
+
+statement error 42P01
+WITH self_ref AS (SELECT * FROM self_ref) SELECT * FROM self_ref
+
+statement error 42P01
+WITH c AS (SELECT 1 AS x) SELECT * FROM public.c
+
+statement error 42601
+WITH c(a, b, extra) AS (SELECT id, name FROM emp) SELECT * FROM c
+
+# -----------------------------------------------------------------------------
+# 3. Scalar Subqueries: uncorrelated, correlated, 0-row NULL, 21000, 42601
+# -----------------------------------------------------------------------------
+
+query I nosort
+SELECT (SELECT MAX(amount) FROM orders)
+----
+500
+
+query I nosort
+SELECT id
+FROM orders
+WHERE amount > (SELECT AVG(amount) FROM orders)
+ORDER BY id
+----
+12
+14
+
+query I nosort
+SELECT (SELECT v FROM empty_tbl)
+----
+NULL
+
+query TII nosort
+SELECT e.name,
+       (SELECT COUNT(*) FROM orders o WHERE o.cust_id = e.id) AS cnt,
+       (SELECT MAX(o.amount) FROM orders o WHERE o.cust_id = e.id) AS mx
+FROM emp e
+ORDER BY e.id
+----
+alice	2	150
+bob	1	200
+carol	0	NULL
+dave	1	40
+eve	0	NULL
+
+# Multi-row scalar cardinality violations (21000) & multi-column error (42601)
+
+statement error 21000
+SELECT (SELECT amount FROM orders)
+
+statement error 21000
+SELECT e.name, (SELECT o.amount FROM orders o WHERE o.cust_id = e.id)
+FROM emp e
+
+statement error 42601
+SELECT (SELECT 1, 2)
+
+# -----------------------------------------------------------------------------
+# 4. IN / NOT IN & = ANY (SELECT ...) — exact 3-valued NULL logic traps
+# -----------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE lhs_in (x INT)
+
+statement ok
+INSERT INTO lhs_in VALUES (10), (20), (NULL)
+
+statement ok
+CREATE TABLE rhs_with_null (y INT)
+
+statement ok
+INSERT INTO rhs_with_null VALUES (10), (NULL)
+
+statement ok
+CREATE TABLE rhs_no_null (y INT)
+
+statement ok
+INSERT INTO rhs_no_null VALUES (10)
+
+query TTTTTTTT nosort
+SELECT
+  CAST(NULL AS INT) IN (SELECT v FROM empty_tbl),
+  CAST(NULL AS INT) NOT IN (SELECT v FROM empty_tbl),
+  CAST(NULL AS INT) IN (SELECT y FROM rhs_no_null),
+  CAST(NULL AS INT) NOT IN (SELECT y FROM rhs_no_null),
+  10 IN (SELECT y FROM rhs_with_null),
+  20 IN (SELECT y FROM rhs_with_null),
+  20 NOT IN (SELECT y FROM rhs_with_null),
+  20 NOT IN (SELECT y FROM rhs_no_null)
+----
+f	t	NULL	NULL	t	NULL	NULL	t
+
+query I nosort
+SELECT x
+FROM lhs_in
+WHERE x IN (SELECT y FROM rhs_with_null)
+----
+10
+
+# RHS containing NULL -> NOT IN must return 0 rows
+
+query I nosort
+SELECT x
+FROM lhs_in
+WHERE x NOT IN (SELECT y FROM rhs_with_null)
+----
+
+# Empty RHS -> NOT IN returns ALL rows including NULL LHS
+
+query I nosort
+SELECT x
+FROM lhs_in
+WHERE x NOT IN (SELECT v FROM empty_tbl)
+ORDER BY x NULLS LAST
+----
+10
+20
+NULL
+
+# Non-empty RHS without NULL -> NULL LHS is excluded because NULL NOT IN (10) is NULL
+
+query I nosort
+SELECT x
+FROM lhs_in
+WHERE x NOT IN (SELECT y FROM rhs_no_null)
+----
+20
+
+# Correlated IN & = ANY (SELECT ...) with INT4 -> INT8 numeric coercion
+
+query T nosort
+SELECT e.name
+FROM emp e
+WHERE e.dept IN (
+  SELECT i.tag
+  FROM orders o JOIN items i ON i.order_id = o.id
+  WHERE o.cust_id = e.id
+)
+ORDER BY e.id
+----
+alice
+bob
+dave
+
+query I nosort
+SELECT x
+FROM lhs_in
+WHERE x = ANY (SELECT CAST(y AS BIGINT) * 2 FROM rhs_no_null)
+----
+20
+
+# IN / SubLink semantic and unsupported errors
+
+statement error 42601
+SELECT 1 IN (SELECT 1, 2)
+
+statement error 42883
+SELECT 1 IN (SELECT 'abc')
+
+statement error 0A000
+SELECT 1 > ALL (SELECT y FROM rhs_no_null)
+
+statement error 0A000
+SELECT 1 > ANY (SELECT y FROM rhs_no_null)
+
+statement error 0A000
+SELECT (1, 2) IN (SELECT 1, 2)
+
+# -----------------------------------------------------------------------------
+# 5. EXISTS / NOT EXISTS, SEMI/ANTI Decorrelation & Complex Fallbacks
+# -----------------------------------------------------------------------------
+
+query TTTT nosort
+SELECT
+  EXISTS (SELECT 1 FROM orders WHERE amount > 190),
+  EXISTS (SELECT NULL FROM orders WHERE id = 10),
+  EXISTS (SELECT v FROM empty_tbl),
+  NOT EXISTS (SELECT v FROM empty_tbl)
+----
+t	t	f	t
+
+statement ok
+CREATE TABLE accounts (id INT, name TEXT, tier TEXT)
+
+statement ok
+INSERT INTO accounts VALUES
+  (1, 'alice', 'eng'),
+  (2, 'bob', 'eng'),
+  (3, 'carol', 'sales'),
+  (NULL, 'nobody', 'none')
+
+# Decorrelated HashJoin [SEMI] and HashJoin [ANTI] (preserving NULL outer keys)
+
+query T nosort
+EXPLAIN
+SELECT a.id, a.name
+FROM accounts a
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id)
+ORDER BY a.id
+----
+Sort (keys=[id ASC NULLS LAST]) (cost=9732.89 rows=1000)
+  -> Projection (id, name) (cost=4750.00 rows=1000)
+    -> HashJoin [SEMI] (keys=[cust_id = id], build_first=false) (cost=4700.00 rows=1000)
+      -> SeqScan on orders (cols=[cust_id]) (cost=1000.00 rows=1000)
+      -> SeqScan on accounts (cols=[id, name]) (cost=1000.00 rows=1000)
+
+query IT nosort
+SELECT a.id, a.name
+FROM accounts a
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id)
+ORDER BY a.id
+----
+1	alice
+2	bob
+
+query T nosort
+EXPLAIN
+SELECT a.id, a.name
+FROM accounts a
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id)
+ORDER BY a.id NULLS LAST
+----
+Sort (keys=[id ASC NULLS LAST]) (cost=4500.00 rows=0)
+  -> Projection (id, name) (cost=4500.00 rows=0)
+    -> HashJoin [ANTI] (keys=[cust_id = id], build_first=false) (cost=4500.00 rows=0)
+      -> SeqScan on orders (cols=[cust_id]) (cost=1000.00 rows=1000)
+      -> SeqScan on accounts (cols=[id, name]) (cost=1000.00 rows=1000)
+
+query IT nosort
+SELECT a.id, a.name
+FROM accounts a
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id)
+ORDER BY a.id NULLS LAST
+----
+3	carol
+NULL	nobody
+
+# Correlated EXISTS with cross-side residual & 2-level nested correlation
+
+query T nosort
+SELECT e.name
+FROM emp e
+WHERE EXISTS (
+  SELECT 1 FROM orders o
+  WHERE o.cust_id = e.id AND o.amount > e.bonus
+)
+ORDER BY e.id
+----
+alice
+bob
+dave
+
+query T nosort
+SELECT e.name
+FROM emp e
+WHERE EXISTS (
+  SELECT 1 FROM orders o
+  WHERE o.cust_id = e.id
+    AND EXISTS (
+      SELECT 1 FROM items i
+      WHERE i.order_id = o.id AND i.tag = e.dept
+    )
+)
+ORDER BY e.id
+----
+alice
+bob
+dave
+
+# Complex EXISTS fallbacks (LIMIT, GROUP BY/HAVING, ungrouped COUNT(*), OR)
+
+query I nosort
+SELECT a.id
+FROM accounts a
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id LIMIT 1)
+ORDER BY a.id
+----
+1
+2
+
+query I nosort
+SELECT a.id
+FROM accounts a
+WHERE EXISTS (
+  SELECT o.cust_id FROM orders o
+  WHERE o.cust_id = a.id
+  GROUP BY o.cust_id
+  HAVING COUNT(*) > 1
+)
+----
+1
+
+query T nosort
+SELECT a.name
+FROM accounts a
+WHERE EXISTS (SELECT COUNT(*) FROM orders o WHERE o.cust_id = a.id)
+ORDER BY a.name
+----
+alice
+bob
+carol
+nobody
+
+query I nosort
+SELECT e.id
+FROM emp e
+WHERE EXISTS (
+  SELECT 1 FROM orders o
+  WHERE o.cust_id = e.id OR o.amount = e.bonus
+)
+ORDER BY e.id
+----
+1
+2
+4
+
+# -----------------------------------------------------------------------------
+# 6. Subqueries in CASE WHEN, HAVING, ORDER BY, INSERT, UPDATE, DELETE
+# -----------------------------------------------------------------------------
+
+query TT nosort
+SELECT e.name,
+       CASE WHEN EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = e.id)
+            THEN 'active' ELSE 'inactive' END AS state
+FROM emp e
+ORDER BY e.id
+----
+alice	active
+bob	active
+carol	inactive
+dave	active
+eve	inactive
+
+query II nosort
+SELECT o.cust_id, COUNT(*) AS cnt
+FROM orders o
+GROUP BY o.cust_id
+HAVING COUNT(*) > (SELECT COUNT(*) FROM emp WHERE dept = 'sales') - 1
+----
+1	2
+
+query II nosort
+SELECT e.id, (SELECT COUNT(*) FROM orders o WHERE o.cust_id = e.id)
+FROM emp e
+GROUP BY e.id
+HAVING (SELECT COUNT(*) FROM orders o WHERE o.cust_id = e.id) >= 1
+ORDER BY e.id
+----
+1	2
+2	1
+4	1
+
+query T nosort
+SELECT e.name
+FROM emp e
+WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = e.id)
+ORDER BY (SELECT COUNT(*) FROM orders o WHERE o.cust_id = e.id) DESC, e.id ASC
+----
+alice
+bob
+dave
+
+statement ok
+INSERT INTO emp VALUES
+  ((SELECT MAX(id) + 1 FROM emp), 'frank', 'ops', 60, 0)
+
+statement ok
+UPDATE emp
+SET bonus = COALESCE((SELECT SUM(o.amount) FROM orders o WHERE o.cust_id = emp.id), 0)
+WHERE id IN (SELECT cust_id FROM orders)
+
+query II nosort
+SELECT id, bonus
+FROM emp
+ORDER BY id
+----
+1	230
+2	200
+3	10
+4	40
+5	100
+6	0
+
+statement ok
+DELETE FROM emp
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = emp.id)
+
+query IT nosort
+SELECT id, name
+FROM emp
+ORDER BY id
+----
+1	alice
+2	bob
+4	dave
+
+# -----------------------------------------------------------------------------
+# 7. Task 7 SQL Additions: UNION [ALL], VALUES, STRING_AGG, ARRAY, generate_series
+# -----------------------------------------------------------------------------
+
+# UNION deduplication (including NULL) + CommonSuperType + ORDER BY / LIMIT
+
+query I nosort
+SELECT 1 AS v
+UNION
+SELECT 2
+UNION
+SELECT 1
+ORDER BY v
+----
+1
+2
+
+query I nosort
+SELECT CAST(NULL AS INT) AS v
+UNION
+SELECT 10
+UNION
+SELECT CAST(NULL AS INT)
+ORDER BY v NULLS LAST
+----
+10
+NULL
+
+query I nosort
+SELECT id FROM emp WHERE id <= 2
+UNION
+SELECT CAST(cust_id AS BIGINT) FROM orders WHERE cust_id IS NOT NULL
+ORDER BY id
+LIMIT 3 OFFSET 1
+----
+2
+4
+
+query R nosort
+SELECT 1 AS n
+UNION
+SELECT 2.50::NUMERIC(6, 2)
+ORDER BY 1
+----
+1.00
+2.50
+
+# UNION ALL preserves duplicates and NULLs
+
+query I nosort
+SELECT id AS v FROM emp WHERE id <= 2
+UNION ALL
+SELECT cust_id FROM orders WHERE cust_id <= 2
+ORDER BY v
+----
+1
+1
+1
+2
+2
+
+# UNION error SQLSTATEs: column count mismatch (42601), type mismatch (42883)
+
+statement error 42601
+SELECT 1, 2 UNION SELECT 3
+
+statement error 42883
+SELECT 1 UNION SELECT 'abc'
+
+# Standalone VALUES with ORDER BY / LIMIT / CommonSuperType & in CTE / derived
+
+query IT nosort
+VALUES (3, 'c'), (1, 'a'), (2, 'b')
+ORDER BY 1
+LIMIT 2 OFFSET 1
+----
+2	b
+3	c
+
+query IR nosort
+VALUES (1, 1.50::NUMERIC(6, 2)), (2, 3)
+ORDER BY column1
+----
+1	1.50
+2	3.00
+
+query IT nosort
+WITH v(k, label) AS (
+  VALUES (10, 'ten'), (20, 'twenty')
+)
+SELECT k, label
+FROM v
+WHERE k > 10
+----
+20	twenty
+
+query I nosort
+SELECT t.n * 2
+FROM (VALUES (3), (1), (2)) AS t(n)
+ORDER BY t.n
+----
+2
+4
+6
+
+statement error 42601
+VALUES (1, 2), (3)
+
+# STRING_AGG(col, delim): normal, NULL inputs skipped, empty/all-NULL -> NULL,
+# NULL delimiter, and empty-string preservation
+
+statement ok
+CREATE TABLE str_items (id INT PRIMARY KEY, grp TEXT, val TEXT, sep TEXT)
+
+statement ok
+INSERT INTO str_items VALUES
+  (1, 'g1', 'alpha', ','),
+  (2, 'g1', NULL,    ','),
+  (3, 'g1', 'beta',  ','),
+  (4, 'g2', NULL,    ','),
+  (5, 'g2', NULL,    ','),
+  (6, 'g3', 'x',     NULL),
+  (7, 'g3', 'y',     NULL),
+  (8, 'g4', '',      '|'),
+  (9, 'g4', 'z',     '|')
+
+query TT nosort
+SELECT grp, STRING_AGG(val, ',')
+FROM str_items
+GROUP BY grp
+ORDER BY grp
+----
+g1	alpha,beta
+g2	NULL
+g3	x,y
+g4	,z
+
+query TT nosort
+SELECT grp, STRING_AGG(val, sep)
+FROM str_items
+WHERE grp IN ('g1', 'g3')
+GROUP BY grp
+ORDER BY grp
+----
+g1	alpha,beta
+g3	xy
+
+query TT nosort
+SELECT
+  STRING_AGG(val, '-') ,
+  STRING_AGG(val, NULL)
+FROM str_items
+WHERE grp = 'g1'
+----
+alpha-beta	alphabeta
+
+query T nosort
+SELECT STRING_AGG(val, ',')
+FROM str_items
+WHERE id < 0
+----
+NULL
+
+# ARRAY(SELECT ...): empty -> {}, NULL elements -> NULL, quoting, correlated,
+# and multi-column error (42601)
+
+query TTT nosort
+SELECT
+  ARRAY(SELECT v FROM empty_tbl),
+  ARRAY(SELECT x FROM lhs_in ORDER BY x NULLS LAST),
+  ARRAY(SELECT col FROM (VALUES (1, 'a b'), (2, 'c,d'), (3, 'null'), (4, 'plain')) AS t(id, col) ORDER BY t.id)
+----
+{}	{10,20,NULL}	{"a b","c,d","null",plain}
+
+query IT nosort
+SELECT e.id,
+       ARRAY(SELECT o.amount FROM orders o WHERE o.cust_id = e.id ORDER BY o.id)
+FROM (VALUES (1), (2), (3)) AS e(id)
+ORDER BY e.id
+----
+1	{150,80}
+2	{200}
+3	{}
+
+statement error 42601
+SELECT ARRAY(SELECT 1, 2)
+
+# generate_series(start, stop[, step]): positive, negative, empty, NULL, BIGINT,
+# multi-batch > 1024 rows, and step == 0 -> 22003
+
+query I nosort
+SELECT g FROM generate_series(1, 5) AS g
+----
+1
+2
+3
+4
+5
+
+query I nosort
+SELECT g FROM generate_series(1, 10, 3) AS g
+----
+1
+4
+7
+10
+
+query I nosort
+SELECT g FROM generate_series(5, 1, -2) AS g
+----
+5
+3
+1
+
+query I nosort
+SELECT g FROM generate_series(5, 1) AS g
+----
+
+query I nosort
+SELECT g FROM generate_series(1, 5, -1) AS g
+----
+
+query I nosort
+SELECT g FROM generate_series(1, NULL) AS g
+----
+
+query I nosort
+SELECT g FROM generate_series(9000000000::BIGINT, 9000000002::BIGINT) AS g
+----
+9000000000
+9000000001
+9000000002
+
+query III nosort
+SELECT COUNT(*), MIN(g), MAX(g)
+FROM generate_series(1, 1500) AS g
+----
+1500	1	1500
+
+# Multi-batch >1024 row SEMI/ANTI over generate_series
+
+query II nosort
+WITH big_o AS (SELECT g AS k FROM generate_series(1, 1500) AS g),
+     big_i AS (SELECT g AS k FROM generate_series(1, 1000) AS g)
+SELECT COUNT(*), SUM(big_o.k)
+FROM big_o
+WHERE EXISTS (SELECT 1 FROM big_i WHERE big_i.k = big_o.k)
+----
+1000	500500
+
+query II nosort
+WITH big_o AS (SELECT g AS k FROM generate_series(1, 1500) AS g),
+     big_i AS (SELECT g AS k FROM generate_series(1, 1000) AS g)
+SELECT COUNT(*), MIN(big_o.k)
+FROM big_o
+WHERE NOT EXISTS (SELECT 1 FROM big_i WHERE big_i.k = big_o.k)
+----
+500	1001
+
+statement error 22003
+SELECT g FROM generate_series(1, 5, 0) AS g

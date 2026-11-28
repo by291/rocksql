@@ -7,7 +7,7 @@
 //      mismatch detection, column-type / column-count mismatch detection, and
 //      malformed grammar / `halt` handling) so the runner is proven not to
 //      silently accept broken tests.
-//   2. All four curated M1-M3 SQL regression suites under
+//   2. All six curated M1-M4 SQL regression suites under
 //      `tests/sqllogictest/suites/`.
 // =============================================================================
 
@@ -254,7 +254,7 @@ TEST(SltRunnerSelfTest, RejectsMalformedGrammarAndRespectsHalt) {
 }
 
 // -----------------------------------------------------------------------------
-// Curated M1-M3 SQL Regression Suites
+// Curated M1-M4 SQL Regression Suites
 // -----------------------------------------------------------------------------
 
 TEST(SqllogictestSuite, BasicTypesExpr) {
@@ -281,6 +281,22 @@ TEST(SqllogictestSuite, AggSortLimit) {
 
 TEST(SqllogictestSuite, MvccIndexesDml) {
   auto res = SltRunner::RunFile(SuitePath("mvcc_indexes_dml.test"));
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  EXPECT_GT(res.value().statements_executed, 0u);
+  EXPECT_GT(res.value().queries_executed, 0u);
+  EXPECT_GT(res.value().expected_errors_verified, 0u);
+}
+
+TEST(SqllogictestSuite, SubqueriesCtes) {
+  auto res = SltRunner::RunFile(SuitePath("subqueries_ctes.test"));
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  EXPECT_GT(res.value().statements_executed, 0u);
+  EXPECT_GT(res.value().queries_executed, 0u);
+  EXPECT_GT(res.value().expected_errors_verified, 0u);
+}
+
+TEST(SqllogictestSuite, PgCatalog) {
+  auto res = SltRunner::RunFile(SuitePath("pg_catalog.test"));
   ASSERT_TRUE(res.ok()) << res.status().message();
   EXPECT_GT(res.value().statements_executed, 0u);
   EXPECT_GT(res.value().queries_executed, 0u);
