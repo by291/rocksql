@@ -125,6 +125,9 @@ uint32_t MinBaseColOffset(const BoundTableRef& ref) noexcept {
   if (cur != nullptr && cur->kind == BoundTableRefKind::SUBQUERY) {
     return static_cast<const BoundSubqueryTableRef*>(cur)->col_offset;
   }
+  if (cur != nullptr && cur->kind == BoundTableRefKind::TABLE_FUNC) {
+    return static_cast<const BoundTableFuncRef*>(cur)->col_offset;
+  }
   return 0;
 }
 
@@ -161,6 +164,15 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
 
     return std::make_unique<LogicalSubquery>(sref.alias, std::move(out_schema),
                                              std::move(child));
+  }
+
+  if (ref.kind == BoundTableRefKind::TABLE_FUNC) {
+    const auto& tf = static_cast<const BoundTableFuncRef&>(ref);
+    std::vector<ColumnSchema> out_schema{
+        ColumnSchema{tf.col_name, tf.col_type},
+    };
+    return std::make_unique<LogicalTableFunc>(
+        tf.func_name, CloneExprList(tf.args), std::move(out_schema));
   }
 
   const auto& jref = static_cast<const BoundJoinRef&>(ref);
@@ -200,6 +212,8 @@ std::string InferAggLabel(const BoundAggExpr& agg,
         return "MIN";
       case AggFuncKind::MAX:
         return "MAX";
+      case AggFuncKind::STRING_AGG:
+        return "STRING_AGG";
     }
     return "AGG";
   };
@@ -264,6 +278,15 @@ void RewriteAggSubqueryTableRef(
       }
       return;
     }
+    case BoundTableRefKind::TABLE_FUNC: {
+      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
+      for (auto& a : tf.args) {
+        if (a != nullptr) {
+          a = RewriteAggSubqueryExpr(*a, target_depth, group_by, agg_schema);
+        }
+      }
+      return;
+    }
   }
 }
 
@@ -273,6 +296,17 @@ void RewriteAggSubquerySelect(
     const std::vector<ColumnSchema>& agg_schema) {
   if (sel == nullptr) {
     return;
+  }
+  RewriteAggSubquerySelect(sel->set_left.get(), target_depth, group_by,
+                           agg_schema);
+  RewriteAggSubquerySelect(sel->set_right.get(), target_depth, group_by,
+                           agg_schema);
+  for (auto& row : sel->values_rows) {
+    for (auto& cell : row) {
+      if (cell != nullptr) {
+        cell = RewriteAggSubqueryExpr(*cell, target_depth, group_by, agg_schema);
+      }
+    }
   }
   RewriteAggSubqueryTableRef(sel->from_ref.get(), target_depth, group_by,
                              agg_schema);
@@ -292,9 +326,15 @@ void RewriteAggSubquerySelect(
     }
   }
   for (auto& agg : sel->aggregates) {
-    if (agg != nullptr && agg->arg != nullptr) {
-      agg->arg = RewriteAggSubqueryExpr(*agg->arg, target_depth, group_by,
-                                        agg_schema);
+    if (agg != nullptr) {
+      if (agg->arg != nullptr) {
+        agg->arg = RewriteAggSubqueryExpr(*agg->arg, target_depth, group_by,
+                                          agg_schema);
+      }
+      if (agg->delim != nullptr) {
+        agg->delim = RewriteAggSubqueryExpr(*agg->delim, target_depth, group_by,
+                                            agg_schema);
+      }
     }
   }
   if (sel->having_expr != nullptr) {
@@ -440,7 +480,10 @@ std::unique_ptr<BoundExpr> RewriteAggSubqueryExpr(
           agg.func, agg.return_type,
           agg.arg ? RewriteAggSubqueryExpr(*agg.arg, target_depth, group_by,
                                            agg_schema)
-                  : nullptr);
+                  : nullptr,
+          agg.delim ? RewriteAggSubqueryExpr(*agg.delim, target_depth, group_by,
+                                             agg_schema)
+                    : nullptr);
     }
 
     case BoundExprKind::SUBQUERY: {
@@ -833,6 +876,29 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const LogicalTableFunc&>(logical);
+      phys = std::make_unique<PhysicalTableFuncNode>(
+          tf.func_name, CloneExprList(tf.args), tf.schema);
+      break;
+    }
+
+    case LogicalPlanKind::UNION: {
+      const auto& u = static_cast<const LogicalUnion&>(logical);
+      if (u.children.size() < 2 || u.children[0] == nullptr ||
+          u.children[1] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalUnion expected 2 children");
+      }
+      auto left_res = LowerLogicalNode(*u.children[0], catalog);
+      if (!left_res.ok()) return left_res.status();
+      auto right_res = LowerLogicalNode(*u.children[1], catalog);
+      if (!right_res.ok()) return right_res.status();
+      phys = std::make_unique<PhysicalUnionNode>(
+          u.schema, std::move(left_res.value()), std::move(right_res.value()));
+      break;
+    }
+
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(logical);
       if (filter.children.size() != 1 || filter.children[0] == nullptr) {
@@ -1172,6 +1238,100 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
 
     case BoundStmtKind::SELECT: {
       const auto& sel = static_cast<const BoundSelect&>(stmt);
+
+      if (sel.set_op != ast::SetOpKind::NONE) {
+        if (sel.set_left == nullptr || sel.set_right == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Planner::CreateLogicalPlan: UNION missing left or right");
+        }
+        auto left_res = Planner::CreateLogicalPlan(*sel.set_left);
+        if (!left_res.ok()) return left_res.status();
+        auto right_res = Planner::CreateLogicalPlan(*sel.set_right);
+        if (!right_res.ok()) return right_res.status();
+
+        std::vector<ColumnSchema> union_schema;
+        union_schema.reserve(sel.select_list.size());
+        for (const BoundSelectItem& item : sel.select_list) {
+          union_schema.push_back(
+              ColumnSchema{item.name, item.expr->return_type});
+        }
+
+        auto align_branch =
+            [&](std::unique_ptr<LogicalPlanNode> branch)
+                -> std::unique_ptr<LogicalPlanNode> {
+          if (branch->schema.size() != union_schema.size()) {
+            return branch;
+          }
+          bool needs_cast = false;
+          for (size_t i = 0; i < union_schema.size(); ++i) {
+            if (branch->schema[i].type != union_schema[i].type) {
+              needs_cast = true;
+              break;
+            }
+          }
+          if (!needs_cast) {
+            return branch;
+          }
+          std::vector<std::unique_ptr<BoundExpr>> cast_exprs;
+          cast_exprs.reserve(union_schema.size());
+          for (size_t i = 0; i < union_schema.size(); ++i) {
+            auto ref = std::make_unique<BoundColumnRefExpr>(
+                static_cast<uint32_t>(i), branch->schema[i].type,
+                branch->schema[i].name);
+            if (branch->schema[i].type != union_schema[i].type) {
+              cast_exprs.push_back(std::make_unique<BoundCastExpr>(
+                  std::move(ref), union_schema[i].type));
+            } else {
+              cast_exprs.push_back(std::move(ref));
+            }
+          }
+          return std::make_unique<LogicalProjection>(
+              std::move(cast_exprs), union_schema, std::move(branch));
+        };
+
+        std::unique_ptr<LogicalPlanNode> cur = std::make_unique<LogicalUnion>(
+            union_schema, align_branch(std::move(left_res.value())),
+            align_branch(std::move(right_res.value())));
+
+        if (sel.set_op == ast::SetOpKind::UNION) {
+          cur = std::make_unique<LogicalDistinct>(std::move(cur));
+        }
+        if (!sel.order_by.empty()) {
+          cur = std::make_unique<LogicalSort>(CloneOrderByItems(sel.order_by),
+                                              std::move(cur));
+        }
+        if (sel.limit.has_value() || sel.offset.has_value()) {
+          cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset,
+                                               std::move(cur));
+        }
+        return cur;
+      }
+
+      if (!sel.values_rows.empty()) {
+        std::vector<ColumnSchema> values_schema;
+        values_schema.reserve(sel.select_list.size());
+        for (const BoundSelectItem& item : sel.select_list) {
+          values_schema.push_back(
+              ColumnSchema{item.name, item.expr->return_type});
+        }
+        std::vector<std::vector<std::unique_ptr<BoundExpr>>> cloned_rows;
+        cloned_rows.reserve(sel.values_rows.size());
+        for (const auto& row : sel.values_rows) {
+          cloned_rows.push_back(CloneExprList(row));
+        }
+        std::unique_ptr<LogicalPlanNode> cur = std::make_unique<LogicalValues>(
+            std::move(values_schema), std::move(cloned_rows));
+        if (!sel.order_by.empty()) {
+          cur = std::make_unique<LogicalSort>(CloneOrderByItems(sel.order_by),
+                                              std::move(cur));
+        }
+        if (sel.limit.has_value() || sel.offset.has_value()) {
+          cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset,
+                                               std::move(cur));
+        }
+        return cur;
+      }
 
       // 1. Build `FROM` tree (single scan, subquery, join tree, or 1-row empty Values).
       std::unique_ptr<LogicalPlanNode> cur;

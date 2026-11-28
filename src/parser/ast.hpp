@@ -88,7 +88,8 @@ enum class ExprKind {
 enum class SubqueryKind {
   EXISTS,
   IN_SUBQUERY,
-  SCALAR
+  SCALAR,
+  ARRAY
 };
 
 struct SelectStmt;
@@ -405,7 +406,15 @@ struct SelectStmt;
 enum class TableExprKind {
   TABLE_REF,
   SUBQUERY,
-  JOIN
+  JOIN,
+  TABLE_FUNC
+};
+
+// Discriminator for `SELECT` set operations.
+enum class SetOpKind {
+  NONE,
+  UNION,
+  UNION_ALL
 };
 
 // Base class for unbound `FROM` tree nodes (`TableRefExpr`, `SubqueryTableExpr`,
@@ -465,6 +474,22 @@ struct JoinTableExpr : TableExpr {
         using_cols(std::move(using_columns)) {}
 };
 
+// Table-valued function in `FROM` (`generate_series(start, stop[, step])`).
+struct TableFuncExpr : TableExpr {
+  std::string func_name;
+  std::vector<std::unique_ptr<Expr>> args;
+  std::string alias;
+  std::string col_alias;
+
+  TableFuncExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
+                std::string tbl_alias, std::string column_alias = {})
+      : TableExpr(TableExprKind::TABLE_FUNC),
+        func_name(std::move(name)),
+        args(std::move(arguments)),
+        alias(std::move(tbl_alias)),
+        col_alias(std::move(column_alias)) {}
+};
+
 // Single non-recursive Common Table Expression inside a `WITH` clause:
 // `name [(col_alias0, ...)] AS (SELECT ...)`.
 struct CteDef {
@@ -499,6 +524,10 @@ struct OrderByItem {
 // for M1/M2 compatibility.
 struct SelectStmt : Statement {
   std::vector<CteDef> ctes;
+  SetOpKind set_op = SetOpKind::NONE;
+  std::unique_ptr<SelectStmt> set_left;
+  std::unique_ptr<SelectStmt> set_right;
+  std::vector<std::vector<std::unique_ptr<Expr>>> values_rows;
   std::vector<TargetEntry> targets;
   std::optional<TableRef> from_table;
   std::unique_ptr<TableExpr> from_expr;

@@ -257,6 +257,229 @@ constexpr char ToUpperAscii(char ch) noexcept {
   return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
 }
 
+Status EvalTextRegex(BinaryOp op, std::string_view text,
+                     std::string_view pattern_sv, bool* out_matched) {
+  bool matched = false;
+  try {
+    std::regex::flag_type flags = std::regex::extended | std::regex::nosubs;
+    if (op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH) {
+      flags |= std::regex::icase;
+    }
+    std::regex pattern(pattern_sv.begin(), pattern_sv.end(), flags);
+    matched = std::regex_search(text.begin(), text.end(), pattern);
+  } catch (const std::regex_error& err) {
+    return Status::Error(
+        SqlState::INVALID_REGULAR_EXPRESSION,
+        std::string("invalid regular expression: ") + err.what());
+  }
+  const bool negated =
+      (op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+  *out_matched = negated ? !matched : matched;
+  return Status::Ok();
+}
+
+// Parses PostgreSQL text array representations (`{a,b,"c"}` or empty `{}`) as
+// well as space-delimited `int2vector`/`oidvector` text (`1 2`). Sets
+// `*out_braced = true` when enclosed in `{...}` (1-based SQL array semantics).
+void ParsePgArrayText(std::string_view raw,
+                      std::vector<std::optional<std::string>>* out,
+                      bool* out_braced = nullptr) {
+  out->clear();
+  auto trim_ws = [](std::string_view sv) -> std::string_view {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
+            sv.front() == '\r')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' ||
+            sv.back() == '\r')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  std::string_view sv = trim_ws(raw);
+  const bool braced = (sv.size() >= 2 && sv.front() == '{' && sv.back() == '}');
+  if (out_braced != nullptr) {
+    *out_braced = braced;
+  }
+
+  if (braced) {
+    sv = trim_ws(sv.substr(1, sv.size() - 2));
+    if (sv.empty()) {
+      return;
+    }
+
+    size_t pos = 0;
+    while (pos <= sv.size()) {
+      while (pos < sv.size() && (sv[pos] == ' ' || sv[pos] == '\t')) {
+        ++pos;
+      }
+      if (pos < sv.size() && sv[pos] == '"') {
+        ++pos;
+        std::string elem;
+        while (pos < sv.size()) {
+          if (sv[pos] == '\\' && pos + 1 < sv.size()) {
+            elem.push_back(sv[pos + 1]);
+            pos += 2;
+          } else if (sv[pos] == '"') {
+            if (pos + 1 < sv.size() && sv[pos + 1] == '"') {
+              elem.push_back('"');
+              pos += 2;
+            } else {
+              ++pos;
+              break;
+            }
+          } else {
+            elem.push_back(sv[pos++]);
+          }
+        }
+        out->push_back(std::move(elem));
+        while (pos < sv.size() && sv[pos] != ',') {
+          ++pos;
+        }
+        if (pos < sv.size() && sv[pos] == ',') {
+          ++pos;
+          continue;
+        }
+        break;
+      }
+
+      const size_t comma = sv.find(',', pos);
+      std::string_view token =
+          (comma == std::string_view::npos) ? sv.substr(pos)
+                                            : sv.substr(pos, comma - pos);
+      token = trim_ws(token);
+      const bool is_null =
+          (token.size() == 4 && ToLowerAscii(token[0]) == 'n' &&
+           ToLowerAscii(token[1]) == 'u' && ToLowerAscii(token[2]) == 'l' &&
+           ToLowerAscii(token[3]) == 'l');
+      if (is_null) {
+        out->push_back(std::nullopt);
+      } else {
+        out->emplace_back(std::string(token));
+      }
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      pos = comma + 1;
+    }
+    return;
+  }
+
+  if (sv.empty()) {
+    return;
+  }
+
+  // Space-delimited vector representation (`int2vector`, `oidvector`, etc.).
+  size_t pos = 0;
+  while (pos < sv.size()) {
+    while (pos < sv.size() &&
+           (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\n' ||
+            sv[pos] == '\r')) {
+      ++pos;
+    }
+    if (pos >= sv.size()) {
+      break;
+    }
+    const size_t start = pos;
+    while (pos < sv.size() && sv[pos] != ' ' && sv[pos] != '\t' &&
+           sv[pos] != '\n' && sv[pos] != '\r') {
+      ++pos;
+    }
+    out->emplace_back(std::string(sv.substr(start, pos - start)));
+  }
+}
+
+bool ParseArrayElementOp(std::string_view op_sym, BinaryOp* out_op) noexcept {
+  if (op_sym == "=") {
+    *out_op = BinaryOp::EQ;
+    return true;
+  }
+  if (op_sym == "<>" || op_sym == "!=") {
+    *out_op = BinaryOp::NEQ;
+    return true;
+  }
+  if (op_sym == "<") {
+    *out_op = BinaryOp::LT;
+    return true;
+  }
+  if (op_sym == "<=") {
+    *out_op = BinaryOp::LTE;
+    return true;
+  }
+  if (op_sym == ">") {
+    *out_op = BinaryOp::GT;
+    return true;
+  }
+  if (op_sym == ">=") {
+    *out_op = BinaryOp::GTE;
+    return true;
+  }
+  if (op_sym == "~") {
+    *out_op = BinaryOp::REGEX_MATCH;
+    return true;
+  }
+  if (op_sym == "!~") {
+    *out_op = BinaryOp::REGEX_NOT_MATCH;
+    return true;
+  }
+  if (op_sym == "~*") {
+    *out_op = BinaryOp::REGEX_IMATCH;
+    return true;
+  }
+  if (op_sym == "!~*") {
+    *out_op = BinaryOp::REGEX_NOT_IMATCH;
+    return true;
+  }
+  return false;
+}
+
+Status CompareArrayScalarValues(BinaryOp op, const Value& lhs, const Value& rhs,
+                                bool* out_bool) {
+  if (lhs.Type().id == TypeId::TEXT &&
+      (op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
+       op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH)) {
+    return EvalTextRegex(op, lhs.GetText(), rhs.GetText(), out_bool);
+  }
+  if (!IsComparisonOp(op)) {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator unsupported in ANY/ALL array comparison");
+  }
+  switch (lhs.Type().id) {
+    case TypeId::BOOLEAN:
+      *out_bool = ApplyComparison(op, lhs.GetBool(), rhs.GetBool());
+      return Status::Ok();
+    case TypeId::INT4:
+      *out_bool = ApplyComparison(op, lhs.GetInt4(), rhs.GetInt4());
+      return Status::Ok();
+    case TypeId::INT8:
+      *out_bool = ApplyComparison(op, lhs.GetInt8(), rhs.GetInt8());
+      return Status::Ok();
+    case TypeId::FLOAT8:
+      *out_bool = ApplyFloat8Comparison(op, lhs.GetFloat8(), rhs.GetFloat8());
+      return Status::Ok();
+    case TypeId::TEXT:
+      *out_bool = ApplyComparison(op, lhs.GetText(), rhs.GetText());
+      return Status::Ok();
+    case TypeId::NUMERIC:
+      *out_bool = ApplyComparison(op, lhs.GetNumeric(), rhs.GetNumeric());
+      return Status::Ok();
+    case TypeId::DATE:
+      *out_bool = ApplyComparison(op, lhs.GetDate(), rhs.GetDate());
+      return Status::Ok();
+    case TypeId::TIMESTAMP:
+      *out_bool = ApplyComparison(op, lhs.GetTimestamp(), rhs.GetTimestamp());
+      return Status::Ok();
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      *out_bool = false;
+      return Status::Ok();
+  }
+  return Status::Ok();
+}
+
 // Returns the byte length (1..4) of the UTF-8 character starting at `pos`,
 // falling back safely to 1 byte on malformed/truncated byte sequences.
 size_t Utf8CharLen(std::string_view sv, size_t pos) noexcept {
@@ -864,23 +1087,11 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       if (op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
           op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH) {
         bool matched = false;
-        try {
-          std::regex::flag_type flags =
-              std::regex::extended | std::regex::nosubs;
-          if (op == BinaryOp::REGEX_IMATCH ||
-              op == BinaryOp::REGEX_NOT_IMATCH) {
-            flags |= std::regex::icase;
-          }
-          std::regex pattern(r_sv.begin(), r_sv.end(), flags);
-          matched = std::regex_search(l_sv.begin(), l_sv.end(), pattern);
-        } catch (const std::regex_error& err) {
-          return Status::Error(
-              SqlState::INVALID_REGULAR_EXPRESSION,
-              std::string("invalid regular expression: ") + err.what());
+        Status st = EvalTextRegex(op, l_sv, r_sv, &matched);
+        if (!st.ok()) {
+          return st;
         }
-        const bool negated = (op == BinaryOp::REGEX_NOT_MATCH ||
-                              op == BinaryOp::REGEX_NOT_IMATCH);
-        out->SetBool(out_idx, negated ? !matched : matched);
+        out->SetBool(out_idx, matched);
         return Status::Ok();
       }
       if (!IsComparisonOp(op)) {
@@ -1694,10 +1905,15 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
     case ScalarFuncKind::LENGTH:
     case ScalarFuncKind::PG_GET_USERBYID:
     case ScalarFuncKind::PG_TABLE_IS_VISIBLE:
+    case ScalarFuncKind::PG_PARTITION_ANCESTORS:
+    case ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS:
+    case ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE:
       min_args = 1;
       max_args = 1;
       break;
     case ScalarFuncKind::FORMAT_TYPE:
+    case ScalarFuncKind::ARRAY_UPPER:
+    case ScalarFuncKind::ARRAY_SUBSCRIPT:
       min_args = 2;
       max_args = 2;
       break;
@@ -1708,6 +1924,15 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
       break;
     case ScalarFuncKind::PG_GET_INDEXDEF:
       min_args = 1;
+      max_args = 3;
+      break;
+    case ScalarFuncKind::PG_GET_CONSTRAINTDEF:
+      min_args = 1;
+      max_args = 2;
+      break;
+    case ScalarFuncKind::ARRAY_OP_ANY:
+    case ScalarFuncKind::ARRAY_OP_ALL:
+      min_args = 3;
       max_args = 3;
       break;
   }
@@ -1899,6 +2124,151 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
         return Status::Ok();
       }
 
+      case ScalarFuncKind::PG_GET_CONSTRAINTDEF: {
+        // Virtual `pg_constraint` is empty in RockSQL, so constraint OIDs
+        // (including NULL OIDs from LEFT JOIN in `\d <table>`) yield NULL,
+        // matching PostgreSQL's strict `pg_get_constraintdef` behavior.
+        dst->SetNull(out_idx);
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::PG_PARTITION_ANCESTORS: {
+        if (arg_vecs[0].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        // Tables in RockSQL are non-partitioned; `pg_partition_ancestors` yields
+        // the table OID itself, matching non-partitioned PostgreSQL tables.
+        dst->SetInt8(out_idx, arg_vecs[0].GetInt8(in_idx));
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS: {
+        // Virtual `pg_statistic_ext` is empty in RockSQL.
+        dst->SetNull(out_idx);
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE: {
+        if (arg_vecs[0].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        if (ctx == nullptr || ctx->catalog == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "pg_relation_is_publishable requires ExecContext::catalog");
+        }
+        dst->SetBool(out_idx,
+                     detail::IsPgRelationPublishable(*ctx->catalog,
+                                                     arg_vecs[0].GetInt8(in_idx)));
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::ARRAY_UPPER: {
+        if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        const int32_t dim = arg_vecs[1].GetInt4(in_idx);
+        if (dim != 1) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        std::vector<std::optional<std::string>> elems;
+        ParsePgArrayText(arg_vecs[0].GetText(in_idx), &elems);
+        if (elems.empty()) {
+          dst->SetNull(out_idx);
+        } else {
+          dst->SetInt4(out_idx, static_cast<int32_t>(elems.size()));
+        }
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::ARRAY_SUBSCRIPT: {
+        if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        const int32_t idx = arg_vecs[1].GetInt4(in_idx);
+        std::vector<std::optional<std::string>> elems;
+        bool braced = false;
+        ParsePgArrayText(arg_vecs[0].GetText(in_idx), &elems, &braced);
+        const int32_t zero_based = braced ? (idx - 1) : idx;
+        if (zero_based < 0 ||
+            static_cast<size_t>(zero_based) >= elems.size() ||
+            !elems[static_cast<size_t>(zero_based)].has_value() ||
+            sf.return_type.id == TypeId::SQL_NULL) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        auto parsed_res = Value::ParseFromText(
+            sf.return_type, *elems[static_cast<size_t>(zero_based)]);
+        if (!parsed_res.ok()) {
+          return parsed_res.status();
+        }
+        dst->SetValue(out_idx, std::move(parsed_res).value());
+        return Status::Ok();
+      }
+
+      case ScalarFuncKind::ARRAY_OP_ANY:
+      case ScalarFuncKind::ARRAY_OP_ALL: {
+        if (arg_vecs[0].IsNull(in_idx) || arg_vecs[2].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        BinaryOp cmp_op = BinaryOp::EQ;
+        if (!ParseArrayElementOp(arg_vecs[0].GetText(in_idx), &cmp_op)) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "unsupported operator '" +
+                  std::string(arg_vecs[0].GetText(in_idx)) + "' in ANY/ALL");
+        }
+        std::vector<std::optional<std::string>> elems;
+        ParsePgArrayText(arg_vecs[2].GetText(in_idx), &elems);
+        const bool is_all = (sf.func == ScalarFuncKind::ARRAY_OP_ALL);
+        if (elems.empty()) {
+          dst->SetBool(out_idx, is_all);
+          return Status::Ok();
+        }
+        if (arg_vecs[1].IsNull(in_idx)) {
+          dst->SetNull(out_idx);
+          return Status::Ok();
+        }
+        const Value lhs = arg_vecs[1].GetValue(in_idx);
+        bool saw_null = false;
+        for (const auto& elem_opt : elems) {
+          if (!elem_opt.has_value()) {
+            saw_null = true;
+            continue;
+          }
+          auto rhs_res = Value::ParseFromText(lhs.Type(), *elem_opt);
+          if (!rhs_res.ok()) {
+            return rhs_res.status();
+          }
+          bool matched = false;
+          Status st = CompareArrayScalarValues(cmp_op, lhs, rhs_res.value(),
+                                               &matched);
+          if (!st.ok()) {
+            return st;
+          }
+          if (!is_all && matched) {
+            dst->SetBool(out_idx, true);
+            return Status::Ok();
+          }
+          if (is_all && !matched) {
+            dst->SetBool(out_idx, false);
+            return Status::Ok();
+          }
+        }
+        if (saw_null) {
+          dst->SetNull(out_idx);
+        } else {
+          dst->SetBool(out_idx, is_all);
+        }
+        return Status::Ok();
+      }
+
       case ScalarFuncKind::CURRENT_SCHEMA:
         dst->SetText(out_idx, "public");
         return Status::Ok();
@@ -1916,7 +2286,32 @@ Status EvalScalarFunc(const BoundScalarFuncExpr& sf, const DataChunk& chunk,
           dst->SetNull(out_idx);
           return Status::Ok();
         }
-        dst->SetText(out_idx, arg_vecs[0].GetText(in_idx));
+        const std::string_view raw_arr = arg_vecs[0].GetText(in_idx);
+        std::vector<std::optional<std::string>> elems;
+        bool braced = false;
+        ParsePgArrayText(raw_arr, &elems, &braced);
+        if (!braced) {
+          dst->SetText(out_idx, raw_arr);
+          return Status::Ok();
+        }
+        const std::string_view delim = arg_vecs[1].GetText(in_idx);
+        const bool has_null_str =
+            (arg_vecs.size() >= 3 && !arg_vecs[2].IsNull(in_idx));
+        const std::string_view null_str =
+            has_null_str ? arg_vecs[2].GetText(in_idx) : std::string_view{};
+        std::string joined;
+        bool first = true;
+        for (const auto& elem : elems) {
+          if (!elem.has_value() && !has_null_str) {
+            continue;
+          }
+          if (!first) {
+            joined.append(delim);
+          }
+          first = false;
+          joined.append(elem.has_value() ? *elem : null_str);
+        }
+        dst->SetText(out_idx, joined);
         return Status::Ok();
       }
     }
@@ -2077,6 +2472,58 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
       }
       return res;
     }
+
+    case SubqueryKind::ARRAY: {
+      std::string arr = "{";
+      for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].size() != 1) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ExpressionExecutor: ARRAY subquery returned wrong column count");
+        }
+        if (i > 0) {
+          arr.push_back(',');
+        }
+        if (rows[i][0].IsNull()) {
+          arr += "NULL";
+          continue;
+        }
+
+        auto txt_res = rows[i][0].CastTo(LogicalType{TypeId::TEXT});
+        if (!txt_res.ok()) {
+          return txt_res.status();
+        }
+        const std::string& elem = txt_res.value().GetText();
+        bool needs_quote = elem.empty();
+        if (elem.size() == 4 && ToLowerAscii(elem[0]) == 'n' &&
+            ToLowerAscii(elem[1]) == 'u' && ToLowerAscii(elem[2]) == 'l' &&
+            ToLowerAscii(elem[3]) == 'l') {
+          needs_quote = true;
+        }
+        for (char ch : elem) {
+          if (ch == '{' || ch == '}' || ch == ',' || ch == '"' || ch == '\\' ||
+              ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            needs_quote = true;
+            break;
+          }
+        }
+        if (!needs_quote) {
+          arr += elem;
+        } else {
+          arr.push_back('"');
+          for (char ch : elem) {
+            if (ch == '"' || ch == '\\') {
+              arr.push_back('\\');
+            }
+            arr.push_back(ch);
+          }
+          arr.push_back('"');
+        }
+      }
+      arr.push_back('}');
+      res.scalar_value = Value::MakeText(std::move(arr));
+      return res;
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
@@ -2194,7 +2641,8 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       out->SetConstant(Value::MakeBool(rhs->exists));
       return Status::Ok();
     }
-    if (sub.sub_kind == SubqueryKind::SCALAR) {
+    if (sub.sub_kind == SubqueryKind::SCALAR ||
+        sub.sub_kind == SubqueryKind::ARRAY) {
       SetConstantPreservingType(out, rhs->scalar_value);
       return Status::Ok();
     }
@@ -2260,6 +2708,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
         out->SetBool(r, row_res.exists);
         break;
       case SubqueryKind::SCALAR:
+      case SubqueryKind::ARRAY:
         out->SetValue(r, row_res.scalar_value);
         break;
       case SubqueryKind::IN_SUBQUERY:

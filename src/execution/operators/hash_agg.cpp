@@ -95,7 +95,8 @@ void AccumulateSigned256(bool val_neg, UInt128 val_mag, bool* acc_neg,
 
 // Updates `acc` with one row's non-aggregate/aggregate argument value.
 Status UpdateAccumulator(const HashAggSpec& spec, const Vector* arg_vec,
-                         size_t row_idx, HashAggAccumulator* acc) {
+                         const Vector* delim_vec, size_t row_idx,
+                         HashAggAccumulator* acc) {
   if (spec.func == AggFuncKind::COUNT_STAR) {
     ++acc->count;
     return Status::Ok();
@@ -246,6 +247,21 @@ Status UpdateAccumulator(const HashAggSpec& spec, const Vector* arg_vec,
       }
       return Status::Ok();
     }
+
+    case AggFuncKind::STRING_AGG: {
+      const std::string_view val = arg_vec->GetText(row_idx);
+      if (!acc->has_value) {
+        acc->str_acc.assign(val.data(), val.size());
+        acc->has_value = true;
+      } else {
+        if (delim_vec != nullptr && !delim_vec->IsNull(row_idx)) {
+          const std::string_view d = delim_vec->GetText(row_idx);
+          acc->str_acc.append(d.data(), d.size());
+        }
+        acc->str_acc.append(val.data(), val.size());
+      }
+      return Status::Ok();
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR, "Unknown AggFuncKind");
@@ -385,6 +401,12 @@ Result<Value> FinalizeAccumulator(const HashAggSpec& spec,
         return Value::Null(spec.return_type);
       }
       return *acc.min_max_val;
+
+    case AggFuncKind::STRING_AGG:
+      if (!acc.has_value) {
+        return Value::Null(spec.return_type);
+      }
+      return Value::MakeText(acc.str_acc);
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR, "Unknown AggFuncKind");
@@ -453,8 +475,10 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  // 2. Evaluate each aggregate argument expression (except COUNT(*)).
+  // 2. Evaluate each aggregate argument expression (plus optional STRING_AGG
+  //    delimiter expressions).
   std::vector<std::optional<Vector>> arg_vecs(aggregates_.size());
+  std::vector<std::optional<Vector>> delim_vecs(aggregates_.size());
   for (size_t j = 0; j < aggregates_.size(); ++j) {
     const auto& agg = aggregates_[j];
     if (agg == nullptr) {
@@ -473,6 +497,14 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
                                                  exec_ctx_);
         !st.ok()) {
       return st;
+    }
+    if (agg->func == AggFuncKind::STRING_AGG && agg->delim != nullptr) {
+      delim_vecs[j].emplace(agg->delim->return_type, row_count);
+      if (Status st = ExpressionExecutor::Evaluate(*agg->delim, chunk,
+                                                   &*delim_vecs[j], exec_ctx_);
+          !st.ok()) {
+        return st;
+      }
     }
   }
 
@@ -509,8 +541,10 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     HashAggGroupState& grp = state_->groups[group_idx];
     for (size_t j = 0; j < a; ++j) {
       const Vector* arg_ptr = arg_vecs[j].has_value() ? &*arg_vecs[j] : nullptr;
-      if (Status st = UpdateAccumulator(state_->agg_specs[j], arg_ptr, r,
-                                        &grp.aggs[j]);
+      const Vector* delim_ptr =
+          delim_vecs[j].has_value() ? &*delim_vecs[j] : nullptr;
+      if (Status st = UpdateAccumulator(state_->agg_specs[j], arg_ptr,
+                                        delim_ptr, r, &grp.aggs[j]);
           !st.ok()) {
         return st;
       }

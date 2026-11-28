@@ -612,7 +612,8 @@ struct HashAggSpec {
 };
 
 // Per-aggregate accumulator supporting `COUNT(*)`, `COUNT(x)`, `SUM(x)`,
-// `AVG(x)`, `MIN(x)`, and `MAX(x)` across all RockSQL scalar types.
+// `AVG(x)`, `MIN(x)`, `MAX(x)`, and `STRING_AGG(x, delim)` across all RockSQL
+// scalar types.
 struct HashAggAccumulator {
   int64_t count = 0;
   bool has_value = false;
@@ -623,6 +624,7 @@ struct HashAggAccumulator {
   UInt128 num_mag_hi = 0;
   UInt128 num_mag_lo = 0;
   std::optional<Value> min_max_val;
+  std::string str_acc;
 };
 
 // Per-group state tracking the group's output key columns and aggregate states.
@@ -920,6 +922,82 @@ class NestedLoopUnmatchedSource final : public PhysicalSource {
   std::vector<LogicalType> output_types_;
   size_t probe_chunk_cursor_ = 0;
   size_t right_cursor_ = 0;
+};
+
+// =============================================================================
+// Milestone 4 Concrete Physical Operators
+// =============================================================================
+
+// Streaming table-valued function source (currently `generate_series(start,
+// stop[, step])`) evaluating bound argument expressions once against
+// `ExecContext` and emitting up to `kStandardVectorSize` rows per batch.
+class PhysicalTableFuncSource final : public PhysicalSource {
+ public:
+  PhysicalTableFuncSource(std::string func_name,
+                          std::vector<std::unique_ptr<BoundExpr>> args,
+                          std::vector<LogicalType> output_types,
+                          const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::string func_name_;
+  std::vector<std::unique_ptr<BoundExpr>> args_;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+  DataChunk one_row_dummy_;
+  bool initialized_ = false;
+  bool empty_ = false;
+  int64_t current_ = 0;
+  int64_t stop_ = 0;
+  int64_t step_ = 1;
+};
+
+// Shared materialization buffer owned jointly by upstream `UnionSink`s and
+// the downstream `UnionSource` for `PhysicalUnionNode`.
+struct UnionState {
+  std::vector<LogicalType> output_types;
+  std::vector<std::vector<Value>> rows;
+  bool finalized = false;
+};
+
+// Pipeline sink appending one `UNION` branch's tuples into `UnionState`. The
+// final branch passes `mark_finalized == true` so `Finalize()` opens `rows`
+// to `UnionSource` after all upstream union inputs have completed.
+class UnionSink final : public PhysicalSink {
+ public:
+  UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<UnionState> state_;
+  bool mark_finalized_ = false;
+};
+
+// Streaming source emitting concatenated rows from `UnionState`.
+class UnionSource final : public PhysicalSource {
+ public:
+  UnionSource(std::shared_ptr<UnionState> state,
+              std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<UnionState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
 };
 
 }  // namespace rocksql

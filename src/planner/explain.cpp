@@ -125,6 +125,22 @@ const char* ScalarFuncName(ScalarFuncKind fn) noexcept {
       return "pg_get_expr";
     case ScalarFuncKind::PG_GET_INDEXDEF:
       return "pg_get_indexdef";
+    case ScalarFuncKind::PG_GET_CONSTRAINTDEF:
+      return "pg_get_constraintdef";
+    case ScalarFuncKind::PG_PARTITION_ANCESTORS:
+      return "pg_partition_ancestors";
+    case ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS:
+      return "pg_get_statisticsobjdef_columns";
+    case ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE:
+      return "pg_relation_is_publishable";
+    case ScalarFuncKind::ARRAY_UPPER:
+      return "array_upper";
+    case ScalarFuncKind::ARRAY_SUBSCRIPT:
+      return "array_subscript";
+    case ScalarFuncKind::ARRAY_OP_ANY:
+      return "array_op_any";
+    case ScalarFuncKind::ARRAY_OP_ALL:
+      return "array_op_all";
     case ScalarFuncKind::CURRENT_SCHEMA:
       return "current_schema";
     case ScalarFuncKind::CURRENT_DATABASE:
@@ -150,6 +166,8 @@ const char* AggFuncName(AggFuncKind fn) noexcept {
       return "MIN";
     case AggFuncKind::MAX:
       return "MAX";
+    case AggFuncKind::STRING_AGG:
+      return "STRING_AGG";
   }
   return "UNKNOWN";
 }
@@ -206,6 +224,11 @@ std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
       return FormatBoundTableRefSummary(j.left.get()) + " " +
              JoinTypeLabel(j.join_type) + " JOIN " +
              FormatBoundTableRefSummary(j.right.get());
+    }
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+      return tf.func_name + "(...)" +
+             (tf.alias.empty() ? "" : (" " + tf.alias));
     }
   }
   return "<unknown>";
@@ -382,6 +405,11 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       if (agg.func == AggFuncKind::COUNT_STAR) {
         return "COUNT(*)";
       }
+      if (agg.func == AggFuncKind::STRING_AGG && agg.delim != nullptr) {
+        return std::string(AggFuncName(agg.func)) + "(" +
+               FormatBoundExpr(agg.arg.get(), input_schema, false) + ", " +
+               FormatBoundExpr(agg.delim.get(), input_schema, false) + ")";
+      }
       return std::string(AggFuncName(agg.func)) + "(" +
              FormatBoundExpr(agg.arg.get(), input_schema, false) + ")";
     }
@@ -397,6 +425,8 @@ std::string FormatBoundExpr(const BoundExpr* expr,
                  " IN(" + sub_str + ")";
         case SubqueryKind::SCALAR:
           return "SCALAR(" + sub_str + ")";
+        case SubqueryKind::ARRAY:
+          return "ARRAY(" + sub_str + ")";
       }
       return "<unknown-subquery>";
     }
@@ -694,6 +724,14 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       return "Values (rows=" + std::to_string(vals.rows.size()) + ")";
     }
+
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      return "FunctionScan on " + tf.func_name;
+    }
+
+    case PhysicalPlanKind::UNION:
+      return "Append";
 
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);

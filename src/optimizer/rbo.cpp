@@ -147,19 +147,56 @@ bool BoundTableRefStructEquals(const BoundTableRef* a,
              BoundTableRefStructEquals(ja.right.get(), jb.right.get()) &&
              NullableStructEquals(ja.condition.get(), jb.condition.get());
     }
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& ta = static_cast<const BoundTableFuncRef&>(*a);
+      const auto& tb = static_cast<const BoundTableFuncRef&>(*b);
+      if (ta.func_name != tb.func_name || ta.alias != tb.alias ||
+          ta.col_name != tb.col_name || ta.col_type != tb.col_type ||
+          ta.col_offset != tb.col_offset ||
+          ta.args.size() != tb.args.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < ta.args.size(); ++i) {
+        if (!NullableStructEquals(ta.args[i].get(), tb.args[i].get())) {
+          return false;
+        }
+      }
+      return true;
+    }
   }
   return false;
 }
 
 bool BoundSelectStructEquals(const BoundSelect& a,
                              const BoundSelect& b) noexcept {
-  if (a.table != b.table || a.is_distinct != b.is_distinct ||
+  if (a.set_op != b.set_op || a.table != b.table ||
+      a.is_distinct != b.is_distinct ||
       a.limit != b.limit || a.offset != b.offset ||
+      a.values_rows.size() != b.values_rows.size() ||
       a.select_list.size() != b.select_list.size() ||
       a.group_by.size() != b.group_by.size() ||
       a.aggregates.size() != b.aggregates.size() ||
       a.order_by.size() != b.order_by.size()) {
     return false;
+  }
+  if ((a.set_left == nullptr) != (b.set_left == nullptr) ||
+      (a.set_left != nullptr &&
+       !BoundSelectStructEquals(*a.set_left, *b.set_left)) ||
+      (a.set_right == nullptr) != (b.set_right == nullptr) ||
+      (a.set_right != nullptr &&
+       !BoundSelectStructEquals(*a.set_right, *b.set_right))) {
+    return false;
+  }
+  for (size_t r = 0; r < a.values_rows.size(); ++r) {
+    if (a.values_rows[r].size() != b.values_rows[r].size()) {
+      return false;
+    }
+    for (size_t c = 0; c < a.values_rows[r].size(); ++c) {
+      if (!NullableStructEquals(a.values_rows[r][c].get(),
+                                b.values_rows[r][c].get())) {
+        return false;
+      }
+    }
   }
   if (!BoundTableRefStructEquals(a.from_ref.get(), b.from_ref.get()) ||
       !NullableStructEquals(a.where_expr.get(), b.where_expr.get()) ||
@@ -270,10 +307,14 @@ void CollectExprOuterRefs(const BoundExpr* expr, uint32_t target_depth,
         CollectExprOuterRefs(a.get(), target_depth, out_cols, out_any_outer_ref);
       }
       return;
-    case BoundExprKind::AGGREGATE:
-      CollectExprOuterRefs(static_cast<const BoundAggExpr&>(*expr).arg.get(),
-                           target_depth, out_cols, out_any_outer_ref);
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      CollectExprOuterRefs(agg.arg.get(), target_depth, out_cols,
+                           out_any_outer_ref);
+      CollectExprOuterRefs(agg.delim.get(), target_depth, out_cols,
+                           out_any_outer_ref);
       return;
+    }
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
       CollectExprOuterRefs(sub.test_expr.get(), target_depth, out_cols,
@@ -315,6 +356,14 @@ void CollectTableRefOuterRefs(const BoundTableRef* ref, uint32_t target_depth,
                            out_any_outer_ref);
       return;
     }
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+      for (const auto& a : tf.args) {
+        CollectExprOuterRefs(a.get(), target_depth, out_cols,
+                             out_any_outer_ref);
+      }
+      return;
+    }
   }
 }
 
@@ -322,6 +371,20 @@ void CollectSubqueryOuterRefsRecursive(const BoundSelect& sel,
                                        uint32_t target_depth,
                                        std::set<uint32_t>* out_cols,
                                        bool* out_any_outer_ref) {
+  if (sel.set_left != nullptr) {
+    CollectSubqueryOuterRefsRecursive(*sel.set_left, target_depth, out_cols,
+                                      out_any_outer_ref);
+  }
+  if (sel.set_right != nullptr) {
+    CollectSubqueryOuterRefsRecursive(*sel.set_right, target_depth, out_cols,
+                                      out_any_outer_ref);
+  }
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      CollectExprOuterRefs(cell.get(), target_depth, out_cols,
+                           out_any_outer_ref);
+    }
+  }
   CollectTableRefOuterRefs(sel.from_ref.get(), target_depth, out_cols,
                            out_any_outer_ref);
   CollectExprOuterRefs(sel.where_expr.get(), target_depth, out_cols,
@@ -403,10 +466,12 @@ void RewriteExprOuterColRefs(BoundExpr* expr, uint32_t target_depth,
         RewriteExprOuterColRefs(a.get(), target_depth, map_fn);
       }
       return;
-    case BoundExprKind::AGGREGATE:
-      RewriteExprOuterColRefs(static_cast<BoundAggExpr&>(*expr).arg.get(),
-                              target_depth, map_fn);
+    case BoundExprKind::AGGREGATE: {
+      auto& agg = static_cast<BoundAggExpr&>(*expr);
+      RewriteExprOuterColRefs(agg.arg.get(), target_depth, map_fn);
+      RewriteExprOuterColRefs(agg.delim.get(), target_depth, map_fn);
       return;
+    }
     case BoundExprKind::SUBQUERY: {
       auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
       RewriteExprOuterColRefs(sub.test_expr.get(), target_depth, map_fn);
@@ -442,6 +507,13 @@ void RewriteTableRefOuterColRefs(
       RewriteExprOuterColRefs(j.condition.get(), target_depth, map_fn);
       return;
     }
+    case BoundTableRefKind::TABLE_FUNC: {
+      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
+      for (auto& a : tf.args) {
+        RewriteExprOuterColRefs(a.get(), target_depth, map_fn);
+      }
+      return;
+    }
   }
 }
 
@@ -466,6 +538,13 @@ void RewriteSelectOuterColRefs(
     const std::function<uint32_t(uint32_t)>& map_fn) {
   if (sel == nullptr) {
     return;
+  }
+  RewriteSelectOuterColRefs(sel->set_left.get(), target_depth, map_fn);
+  RewriteSelectOuterColRefs(sel->set_right.get(), target_depth, map_fn);
+  for (auto& row : sel->values_rows) {
+    for (auto& cell : row) {
+      RewriteExprOuterColRefs(cell.get(), target_depth, map_fn);
+    }
   }
   RewriteTableRefOuterColRefs(sel->from_ref.get(), target_depth, map_fn);
   RewriteExprOuterColRefs(sel->where_expr.get(), target_depth, map_fn);
@@ -612,7 +691,8 @@ bool BoundExprStructEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       const auto& aa = static_cast<const BoundAggExpr&>(a);
       const auto& ab = static_cast<const BoundAggExpr&>(b);
       return aa.func == ab.func &&
-             NullableStructEquals(aa.arg.get(), ab.arg.get());
+             NullableStructEquals(aa.arg.get(), ab.arg.get()) &&
+             NullableStructEquals(aa.delim.get(), ab.delim.get());
     }
 
     case BoundExprKind::SUBQUERY: {
@@ -700,10 +780,12 @@ void CollectReferencedColumns(const BoundExpr* expr,
       }
       return;
 
-    case BoundExprKind::AGGREGATE:
-      CollectReferencedColumns(
-          static_cast<const BoundAggExpr&>(*expr).arg.get(), out_cols);
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      CollectReferencedColumns(agg.arg.get(), out_cols);
+      CollectReferencedColumns(agg.delim.get(), out_cols);
       return;
+    }
 
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
@@ -786,10 +868,12 @@ void RemapColumnIndices(BoundExpr* expr,
       }
       return;
 
-    case BoundExprKind::AGGREGATE:
-      RemapColumnIndices(static_cast<BoundAggExpr&>(*expr).arg.get(),
-                         old_to_new);
+    case BoundExprKind::AGGREGATE: {
+      auto& agg = static_cast<BoundAggExpr&>(*expr);
+      RemapColumnIndices(agg.arg.get(), old_to_new);
+      RemapColumnIndices(agg.delim.get(), old_to_new);
       return;
+    }
 
     case BoundExprKind::SUBQUERY: {
       auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
@@ -875,9 +959,12 @@ void ShiftColumnIndices(BoundExpr* expr, int32_t delta) {
       }
       return;
 
-    case BoundExprKind::AGGREGATE:
-      ShiftColumnIndices(static_cast<BoundAggExpr&>(*expr).arg.get(), delta);
+    case BoundExprKind::AGGREGATE: {
+      auto& agg = static_cast<BoundAggExpr&>(*expr);
+      ShiftColumnIndices(agg.arg.get(), delta);
+      ShiftColumnIndices(agg.delim.get(), delta);
       return;
+    }
 
     case BoundExprKind::SUBQUERY: {
       auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
@@ -1067,9 +1154,11 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
       return false;
     case BoundExprKind::SCALAR_FUNC:
       return true;
-    case BoundExprKind::AGGREGATE:
-      return MayRaiseRuntimeError(
-          static_cast<const BoundAggExpr&>(*expr).arg.get());
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      return MayRaiseRuntimeError(agg.arg.get()) ||
+             MayRaiseRuntimeError(agg.delim.get());
+    }
   }
   return false;
 }
@@ -1553,9 +1642,11 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
           all_const = false;
         }
       }
-      // `pg_get_indexdef` requires `Catalog*` via `ExecContext`, which is
-      // unavailable during stateless RBO constant folding.
-      if (all_const && sf.func != ScalarFuncKind::PG_GET_INDEXDEF) {
+      // `pg_get_indexdef` and `pg_relation_is_publishable` require `Catalog*`
+      // via `ExecContext`, which is unavailable during stateless RBO constant
+      // folding.
+      if (all_const && sf.func != ScalarFuncKind::PG_GET_INDEXDEF &&
+          sf.func != ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE) {
         if (auto folded = TryFoldViaExecutor(sf)) {
           return folded;
         }
@@ -1567,6 +1658,9 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
       auto& agg = static_cast<BoundAggExpr&>(*expr);
       if (agg.arg != nullptr) {
         agg.arg = FoldConstantExpr(std::move(agg.arg));
+      }
+      if (agg.delim != nullptr) {
+        agg.delim = FoldConstantExpr(std::move(agg.delim));
       }
       return expr;
     }
@@ -1597,12 +1691,21 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::UNION:
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::DELETE:
       return node;
+
+    case LogicalPlanKind::TABLE_FUNC: {
+      auto& tf = static_cast<LogicalTableFunc&>(*node);
+      for (auto& a : tf.args) {
+        a = FoldConstantExpr(std::move(a));
+      }
+      return node;
+    }
 
     case LogicalPlanKind::VALUES: {
       auto& vals = static_cast<LogicalValues&>(*node);
@@ -1664,8 +1767,13 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
         gb = FoldConstantExpr(std::move(gb));
       }
       for (auto& a : agg.aggregates) {
-        if (a != nullptr && a->arg != nullptr) {
-          a->arg = FoldConstantExpr(std::move(a->arg));
+        if (a != nullptr) {
+          if (a->arg != nullptr) {
+            a->arg = FoldConstantExpr(std::move(a->arg));
+          }
+          if (a->delim != nullptr) {
+            a->delim = FoldConstantExpr(std::move(a->delim));
+          }
         }
       }
       return node;
@@ -1777,10 +1885,12 @@ void ShiftOuterDepthsInExpr(BoundExpr* expr, uint32_t min_depth,
         ShiftOuterDepthsInExpr(a.get(), min_depth, depth_delta);
       }
       return;
-    case BoundExprKind::AGGREGATE:
-      ShiftOuterDepthsInExpr(static_cast<BoundAggExpr&>(*expr).arg.get(),
-                             min_depth, depth_delta);
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      ShiftOuterDepthsInExpr(agg.arg.get(), min_depth, depth_delta);
+      ShiftOuterDepthsInExpr(agg.delim.get(), min_depth, depth_delta);
       return;
+    }
     case BoundExprKind::SUBQUERY: {
       auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
       ShiftOuterDepthsInExpr(sub.test_expr.get(), min_depth, depth_delta);
@@ -1816,6 +1926,13 @@ void ShiftOuterDepthsInTableRef(BoundTableRef* ref, uint32_t min_depth,
       ShiftOuterDepthsInExpr(j.condition.get(), min_depth, depth_delta);
       return;
     }
+    case BoundTableRefKind::TABLE_FUNC: {
+      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
+      for (auto& a : tf.args) {
+        ShiftOuterDepthsInExpr(a.get(), min_depth, depth_delta);
+      }
+      return;
+    }
   }
 }
 
@@ -1823,6 +1940,13 @@ void ShiftOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth,
                               uint32_t depth_delta) {
   if (sel == nullptr) {
     return;
+  }
+  ShiftOuterDepthsInSelect(sel->set_left.get(), min_depth, depth_delta);
+  ShiftOuterDepthsInSelect(sel->set_right.get(), min_depth, depth_delta);
+  for (auto& row : sel->values_rows) {
+    for (auto& cell : row) {
+      ShiftOuterDepthsInExpr(cell.get(), min_depth, depth_delta);
+    }
   }
   ShiftOuterDepthsInTableRef(sel->from_ref.get(), min_depth, depth_delta);
   ShiftOuterDepthsInExpr(sel->where_expr.get(), min_depth, depth_delta);
@@ -1931,7 +2055,8 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
       const auto& agg = static_cast<const BoundAggExpr&>(expr);
       return std::make_unique<BoundAggExpr>(
           agg.func, agg.return_type,
-          agg.arg ? LiftExprForOuterDepth(*agg.arg, target_depth) : nullptr);
+          agg.arg ? LiftExprForOuterDepth(*agg.arg, target_depth) : nullptr,
+          agg.delim ? LiftExprForOuterDepth(*agg.delim, target_depth) : nullptr);
     }
     case BoundExprKind::SUBQUERY: {
       auto cloned = expr.Clone();
@@ -1982,6 +2107,13 @@ void SubstituteTableRefOuterRefs(
                                                 target_depth, mapping);
       return;
     }
+    case BoundTableRefKind::TABLE_FUNC: {
+      auto& tf = static_cast<BoundTableFuncRef&>(*ref);
+      for (auto& a : tf.args) {
+        a = SubstituteSubqueryOuterRefs(std::move(a), target_depth, mapping);
+      }
+      return;
+    }
   }
 }
 
@@ -1990,6 +2122,14 @@ void SubstituteSelectOuterRefs(
     const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
   if (sel == nullptr) {
     return;
+  }
+  SubstituteSelectOuterRefs(sel->set_left.get(), target_depth, mapping);
+  SubstituteSelectOuterRefs(sel->set_right.get(), target_depth, mapping);
+  for (auto& row : sel->values_rows) {
+    for (auto& cell : row) {
+      cell = SubstituteSubqueryOuterRefs(std::move(cell), target_depth,
+                                         mapping);
+    }
   }
   SubstituteTableRefOuterRefs(sel->from_ref.get(), target_depth, mapping);
   sel->where_expr = SubstituteSubqueryOuterRefs(std::move(sel->where_expr),
@@ -2002,9 +2142,15 @@ void SubstituteSelectOuterRefs(
     gb = SubstituteSubqueryOuterRefs(std::move(gb), target_depth, mapping);
   }
   for (auto& agg : sel->aggregates) {
-    if (agg != nullptr && agg->arg != nullptr) {
-      agg->arg = SubstituteSubqueryOuterRefs(std::move(agg->arg), target_depth,
-                                             mapping);
+    if (agg != nullptr) {
+      if (agg->arg != nullptr) {
+        agg->arg = SubstituteSubqueryOuterRefs(std::move(agg->arg),
+                                               target_depth, mapping);
+      }
+      if (agg->delim != nullptr) {
+        agg->delim = SubstituteSubqueryOuterRefs(std::move(agg->delim),
+                                                 target_depth, mapping);
+      }
     }
   }
   sel->having_expr = SubstituteSubqueryOuterRefs(std::move(sel->having_expr),
@@ -2099,6 +2245,8 @@ std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
       auto& agg = static_cast<BoundAggExpr&>(*expr);
       agg.arg = SubstituteSubqueryOuterRefs(std::move(agg.arg), target_depth,
                                             mapping);
+      agg.delim = SubstituteSubqueryOuterRefs(std::move(agg.delim),
+                                              target_depth, mapping);
       return expr;
     }
     case BoundExprKind::SUBQUERY: {
@@ -2200,6 +2348,7 @@ std::unique_ptr<BoundExpr> SubstituteColumnRefs(
     case BoundExprKind::AGGREGATE: {
       auto& agg = static_cast<BoundAggExpr&>(*expr);
       agg.arg = SubstituteColumnRefs(std::move(agg.arg), mapping);
+      agg.delim = SubstituteColumnRefs(std::move(agg.delim), mapping);
       return expr;
     }
 
@@ -2242,6 +2391,7 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::UNION:
       return true;
 
     case LogicalPlanKind::SUBQUERY:
@@ -2513,9 +2663,20 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return WrapWithFilterIfNonEmpty(std::move(node),
                                        std::move(incoming_preds));
+
+    case LogicalPlanKind::UNION: {
+      for (auto& ch : node->children) {
+        if (ch != nullptr) {
+          ch = PushDownRecursive(std::move(ch), {});
+        }
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node),
+                                       std::move(incoming_preds));
+    }
 
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
@@ -3126,9 +3287,24 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::INSERT:
       return node;
+
+    case LogicalPlanKind::UNION: {
+      for (auto& ch : node->children) {
+        if (ch != nullptr) {
+          std::set<uint32_t> all_cols;
+          for (uint32_t i = 0; i < static_cast<uint32_t>(ch->schema.size());
+               ++i) {
+            all_cols.insert(i);
+          }
+          ch = SelectIndexesInSubtree(std::move(ch), &all_cols, false, catalog);
+        }
+      }
+      return node;
+    }
   }
 
   return node;
@@ -3208,8 +3384,23 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
       return old_to_new;
     }
 
+    case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return IdentityRemap(node->schema.size());
+
+    case LogicalPlanKind::UNION: {
+      for (auto& ch : node->children) {
+        if (ch != nullptr) {
+          std::set<uint32_t> all_cols;
+          for (uint32_t i = 0; i < static_cast<uint32_t>(ch->schema.size());
+               ++i) {
+            all_cols.insert(i);
+          }
+          PruneSubtree(ch.get(), all_cols, /*preserve_all=*/false);
+        }
+      }
+      return IdentityRemap(node->schema.size());
+    }
 
     case LogicalPlanKind::FILTER: {
       auto& filter = static_cast<LogicalFilter&>(*node);

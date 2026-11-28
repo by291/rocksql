@@ -91,7 +91,9 @@ enum class LogicalPlanKind {
   GET,
   VIRTUAL_SCAN,
   INDEX_SCAN,
+  TABLE_FUNC,
   VALUES,
+  UNION,
   FILTER,
   PROJECTION,
   SUBQUERY,
@@ -170,7 +172,8 @@ struct LogicalIndexScan : LogicalPlanNode {
 };
 
 // Inline scalar tuple generator (used for `INSERT VALUES`, table-less
-// `SELECT`, and `WHERE FALSE` short-circuited empty relations).
+// `SELECT`, standalone `VALUES`, and `WHERE FALSE` short-circuited empty
+// relations).
 struct LogicalValues : LogicalPlanNode {
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
 
@@ -178,6 +181,31 @@ struct LogicalValues : LogicalPlanNode {
                 std::vector<std::vector<std::unique_ptr<BoundExpr>>> row_exprs)
       : LogicalPlanNode(LogicalPlanKind::VALUES, std::move(out_schema)),
         rows(std::move(row_exprs)) {}
+};
+
+// Table-valued function row generator (e.g., `generate_series`).
+struct LogicalTableFunc : LogicalPlanNode {
+  std::string func_name;
+  std::vector<std::unique_ptr<BoundExpr>> args;
+
+  LogicalTableFunc(std::string fn,
+                   std::vector<std::unique_ptr<BoundExpr>> fn_args,
+                   std::vector<ColumnSchema> out_schema)
+      : LogicalPlanNode(LogicalPlanKind::TABLE_FUNC, std::move(out_schema)),
+        func_name(std::move(fn)),
+        args(std::move(fn_args)) {}
+};
+
+// Bag-union operator (`UNION ALL`) concatenating rows from `children[0]` and
+// `children[1]`; set `UNION` wraps a `LogicalDistinct` above `LogicalUnion`.
+struct LogicalUnion : LogicalPlanNode {
+  LogicalUnion(std::vector<ColumnSchema> out_schema,
+               std::unique_ptr<LogicalPlanNode> left,
+               std::unique_ptr<LogicalPlanNode> right)
+      : LogicalPlanNode(LogicalPlanKind::UNION, std::move(out_schema)) {
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
+  }
 };
 
 // Row-level boolean selection filter (`predicate` must return BOOLEAN).

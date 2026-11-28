@@ -49,6 +49,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/hash_agg.cpp
   src/execution/operators/hash_join.cpp
   src/execution/operators/nested_loop_join.cpp
+  src/execution/operators/union_table_func.cpp
   src/server/database.cpp
   src/server/session.cpp
   src/server/pg_wire.cpp
@@ -231,6 +232,11 @@ if(BUILD_TESTING)
   target_link_libraries(psql_m3_e2e_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(psql_m3_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME psql_m3_e2e_test COMMAND psql_m3_e2e_test)
+
+  add_executable(psql_m4_e2e_test tests/integration/psql_m4_e2e_test.cpp)
+  target_link_libraries(psql_m4_e2e_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(psql_m4_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME psql_m4_e2e_test COMMAND psql_m4_e2e_test)
 
   add_executable(sqllogictest_suite
     tests/sqllogictest/slt_runner.cpp

@@ -94,7 +94,16 @@ enum class VirtualTableKind {
   PG_COLLATION,
   PG_CONSTRAINT,
   PG_INHERITS,
-  PG_TABLESPACE
+  PG_TABLESPACE,
+  PG_STATISTIC_EXT,
+  PG_PUBLICATION,
+  PG_PUBLICATION_NAMESPACE,
+  PG_PUBLICATION_REL,
+  PG_POLICY,
+  PG_REWRITE,
+  PG_TRIGGER,
+  PG_RULES,
+  PG_ROLES
 };
 
 struct VirtualColumnDef {
@@ -145,6 +154,8 @@ struct VirtualTableInfo {
           {"relrewrite", LogicalType{TypeId::INT8}},
           {"relfrozenxid", LogicalType{TypeId::INT8}},
           {"relminmxid", LogicalType{TypeId::INT8}},
+          {"reloptions", LogicalType{TypeId::TEXT}},
+          {"relpartbound", LogicalType{TypeId::TEXT}},
       }};
 
   static const VirtualTableInfo kPgNamespace{
@@ -289,6 +300,7 @@ struct VirtualTableInfo {
           {"conislocal", LogicalType{TypeId::BOOLEAN}},
           {"coninhcount", LogicalType{TypeId::INT4}},
           {"connoinherit", LogicalType{TypeId::BOOLEAN}},
+          {"conperiod", LogicalType{TypeId::BOOLEAN}},
           {"conkey", LogicalType{TypeId::TEXT}},
           {"confkey", LogicalType{TypeId::TEXT}},
       }};
@@ -310,6 +322,123 @@ struct VirtualTableInfo {
           {"oid", LogicalType{TypeId::INT8}},
           {"spcname", LogicalType{TypeId::TEXT}},
           {"spcowner", LogicalType{TypeId::INT8}},
+      }};
+
+  static const VirtualTableInfo kPgStatisticExt{
+      VirtualTableKind::PG_STATISTIC_EXT,
+      "pg_statistic_ext",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"stxrelid", LogicalType{TypeId::INT8}},
+          {"stxname", LogicalType{TypeId::TEXT}},
+          {"stxnamespace", LogicalType{TypeId::INT8}},
+          {"stxowner", LogicalType{TypeId::INT8}},
+          {"stxstattarget", LogicalType{TypeId::INT4}},
+          {"stxkind", LogicalType{TypeId::TEXT}},
+          {"stxkeys", LogicalType{TypeId::TEXT}},
+      }};
+
+  static const VirtualTableInfo kPgPublication{
+      VirtualTableKind::PG_PUBLICATION,
+      "pg_publication",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"pubname", LogicalType{TypeId::TEXT}},
+          {"pubowner", LogicalType{TypeId::INT8}},
+          {"puballtables", LogicalType{TypeId::BOOLEAN}},
+          {"pubinsert", LogicalType{TypeId::BOOLEAN}},
+          {"pubupdate", LogicalType{TypeId::BOOLEAN}},
+          {"pubdelete", LogicalType{TypeId::BOOLEAN}},
+          {"pubtruncate", LogicalType{TypeId::BOOLEAN}},
+          {"pubviaroot", LogicalType{TypeId::BOOLEAN}},
+      }};
+
+  static const VirtualTableInfo kPgPublicationNamespace{
+      VirtualTableKind::PG_PUBLICATION_NAMESPACE,
+      "pg_publication_namespace",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"pnpubid", LogicalType{TypeId::INT8}},
+          {"pnnspid", LogicalType{TypeId::INT8}},
+      }};
+
+  static const VirtualTableInfo kPgPublicationRel{
+      VirtualTableKind::PG_PUBLICATION_REL,
+      "pg_publication_rel",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"prpubid", LogicalType{TypeId::INT8}},
+          {"prrelid", LogicalType{TypeId::INT8}},
+          {"prqual", LogicalType{TypeId::TEXT}},
+          {"prattrs", LogicalType{TypeId::TEXT}},
+      }};
+
+  static const VirtualTableInfo kPgPolicy{
+      VirtualTableKind::PG_POLICY,
+      "pg_policy",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"polname", LogicalType{TypeId::TEXT}},
+          {"polrelid", LogicalType{TypeId::INT8}},
+          {"polcmd", LogicalType{TypeId::TEXT}},
+          {"polpermissive", LogicalType{TypeId::BOOLEAN}},
+          {"polroles", LogicalType{TypeId::TEXT}},
+          {"polqual", LogicalType{TypeId::TEXT}},
+          {"polwithcheck", LogicalType{TypeId::TEXT}},
+      }};
+
+  static const VirtualTableInfo kPgRewrite{
+      VirtualTableKind::PG_REWRITE,
+      "pg_rewrite",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"rulename", LogicalType{TypeId::TEXT}},
+          {"ev_class", LogicalType{TypeId::INT8}},
+          {"ev_type", LogicalType{TypeId::TEXT}},
+          {"ev_enabled", LogicalType{TypeId::TEXT}},
+          {"is_instead", LogicalType{TypeId::BOOLEAN}},
+          {"ev_qual", LogicalType{TypeId::TEXT}},
+          {"ev_action", LogicalType{TypeId::TEXT}},
+      }};
+
+  static const VirtualTableInfo kPgTrigger{
+      VirtualTableKind::PG_TRIGGER,
+      "pg_trigger",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"tgrelid", LogicalType{TypeId::INT8}},
+          {"tgparentid", LogicalType{TypeId::INT8}},
+          {"tgname", LogicalType{TypeId::TEXT}},
+          {"tgfoid", LogicalType{TypeId::INT8}},
+          {"tgtype", LogicalType{TypeId::INT4}},
+          {"tgenabled", LogicalType{TypeId::TEXT}},
+          {"tgisinternal", LogicalType{TypeId::BOOLEAN}},
+      }};
+
+  static const VirtualTableInfo kPgRules{
+      VirtualTableKind::PG_RULES,
+      "pg_rules",
+      {
+          {"schemaname", LogicalType{TypeId::TEXT}},
+          {"tablename", LogicalType{TypeId::TEXT}},
+          {"rulename", LogicalType{TypeId::TEXT}},
+          {"definition", LogicalType{TypeId::TEXT}},
+      }};
+
+  static const VirtualTableInfo kPgRoles{
+      VirtualTableKind::PG_ROLES,
+      "pg_roles",
+      {
+          {"oid", LogicalType{TypeId::INT8}},
+          {"rolname", LogicalType{TypeId::TEXT}},
+          {"rolsuper", LogicalType{TypeId::BOOLEAN}},
+          {"rolinherit", LogicalType{TypeId::BOOLEAN}},
+          {"rolcreaterole", LogicalType{TypeId::BOOLEAN}},
+          {"rolcreatedb", LogicalType{TypeId::BOOLEAN}},
+          {"rolcanlogin", LogicalType{TypeId::BOOLEAN}},
+          {"rolreplication", LogicalType{TypeId::BOOLEAN}},
+          {"rolbypassrls", LogicalType{TypeId::BOOLEAN}},
+          {"rolconnlimit", LogicalType{TypeId::INT4}},
       }};
 
   switch (kind) {
@@ -335,6 +464,24 @@ struct VirtualTableInfo {
       return kPgInherits;
     case VirtualTableKind::PG_TABLESPACE:
       return kPgTablespace;
+    case VirtualTableKind::PG_STATISTIC_EXT:
+      return kPgStatisticExt;
+    case VirtualTableKind::PG_PUBLICATION:
+      return kPgPublication;
+    case VirtualTableKind::PG_PUBLICATION_NAMESPACE:
+      return kPgPublicationNamespace;
+    case VirtualTableKind::PG_PUBLICATION_REL:
+      return kPgPublicationRel;
+    case VirtualTableKind::PG_POLICY:
+      return kPgPolicy;
+    case VirtualTableKind::PG_REWRITE:
+      return kPgRewrite;
+    case VirtualTableKind::PG_TRIGGER:
+      return kPgTrigger;
+    case VirtualTableKind::PG_RULES:
+      return kPgRules;
+    case VirtualTableKind::PG_ROLES:
+      return kPgRoles;
   }
   return kPgClass;
 }
@@ -353,6 +500,17 @@ struct VirtualTableInfo {
   if (name == "pg_constraint") return VirtualTableKind::PG_CONSTRAINT;
   if (name == "pg_inherits") return VirtualTableKind::PG_INHERITS;
   if (name == "pg_tablespace") return VirtualTableKind::PG_TABLESPACE;
+  if (name == "pg_statistic_ext") return VirtualTableKind::PG_STATISTIC_EXT;
+  if (name == "pg_publication") return VirtualTableKind::PG_PUBLICATION;
+  if (name == "pg_publication_namespace") {
+    return VirtualTableKind::PG_PUBLICATION_NAMESPACE;
+  }
+  if (name == "pg_publication_rel") return VirtualTableKind::PG_PUBLICATION_REL;
+  if (name == "pg_policy") return VirtualTableKind::PG_POLICY;
+  if (name == "pg_rewrite") return VirtualTableKind::PG_REWRITE;
+  if (name == "pg_trigger") return VirtualTableKind::PG_TRIGGER;
+  if (name == "pg_rules") return VirtualTableKind::PG_RULES;
+  if (name == "pg_roles") return VirtualTableKind::PG_ROLES;
   return std::nullopt;
 }
 
@@ -575,7 +733,20 @@ namespace detail {
       Value::MakeInt8(0),               // relrewrite
       Value::MakeInt8(0),               // relfrozenxid
       Value::MakeInt8(0),               // relminmxid
+      Value::Null(LogicalType{TypeId::TEXT}),  // reloptions
+      Value::Null(LogicalType{TypeId::TEXT}),  // relpartbound
   };
+}
+
+// Returns true when `rel_oid` corresponds to a publishable user table.
+[[nodiscard]] inline bool IsPgRelationPublishable(const Catalog& catalog,
+                                                    int64_t rel_oid) {
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl != nullptr && PgTableOid(tbl->table_id) == rel_oid) {
+      return tbl->schema_name != "pg_catalog";
+    }
+  }
+  return false;
 }
 
 }  // namespace detail
@@ -913,10 +1084,35 @@ namespace detail {
       return rows;
     }
 
+    case VirtualTableKind::PG_ROLES: {
+      const std::vector<Value> r0 = {
+          Value::MakeInt8(kDefaultOwnerOid),
+          Value::MakeText("rocksql"),
+          Value::MakeBool(true),
+          Value::MakeBool(true),
+          Value::MakeBool(true),
+          Value::MakeBool(true),
+          Value::MakeBool(true),
+          Value::MakeBool(false),
+          Value::MakeBool(true),
+          Value::MakeInt4(-1),
+      };
+      rows.push_back(detail::ProjectVirtualRow(r0, projected_col_indices));
+      return rows;
+    }
+
     case VirtualTableKind::PG_ATTRDEF:
     case VirtualTableKind::PG_CONSTRAINT:
     case VirtualTableKind::PG_INHERITS:
     case VirtualTableKind::PG_TABLESPACE:
+    case VirtualTableKind::PG_STATISTIC_EXT:
+    case VirtualTableKind::PG_PUBLICATION:
+    case VirtualTableKind::PG_PUBLICATION_NAMESPACE:
+    case VirtualTableKind::PG_PUBLICATION_REL:
+    case VirtualTableKind::PG_POLICY:
+    case VirtualTableKind::PG_REWRITE:
+    case VirtualTableKind::PG_TRIGGER:
+    case VirtualTableKind::PG_RULES:
       return rows;
   }
 

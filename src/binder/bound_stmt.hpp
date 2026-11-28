@@ -18,6 +18,7 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "parser/ast.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -108,7 +109,8 @@ enum class BoundTableRefKind {
   BASE_TABLE,
   SUBQUERY,
   VIRTUAL_TABLE,
-  JOIN
+  JOIN,
+  TABLE_FUNC
 };
 
 // Base class for bound `FROM` trees giving every joined column a flat 0-based
@@ -191,6 +193,28 @@ struct BoundJoinRef : BoundTableRef {
         condition(std::move(cond)) {}
 };
 
+// Bound table-valued function leaf (`generate_series(start, stop[, step])`).
+struct BoundTableFuncRef : BoundTableRef {
+  std::string func_name;
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  std::string alias;
+  std::string col_name;
+  LogicalType col_type;
+  uint32_t col_offset = 0;
+
+  BoundTableFuncRef(std::string fn,
+                    std::vector<std::unique_ptr<BoundExpr>> fn_args,
+                    std::string tbl_alias, std::string column_name,
+                    LogicalType column_type, uint32_t offset)
+      : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
+        func_name(std::move(fn)),
+        args(std::move(fn_args)),
+        alias(std::move(tbl_alias)),
+        col_name(std::move(column_name)),
+        col_type(column_type),
+        col_offset(offset) {}
+};
+
 // Single bound `ORDER BY` sort key with resolved `is_desc` and `nulls_first`.
 struct BoundOrderByItem {
   std::unique_ptr<BoundExpr> expr;
@@ -210,6 +234,10 @@ struct BoundOrderByItem {
 //   - `aggregates` contains the deduplicated set of all `BoundAggExpr` nodes
 //     referenced across `select_list`, `having_expr`, and `order_by`.
 struct BoundSelect : BoundStatement {
+  ast::SetOpKind set_op = ast::SetOpKind::NONE;
+  std::unique_ptr<BoundSelect> set_left;
+  std::unique_ptr<BoundSelect> set_right;
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
   std::shared_ptr<const TableCatalogEntry> table;
   std::unique_ptr<BoundTableRef> from_ref;
   std::vector<BoundSelectItem> select_list;

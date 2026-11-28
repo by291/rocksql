@@ -114,9 +114,12 @@ void RewriteExprColRefs(BoundExpr* expr, const Fn& map_fn) {
       }
       return;
 
-    case BoundExprKind::AGGREGATE:
-      RewriteExprColRefs(static_cast<BoundAggExpr&>(*expr).arg.get(), map_fn);
+    case BoundExprKind::AGGREGATE: {
+      auto& agg = static_cast<BoundAggExpr&>(*expr);
+      RewriteExprColRefs(agg.arg.get(), map_fn);
+      RewriteExprColRefs(agg.delim.get(), map_fn);
       return;
+    }
 
     case BoundExprKind::SUBQUERY: {
       auto& sub = static_cast<BoundSubqueryExpr&>(*expr);
@@ -687,7 +690,44 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES: {
+      const size_t w = node->schema.size();
+      return ReorderResult{std::move(node), IdentityPerm(w)};
+    }
+
+    case LogicalPlanKind::UNION: {
+      for (auto& child : node->children) {
+        if (child != nullptr) {
+          auto c_res = OptimizeNodeWithRemap(std::move(child), catalog);
+
+          // Union branches must preserve the positional output schema expected
+          // by `LogicalUnion`. If inner join reordering permuted a branch
+          // without an enclosing projection, restore column positions via a
+          // lightweight projection wrapper.
+          bool identity = (c_res.old_to_new.size() == node->schema.size());
+          for (size_t i = 0; identity && i < c_res.old_to_new.size(); ++i) {
+            if (c_res.old_to_new[i] != i) {
+              identity = false;
+            }
+          }
+          if (!identity && c_res.old_to_new.size() == node->schema.size() &&
+              c_res.node != nullptr) {
+            std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+            proj_exprs.reserve(node->schema.size());
+            for (size_t i = 0; i < node->schema.size(); ++i) {
+              const uint32_t mapped_col = c_res.old_to_new[i];
+              proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+                  mapped_col, c_res.node->schema[mapped_col].type,
+                  node->schema[i].name));
+            }
+            c_res.node = std::make_unique<LogicalProjection>(
+                std::move(proj_exprs), node->schema, std::move(c_res.node));
+          }
+          child = std::move(c_res.node);
+        }
+      }
+
       const size_t w = node->schema.size();
       return ReorderResult{std::move(node), IdentityPerm(w)};
     }
@@ -731,7 +771,8 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
     case LogicalPlanKind::FILTER: {
       auto& filter = static_cast<LogicalFilter&>(*node);
       if (filter.children.empty() || filter.children[0] == nullptr) {
-        return ReorderResult{std::move(node), IdentityPerm(node->schema.size())};
+        const size_t w = node->schema.size();
+        return ReorderResult{std::move(node), IdentityPerm(w)};
       }
       auto c_res =
           OptimizeNodeWithRemap(std::move(filter.children[0]), catalog);
@@ -758,7 +799,8 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
     case LogicalPlanKind::SUBQUERY: {
       auto& sub = static_cast<LogicalSubquery&>(*node);
       if (sub.children.empty() || sub.children[0] == nullptr) {
-        return ReorderResult{std::move(node), IdentityPerm(sub.schema.size())};
+        const size_t w = sub.schema.size();
+        return ReorderResult{std::move(node), IdentityPerm(w)};
       }
 
       // Optimize any joins inside the derived table / CTE independently while
@@ -777,7 +819,8 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
         sub.schema = std::move(new_schema);
         return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
       }
-      return ReorderResult{std::move(node), IdentityPerm(sub.schema.size())};
+      const size_t sub_w = sub.schema.size();
+      return ReorderResult{std::move(node), IdentityPerm(sub_w)};
     }
 
     case LogicalPlanKind::AGGREGATE: {
@@ -799,7 +842,8 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
     case LogicalPlanKind::SORT: {
       auto& sort = static_cast<LogicalSort&>(*node);
       if (sort.children.empty() || sort.children[0] == nullptr) {
-        return ReorderResult{std::move(node), IdentityPerm(node->schema.size())};
+        const size_t w = node->schema.size();
+        return ReorderResult{std::move(node), IdentityPerm(w)};
       }
       auto c_res = OptimizeNodeWithRemap(std::move(sort.children[0]), catalog);
       sort.children[0] = std::move(c_res.node);
@@ -813,7 +857,8 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT: {
       if (node->children.empty() || node->children[0] == nullptr) {
-        return ReorderResult{std::move(node), IdentityPerm(node->schema.size())};
+        const size_t w = node->schema.size();
+        return ReorderResult{std::move(node), IdentityPerm(w)};
       }
       auto c_res = OptimizeNodeWithRemap(std::move(node->children[0]), catalog);
       node->children[0] = std::move(c_res.node);

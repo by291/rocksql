@@ -199,6 +199,58 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      *out_source = std::make_unique<PhysicalTableFuncSource>(
+          tf.func_name, CloneBoundExprs(tf.args), ExtractSchemaTypes(tf.schema),
+          exec_ctx);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
+    case PhysicalPlanKind::UNION: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: UNION execution requires multi-pipeline "
+            "executor");
+      }
+      if (node.children.size() != 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalUnionNode expected 2 children");
+      }
+
+      std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
+      auto state = std::make_shared<UnionState>();
+      state->output_types = out_types;
+
+      // Materialize left then right child into shared `UnionState` pipelines
+      // so `UnionSource` streams all combined rows once the second branch ends.
+      for (size_t branch = 0; branch < 2; ++branch) {
+        std::unique_ptr<PhysicalSource> c_src;
+        const PhysicalPlanNode* c_src_plan = nullptr;
+        std::vector<std::unique_ptr<PhysicalOperator>> c_ops;
+        std::vector<const PhysicalPlanNode*> c_op_plans;
+        if (Status st = BuildPipelineChain(
+                *node.children[branch], txn, allow_m3, exec_ctx, telemetry,
+                pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans);
+            !st.ok()) {
+          return st;
+        }
+        pipelines->push_back(std::make_unique<Pipeline>(
+            std::move(c_src), std::move(c_ops),
+            std::make_unique<UnionSink>(state, /*mark_finalized=*/branch == 1),
+            c_src_plan, std::move(c_op_plans), &node, telemetry));
+      }
+
+      *out_source =
+          std::make_unique<UnionSource>(std::move(state), std::move(out_types));
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       if (filter.children.size() != 1 || filter.children[0] == nullptr ||
@@ -624,7 +676,9 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::SEQ_SCAN:
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:
+    case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::VALUES:
+    case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::FILTER:
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::HASH_AGG:

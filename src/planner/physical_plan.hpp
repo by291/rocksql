@@ -39,7 +39,9 @@ enum class PhysicalPlanKind {
   SEQ_SCAN,
   VIRTUAL_SCAN,
   INDEX_SCAN,
+  TABLE_FUNC,
   VALUES,
+  UNION,
   FILTER,
   PROJECTION,
   HASH_JOIN,
@@ -119,7 +121,8 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
         projected_col_indices(std::move(col_indices)) {}
 };
 
-// Inline scalar row source for `INSERT VALUES` and table-less `SELECT`.
+// Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
+// table-less `SELECT`.
 struct PhysicalValuesNode : PhysicalPlanNode {
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
 
@@ -127,6 +130,30 @@ struct PhysicalValuesNode : PhysicalPlanNode {
                      std::vector<std::vector<std::unique_ptr<BoundExpr>>> r)
       : PhysicalPlanNode(PhysicalPlanKind::VALUES, std::move(out_schema)),
         rows(std::move(r)) {}
+};
+
+// Table-valued function row source (e.g., `generate_series`).
+struct PhysicalTableFuncNode : PhysicalPlanNode {
+  std::string func_name;
+  std::vector<std::unique_ptr<BoundExpr>> args;
+
+  PhysicalTableFuncNode(std::string fn,
+                        std::vector<std::unique_ptr<BoundExpr>> fn_args,
+                        std::vector<ColumnSchema> out_schema)
+      : PhysicalPlanNode(PhysicalPlanKind::TABLE_FUNC, std::move(out_schema)),
+        func_name(std::move(fn)),
+        args(std::move(fn_args)) {}
+};
+
+// Bag-union physical breaker concatenating `children[0]` and `children[1]`.
+struct PhysicalUnionNode : PhysicalPlanNode {
+  PhysicalUnionNode(std::vector<ColumnSchema> out_schema,
+                    std::unique_ptr<PhysicalPlanNode> left,
+                    std::unique_ptr<PhysicalPlanNode> right)
+      : PhysicalPlanNode(PhysicalPlanKind::UNION, std::move(out_schema)) {
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
+  }
 };
 
 // Vectorized selection filter using `predicate` (three-valued TRUE-only pass).

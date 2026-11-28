@@ -42,11 +42,13 @@ enum class BoundExprKind {
   SUBQUERY
 };
 
-// Supported expression subquery forms (`EXISTS`, `IN`, scalar `(SELECT ...)`).
+// Supported expression subquery forms (`EXISTS`, `IN`, scalar `(SELECT ...)`,
+// and `ARRAY(SELECT ...)`).
 enum class SubqueryKind {
   EXISTS,
   IN_SUBQUERY,
-  SCALAR
+  SCALAR,
+  ARRAY
 };
 
 struct BoundSelect;
@@ -94,6 +96,14 @@ enum class ScalarFuncKind {
   FORMAT_TYPE,
   PG_GET_EXPR,
   PG_GET_INDEXDEF,
+  PG_GET_CONSTRAINTDEF,
+  PG_PARTITION_ANCESTORS,
+  PG_GET_STATISTICSOBJDEF_COLUMNS,
+  PG_RELATION_IS_PUBLISHABLE,
+  ARRAY_UPPER,
+  ARRAY_SUBSCRIPT,
+  ARRAY_OP_ANY,
+  ARRAY_OP_ALL,
   CURRENT_SCHEMA,
   CURRENT_DATABASE,
   VERSION,
@@ -107,7 +117,8 @@ enum class AggFuncKind {
   SUM,
   AVG,
   MIN,
-  MAX
+  MAX,
+  STRING_AGG
 };
 
 // Bound SQL three-valued boolean connectives.
@@ -399,20 +410,25 @@ struct BoundScalarFuncExpr : BoundExpr {
 };
 
 // Bound aggregate invocation (`COUNT(*)`, `COUNT(x)`, `SUM(x)`, `AVG(x)`,
-// `MIN(x)`, `MAX(x)`). `arg` is `nullptr` only when `func == COUNT_STAR`.
+// `MIN(x)`, `MAX(x)`, `STRING_AGG(x, delim)`). `arg` is `nullptr` only when
+// `func == COUNT_STAR`; `delim` is non-null only when `func == STRING_AGG`.
 struct BoundAggExpr : BoundExpr {
   AggFuncKind func;
   std::unique_ptr<BoundExpr> arg;
+  std::unique_ptr<BoundExpr> delim;
 
   BoundAggExpr(AggFuncKind fn, LogicalType ret_type,
-               std::unique_ptr<BoundExpr> operand)
+               std::unique_ptr<BoundExpr> operand,
+               std::unique_ptr<BoundExpr> separator = nullptr)
       : BoundExpr(BoundExprKind::AGGREGATE, ret_type),
         func(fn),
-        arg(std::move(operand)) {}
+        arg(std::move(operand)),
+        delim(std::move(separator)) {}
 
   [[nodiscard]] std::unique_ptr<BoundAggExpr> CloneAgg() const {
-    return std::make_unique<BoundAggExpr>(func, return_type,
-                                          arg ? arg->Clone() : nullptr);
+    return std::make_unique<BoundAggExpr>(
+        func, return_type, arg ? arg->Clone() : nullptr,
+        delim ? delim->Clone() : nullptr);
   }
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {

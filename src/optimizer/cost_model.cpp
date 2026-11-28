@@ -412,6 +412,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
 
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::VIRTUAL_SCAN:
+    case PhysicalPlanKind::TABLE_FUNC:
+    case PhysicalPlanKind::UNION:
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case PhysicalPlanKind::FILTER:
@@ -700,6 +702,8 @@ std::vector<ColumnStatSource> CostModel::ResolveLogicalColumnSources(
 
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::UNION:
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case LogicalPlanKind::FILTER:
@@ -907,7 +911,17 @@ double EstimateVirtualScanRows(VirtualTableKind kind,
     case VirtualTableKind::PG_CONSTRAINT:
     case VirtualTableKind::PG_INHERITS:
     case VirtualTableKind::PG_TABLESPACE:
+    case VirtualTableKind::PG_STATISTIC_EXT:
+    case VirtualTableKind::PG_PUBLICATION:
+    case VirtualTableKind::PG_PUBLICATION_NAMESPACE:
+    case VirtualTableKind::PG_PUBLICATION_REL:
+    case VirtualTableKind::PG_POLICY:
+    case VirtualTableKind::PG_REWRITE:
+    case VirtualTableKind::PG_TRIGGER:
+    case VirtualTableKind::PG_RULES:
       return 0.0;
+    case VirtualTableKind::PG_ROLES:
+      return 1.0;
   }
   return 1.0;
 }
@@ -949,6 +963,22 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const auto& vals = static_cast<const LogicalValues&>(node);
       const double rows = static_cast<double>(vals.rows.size());
       return CostEstimate{rows, rows * 0.5};
+    }
+
+    case LogicalPlanKind::TABLE_FUNC:
+      return CostEstimate{10.0, 5.0};
+
+    case LogicalPlanKind::UNION: {
+      double total_rows = 0.0;
+      double total_cost = 0.0;
+      for (const auto& ch : node.children) {
+        if (ch != nullptr) {
+          const CostEstimate ce = EstimateLogicalPlan(*ch, catalog);
+          total_rows += ce.rows;
+          total_cost += ce.cost;
+        }
+      }
+      return CostEstimate{total_rows, total_cost + total_rows * 0.05};
     }
 
     case LogicalPlanKind::FILTER: {
@@ -1159,6 +1189,21 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       const double rows = static_cast<double>(vals.rows.size());
       return CostEstimate{rows, rows * 0.5};
+    }
+
+    case PhysicalPlanKind::TABLE_FUNC:
+      return CostEstimate{10.0, 5.0};
+
+    case PhysicalPlanKind::UNION: {
+      double total_rows = 0.0;
+      double total_cost = 0.0;
+      for (const auto& ch : node.children) {
+        if (ch != nullptr) {
+          total_rows += ch->estimated_rows;
+          total_cost += ch->estimated_cost;
+        }
+      }
+      return CostEstimate{total_rows, total_cost + total_rows * 0.05};
     }
 
     case PhysicalPlanKind::FILTER: {

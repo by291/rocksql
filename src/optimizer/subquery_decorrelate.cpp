@@ -125,9 +125,11 @@ bool HasOuterRef(const BoundExpr* expr, uint32_t min_depth) {
       }
       return false;
 
-    case BoundExprKind::AGGREGATE:
-      return HasOuterRef(static_cast<const BoundAggExpr&>(*expr).arg.get(),
-                         min_depth);
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      return HasOuterRef(agg.arg.get(), min_depth) ||
+             HasOuterRef(agg.delim.get(), min_depth);
+    }
 
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
@@ -147,6 +149,21 @@ bool HasOuterRef(const BoundExpr* expr, uint32_t min_depth) {
 
 bool HasOuterRefInSelect(const BoundSelect& sel, uint32_t min_depth,
                          bool include_where) {
+  if (sel.set_left != nullptr &&
+      HasOuterRefInSelect(*sel.set_left, min_depth, include_where)) {
+    return true;
+  }
+  if (sel.set_right != nullptr &&
+      HasOuterRefInSelect(*sel.set_right, min_depth, include_where)) {
+    return true;
+  }
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      if (HasOuterRef(cell.get(), min_depth)) {
+        return true;
+      }
+    }
+  }
   if (HasOuterRefInTableRef(sel.from_ref.get(), min_depth)) {
     return true;
   }
@@ -207,6 +224,16 @@ bool HasOuterRefInTableRef(const BoundTableRef* ref, uint32_t min_depth) {
       return HasOuterRefInTableRef(j.left.get(), min_depth) ||
              HasOuterRefInTableRef(j.right.get(), min_depth) ||
              HasOuterRef(j.condition.get(), min_depth);
+    }
+
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+      for (const auto& a : tf.args) {
+        if (HasOuterRef(a.get(), min_depth)) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
@@ -287,9 +314,11 @@ bool ContainsSubqueryExpr(const BoundExpr* expr) {
       }
       return false;
 
-    case BoundExprKind::AGGREGATE:
-      return ContainsSubqueryExpr(
-          static_cast<const BoundAggExpr&>(*expr).arg.get());
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      return ContainsSubqueryExpr(agg.arg.get()) ||
+             ContainsSubqueryExpr(agg.delim.get());
+    }
   }
 
   return false;
@@ -511,6 +540,8 @@ std::unique_ptr<BoundExpr> RewriteCorrelatedToJoinCoords(
     case BoundExprKind::AGGREGATE: {
       auto& agg = static_cast<BoundAggExpr&>(*expr);
       agg.arg = RewriteCorrelatedToJoinCoords(std::move(agg.arg), left_cols);
+      agg.delim =
+          RewriteCorrelatedToJoinCoords(std::move(agg.delim), left_cols);
       return expr;
     }
 
@@ -581,7 +612,8 @@ bool TryDecorrelateCorrelatedExists(std::unique_ptr<LogicalPlanNode>* current,
   }
 
   BoundSelect& inner = *sub.subquery;
-  if (inner.from_ref == nullptr || inner.where_expr == nullptr ||
+  if (inner.set_op != ast::SetOpKind::NONE || !inner.values_rows.empty() ||
+      inner.from_ref == nullptr || inner.where_expr == nullptr ||
       !inner.group_by.empty() || !inner.aggregates.empty() ||
       inner.having_expr != nullptr || inner.limit.has_value() ||
       inner.offset.has_value()) {
