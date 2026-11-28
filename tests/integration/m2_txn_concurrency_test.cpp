@@ -166,9 +166,9 @@ TEST(M2TxnConcurrencyTest, SnapshotIsolationReadCommittedConflictsAndFailedTxnSt
   EXPECT_EQ(s2->TransactionStatusChar(), 'I');
 
   // 4. Failed statement inside BEGIN -> 25P02 & 'E' until ROLLBACK/COMMIT;
-  //    DDL/VACUUM inside BEGIN -> 0A000 without deadlocking schema_lock_ (Review Focus #5).
+  //    VACUUM/ANALYZE inside BEGIN -> 0A000 without deadlocking schema_lock_ (Review Focus #5).
   ASSERT_TRUE(s1->Execute("BEGIN").ok());
-  auto ddl_err = s1->Execute("CREATE TABLE bad (x INT)");
+  auto ddl_err = s1->Execute("VACUUM");
   EXPECT_EQ(ddl_err.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(s1->TransactionStatusChar(), 'E');
 
@@ -392,12 +392,13 @@ TEST(M2TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart
     EXPECT_EQ(final_val.value()[0].rows[0][0].GetInt4(),
               kWorkers * kIncrementsPerWorker);
 
-    // Explicit transaction holds shared `txn_schema_lock_`, serializing DDL
-    // cleanly until COMMIT without deadlock.
+    // Explicit transaction rejects non-transactional ANALYZE with 0A000 and
+    // holds shared `txn_schema_lock_`, serializing concurrent DDL cleanly
+    // until COMMIT without deadlock.
     auto holder = db->CreateSession();
     ASSERT_TRUE(holder->Execute("BEGIN").ok());
     EXPECT_EQ(
-        holder->Execute("CREATE INDEX bad ON counters (label)")
+        holder->Execute("ANALYZE counters")
             .status()
             .sql_state(),
         SqlState::FEATURE_NOT_SUPPORTED);

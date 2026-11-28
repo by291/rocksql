@@ -19,11 +19,13 @@
 //       `COMMIT` / `ROLLBACK` are no-ops.
 //   - `IN_TXN` (`'T'`):
 //       Active explicit transaction started by `BEGIN` / `START TRANSACTION`.
-//       Holds `txn_schema_lock_` (shared `Catalog::schema_lock_`) and
-//       `active_txn_` across statements until `COMMIT`, `ROLLBACK`, or disconnect.
-//       Any parse, bind, describe, plan, runtime, or disallowed-in-txn
-//       DDL/VACUUM/ANALYZE error rolls back only the failing statement and
-//       transitions to `FAILED_TXN`.
+//       Initially holds `txn_schema_lock_` (shared `Catalog::schema_lock_`)
+//       and `active_txn_` across statements, upgrading atomically to
+//       `txn_schema_excl_lock_` (exclusive `Catalog::schema_lock_`) on the
+//       first transactional DDL (`CREATE/DROP TABLE|INDEX`) until `COMMIT`,
+//       `ROLLBACK`, or disconnect. Any parse, bind, describe, plan, runtime,
+//       DDL, or disallowed `VACUUM`/`ANALYZE` error rolls back only the failing
+//       statement and transitions to `FAILED_TXN`.
 //   - `FAILED_TXN` (`'E'`):
 //       Aborted explicit transaction block. Only `ROLLBACK`, `COMMIT` (which
 //       PostgreSQL treats identically to `ROLLBACK`, emitting `"ROLLBACK"`),
@@ -43,16 +45,24 @@
 //     pruned back to the target savepoint depth on `ROLLBACK TO SAVEPOINT`.
 //
 // Deadlock-Freedom & Teardown Invariants:
-//   - DDL (`CREATE/DROP TABLE|INDEX`), `VACUUM`, and `ANALYZE` are rejected
-//     immediately with `0A000` inside `IN_TXN` so a session never attempts to
-//     upgrade its held shared `txn_schema_lock_` to an exclusive lock (which
-//     would deadlock) or run non-transactional maintenance inside a txn block.
+//   - `VACUUM` and `ANALYZE` are rejected immediately with `0A000` inside
+//     `IN_TXN` (non-transactional maintenance). Transactional DDL (`CREATE/DROP
+//     TABLE|INDEX`) inside `IN_TXN` upgrades `txn_schema_lock_` ->
+//     `txn_schema_excl_lock_` via `SharedGate`'s deadlock-checked upgrade path
+//     (`40P01` on dual upgrader or `RowLock <-> SchemaLock` cycle).
+//   - `SERIALIZABLE READ ONLY DEFERRABLE` queries temporarily release / defer
+//     shared `schema_lock_` while sleeping on `SsiManager`'s safe-snapshot
+//     condition variable so concurrent DDL transactions can upgrade without
+//     deadlock (and `ROLLBACK TO SAVEPOINT` re-acquires shared
+//     `txn_schema_lock_` if recovering from a cancelled safe-snapshot wait).
 //   - Inside `IN_TXN`, `Parse`, `EXPLAIN [ANALYZE]`, and DML/SELECT reuse the
-//     already-held `txn_schema_lock_` without re-locking `schema_lock_`.
-//   - Member declaration order places `txn_schema_lock_` BEFORE `active_txn_`,
-//     and `~Session()` explicitly aborts and resets `active_txn_` BEFORE
-//     unlocking `txn_schema_lock_`, guaranteeing no active `Transaction` ever
-//     outlives its shared schema lock on disconnect or exception unwind.
+//     already-held `txn_schema_lock_` or `txn_schema_excl_lock_` without
+//     re-locking `schema_lock_`.
+//   - Member declaration order places `txn_schema_lock_` and
+//     `txn_schema_excl_lock_` BEFORE `active_txn_`, and `~Session()`
+//     explicitly aborts the catalog overlay and resets `active_txn_` BEFORE
+//     unlocking either schema lock, guaranteeing no active `Transaction` ever
+//     outlives its schema lock on disconnect or exception unwind.
 // =============================================================================
 
 #include <cstddef>
@@ -131,8 +141,8 @@ class Session {
   explicit Session(Database* db, uint32_t conn_id = 0);
   Session(Database* db, SessionInitInfo init);
 
-  // Aborts any active explicit transaction before releasing `txn_schema_lock_`
-  // and unregistering from `Database::session_registry()`.
+  // Aborts any active explicit transaction and catalog overlay before releasing
+  // schema locks and unregistering from `Database::session_registry()`.
   ~Session();
 
   Session(const Session&) = delete;
@@ -180,7 +190,7 @@ class Session {
   // wire timer in `PgConnection` and embedded entry guards).
   void OnIdleInTransactionTimeout();
 
-  // Aborts any active explicit transaction and releases `txn_schema_lock_` on
+  // Aborts any active explicit transaction and releases schema locks on
   // `pg_terminate_backend` or server shutdown (`57P01`).
   void AbortForTermination();
 
@@ -281,7 +291,9 @@ class Session {
 
   [[nodiscard]] Status FailInTxn(Status err);
   [[nodiscard]] Status HandleParseError(Status err);
-  [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
+  [[nodiscard]] bool NeedsSafeSnapshot(const Transaction* txn) const noexcept;
+  [[nodiscard]] Status EnsureSafeSnapshot(
+      Transaction* txn, std::shared_lock<SharedGate>* held_shared_lock);
   [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
   [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
       bool chain, std::string_view reason);
@@ -316,6 +328,7 @@ class Session {
       const ast::Statement& stmt);
 
   [[nodiscard]] Result<QueryResult> ExecuteDdl(const ast::Statement& stmt);
+  [[nodiscard]] Result<QueryResult> ExecuteDdlInTxn(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteExplain(
       const ast::Statement& stmt, Transaction* active_txn,
@@ -326,6 +339,9 @@ class Session {
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr);
 
+  [[nodiscard]] bool HoldsAnyTxnSchemaLock() const noexcept;
+  void UnlockTxnSchemaLocks() noexcept;
+  [[nodiscard]] Status UpgradeTxnSchemaLockToExclusive();
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
 
   [[nodiscard]] bool ShouldLogQueryComplete(double elapsed_ms) const noexcept;
@@ -371,9 +387,11 @@ class Session {
   std::shared_ptr<SessionActivity> activity_;
 
   // Destruction order invariant (C++ destroys members in reverse order):
-  // `active_txn_` MUST follow `txn_schema_lock_` so the transaction handle is
-  // always unregistered and destroyed before `txn_schema_lock_` unlocks.
+  // `active_txn_` MUST follow BOTH `txn_schema_lock_` and
+  // `txn_schema_excl_lock_` so the transaction handle is always unregistered
+  // and destroyed before either schema lock unlocks.
   std::shared_lock<SharedGate> txn_schema_lock_;
+  std::unique_lock<SharedGate> txn_schema_excl_lock_;
   std::unique_ptr<Transaction> active_txn_;
   TxnState txn_state_ = TxnState::IDLE;
 

@@ -226,13 +226,16 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return Status::Ok();
   }
 
-  // Acquire shared `schema_lock_` only when IDLE and the statement may touch
-  // persistent user tables or catalog relations; inside IN_TXN (or FAILED_TXN)
-  // `txn_schema_lock_` is already held.
+  // Acquire shared `schema_lock_` only when IDLE (or when a cancelled
+  // safe-snapshot wait left no schema lock held) and the statement may read
+  // catalog metadata; inside `IN_TXN`, `txn_schema_lock_` or
+  // `txn_schema_excl_lock_` is already held. Never re-acquire `schema_lock_`
+  // if `txn_schema_excl_lock_` is already held (would self-deadlock!).
   Catalog* catalog = db_->catalog();
   std::shared_lock<SharedGate> parse_schema_lock;
-  if (!txn_schema_lock_.owns_lock() &&
-      !IsLockFreeAdminSelect(*stmts[0])) {
+  if (!HoldsAnyTxnSchemaLock() && !IsLockFreeAdminSelect(*stmts[0]) &&
+      !IsTxnEndStatement(*stmts[0]) &&
+      !IsRollbackToSavepointStatement(*stmts[0])) {
     auto lock_res = catalog->TryAcquireSchemaSharedLock(
         activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
