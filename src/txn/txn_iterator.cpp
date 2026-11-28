@@ -63,12 +63,25 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
   PositionToNextLiveEntry();
 }
 
+TxnIterator::TxnIterator(Status err)
+    : active_source_(Source::NONE), status_(std::move(err)) {
+  if (status_.ok()) {
+    assert(false && "TxnIterator::FromError called with OK status");
+    status_ = Status::Error(SqlState::INTERNAL_ERROR,
+                            "TxnIterator::FromError called with OK status");
+  }
+}
+
+std::unique_ptr<TxnIterator> TxnIterator::FromError(Status err) {
+  return std::unique_ptr<TxnIterator>(new TxnIterator(std::move(err)));
+}
+
 bool TxnIterator::Valid() const noexcept {
   return status_.ok() && active_source_ != Source::NONE;
 }
 
 void TxnIterator::Next() {
-  if (!Valid()) {
+  if (!status_.ok() || !Valid()) {
     return;
   }
 

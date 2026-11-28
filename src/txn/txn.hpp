@@ -37,6 +37,7 @@
 
 #include "common/status.hpp"
 #include "txn/lock_manager.hpp"
+#include "txn/ssi_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -76,8 +77,12 @@ class Transaction {
   [[nodiscard]] bool is_read_only() const noexcept {
     return access_mode_ == AccessMode::READ_ONLY;
   }
+  [[nodiscard]] bool is_deferrable() const noexcept { return deferrable_; }
+  [[nodiscard]] bool safe_snapshot_exempt() const noexcept {
+    return safe_snapshot_exempt_;
+  }
   [[nodiscard]] TxnCharacteristics characteristics() const noexcept {
-    return TxnCharacteristics{isolation_level_, access_mode_};
+    return TxnCharacteristics{isolation_level_, access_mode_, deferrable_};
   }
   [[nodiscard]] State state() const noexcept { return state_; }
 
@@ -222,18 +227,24 @@ class Transaction {
   friend class TxnManager;
 
   Transaction(uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
-              AccessMode access_mode, RocksEngine* engine,
+              AccessMode access_mode, bool deferrable, uint32_t session_pid,
+              RocksEngine* engine,
               std::shared_ptr<detail::ActiveTxnRegistry> registry,
-              std::shared_ptr<LockManager> lock_manager);
+              std::shared_ptr<LockManager> lock_manager,
+              std::shared_ptr<SsiManager> ssi_manager);
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;
   IsolationLevel isolation_level_ = IsolationLevel::REPEATABLE_READ;
   AccessMode access_mode_ = AccessMode::READ_WRITE;
+  bool deferrable_ = false;
+  bool safe_snapshot_exempt_ = false;
   bool query_executed_ = false;
+  uint32_t session_pid_ = 0;
   RocksEngine* engine_ = nullptr;
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   std::shared_ptr<LockManager> lock_manager_;
+  std::shared_ptr<SsiManager> ssi_manager_;
   State state_ = State::ACTIVE;
 
   TxnWriteBuffer write_buffer_;

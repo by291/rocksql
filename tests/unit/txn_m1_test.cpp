@@ -7,11 +7,18 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "catalog/catalog.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
+#include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -707,6 +714,541 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
     EXPECT_EQ(st.sql_state(), SqlState::SERIALIZATION_FAILURE);
     mgr.Abort(t1.get());
   }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_ssi_skew_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+
+  // Verify TxnIterator::FromError produces a safe, invalid error iterator.
+  {
+    auto err_it = TxnIterator::FromError(
+        Status::Error(SqlState::SERIALIZATION_FAILURE, "forced ssi failure"));
+    ASSERT_NE(err_it, nullptr);
+    EXPECT_FALSE(err_it->Valid());
+    EXPECT_EQ(err_it->status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    err_it->Next();
+    EXPECT_FALSE(err_it->Valid());
+    EXPECT_EQ(err_it->status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  }
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+  const std::string k3 = MakeRowKey(1, 3);
+
+  // Seed k1, k2, k3 under REPEATABLE_READ (zero SsiManager overhead).
+  {
+    auto setup = mgr.Begin();
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+    setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
+    setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT);
+    setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT);
+    setup->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(setup.get()).ok());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  // 1. Disjoint reads + writes in SERIALIZABLE both succeed and prune cleanly.
+  {
+    auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 2u);
+
+    EXPECT_EQ(t1->Get(k1).value().value(), MakeRowValue(10));
+    EXPECT_EQ(t2->Get(k2).value().value(), MakeRowValue(20));
+    t1->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE);
+    t1->CommitStatement();
+    t2->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE);
+    t2->CommitStatement();
+
+    ASSERT_TRUE(mgr.Commit(t1.get()).ok());
+    ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  // 2. Classic 2-transaction Write Skew -> first commits, second fails 40001.
+  {
+    auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+    EXPECT_EQ(t1->Get(k1).value().value(), MakeRowValue(11));
+    EXPECT_EQ(t2->Get(k2).value().value(), MakeRowValue(21));
+
+    t1->BufferPut(k2, MakeRowValue(100), WriteIntent::UPDATE_OR_DELETE);
+    t1->CommitStatement();
+    t2->BufferPut(k1, MakeRowValue(200), WriteIntent::UPDATE_OR_DELETE);
+    t2->CommitStatement();
+
+    ASSERT_TRUE(mgr.Commit(t1.get()).ok());
+    // Committed t1 remains tracked while concurrent active t2 exists.
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 2u);
+
+    Status st2 = mgr.Commit(t2.get());
+    EXPECT_FALSE(st2.ok());
+    EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    mgr.Abort(t2.get());
+
+    // Once all active SERIALIZABLE transactions end, committed records prune.
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+    auto verify = mgr.Begin();
+    EXPECT_EQ(verify->Get(k1).value().value(), MakeRowValue(11));
+    EXPECT_EQ(verify->Get(k2).value().value(), MakeRowValue(100));
+    mgr.Abort(verify.get());
+  }
+
+  // 3. Range-scan phantom write skew: t1 scans empty range [10, 20), t2
+  //    inserts pk=15 and commits, then t1's write on pk=30 fails 40001.
+  {
+    const std::string r_start = MakeRowKey(1, 10);
+    const std::string r_end = MakeRowKey(1, 20);
+    const std::string k_phantom = MakeRowKey(1, 15);
+    const std::string k_other = MakeRowKey(1, 30);
+
+    auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+    {
+      auto it = t1->ScanRange(r_start, r_end);
+      EXPECT_FALSE(it->Valid());
+      ASSERT_TRUE(it->status().ok());
+    }
+    EXPECT_FALSE(t2->Get(k_other).value().has_value());
+
+    t2->BufferPut(k_phantom, MakeRowValue(150), WriteIntent::INSERT);
+    t2->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+
+    t1->BufferPut(k_other, MakeRowValue(300), WriteIntent::INSERT);
+    t1->CommitStatement();
+    Status st1 = mgr.Commit(t1.get());
+    EXPECT_EQ(st1.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    mgr.Abort(t1.get());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  // 4. Immediate Pattern B failure on Get() and ScanRange() when two committed
+  //    peers already form `T_reader --rw--> T2 --rw--> T3`.
+  {
+    auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t4 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t3 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+    EXPECT_TRUE(t2->Get(k2).value().has_value());
+    EXPECT_TRUE(t3->Get(k3).value().has_value());
+
+    // T3 writes k2 -> T2 --rw--> T3 (T3 commits first).
+    t3->BufferPut(k2, MakeRowValue(222), WriteIntent::UPDATE_OR_DELETE);
+    t3->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t3.get()).ok());
+
+    // T2 writes k1 and commits -> T2 now has min_committed_out_ts = T3.commit_ts.
+    t2->BufferPut(k1, MakeRowValue(111), WriteIntent::UPDATE_OR_DELETE);
+    t2->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+
+    // T1 reads k1 -> triggers T1 --rw--> T2 --rw--> T3 immediately in Get().
+    auto r1 = t1->Get(k1);
+    EXPECT_FALSE(r1.ok());
+    EXPECT_EQ(r1.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+    // T4 scans k1's range -> ScanRange propagates 40001 via TxnIterator.
+    auto it4 = t4->ScanRange(k1, KeyCodec::PrefixUpperBound(k1));
+    EXPECT_FALSE(it4->Valid());
+    EXPECT_EQ(it4->status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    it4->Next();
+    EXPECT_FALSE(it4->Valid());
+
+    mgr.Abort(t1.get());
+    mgr.Abort(t4.get());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, SetTransactionCharacteristicsSerializableTransitions) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_set_chars_ssi_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string v1 = MakeRowValue(10);
+  const std::string v2 = MakeRowValue(20);
+  const std::string v3 = MakeRowValue(30);
+
+  // Seed k1 = v1 at ts = 1.
+  {
+    auto init = mgr.Begin();
+    init->BufferPut(k1, v1, WriteIntent::INSERT);
+    init->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(init.get()).ok());
+  }
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  // 1. Switching REPEATABLE_READ -> SERIALIZABLE refreshes snapshot and
+  //    enrolls in SsiManager; switching SERIALIZABLE -> READ_COMMITTED cleans
+  //    up SsiManager tracking and refreshes snapshot.
+  {
+    auto txn = mgr.Begin(IsolationLevel::REPEATABLE_READ,
+                         AccessMode::READ_WRITE, /*deferrable=*/false, 501);
+    EXPECT_EQ(txn->read_ts(), 1u);
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+    // Advance global_ts_ to 2.
+    {
+      auto w = mgr.Begin();
+      w->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE);
+      w->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(w.get()).ok());
+    }
+    EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+
+    ASSERT_TRUE(
+        mgr.SetTransactionCharacteristics(txn.get(), IsolationLevel::SERIALIZABLE,
+                                          AccessMode::READ_ONLY, true)
+            .ok());
+    EXPECT_EQ(txn->read_ts(), 2u);
+    EXPECT_EQ(mgr.OldestActiveReadTs(), 2u);
+    EXPECT_TRUE(txn->is_deferrable());
+    EXPECT_EQ(txn->characteristics(),
+              (TxnCharacteristics{IsolationLevel::SERIALIZABLE,
+                                  AccessMode::READ_ONLY, true}));
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 1u);
+    EXPECT_EQ(txn->Get(k1).value().value(), v2);
+
+    // Leave SERIALIZABLE before MarkQueryExecuted() -> untracked by SSI.
+    auto txn2 = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_WRITE);
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 2u);
+
+    {
+      auto w = mgr.Begin();
+      w->BufferPut(k1, v3, WriteIntent::UPDATE_OR_DELETE);
+      w->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(w.get()).ok());
+    }
+    EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
+
+    ASSERT_TRUE(
+        mgr.SetTransactionCharacteristics(
+               txn2.get(), IsolationLevel::READ_COMMITTED, std::nullopt)
+            .ok());
+    EXPECT_EQ(txn2->read_ts(), 3u);
+    EXPECT_EQ(txn2->isolation_level(), IsolationLevel::READ_COMMITTED);
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 1u);
+
+    mgr.Abort(txn2.get());
+    mgr.Abort(txn.get());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  // 2. Inside SERIALIZABLE, switching READ_ONLY -> READ_WRITE before the
+  //    first query refreshes read_ts_ atomically under SsiManager::State::mu ->
+  //    ActiveTxnRegistry::mu, whereas toggling deferrable alone does not.
+  {
+    auto txn = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_ONLY,
+                         /*deferrable=*/true, 502);
+    const uint64_t initial_ts = txn->read_ts();
+    EXPECT_EQ(initial_ts, 3u);
+
+    {
+      auto w = mgr.Begin();
+      w->BufferPut(k1, MakeRowValue(40), WriteIntent::UPDATE_OR_DELETE);
+      w->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(w.get()).ok());
+    }
+    EXPECT_EQ(mgr.CurrentTimestamp(), 4u);
+
+    // Toggling only `deferrable` while staying READ_ONLY preserves read_ts_.
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                                  std::nullopt, false)
+                    .ok());
+    EXPECT_FALSE(txn->is_deferrable());
+    EXPECT_EQ(txn->read_ts(), 3u);
+
+    // Upgrading READ_ONLY -> READ_WRITE refreshes read_ts_ to 4.
+    ASSERT_TRUE(mgr.SetTransactionCharacteristics(
+                       txn.get(), std::nullopt, AccessMode::READ_WRITE)
+                    .ok());
+    EXPECT_FALSE(txn->is_read_only());
+    EXPECT_EQ(txn->read_ts(), 4u);
+    EXPECT_EQ(mgr.OldestActiveReadTs(), 4u);
+    EXPECT_EQ(txn->Get(k1).value().value(), MakeRowValue(40));
+
+    // Writes at updated snapshot commit cleanly without false FCW conflict.
+    txn->BufferPut(k1, MakeRowValue(41), WriteIntent::UPDATE_OR_DELETE);
+    txn->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(txn.get()).ok());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_safe_snap_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+  {
+    auto setup = mgr.Begin();
+    setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
+    setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT);
+    setup->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(setup.get()).ok());
+  }
+
+  // Non-deferrable / non-serializable transactions fast-path without exempting.
+  {
+    auto rr = mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+                        true);
+    ASSERT_TRUE(mgr.AcquireSafeSnapshot(rr.get()).ok());
+    EXPECT_FALSE(rr->safe_snapshot_exempt());
+    mgr.Abort(rr.get());
+
+    auto ser_nd = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_ONLY,
+                            /*deferrable=*/false);
+    ASSERT_TRUE(mgr.AcquireSafeSnapshot(ser_nd.get()).ok());
+    EXPECT_FALSE(ser_nd->safe_snapshot_exempt());
+    mgr.Abort(ser_nd.get());
+  }
+
+  // 1. DEFERRABLE reader waits behind active RW SERIALIZABLE txn until it
+  //    commits. Because `rw` has no outgoing rw-conflict, `def`'s initial
+  //    snapshot S=1 is already safe; `def` becomes exempt and ignores 40001.
+  {
+    auto rw = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_WRITE,
+                        false, 601);
+    EXPECT_EQ(rw->Get(k1).value().value(), MakeRowValue(10));
+
+    auto def = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_ONLY,
+                         /*deferrable=*/true, 602);
+    SessionActivity def_activity(602);
+
+    std::atomic<bool> acquired{false};
+    Status acquire_st = Status::Error(SqlState::INTERNAL_ERROR, "not run");
+    std::thread waiter([&]() {
+      acquire_st = mgr.AcquireSafeSnapshot(def.get(), &def_activity);
+      acquired.store(true, std::memory_order_release);
+    });
+
+    // Brief yield to confirm waiter is sleeping while `rw` stays ACTIVE.
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_FALSE(acquired.load(std::memory_order_acquire));
+
+    rw->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE);
+    rw->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(rw.get()).ok());
+
+    waiter.join();
+    ASSERT_TRUE(acquire_st.ok()) << acquire_st.message();
+    EXPECT_TRUE(def->safe_snapshot_exempt());
+    EXPECT_EQ(def->read_ts(), 1u);
+    // Exempt reader was removed from SsiManager; committed `rw` also pruned.
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+    // Exempt reader sees pre-rw snapshot cleanly with zero SIRead locks.
+    EXPECT_EQ(def->Get(k1).value().value(), MakeRowValue(10));
+    EXPECT_TRUE(mgr.ssi_manager()->Snapshot().empty());
+    ASSERT_TRUE(mgr.Commit(def.get()).ok());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  // 2. DEFERRABLE reader retries with a fresh snapshot `S` when a waited-on
+  //    RW transaction commits with `min_committed_out_ts <= S`.
+  {
+    auto t_older = mgr.Begin(IsolationLevel::SERIALIZABLE,
+                             AccessMode::READ_WRITE, false, 611);
+    auto t_rw = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_WRITE,
+                          false, 612);
+    EXPECT_EQ(t_rw->Get(k1).value().value(), MakeRowValue(11));
+
+    // t_older writes k1 at ts=3 -> t_rw --rw--> t_older (min_committed_out_ts=3).
+    t_older->BufferPut(k1, MakeRowValue(12), WriteIntent::UPDATE_OR_DELETE);
+    t_older->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t_older.get()).ok());
+    const uint64_t unsafe_out_ts = mgr.CurrentTimestamp();
+    EXPECT_EQ(unsafe_out_ts, 3u);
+
+    auto def = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_ONLY,
+                         /*deferrable=*/true, 613);
+    EXPECT_EQ(def->read_ts(), unsafe_out_ts);
+    SessionActivity def_activity(613);
+
+    std::atomic<bool> acquired{false};
+    Status acquire_st = Status::Error(SqlState::INTERNAL_ERROR, "not run");
+    std::thread waiter([&]() {
+      acquire_st = mgr.AcquireSafeSnapshot(def.get(), &def_activity);
+      acquired.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_FALSE(acquired.load(std::memory_order_acquire));
+
+    // t_rw commits at ts=4 with min_committed_out_ts = 3 <= S (3), forcing
+    // AcquireSafeSnapshot to reject S=3 and retry at S=4.
+    t_rw->BufferPut(k2, MakeRowValue(22), WriteIntent::UPDATE_OR_DELETE);
+    t_rw->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t_rw.get()).ok());
+
+    waiter.join();
+    ASSERT_TRUE(acquire_st.ok()) << acquire_st.message();
+    EXPECT_TRUE(def->safe_snapshot_exempt());
+    EXPECT_EQ(def->read_ts(), 4u);
+    EXPECT_EQ(def->Get(k2).value().value(), MakeRowValue(22));
+    ASSERT_TRUE(mgr.Commit(def.get()).ok());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  // 3. Cancelling a waiting DEFERRABLE reader returns 57014 cleanly.
+  {
+    auto rw = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_WRITE,
+                        false, 603);
+    auto def = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_ONLY,
+                         /*deferrable=*/true, 604);
+    SessionActivity def_activity(604);
+    def_activity.BeginStatementExecution(0);
+
+    Status acquire_st = Status::Ok();
+    std::thread waiter([&]() {
+      acquire_st = mgr.AcquireSafeSnapshot(def.get(), &def_activity);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    def_activity.RequestCancel();
+    waiter.join();
+    def_activity.EndStatementExecution();
+
+    EXPECT_FALSE(acquire_st.ok());
+    EXPECT_EQ(acquire_st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_FALSE(def->safe_snapshot_exempt());
+
+    mgr.Abort(def.get());
+    mgr.Abort(rw.get());
+    EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_pglocks_ssi_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+
+  auto cat = Catalog::Load(eng.get(), false).value();
+  cat->SetLockManager(mgr.lock_manager());
+  cat->SetSsiManager(mgr.ssi_manager());
+
+  const VirtualTable* pg_locks = LookupVirtualCatalogTable("pg_locks");
+  ASSERT_NE(pg_locks, nullptr);
+  std::vector<uint32_t> full_proj(pg_locks->columns.size());
+  std::iota(full_proj.begin(), full_proj.end(), 0u);
+
+  const std::string k_t1_r1 = MakeRowKey(1, 1);
+  const std::string k_t1_r2 = MakeRowKey(1, 2);
+  const std::string k_t3_r1 = MakeRowKey(3, 1);
+
+  auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_WRITE,
+                      false, /*session_pid=*/701);
+  auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE, AccessMode::READ_WRITE,
+                      false, /*session_pid=*/702);
+
+  // t1 acquires one EXCLUSIVE row lock + one point SIReadLock + one full-table
+  // relation SIReadLock.
+  SessionActivity t1_activity(701);
+  ASSERT_TRUE(t1->AcquireRowLock(k_t1_r1, /*table_id=*/1, RowLockMode::EXCLUSIVE,
+                                 LockWaitPolicy::BLOCK, &t1_activity)
+                  .ok());
+  t1->CommitStatement();
+  EXPECT_FALSE(t1->Get(k_t1_r2).value().has_value());
+  {
+    auto it = t1->ScanPrefix(KeyCodec::EncodeTablePrefix(2));
+    EXPECT_FALSE(it->Valid());
+    ASSERT_TRUE(it->status().ok());
+  }
+
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 3.0);
+  {
+    auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+    ASSERT_EQ(rows.size(), 3u);
+
+    // Row 0: pessimistic ExclusiveLock from LockManager.
+    EXPECT_EQ(rows[0][0].GetText(), "tuple");
+    EXPECT_EQ(rows[0][1].GetInt8(), 16384);
+    EXPECT_EQ(rows[0][2].GetInt8(), PgTableOid(1));
+    EXPECT_EQ(rows[0][3].GetInt8(), static_cast<int64_t>(t1->txn_id()));
+    EXPECT_EQ(rows[0][4].GetInt4(), 701);
+    EXPECT_EQ(rows[0][5].GetText(), "ExclusiveLock");
+    EXPECT_TRUE(rows[0][6].GetBool());
+    EXPECT_TRUE(rows[0][7].IsNull());
+
+    // Row 1: point SIReadLock ("tuple") on table 1.
+    EXPECT_EQ(rows[1][0].GetText(), "tuple");
+    EXPECT_EQ(rows[1][1].GetInt8(), 16384);
+    EXPECT_EQ(rows[1][2].GetInt8(), PgTableOid(1));
+    EXPECT_EQ(rows[1][3].GetInt8(), static_cast<int64_t>(t1->txn_id()));
+    EXPECT_EQ(rows[1][4].GetInt4(), 701);
+    EXPECT_EQ(rows[1][5].GetText(), "SIReadLock");
+    EXPECT_TRUE(rows[1][6].GetBool());
+    EXPECT_TRUE(rows[1][7].IsNull());
+
+    // Row 2: full-table ScanPrefix SIReadLock ("relation") on table 2.
+    EXPECT_EQ(rows[2][0].GetText(), "relation");
+    EXPECT_EQ(rows[2][1].GetInt8(), 16384);
+    EXPECT_EQ(rows[2][2].GetInt8(), PgTableOid(2));
+    EXPECT_EQ(rows[2][3].GetInt8(), static_cast<int64_t>(t1->txn_id()));
+    EXPECT_EQ(rows[2][4].GetInt4(), 701);
+    EXPECT_EQ(rows[2][5].GetText(), "SIReadLock");
+    EXPECT_TRUE(rows[2][6].GetBool());
+    EXPECT_TRUE(rows[2][7].IsNull());
+  }
+
+  // Commit t1 while t2 remains active: ExclusiveLock is released, while t1's
+  // SIReadLocks stay retained post-commit with pid = NULL.
+  t1->BufferPut(k_t3_r1, MakeRowValue(77), WriteIntent::INSERT);
+  t1->CommitStatement();
+  ASSERT_TRUE(mgr.Commit(t1.get()).ok());
+
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 2.0);
+  {
+    auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+    ASSERT_EQ(rows.size(), 2u);
+
+    EXPECT_EQ(rows[0][0].GetText(), "tuple");
+    EXPECT_EQ(rows[0][2].GetInt8(), PgTableOid(1));
+    EXPECT_EQ(rows[0][3].GetInt8(), static_cast<int64_t>(t1->txn_id()));
+    EXPECT_TRUE(rows[0][4].IsNull());
+    EXPECT_EQ(rows[0][5].GetText(), "SIReadLock");
+    EXPECT_TRUE(rows[0][6].GetBool());
+
+    EXPECT_EQ(rows[1][0].GetText(), "relation");
+    EXPECT_EQ(rows[1][2].GetInt8(), PgTableOid(2));
+    EXPECT_EQ(rows[1][3].GetInt8(), static_cast<int64_t>(t1->txn_id()));
+    EXPECT_TRUE(rows[1][4].IsNull());
+    EXPECT_EQ(rows[1][5].GetText(), "SIReadLock");
+    EXPECT_TRUE(rows[1][6].GetBool());
+  }
+
+  // Abort t2 -> retained SIReadLocks prune immediately and pg_locks is empty.
+  mgr.Abort(t2.get());
+  EXPECT_TRUE(
+      MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj).empty());
+  EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
 
   std::filesystem::remove_all(tmp);
 }

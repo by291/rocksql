@@ -4,13 +4,14 @@
 //
 // Defines the live `pg_catalog` relations synthesized on demand from
 // `Catalog::ListTables()`, `Catalog::GetTableStats()`,
-// `Catalog::session_registry()`, and `Catalog::lock_manager()`:
+// `Catalog::session_registry()`, `Catalog::lock_manager()`, and
+// `Catalog::ssi_manager()`:
 //
 //   1. `pg_class`         — user tables, primary-key indexes, secondary indexes
 //   2. `pg_attribute`     — user-visible columns and PostgreSQL type flags
 //   3. `pg_index`         — primary-key and secondary index key metadata
 //   4. `pg_stat_activity` — live session states, timestamps, XIDs, and queries
-//   5. `pg_locks`         — live granted and waiting row-level locks
+//   5. `pg_locks`         — live row-level locks & SSI `SIReadLock` predicates
 //
 // Each relation keeps its `constexpr` column schema, row-count estimator, and
 // row synthesizer immediately adjacent so column alignment can be verified at
@@ -30,6 +31,7 @@
 #include "catalog/catalog.hpp"
 #include "common/session_activity.hpp"
 #include "txn/lock_manager.hpp"
+#include "txn/ssi_manager.hpp"
 
 namespace rocksql::pg_catalog_detail {
 namespace {
@@ -516,27 +518,42 @@ constexpr VirtualColumnDef kPgLocksCols[] = {
 };
 
 double EstimatePgLocksRows(const Catalog* catalog) noexcept {
-  if (catalog == nullptr || catalog->lock_manager() == nullptr) {
+  if (catalog == nullptr) {
     return 1.0;
   }
-  return std::max(
-      1.0, static_cast<double>(catalog->lock_manager()->Snapshot().size()));
+
+  size_t total = 0;
+  if (catalog->lock_manager() != nullptr) {
+    total += catalog->lock_manager()->Snapshot().size();
+  }
+  if (catalog->ssi_manager() != nullptr) {
+    total += catalog->ssi_manager()->Snapshot().size();
+  }
+  return std::max(1.0, static_cast<double>(total));
 }
 
 std::vector<std::vector<Value>> MaterializePgLocks(
     const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr || catalog->lock_manager() == nullptr) {
+  if (catalog == nullptr) {
     return rows;
   }
 
-  // `LockManager::Snapshot()` captures a consistent, deterministically ordered
-  // view under `LockManager::State::mu` and releases it before returning.
-  const std::vector<LockSnapshotEntry> snapshots =
-      catalog->lock_manager()->Snapshot();
-  rows.reserve(snapshots.size());
+  // Capture `LockManager` and `SsiManager` snapshots independently so neither
+  // manager's internal mutex is ever nested with the other or with `Catalog`.
+  std::vector<LockSnapshotEntry> lock_snapshots;
+  if (catalog->lock_manager() != nullptr) {
+    lock_snapshots = catalog->lock_manager()->Snapshot();
+  }
 
-  for (const LockSnapshotEntry& entry : snapshots) {
+  std::vector<SsiLockSnapshotEntry> ssi_snapshots;
+  if (catalog->ssi_manager() != nullptr) {
+    ssi_snapshots = catalog->ssi_manager()->Snapshot();
+  }
+
+  rows.reserve(lock_snapshots.size() + ssi_snapshots.size());
+
+  for (const LockSnapshotEntry& entry : lock_snapshots) {
     // Align `relation` with `pg_class.oid` (`PgTableOid(table_id)` = 16384 +
     // table_id) and `database` with `pg_stat_activity.datid` (`16384`) so
     // `pg_locks` joins directly with `pg_class` and `pg_stat_activity`.
@@ -554,6 +571,25 @@ std::vector<std::vector<Value>> MaterializePgLocks(
         entry.wait_start_pg_usecs.has_value()
             ? Value::MakeTimestamp(*entry.wait_start_pg_usecs)
             : Value::Null(LogicalType{TypeId::TIMESTAMP}),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  for (const SsiLockSnapshotEntry& entry : ssi_snapshots) {
+    // Project active and post-commit-retained SSI predicate locks (`mode =
+    // 'SIReadLock'`, `granted = true`). Post-commit retained records have
+    // `session_pid == 0`, rendered as SQL `NULL`.
+    const std::vector<Value> full_row = {
+        Value::MakeText(entry.is_tuple_granularity ? "tuple" : "relation"),
+        Value::MakeInt8(16384),
+        Value::MakeInt8(PgTableOid(entry.table_id)),
+        Value::MakeInt8(static_cast<int64_t>(entry.txn_id)),
+        entry.session_pid != 0
+            ? Value::MakeInt4(static_cast<int32_t>(entry.session_pid))
+            : Value::Null(LogicalType{TypeId::INT4}),
+        Value::MakeText("SIReadLock"),
+        Value::MakeBool(true),
+        Value::Null(LogicalType{TypeId::TIMESTAMP}),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }

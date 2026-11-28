@@ -136,9 +136,10 @@ Result<PostLockCheckResult> CheckPostLockRow(
 
   // Concurrent modification committed strictly after our statement/txn
   // snapshot began:
-  //   - REPEATABLE READ must fail immediately with 40001.
+  //   - REPEATABLE READ and SERIALIZABLE must fail immediately with 40001
+  //     (snapshot / serializable isolation never re-evaluates newer tuples).
   //   - READ COMMITTED runs single-table EvalPlanQual (EPQ) re-check.
-  if (txn->isolation_level() == IsolationLevel::REPEATABLE_READ) {
+  if (txn->isolation_level() != IsolationLevel::READ_COMMITTED) {
     return Status::Error(
         SqlState::SERIALIZATION_FAILURE,
         "could not serialize access due to concurrent update");

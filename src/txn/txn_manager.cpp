@@ -10,6 +10,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
@@ -122,22 +123,32 @@ uint64_t DecodeUint64BE(std::string_view bytes) {
 
 Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
                          IsolationLevel isolation_level, AccessMode access_mode,
+                         bool deferrable, uint32_t session_pid,
                          RocksEngine* engine,
                          std::shared_ptr<detail::ActiveTxnRegistry> registry,
-                         std::shared_ptr<LockManager> lock_manager)
+                         std::shared_ptr<LockManager> lock_manager,
+                         std::shared_ptr<SsiManager> ssi_manager)
     : txn_id_(txn_id),
       read_ts_(read_ts),
       isolation_level_(isolation_level),
       access_mode_(access_mode),
+      deferrable_(deferrable),
+      session_pid_(session_pid),
       engine_(engine),
       registry_(std::move(registry)),
-      lock_manager_(std::move(lock_manager)) {}
+      lock_manager_(std::move(lock_manager)),
+      ssi_manager_(std::move(ssi_manager)) {}
 
 Transaction::~Transaction() {
   if (state_ == State::ACTIVE) {
-    // Release row locks before unregistering from the active-txn registry.
+    // Release row locks, clear SSI tracking, and unregister from the active-txn
+    // registry in strict order so waiters and pruning see consistent state.
     if (lock_manager_) {
       lock_manager_->ReleaseAll(txn_id_);
+    }
+    if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
+        !safe_snapshot_exempt_ && ssi_manager_) {
+      ssi_manager_->OnAbort(txn_id_);
     }
     if (registry_) {
       registry_->Unregister(txn_id_);
@@ -181,6 +192,8 @@ void Transaction::RollbackStatement() {
   if (lock_manager_) {
     lock_manager_->RollbackStatement(txn_id_);
   }
+  // SIRead predicate locks in `ssi_manager_` are intentionally NOT released on
+  // statement rollback per PostgreSQL SSI semantics.
 }
 
 bool Transaction::HasPendingStatementWrite(std::string_view logical_key) const {
@@ -203,6 +216,9 @@ Status Transaction::RollbackToSavepoint(std::string_view name) {
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->RollbackToSavepoint(txn_id_, *sp_idx);
   }
+  // SIRead predicate locks in `ssi_manager_` are intentionally retained across
+  // `ROLLBACK TO SAVEPOINT` because the outer transaction already observed the
+  // read values.
   return Status::Ok();
 }
 
@@ -235,7 +251,8 @@ Result<LockAcquireOutcome> Transaction::AcquireRowLock(
   if (!lock_manager_) {
     return LockAcquireOutcome::ACQUIRED;
   }
-  const uint32_t session_pid = activity != nullptr ? activity->pid() : 0;
+  const uint32_t session_pid =
+      activity != nullptr ? activity->pid() : session_pid_;
   return lock_manager_->Acquire(txn_id_, session_pid, table_id, logical_key,
                                 mode, wait_policy, activity, lock_timeout_ms);
 }
@@ -340,6 +357,16 @@ Result<std::optional<std::string>> Transaction::Get(
                          "Transaction::Get called with null RocksEngine");
   }
 
+  // Record point SIRead predicate lock BEFORE consulting `write_buffer_` or
+  // RocksDB so empty lookups are tracked (phantom skew detection) and doomed /
+  // Pattern B conflicts raise SQLSTATE 40001 immediately.
+  if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status st = ssi_manager_->OnReadPoint(txn_id_, logical_key); !st.ok()) {
+      return st;
+    }
+  }
+
   // 1. Check `write_buffer_`'s committed-statement map first (Read-Your-Own-
   // Writes). `stmt_write_set_` is intentionally excluded so a running DML
   // statement observes a stable pre-statement snapshot.
@@ -409,6 +436,15 @@ Result<std::optional<std::string>> Transaction::Get(
 
 std::unique_ptr<TxnIterator> Transaction::ScanRange(
     std::string_view start_key, std::string_view end_key) const {
+  if (engine_ != nullptr &&
+      isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status st = ssi_manager_->OnReadRange(txn_id_, start_key, end_key);
+        !st.ok()) {
+      return TxnIterator::FromError(std::move(st));
+    }
+  }
+
   return std::make_unique<TxnIterator>(
       engine_, write_buffer_.NewCommittedIterator(start_key, end_key), read_ts_,
       start_key, end_key);
@@ -427,7 +463,8 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
     : engine_(engine),
       sync_wal_(sync_wal),
       registry_(std::make_shared<detail::ActiveTxnRegistry>()),
-      lock_manager_(std::make_shared<LockManager>()) {
+      lock_manager_(std::make_shared<LockManager>()),
+      ssi_manager_(std::make_shared<SsiManager>()) {
   if (engine_ == nullptr) {
     init_status_ = Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -463,13 +500,29 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
 }
 
 std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
-                                               AccessMode mode) {
+                                               AccessMode mode,
+                                               bool deferrable,
+                                               uint32_t session_pid) {
   const uint64_t txn_id = next_txn_id_.fetch_add(1, std::memory_order_relaxed);
 
-  // Pin `read_ts` and publish the active entry atomically under `registry_->mu`
-  // so future GC safe-watermark scans never miss a newly started snapshot.
+  // Pin `read_ts` and publish the active entry atomically under `registry_->mu`.
+  // For `SERIALIZABLE`, run sampling inside `RegisterTxnWithSnapshot` so
+  // `SsiManager::State::mu -> ActiveTxnRegistry::mu` serializes snapshot
+  // selection against `FinalizeCommit`'s `global_ts_` store (eliminating any
+  // Begin/Commit retention race). Non-SERIALIZABLE levels skip SsiManager.
   uint64_t read_ts = 0;
-  {
+  if (iso == IsolationLevel::SERIALIZABLE && ssi_manager_) {
+    ssi_manager_->RegisterTxnWithSnapshot(
+        txn_id, session_pid, mode == AccessMode::READ_ONLY, deferrable,
+        [&]() -> uint64_t {
+          std::lock_guard<std::mutex> lock(registry_->mu);
+          read_ts = global_ts_.load(std::memory_order_acquire);
+          registry_->active_read_ts.emplace(txn_id, read_ts);
+          registry_->latest_global_ts =
+              std::max(registry_->latest_global_ts, read_ts);
+          return read_ts;
+        });
+  } else {
     std::lock_guard<std::mutex> lock(registry_->mu);
     read_ts = global_ts_.load(std::memory_order_acquire);
     registry_->active_read_ts.emplace(txn_id, read_ts);
@@ -482,13 +535,14 @@ std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
         std::max(registry_->latest_global_ts, read_ts);
   }
 
-  return std::unique_ptr<Transaction>(new Transaction(
-      txn_id, read_ts, iso, mode, engine_, registry_, lock_manager_));
+  return std::unique_ptr<Transaction>(
+      new Transaction(txn_id, read_ts, iso, mode, deferrable, session_pid,
+                      engine_, registry_, lock_manager_, ssi_manager_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(
     Transaction* txn, std::optional<IsolationLevel> iso,
-    std::optional<AccessMode> mode) {
+    std::optional<AccessMode> mode, std::optional<bool> deferrable) {
   if (txn == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -515,11 +569,17 @@ Status TxnManager::SetTransactionCharacteristics(
         "SET TRANSACTION cannot be called while savepoints are active");
   }
 
-  if (iso.has_value()) {
-    // Refresh `read_ts_` and the GC watermark atomically under `registry_->mu`
-    // so changing isolation level before the first query observes the latest
-    // committed snapshot without racing ahead of concurrent `OldestActiveReadTs`
-    // calculations, and immediately advances `live_safe_gc_ts` if unpinned.
+  const IsolationLevel old_iso = txn->isolation_level_;
+  const AccessMode old_mode = txn->access_mode_;
+  const IsolationLevel new_iso = iso.value_or(old_iso);
+  const AccessMode new_mode = mode.value_or(old_mode);
+  const bool new_deferrable = deferrable.value_or(txn->deferrable_);
+
+  // Refreshes `txn->read_ts_` and publishes the GC watermark atomically under
+  // `registry_->mu`. When invoked from inside `SsiManager::RegisterTxnWithSnapshot`
+  // or `UpdateTxnModes`, this maintains `SsiManager::State::mu ->
+  // ActiveTxnRegistry::mu`.
+  auto refresh_snapshot_fn = [&]() -> uint64_t {
     std::lock_guard<std::mutex> lock(registry_->mu);
     const uint64_t refreshed_ts = global_ts_.load(std::memory_order_acquire);
     txn->read_ts_ = refreshed_ts;
@@ -528,13 +588,100 @@ Status TxnManager::SetTransactionCharacteristics(
     registry_->active_read_ts[txn->txn_id_] =
         std::min(refreshed_ts, txn->write_buffer_.MinWriteConflictTs());
     registry_->PublishWatermarkLocked();
-    txn->isolation_level_ = *iso;
+    return refreshed_ts;
+  };
+
+  if (old_iso != IsolationLevel::SERIALIZABLE &&
+      new_iso == IsolationLevel::SERIALIZABLE) {
+    txn->safe_snapshot_exempt_ = false;
+    if (ssi_manager_) {
+      ssi_manager_->RegisterTxnWithSnapshot(
+          txn->txn_id_, txn->session_pid_, new_mode == AccessMode::READ_ONLY,
+          new_deferrable, refresh_snapshot_fn);
+    } else {
+      refresh_snapshot_fn();
+    }
+  } else if (old_iso == IsolationLevel::SERIALIZABLE &&
+             new_iso != IsolationLevel::SERIALIZABLE) {
+    if (!txn->safe_snapshot_exempt_ && ssi_manager_) {
+      ssi_manager_->OnAbort(txn->txn_id_);
+    }
+    txn->safe_snapshot_exempt_ = false;
+    refresh_snapshot_fn();
+  } else if (new_iso == IsolationLevel::SERIALIZABLE) {
+    // Re-specifying SERIALIZABLE or upgrading `READ_ONLY -> READ_WRITE` before
+    // the first query refreshes `read_ts_` atomically under `SsiManager::State::mu
+    // -> ActiveTxnRegistry::mu` so a transaction skipped by a `DEFERRABLE`
+    // reader's `wait_set` can never upgrade to RW holding a stale `read_ts < S`.
+    const bool upgrading_ro_to_rw =
+        old_mode == AccessMode::READ_ONLY && new_mode == AccessMode::READ_WRITE;
+    if (!txn->safe_snapshot_exempt_) {
+      if (ssi_manager_) {
+        const std::function<uint64_t()> refresh_cb = refresh_snapshot_fn;
+        const bool needs_refresh = iso.has_value() || upgrading_ro_to_rw;
+        ssi_manager_->UpdateTxnModes(
+            txn->txn_id_, new_mode == AccessMode::READ_ONLY, new_deferrable,
+            needs_refresh ? &refresh_cb : nullptr);
+      } else if (iso.has_value() || upgrading_ro_to_rw) {
+        refresh_snapshot_fn();
+      }
+    } else if (upgrading_ro_to_rw || iso.has_value()) {
+      txn->safe_snapshot_exempt_ = false;
+      if (ssi_manager_) {
+        ssi_manager_->RegisterTxnWithSnapshot(
+            txn->txn_id_, txn->session_pid_, new_mode == AccessMode::READ_ONLY,
+            new_deferrable, refresh_snapshot_fn);
+      } else {
+        refresh_snapshot_fn();
+      }
+    }
+  } else if (iso.has_value()) {
+    // Preserves existing REPEATABLE_READ / READ_COMMITTED semantics: zero calls
+    // to SsiManager, refreshing `read_ts_` only when `iso` is supplied.
+    refresh_snapshot_fn();
   }
 
-  if (mode.has_value()) {
-    txn->access_mode_ = *mode;
+  txn->isolation_level_ = new_iso;
+  txn->access_mode_ = new_mode;
+  txn->deferrable_ = new_deferrable;
+
+  return Status::Ok();
+}
+
+Status TxnManager::AcquireSafeSnapshot(Transaction* txn,
+                                       SessionActivity* activity) {
+  if (txn == nullptr || txn->state_ != Transaction::State::ACTIVE ||
+      txn->isolation_level_ != IsolationLevel::SERIALIZABLE ||
+      !txn->is_read_only() || !txn->is_deferrable() ||
+      txn->safe_snapshot_exempt_) {
+    return Status::Ok();
   }
 
+  if (!ssi_manager_) {
+    txn->safe_snapshot_exempt_ = true;
+    return Status::Ok();
+  }
+
+  // `SsiManager::AcquireSafeSnapshot` runs the pin callback strictly under
+  // `SsiManager::State::mu -> ActiveTxnRegistry::mu`, pinning `S` against
+  // MVCC GC across waits and retries.
+  Status st = ssi_manager_->AcquireSafeSnapshot(
+      txn->txn_id_, activity, [&]() -> uint64_t {
+        std::lock_guard<std::mutex> lock(registry_->mu);
+        const uint64_t sampled = global_ts_.load(std::memory_order_acquire);
+        txn->read_ts_ = sampled;
+        registry_->latest_global_ts =
+            std::max(registry_->latest_global_ts, sampled);
+        registry_->active_read_ts[txn->txn_id_] =
+            std::min(sampled, txn->write_buffer_.MinWriteConflictTs());
+        registry_->PublishWatermarkLocked();
+        return sampled;
+      });
+  if (!st.ok()) {
+    return st;
+  }
+
+  txn->safe_snapshot_exempt_ = true;
   return Status::Ok();
 }
 
@@ -585,8 +732,18 @@ Status TxnManager::Commit(Transaction* txn) {
   }
 
   // Read-only fast path: skip commit lock, timestamp increment, and WAL write,
-  // while releasing any row locks acquired (e.g. `SELECT ... FOR UPDATE`).
+  // while checking SSI read-only Pattern B anomalies and releasing any row
+  // locks acquired (e.g. `SELECT ... FOR UPDATE`).
   if (txn->write_buffer_.Empty()) {
+    if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+        !txn->safe_snapshot_exempt_ && ssi_manager_) {
+      if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(
+              txn->txn_id_, global_ts_.load(std::memory_order_acquire));
+          !ssi_st.ok()) {
+        return ssi_st;
+      }
+    }
+
     txn->state_ = Transaction::State::COMMITTED;
     if (lock_manager_) {
       lock_manager_->ReleaseAll(txn->txn_id_);
@@ -678,10 +835,33 @@ Status TxnManager::Commit(Transaction* txn) {
     }
   }
 
-  // Step 2: Assign candidate `commit_ts` and pack all data mutations together
+  // Step 2: Assign candidate `commit_ts`, perform pure SSI dangerous-structure
+  // validation (BEFORE writing RocksDB), and pack all data mutations together
   // with `meta:last_commit_ts` into a single atomic WAL WriteBatch.
   const uint64_t commit_ts =
       global_ts_.load(std::memory_order_relaxed) + 1;
+
+  const bool track_ssi =
+      txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !txn->safe_snapshot_exempt_ && ssi_manager_ != nullptr;
+  std::unordered_map<uint32_t, std::vector<std::string>> written_keys_by_table;
+  SsiPreparedCommit ssi_prepared;
+  if (track_ssi) {
+    txn->write_buffer_.ForEachCommittedWrite(
+        [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+          (void)entry;
+          const uint32_t table_id = SsiManager::DecodeKeyTableId(logical_key);
+          written_keys_by_table[table_id].emplace_back(logical_key);
+          return true;
+        });
+
+    if (Status ssi_st = ssi_manager_->ValidateCommit(
+            txn->txn_id_, commit_ts, written_keys_by_table, &ssi_prepared);
+        !ssi_st.ok()) {
+      return ssi_st;
+    }
+  }
+
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
   rocksdb::WriteBatch batch;
@@ -703,14 +883,30 @@ Status TxnManager::Commit(Transaction* txn) {
   // `Begin()` calls reading `read_ts = commit_ts` never race ahead of the write.
   Status write_status = engine_->WriteBatch(&batch, sync_wal_);
   if (!write_status.ok()) {
+    if (track_ssi) {
+      // Clear `committing` immediately so concurrent read-only commits or
+      // deferrable waiters do not observe stale in-flight commit state.
+      ssi_manager_->OnAbort(txn->txn_id_);
+    }
     return write_status;
   }
 
-  // Strict publish-before-unlock invariant: `WriteBatch` MUST be durable in
-  // RocksDB and `global_ts_` MUST be published with release semantics BEFORE
-  // releasing row locks, guaranteeing every woken waiter immediately observes
-  // `commit_ts` via `GetLatestCommittedRow()` and `BeginStatement()`.
+  // Strict publish-before-finalize-and-unlock invariant:
+  //   1. `WriteBatch` MUST be durable in RocksDB.
+  //   2. `global_ts_` MUST be published with release semantics BEFORE
+  //      `SsiManager::FinalizeCommit()` so any concurrent `Begin(SERIALIZABLE)`
+  //      or `AcquireSafeSnapshot()` entering `SsiManager::State::mu` after
+  //      `FinalizeCommit` observes `global_ts_ >= commit_ts`.
+  //   3. `FinalizeCommit()` transitions the `SsiTxn` to `COMMITTED`, prunes
+  //      obsolete records, and notifies `READ ONLY DEFERRABLE` waiters.
+  //   4. `LockManager::ReleaseAll()` runs strictly last so woken row-lock
+  //      waiters observe `commit_ts` in RocksDB, `global_ts_`, AND `SsiManager`.
   global_ts_.store(commit_ts, std::memory_order_release);
+  if (track_ssi) {
+    ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
+                                 std::move(written_keys_by_table),
+                                 ssi_prepared);
+  }
   txn->state_ = Transaction::State::COMMITTED;
   if (lock_manager_) {
     lock_manager_->ReleaseAll(txn->txn_id_);
@@ -782,6 +978,10 @@ void TxnManager::Abort(Transaction* txn) {
   txn->state_ = Transaction::State::ABORTED;
   if (lock_manager_) {
     lock_manager_->ReleaseAll(txn->txn_id_);
+  }
+  if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !txn->safe_snapshot_exempt_ && ssi_manager_) {
+    ssi_manager_->OnAbort(txn->txn_id_);
   }
   registry_->Unregister(txn->txn_id_);
 }

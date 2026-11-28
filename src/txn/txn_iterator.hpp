@@ -66,6 +66,12 @@ class TxnIterator {
               uint64_t read_ts, std::string_view start_key,
               std::string_view end_key);
 
+  // Constructs a failed iterator holding `err` without allocating a RocksDB
+  // iterator (`Valid()` returns `false`, `Next()` is a no-op, and `status()`
+  // returns `err`). Used by `Transaction::ScanRange` to propagate immediate SSI
+  // serialization failures (`40001`).
+  [[nodiscard]] static std::unique_ptr<TxnIterator> FromError(Status err);
+
   ~TxnIterator() = default;
 
   TxnIterator(const TxnIterator&) = delete;
@@ -97,6 +103,9 @@ class TxnIterator {
     WRITE_SET_OVERRIDING_DB,
     ROCKSDB,
   };
+
+  // Private error-only constructor backing `FromError()`.
+  explicit TxnIterator(Status err);
 
   // Advances `db_iter_` from its current position until it lands on the newest
   // visible version (`commit_ts <= read_ts_`) of some logical key in

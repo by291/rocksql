@@ -60,18 +60,33 @@ class TxnManager {
 
   // Starts a new transaction whose snapshot `read_ts` equals
   // `CurrentTimestamp()` and registers it in the active transaction registry.
+  // `SERIALIZABLE` transactions additionally register with `SsiManager`
+  // atomically under `SsiManager::State::mu -> ActiveTxnRegistry::mu`.
   [[nodiscard]] std::unique_ptr<Transaction> Begin(
       IsolationLevel iso = IsolationLevel::REPEATABLE_READ,
-      AccessMode mode = AccessMode::READ_WRITE);
+      AccessMode mode = AccessMode::READ_WRITE, bool deferrable = false,
+      uint32_t session_pid = 0);
 
-  // Updates `txn`'s isolation level and/or access mode before any query has
-  // consumed its snapshot (`!txn->query_executed()`) and outside any active
-  // savepoint (`txn->savepoint_depth() == 0`); otherwise returns SQLSTATE 25001.
-  // When `iso` is supplied, atomically refreshes `txn->read_ts_` and its
-  // active GC registry watermark under `registry_->mu`.
+  // Updates `txn`'s isolation level, access mode, and/or deferrable flag before
+  // any query has consumed its snapshot (`!txn->query_executed()`) and outside
+  // any active savepoint (`txn->savepoint_depth() == 0`); otherwise returns
+  // SQLSTATE 25001. Preserves `REPEATABLE_READ` / `READ_COMMITTED` semantics
+  // (refreshing `read_ts_` only when `iso` is supplied), while keeping
+  // `SsiManager` synchronized for `SERIALIZABLE` transitions (including
+  // refreshing `read_ts_` on pre-query `READ_ONLY -> READ_WRITE` upgrades).
   [[nodiscard]] Status SetTransactionCharacteristics(
       Transaction* txn, std::optional<IsolationLevel> iso,
-      std::optional<AccessMode> mode);
+      std::optional<AccessMode> mode,
+      std::optional<bool> deferrable = std::nullopt);
+
+  // Acquires a provably safe snapshot for `SERIALIZABLE READ ONLY DEFERRABLE`
+  // transactions prior to their first snapshot-consuming query, using
+  // zero-polling condition-variable waiting on `SsiManager` with full
+  // cancellation / `statement_timeout` support (`57P01` / `57014`). No-op for
+  // any transaction that is not active `SERIALIZABLE READ ONLY DEFERRABLE` or
+  // is already `safe_snapshot_exempt()`.
+  [[nodiscard]] Status AcquireSafeSnapshot(Transaction* txn,
+                                           SessionActivity* activity = nullptr);
 
   // Refreshes a `READ_COMMITTED` transaction's snapshot to `CurrentTimestamp()`
   // at statement start (no-op for `REPEATABLE_READ`), while keeping the GC
@@ -125,6 +140,12 @@ class TxnManager {
     return lock_manager_.get();
   }
 
+  // Exposes the shared `SsiManager` (e.g. for `Catalog` and live
+  // `pg_catalog.pg_locks` `SIReadLock` snapshots).
+  [[nodiscard]] SsiManager* ssi_manager() const noexcept {
+    return ssi_manager_.get();
+  }
+
  private:
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
@@ -142,6 +163,7 @@ class TxnManager {
   // pointers regardless of destruction order.
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   std::shared_ptr<LockManager> lock_manager_;
+  std::shared_ptr<SsiManager> ssi_manager_;
 };
 
 }  // namespace rocksql

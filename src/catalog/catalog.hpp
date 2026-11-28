@@ -70,6 +70,7 @@ class LockManager;
 class RocksEngine;
 class SessionActivity;
 class SessionRegistry;
+class SsiManager;
 class TxnManager;
 
 class Catalog {
@@ -140,6 +141,16 @@ class Catalog {
 
   [[nodiscard]] LockManager* lock_manager() const noexcept {
     return lock_manager_;
+  }
+
+  // Attaches `TxnManager::ssi_manager()` for live `pg_catalog.pg_locks`
+  // `SIReadLock` inspection. Standalone catalog instances keep this `nullptr`.
+  void SetSsiManager(SsiManager* ssi_manager) noexcept {
+    ssi_manager_ = ssi_manager;
+  }
+
+  [[nodiscard]] SsiManager* ssi_manager() const noexcept {
+    return ssi_manager_;
   }
 
   // Validates `req`, assigns a fresh `table_id`, forces `NOT NULL` on explicit
@@ -267,6 +278,7 @@ class Catalog {
   bool sync_wal_ = true;
   SessionRegistry* session_registry_ = nullptr;
   LockManager* lock_manager_ = nullptr;
+  SsiManager* ssi_manager_ = nullptr;
 
   // Transaction-level schema lock held externally by `Session` / callers.
   mutable SharedGate schema_lock_;
