@@ -70,6 +70,9 @@ class MvccCompactionFilter final : public rocksdb::CompactionFilter {
                                                 std::memory_order_acq_rel);
       state_->manual_tombstones_deleted.fetch_add(tombstones_deleted_,
                                                   std::memory_order_acq_rel);
+      if (is_full_compaction_) {
+        state_->manual_full_compactions.fetch_add(1, std::memory_order_acq_rel);
+      }
     }
   }
 

@@ -9,9 +9,45 @@
 #include <utility>
 #include <vector>
 
+#include <rocksdb/metadata.h>
+
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
+namespace {
+
+// Returns true when `cf` currently holds MemTable entries or SST files above
+// the bottommost level (`0 .. levels.size() - 2`).
+[[nodiscard]] bool HasUpperLevelOrMemtableData(
+    rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf) {
+  uint64_t active_mem_entries = 0;
+  if (db->GetIntProperty(cf, rocksdb::DB::Properties::kNumEntriesActiveMemTable,
+                         &active_mem_entries) &&
+      active_mem_entries > 0) {
+    return true;
+  }
+
+  uint64_t imm_mem_entries = 0;
+  if (db->GetIntProperty(cf, rocksdb::DB::Properties::kNumEntriesImmMemTables,
+                         &imm_mem_entries) &&
+      imm_mem_entries > 0) {
+    return true;
+  }
+
+  rocksdb::ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(cf, &meta);
+  if (meta.levels.size() <= 1) {
+    return false;
+  }
+  for (size_t i = 0; i + 1 < meta.levels.size(); ++i) {
+    if (!meta.levels[i].files.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 RocksEngine::RocksEngine(std::shared_ptr<GcState> gc_state,
                          std::unique_ptr<rocksdb::DB> db,
@@ -121,6 +157,13 @@ void RocksEngine::NotifyDataRangeDeleted() noexcept {
 }
 
 Status RocksEngine::CompactData() {
+  const bool before_had_upper_data =
+      HasUpperLevelOrMemtableData(db_.get(), cf_data_);
+  const uint64_t before_full =
+      gc_state_
+          ? gc_state_->manual_full_compactions.load(std::memory_order_acquire)
+          : 0;
+
   rocksdb::CompactRangeOptions compact_opts;
   // Serialize against background compactions and flush active memtables
   // inside RocksDB's exclusive manual-compaction gate so no background
@@ -140,6 +183,43 @@ Status RocksEngine::CompactData() {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "RocksDB CompactData failed: " + status.ToString());
+  }
+
+  // Why a bounded consolidation pass can be needed:
+  //   Because `KeyCodec` encodes MVCC keys as `[logical_key][~commit_ts BE]`,
+  //   newer versions (`~ts_new`) sort strictly BEFORE older versions
+  //   (`~ts_old`). When an upper-level SST or flushed MemTable ends at
+  //   `k||~ts_new` and an existing bottommost SST starts at `k||~ts_old`,
+  //   RocksDB treats their key ranges as disjoint: pass 1 cascades the upper
+  //   SST into the bottommost level with `is_full_compaction == false` (so
+  //   top tombstones are kept), and `kForceOptimized` intentionally skips
+  //   re-compacting files newly written into the bottommost level during the
+  //   same `CompactRange()` call.
+  //
+  //   When upper/MemTable data existed before pass 1, no job during pass 1
+  //   observed `is_full_compaction == true`, and multiple SSTs now sit within
+  //   `max_compaction_bytes`, run ONE bottommost consolidation pass so those
+  //   adjacent bottommost SSTs merge in a single full compaction.
+  if (before_had_upper_data && gc_state_) {
+    const uint64_t after_full =
+        gc_state_->manual_full_compactions.load(std::memory_order_acquire);
+    if (after_full == before_full) {
+      rocksdb::ColumnFamilyMetaData after_meta;
+      db_->GetColumnFamilyMetaData(cf_data_, &after_meta);
+      const uint64_t max_compaction_bytes =
+          db_->GetOptions(cf_data_).max_compaction_bytes;
+      if (after_meta.file_count > 1 &&
+          after_meta.size <= max_compaction_bytes) {
+        const rocksdb::Status consolidation_status =
+            db_->CompactRange(compact_opts, cf_data_, nullptr, nullptr);
+        if (!consolidation_status.ok()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "RocksDB CompactData consolidation failed: " +
+                  consolidation_status.ToString());
+        }
+      }
+    }
   }
 
   return Status::Ok();

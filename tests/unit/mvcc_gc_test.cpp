@@ -19,11 +19,15 @@
 #include <vector>
 
 #include <rocksdb/compaction_filter.h>
+#include <rocksdb/db.h>
+#include <rocksdb/metadata.h>
+#include <rocksdb/options.h>
 #include <rocksdb/slice.h>
 
 #include "common/config.hpp"
 #include "common/status.hpp"
 #include "server/database.hpp"
+#include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -650,8 +654,36 @@ TEST(MvccGcTest, CompactionFilterOverrideAppliesOnlyToManualCompactions) {
               Decision::kRemove);
   }
 
-  EXPECT_EQ(state->total_compactions.load(std::memory_order_acquire), 2u);
-  EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 1u);
+  // Even an explicit override of `0` (strictly stricter than `live_safe_gc_ts`)
+  // applies ONLY to manual compactions (`0 != kNoOverride`), while background
+  // compactions ignore it and continue honoring `live_safe_gc_ts`.
+  state->live_safe_gc_ts.store(20, std::memory_order_release);
+  state->override_safe_gc_ts.store(0, std::memory_order_release);
+  EXPECT_EQ(state->EffectiveSafeGcTs(/*is_manual_compaction=*/false), 20u);
+  EXPECT_EQ(state->EffectiveSafeGcTs(/*is_manual_compaction=*/true), 0u);
+
+  {
+    auto manual_zero_override = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/true));
+    ASSERT_NE(manual_zero_override, nullptr);
+    EXPECT_EQ(FilterEntry(*manual_zero_override,
+                          KeyCodec::EncodeMvccKey(k, 10), tomb),
+              Decision::kKeep);
+  }
+
+  {
+    auto bg_live_filter = factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/false));
+    ASSERT_NE(bg_live_filter, nullptr);
+    EXPECT_EQ(
+        FilterEntry(*bg_live_filter, KeyCodec::EncodeMvccKey(k, 10), tomb),
+        Decision::kRemove);
+  }
+
+  EXPECT_EQ(state->total_compactions.load(std::memory_order_acquire), 4u);
+  EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 2u);
   EXPECT_EQ(state->manual_versions_deleted.load(std::memory_order_acquire), 1u);
 }
 
@@ -674,6 +706,7 @@ TEST(MvccGcTest, CompactionFilterHandlesMalformedKeysAndNonValueTypesSafely) {
 
   const std::string k1 = MakeRowKey(1, 1);
   const std::string live = MakeRowVal(42);
+  const std::string tomb = RowCodec::EncodeTombstone();
 
   {
     auto filter = factory->CreateCompactionFilter(
@@ -710,4 +743,450 @@ TEST(MvccGcTest, CompactionFilterHandlesMalformedKeysAndNonValueTypesSafely) {
   EXPECT_EQ(state->total_keys_scanned.load(std::memory_order_acquire), 2u);
   EXPECT_EQ(state->total_versions_deleted.load(std::memory_order_acquire), 1u);
   EXPECT_EQ(state->total_tombstones_deleted.load(std::memory_order_acquire), 0u);
+
+  // A factory constructed with a null `GcState` safely defaults `safe_gc_ts`
+  // to 0 (keeping all committed versions `commit_ts >= 1`) and skips counter
+  // updates on filter destruction without dereferencing null.
+  auto null_state_factory = CreateMvccCompactionFilterFactory(nullptr);
+  ASSERT_NE(null_state_factory, nullptr);
+  {
+    auto keep_all_filter = null_state_factory->CreateCompactionFilter(
+        MakeCompactionContext(/*is_full_compaction=*/true,
+                              /*is_manual_compaction=*/true));
+    ASSERT_NE(keep_all_filter, nullptr);
+    EXPECT_EQ(
+        FilterEntry(*keep_all_filter, KeyCodec::EncodeMvccKey(k1, 10), live),
+        Decision::kKeep);
+    EXPECT_EQ(
+        FilterEntry(*keep_all_filter, KeyCodec::EncodeMvccKey(k1, 5), live),
+        Decision::kKeep);
+    EXPECT_EQ(
+        FilterEntry(*keep_all_filter, KeyCodec::EncodeMvccKey(k1, 1), tomb),
+        Decision::kKeep);
+  }
+}
+
+TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
+  TempDir tmp("rocksql_mvcc_gc_live_watermark");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto* mgr = db->txn_manager();
+  auto* eng = db->engine();
+  const std::shared_ptr<GcState> gc_state = eng->gc_state();
+  ASSERT_NE(gc_state, nullptr);
+
+  // On a fresh database, `live_safe_gc_ts` starts at 0 (preserving all
+  // committed versions) and no manual override is active.
+  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(gc_state->override_safe_gc_ts.load(std::memory_order_acquire),
+            GcState::kNoOverride);
+
+  const std::string k = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+  const std::string v1 = MakeRowVal(10);
+  const std::string v2 = MakeRowVal(20);
+  const std::string v3 = MakeRowVal(30);
+
+  // Phase 1: Committing with no active readers advances `live_safe_gc_ts`
+  // immediately to `commit_ts == 1`.
+  {
+    auto t = mgr->Begin();
+    t->BufferPut(k, v1, WriteIntent::INSERT);
+    t->CommitStatement();
+    ASSERT_TRUE(mgr->Commit(t.get()).ok());
+  }
+  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
+
+  // Phase 2: Pinning a REPEATABLE_READ snapshot at `read_ts == 1` keeps
+  // `live_safe_gc_ts` pinned at `1` across subsequent commits (`ts=2`, `ts=3`),
+  // protecting `v1` for the active reader until it finishes.
+  {
+    auto pinned = mgr->Begin(IsolationLevel::REPEATABLE_READ);
+    ASSERT_EQ(pinned->read_ts(), 1u);
+
+    {
+      auto t = mgr->Begin();
+      t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE);
+      t->CommitStatement();
+      ASSERT_TRUE(mgr->Commit(t.get()).ok());
+    }
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
+
+    {
+      auto t = mgr->Begin();
+      t->BufferPut(k, v3, WriteIntent::UPDATE_OR_DELETE);
+      t->CommitStatement();
+      ASSERT_TRUE(mgr->Commit(t.get()).ok());
+    }
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
+
+    // Phase 3: Letting `pinned` go out of scope triggers `~Transaction()` RAII
+    // unregistration, advancing `live_safe_gc_ts` atomically to `3`.
+  }
+  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 3u);
+
+  // Phase 4: Verify READ_COMMITTED `BeginStatement()` advances `live_safe_gc_ts`
+  // once the sole active reader moves to a newer statement snapshot.
+  {
+    auto rc = mgr->Begin(IsolationLevel::READ_COMMITTED);
+    ASSERT_EQ(rc->read_ts(), 3u);
+
+    {
+      auto t = mgr->Begin();
+      t->BufferPut(k2, MakeRowVal(100), WriteIntent::INSERT);
+      t->CommitStatement();
+      ASSERT_TRUE(mgr->Commit(t.get()).ok());
+    }
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 3u);
+
+    mgr->BeginStatement(rc.get());
+    EXPECT_EQ(rc->read_ts(), 4u);
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 4u);
+    ASSERT_TRUE(mgr->Commit(rc.get()).ok());
+  }
+
+  // Phase 5: Verify `SetTransactionCharacteristics()` advances `live_safe_gc_ts`
+  // only when isolation level is specified (refreshing `read_ts_`), not when
+  // changing `AccessMode` alone.
+  {
+    auto txn =
+        mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
+    ASSERT_EQ(txn->read_ts(), 4u);
+
+    {
+      auto t = mgr->Begin();
+      t->BufferPut(k2, MakeRowVal(200), WriteIntent::UPDATE_OR_DELETE);
+      t->CommitStatement();
+      ASSERT_TRUE(mgr->Commit(t.get()).ok());
+    }
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 4u);
+
+    ASSERT_TRUE(mgr->SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                                   AccessMode::READ_ONLY)
+                    .ok());
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 4u);
+
+    ASSERT_TRUE(mgr->SetTransactionCharacteristics(
+                       txn.get(), IsolationLevel::READ_COMMITTED, std::nullopt)
+                    .ok());
+    EXPECT_EQ(txn->read_ts(), 5u);
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 5u);
+    mgr->Abort(txn.get());
+  }
+
+  // Phase 6: Without ever invoking `MvccGc::RunOnce()`, `override_safe_gc_ts`
+  // remains `kNoOverride`, so a direct RocksDB compaction on `cf_data` reads
+  // `live_safe_gc_ts` automatically and reclaims `v1` and `v2` while keeping
+  // `v3` intact.
+  EXPECT_EQ(gc_state->override_safe_gc_ts.load(std::memory_order_acquire),
+            GcState::kNoOverride);
+  EXPECT_EQ(CountRawVersions(eng, k), 3u);
+  EXPECT_EQ(CountRawVersions(eng, k2), 2u);
+
+  const uint64_t compactions_before =
+      gc_state->total_compactions.load(std::memory_order_acquire);
+  rocksdb::CompactRangeOptions natural_opts;
+  natural_opts.max_subcompactions = 1;
+  ASSERT_TRUE(
+      eng->db()->CompactRange(natural_opts, eng->cf_data(), nullptr, nullptr)
+          .ok());
+
+  EXPECT_GT(gc_state->total_compactions.load(std::memory_order_acquire),
+            compactions_before);
+  EXPECT_EQ(gc_state->override_safe_gc_ts.load(std::memory_order_acquire),
+            GcState::kNoOverride);
+  EXPECT_EQ(CountRawVersions(eng, k), 1u);
+  EXPECT_EQ(CountRawVersions(eng, k2), 1u);
+
+  auto reader = mgr->Begin();
+  EXPECT_EQ(reader->Get(k).value().value(), v3);
+  EXPECT_EQ(reader->Get(k2).value().value(), MakeRowVal(200));
+  mgr->Abort(reader.get());
+}
+
+TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
+  // Why this scenario matters:
+  //   In a leveled LSM-tree, an older live version `(k, ts=1, v1)` may sit in
+  //   a lower SST while a newer deletion tombstone `(k, ts=3, tombstone)` and
+  //   shadowed intermediate `(k, ts=2, v2)` sit in an upper L0 SST. When a
+  //   partial compaction (`context.is_full_compaction == false`) compacts only
+  //   the L0 SST without including the lower SST, `MvccCompactionFilter` MUST
+  //   drop `(k, ts=2, v2)` while PRESERVING `(k, ts=3, tombstone)`. Dropping
+  //   that top tombstone prematurely would cause "zombie resurrection": later
+  //   reads would fall through to `(k, ts=1, v1)` in the untouched lower SST!
+  TempDir tmp("rocksql_mvcc_gc_zombie_resurrection");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto* mgr = db->txn_manager();
+  auto* eng = db->engine();
+  const std::shared_ptr<GcState> gc_state = eng->gc_state();
+  ASSERT_NE(gc_state, nullptr);
+
+  const std::string k = MakeRowKey(1, 77);
+  const std::string v1 = MakeRowVal(100);
+  const std::string v2 = MakeRowVal(200);
+
+  // Step 1: Commit `(k, ts=1, v1)`, flush `cf_data`, and compact it down into a
+  // bottommost lower-level SST (`>= 2`) so subsequent L0->L1 partial
+  // compactions leave this older SST completely untouched.
+  {
+    auto t = mgr->Begin();
+    t->BufferPut(k, v1, WriteIntent::INSERT);
+    t->CommitStatement();
+    ASSERT_TRUE(mgr->Commit(t.get()).ok());
+  }
+
+  ASSERT_TRUE(eng->db()->Flush(rocksdb::FlushOptions{}, eng->cf_data()).ok());
+  {
+    rocksdb::CompactRangeOptions lower_opts;
+    lower_opts.bottommost_level_compaction =
+        rocksdb::BottommostLevelCompaction::kForceOptimized;
+    lower_opts.max_subcompactions = 1;
+    ASSERT_TRUE(
+        eng->db()->CompactRange(lower_opts, eng->cf_data(), nullptr, nullptr)
+            .ok());
+  }
+
+  rocksdb::ColumnFamilyMetaData meta_after_lower;
+  eng->db()->GetColumnFamilyMetaData(eng->cf_data(), &meta_after_lower);
+  std::string lower_sst_file;
+  int lower_sst_level = -1;
+  for (const auto& lvl : meta_after_lower.levels) {
+    if (lvl.level >= 2 && !lvl.files.empty()) {
+      lower_sst_level = lvl.level;
+      lower_sst_file = lvl.files.front().name;
+      break;
+    }
+  }
+  ASSERT_GE(lower_sst_level, 2);
+  ASSERT_FALSE(lower_sst_file.empty());
+
+  // Disable automatic background compactions during Steps 2-3 so the flushed
+  // L0 SST and L1 CompactFiles output remain deterministically separated from
+  // the bottommost SST until `db->RunVacuum()` runs in Step 4.
+  ASSERT_TRUE(
+      eng->db()
+          ->SetOptions(eng->cf_data(), {{"disable_auto_compactions", "true"}})
+          .ok());
+
+  // Step 2: Commit `(k, ts=2, v2)` and `(k, ts=3, tombstone)` and flush them
+  // into a brand-new L0 SST while `(k, ts=1, v1)` stays isolated in the lower
+  // SST.
+  {
+    auto t = mgr->Begin();
+    t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE);
+    t->CommitStatement();
+    ASSERT_TRUE(mgr->Commit(t.get()).ok());
+  }
+  {
+    auto t = mgr->Begin();
+    t->BufferDelete(k);
+    t->CommitStatement();
+    ASSERT_TRUE(mgr->Commit(t.get()).ok());
+  }
+  ASSERT_EQ(CountRawVersions(eng, k), 3u);
+  ASSERT_TRUE(eng->db()->Flush(rocksdb::FlushOptions{}, eng->cf_data()).ok());
+
+  rocksdb::ColumnFamilyMetaData meta_with_l0;
+  eng->db()->GetColumnFamilyMetaData(eng->cf_data(), &meta_with_l0);
+  ASSERT_FALSE(meta_with_l0.levels.empty());
+  ASSERT_EQ(meta_with_l0.levels[0].files.size(), 1u);
+  const std::string l0_file = meta_with_l0.levels[0].files[0].name;
+  ASSERT_NE(l0_file, lower_sst_file);
+
+  // Step 3: Trigger a partial compaction of ONLY the newly flushed L0 SST into
+  // L1 via `CompactFiles(..., output_level=1)` so RocksDB sets
+  // `context.is_full_compaction == false` while the lower SST holding `v1` is
+  // excluded.
+  const uint64_t compactions_before =
+      gc_state->total_compactions.load(std::memory_order_acquire);
+  ASSERT_TRUE(eng->db()
+                  ->CompactFiles(rocksdb::CompactionOptions{}, eng->cf_data(),
+                                 {l0_file}, /*output_level=*/1)
+                  .ok());
+
+  // Confirm the filter executed on the partial compaction, dropped shadowed
+  // `(k, ts=2, v2)`, and KEPT `(k, ts=3, tombstone)` alongside untouched
+  // `(k, ts=1, v1)` in the lower SST.
+  EXPECT_GT(gc_state->total_compactions.load(std::memory_order_acquire),
+            compactions_before);
+  EXPECT_EQ(CountRawVersions(eng, k), 2u);
+
+  {
+    auto reader = mgr->Begin();
+    auto got = reader->Get(k);
+    ASSERT_TRUE(got.ok());
+    EXPECT_FALSE(got.value().has_value());
+    mgr->Abort(reader.get());
+  }
+
+  // Step 4: Re-enable auto-compactions and run `db->RunVacuum()` (full
+  // compaction across all levels) and verify BOTH the top tombstone and `v1`
+  // are physically reclaimed with zero resurrection.
+  ASSERT_TRUE(
+      eng->db()
+          ->SetOptions(eng->cf_data(), {{"disable_auto_compactions", "false"}})
+          .ok());
+  auto vacuum_res = db->RunVacuum();
+  ASSERT_TRUE(vacuum_res.ok());
+  EXPECT_EQ(vacuum_res.value().versions_deleted, 2u);
+  EXPECT_EQ(vacuum_res.value().tombstones_deleted, 1u);
+  EXPECT_EQ(CountRawVersions(eng, k), 0u);
+
+  {
+    auto reader = mgr->Begin();
+    auto got = reader->Get(k);
+    ASSERT_TRUE(got.ok());
+    EXPECT_FALSE(got.value().has_value());
+    mgr->Abort(reader.get());
+  }
+}
+
+TEST(MvccGcTest,
+     BackgroundGcLoopIsZeroIoWhenIdleAndWakesOnWriteSnapshotReleaseOrDropTable) {
+  // Why this scenario matters:
+  //   Periodic background GC must incur strictly zero RocksDB compaction I/O
+  //   when a database is idle (including while waiting on a long-lived active
+  //   snapshot), yet wake promptly whenever:
+  //     1. New DML commits advance `TxnManager::global_ts_`,
+  //     2. An active snapshot releases and advances `OldestActiveReadTs()`, or
+  //     3. DDL (`DROP TABLE` / `DROP INDEX`) writes `DeleteRange` tombstones
+  //        into `cf_data` without advancing `global_ts_`.
+  TempDir tmp("rocksql_mvcc_gc_idle_wakeup");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.gc_interval_ms = 10;
+  cfg.sync_wal = false;
+  auto db = Database::Open(cfg).value();
+  auto* eng = db->engine();
+  const std::shared_ptr<GcState> gc_state = eng->gc_state();
+  ASSERT_NE(gc_state, nullptr);
+
+  auto wait_until = [](auto&& pred, std::chrono::milliseconds timeout) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+  };
+
+  auto wait_settled = [&]() -> bool {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const uint64_t before =
+          gc_state->total_compactions.load(std::memory_order_acquire);
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      if (gc_state->total_compactions.load(std::memory_order_acquire) ==
+          before) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Phase 1: Idle empty DB must execute strictly zero background compactions.
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire), 0u);
+
+  // Phase 2: Create a table, insert a row, and update it; verify background GC
+  // wakes up, compacts at least once, and reclaims the obsolete row version.
+  auto sess = db->CreateSession();
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (1, 10)").ok());
+  ASSERT_TRUE(sess->Execute("UPDATE t SET v = 20 WHERE id = 1").ok());
+
+  ASSERT_TRUE(wait_until(
+      [&]() {
+        return gc_state->total_compactions.load(std::memory_order_acquire) >=
+                   1u &&
+               gc_state->total_versions_deleted.load(
+                   std::memory_order_acquire) >= 1u &&
+               CountAllRawEntries(eng) == 1u;
+      },
+      std::chrono::seconds(2)));
+
+  auto sel = sess->Execute("SELECT v FROM t");
+  ASSERT_TRUE(sel.ok());
+  ASSERT_EQ(sel.value().size(), 1u);
+  ASSERT_EQ(sel.value()[0].rows.size(), 1u);
+  EXPECT_EQ(sel.value()[0].rows[0][0].GetInt4(), 20);
+
+  // Allow any in-flight background tick to finish updating `last_gc_*`
+  // watermarks before verifying strictly zero I/O while idle.
+  ASSERT_TRUE(wait_settled());
+  const uint64_t compactions_after_dml =
+      gc_state->total_compactions.load(std::memory_order_acquire);
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
+            compactions_after_dml);
+
+  // Phase 3: Open a pinned snapshot, execute another UPDATE, verify one
+  // background sweep runs for the new `global_ts_` (retaining the pinned older
+  // version), and verify zero repeated spinning while the snapshot stays open.
+  auto pinned = db->txn_manager()->Begin();
+  ASSERT_TRUE(sess->Execute("UPDATE t SET v = 30 WHERE id = 1").ok());
+
+  ASSERT_TRUE(wait_until(
+      [&]() {
+        return gc_state->total_compactions.load(std::memory_order_acquire) >
+               compactions_after_dml;
+      },
+      std::chrono::seconds(2)));
+  ASSERT_TRUE(wait_settled());
+
+  const uint64_t compactions_while_pinned =
+      gc_state->total_compactions.load(std::memory_order_acquire);
+  EXPECT_EQ(CountAllRawEntries(eng), 2u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
+            compactions_while_pinned);
+
+  // Phase 4: Releasing the pinned snapshot advances `OldestActiveReadTs()`
+  // without any new writes; background GC must wake immediately and reclaim
+  // the newly unpinned obsolete version.
+  const uint64_t deleted_before_release =
+      gc_state->total_versions_deleted.load(std::memory_order_acquire);
+  db->txn_manager()->Abort(pinned.get());
+  pinned.reset();
+
+  ASSERT_TRUE(wait_until(
+      [&]() {
+        return gc_state->total_compactions.load(std::memory_order_acquire) >
+                   compactions_while_pinned &&
+               gc_state->total_versions_deleted.load(
+                   std::memory_order_acquire) > deleted_before_release &&
+               CountAllRawEntries(eng) == 1u;
+      },
+      std::chrono::seconds(2)));
+
+  // Phase 5: Executing `DROP TABLE t` writes DDL `DeleteRange` tombstones
+  // directly into `cf_data` without advancing `global_ts_`; verify
+  // `ddl_delete_gen` increments and wakes background GC to compact away the
+  // dropped table's range.
+  ASSERT_TRUE(wait_settled());
+  const uint64_t compactions_before_drop =
+      gc_state->total_compactions.load(std::memory_order_acquire);
+  const uint64_t ddl_gen_before =
+      gc_state->ddl_delete_gen.load(std::memory_order_acquire);
+
+  ASSERT_TRUE(sess->Execute("DROP TABLE t").ok());
+  EXPECT_EQ(gc_state->ddl_delete_gen.load(std::memory_order_acquire),
+            ddl_gen_before + 1);
+
+  ASSERT_TRUE(wait_until(
+      [&]() {
+        return gc_state->total_compactions.load(std::memory_order_acquire) >
+               compactions_before_drop;
+      },
+      std::chrono::seconds(2)));
+  EXPECT_EQ(CountAllRawEntries(eng), 0u);
 }

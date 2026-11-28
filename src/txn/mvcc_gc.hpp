@@ -76,6 +76,10 @@ struct GcState {
   std::atomic<uint64_t> manual_keys_scanned{0};
   std::atomic<uint64_t> manual_versions_deleted{0};
   std::atomic<uint64_t> manual_tombstones_deleted{0};
+  // Counts manual compaction jobs that observed `is_full_compaction == true`,
+  // allowing `RocksEngine::CompactData()` to detect when cascading upper-level
+  // SSTs landed beside non-overlapping bottommost SSTs without merging.
+  std::atomic<uint64_t> manual_full_compactions{0};
 
   // Resolves the safe GC watermark for a single compaction job.
   //
