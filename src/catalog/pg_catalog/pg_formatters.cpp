@@ -12,11 +12,15 @@
 
 #include "catalog/pg_catalog_virtual.hpp"
 
+#include <fmt/format.h>
+#include <fmt/ranges.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "catalog/catalog.hpp"
 #include "common/text_utils.hpp"
@@ -54,8 +58,7 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod) {
         const int32_t packed = typmod - 4;
         const int32_t precision = (packed >> 16) & 0xFFFF;
         const int32_t scale = packed & 0xFFFF;
-        return "numeric(" + std::to_string(precision) + "," +
-               std::to_string(scale) + ")";
+        return fmt::format("numeric({},{})", precision, scale);
       }
       return "numeric";
     }
@@ -135,18 +138,16 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
         return tbl->columns[col_idx].name;
       }
 
-      std::string out = "CREATE UNIQUE INDEX " + tbl->table_name + "_pkey ON " +
-                        schema + "." + tbl->table_name + " USING btree (";
-      for (size_t i = 0; i < tbl->pk_col_indices.size(); ++i) {
-        if (i > 0) {
-          out += ", ";
-        }
-        const uint32_t col_idx = tbl->pk_col_indices[i];
-        out +=
-            (col_idx < tbl->columns.size()) ? tbl->columns[col_idx].name : "?";
+      std::vector<std::string_view> pk_cols;
+      pk_cols.reserve(tbl->pk_col_indices.size());
+      for (uint32_t col_idx : tbl->pk_col_indices) {
+        pk_cols.push_back((col_idx < tbl->columns.size())
+                              ? std::string_view(tbl->columns[col_idx].name)
+                              : std::string_view("?"));
       }
-      out.push_back(')');
-      return out;
+      return fmt::format("CREATE UNIQUE INDEX {}_pkey ON {}.{} USING btree ({})",
+                         tbl->table_name, schema, tbl->table_name,
+                         fmt::join(pk_cols, ", "));
     }
 
     // Case 2: Secondary indexes declared via `CREATE [UNIQUE] INDEX`.
@@ -167,23 +168,20 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
         return tbl->columns[col_idx].name;
       }
 
-      std::string out = std::string(idx.is_unique ? "CREATE UNIQUE INDEX "
-                                                  : "CREATE INDEX ") +
-                        idx.index_name + " ON " + schema + "." +
-                        tbl->table_name + " USING btree (";
-      for (size_t i = 0; i < idx.key_columns.size(); ++i) {
-        if (i > 0) {
-          out += ", ";
-        }
-        const uint32_t col_idx = idx.key_columns[i].col_idx;
-        out +=
-            (col_idx < tbl->columns.size()) ? tbl->columns[col_idx].name : "?";
-        if (idx.key_columns[i].is_desc) {
-          out += " DESC";
-        }
+      std::vector<std::string> key_parts;
+      key_parts.reserve(idx.key_columns.size());
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        const std::string_view col_name =
+            (kc.col_idx < tbl->columns.size())
+                ? std::string_view(tbl->columns[kc.col_idx].name)
+                : std::string_view("?");
+        key_parts.push_back(kc.is_desc ? fmt::format("{} DESC", col_name)
+                                       : std::string(col_name));
       }
-      out.push_back(')');
-      return out;
+      return fmt::format("{} {} ON {}.{} USING btree ({})",
+                         idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
+                         idx.index_name, schema, tbl->table_name,
+                         fmt::join(key_parts, ", "));
     }
   }
 

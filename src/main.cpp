@@ -2,10 +2,11 @@
 // main.cpp — RockSQL Standalone PostgreSQL-Compatible Server Entry Point
 // =============================================================================
 //
-// Parses CLI configuration (`--host`, `--port`, `--data-dir`, `--sync-wal`,
-// `--gc-interval-ms`, `--help`), opens the persistent RocksDB-backed
-// `Database`, starts `PgServer`, and awaits `SIGINT`/`SIGTERM` for clean
-// transactional & storage shutdown.
+// Parses CLI / environment / config-file options via `CLI11`
+// (`ParseServerConfig`), initializes structured `spdlog` logging
+// (`InitLogging`), opens the persistent RocksDB-backed `Database`, starts
+// `PgServer`, and awaits `SIGINT`/`SIGTERM` for clean transactional and
+// storage shutdown.
 // =============================================================================
 
 #include <signal.h>
@@ -14,15 +15,12 @@
 
 #include <chrono>
 #include <csignal>
-#include <cstdint>
-#include <cstdlib>
 #include <iostream>
-#include <limits>
-#include <string>
-#include <string_view>
 #include <thread>
 
 #include "common/config.hpp"
+#include "common/logging.hpp"
+#include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/pg_server.hpp"
 
@@ -46,170 +44,70 @@ void InstallSignalHandlers() {
   (void)sigaction(SIGTERM, &sa, nullptr);
 }
 
-void PrintUsage(const char* prog_name) {
-  std::cout
-      << "Usage: " << prog_name << " [options]\n"
-      << "Options:\n"
-      << "  --host <addr>           TCP bind address (default: 127.0.0.1)\n"
-      << "  --port <port>           TCP listen port  (default: 15432)\n"
-      << "  --data-dir <path>       RocksDB directory (default: ./rocksql_data)\n"
-      << "  --sync-wal <bool>       Sync WAL on commits: true|false (default: true)\n"
-      << "  --gc-interval-ms <ms>   Background MVCC GC interval in ms; 0 disables "
-         "(default: 30000)\n"
-      << "  -h, --help              Show this help message\n";
-}
-
-bool ParsePort(std::string_view text, uint16_t* out_port) {
-  if (text.empty()) {
-    return false;
-  }
-  unsigned long value = 0;
-  for (char c : text) {
-    if (c < '0' || c > '9') {
-      return false;
-    }
-    value = value * 10 + static_cast<unsigned long>(c - '0');
-    if (value > std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-  }
-  *out_port = static_cast<uint16_t>(value);
-  return true;
-}
-
-bool ParseUint64(std::string_view text, uint64_t* out_val) {
-  if (text.empty()) {
-    return false;
-  }
-  uint64_t value = 0;
-  for (char c : text) {
-    if (c < '0' || c > '9') {
-      return false;
-    }
-    const uint64_t digit = static_cast<uint64_t>(c - '0');
-    if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
-      return false;
-    }
-    value = value * 10 + digit;
-  }
-  *out_val = value;
-  return true;
-}
-
-bool ParseBool(std::string_view text, bool* out_val) {
-  if (text == "true" || text == "1" || text == "yes" || text == "on") {
-    *out_val = true;
-    return true;
-  }
-  if (text == "false" || text == "0" || text == "no" || text == "off") {
-    *out_val = false;
-    return true;
-  }
-  return false;
-}
-
 }  // namespace
 
 int main(int argc, char* argv[]) {
   rocksql::DbConfig config;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
+  // 1. Parse CLI flags, ROCKSQL_* environment fallbacks, and optional --config.
+  const rocksql::CliParseResult cli =
+      rocksql::ParseServerConfig(argc, argv, &config);
+  if (cli.status == rocksql::CliParseStatus::EXIT_OK) {
+    std::cout << cli.message;
+    return 0;
+  }
+  if (cli.status == rocksql::CliParseStatus::ERROR) {
+    std::cerr << "Error: " << cli.message << "\n";
+    return 1;
+  }
 
-    auto require_value = [&](std::string_view flag, std::string_view* out) {
-      if (i + 1 >= argc) {
-        std::cerr << "Error: missing value for " << flag << "\n";
-        return false;
-      }
-      *out = argv[++i];
-      return true;
-    };
-
-    if (arg == "-h" || arg == "--help") {
-      PrintUsage(argv[0]);
-      return 0;
-    }
-
-    if (arg == "--host") {
-      std::string_view val;
-      if (!require_value(arg, &val)) return 1;
-      config.host = std::string(val);
-      continue;
-    }
-
-    if (arg == "--port") {
-      std::string_view val;
-      if (!require_value(arg, &val)) return 1;
-      if (!ParsePort(val, &config.port)) {
-        std::cerr << "Error: invalid port '" << val << "' (expected 0..65535)\n";
-        return 1;
-      }
-      continue;
-    }
-
-    if (arg == "--data-dir") {
-      std::string_view val;
-      if (!require_value(arg, &val)) return 1;
-      config.data_dir = std::string(val);
-      continue;
-    }
-
-    if (arg == "--sync-wal") {
-      std::string_view val;
-      if (!require_value(arg, &val)) return 1;
-      if (!ParseBool(val, &config.sync_wal)) {
-        std::cerr << "Error: invalid --sync-wal value '" << val
-                  << "' (expected true|false)\n";
-        return 1;
-      }
-      continue;
-    }
-
-    if (arg == "--gc-interval-ms") {
-      std::string_view val;
-      if (!require_value(arg, &val)) return 1;
-      if (!ParseUint64(val, &config.gc_interval_ms)) {
-        std::cerr << "Error: invalid --gc-interval-ms value '" << val
-                  << "' (expected non-negative integer)\n";
-        return 1;
-      }
-      continue;
-    }
-
-    std::cerr << "Error: unknown argument '" << arg << "'\n";
-    PrintUsage(argv[0]);
+  // 2. Initialize structured logging before opening RocksDB or sockets.
+  if (rocksql::Status log_st =
+          rocksql::InitLogging(rocksql::LogConfig::FromDbConfig(config));
+      !log_st.ok()) {
+    std::cerr << "Error: " << log_st.message() << "\n";
     return 1;
   }
 
   InstallSignalHandlers();
 
+  // 3. Open persistent RocksDB storage, MVCC manager, and catalog.
   auto db_res = rocksql::Database::Open(config);
   if (!db_res.ok()) {
-    spdlog::error("Failed to open database at '{}': {}", config.data_dir,
+    spdlog::error("database_open_failed data_dir=\"{}\" sqlstate={} msg=\"{}\"",
+                  config.data_dir,
+                  rocksql::SqlStateCode(db_res.status().sql_state()),
                   db_res.status().message());
     return 1;
   }
   auto db = std::move(db_res).value();
 
+  // 4. Start PostgreSQL v3 wire TCP listener.
   rocksql::PgServer server(db.get(), config.host, config.port);
   if (rocksql::Status st = server.Start(); !st.ok()) {
-    spdlog::error("Failed to start PostgreSQL wire server: {}", st.message());
+    spdlog::error("server_start_failed host={} port={} sqlstate={} msg=\"{}\"",
+                  config.host, config.port,
+                  rocksql::SqlStateCode(st.sql_state()), st.message());
     return 1;
   }
 
   spdlog::info(
-      "rocksql-server listening on {}:{} (data_dir='{}', sync_wal={}, "
-      "gc_interval_ms={})",
+      "server_started host={} port={} data_dir=\"{}\" sync_wal={} "
+      "gc_interval_ms={} log_level={} slow_query_ms={}",
       config.host, server.bound_port(), config.data_dir, config.sync_wal,
-      config.gc_interval_ms);
+      config.gc_interval_ms, config.log_level, config.slow_query_ms);
 
+  // 5. Wait for SIGINT / SIGTERM and tear down connections before storage.
   while (!g_shutdown_requested) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
 
-  spdlog::info("Shutdown signal received; stopping rocksql-server...");
+  spdlog::info("server_stopping reason=signal");
   server.Stop();
   db.reset();
-  spdlog::info("rocksql-server stopped cleanly");
+  spdlog::info("server_stopped");
+  if (auto logger = spdlog::default_logger()) {
+    logger->flush();
+  }
   return 0;
 }

@@ -19,8 +19,10 @@
 // =============================================================================
 
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #include "common/config.hpp"
@@ -49,8 +51,10 @@ class Database {
       const DbConfig& config);
 
   // Creates an independent SQL execution session bound to this database.
-  // Safe to call concurrently from multiple threads (e.g. one per PG client).
-  [[nodiscard]] std::unique_ptr<Session> CreateSession();
+  // `conn_id` tags all structured logs emitted by the session (0 for embedded
+  // sessions, `backend_pid` for PostgreSQL wire connections). Safe to call
+  // concurrently from multiple threads.
+  [[nodiscard]] std::unique_ptr<Session> CreateSession(uint32_t conn_id = 0);
 
   // Executes a synchronous MVCC garbage-collection sweep up to the oldest
   // active transaction snapshot (`txn_manager_->OldestActiveReadTs()`).
@@ -68,6 +72,8 @@ class Database {
   Database(DbConfig config, std::unique_ptr<RocksEngine> engine,
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<Catalog> catalog) noexcept;
+
+  [[nodiscard]] Result<GcStats> RunVacuumInternal(std::string_view trigger);
 
   void StartGcThread();
   void StopGcThread();

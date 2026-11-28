@@ -11,6 +11,9 @@
 
 #include "server/session.hpp"
 
+#include <fmt/format.h>
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -27,6 +30,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/logging.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
@@ -67,6 +71,16 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
          kind == ast::StmtKind::DROP_TABLE ||
          kind == ast::StmtKind::CREATE_INDEX ||
          kind == ast::StmtKind::DROP_INDEX;
+}
+
+std::string_view IsolationLevelName(IsolationLevel iso) noexcept {
+  switch (iso) {
+    case IsolationLevel::REPEATABLE_READ:
+      return "repeatable_read";
+    case IsolationLevel::READ_COMMITTED:
+      return "read_committed";
+  }
+  return "unknown";
 }
 
 // Cap exact per-column distinct-key tracking at 65,536 encoded keys so
@@ -290,13 +304,77 @@ QueryResult FormatExplainQueryResult(const std::string& plan_text) {
 
 }  // namespace
 
-Session::Session(Database* db) : db_(db) {}
+Session::Session(Database* db, uint32_t conn_id)
+    : db_(db), conn_id_(conn_id) {}
 
 Session::~Session() {
   // Always abort & destroy `active_txn_` BEFORE unlocking `txn_schema_lock_`
   // so no concurrent DDL (`DROP TABLE` / `CREATE INDEX`) can acquire exclusive
   // `schema_lock_` while an uncommitted `Transaction` still lives or reads.
-  AbortAndResetExplicitTxn();
+  AbortAndResetExplicitTxn("disconnect");
+}
+
+bool Session::ShouldLogQueryComplete(double elapsed_ms) const noexcept {
+  const uint64_t threshold_ms =
+      (db_ != nullptr) ? db_->config().slow_query_ms : 0;
+  const bool is_slow =
+      (threshold_ms > 0 && elapsed_ms >= static_cast<double>(threshold_ms));
+  return is_slow || spdlog::should_log(spdlog::level::debug);
+}
+
+void Session::LogQueryComplete(std::string_view protocol, std::string_view sql,
+                               uint64_t txn_id, std::string_view tag,
+                               uint64_t rows, double elapsed_ms) const {
+  const uint64_t threshold_ms =
+      (db_ != nullptr) ? db_->config().slow_query_ms : 0;
+  const bool is_slow =
+      (threshold_ms > 0 && elapsed_ms >= static_cast<double>(threshold_ms));
+  const bool need_debug = spdlog::should_log(spdlog::level::debug);
+
+  // Skip SQL string sanitization completely on fast queries in INFO mode.
+  if (!is_slow && !need_debug) {
+    return;
+  }
+
+  const std::string sql_summary = FormatSqlForLog(sql);
+  if (need_debug) {
+    spdlog::debug(
+        "query_complete protocol={} conn_id={} txn_id={} tag=\"{}\" rows={} "
+        "elapsed_ms={:.2f} sql=\"{}\"",
+        protocol, conn_id_, txn_id, tag, rows, elapsed_ms, sql_summary);
+  }
+
+  if (is_slow) {
+    spdlog::warn(
+        "slow_query protocol={} conn_id={} txn_id={} tag=\"{}\" rows={} "
+        "elapsed_ms={:.2f} threshold_ms={} sql=\"{}\"",
+        protocol, conn_id_, txn_id, tag, rows, elapsed_ms, threshold_ms,
+        sql_summary);
+  }
+}
+
+void Session::LogQueryError(std::string_view protocol, std::string_view sql,
+                            uint64_t txn_id, const Status& err,
+                            double elapsed_ms) const {
+  const SqlState state = err.sql_state();
+  spdlog::level::level_enum level = spdlog::level::debug;
+  if (state == SqlState::INTERNAL_ERROR) {
+    level = spdlog::level::err;
+  } else if (state == SqlState::SERIALIZATION_FAILURE ||
+             state == SqlState::PROTOCOL_VIOLATION) {
+    level = spdlog::level::warn;
+  }
+
+  if (!spdlog::should_log(level)) {
+    return;
+  }
+
+  spdlog::log(
+      level,
+      "query_error protocol={} conn_id={} txn_id={} sqlstate={} "
+      "elapsed_ms={:.2f} msg=\"{}\" sql=\"{}\"",
+      protocol, conn_id_, txn_id, SqlStateCode(state), elapsed_ms,
+      err.message(), FormatSqlForLog(sql));
 }
 
 char Session::TransactionStatusChar() const noexcept {
@@ -343,11 +421,14 @@ Status Session::HandleParseError(Status err) {
   return err;
 }
 
-void Session::AbortAndResetExplicitTxn() {
+void Session::AbortAndResetExplicitTxn(std::string_view reason) {
   if (active_txn_) {
+    const uint64_t txn_id = active_txn_->txn_id();
     if (db_ != nullptr && db_->txn_manager() != nullptr) {
       db_->txn_manager()->Abort(active_txn_.get());
     }
+    spdlog::debug("txn_rollback conn_id={} txn_id={} reason={}", conn_id_,
+                  txn_id, reason);
     active_txn_.reset();
   }
 
@@ -366,9 +447,20 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
                          "Session::Execute called on uninitialized Database");
   }
 
+  const auto started_at = std::chrono::steady_clock::now();
+  last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
+
+  auto elapsed_ms = [&started_at]() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - started_at)
+        .count();
+  };
+
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
-    return HandleParseError(parsed_res.status());
+    Status err = HandleParseError(parsed_res.status());
+    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
+    return err;
   }
 
   const auto& stmts = parsed_res.value();
@@ -377,16 +469,40 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
 
   for (const auto& stmt : stmts) {
     if (stmt == nullptr) {
-      return FailInTxn(Status::Error(
+      Status err = FailInTxn(Status::Error(
           SqlState::INTERNAL_ERROR,
           "Session::Execute encountered null parsed statement"));
+      LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
+      return err;
     }
 
     auto stmt_res = ExecuteStatement(*stmt);
     if (!stmt_res.ok()) {
+      LogQueryError("simple", sql, last_txn_id_, stmt_res.status(),
+                    elapsed_ms());
       return stmt_res.status();
     }
     results.push_back(std::move(stmt_res).value());
+  }
+
+  if (!results.empty()) {
+    const double ms = elapsed_ms();
+    if (ShouldLogQueryComplete(ms)) {
+      uint64_t total_rows = 0;
+      for (const QueryResult& res : results) {
+        total_rows +=
+            !res.rows.empty() ? static_cast<uint64_t>(res.rows.size())
+                              : res.rows_affected;
+      }
+
+      if (results.size() == 1) {
+        LogQueryComplete("simple", sql, last_txn_id_, results[0].command_tag,
+                         total_rows, ms);
+      } else {
+        const std::string tag = fmt::format("MULTI({})", results.size());
+        LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
+      }
+    }
   }
 
   return results;
@@ -451,6 +567,10 @@ Result<QueryResult> Session::ExecuteInIdleState(
     txn_schema_lock_ = std::move(schema_lock);
     active_txn_ = std::move(txn);
     txn_state_ = TxnState::IN_TXN;
+    last_txn_id_ = active_txn_->txn_id();
+    spdlog::debug("txn_begin conn_id={} txn_id={} read_ts={} isolation={}",
+                  conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
+                  IsolationLevelName(active_txn_->isolation_level()));
     return QueryResult{.command_tag = "BEGIN"};
   }
 
@@ -519,6 +639,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::Execute failed to begin transaction");
   }
+  last_txn_id_ = txn->txn_id();
 
   auto exec_res =
       ExecutePlanInTxn(stmt, txn.get(), param_type_hints, exec_ctx);
@@ -557,19 +678,26 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
   if (stmt.kind == ast::StmtKind::COMMIT) {
     if (!active_txn_) {
-      AbortAndResetExplicitTxn();
+      AbortAndResetExplicitTxn("missing_active_txn");
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session missing active transaction on COMMIT");
     }
+
+    const uint64_t txn_id = active_txn_->txn_id();
+    const size_t write_count = active_txn_->txn_write_set().size();
+    last_txn_id_ = txn_id;
 
     // Attempt MVCC commit BEFORE releasing `txn_schema_lock_`. Regardless of
     // whether Commit succeeds or fails (e.g. `40001` / `23505`), PostgreSQL
     // ends the transaction block, clears open portals, and restores `'I'`.
     Status commit_st = txn_mgr->Commit(active_txn_.get());
     if (!commit_st.ok()) {
-      AbortAndResetExplicitTxn();
+      AbortAndResetExplicitTxn("commit_failed");
       return commit_st;
     }
+
+    spdlog::debug("txn_commit conn_id={} txn_id={} writes={} global_ts={}",
+                  conn_id_, txn_id, write_count, txn_mgr->CurrentTimestamp());
 
     active_txn_.reset();
     if (txn_schema_lock_.owns_lock()) {
@@ -590,10 +718,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   if (IsDdlStmt(stmt.kind) || stmt.kind == ast::StmtKind::VACUUM ||
       stmt.kind == ast::StmtKind::ANALYZE) {
     txn_state_ = TxnState::FAILED_TXN;
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        std::string(StmtBlockRejectionName(stmt.kind)) +
-            " cannot run inside a transaction block");
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "{} cannot run inside a transaction block",
+                          StmtBlockRejectionName(stmt.kind));
   }
 
   // ---------------------------------------------------------------------------
@@ -643,6 +770,13 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
+  const auto t0 = std::chrono::steady_clock::now();
+
+  auto elapsed_ms = [&t0]() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  };
 
   // Acquire `schema_lock_` EXCLUSIVELY so no concurrent DML/SELECT transaction
   // reads or writes a table while its catalog definition, index metadata, or
@@ -663,6 +797,11 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
       if (!tbl_res.ok()) {
         return tbl_res.status();
       }
+      spdlog::info(
+          "ddl_create_table conn_id={} schema={} table={} cols={} "
+          "elapsed_ms={:.2f}",
+          conn_id_, create.request.schema_name, create.request.table_name,
+          create.request.columns.size(), elapsed_ms());
       return QueryResult{.command_tag = "CREATE TABLE"};
     }
 
@@ -673,6 +812,11 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
           !st.ok()) {
         return st;
       }
+      spdlog::info(
+          "ddl_drop_table conn_id={} schema={} table={} if_exists={} "
+          "elapsed_ms={:.2f}",
+          conn_id_, drop.schema_name, drop.table_name, drop.if_exists,
+          elapsed_ms());
       return QueryResult{.command_tag = "DROP TABLE"};
     }
 
@@ -682,6 +826,12 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
       if (!idx_res.ok()) {
         return idx_res.status();
       }
+      spdlog::info(
+          "ddl_create_index conn_id={} schema={} index={} table={} unique={} "
+          "elapsed_ms={:.2f}",
+          conn_id_, create_idx.request.schema_name,
+          create_idx.request.index_name, create_idx.request.table_name,
+          create_idx.request.is_unique, elapsed_ms());
       return QueryResult{.command_tag = "CREATE INDEX"};
     }
 
@@ -692,6 +842,11 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
           !st.ok()) {
         return st;
       }
+      spdlog::info(
+          "ddl_drop_index conn_id={} schema={} index={} if_exists={} "
+          "elapsed_ms={:.2f}",
+          conn_id_, drop_idx.schema_name, drop_idx.index_name,
+          drop_idx.if_exists, elapsed_ms());
       return QueryResult{.command_tag = "DROP INDEX"};
     }
 
@@ -704,6 +859,7 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
 Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
+  const auto t0 = std::chrono::steady_clock::now();
 
   auto bound_res = Binder::Bind(stmt, *catalog);
   if (!bound_res.ok()) {
@@ -733,6 +889,10 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::ExecuteAnalyze failed to begin transaction");
   }
+  last_txn_id_ = txn->txn_id();
+
+  uint64_t total_rows = 0;
+  size_t analyzed_tables = 0;
 
   for (const auto& table : targets) {
     if (!table) {
@@ -745,6 +905,9 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
       return stats_res.status();
     }
 
+    total_rows += stats_res.value().row_count;
+    ++analyzed_tables;
+
     if (Status st = catalog->UpdateTableStats(stats_res.value()); !st.ok()) {
       txn_mgr->Abort(txn.get());
       return st;
@@ -755,6 +918,14 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     txn_mgr->Abort(txn.get());
     return commit_st;
   }
+
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t0)
+          .count();
+  spdlog::info(
+      "analyze_complete conn_id={} tables={} total_rows={} elapsed_ms={:.2f}",
+      conn_id_, analyzed_tables, total_rows, elapsed_ms);
 
   return QueryResult{.command_tag = "ANALYZE"};
 }
@@ -807,6 +978,7 @@ Result<QueryResult> Session::ExecuteExplain(
           SqlState::INTERNAL_ERROR,
           "Session::ExecuteExplain failed to begin transaction");
     }
+    last_txn_id_ = owned_txn->txn_id();
     run_txn = owned_txn.get();
   } else {
     // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
@@ -868,28 +1040,28 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   QueryResult result;
   if (physical_plan.kind == PhysicalPlanKind::INSERT) {
     const uint64_t affected = exec->rows_affected();
-    result.command_tag = "INSERT 0 " + std::to_string(affected);
+    result.command_tag = fmt::format("INSERT 0 {}", affected);
     result.rows_affected = affected;
     return result;
   }
 
   if (physical_plan.kind == PhysicalPlanKind::UPDATE) {
     const uint64_t affected = exec->rows_affected();
-    result.command_tag = "UPDATE " + std::to_string(affected);
+    result.command_tag = fmt::format("UPDATE {}", affected);
     result.rows_affected = affected;
     return result;
   }
 
   if (physical_plan.kind == PhysicalPlanKind::DELETE) {
     const uint64_t affected = exec->rows_affected();
-    result.command_tag = "DELETE " + std::to_string(affected);
+    result.command_tag = fmt::format("DELETE {}", affected);
     result.rows_affected = affected;
     return result;
   }
 
   result.columns = physical_plan.schema;
   result.rows = exec->TakeResultRows();
-  result.command_tag = "SELECT " + std::to_string(result.rows.size());
+  result.command_tag = fmt::format("SELECT {}", result.rows.size());
   return result;
 }
 

@@ -10,7 +10,8 @@
 
 #include "catalog/pg_catalog_virtual.hpp"
 
-#include <cstdio>
+#include <spdlog/spdlog.h>
+
 #include <cstdlib>
 #include <memory>
 #include <span>
@@ -50,29 +51,28 @@ Status VirtualCatalogRegistry::TryRegisterTable(VirtualTable table) {
                          "VirtualTable::name must not be empty");
   }
   if (table.columns.empty()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "VirtualTable::columns must not be empty for '" +
-                             std::string(table.name) + "'");
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "VirtualTable::columns must not be empty for '{}'",
+                          table.name);
   }
   if (table_by_name_.find(table.name) != table_by_name_.end()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Duplicate virtual catalog table '" +
-                             std::string(table.name) + "'");
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "Duplicate virtual catalog table '{}'", table.name);
   }
 
   std::unordered_set<std::string_view> seen_cols;
   seen_cols.reserve(table.columns.size());
   for (const VirtualColumnDef& col : table.columns) {
     if (col.name.empty()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "VirtualTable column name must not be empty in '" +
-                               std::string(table.name) + "'");
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "VirtualTable column name must not be empty in '{}'",
+                            table.name);
     }
     if (!seen_cols.insert(col.name).second) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Duplicate column '" + std::string(col.name) +
-                               "' in virtual catalog table '" +
-                               std::string(table.name) + "'");
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "Duplicate column '{}' in virtual catalog table '{}'", col.name,
+          table.name);
     }
   }
 
@@ -88,8 +88,10 @@ Status VirtualCatalogRegistry::TryRegisterTable(VirtualTable table) {
 void VirtualCatalogRegistry::RegisterTable(VirtualTable table) {
   Status st = TryRegisterTable(table);
   if (!st.ok()) {
-    std::fprintf(stderr, "Fatal VirtualCatalogRegistry error: %s\n",
-                 st.message().c_str());
+    spdlog::error("virtual_catalog_registry_fatal msg=\"{}\"", st.message());
+    if (auto logger = spdlog::default_logger()) {
+      logger->flush();
+    }
     std::abort();
   }
 }

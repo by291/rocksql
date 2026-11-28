@@ -1,0 +1,461 @@
+// =============================================================================
+// tests/unit/logging_cli_test.cpp — Unit Tests for Logging, CLI11, and fmt
+// =============================================================================
+//
+// Exercises:
+//   - `Status::Errorf` compile-time checked error construction
+//   - `ParseServerConfig` (`CLI11`): defaults, `--flag val` / `--flag=val`,
+//     `-h`/`--help`, range & enum validation, `ROCKSQL_*` env fallbacks, and
+//     `--config` INI/TOML file loading & precedence
+//   - `ParseLogLevel`, `FormatSqlForLog` (newline collapsing + UTF-8 safe
+//     truncation), and `InitLogging` (rotating file sink + unwritable path
+//     error handling without escaping exceptions)
+//   - Live structured log emission across `Database::Open`, DDL, `ANALYZE`,
+//     `VACUUM`, Simple/Extended query completion, slow-query warnings,
+//     client SQL errors (`DEBUG`), and MVCC `40001` conflicts (`WARN`).
+// =============================================================================
+
+#include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "common/config.hpp"
+#include "common/logging.hpp"
+#include "common/status.hpp"
+#include "server/cli_config.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+// RAII helper saving & restoring the process-global default `spdlog` logger.
+class ScopedDefaultLogger {
+ public:
+  ScopedDefaultLogger() : saved_(spdlog::default_logger()) {}
+  ~ScopedDefaultLogger() {
+    if (saved_) {
+      spdlog::set_default_logger(saved_);
+    }
+  }
+
+ private:
+  std::shared_ptr<spdlog::logger> saved_;
+};
+
+// RAII helper temporarily setting an environment variable and cleaning it up.
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(std::string name, const char* value) : name_(std::move(name)) {
+    const char* existing = std::getenv(name_.c_str());
+    if (existing != nullptr) {
+      had_prev_ = true;
+      prev_value_ = existing;
+    }
+    if (value != nullptr) {
+      ::setenv(name_.c_str(), value, 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+
+  ~ScopedEnvVar() {
+    if (had_prev_) {
+      ::setenv(name_.c_str(), prev_value_.c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  bool had_prev_ = false;
+  std::string prev_value_;
+};
+
+// RAII helper clearing all `ROCKSQL_*` env vars so CLI tests stay hermetic
+// regardless of ambient shell configuration.
+class ScopedClearRocksqlEnv {
+ public:
+  ScopedClearRocksqlEnv()
+      : host_("ROCKSQL_HOST", nullptr),
+        port_("ROCKSQL_PORT", nullptr),
+        dir_("ROCKSQL_DATA_DIR", nullptr),
+        wal_("ROCKSQL_SYNC_WAL", nullptr),
+        gc_("ROCKSQL_GC_INTERVAL_MS", nullptr),
+        level_("ROCKSQL_LOG_LEVEL", nullptr),
+        file_("ROCKSQL_LOG_FILE", nullptr),
+        slow_("ROCKSQL_SLOW_QUERY_MS", nullptr) {}
+
+ private:
+  ScopedEnvVar host_;
+  ScopedEnvVar port_;
+  ScopedEnvVar dir_;
+  ScopedEnvVar wal_;
+  ScopedEnvVar gc_;
+  ScopedEnvVar level_;
+  ScopedEnvVar file_;
+  ScopedEnvVar slow_;
+};
+
+// RAII helper creating and cleaning up a unique temporary directory per test.
+class ScopedTempDir {
+ public:
+  explicit ScopedTempDir(const std::string& suffix) {
+    path_ = fs::temp_directory_path() / ("rocksql_p0_test_" + suffix);
+    fs::remove_all(path_);
+    fs::create_directories(path_);
+  }
+
+  ~ScopedTempDir() {
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+
+  const fs::path& path() const { return path_; }
+
+ private:
+  fs::path path_;
+};
+
+CliParseResult RunCli(const std::vector<std::string>& args, DbConfig* cfg) {
+  std::vector<const char*> argv;
+  argv.reserve(args.size());
+  for (const std::string& s : args) {
+    argv.push_back(s.c_str());
+  }
+  return ParseServerConfig(static_cast<int>(argv.size()), argv.data(), cfg);
+}
+
+// -----------------------------------------------------------------------------
+// Status::Errorf
+// -----------------------------------------------------------------------------
+
+TEST(StatusFmtTest, ErrorfFormatsArgumentsAndPreservesSqlState) {
+  const Status st = Status::Errorf(SqlState::UNDEFINED_TABLE,
+                                   "relation \"{}.{}\" does not exist (id={})",
+                                   "public", "orders", 42);
+  EXPECT_FALSE(st.ok());
+  EXPECT_EQ(st.sql_state(), SqlState::UNDEFINED_TABLE);
+  EXPECT_EQ(st.message(), "relation \"public.orders\" does not exist (id=42)");
+}
+
+// -----------------------------------------------------------------------------
+// CLI11 Server Config Parsing
+// -----------------------------------------------------------------------------
+
+TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig cfg;
+  const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.host, "127.0.0.1");
+  EXPECT_EQ(cfg.port, 15432);
+  EXPECT_EQ(cfg.data_dir, "./rocksql_data");
+  EXPECT_TRUE(cfg.sync_wal);
+  EXPECT_EQ(cfg.gc_interval_ms, 30000u);
+  EXPECT_EQ(cfg.log_level, "info");
+  EXPECT_TRUE(cfg.log_file.empty());
+  EXPECT_EQ(cfg.slow_query_ms, 200u);
+}
+
+TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig cfg;
+  const CliParseResult res = RunCli(
+      {
+          "rocksql-server",
+          "--host",
+          "0.0.0.0",
+          "--port=0",
+          "--data-dir",
+          "/tmp/custom_data",
+          "--sync-wal",
+          "false",
+          "--gc-interval-ms=0",
+          "--log-level",
+          "WARN",
+          "--log-file=/tmp/rocksql.log",
+          "--slow-query-ms",
+          "50",
+      },
+      &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.host, "0.0.0.0");
+  EXPECT_EQ(cfg.port, 0);
+  EXPECT_EQ(cfg.data_dir, "/tmp/custom_data");
+  EXPECT_FALSE(cfg.sync_wal);
+  EXPECT_EQ(cfg.gc_interval_ms, 0u);
+  EXPECT_EQ(cfg.log_level, "warn");
+  EXPECT_EQ(cfg.log_file, "/tmp/rocksql.log");
+  EXPECT_EQ(cfg.slow_query_ms, 50u);
+}
+
+TEST(CliConfigTest, HelpReturnsExitOkWithOptionDescriptions) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig cfg;
+  const CliParseResult res = RunCli({"rocksql-server", "--help"}, &cfg);
+  EXPECT_EQ(res.status, CliParseStatus::EXIT_OK);
+  EXPECT_NE(res.message.find("--log-level"), std::string::npos);
+  EXPECT_NE(res.message.find("--slow-query-ms"), std::string::npos);
+  EXPECT_NE(res.message.find("--config"), std::string::npos);
+}
+
+TEST(CliConfigTest, RejectsInvalidPortLogLevelBoolAndUnknownFlags) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig cfg;
+
+  EXPECT_EQ(RunCli({"rocksql-server", "--port", "70000"}, &cfg).status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--port", "-1"}, &cfg).status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--log-level", "verbose"}, &cfg).status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--sync-wal", "maybe"}, &cfg).status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--bogus-flag"}, &cfg).status,
+            CliParseStatus::ERROR);
+}
+
+TEST(CliConfigTest, SupportsEnvFallbacksAndCliPrecedence) {
+  ScopedClearRocksqlEnv clear_env;
+  ScopedEnvVar env_port("ROCKSQL_PORT", "25432");
+  ScopedEnvVar env_level("ROCKSQL_LOG_LEVEL", "debug");
+  ScopedEnvVar env_slow("ROCKSQL_SLOW_QUERY_MS", "125");
+
+  DbConfig from_env;
+  ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+  EXPECT_EQ(from_env.port, 25432);
+  EXPECT_EQ(from_env.log_level, "debug");
+  EXPECT_EQ(from_env.slow_query_ms, 125u);
+
+  // Explicit CLI arguments override environment variables.
+  DbConfig overridden;
+  ASSERT_EQ(
+      RunCli({"rocksql-server", "--port", "16432", "--log-level", "error"},
+             &overridden)
+          .status,
+      CliParseStatus::OK);
+  EXPECT_EQ(overridden.port, 16432);
+  EXPECT_EQ(overridden.log_level, "error");
+  EXPECT_EQ(overridden.slow_query_ms, 125u);
+}
+
+TEST(CliConfigTest, LoadsTomlConfigFileAndRejectsUnknownConfigKeys) {
+  ScopedClearRocksqlEnv clear_env;
+  ScopedTempDir tmp("cli_toml");
+  const fs::path good_cfg = tmp.path() / "rocksql.toml";
+  {
+    std::ofstream ofs(good_cfg);
+    ofs << "host = \"127.0.0.1\"\n"
+        << "port = 26432\n"
+        << "sync-wal = false\n"
+        << "log-level = \"debug\"\n"
+        << "slow-query-ms = 75\n";
+  }
+
+  DbConfig cfg;
+  const CliParseResult res =
+      RunCli({"rocksql-server", "--config", good_cfg.string(), "--port",
+              "27432"},
+             &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.port, 27432);
+  EXPECT_FALSE(cfg.sync_wal);
+  EXPECT_EQ(cfg.log_level, "debug");
+  EXPECT_EQ(cfg.slow_query_ms, 75u);
+
+  // Unknown config keys must fail loudly instead of silently being ignored.
+  const fs::path bad_cfg = tmp.path() / "bad.toml";
+  {
+    std::ofstream ofs(bad_cfg);
+    ofs << "nonexistent-option = 123\n";
+  }
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--config", bad_cfg.string()}, &cfg).status,
+      CliParseStatus::ERROR);
+}
+
+// -----------------------------------------------------------------------------
+// Logging Utilities & Initialization
+// -----------------------------------------------------------------------------
+
+TEST(LoggingTest, ParsesLogLevelsCaseInsensitively) {
+  EXPECT_EQ(ParseLogLevel("TRACE").value(), spdlog::level::trace);
+  EXPECT_EQ(ParseLogLevel("debug").value(), spdlog::level::debug);
+  EXPECT_EQ(ParseLogLevel("Info").value(), spdlog::level::info);
+  EXPECT_EQ(ParseLogLevel("WARN").value(), spdlog::level::warn);
+  EXPECT_EQ(ParseLogLevel("warning").value(), spdlog::level::warn);
+  EXPECT_EQ(ParseLogLevel("ERROR").value(), spdlog::level::err);
+  EXPECT_EQ(ParseLogLevel("err").value(), spdlog::level::err);
+  EXPECT_EQ(ParseLogLevel("OFF").value(), spdlog::level::off);
+
+  auto bad = ParseLogLevel("verbose");
+  EXPECT_FALSE(bad.ok());
+  EXPECT_EQ(bad.status().sql_state(), SqlState::INVALID_TEXT_REPRESENTATION);
+}
+
+TEST(LoggingTest, FormatSqlForLogCollapsesNewlinesAndTruncatesUtf8Safely) {
+  EXPECT_EQ(FormatSqlForLog("  SELECT   1,\n\t2\r\nFROM   t  "),
+            "SELECT 1, 2 FROM t");
+
+  // Exact `max_len` followed only by trailing whitespace must NOT truncate.
+  EXPECT_EQ(FormatSqlForLog("SELECT 123   \r\n", 10), "SELECT 123");
+
+  // ASCII truncation appends "...".
+  EXPECT_EQ(FormatSqlForLog("SELECT 1234567890", 10), "SELECT 123...");
+
+  // UTF-8 Chinese characters (3 bytes each) must never be split mid-codepoint.
+  const std::string utf8_sql = "SELECT '你好世界测试'";
+  // "SELECT '" is 8 bytes; "你" is bytes 8..10; cutting at 10 bytes must drop
+  // the incomplete "你" leading/continuation bytes cleanly.
+  const std::string truncated = FormatSqlForLog(utf8_sql, 10);
+  EXPECT_EQ(truncated, "SELECT '...");
+}
+
+TEST(LoggingTest, InitLoggingWritesRotatingFileAndHandlesBadPathsCleanly) {
+  ScopedDefaultLogger guard;
+  ScopedTempDir tmp("log_file");
+
+  // Unwritable path (file under a regular file -> ENOTDIR) must return a Status
+  // error without letting `spdlog::spdlog_ex` escape.
+  const fs::path blocking_file = tmp.path() / "not_a_dir";
+  {
+    std::ofstream ofs(blocking_file);
+    ofs << "blocker";
+  }
+
+  LogConfig bad_cfg;
+  bad_cfg.level = "info";
+  bad_cfg.file_path = (blocking_file / "rocksql.log").string();
+  const Status bad_st = InitLogging(bad_cfg);
+  EXPECT_FALSE(bad_st.ok());
+  EXPECT_EQ(bad_st.sql_state(), SqlState::INTERNAL_ERROR);
+
+  // Valid file path writes WARN messages immediately via flush_on(warn).
+  LogConfig good_cfg;
+  good_cfg.level = "info";
+  good_cfg.file_path = (tmp.path() / "rocksql.log").string();
+  ASSERT_TRUE(InitLogging(good_cfg).ok());
+
+  spdlog::warn("p0_rotating_sink_probe key=42");
+  spdlog::default_logger()->flush();
+
+  std::ifstream ifs(good_cfg.file_path);
+  std::ostringstream contents;
+  contents << ifs.rdbuf();
+  EXPECT_NE(contents.str().find("p0_rotating_sink_probe key=42"),
+            std::string::npos);
+}
+
+// -----------------------------------------------------------------------------
+// Live Engine Observability Events
+// -----------------------------------------------------------------------------
+
+TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
+  ScopedDefaultLogger guard;
+  ScopedTempDir tmp("engine_logs");
+
+  std::ostringstream log_stream;
+  auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_stream);
+  auto logger = std::make_shared<spdlog::logger>("test_capture", sink);
+  logger->set_pattern("[%l] %v");
+  logger->set_level(spdlog::level::debug);
+  spdlog::set_default_logger(logger);
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.slow_query_ms = 1;  // 1 ms threshold to exercise slow_query deterministically.
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto s1 = db->CreateSession(/*conn_id=*/42);
+  auto s2 = db->CreateSession(/*conn_id=*/43);
+
+  ASSERT_TRUE(s1->Execute("CREATE TABLE items (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO items VALUES (1, 10), (2, 20)").ok());
+  ASSERT_TRUE(s1->Execute("ANALYZE items").ok());
+  ASSERT_TRUE(s1->Execute("VACUUM").ok());
+
+  // Syntax error (`42601`) must log at DEBUG, NOT WARN.
+  auto bad_sql = s1->Execute("SELEC broken");
+  EXPECT_FALSE(bad_sql.ok());
+  EXPECT_EQ(bad_sql.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // Trigger a deterministic MVCC write-write conflict (`40001`), which MUST
+  // log at WARN.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s2->Execute("BEGIN").ok());
+  ASSERT_TRUE(s1->Execute("UPDATE items SET v = 11 WHERE id = 1").ok());
+  ASSERT_TRUE(s2->Execute("UPDATE items SET v = 12 WHERE id = 1").ok());
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  auto conflict = s2->Execute("COMMIT");
+  EXPECT_FALSE(conflict.ok());
+  EXPECT_EQ(conflict.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+  // Exercise Extended Query protocol logging (success + 08P01 bind error).
+  ASSERT_TRUE(s1->Parse("st1", "SELECT id, v FROM items WHERE id = $1", {23}).ok());
+  const Status bad_bind = s1->Bind("p_bad", "st1", {}, {}, {});
+  EXPECT_FALSE(bad_bind.ok());
+  EXPECT_EQ(bad_bind.sql_state(), SqlState::PROTOCOL_VIOLATION);
+
+  ASSERT_TRUE(s1->Bind("p1", "st1", {}, {std::string("1")}, {}).ok());
+  auto portal_res = s1->ExecutePortal("p1", 0);
+  ASSERT_TRUE(portal_res.ok()) << portal_res.status().message();
+
+  // Exercise slow-query warning with a small cross-join that reliably exceeds 1 ms.
+  ASSERT_TRUE(s1->Execute("CREATE TABLE nums (n INT PRIMARY KEY)").ok());
+  {
+    std::string insert_sql = "INSERT INTO nums VALUES ";
+    for (int i = 1; i <= 120; ++i) {
+      if (i > 1) insert_sql += ", ";
+      insert_sql += "(" + std::to_string(i) + ")";
+    }
+    ASSERT_TRUE(s1->Execute(insert_sql).ok());
+  }
+  ASSERT_TRUE(
+      s1->Execute("SELECT COUNT(*) FROM nums a CROSS JOIN nums b").ok());
+
+  const std::string logs = log_stream.str();
+  EXPECT_NE(logs.find("[info] database_opened"), std::string::npos);
+  EXPECT_NE(logs.find("[info] ddl_create_table conn_id=42"), std::string::npos);
+  EXPECT_NE(logs.find("[info] analyze_complete conn_id=42"), std::string::npos);
+  EXPECT_NE(logs.find("[info] mvcc_gc trigger=vacuum"), std::string::npos);
+  EXPECT_NE(logs.find("[debug] query_complete protocol=simple conn_id=42"),
+            std::string::npos);
+  EXPECT_NE(logs.find("[debug] query_complete protocol=extended conn_id=42"),
+            std::string::npos);
+  EXPECT_NE(logs.find("[debug] query_error protocol=simple conn_id=42"),
+            std::string::npos);
+  EXPECT_NE(logs.find("sqlstate=42601"), std::string::npos);
+  EXPECT_NE(logs.find("[warning] query_error protocol=simple conn_id=43"),
+            std::string::npos);
+  EXPECT_NE(logs.find("sqlstate=40001"), std::string::npos);
+  EXPECT_NE(
+      logs.find("[warning] query_error protocol=extended_bind conn_id=42"),
+      std::string::npos);
+  EXPECT_NE(logs.find("sqlstate=08P01"), std::string::npos);
+  EXPECT_NE(logs.find("[warning] slow_query protocol=simple conn_id=42"),
+            std::string::npos);
+}
+
+}  // namespace
+}  // namespace rocksql

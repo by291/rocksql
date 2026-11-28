@@ -24,6 +24,7 @@
 #include "server/session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -42,6 +43,7 @@
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
+#include "txn/txn.hpp"
 
 namespace rocksql {
 namespace {
@@ -54,24 +56,20 @@ Status ValidateWireFormatCodes(const std::vector<int16_t>& formats,
   //   - 1 entry:   broadcast format code to all items
   //   - N entries: 1:1 per item
   if (formats.size() > 1 && formats.size() != expected_count) {
-    return Status::Error(
+    return Status::Errorf(
         SqlState::PROTOCOL_VIOLATION,
-        "bind message has " + std::to_string(formats.size()) + " " +
-            std::string(kind_name) + " format codes but expected " +
-            std::to_string(expected_count));
+        "bind message has {} {} format codes but expected {}", formats.size(),
+        kind_name, expected_count);
   }
 
   for (int16_t fmt : formats) {
     if (fmt == 1) {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "binary " + std::string(kind_name) + " format is not supported");
+      return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                            "binary {} format is not supported", kind_name);
     }
     if (fmt != 0) {
-      return Status::Error(
-          SqlState::PROTOCOL_VIOLATION,
-          "unsupported " + std::string(kind_name) +
-              " format code: " + std::to_string(fmt));
+      return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
+                            "unsupported {} format code: {}", kind_name, fmt);
     }
   }
 
@@ -92,10 +90,21 @@ void Session::OnProtocolError() noexcept {
 
 Status Session::Parse(const std::string& stmt_name, std::string_view sql,
                       const std::vector<uint32_t>& param_oids) {
+  const auto started_at = std::chrono::steady_clock::now();
+  const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+
+  auto fail = [&](Status st) {
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - started_at)
+                          .count();
+    LogQueryError("extended_parse", sql, txn_id, st, ms);
+    return st;
+  };
+
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::Parse called on uninitialized Database");
+    return fail(Status::Error(SqlState::INTERNAL_ERROR,
+                              "Session::Parse called on uninitialized Database"));
   }
 
   auto parsed_res = Parser::Parse(sql);
@@ -107,7 +116,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         err.sql_state() != SqlState::IN_FAILED_SQL_TRANSACTION) {
       prepared_statements_.erase("");
     }
-    return err;
+    return fail(std::move(err));
   }
 
   const auto& stmts = parsed_res.value();
@@ -115,17 +124,17 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     if (stmt_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
       prepared_statements_.erase("");
     }
-    return FailInTxn(Status::Error(
+    return fail(FailInTxn(Status::Error(
         SqlState::SYNTAX_ERROR,
-        "cannot insert multiple commands into a prepared statement"));
+        "cannot insert multiple commands into a prepared statement")));
   }
 
   if (txn_state_ == TxnState::FAILED_TXN && !stmts.empty() &&
       stmts[0] != nullptr && !IsTxnEndStatement(*stmts[0])) {
-    return Status::Error(
+    return fail(Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
-        "transaction block");
+        "transaction block"));
   }
 
   // Unnamed prepared statement is replaced even if subsequent binding fails,
@@ -136,9 +145,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   // Named statements cannot be silently overwritten without Close ('C').
   if (!stmt_name.empty() && prepared_statements_.contains(stmt_name)) {
-    return FailInTxn(Status::Error(
+    return fail(FailInTxn(Status::Errorf(
         SqlState::DUPLICATE_PREPARED_STATEMENT,
-        "prepared statement \"" + stmt_name + "\" already exists"));
+        "prepared statement \"{}\" already exists", stmt_name)));
   }
 
   std::vector<LogicalType> param_hints;
@@ -146,11 +155,10 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   for (size_t i = 0; i < param_oids.size(); ++i) {
     const LogicalType t = LogicalType::FromPgOid(param_oids[i]);
     if (t.id == TypeId::INVALID) {
-      return FailInTxn(Status::Error(
+      return fail(FailInTxn(Status::Errorf(
           SqlState::FEATURE_NOT_SUPPORTED,
-          "unsupported PostgreSQL parameter type OID " +
-              std::to_string(param_oids[i]) + " for parameter $" +
-              std::to_string(i + 1)));
+          "unsupported PostgreSQL parameter type OID {} for parameter ${}",
+          param_oids[i], i + 1)));
     }
     param_hints.push_back(t);
   }
@@ -162,10 +170,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   if (stmts.empty()) {
     for (size_t i = 0; i < param_hints.size(); ++i) {
       if (param_hints[i].id == TypeId::SQL_NULL) {
-        return FailInTxn(Status::Error(
+        return fail(FailInTxn(Status::Errorf(
             SqlState::INDETERMINATE_DATATYPE,
-            "could not determine data type of parameter $" +
-                std::to_string(i + 1)));
+            "could not determine data type of parameter ${}", i + 1)));
       }
     }
     entry.param_types = std::move(param_hints);
@@ -175,9 +182,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   if (stmts[0] == nullptr) {
-    return FailInTxn(Status::Error(
+    return fail(FailInTxn(Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Session::Parse encountered null parsed statement"));
+        "Session::Parse encountered null parsed statement")));
   }
 
   // Acquire shared `schema_lock_` only when IDLE; inside IN_TXN (or FAILED_TXN)
@@ -192,7 +199,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   auto bound_res = Binder::BindWithParams(*stmts[0], *catalog, param_hints,
                                           &resolved_params);
   if (!bound_res.ok()) {
-    return FailInTxn(bound_res.status());
+    return fail(FailInTxn(bound_res.status()));
   }
 
   const BoundStatement& bound = *bound_res.value();
@@ -202,7 +209,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   if (bound.kind == BoundStmtKind::SELECT) {
     auto logical_res = Planner::CreateLogicalPlan(bound);
     if (!logical_res.ok()) {
-      return FailInTxn(logical_res.status());
+      return fail(FailInTxn(logical_res.status()));
     }
     entry.columns = logical_res.value()->schema;
     entry.returns_rows = true;
@@ -220,9 +227,17 @@ Status Session::Bind(
     const std::vector<int16_t>& param_formats,
     const std::vector<std::optional<std::string>>& param_values,
     const std::vector<int16_t>& result_formats) {
+  const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+
+  auto fail = [&](std::string_view sql_ctx, Status st) {
+    LogQueryError("extended_bind", sql_ctx, txn_id, st, 0.0);
+    return st;
+  };
+
   if (db_ == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::Bind called on uninitialized Database");
+    return fail(stmt_name,
+                Status::Error(SqlState::INTERNAL_ERROR,
+                              "Session::Bind called on uninitialized Database"));
   }
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
@@ -230,18 +245,20 @@ Status Session::Bind(
     if (portal_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
       portals_.erase("");
     }
-    return FailInTxn(Status::Error(
-        SqlState::INVALID_SQL_STATEMENT_NAME,
-        "prepared statement \"" + stmt_name + "\" does not exist"));
+    return fail(stmt_name,
+                FailInTxn(Status::Errorf(
+                    SqlState::INVALID_SQL_STATEMENT_NAME,
+                    "prepared statement \"{}\" does not exist", stmt_name)));
   }
   const PreparedStatement& stmt = stmt_it->second;
 
   if (txn_state_ == TxnState::FAILED_TXN && !stmt.is_empty &&
       !stmt.is_txn_end) {
-    return Status::Error(
-        SqlState::IN_FAILED_SQL_TRANSACTION,
-        "current transaction is aborted, commands ignored until end of "
-        "transaction block");
+    return fail(stmt.sql,
+                Status::Error(
+                    SqlState::IN_FAILED_SQL_TRANSACTION,
+                    "current transaction is aborted, commands ignored until "
+                    "end of transaction block"));
   }
 
   // Defer clearing any active unnamed portal until after the `FAILED_TXN`
@@ -251,23 +268,25 @@ Status Session::Bind(
   }
 
   if (param_values.size() != stmt.param_types.size()) {
-    return FailInTxn(Status::Error(
-        SqlState::PROTOCOL_VIOLATION,
-        "bind message supplies " + std::to_string(param_values.size()) +
-            " parameters, but prepared statement \"" + stmt_name +
-            "\" requires " + std::to_string(stmt.param_types.size())));
+    return fail(
+        stmt.sql,
+        FailInTxn(Status::Errorf(
+            SqlState::PROTOCOL_VIOLATION,
+            "bind message supplies {} parameters, but prepared statement \"{}\" "
+            "requires {}",
+            param_values.size(), stmt_name, stmt.param_types.size())));
   }
 
   if (Status st = ValidateWireFormatCodes(param_formats, param_values.size(),
                                           "parameter");
       !st.ok()) {
-    return FailInTxn(std::move(st));
+    return fail(stmt.sql, FailInTxn(std::move(st)));
   }
 
   if (Status st = ValidateWireFormatCodes(result_formats, stmt.columns.size(),
                                           "result");
       !st.ok()) {
-    return FailInTxn(std::move(st));
+    return fail(stmt.sql, FailInTxn(std::move(st)));
   }
 
   std::vector<Value> bound_params;
@@ -281,7 +300,7 @@ Status Session::Bind(
     auto parsed_val =
         Value::ParseFromText(stmt.param_types[i], *param_values[i]);
     if (!parsed_val.ok()) {
-      return FailInTxn(parsed_val.status());
+      return fail(stmt.sql, FailInTxn(parsed_val.status()));
     }
     bound_params.push_back(std::move(parsed_val).value());
   }
@@ -306,9 +325,12 @@ Result<StatementDescription> Session::DescribeStatement(
     const std::string& stmt_name) {
   const auto it = prepared_statements_.find(stmt_name);
   if (it == prepared_statements_.end()) {
-    return FailInTxn(Status::Error(
+    Status err = FailInTxn(Status::Errorf(
         SqlState::INVALID_SQL_STATEMENT_NAME,
-        "prepared statement \"" + stmt_name + "\" does not exist"));
+        "prepared statement \"{}\" does not exist", stmt_name));
+    LogQueryError("extended_describe", stmt_name,
+                  active_txn_ ? active_txn_->txn_id() : 0, err, 0.0);
+    return err;
   }
 
   StatementDescription desc;
@@ -322,9 +344,12 @@ Result<StatementDescription> Session::DescribePortal(
     const std::string& portal_name) {
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
-    return FailInTxn(Status::Error(
-        SqlState::INVALID_CURSOR_NAME,
-        "cursor \"" + portal_name + "\" does not exist"));
+    Status err = FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                          "cursor \"{}\" does not exist",
+                                          portal_name));
+    LogQueryError("extended_describe", portal_name,
+                  active_txn_ ? active_txn_->txn_id() : 0, err, 0.0);
+    return err;
   }
 
   StatementDescription desc;
@@ -335,18 +360,24 @@ Result<StatementDescription> Session::DescribePortal(
 
 Result<PortalExecuteResult> Session::ExecutePortal(
     const std::string& portal_name, uint32_t max_rows) {
+  const uint64_t current_txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
-    return Status::Error(
+    Status err = Status::Error(
         SqlState::INTERNAL_ERROR,
         "Session::ExecutePortal called on uninitialized Database");
+    LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
+    return err;
   }
 
   const auto it = portals_.find(portal_name);
   if (it == portals_.end()) {
-    return FailInTxn(Status::Error(
-        SqlState::INVALID_CURSOR_NAME,
-        "cursor \"" + portal_name + "\" does not exist"));
+    Status err = FailInTxn(Status::Errorf(SqlState::INVALID_CURSOR_NAME,
+                                          "cursor \"{}\" does not exist",
+                                          portal_name));
+    LogQueryError("extended", portal_name, current_txn_id, err, 0.0);
+    return err;
   }
   Portal& portal = it->second;
 
@@ -356,13 +387,24 @@ Result<PortalExecuteResult> Session::ExecutePortal(
   }
 
   if (txn_state_ == TxnState::FAILED_TXN && !portal.is_txn_end) {
-    return Status::Error(
+    Status err = Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
         "transaction block");
+    LogQueryError("extended", portal.sql, current_txn_id, err, 0.0);
+    return err;
   }
 
   if (!portal.executed) {
+    const auto started_at = std::chrono::steady_clock::now();
+    last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
+
+    auto elapsed_ms = [&started_at]() {
+      return std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - started_at)
+          .count();
+    };
+
     // Re-parse and re-bind from `portal.sql` under `schema_lock_` on first
     // execution so any concurrent DDL (e.g. `DROP TABLE`) between `Parse` and
     // `Execute` fails cleanly with `42P01` and never touches stale catalog
@@ -375,7 +417,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     auto parsed_res = Parser::Parse(sql);
     if (!parsed_res.ok()) {
-      return FailInTxn(parsed_res.status());
+      Status err = FailInTxn(parsed_res.status());
+      LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
+      return err;
     }
     const auto& stmts = parsed_res.value();
     if (stmts.empty()) {
@@ -383,9 +427,11 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       return PortalExecuteResult{.empty_query = true};
     }
     if (stmts.size() > 1 || stmts[0] == nullptr) {
-      return FailInTxn(Status::Error(
+      Status err = FailInTxn(Status::Error(
           SqlState::INTERNAL_ERROR,
           "Session::ExecutePortal encountered invalid prepared statement AST"));
+      LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
+      return err;
     }
 
     ExecContext exec_ctx;
@@ -393,8 +439,17 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     auto exec_res = ExecuteStatement(*stmts[0], &param_types, &exec_ctx);
     if (!exec_res.ok()) {
+      LogQueryError("extended", sql, last_txn_id_, exec_res.status(),
+                    elapsed_ms());
       return exec_res.status();
     }
+
+    const QueryResult& result = exec_res.value();
+    const uint64_t rows = !result.rows.empty()
+                              ? static_cast<uint64_t>(result.rows.size())
+                              : result.rows_affected;
+    LogQueryComplete("extended", sql, last_txn_id_, result.command_tag, rows,
+                     elapsed_ms());
 
     if (is_txn_end) {
       // `COMMIT` / `ROLLBACK` cleared `portals_`, including this entry.

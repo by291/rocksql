@@ -11,9 +11,12 @@ find_package(RocksDB CONFIG REQUIRED)
 find_package(unofficial-libpg-query CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
+find_package(fmt CONFIG REQUIRED)
+find_package(CLI11 CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 
 add_library(rocksql_core STATIC
+  src/common/logging.cpp
   src/common/text_utils.cpp
   src/common/value.cpp
   src/storage/rocks_engine.cpp
@@ -76,6 +79,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/hash_join.cpp
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/union_table_func.cpp
+  src/server/cli_config.cpp
   src/server/database.cpp
   src/server/session.cpp
   src/server/session_extended.cpp
@@ -90,11 +94,15 @@ add_library(rocksql_core STATIC
 target_include_directories(rocksql_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 
-target_link_libraries(rocksql_core PUBLIC
-  RocksDB::rocksdb
-  unofficial::libpg-query::libpg-query
-  nlohmann_json::nlohmann_json
-  spdlog::spdlog
+target_link_libraries(rocksql_core
+  PUBLIC
+    RocksDB::rocksdb
+    unofficial::libpg-query::libpg-query
+    nlohmann_json::nlohmann_json
+    spdlog::spdlog
+    fmt::fmt
+  PRIVATE
+    CLI11::CLI11
 )
 
 add_executable(rocksql-server src/main.cpp)
@@ -106,6 +114,11 @@ if(BUILD_TESTING)
   target_link_libraries(common_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(common_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME common_test COMMAND common_test)
+
+  add_executable(logging_cli_test tests/unit/logging_cli_test.cpp)
+  target_link_libraries(logging_cli_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(logging_cli_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME logging_cli_test COMMAND logging_cli_test)
 
   add_executable(m3_types_codec_test tests/unit/m3_types_codec_test.cpp)
   target_link_libraries(m3_types_codec_test PRIVATE rocksql_core GTest::gtest_main)

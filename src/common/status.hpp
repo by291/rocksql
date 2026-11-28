@@ -11,6 +11,8 @@
 // ErrorResponse ('E') packets and clients like `psql` see real PG error codes.
 // =============================================================================
 
+#include <fmt/format.h>
+
 #include <cassert>
 #include <cstdlib>
 #include <string>
@@ -138,6 +140,14 @@ class Status {
       state = SqlState::INTERNAL_ERROR;
     }
     return Status(state, std::move(msg));
+  }
+
+  // Compile-time format-checked convenience builder backed by `fmt::format`.
+  template <typename... Args>
+  [[nodiscard]] static Status Errorf(SqlState state,
+                                     fmt::format_string<Args...> fmt_str,
+                                     Args&&... args) {
+    return Error(state, fmt::format(fmt_str, std::forward<Args>(args)...));
   }
 
   [[nodiscard]] bool ok() const noexcept { return state_ == SqlState::OK; }

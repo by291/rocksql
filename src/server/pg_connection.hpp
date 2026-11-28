@@ -16,6 +16,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 
 #include "server/pg_wire.hpp"
 
@@ -29,11 +31,13 @@ class PgConnection {
   // Runs the full PostgreSQL v3 startup handshake and message loop on
   // `client_fd` until `'X'` (Terminate), clean EOF, I/O failure, or
   // `stop_requested` becomes true. Never closes `client_fd` (caller owns fd).
-  static void Serve(int client_fd, uint32_t backend_pid, Database* db,
+  static void Serve(int client_fd, uint32_t backend_pid,
+                    std::string_view peer_addr, Database* db,
                     const std::atomic<bool>& stop_requested);
 
  private:
-  PgConnection(int client_fd, std::unique_ptr<Session> session) noexcept;
+  PgConnection(int client_fd, uint32_t conn_id, std::string peer_addr,
+               std::unique_ptr<Session> session) noexcept;
 
   // Emits one `ErrorResponse` ('E') and enters Extended Query skip-until-Sync
   // mode; returns false iff writing to the client socket fails.
@@ -57,8 +61,11 @@ class PgConnection {
   [[nodiscard]] bool Handle(const UnknownMsg& msg);
 
   int client_fd_ = -1;
+  uint32_t conn_id_ = 0;
+  std::string peer_addr_;
   std::unique_ptr<Session> session_;
   bool in_extended_error_ = false;
+  std::string_view disconnect_reason_ = "io_error";
 };
 
 }  // namespace rocksql

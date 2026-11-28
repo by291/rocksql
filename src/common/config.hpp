@@ -4,9 +4,9 @@
 // common/config.hpp — Engine & Server Configuration
 // =============================================================================
 //
-// Centralizes the runtime knobs passed into `Database::Open` and `PgServer`
-// (populated either programmatically in embedded tests or from `rocksql-server`
-// CLI flags `--data-dir`, `--host`, `--port`, and `--sync-wal`).
+// Centralizes the runtime knobs passed into `Database::Open`, `InitLogging`,
+// and `PgServer` (populated either programmatically in embedded tests or from
+// `rocksql-server` CLI flags, environment variables, or `--config` files).
 // =============================================================================
 
 #include <cstdint>
@@ -33,6 +33,19 @@ struct DbConfig {
   // Defaults to 30 seconds; set to 0 to disable the background GC thread (e.g.
   // for deterministic unit tests invoking `Database::RunVacuum()` manually).
   uint64_t gc_interval_ms = 30000;
+
+  // Global log verbosity (`trace`, `debug`, `info`, `warn`, `error`, `off`).
+  std::string log_level = "info";
+
+  // Optional rotating log file path. When empty, logs are emitted only to
+  // stderr; when non-empty, logs are written to both stderr and a rotating file
+  // sink (50 MiB × 5 files).
+  std::string log_file{};
+
+  // Slow-query warning threshold in milliseconds. Queries whose execution
+  // duration meets or exceeds this value emit a `WARN` log entry. Set to 0 to
+  // disable slow-query logging.
+  uint64_t slow_query_ms = 200;
 };
 
 }  // namespace rocksql

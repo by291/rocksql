@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -63,13 +64,15 @@ class PgServer {
  private:
   struct ClientWorker {
     int fd = -1;
+    std::string peer_addr;
     std::atomic<bool> done{false};
     std::thread thread;
   };
 
   void AcceptLoop();
   void HandleClient(ClientWorker* worker, uint32_t backend_pid);
-  void ServeClientLoop(int client_fd, uint32_t backend_pid);
+  void ServeClientLoop(int client_fd, uint32_t backend_pid,
+                       std::string_view peer_addr);
   void ReapFinishedWorkers();
   void CloseServerDescriptors() noexcept;
 

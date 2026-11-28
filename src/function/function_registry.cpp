@@ -9,7 +9,8 @@
 
 #include "function/function_registry.hpp"
 
-#include <cstdio>
+#include <spdlog/spdlog.h>
+
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -44,30 +45,29 @@ Status FunctionRegistry::TryRegisterScalar(ScalarFunction fn) {
                          "ScalarFunction::name must not be empty");
   }
   if (fn.explain_name.empty()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ScalarFunction::explain_name must not be empty for '" +
-                             std::string(fn.name) + "'");
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "ScalarFunction::explain_name must not be empty for '{}'", fn.name);
   }
   if (fn.min_args > fn.max_args) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ScalarFunction arity range invalid for '" +
-                             std::string(fn.name) + "'");
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "ScalarFunction arity range invalid for '{}'",
+                          fn.name);
   }
   if (fn.bind == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ScalarFunction::bind must not be null for '" +
-                             std::string(fn.name) + "'");
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "ScalarFunction::bind must not be null for '{}'",
+                          fn.name);
   }
   if (fn.eval == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ScalarFunction::eval must not be null for '" +
-                             std::string(fn.name) + "'");
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "ScalarFunction::eval must not be null for '{}'",
+                          fn.name);
   }
 
   if (scalar_by_name_.find(fn.name) != scalar_by_name_.end()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Duplicate scalar function name '" +
-                             std::string(fn.name) + "'");
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "Duplicate scalar function name '{}'", fn.name);
   }
 
   std::unordered_set<std::string_view> pending_names;
@@ -75,20 +75,19 @@ Status FunctionRegistry::TryRegisterScalar(ScalarFunction fn) {
 
   for (std::string_view alias : fn.aliases) {
     if (alias.empty()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "ScalarFunction alias must not be empty for '" +
-                               std::string(fn.name) + "'");
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "ScalarFunction alias must not be empty for '{}'",
+                            fn.name);
     }
     if (!pending_names.insert(alias).second) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Duplicate alias '" + std::string(alias) +
-                               "' within scalar function '" +
-                               std::string(fn.name) + "'");
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "Duplicate alias '{}' within scalar function '{}'", alias, fn.name);
     }
     if (scalar_by_name_.find(alias) != scalar_by_name_.end()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Scalar function alias '" + std::string(alias) +
-                               "' collides with existing function");
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "Scalar function alias '{}' collides with existing function", alias);
     }
   }
 
@@ -107,8 +106,10 @@ Status FunctionRegistry::TryRegisterScalar(ScalarFunction fn) {
 void FunctionRegistry::RegisterScalar(ScalarFunction fn) {
   Status st = TryRegisterScalar(std::move(fn));
   if (!st.ok()) {
-    std::fprintf(stderr, "Fatal FunctionRegistry error: %s\n",
-                 st.message().c_str());
+    spdlog::error("function_registry_fatal msg=\"{}\"", st.message());
+    if (auto logger = spdlog::default_logger()) {
+      logger->flush();
+    }
     std::abort();
   }
 }

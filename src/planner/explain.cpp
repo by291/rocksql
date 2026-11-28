@@ -4,12 +4,14 @@
 
 #include "planner/explain.hpp"
 
+#include <fmt/format.h>
+#include <fmt/ranges.h>
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <iomanip>
+#include <iterator>
 #include <span>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -160,29 +162,34 @@ std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE: {
       const auto& b = static_cast<const BoundBaseTableRef&>(*ref);
-      const std::string tbl = b.table ? b.table->table_name : "<unknown>";
-      return b.alias.empty() ? tbl : (tbl + " " + b.alias);
+      const std::string_view tbl =
+          b.table ? std::string_view(b.table->table_name)
+                  : std::string_view("<unknown>");
+      return b.alias.empty() ? std::string(tbl)
+                             : fmt::format("{} {}", tbl, b.alias);
     }
     case BoundTableRefKind::VIRTUAL_TABLE: {
       const auto& v = static_cast<const BoundVirtualTableRef&>(*ref);
-      const std::string tbl = "pg_catalog." + v.table_name;
-      return v.alias.empty() ? tbl : (tbl + " " + v.alias);
+      return v.alias.empty()
+                 ? fmt::format("pg_catalog.{}", v.table_name)
+                 : fmt::format("pg_catalog.{} {}", v.table_name, v.alias);
     }
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
-      return "(" + (s.subquery ? std::string("SELECT ...") : std::string("?")) +
-             ") " + s.alias;
+      return fmt::format("({}) {}", s.subquery ? "SELECT ..." : "?", s.alias);
     }
     case BoundTableRefKind::JOIN: {
       const auto& j = static_cast<const BoundJoinRef&>(*ref);
-      return FormatBoundTableRefSummary(j.left.get()) + " " +
-             JoinTypeLabel(j.join_type) + " JOIN " +
-             FormatBoundTableRefSummary(j.right.get());
+      return fmt::format("{} {} JOIN {}",
+                         FormatBoundTableRefSummary(j.left.get()),
+                         JoinTypeLabel(j.join_type),
+                         FormatBoundTableRefSummary(j.right.get()));
     }
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
-      return tf.func_name + "(...)" +
-             (tf.alias.empty() ? "" : (" " + tf.alias));
+      return tf.alias.empty()
+                 ? fmt::format("{}(...)", tf.func_name)
+                 : fmt::format("{}(...) {}", tf.func_name, tf.alias);
     }
   }
   return "<unknown>";
@@ -192,32 +199,40 @@ std::string FormatBoundSelectSummary(const BoundSelect* sel) {
   if (sel == nullptr) {
     return "<null>";
   }
-  std::string out = "SELECT ";
-  if (sel->is_distinct) {
-    out += "DISTINCT ";
+
+  fmt::memory_buffer buf;
+  auto out = std::back_inserter(buf);
+  fmt::format_to(out, "SELECT {}", sel->is_distinct ? "DISTINCT " : "");
+
+  std::vector<std::string> items;
+  items.reserve(sel->select_list.size());
+  for (const BoundSelectItem& item : sel->select_list) {
+    items.push_back(FormatBoundExpr(item.expr.get(), nullptr));
   }
-  for (size_t i = 0; i < sel->select_list.size(); ++i) {
-    if (i > 0) out += ", ";
-    out += FormatBoundExpr(sel->select_list[i].expr.get(), nullptr);
-  }
+  fmt::format_to(out, "{}", fmt::join(items, ", "));
+
   if (sel->from_ref != nullptr) {
-    out += " FROM " + FormatBoundTableRefSummary(sel->from_ref.get());
+    fmt::format_to(out, " FROM {}",
+                   FormatBoundTableRefSummary(sel->from_ref.get()));
   } else if (sel->table != nullptr) {
-    out += " FROM " + sel->table->table_name;
+    fmt::format_to(out, " FROM {}", sel->table->table_name);
   }
   if (sel->where_expr != nullptr) {
-    out += " WHERE " + FormatBoundExpr(sel->where_expr.get(), nullptr);
+    fmt::format_to(out, " WHERE {}",
+                   FormatBoundExpr(sel->where_expr.get(), nullptr));
   }
   if (!sel->group_by.empty()) {
-    out += " GROUP BY ...";
+    fmt::format_to(out, " GROUP BY ...");
   }
   if (sel->having_expr != nullptr) {
-    out += " HAVING " + FormatBoundExpr(sel->having_expr.get(), nullptr);
+    fmt::format_to(out, " HAVING {}",
+                   FormatBoundExpr(sel->having_expr.get(), nullptr));
   }
   if (sel->limit.has_value()) {
-    out += " LIMIT " + std::to_string(*sel->limit);
+    fmt::format_to(out, " LIMIT {}", *sel->limit);
   }
-  return out;
+
+  return fmt::to_string(buf);
 }
 
 std::string FormatBoundExpr(const BoundExpr* expr,
@@ -232,9 +247,8 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       return FormatValue(static_cast<const BoundConstantExpr&>(*expr).value);
 
     case BoundExprKind::PARAM:
-      return "$" +
-             std::to_string(
-                 static_cast<const BoundParamExpr&>(*expr).param_idx);
+      return fmt::format("${}",
+                         static_cast<const BoundParamExpr&>(*expr).param_idx);
 
     case BoundExprKind::COLUMN_REF: {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
@@ -244,101 +258,102 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       if (input_schema != nullptr && ref.col_idx < input_schema->size()) {
         return (*input_schema)[ref.col_idx].name;
       }
-      return "$" + std::to_string(ref.col_idx);
+      return fmt::format("${}", ref.col_idx);
     }
 
     case BoundExprKind::OUTER_COLUMN_REF: {
       const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
       if (!oref.col_name.empty()) {
-        return "outer#" + oref.col_name;
+        return fmt::format("outer#{}", oref.col_name);
       }
-      return "outer#$" + std::to_string(oref.outer_depth) + "." +
-             std::to_string(oref.outer_col_idx);
+      return fmt::format("outer#${}.{}", oref.outer_depth, oref.outer_col_idx);
     }
 
     case BoundExprKind::UNARY: {
       const auto& u = static_cast<const BoundUnaryExpr&>(*expr);
       const char* prefix = (u.op == UnaryOp::MINUS) ? "-" : "+";
-      return std::string(prefix) +
-             FormatBoundExpr(u.arg.get(), input_schema, /*parenthesize=*/true);
+      return fmt::format(
+          "{}{}", prefix,
+          FormatBoundExpr(u.arg.get(), input_schema, /*parenthesize=*/true));
     }
 
     case BoundExprKind::BINARY: {
       const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
-      std::string out =
-          FormatBoundExpr(b.left.get(), input_schema, /*parenthesize=*/true) +
-          " " + BinaryOpSymbol(b.op) + " " +
-          FormatBoundExpr(b.right.get(), input_schema, /*parenthesize=*/true);
-      if (parenthesize_compound) {
-        return "(" + out + ")";
-      }
-      return out;
+      std::string out = fmt::format(
+          "{} {} {}",
+          FormatBoundExpr(b.left.get(), input_schema, /*parenthesize=*/true),
+          BinaryOpSymbol(b.op),
+          FormatBoundExpr(b.right.get(), input_schema, /*parenthesize=*/true));
+      return parenthesize_compound ? fmt::format("({})", out) : out;
     }
 
     case BoundExprKind::BOOL: {
       const auto& b = static_cast<const BoundBoolExpr&>(*expr);
       if (b.op == BoolOp::NOT) {
-        std::string arg_str = b.args.empty()
-                                  ? "<null>"
-                                  : FormatBoundExpr(b.args[0].get(),
-                                                    input_schema, true);
-        std::string out = "NOT " + arg_str;
-        return parenthesize_compound ? "(" + out + ")" : out;
+        std::string arg_str =
+            b.args.empty()
+                ? "<null>"
+                : FormatBoundExpr(b.args[0].get(), input_schema, true);
+        std::string out = fmt::format("NOT {}", arg_str);
+        return parenthesize_compound ? fmt::format("({})", out) : out;
       }
 
       const char* sep = (b.op == BoolOp::AND) ? " AND " : " OR ";
-      std::string out;
-      for (size_t i = 0; i < b.args.size(); ++i) {
-        if (i > 0) {
-          out += sep;
-        }
-        out += FormatBoundExpr(b.args[i].get(), input_schema, true);
+      std::vector<std::string> parts;
+      parts.reserve(b.args.size());
+      for (const auto& arg : b.args) {
+        parts.push_back(FormatBoundExpr(arg.get(), input_schema, true));
       }
-      if (parenthesize_compound && b.args.size() > 1) {
-        return "(" + out + ")";
-      }
-      return out;
+      std::string out = fmt::format("{}", fmt::join(parts, sep));
+      return (parenthesize_compound && b.args.size() > 1)
+                 ? fmt::format("({})", out)
+                 : out;
     }
 
     case BoundExprKind::NULL_TEST: {
       const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
       const char* suffix =
           (nt.op == NullTestOp::IS_NULL) ? " IS NULL" : " IS NOT NULL";
-      return FormatBoundExpr(nt.arg.get(), input_schema, true) + suffix;
+      return fmt::format("{}{}", FormatBoundExpr(nt.arg.get(), input_schema,
+                                                 true),
+                         suffix);
     }
 
     case BoundExprKind::CAST: {
       const auto& c = static_cast<const BoundCastExpr&>(*expr);
-      return "CAST(" + FormatBoundExpr(c.arg.get(), input_schema, false) +
-             " AS " + c.return_type.Name() + ")";
+      return fmt::format("CAST({} AS {})",
+                         FormatBoundExpr(c.arg.get(), input_schema, false),
+                         c.return_type.Name());
     }
 
     case BoundExprKind::CASE: {
       const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
-      std::string out = "CASE";
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "CASE");
       for (const auto& w : cs.whens) {
-        out += " WHEN " + FormatBoundExpr(w.cond.get(), input_schema, false) +
-               " THEN " + FormatBoundExpr(w.result.get(), input_schema, false);
+        fmt::format_to(out, " WHEN {} THEN {}",
+                       FormatBoundExpr(w.cond.get(), input_schema, false),
+                       FormatBoundExpr(w.result.get(), input_schema, false));
       }
       if (cs.else_expr != nullptr) {
-        out += " ELSE " +
-               FormatBoundExpr(cs.else_expr.get(), input_schema, false);
+        fmt::format_to(
+            out, " ELSE {}",
+            FormatBoundExpr(cs.else_expr.get(), input_schema, false));
       }
-      out += " END";
-      return parenthesize_compound ? ("(" + out + ")") : out;
+      fmt::format_to(out, " END");
+      std::string text = fmt::to_string(buf);
+      return parenthesize_compound ? fmt::format("({})", text) : text;
     }
 
     case BoundExprKind::COALESCE: {
       const auto& co = static_cast<const BoundCoalesceExpr&>(*expr);
-      std::string out = "COALESCE(";
-      for (size_t i = 0; i < co.args.size(); ++i) {
-        if (i > 0) {
-          out += ", ";
-        }
-        out += FormatBoundExpr(co.args[i].get(), input_schema, false);
+      std::vector<std::string> args;
+      args.reserve(co.args.size());
+      for (const auto& arg : co.args) {
+        args.push_back(FormatBoundExpr(arg.get(), input_schema, false));
       }
-      out.push_back(')');
-      return out;
+      return fmt::format("COALESCE({})", fmt::join(args, ", "));
     }
 
     case BoundExprKind::SCALAR_FUNC: {
@@ -346,15 +361,12 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       const std::string_view label =
           (sf.func != nullptr) ? sf.func->explain_name
                                : std::string_view{"UNKNOWN"};
-      std::string out = std::string(label) + "(";
-      for (size_t i = 0; i < sf.args.size(); ++i) {
-        if (i > 0) {
-          out += ", ";
-        }
-        out += FormatBoundExpr(sf.args[i].get(), input_schema, false);
+      std::vector<std::string> args;
+      args.reserve(sf.args.size());
+      for (const auto& arg : sf.args) {
+        args.push_back(FormatBoundExpr(arg.get(), input_schema, false));
       }
-      out.push_back(')');
-      return out;
+      return fmt::format("{}({})", label, fmt::join(args, ", "));
     }
 
     case BoundExprKind::AGGREGATE: {
@@ -363,12 +375,13 @@ std::string FormatBoundExpr(const BoundExpr* expr,
         return "COUNT(*)";
       }
       if (agg.func == AggFuncKind::STRING_AGG && agg.delim != nullptr) {
-        return std::string(AggFuncName(agg.func)) + "(" +
-               FormatBoundExpr(agg.arg.get(), input_schema, false) + ", " +
-               FormatBoundExpr(agg.delim.get(), input_schema, false) + ")";
+        return fmt::format(
+            "{}({}, {})", AggFuncName(agg.func),
+            FormatBoundExpr(agg.arg.get(), input_schema, false),
+            FormatBoundExpr(agg.delim.get(), input_schema, false));
       }
-      return std::string(AggFuncName(agg.func)) + "(" +
-             FormatBoundExpr(agg.arg.get(), input_schema, false) + ")";
+      return fmt::format("{}({})", AggFuncName(agg.func),
+                         FormatBoundExpr(agg.arg.get(), input_schema, false));
     }
 
     case BoundExprKind::SUBQUERY: {
@@ -376,14 +389,16 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       const std::string sub_str = FormatBoundSelectSummary(sub.subquery.get());
       switch (sub.sub_kind) {
         case SubqueryKind::EXISTS:
-          return "EXISTS(" + sub_str + ")";
+          return fmt::format("EXISTS({})", sub_str);
         case SubqueryKind::IN_SUBQUERY:
-          return FormatBoundExpr(sub.test_expr.get(), input_schema, true) +
-                 " IN(" + sub_str + ")";
+          return fmt::format(
+              "{} IN({})",
+              FormatBoundExpr(sub.test_expr.get(), input_schema, true),
+              sub_str);
         case SubqueryKind::SCALAR:
-          return "SCALAR(" + sub_str + ")";
+          return fmt::format("SCALAR({})", sub_str);
         case SubqueryKind::ARRAY:
-          return "ARRAY(" + sub_str + ")";
+          return fmt::format("ARRAY({})", sub_str);
       }
       return "<unknown-subquery>";
     }
@@ -395,22 +410,19 @@ std::string FormatBoundExpr(const BoundExpr* expr,
 std::string FormatColumnList(const TableCatalogEntry* table,
                              const std::vector<uint32_t>& col_indices,
                              const std::vector<ColumnSchema>& schema) {
-  std::string out = "[";
+  std::vector<std::string> cols;
+  cols.reserve(col_indices.size());
   for (size_t i = 0; i < col_indices.size(); ++i) {
-    if (i > 0) {
-      out += ", ";
-    }
     const uint32_t col_idx = col_indices[i];
     if (table != nullptr && col_idx < table->columns.size()) {
-      out += table->columns[col_idx].name;
+      cols.push_back(table->columns[col_idx].name);
     } else if (i < schema.size()) {
-      out += schema[i].name;
+      cols.push_back(schema[i].name);
     } else {
-      out += "$" + std::to_string(col_idx);
+      cols.push_back(fmt::format("${}", col_idx));
     }
   }
-  out.push_back(']');
-  return out;
+  return fmt::format("[{}]", fmt::join(cols, ", "));
 }
 
 std::string FormatIndexConditions(const TableCatalogEntry* table,
@@ -431,38 +443,31 @@ std::string FormatIndexConditions(const TableCatalogEntry* table,
       if (table != nullptr && idx < table->columns.size()) {
         return table->columns[idx].name;
       }
-      return "$" + std::to_string(idx);
+      return fmt::format("${}", idx);
     }
-    return "key" + std::to_string(key_pos);
+    return fmt::format("key{}", key_pos);
   };
 
   std::vector<std::string> parts;
+  parts.reserve(spec.eq_prefix_values.size() + 2);
   for (size_t i = 0; i < spec.eq_prefix_values.size(); ++i) {
-    parts.push_back(col_name_for(i) + " = " +
-                    FormatValue(spec.eq_prefix_values[i]));
+    parts.push_back(fmt::format("{} = {}", col_name_for(i),
+                                FormatValue(spec.eq_prefix_values[i])));
   }
 
   const size_t range_pos = spec.eq_prefix_values.size();
   if (spec.range_low.has_value()) {
-    const char* op = spec.range_low->inclusive ? " >= " : " > ";
-    parts.push_back(col_name_for(range_pos) + op +
-                    FormatValue(spec.range_low->value));
+    const char* op = spec.range_low->inclusive ? ">=" : ">";
+    parts.push_back(fmt::format("{} {} {}", col_name_for(range_pos), op,
+                                FormatValue(spec.range_low->value)));
   }
   if (spec.range_high.has_value()) {
-    const char* op = spec.range_high->inclusive ? " <= " : " < ";
-    parts.push_back(col_name_for(range_pos) + op +
-                    FormatValue(spec.range_high->value));
+    const char* op = spec.range_high->inclusive ? "<=" : "<";
+    parts.push_back(fmt::format("{} {} {}", col_name_for(range_pos), op,
+                                FormatValue(spec.range_high->value)));
   }
 
-  std::string out = "[";
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i > 0) {
-      out += ", ";
-    }
-    out += parts[i];
-  }
-  out.push_back(']');
-  return out;
+  return fmt::format("[{}]", fmt::join(parts, ", "));
 }
 
 // Concatenates `[lhs || rhs]` column schemas for formatting `SEMI`/`ANTI`
@@ -490,12 +495,13 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
-      const std::string tbl =
-          scan.table ? scan.table->table_name : "<unknown>";
-      return "SeqScan on " + tbl + " (cols=" +
-             FormatColumnList(scan.table.get(), scan.projected_col_indices,
-                              scan.schema) +
-             ")";
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      return fmt::format(
+          "SeqScan on {} (cols={})", tbl,
+          FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                           scan.schema));
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
@@ -503,67 +509,65 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
       const std::span<const VirtualColumnDef> table_cols =
           (scan.virtual_table != nullptr) ? scan.virtual_table->columns
                                           : std::span<const VirtualColumnDef>{};
-      std::string cols = "[";
+      std::vector<std::string_view> cols;
+      cols.reserve(scan.projected_col_indices.size());
       for (size_t i = 0; i < scan.projected_col_indices.size(); ++i) {
-        if (i > 0) {
-          cols += ", ";
-        }
         const uint32_t col_idx = scan.projected_col_indices[i];
         if (col_idx < table_cols.size()) {
-          cols += std::string(table_cols[col_idx].name);
+          cols.push_back(table_cols[col_idx].name);
         } else if (i < scan.schema.size()) {
-          cols += scan.schema[i].name;
+          cols.push_back(scan.schema[i].name);
         } else {
-          cols += "?";
+          cols.push_back("?");
         }
       }
-      cols.push_back(']');
-      return "VirtualScan on pg_catalog." + scan.table_name +
-             " (cols=" + cols + ")";
+      return fmt::format("VirtualScan on pg_catalog.{} (cols=[{}])",
+                         scan.table_name, fmt::join(cols, ", "));
     }
 
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
-      const std::string tbl =
-          scan.table ? scan.table->table_name : "<unknown>";
-      const std::string idx_name =
-          scan.spec.index.has_value() ? scan.spec.index->index_name : "PRIMARY";
-      const std::string mode = scan.spec.is_point_lookup ? "point" : "range";
-      const std::string covering =
-          scan.spec.is_covering ? "true" : "false";
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view idx_name =
+          scan.spec.index.has_value()
+              ? std::string_view(scan.spec.index->index_name)
+              : std::string_view("PRIMARY");
+      const std::string_view mode =
+          scan.spec.is_point_lookup ? "point" : "range";
+      const std::string_view covering = scan.spec.is_covering ? "true" : "false";
 
-      return "IndexScan on " + tbl + " using " + idx_name + " (" + mode +
-             ", covering=" + covering + ", cond=" +
-             FormatIndexConditions(scan.table.get(), scan.spec) + ", cols=" +
-             FormatColumnList(scan.table.get(), scan.projected_col_indices,
-                              scan.schema) +
-             ")";
+      return fmt::format(
+          "IndexScan on {} using {} ({}, covering={}, cond={}, cols={})", tbl,
+          idx_name, mode, covering,
+          FormatIndexConditions(scan.table.get(), scan.spec),
+          FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                           scan.schema));
     }
 
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
-      return "Filter (cond=" +
-             FormatBoundExpr(filter.predicate.get(), child_schema) + ")";
+      return fmt::format("Filter (cond={})",
+                         FormatBoundExpr(filter.predicate.get(), child_schema));
     }
 
     case PhysicalPlanKind::PROJECTION: {
       const auto& proj = static_cast<const PhysicalProjectionNode&>(node);
-      std::string out = "Projection (";
+      std::vector<std::string> items;
+      items.reserve(proj.expressions.size());
       for (size_t i = 0; i < proj.expressions.size(); ++i) {
-        if (i > 0) {
-          out += ", ";
-        }
         std::string expr_str =
             FormatBoundExpr(proj.expressions[i].get(), child_schema);
         if (i < proj.schema.size() && !proj.schema[i].name.empty() &&
             proj.schema[i].name != expr_str) {
-          out += expr_str + " AS " + proj.schema[i].name;
+          items.push_back(
+              fmt::format("{} AS {}", expr_str, proj.schema[i].name));
         } else {
-          out += expr_str;
+          items.push_back(std::move(expr_str));
         }
       }
-      out.push_back(')');
-      return out;
+      return fmt::format("Projection ({})", fmt::join(items, ", "));
     }
 
     case PhysicalPlanKind::HASH_JOIN: {
@@ -576,104 +580,107 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
           (hj.children.size() > 1 && hj.children[1] != nullptr)
               ? &hj.children[1]->schema
               : nullptr;
-      std::string out =
-          std::string("HashJoin [") + JoinTypeLabel(hj.join_type) + "] (keys=[";
+
+      std::vector<std::string> keys;
       for (size_t i = 0;
            i < hj.build_keys.size() && i < hj.probe_keys.size(); ++i) {
-        if (i > 0) {
-          out += ", ";
-        }
-        out += FormatBoundExpr(hj.build_keys[i].get(), build_schema) + " = " +
-               FormatBoundExpr(hj.probe_keys[i].get(), probe_schema);
+        keys.push_back(
+            fmt::format("{} = {}",
+                        FormatBoundExpr(hj.build_keys[i].get(), build_schema),
+                        FormatBoundExpr(hj.probe_keys[i].get(), probe_schema)));
       }
-      out += "]";
+
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "HashJoin [{}] (keys=[{}]",
+                     JoinTypeLabel(hj.join_type), fmt::join(keys, ", "));
+
       if (hj.residual_condition != nullptr) {
         if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
           const std::vector<ColumnSchema> cond_schema =
               CombineSchemasForExplain(probe_schema, build_schema);
-          out += ", cond=" +
-                 FormatBoundExpr(hj.residual_condition.get(), &cond_schema);
+          fmt::format_to(
+              out, ", cond={}",
+              FormatBoundExpr(hj.residual_condition.get(), &cond_schema));
         } else {
-          out += ", cond=" +
-                 FormatBoundExpr(hj.residual_condition.get(), &hj.schema);
+          fmt::format_to(
+              out, ", cond={}",
+              FormatBoundExpr(hj.residual_condition.get(), &hj.schema));
         }
       }
-      out += hj.output_build_first ? ", build_first=true)"
-                                   : ", build_first=false)";
-      return out;
+
+      fmt::format_to(out, ", build_first={})",
+                     hj.output_build_first ? "true" : "false");
+      return fmt::to_string(buf);
     }
 
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
-      std::string out = std::string("NestedLoopJoin [") +
-                        JoinTypeLabel(nlj.join_type) + "]";
-      if (nlj.condition != nullptr) {
-        if (nlj.join_type == JoinType::SEMI ||
-            nlj.join_type == JoinType::ANTI) {
-          const std::vector<ColumnSchema>* left_schema =
-              (nlj.children.size() > 0 && nlj.children[0] != nullptr)
-                  ? &nlj.children[0]->schema
-                  : nullptr;
-          const std::vector<ColumnSchema>* right_schema =
-              (nlj.children.size() > 1 && nlj.children[1] != nullptr)
-                  ? &nlj.children[1]->schema
-                  : nullptr;
-          const std::vector<ColumnSchema> cond_schema =
-              CombineSchemasForExplain(left_schema, right_schema);
-          out += " (cond=" + FormatBoundExpr(nlj.condition.get(), &cond_schema) +
-                 ")";
-        } else {
-          out += " (cond=" + FormatBoundExpr(nlj.condition.get(), &nlj.schema) +
-                 ")";
-        }
+      if (nlj.condition == nullptr) {
+        return fmt::format("NestedLoopJoin [{}]", JoinTypeLabel(nlj.join_type));
       }
-      return out;
+
+      std::string cond_str;
+      if (nlj.join_type == JoinType::SEMI || nlj.join_type == JoinType::ANTI) {
+        const std::vector<ColumnSchema>* left_schema =
+            (nlj.children.size() > 0 && nlj.children[0] != nullptr)
+                ? &nlj.children[0]->schema
+                : nullptr;
+        const std::vector<ColumnSchema>* right_schema =
+            (nlj.children.size() > 1 && nlj.children[1] != nullptr)
+                ? &nlj.children[1]->schema
+                : nullptr;
+        const std::vector<ColumnSchema> cond_schema =
+            CombineSchemasForExplain(left_schema, right_schema);
+        cond_str = FormatBoundExpr(nlj.condition.get(), &cond_schema);
+      } else {
+        cond_str = FormatBoundExpr(nlj.condition.get(), &nlj.schema);
+      }
+      return fmt::format("NestedLoopJoin [{}] (cond={})",
+                         JoinTypeLabel(nlj.join_type), cond_str);
     }
 
     case PhysicalPlanKind::HASH_AGG: {
       const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
-      std::string out = "HashAgg (group_by=[";
-      for (size_t i = 0; i < agg.group_by.size(); ++i) {
-        if (i > 0) out += ", ";
-        out += FormatBoundExpr(agg.group_by[i].get(), child_schema);
+      std::vector<std::string> group_keys;
+      group_keys.reserve(agg.group_by.size());
+      for (const auto& g : agg.group_by) {
+        group_keys.push_back(FormatBoundExpr(g.get(), child_schema));
       }
-      out += "], aggs=[";
-      for (size_t i = 0; i < agg.aggregates.size(); ++i) {
-        if (i > 0) out += ", ";
-        out += FormatBoundExpr(agg.aggregates[i].get(), child_schema);
+
+      std::vector<std::string> aggs;
+      aggs.reserve(agg.aggregates.size());
+      for (const auto& a : agg.aggregates) {
+        aggs.push_back(FormatBoundExpr(a.get(), child_schema));
       }
-      out += "])";
-      return out;
+
+      return fmt::format("HashAgg (group_by=[{}], aggs=[{}])",
+                         fmt::join(group_keys, ", "), fmt::join(aggs, ", "));
     }
 
     case PhysicalPlanKind::SORT: {
       const auto& sort = static_cast<const PhysicalSortNode&>(node);
-      std::string out = "Sort (keys=[";
-      for (size_t i = 0; i < sort.order_by.size(); ++i) {
-        if (i > 0) out += ", ";
-        const auto& ob = sort.order_by[i];
-        out += FormatBoundExpr(ob.expr.get(), child_schema);
-        out += ob.is_desc ? " DESC" : " ASC";
-        out += ob.nulls_first ? " NULLS FIRST" : " NULLS LAST";
+      std::vector<std::string> keys;
+      keys.reserve(sort.order_by.size());
+      for (const auto& ob : sort.order_by) {
+        keys.push_back(fmt::format(
+            "{} {} {}", FormatBoundExpr(ob.expr.get(), child_schema),
+            ob.is_desc ? "DESC" : "ASC",
+            ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
       }
-      out += "])";
-      return out;
+      return fmt::format("Sort (keys=[{}])", fmt::join(keys, ", "));
     }
 
     case PhysicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const PhysicalLimitNode&>(node);
-      std::string out = "Limit (";
-      bool need_comma = false;
+      std::vector<std::string> parts;
       if (lim.limit.has_value()) {
-        out += "limit=" + std::to_string(*lim.limit);
-        need_comma = true;
+        parts.push_back(fmt::format("limit={}", *lim.limit));
       }
       if (lim.offset.has_value()) {
-        if (need_comma) out += ", ";
-        out += "offset=" + std::to_string(*lim.offset);
+        parts.push_back(fmt::format("offset={}", *lim.offset));
       }
-      out.push_back(')');
-      return out;
+      return fmt::format("Limit ({})", fmt::join(parts, ", "));
     }
 
     case PhysicalPlanKind::DISTINCT:
@@ -681,12 +688,12 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
 
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
-      return "Values (rows=" + std::to_string(vals.rows.size()) + ")";
+      return fmt::format("Values (rows={})", vals.rows.size());
     }
 
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
-      return "FunctionScan on " + tf.func_name;
+      return fmt::format("FunctionScan on {}", tf.func_name);
     }
 
     case PhysicalPlanKind::UNION:
@@ -694,37 +701,36 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
 
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);
-      const std::string tbl =
-          ins.table ? ins.table->table_name : "<unknown>";
-      return "Insert into " + tbl;
+      const std::string_view tbl =
+          ins.table ? std::string_view(ins.table->table_name)
+                    : std::string_view("<unknown>");
+      return fmt::format("Insert into {}", tbl);
     }
 
     case PhysicalPlanKind::UPDATE: {
       const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
-      const std::string tbl =
-          upd.table ? upd.table->table_name : "<unknown>";
-      std::string sets = "[";
-      for (size_t i = 0; i < upd.assignments.size(); ++i) {
-        if (i > 0) {
-          sets += ", ";
-        }
-        const auto& a = upd.assignments[i];
-        std::string col_name = "$" + std::to_string(a.col_idx);
-        if (upd.table != nullptr && a.col_idx < upd.table->columns.size()) {
-          col_name = upd.table->columns[a.col_idx].name;
-        }
-        sets += col_name + " = " +
-                FormatBoundExpr(a.value.get(), child_schema);
+      const std::string_view tbl =
+          upd.table ? std::string_view(upd.table->table_name)
+                    : std::string_view("<unknown>");
+      std::vector<std::string> sets;
+      sets.reserve(upd.assignments.size());
+      for (const auto& a : upd.assignments) {
+        std::string col_name =
+            (upd.table != nullptr && a.col_idx < upd.table->columns.size())
+                ? upd.table->columns[a.col_idx].name
+                : fmt::format("${}", a.col_idx);
+        sets.push_back(fmt::format(
+            "{} = {}", col_name, FormatBoundExpr(a.value.get(), child_schema)));
       }
-      sets.push_back(']');
-      return "Update " + tbl + " (set=" + sets + ")";
+      return fmt::format("Update {} (set=[{}])", tbl, fmt::join(sets, ", "));
     }
 
     case PhysicalPlanKind::DELETE: {
       const auto& del = static_cast<const PhysicalDeleteNode&>(node);
-      const std::string tbl =
-          del.table ? del.table->table_name : "<unknown>";
-      return "Delete from " + tbl;
+      const std::string_view tbl =
+          del.table ? std::string_view(del.table->table_name)
+                    : std::string_view("<unknown>");
+      return fmt::format("Delete from {}", tbl);
     }
   }
 
@@ -747,25 +753,25 @@ const OperatorTelemetry* FindTelemetry(
 
 void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
                      const std::vector<OperatorTelemetry>* actual_stats,
-                     std::ostringstream* out) {
+                     fmt::memory_buffer* buf) {
+  auto out = std::back_inserter(*buf);
   if (depth > 0) {
-    *out << '\n' << std::string(depth * 2, ' ') << "-> ";
+    fmt::format_to(out, "\n{}-> ", std::string(depth * 2, ' '));
   }
 
   const uint64_t est_rows = static_cast<uint64_t>(
       std::llround(node.estimated_rows < 0.0 ? 0.0 : node.estimated_rows));
-  *out << FormatNodeLine(node) << " (cost=" << std::fixed
-       << std::setprecision(2) << node.estimated_cost << " rows=" << est_rows
-       << ")";
+  fmt::format_to(out, "{} (cost={:.2f} rows={})", FormatNodeLine(node),
+                 node.estimated_cost, est_rows);
 
   if (const OperatorTelemetry* tel = FindTelemetry(&node, actual_stats)) {
-    *out << " (actual rows=" << tel->actual_rows << " time=" << std::fixed
-         << std::setprecision(2) << tel->elapsed_ms << "ms)";
+    fmt::format_to(out, " (actual rows={} time={:.2f}ms)", tel->actual_rows,
+                   tel->elapsed_ms);
   }
 
   for (const auto& child : node.children) {
     if (child != nullptr) {
-      AppendPlanLines(*child, depth + 1, actual_stats, out);
+      AppendPlanLines(*child, depth + 1, actual_stats, buf);
     }
   }
 }
@@ -776,15 +782,15 @@ std::string FormatExplainTree(
     const PhysicalPlanNode& plan,
     const std::vector<OperatorTelemetry>* actual_stats,
     double total_elapsed_ms) {
-  std::ostringstream out;
-  AppendPlanLines(plan, 0, actual_stats, &out);
+  fmt::memory_buffer buf;
+  AppendPlanLines(plan, 0, actual_stats, &buf);
 
   if (actual_stats != nullptr && total_elapsed_ms >= 0.0) {
-    out << "\nExecution Time: " << std::fixed << std::setprecision(2)
-        << total_elapsed_ms << " ms";
+    fmt::format_to(std::back_inserter(buf), "\nExecution Time: {:.2f} ms",
+                   total_elapsed_ms);
   }
 
-  return out.str();
+  return fmt::to_string(buf);
 }
 
 std::string Planner::FormatExplain(

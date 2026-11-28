@@ -6,16 +6,20 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <fmt/format.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <spdlog/spdlog.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <csignal>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -27,10 +31,30 @@ namespace {
 
 // Formats a thread-safe errno diagnostic for POSIX socket/pipe failures.
 Status PosixError(std::string_view context, int errnum) {
-  return Status::Error(
-      SqlState::INTERNAL_ERROR,
-      std::string(context) + ": " +
-          std::error_code(errnum, std::generic_category()).message());
+  return Status::Errorf(
+      SqlState::INTERNAL_ERROR, "{}: {}", context,
+      std::error_code(errnum, std::generic_category()).message());
+}
+
+// Formats an accepted TCP peer address (`ip:port` or `[ipv6]:port`) for logs.
+std::string FormatPeerAddress(const sockaddr_storage& addr) {
+  char ip_buf[INET6_ADDRSTRLEN]{};
+
+  if (addr.ss_family == AF_INET) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr);
+    if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf)) !=
+        nullptr) {
+      return fmt::format("{}:{}", ip_buf, ntohs(sin->sin_port));
+    }
+  } else if (addr.ss_family == AF_INET6) {
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+    if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf)) !=
+        nullptr) {
+      return fmt::format("[{}]:{}", ip_buf, ntohs(sin6->sin6_port));
+    }
+  }
+
+  return "unknown";
 }
 
 // Marks `fd` close-on-exec so child processes (e.g. `popen("psql")`) never
@@ -75,10 +99,9 @@ Result<int> BindListenSocket(const std::string& host, uint16_t port,
   struct addrinfo* result = nullptr;
   const int gai_rc = ::getaddrinfo(node, service.c_str(), &hints, &result);
   if (gai_rc != 0) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("getaddrinfo(") + node + ":" + service +
-            ") failed: " + ::gai_strerror(gai_rc));
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "getaddrinfo({}:{}) failed: {}", node, service,
+                          ::gai_strerror(gai_rc));
   }
 
   // Try IPv4 candidates first so `"localhost"` binds `127.0.0.1` cleanly for
@@ -121,7 +144,7 @@ Result<int> BindListenSocket(const std::string& host, uint16_t port,
   ::freeaddrinfo(result);
 
   if (listen_fd < 0) {
-    return PosixError("failed to bind/listen on " + host + ":" + service,
+    return PosixError(fmt::format("failed to bind/listen on {}:{}", host, service),
                       saved_errno != 0 ? saved_errno : EADDRINUSE);
   }
 
@@ -215,6 +238,7 @@ Status PgServer::Start() {
   running_.store(true, std::memory_order_release);
 
   accept_thread_ = std::thread(&PgServer::AcceptLoop, this);
+  spdlog::info("pg_server_listening host={} port={}", host_, bound_port_);
   return Status::Ok();
 }
 
@@ -242,11 +266,13 @@ void PgServer::Stop() {
   // while the owning worker threads retain exclusive responsibility for closing
   // their own file descriptors.
   std::vector<std::unique_ptr<ClientWorker>> to_join;
+  size_t interrupted_clients = 0;
   {
     std::lock_guard<std::mutex> lock(clients_mu_);
     for (const auto& worker : workers_) {
       if (worker->fd >= 0) {
         (void)::shutdown(worker->fd, SHUT_RDWR);
+        ++interrupted_clients;
       }
     }
     to_join = std::move(workers_);
@@ -259,6 +285,7 @@ void PgServer::Stop() {
   }
 
   CloseServerDescriptors();
+  spdlog::info("pg_server_stopped interrupted_clients={}", interrupted_clients);
 }
 
 void PgServer::AcceptLoop() {
@@ -279,6 +306,9 @@ void PgServer::AcceptLoop() {
       if (errno == EINTR) {
         continue;
       }
+      const int err = errno;
+      spdlog::warn("accept_poll_error errno={} msg=\"{}\"", err,
+                   std::error_code(err, std::generic_category()).message());
       break;
     }
 
@@ -307,6 +337,9 @@ void PgServer::AcceptLoop() {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
           break;
         }
+        const int err = errno;
+        spdlog::warn("accept_error errno={} msg=\"{}\"", err,
+                     std::error_code(err, std::generic_category()).message());
         break;
       }
 
@@ -324,6 +357,7 @@ void PgServer::AcceptLoop() {
 
       auto worker = std::make_unique<ClientWorker>();
       worker->fd = client_fd;
+      worker->peer_addr = FormatPeerAddress(client_addr);
       ClientWorker* raw_worker = worker.get();
       const uint32_t backend_pid =
           next_backend_pid_.fetch_add(1, std::memory_order_relaxed);
@@ -345,7 +379,7 @@ void PgServer::AcceptLoop() {
 void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
   const int client_fd = worker->fd;
 
-  ServeClientLoop(client_fd, backend_pid);
+  ServeClientLoop(client_fd, backend_pid, worker->peer_addr);
 
   int fd_to_close = -1;
   {
@@ -363,11 +397,12 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
   static std::once_flag sigpipe_once;
   std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
   (void)PgWire::DisableSigpipe(fd);
-  ServeClientLoop(fd, backend_pid);
+  ServeClientLoop(fd, backend_pid, "socketpair");
 }
 
-void PgServer::ServeClientLoop(int client_fd, uint32_t backend_pid) {
-  PgConnection::Serve(client_fd, backend_pid, db_, stop_requested_);
+void PgServer::ServeClientLoop(int client_fd, uint32_t backend_pid,
+                               std::string_view peer_addr) {
+  PgConnection::Serve(client_fd, backend_pid, peer_addr, db_, stop_requested_);
 }
 
 void PgServer::ReapFinishedWorkers() {

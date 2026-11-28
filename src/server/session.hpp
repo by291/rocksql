@@ -119,7 +119,7 @@ class Session {
     FAILED_TXN,
   };
 
-  explicit Session(Database* db);
+  explicit Session(Database* db, uint32_t conn_id = 0);
 
   // Aborts any active explicit transaction before releasing `txn_schema_lock_`.
   ~Session();
@@ -165,6 +165,7 @@ class Session {
   void OnProtocolError() noexcept;
 
   [[nodiscard]] TxnState txn_state() const noexcept { return txn_state_; }
+  [[nodiscard]] uint32_t conn_id() const noexcept { return conn_id_; }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
@@ -226,9 +227,19 @@ class Session {
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr);
 
-  void AbortAndResetExplicitTxn();
+  void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
+
+  [[nodiscard]] bool ShouldLogQueryComplete(double elapsed_ms) const noexcept;
+  void LogQueryComplete(std::string_view protocol, std::string_view sql,
+                        uint64_t txn_id, std::string_view tag, uint64_t rows,
+                        double elapsed_ms) const;
+  void LogQueryError(std::string_view protocol, std::string_view sql,
+                     uint64_t txn_id, const Status& err,
+                     double elapsed_ms) const;
 
   Database* db_ = nullptr;
+  uint32_t conn_id_ = 0;
+  uint64_t last_txn_id_ = 0;
 
   // Destruction order invariant (C++ destroys members in reverse order):
   // `active_txn_` MUST follow `txn_schema_lock_` so the transaction handle is
