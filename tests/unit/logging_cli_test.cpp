@@ -432,7 +432,9 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   auto portal_res = s1->ExecutePortal("p1", 0);
   ASSERT_TRUE(portal_res.ok()) << portal_res.status().message();
 
-  // Exercise slow-query warning with a small cross-join that reliably exceeds 1 ms.
+  // Exercise slow-query warning with a small 3-way cross-join (~576k rows)
+  // that reliably exceeds 1 ms even under optimized (-O2/RelWithDebInfo) builds
+  // while still completing well under 100 ms in Debug builds.
   ASSERT_TRUE(s1->Execute("CREATE TABLE nums (n INT PRIMARY KEY)").ok());
   {
     std::string insert_sql = "INSERT INTO nums VALUES ";
@@ -443,7 +445,9 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
     ASSERT_TRUE(s1->Execute(insert_sql).ok());
   }
   ASSERT_TRUE(
-      s1->Execute("SELECT COUNT(*) FROM nums a CROSS JOIN nums b").ok());
+      s1->Execute("SELECT COUNT(*) FROM nums a CROSS JOIN nums b "
+                  "CROSS JOIN (SELECT n FROM nums WHERE n <= 40) c")
+          .ok());
 
   const std::string logs = log_stream.str();
   EXPECT_NE(logs.find("[info] database_opened"), std::string::npos);

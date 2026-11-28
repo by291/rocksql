@@ -290,7 +290,9 @@ Status TxnManager::SetTransactionCharacteristics(
   if (txn->query_executed_) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
-        "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+        iso.has_value()
+            ? "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+            : "SET TRANSACTION modes must be called before any query");
   }
   if (txn->savepoint_depth() > 0) {
     return Status::Error(

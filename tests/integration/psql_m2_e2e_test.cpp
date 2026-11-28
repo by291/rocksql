@@ -483,5 +483,23 @@ TEST(PsqlM2E2ETest, PsqlSavepointsReadOnlyAndChainE2E) {
              "3\n"}))
       << out5;
 
+  // 6. Write-bearing COMMIT AND CHAIN: commits the first INSERT, immediately
+  //    starts a chained READ WRITE transaction observing that committed row,
+  //    and persists the second INSERT on final COMMIT.
+  auto [rc6, out6] = RunPsql(
+      port,
+      "BEGIN READ WRITE;\n"
+      "INSERT INTO sp_items VALUES (4, 'chain_w1');\n"
+      "COMMIT AND CHAIN;\n"
+      "SELECT id, label FROM sp_items WHERE id = 4;\n"
+      "INSERT INTO sp_items VALUES (5, 'chain_w2');\n"
+      "COMMIT;\n"
+      "SELECT id, label FROM sp_items ORDER BY id;");
+  EXPECT_EQ(rc6, 0) << out6;
+  EXPECT_TRUE(has_sequence(
+      out6, {"BEGIN", "INSERT 0 1", "COMMIT", "4|chain_w1\n", "INSERT 0 1",
+             "COMMIT", "1|one\n2|two\n3|three\n4|chain_w1\n5|chain_w2\n"}))
+      << out6;
+
   srv.Stop();
 }

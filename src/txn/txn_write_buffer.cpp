@@ -295,9 +295,10 @@ const WriteEntry* TxnWriteBuffer::FindCommitted(
 
 TxnWriteBuffer::Iterator TxnWriteBuffer::NewCommittedIterator(
     std::string_view start_key, std::string_view end_key) const {
-  // An empty or inverted half-open interval `[start_key, end_key)` contains
-  // zero keys, so return an immediately exhausted iterator.
-  if (!end_key.empty() && start_key >= end_key) {
+  // Fast-path when the buffer has no committed writes (the common read-only
+  // scan case) or the half-open interval `[start_key, end_key)` is empty/
+  // inverted — avoids allocating `std::string(end_key)` on the read hot path.
+  if (committed_.empty() || (!end_key.empty() && start_key >= end_key)) {
     return Iterator(committed_.end(), committed_.end(), {});
   }
 
