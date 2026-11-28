@@ -29,6 +29,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/config.hpp"
@@ -270,59 +271,61 @@ TEST(M4ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
 
   auto m_parse = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_parse.ok()) << m_parse.status().message();
-  EXPECT_EQ(m_parse.value().type, 'P');
-  EXPECT_EQ(m_parse.value().stmt_name, "s1");
-  EXPECT_EQ(m_parse.value().query, "SELECT $1, $2");
-  EXPECT_EQ(m_parse.value().param_oids, (std::vector<uint32_t>{23u, 25u}));
+  ASSERT_TRUE(std::holds_alternative<ParseMsg>(m_parse.value()));
+  const auto& parse = std::get<ParseMsg>(m_parse.value());
+  EXPECT_EQ(parse.stmt_name, "s1");
+  EXPECT_EQ(parse.query, "SELECT $1, $2");
+  EXPECT_EQ(parse.param_oids, (std::vector<uint32_t>{23u, 25u}));
 
   auto m_bind = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_bind.ok()) << m_bind.status().message();
-  EXPECT_EQ(m_bind.value().type, 'B');
-  EXPECT_EQ(m_bind.value().portal_name, "p1");
-  EXPECT_EQ(m_bind.value().stmt_name, "s1");
-  EXPECT_EQ(m_bind.value().param_formats, (std::vector<int16_t>{0, 0}));
-  ASSERT_EQ(m_bind.value().param_values.size(), 2u);
-  EXPECT_EQ(m_bind.value().param_values[0], std::optional<std::string>("42"));
-  EXPECT_EQ(m_bind.value().param_values[1], std::nullopt);
-  EXPECT_EQ(m_bind.value().result_formats, (std::vector<int16_t>{0}));
+  ASSERT_TRUE(std::holds_alternative<BindMsg>(m_bind.value()));
+  const auto& bind = std::get<BindMsg>(m_bind.value());
+  EXPECT_EQ(bind.portal_name, "p1");
+  EXPECT_EQ(bind.stmt_name, "s1");
+  EXPECT_EQ(bind.param_formats, (std::vector<int16_t>{0, 0}));
+  ASSERT_EQ(bind.param_values.size(), 2u);
+  EXPECT_EQ(bind.param_values[0], std::optional<std::string>("42"));
+  EXPECT_EQ(bind.param_values[1], std::nullopt);
+  EXPECT_EQ(bind.result_formats, (std::vector<int16_t>{0}));
 
   auto m_desc_s = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_desc_s.ok());
-  EXPECT_EQ(m_desc_s.value().type, 'D');
-  EXPECT_EQ(m_desc_s.value().describe_target, 'S');
-  EXPECT_EQ(m_desc_s.value().target_name, "s1");
+  ASSERT_TRUE(std::holds_alternative<DescribeMsg>(m_desc_s.value()));
+  EXPECT_EQ(std::get<DescribeMsg>(m_desc_s.value()).target, 'S');
+  EXPECT_EQ(std::get<DescribeMsg>(m_desc_s.value()).name, "s1");
 
   auto m_desc_p = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_desc_p.ok());
-  EXPECT_EQ(m_desc_p.value().type, 'D');
-  EXPECT_EQ(m_desc_p.value().describe_target, 'P');
-  EXPECT_EQ(m_desc_p.value().target_name, "p1");
+  ASSERT_TRUE(std::holds_alternative<DescribeMsg>(m_desc_p.value()));
+  EXPECT_EQ(std::get<DescribeMsg>(m_desc_p.value()).target, 'P');
+  EXPECT_EQ(std::get<DescribeMsg>(m_desc_p.value()).name, "p1");
 
   auto m_exec = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_exec.ok());
-  EXPECT_EQ(m_exec.value().type, 'E');
-  EXPECT_EQ(m_exec.value().portal_name, "p1");
-  EXPECT_EQ(m_exec.value().max_rows, 2u);
+  ASSERT_TRUE(std::holds_alternative<ExecuteMsg>(m_exec.value()));
+  EXPECT_EQ(std::get<ExecuteMsg>(m_exec.value()).portal_name, "p1");
+  EXPECT_EQ(std::get<ExecuteMsg>(m_exec.value()).max_rows, 2u);
 
   auto m_close_p = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_close_p.ok());
-  EXPECT_EQ(m_close_p.value().type, 'C');
-  EXPECT_EQ(m_close_p.value().close_target, 'P');
-  EXPECT_EQ(m_close_p.value().target_name, "p1");
+  ASSERT_TRUE(std::holds_alternative<CloseMsg>(m_close_p.value()));
+  EXPECT_EQ(std::get<CloseMsg>(m_close_p.value()).target, 'P');
+  EXPECT_EQ(std::get<CloseMsg>(m_close_p.value()).name, "p1");
 
   auto m_close_s = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_close_s.ok());
-  EXPECT_EQ(m_close_s.value().type, 'C');
-  EXPECT_EQ(m_close_s.value().close_target, 'S');
-  EXPECT_EQ(m_close_s.value().target_name, "s1");
+  ASSERT_TRUE(std::holds_alternative<CloseMsg>(m_close_s.value()));
+  EXPECT_EQ(std::get<CloseMsg>(m_close_s.value()).target, 'S');
+  EXPECT_EQ(std::get<CloseMsg>(m_close_s.value()).name, "s1");
 
   auto m_flush = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_flush.ok());
-  EXPECT_EQ(m_flush.value().type, 'H');
+  EXPECT_TRUE(std::holds_alternative<FlushMsg>(m_flush.value()));
 
   auto m_sync = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m_sync.ok());
-  EXPECT_EQ(m_sync.value().type, 'S');
+  EXPECT_TRUE(std::holds_alternative<SyncMsg>(m_sync.value()));
 
   // 2. Malformed packets must return 08P01 AND keep framing aligned.
   {
@@ -355,7 +358,7 @@ TEST(M4ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
 
     auto ok_sync = PgWire::ReadMessage(sp.fds[1]);
     ASSERT_TRUE(ok_sync.ok()) << ok_sync.status().message();
-    EXPECT_EQ(ok_sync.value().type, 'S');
+    EXPECT_TRUE(std::holds_alternative<SyncMsg>(ok_sync.value()));
   }
 
   // 3. Backend Extended Query encoders: '1', '2', '3', 't', 'T', 'n', 'D', 'C', 's'.

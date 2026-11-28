@@ -1,302 +1,47 @@
 // =============================================================================
-// server/pg_wire.cpp — PostgreSQL v3 Wire Protocol Framing & Packet Codec
+// server/pg_wire.cpp — PostgreSQL v3 Message Decoders & Backend Frame Encoders
 // =============================================================================
 //
-// All integer fields in PostgreSQL v3 messages are big-endian (network byte
-// order). Lengths ALWAYS include the 4 bytes of the length field itself, but
-// exclude any 1-byte message type tag.
+// Implements PostgreSQL v3.0 startup negotiation, typed frontend message
+// decoding (`ReadMessage` -> `FrontendMessage` variant), and backend response
+// frame serialization on top of `server/wire_codec.hpp`.
+//
+// All integer fields are big-endian (network byte order). Lengths ALWAYS
+// include the 4 bytes of the length field itself, but exclude any 1-byte tag.
 // =============================================================================
 
 #include "server/pg_wire.hpp"
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <array>
 #include <cerrno>
-#include <cstring>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <optional>
+#include <string>
 #include <string_view>
-#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "server/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
 
-// -----------------------------------------------------------------------------
-// Low-Level Exact Socket I/O Helpers
-// -----------------------------------------------------------------------------
-
-// Formats a thread-safe errno diagnostic cleanly for IO errors.
-Status IoError(std::string_view context, int errnum) {
-  return Status::Error(
-      SqlState::INTERNAL_ERROR,
-      std::string(context) + ": " +
-          std::error_code(errnum, std::generic_category()).message());
-}
-
-// Reads exactly `len` bytes from `fd`, looping across partial reads and `EINTR`.
-// Returns an error on unexpected EOF (`read() == 0`) or socket failure.
-Status ReadExact(int fd, void* dst, size_t len) {
-  auto* out = static_cast<uint8_t*>(dst);
-  size_t offset = 0;
-
-  while (offset < len) {
-    const ssize_t n = ::read(fd, out + offset, len - offset);
-    if (n > 0) {
-      offset += static_cast<size_t>(n);
-      continue;
-    }
-    if (n == 0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "unexpected EOF while reading from client socket");
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return IoError("socket read failed", errno);
-  }
-
-  return Status::Ok();
-}
-
-// Reads the first byte (`msg_type`) of a post-startup frontend message while
-// distinguishing clean EOF at the message boundary from mid-stream errors.
-// Sets `*out_eof = true` iff `read()` returns 0 before any byte is received.
-Status ReadTypeByteOrEof(int fd, char* out_type, bool* out_eof) {
-  *out_eof = false;
-
-  while (true) {
-    uint8_t byte = 0;
-    const ssize_t n = ::read(fd, &byte, 1);
-    if (n == 1) {
-      *out_type = static_cast<char>(byte);
-      return Status::Ok();
-    }
-    if (n == 0) {
-      *out_eof = true;
-      return Status::Ok();
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return IoError("socket read failed", errno);
-  }
-}
-
-// Writes all `len` bytes to `fd`, handling partial writes, `EINTR`, and
-// SIGPIPE suppression (`MSG_NOSIGNAL` on Linux; `SO_NOSIGPIPE` / `SIG_IGN` on
-// macOS). Falls back to `::write` if `send` rejects a non-socket fd (`ENOTSOCK`)
-// such as a pipe in tests.
-Status WriteAll(int fd, const void* src, size_t len) {
-  const auto* in = static_cast<const uint8_t*>(src);
-  size_t offset = 0;
-
-  while (offset < len) {
-#ifdef MSG_NOSIGNAL
-    ssize_t n = ::send(fd, in + offset, len - offset, MSG_NOSIGNAL);
-    if (n < 0 && errno == ENOTSOCK) {
-      n = ::write(fd, in + offset, len - offset);
-    }
-#else
-    const ssize_t n = ::write(fd, in + offset, len - offset);
-#endif
-
-    if (n > 0) {
-      offset += static_cast<size_t>(n);
-      continue;
-    }
-    if (n == 0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "socket write returned 0 bytes");
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return IoError("socket write failed", errno);
-  }
-
-  return Status::Ok();
-}
-
-// Drains `len` bytes from `fd` into a fixed stack buffer so unsupported or
-// rejected frames do not allocate large heap buffers or break stream framing.
-Status DrainBytes(int fd, size_t len) {
-  std::array<uint8_t, 4096> scratch{};
-  size_t remaining = len;
-
-  while (remaining > 0) {
-    const size_t chunk =
-        remaining < scratch.size() ? remaining : scratch.size();
-    if (Status st = ReadExact(fd, scratch.data(), chunk); !st.ok()) {
-      return st;
-    }
-    remaining -= chunk;
-  }
-
-  return Status::Ok();
-}
+using wire_detail::DrainBytes;
+using wire_detail::IoError;
+using wire_detail::PacketBuffer;
+using wire_detail::PayloadReader;
+using wire_detail::ReadExact;
+using wire_detail::ReadTypeByteOrEof;
+using wire_detail::WriteAll;
 
 // -----------------------------------------------------------------------------
-// Big-Endian Wire Packet Serialization & Deserialization Helpers
+// Shared Backend Frame Builders
 // -----------------------------------------------------------------------------
-
-class PacketBuffer {
- public:
-  void Reserve(size_t bytes) { buf_.reserve(bytes); }
-
-  size_t size() const noexcept { return buf_.size(); }
-  bool empty() const noexcept { return buf_.empty(); }
-
-  void AppendByte(char c) { buf_.push_back(c); }
-
-  void AppendBytes(std::string_view sv) { buf_.append(sv.data(), sv.size()); }
-
-  void AppendCString(std::string_view sv) {
-    buf_.append(sv.data(), sv.size());
-    buf_.push_back('\0');
-  }
-
-  void AppendUInt16(uint16_t v) {
-    const uint16_t be = htons(v);
-    const auto* p = reinterpret_cast<const char*>(&be);
-    buf_.append(p, sizeof(be));
-  }
-
-  void AppendInt16(int16_t v) { AppendUInt16(static_cast<uint16_t>(v)); }
-
-  void AppendUInt32(uint32_t v) {
-    const uint32_t be = htonl(v);
-    const auto* p = reinterpret_cast<const char*>(&be);
-    buf_.append(p, sizeof(be));
-  }
-
-  void AppendInt32(int32_t v) { AppendUInt32(static_cast<uint32_t>(v)); }
-
-  // Begins a typed backend frame (`[char type][uint32 len=0 placeholder]`).
-  // Must be closed with `FinishFrame(offset)` once the frame body is written.
-  size_t BeginFrame(char type) {
-    const size_t header_offset = buf_.size();
-    AppendByte(type);
-    AppendUInt32(0);
-    return header_offset;
-  }
-
-  // Patches the 4-byte length field at `header_offset + 1` with the total byte
-  // count of `[len][body]` (excluding the 1-byte message tag).
-  void FinishFrame(size_t header_offset) {
-    const uint32_t frame_len =
-        static_cast<uint32_t>(buf_.size() - header_offset - 1);
-    const uint32_t be = htonl(frame_len);
-    std::memcpy(buf_.data() + header_offset + 1, &be, sizeof(be));
-  }
-
-  Status Flush(int fd) {
-    if (buf_.empty()) {
-      return Status::Ok();
-    }
-    Status st = WriteAll(fd, buf_.data(), buf_.size());
-    buf_.clear();
-    return st;
-  }
-
- private:
-  std::string buf_;
-};
-
-// Bounds-checked cursor over an already-framed message payload buffer.
-// Every boundary violation maps directly to `SqlState::PROTOCOL_VIOLATION`
-// (`08P01`) while keeping the underlying socket aligned at the next frame.
-class PayloadReader {
- public:
-  PayloadReader(std::string_view payload, std::string_view msg_name) noexcept
-      : payload_(payload), msg_name_(msg_name) {}
-
-  size_t Remaining() const noexcept { return payload_.size() - pos_; }
-
-  Status ReadByte(char* out) {
-    if (Remaining() < 1) {
-      return Truncated("byte");
-    }
-    *out = payload_[pos_++];
-    return Status::Ok();
-  }
-
-  Status ReadInt16(int16_t* out) {
-    if (Remaining() < sizeof(uint16_t)) {
-      return Truncated("int16");
-    }
-    uint16_t be = 0;
-    std::memcpy(&be, payload_.data() + pos_, sizeof(be));
-    pos_ += sizeof(be);
-    *out = static_cast<int16_t>(ntohs(be));
-    return Status::Ok();
-  }
-
-  Status ReadUInt32(uint32_t* out) {
-    if (Remaining() < sizeof(uint32_t)) {
-      return Truncated("uint32");
-    }
-    uint32_t be = 0;
-    std::memcpy(&be, payload_.data() + pos_, sizeof(be));
-    pos_ += sizeof(be);
-    *out = ntohl(be);
-    return Status::Ok();
-  }
-
-  Status ReadInt32(int32_t* out) {
-    uint32_t u = 0;
-    if (Status st = ReadUInt32(&u); !st.ok()) {
-      return st;
-    }
-    *out = static_cast<int32_t>(u);
-    return Status::Ok();
-  }
-
-  Status ReadCString(std::string* out) {
-    const size_t nul = payload_.find('\0', pos_);
-    if (nul == std::string_view::npos) {
-      return Status::Error(
-          SqlState::PROTOCOL_VIOLATION,
-          "malformed PostgreSQL " + std::string(msg_name_) +
-              " message: unterminated string");
-    }
-    out->assign(payload_.data() + pos_, nul - pos_);
-    pos_ = nul + 1;
-    return Status::Ok();
-  }
-
-  Status ReadBytes(size_t len, std::string* out) {
-    if (Remaining() < len) {
-      return Truncated("payload bytes");
-    }
-    out->assign(payload_.data() + pos_, len);
-    pos_ += len;
-    return Status::Ok();
-  }
-
-  Status EnsureFullyConsumed() const {
-    if (pos_ != payload_.size()) {
-      return Status::Error(
-          SqlState::PROTOCOL_VIOLATION,
-          "malformed PostgreSQL " + std::string(msg_name_) +
-              " message: unexpected trailing bytes");
-    }
-    return Status::Ok();
-  }
-
- private:
-  Status Truncated(std::string_view field) const {
-    return Status::Error(
-        SqlState::PROTOCOL_VIOLATION,
-        "truncated PostgreSQL " + std::string(msg_name_) +
-            " message while reading " + std::string(field));
-  }
-
-  std::string_view payload_;
-  std::string_view msg_name_;
-  size_t pos_ = 0;
-};
 
 // Maps RockSQL LogicalType to PostgreSQL `pg_type.typlen` for RowDescription.
 constexpr int16_t PgTypeSize(LogicalType type) noexcept {
@@ -331,12 +76,12 @@ void AppendRowDescription(PacketBuffer* buf,
 
   for (const ColumnSchema& col : columns) {
     buf->AppendCString(col.name);
-    buf->AppendInt32(0);                    // table OID (0 = computed/none)
-    buf->AppendInt16(0);                    // column attribute number
-    buf->AppendUInt32(col.type.PgOid());    // pg_type OID
-    buf->AppendInt16(PgTypeSize(col.type)); // typlen (1 / 4 / 8 / -1)
-    buf->AppendInt32(-1);                   // atttypmod (-1 = none)
-    buf->AppendInt16(0);                    // format code (0 = text)
+    buf->AppendInt32(0);                     // table OID (0 = computed/none)
+    buf->AppendInt16(0);                     // column attribute number
+    buf->AppendUInt32(col.type.PgOid());     // pg_type OID
+    buf->AppendInt16(PgTypeSize(col.type));  // typlen (1 / 4 / 8 / -1)
+    buf->AppendInt32(-1);                    // atttypmod (-1 = none)
+    buf->AppendInt16(0);                     // format code (0 = text)
   }
   buf->FinishFrame(rd_frame);
 }
@@ -379,6 +124,10 @@ Status SendEmptyFrame(int fd, char type) {
   return buf.Flush(fd);
 }
 
+// -----------------------------------------------------------------------------
+// Startup & Frontend Message Payload Decoders
+// -----------------------------------------------------------------------------
+
 // Parses NUL-terminated `"key\0value\0"` parameter pairs terminated by an empty
 // key (`'\0'`) from a StartupMessage payload.
 Status ParseStartupParameters(std::string_view payload, StartupPacket* out) {
@@ -391,7 +140,8 @@ Status ParseStartupParameters(std::string_view payload, StartupPacket* out) {
       if (pos + 1 != payload.size()) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "malformed startup packet: trailing bytes after parameter terminator");
+            "malformed startup packet: trailing bytes after parameter "
+            "terminator");
       }
       return Status::Ok();
     }
@@ -429,8 +179,7 @@ Status ParseStartupParameters(std::string_view payload, StartupPacket* out) {
 //   [NUL stmt_name][NUL query][int16 num_param_oids][int32 oid * N]
 Result<FrontendMessage> DecodeParseMessage(std::string_view payload) {
   PayloadReader r(payload, "Parse");
-  FrontendMessage msg;
-  msg.type = 'P';
+  ParseMsg msg;
 
   if (Status st = r.ReadCString(&msg.stmt_name); !st.ok()) {
     return st;
@@ -461,7 +210,7 @@ Result<FrontendMessage> DecodeParseMessage(std::string_view payload) {
   if (Status st = r.EnsureFullyConsumed(); !st.ok()) {
     return st;
   }
-  return msg;
+  return FrontendMessage{std::move(msg)};
 }
 
 // Decodes `'B'` (Bind):
@@ -471,8 +220,7 @@ Result<FrontendMessage> DecodeParseMessage(std::string_view payload) {
 //   [int16 num_res_fmts][int16 fmt * R]
 Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
   PayloadReader r(payload, "Bind");
-  FrontendMessage msg;
-  msg.type = 'B';
+  BindMsg msg;
 
   if (Status st = r.ReadCString(&msg.portal_name); !st.ok()) {
     return st;
@@ -481,6 +229,7 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
     return st;
   }
 
+  // 1. Parameter format codes.
   int16_t num_param_fmts = 0;
   if (Status st = r.ReadInt16(&num_param_fmts); !st.ok()) {
     return st;
@@ -499,6 +248,7 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
     msg.param_formats.push_back(fmt);
   }
 
+  // 2. Parameter values (`-1` encodes SQL NULL).
   int16_t num_params = 0;
   if (Status st = r.ReadInt16(&num_params); !st.ok()) {
     return st;
@@ -529,6 +279,7 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
     }
   }
 
+  // 3. Result format codes.
   int16_t num_res_fmts = 0;
   if (Status st = r.ReadInt16(&num_res_fmts); !st.ok()) {
     return st;
@@ -550,49 +301,40 @@ Result<FrontendMessage> DecodeBindMessage(std::string_view payload) {
   if (Status st = r.EnsureFullyConsumed(); !st.ok()) {
     return st;
   }
-  return msg;
+  return FrontendMessage{std::move(msg)};
 }
 
 // Decodes `'D'` (Describe) or `'C'` (Close):
 //   [char target ('S'|'P')][NUL name]
-Result<FrontendMessage> DecodeTargetNameMessage(char msg_type,
+template <typename MsgT>
+Result<FrontendMessage> DecodeTargetNameMessage(std::string_view msg_name,
                                                 std::string_view payload) {
-  const std::string_view msg_name = (msg_type == 'D') ? "Describe" : "Close";
   PayloadReader r(payload, msg_name);
-  FrontendMessage msg;
-  msg.type = msg_type;
+  MsgT msg;
 
-  char target = '\0';
-  if (Status st = r.ReadByte(&target); !st.ok()) {
+  if (Status st = r.ReadByte(&msg.target); !st.ok()) {
     return st;
   }
-  if (target != 'S' && target != 'P') {
+  if (msg.target != 'S' && msg.target != 'P') {
     return Status::Error(
         SqlState::PROTOCOL_VIOLATION,
         "invalid PostgreSQL " + std::string(msg_name) + " target byte");
   }
 
-  if (Status st = r.ReadCString(&msg.target_name); !st.ok()) {
+  if (Status st = r.ReadCString(&msg.name); !st.ok()) {
     return st;
   }
   if (Status st = r.EnsureFullyConsumed(); !st.ok()) {
     return st;
   }
-
-  if (msg_type == 'D') {
-    msg.describe_target = target;
-  } else {
-    msg.close_target = target;
-  }
-  return msg;
+  return FrontendMessage{std::move(msg)};
 }
 
 // Decodes `'E'` (Execute):
 //   [NUL portal_name][int32 max_rows]
 Result<FrontendMessage> DecodeExecuteMessage(std::string_view payload) {
   PayloadReader r(payload, "Execute");
-  FrontendMessage msg;
-  msg.type = 'E';
+  ExecuteMsg msg;
 
   if (Status st = r.ReadCString(&msg.portal_name); !st.ok()) {
     return st;
@@ -611,10 +353,14 @@ Result<FrontendMessage> DecodeExecuteMessage(std::string_view payload) {
   if (Status st = r.EnsureFullyConsumed(); !st.ok()) {
     return st;
   }
-  return msg;
+  return FrontendMessage{std::move(msg)};
 }
 
 }  // namespace
+
+// -----------------------------------------------------------------------------
+// PgWire Public Entry Points
+// -----------------------------------------------------------------------------
 
 Status PgWire::DisableSigpipe(int fd) {
 #ifdef SO_NOSIGPIPE
@@ -774,10 +520,7 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
   }
 
   if (is_eof) {
-    FrontendMessage msg;
-    msg.type = '\0';
-    msg.is_eof = true;
-    return msg;
+    return FrontendMessage{EofMsg{}};
   }
 
   uint32_t net_len = 0;
@@ -795,6 +538,8 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
 
   const size_t body_len = static_cast<size_t>(msg_len - 4u);
 
+  // Simple Query (`'Q'`): read SQL text and strip the single trailing NUL byte
+  // while preserving any embedded NUL so `Parser::Parse` rejects it cleanly.
   if (msg_type == 'Q') {
     std::string sql(body_len, '\0');
     if (body_len > 0) {
@@ -802,22 +547,17 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
         return st;
       }
     }
-    // SimpleQuery payloads end with a single trailing NUL byte; strip it while
-    // preserving any embedded NUL so Parser::Parse catches invalid NULs.
     if (!sql.empty() && sql.back() == '\0') {
       sql.pop_back();
     }
-
-    FrontendMessage msg;
-    msg.type = 'Q';
-    msg.query = std::move(sql);
-    return msg;
+    return FrontendMessage{SimpleQueryMsg{std::move(sql)}};
   }
 
+  // Payload-bearing Extended Query frames (`'P'`, `'B'`, `'D'`, `'E'`, `'C'`):
+  // always read the full frame body first so malformed payloads returning
+  // `08P01` keep the TCP stream aligned at the next frame boundary.
   if (msg_type == 'P' || msg_type == 'B' || msg_type == 'D' ||
       msg_type == 'E' || msg_type == 'C') {
-    // Always read the entire frame body up front so even a malformed payload
-    // returning `08P01` leaves the TCP stream aligned at the next frame.
     std::string payload(body_len, '\0');
     if (body_len > 0) {
       if (Status st = ReadExact(fd, payload.data(), body_len); !st.ok()) {
@@ -831,8 +571,9 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
       case 'B':
         return DecodeBindMessage(payload);
       case 'D':
+        return DecodeTargetNameMessage<DescribeMsg>("Describe", payload);
       case 'C':
-        return DecodeTargetNameMessage(msg_type, payload);
+        return DecodeTargetNameMessage<CloseMsg>("Close", payload);
       case 'E':
         return DecodeExecuteMessage(payload);
       default:
@@ -840,6 +581,7 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
     }
   }
 
+  // Empty-payload Extended Query frames (`'H'` Flush, `'S'` Sync).
   if (msg_type == 'H' || msg_type == 'S') {
     if (body_len > 0) {
       if (Status st = DrainBytes(fd, body_len); !st.ok()) {
@@ -850,23 +592,24 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
           std::string("unexpected payload in PostgreSQL ") +
               (msg_type == 'H' ? "Flush" : "Sync") + " message");
     }
-
-    FrontendMessage msg;
-    msg.type = msg_type;
-    return msg;
+    if (msg_type == 'H') {
+      return FrontendMessage{FlushMsg{}};
+    }
+    return FrontendMessage{SyncMsg{}};
   }
 
-  // Drain remaining bytes for 'X' (Terminate) or unsupported message types
-  // so stream framing stays intact.
+  // Drain remaining bytes for `'X'` (Terminate) or any unsupported message tag
+  // so TCP framing stays intact.
   if (body_len > 0) {
     if (Status st = DrainBytes(fd, body_len); !st.ok()) {
       return st;
     }
   }
 
-  FrontendMessage msg;
-  msg.type = msg_type;
-  return msg;
+  if (msg_type == 'X') {
+    return FrontendMessage{TerminateMsg{}};
+  }
+  return FrontendMessage{UnknownMsg{msg_type}};
 }
 
 Status PgWire::SendQueryResult(int fd, const QueryResult& res) {
@@ -938,8 +681,9 @@ Status PgWire::SendParameterDescription(
     int fd, const std::vector<LogicalType>& param_types) {
   if (param_types.size() >
       static_cast<size_t>(std::numeric_limits<int16_t>::max())) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "too many parameters for PostgreSQL ParameterDescription");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "too many parameters for PostgreSQL ParameterDescription");
   }
 
   PacketBuffer buf;

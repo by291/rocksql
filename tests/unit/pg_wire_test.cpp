@@ -15,6 +15,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "server/pg_wire.hpp"
@@ -291,28 +292,28 @@ TEST(PgWireTest, ReadMessageHandlesQueryUnsupportedTerminateEofAndPartial) {
 
   auto m1 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m1.ok());
-  EXPECT_EQ(m1.value().type, 'Q');
-  EXPECT_FALSE(m1.value().is_eof);
-  EXPECT_EQ(m1.value().query, "SELECT 1;");
+  ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(m1.value()));
+  EXPECT_EQ(std::get<SimpleQueryMsg>(m1.value()).query, "SELECT 1;");
 
   auto m2 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m2.ok());
-  EXPECT_EQ(m2.value().type, 'F');
+  ASSERT_TRUE(std::holds_alternative<UnknownMsg>(m2.value()));
+  EXPECT_EQ(std::get<UnknownMsg>(m2.value()).type, 'F');
 
   auto m3 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m3.ok());
-  EXPECT_EQ(m3.value().type, 'Q');
-  EXPECT_EQ(m3.value().query, "SELECT 2;");
+  ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(m3.value()));
+  EXPECT_EQ(std::get<SimpleQueryMsg>(m3.value()).query, "SELECT 2;");
 
   auto m4 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m4.ok());
-  EXPECT_EQ(m4.value().type, 'X');
+  EXPECT_TRUE(std::holds_alternative<TerminateMsg>(m4.value()));
 
   // 4. Clean EOF at message boundary
   sp.CloseClient();
   auto m5 = PgWire::ReadMessage(sp.fds[1]);
   ASSERT_TRUE(m5.ok());
-  EXPECT_TRUE(m5.value().is_eof);
+  EXPECT_TRUE(std::holds_alternative<EofMsg>(m5.value()));
 }
 
 TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
@@ -350,8 +351,8 @@ TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
     auto res = PgWire::ReadMessage(sp.fds[1]);
     writer.join();
     ASSERT_TRUE(res.ok()) << res.status().message();
-    EXPECT_EQ(res.value().type, 'Q');
-    EXPECT_EQ(res.value().query, "SELECT 123;");
+    ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(res.value()));
+    EXPECT_EQ(std::get<SimpleQueryMsg>(res.value()).query, "SELECT 123;");
   }
 }
 
