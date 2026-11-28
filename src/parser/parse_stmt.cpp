@@ -1120,19 +1120,22 @@ Result<bool> ExtractTxnBoolOption(const PgQuery__DefElem& de,
 // Parses PostgreSQL transaction-mode `DefElem` lists shared across `BEGIN`,
 // `START TRANSACTION`, `SET TRANSACTION`, and `SET SESSION CHARACTERISTICS`:
 //   - `transaction_isolation`: `"repeatable read"` -> `REPEATABLE_READ`,
-//     `"read committed"` -> `READ_COMMITTED`; `"serializable"`,
-//     `"read uncommitted"`, and any unknown level fail with `0A000`.
+//     `"read committed"` -> `READ_COMMITTED`,
+//     `"serializable"` -> `SERIALIZABLE`; `"read uncommitted"` and any unknown
+//     level fail with `0A000`.
 //   - `transaction_read_only`: non-zero (`READ ONLY`) -> `AccessMode::READ_ONLY`,
 //     zero (`READ WRITE`) -> `AccessMode::READ_WRITE`.
-//   - `transaction_deferrable`: zero (`NOT DEFERRABLE`) is accepted as a no-op;
-//     non-zero (`DEFERRABLE`) fails with `0A000` (requires SSI).
+//   - `transaction_deferrable`: non-zero (`DEFERRABLE`) -> `true`,
+//     zero (`NOT DEFERRABLE`) -> `false`.
 //
 // Options are applied sequentially without rejecting repeated categories so
 // that, matching PostgreSQL's `transaction_mode_list`, the last option wins
-// (e.g. `BEGIN READ ONLY, READ WRITE` resolves to `READ_WRITE`).
+// (e.g. `BEGIN READ ONLY, READ WRITE` resolves to `READ_WRITE`, and
+// `BEGIN DEFERRABLE, NOT DEFERRABLE` resolves to `false`).
 Status ParseTxnModeOptions(std::span<PgQuery__Node* const> nodes,
                            std::optional<IsolationLevel>* iso,
-                           std::optional<AccessMode>* mode) {
+                           std::optional<AccessMode>* mode,
+                           std::optional<bool>* deferrable) {
   for (const PgQuery__Node* opt_node : nodes) {
     if (opt_node == nullptr ||
         opt_node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
@@ -1171,6 +1174,8 @@ Status ParseTxnModeOptions(std::span<PgQuery__Node* const> nodes,
         *iso = IsolationLevel::REPEATABLE_READ;
       } else if (iso_str == "read committed") {
         *iso = IsolationLevel::READ_COMMITTED;
+      } else if (iso_str == "serializable") {
+        *iso = IsolationLevel::SERIALIZABLE;
       } else {
         return Unsupported(fmt::format("isolation level '{}'", iso_str));
       }
@@ -1180,11 +1185,9 @@ Status ParseTxnModeOptions(std::span<PgQuery__Node* const> nodes,
       *mode = read_only.value() ? AccessMode::READ_ONLY
                                 : AccessMode::READ_WRITE;
     } else if (defname == "transaction_deferrable") {
-      auto deferrable = ExtractTxnBoolOption(de, defname);
-      if (!deferrable.ok()) return deferrable.status();
-      if (deferrable.value()) {
-        return Unsupported("DEFERRABLE transactions");
-      }
+      auto is_deferrable = ExtractTxnBoolOption(de, defname);
+      if (!is_deferrable.ok()) return is_deferrable.status();
+      *deferrable = is_deferrable.value();
     } else {
       return Unsupported(fmt::format("transaction option '{}'", defname));
     }
@@ -1272,13 +1275,14 @@ Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
 
     std::optional<IsolationLevel> iso;
     std::optional<AccessMode> mode;
+    std::optional<bool> deferrable;
     Status st = ParseTxnModeOptions(PbNodes(stmt.options, stmt.n_options), &iso,
-                                    &mode);
+                                    &mode, &deferrable);
     if (!st.ok()) {
       return st;
     }
 
-    return std::make_unique<ast::BeginStmt>(iso, mode);
+    return std::make_unique<ast::BeginStmt>(iso, mode, deferrable);
   }
 
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_COMMIT) {
@@ -1448,16 +1452,18 @@ Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
 
       std::optional<IsolationLevel> iso;
       std::optional<AccessMode> mode;
-      Status st =
-          ParseTxnModeOptions(PbNodes(stmt.args, stmt.n_args), &iso, &mode);
+      std::optional<bool> deferrable;
+      Status st = ParseTxnModeOptions(PbNodes(stmt.args, stmt.n_args), &iso,
+                                      &mode, &deferrable);
       if (!st.ok()) {
         return st;
       }
 
       if (lower_name == "transaction") {
-        return std::make_unique<ast::SetTransactionStmt>(iso, mode);
+        return std::make_unique<ast::SetTransactionStmt>(iso, mode, deferrable);
       }
-      return std::make_unique<ast::SetSessionCharacteristicsStmt>(iso, mode);
+      return std::make_unique<ast::SetSessionCharacteristicsStmt>(iso, mode,
+                                                                  deferrable);
     }
 
     case PG_QUERY__VARIABLE_SET_KIND__VAR_SET_VALUE: {

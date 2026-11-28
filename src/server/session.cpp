@@ -114,11 +114,16 @@ std::string_view PgReadOnlyDisplay(AccessMode mode) noexcept {
   return (mode == AccessMode::READ_ONLY) ? "on" : "off";
 }
 
+std::string_view PgDeferrableDisplay(bool deferrable) noexcept {
+  return deferrable ? "on" : "off";
+}
+
 bool IsReadOnlyGuc(std::string_view name) noexcept {
   return name == "server_version" || name == "transaction_isolation" ||
-         name == "transaction_read_only" ||
+         name == "transaction_read_only" || name == "transaction_deferrable" ||
          name == "default_transaction_isolation" ||
-         name == "default_transaction_read_only";
+         name == "default_transaction_read_only" ||
+         name == "default_transaction_deferrable";
 }
 
 // -----------------------------------------------------------------------------
@@ -841,6 +846,19 @@ Status Session::HandleParseError(Status err) {
   return err;
 }
 
+Status Session::EnsureSafeSnapshot(Transaction* txn) {
+  if (txn != nullptr && db_ != nullptr && db_->txn_manager() != nullptr &&
+      txn->isolation_level() == IsolationLevel::SERIALIZABLE &&
+      txn->is_read_only() && txn->is_deferrable() &&
+      !txn->safe_snapshot_exempt()) {
+    // Wait zero-polling on `SsiManager` until a provably safe snapshot is
+    // obtained (honoring `statement_timeout`, `pg_cancel_backend`, and
+    // termination).
+    return db_->txn_manager()->AcquireSafeSnapshot(txn, activity_.get());
+  }
+  return Status::Ok();
+}
+
 void Session::SyncApplicationName() noexcept {
   if (activity_) {
     activity_->SetApplicationName(gucs_.effective.application_name);
@@ -1007,7 +1025,8 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
   std::shared_lock<SharedGate> schema_lock = std::move(lock_res).value();
 
   std::unique_ptr<Transaction> txn =
-      txn_mgr->Begin(chars.isolation_level, chars.access_mode);
+      txn_mgr->Begin(chars.isolation_level, chars.access_mode,
+                     chars.deferrable, conn_id_);
   if (!txn) {
     txn_state_ = TxnState::IDLE;
     idle_in_txn_since_ns_ = 0;
@@ -1028,10 +1047,11 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
 
   spdlog::debug(
       "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={} "
-      "chained=true",
+      "deferrable={} chained=true",
       conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
       IsolationLevelName(active_txn_->isolation_level()),
-      AccessModeName(active_txn_->access_mode()));
+      AccessModeName(active_txn_->access_mode()),
+      active_txn_->is_deferrable());
   return Status::Ok();
 }
 
@@ -1117,6 +1137,9 @@ QueryResult Session::ApplySessionCharacteristics(
   if (stmt.access_mode.has_value()) {
     session_default_txn_chars_.access_mode = *stmt.access_mode;
   }
+  if (stmt.deferrable.has_value()) {
+    session_default_txn_chars_.deferrable = *stmt.deferrable;
+  }
   return QueryResult{.command_tag = "SET"};
 }
 
@@ -1125,7 +1148,8 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     gucs_.session = reset_gucs_;
     gucs_.effective = reset_gucs_;
     session_default_txn_chars_ = TxnCharacteristics{
-        IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE};
+        IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE,
+        /*deferrable=*/false};
     SyncApplicationName();
     return QueryResult{.command_tag = "RESET"};
   }
@@ -1214,12 +1238,21 @@ Result<QueryResult> Session::ExecuteShowGuc(
             ? active_txn_->access_mode()
             : session_default_txn_chars_.access_mode;
     val = std::string(PgReadOnlyDisplay(mode));
+  } else if (stmt.name == "transaction_deferrable") {
+    const bool deferrable =
+        (txn_state_ == TxnState::IN_TXN && active_txn_)
+            ? active_txn_->is_deferrable()
+            : session_default_txn_chars_.deferrable;
+    val = std::string(PgDeferrableDisplay(deferrable));
   } else if (stmt.name == "default_transaction_isolation") {
     val = std::string(
         PgIsolationDisplay(session_default_txn_chars_.isolation_level));
   } else if (stmt.name == "default_transaction_read_only") {
     val = std::string(
         PgReadOnlyDisplay(session_default_txn_chars_.access_mode));
+  } else if (stmt.name == "default_transaction_deferrable") {
+    val = std::string(
+        PgDeferrableDisplay(session_default_txn_chars_.deferrable));
   } else {
     return Status::Errorf(SqlState::UNDEFINED_OBJECT,
                           "unrecognized configuration parameter \"{}\"",
@@ -1401,6 +1434,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
         session_default_txn_chars_.isolation_level);
     const AccessMode mode =
         begin_stmt.access_mode.value_or(session_default_txn_chars_.access_mode);
+    const bool deferrable =
+        begin_stmt.deferrable.value_or(session_default_txn_chars_.deferrable);
 
     // Pin shared `schema_lock_` BEFORE creating `active_txn_` so DDL can never
     // run mid-transaction, while concurrent explicit transactions share the lock.
@@ -1410,7 +1445,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
       return lock_res.status();
     }
     std::shared_lock<SharedGate> schema_lock = std::move(lock_res).value();
-    std::unique_ptr<Transaction> txn = txn_mgr->Begin(iso, mode);
+    std::unique_ptr<Transaction> txn =
+        txn_mgr->Begin(iso, mode, deferrable, conn_id_);
     if (!txn) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session::Execute failed to begin transaction");
@@ -1427,10 +1463,12 @@ Result<QueryResult> Session::ExecuteInIdleState(
     SyncActivityTxnState();
 
     spdlog::debug(
-        "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={}",
+        "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={} "
+        "deferrable={}",
         conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
         IsolationLevelName(active_txn_->isolation_level()),
-        AccessModeName(active_txn_->access_mode()));
+        AccessModeName(active_txn_->access_mode()),
+        active_txn_->is_deferrable());
     return QueryResult{.command_tag = "BEGIN"};
   }
 
@@ -1583,7 +1621,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // skipping `schema_lock_` lets an admin session inspect live sessions and
   // locks and cancel a blocked DDL writer even while `waiting_writers > 0`.
   std::shared_lock<SharedGate> schema_lock;
-  if (!IsLockFreeAdminSelect(stmt)) {
+  const bool lock_free_admin = IsLockFreeAdminSelect(stmt);
+  if (!lock_free_admin) {
     auto lock_res = catalog->TryAcquireSchemaSharedLock(
         activity_.get(), gucs_.effective.lock_timeout_ms);
     if (!lock_res.ok()) {
@@ -1598,12 +1637,27 @@ Result<QueryResult> Session::ExecuteInIdleState(
 
   std::unique_ptr<Transaction> txn =
       txn_mgr->Begin(session_default_txn_chars_.isolation_level,
-                     session_default_txn_chars_.access_mode);
+                     session_default_txn_chars_.access_mode,
+                     session_default_txn_chars_.deferrable, conn_id_);
   if (!txn) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::Execute failed to begin transaction");
   }
   last_txn_id_ = txn->txn_id();
+
+  // For `SERIALIZABLE READ ONLY DEFERRABLE`, acquire a safe snapshot before
+  // executing regular queries, while skipping lock-free admin SELECTs
+  // (`pg_catalog.pg_locks`, `pg_catalog.pg_stat_activity`) so operators can
+  // inspect/cancel active sessions without blocking behind RW transactions.
+  if (!lock_free_admin) {
+    if (Status safe_st = EnsureSafeSnapshot(txn.get()); !safe_st.ok()) {
+      txn_mgr->Abort(txn.get());
+      if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        AbortForTermination();
+      }
+      return safe_st;
+    }
+  }
 
   auto exec_res =
       ExecutePlanInTxn(stmt, txn.get(), param_type_hints, exec_ctx);
@@ -1782,7 +1836,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
     const auto& set_txn = static_cast<const ast::SetTransactionStmt&>(stmt);
     if (Status st = txn_mgr->SetTransactionCharacteristics(
-            active_txn_.get(), set_txn.isolation_level, set_txn.access_mode);
+            active_txn_.get(), set_txn.isolation_level, set_txn.access_mode,
+            set_txn.deferrable);
         !st.ok()) {
       return FailInTxn(std::move(st));
     }
@@ -1865,6 +1920,17 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
       !ro_st.ok()) {
     return FailInTxn(std::move(ro_st));
+  }
+
+  // Acquire a provably safe snapshot on the first snapshot-consuming query of
+  // a `SERIALIZABLE READ ONLY DEFERRABLE` transaction (rather than on `BEGIN`
+  // or `SET TRANSACTION`), before marking `query_executed_`.
+  if (Status safe_st = EnsureSafeSnapshot(active_txn_.get()); !safe_st.ok()) {
+    if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+      AbortForTermination();
+      return safe_st;
+    }
+    return FailInTxn(std::move(safe_st));
   }
 
   // Record that a snapshot-consuming query/DML ran in this transaction so any
@@ -2105,7 +2171,8 @@ Result<QueryResult> Session::ExecuteExplain(
   std::unique_ptr<Transaction> owned_txn;
   if (run_txn == nullptr) {
     owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
-                               session_default_txn_chars_.access_mode);
+                               session_default_txn_chars_.access_mode,
+                               session_default_txn_chars_.deferrable, conn_id_);
     if (!owned_txn) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -2113,8 +2180,27 @@ Result<QueryResult> Session::ExecuteExplain(
     }
     last_txn_id_ = owned_txn->txn_id();
     run_txn = owned_txn.get();
-  } else {
-    run_txn->MarkQueryExecuted();
+  }
+
+  // Acquire a safe snapshot before marking `query_executed_` when running
+  // `EXPLAIN ANALYZE` (plain `EXPLAIN` returned above without consuming a
+  // snapshot). Autocommit `EXPLAIN ANALYZE` over lock-free admin SELECTs
+  // skips waiting so monitoring queries stay non-blocking.
+  const bool skip_safe_snapshot =
+      (active_txn == nullptr) && (stmt.kind == ast::StmtKind::EXPLAIN) &&
+      (static_cast<const ast::ExplainStmt&>(stmt).inner != nullptr) &&
+      IsLockFreeAdminSelect(*static_cast<const ast::ExplainStmt&>(stmt).inner);
+  if (!skip_safe_snapshot) {
+    if (Status safe_st = EnsureSafeSnapshot(run_txn); !safe_st.ok()) {
+      if (owned_txn) {
+        txn_mgr->Abort(owned_txn.get());
+      }
+      return safe_st;
+    }
+  }
+
+  run_txn->MarkQueryExecuted();
+  if (active_txn != nullptr) {
     // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
     txn_mgr->BeginStatement(run_txn);
   }

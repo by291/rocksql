@@ -141,14 +141,16 @@ Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
 
 Transaction::~Transaction() {
   if (state_ == State::ACTIVE) {
-    // Release row locks, clear SSI tracking, and unregister from the active-txn
-    // registry in strict order so waiters and pruning see consistent state.
-    if (lock_manager_) {
-      lock_manager_->ReleaseAll(txn_id_);
-    }
+    // Clear SSI tracking BEFORE releasing row locks (mirroring Commit()'s
+    // FinalizeCommit -> ReleaseAll ordering) so woken row-lock waiters and
+    // DEFERRABLE readers never observe a stale aborting transaction, then
+    // unregister from the active-txn registry.
     if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
         !safe_snapshot_exempt_ && ssi_manager_) {
       ssi_manager_->OnAbort(txn_id_);
+    }
+    if (lock_manager_) {
+      lock_manager_->ReleaseAll(txn_id_);
     }
     if (registry_) {
       registry_->Unregister(txn_id_);
@@ -976,12 +978,15 @@ void TxnManager::Abort(Transaction* txn) {
 
   txn->write_buffer_.Clear();
   txn->state_ = Transaction::State::ABORTED;
-  if (lock_manager_) {
-    lock_manager_->ReleaseAll(txn->txn_id_);
-  }
+  // Clear SSI tracking BEFORE releasing row locks (mirroring Commit()'s
+  // FinalizeCommit -> ReleaseAll ordering) so woken row-lock waiters never
+  // observe a stale aborting transaction in SsiManager.
   if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !txn->safe_snapshot_exempt_ && ssi_manager_) {
     ssi_manager_->OnAbort(txn->txn_id_);
+  }
+  if (lock_manager_) {
+    lock_manager_->ReleaseAll(txn->txn_id_);
   }
   registry_->Unregister(txn->txn_id_);
 }

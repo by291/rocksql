@@ -673,7 +673,8 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
     case ast::StmtKind::BEGIN: {
       const auto& begin_stmt = static_cast<const ast::BeginStmt&>(stmt);
       return std::make_unique<BoundBegin>(begin_stmt.isolation_level,
-                                          begin_stmt.access_mode);
+                                          begin_stmt.access_mode,
+                                          begin_stmt.deferrable);
     }
 
     case ast::StmtKind::COMMIT:
@@ -698,15 +699,16 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 
     case ast::StmtKind::SET_TRANSACTION: {
       const auto& set_txn = static_cast<const ast::SetTransactionStmt&>(stmt);
-      return std::make_unique<BoundSetTransaction>(set_txn.isolation_level,
-                                                   set_txn.access_mode);
+      return std::make_unique<BoundSetTransaction>(
+          set_txn.isolation_level, set_txn.access_mode, set_txn.deferrable);
     }
 
     case ast::StmtKind::SET_SESSION_CHARACTERISTICS: {
       const auto& set_sess =
           static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt);
       return std::make_unique<BoundSetSessionCharacteristics>(
-          set_sess.isolation_level, set_sess.access_mode);
+          set_sess.isolation_level, set_sess.access_mode,
+          set_sess.deferrable);
     }
 
     case ast::StmtKind::SET_GUC:

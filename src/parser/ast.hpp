@@ -606,21 +606,23 @@ inline SubqueryExpr::SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
 
 inline SubqueryExpr::~SubqueryExpr() = default;
 
-// `BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE] [NOT DEFERRABLE]` /
+// `BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE] [[NOT] DEFERRABLE]` /
 // `START TRANSACTION ...`.
-// Both fields remain `std::nullopt` when omitted so `Session` inherits its
+// All fields remain `std::nullopt` when omitted so `Session` inherits its
 // current `session_default_txn_chars_` at `BEGIN` execution time instead of
 // baking in hardcoded parser defaults.
 struct BeginStmt : Statement {
   std::optional<IsolationLevel> isolation_level;
   std::optional<AccessMode> access_mode;
+  std::optional<bool> deferrable;
 
   BeginStmt() noexcept : Statement(StmtKind::BEGIN) {}
-  BeginStmt(std::optional<IsolationLevel> iso,
-            std::optional<AccessMode> mode) noexcept
+  BeginStmt(std::optional<IsolationLevel> iso, std::optional<AccessMode> mode,
+            std::optional<bool> def = std::nullopt) noexcept
       : Statement(StmtKind::BEGIN),
         isolation_level(iso),
-        access_mode(mode) {}
+        access_mode(mode),
+        deferrable(def) {}
 };
 
 // `COMMIT [TRANSACTION | WORK] [AND [NO] CHAIN]`.
@@ -669,12 +671,15 @@ struct ReleaseSavepointStmt : Statement {
 struct SetTransactionStmt : Statement {
   std::optional<IsolationLevel> isolation_level;
   std::optional<AccessMode> access_mode;
+  std::optional<bool> deferrable;
 
   SetTransactionStmt(std::optional<IsolationLevel> iso,
-                     std::optional<AccessMode> mode) noexcept
+                     std::optional<AccessMode> mode,
+                     std::optional<bool> def = std::nullopt) noexcept
       : Statement(StmtKind::SET_TRANSACTION),
         isolation_level(iso),
-        access_mode(mode) {}
+        access_mode(mode),
+        deferrable(def) {}
 };
 
 // `SET SESSION CHARACTERISTICS AS TRANSACTION <transaction_mode [, ...]>`.
@@ -683,12 +688,15 @@ struct SetTransactionStmt : Statement {
 struct SetSessionCharacteristicsStmt : Statement {
   std::optional<IsolationLevel> isolation_level;
   std::optional<AccessMode> access_mode;
+  std::optional<bool> deferrable;
 
   SetSessionCharacteristicsStmt(std::optional<IsolationLevel> iso,
-                                std::optional<AccessMode> mode) noexcept
+                                std::optional<AccessMode> mode,
+                                std::optional<bool> def = std::nullopt) noexcept
       : Statement(StmtKind::SET_SESSION_CHARACTERISTICS),
         isolation_level(iso),
-        access_mode(mode) {}
+        access_mode(mode),
+        deferrable(def) {}
 };
 
 // `SET [SESSION | LOCAL] <name> = <value | DEFAULT>`, `RESET <name>`, or

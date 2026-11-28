@@ -281,6 +281,7 @@ class Session {
 
   [[nodiscard]] Status FailInTxn(Status err);
   [[nodiscard]] Status HandleParseError(Status err);
+  [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
   [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
   [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
       bool chain, std::string_view reason);

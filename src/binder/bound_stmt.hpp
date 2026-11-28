@@ -287,19 +287,21 @@ inline BoundSelect::BoundSelect() noexcept
 
 inline BoundSelect::~BoundSelect() = default;
 
-// Bound `BEGIN` / `START TRANSACTION` with optional isolation level and
-// access mode (`std::nullopt` inherits session defaults at `Session::Execute`
-// time).
+// Bound `BEGIN` / `START TRANSACTION` with optional isolation level, access
+// mode, and deferrable flag (`std::nullopt` inherits session defaults at
+// `Session::Execute` time).
 struct BoundBegin : BoundStatement {
   std::optional<IsolationLevel> isolation_level;
   std::optional<AccessMode> access_mode;
+  std::optional<bool> deferrable;
 
   BoundBegin() noexcept : BoundStatement(BoundStmtKind::BEGIN) {}
-  BoundBegin(std::optional<IsolationLevel> iso,
-             std::optional<AccessMode> mode) noexcept
+  BoundBegin(std::optional<IsolationLevel> iso, std::optional<AccessMode> mode,
+             std::optional<bool> def = std::nullopt) noexcept
       : BoundStatement(BoundStmtKind::BEGIN),
         isolation_level(iso),
-        access_mode(mode) {}
+        access_mode(mode),
+        deferrable(def) {}
 };
 
 // Bound `COMMIT [AND [NO] CHAIN]`.
@@ -348,24 +350,30 @@ struct BoundReleaseSavepoint : BoundStatement {
 struct BoundSetTransaction : BoundStatement {
   std::optional<IsolationLevel> isolation_level;
   std::optional<AccessMode> access_mode;
+  std::optional<bool> deferrable;
 
   BoundSetTransaction(std::optional<IsolationLevel> iso,
-                      std::optional<AccessMode> mode) noexcept
+                      std::optional<AccessMode> mode,
+                      std::optional<bool> def = std::nullopt) noexcept
       : BoundStatement(BoundStmtKind::SET_TRANSACTION),
         isolation_level(iso),
-        access_mode(mode) {}
+        access_mode(mode),
+        deferrable(def) {}
 };
 
 // Bound `SET SESSION CHARACTERISTICS AS TRANSACTION <transaction_mode [, ...]>`.
 struct BoundSetSessionCharacteristics : BoundStatement {
   std::optional<IsolationLevel> isolation_level;
   std::optional<AccessMode> access_mode;
+  std::optional<bool> deferrable;
 
-  BoundSetSessionCharacteristics(std::optional<IsolationLevel> iso,
-                                 std::optional<AccessMode> mode) noexcept
+  BoundSetSessionCharacteristics(
+      std::optional<IsolationLevel> iso, std::optional<AccessMode> mode,
+      std::optional<bool> def = std::nullopt) noexcept
       : BoundStatement(BoundStmtKind::SET_SESSION_CHARACTERISTICS),
         isolation_level(iso),
-        access_mode(mode) {}
+        access_mode(mode),
+        deferrable(def) {}
 };
 
 // Bound `CREATE [UNIQUE] INDEX`: carries a validated `CreateIndexRequest`

@@ -3,11 +3,12 @@
 // =============================================================================
 //
 // Covers:
-//   - Transactions: BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE],
-//     START TRANSACTION, COMMIT [AND [NO] CHAIN], ROLLBACK [AND [NO] CHAIN],
-//     SAVEPOINT, ROLLBACK TO [SAVEPOINT], RELEASE [SAVEPOINT], SET TRANSACTION,
-//     SET SESSION CHARACTERISTICS AS TRANSACTION, and rejection of
-//     2PC/SERIALIZABLE/DEFERRABLE/SET LOCAL/generic SET (0A000)
+//   - Transactions: BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE]
+//     [[NOT] DEFERRABLE], START TRANSACTION, COMMIT [AND [NO] CHAIN],
+//     ROLLBACK [AND [NO] CHAIN], SAVEPOINT, ROLLBACK TO [SAVEPOINT],
+//     RELEASE [SAVEPOINT], SET TRANSACTION, SET SESSION CHARACTERISTICS AS
+//     TRANSACTION, SHOW [default_]transaction_deferrable, and rejection of
+//     2PC/READ UNCOMMITTED/SET LOCAL/generic SET (0A000)
 //   - Indexes: CREATE [UNIQUE] INDEX [IF NOT EXISTS] (... [ASC|DESC]),
 //     DROP INDEX [IF EXISTS], and rejection of unsupported PG index features
 //   - DML: UPDATE (SET coercion, column refs, alias scoping, duplicate/hidden
@@ -199,6 +200,7 @@ TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
     auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
     EXPECT_EQ(bb3->isolation_level, std::nullopt);
     EXPECT_EQ(bb3->access_mode, std::nullopt);
+    EXPECT_EQ(bb3->deferrable, false);
 
     auto b4 = Binder::Bind(*ok_stmts.value()[4], *env.catalog);
     ASSERT_TRUE(b4.ok()) << b4.status().message();
@@ -217,9 +219,7 @@ TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
   }
 
   const char* unsupported_sqls[] = {
-      "BEGIN ISOLATION LEVEL SERIALIZABLE",
       "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
-      "BEGIN DEFERRABLE",
       "PREPARE TRANSACTION 'tx1'",
       "EXPLAIN (VERBOSE) SELECT 1",
       "EXPLAIN (FORMAT JSON) SELECT 1",
@@ -270,6 +270,7 @@ TEST(M2ParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
     EXPECT_EQ(bb2->isolation_level, IsolationLevel::READ_COMMITTED);
     EXPECT_EQ(bb2->access_mode, AccessMode::READ_ONLY);
+    EXPECT_EQ(bb2->deferrable, false);
 
     auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
     ASSERT_TRUE(b3.ok()) << b3.status().message();
@@ -386,8 +387,8 @@ TEST(M2ParserBinderTest, Phase1TransactionControlParsingAndRejections) {
 
   // 5. Unsupported PG transaction / 2PC variants -> 0A000.
   const char* unsupported_sqls[] = {
-      "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-      "SET TRANSACTION DEFERRABLE",
+      "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+      "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
       "SET LOCAL TRANSACTION READ ONLY",
       "SET TRANSACTION SNAPSHOT '000003A1-1'",
       "PREPARE TRANSACTION 'tx1'",
@@ -914,6 +915,202 @@ TEST(M2ParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySession) {
     ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
 
     sess.reset();
+    db.reset();
+    std::filesystem::remove_all(db_dir);
+  }
+}
+
+TEST(M2ParserBinderTest, SerializableDeferrableParsingBindingAndSessionGucs) {
+  TempCatalogEnv env("rocksql_m2_ser_def_pb_test");
+
+  // 1. Parse and bind SERIALIZABLE and [NOT] DEFERRABLE (including
+  //    last-option-wins) across BEGIN, START TRANSACTION, SET TRANSACTION,
+  //    and SET SESSION CHARACTERISTICS.
+  {
+    auto p = Parser::Parse(
+        "BEGIN ISOLATION LEVEL SERIALIZABLE;"
+        "BEGIN DEFERRABLE;"
+        "BEGIN DEFERRABLE, NOT DEFERRABLE;"
+        "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;"
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;"
+        "SET TRANSACTION DEFERRABLE;"
+        "SET TRANSACTION NOT DEFERRABLE;"
+        "SET SESSION CHARACTERISTICS AS TRANSACTION "
+        "ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;");
+    ASSERT_TRUE(p.ok()) << p.status().message();
+    ASSERT_EQ(p.value().size(), 8u);
+
+    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    ASSERT_TRUE(b0.ok()) << b0.status().message();
+    auto* bb0 = static_cast<BoundBegin*>(b0.value().get());
+    EXPECT_EQ(bb0->isolation_level, IsolationLevel::SERIALIZABLE);
+    EXPECT_EQ(bb0->access_mode, std::nullopt);
+    EXPECT_EQ(bb0->deferrable, std::nullopt);
+
+    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    ASSERT_TRUE(b1.ok()) << b1.status().message();
+    auto* bb1 = static_cast<BoundBegin*>(b1.value().get());
+    EXPECT_EQ(bb1->isolation_level, std::nullopt);
+    EXPECT_EQ(bb1->access_mode, std::nullopt);
+    EXPECT_EQ(bb1->deferrable, true);
+
+    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    ASSERT_TRUE(b2.ok()) << b2.status().message();
+    auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
+    EXPECT_EQ(bb2->deferrable, false);
+
+    auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
+    ASSERT_TRUE(b3.ok()) << b3.status().message();
+    auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
+    EXPECT_EQ(bb3->isolation_level, IsolationLevel::SERIALIZABLE);
+    EXPECT_EQ(bb3->access_mode, AccessMode::READ_ONLY);
+    EXPECT_EQ(bb3->deferrable, true);
+
+    auto b4 = Binder::Bind(*p.value()[4], *env.catalog);
+    ASSERT_TRUE(b4.ok()) << b4.status().message();
+    auto* bst4 = static_cast<BoundSetTransaction*>(b4.value().get());
+    EXPECT_EQ(bst4->isolation_level, IsolationLevel::SERIALIZABLE);
+    EXPECT_EQ(bst4->access_mode, std::nullopt);
+    EXPECT_EQ(bst4->deferrable, std::nullopt);
+
+    auto b5 = Binder::Bind(*p.value()[5], *env.catalog);
+    ASSERT_TRUE(b5.ok()) << b5.status().message();
+    auto* bst5 = static_cast<BoundSetTransaction*>(b5.value().get());
+    EXPECT_EQ(bst5->deferrable, true);
+
+    auto b6 = Binder::Bind(*p.value()[6], *env.catalog);
+    ASSERT_TRUE(b6.ok()) << b6.status().message();
+    auto* bst6 = static_cast<BoundSetTransaction*>(b6.value().get());
+    EXPECT_EQ(bst6->deferrable, false);
+
+    auto b7 = Binder::Bind(*p.value()[7], *env.catalog);
+    ASSERT_TRUE(b7.ok()) << b7.status().message();
+    auto* bssc =
+        static_cast<BoundSetSessionCharacteristics*>(b7.value().get());
+    EXPECT_EQ(bssc->isolation_level, IsolationLevel::SERIALIZABLE);
+    EXPECT_EQ(bssc->access_mode, AccessMode::READ_ONLY);
+    EXPECT_EQ(bssc->deferrable, true);
+  }
+
+  // 2. Session GUCs, AND CHAIN, RESET ALL, plain EXPLAIN, and lock-free admin
+  //    queries under session-default SERIALIZABLE READ ONLY DEFERRABLE.
+  {
+    const std::filesystem::path db_dir =
+        std::filesystem::temp_directory_path() / "rocksql_m2_ser_def_sess_test";
+    std::filesystem::remove_all(db_dir);
+    DbConfig cfg;
+    cfg.data_dir = db_dir.string();
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+    auto db = Database::Open(cfg).value();
+    auto sess_rw = db->CreateSession();
+    auto sess = db->CreateSession();
+
+    auto show_guc = [](Session* s, std::string_view name) -> std::string {
+      auto res = s->Execute(std::string("SHOW ") + std::string(name));
+      EXPECT_TRUE(res.ok()) << name << ": " << res.status().message();
+      if (!res.ok() || res.value().empty() || res.value()[0].rows.empty()) {
+        return {};
+      }
+      return res.value()[0].rows[0][0].GetText();
+    };
+
+    ASSERT_TRUE(
+        sess_rw->Execute("CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+            .ok());
+    ASSERT_TRUE(
+        sess_rw->Execute("INSERT INTO items VALUES (1, 10), (2, 20)").ok());
+
+    // Initial deferrable GUCs are "off" and read-only to SET/RESET.
+    EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "off");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_deferrable"), "off");
+    for (const char* ro_sql : {"SET transaction_deferrable = 'on'",
+                               "RESET transaction_deferrable",
+                               "SET default_transaction_deferrable = 'on'",
+                               "RESET default_transaction_deferrable"}) {
+      auto ro_res = sess->Execute(ro_sql);
+      EXPECT_FALSE(ro_res.ok()) << ro_sql;
+      EXPECT_EQ(ro_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+          << ro_sql;
+    }
+
+    // BEGIN + SHOW + COMMIT AND CHAIN + pre-query SET TRANSACTION.
+    ASSERT_TRUE(sess->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE, "
+                              "READ ONLY, DEFERRABLE")
+                    .ok());
+    EXPECT_EQ(show_guc(sess.get(), "transaction_isolation"), "serializable");
+    EXPECT_EQ(show_guc(sess.get(), "transaction_read_only"), "on");
+    EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "on");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_isolation"),
+              "repeatable read");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_deferrable"), "off");
+
+    ASSERT_TRUE(sess->Execute("COMMIT AND CHAIN").ok());
+    EXPECT_EQ(show_guc(sess.get(), "transaction_isolation"), "serializable");
+    EXPECT_EQ(show_guc(sess.get(), "transaction_read_only"), "on");
+    EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "on");
+
+    // Plain EXPLAIN does not consume a snapshot or block SET TRANSACTION.
+    ASSERT_TRUE(sess->Execute("EXPLAIN SELECT * FROM items").ok());
+    ASSERT_TRUE(
+        sess->Execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, NOT DEFERRABLE")
+            .ok());
+    EXPECT_EQ(show_guc(sess.get(), "transaction_isolation"), "repeatable read");
+    EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "off");
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+
+    // Keep an active RW SERIALIZABLE transaction open while verifying that
+    // lock-free admin queries, plain EXPLAIN, and BEGIN do NOT block under
+    // session-default SERIALIZABLE READ ONLY DEFERRABLE.
+    ASSERT_TRUE(
+        sess_rw->Execute("BEGIN ISOLATION LEVEL SERIALIZABLE").ok());
+    ASSERT_TRUE(sess_rw->Execute("SELECT * FROM items WHERE id = 1").ok());
+
+    ASSERT_TRUE(
+        sess->Execute("SET SESSION CHARACTERISTICS AS TRANSACTION "
+                      "ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE")
+            .ok());
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_isolation"),
+              "serializable");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_read_only"), "on");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_deferrable"), "on");
+    EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "on");
+
+    auto locks_res = sess->Execute("SELECT * FROM pg_catalog.pg_locks");
+    ASSERT_TRUE(locks_res.ok()) << locks_res.status().message();
+    EXPECT_FALSE(locks_res.value()[0].rows.empty());
+
+    auto exp_res = sess->Execute("EXPLAIN SELECT * FROM items");
+    ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
+
+    auto exp_locks_res =
+        sess->Execute("EXPLAIN ANALYZE SELECT * FROM pg_catalog.pg_locks");
+    ASSERT_TRUE(exp_locks_res.ok()) << exp_locks_res.status().message();
+
+    // Deferred BEGIN waits only on first snapshot-consuming query, not BEGIN.
+    ASSERT_TRUE(sess->Execute("BEGIN").ok());
+    EXPECT_EQ(show_guc(sess.get(), "transaction_deferrable"), "on");
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+    ASSERT_TRUE(sess_rw->Execute("COMMIT").ok());
+
+    // EXPLAIN ANALYZE marks query_executed_ so subsequent SET TRANSACTION -> 25001.
+    ASSERT_TRUE(sess->Execute("BEGIN").ok());
+    ASSERT_TRUE(sess->Execute("EXPLAIN ANALYZE SELECT * FROM items").ok());
+    auto post_ea = sess->Execute("SET TRANSACTION NOT DEFERRABLE");
+    EXPECT_FALSE(post_ea.ok());
+    EXPECT_EQ(post_ea.status().sql_state(), SqlState::ACTIVE_SQL_TRANSACTION);
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+
+    // RESET ALL restores defaults to repeatable read / read write / off.
+    ASSERT_TRUE(sess->Execute("RESET ALL").ok());
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_isolation"),
+              "repeatable read");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_read_only"), "off");
+    EXPECT_EQ(show_guc(sess.get(), "default_transaction_deferrable"), "off");
+
+    sess.reset();
+    sess_rw.reset();
     db.reset();
     std::filesystem::remove_all(db_dir);
   }
