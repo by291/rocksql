@@ -41,6 +41,9 @@ add_library(rocksql_core STATIC
   src/execution/vector.cpp
   src/execution/data_chunk.cpp
   src/execution/expression_executor.cpp
+  src/execution/expr/numeric_ops.cpp
+  src/execution/expr/scalar_functions.cpp
+  src/execution/expr/subquery_executor.cpp
   src/execution/pipeline.cpp
   src/execution/operators/seq_scan.cpp
   src/execution/operators/virtual_scan.cpp
