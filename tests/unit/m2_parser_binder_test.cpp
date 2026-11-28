@@ -3,8 +3,11 @@
 // =============================================================================
 //
 // Covers:
-//   - Transactions: BEGIN [ISOLATION LEVEL ...], START TRANSACTION, COMMIT,
-//     ROLLBACK, and rejection of savepoints/2PC/SERIALIZABLE/READ ONLY (0A000)
+//   - Transactions: BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE],
+//     START TRANSACTION, COMMIT [AND [NO] CHAIN], ROLLBACK [AND [NO] CHAIN],
+//     SAVEPOINT, ROLLBACK TO [SAVEPOINT], RELEASE [SAVEPOINT], SET TRANSACTION,
+//     SET SESSION CHARACTERISTICS AS TRANSACTION, and rejection of
+//     2PC/SERIALIZABLE/DEFERRABLE/SET LOCAL/generic SET (0A000)
 //   - Indexes: CREATE [UNIQUE] INDEX [IF NOT EXISTS] (... [ASC|DESC]),
 //     DROP INDEX [IF EXISTS], and rejection of unsupported PG index features
 //   - DML: UPDATE (SET coercion, column refs, alias scoping, duplicate/hidden
@@ -18,6 +21,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "binder/binder.hpp"
@@ -165,11 +169,44 @@ TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
   ASSERT_TRUE(ok_stmts.ok()) << ok_stmts.status().message();
   ASSERT_EQ(ok_stmts.value().size(), 9u);
 
-  for (size_t i = 0; i < 4; ++i) {
-    auto b = Binder::Bind(*ok_stmts.value()[i], *env.catalog);
-    ASSERT_TRUE(b.ok()) << b.status().message();
-    EXPECT_EQ(static_cast<BoundBegin*>(b.value().get())->isolation_level,
-              IsolationLevel::REPEATABLE_READ);
+  {
+    auto b0 = Binder::Bind(*ok_stmts.value()[0], *env.catalog);
+    ASSERT_TRUE(b0.ok()) << b0.status().message();
+    ASSERT_EQ(b0.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb0 = static_cast<BoundBegin*>(b0.value().get());
+    EXPECT_EQ(bb0->isolation_level, std::nullopt);
+    EXPECT_EQ(bb0->access_mode, std::nullopt);
+
+    auto b1 = Binder::Bind(*ok_stmts.value()[1], *env.catalog);
+    ASSERT_TRUE(b1.ok()) << b1.status().message();
+    ASSERT_EQ(b1.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb1 = static_cast<BoundBegin*>(b1.value().get());
+    EXPECT_EQ(bb1->isolation_level, std::nullopt);
+    EXPECT_EQ(bb1->access_mode, std::nullopt);
+
+    auto b2 = Binder::Bind(*ok_stmts.value()[2], *env.catalog);
+    ASSERT_TRUE(b2.ok()) << b2.status().message();
+    ASSERT_EQ(b2.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
+    EXPECT_EQ(bb2->isolation_level, IsolationLevel::REPEATABLE_READ);
+    EXPECT_EQ(bb2->access_mode, AccessMode::READ_WRITE);
+
+    auto b3 = Binder::Bind(*ok_stmts.value()[3], *env.catalog);
+    ASSERT_TRUE(b3.ok()) << b3.status().message();
+    ASSERT_EQ(b3.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
+    EXPECT_EQ(bb3->isolation_level, std::nullopt);
+    EXPECT_EQ(bb3->access_mode, std::nullopt);
+
+    auto b4 = Binder::Bind(*ok_stmts.value()[4], *env.catalog);
+    ASSERT_TRUE(b4.ok()) << b4.status().message();
+    ASSERT_EQ(b4.value()->kind, BoundStmtKind::COMMIT);
+    EXPECT_FALSE(static_cast<BoundCommit*>(b4.value().get())->chain);
+
+    auto b5 = Binder::Bind(*ok_stmts.value()[5], *env.catalog);
+    ASSERT_TRUE(b5.ok()) << b5.status().message();
+    ASSERT_EQ(b5.value()->kind, BoundStmtKind::ROLLBACK);
+    EXPECT_FALSE(static_cast<BoundRollback*>(b5.value().get())->chain);
   }
   for (size_t i = 6; i < 9; ++i) {
     auto b = Binder::Bind(*ok_stmts.value()[i], *env.catalog);
@@ -180,13 +217,7 @@ TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
   const char* unsupported_sqls[] = {
       "BEGIN ISOLATION LEVEL SERIALIZABLE",
       "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
-      "BEGIN READ ONLY",
       "BEGIN DEFERRABLE",
-      "COMMIT AND CHAIN",
-      "ROLLBACK AND CHAIN",
-      "SAVEPOINT sp1",
-      "RELEASE SAVEPOINT sp1",
-      "ROLLBACK TO SAVEPOINT sp1",
       "PREPARE TRANSACTION 'tx1'",
       "EXPLAIN (VERBOSE) SELECT 1",
       "EXPLAIN (FORMAT JSON) SELECT 1",
@@ -195,6 +226,173 @@ TEST(M2ParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
       "VACUUM t",
       "ANALYZE t1, t2",
       "ANALYZE t(id)",
+  };
+  for (const char* sql : unsupported_sqls) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql << " -> " << res.status().message();
+  }
+}
+
+TEST(M2ParserBinderTest, Phase1TransactionControlParsingAndRejections) {
+  TempCatalogEnv env("rocksql_phase1_txn_ctrl_test");
+
+  // 1. BEGIN / START TRANSACTION access modes, options, and last-option-wins.
+  {
+    auto p = Parser::Parse(
+        "BEGIN READ ONLY;"
+        "BEGIN READ WRITE;"
+        "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY, NOT DEFERRABLE;"
+        "BEGIN READ ONLY, READ WRITE;");
+    ASSERT_TRUE(p.ok()) << p.status().message();
+    ASSERT_EQ(p.value().size(), 4u);
+
+    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    ASSERT_TRUE(b0.ok()) << b0.status().message();
+    ASSERT_EQ(b0.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb0 = static_cast<BoundBegin*>(b0.value().get());
+    EXPECT_EQ(bb0->isolation_level, std::nullopt);
+    EXPECT_EQ(bb0->access_mode, AccessMode::READ_ONLY);
+
+    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    ASSERT_TRUE(b1.ok()) << b1.status().message();
+    ASSERT_EQ(b1.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb1 = static_cast<BoundBegin*>(b1.value().get());
+    EXPECT_EQ(bb1->isolation_level, std::nullopt);
+    EXPECT_EQ(bb1->access_mode, AccessMode::READ_WRITE);
+
+    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    ASSERT_TRUE(b2.ok()) << b2.status().message();
+    ASSERT_EQ(b2.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
+    EXPECT_EQ(bb2->isolation_level, IsolationLevel::READ_COMMITTED);
+    EXPECT_EQ(bb2->access_mode, AccessMode::READ_ONLY);
+
+    auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
+    ASSERT_TRUE(b3.ok()) << b3.status().message();
+    ASSERT_EQ(b3.value()->kind, BoundStmtKind::BEGIN);
+    auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
+    EXPECT_EQ(bb3->isolation_level, std::nullopt);
+    EXPECT_EQ(bb3->access_mode, AccessMode::READ_WRITE);
+  }
+
+  // 2. COMMIT / ROLLBACK AND [NO] CHAIN variants.
+  {
+    auto p = Parser::Parse(
+        "COMMIT AND CHAIN;"
+        "COMMIT AND NO CHAIN;"
+        "ROLLBACK AND CHAIN;"
+        "ROLLBACK WORK AND CHAIN;");
+    ASSERT_TRUE(p.ok()) << p.status().message();
+    ASSERT_EQ(p.value().size(), 4u);
+
+    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    ASSERT_TRUE(b0.ok()) << b0.status().message();
+    ASSERT_EQ(b0.value()->kind, BoundStmtKind::COMMIT);
+    EXPECT_TRUE(static_cast<BoundCommit*>(b0.value().get())->chain);
+
+    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    ASSERT_TRUE(b1.ok()) << b1.status().message();
+    ASSERT_EQ(b1.value()->kind, BoundStmtKind::COMMIT);
+    EXPECT_FALSE(static_cast<BoundCommit*>(b1.value().get())->chain);
+
+    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    ASSERT_TRUE(b2.ok()) << b2.status().message();
+    ASSERT_EQ(b2.value()->kind, BoundStmtKind::ROLLBACK);
+    EXPECT_TRUE(static_cast<BoundRollback*>(b2.value().get())->chain);
+
+    auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
+    ASSERT_TRUE(b3.ok()) << b3.status().message();
+    ASSERT_EQ(b3.value()->kind, BoundStmtKind::ROLLBACK);
+    EXPECT_TRUE(static_cast<BoundRollback*>(b3.value().get())->chain);
+  }
+
+  // 3. Savepoint statements: SAVEPOINT, ROLLBACK TO [SAVEPOINT], RELEASE [SAVEPOINT].
+  {
+    auto p = Parser::Parse(
+        "SAVEPOINT sp1;"
+        "SAVEPOINT \"MixedCase\";"
+        "ROLLBACK TO sp1;"
+        "ROLLBACK WORK TO SAVEPOINT sp1;"
+        "ROLLBACK TRANSACTION TO SAVEPOINT sp1;"
+        "RELEASE sp1;"
+        "RELEASE SAVEPOINT sp1;");
+    ASSERT_TRUE(p.ok()) << p.status().message();
+    ASSERT_EQ(p.value().size(), 7u);
+
+    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    ASSERT_TRUE(b0.ok()) << b0.status().message();
+    ASSERT_EQ(b0.value()->kind, BoundStmtKind::SAVEPOINT);
+    EXPECT_EQ(static_cast<BoundSavepoint*>(b0.value().get())->name, "sp1");
+
+    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    ASSERT_TRUE(b1.ok()) << b1.status().message();
+    ASSERT_EQ(b1.value()->kind, BoundStmtKind::SAVEPOINT);
+    EXPECT_EQ(static_cast<BoundSavepoint*>(b1.value().get())->name,
+              "MixedCase");
+
+    for (size_t i = 2; i < 5; ++i) {
+      auto b = Binder::Bind(*p.value()[i], *env.catalog);
+      ASSERT_TRUE(b.ok()) << b.status().message();
+      ASSERT_EQ(b.value()->kind, BoundStmtKind::ROLLBACK_TO_SAVEPOINT);
+      EXPECT_EQ(static_cast<BoundRollbackToSavepoint*>(b.value().get())->name,
+                "sp1");
+    }
+
+    for (size_t i = 5; i < 7; ++i) {
+      auto b = Binder::Bind(*p.value()[i], *env.catalog);
+      ASSERT_TRUE(b.ok()) << b.status().message();
+      ASSERT_EQ(b.value()->kind, BoundStmtKind::RELEASE_SAVEPOINT);
+      EXPECT_EQ(static_cast<BoundReleaseSavepoint*>(b.value().get())->name,
+                "sp1");
+    }
+  }
+
+  // 4. SET TRANSACTION & SET SESSION CHARACTERISTICS AS TRANSACTION.
+  {
+    auto p = Parser::Parse(
+        "SET TRANSACTION READ ONLY;"
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE;"
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY, "
+        "ISOLATION LEVEL READ COMMITTED;");
+    ASSERT_TRUE(p.ok()) << p.status().message();
+    ASSERT_EQ(p.value().size(), 3u);
+
+    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    ASSERT_TRUE(b0.ok()) << b0.status().message();
+    ASSERT_EQ(b0.value()->kind, BoundStmtKind::SET_TRANSACTION);
+    auto* bs0 = static_cast<BoundSetTransaction*>(b0.value().get());
+    EXPECT_EQ(bs0->isolation_level, std::nullopt);
+    EXPECT_EQ(bs0->access_mode, AccessMode::READ_ONLY);
+
+    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    ASSERT_TRUE(b1.ok()) << b1.status().message();
+    ASSERT_EQ(b1.value()->kind, BoundStmtKind::SET_TRANSACTION);
+    auto* bs1 = static_cast<BoundSetTransaction*>(b1.value().get());
+    EXPECT_EQ(bs1->isolation_level, IsolationLevel::READ_COMMITTED);
+    EXPECT_EQ(bs1->access_mode, AccessMode::READ_WRITE);
+
+    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    ASSERT_TRUE(b2.ok()) << b2.status().message();
+    ASSERT_EQ(b2.value()->kind, BoundStmtKind::SET_SESSION_CHARACTERISTICS);
+    auto* bsc =
+        static_cast<BoundSetSessionCharacteristics*>(b2.value().get());
+    EXPECT_EQ(bsc->isolation_level, IsolationLevel::READ_COMMITTED);
+    EXPECT_EQ(bsc->access_mode, AccessMode::READ_ONLY);
+  }
+
+  // 5. Unsupported PG transaction / GUC / 2PC variants -> 0A000.
+  const char* unsupported_sqls[] = {
+      "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+      "SET TRANSACTION DEFERRABLE",
+      "SET LOCAL TRANSACTION READ ONLY",
+      "SET TRANSACTION SNAPSHOT '000003A1-1'",
+      "SET search_path TO public",
+      "RESET ALL",
+      "PREPARE TRANSACTION 'tx1'",
+      "COMMIT PREPARED 'tx1'",
+      "ROLLBACK PREPARED 'tx1'",
   };
   for (const char* sql : unsupported_sqls) {
     auto res = Parser::Parse(sql);

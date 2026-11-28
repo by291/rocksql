@@ -23,7 +23,7 @@
 
 namespace rocksql {
 
-// Discriminator for bound SQL statements across M1, M2, and M3.
+// Discriminator for bound SQL statements across M1, M2, M3, and Phase 1.1.
 enum class BoundStmtKind {
   CREATE_TABLE,
   DROP_TABLE,
@@ -32,6 +32,11 @@ enum class BoundStmtKind {
   BEGIN,
   COMMIT,
   ROLLBACK,
+  SAVEPOINT,
+  ROLLBACK_TO_SAVEPOINT,
+  RELEASE_SAVEPOINT,
+  SET_TRANSACTION,
+  SET_SESSION_CHARACTERISTICS,
   CREATE_INDEX,
   DROP_INDEX,
   UPDATE,
@@ -270,23 +275,85 @@ inline BoundSelect::BoundSelect() noexcept
 
 inline BoundSelect::~BoundSelect() = default;
 
-// Bound `BEGIN` / `START TRANSACTION` with validated isolation level.
+// Bound `BEGIN` / `START TRANSACTION` with optional isolation level and
+// access mode (`std::nullopt` inherits session defaults at `Session::Execute`
+// time).
 struct BoundBegin : BoundStatement {
-  IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ;
+  std::optional<IsolationLevel> isolation_level;
+  std::optional<AccessMode> access_mode;
 
-  explicit BoundBegin(
-      IsolationLevel iso = IsolationLevel::REPEATABLE_READ) noexcept
-      : BoundStatement(BoundStmtKind::BEGIN), isolation_level(iso) {}
+  BoundBegin() noexcept : BoundStatement(BoundStmtKind::BEGIN) {}
+  BoundBegin(std::optional<IsolationLevel> iso,
+             std::optional<AccessMode> mode) noexcept
+      : BoundStatement(BoundStmtKind::BEGIN),
+        isolation_level(iso),
+        access_mode(mode) {}
 };
 
-// Bound `COMMIT`.
+// Bound `COMMIT [AND [NO] CHAIN]`.
 struct BoundCommit : BoundStatement {
-  BoundCommit() noexcept : BoundStatement(BoundStmtKind::COMMIT) {}
+  bool chain = false;
+
+  explicit BoundCommit(bool and_chain = false) noexcept
+      : BoundStatement(BoundStmtKind::COMMIT), chain(and_chain) {}
 };
 
-// Bound `ROLLBACK`.
+// Bound `ROLLBACK [AND [NO] CHAIN]`.
 struct BoundRollback : BoundStatement {
-  BoundRollback() noexcept : BoundStatement(BoundStmtKind::ROLLBACK) {}
+  bool chain = false;
+
+  explicit BoundRollback(bool and_chain = false) noexcept
+      : BoundStatement(BoundStmtKind::ROLLBACK), chain(and_chain) {}
+};
+
+// Bound `SAVEPOINT <name>`.
+struct BoundSavepoint : BoundStatement {
+  std::string name;
+
+  explicit BoundSavepoint(std::string sp_name)
+      : BoundStatement(BoundStmtKind::SAVEPOINT), name(std::move(sp_name)) {}
+};
+
+// Bound `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] <name>`.
+struct BoundRollbackToSavepoint : BoundStatement {
+  std::string name;
+
+  explicit BoundRollbackToSavepoint(std::string sp_name)
+      : BoundStatement(BoundStmtKind::ROLLBACK_TO_SAVEPOINT),
+        name(std::move(sp_name)) {}
+};
+
+// Bound `RELEASE [SAVEPOINT] <name>`.
+struct BoundReleaseSavepoint : BoundStatement {
+  std::string name;
+
+  explicit BoundReleaseSavepoint(std::string sp_name)
+      : BoundStatement(BoundStmtKind::RELEASE_SAVEPOINT),
+        name(std::move(sp_name)) {}
+};
+
+// Bound `SET TRANSACTION <transaction_mode [, ...]>`.
+struct BoundSetTransaction : BoundStatement {
+  std::optional<IsolationLevel> isolation_level;
+  std::optional<AccessMode> access_mode;
+
+  BoundSetTransaction(std::optional<IsolationLevel> iso,
+                      std::optional<AccessMode> mode) noexcept
+      : BoundStatement(BoundStmtKind::SET_TRANSACTION),
+        isolation_level(iso),
+        access_mode(mode) {}
+};
+
+// Bound `SET SESSION CHARACTERISTICS AS TRANSACTION <transaction_mode [, ...]>`.
+struct BoundSetSessionCharacteristics : BoundStatement {
+  std::optional<IsolationLevel> isolation_level;
+  std::optional<AccessMode> access_mode;
+
+  BoundSetSessionCharacteristics(std::optional<IsolationLevel> iso,
+                                 std::optional<AccessMode> mode) noexcept
+      : BoundStatement(BoundStmtKind::SET_SESSION_CHARACTERISTICS),
+        isolation_level(iso),
+        access_mode(mode) {}
 };
 
 // Bound `CREATE [UNIQUE] INDEX`: carries a validated `CreateIndexRequest`

@@ -670,15 +670,44 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
       return BindSelect(static_cast<const ast::SelectStmt&>(stmt), catalog,
                         params);
 
-    case ast::StmtKind::BEGIN:
-      return std::make_unique<BoundBegin>(
-          static_cast<const ast::BeginStmt&>(stmt).isolation_level);
+    case ast::StmtKind::BEGIN: {
+      const auto& begin_stmt = static_cast<const ast::BeginStmt&>(stmt);
+      return std::make_unique<BoundBegin>(begin_stmt.isolation_level,
+                                          begin_stmt.access_mode);
+    }
 
     case ast::StmtKind::COMMIT:
-      return std::make_unique<BoundCommit>();
+      return std::make_unique<BoundCommit>(
+          static_cast<const ast::CommitStmt&>(stmt).chain);
 
     case ast::StmtKind::ROLLBACK:
-      return std::make_unique<BoundRollback>();
+      return std::make_unique<BoundRollback>(
+          static_cast<const ast::RollbackStmt&>(stmt).chain);
+
+    case ast::StmtKind::SAVEPOINT:
+      return std::make_unique<BoundSavepoint>(
+          static_cast<const ast::SavepointStmt&>(stmt).name);
+
+    case ast::StmtKind::ROLLBACK_TO_SAVEPOINT:
+      return std::make_unique<BoundRollbackToSavepoint>(
+          static_cast<const ast::RollbackToSavepointStmt&>(stmt).name);
+
+    case ast::StmtKind::RELEASE_SAVEPOINT:
+      return std::make_unique<BoundReleaseSavepoint>(
+          static_cast<const ast::ReleaseSavepointStmt&>(stmt).name);
+
+    case ast::StmtKind::SET_TRANSACTION: {
+      const auto& set_txn = static_cast<const ast::SetTransactionStmt&>(stmt);
+      return std::make_unique<BoundSetTransaction>(set_txn.isolation_level,
+                                                   set_txn.access_mode);
+    }
+
+    case ast::StmtKind::SET_SESSION_CHARACTERISTICS: {
+      const auto& set_sess =
+          static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt);
+      return std::make_unique<BoundSetSessionCharacteristics>(
+          set_sess.isolation_level, set_sess.access_mode);
+    }
 
     case ast::StmtKind::CREATE_INDEX:
       return BindCreateIndex(static_cast<const ast::CreateIndexStmt&>(stmt),

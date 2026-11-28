@@ -1076,14 +1076,190 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
 // Transaction & Utility (`EXPLAIN`, `VACUUM`, `ANALYZE`) Statement Converters
 // -----------------------------------------------------------------------------
 
+// Extracts a Boolean-valued integer/bool constant from a transaction-mode
+// `DefElem` (`transaction_read_only` or `transaction_deferrable`). PostgreSQL's
+// grammar constructs `A_Const` wrapping an integer `0`/`1`, and this helper
+// also handles `boolval`/`Integer`/`Boolean` nodes defensively.
+Result<bool> ExtractTxnBoolOption(const PgQuery__DefElem& de,
+                                  std::string_view defname) {
+  if (de.arg == nullptr) {
+    return Unsupported(fmt::format("transaction option '{}'", defname));
+  }
+
+  const PgQuery__Node* arg = de.arg;
+  if (arg->node_case == PG_QUERY__NODE__NODE_A_CONST &&
+      arg->a_const != nullptr) {
+    const PgQuery__AConst& c = *arg->a_const;
+    if (!c.isnull && c.val_case == PG_QUERY__A__CONST__VAL_IVAL &&
+        c.ival != nullptr) {
+      return c.ival->ival != 0;
+    }
+    if (!c.isnull && c.val_case == PG_QUERY__A__CONST__VAL_BOOLVAL &&
+        c.boolval != nullptr) {
+      return c.boolval->boolval != 0;
+    }
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "Parser: {} missing integer/bool constant", defname);
+  }
+
+  if (arg->node_case == PG_QUERY__NODE__NODE_INTEGER &&
+      arg->integer != nullptr) {
+    return arg->integer->ival != 0;
+  }
+  if (arg->node_case == PG_QUERY__NODE__NODE_BOOLEAN &&
+      arg->boolean != nullptr) {
+    return arg->boolean->boolval != 0;
+  }
+
+  return Unsupported(
+      fmt::format("non-constant transaction option '{}'", defname));
+}
+
+// Parses PostgreSQL transaction-mode `DefElem` lists shared across `BEGIN`,
+// `START TRANSACTION`, `SET TRANSACTION`, and `SET SESSION CHARACTERISTICS`:
+//   - `transaction_isolation`: `"repeatable read"` -> `REPEATABLE_READ`,
+//     `"read committed"` -> `READ_COMMITTED`; `"serializable"`,
+//     `"read uncommitted"`, and any unknown level fail with `0A000`.
+//   - `transaction_read_only`: non-zero (`READ ONLY`) -> `AccessMode::READ_ONLY`,
+//     zero (`READ WRITE`) -> `AccessMode::READ_WRITE`.
+//   - `transaction_deferrable`: zero (`NOT DEFERRABLE`) is accepted as a no-op;
+//     non-zero (`DEFERRABLE`) fails with `0A000` (requires SSI).
+//
+// Options are applied sequentially without rejecting repeated categories so
+// that, matching PostgreSQL's `transaction_mode_list`, the last option wins
+// (e.g. `BEGIN READ ONLY, READ WRITE` resolves to `READ_WRITE`).
+Status ParseTxnModeOptions(std::span<PgQuery__Node* const> nodes,
+                           std::optional<IsolationLevel>* iso,
+                           std::optional<AccessMode>* mode) {
+  for (const PgQuery__Node* opt_node : nodes) {
+    if (opt_node == nullptr ||
+        opt_node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
+        opt_node->def_elem == nullptr) {
+      return Unsupported("unexpected transaction option node");
+    }
+
+    const PgQuery__DefElem& de = *opt_node->def_elem;
+    const std::string_view defname = PbStr(de.defname);
+
+    if (de.arg == nullptr) {
+      return Unsupported(fmt::format("transaction option '{}'", defname));
+    }
+
+    if (defname == "transaction_isolation") {
+      std::string_view iso_str;
+      if (de.arg->node_case == PG_QUERY__NODE__NODE_A_CONST &&
+          de.arg->a_const != nullptr) {
+        const PgQuery__AConst& a_const = *de.arg->a_const;
+        if (a_const.isnull ||
+            a_const.val_case != PG_QUERY__A__CONST__VAL_SVAL ||
+            a_const.sval == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: transaction_isolation missing sval");
+        }
+        iso_str = PbStr(a_const.sval->sval);
+      } else if (de.arg->node_case == PG_QUERY__NODE__NODE_STRING &&
+                 de.arg->string != nullptr) {
+        iso_str = PbStr(de.arg->string->sval);
+      } else {
+        return Unsupported(
+            fmt::format("non-constant transaction option '{}'", defname));
+      }
+
+      if (iso_str == "repeatable read") {
+        *iso = IsolationLevel::REPEATABLE_READ;
+      } else if (iso_str == "read committed") {
+        *iso = IsolationLevel::READ_COMMITTED;
+      } else {
+        return Unsupported(fmt::format("isolation level '{}'", iso_str));
+      }
+    } else if (defname == "transaction_read_only") {
+      auto read_only = ExtractTxnBoolOption(de, defname);
+      if (!read_only.ok()) return read_only.status();
+      *mode = read_only.value() ? AccessMode::READ_ONLY
+                                : AccessMode::READ_WRITE;
+    } else if (defname == "transaction_deferrable") {
+      auto deferrable = ExtractTxnBoolOption(de, defname);
+      if (!deferrable.ok()) return deferrable.status();
+      if (deferrable.value()) {
+        return Unsupported("DEFERRABLE transactions");
+      }
+    } else {
+      return Unsupported(fmt::format("transaction option '{}'", defname));
+    }
+  }
+
+  return Status::Ok();
+}
+
+// Extracts the savepoint name from `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, or
+// `RELEASE [SAVEPOINT]`. Modern `libpg-query` sets `stmt.savepoint_name`,
+// while older grammar variants encoded `DefElem("savepoint_name", String|AConst)`
+// inside `stmt.options`; checking both avoids fragility while still rejecting
+// `AND CHAIN` or unexpected extra options with `0A000`.
+Result<std::string> ExtractSavepointName(
+    const PgQuery__TransactionStmt& stmt) {
+  if (stmt.chain) {
+    return Unsupported("AND CHAIN on savepoint statement");
+  }
+
+  std::string name(PbStr(stmt.savepoint_name));
+  const auto options = PbNodes(stmt.options, stmt.n_options);
+
+  if (!name.empty()) {
+    if (!options.empty()) {
+      return Unsupported("savepoint options");
+    }
+    return name;
+  }
+
+  for (const PgQuery__Node* opt_node : options) {
+    if (opt_node == nullptr ||
+        opt_node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
+        opt_node->def_elem == nullptr) {
+      return Unsupported("unexpected savepoint option node");
+    }
+
+    const PgQuery__DefElem& de = *opt_node->def_elem;
+    const std::string_view defname = PbStr(de.defname);
+    if (defname != "savepoint_name") {
+      return Unsupported(fmt::format("savepoint option '{}'", defname));
+    }
+    if (de.arg == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: savepoint_name DefElem missing arg");
+    }
+
+    if (de.arg->node_case == PG_QUERY__NODE__NODE_STRING &&
+        de.arg->string != nullptr) {
+      name = std::string(PbStr(de.arg->string->sval));
+    } else if (de.arg->node_case == PG_QUERY__NODE__NODE_A_CONST &&
+               de.arg->a_const != nullptr && !de.arg->a_const->isnull &&
+               de.arg->a_const->val_case == PG_QUERY__A__CONST__VAL_SVAL &&
+               de.arg->a_const->sval != nullptr) {
+      name = std::string(PbStr(de.arg->a_const->sval->sval));
+    } else {
+      return Unsupported("non-string savepoint_name option");
+    }
+  }
+
+  if (name.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: TransactionStmt missing savepoint_name");
+  }
+  return name;
+}
+
 // Parses `TransactionStmt`:
 //   - `TRANS_STMT_BEGIN` / `TRANS_STMT_START`:
 //       `options` holds `DefElem` nodes (`transaction_isolation`,
-//       `transaction_read_only`, `transaction_deferrable`). Defaults to
-//       `REPEATABLE_READ`.
-//   - `TRANS_STMT_COMMIT` / `TRANS_STMT_ROLLBACK`: reject `chain` (`AND CHAIN`)
-//     and non-empty `options` with `0A000`.
-//   - Savepoints / 2PC (`TRANS_STMT_SAVEPOINT`, etc.): reject with `0A000`.
+//       `transaction_read_only`, `transaction_deferrable`). Omitted fields stay
+//       `std::nullopt` so `Session` inherits session defaults at `BEGIN` time.
+//   - `TRANS_STMT_COMMIT` / `TRANS_STMT_ROLLBACK`: propagates `stmt.chain`
+//     (`AND [NO] CHAIN`) and rejects non-empty `options` with `0A000`.
+//   - `TRANS_STMT_SAVEPOINT` / `TRANS_STMT_ROLLBACK_TO` / `TRANS_STMT_RELEASE`:
+//     extracts savepoint identifier and rejects `chain` / extra options.
+//   - 2PC (`TRANS_STMT_PREPARE`, `COMMIT_PREPARED`, `ROLLBACK_PREPARED`):
+//     rejected with `0A000`.
 Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
     const PgQuery__TransactionStmt& stmt) {
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_BEGIN ||
@@ -1092,89 +1268,93 @@ Result<std::unique_ptr<ast::Statement>> ParseTransactionStmt(
       return Unsupported("AND CHAIN on BEGIN");
     }
 
-    IsolationLevel iso = IsolationLevel::REPEATABLE_READ;
-
-    for (const PgQuery__Node* opt_node : PbNodes(stmt.options, stmt.n_options)) {
-      if (opt_node == nullptr ||
-          opt_node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
-          opt_node->def_elem == nullptr) {
-        return Unsupported("unexpected transaction option node");
-      }
-      const PgQuery__DefElem& de = *opt_node->def_elem;
-      const std::string_view defname = PbStr(de.defname);
-
-      if (de.arg == nullptr) {
-        return Unsupported(fmt::format("transaction option '{}'", defname));
-      }
-      if (de.arg->node_case != PG_QUERY__NODE__NODE_A_CONST ||
-          de.arg->a_const == nullptr) {
-        return Unsupported(
-            fmt::format("non-constant transaction option '{}'", defname));
-      }
-      const PgQuery__AConst& a_const = *de.arg->a_const;
-
-      if (defname == "transaction_isolation") {
-        if (a_const.isnull ||
-            a_const.val_case != PG_QUERY__A__CONST__VAL_SVAL ||
-            a_const.sval == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "Parser: transaction_isolation missing sval");
-        }
-        const std::string_view iso_str = PbStr(a_const.sval->sval);
-        if (iso_str == "repeatable read") {
-          iso = IsolationLevel::REPEATABLE_READ;
-        } else if (iso_str == "read committed") {
-          iso = IsolationLevel::READ_COMMITTED;
-        } else {
-          return Unsupported(fmt::format("isolation level '{}'", iso_str));
-        }
-      } else if (defname == "transaction_read_only") {
-        if (a_const.isnull ||
-            a_const.val_case != PG_QUERY__A__CONST__VAL_IVAL ||
-            a_const.ival == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "Parser: transaction_read_only missing ival");
-        }
-        if (a_const.ival->ival != 0) {
-          return Unsupported("READ ONLY transactions");
-        }
-      } else if (defname == "transaction_deferrable") {
-        if (a_const.isnull ||
-            a_const.val_case != PG_QUERY__A__CONST__VAL_IVAL ||
-            a_const.ival == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "Parser: transaction_deferrable missing ival");
-        }
-        if (a_const.ival->ival != 0) {
-          return Unsupported("DEFERRABLE transactions");
-        }
-      } else {
-        return Unsupported(fmt::format("transaction option '{}'", defname));
-      }
+    std::optional<IsolationLevel> iso;
+    std::optional<AccessMode> mode;
+    Status st = ParseTxnModeOptions(PbNodes(stmt.options, stmt.n_options), &iso,
+                                    &mode);
+    if (!st.ok()) {
+      return st;
     }
 
-    return std::make_unique<ast::BeginStmt>(iso);
+    return std::make_unique<ast::BeginStmt>(iso, mode);
   }
 
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_COMMIT) {
-    if (stmt.chain) return Unsupported("COMMIT AND CHAIN");
     if (!PbNodes(stmt.options, stmt.n_options).empty()) {
       return Unsupported("COMMIT options");
     }
-    return std::make_unique<ast::CommitStmt>();
+    return std::make_unique<ast::CommitStmt>(stmt.chain != 0);
   }
 
   if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_ROLLBACK) {
-    if (stmt.chain) return Unsupported("ROLLBACK AND CHAIN");
     if (!PbNodes(stmt.options, stmt.n_options).empty()) {
       return Unsupported("ROLLBACK options");
     }
-    return std::make_unique<ast::RollbackStmt>();
+    return std::make_unique<ast::RollbackStmt>(stmt.chain != 0);
+  }
+
+  if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_SAVEPOINT) {
+    auto sp_name = ExtractSavepointName(stmt);
+    if (!sp_name.ok()) return sp_name.status();
+    return std::make_unique<ast::SavepointStmt>(std::move(sp_name).value());
+  }
+
+  if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_ROLLBACK_TO) {
+    auto sp_name = ExtractSavepointName(stmt);
+    if (!sp_name.ok()) return sp_name.status();
+    return std::make_unique<ast::RollbackToSavepointStmt>(
+        std::move(sp_name).value());
+  }
+
+  if (stmt.kind == PG_QUERY__TRANSACTION_STMT_KIND__TRANS_STMT_RELEASE) {
+    auto sp_name = ExtractSavepointName(stmt);
+    if (!sp_name.ok()) return sp_name.status();
+    return std::make_unique<ast::ReleaseSavepointStmt>(
+        std::move(sp_name).value());
   }
 
   return Unsupported(fmt::format(
       "transaction statement kind '{}'",
       PbEnumName(pg_query__transaction_stmt_kind__descriptor, stmt.kind)));
+}
+
+// Parses `VariableSetStmt`:
+//   - PostgreSQL uses `VariableSetStmt` with `kind == VAR_SET_MULTI` and
+//     `is_local == false` for both `SET TRANSACTION ...` (`name ==
+//     "TRANSACTION"`) and `SET SESSION CHARACTERISTICS AS TRANSACTION ...`
+//     (`name == "SESSION CHARACTERISTICS"`), storing mode `DefElem`s in `args`.
+//   - All other `VariableSetStmt` forms (`SET LOCAL TRANSACTION`,
+//     `SET TRANSACTION SNAPSHOT`, `SET <guc> = ...`, `RESET ...`) are rejected
+//     with SQLSTATE `0A000` (`FEATURE_NOT_SUPPORTED`).
+Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
+    const PgQuery__VariableSetStmt& stmt) {
+  if (stmt.kind != PG_QUERY__VARIABLE_SET_KIND__VAR_SET_MULTI) {
+    const std::string_view var_name = PbStr(stmt.name);
+    return Unsupported(fmt::format(
+        "SET/RESET statement '{}'", var_name.empty() ? "<all>" : var_name));
+  }
+
+  if (stmt.is_local) {
+    return Unsupported("SET LOCAL TRANSACTION");
+  }
+
+  const std::string lower_name = ToLowerAscii(PbStr(stmt.name));
+  if (lower_name != "transaction" && lower_name != "session characteristics") {
+    return Unsupported(fmt::format("SET multi-option '{}'", PbStr(stmt.name)));
+  }
+
+  std::optional<IsolationLevel> iso;
+  std::optional<AccessMode> mode;
+  Status st =
+      ParseTxnModeOptions(PbNodes(stmt.args, stmt.n_args), &iso, &mode);
+  if (!st.ok()) {
+    return st;
+  }
+
+  if (lower_name == "transaction") {
+    return std::make_unique<ast::SetTransactionStmt>(iso, mode);
+  }
+  return std::make_unique<ast::SetSessionCharacteristicsStmt>(iso, mode);
 }
 
 Result<bool> ParseBooleanKeyword(std::string_view text) {
@@ -1391,6 +1571,10 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
     case PG_QUERY__NODE__NODE_TRANSACTION_STMT:
       if (node->transaction_stmt == nullptr) break;
       return ParseTransactionStmt(*node->transaction_stmt);
+
+    case PG_QUERY__NODE__NODE_VARIABLE_SET_STMT:
+      if (node->variable_set_stmt == nullptr) break;
+      return ParseVariableSetStmt(*node->variable_set_stmt);
 
     case PG_QUERY__NODE__NODE_EXPLAIN_STMT:
       if (node->explain_stmt == nullptr) break;

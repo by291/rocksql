@@ -51,6 +51,13 @@
 //   - Derived tables (`FROM (SELECT ...) AS alias [(col_aliases...)]`)
 //   - Non-recursive CTEs (`WITH name [(col_aliases...)] AS (SELECT ...)`)
 //   - Expression subqueries (`EXISTS`, `IN`, scalar `(SELECT ...)`)
+//
+// Phase 1.1 Transaction Control Coverage:
+//   - `BEGIN` / `START TRANSACTION` with optional `ISOLATION LEVEL` and
+//     `READ ONLY | READ WRITE` (inheriting session defaults when omitted)
+//   - `COMMIT [AND [NO] CHAIN]` / `ROLLBACK [AND [NO] CHAIN]`
+//   - `SAVEPOINT`, `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT]`, `RELEASE`
+//   - `SET TRANSACTION` and `SET SESSION CHARACTERISTICS AS TRANSACTION`
 // =============================================================================
 
 #include <memory>
@@ -323,6 +330,11 @@ enum class StmtKind {
   BEGIN,
   COMMIT,
   ROLLBACK,
+  SAVEPOINT,
+  ROLLBACK_TO_SAVEPOINT,
+  RELEASE_SAVEPOINT,
+  SET_TRANSACTION,
+  SET_SESSION_CHARACTERISTICS,
   CREATE_INDEX,
   DROP_INDEX,
   UPDATE,
@@ -581,25 +593,89 @@ inline SubqueryExpr::SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
 
 inline SubqueryExpr::~SubqueryExpr() = default;
 
-// `BEGIN [ISOLATION LEVEL REPEATABLE READ | READ COMMITTED]` /
-// `START TRANSACTION ...`. Defaults to `REPEATABLE_READ` (Snapshot Isolation)
-// when no explicit isolation level is provided.
+// `BEGIN [ISOLATION LEVEL ...] [READ ONLY | READ WRITE] [NOT DEFERRABLE]` /
+// `START TRANSACTION ...`.
+// Both fields remain `std::nullopt` when omitted so `Session` inherits its
+// current `session_default_txn_chars_` at `BEGIN` execution time instead of
+// baking in hardcoded parser defaults.
 struct BeginStmt : Statement {
-  IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ;
+  std::optional<IsolationLevel> isolation_level;
+  std::optional<AccessMode> access_mode;
 
-  explicit BeginStmt(
-      IsolationLevel iso = IsolationLevel::REPEATABLE_READ) noexcept
-      : Statement(StmtKind::BEGIN), isolation_level(iso) {}
+  BeginStmt() noexcept : Statement(StmtKind::BEGIN) {}
+  BeginStmt(std::optional<IsolationLevel> iso,
+            std::optional<AccessMode> mode) noexcept
+      : Statement(StmtKind::BEGIN),
+        isolation_level(iso),
+        access_mode(mode) {}
 };
 
-// `COMMIT [TRANSACTION | WORK]`.
+// `COMMIT [TRANSACTION | WORK] [AND [NO] CHAIN]`.
 struct CommitStmt : Statement {
-  CommitStmt() noexcept : Statement(StmtKind::COMMIT) {}
+  bool chain = false;
+
+  explicit CommitStmt(bool and_chain = false) noexcept
+      : Statement(StmtKind::COMMIT), chain(and_chain) {}
 };
 
-// `ROLLBACK [TRANSACTION | WORK]`.
+// `ROLLBACK [TRANSACTION | WORK] [AND [NO] CHAIN]`.
 struct RollbackStmt : Statement {
-  RollbackStmt() noexcept : Statement(StmtKind::ROLLBACK) {}
+  bool chain = false;
+
+  explicit RollbackStmt(bool and_chain = false) noexcept
+      : Statement(StmtKind::ROLLBACK), chain(and_chain) {}
+};
+
+// `SAVEPOINT <name>`.
+struct SavepointStmt : Statement {
+  std::string name;
+
+  explicit SavepointStmt(std::string sp_name)
+      : Statement(StmtKind::SAVEPOINT), name(std::move(sp_name)) {}
+};
+
+// `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] <name>`.
+struct RollbackToSavepointStmt : Statement {
+  std::string name;
+
+  explicit RollbackToSavepointStmt(std::string sp_name)
+      : Statement(StmtKind::ROLLBACK_TO_SAVEPOINT), name(std::move(sp_name)) {}
+};
+
+// `RELEASE [SAVEPOINT] <name>`.
+struct ReleaseSavepointStmt : Statement {
+  std::string name;
+
+  explicit ReleaseSavepointStmt(std::string sp_name)
+      : Statement(StmtKind::RELEASE_SAVEPOINT), name(std::move(sp_name)) {}
+};
+
+// `SET TRANSACTION <transaction_mode [, ...]>`.
+// Only the explicitly supplied fields (`std::nullopt` otherwise) override the
+// active transaction's characteristics.
+struct SetTransactionStmt : Statement {
+  std::optional<IsolationLevel> isolation_level;
+  std::optional<AccessMode> access_mode;
+
+  SetTransactionStmt(std::optional<IsolationLevel> iso,
+                     std::optional<AccessMode> mode) noexcept
+      : Statement(StmtKind::SET_TRANSACTION),
+        isolation_level(iso),
+        access_mode(mode) {}
+};
+
+// `SET SESSION CHARACTERISTICS AS TRANSACTION <transaction_mode [, ...]>`.
+// Only the explicitly supplied fields (`std::nullopt` otherwise) override the
+// session default characteristics for future transactions.
+struct SetSessionCharacteristicsStmt : Statement {
+  std::optional<IsolationLevel> isolation_level;
+  std::optional<AccessMode> access_mode;
+
+  SetSessionCharacteristicsStmt(std::optional<IsolationLevel> iso,
+                                std::optional<AccessMode> mode) noexcept
+      : Statement(StmtKind::SET_SESSION_CHARACTERISTICS),
+        isolation_level(iso),
+        access_mode(mode) {}
 };
 
 // Single key column entry inside `CREATE INDEX ... (col [ASC | DESC], ...)`.

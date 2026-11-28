@@ -798,6 +798,11 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     case BoundStmtKind::BEGIN:
     case BoundStmtKind::COMMIT:
     case BoundStmtKind::ROLLBACK:
+    case BoundStmtKind::SAVEPOINT:
+    case BoundStmtKind::ROLLBACK_TO_SAVEPOINT:
+    case BoundStmtKind::RELEASE_SAVEPOINT:
+    case BoundStmtKind::SET_TRANSACTION:
+    case BoundStmtKind::SET_SESSION_CHARACTERISTICS:
     case BoundStmtKind::EXPLAIN:
     case BoundStmtKind::VACUUM:
       return Status::Error(

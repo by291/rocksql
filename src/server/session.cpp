@@ -557,8 +557,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
     // run mid-transaction, while concurrent explicit transactions share the lock.
     std::shared_lock<SharedGate> schema_lock =
         catalog->AcquireSchemaSharedLock();
-    std::unique_ptr<Transaction> txn =
-        txn_mgr->Begin(begin_stmt.isolation_level);
+    std::unique_ptr<Transaction> txn = txn_mgr->Begin(
+        begin_stmt.isolation_level.value_or(IsolationLevel::REPEATABLE_READ));
     if (!txn) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session::Execute failed to begin transaction");
