@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 

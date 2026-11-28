@@ -19,7 +19,6 @@
 #include <system_error>
 #include <utility>
 
-#include "server/database.hpp"
 #include "server/pg_connection.hpp"
 #include "server/pg_wire.hpp"
 
