@@ -130,7 +130,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   if (txn_state_ == TxnState::FAILED_TXN && !stmts.empty() &&
-      stmts[0] != nullptr && !IsTxnEndStatement(*stmts[0])) {
+      stmts[0] != nullptr && !IsTxnEndStatement(*stmts[0]) &&
+      !IsRollbackToSavepointStatement(*stmts[0])) {
     return fail(Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
@@ -205,6 +206,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   const BoundStatement& bound = *bound_res.value();
   entry.param_types = std::move(resolved_params);
   entry.is_txn_end = IsTxnEndStatement(*stmts[0]);
+  entry.is_rollback_to_savepoint =
+      IsRollbackToSavepointStatement(*stmts[0]);
 
   if (bound.kind == BoundStmtKind::SELECT) {
     auto logical_res = Planner::CreateLogicalPlan(bound);
@@ -253,7 +256,7 @@ Status Session::Bind(
   const PreparedStatement& stmt = stmt_it->second;
 
   if (txn_state_ == TxnState::FAILED_TXN && !stmt.is_empty &&
-      !stmt.is_txn_end) {
+      !stmt.is_txn_end && !stmt.is_rollback_to_savepoint) {
     return fail(stmt.sql,
                 Status::Error(
                     SqlState::IN_FAILED_SQL_TRANSACTION,
@@ -316,6 +319,9 @@ Status Session::Bind(
   portal.is_empty = stmt.is_empty;
   portal.returns_rows = stmt.returns_rows;
   portal.is_txn_end = stmt.is_txn_end;
+  portal.is_rollback_to_savepoint = stmt.is_rollback_to_savepoint;
+  portal.created_at_savepoint_depth =
+      active_txn_ ? active_txn_->savepoint_depth() : 0;
 
   portals_.insert_or_assign(portal_name, std::move(portal));
   return Status::Ok();
@@ -386,7 +392,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     return PortalExecuteResult{.empty_query = true};
   }
 
-  if (txn_state_ == TxnState::FAILED_TXN && !portal.is_txn_end) {
+  if (txn_state_ == TxnState::FAILED_TXN && !portal.is_txn_end &&
+      !portal.is_rollback_to_savepoint) {
     Status err = Status::Error(
         SqlState::IN_FAILED_SQL_TRANSACTION,
         "current transaction is aborted, commands ignored until end of "
@@ -408,12 +415,15 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     // Re-parse and re-bind from `portal.sql` under `schema_lock_` on first
     // execution so any concurrent DDL (e.g. `DROP TABLE`) between `Parse` and
     // `Execute` fails cleanly with `42P01` and never touches stale catalog
-    // pointers. Copy metadata locally because `COMMIT`/`ROLLBACK` clears
-    // `portals_`, destroying `portal`.
+    // pointers. Copy `is_txn_end` and `is_rollback_to_savepoint` locally
+    // before executing because `COMMIT`/`ROLLBACK` clears all `portals_`, and
+    // `ROLLBACK TO SAVEPOINT` can erase this very portal if it was bound after
+    // the target savepoint — touching `portal` afterwards would be UAF.
     const std::string sql = portal.sql;
     const std::vector<LogicalType> param_types = portal.param_types;
     const std::vector<Value> bound_params = portal.bound_params;
     const bool is_txn_end = portal.is_txn_end;
+    const bool is_rollback_to_savepoint = portal.is_rollback_to_savepoint;
 
     auto parsed_res = Parser::Parse(sql);
     if (!parsed_res.ok()) {
@@ -451,10 +461,23 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     LogQueryComplete("extended", sql, last_txn_id_, result.command_tag, rows,
                      elapsed_ms());
 
-    if (is_txn_end) {
-      // `COMMIT` / `ROLLBACK` cleared `portals_`, including this entry.
+    if (is_txn_end || is_rollback_to_savepoint) {
+      // `COMMIT` / `ROLLBACK` (`AND CHAIN` or plain) destroyed `portals_`, and
+      // `ROLLBACK TO SAVEPOINT` may have erased `portal` itself if bound inside
+      // the unwound savepoint scope. Never touch the old `portal` reference;
+      // if a `ROLLBACK TO` portal happened to be bound before the target
+      // savepoint and still exists, re-lookup to mark it executed.
+      std::string tag = std::move(exec_res.value().command_tag);
+      if (is_rollback_to_savepoint) {
+        if (auto surviving = portals_.find(portal_name);
+            surviving != portals_.end()) {
+          surviving->second.executed = true;
+          surviving->second.materialized_result.command_tag = tag;
+        }
+      }
+
       PortalExecuteResult out;
-      out.command_tag = std::move(exec_res.value().command_tag);
+      out.command_tag = std::move(tag);
       out.suspended = false;
       return out;
     }

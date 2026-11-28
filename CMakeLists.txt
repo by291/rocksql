@@ -238,6 +238,11 @@ if(BUILD_TESTING)
   target_compile_options(m2_txn_concurrency_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m2_txn_concurrency_test COMMAND m2_txn_concurrency_test)
 
+  add_executable(txn_savepoint_readonly_test tests/integration/txn_savepoint_readonly_test.cpp)
+  target_link_libraries(txn_savepoint_readonly_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(txn_savepoint_readonly_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME txn_savepoint_readonly_test COMMAND txn_savepoint_readonly_test)
+
   add_executable(m3_agg_sort_limit_test tests/integration/m3_agg_sort_limit_test.cpp)
   target_link_libraries(m3_agg_sort_limit_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m3_agg_sort_limit_test PRIVATE -Wall -Wextra -Wpedantic)

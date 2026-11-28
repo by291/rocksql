@@ -15,6 +15,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -79,6 +80,16 @@ std::string_view IsolationLevelName(IsolationLevel iso) noexcept {
       return "repeatable_read";
     case IsolationLevel::READ_COMMITTED:
       return "read_committed";
+  }
+  return "unknown";
+}
+
+std::string_view AccessModeName(AccessMode mode) noexcept {
+  switch (mode) {
+    case AccessMode::READ_WRITE:
+      return "read_write";
+    case AccessMode::READ_ONLY:
+      return "read_only";
   }
   return "unknown";
 }
@@ -394,6 +405,54 @@ bool Session::IsTxnEndStatement(const ast::Statement& stmt) noexcept {
          stmt.kind == ast::StmtKind::ROLLBACK;
 }
 
+bool Session::IsRollbackToSavepointStatement(
+    const ast::Statement& stmt) noexcept {
+  return stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT;
+}
+
+Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
+                                    AccessMode mode) {
+  if (mode != AccessMode::READ_ONLY) {
+    return Status::Ok();
+  }
+
+  switch (stmt.kind) {
+    case ast::StmtKind::INSERT:
+      return Status::Error(
+          SqlState::READ_ONLY_SQL_TRANSACTION,
+          "cannot execute INSERT in a read-only transaction");
+    case ast::StmtKind::UPDATE:
+      return Status::Error(
+          SqlState::READ_ONLY_SQL_TRANSACTION,
+          "cannot execute UPDATE in a read-only transaction");
+    case ast::StmtKind::DELETE:
+      return Status::Error(
+          SqlState::READ_ONLY_SQL_TRANSACTION,
+          "cannot execute DELETE in a read-only transaction");
+    case ast::StmtKind::CREATE_TABLE:
+    case ast::StmtKind::DROP_TABLE:
+    case ast::StmtKind::CREATE_INDEX:
+    case ast::StmtKind::DROP_INDEX:
+      return Status::Errorf(
+          SqlState::READ_ONLY_SQL_TRANSACTION,
+          "cannot execute {} in a read-only transaction",
+          StmtBlockRejectionName(stmt.kind));
+    case ast::StmtKind::EXPLAIN: {
+      // Plain `EXPLAIN <DML>` only builds and prints the physical plan without
+      // mutating storage, so PostgreSQL permits it even in `READ ONLY`.
+      // `EXPLAIN ANALYZE <DML>` executes the plan and must fail with `25006`,
+      // whereas `EXPLAIN ANALYZE SELECT` remains permitted.
+      const auto& exp = static_cast<const ast::ExplainStmt&>(stmt);
+      if (exp.analyze && exp.inner != nullptr) {
+        return CheckReadOnlyReject(*exp.inner, mode);
+      }
+      return Status::Ok();
+    }
+    default:
+      return Status::Ok();
+  }
+}
+
 Status Session::FailInTxn(Status err) {
   if (txn_state_ == TxnState::IN_TXN) {
     txn_state_ = TxnState::FAILED_TXN;
@@ -436,8 +495,135 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
     txn_schema_lock_.unlock();
   }
 
+  // `SET SESSION CHARACTERISTICS` is transactional in PostgreSQL: when an
+  // explicit transaction aborts (full ROLLBACK, failed COMMIT, or disconnect),
+  // restore the session defaults saved when that transaction began.
+  if (txn_saved_session_chars_.has_value()) {
+    session_default_txn_chars_ = *txn_saved_session_chars_;
+    txn_saved_session_chars_.reset();
+  }
+  savepoint_session_chars_.clear();
+
   txn_state_ = TxnState::IDLE;
   portals_.clear();
+}
+
+Status Session::BeginChainedTxn(TxnCharacteristics chars) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+
+  // DDL fairness invariant: always release `txn_schema_lock_` BEFORE acquiring
+  // the chained transaction's shared lock. `SharedGate::lock_shared()` blocks
+  // whenever `waiting_writers_ > 0`, so dropping and re-acquiring the shared
+  // lock gives any queued DDL writer (`CREATE/DROP TABLE|INDEX`) immediate
+  // priority between chained transactions instead of starving it indefinitely.
+  // `active_txn_` is always reset/aborted prior to calling `BeginChainedTxn`
+  // so no `Transaction` handle ever outlives its shared schema lock.
+  if (txn_schema_lock_.owns_lock()) {
+    txn_schema_lock_.unlock();
+  }
+
+  std::shared_lock<SharedGate> schema_lock = catalog->AcquireSchemaSharedLock();
+
+  std::unique_ptr<Transaction> txn =
+      txn_mgr->Begin(chars.isolation_level, chars.access_mode);
+  if (!txn) {
+    txn_state_ = TxnState::IDLE;
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Session failed to begin chained transaction");
+  }
+
+  txn_schema_lock_ = std::move(schema_lock);
+  active_txn_ = std::move(txn);
+  txn_state_ = TxnState::IN_TXN;
+  txn_saved_session_chars_ = session_default_txn_chars_;
+  savepoint_session_chars_.clear();
+  last_txn_id_ = active_txn_->txn_id();
+
+  spdlog::debug(
+      "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={} "
+      "chained=true",
+      conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
+      IsolationLevelName(active_txn_->isolation_level()),
+      AccessModeName(active_txn_->access_mode()));
+  return Status::Ok();
+}
+
+Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
+  if (!active_txn_) {
+    return FailInTxn(Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session missing active transaction on ROLLBACK TO SAVEPOINT"));
+  }
+
+  // Resolve the savepoint's stack index BEFORE unwinding `active_txn_` so we
+  // know the exact index into our parallel `savepoint_session_chars_` stack and
+  // which portals (created strictly after that savepoint) must be closed.
+  const std::optional<size_t> target_idx =
+      active_txn_->FindSavepointIndex(name);
+  if (!target_idx.has_value()) {
+    return FailInTxn(Status::Errorf(
+        SqlState::INVALID_SAVEPOINT_SPECIFICATION,
+        "savepoint \"{}\" does not exist", name));
+  }
+
+  if (Status st = active_txn_->RollbackToSavepoint(name); !st.ok()) {
+    return FailInTxn(std::move(st));
+  }
+
+  // `savepoint_session_chars_` stays strictly parallel to `Transaction`'s
+  // savepoint stack: index `i` captures the session defaults active right
+  // before savepoint `i` was created. Restoring `[target_idx]` and truncating
+  // to `target_idx + 1` keeps the target savepoint's snapshot alive on the
+  // stack so repeated `ROLLBACK TO <name>` calls remain idempotent.
+  if (*target_idx < savepoint_session_chars_.size()) {
+    session_default_txn_chars_ = savepoint_session_chars_[*target_idx];
+    savepoint_session_chars_.resize(*target_idx + 1);
+  }
+  assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
+
+  // Close portals bound strictly after the target savepoint while preserving
+  // portals created at or before it (`created_at_savepoint_depth <= target_idx`).
+  std::erase_if(portals_, [target_depth = *target_idx](const auto& item) {
+    return item.second.created_at_savepoint_depth > target_depth;
+  });
+
+  // `ROLLBACK TO SAVEPOINT` recovers an aborted (`FAILED_TXN` / `'E'`) block
+  // back to active `IN_TXN` (`'T'`).
+  txn_state_ = TxnState::IN_TXN;
+
+  spdlog::debug(
+      "txn_rollback_to_savepoint conn_id={} txn_id={} savepoint=\"{}\" "
+      "depth={}",
+      conn_id_, active_txn_->txn_id(), name, active_txn_->savepoint_depth());
+  return QueryResult{.command_tag = "ROLLBACK"};
+}
+
+Result<QueryResult> Session::ExecuteAbortOrRollback(bool chain,
+                                                    std::string_view reason) {
+  const TxnCharacteristics prev_chars =
+      active_txn_ ? active_txn_->characteristics() : session_default_txn_chars_;
+
+  AbortAndResetExplicitTxn(reason);
+
+  if (chain) {
+    if (Status st = BeginChainedTxn(prev_chars); !st.ok()) {
+      return st;
+    }
+  }
+
+  return QueryResult{.command_tag = "ROLLBACK"};
+}
+
+QueryResult Session::ApplySessionCharacteristics(
+    const ast::SetSessionCharacteristicsStmt& stmt) noexcept {
+  if (stmt.isolation_level.has_value()) {
+    session_default_txn_chars_.isolation_level = *stmt.isolation_level;
+  }
+  if (stmt.access_mode.has_value()) {
+    session_default_txn_chars_.access_mode = *stmt.access_mode;
+  }
+  return QueryResult{.command_tag = "SET"};
 }
 
 Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
@@ -526,12 +712,25 @@ Result<QueryResult> Session::ExecuteStatement(
 
 Result<QueryResult> Session::ExecuteInFailedTxnState(
     const ast::Statement& stmt) {
+  // `ROLLBACK TO [SAVEPOINT] <name>` is the sole non-ending command allowed in
+  // `FAILED_TXN` (`'E'`), unwinding buffered writes and recovering to `'T'`
+  // (or raising `3B001` while remaining in `'E'` if the savepoint is missing).
+  if (stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT) {
+    const auto& rb_sp = static_cast<const ast::RollbackToSavepointStmt&>(stmt);
+    return ExecuteRollbackToSavepoint(rb_sp.name);
+  }
+
   // In PostgreSQL's `TBLOCK_ABORT` state, both `ROLLBACK` and `COMMIT` clean up
-  // the aborted transaction block, clear open portals, restore `IDLE` ('I'),
-  // and return `"ROLLBACK"`.
+  // the aborted transaction block, restore any pre-BEGIN session defaults,
+  // clear open portals, and emit `"ROLLBACK"`. With `AND CHAIN`, immediately
+  // begin a replacement transaction inheriting the ended block's isolation
+  // level and access mode.
   if (IsTxnEndStatement(stmt)) {
-    AbortAndResetExplicitTxn();
-    return QueryResult{.command_tag = "ROLLBACK"};
+    const bool chain =
+        (stmt.kind == ast::StmtKind::COMMIT)
+            ? static_cast<const ast::CommitStmt&>(stmt).chain
+            : static_cast<const ast::RollbackStmt&>(stmt).chain;
+    return ExecuteAbortOrRollback(chain, chain ? "abort_chain" : "rollback");
   }
 
   return Status::Error(
@@ -552,13 +751,16 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::BEGIN) {
     const auto& begin_stmt = static_cast<const ast::BeginStmt&>(stmt);
+    const IsolationLevel iso = begin_stmt.isolation_level.value_or(
+        session_default_txn_chars_.isolation_level);
+    const AccessMode mode =
+        begin_stmt.access_mode.value_or(session_default_txn_chars_.access_mode);
 
     // Pin shared `schema_lock_` BEFORE creating `active_txn_` so DDL can never
     // run mid-transaction, while concurrent explicit transactions share the lock.
     std::shared_lock<SharedGate> schema_lock =
         catalog->AcquireSchemaSharedLock();
-    std::unique_ptr<Transaction> txn = txn_mgr->Begin(
-        begin_stmt.isolation_level.value_or(IsolationLevel::REPEATABLE_READ));
+    std::unique_ptr<Transaction> txn = txn_mgr->Begin(iso, mode);
     if (!txn) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session::Execute failed to begin transaction");
@@ -567,27 +769,79 @@ Result<QueryResult> Session::ExecuteInIdleState(
     txn_schema_lock_ = std::move(schema_lock);
     active_txn_ = std::move(txn);
     txn_state_ = TxnState::IN_TXN;
+    txn_saved_session_chars_ = session_default_txn_chars_;
+    savepoint_session_chars_.clear();
     last_txn_id_ = active_txn_->txn_id();
-    spdlog::debug("txn_begin conn_id={} txn_id={} read_ts={} isolation={}",
-                  conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
-                  IsolationLevelName(active_txn_->isolation_level()));
+
+    spdlog::debug(
+        "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={}",
+        conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
+        IsolationLevelName(active_txn_->isolation_level()),
+        AccessModeName(active_txn_->access_mode()));
     return QueryResult{.command_tag = "BEGIN"};
   }
 
   if (stmt.kind == ast::StmtKind::COMMIT) {
+    const auto& commit_stmt = static_cast<const ast::CommitStmt&>(stmt);
+    if (commit_stmt.chain) {
+      return Status::Error(
+          SqlState::NO_ACTIVE_SQL_TRANSACTION,
+          "COMMIT AND CHAIN can only be used in transaction blocks");
+    }
     portals_.clear();
     return QueryResult{.command_tag = "COMMIT"};
   }
 
   if (stmt.kind == ast::StmtKind::ROLLBACK) {
+    const auto& rb_stmt = static_cast<const ast::RollbackStmt&>(stmt);
+    if (rb_stmt.chain) {
+      return Status::Error(
+          SqlState::NO_ACTIVE_SQL_TRANSACTION,
+          "ROLLBACK AND CHAIN can only be used in transaction blocks");
+    }
     portals_.clear();
     return QueryResult{.command_tag = "ROLLBACK"};
+  }
+
+  if (stmt.kind == ast::StmtKind::SAVEPOINT) {
+    return Status::Error(SqlState::NO_ACTIVE_SQL_TRANSACTION,
+                         "SAVEPOINT can only be used in transaction blocks");
+  }
+
+  if (stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT) {
+    return Status::Error(
+        SqlState::NO_ACTIVE_SQL_TRANSACTION,
+        "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
+  }
+
+  if (stmt.kind == ast::StmtKind::RELEASE_SAVEPOINT) {
+    return Status::Error(
+        SqlState::NO_ACTIVE_SQL_TRANSACTION,
+        "RELEASE SAVEPOINT can only be used in transaction blocks");
+  }
+
+  if (stmt.kind == ast::StmtKind::SET_TRANSACTION) {
+    spdlog::warn(
+        "set_transaction_outside_txn conn_id={} "
+        "msg=\"SET TRANSACTION can only be used in transaction blocks\"",
+        conn_id_);
+    return QueryResult{.command_tag = "SET"};
+  }
+
+  if (stmt.kind == ast::StmtKind::SET_SESSION_CHARACTERISTICS) {
+    return ApplySessionCharacteristics(
+        static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt));
   }
 
   // ---------------------------------------------------------------------------
   // DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`)
   // ---------------------------------------------------------------------------
   if (IsDdlStmt(stmt.kind)) {
+    if (Status ro_st =
+            CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+        !ro_st.ok()) {
+      return ro_st;
+    }
     return ExecuteDdl(stmt);
   }
 
@@ -620,6 +874,12 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // `EXPLAIN [ANALYZE]` (Plan Formatting & Optional Telemetry Execution)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
+    if (Status ro_st =
+            CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+        !ro_st.ok()) {
+      return ro_st;
+    }
+
     auto schema_lock = catalog->AcquireSchemaSharedLock();
     return ExecuteExplain(stmt, /*active_txn=*/nullptr, param_type_hints,
                           exec_ctx);
@@ -628,13 +888,20 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   // Auto-Commit DML / `SELECT`
   // ---------------------------------------------------------------------------
+  if (Status ro_st =
+          CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+      !ro_st.ok()) {
+    return ro_st;
+  }
+
   // Hold `schema_lock_` SHARED across the full bind -> optimize -> plan ->
   // execute -> commit cycle so concurrent DML/SELECT sessions execute in
   // parallel while DDL serializes cleanly around them.
   auto schema_lock = catalog->AcquireSchemaSharedLock();
 
   std::unique_ptr<Transaction> txn =
-      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
+      txn_mgr->Begin(session_default_txn_chars_.isolation_level,
+                     session_default_txn_chars_.access_mode);
   if (!txn) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::Execute failed to begin transaction");
@@ -672,8 +939,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   }
 
   if (stmt.kind == ast::StmtKind::ROLLBACK) {
-    AbortAndResetExplicitTxn();
-    return QueryResult{.command_tag = "ROLLBACK"};
+    const auto& rb_stmt = static_cast<const ast::RollbackStmt&>(stmt);
+    return ExecuteAbortOrRollback(
+        rb_stmt.chain, rb_stmt.chain ? "rollback_chain" : "rollback");
   }
 
   if (stmt.kind == ast::StmtKind::COMMIT) {
@@ -683,13 +951,16 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
                            "Session missing active transaction on COMMIT");
     }
 
+    const auto& commit_stmt = static_cast<const ast::CommitStmt&>(stmt);
     const uint64_t txn_id = active_txn_->txn_id();
     const size_t write_count = active_txn_->write_count();
+    const TxnCharacteristics prev_chars = active_txn_->characteristics();
     last_txn_id_ = txn_id;
 
     // Attempt MVCC commit BEFORE releasing `txn_schema_lock_`. Regardless of
     // whether Commit succeeds or fails (e.g. `40001` / `23505`), PostgreSQL
-    // ends the transaction block, clears open portals, and restores `'I'`.
+    // ends the transaction block, clears open portals, and restores `'I'`
+    // (without chaining on commit failure).
     Status commit_st = txn_mgr->Commit(active_txn_.get());
     if (!commit_st.ok()) {
       AbortAndResetExplicitTxn("commit_failed");
@@ -700,12 +971,113 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
                   conn_id_, txn_id, write_count, txn_mgr->CurrentTimestamp());
 
     active_txn_.reset();
+    txn_saved_session_chars_.reset();
+    savepoint_session_chars_.clear();
+    portals_.clear();
+
+    if (commit_stmt.chain) {
+      if (Status chain_st = BeginChainedTxn(prev_chars); !chain_st.ok()) {
+        return chain_st;
+      }
+      return QueryResult{.command_tag = "COMMIT"};
+    }
+
     if (txn_schema_lock_.owns_lock()) {
       txn_schema_lock_.unlock();
     }
     txn_state_ = TxnState::IDLE;
-    portals_.clear();
     return QueryResult{.command_tag = "COMMIT"};
+  }
+
+  if (stmt.kind == ast::StmtKind::SAVEPOINT) {
+    if (!active_txn_) {
+      return FailInTxn(Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Session missing active transaction on SAVEPOINT"));
+    }
+
+    const auto& sp_stmt = static_cast<const ast::SavepointStmt&>(stmt);
+
+    // Maintain `savepoint_session_chars_` strictly parallel to `active_txn_`'s
+    // savepoint stack so `ROLLBACK TO` restores pre-savepoint session defaults.
+    savepoint_session_chars_.push_back(session_default_txn_chars_);
+    active_txn_->Savepoint(sp_stmt.name);
+    assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
+
+    spdlog::debug("txn_savepoint conn_id={} txn_id={} savepoint=\"{}\" depth={}",
+                  conn_id_, active_txn_->txn_id(), sp_stmt.name,
+                  active_txn_->savepoint_depth());
+    return QueryResult{.command_tag = "SAVEPOINT"};
+  }
+
+  if (stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT) {
+    const auto& rb_sp = static_cast<const ast::RollbackToSavepointStmt&>(stmt);
+    return ExecuteRollbackToSavepoint(rb_sp.name);
+  }
+
+  if (stmt.kind == ast::StmtKind::RELEASE_SAVEPOINT) {
+    if (!active_txn_) {
+      return FailInTxn(Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Session missing active transaction on RELEASE SAVEPOINT"));
+    }
+
+    const auto& rel_sp = static_cast<const ast::ReleaseSavepointStmt&>(stmt);
+    const std::optional<size_t> target_idx =
+        active_txn_->FindSavepointIndex(rel_sp.name);
+    if (!target_idx.has_value()) {
+      return FailInTxn(Status::Errorf(
+          SqlState::INVALID_SAVEPOINT_SPECIFICATION,
+          "savepoint \"{}\" does not exist", rel_sp.name));
+    }
+
+    if (Status st = active_txn_->ReleaseSavepoint(rel_sp.name); !st.ok()) {
+      return FailInTxn(std::move(st));
+    }
+
+    // Truncate `savepoint_session_chars_` without reverting
+    // `session_default_txn_chars_` so session changes made inside the released
+    // savepoint persist into the enclosing scope.
+    if (*target_idx < savepoint_session_chars_.size()) {
+      savepoint_session_chars_.resize(*target_idx);
+    }
+    assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
+
+    // Clamp surviving portals' depths down to `target_idx` so rolling back a
+    // future sibling savepoint at `target_idx` will not mistakenly drop portals
+    // created before that sibling savepoint.
+    for (auto& [portal_name, portal] : portals_) {
+      (void)portal_name;
+      portal.created_at_savepoint_depth =
+          std::min(portal.created_at_savepoint_depth, *target_idx);
+    }
+
+    spdlog::debug(
+        "txn_release_savepoint conn_id={} txn_id={} savepoint=\"{}\" depth={}",
+        conn_id_, active_txn_->txn_id(), rel_sp.name,
+        active_txn_->savepoint_depth());
+    return QueryResult{.command_tag = "RELEASE"};
+  }
+
+  if (stmt.kind == ast::StmtKind::SET_TRANSACTION) {
+    if (!active_txn_) {
+      return FailInTxn(Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Session missing active transaction on SET TRANSACTION"));
+    }
+
+    const auto& set_txn = static_cast<const ast::SetTransactionStmt&>(stmt);
+    if (Status st = txn_mgr->SetTransactionCharacteristics(
+            active_txn_.get(), set_txn.isolation_level, set_txn.access_mode);
+        !st.ok()) {
+      return FailInTxn(std::move(st));
+    }
+    return QueryResult{.command_tag = "SET"};
+  }
+
+  if (stmt.kind == ast::StmtKind::SET_SESSION_CHARACTERISTICS) {
+    return ApplySessionCharacteristics(
+        static_cast<const ast::SetSessionCharacteristicsStmt&>(stmt));
   }
 
   // ---------------------------------------------------------------------------
@@ -733,6 +1105,11 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
                            "Session missing active transaction");
     }
 
+    if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
+        !ro_st.ok()) {
+      return FailInTxn(std::move(ro_st));
+    }
+
     auto explain_res =
         ExecuteExplain(stmt, active_txn_.get(), param_type_hints, exec_ctx);
     if (!explain_res.ok()) {
@@ -750,6 +1127,15 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session missing active transaction");
   }
+
+  if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
+      !ro_st.ok()) {
+    return FailInTxn(std::move(ro_st));
+  }
+
+  // Record that a snapshot-consuming query/DML ran in this transaction so any
+  // subsequent `SET TRANSACTION` rejects with `25001`.
+  active_txn_->MarkQueryExecuted();
 
   // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
   txn_mgr->BeginStatement(active_txn_.get());
@@ -884,7 +1270,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   // reclaiming versions visible to `ANALYZE`. Read-only `Commit()` fast-paths
   // without acquiring `commit_mutex_` or touching WAL.
   std::unique_ptr<Transaction> txn =
-      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
   if (!txn) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::ExecuteAnalyze failed to begin transaction");
@@ -968,11 +1354,14 @@ Result<QueryResult> Session::ExecuteExplain(
   // `EXPLAIN ANALYZE`: execute the inner plan with per-operator telemetry inside
   // the active explicit transaction (leaving it open for subsequent COMMIT or
   // ROLLBACK) or inside a dedicated auto-commit transaction (committing DML
-  // changes immediately upon completion, matching PostgreSQL).
+  // changes immediately upon completion, matching PostgreSQL). Because
+  // `EXPLAIN ANALYZE` actually consumes the MVCC snapshot, it marks
+  // `query_executed_` (unlike plain `EXPLAIN`, which only formats the plan).
   Transaction* run_txn = active_txn;
   std::unique_ptr<Transaction> owned_txn;
   if (run_txn == nullptr) {
-    owned_txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
+    owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
+                               session_default_txn_chars_.access_mode);
     if (!owned_txn) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -981,6 +1370,7 @@ Result<QueryResult> Session::ExecuteExplain(
     last_txn_id_ = owned_txn->txn_id();
     run_txn = owned_txn.get();
   } else {
+    run_txn->MarkQueryExecuted();
     // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
     txn_mgr->BeginStatement(run_txn);
   }

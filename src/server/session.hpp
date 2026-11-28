@@ -25,10 +25,11 @@
 //       DDL/VACUUM/ANALYZE error rolls back only the failing statement and
 //       transitions to `FAILED_TXN`.
 //   - `FAILED_TXN` (`'E'`):
-//       Aborted explicit transaction block. Only `ROLLBACK` or `COMMIT` (which
-//       PostgreSQL treats identically to `ROLLBACK`, emitting `"ROLLBACK"`) can
-//       end the block and restore `IDLE`; all other valid commands are rejected
-//       with SQLSTATE `25P02` (`in_failed_sql_transaction`).
+//       Aborted explicit transaction block. Only `ROLLBACK`, `COMMIT` (which
+//       PostgreSQL treats identically to `ROLLBACK`, emitting `"ROLLBACK"`),
+//       `COMMIT/ROLLBACK AND CHAIN`, or `ROLLBACK TO [SAVEPOINT] <name>` can
+//       end or recover the block; all other valid commands are rejected with
+//       SQLSTATE `25P02` (`in_failed_sql_transaction`).
 //
 // Extended Query Protocol State:
 //   - `prepared_statements_`: maps statement name (`""` = unnamed) to the
@@ -38,7 +39,8 @@
 //     `Execute` never dereferences stale `TableCatalogEntry` pointers.
 //   - `portals_`: maps portal name (`""` = unnamed) to bound parameter `Value`s
 //     and cached execution results supporting `max_rows` cursor slicing. Open
-//     portals are cleared on `COMMIT` / `ROLLBACK`.
+//     portals are cleared on `COMMIT` / `ROLLBACK` (including `AND CHAIN`) and
+//     pruned back to the target savepoint depth on `ROLLBACK TO SAVEPOINT`.
 //
 // Deadlock-Freedom & Teardown Invariants:
 //   - DDL (`CREATE/DROP TABLE|INDEX`), `VACUUM`, and `ANALYZE` are rejected
@@ -68,6 +70,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "planner/logical_plan.hpp"
+#include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
@@ -76,14 +79,15 @@ struct ExecContext;
 class Transaction;
 
 namespace ast {
+struct SetSessionCharacteristicsStmt;
 struct Statement;
 }  // namespace ast
 
 // Result of executing a single SQL statement, mirroring PostgreSQL wire output:
 //   - `command_tag`: e.g. `"CREATE TABLE"`, `"DROP TABLE"`, `"CREATE INDEX"`,
 //     `"DROP INDEX"`, `"INSERT 0 N"`, `"UPDATE N"`, `"DELETE N"`,
-//     `"SELECT N"`, `"BEGIN"`, `"COMMIT"`, `"ROLLBACK"`, `"EXPLAIN"`,
-//     `"VACUUM"`, `"ANALYZE"`.
+//     `"SELECT N"`, `"BEGIN"`, `"COMMIT"`, `"ROLLBACK"`, `"SAVEPOINT"`,
+//     `"RELEASE"`, `"SET"`, `"EXPLAIN"`, `"VACUUM"`, `"ANALYZE"`.
 //   - `columns`: Result column names & LogicalTypes (populated for `SELECT`
 //     and `EXPLAIN`).
 //   - `rows`: Row-major `Value` matrix (populated for `SELECT` and `EXPLAIN`).
@@ -180,6 +184,7 @@ class Session {
     bool is_empty = false;
     bool returns_rows = false;
     bool is_txn_end = false;
+    bool is_rollback_to_savepoint = false;
   };
 
   struct Portal {
@@ -191,6 +196,8 @@ class Session {
     bool is_empty = false;
     bool returns_rows = false;
     bool is_txn_end = false;
+    bool is_rollback_to_savepoint = false;
+    size_t created_at_savepoint_depth = 0;
     bool executed = false;
     QueryResult materialized_result;
     size_t row_cursor = 0;
@@ -198,9 +205,20 @@ class Session {
 
   [[nodiscard]] static bool IsTxnEndStatement(
       const ast::Statement& stmt) noexcept;
+  [[nodiscard]] static bool IsRollbackToSavepointStatement(
+      const ast::Statement& stmt) noexcept;
+  [[nodiscard]] static Status CheckReadOnlyReject(const ast::Statement& stmt,
+                                                  AccessMode mode);
 
   [[nodiscard]] Status FailInTxn(Status err);
   [[nodiscard]] Status HandleParseError(Status err);
+  [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
+  [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
+      bool chain, std::string_view reason);
+  [[nodiscard]] Result<QueryResult> ExecuteRollbackToSavepoint(
+      std::string_view name);
+  [[nodiscard]] QueryResult ApplySessionCharacteristics(
+      const ast::SetSessionCharacteristicsStmt& stmt) noexcept;
 
   [[nodiscard]] Result<QueryResult> ExecuteStatement(
       const ast::Statement& stmt,
@@ -241,6 +259,19 @@ class Session {
   Database* db_ = nullptr;
   uint32_t conn_id_ = 0;
   uint64_t last_txn_id_ = 0;
+
+  // Session-level default transaction characteristics inherited by `BEGIN`
+  // when options are omitted and used for auto-commit queries in `IDLE`.
+  TxnCharacteristics session_default_txn_chars_;
+
+  // Transactional GUC rollback state for `SET SESSION CHARACTERISTICS`:
+  // - `txn_saved_session_chars_`: snapshot captured on `BEGIN` / chained
+  //   start, restored on full `ROLLBACK` or failed `COMMIT`.
+  // - `savepoint_session_chars_`: parallel stack indexed identically to
+  //   `active_txn_`'s savepoint stack so `ROLLBACK TO` reverts post-savepoint
+  //   `SET SESSION CHARACTERISTICS` changes while `RELEASE` keeps them live.
+  std::optional<TxnCharacteristics> txn_saved_session_chars_;
+  std::vector<TxnCharacteristics> savepoint_session_chars_;
 
   // Destruction order invariant (C++ destroys members in reverse order):
   // `active_txn_` MUST follow `txn_schema_lock_` so the transaction handle is
