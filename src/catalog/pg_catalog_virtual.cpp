@@ -18,9 +18,11 @@
 #include "catalog/pg_catalog_virtual.hpp"
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -738,60 +740,126 @@ struct VirtualTableSpec {
   VirtualMaterializeFn materialize_fn;  // nullptr => empty compatibility view
 };
 
-inline constexpr size_t kNumVirtualTables =
-    static_cast<size_t>(VirtualTableKind::PG_ROLES) + 1;
+// Registry pairing every `VirtualTableKind` with its exact relation name,
+// static column schema function, and optional row materializer. Ordered
+// alongside `VirtualTableIndex` below and validated at compile time.
+constexpr auto kVirtualTableRegistry = std::to_array<VirtualTableSpec>({
+    {VirtualTableKind::PG_CLASS, "pg_class", &StaticSchema<kPgClassCols>,
+     &MaterializePgClass},
+    {VirtualTableKind::PG_NAMESPACE, "pg_namespace",
+     &StaticSchema<kPgNamespaceCols>, &MaterializePgNamespace},
+    {VirtualTableKind::PG_ATTRIBUTE, "pg_attribute",
+     &StaticSchema<kPgAttributeCols>, &MaterializePgAttribute},
+    {VirtualTableKind::PG_TYPE, "pg_type", &StaticSchema<kPgTypeCols>,
+     &MaterializePgType},
+    {VirtualTableKind::PG_INDEX, "pg_index", &StaticSchema<kPgIndexCols>,
+     &MaterializePgIndex},
+    {VirtualTableKind::PG_AM, "pg_am", &StaticSchema<kPgAmCols>,
+     &MaterializePgAm},
+    {VirtualTableKind::PG_ATTRDEF, "pg_attrdef", &StaticSchema<kPgAttrdefCols>,
+     nullptr},
+    {VirtualTableKind::PG_COLLATION, "pg_collation",
+     &StaticSchema<kPgCollationCols>, &MaterializePgCollation},
+    {VirtualTableKind::PG_CONSTRAINT, "pg_constraint",
+     &StaticSchema<kPgConstraintCols>, nullptr},
+    {VirtualTableKind::PG_INHERITS, "pg_inherits",
+     &StaticSchema<kPgInheritsCols>, nullptr},
+    {VirtualTableKind::PG_TABLESPACE, "pg_tablespace",
+     &StaticSchema<kPgTablespaceCols>, nullptr},
+    {VirtualTableKind::PG_STATISTIC_EXT, "pg_statistic_ext",
+     &StaticSchema<kPgStatisticExtCols>, nullptr},
+    {VirtualTableKind::PG_PUBLICATION, "pg_publication",
+     &StaticSchema<kPgPublicationCols>, nullptr},
+    {VirtualTableKind::PG_PUBLICATION_NAMESPACE, "pg_publication_namespace",
+     &StaticSchema<kPgPublicationNamespaceCols>, nullptr},
+    {VirtualTableKind::PG_PUBLICATION_REL, "pg_publication_rel",
+     &StaticSchema<kPgPublicationRelCols>, nullptr},
+    {VirtualTableKind::PG_POLICY, "pg_policy", &StaticSchema<kPgPolicyCols>,
+     nullptr},
+    {VirtualTableKind::PG_REWRITE, "pg_rewrite", &StaticSchema<kPgRewriteCols>,
+     nullptr},
+    {VirtualTableKind::PG_TRIGGER, "pg_trigger", &StaticSchema<kPgTriggerCols>,
+     nullptr},
+    {VirtualTableKind::PG_RULES, "pg_rules", &StaticSchema<kPgRulesCols>,
+     nullptr},
+    {VirtualTableKind::PG_ROLES, "pg_roles", &StaticSchema<kPgRolesCols>,
+     &MaterializePgRoles},
+});
 
-// Ordered strictly by `VirtualTableKind` enumerator value so every lookup by
-// kind is O(1) array indexing and adding a new system view requires one entry.
-inline constexpr std::array<VirtualTableSpec, kNumVirtualTables>
-    kVirtualTableRegistry = {{
-        {VirtualTableKind::PG_CLASS, "pg_class", &StaticSchema<kPgClassCols>,
-         &MaterializePgClass},
-        {VirtualTableKind::PG_NAMESPACE, "pg_namespace",
-         &StaticSchema<kPgNamespaceCols>, &MaterializePgNamespace},
-        {VirtualTableKind::PG_ATTRIBUTE, "pg_attribute",
-         &StaticSchema<kPgAttributeCols>, &MaterializePgAttribute},
-        {VirtualTableKind::PG_TYPE, "pg_type", &StaticSchema<kPgTypeCols>,
-         &MaterializePgType},
-        {VirtualTableKind::PG_INDEX, "pg_index", &StaticSchema<kPgIndexCols>,
-         &MaterializePgIndex},
-        {VirtualTableKind::PG_AM, "pg_am", &StaticSchema<kPgAmCols>,
-         &MaterializePgAm},
-        {VirtualTableKind::PG_ATTRDEF, "pg_attrdef",
-         &StaticSchema<kPgAttrdefCols>, nullptr},
-        {VirtualTableKind::PG_COLLATION, "pg_collation",
-         &StaticSchema<kPgCollationCols>, &MaterializePgCollation},
-        {VirtualTableKind::PG_CONSTRAINT, "pg_constraint",
-         &StaticSchema<kPgConstraintCols>, nullptr},
-        {VirtualTableKind::PG_INHERITS, "pg_inherits",
-         &StaticSchema<kPgInheritsCols>, nullptr},
-        {VirtualTableKind::PG_TABLESPACE, "pg_tablespace",
-         &StaticSchema<kPgTablespaceCols>, nullptr},
-        {VirtualTableKind::PG_STATISTIC_EXT, "pg_statistic_ext",
-         &StaticSchema<kPgStatisticExtCols>, nullptr},
-        {VirtualTableKind::PG_PUBLICATION, "pg_publication",
-         &StaticSchema<kPgPublicationCols>, nullptr},
-        {VirtualTableKind::PG_PUBLICATION_NAMESPACE,
-         "pg_publication_namespace",
-         &StaticSchema<kPgPublicationNamespaceCols>, nullptr},
-        {VirtualTableKind::PG_PUBLICATION_REL, "pg_publication_rel",
-         &StaticSchema<kPgPublicationRelCols>, nullptr},
-        {VirtualTableKind::PG_POLICY, "pg_policy", &StaticSchema<kPgPolicyCols>,
-         nullptr},
-        {VirtualTableKind::PG_REWRITE, "pg_rewrite",
-         &StaticSchema<kPgRewriteCols>, nullptr},
-        {VirtualTableKind::PG_TRIGGER, "pg_trigger",
-         &StaticSchema<kPgTriggerCols>, nullptr},
-        {VirtualTableKind::PG_RULES, "pg_rules", &StaticSchema<kPgRulesCols>,
-         nullptr},
-        {VirtualTableKind::PG_ROLES, "pg_roles", &StaticSchema<kPgRolesCols>,
-         &MaterializePgRoles},
-    }};
+constexpr size_t kNumVirtualTables = kVirtualTableRegistry.size();
+constexpr size_t kInvalidVirtualTableIndex =
+    std::numeric_limits<size_t>::max();
+
+template <VirtualTableKind Kind, size_t Index>
+constexpr size_t CheckedVirtualTableIndex() noexcept {
+  static_assert(
+      Index < kVirtualTableRegistry.size(),
+      "kVirtualTableRegistry is missing an entry for VirtualTableKind");
+  static_assert(
+      kVirtualTableRegistry[Index].kind == Kind,
+      "kVirtualTableRegistry entry disagrees with VirtualTableIndex");
+  return Index;
+}
+
+// Exhaustively maps every `VirtualTableKind` enumerator to its exact index in
+// `kVirtualTableRegistry`. Intentionally omits `default:` inside the `switch`
+// so `-Wswitch` (under `-Wall -Wextra -Wpedantic`) immediately flags any newly
+// added `VirtualTableKind` enumerator without updating
+// `pg_catalog_virtual.cpp`, while `CheckedVirtualTableIndex` rejects missing or
+// colliding registry entries.
+constexpr size_t VirtualTableIndex(VirtualTableKind kind) noexcept {
+  switch (kind) {
+    case VirtualTableKind::PG_CLASS:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_CLASS, 0>();
+    case VirtualTableKind::PG_NAMESPACE:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_NAMESPACE, 1>();
+    case VirtualTableKind::PG_ATTRIBUTE:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_ATTRIBUTE, 2>();
+    case VirtualTableKind::PG_TYPE:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_TYPE, 3>();
+    case VirtualTableKind::PG_INDEX:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_INDEX, 4>();
+    case VirtualTableKind::PG_AM:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_AM, 5>();
+    case VirtualTableKind::PG_ATTRDEF:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_ATTRDEF, 6>();
+    case VirtualTableKind::PG_COLLATION:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_COLLATION, 7>();
+    case VirtualTableKind::PG_CONSTRAINT:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_CONSTRAINT, 8>();
+    case VirtualTableKind::PG_INHERITS:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_INHERITS, 9>();
+    case VirtualTableKind::PG_TABLESPACE:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_TABLESPACE, 10>();
+    case VirtualTableKind::PG_STATISTIC_EXT:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_STATISTIC_EXT,
+                                      11>();
+    case VirtualTableKind::PG_PUBLICATION:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_PUBLICATION, 12>();
+    case VirtualTableKind::PG_PUBLICATION_NAMESPACE:
+      return CheckedVirtualTableIndex<
+          VirtualTableKind::PG_PUBLICATION_NAMESPACE, 13>();
+    case VirtualTableKind::PG_PUBLICATION_REL:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_PUBLICATION_REL,
+                                      14>();
+    case VirtualTableKind::PG_POLICY:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_POLICY, 15>();
+    case VirtualTableKind::PG_REWRITE:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_REWRITE, 16>();
+    case VirtualTableKind::PG_TRIGGER:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_TRIGGER, 17>();
+    case VirtualTableKind::PG_RULES:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_RULES, 18>();
+    case VirtualTableKind::PG_ROLES:
+      return CheckedVirtualTableIndex<VirtualTableKind::PG_ROLES, 19>();
+  }
+  return kInvalidVirtualTableIndex;
+}
 
 constexpr bool ValidateVirtualTableRegistry() noexcept {
   for (size_t i = 0; i < kVirtualTableRegistry.size(); ++i) {
     const VirtualTableSpec& spec = kVirtualTableRegistry[i];
-    if (static_cast<size_t>(spec.kind) != i) {
+    if (VirtualTableIndex(spec.kind) != i) {
       return false;
     }
     if (spec.name.empty() || spec.schema_fn == nullptr ||
@@ -812,7 +880,7 @@ static_assert(
     "kVirtualTableRegistry must match enum VirtualTableKind with unique names");
 
 const VirtualTableSpec* LookupVirtualTableSpec(VirtualTableKind kind) noexcept {
-  const size_t idx = static_cast<size_t>(kind);
+  const size_t idx = VirtualTableIndex(kind);
   if (idx >= kVirtualTableRegistry.size()) {
     return nullptr;
   }
@@ -851,28 +919,46 @@ std::optional<VirtualTableKind> LookupVirtualCatalogTable(
 
 std::string_view VirtualTableName(VirtualTableKind kind) noexcept {
   const VirtualTableSpec* spec = LookupVirtualTableSpec(kind);
-  return (spec != nullptr) ? spec->name : kVirtualTableRegistry[0].name;
+  if (spec == nullptr) {
+    assert(false && "Unknown VirtualTableKind passed to VirtualTableName");
+    return {};
+  }
+  return spec->name;
 }
 
 std::span<const VirtualColumnDef> VirtualTableSchema(
     VirtualTableKind kind) noexcept {
   const VirtualTableSpec* spec = LookupVirtualTableSpec(kind);
-  return (spec != nullptr) ? spec->schema_fn()
-                           : kVirtualTableRegistry[0].schema_fn();
+  if (spec == nullptr) {
+    assert(false && "Unknown VirtualTableKind passed to VirtualTableSchema");
+    return {};
+  }
+  return spec->schema_fn();
 }
 
 const VirtualTableInfo& GetVirtualTableInfo(VirtualTableKind kind) {
   static const std::array<VirtualTableInfo, kNumVirtualTables> kInfos =
       BuildVirtualTableInfos();
-  const size_t idx = static_cast<size_t>(kind);
-  return (idx < kInfos.size()) ? kInfos[idx] : kInfos[0];
+  const size_t idx = VirtualTableIndex(kind);
+  if (idx >= kInfos.size()) {
+    assert(false && "Unknown VirtualTableKind passed to GetVirtualTableInfo");
+    static const VirtualTableInfo kInvalidInfo{
+        VirtualTableKind::PG_CLASS, std::string_view{}, {}};
+    return kInvalidInfo;
+  }
+  return kInfos[idx];
 }
 
 std::vector<std::vector<Value>> MaterializeVirtualTableRows(
     VirtualTableKind kind, const Catalog* catalog,
     std::span<const uint32_t> projected_col_indices) {
   const VirtualTableSpec* spec = LookupVirtualTableSpec(kind);
-  if (spec == nullptr || spec->materialize_fn == nullptr) {
+  if (spec == nullptr) {
+    assert(false &&
+           "Unknown VirtualTableKind passed to MaterializeVirtualTableRows");
+    return {};
+  }
+  if (spec->materialize_fn == nullptr) {
     return {};
   }
   return spec->materialize_fn(catalog, projected_col_indices);

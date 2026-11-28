@@ -4,9 +4,11 @@
 // optimizer/optimizer.hpp — RBO Passes, Join Reordering & Shared Expr Helpers
 // =============================================================================
 //
-// Declares the 5-pass logical optimizer pipeline (`Optimizer::Optimize`) plus
-// shared `BoundExpr` inspection/rewriting utilities shared between
-// `rbo.cpp`, `join_order.cpp`, `cost_model.cpp`, and `planner.cpp` so zero
+// Declares the 6-pass logical optimizer pipeline (`Optimizer::Optimize`) plus
+// shared `BoundExpr` inspection/rewriting utilities shared across the split
+// optimizer pass modules (`constant_folding.cpp`, `subquery_decorrelate.cpp`,
+// `predicate_pushdown.cpp`, `join_order.cpp`, `index_selection.cpp`,
+// `column_pruning.cpp`), `cost_model.cpp`, and `planner.cpp` so zero
 // expression-walking logic is duplicated across translation units.
 // =============================================================================
 
@@ -86,7 +88,7 @@ void CollectAndConjunctViews(const BoundExpr* expr,
     const BoundExpr* expr) noexcept;
 
 // Constant folding & boolean simplification over a single `BoundExpr` subtree
-// (used by `rbo.cpp`).
+// (implemented in `constant_folding.cpp`).
 [[nodiscard]] std::unique_ptr<BoundExpr> FoldConstantExpr(
     std::unique_ptr<BoundExpr> expr);
 
@@ -114,7 +116,10 @@ class Optimizer {
       std::unique_ptr<LogicalPlanNode> plan);
 };
 
-// Individual pass entrypoints implemented across `rbo.cpp` and `join_order.cpp`:
+// Individual pass entrypoints implemented across `constant_folding.cpp`,
+// `predicate_pushdown.cpp`, `join_order.cpp`, `index_selection.cpp`, and
+// `column_pruning.cpp` (with `Optimizer::DecorrelateSubqueries` in
+// `subquery_decorrelate.cpp`):
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     std::unique_ptr<LogicalPlanNode> plan);
 

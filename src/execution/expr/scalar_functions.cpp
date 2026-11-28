@@ -491,9 +491,9 @@ Status EvalArrayToStringRow(const BoundScalarFuncExpr& /*sf*/,
 
 // --- Session & PostgreSQL Catalog Metadata Inspection ---
 
-inline constexpr std::string_view kSchemaPublic = "public";
-inline constexpr std::string_view kDbRockSql = "rocksql";
-inline constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL)";
+constexpr std::string_view kSchemaPublic = "public";
+constexpr std::string_view kDbRockSql = "rocksql";
+constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL)";
 
 template <const std::string_view& Literal>
 Status EvalConstMetadataRow(const BoundScalarFuncExpr& /*sf*/,
@@ -634,64 +634,129 @@ struct ScalarFuncEntry {
   ScalarFuncChunkFn handler;
 };
 
-inline constexpr size_t kNumScalarFuncs =
-    static_cast<size_t>(ScalarFuncKind::ARRAY_TO_STRING) + 1;
+// Dispatch table pairing every `ScalarFuncKind` with its allowed `[min_args,
+// max_args]` arity range and vectorized chunk evaluator. Ordered alongside
+// `ScalarFuncIndex` below and validated in both directions at compile time.
+constexpr auto kScalarFuncTable = std::to_array<ScalarFuncEntry>({
+    {ScalarFuncKind::ABS, 1, 1, &RunScalarRowLoop<&EvalAbsRow>},
+    {ScalarFuncKind::LOWER, 1, 1,
+     &RunScalarRowLoop<&EvalTextCaseFoldRow<true>>},
+    {ScalarFuncKind::UPPER, 1, 1,
+     &RunScalarRowLoop<&EvalTextCaseFoldRow<false>>},
+    {ScalarFuncKind::LENGTH, 1, 1, &RunScalarRowLoop<&EvalTextLengthRow>},
+    {ScalarFuncKind::PG_GET_USERBYID, 1, 1,
+     &RunScalarRowLoop<&EvalPgGetUserByIdRow>},
+    {ScalarFuncKind::PG_TABLE_IS_VISIBLE, 1, 1,
+     &RunScalarRowLoop<&EvalPgTableIsVisibleRow>},
+    {ScalarFuncKind::FORMAT_TYPE, 2, 2,
+     &RunScalarRowLoop<&EvalFormatTypeRow>},
+    {ScalarFuncKind::PG_GET_EXPR, 2, 3,
+     &RunScalarRowLoop<&EvalPgGetExprRow>},
+    {ScalarFuncKind::PG_GET_INDEXDEF, 1, 3,
+     &RunScalarRowLoop<&EvalPgGetIndexDefRow>},
+    {ScalarFuncKind::PG_GET_CONSTRAINTDEF, 1, 2,
+     &RunScalarRowLoop<&EvalAlwaysNullRow>},
+    {ScalarFuncKind::PG_PARTITION_ANCESTORS, 1, 1,
+     &RunScalarRowLoop<&EvalPgPartitionAncestorsRow>},
+    {ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS, 1, 1,
+     &RunScalarRowLoop<&EvalAlwaysNullRow>},
+    {ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE, 1, 1,
+     &RunScalarRowLoop<&EvalPgRelationIsPublishableRow>},
+    {ScalarFuncKind::ARRAY_UPPER, 2, 2,
+     &RunScalarRowLoop<&EvalArrayUpperRow>},
+    {ScalarFuncKind::ARRAY_SUBSCRIPT, 2, 2,
+     &RunScalarRowLoop<&EvalArraySubscriptRow>},
+    {ScalarFuncKind::ARRAY_OP_ANY, 3, 3,
+     &RunScalarRowLoop<&EvalArrayQuantifiedRow<false>>},
+    {ScalarFuncKind::ARRAY_OP_ALL, 3, 3,
+     &RunScalarRowLoop<&EvalArrayQuantifiedRow<true>>},
+    {ScalarFuncKind::CURRENT_SCHEMA, 0, 0,
+     &RunScalarRowLoop<&EvalConstMetadataRow<kSchemaPublic>>},
+    {ScalarFuncKind::CURRENT_DATABASE, 0, 0,
+     &RunScalarRowLoop<&EvalConstMetadataRow<kDbRockSql>>},
+    {ScalarFuncKind::VERSION, 0, 0,
+     &RunScalarRowLoop<&EvalConstMetadataRow<kPgVersion>>},
+    {ScalarFuncKind::ARRAY_TO_STRING, 2, 3,
+     &RunScalarRowLoop<&EvalArrayToStringRow>},
+});
 
-// Ordered strictly by `ScalarFuncKind` enumerator value so lookup is O(1) array
-// indexing with zero per-row switch or hash overhead.
-inline constexpr std::array<ScalarFuncEntry, kNumScalarFuncs> kScalarFuncTable = {
-    {
-        {ScalarFuncKind::ABS, 1, 1, &RunScalarRowLoop<&EvalAbsRow>},
-        {ScalarFuncKind::LOWER, 1, 1,
-         &RunScalarRowLoop<&EvalTextCaseFoldRow<true>>},
-        {ScalarFuncKind::UPPER, 1, 1,
-         &RunScalarRowLoop<&EvalTextCaseFoldRow<false>>},
-        {ScalarFuncKind::LENGTH, 1, 1, &RunScalarRowLoop<&EvalTextLengthRow>},
-        {ScalarFuncKind::PG_GET_USERBYID, 1, 1,
-         &RunScalarRowLoop<&EvalPgGetUserByIdRow>},
-        {ScalarFuncKind::PG_TABLE_IS_VISIBLE, 1, 1,
-         &RunScalarRowLoop<&EvalPgTableIsVisibleRow>},
-        {ScalarFuncKind::FORMAT_TYPE, 2, 2,
-         &RunScalarRowLoop<&EvalFormatTypeRow>},
-        {ScalarFuncKind::PG_GET_EXPR, 2, 3,
-         &RunScalarRowLoop<&EvalPgGetExprRow>},
-        {ScalarFuncKind::PG_GET_INDEXDEF, 1, 3,
-         &RunScalarRowLoop<&EvalPgGetIndexDefRow>},
-        {ScalarFuncKind::PG_GET_CONSTRAINTDEF, 1, 2,
-         &RunScalarRowLoop<&EvalAlwaysNullRow>},
-        {ScalarFuncKind::PG_PARTITION_ANCESTORS, 1, 1,
-         &RunScalarRowLoop<&EvalPgPartitionAncestorsRow>},
-        {ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS, 1, 1,
-         &RunScalarRowLoop<&EvalAlwaysNullRow>},
-        {ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE, 1, 1,
-         &RunScalarRowLoop<&EvalPgRelationIsPublishableRow>},
-        {ScalarFuncKind::ARRAY_UPPER, 2, 2,
-         &RunScalarRowLoop<&EvalArrayUpperRow>},
-        {ScalarFuncKind::ARRAY_SUBSCRIPT, 2, 2,
-         &RunScalarRowLoop<&EvalArraySubscriptRow>},
-        {ScalarFuncKind::ARRAY_OP_ANY, 3, 3,
-         &RunScalarRowLoop<&EvalArrayQuantifiedRow<false>>},
-        {ScalarFuncKind::ARRAY_OP_ALL, 3, 3,
-         &RunScalarRowLoop<&EvalArrayQuantifiedRow<true>>},
-        {ScalarFuncKind::CURRENT_SCHEMA, 0, 0,
-         &RunScalarRowLoop<&EvalConstMetadataRow<kSchemaPublic>>},
-        {ScalarFuncKind::CURRENT_DATABASE, 0, 0,
-         &RunScalarRowLoop<&EvalConstMetadataRow<kDbRockSql>>},
-        {ScalarFuncKind::VERSION, 0, 0,
-         &RunScalarRowLoop<&EvalConstMetadataRow<kPgVersion>>},
-        {ScalarFuncKind::ARRAY_TO_STRING, 2, 3,
-         &RunScalarRowLoop<&EvalArrayToStringRow>},
-    }};
+constexpr size_t kInvalidScalarFuncIndex = std::numeric_limits<size_t>::max();
+
+template <ScalarFuncKind Kind, size_t Index>
+constexpr size_t CheckedScalarFuncIndex() noexcept {
+  static_assert(Index < kScalarFuncTable.size(),
+                "kScalarFuncTable is missing an entry for ScalarFuncKind");
+  static_assert(kScalarFuncTable[Index].kind == Kind,
+                "kScalarFuncTable entry disagrees with ScalarFuncIndex");
+  return Index;
+}
+
+// Exhaustively maps every `ScalarFuncKind` enumerator to its exact index in
+// `kScalarFuncTable`. Intentionally omits `default:` inside the `switch` so
+// `-Wswitch` (under `-Wall -Wextra -Wpedantic`) immediately flags any newly
+// added `ScalarFuncKind` enumerator without updating `scalar_functions.cpp`,
+// while `CheckedScalarFuncIndex` rejects missing or colliding table entries.
+constexpr size_t ScalarFuncIndex(ScalarFuncKind kind) noexcept {
+  switch (kind) {
+    case ScalarFuncKind::ABS:
+      return CheckedScalarFuncIndex<ScalarFuncKind::ABS, 0>();
+    case ScalarFuncKind::LOWER:
+      return CheckedScalarFuncIndex<ScalarFuncKind::LOWER, 1>();
+    case ScalarFuncKind::UPPER:
+      return CheckedScalarFuncIndex<ScalarFuncKind::UPPER, 2>();
+    case ScalarFuncKind::LENGTH:
+      return CheckedScalarFuncIndex<ScalarFuncKind::LENGTH, 3>();
+    case ScalarFuncKind::PG_GET_USERBYID:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_USERBYID, 4>();
+    case ScalarFuncKind::PG_TABLE_IS_VISIBLE:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_TABLE_IS_VISIBLE, 5>();
+    case ScalarFuncKind::FORMAT_TYPE:
+      return CheckedScalarFuncIndex<ScalarFuncKind::FORMAT_TYPE, 6>();
+    case ScalarFuncKind::PG_GET_EXPR:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_EXPR, 7>();
+    case ScalarFuncKind::PG_GET_INDEXDEF:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_INDEXDEF, 8>();
+    case ScalarFuncKind::PG_GET_CONSTRAINTDEF:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_CONSTRAINTDEF, 9>();
+    case ScalarFuncKind::PG_PARTITION_ANCESTORS:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_PARTITION_ANCESTORS,
+                                    10>();
+    case ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS:
+      return CheckedScalarFuncIndex<
+          ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS, 11>();
+    case ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE:
+      return CheckedScalarFuncIndex<ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE,
+                                    12>();
+    case ScalarFuncKind::ARRAY_UPPER:
+      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_UPPER, 13>();
+    case ScalarFuncKind::ARRAY_SUBSCRIPT:
+      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_SUBSCRIPT, 14>();
+    case ScalarFuncKind::ARRAY_OP_ANY:
+      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_OP_ANY, 15>();
+    case ScalarFuncKind::ARRAY_OP_ALL:
+      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_OP_ALL, 16>();
+    case ScalarFuncKind::CURRENT_SCHEMA:
+      return CheckedScalarFuncIndex<ScalarFuncKind::CURRENT_SCHEMA, 17>();
+    case ScalarFuncKind::CURRENT_DATABASE:
+      return CheckedScalarFuncIndex<ScalarFuncKind::CURRENT_DATABASE, 18>();
+    case ScalarFuncKind::VERSION:
+      return CheckedScalarFuncIndex<ScalarFuncKind::VERSION, 19>();
+    case ScalarFuncKind::ARRAY_TO_STRING:
+      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_TO_STRING, 20>();
+  }
+  return kInvalidScalarFuncIndex;
+}
 
 constexpr bool ValidateScalarFuncTable() noexcept {
   for (size_t i = 0; i < kScalarFuncTable.size(); ++i) {
-    if (static_cast<size_t>(kScalarFuncTable[i].kind) != i) {
+    const ScalarFuncEntry& entry = kScalarFuncTable[i];
+    if (ScalarFuncIndex(entry.kind) != i) {
       return false;
     }
-    if (kScalarFuncTable[i].min_args > kScalarFuncTable[i].max_args) {
+    if (entry.min_args > entry.max_args) {
       return false;
     }
-    if (kScalarFuncTable[i].handler == nullptr) {
+    if (entry.handler == nullptr) {
       return false;
     }
   }
@@ -702,7 +767,7 @@ static_assert(ValidateScalarFuncTable(),
               "kScalarFuncTable must stay aligned with enum ScalarFuncKind");
 
 const ScalarFuncEntry* LookupScalarFunc(ScalarFuncKind kind) noexcept {
-  const size_t idx = static_cast<size_t>(kind);
+  const size_t idx = ScalarFuncIndex(kind);
   if (idx >= kScalarFuncTable.size()) {
     return nullptr;
   }

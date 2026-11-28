@@ -10,7 +10,6 @@
 //   - `predicate_pushdown.cpp` (Pass 3: predicate pushdown across Joins/Proj)
 //   - `index_selection.cpp`    (Pass 5: stats-aware access-path selection)
 //   - `column_pruning.cpp`     (Pass 6: top-down column pruning & covering)
-//   - `optimizer.cpp`          (Declarative 6-pass pipeline driver)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/optimizer/optimizer.hpp` or any
@@ -20,7 +19,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <vector>
 
 #include "optimizer/optimizer.hpp"
@@ -45,7 +43,7 @@ namespace rocksql::optimizer_detail {
     const std::vector<std::unique_ptr<BoundExpr>>& mapping);
 
 // -----------------------------------------------------------------------------
-// Secondary Index Covering & Subtree Selection Helpers
+// Secondary Index Covering Helpers
 // -----------------------------------------------------------------------------
 
 // Returns true iff every table column index in `table_col_indices` is stored
@@ -61,13 +59,5 @@ namespace rocksql::optimizer_detail {
 [[nodiscard]] bool ComputeIsCovering(
     const TableCatalogEntry& table, const IndexScanSpec& spec,
     const std::vector<uint32_t>& projected_col_indices);
-
-// Recursively selects the cheapest access path (`LogicalIndexScan` vs
-// `LogicalGet`) for `Filter(Get)` subtrees while propagating `parent_needed`
-// column positions down to accurately evaluate covering-index eligibility.
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
-    std::unique_ptr<LogicalPlanNode> node,
-    const std::set<uint32_t>* parent_needed_positions,
-    bool preserve_all_columns, const Catalog* catalog);
 
 }  // namespace rocksql::optimizer_detail

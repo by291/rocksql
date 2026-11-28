@@ -481,10 +481,9 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   return filter_owner;
 }
 
-}  // namespace
-
-namespace optimizer_detail {
-
+// Recursively selects the cheapest access path (`LogicalIndexScan` vs
+// `LogicalGet`) for `Filter(Get)` subtrees while propagating `parent_needed`
+// column positions down to accurately evaluate covering-index eligibility.
 std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     std::unique_ptr<LogicalPlanNode> node,
     const std::set<uint32_t>* parent_needed_positions,
@@ -676,12 +675,11 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
   return node;
 }
 
-}  // namespace optimizer_detail
+}  // namespace
 
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
-  return optimizer_detail::SelectIndexesInSubtree(std::move(plan), nullptr,
-                                                  false, catalog);
+  return SelectIndexesInSubtree(std::move(plan), nullptr, false, catalog);
 }
 
 }  // namespace rocksql
