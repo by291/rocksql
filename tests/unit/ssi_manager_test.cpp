@@ -29,17 +29,22 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <future>
 #include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
 #include "txn/ssi_manager.hpp"
+#include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace {
@@ -1092,6 +1097,202 @@ TEST(SsiManagerTest, SnapshotMultiplicityAndDeterministicSorting) {
   ssi.OnAbort(20);
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
   EXPECT_TRUE(ssi.Snapshot().empty());
+}
+
+TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
+  const std::string k_t10 = MakeRowKey(10, 1);
+  const std::string k_t11 = MakeRowKey(11, 1);
+  const std::string k_t12 = MakeRowKey(12, 1);
+  const std::string t10_prefix = KeyCodec::EncodeTablePrefix(10);
+  const std::string t10_upper = KeyCodec::PrefixUpperBound(t10_prefix);
+
+  // 1. dropped_table_ids conflicts with point, range, and table SIReadLocks:
+  //    T1 reads k_t10 (point), T2 reads k_t11 and drops table 10 (no cf_data
+  //    writes). T2 commits cleanly, then T1 writes k_t11 -> 40001!
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(1, 101, 1, false, false);
+    ssi.RegisterTxn(2, 102, 1, false, false);
+
+    ASSERT_TRUE(ssi.OnReadPoint(1, k_t10).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(2, k_t11).ok());
+
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(2, 2, WriteSetMap{}, &prep2, /*dropped=*/{10})
+            .ok());
+    ASSERT_EQ(prep2.new_in_conflicts.size(), 1u);
+    EXPECT_EQ(prep2.new_in_conflicts[0], 1u);
+    ssi.FinalizeCommit(2, 2, WriteSetMap{}, prep2, /*dropped=*/{10});
+
+    SsiPreparedCommit prep1;
+    Status st1 = ssi.ValidateCommit(1, 3, MakeWriteSet(11, {k_t11}), &prep1);
+    EXPECT_EQ(st1.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(1);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 2. Range & table-level SIReadLocks + reverse commit order (T1 writes k_t11
+  //    first; T2 dropping table 10 aborts with 40001 in ValidateCommit!).
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(1, 101, 1, false, false);
+    ssi.RegisterTxn(2, 102, 1, false, false);
+
+    ASSERT_TRUE(
+        ssi.OnReadRange(1, MakeRowKey(10, 5), MakeRowKey(10, 99)).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(2, k_t11).ok());
+
+    SsiPreparedCommit prep1;
+    ASSERT_TRUE(ssi.ValidateCommit(1, 2, MakeWriteSet(11, {k_t11}), &prep1).ok());
+    ssi.FinalizeCommit(1, 2, MakeWriteSet(11, {k_t11}), prep1);
+
+    SsiPreparedCommit prep2;
+    Status st2 =
+        ssi.ValidateCommit(2, 3, WriteSetMap{}, &prep2, /*dropped=*/{10});
+    EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(2);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 3. Post-commit CheckReadConflictsLocked & ValidateCommit->FinalizeCommit
+  //    window both detect dropped_table_ids conflicts!
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(1, 101, 1, false, false);
+    ssi.RegisterTxn(2, 102, 1, false, false);
+    ssi.RegisterTxn(3, 103, 1, false, false);
+
+    // T2 reads k_t11; T3 writes k_t11 at ts=2 -> T2.min_committed_out_ts = 2.
+    ASSERT_TRUE(ssi.OnReadPoint(2, k_t11).ok());
+    SsiPreparedCommit prep3;
+    ASSERT_TRUE(ssi.ValidateCommit(3, 2, MakeWriteSet(11, {k_t11}), &prep3).ok());
+    ssi.FinalizeCommit(3, 2, MakeWriteSet(11, {k_t11}), prep3);
+
+    // T2 passes ValidateCommit dropping table 10 (in WriteBatch window).
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(2, 3, WriteSetMap{}, &prep2, /*dropped=*/{10})
+            .ok());
+
+    // R_ro (read_ts=2 >= 2) reads k_t10 & commits read-only during window ->
+    // caught by pending_dropped_table_ids!
+    ssi.RegisterTxn(10, 110, 2, /*declared_read_only=*/true, false);
+    ASSERT_TRUE(ssi.OnReadPoint(10, k_t10).ok());
+    EXPECT_EQ(ssi.OnReadOnlyCommit(10, 2).sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+
+    ssi.FinalizeCommit(2, 3, WriteSetMap{}, prep2, /*dropped=*/{10});
+
+    // After T2 FinalizeCommit, active T1 (read_ts=1 < T2.commit_ts=3) performs
+    // full-table scan on table 10 -> CheckReadConflictsLocked hits Pattern B
+    // immediately (`T1 --rw--> T2 --rw--> T3`) -> 40001!
+    EXPECT_EQ(ssi.OnReadRange(1, t10_prefix, t10_upper).sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(1);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 4. Review Focus #3: Doomed SERIALIZABLE pure-DDL transaction (zero cf_data
+  //    writes) fails ValidateCommit with 40001 BEFORE writing cf_meta, and
+  //    non-doomed DROP TABLE transaction fails Pattern A BEFORE DeleteRange!
+  {
+    auto tmp =
+        std::filesystem::temp_directory_path() / "rocksql_ssi_pure_ddl_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), false);
+    auto cat = Catalog::Load(eng.get(), false).value();
+
+    // 4a. Pattern C dooms `t_ddl` after its clean read:
+    //     t_ddl (read_ts=0) reads k_t11; t2 (read_ts=0) reads k_t12 and commits
+    //     writing k_t11 at ts=1; t3 (read_ts=0) commits writing k_t12 at ts=2
+    //     (dooming t_ddl). `t_ddl` creates a table and calls Commit -> 40001
+    //     BEFORE writing cf_meta!
+    auto t_ddl = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t3 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+    EXPECT_TRUE(t_ddl->Get(k_t11).ok());
+    EXPECT_TRUE(t2->Get(k_t12).ok());
+
+    t2->BufferPut(k_t11, "v2", WriteIntent::INSERT);
+    t2->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+
+    t3->BufferPut(k_t12, "v3", WriteIntent::INSERT);
+    t3->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t3.get()).ok());
+
+    uint32_t doomed_tid = 0;
+    {
+      auto excl = cat->AcquireSchemaExclusiveLock();
+      CreateTableRequest req;
+      req.table_name = "should_not_persist";
+      req.columns = {{0, "id", {TypeId::INT4}, false}};
+      req.pk_column_names = {"id"};
+      doomed_tid =
+          cat->CreateTableInTxn(req, t_ddl->txn_id(), 0).value()->table_id;
+
+      Status cst = mgr.Commit(t_ddl.get(), cat.get());
+      EXPECT_FALSE(cst.ok());
+      EXPECT_EQ(cst.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+      // Zero cf_meta residue!
+      EXPECT_FALSE(eng->GetMeta("table:" + std::to_string(doomed_tid))
+                       .value()
+                       .has_value());
+      EXPECT_FALSE(eng->GetMeta(Catalog::kNextTableIdKey).value().has_value());
+
+      cat->AbortTxnOverlay(t_ddl->txn_id());
+      mgr.Abort(t_ddl.get());
+    }
+
+    // 4b. Non-doomed SERIALIZABLE DROP TABLE (zero cf_data writes) triggers
+    //     Pattern A (`t_r --rw--> t_drop --rw--> t_w`) in ValidateCommit and
+    //     aborts 40001 BEFORE writing DeleteRange or deleting cf_meta!
+    CreateTableRequest target_req;
+    target_req.table_name = "target_tbl";
+    target_req.columns = {{0, "id", {TypeId::INT4}, false}};
+    target_req.pk_column_names = {"id"};
+    const uint32_t target_tid = cat->CreateTable(target_req).value()->table_id;
+    const std::string k_target = MakeRowKey(target_tid, 1);
+
+    auto t_drop = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t_r = mgr.Begin(IsolationLevel::SERIALIZABLE);
+    auto t_w = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+    EXPECT_TRUE(t_drop->Get(k_t11).ok());
+    EXPECT_TRUE(t_r->Get(k_target).ok());
+
+    t_w->BufferPut(k_t11, "v_w", WriteIntent::UPDATE_OR_DELETE);
+    t_w->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t_w.get()).ok());
+
+    {
+      auto excl = cat->AcquireSchemaExclusiveLock();
+      ASSERT_TRUE(
+          cat->DropTableInTxn("public", "target_tbl", false, t_drop->txn_id(),
+                              0)
+              .ok());
+      Status drop_cst = mgr.Commit(t_drop.get(), cat.get());
+      EXPECT_FALSE(drop_cst.ok());
+      EXPECT_EQ(drop_cst.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+      cat->AbortTxnOverlay(t_drop->txn_id());
+      mgr.Abort(t_drop.get());
+    }
+
+    mgr.Abort(t_r.get());
+
+    // Table metadata must still exist intact on disk and in Catalog.
+    EXPECT_TRUE(eng->GetMeta("table:" + std::to_string(target_tid))
+                    .value()
+                    .has_value());
+    EXPECT_TRUE(cat->GetTable("public", "target_tbl").ok());
+
+    std::filesystem::remove_all(tmp);
+  }
 }
 
 }  // namespace

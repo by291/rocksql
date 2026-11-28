@@ -17,6 +17,7 @@
 #include <rocksdb/slice.h>
 #include <rocksdb/write_batch.h>
 
+#include "catalog/catalog.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -707,7 +708,7 @@ void TxnManager::BeginStatement(Transaction* txn) {
   registry_->PublishWatermarkLocked();
 }
 
-Status TxnManager::Commit(Transaction* txn) {
+Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
   if (txn == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TxnManager::Commit called with null transaction");
@@ -733,10 +734,53 @@ Status TxnManager::Commit(Transaction* txn) {
         "cannot execute COMMIT with buffered writes in a read-only transaction");
   }
 
-  // Read-only fast path: skip commit lock, timestamp increment, and WAL write,
-  // while checking SSI read-only Pattern B anomalies and releasing any row
-  // locks acquired (e.g. `SELECT ... FOR UPDATE`).
-  if (txn->write_buffer_.Empty()) {
+  // Extract any transactional DDL commit plan STRICTLY BEFORE acquiring
+  // `commit_mutex_` so the global lock hierarchy (`schema_lock_ -> cache_mu_
+  // -> commit_mutex_`) is never inverted.
+  const bool has_overlay =
+      (catalog != nullptr && catalog->HasActiveTxnOverlay(txn->txn_id_));
+  CatalogCommitPlan plan;
+  if (has_overlay) {
+    if (txn->is_read_only()) {
+      return Status::Error(
+          SqlState::READ_ONLY_SQL_TRANSACTION,
+          "cannot execute COMMIT with DDL changes in a read-only transaction");
+    }
+    auto plan_res = catalog->PrepareTxnOverlayCommit(txn->txn_id_);
+    if (!plan_res.ok()) {
+      return plan_res.status();
+    }
+    plan = std::move(plan_res).value();
+  }
+
+  // Filter skipping buffered writes belonging to tables or secondary indexes
+  // that were dropped (or rolled back via savepoint) in the same transaction
+  // so `Commit()` never validates stale entries or emits `Put` after
+  // `DeleteRange`.
+  auto is_key_dropped = [&](std::string_view lk) -> bool {
+    if (!has_overlay) {
+      return false;
+    }
+    const uint32_t tid = SsiManager::DecodeKeyTableId(lk);
+    if (plan.dropped_table_ids.contains(tid)) {
+      return true;
+    }
+    if (lk.size() >= 9 &&
+        static_cast<uint8_t>(lk[0]) == KeyCodec::kIndexPrefix) {
+      const uint32_t iid =
+          (static_cast<uint32_t>(static_cast<uint8_t>(lk[5])) << 24) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(lk[6])) << 16) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(lk[7])) << 8) |
+          static_cast<uint32_t>(static_cast<uint8_t>(lk[8]));
+      const uint64_t idx_key = (static_cast<uint64_t>(tid) << 32) | iid;
+      if (plan.dropped_index_keys.contains(idx_key)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto run_read_only_fast_path = [&]() -> Status {
     if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
         !txn->safe_snapshot_exempt_ && ssi_manager_) {
       if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(
@@ -746,18 +790,30 @@ Status TxnManager::Commit(Transaction* txn) {
       }
     }
 
+    if (has_overlay) {
+      catalog->ApplyTxnOverlayCommit(txn->txn_id_);
+    }
     txn->state_ = Transaction::State::COMMITTED;
     if (lock_manager_) {
       lock_manager_->ReleaseAll(txn->txn_id_);
     }
     registry_->Unregister(txn->txn_id_);
     return Status::Ok();
+  };
+
+  // Read-only / net-empty fast path: skip commit lock, timestamp increment,
+  // and WAL write when neither buffered `cf_data` writes nor durable DDL
+  // mutations exist, while checking SSI read-only Pattern B anomalies BEFORE
+  // clearing any no-op overlay.
+  if (txn->write_buffer_.Empty() && (!has_overlay || !plan.has_ddl_changes)) {
+    return run_read_only_fast_path();
   }
 
-  std::lock_guard<std::mutex> lock(commit_mutex_);
+  std::unique_lock<std::mutex> commit_lock(commit_mutex_);
 
-  // Step 1: Validate every written logical key against the latest committed
-  // version in RocksDB `cf_data`.
+  // Step 1: Validate every surviving written logical key against the latest
+  // committed version in RocksDB `cf_data`.
+  bool has_surviving_data_writes = false;
   {
     auto iter = engine_->NewDataIterator();
     if (!iter) {
@@ -769,6 +825,11 @@ Status TxnManager::Commit(Transaction* txn) {
     Status validation_status = Status::Ok();
     txn->write_buffer_.ForEachCommittedWrite(
         [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+          if (is_key_dropped(logical_key)) {
+            return true;
+          }
+          has_surviving_data_writes = true;
+
           const std::string latest_seek = KeyCodec::EncodeMvccKey(
               logical_key, std::numeric_limits<uint64_t>::max());
           iter->Seek(latest_seek);
@@ -837,11 +898,29 @@ Status TxnManager::Commit(Transaction* txn) {
     }
   }
 
-  // Step 2: Assign candidate `commit_ts`, perform pure SSI dangerous-structure
-  // validation (BEFORE writing RocksDB), and pack all data mutations together
-  // with `meta:last_commit_ts` into a single atomic WAL WriteBatch.
-  const uint64_t commit_ts =
-      global_ts_.load(std::memory_order_relaxed) + 1;
+  // If every buffered write belonged to objects dropped (or rolled back) in the
+  // same transaction AND no net DDL mutations survive, unlock `commit_mutex_`
+  // and complete via the zero-WAL read-only fast path.
+  const bool has_ddl_changes = (has_overlay && plan.has_ddl_changes);
+  if (!has_surviving_data_writes && !has_ddl_changes) {
+    commit_lock.unlock();
+    return run_read_only_fast_path();
+  }
+
+  // Step 1.5: Assign candidate `commit_ts` and perform pure SSI validation
+  // strictly BEFORE writing RocksDB (covering ALL durable commits, including
+  // pure-metadata `SERIALIZABLE` DDL with zero `cf_data` writes).
+  const bool bump_global_ts =
+      has_surviving_data_writes ||
+      (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+       has_ddl_changes);
+  const uint64_t current_ts = global_ts_.load(std::memory_order_relaxed);
+  if (bump_global_ts && current_ts == std::numeric_limits<uint64_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::Commit exhausted uint64_t commit timestamps");
+  }
+  const uint64_t commit_ts = current_ts + 1;
 
   const bool track_ssi =
       txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
@@ -852,23 +931,42 @@ Status TxnManager::Commit(Transaction* txn) {
     txn->write_buffer_.ForEachCommittedWrite(
         [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
           (void)entry;
+          if (is_key_dropped(logical_key)) {
+            return true;
+          }
           const uint32_t table_id = SsiManager::DecodeKeyTableId(logical_key);
           written_keys_by_table[table_id].emplace_back(logical_key);
           return true;
         });
 
     if (Status ssi_st = ssi_manager_->ValidateCommit(
-            txn->txn_id_, commit_ts, written_keys_by_table, &ssi_prepared);
+            txn->txn_id_, commit_ts, written_keys_by_table, &ssi_prepared,
+            plan.dropped_committed_table_ids);
         !ssi_st.ok()) {
       return ssi_st;
     }
   }
 
+  // Step 2: Assemble ONE single atomic WAL `WriteBatch` across both CFs:
+  //   2a. `cf_data` `DeleteRange`s for pre-existing dropped tables/indexes.
+  //   2b. Surviving `cf_data` MVCC puts/tombstones (never after `DeleteRange`).
+  //   2c. `cf_meta` deletes (`table:<id>`, `stats:<id>`, `seq:rowid:<id>`) and
+  //       puts (`table:<id>`, `seq:rowid:<id>`, `seq:next_*_id`).
+  //   2d. `cf_meta["meta:last_commit_ts"]` when `bump_global_ts` is true.
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
   rocksdb::WriteBatch batch;
+  if (has_overlay) {
+    for (const auto& [range_start, range_end] : plan.data_delete_ranges) {
+      batch.DeleteRange(engine_->cf_data(), range_start, range_end);
+    }
+  }
+
   txn->write_buffer_.ForEachCommittedWrite(
       [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+        if (is_key_dropped(logical_key)) {
+          return true;
+        }
         const std::string mvcc_key =
             KeyCodec::EncodeMvccKey(logical_key, commit_ts);
         const std::string& payload =
@@ -878,8 +976,20 @@ Status TxnManager::Commit(Transaction* txn) {
         batch.Put(engine_->cf_data(), mvcc_key, payload);
         return true;
       });
-  batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
-            EncodeUint64BE(commit_ts));
+
+  if (has_overlay) {
+    for (const std::string& meta_del_key : plan.meta_deletes) {
+      batch.Delete(engine_->cf_meta(), meta_del_key);
+    }
+    for (const auto& [meta_key, meta_val] : plan.meta_puts) {
+      batch.Put(engine_->cf_meta(), meta_key, meta_val);
+    }
+  }
+
+  if (bump_global_ts) {
+    batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
+              EncodeUint64BE(commit_ts));
+  }
 
   // Step 3: Commit to RocksDB BEFORE publishing `global_ts_` so concurrent
   // `Begin()` calls reading `read_ts = commit_ts` never race ahead of the write.
@@ -893,29 +1003,41 @@ Status TxnManager::Commit(Transaction* txn) {
     return write_status;
   }
 
-  // Strict publish-before-finalize-and-unlock invariant:
+  // Step 4: Strict publish-before-unlock invariant:
   //   1. `WriteBatch` MUST be durable in RocksDB.
-  //   2. `global_ts_` MUST be published with release semantics BEFORE
-  //      `SsiManager::FinalizeCommit()` so any concurrent `Begin(SERIALIZABLE)`
-  //      or `AcquireSafeSnapshot()` entering `SsiManager::State::mu` after
-  //      `FinalizeCommit` observes `global_ts_ >= commit_ts`.
+  //   2. `global_ts_` MUST be published BEFORE `SsiManager::FinalizeCommit()`.
   //   3. `FinalizeCommit()` transitions the `SsiTxn` to `COMMITTED`, prunes
   //      obsolete records, and notifies `READ ONLY DEFERRABLE` waiters.
-  //   4. `LockManager::ReleaseAll()` runs strictly last so woken row-lock
+  //   4. Unlock `commit_mutex_` strictly BEFORE calling
+  //      `ApplyTxnOverlayCommit()` so `Catalog::cache_mu_` is NEVER acquired
+  //      while holding `commit_mutex_` (`Session` still holds exclusive
+  //      `schema_lock_` so no reader can inspect `Catalog` in between).
+  //   5. `LockManager::ReleaseAll()` runs strictly last so woken row-lock
   //      waiters observe `commit_ts` in RocksDB, `global_ts_`, AND `SsiManager`.
-  global_ts_.store(commit_ts, std::memory_order_release);
+  if (bump_global_ts) {
+    global_ts_.store(commit_ts, std::memory_order_release);
+  }
   if (track_ssi) {
     ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
-                                 std::move(written_keys_by_table),
-                                 ssi_prepared);
+                                 std::move(written_keys_by_table), ssi_prepared,
+                                 plan.dropped_committed_table_ids);
+  }
+  commit_lock.unlock();
+
+  if (has_overlay) {
+    catalog->ApplyTxnOverlayCommit(txn->txn_id_);
   }
   txn->state_ = Transaction::State::COMMITTED;
   if (lock_manager_) {
     lock_manager_->ReleaseAll(txn->txn_id_);
   }
-  // Atomically advance `latest_global_ts`, drop `txn_id_`, and publish the
-  // new `live_safe_gc_ts` under `registry_->mu` after `global_ts_` is visible.
-  registry_->OnCommit(txn->txn_id_, commit_ts);
+  // Atomically advance `latest_global_ts` (if bumped), drop `txn_id_`, and
+  // publish the updated `live_safe_gc_ts` watermark under `registry_->mu`.
+  if (bump_global_ts) {
+    registry_->OnCommit(txn->txn_id_, commit_ts);
+  } else {
+    registry_->Unregister(txn->txn_id_);
+  }
   return Status::Ok();
 }
 

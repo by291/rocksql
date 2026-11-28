@@ -41,6 +41,7 @@ class WriteBatch;
 
 namespace rocksql {
 
+class Catalog;
 class RocksEngine;
 
 class TxnManager {
@@ -93,16 +94,24 @@ class TxnManager {
   // watermark pinned at `min(new_read_ts, write_buffer_.MinWriteConflictTs())`.
   void BeginStatement(Transaction* txn);
 
-  // Commits `txn`:
-  //   - Rejects writes buffered inside a `READ_ONLY` transaction with SQLSTATE
-  //     25006 (`READ_ONLY_SQL_TRANSACTION`) as defense-in-depth.
-  //   - Read-only transactions (`write_buffer_.Empty()`) fast-path without
-  //     acquiring `commit_mutex_`, advancing `global_ts_`, or writing WAL.
-  //   - Read-write transactions validate against `cf_data` under
-  //     `commit_mutex_` (returning `23505` for duplicate INSERTs or `40001` for
-  //     concurrent write-write conflicts), write all entries + `last_commit_ts`
-  //     atomically in one `WriteBatch`, and then advance `global_ts_`.
-  [[nodiscard]] Status Commit(Transaction* txn);
+  // Commits `txn` (and any active transactional DDL overlay in `catalog` when
+  // `catalog != nullptr`):
+  //   - Rejects writes or DDL overlays in a `READ_ONLY` transaction with
+  //     SQLSTATE 25006 (`READ_ONLY_SQL_TRANSACTION`) as defense-in-depth.
+  //   - Read-only / net-empty commits (no surviving `cf_data` writes and no
+  //     durable DDL changes) fast-path without acquiring `commit_mutex_`,
+  //     advancing `global_ts_`, or writing WAL, while still running SSI
+  //     `OnReadOnlyCommit` before clearing any no-op overlay.
+  //   - Read-write / DDL commits extract `CatalogCommitPlan` BEFORE acquiring
+  //     `commit_mutex_` (preserving `schema_lock_ -> cache_mu_ ->
+  //     commit_mutex_`), skip buffered writes for tables/indexes dropped in the
+  //     same transaction, validate MVCC conflicts (`23505` / `40001`) and SSI
+  //     dangerous structures (`40001`, including pure-metadata DDL) strictly
+  //     BEFORE writing RocksDB, flush `DeleteRange` + surviving `cf_data` puts +
+  //     `cf_meta` puts/deletes + `meta:last_commit_ts` in ONE single atomic WAL
+  //     `WriteBatch`, publish `global_ts_` & `FinalizeCommit`, UNLOCK
+  //     `commit_mutex_`, and finally call `ApplyTxnOverlayCommit`.
+  [[nodiscard]] Status Commit(Transaction* txn, Catalog* catalog = nullptr);
 
   // Atomically commits an externally constructed RocksDB batch (such as DDL
   // index backfill + catalog metadata updates) under `commit_mutex_`:

@@ -157,24 +157,28 @@ class SsiManager {
 
   // Pure Phase-1 read-write commit validation under `TxnManager::commit_mutex_`
   // BEFORE writing RocksDB. Discovers `R --rw--> T` edges and checks Patterns
-  // A, B, and C. If returning `40001`, performs ZERO mutations to `state_->txns`
-  // or any peer's conflict edges.
+  // A, B, and C (including table-level conflicts when `dropped_table_ids`
+  // removes tables observed by `R`). If returning `40001`, performs ZERO
+  // mutations to `state_->txns` or any peer's conflict edges.
   [[nodiscard]] Status ValidateCommit(
       uint64_t txn_id, uint64_t candidate_commit_ts,
       const std::unordered_map<uint32_t, std::vector<std::string>>&
           written_keys_by_table,
-      SsiPreparedCommit* prepared);
+      SsiPreparedCommit* prepared,
+      const std::unordered_set<uint32_t>& dropped_table_ids = {});
 
   // Phase-2 commit publication called strictly AFTER RocksDB `WriteBatch`
   // succeeds and `global_ts_` is published. Applies `prepared` edges/dooms,
   // reconciles any concurrent active reader arriving between `ValidateCommit`
   // and `FinalizeCommit`, transitions `T` to `COMMITTED`, stores
-  // `written_keys_by_table`, prunes obsolete records, and notifies `cv`.
+  // `written_keys_by_table` and `dropped_table_ids`, prunes obsolete records,
+  // and notifies `cv`.
   void FinalizeCommit(
       uint64_t txn_id, uint64_t commit_ts,
       std::unordered_map<uint32_t, std::vector<std::string>>
           written_keys_by_table,
-      const SsiPreparedCommit& prepared);
+      const SsiPreparedCommit& prepared,
+      const std::unordered_set<uint32_t>& dropped_table_ids = {});
 
   // Removes an aborted transaction and its incident edges from `state_->txns`,
   // prunes obsolete committed records, and notifies `DEFERRABLE` waiters.
@@ -245,6 +249,8 @@ class SsiManager {
         written_keys_by_table;
     std::unordered_map<uint32_t, std::vector<std::string>>
         pending_written_keys_by_table;
+    std::unordered_set<uint32_t> dropped_table_ids;
+    std::unordered_set<uint32_t> pending_dropped_table_ids;
 
     // `in_conflicts`:  T_in  --rw--> this
     // `out_conflicts`: this  --rw--> T_out
@@ -282,7 +288,8 @@ class SsiManager {
   [[nodiscard]] static bool HasPredicateOverlap(
       const SsiTxn& reader,
       const std::unordered_map<uint32_t, std::vector<std::string>>&
-          written_keys_by_table);
+          written_keys_by_table,
+      const std::unordered_set<uint32_t>& dropped_table_ids = {});
 
   static void EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id);
   static void CleanupCommittedLocked(State& state);

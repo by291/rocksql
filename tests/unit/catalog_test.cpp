@@ -23,6 +23,8 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
@@ -466,6 +468,534 @@ TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
     EXPECT_FALSE(cat.ok());
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
+
+  std::filesystem::remove_all(tmp);
+}
+
+namespace {
+
+int CountDataKeysInPrefix(const RocksEngine* eng, std::string_view prefix) {
+  const std::string upper = KeyCodec::PrefixUpperBound(prefix);
+  rocksdb::ReadOptions ro;
+  rocksdb::Slice upper_slice(upper);
+  if (!upper.empty()) {
+    ro.iterate_upper_bound = &upper_slice;
+  }
+  auto it = eng->NewDataIterator(ro);
+  int count = 0;
+  for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size())); it->Valid();
+       it->Next()) {
+    ++count;
+  }
+  EXPECT_TRUE(it->status().ok());
+  return count;
+}
+
+}  // namespace
+
+TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
+  auto tmp = FreshTestDir("rocksql_catalog_txn_overlay_test");
+  uint32_t aborted_tid = 0;
+  uint32_t committed_tid = 0;
+  uint32_t committed_iid = 0;
+
+  // 1. Uncommitted DDL writes zero bytes to RocksDB and cleans up completely
+  //    on AbortTxnOverlay while preserving in-process monotonic IDs.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), true);
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    auto txn = mgr.Begin();
+    auto excl = cat->AcquireSchemaExclusiveLock();
+
+    CreateTableRequest req;
+    req.table_name = "ephemeral";
+    req.columns = {{0, "id", {TypeId::INT4}, false},
+                   {1, "val", {TypeId::TEXT}, true}};
+    req.pk_column_names = {"id"};
+    auto tbl = cat->CreateTableInTxn(req, txn->txn_id(), txn->savepoint_depth());
+    ASSERT_TRUE(tbl.ok()) << tbl.status().message();
+    aborted_tid = tbl.value()->table_id;
+
+    EXPECT_TRUE(cat->HasActiveTxnOverlay(txn->txn_id()));
+    EXPECT_TRUE(cat->GetTable("public", "ephemeral").ok());
+    EXPECT_TRUE(cat->GetTableById(aborted_tid).ok());
+    ASSERT_EQ(cat->ListTables().size(), 1u);
+    EXPECT_FALSE(cat->GetTableStats(aborted_tid).has_value());
+
+    // Zero cf_meta persistence before COMMIT.
+    EXPECT_FALSE(
+        eng->GetMeta("table:" + std::to_string(aborted_tid)).value().has_value());
+    EXPECT_FALSE(eng->GetMeta(Catalog::kNextTableIdKey).value().has_value());
+
+    // Duplicate table error (42P07) and IF NOT EXISTS inside overlay.
+    EXPECT_EQ(cat->CreateTableInTxn(req, txn->txn_id(), 0).status().sql_state(),
+              SqlState::DUPLICATE_TABLE);
+    req.if_not_exists = true;
+    EXPECT_EQ(cat->CreateTableInTxn(req, txn->txn_id(), 0).value()->table_id,
+              aborted_tid);
+
+    cat->AbortTxnOverlay(txn->txn_id());
+    mgr.Abort(txn.get());
+    EXPECT_FALSE(cat->HasActiveTxnOverlay(txn->txn_id()));
+    EXPECT_FALSE(cat->GetTable("public", "ephemeral").ok());
+    EXPECT_TRUE(cat->ListTables().empty());
+
+    // Next transactional table must receive a strictly larger in-process ID.
+    auto txn2 = mgr.Begin();
+    req.if_not_exists = false;
+    req.table_name = "accounts";
+    auto tbl2 = cat->CreateTableInTxn(req, txn2->txn_id(), 0);
+    ASSERT_TRUE(tbl2.ok()) << tbl2.status().message();
+    committed_tid = tbl2.value()->table_id;
+    EXPECT_GT(committed_tid, aborted_tid);
+
+    // Insert an uncommitted row, then create an index in the same txn ->
+    // CreateIndexInTxn must backfill that uncommitted row atomically!
+    const std::string pk = KeyCodec::EncodeTableLogicalKey(
+        committed_tid, std::vector<Value>{Value::MakeInt4(7)});
+    const std::string row_val = RowCodec::EncodeLiveRow(
+        1, std::vector<Value>{Value::MakeInt4(7), Value::MakeText("alice")});
+    txn2->BufferPut(pk, row_val, WriteIntent::INSERT);
+    txn2->CommitStatement();
+
+    CreateIndexRequest ireq;
+    ireq.index_name = "idx_accounts_val";
+    ireq.table_name = "accounts";
+    ireq.is_unique = true;
+    ireq.key_columns = {{1, false}};
+    auto idx = cat->CreateIndexInTxn(ireq, txn2.get(), 0);
+    ASSERT_TRUE(idx.ok()) << idx.status().message();
+    committed_iid = idx.value().index_id;
+
+    // Duplicate index (42710) and IF NOT EXISTS inside overlay.
+    EXPECT_EQ(cat->CreateIndexInTxn(ireq, txn2.get(), 0).status().sql_state(),
+              SqlState::DUPLICATE_OBJECT);
+    ireq.if_not_exists = true;
+    EXPECT_EQ(cat->CreateIndexInTxn(ireq, txn2.get(), 0).value().index_id,
+              committed_iid);
+
+    // Overlay exposes the index immediately before COMMIT while cf_meta stays
+    // untouched.
+    EXPECT_EQ(cat->GetIndex("public", "idx_accounts_val").value().index_id,
+              committed_iid);
+    EXPECT_EQ(cat->GetTable("public", "accounts").value()->indexes.size(), 1u);
+    EXPECT_FALSE(eng->GetMeta("table:" + std::to_string(committed_tid))
+                     .value()
+                     .has_value());
+
+    // Commit atomically via TxnManager::Commit(txn, cat).
+    ASSERT_TRUE(mgr.Commit(txn2.get(), cat.get()).ok());
+    EXPECT_FALSE(cat->HasActiveTxnOverlay(txn2->txn_id()));
+  }
+
+  // 2. Reopen RocksDB: committed table, index, row, and index entry all
+  //    survive, while aborted_tid has zero residue.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), true);
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    EXPECT_FALSE(cat->GetTableById(aborted_tid).ok());
+    auto tbl = cat->GetTable("public", "accounts");
+    ASSERT_TRUE(tbl.ok()) << tbl.status().message();
+    EXPECT_EQ(tbl.value()->table_id, committed_tid);
+    ASSERT_EQ(tbl.value()->indexes.size(), 1u);
+    EXPECT_EQ(tbl.value()->indexes[0].index_id, committed_iid);
+    EXPECT_EQ(CountDataKeysInPrefix(eng.get(),
+                                    KeyCodec::EncodeTablePrefix(committed_tid)),
+              1);
+    EXPECT_EQ(CountDataKeysInPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(
+                                                   committed_tid, committed_iid)),
+              1);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
+  auto tmp = FreshTestDir("rocksql_catalog_sp_rowid_test");
+  uint32_t committed_keyless_tid = 0;
+  uint32_t old_tbl_id = 0;
+  uint32_t old_idx_id = 0;
+  uint32_t new_tbl_id = 0;
+  uint32_t new_idx_id = 0;
+
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), true);
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    // Seed a pre-existing committed table + index for same-name drop+recreate.
+    CreateTableRequest seed_req;
+    seed_req.table_name = "recycle";
+    seed_req.columns = {{0, "id", {TypeId::INT4}, false},
+                        {1, "k", {TypeId::TEXT}, true}};
+    seed_req.pk_column_names = {"id"};
+    old_tbl_id = cat->CreateTable(seed_req).value()->table_id;
+
+    {
+      auto setup = mgr.Begin();
+      setup->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                           old_tbl_id, std::vector<Value>{Value::MakeInt4(1)}),
+                       RowCodec::EncodeLiveRow(
+                           1, std::vector<Value>{Value::MakeInt4(1),
+                                                 Value::MakeText("old")}),
+                       WriteIntent::INSERT);
+      setup->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(setup.get()).ok());
+    }
+    CreateIndexRequest seed_idx;
+    seed_idx.index_name = "idx_recycle";
+    seed_idx.table_name = "recycle";
+    seed_idx.key_columns = {{1, false}};
+    old_idx_id = cat->CreateIndex(seed_idx, &mgr).value().index_id;
+
+    auto txn = mgr.Begin();
+    auto excl = cat->AcquireSchemaExclusiveLock();
+
+    // Savepoint BEFORE first DDL: `EnsureTxnOverlayLocked` must pre-pad an
+    // empty frame at index 0.
+    txn->Savepoint("sp0");
+    cat->OnTxnSavepoint(txn->txn_id());
+
+    CreateTableRequest keyless_req;
+    keyless_req.table_name = "logs";
+    keyless_req.columns = {{0, "msg", {TypeId::TEXT}, true}};
+    auto logs = cat->CreateTableInTxn(keyless_req, txn->txn_id(),
+                                      txn->savepoint_depth());
+    ASSERT_TRUE(logs.ok());
+    const uint32_t logs_tid = logs.value()->table_id;
+
+    EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 1);
+    EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 2);
+    EXPECT_FALSE(eng->GetMeta("seq:rowid:" + std::to_string(logs_tid))
+                     .value()
+                     .has_value());
+
+    // Inner savepoint after creating `logs` and staging 2 `_rowid`s.
+    const size_t sp1_idx = txn->savepoint_depth();
+    txn->Savepoint("sp1");
+    cat->OnTxnSavepoint(txn->txn_id());
+
+    EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 3);
+    CreateTableRequest temp_req;
+    temp_req.table_name = "inner_tmp";
+    temp_req.columns = {{0, "x", {TypeId::INT4}, true}};
+    auto inner_tbl = cat->CreateTableInTxn(temp_req, txn->txn_id(),
+                                           txn->savepoint_depth());
+    ASSERT_TRUE(inner_tbl.ok());
+    const uint32_t inner_tid = inner_tbl.value()->table_id;
+
+    // Roll back to sp1: `inner_tmp` disappears, `logs` remains, and `_rowid`
+    // strictly continues at 4 (monotonic, never reusing 3).
+    ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
+    cat->OnTxnRollbackToSavepoint(txn->txn_id(), sp1_idx);
+    EXPECT_FALSE(cat->GetTable("public", "inner_tmp").ok());
+    EXPECT_TRUE(cat->GetTable("public", "logs").ok());
+    EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 4);
+
+    // Same-name DROP + CREATE for both table and index.
+    ASSERT_TRUE(
+        cat->DropTableInTxn("public", "recycle", false, txn->txn_id(),
+                            txn->savepoint_depth())
+            .ok());
+    EXPECT_EQ(cat->GetTable("public", "recycle").status().sql_state(),
+              SqlState::UNDEFINED_TABLE);
+    EXPECT_EQ(cat->GetIndex("public", "idx_recycle").status().sql_state(),
+              SqlState::UNDEFINED_OBJECT);
+
+    auto recreated = cat->CreateTableInTxn(seed_req, txn->txn_id(),
+                                           txn->savepoint_depth());
+    ASSERT_TRUE(recreated.ok());
+    new_tbl_id = recreated.value()->table_id;
+    EXPECT_GT(new_tbl_id, inner_tid);
+
+    auto recreated_idx =
+        cat->CreateIndexInTxn(seed_idx, txn.get(), txn->savepoint_depth());
+    ASSERT_TRUE(recreated_idx.ok()) << recreated_idx.status().message();
+    new_idx_id = recreated_idx.value().index_id;
+    EXPECT_GT(new_idx_id, old_idx_id);
+
+    committed_keyless_tid = logs_tid;
+
+    // Rollback to sp0 removes everything cleanly, then create one final
+    // surviving keyless table + same-name recreate to commit.
+    ASSERT_TRUE(txn->RollbackToSavepoint("sp0").ok());
+    cat->OnTxnRollbackToSavepoint(txn->txn_id(), 0);
+    EXPECT_FALSE(cat->GetTable("public", "logs").ok());
+    EXPECT_EQ(cat->GetTable("public", "recycle").value()->table_id, old_tbl_id);
+    EXPECT_EQ(cat->GetIndex("public", "idx_recycle").value().index_id,
+              old_idx_id);
+
+    ASSERT_TRUE(txn->ReleaseSavepoint("sp0").ok());
+    cat->OnTxnReleaseSavepoint(txn->txn_id(), 0);
+
+    // Re-create keyless table and re-do same-name table/index replacement.
+    auto final_logs = cat->CreateTableInTxn(keyless_req, txn->txn_id(),
+                                            txn->savepoint_depth());
+    ASSERT_TRUE(final_logs.ok());
+    committed_keyless_tid = final_logs.value()->table_id;
+    EXPECT_GT(committed_keyless_tid, new_tbl_id);
+    EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(), 1);
+    EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(), 2);
+    EXPECT_FALSE(
+        eng->GetMeta("seq:rowid:" + std::to_string(committed_keyless_tid))
+            .value()
+            .has_value());
+
+    ASSERT_TRUE(
+        cat->DropTableInTxn("public", "recycle", false, txn->txn_id(), 0)
+            .ok());
+    new_tbl_id = cat->CreateTableInTxn(seed_req, txn->txn_id(), 0)
+                     .value()
+                     ->table_id;
+    new_idx_id = cat->CreateIndexInTxn(seed_idx, txn.get(), 0)
+                     .value()
+                     .index_id;
+
+    ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+
+    // Old committed data/index ranges must be gone; staged _rowid HWM landed.
+    EXPECT_EQ(CountDataKeysInPrefix(eng.get(),
+                                    KeyCodec::EncodeTablePrefix(old_tbl_id)),
+              0);
+    EXPECT_EQ(CountDataKeysInPrefix(
+                  eng.get(), KeyCodec::EncodeIndexPrefix(old_tbl_id, old_idx_id)),
+              0);
+    EXPECT_EQ(eng->GetMeta("seq:rowid:" + std::to_string(committed_keyless_tid))
+                  .value()
+                  .value(),
+              "64");
+  }
+
+  // Reopen: _rowid must resume strictly past 64, and recreated objects survive.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(), 65);
+    EXPECT_EQ(cat->GetTable("public", "recycle").value()->table_id, new_tbl_id);
+    EXPECT_EQ(cat->GetIndex("public", "idx_recycle").value().index_id,
+              new_idx_id);
+    EXPECT_FALSE(cat->GetTableById(old_tbl_id).ok());
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
+  auto tmp = FreshTestDir("rocksql_catalog_idx_conc_dml_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+  auto cat = Catalog::Load(eng.get(), false).value();
+
+  CreateTableRequest treq;
+  treq.table_name = "items";
+  treq.columns = {{0, "id", {TypeId::INT4}, false},
+                  {1, "code", {TypeId::INT4}, true}};
+  treq.pk_column_names = {"id"};
+  const uint32_t tid = cat->CreateTable(treq).value()->table_id;
+
+  // Initial committed row (id=1, code=10).
+  {
+    auto setup = mgr.Begin();
+    setup->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                         tid, std::vector<Value>{Value::MakeInt4(1)}),
+                     RowCodec::EncodeLiveRow(
+                         1, std::vector<Value>{Value::MakeInt4(1),
+                                               Value::MakeInt4(10)}),
+                     WriteIntent::INSERT);
+    setup->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(setup.get()).ok());
+  }
+
+  // Start REPEATABLE READ and SERIALIZABLE transactions BEFORE concurrent DML.
+  auto rr_txn = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+  auto ser_txn = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+  // Concurrent writer commits (id=2, code=10) at commit_ts > read_ts.
+  {
+    auto writer = mgr.Begin();
+    writer->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                          tid, std::vector<Value>{Value::MakeInt4(2)}),
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(2),
+                                                Value::MakeInt4(10)}),
+                      WriteIntent::INSERT);
+    writer->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(writer.get()).ok());
+  }
+
+  CreateIndexRequest ireq;
+  ireq.index_name = "idx_items_code";
+  ireq.table_name = "items";
+  ireq.is_unique = true;
+  ireq.key_columns = {{1, false}};
+
+  // Review Focus #1: Both REPEATABLE READ and SERIALIZABLE MUST fail 40001.
+  {
+    auto excl = cat->AcquireSchemaExclusiveLock();
+    auto rr_res = cat->CreateIndexInTxn(ireq, rr_txn.get(), 0);
+    EXPECT_FALSE(rr_res.ok());
+    EXPECT_EQ(rr_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    EXPECT_FALSE(cat->HasActiveTxnOverlay(rr_txn->txn_id()));
+    mgr.Abort(rr_txn.get());
+
+    auto ser_res = cat->CreateIndexInTxn(ireq, ser_txn.get(), 0);
+    EXPECT_FALSE(ser_res.ok());
+    EXPECT_EQ(ser_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    EXPECT_FALSE(cat->HasActiveTxnOverlay(ser_txn->txn_id()));
+    mgr.Abort(ser_txn.get());
+  }
+
+  // READ COMMITTED refreshes snapshot via BeginStatement(), sees duplicate
+  // code=10 on UNIQUE index (23505) without mutating overlay, and succeeds for
+  // non-unique index.
+  {
+    auto rc_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+    mgr.BeginStatement(rc_txn.get());
+    auto excl = cat->AcquireSchemaExclusiveLock();
+
+    auto uniq_fail = cat->CreateIndexInTxn(ireq, rc_txn.get(), 0);
+    EXPECT_FALSE(uniq_fail.ok());
+    EXPECT_EQ(uniq_fail.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+    EXPECT_FALSE(cat->GetIndex("public", "idx_items_code").ok());
+
+    ireq.is_unique = false;
+    auto nonuniq_ok = cat->CreateIndexInTxn(ireq, rc_txn.get(), 0);
+    ASSERT_TRUE(nonuniq_ok.ok()) << nonuniq_ok.status().message();
+    const uint32_t iid = nonuniq_ok.value().index_id;
+    ASSERT_TRUE(mgr.Commit(rc_txn.get(), cat.get()).ok());
+
+    EXPECT_EQ(
+        CountDataKeysInPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(tid, iid)),
+        2);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
+  auto tmp = FreshTestDir("rocksql_catalog_drop_filter_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+  auto cat = Catalog::Load(eng.get(), false).value();
+
+  // Seed pre-existing committed table `t_drop` (with index) and `t_keep`
+  // (with two indexes: `idx_drop` and `idx_keep`).
+  CreateTableRequest r_drop;
+  r_drop.table_name = "t_drop";
+  r_drop.columns = {{0, "id", {TypeId::INT4}, false},
+                    {1, "v", {TypeId::INT4}, true}};
+  r_drop.pk_column_names = {"id"};
+  const uint32_t drop_tid = cat->CreateTable(r_drop).value()->table_id;
+
+  CreateTableRequest r_keep;
+  r_keep.table_name = "t_keep";
+  r_keep.columns = {{0, "id", {TypeId::INT4}, false},
+                    {1, "v", {TypeId::INT4}, true}};
+  r_keep.pk_column_names = {"id"};
+  const uint32_t keep_tid = cat->CreateTable(r_keep).value()->table_id;
+
+  CreateIndexRequest ir1{"public", "idx_t_drop", "t_drop", false, false, {{1, false}}};
+  const uint32_t drop_tbl_iid = cat->CreateIndex(ir1, &mgr).value().index_id;
+
+  CreateIndexRequest ir2{"public", "idx_drop", "t_keep", false, false, {{1, false}}};
+  const uint32_t drop_iid = cat->CreateIndex(ir2, &mgr).value().index_id;
+
+  CreateIndexRequest ir3{"public", "idx_keep", "t_keep", false, false, {{1, false}}};
+  const uint32_t keep_iid = cat->CreateIndex(ir3, &mgr).value().index_id;
+
+  // Review Focus #4: Buffer row & index writes for `t_drop`, for an ephemeral
+  // created-then-dropped table `t_ephem`, and for `t_keep` (both `idx_drop`
+  // and `idx_keep`), then drop `t_drop`, `t_ephem`, and `idx_drop` before
+  // COMMIT.
+  auto txn = mgr.Begin();
+  auto excl = cat->AcquireSchemaExclusiveLock();
+
+  // 1. Buffer write on `t_drop` + its index.
+  txn->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                     drop_tid, std::vector<Value>{Value::MakeInt4(10)}),
+                 RowCodec::EncodeLiveRow(
+                     1, std::vector<Value>{Value::MakeInt4(10),
+                                           Value::MakeInt4(100)}),
+                 WriteIntent::INSERT);
+  txn->BufferPut(
+      KeyCodec::EncodeNonUniqueIndexKey(
+          drop_tid, drop_tbl_iid, std::vector<Value>{Value::MakeInt4(100)},
+          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(10)}),
+      KeyCodec::EncodeIndexValue(false,
+                                 std::vector<Value>{Value::MakeInt4(10)}),
+      WriteIntent::INSERT);
+
+  // 2. Create `t_ephem`, buffer write, then drop `t_ephem`.
+  CreateTableRequest r_ephem;
+  r_ephem.table_name = "t_ephem";
+  r_ephem.columns = {{0, "id", {TypeId::INT4}, false}};
+  r_ephem.pk_column_names = {"id"};
+  const uint32_t ephem_tid =
+      cat->CreateTableInTxn(r_ephem, txn->txn_id(), 0).value()->table_id;
+  txn->BufferPut(
+      KeyCodec::EncodeTableLogicalKey(ephem_tid,
+                                      std::vector<Value>{Value::MakeInt4(1)}),
+      RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(1)}),
+      WriteIntent::INSERT);
+
+  // 3. Buffer row + BOTH index entries on `t_keep`.
+  txn->BufferPut(
+      KeyCodec::EncodeTableLogicalKey(keep_tid,
+                                      std::vector<Value>{Value::MakeInt4(5)}),
+      RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(5), Value::MakeInt4(50)}),
+      WriteIntent::INSERT);
+  txn->BufferPut(
+      KeyCodec::EncodeNonUniqueIndexKey(
+          keep_tid, drop_iid, std::vector<Value>{Value::MakeInt4(50)},
+          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(5)}),
+      KeyCodec::EncodeIndexValue(false,
+                                 std::vector<Value>{Value::MakeInt4(5)}),
+      WriteIntent::INSERT);
+  txn->BufferPut(
+      KeyCodec::EncodeNonUniqueIndexKey(
+          keep_tid, keep_iid, std::vector<Value>{Value::MakeInt4(50)},
+          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(5)}),
+      KeyCodec::EncodeIndexValue(false,
+                                 std::vector<Value>{Value::MakeInt4(5)}),
+      WriteIntent::INSERT);
+  txn->CommitStatement();
+
+  // Drop `t_drop`, `t_ephem`, and `idx_drop`, then commit.
+  ASSERT_TRUE(cat->DropTableInTxn("public", "t_drop", false, txn->txn_id(), 0)
+                  .ok());
+  ASSERT_TRUE(cat->DropTableInTxn("public", "t_ephem", false, txn->txn_id(), 0)
+                  .ok());
+  ASSERT_TRUE(
+      cat->DropIndexInTxn("public", "idx_drop", false, txn->txn_id(), 0).ok());
+
+  ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+
+  // Dropped table/index ranges must contain ZERO keys (never Put after
+  // DeleteRange!), while surviving table & surviving index retain row 5.
+  EXPECT_EQ(
+      CountDataKeysInPrefix(eng.get(), KeyCodec::EncodeTablePrefix(drop_tid)),
+      0);
+  EXPECT_EQ(CountDataKeysInPrefix(
+                eng.get(), KeyCodec::EncodeIndexPrefix(drop_tid, drop_tbl_iid)),
+            0);
+  EXPECT_EQ(
+      CountDataKeysInPrefix(eng.get(), KeyCodec::EncodeTablePrefix(ephem_tid)),
+      0);
+  EXPECT_EQ(CountDataKeysInPrefix(
+                eng.get(), KeyCodec::EncodeIndexPrefix(keep_tid, drop_iid)),
+            0);
+  EXPECT_EQ(
+      CountDataKeysInPrefix(eng.get(), KeyCodec::EncodeTablePrefix(keep_tid)),
+      1);
+  EXPECT_EQ(CountDataKeysInPrefix(
+                eng.get(), KeyCodec::EncodeIndexPrefix(keep_tid, keep_iid)),
+            1);
 
   std::filesystem::remove_all(tmp);
 }

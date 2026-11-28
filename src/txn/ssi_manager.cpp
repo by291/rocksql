@@ -85,12 +85,25 @@ bool SsiManager::IsFullTablePrefixRange(uint32_t table_id,
 bool SsiManager::HasPredicateOverlap(
     const SsiTxn& reader,
     const std::unordered_map<uint32_t, std::vector<std::string>>&
-        written_keys_by_table) {
+        written_keys_by_table,
+    const std::unordered_set<uint32_t>& dropped_table_ids) {
   for (const auto& [table_id, written_keys] : written_keys_by_table) {
     const auto pred_it = reader.pred_locks.find(table_id);
     if (pred_it != reader.pred_locks.end() &&
         TablePredMatchesAnyWrite(pred_it->second, written_keys)) {
       return true;
+    }
+  }
+
+  // Dropping a pre-existing committed table invalidates every active reader
+  // that held ANY SIRead lock (point, range, or table-level) on that table.
+  for (uint32_t dropped_tid : dropped_table_ids) {
+    const auto pred_it = reader.pred_locks.find(dropped_tid);
+    if (pred_it != reader.pred_locks.end()) {
+      const TablePredLocks& pred = pred_it->second;
+      if (pred.table_lock || !pred.point_keys.empty() || !pred.ranges.empty()) {
+        return true;
+      }
     }
   }
   return false;
@@ -242,23 +255,26 @@ Status SsiManager::CheckReadConflictsLocked(SsiTxn& reader, uint32_t table_id,
       continue;
     }
 
-    const auto wk_it = tw.written_keys_by_table.find(table_id);
-    if (wk_it == tw.written_keys_by_table.end() || wk_it->second.empty()) {
-      continue;
-    }
-
-    bool matched = tl.table_lock;
+    bool matched = (table_id != 0 && tw.dropped_table_ids.contains(table_id));
     if (!matched) {
-      for (const std::string& wk : wk_it->second) {
-        if (is_range) {
-          if (wk >= range_start && (range_end.empty() || wk < range_end)) {
-            matched = true;
-            break;
-          }
-        } else {
-          if (wk == point_key) {
-            matched = true;
-            break;
+      const auto wk_it = tw.written_keys_by_table.find(table_id);
+      if (wk_it == tw.written_keys_by_table.end() || wk_it->second.empty()) {
+        continue;
+      }
+
+      matched = tl.table_lock;
+      if (!matched) {
+        for (const std::string& wk : wk_it->second) {
+          if (is_range) {
+            if (wk >= range_start && (range_end.empty() || wk < range_end)) {
+              matched = true;
+              break;
+            }
+          } else {
+            if (wk == point_key) {
+              matched = true;
+              break;
+            }
           }
         }
       }
@@ -431,7 +447,8 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
     if (t2.min_committed_out_ts != std::numeric_limits<uint64_t>::max() &&
         t2.min_committed_out_ts <= txn.read_ts &&
         txn.read_ts < t2.pending_commit_ts &&
-        HasPredicateOverlap(txn, t2.pending_written_keys_by_table)) {
+        HasPredicateOverlap(txn, t2.pending_written_keys_by_table,
+                            t2.pending_dropped_table_ids)) {
       EraseTxnAndCleanEdgesLocked(*state_, txn_id);
       CleanupCommittedLocked(*state_);
       lk.unlock();
@@ -456,7 +473,8 @@ Status SsiManager::ValidateCommit(
     uint64_t txn_id, uint64_t candidate_commit_ts,
     const std::unordered_map<uint32_t, std::vector<std::string>>&
         written_keys_by_table,
-    SsiPreparedCommit* prepared) {
+    SsiPreparedCommit* prepared,
+    const std::unordered_set<uint32_t>& dropped_table_ids) {
   if (prepared == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -492,7 +510,7 @@ Status SsiManager::ValidateCommit(
     if (txn.in_conflicts.contains(r_id)) {
       continue;
     }
-    if (HasPredicateOverlap(r_txn, written_keys_by_table)) {
+    if (HasPredicateOverlap(r_txn, written_keys_by_table, dropped_table_ids)) {
       prepared->new_in_conflicts.push_back(r_id);
     }
   }
@@ -592,13 +610,14 @@ Status SsiManager::ValidateCommit(
     }
   }
 
-  // Validation passed: advertise pending commit keys/timestamp strictly AFTER
-  // all checks succeed so concurrent `OnReadOnlyCommit` calls running during
-  // RocksDB `WriteBatch` catch Fekete anomalies, while any `40001` path leaves
-  // `state_->txns` 100% unmutated.
+  // Validation passed: advertise pending commit keys/drops/timestamp strictly
+  // AFTER all checks succeed so concurrent `OnReadOnlyCommit` calls running
+  // during RocksDB `WriteBatch` catch Fekete anomalies, while any `40001` path
+  // leaves `state_->txns` 100% unmutated.
   txn.committing = true;
   txn.pending_commit_ts = candidate_commit_ts;
   txn.pending_written_keys_by_table = written_keys_by_table;
+  txn.pending_dropped_table_ids = dropped_table_ids;
 
   return Status::Ok();
 }
@@ -607,7 +626,8 @@ void SsiManager::FinalizeCommit(
     uint64_t txn_id, uint64_t commit_ts,
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table,
-    const SsiPreparedCommit& prepared) {
+    const SsiPreparedCommit& prepared,
+    const std::unordered_set<uint32_t>& dropped_table_ids) {
   std::unique_lock<std::mutex> lk(state_->mu);
   const auto it = state_->txns.find(txn_id);
   if (it == state_->txns.end() || it->second.state != SsiTxn::State::ACTIVE) {
@@ -642,7 +662,7 @@ void SsiManager::FinalizeCommit(
         txn.in_conflicts.contains(r_id)) {
       continue;
     }
-    if (HasPredicateOverlap(r_txn, written_keys_by_table)) {
+    if (HasPredicateOverlap(r_txn, written_keys_by_table, dropped_table_ids)) {
       link_in_conflict(r_id);
       if (txn.min_committed_out_ts != std::numeric_limits<uint64_t>::max() &&
           !(IsReadOnly(r_txn) && r_txn.read_ts < txn.min_committed_out_ts)) {
@@ -672,11 +692,13 @@ void SsiManager::FinalizeCommit(
   txn.committing = false;
   txn.pending_commit_ts = 0;
   txn.pending_written_keys_by_table.clear();
+  txn.pending_dropped_table_ids.clear();
   txn.state = SsiTxn::State::COMMITTED;
   txn.committed_read_only = false;
   txn.commit_ts = commit_ts;
   txn.finished_at_global_ts = commit_ts;
   txn.written_keys_by_table = std::move(written_keys_by_table);
+  txn.dropped_table_ids = dropped_table_ids;
 
   CleanupCommittedLocked(*state_);
 
@@ -695,6 +717,7 @@ void SsiManager::OnAbort(uint64_t txn_id) {
   it->second.committing = false;
   it->second.pending_commit_ts = 0;
   it->second.pending_written_keys_by_table.clear();
+  it->second.pending_dropped_table_ids.clear();
   EraseTxnAndCleanEdgesLocked(*state_, txn_id);
   CleanupCommittedLocked(*state_);
 
