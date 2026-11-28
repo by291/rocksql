@@ -1,0 +1,399 @@
+# =============================================================================
+# transactional_ddl.test — Phase 2.3 Transactional DDL SQLLogicTest Suite
+# =============================================================================
+#
+# Exercises PostgreSQL-compatible transactional DDL inside explicit BEGIN blocks:
+#   1. Transactional CREATE TABLE + INSERT + CREATE [UNIQUE] INDEX + COMMIT
+#      and restart durability.
+#   2. Full ROLLBACK of CREATE/DROP TABLE & CREATE/DROP INDEX preserving baseline
+#      objects cleanly.
+#   3. SAVEPOINT / ROLLBACK TO / RELEASE across mixed DDL + DML, including
+#      CREATE UNIQUE INDEX 23505 recovery and pre-DDL savepoints.
+#   4. Same-name DROP + CREATE for both tables (new schema) and indexes (reused
+#      on another surviving table).
+#   5. Live transactional pg_catalog (pg_class, pg_attribute, pg_index,
+#      ::regclass, pg_get_indexdef) visibility & rollback cleanup.
+#   6. READ ONLY rejection (25006), SET TRANSACTION after DDL (25001),
+#      COMMIT/ROLLBACK AND CHAIN, and VACUUM/ANALYZE (0A000).
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Transactional CREATE TABLE + INSERT + CREATE UNIQUE INDEX + COMMIT
+# -----------------------------------------------------------------------------
+
+txn-state I
+
+statement ok tag=BEGIN
+BEGIN
+
+txn-state T
+
+statement ok tag=CREATE TABLE
+CREATE TABLE items (id INT PRIMARY KEY, code INT NOT NULL, label TEXT)
+
+statement ok tag=INSERT 0 2
+INSERT INTO items VALUES (1, 100, 'alpha'), (2, 200, 'beta')
+
+statement ok tag=CREATE INDEX
+CREATE UNIQUE INDEX idx_items_code ON items (code)
+
+query T nosort
+SELECT label FROM items WHERE code = 200
+----
+beta
+
+statement ok tag=INSERT 0 1
+INSERT INTO items VALUES (3, 300, 'gamma')
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+restart
+
+query IIT nosort
+SELECT id, code, label FROM items ORDER BY id
+----
+1	100	alpha
+2	200	beta
+3	300	gamma
+
+query T nosort
+SELECT label FROM items WHERE code = 300
+----
+gamma
+
+# -----------------------------------------------------------------------------
+# 2. Full ROLLBACK of CREATE/DROP TABLE & CREATE/DROP INDEX
+# -----------------------------------------------------------------------------
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=CREATE TABLE
+CREATE TABLE temp_tbl (id INT PRIMARY KEY, v INT)
+
+statement ok tag=INSERT 0 1
+INSERT INTO temp_tbl VALUES (1, 10)
+
+statement ok tag=CREATE INDEX
+CREATE INDEX idx_temp_v ON temp_tbl (v)
+
+statement ok tag=DROP INDEX
+DROP INDEX idx_items_code
+
+statement ok tag=DROP TABLE
+DROP TABLE items
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+statement error 42P01
+SELECT * FROM temp_tbl
+
+statement error 42704
+DROP INDEX idx_temp_v
+
+query T nosort
+SELECT label FROM items WHERE code = 100
+----
+alpha
+
+# -----------------------------------------------------------------------------
+# 3. SAVEPOINT / ROLLBACK TO / RELEASE Across Mixed DDL + DML & 23505 Recovery
+# -----------------------------------------------------------------------------
+
+# Pre-savepoint UPDATE preserved across DROP TABLE -> ROLLBACK TO -> COMMIT.
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=UPDATE 1
+UPDATE items SET label = 'alpha_v2' WHERE id = 1
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp_keep_upd
+
+statement ok tag=DROP TABLE
+DROP TABLE items
+
+statement ok tag=ROLLBACK
+ROLLBACK TO sp_keep_upd
+
+statement ok tag=COMMIT
+COMMIT
+
+query T nosort
+SELECT label FROM items WHERE id = 1
+----
+alpha_v2
+
+# CREATE UNIQUE INDEX duplicate failure (23505) -> 'E' -> ROLLBACK TO -> recover.
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=CREATE TABLE
+CREATE TABLE sp_t (id INT PRIMARY KEY, k INT NOT NULL)
+
+statement ok tag=INSERT 0 1
+INSERT INTO sp_t VALUES (1, 10)
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp1
+
+statement ok tag=INSERT 0 1
+INSERT INTO sp_t VALUES (2, 10)
+
+statement error 23505
+CREATE UNIQUE INDEX idx_sp_k ON sp_t (k)
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp1
+
+txn-state T
+
+statement ok tag=INSERT 0 1
+INSERT INTO sp_t VALUES (2, 20)
+
+statement ok tag=CREATE INDEX
+CREATE UNIQUE INDEX idx_sp_k ON sp_t (k)
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp2
+
+statement ok tag=DROP TABLE
+DROP TABLE sp_t
+
+statement ok tag=ROLLBACK
+ROLLBACK TO sp2
+
+statement ok tag=RELEASE
+RELEASE SAVEPOINT sp1
+
+statement ok tag=COMMIT
+COMMIT
+
+query II nosort
+SELECT id, k FROM sp_t ORDER BY id
+----
+1	10
+2	20
+
+statement error 23505
+INSERT INTO sp_t VALUES (3, 20)
+
+# Pre-DDL SAVEPOINT cleans up DDL executed after savepoint.
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp_pre
+
+statement ok tag=CREATE TABLE
+CREATE TABLE transient_pre (id INT PRIMARY KEY)
+
+statement ok tag=ROLLBACK
+ROLLBACK TO sp_pre
+
+statement ok tag=COMMIT
+COMMIT
+
+statement error 42P01
+SELECT * FROM transient_pre
+
+# -----------------------------------------------------------------------------
+# 4. Same-Name DROP + CREATE (Tables & Indexes)
+# -----------------------------------------------------------------------------
+
+statement ok tag=CREATE TABLE
+CREATE TABLE other_tbl (id INT PRIMARY KEY, k INT NOT NULL)
+
+statement ok tag=INSERT 0 1
+INSERT INTO other_tbl VALUES (1, 77)
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=DROP TABLE
+DROP TABLE items
+
+statement ok tag=CREATE TABLE
+CREATE TABLE items (id INT PRIMARY KEY, note TEXT NOT NULL)
+
+statement ok tag=INSERT 0 1
+INSERT INTO items VALUES (1, 'reborn')
+
+statement ok tag=DROP INDEX
+DROP INDEX idx_sp_k
+
+statement ok tag=CREATE INDEX
+CREATE INDEX idx_sp_k ON other_tbl (k)
+
+statement ok tag=COMMIT
+COMMIT
+
+query IT nosort
+SELECT id, note FROM items ORDER BY id
+----
+1	reborn
+
+query I nosort
+SELECT id FROM other_tbl WHERE k = 77
+----
+1
+
+# -----------------------------------------------------------------------------
+# 5. Live Transactional pg_catalog Visibility (pg_class, pg_attribute, pg_index)
+# -----------------------------------------------------------------------------
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=CREATE TABLE
+CREATE TABLE vis_tbl (id INT PRIMARY KEY, score INT NOT NULL)
+
+statement ok tag=CREATE INDEX
+CREATE INDEX idx_vis_score ON vis_tbl (score)
+
+query TTTI nosort
+SELECT relname, relkind, relhasindex, relnatts
+FROM pg_catalog.pg_class
+WHERE relname IN ('vis_tbl', 'vis_tbl_pkey', 'idx_vis_score')
+ORDER BY relname
+----
+idx_vis_score	i	f	1
+vis_tbl	r	t	2
+vis_tbl_pkey	i	f	1
+
+query ITI nosort
+SELECT attnum, attname, atttypid
+FROM pg_catalog.pg_attribute
+WHERE attrelid = 'vis_tbl'::regclass AND attnum > 0
+ORDER BY attnum
+----
+1	id	23
+2	score	23
+
+query TTTT nosort
+SELECT c.relname, i.indisprimary, i.indisunique, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+WHERE i.indrelid = 'vis_tbl'::regclass
+ORDER BY i.indisprimary DESC, c.relname
+----
+vis_tbl_pkey	t	t	CREATE UNIQUE INDEX vis_tbl_pkey ON public.vis_tbl USING btree (id)
+idx_vis_score	f	f	CREATE INDEX idx_vis_score ON public.vis_tbl USING btree (score)
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+query I nosort
+SELECT COUNT(*)
+FROM pg_catalog.pg_class
+WHERE relname IN ('vis_tbl', 'vis_tbl_pkey', 'idx_vis_score')
+----
+0
+
+# -----------------------------------------------------------------------------
+# 6. READ ONLY (25006), SET TRANSACTION (25001), AND CHAIN, VACUUM/ANALYZE
+# -----------------------------------------------------------------------------
+
+statement ok tag=BEGIN
+BEGIN READ ONLY
+
+statement error 25006
+CREATE TABLE ro_bad (id INT PRIMARY KEY)
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+statement ok tag=BEGIN
+BEGIN READ ONLY
+
+statement error 25006
+DROP TABLE items
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=CREATE TABLE
+CREATE TABLE ddl_then_set (id INT PRIMARY KEY)
+
+statement error 25001
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM ddl_then_set
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=CREATE TABLE
+CREATE TABLE chain_tbl (id INT PRIMARY KEY)
+
+statement ok tag=INSERT 0 1
+INSERT INTO chain_tbl VALUES (1)
+
+statement ok tag=COMMIT
+COMMIT AND CHAIN
+
+txn-state T
+
+statement ok tag=CREATE TABLE
+CREATE TABLE chain_drop (id INT PRIMARY KEY)
+
+statement ok tag=ROLLBACK
+ROLLBACK AND CHAIN
+
+txn-state T
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+query I nosort
+SELECT id FROM chain_tbl
+----
+1
+
+statement error 42P01
+SELECT * FROM chain_drop
+
+statement ok tag=BEGIN
+BEGIN
+
+statement error 0A000
+VACUUM
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+statement ok tag=BEGIN
+BEGIN
+
+statement error 0A000
+ANALYZE chain_tbl
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
