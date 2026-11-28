@@ -173,6 +173,55 @@ void SsiManager::CleanupCommittedLocked(State& state) {
   }
 }
 
+void SsiManager::ClearPendingFieldsLocked(SsiTxn& txn) noexcept {
+  txn.committing = false;
+  txn.pending_commit_ts = 0;
+  txn.pending_written_keys_by_table.clear();
+  txn.pending_dropped_table_ids.clear();
+  txn.pending_new_in_conflicts.clear();
+  txn.pending_txns_to_doom.clear();
+  txn.pending_min_committed_out_ts = std::numeric_limits<uint64_t>::max();
+}
+
+bool SsiManager::HasPendingEdgeToCommittingPeerLocked(
+    const SsiTxn& reader, const SsiTxn& committing_writer) {
+  if (std::find(committing_writer.pending_new_in_conflicts.begin(),
+                committing_writer.pending_new_in_conflicts.end(),
+                reader.txn_id) !=
+      committing_writer.pending_new_in_conflicts.end()) {
+    return true;
+  }
+
+  return !reader.safe_snapshot_exempt &&
+         reader.read_ts < committing_writer.pending_commit_ts &&
+         HasPredicateOverlap(reader,
+                             committing_writer.pending_written_keys_by_table,
+                             committing_writer.pending_dropped_table_ids);
+}
+
+uint64_t SsiManager::EffectiveMinOutTsLocked(const State& state,
+                                             const SsiTxn& target) {
+  // Combine already-COMMITTED outgoing conflicts (`min_committed_out_ts`),
+  // outgoing conflicts captured at `target`'s own `ValidateCommit`
+  // (`pending_min_committed_out_ts`), and any later same-batch `committing`
+  // peer `Q` that has an incoming `target --rw--> Q` edge.
+  uint64_t eff_out = std::min(target.min_committed_out_ts,
+                              target.pending_min_committed_out_ts);
+
+  for (const auto& [q_id, q] : state.txns) {
+    if (q_id == target.txn_id || q.state != SsiTxn::State::ACTIVE ||
+        !q.committing) {
+      continue;
+    }
+
+    if (HasPendingEdgeToCommittingPeerLocked(target, q)) {
+      eff_out = std::min(eff_out, q.pending_commit_ts);
+    }
+  }
+
+  return eff_out;
+}
+
 void SsiManager::RegisterTxn(uint64_t txn_id, uint32_t session_pid,
                              uint64_t read_ts, bool declared_read_only,
                              bool deferrable) {
@@ -435,17 +484,19 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
   // Close the `ValidateCommit -> WriteBatch -> FinalizeCommit` concurrency
   // window for read-only commits (which do not acquire `commit_mutex_`):
   // if an active RW transaction `T2` has already passed `ValidateCommit`
-  // (`T2.committing == true`) with an earlier committed out-conflict visible to
-  // `T` (`T2.min_committed_out_ts <= T.read_ts < T2.pending_commit_ts`) and
-  // `T` SIRead-locked one of `T2`'s pending writes, `T --rw--> T2 --rw--> T3`
-  // is already in flight and `T` must abort (`40001`).
+  // (`T2.committing == true`) with an earlier committed or same-batch
+  // `committing` out-conflict visible to `T` (`eff_out <= T.read_ts <
+  // T2.pending_commit_ts`) and `T` SIRead-locked one of `T2`'s pending writes,
+  // `T --rw--> T2 --rw--> T3` is already in flight and `T` must abort (`40001`).
   for (const auto& [t2_id, t2] : state_->txns) {
     if (t2_id == txn_id || t2.state != SsiTxn::State::ACTIVE ||
         !t2.committing) {
       continue;
     }
-    if (t2.min_committed_out_ts != std::numeric_limits<uint64_t>::max() &&
-        t2.min_committed_out_ts <= txn.read_ts &&
+
+    const uint64_t eff_out = EffectiveMinOutTsLocked(*state_, t2);
+    if (eff_out != std::numeric_limits<uint64_t>::max() &&
+        eff_out <= txn.read_ts &&
         txn.read_ts < t2.pending_commit_ts &&
         HasPredicateOverlap(txn, t2.pending_written_keys_by_table,
                             t2.pending_dropped_table_ids)) {
@@ -495,13 +546,52 @@ Status SsiManager::ValidateCommit(
   }
 
   SsiTxn& txn = it->second;
+
+  // Step 0 (Pending Doom Check): Reject immediately (`40001`) if `txn` was
+  // already doomed by a finalized Pattern C writer OR scheduled to be doomed
+  // in `pending_txns_to_doom` by an earlier `committing` peer in the same
+  // batch. Performing this before mutating anything keeps failed validations
+  // strictly pure.
   if (txn.doomed) {
     return SerializationFailureError();
   }
+  for (const auto& [p_id, p] : state_->txns) {
+    if (p_id == txn_id || p.state != SsiTxn::State::ACTIVE || !p.committing) {
+      continue;
+    }
+    if (std::find(p.pending_txns_to_doom.begin(),
+                  p.pending_txns_to_doom.end(),
+                  txn_id) != p.pending_txns_to_doom.end()) {
+      return SerializationFailureError();
+    }
+  }
+
+  // Compute `effective_committing_out_ids` and `effective_min_out_ts` for
+  // `txn`. During group commit, earlier batch peers have passed
+  // `ValidateCommit` (`committing == true`) without calling `FinalizeCommit`
+  // yet, so `txn --rw--> P` is not yet materialized in `txn.out_conflicts` or
+  // `txn.min_committed_out_ts`. Including those `committing` peers here maps
+  // same-batch dependencies cleanly onto Cahill/PG 9.1 Patterns A and B.
+  // Checking both `P.pending_new_in_conflicts` and `HasPredicateOverlap` also
+  // catches readers that recorded an SIRead lock after `P.ValidateCommit()`.
+  uint64_t effective_min_out_ts = txn.min_committed_out_ts;
+  std::vector<uint64_t> effective_committing_out_ids;
+  for (const auto& [p_id, p] : state_->txns) {
+    if (p_id == txn_id || p.state != SsiTxn::State::ACTIVE || !p.committing) {
+      continue;
+    }
+
+    if (HasPendingEdgeToCommittingPeerLocked(txn, p)) {
+      effective_committing_out_ids.push_back(p_id);
+      effective_min_out_ts =
+          std::min(effective_min_out_ts, p.pending_commit_ts);
+    }
+  }
 
   // Step 1: Purely discover all new incoming `R --rw--> T` edges from any
-  // non-aborted, non-exempt transaction `R` whose snapshot preceded
-  // `candidate_commit_ts`. Nothing in `state_->txns` is mutated here.
+  // non-aborted, non-exempt transaction `R` (including earlier same-batch
+  // `committing` peers) whose snapshot preceded `candidate_commit_ts`.
+  // Nothing in `state_->txns` is mutated here so `40001` leaves peers pure.
   for (const auto& [r_id, r_txn] : state_->txns) {
     if (r_id == txn_id || r_txn.state == SsiTxn::State::ABORTED ||
         r_txn.safe_snapshot_exempt || r_txn.read_ts >= candidate_commit_ts) {
@@ -515,11 +605,13 @@ Status SsiManager::ValidateCommit(
     }
   }
 
-  // Step 2: Pattern A (`T1 --rw--> T --rw--> T3`, where `T` is pivot and `T3`
-  // is already COMMITTED RW). Must inspect BOTH `txn.in_conflicts` union
-  // `prepared->new_in_conflicts` AND `txn.has_committed_rw_in_conflict` (in
-  // case a far-older committed RW `T1` was already pruned).
-  if (txn.min_committed_out_ts != std::numeric_limits<uint64_t>::max()) {
+  // Step 2 (Pattern A): `T1 --rw--> T --rw--> T3`, where `T` is the pivot and
+  // `T3` is already COMMITTED or `committing` in the same batch (reflected by
+  // `effective_min_out_ts`). Inspects BOTH `txn.in_conflicts` union
+  // `prepared->new_in_conflicts` AND `txn.has_committed_rw_in_conflict`.
+  // Same-batch 2-txn Write Skew (`T1 == T3`) and 3-txn Pattern A cycles abort
+  // here cleanly, leaving earlier `committing` peers completely intact.
+  if (effective_min_out_ts != std::numeric_limits<uint64_t>::max()) {
     if (txn.has_committed_rw_in_conflict) {
       return SerializationFailureError();
     }
@@ -533,7 +625,7 @@ Status SsiManager::ValidateCommit(
       const SsiTxn& t1 = t1_it->second;
       // Read-only `T1` that started strictly before `T3` committed cannot
       // observe `T3`'s writes and therefore cannot close a cycle.
-      if (IsReadOnly(t1) && t1.read_ts < txn.min_committed_out_ts) {
+      if (IsReadOnly(t1) && t1.read_ts < effective_min_out_ts) {
         return false;
       }
       return true;
@@ -551,10 +643,11 @@ Status SsiManager::ValidateCommit(
     }
   }
 
-  // Step 3: Pattern B (`T --rw--> T2 --rw--> T3`, where `T2` and `T3` are
-  // already COMMITTED). Because `T` is committing RW (`!IsReadOnly(T)`), any
-  // committed `T2` in `T.out_conflicts` with `T2.min_committed_out_ts !=
-  // UINT64_MAX` forms a committed dangerous structure -> `40001`.
+  // Step 3 (Pattern B): `T --rw--> T2 --rw--> T3`, checking BOTH already-
+  // COMMITTED targets (`txn.out_conflicts`) AND same-batch `committing` peers
+  // (`effective_committing_out_ids`). Because `T` is committing RW, any
+  // committed or committing `T2` whose `EffectiveMinOutTsLocked` is non-empty
+  // forms an already-validated dangerous structure, so `T` must abort (`40001`).
   for (uint64_t t2_id : txn.out_conflicts) {
     const auto t2_it = state_->txns.find(t2_id);
     if (t2_it == state_->txns.end()) {
@@ -562,20 +655,75 @@ Status SsiManager::ValidateCommit(
     }
     const SsiTxn& t2 = t2_it->second;
     if (t2.state == SsiTxn::State::COMMITTED &&
-        t2.min_committed_out_ts != std::numeric_limits<uint64_t>::max()) {
+        EffectiveMinOutTsLocked(*state_, t2) !=
+            std::numeric_limits<uint64_t>::max()) {
       return SerializationFailureError();
     }
   }
 
-  // Step 4: Pattern C (`T1 --rw--> T2 --rw--> T`, where `T2` is already
-  // COMMITTED and newly conflicted by `T`'s writes).
-  for (uint64_t t2_id : prepared->new_in_conflicts) {
+  for (uint64_t t2_id : effective_committing_out_ids) {
     const auto t2_it = state_->txns.find(t2_id);
-    if (t2_it == state_->txns.end() ||
-        t2_it->second.state != SsiTxn::State::COMMITTED) {
+    if (t2_it == state_->txns.end()) {
       continue;
     }
     const SsiTxn& t2 = t2_it->second;
+    if (t2.state == SsiTxn::State::ACTIVE && t2.committing &&
+        EffectiveMinOutTsLocked(*state_, t2) !=
+            std::numeric_limits<uint64_t>::max()) {
+      return SerializationFailureError();
+    }
+  }
+
+  // Step 4 (Pattern C): `T1 --rw--> T2 --rw--> T`, where `T2` is already
+  // COMMITTED or `committing` in the same batch and newly conflicted by `T`'s
+  // writes. Inspects `t2.has_committed_rw_in_conflict`, `t2.in_conflicts`, and
+  // (for `committing` peers) `t2.pending_new_in_conflicts` plus any late active
+  // overlap against `t2`'s pending writes.
+  auto handle_pattern_c_t1 = [&](uint64_t t1_id) -> bool {
+    if (t1_id == txn_id) {
+      return true;
+    }
+    const auto t1_it = state_->txns.find(t1_id);
+    if (t1_it == state_->txns.end() ||
+        t1_it->second.state == SsiTxn::State::ABORTED) {
+      return true;
+    }
+    const SsiTxn& t1 = t1_it->second;
+
+    // Read-only `T1` cannot participate in `T1 --rw--> T2 --rw--> T` because
+    // `T` is committing after `T1` started (`T1.read_ts < candidate_commit_ts`).
+    if (IsReadOnly(t1)) {
+      return true;
+    }
+
+    // Both already-COMMITTED and already-validated same-batch `committing`
+    // transactions cannot be doomed retroactively without rolling back an
+    // accepted batch peer, so `T` must abort (`40001`).
+    if (t1.state == SsiTxn::State::COMMITTED || t1.committing) {
+      return false;
+    }
+
+    // `T1` is ACTIVE and not yet committing: let `T` validate cleanly and
+    // record `T1` in `prepared->txns_to_doom` (which both rejects `T1` via Step 0
+    // if `T1` later validates in this batch, and sets `T1.doomed` in
+    // `FinalizeCommitLocked`).
+    if (std::find(prepared->txns_to_doom.begin(),
+                  prepared->txns_to_doom.end(),
+                  t1_id) == prepared->txns_to_doom.end()) {
+      prepared->txns_to_doom.push_back(t1_id);
+    }
+    return true;
+  };
+
+  for (uint64_t t2_id : prepared->new_in_conflicts) {
+    const auto t2_it = state_->txns.find(t2_id);
+    if (t2_it == state_->txns.end()) {
+      continue;
+    }
+    const SsiTxn& t2 = t2_it->second;
+    if (t2.state != SsiTxn::State::COMMITTED && !t2.committing) {
+      continue;
+    }
 
     // A pruned committed RW `T1` already set `t2.has_committed_rw_in_conflict`.
     if (t2.has_committed_rw_in_conflict) {
@@ -583,54 +731,59 @@ Status SsiManager::ValidateCommit(
     }
 
     for (uint64_t t1_id : t2.in_conflicts) {
-      const auto t1_it = state_->txns.find(t1_id);
-      if (t1_it == state_->txns.end() ||
-          t1_it->second.state == SsiTxn::State::ABORTED) {
-        continue;
-      }
-      const SsiTxn& t1 = t1_it->second;
-
-      // Read-only `T1` cannot participate in `T1 --rw--> T2 --rw--> T` because
-      // `T` is committing after `T1` started (`T1.read_ts < candidate_commit_ts`).
-      if (IsReadOnly(t1)) {
-        continue;
-      }
-
-      if (t1.state == SsiTxn::State::COMMITTED) {
+      if (!handle_pattern_c_t1(t1_id)) {
         return SerializationFailureError();
       }
+    }
 
-      // `T1` is still ACTIVE: let `T` commit cleanly and doom `T1` in
-      // `FinalizeCommit` to break the cycle cleanly if `T1` later reads/commits.
-      if (std::find(prepared->txns_to_doom.begin(),
-                    prepared->txns_to_doom.end(),
-                    t1_id) == prepared->txns_to_doom.end()) {
-        prepared->txns_to_doom.push_back(t1_id);
+    if (t2.committing) {
+      for (uint64_t t1_id : t2.pending_new_in_conflicts) {
+        if (!handle_pattern_c_t1(t1_id)) {
+          return SerializationFailureError();
+        }
+      }
+
+      for (const auto& [r_id, r_txn] : state_->txns) {
+        if (r_id == t2_id || r_id == txn_id ||
+            r_txn.state == SsiTxn::State::ABORTED ||
+            r_txn.safe_snapshot_exempt ||
+            r_txn.read_ts >= t2.pending_commit_ts) {
+          continue;
+        }
+        if (HasPredicateOverlap(r_txn, t2.pending_written_keys_by_table,
+                                t2.pending_dropped_table_ids)) {
+          if (!handle_pattern_c_t1(r_id)) {
+            return SerializationFailureError();
+          }
+        }
       }
     }
   }
 
-  // Validation passed: advertise pending commit keys/drops/timestamp strictly
-  // AFTER all checks succeed so concurrent `OnReadOnlyCommit` calls running
-  // during RocksDB `WriteBatch` catch Fekete anomalies, while any `40001` path
+  // Validation passed: advertise pending commit state strictly AFTER all checks
+  // succeed so concurrent `OnReadOnlyCommit` calls running during RocksDB
+  // `WriteBatch` catch Fekete anomalies and later same-batch `ValidateCommit`
+  // calls treat `txn` as logically committed, while any `40001` failure path
   // leaves `state_->txns` 100% unmutated.
   txn.committing = true;
   txn.pending_commit_ts = candidate_commit_ts;
   txn.pending_written_keys_by_table = written_keys_by_table;
   txn.pending_dropped_table_ids = dropped_table_ids;
+  txn.pending_new_in_conflicts = prepared->new_in_conflicts;
+  txn.pending_txns_to_doom = prepared->txns_to_doom;
+  txn.pending_min_committed_out_ts = effective_min_out_ts;
 
   return Status::Ok();
 }
 
-void SsiManager::FinalizeCommit(
-    uint64_t txn_id, uint64_t commit_ts,
+void SsiManager::FinalizeCommitLocked(
+    State& state, uint64_t txn_id, uint64_t commit_ts,
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table,
     const SsiPreparedCommit& prepared,
     const std::unordered_set<uint32_t>& dropped_table_ids) {
-  std::unique_lock<std::mutex> lk(state_->mu);
-  const auto it = state_->txns.find(txn_id);
-  if (it == state_->txns.end() || it->second.state != SsiTxn::State::ACTIVE) {
+  const auto it = state.txns.find(txn_id);
+  if (it == state.txns.end() || it->second.state != SsiTxn::State::ACTIVE) {
     return;
   }
 
@@ -638,7 +791,7 @@ void SsiManager::FinalizeCommit(
 
   auto link_in_conflict = [&](uint64_t r_id) {
     txn.in_conflicts.insert(r_id);
-    if (const auto r_it = state_->txns.find(r_id); r_it != state_->txns.end()) {
+    if (const auto r_it = state.txns.find(r_id); r_it != state.txns.end()) {
       SsiTxn& reader = r_it->second;
       reader.out_conflicts.insert(txn_id);
       reader.min_committed_out_ts =
@@ -656,7 +809,7 @@ void SsiManager::FinalizeCommit(
   // Reconcile any ACTIVE reader `R2` that recorded a conflicting SIRead lock in
   // the brief window while `WriteBatch` was executing between `ValidateCommit`
   // and `FinalizeCommit` (closing the two-phase edge-discovery gap).
-  for (auto& [r_id, r_txn] : state_->txns) {
+  for (auto& [r_id, r_txn] : state.txns) {
     if (r_id == txn_id || r_txn.state != SsiTxn::State::ACTIVE ||
         r_txn.safe_snapshot_exempt || r_txn.read_ts >= commit_ts ||
         txn.in_conflicts.contains(r_id)) {
@@ -675,30 +828,95 @@ void SsiManager::FinalizeCommit(
   // targets so `has_committed_rw_in_conflict` stays exact even if `txn` is
   // later pruned before its outgoing targets finish.
   for (uint64_t out_id : txn.out_conflicts) {
-    if (const auto out_it = state_->txns.find(out_id);
-        out_it != state_->txns.end()) {
+    if (const auto out_it = state.txns.find(out_id);
+        out_it != state.txns.end()) {
       out_it->second.has_committed_rw_in_conflict = true;
     }
   }
 
   for (uint64_t doom_id : prepared.txns_to_doom) {
-    if (const auto d_it = state_->txns.find(doom_id);
-        d_it != state_->txns.end() &&
+    if (const auto d_it = state.txns.find(doom_id);
+        d_it != state.txns.end() &&
         d_it->second.state == SsiTxn::State::ACTIVE) {
       d_it->second.doomed = true;
     }
   }
 
-  txn.committing = false;
-  txn.pending_commit_ts = 0;
-  txn.pending_written_keys_by_table.clear();
-  txn.pending_dropped_table_ids.clear();
+  ClearPendingFieldsLocked(txn);
   txn.state = SsiTxn::State::COMMITTED;
   txn.committed_read_only = false;
   txn.commit_ts = commit_ts;
   txn.finished_at_global_ts = commit_ts;
   txn.written_keys_by_table = std::move(written_keys_by_table);
   txn.dropped_table_ids = dropped_table_ids;
+}
+
+void SsiManager::FinalizeCommit(
+    uint64_t txn_id, uint64_t commit_ts,
+    std::unordered_map<uint32_t, std::vector<std::string>>
+        written_keys_by_table,
+    const SsiPreparedCommit& prepared,
+    const std::unordered_set<uint32_t>& dropped_table_ids) {
+  std::unique_lock<std::mutex> lk(state_->mu);
+  FinalizeCommitLocked(*state_, txn_id, commit_ts,
+                       std::move(written_keys_by_table), prepared,
+                       dropped_table_ids);
+  CleanupCommittedLocked(*state_);
+
+  lk.unlock();
+  state_->cv.notify_all();
+}
+
+void SsiManager::FinalizeCommitBatch(std::vector<SsiBatchCommitItem> items) {
+  if (items.empty()) {
+    return;
+  }
+
+  // Finalize in ascending `commit_ts` order under a single `state_->mu` hold
+  // so earlier transactions in the batch transition to `COMMITTED` and populate
+  // their outgoing/incoming edge summaries before later batch members link
+  // against them, and run `CleanupCommittedLocked` once at the end so no
+  // batch member can be prematurely pruned mid-batch.
+  std::stable_sort(
+      items.begin(), items.end(),
+      [](const SsiBatchCommitItem& a, const SsiBatchCommitItem& b) {
+        return a.commit_ts < b.commit_ts;
+      });
+
+  std::unique_lock<std::mutex> lk(state_->mu);
+  for (auto& item : items) {
+    FinalizeCommitLocked(*state_, item.txn_id, item.commit_ts,
+                         std::move(item.written_keys_by_table), item.prepared,
+                         item.dropped_table_ids);
+  }
+  CleanupCommittedLocked(*state_);
+
+  lk.unlock();
+  state_->cv.notify_all();
+}
+
+void SsiManager::CancelPendingCommits(const std::vector<uint64_t>& txn_ids) {
+  if (txn_ids.empty()) {
+    return;
+  }
+
+  std::unique_lock<std::mutex> lk(state_->mu);
+  bool removed_any = false;
+  for (uint64_t txn_id : txn_ids) {
+    const auto it = state_->txns.find(txn_id);
+    if (it == state_->txns.end() ||
+        it->second.state == SsiTxn::State::COMMITTED) {
+      continue;
+    }
+
+    ClearPendingFieldsLocked(it->second);
+    EraseTxnAndCleanEdgesLocked(*state_, txn_id);
+    removed_any = true;
+  }
+
+  if (!removed_any) {
+    return;
+  }
 
   CleanupCommittedLocked(*state_);
 
@@ -714,10 +932,7 @@ void SsiManager::OnAbort(uint64_t txn_id) {
     return;
   }
 
-  it->second.committing = false;
-  it->second.pending_commit_ts = 0;
-  it->second.pending_written_keys_by_table.clear();
-  it->second.pending_dropped_table_ids.clear();
+  ClearPendingFieldsLocked(it->second);
   EraseTxnAndCleanEdgesLocked(*state_, txn_id);
   CleanupCommittedLocked(*state_);
 

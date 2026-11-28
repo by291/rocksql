@@ -90,10 +90,23 @@ struct SsiLockSnapshotEntry {
 
 // Pure validation output produced by `SsiManager::ValidateCommit` before
 // submitting RocksDB mutations, and applied atomically by `FinalizeCommit`
-// after `WriteBatch` succeeds and `global_ts_` is published.
+// (or `FinalizeCommitBatch`) after `WriteBatch` succeeds and timestamps are
+// published.
 struct SsiPreparedCommit {
   std::vector<uint64_t> new_in_conflicts;
   std::vector<uint64_t> txns_to_doom;
+};
+
+// Input payload describing one accepted `SERIALIZABLE` read-write transaction
+// inside a coalesced group-commit batch, finalized atomically in ascending
+// `commit_ts` order by `SsiManager::FinalizeCommitBatch`.
+struct SsiBatchCommitItem {
+  uint64_t txn_id = 0;
+  uint64_t commit_ts = 0;
+  std::unordered_map<uint32_t, std::vector<std::string>>
+      written_keys_by_table;
+  SsiPreparedCommit prepared;
+  std::unordered_set<uint32_t> dropped_table_ids;
 };
 
 class SsiManager {
@@ -180,6 +193,19 @@ class SsiManager {
       const SsiPreparedCommit& prepared,
       const std::unordered_set<uint32_t>& dropped_table_ids = {});
 
+  // Phase-2 batch commit publication called strictly AFTER a coalesced RocksDB
+  // `WriteBatch` succeeds and the batch's commit timestamps are published.
+  // Acquires `state_->mu` once, finalizes all items in ascending `commit_ts`
+  // order via `FinalizeCommitLocked`, runs `CleanupCommittedLocked` once,
+  // unlocks `state_->mu`, and notifies `cv` once.
+  void FinalizeCommitBatch(std::vector<SsiBatchCommitItem> items);
+
+  // Aborts and cleans up every uncommitted transaction in `txn_ids` (e.g.,
+  // after a coalesced `WriteBatch` I/O failure), clearing any pending commit
+  // fields, erasing incident conflict edges, pruning obsolete committed
+  // records, and waking `DEFERRABLE` waiters strictly outside `state_->mu`.
+  void CancelPendingCommits(const std::vector<uint64_t>& txn_ids);
+
   // Removes an aborted transaction and its incident edges from `state_->txns`,
   // prunes obsolete committed records, and notifies `DEFERRABLE` waiters.
   void OnAbort(uint64_t txn_id);
@@ -251,6 +277,10 @@ class SsiManager {
         pending_written_keys_by_table;
     std::unordered_set<uint32_t> dropped_table_ids;
     std::unordered_set<uint32_t> pending_dropped_table_ids;
+    std::vector<uint64_t> pending_new_in_conflicts;
+    std::vector<uint64_t> pending_txns_to_doom;
+    uint64_t pending_min_committed_out_ts =
+        std::numeric_limits<uint64_t>::max();
 
     // `in_conflicts`:  T_in  --rw--> this
     // `out_conflicts`: this  --rw--> T_out
@@ -290,6 +320,18 @@ class SsiManager {
       const std::unordered_map<uint32_t, std::vector<std::string>>&
           written_keys_by_table,
       const std::unordered_set<uint32_t>& dropped_table_ids = {});
+
+  static void ClearPendingFieldsLocked(SsiTxn& txn) noexcept;
+  [[nodiscard]] static bool HasPendingEdgeToCommittingPeerLocked(
+      const SsiTxn& reader, const SsiTxn& committing_writer);
+  [[nodiscard]] static uint64_t EffectiveMinOutTsLocked(const State& state,
+                                                          const SsiTxn& target);
+  static void FinalizeCommitLocked(
+      State& state, uint64_t txn_id, uint64_t commit_ts,
+      std::unordered_map<uint32_t, std::vector<std::string>>
+          written_keys_by_table,
+      const SsiPreparedCommit& prepared,
+      const std::unordered_set<uint32_t>& dropped_table_ids);
 
   static void EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id);
   static void CleanupCommittedLocked(State& state);

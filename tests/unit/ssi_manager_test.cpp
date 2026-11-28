@@ -1295,4 +1295,378 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
   }
 }
 
+TEST(SsiManagerTest, SameBatchTwoTxnWriteSkewRejectsSecondAndPreservesFirst) {
+  SsiManager ssi;
+  const std::string kx = MakeRowKey(10, 1);
+  const std::string ky = MakeRowKey(10, 2);
+  const std::string kz = MakeRowKey(10, 3);
+
+  ssi.RegisterTxn(1, 101, /*read_ts=*/1, /*declared_read_only=*/false, false);
+  ssi.RegisterTxn(2, 102, /*read_ts=*/1, /*declared_read_only=*/false, false);
+
+  ASSERT_TRUE(ssi.OnReadPoint(1, kx).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(2, ky).ok());
+
+  // T1 validates first in the batch (ts=6, writing y).
+  SsiPreparedCommit prep1;
+  ASSERT_TRUE(ssi.ValidateCommit(1, 6, MakeWriteSet(10, {ky}), &prep1).ok());
+  ASSERT_EQ(prep1.new_in_conflicts.size(), 1u);
+  EXPECT_EQ(prep1.new_in_conflicts[0], 2u);
+
+  // Before finalizing T1, T2 attempts to validate in the same batch (ts=7,
+  // writing x) -> must fail 40001 without mutating T1 or leaking T2's writes.
+  SsiPreparedCommit prep2;
+  Status st2 = ssi.ValidateCommit(2, 7, MakeWriteSet(10, {kx}), &prep2);
+  EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+  // T3 at read_ts=6 reading x and writing disjoint z must still pass cleanly
+  // (confirming rejected T2 did not advertise pending writes).
+  ssi.RegisterTxn(3, 103, /*read_ts=*/6, /*declared_read_only=*/false, false);
+  ASSERT_TRUE(ssi.OnReadPoint(3, kx).ok());
+  SsiPreparedCommit prep3;
+  ASSERT_TRUE(ssi.ValidateCommit(3, 8, MakeWriteSet(10, {kz}), &prep3).ok());
+  ssi.OnAbort(3);
+
+  // Finalize T1 via FinalizeCommitBatch({T1}) cleanly.
+  std::vector<SsiBatchCommitItem> batch;
+  batch.push_back(SsiBatchCommitItem{
+      /*txn_id=*/1,
+      /*commit_ts=*/6,
+      MakeWriteSet(10, {ky}),
+      std::move(prep1),
+      /*dropped_table_ids=*/{},
+  });
+  ssi.FinalizeCommitBatch(std::move(batch));
+
+  // Retrying T2 now still fails 40001 against finalized T1; aborting T2 prunes
+  // T1 cleanly to 0.
+  SsiPreparedCommit prep2_retry;
+  EXPECT_EQ(
+      ssi.ValidateCommit(2, 9, MakeWriteSet(10, {kx}), &prep2_retry).sql_state(),
+      SqlState::SERIALIZATION_FAILURE);
+  ssi.OnAbort(2);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, SameBatchThreeTxnCyclePatternARejectsPivot) {
+  SsiManager ssi;
+  const std::string kx = MakeRowKey(10, 1);
+  const std::string ky = MakeRowKey(10, 2);
+  const std::string kz = MakeRowKey(10, 3);
+
+  ssi.RegisterTxn(1, 101, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
+
+  ASSERT_TRUE(ssi.OnReadPoint(1, ky).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(2, kz).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(3, kx).ok());
+
+  // T3 validates first (ts=6, writes z) -> records pending T2 --rw--> T3.
+  SsiPreparedCommit prep3;
+  ASSERT_TRUE(ssi.ValidateCommit(3, 6, MakeWriteSet(10, {kz}), &prep3).ok());
+  ASSERT_EQ(prep3.new_in_conflicts.size(), 1u);
+  EXPECT_EQ(prep3.new_in_conflicts[0], 2u);
+
+  // Before finalizing T3, pivot T2 validates (ts=7, writes y) -> detects
+  // T1 --rw--> T2 --rw--> T3 via T3's committing state and returns 40001.
+  SsiPreparedCommit prep2;
+  Status st2 = ssi.ValidateCommit(2, 7, MakeWriteSet(10, {ky}), &prep2);
+  EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+  // Abort rejected T2; T1 and T3 remain intact and finalize cleanly together.
+  ssi.OnAbort(2);
+  SsiPreparedCommit prep1;
+  ASSERT_TRUE(ssi.ValidateCommit(1, 7, MakeWriteSet(10, {kx}), &prep1).ok());
+
+  std::vector<SsiBatchCommitItem> batch;
+  batch.push_back(SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kz}),
+                                     std::move(prep3), {}});
+  batch.push_back(SsiBatchCommitItem{1, 7, MakeWriteSet(10, {kx}),
+                                     std::move(prep1), {}});
+  ssi.FinalizeCommitBatch(std::move(batch));
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, SameBatchPatternCDoomsAndRejectsThirdTxnInSameBatch) {
+  SsiManager ssi;
+  const std::string ka = MakeRowKey(10, 1);
+  const std::string kb = MakeRowKey(10, 2);
+  const std::string kc = MakeRowKey(10, 3);
+
+  constexpr uint64_t kT0 = 1;
+  constexpr uint64_t kT1 = 2;
+  constexpr uint64_t kT2 = 3;
+
+  ssi.RegisterTxn(kT0, 101, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(kT1, 102, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(kT2, 103, /*read_ts=*/1, false, false);
+
+  ASSERT_TRUE(ssi.OnReadPoint(kT0, ka).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(kT1, kb).ok());
+
+  // T1 validates writing a -> T0 --rw--> T1.
+  SsiPreparedCommit prep1;
+  ASSERT_TRUE(ssi.ValidateCommit(kT1, 6, MakeWriteSet(10, {ka}), &prep1).ok());
+  ASSERT_EQ(prep1.new_in_conflicts.size(), 1u);
+  EXPECT_EQ(prep1.new_in_conflicts[0], kT0);
+
+  // T2 validates writing b -> discovers T0 --rw--> T1 --rw--> T2 across
+  // committing T1 and schedules active T0 in txns_to_doom.
+  SsiPreparedCommit prep2;
+  ASSERT_TRUE(ssi.ValidateCommit(kT2, 7, MakeWriteSet(10, {kb}), &prep2).ok());
+  ASSERT_EQ(prep2.txns_to_doom.size(), 1u);
+  EXPECT_EQ(prep2.txns_to_doom[0], kT0);
+
+  // T0 tries to commit in the same batch (even on disjoint key c) ->
+  // immediately rejected 40001 via Step 0 pending-doom check.
+  SsiPreparedCommit prep0;
+  Status st0 = ssi.ValidateCommit(kT0, 8, MakeWriteSet(10, {kc}), &prep0);
+  EXPECT_EQ(st0.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+  ssi.OnAbort(kT0);
+  std::vector<SsiBatchCommitItem> batch;
+  batch.push_back(SsiBatchCommitItem{kT1, 6, MakeWriteSet(10, {ka}),
+                                     std::move(prep1), {}});
+  batch.push_back(SsiBatchCommitItem{kT2, 7, MakeWriteSet(10, {kb}),
+                                     std::move(prep2), {}});
+  ssi.FinalizeCommitBatch(std::move(batch));
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, SameBatchPatternBRejectsWhenPendingOutTargetHasOutConflict) {
+  SsiManager ssi;
+  const std::string k1 = MakeRowKey(10, 1);
+  const std::string k2 = MakeRowKey(10, 2);
+  const std::string k3 = MakeRowKey(10, 3);
+
+  ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(1, 101, /*read_ts=*/1, false, false);
+
+  // T3 already committed at ts=5 writing k3.
+  SsiPreparedCommit prep3;
+  ASSERT_TRUE(ssi.ValidateCommit(3, 5, MakeWriteSet(10, {k3}), &prep3).ok());
+  ssi.FinalizeCommit(3, 5, MakeWriteSet(10, {k3}), prep3);
+
+  // T2 reads k3 -> T2 --rw--> T3 (T2.min_committed_out_ts = 5).
+  ASSERT_TRUE(ssi.OnReadPoint(2, k3).ok());
+
+  // T2 passes ValidateCommit(ts=6, writes={k2}) and becomes committing.
+  SsiPreparedCommit prep2;
+  ASSERT_TRUE(ssi.ValidateCommit(2, 6, MakeWriteSet(10, {k2}), &prep2).ok());
+
+  // T1 reads k2 while T2 is committing, then calls ValidateCommit(ts=7) ->
+  // must reject via Pattern B on committing T2!
+  ASSERT_TRUE(ssi.OnReadPoint(1, k2).ok());
+  SsiPreparedCommit prep1;
+  Status st1 = ssi.ValidateCommit(1, 7, MakeWriteSet(10, {k1}), &prep1);
+  EXPECT_EQ(st1.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+  ssi.OnAbort(1);
+  std::vector<SsiBatchCommitItem> batch;
+  batch.push_back(SsiBatchCommitItem{2, 6, MakeWriteSet(10, {k2}),
+                                     std::move(prep2), {}});
+  ssi.FinalizeCommitBatch(std::move(batch));
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, ReadOnlyCommitCatchesFeketeAcrossSameBatchPendingChain) {
+  SsiManager ssi;
+  const std::string kx = MakeRowKey(10, 1);
+  const std::string ky = MakeRowKey(10, 2);
+
+  ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(2, 102, /*read_ts=*/5, false, false);
+
+  ASSERT_TRUE(ssi.OnReadPoint(2, kx).ok());
+
+  // T3 committing at ts=6, T2 (T2 --rw--> T3) committing at ts=7 so T2's
+  // `min_committed_out_ts` is still UINT64_MAX while
+  // `T2.pending_min_committed_out_ts == 6`.
+  SsiPreparedCommit prep3;
+  ASSERT_TRUE(ssi.ValidateCommit(3, 6, MakeWriteSet(10, {kx}), &prep3).ok());
+
+  SsiPreparedCommit prep2;
+  ASSERT_TRUE(ssi.ValidateCommit(2, 7, MakeWriteSet(10, {ky}), &prep2).ok());
+
+  // Active RO R at read_ts=6 SIRead-locks T2's written key ky and commits
+  // read-only before FinalizeCommitBatch -> caught via
+  // `min(t2.min_committed_out_ts, t2.pending_min_committed_out_ts)`!
+  ssi.RegisterTxn(10, 110, /*read_ts=*/6, /*declared_read_only=*/true, false);
+  ASSERT_TRUE(ssi.OnReadPoint(10, ky).ok());
+  Status ro_st = ssi.OnReadOnlyCommit(10, /*current_global_ts=*/6);
+  EXPECT_EQ(ro_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+  // An earlier RO reader R_early (read_ts=5 < 6) cannot observe T3 at ts=6
+  // and commits cleanly in the same window.
+  ssi.RegisterTxn(11, 111, /*read_ts=*/5, /*declared_read_only=*/true, false);
+  ASSERT_TRUE(ssi.OnReadPoint(11, ky).ok());
+  ASSERT_TRUE(ssi.OnReadOnlyCommit(11, /*current_global_ts=*/6).ok());
+
+  std::vector<SsiBatchCommitItem> batch;
+  batch.push_back(SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kx}),
+                                     std::move(prep3), {}});
+  batch.push_back(SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}),
+                                     std::move(prep2), {}});
+  ssi.FinalizeCommitBatch(std::move(batch));
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, FinalizeCommitBatchCommitsInOrderAndPrunesOnce) {
+  const std::string kx = MakeRowKey(10, 1);
+  const std::string ky = MakeRowKey(10, 2);
+  const std::string kz = MakeRowKey(10, 3);
+  const std::string ka = MakeRowKey(10, 4);
+  const std::string kb = MakeRowKey(10, 5);
+
+  // Part A: Validates 3 chained + disjoint txns (T1 --rw--> T2, disjoint T3),
+  // finalizes out of vector order to verify ascending commit_ts execution,
+  // verifies edges, min_committed_out_ts, has_committed_rw_in_conflict (across
+  // pruning of T1), and final pruning to 0.
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(1, 101, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(3, 103, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(4, 104, /*read_ts=*/1, false, false);  // T_check_out
+    ssi.RegisterTxn(5, 105, /*read_ts=*/6, false, false);  // T_keep
+    ssi.RegisterTxn(6, 106, /*read_ts=*/6, false, false);  // T_r3
+
+    ASSERT_TRUE(ssi.OnReadPoint(1, ky).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(2, kz).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(3, ka).ok());
+
+    SsiPreparedCommit prep1;
+    ASSERT_TRUE(ssi.ValidateCommit(1, 6, MakeWriteSet(10, {kx}), &prep1).ok());
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(ssi.ValidateCommit(2, 7, MakeWriteSet(10, {ky}), &prep2).ok());
+    SsiPreparedCommit prep3;
+    ASSERT_TRUE(ssi.ValidateCommit(3, 8, MakeWriteSet(10, {kb}), &prep3).ok());
+
+    // Pass items unsorted by commit_ts to verify FinalizeCommitBatch sorts in
+    // ascending commit_ts order before calling FinalizeCommitLocked.
+    std::vector<SsiBatchCommitItem> batch;
+    batch.push_back(SsiBatchCommitItem{3, 8, MakeWriteSet(10, {kb}),
+                                       std::move(prep3), {}});
+    batch.push_back(SsiBatchCommitItem{1, 6, MakeWriteSet(10, {kx}),
+                                       std::move(prep1), {}});
+    batch.push_back(SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}),
+                                       std::move(prep2), {}});
+    ssi.FinalizeCommitBatch(std::move(batch));
+
+    // T_check_out (read_ts=1) keeps all 3 committed records retained.
+    EXPECT_EQ(ssi.TrackedTxnCount(), 6u);
+
+    // T_check_out reads T1's write kx -> immediate 40001 via Pattern B, proving
+    // T1 --rw--> T2 and T1.min_committed_out_ts == 7 were persisted!
+    EXPECT_EQ(ssi.OnReadPoint(4, kx).sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(4);
+
+    // Now min_active_read_ts == 6 -> T1 (finished_at=6 <= 6) is pruned while
+    // T2(7), T3(8), T_keep(6), T_r3(6) remain.
+    EXPECT_EQ(ssi.TrackedTxnCount(), 4u);
+
+    // T_keep writes kz (which T2 read) -> Pattern C triggers 40001 via
+    // T2.has_committed_rw_in_conflict (preserved after T1 was pruned)!
+    SsiPreparedCommit prep_keep;
+    EXPECT_EQ(
+        ssi.ValidateCommit(5, 9, MakeWriteSet(10, {kz}), &prep_keep).sql_state(),
+        SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(5);
+
+    // T_r3 reads T3's written key kb and writes T3's read key ka -> 40001!
+    ASSERT_TRUE(ssi.OnReadPoint(6, kb).ok());
+    SsiPreparedCommit prep_r3;
+    EXPECT_EQ(
+        ssi.ValidateCommit(6, 9, MakeWriteSet(10, {ka}), &prep_r3).sql_state(),
+        SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(6);
+
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // Part B: With zero active txns remaining, FinalizeCommitBatch prunes all
+  // batch items in one CleanupCommittedLocked pass down to TrackedTxnCount==0.
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(11, 201, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(12, 202, /*read_ts=*/1, false, false);
+    ssi.RegisterTxn(13, 203, /*read_ts=*/1, false, false);
+
+    ASSERT_TRUE(ssi.OnReadPoint(11, kx).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(12, ky).ok());
+
+    SsiPreparedCommit prep11;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(11, 6, MakeWriteSet(10, {ky}), &prep11).ok());
+    SsiPreparedCommit prep12;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(12, 7, MakeWriteSet(10, {kz}), &prep12).ok());
+    SsiPreparedCommit prep13;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(13, 8, MakeWriteSet(10, {kb}), &prep13).ok());
+
+    std::vector<SsiBatchCommitItem> batch;
+    batch.push_back(SsiBatchCommitItem{12, 7, MakeWriteSet(10, {kz}),
+                                       std::move(prep12), {}});
+    batch.push_back(SsiBatchCommitItem{13, 8, MakeWriteSet(10, {kb}),
+                                       std::move(prep13), {}});
+    batch.push_back(SsiBatchCommitItem{11, 6, MakeWriteSet(10, {ky}),
+                                       std::move(prep11), {}});
+    ssi.FinalizeCommitBatch(std::move(batch));
+
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+}
+
+TEST(SsiManagerTest, CancelPendingCommitsCleansStateAndNotifiesDeferrableWaiter) {
+  SsiManager ssi;
+  const std::string k0 = MakeRowKey(10, 0);
+  const std::string k1 = MakeRowKey(10, 1);
+  const std::string k2 = MakeRowKey(10, 2);
+
+  ssi.RegisterTxn(10, 300, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(1, 301, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(2, 302, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(3, 303, /*read_ts=*/1, /*declared_read_only=*/true,
+                  /*deferrable=*/true);
+
+  // T1 reads k0 written by T0 (ts=2) so T0 is retained while T1 & T2 are
+  // active/committing.
+  ASSERT_TRUE(ssi.OnReadPoint(1, k0).ok());
+  SsiPreparedCommit prep0;
+  ASSERT_TRUE(ssi.ValidateCommit(10, 2, MakeWriteSet(10, {k0}), &prep0).ok());
+  ssi.FinalizeCommit(10, 2, MakeWriteSet(10, {k0}), prep0);
+
+  SsiPreparedCommit prep1;
+  ASSERT_TRUE(ssi.ValidateCommit(1, 3, MakeWriteSet(10, {k1}), &prep1).ok());
+  SsiPreparedCommit prep2;
+  ASSERT_TRUE(ssi.ValidateCommit(2, 4, MakeWriteSet(10, {k2}), &prep2).ok());
+  EXPECT_EQ(ssi.TrackedTxnCount(), 4u);
+
+  std::atomic<bool> sampled{false};
+  Status waiter_status = Status::Error(SqlState::INTERNAL_ERROR, "not run");
+  std::thread waiter([&]() {
+    waiter_status = ssi.AcquireSafeSnapshot(3, nullptr, [&]() {
+      sampled.store(true, std::memory_order_release);
+      return uint64_t{2};
+    });
+  });
+
+  while (!sampled.load(std::memory_order_acquire) ||
+         ssi.DeferrableWaiterCount() == 0) {
+    std::this_thread::yield();
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  ssi.CancelPendingCommits({1, 2});
+  waiter.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0,
+            std::chrono::milliseconds(2000));
+  EXPECT_TRUE(waiter_status.ok()) << waiter_status.message();
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
 }  // namespace
