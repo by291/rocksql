@@ -32,6 +32,12 @@ add_library(rocksql_core STATIC
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
+  src/function/function_registry.cpp
+  src/function/function_helpers.cpp
+  src/function/math_functions.cpp
+  src/function/string_functions.cpp
+  src/function/array_functions.cpp
+  src/function/pg_catalog_functions.cpp
   src/planner/planner.cpp
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
@@ -46,7 +52,6 @@ add_library(rocksql_core STATIC
   src/execution/data_chunk.cpp
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
-  src/execution/expr/scalar_functions.cpp
   src/execution/expr/subquery_executor.cpp
   src/execution/pipeline.cpp
   src/execution/tuple_utils.cpp
@@ -104,6 +109,11 @@ if(BUILD_TESTING)
   target_link_libraries(m3_expressions_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m3_expressions_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m3_expressions_test COMMAND m3_expressions_test)
+
+  add_executable(function_registry_test tests/unit/function_registry_test.cpp)
+  target_link_libraries(function_registry_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(function_registry_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME function_registry_test COMMAND function_registry_test)
 
   add_executable(storage_codec_test tests/unit/storage_codec_test.cpp)
   target_link_libraries(storage_codec_test PRIVATE rocksql_core GTest::gtest_main)

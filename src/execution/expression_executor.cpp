@@ -8,9 +8,9 @@
 //
 // Modular Layout (private helpers declared in `execution/expr/expr_internal.hpp`):
 //   - `expression_executor.cpp`   (Core dispatch, `UNARY`, `BINARY`, `BOOL`,
-//                                  `NULL_TEST`, `CAST`, `CASE`, `COALESCE`)
+//                                  `NULL_TEST`, `CAST`, `CASE`, `COALESCE`,
+//                                  and `ScalarFunction` invocation)
 //   - `expr/numeric_ops.cpp`      (128/256-bit fixed-point `NUMERIC` math)
-//   - `expr/scalar_functions.cpp` (LIKE/regex, PG arrays & scalar func table)
 //   - `expr/subquery_executor.cpp`(`OUTER_COLUMN_REF` and `SUBQUERY` eval)
 // =============================================================================
 
@@ -1271,9 +1271,43 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
       return EvalCoalesce(static_cast<const BoundCoalesceExpr&>(expr), chunk,
                           out, ctx);
 
-    case BoundExprKind::SCALAR_FUNC:
-      return expr_detail::EvalScalarFunc(
-          static_cast<const BoundScalarFuncExpr&>(expr), chunk, out, ctx);
+    case BoundExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
+      if (sf.func == nullptr || sf.func->eval == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "BoundScalarFuncExpr missing ScalarFunction descriptor");
+      }
+      if (sf.args.size() < sf.func->min_args ||
+          sf.args.size() > sf.func->max_args) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "BoundScalarFuncExpr argument count mismatch");
+      }
+
+      const size_t count = chunk.size();
+      if (count == 0) {
+        out->Reset(0);
+        return Status::Ok();
+      }
+
+      std::vector<Vector> arg_vecs;
+      arg_vecs.reserve(sf.args.size());
+      bool all_const = true;
+      for (const auto& arg_expr : sf.args) {
+        if (arg_expr == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "BoundScalarFuncExpr encountered null argument");
+        }
+        arg_vecs.emplace_back(arg_expr->return_type, count);
+        Status st =
+            ExpressionExecutor::Evaluate(*arg_expr, chunk, &arg_vecs.back(), ctx);
+        if (!st.ok()) {
+          return st;
+        }
+        all_const &= (arg_vecs.back().vector_type() == VectorType::CONSTANT);
+      }
+
+      return sf.func->eval(sf, arg_vecs, all_const, count, out, ctx);
+    }
 
     case BoundExprKind::AGGREGATE:
       return Status::Error(

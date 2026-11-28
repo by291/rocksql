@@ -810,11 +810,10 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
           break;
         }
       }
-      // `pg_get_indexdef` and `pg_relation_is_publishable` require `Catalog*`
-      // via `ExecContext`, which is unavailable during stateless RBO constant
-      // folding.
-      if (all_const && sf.func != ScalarFuncKind::PG_GET_INDEXDEF &&
-          sf.func != ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE) {
+      // Fold only immutable functions; catalog-dependent (`CATALOG_DEPENDENT`)
+      // and volatile (`VOLATILE`) functions must wait until execution time.
+      if (all_const && sf.func != nullptr &&
+          IsConstantFoldable(sf.func->volatility)) {
         if (auto folded = TryFoldViaExecutor(sf)) {
           return folded;
         }

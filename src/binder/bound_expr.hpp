@@ -21,6 +21,7 @@
 
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "function/scalar_function.hpp"
 
 namespace rocksql {
 
@@ -83,35 +84,6 @@ enum class BinaryOp {
   REGEX_NOT_IMATCH,
   IS_DISTINCT_FROM,
   IS_NOT_DISTINCT_FROM
-};
-
-// Supported scalar built-in functions resolved by Binder.
-enum class ScalarFuncKind {
-  ABS,
-  LOWER,
-  UPPER,
-  LENGTH,
-  PG_GET_USERBYID,
-  PG_TABLE_IS_VISIBLE,
-  FORMAT_TYPE,
-  PG_GET_EXPR,
-  PG_GET_INDEXDEF,
-  PG_GET_CONSTRAINTDEF,
-  PG_PARTITION_ANCESTORS,
-  PG_GET_STATISTICSOBJDEF_COLUMNS,
-  PG_RELATION_IS_PUBLISHABLE,
-  ARRAY_UPPER,
-  ARRAY_SUBSCRIPT,
-  ARRAY_OP_ANY,
-  ARRAY_OP_ALL,
-  CURRENT_SCHEMA,
-  CURRENT_DATABASE,
-  VERSION,
-  ARRAY_TO_STRING,
-
-  // Sentinel enumerator used to size compile-time dispatch tables (must stay
-  // last; not a valid runtime function kind).
-  kCount
 };
 
 // Supported aggregate functions resolved by Binder.
@@ -391,12 +363,13 @@ struct BoundCoalesceExpr : BoundExpr {
   }
 };
 
-// Bound scalar built-in function invocation (`ABS`, `LOWER`, `UPPER`, `LENGTH`).
+// Bound scalar built-in function invocation referencing an immutable descriptor
+// owned by `FunctionRegistry::Instance()`.
 struct BoundScalarFuncExpr : BoundExpr {
-  ScalarFuncKind func;
+  const ScalarFunction* func;
   std::vector<std::unique_ptr<BoundExpr>> args;
 
-  BoundScalarFuncExpr(ScalarFuncKind fn, LogicalType ret_type,
+  BoundScalarFuncExpr(const ScalarFunction* fn, LogicalType ret_type,
                       std::vector<std::unique_ptr<BoundExpr>> operands)
       : BoundExpr(BoundExprKind::SCALAR_FUNC, ret_type),
         func(fn),

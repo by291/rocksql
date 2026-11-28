@@ -105,56 +105,6 @@ const char* BinaryOpSymbol(BinaryOp op) noexcept {
   return "?";
 }
 
-const char* ScalarFuncName(ScalarFuncKind fn) noexcept {
-  switch (fn) {
-    case ScalarFuncKind::ABS:
-      return "ABS";
-    case ScalarFuncKind::LOWER:
-      return "LOWER";
-    case ScalarFuncKind::UPPER:
-      return "UPPER";
-    case ScalarFuncKind::LENGTH:
-      return "LENGTH";
-    case ScalarFuncKind::PG_GET_USERBYID:
-      return "pg_get_userbyid";
-    case ScalarFuncKind::PG_TABLE_IS_VISIBLE:
-      return "pg_table_is_visible";
-    case ScalarFuncKind::FORMAT_TYPE:
-      return "format_type";
-    case ScalarFuncKind::PG_GET_EXPR:
-      return "pg_get_expr";
-    case ScalarFuncKind::PG_GET_INDEXDEF:
-      return "pg_get_indexdef";
-    case ScalarFuncKind::PG_GET_CONSTRAINTDEF:
-      return "pg_get_constraintdef";
-    case ScalarFuncKind::PG_PARTITION_ANCESTORS:
-      return "pg_partition_ancestors";
-    case ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS:
-      return "pg_get_statisticsobjdef_columns";
-    case ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE:
-      return "pg_relation_is_publishable";
-    case ScalarFuncKind::ARRAY_UPPER:
-      return "array_upper";
-    case ScalarFuncKind::ARRAY_SUBSCRIPT:
-      return "array_subscript";
-    case ScalarFuncKind::ARRAY_OP_ANY:
-      return "array_op_any";
-    case ScalarFuncKind::ARRAY_OP_ALL:
-      return "array_op_all";
-    case ScalarFuncKind::CURRENT_SCHEMA:
-      return "current_schema";
-    case ScalarFuncKind::CURRENT_DATABASE:
-      return "current_database";
-    case ScalarFuncKind::VERSION:
-      return "version";
-    case ScalarFuncKind::ARRAY_TO_STRING:
-      return "array_to_string";
-    case ScalarFuncKind::kCount:
-      break;
-  }
-  return "UNKNOWN";
-}
-
 const char* AggFuncName(AggFuncKind fn) noexcept {
   switch (fn) {
     case AggFuncKind::COUNT_STAR:
@@ -391,7 +341,10 @@ std::string FormatBoundExpr(const BoundExpr* expr,
 
     case BoundExprKind::SCALAR_FUNC: {
       const auto& sf = static_cast<const BoundScalarFuncExpr&>(*expr);
-      std::string out = std::string(ScalarFuncName(sf.func)) + "(";
+      const std::string_view label =
+          (sf.func != nullptr) ? sf.func->explain_name
+                               : std::string_view{"UNKNOWN"};
+      std::string out = std::string(label) + "(";
       for (size_t i = 0; i < sf.args.size(); ++i) {
         if (i > 0) {
           out += ", ";

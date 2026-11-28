@@ -7,10 +7,9 @@
 // Declares internal scalar helpers and cross-translation-unit entry points
 // shared strictly among the expression evaluation files in `src/execution/`:
 //   - `expression_executor.cpp`      (core `Evaluate` / `Select` dispatch,
-//                                     unary/binary/bool/null/cast/CASE/COALESCE)
+//                                     unary/binary/bool/null/cast/CASE/COALESCE
+//                                     and `ScalarFunction` dispatch)
 //   - `expr/numeric_ops.cpp`         (128-bit/256-bit fixed-point `NUMERIC` ops)
-//   - `expr/scalar_functions.cpp`    (LIKE/regex, PG array text parse/format,
-//                                     and declarative `ScalarFuncKind` table)
 //   - `expr/subquery_executor.cpp`   (`BoundOuterColRefExpr` and
 //                                     `BoundSubqueryExpr` execution/caching)
 //
@@ -189,16 +188,6 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
                                          LogicalType out_type, Int128 l,
                                          Int128 r, bool* out_bool,
                                          Int128* out_num);
-
-// -----------------------------------------------------------------------------
-// Scalar Function Dispatch (`src/execution/expr/scalar_functions.cpp`)
-// -----------------------------------------------------------------------------
-
-// Evaluates a `BoundScalarFuncExpr` across `chunk` via the declarative scalar
-// function dispatch table (looking up the handler once per chunk).
-[[nodiscard]] Status EvalScalarFunc(const BoundScalarFuncExpr& sf,
-                                    const DataChunk& chunk, Vector* out,
-                                    const ExecContext* ctx);
 
 // -----------------------------------------------------------------------------
 // Correlated Outer References & Subqueries (`src/execution/expr/subquery_executor.cpp`)

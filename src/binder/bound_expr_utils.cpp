@@ -436,7 +436,11 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
     case BoundExprKind::SCALAR_FUNC: {
       const auto& sa = static_cast<const BoundScalarFuncExpr&>(a);
       const auto& sb = static_cast<const BoundScalarFuncExpr&>(b);
-      if (sa.func != sb.func || sa.args.size() != sb.args.size()) {
+      const bool same_func =
+          (sa.func == sb.func) ||
+          (sa.func != nullptr && sb.func != nullptr &&
+           sa.func->name == sb.func->name);
+      if (!same_func || sa.args.size() != sb.args.size()) {
         return false;
       }
       for (size_t i = 0; i < sa.args.size(); ++i) {
