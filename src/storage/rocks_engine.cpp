@@ -14,40 +14,6 @@
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
-namespace {
-
-// Returns true when `cf` currently holds MemTable entries or SST files above
-// the bottommost level (`0 .. levels.size() - 2`).
-[[nodiscard]] bool HasUpperLevelOrMemtableData(
-    rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf) {
-  uint64_t active_mem_entries = 0;
-  if (db->GetIntProperty(cf, rocksdb::DB::Properties::kNumEntriesActiveMemTable,
-                         &active_mem_entries) &&
-      active_mem_entries > 0) {
-    return true;
-  }
-
-  uint64_t imm_mem_entries = 0;
-  if (db->GetIntProperty(cf, rocksdb::DB::Properties::kNumEntriesImmMemTables,
-                         &imm_mem_entries) &&
-      imm_mem_entries > 0) {
-    return true;
-  }
-
-  rocksdb::ColumnFamilyMetaData meta;
-  db->GetColumnFamilyMetaData(cf, &meta);
-  if (meta.levels.size() <= 1) {
-    return false;
-  }
-  for (size_t i = 0; i + 1 < meta.levels.size(); ++i) {
-    if (!meta.levels[i].files.empty()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
 
 RocksEngine::RocksEngine(std::shared_ptr<GcState> gc_state,
                          std::unique_ptr<rocksdb::DB> db,
@@ -157,8 +123,6 @@ void RocksEngine::NotifyDataRangeDeleted() noexcept {
 }
 
 Status RocksEngine::CompactData() {
-  const bool before_had_upper_data =
-      HasUpperLevelOrMemtableData(db_.get(), cf_data_);
   const uint64_t before_full =
       gc_state_
           ? gc_state_->manual_full_compactions.load(std::memory_order_acquire)
@@ -185,7 +149,7 @@ Status RocksEngine::CompactData() {
         "RocksDB CompactData failed: " + status.ToString());
   }
 
-  // Why a bounded consolidation pass can be needed:
+  // Why a bounded bottommost consolidation pass can be needed:
   //   Because `KeyCodec` encodes MVCC keys as `[logical_key][~commit_ts BE]`,
   //   newer versions (`~ts_new`) sort strictly BEFORE older versions
   //   (`~ts_old`). When an upper-level SST or flushed MemTable ends at
@@ -194,13 +158,16 @@ Status RocksEngine::CompactData() {
   //   SST into the bottommost level with `is_full_compaction == false` (so
   //   top tombstones are kept), and `kForceOptimized` intentionally skips
   //   re-compacting files newly written into the bottommost level during the
-  //   same `CompactRange()` call.
+  //   same `CompactRange()` call. Similarly, if pass 1 chunked a previously
+  //   large bottommost level and shrunk it back below `max_compaction_bytes`,
+  //   no single job saw `is_full_compaction == true`.
   //
-  //   When upper/MemTable data existed before pass 1, no job during pass 1
-  //   observed `is_full_compaction == true`, and multiple SSTs now sit within
-  //   `max_compaction_bytes`, run ONE bottommost consolidation pass so those
-  //   adjacent bottommost SSTs merge in a single full compaction.
-  if (before_had_upper_data && gc_state_) {
+  //   In normal single-pass bottommost compactions, pass 1 already increments
+  //   `manual_full_compactions` so `after_full != before_full` and we return
+  //   immediately with zero extra work. Otherwise, when multiple SSTs sit
+  //   within `max_compaction_bytes`, run ONE bounded bottommost consolidation
+  //   pass so adjacent SSTs merge in a single full compaction.
+  if (gc_state_) {
     const uint64_t after_full =
         gc_state_->manual_full_compactions.load(std::memory_order_acquire);
     if (after_full == before_full) {

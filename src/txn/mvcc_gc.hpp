@@ -111,10 +111,10 @@ struct GcState {
 //     jobs during this sweep. Because `RocksEngine::CompactData()` uses
 //     `BottommostLevelCompaction::kForceOptimized` (avoiding re-compacting
 //     SSTs newly written within the same `CompactRange` call), single-pass
-//     manual compactions (typical on small/medium DBs) report the exact
-//     distinct logical-key count; on large multi-level DBs where `CompactRange`
-//     cascades across levels (`L0 -> L1`, `L1 -> L2`, ...), this accumulates
-//     logical-key groups inspected across those cascading passes.
+//     manual compactions report the exact distinct logical-key count; when
+//     multi-level cascading or a bounded bottommost consolidation pass runs
+//     (e.g. disjoint upper `[k||~new]` and lower `[k||~old]` SSTs), this
+//     accumulates logical-key groups inspected across those passes.
 //   - `safe_gc_ts`: watermark enforced for this sweep.
 struct GcStats {
   uint64_t keys_scanned = 0;

@@ -208,7 +208,8 @@ struct GcState {
     - `compact_opts.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForceOptimized;` (forces bottommost SSTs from earlier compactions to re-run through `MvccCompactionFilter` when snapshots close, while avoiding double-compacting files newly created in the same manual compaction).
     - `compact_opts.max_subcompactions = 1;`
   - Calls `db_->CompactRange(compact_opts, cf_data_, nullptr, nullptr)`.
-  - Note: If `CompactRange` encounters a DB with only memtable data and 0 prior SSTs, RocksDB flushes the memtable to L0 inside `CompactRange` and compacts L0 -> bottommost in a single `is_manual_compaction == true`, `is_full_compaction == true` job. (Verified explicitly in Task 2 tests.)
+  - If pass 1 did not observe any full manual compaction (`manual_full_compactions` unchanged) and multiple SSTs remain within `max_compaction_bytes` (for example, when inverted-timestamp upper `[k||~new]` and lower `[k||~old]` SSTs are key-range-disjoint and pass 1 cascades them adjacent at bottommost), runs at most ONE bounded bottommost consolidation `CompactRange` pass so adjacent bottommost SSTs merge cleanly in a full compaction.
+  - Note: If `CompactRange` encounters a DB with only memtable data and 0 prior SSTs, RocksDB flushes the memtable to L0 inside `CompactRange` and compacts L0 -> bottommost in a single `is_manual_compaction == true`, `is_full_compaction == true` job.
 
 ### 5.4 `TxnManager`, `ActiveTxnRegistry` & `Catalog` Notifications (`src/txn/txn_manager.cpp`, `src/catalog/catalog.cpp`)
 

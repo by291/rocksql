@@ -83,6 +83,10 @@ class RocksEngine {
   // `bottommost_level_compaction = kForceOptimized` (re-filtering existing
   // bottommost SSTs without double-compacting newly created files), and
   // `max_subcompactions = 1` (preserving per-logical-key version ordering).
+  // When pass 1 did not observe a full compaction and multiple SSTs remain
+  // within `max_compaction_bytes` (e.g., disjoint upper `[k||~new]` and lower
+  // `[k||~old]` MVCC SSTs pushed adjacent at bottommost), runs at most one
+  // bounded bottommost consolidation pass so dead tombstones can be reclaimed.
   [[nodiscard]] Status CompactData();
 
   // Point-reads a metadata entry from `cf_meta`.

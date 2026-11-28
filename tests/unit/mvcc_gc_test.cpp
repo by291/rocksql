@@ -1,11 +1,15 @@
-// Unit tests for RockSQL MVCC Garbage Collector (MvccGc) & Background GC / VACUUM:
+// Unit tests for RockSQL LSM-Native MVCC Garbage Collector (MvccGc,
+// MvccCompactionFilterFactory) & Background GC / VACUUM:
+//   - Direct CompactionFilter unit tests (partial vs full zombie-resurrection
+//     guard, manual-only override scoping, malformed key & non-value safety)
 //   - Pinned snapshot preservation & complete reclamation of obsolete versions/tombstones
 //   - Multi-version retention above safe_gc_ts and single live baseline retention
 //   - Tombstone reclamation safety (including older tombstones in version history)
 //   - safe_gc_ts == 0 edge case (empty DB and snapshot opened before first commit)
-//   - Periodic WriteBatch flush across > 1024 deleted versions
-//   - Table (0x01) + secondary index (0x02) key grouping independence
-//   - Background GC worker execution (gc_interval_ms > 0) & prompt CV wakeup shutdown
+//   - Bulk >1024-key compaction & table (0x01) + secondary index (0x02) grouping
+//   - Automatic live_safe_gc_ts publishing & natural RocksDB compaction GC
+//   - Multi-level SST partial/full zombie-resurrection safety
+//   - Idle-zero-I/O background GC worker (write / snapshot / DROP TABLE wakeups)
 
 #include <gtest/gtest.h>
 
@@ -1079,13 +1083,18 @@ TEST(MvccGcTest,
 
   auto wait_settled = [&]() -> bool {
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
     while (std::chrono::steady_clock::now() < deadline) {
       const uint64_t before =
           gc_state->total_compactions.load(std::memory_order_acquire);
       std::this_thread::sleep_for(std::chrono::milliseconds(30));
-      if (gc_state->total_compactions.load(std::memory_order_acquire) ==
-          before) {
+      uint64_t running = 0;
+      (void)eng->db()->GetIntProperty(
+          eng->cf_data(), rocksdb::DB::Properties::kNumRunningCompactions,
+          &running);
+      if (running == 0u &&
+          gc_state->total_compactions.load(std::memory_order_acquire) ==
+              before) {
         return true;
       }
     }
@@ -1188,5 +1197,12 @@ TEST(MvccGcTest,
                compactions_before_drop;
       },
       std::chrono::seconds(2)));
+  ASSERT_TRUE(wait_settled());
   EXPECT_EQ(CountAllRawEntries(eng), 0u);
+
+  // Also verify physical SST reclamation of the dropped table's key range
+  // (not merely logical suppression by the `DeleteRange` tombstone).
+  rocksdb::ColumnFamilyMetaData drop_meta;
+  eng->db()->GetColumnFamilyMetaData(eng->cf_data(), &drop_meta);
+  EXPECT_EQ(drop_meta.file_count, 0u);
 }
