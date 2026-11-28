@@ -22,7 +22,8 @@ add_library(rocksql_core STATIC
   src/txn/txn_iterator.cpp
   src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
-  src/parser/parser.cpp
+  src/parser/parse_expr.cpp
+  src/parser/parse_stmt.cpp
   src/binder/binder.cpp
   src/binder/bind_expr.cpp
   src/binder/bind_functions.cpp
