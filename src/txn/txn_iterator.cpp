@@ -16,18 +16,15 @@
 namespace rocksql {
 
 TxnIterator::TxnIterator(const RocksEngine* engine,
-                         const std::map<std::string, WriteEntry>& txn_write_set,
-                         uint64_t read_ts, std::string_view start_key,
-                         std::string_view end_key)
-    : write_set_(txn_write_set),
+                         TxnWriteBuffer::Iterator mem_iter, uint64_t read_ts,
+                         std::string_view start_key, std::string_view end_key)
+    : mem_iter_(std::move(mem_iter)),
       read_ts_(read_ts),
       start_key_(start_key),
       end_key_(end_key),
       upper_bound_slice_(end_key_.data(), end_key_.size()) {
-  active_mem_it_ = write_set_.end();
-
   if (engine == nullptr) {
-    mem_it_ = write_set_.end();
+    mem_iter_ = TxnWriteBuffer::Iterator{};
     status_ = Status::Error(SqlState::INTERNAL_ERROR,
                             "TxnIterator initialized with null RocksEngine");
     return;
@@ -36,14 +33,15 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
   // An empty or inverted half-open interval `[start_key_, end_key_)` contains
   // zero keys, so leave both streams exhausted without opening a DB iterator.
   if (!end_key_.empty() && start_key_ >= end_key_) {
-    mem_it_ = write_set_.end();
+    mem_iter_ = TxnWriteBuffer::Iterator{};
     return;
   }
 
-  // Seek the in-memory transaction write set to the first key >= `start_key_`.
-  // Combined with the `< end_key_` bound during merge, this restricts write-set
-  // traversal cleanly to `[start_key_, end_key_)`.
-  mem_it_ = write_set_.lower_bound(start_key_);
+  // Guard against callers passing a broader `mem_iter` than `[start_key_,
+  // end_key_)` by advancing past any entries strictly before `start_key_`.
+  while (mem_iter_.Valid() && mem_iter_.Key() < start_key_) {
+    mem_iter_.Next();
+  }
 
   // Bound the RocksDB iterator to `[start_key_, end_key_)` when a finite
   // upper bound is provided so RocksDB skips trailing tables/indexes/SSTs.
@@ -74,6 +72,14 @@ void TxnIterator::Next() {
     return;
   }
 
+  // Advance `mem_iter_` here — rather than eagerly in
+  // `PositionToNextLiveEntry()` — so `LogicalKey()` and `Value()` remain
+  // zero-copy views directly into `mem_iter_`'s current node until `Next()`.
+  if (active_source_ == Source::WRITE_SET ||
+      active_source_ == Source::WRITE_SET_OVERRIDING_DB) {
+    mem_iter_.Next();
+  }
+
   // If the previously emitted entry came from RocksDB or shadowed a matching
   // key sitting at the head of `db_iter_`, advance `db_iter_` past all older
   // versions of `db_logical_key_` before merging again.
@@ -98,7 +104,7 @@ std::string_view TxnIterator::LogicalKey() const {
   if (active_source_ == Source::ROCKSDB) {
     return db_logical_key_;
   }
-  return active_mem_it_->first;
+  return mem_iter_.Key();
 }
 
 std::string_view TxnIterator::Value() const {
@@ -111,7 +117,7 @@ std::string_view TxnIterator::Value() const {
     const rocksdb::Slice val = db_iter_->value();
     return std::string_view(val.data(), val.size());
   }
-  return active_mem_it_->second.value;
+  return mem_iter_.Entry().value;
 }
 
 void TxnIterator::FindNextVisibleDbEntry() {
@@ -205,49 +211,48 @@ void TxnIterator::PositionToNextLiveEntry() {
 
   while (status_.ok()) {
     const bool has_mem =
-        (mem_it_ != write_set_.end() &&
-         (end_key_.empty() || mem_it_->first < end_key_));
+        mem_iter_.Valid() && (end_key_.empty() || mem_iter_.Key() < end_key_);
     const bool has_db = db_has_entry_;
 
     if (!has_mem && !has_db) {
       return;
     }
 
-    // Branch 1: `txn_write_set_` key is strictly smaller than RocksDB's key
+    // Branch 1: `mem_iter_` key is strictly smaller than RocksDB's key
     // (or RocksDB is exhausted).
-    if (has_mem && (!has_db || mem_it_->first < db_logical_key_)) {
-      const auto current = mem_it_;
-      ++mem_it_;
-
-      if (current->second.is_delete) {
-        // Tombstone for a key with no visible RocksDB version: suppress.
+    if (has_mem && (!has_db || mem_iter_.Key() < db_logical_key_)) {
+      if (mem_iter_.Entry().is_delete) {
+        // Tombstone for a key with no visible RocksDB version: suppress and
+        // advance past it immediately since nothing is yielded to the caller.
+        mem_iter_.Next();
         continue;
       }
 
-      active_mem_it_ = current;
+      // Keep `mem_iter_` parked on the live entry so `LogicalKey()` and
+      // `Value()` serve zero-copy views until `Next()` advances `mem_iter_`.
       active_source_ = Source::WRITE_SET;
       return;
     }
 
     // Branch 2: Matching logical key in both streams — the transaction's own
-    // write set overrides RocksDB (Read-Your-Own-Writes).
-    if (has_mem && has_db && mem_it_->first == db_logical_key_) {
-      const auto current = mem_it_;
-      ++mem_it_;
-
-      if (current->second.is_delete) {
-        // An in-transaction delete masks the live RocksDB version(s) below it.
+    // write buffer overrides RocksDB (Read-Your-Own-Writes).
+    if (has_mem && has_db && mem_iter_.Key() == db_logical_key_) {
+      if (mem_iter_.Entry().is_delete) {
+        // An in-transaction delete masks the live RocksDB version(s) below it;
+        // consume both streams before scanning further.
+        mem_iter_.Next();
         AdvancePastCurrentDbKey();
         continue;
       }
 
-      active_mem_it_ = current;
+      // Keep both cursors parked on the matching key until `Next()` advances
+      // both `mem_iter_` and `db_iter_` together.
       active_source_ = Source::WRITE_SET_OVERRIDING_DB;
       return;
     }
 
-    // Branch 3: RocksDB key is strictly smaller than the next write-set key
-    // (or the write set is exhausted).
+    // Branch 3: RocksDB key is strictly smaller than the next write-buffer key
+    // (or the write buffer is exhausted).
     const rocksdb::Slice val_slice = db_iter_->value();
     const std::string_view val_view(val_slice.data(), val_slice.size());
     if (RowCodec::IsTombstone(val_view)) {

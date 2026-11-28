@@ -762,10 +762,14 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
   std::vector<BackfillEntry> backfill_entries;
   std::unordered_set<std::string> seen_unique_keys;
 
-  const std::map<std::string, WriteEntry> empty_write_set;
+  // Keep `empty_write_buffer` alive across `iter`'s entire lifetime because
+  // `TxnWriteBuffer::Iterator` holds non-owning map iterators into it.
+  const TxnWriteBuffer empty_write_buffer;
   const uint64_t read_ts = txn_mgr->CurrentTimestamp();
-  TxnIterator iter(engine_, empty_write_set, read_ts, table_prefix,
-                   table_upper);
+  TxnIterator iter(
+      engine_,
+      empty_write_buffer.NewCommittedIterator(table_prefix, table_upper),
+      read_ts, table_prefix, table_upper);
 
   for (; iter.Valid(); iter.Next()) {
     auto decoded = RowCodec::DecodeRow(iter.Value(), full_schema, projected_cols);

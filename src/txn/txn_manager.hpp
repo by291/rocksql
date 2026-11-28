@@ -18,8 +18,8 @@
 //   - `global_ts_` is published ONLY after `WriteBatch` succeeds, guaranteeing
 //     that any concurrent `Begin()` reading `read_ts = CurrentTimestamp()`
 //     immediately observes all writes committed at `commit_ts <= read_ts`.
-//   - Because uncommitted mutations live solely in memory (`stmt_write_set_` /
-//     `txn_write_set_`) and committed mutations + `meta:last_commit_ts` land in
+//   - Because uncommitted mutations live solely in memory inside
+//     `TxnWriteBuffer` and committed mutations + `meta:last_commit_ts` land in
 //     one atomic WAL batch, crash recovery simply replays RocksDB's WAL and
 //     restores `global_ts_` from `cf_meta["meta:last_commit_ts"]`.
 // =============================================================================
@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "common/status.hpp"
 #include "txn/txn.hpp"
@@ -60,14 +61,27 @@ class TxnManager {
   // Starts a new transaction whose snapshot `read_ts` equals
   // `CurrentTimestamp()` and registers it in the active transaction registry.
   [[nodiscard]] std::unique_ptr<Transaction> Begin(
-      IsolationLevel iso = IsolationLevel::REPEATABLE_READ);
+      IsolationLevel iso = IsolationLevel::REPEATABLE_READ,
+      AccessMode mode = AccessMode::READ_WRITE);
+
+  // Updates `txn`'s isolation level and/or access mode before any query has
+  // consumed its snapshot (`!txn->query_executed()`) and outside any active
+  // savepoint (`txn->savepoint_depth() == 0`); otherwise returns SQLSTATE 25001.
+  // When `iso` is supplied, atomically refreshes `txn->read_ts_` and its
+  // active GC registry watermark under `registry_->mu`.
+  [[nodiscard]] Status SetTransactionCharacteristics(
+      Transaction* txn, std::optional<IsolationLevel> iso,
+      std::optional<AccessMode> mode);
 
   // Refreshes a `READ_COMMITTED` transaction's snapshot to `CurrentTimestamp()`
-  // at statement start (no-op for `REPEATABLE_READ`).
+  // at statement start (no-op for `REPEATABLE_READ`), while keeping the GC
+  // watermark pinned at `min(new_read_ts, write_buffer_.MinWriteConflictTs())`.
   void BeginStatement(Transaction* txn);
 
   // Commits `txn`:
-  //   - Read-only transactions (`txn_write_set_` empty) fast-path without
+  //   - Rejects writes buffered inside a `READ_ONLY` transaction with SQLSTATE
+  //     25006 (`READ_ONLY_SQL_TRANSACTION`) as defense-in-depth.
+  //   - Read-only transactions (`write_buffer_.Empty()`) fast-path without
   //     acquiring `commit_mutex_`, advancing `global_ts_`, or writing WAL.
   //   - Read-write transactions validate against `cf_data` under
   //     `commit_mutex_` (returning `23505` for duplicate INSERTs or `40001` for

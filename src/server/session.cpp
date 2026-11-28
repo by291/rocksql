@@ -684,7 +684,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     }
 
     const uint64_t txn_id = active_txn_->txn_id();
-    const size_t write_count = active_txn_->txn_write_set().size();
+    const size_t write_count = active_txn_->write_count();
     last_txn_id_ = txn_id;
 
     // Attempt MVCC commit BEFORE releasing `txn_schema_lock_`. Regardless of

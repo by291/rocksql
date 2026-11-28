@@ -428,3 +428,285 @@ TEST(TxnM1Test, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(TxnM1Test, ReadOnlyTxnFastPathAndWriteGuard) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_readonly_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string v1 = MakeRowValue(10);
+  const std::string v2 = MakeRowValue(20);
+
+  // Seed k1 = v1 at ts = 1.
+  {
+    auto init = mgr.Begin();
+    init->BufferPut(k1, v1, WriteIntent::INSERT);
+    init->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(init.get()).ok());
+  }
+  const uint64_t ts_after_seed = mgr.CurrentTimestamp();
+  EXPECT_EQ(ts_after_seed, 1u);
+
+  // 1. Explicit READ_ONLY transaction supports Get, ScanPrefix, and fast-path Commit.
+  {
+    auto ro = mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+    EXPECT_EQ(ro->access_mode(), AccessMode::READ_ONLY);
+    EXPECT_TRUE(ro->is_read_only());
+    EXPECT_EQ(ro->characteristics(),
+              (TxnCharacteristics{IsolationLevel::REPEATABLE_READ,
+                                  AccessMode::READ_ONLY}));
+    EXPECT_EQ(ro->write_count(), 0u);
+    EXPECT_FALSE(ro->query_executed());
+
+    EXPECT_EQ(ro->Get(k1).value().value(), v1);
+    auto it = ro->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->LogicalKey(), k1);
+    EXPECT_EQ(it->Value(), v1);
+    it->Next();
+    EXPECT_FALSE(it->Valid());
+    EXPECT_TRUE(it->status().ok());
+
+    ASSERT_TRUE(mgr.Commit(ro.get()).ok());
+    EXPECT_EQ(ro->state(), Transaction::State::COMMITTED);
+    EXPECT_EQ(mgr.CurrentTimestamp(), ts_after_seed);
+    EXPECT_EQ(mgr.ActiveTxnCount(), 0u);
+  }
+
+  // 2. SetTransactionCharacteristics toggles mode/isolation before query_executed_,
+  // refreshes read_ts_ when iso is supplied, and rejects changes (25001) after
+  // MarkQueryExecuted() or while savepoints are active.
+  {
+    auto txn =
+        mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
+    EXPECT_EQ(txn->read_ts(), ts_after_seed);
+
+    // Concurrent commit advances global_ts_ to 2 while `txn` sits idle.
+    {
+      auto writer = mgr.Begin();
+      writer->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE);
+      writer->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(writer.get()).ok());
+    }
+    const uint64_t ts_after_concurrent = mgr.CurrentTimestamp();
+    EXPECT_GT(ts_after_concurrent, ts_after_seed);
+
+    // Changing only AccessMode (iso = nullopt) must NOT refresh read_ts_.
+    ASSERT_TRUE(
+        mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                          AccessMode::READ_ONLY)
+            .ok());
+    EXPECT_TRUE(txn->is_read_only());
+    EXPECT_EQ(txn->isolation_level(), IsolationLevel::REPEATABLE_READ);
+    EXPECT_EQ(txn->read_ts(), ts_after_seed);
+    EXPECT_EQ(txn->Get(k1).value().value(), v1);
+
+    // Providing iso refreshes read_ts_ and registry watermark under registry_->mu.
+    ASSERT_TRUE(
+        mgr.SetTransactionCharacteristics(txn.get(),
+                                          IsolationLevel::READ_COMMITTED,
+                                          AccessMode::READ_WRITE)
+            .ok());
+    EXPECT_FALSE(txn->is_read_only());
+    EXPECT_EQ(txn->isolation_level(), IsolationLevel::READ_COMMITTED);
+    EXPECT_EQ(txn->read_ts(), ts_after_concurrent);
+    EXPECT_EQ(mgr.OldestActiveReadTs(), ts_after_concurrent);
+    EXPECT_EQ(txn->Get(k1).value().value(), v2);
+
+    // Active savepoint blocks SetTransactionCharacteristics with SQLSTATE 25001.
+    txn->Savepoint("sp1");
+    EXPECT_EQ(txn->savepoint_depth(), 1u);
+    Status sp_guard = mgr.SetTransactionCharacteristics(
+        txn.get(), IsolationLevel::REPEATABLE_READ, std::nullopt);
+    EXPECT_FALSE(sp_guard.ok());
+    EXPECT_EQ(sp_guard.sql_state(), SqlState::ACTIVE_SQL_TRANSACTION);
+    EXPECT_EQ(txn->characteristics(),
+              (TxnCharacteristics{IsolationLevel::READ_COMMITTED,
+                                  AccessMode::READ_WRITE}));
+
+    // Releasing the savepoint re-enables SetTransactionCharacteristics prior to
+    // MarkQueryExecuted().
+    ASSERT_TRUE(txn->ReleaseSavepoint("sp1").ok());
+    EXPECT_EQ(txn->savepoint_depth(), 0u);
+    ASSERT_TRUE(
+        mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                          AccessMode::READ_ONLY)
+            .ok());
+    EXPECT_TRUE(txn->is_read_only());
+
+    // MarkQueryExecuted() locks characteristics with SQLSTATE 25001.
+    txn->MarkQueryExecuted();
+    EXPECT_TRUE(txn->query_executed());
+    Status query_guard = mgr.SetTransactionCharacteristics(
+        txn.get(), IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
+    EXPECT_FALSE(query_guard.ok());
+    EXPECT_EQ(query_guard.sql_state(), SqlState::ACTIVE_SQL_TRANSACTION);
+    EXPECT_EQ(txn->characteristics(),
+              (TxnCharacteristics{IsolationLevel::READ_COMMITTED,
+                                  AccessMode::READ_ONLY}));
+
+    ASSERT_TRUE(mgr.Commit(txn.get()).ok());
+  }
+
+  // 3. Defense-in-depth: Commit rejects a READ_ONLY transaction carrying buffered
+  // writes with SQLSTATE 25006.
+  {
+    auto txn =
+        mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
+    txn->BufferPut(MakeRowKey(1, 2), MakeRowValue(99), WriteIntent::INSERT);
+    txn->CommitStatement();
+    EXPECT_EQ(txn->write_count(), 1u);
+
+    ASSERT_TRUE(
+        mgr.SetTransactionCharacteristics(txn.get(), std::nullopt,
+                                          AccessMode::READ_ONLY)
+            .ok());
+    const uint64_t ts_before_bad_commit = mgr.CurrentTimestamp();
+    Status st = mgr.Commit(txn.get());
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::READ_ONLY_SQL_TRANSACTION);
+    EXPECT_EQ(mgr.CurrentTimestamp(), ts_before_bad_commit);
+    mgr.Abort(txn.get());
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_savepoint_gc_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), false);
+
+  const std::string k0 = MakeRowKey(1, 1);
+  const std::string k1 = MakeRowKey(1, 2);
+  const std::string v0_init = MakeRowValue(10);
+  const std::string v1_init = MakeRowValue(20);
+  const std::string v1_t1 = MakeRowValue(21);
+  const std::string v1_t2 = MakeRowValue(22);
+
+  // Seed k0 and k1 so initial_ts == 1.
+  {
+    auto setup = mgr.Begin();
+    setup->BufferPut(k0, v0_init, WriteIntent::INSERT);
+    setup->BufferPut(k1, v1_init, WriteIntent::INSERT);
+    setup->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(setup.get()).ok());
+  }
+  const uint64_t initial_ts = mgr.CurrentTimestamp();
+
+  // Part 1: Rolling back a savepoint unpins READ COMMITTED GC watermark and
+  // avoids spurious 40001 on the rolled-back key.
+  {
+    auto t1 = mgr.Begin(IsolationLevel::READ_COMMITTED);
+    EXPECT_EQ(mgr.OldestActiveReadTs(), initial_ts);
+
+    // Missing savepoint returns 3B001 without altering state.
+    EXPECT_EQ(t1->RollbackToSavepoint("missing").sql_state(),
+              SqlState::INVALID_SAVEPOINT_SPECIFICATION);
+    EXPECT_EQ(t1->ReleaseSavepoint("missing").sql_state(),
+              SqlState::INVALID_SAVEPOINT_SPECIFICATION);
+
+    t1->Savepoint("s1");
+    EXPECT_EQ(t1->savepoint_depth(), 1u);
+    EXPECT_EQ(t1->FindSavepointIndex("s1"), 0u);
+
+    t1->BufferPut(k1, v1_t1, WriteIntent::UPDATE_OR_DELETE);
+    t1->CommitStatement();
+    EXPECT_EQ(t1->write_count(), 1u);
+
+    mgr.BeginStatement(t1.get());
+    EXPECT_EQ(mgr.OldestActiveReadTs(), initial_ts);
+
+    // Concurrent t2 commits k1 advancing global_ts_.
+    {
+      auto t2 = mgr.Begin();
+      t2->BufferPut(k1, v1_t2, WriteIntent::UPDATE_OR_DELETE);
+      t2->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+    }
+    EXPECT_GT(mgr.CurrentTimestamp(), initial_ts);
+
+    // Next statement before rollback refreshes read_ts_ while GC watermark stays
+    // pinned at `initial_ts` due to the post-savepoint write on k1.
+    mgr.BeginStatement(t1.get());
+    EXPECT_EQ(mgr.OldestActiveReadTs(), initial_ts);
+
+    // Rolling back to s1 discards k1 write and restores MinWriteConflictTs().
+    ASSERT_TRUE(t1->RollbackToSavepoint("s1").ok());
+    EXPECT_EQ(t1->write_count(), 0u);
+    EXPECT_EQ(t1->savepoint_depth(), 1u);
+
+    mgr.BeginStatement(t1.get());
+    EXPECT_EQ(mgr.OldestActiveReadTs(), mgr.CurrentTimestamp());
+    EXPECT_EQ(t1->Get(k1).value().value(), v1_t2);
+
+    ASSERT_TRUE(mgr.Commit(t1.get()).ok());
+
+    auto verify = mgr.Begin();
+    EXPECT_EQ(verify->Get(k1).value().value(), v1_t2);
+    mgr.Abort(verify.get());
+  }
+
+  // Part 2: Pre-savepoint write k0 retains its original conflict timestamp and
+  // GC watermark even after rolling back a post-savepoint write to k1, so a
+  // concurrent update to k0 still raises SQLSTATE 40001.
+  {
+    auto t1 = mgr.Begin(IsolationLevel::READ_COMMITTED);
+    const uint64_t k0_conflict_ts = t1->read_ts();
+
+    t1->BufferPut(k0, MakeRowValue(101), WriteIntent::UPDATE_OR_DELETE);
+    t1->CommitStatement();
+    EXPECT_EQ(t1->write_count(), 1u);
+
+    t1->Savepoint("s1");
+
+    // Concurrent t2 overwrites k0 and advances global_ts_.
+    {
+      auto t2 = mgr.Begin();
+      t2->BufferPut(k0, MakeRowValue(102), WriteIntent::UPDATE_OR_DELETE);
+      t2->CommitStatement();
+      ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+    }
+
+    mgr.BeginStatement(t1.get());
+    EXPECT_EQ(mgr.OldestActiveReadTs(), k0_conflict_ts);
+
+    // Post-savepoint write to k1 at the newer statement timestamp.
+    t1->BufferPut(k1, MakeRowValue(201), WriteIntent::UPDATE_OR_DELETE);
+    t1->CommitStatement();
+    EXPECT_EQ(t1->write_count(), 2u);
+
+    // Roll back k1 while keeping pre-savepoint k0.
+    ASSERT_TRUE(t1->RollbackToSavepoint("s1").ok());
+    EXPECT_EQ(t1->write_count(), 1u);
+
+    // GC watermark remains pinned at k0's original snapshot timestamp.
+    mgr.BeginStatement(t1.get());
+    EXPECT_EQ(mgr.OldestActiveReadTs(), k0_conflict_ts);
+
+    // Two-way merge iterator must reflect k0=101 and NOT rolled-back k1=201.
+    std::vector<std::pair<std::string, std::string>> rows;
+    auto it = t1->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+    while (it->Valid()) {
+      rows.emplace_back(std::string(it->LogicalKey()), std::string(it->Value()));
+      it->Next();
+    }
+    ASSERT_TRUE(it->status().ok());
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0], (std::pair{k0, MakeRowValue(101)}));
+    EXPECT_EQ(rows[1], (std::pair{k1, v1_t2}));
+
+    // Commit detects concurrent update to pre-savepoint k0 -> 40001.
+    Status st = mgr.Commit(t1.get());
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    mgr.Abort(t1.get());
+  }
+
+  std::filesystem::remove_all(tmp);
+}

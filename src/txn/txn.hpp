@@ -1,37 +1,35 @@
 #pragma once
 
 // =============================================================================
-// txn/txn.hpp — MVCC Transaction Handle & Two-Tier Statement Write Buffer
+// txn/txn.hpp — MVCC Transaction Handle & Write-Buffer / Savepoint Facade
 // =============================================================================
 //
-// Defines the per-transaction MVCC state, isolation levels, write intents, and
-// read/write buffering API consumed by query execution operators and managed by
-// `TxnManager`.
+// Defines the per-transaction MVCC state, isolation/access-mode characteristics,
+// statement-level write buffering, savepoint lifecycle, and snapshot read API
+// consumed by query execution operators and managed by `TxnManager`.
 //
 // Two-Tier Write Buffering (Halloween Problem & Atomic Statement Rollback):
-//   1. `stmt_write_set_` holds mutations buffered by the currently executing
-//      DML statement (`BufferPut` / `BufferDelete`).
-//   2. `txn_write_set_` holds mutations from statements that already succeeded
-//      within this transaction (`CommitStatement()`).
-//   3. All reads (`Get()`, `ScanPrefix()`, and `ScanRange()`) inspect ONLY:
-//        `(RocksDB cf_data @ read_ts_) MERGE txn_write_set_`
+//   1. All in-memory mutation staging, committed-statement buffering,
+//      READ COMMITTED per-key conflict timestamps, and undo-log savepoints are
+//      delegated to `TxnWriteBuffer` (`write_buffer_`).
+//   2. Reads (`Get()`, `ScanPrefix()`, and `ScanRange()`) inspect ONLY:
+//        `(RocksDB cf_data @ read_ts_) MERGE write_buffer_.committed_`
 //      They NEVER observe in-flight `stmt_write_set_` entries. Consequently, a
 //      statement like `UPDATE t SET k = k + 1` scans a stable statement-start
 //      snapshot, eliminating the Halloween Problem, while `RollbackStatement()`
 //      discards failed partial statement writes without harming earlier
-//      statements in the same transaction.
+//      statements or active savepoints in the same transaction.
 //
 // MVCC Visibility Rules:
 //   - A committed version in RocksDB `cf_data` is visible iff its commit
 //     timestamp satisfies `commit_ts <= read_ts_`.
-//   - For any logical key present in `txn_write_set_`, the transaction's own
-//     prior buffered write (Put or Delete tombstone) shadows RocksDB
-//     unconditionally (Read-Your-Own-Writes).
+//   - For any logical key present in `write_buffer_.committed_`, the
+//     transaction's own prior buffered write (Put or Delete tombstone) shadows
+//     RocksDB unconditionally (Read-Your-Own-Writes).
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -72,64 +70,99 @@ class Transaction {
   [[nodiscard]] IsolationLevel isolation_level() const noexcept {
     return isolation_level_;
   }
+  [[nodiscard]] AccessMode access_mode() const noexcept { return access_mode_; }
+  [[nodiscard]] bool is_read_only() const noexcept {
+    return access_mode_ == AccessMode::READ_ONLY;
+  }
+  [[nodiscard]] TxnCharacteristics characteristics() const noexcept {
+    return TxnCharacteristics{isolation_level_, access_mode_};
+  }
   [[nodiscard]] State state() const noexcept { return state_; }
+
+  // Tracks whether any snapshot-consuming query or DML statement has executed
+  // in this transaction (`SET TRANSACTION` rejects characteristic changes once
+  // `query_executed()` becomes true).
+  [[nodiscard]] bool query_executed() const noexcept { return query_executed_; }
+  void MarkQueryExecuted() noexcept { query_executed_ = true; }
 
   // --- Statement-Level Write Buffering -------------------------------------
 
   // Buffers an encoded row or index mutation in `stmt_write_set_`.
   // Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
-  // `CommitStatement()`.
+  // `CommitStatement()`. Defense-in-depth asserts `!is_read_only()`.
   void BufferPut(std::string logical_key, std::string encoded_value,
                  WriteIntent intent);
 
   // Buffers a tombstone deletion marker in `stmt_write_set_`.
   // Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
-  // `CommitStatement()`.
+  // `CommitStatement()`. Defense-in-depth asserts `!is_read_only()`.
   void BufferDelete(std::string logical_key);
 
-  // Promotes all writes in `stmt_write_set_` into `txn_write_set_` and clears
-  // `stmt_write_set_`. Preserves write-intent conflict semantics across
-  // sequential statements (e.g., DELETE followed by INSERT on the same key).
+  // Promotes all writes in `stmt_write_set_` into `write_buffer_`'s committed
+  // state and clears `stmt_write_set_`. Preserves write-intent conflict
+  // semantics across sequential statements (e.g., DELETE followed by INSERT on
+  // the same key) and snapshots undo records when savepoints are active.
   void CommitStatement();
 
   // Discards all buffered mutations from the current statement without
-  // modifying `txn_write_set_`.
+  // modifying committed-statement writes or active savepoints.
   void RollbackStatement();
 
   // Returns true iff `logical_key` has already been buffered in the active
-  // `stmt_write_set_` (used by PhysicalInsert to detect duplicate PKs within
+  // statement write set (used by PhysicalInsert to detect duplicate PKs within
   // a single multi-row INSERT statement).
   [[nodiscard]] bool HasPendingStatementWrite(
       std::string_view logical_key) const;
 
-  [[nodiscard]] const std::map<std::string, WriteEntry>& stmt_write_set()
-      const noexcept {
-    return stmt_write_set_;
+  // Returns the number of distinct logical keys currently buffered across
+  // completed statements in this transaction (excluding rolled-back savepoints).
+  [[nodiscard]] size_t write_count() const noexcept {
+    return write_buffer_.CommittedCount();
   }
 
-  [[nodiscard]] const std::map<std::string, WriteEntry>& txn_write_set()
-      const noexcept {
-    return txn_write_set_;
+  // --- Savepoint Lifecycle -------------------------------------------------
+
+  // Pushes a named savepoint onto the undo stack; duplicate names shadow
+  // earlier savepoints of the same name per PostgreSQL semantics.
+  void Savepoint(std::string name);
+
+  // Rolls back committed-statement writes to the topmost savepoint matching
+  // `name` (keeping that savepoint active and discarding inner savepoints).
+  // Returns SQLSTATE 3B001 if no matching savepoint exists.
+  [[nodiscard]] Status RollbackToSavepoint(std::string_view name);
+
+  // Destroys the topmost savepoint matching `name` and all inner savepoints
+  // without undoing any mutations. Returns SQLSTATE 3B001 if not found.
+  [[nodiscard]] Status ReleaseSavepoint(std::string_view name);
+
+  [[nodiscard]] size_t savepoint_depth() const noexcept {
+    return write_buffer_.SavepointDepth();
   }
+
+  // Returns the 0-based stack index (from outermost) of the topmost savepoint
+  // matching `name`, or `std::nullopt` if absent.
+  [[nodiscard]] std::optional<size_t> FindSavepointIndex(
+      std::string_view name) const;
 
   // --- Snapshot Reads ------------------------------------------------------
 
-  // Point-reads `logical_key` from `(RocksDB @ read_ts_) MERGE txn_write_set_`.
-  // Tombstones (either in `txn_write_set_` or as the newest visible RocksDB
+  // Point-reads `logical_key` from `(RocksDB @ read_ts_) MERGE write_buffer_`.
+  // Tombstones (either in `write_buffer_` or as the newest visible RocksDB
   // version) are suppressed and return `std::nullopt`.
   [[nodiscard]] Result<std::optional<std::string>> Get(
       std::string_view logical_key) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
-  // txn_write_set_` for all logical keys in the half-open range
+  // write_buffer_` for all logical keys in the half-open range
   // `[start_key, end_key)`. An empty `end_key` denotes an unbounded upper end.
   // Callers must ensure `this` outlives the returned iterator and must not call
-  // `CommitStatement()` while the iterator is active.
+  // `CommitStatement()` or `RollbackToSavepoint()` while the iterator is
+  // active.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanRange(
       std::string_view start_key, std::string_view end_key) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
-  // txn_write_set_` for all logical keys beginning with `prefix`, delegating
+  // write_buffer_` for all logical keys beginning with `prefix`, delegating
   // to `ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix))`.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanPrefix(
       std::string_view prefix) const;
@@ -138,30 +171,19 @@ class Transaction {
   friend class TxnManager;
 
   Transaction(uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
-              RocksEngine* engine,
+              AccessMode access_mode, RocksEngine* engine,
               std::shared_ptr<detail::ActiveTxnRegistry> registry);
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;
   IsolationLevel isolation_level_ = IsolationLevel::REPEATABLE_READ;
+  AccessMode access_mode_ = AccessMode::READ_WRITE;
+  bool query_executed_ = false;
   RocksEngine* engine_ = nullptr;
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   State state_ = State::ACTIVE;
 
-  std::map<std::string, WriteEntry> txn_write_set_;
-  std::map<std::string, WriteEntry> stmt_write_set_;
-
-  // Tracks the snapshot `read_ts_` active when each key in `txn_write_set_`
-  // was buffered (relevant for READ_COMMITTED where `read_ts_` advances across
-  // statements, per Spec Section 8.3).
-  std::map<std::string, uint64_t> write_conflict_ts_;
-
-  // Earliest snapshot `read_ts_` at which any key in `txn_write_set_` was
-  // buffered (`max()` while no writes have been promoted). Used by
-  // `TxnManager::BeginStatement()` under `READ_COMMITTED` so advancing
-  // `read_ts_` never pushes `OldestActiveReadTs()` past concurrent tombstones
-  // required for First-Committer-Wins conflict detection.
-  uint64_t min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
+  TxnWriteBuffer write_buffer_;
 };
 
 }  // namespace rocksql

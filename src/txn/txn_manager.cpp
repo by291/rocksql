@@ -58,34 +58,6 @@ uint64_t DecodeUint64BE(std::string_view bytes) {
   return value;
 }
 
-// Merges `incoming` statement mutation into `existing` transaction write-set
-// entry while preserving accurate commit conflict semantics:
-//   - DELETE -> INSERT in the same transaction overwrote a pre-existing live
-//     row, so from RocksDB's perspective at commit time it is an
-//     UPDATE_OR_DELETE replacement (must NOT trip 23505 against the old row).
-//   - INSERT -> UPDATE in the same transaction still targets a key that did
-//     not exist before the transaction began, so keep `INSERT` intent.
-WriteEntry MergeStatementEntry(const WriteEntry* existing,
-                               WriteEntry incoming) {
-  if (existing == nullptr) {
-    return incoming;
-  }
-
-  if (incoming.is_delete) {
-    return incoming;
-  }
-
-  if (existing->is_delete && incoming.intent == WriteIntent::INSERT) {
-    incoming.intent = WriteIntent::UPDATE_OR_DELETE;
-  } else if (!existing->is_delete &&
-             existing->intent == WriteIntent::INSERT &&
-             incoming.intent == WriteIntent::UPDATE_OR_DELETE) {
-    incoming.intent = WriteIntent::INSERT;
-  }
-
-  return incoming;
-}
-
 }  // namespace
 
 // =============================================================================
@@ -93,11 +65,13 @@ WriteEntry MergeStatementEntry(const WriteEntry* existing,
 // =============================================================================
 
 Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
-                         IsolationLevel isolation_level, RocksEngine* engine,
+                         IsolationLevel isolation_level, AccessMode access_mode,
+                         RocksEngine* engine,
                          std::shared_ptr<detail::ActiveTxnRegistry> registry)
     : txn_id_(txn_id),
       read_ts_(read_ts),
       isolation_level_(isolation_level),
+      access_mode_(access_mode),
       engine_(engine),
       registry_(std::move(registry)) {}
 
@@ -109,59 +83,53 @@ Transaction::~Transaction() {
 
 void Transaction::BufferPut(std::string logical_key, std::string encoded_value,
                             WriteIntent intent) {
-  WriteEntry incoming{
-      /*is_delete=*/false,
-      intent,
-      std::move(encoded_value),
-  };
-
-  auto it = stmt_write_set_.find(logical_key);
-  if (it != stmt_write_set_.end()) {
-    it->second = MergeStatementEntry(&it->second, std::move(incoming));
-  } else {
-    stmt_write_set_.emplace(std::move(logical_key), std::move(incoming));
+  // Defense-in-depth: Session enforces SQLSTATE 25006 before planning/executing
+  // writes, so reaching BufferPut in READ_ONLY mode indicates a missed guard.
+  assert(!is_read_only() && "Transaction::BufferPut called on READ_ONLY txn");
+  if (is_read_only()) {
+    return;
   }
+
+  write_buffer_.BufferPut(std::move(logical_key), std::move(encoded_value),
+                          intent);
 }
 
 void Transaction::BufferDelete(std::string logical_key) {
-  WriteEntry tombstone{
-      /*is_delete=*/true,
-      WriteIntent::UPDATE_OR_DELETE,
-      RowCodec::EncodeTombstone(),
-  };
-  stmt_write_set_.insert_or_assign(std::move(logical_key),
-                                   std::move(tombstone));
+  // Defense-in-depth: mirror BufferPut's READ_ONLY invariant check.
+  assert(!is_read_only() &&
+         "Transaction::BufferDelete called on READ_ONLY txn");
+  if (is_read_only()) {
+    return;
+  }
+
+  write_buffer_.BufferDelete(std::move(logical_key));
 }
 
 void Transaction::CommitStatement() {
-  if (!stmt_write_set_.empty()) {
-    min_write_conflict_ts_ = std::min(min_write_conflict_ts_, read_ts_);
-  }
-
-  for (auto& [key, entry] : stmt_write_set_) {
-    if (isolation_level_ == IsolationLevel::READ_COMMITTED) {
-      // Preserve the earliest statement snapshot at which this transaction first
-      // modified `key` so a subsequent BeginStatement() cannot mask a lost update.
-      write_conflict_ts_.try_emplace(key, read_ts_);
-    }
-
-    auto it = txn_write_set_.find(key);
-    if (it != txn_write_set_.end()) {
-      it->second = MergeStatementEntry(&it->second, std::move(entry));
-    } else {
-      txn_write_set_.emplace(key, std::move(entry));
-    }
-  }
-  stmt_write_set_.clear();
+  write_buffer_.CommitStatement(read_ts_, isolation_level_);
 }
 
-void Transaction::RollbackStatement() {
-  stmt_write_set_.clear();
-}
+void Transaction::RollbackStatement() { write_buffer_.RollbackStatement(); }
 
 bool Transaction::HasPendingStatementWrite(std::string_view logical_key) const {
-  return stmt_write_set_.find(std::string(logical_key)) !=
-         stmt_write_set_.end();
+  return write_buffer_.HasPendingStatementWrite(logical_key);
+}
+
+void Transaction::Savepoint(std::string name) {
+  write_buffer_.Savepoint(std::move(name));
+}
+
+Status Transaction::RollbackToSavepoint(std::string_view name) {
+  return write_buffer_.RollbackToSavepoint(name);
+}
+
+Status Transaction::ReleaseSavepoint(std::string_view name) {
+  return write_buffer_.ReleaseSavepoint(name);
+}
+
+std::optional<size_t> Transaction::FindSavepointIndex(
+    std::string_view name) const {
+  return write_buffer_.FindSavepointIndex(name);
 }
 
 Result<std::optional<std::string>> Transaction::Get(
@@ -171,15 +139,15 @@ Result<std::optional<std::string>> Transaction::Get(
                          "Transaction::Get called with null RocksEngine");
   }
 
-  // 1. Check `txn_write_set_` first (Read-Your-Own-Writes for previously
-  // completed statements). `stmt_write_set_` is intentionally excluded so a
-  // running DML statement reads a stable pre-statement snapshot.
-  if (const auto it = txn_write_set_.find(std::string(logical_key));
-      it != txn_write_set_.end()) {
-    if (it->second.is_delete) {
+  // 1. Check `write_buffer_`'s committed-statement map first (Read-Your-Own-
+  // Writes). `stmt_write_set_` is intentionally excluded so a running DML
+  // statement observes a stable pre-statement snapshot.
+  if (const WriteEntry* entry = write_buffer_.FindCommitted(logical_key);
+      entry != nullptr) {
+    if (entry->is_delete) {
       return std::optional<std::string>{std::nullopt};
     }
-    return std::optional<std::string>{it->second.value};
+    return std::optional<std::string>{entry->value};
   }
 
   // 2. Query RocksDB `cf_data` at `(logical_key || ~read_ts_)`. Because MVCC
@@ -240,8 +208,9 @@ Result<std::optional<std::string>> Transaction::Get(
 
 std::unique_ptr<TxnIterator> Transaction::ScanRange(
     std::string_view start_key, std::string_view end_key) const {
-  return std::make_unique<TxnIterator>(engine_, txn_write_set_, read_ts_,
-                                       start_key, end_key);
+  return std::make_unique<TxnIterator>(
+      engine_, write_buffer_.NewCommittedIterator(start_key, end_key), read_ts_,
+      start_key, end_key);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
@@ -285,7 +254,8 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
   }
 }
 
-std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso) {
+std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
+                                               AccessMode mode) {
   const uint64_t txn_id = next_txn_id_.fetch_add(1, std::memory_order_relaxed);
 
   // Pin `read_ts` and publish the active entry atomically under `registry_->mu`
@@ -298,7 +268,54 @@ std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso) {
   }
 
   return std::unique_ptr<Transaction>(
-      new Transaction(txn_id, read_ts, iso, engine_, registry_));
+      new Transaction(txn_id, read_ts, iso, mode, engine_, registry_));
+}
+
+Status TxnManager::SetTransactionCharacteristics(
+    Transaction* txn, std::optional<IsolationLevel> iso,
+    std::optional<AccessMode> mode) {
+  if (txn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::SetTransactionCharacteristics called with null txn");
+  }
+  if (txn->state_ != Transaction::State::ACTIVE) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::SetTransactionCharacteristics called on non-active txn");
+  }
+
+  // PostgreSQL forbids SET TRANSACTION after any snapshot-consuming query has
+  // run or while any savepoint is active (SQLSTATE 25001).
+  if (txn->query_executed_) {
+    return Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+  }
+  if (txn->savepoint_depth() > 0) {
+    return Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "SET TRANSACTION cannot be called while savepoints are active");
+  }
+
+  if (iso.has_value()) {
+    // Refresh `read_ts_` and the GC watermark atomically under `registry_->mu`
+    // so changing isolation level before the first query observes the latest
+    // committed snapshot without racing ahead of concurrent `OldestActiveReadTs`
+    // calculations.
+    std::lock_guard<std::mutex> lock(registry_->mu);
+    const uint64_t refreshed_ts = global_ts_.load(std::memory_order_acquire);
+    txn->read_ts_ = refreshed_ts;
+    registry_->active_read_ts[txn->txn_id_] =
+        std::min(refreshed_ts, txn->write_buffer_.MinWriteConflictTs());
+    txn->isolation_level_ = *iso;
+  }
+
+  if (mode.has_value()) {
+    txn->access_mode_ = *mode;
+  }
+
+  return Status::Ok();
 }
 
 void TxnManager::BeginStatement(Transaction* txn) {
@@ -310,11 +327,12 @@ void TxnManager::BeginStatement(Transaction* txn) {
   std::lock_guard<std::mutex> lock(registry_->mu);
   const uint64_t new_read_ts = global_ts_.load(std::memory_order_acquire);
   txn->read_ts_ = new_read_ts;
-  // Pin the GC watermark to `min(new_read_ts, min_write_conflict_ts_)` so
-  // read-only READ COMMITTED transactions advance freely while write-bearing
-  // ones preserve concurrent tombstones needed by `Commit()` conflict checks.
+  // Pin the GC watermark to `min(new_read_ts, MinWriteConflictTs())` so
+  // read-only READ COMMITTED transactions (or ones whose savepoint rollback
+  // restored `MinWriteConflictTs()` to `UINT64_MAX`) advance freely while
+  // write-bearing ones retain concurrent tombstones for conflict checks.
   registry_->active_read_ts[txn->txn_id_] =
-      std::min(new_read_ts, txn->min_write_conflict_ts_);
+      std::min(new_read_ts, txn->write_buffer_.MinWriteConflictTs());
 }
 
 Status TxnManager::Commit(Transaction* txn) {
@@ -329,14 +347,22 @@ Status TxnManager::Commit(Transaction* txn) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TxnManager::Commit called on non-active transaction");
   }
-  if (!txn->stmt_write_set_.empty()) {
+  if (txn->write_buffer_.HasUncommittedStatementWrites()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "TxnManager::Commit called with uncommitted statement writes");
   }
 
+  // Defense-in-depth: refuse to persist writes for a READ_ONLY transaction
+  // even if a mutation bypassed upper-layer Session checks.
+  if (txn->is_read_only() && !txn->write_buffer_.Empty()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute COMMIT with buffered writes in a read-only transaction");
+  }
+
   // Read-only fast path: skip commit lock, timestamp increment, and WAL write.
-  if (txn->txn_write_set_.empty()) {
+  if (txn->write_buffer_.Empty()) {
     txn->state_ = Transaction::State::COMMITTED;
     registry_->Unregister(txn->txn_id_);
     return Status::Ok();
@@ -354,62 +380,74 @@ Status TxnManager::Commit(Transaction* txn) {
           "TxnManager::Commit failed to allocate conflict-check iterator");
     }
 
-    for (const auto& [logical_key, entry] : txn->txn_write_set_) {
-      const std::string latest_seek = KeyCodec::EncodeMvccKey(
-          logical_key, std::numeric_limits<uint64_t>::max());
-      iter->Seek(latest_seek);
+    Status validation_status = Status::Ok();
+    txn->write_buffer_.ForEachCommittedWrite(
+        [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+          const std::string latest_seek = KeyCodec::EncodeMvccKey(
+              logical_key, std::numeric_limits<uint64_t>::max());
+          iter->Seek(latest_seek);
 
-      if (!iter->status().ok()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "TxnManager::Commit conflict check failed: " +
-                iter->status().ToString());
-      }
-
-      if (!iter->Valid()) {
-        continue;
-      }
-
-      const rocksdb::Slice raw_slice = iter->key();
-      const std::string_view raw_key(raw_slice.data(), raw_slice.size());
-      std::string_view lk;
-      uint64_t latest_ts = 0;
-      if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &latest_ts)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "TxnManager::Commit encountered malformed MVCC key");
-      }
-
-      if (lk != logical_key) {
-        continue;
-      }
-
-      if (!entry.is_delete && entry.intent == WriteIntent::INSERT) {
-        // Concurrent INSERTs enforce uniqueness before timestamp checks so
-        // PostgreSQL clients observe SQLSTATE 23505 (unique_violation).
-        const rocksdb::Slice val_slice = iter->value();
-        if (!RowCodec::IsTombstone(
-                std::string_view(val_slice.data(), val_slice.size()))) {
-          return Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint");
-        }
-      } else {
-        uint64_t conflict_ts = txn->read_ts_;
-        if (txn->isolation_level_ == IsolationLevel::READ_COMMITTED) {
-          if (const auto ts_it = txn->write_conflict_ts_.find(logical_key);
-              ts_it != txn->write_conflict_ts_.end()) {
-            conflict_ts = ts_it->second;
+          if (!iter->status().ok()) {
+            validation_status = Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "TxnManager::Commit conflict check failed: " +
+                    iter->status().ToString());
+            return false;
           }
-        }
-        if (latest_ts > conflict_ts) {
-          // First-Committer-Wins: another transaction committed a newer version
-          // after our snapshot began (SQLSTATE 40001).
-          return Status::Error(
-              SqlState::SERIALIZATION_FAILURE,
-              "could not serialize access due to concurrent update");
-        }
-      }
+
+          if (!iter->Valid()) {
+            return true;
+          }
+
+          const rocksdb::Slice raw_slice = iter->key();
+          const std::string_view raw_key(raw_slice.data(), raw_slice.size());
+          std::string_view lk;
+          uint64_t latest_ts = 0;
+          if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &latest_ts)) {
+            validation_status = Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "TxnManager::Commit encountered malformed MVCC key");
+            return false;
+          }
+
+          if (lk != logical_key) {
+            return true;
+          }
+
+          if (!entry.is_delete && entry.intent == WriteIntent::INSERT) {
+            // Concurrent INSERTs enforce uniqueness before timestamp checks so
+            // PostgreSQL clients observe SQLSTATE 23505 (unique_violation).
+            const rocksdb::Slice val_slice = iter->value();
+            if (!RowCodec::IsTombstone(
+                    std::string_view(val_slice.data(), val_slice.size()))) {
+              validation_status = Status::Error(
+                  SqlState::UNIQUE_VIOLATION,
+                  "duplicate key value violates unique constraint");
+              return false;
+            }
+          } else {
+            uint64_t conflict_ts = txn->read_ts_;
+            if (txn->isolation_level_ == IsolationLevel::READ_COMMITTED) {
+              if (const std::optional<uint64_t> recorded_ts =
+                      txn->write_buffer_.LookupWriteConflictTs(logical_key);
+                  recorded_ts.has_value()) {
+                conflict_ts = *recorded_ts;
+              }
+            }
+            if (latest_ts > conflict_ts) {
+              // First-Committer-Wins: another transaction committed a newer
+              // version after our snapshot began (SQLSTATE 40001).
+              validation_status = Status::Error(
+                  SqlState::SERIALIZATION_FAILURE,
+                  "could not serialize access due to concurrent update");
+              return false;
+            }
+          }
+          return true;
+        });
+
+    if (!validation_status.ok()) {
+      return validation_status;
     }
   }
 
@@ -420,15 +458,17 @@ Status TxnManager::Commit(Transaction* txn) {
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
   rocksdb::WriteBatch batch;
-  for (const auto& [logical_key, entry] : txn->txn_write_set_) {
-    const std::string mvcc_key =
-        KeyCodec::EncodeMvccKey(logical_key, commit_ts);
-    const std::string& payload =
-        entry.is_delete
-            ? (entry.value.empty() ? fallback_tombstone : entry.value)
-            : entry.value;
-    batch.Put(engine_->cf_data(), mvcc_key, payload);
-  }
+  txn->write_buffer_.ForEachCommittedWrite(
+      [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+        const std::string mvcc_key =
+            KeyCodec::EncodeMvccKey(logical_key, commit_ts);
+        const std::string& payload =
+            entry.is_delete
+                ? (entry.value.empty() ? fallback_tombstone : entry.value)
+                : entry.value;
+        batch.Put(engine_->cf_data(), mvcc_key, payload);
+        return true;
+      });
   batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
             EncodeUint64BE(commit_ts));
 
@@ -499,10 +539,7 @@ void TxnManager::Abort(Transaction* txn) {
     return;
   }
 
-  txn->stmt_write_set_.clear();
-  txn->txn_write_set_.clear();
-  txn->write_conflict_ts_.clear();
-  txn->min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
+  txn->write_buffer_.Clear();
   txn->state_ = Transaction::State::ABORTED;
   registry_->Unregister(txn->txn_id_);
 }

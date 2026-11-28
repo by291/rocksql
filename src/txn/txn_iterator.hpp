@@ -5,8 +5,9 @@
 // =============================================================================
 //
 // `TxnIterator` presents a unified, sorted, tombstone-free logical-key scan over:
-//   1. The transaction's committed-statement write buffer (`txn_write_set_`),
-//      filtered to logical keys in the half-open range `[start_key, end_key)`.
+//   1. The transaction's committed-statement write buffer via
+//      `TxnWriteBuffer::Iterator` (storage-decoupled cursor over `[start_key,
+//      end_key)`).
 //   2. RocksDB `cf_data`, filtered to MVCC versions with `commit_ts <= read_ts`
 //      whose logical key lies in `[start_key, end_key)` (empty `end_key` denotes
 //      an unbounded upper end).
@@ -18,7 +19,7 @@
 //   - Range Bounds & Prefix-Free Key Invariant:
 //     When `end_key` is non-empty, `TxnIterator` passes `end_key` directly to
 //     RocksDB as `ReadOptions::iterate_upper_bound` AND enforces
-//     `logical_key < end_key` across both RocksDB and `txn_write_set_`. All
+//     `logical_key < end_key` across both RocksDB and `mem_iter_`. All
 //     `KeyCodec` table and index logical keys are strictly prefix-free within
 //     their table/index keyspace (no valid logical key `K` is a proper prefix
 //     of another valid key or search prefix `end_key`). Consequently, any
@@ -32,16 +33,15 @@
 //     `commit_ts <= read_ts`, and skips all older versions of that key. If that
 //     newest visible version is a tombstone, the key is suppressed completely
 //     without falling through to older live versions.
-//   - When both `txn_write_set_` and RocksDB contain the same `logical_key`,
-//     `txn_write_set_` unconditionally wins (Read-Your-Own-Writes). If the
-//     write-set entry is a delete (`is_delete == true`), it suppresses any live
-//     version in RocksDB as well.
-//   - `stmt_write_set_` is intentionally excluded to prevent the Halloween
-//     Problem during DML scans.
+//   - When both `mem_iter_` and RocksDB contain the same `logical_key`,
+//     `mem_iter_` unconditionally wins (Read-Your-Own-Writes). If the
+//     write-buffer entry is a delete (`is_delete == true`), it suppresses any
+//     live version in RocksDB as well.
+//   - `stmt_write_set_` is intentionally excluded by `TxnWriteBuffer`'s
+//     committed iterator to prevent the Halloween Problem during DML scans.
 // =============================================================================
 
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -50,7 +50,7 @@
 #include <rocksdb/slice.h>
 
 #include "common/status.hpp"
-#include "txn/txn.hpp"
+#include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
@@ -60,8 +60,9 @@ class RocksEngine;
 // pairs in ascending logical-key byte order over `[start_key, end_key)`.
 class TxnIterator {
  public:
-  TxnIterator(const RocksEngine* engine,
-              const std::map<std::string, WriteEntry>& txn_write_set,
+  // Callers must ensure the underlying `TxnWriteBuffer` backing `mem_iter`
+  // outlives this `TxnIterator` and is not mutated while scanning.
+  TxnIterator(const RocksEngine* engine, TxnWriteBuffer::Iterator mem_iter,
               uint64_t read_ts, std::string_view start_key,
               std::string_view end_key);
 
@@ -107,14 +108,13 @@ class TxnIterator {
   // `FindNextVisibleDbEntry()`.
   void AdvancePastCurrentDbKey();
 
-  // Executes the two-way merge step between `mem_it_` and `db_logical_key_`,
-  // suppressing tombstones and write-set deletes until a live row or EOF is
-  // reached.
+  // Executes the two-way merge step between `mem_iter_` and `db_logical_key_`,
+  // suppressing tombstones and write-buffer deletes until a live row or EOF is
+  // reached. Leaves `mem_iter_` positioned on the active entry when yielding
+  // from the write buffer so `LogicalKey()`/`Value()` remain zero-copy.
   void PositionToNextLiveEntry();
 
-  const std::map<std::string, WriteEntry>& write_set_;
-  std::map<std::string, WriteEntry>::const_iterator mem_it_;
-  std::map<std::string, WriteEntry>::const_iterator active_mem_it_;
+  TxnWriteBuffer::Iterator mem_iter_;
 
   uint64_t read_ts_ = 0;
   std::string start_key_;
