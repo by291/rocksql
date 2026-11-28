@@ -686,6 +686,46 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
     case PhysicalPlanKind::DISTINCT:
       return "Distinct";
 
+    case PhysicalPlanKind::LOCK_ROWS: {
+      const auto& lr = static_cast<const PhysicalLockRowsNode&>(node);
+      auto format_clause = [](RowLockMode m, LockWaitPolicy p) -> std::string {
+        std::string s =
+            (m == RowLockMode::EXCLUSIVE) ? "FOR UPDATE" : "FOR SHARE";
+        if (p == LockWaitPolicy::NOWAIT) {
+          s += " NOWAIT";
+        } else if (p == LockWaitPolicy::SKIP_LOCKED) {
+          s += " SKIP LOCKED";
+        }
+        return s;
+      };
+      if (lr.targets.empty()) {
+        return "LockRows";
+      }
+      bool uniform = true;
+      for (size_t i = 1; i < lr.targets.size(); ++i) {
+        if (lr.targets[i].mode != lr.targets[0].mode ||
+            lr.targets[i].wait_policy != lr.targets[0].wait_policy) {
+          uniform = false;
+          break;
+        }
+      }
+      if (uniform) {
+        return fmt::format(
+            "LockRows (mode={})",
+            format_clause(lr.targets[0].mode, lr.targets[0].wait_policy));
+      }
+      std::vector<std::string> parts;
+      parts.reserve(lr.targets.size());
+      for (const RowLockPlanTarget& t : lr.targets) {
+        const std::string_view tbl =
+            t.table ? std::string_view(t.table->table_name)
+                    : std::string_view("<unknown>");
+        parts.push_back(fmt::format(
+            "{}: {}", tbl, format_clause(t.mode, t.wait_policy)));
+      }
+      return fmt::format("LockRows (targets=[{}])", fmt::join(parts, ", "));
+    }
+
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       return fmt::format("Values (rows={})", vals.rows.size());

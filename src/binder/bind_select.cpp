@@ -1016,6 +1016,11 @@ Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
   if (Status st = BindSetOrderAndLimit(stmt, ctx, bound.get()); !st.ok()) {
     return st;
   }
+  if (!stmt.locking_clauses.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "FOR UPDATE/SHARE is not allowed with UNION");
+  }
   return bound;
 }
 
@@ -1079,6 +1084,11 @@ Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
 
   if (Status st = BindSetOrderAndLimit(stmt, ctx, bound.get()); !st.ok()) {
     return st;
+  }
+  if (!stmt.locking_clauses.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "FOR UPDATE/SHARE is not allowed with VALUES");
   }
   return bound;
 }
@@ -1371,6 +1381,220 @@ Status ValidateGroupedSelect(const BoundSelect& bound) {
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// Row Locking Clause (`FOR UPDATE / FOR SHARE`) Validation & Binding
+// -----------------------------------------------------------------------------
+
+struct FromLockLeaf {
+  std::string effective_name;
+  bool is_base_table = false;
+  bool is_nullable_outer_side = false;
+  const BoundBaseTableRef* base_ref = nullptr;
+};
+
+// Recursively collects every leaf relation in `ref`, tracking whether each leaf
+// sits on the nullable side of any enclosing outer join (`LEFT` marks right
+// subtree nullable, `RIGHT` marks left subtree nullable, `FULL` marks both).
+// PostgreSQL rejects locking nullable-side rows because NULL-padded tuples have
+// no underlying storage row key to lock.
+void CollectFromLockLeaves(const BoundTableRef& ref,
+                         bool is_nullable_outer_side,
+                         std::vector<FromLockLeaf>* out) {
+  switch (ref.kind) {
+    case BoundTableRefKind::BASE_TABLE: {
+      const auto& b = static_cast<const BoundBaseTableRef&>(ref);
+      std::string eff =
+          !b.alias.empty()
+              ? b.alias
+              : (b.table != nullptr ? b.table->table_name : std::string{});
+      out->push_back(FromLockLeaf{
+          std::move(eff),
+          /*is_base_table=*/true,
+          is_nullable_outer_side,
+          &b,
+      });
+      return;
+    }
+
+    case BoundTableRefKind::VIRTUAL_TABLE: {
+      const auto& v = static_cast<const BoundVirtualTableRef&>(ref);
+      std::string eff = !v.alias.empty() ? v.alias : v.table_name;
+      out->push_back(FromLockLeaf{
+          std::move(eff),
+          /*is_base_table=*/false,
+          is_nullable_outer_side,
+          nullptr,
+      });
+      return;
+    }
+
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& s = static_cast<const BoundSubqueryTableRef&>(ref);
+      out->push_back(FromLockLeaf{
+          s.alias,
+          /*is_base_table=*/false,
+          is_nullable_outer_side,
+          nullptr,
+      });
+      return;
+    }
+
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(ref);
+      std::string eff = !tf.alias.empty() ? tf.alias : tf.func_name;
+      out->push_back(FromLockLeaf{
+          std::move(eff),
+          /*is_base_table=*/false,
+          is_nullable_outer_side,
+          nullptr,
+      });
+      return;
+    }
+
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(ref);
+      const bool left_nullable =
+          is_nullable_outer_side || (j.join_type == JoinType::RIGHT ||
+                                     j.join_type == JoinType::FULL);
+      const bool right_nullable =
+          is_nullable_outer_side || (j.join_type == JoinType::LEFT ||
+                                     j.join_type == JoinType::FULL);
+      if (j.left != nullptr) {
+        CollectFromLockLeaves(*j.left, left_nullable, out);
+      }
+      if (j.right != nullptr) {
+        CollectFromLockLeaves(*j.right, right_nullable, out);
+      }
+      return;
+    }
+  }
+}
+
+uint8_t LockWaitPolicyRank(LockWaitPolicy policy) noexcept {
+  switch (policy) {
+    case LockWaitPolicy::BLOCK:
+      return 0;
+    case LockWaitPolicy::SKIP_LOCKED:
+      return 1;
+    case LockWaitPolicy::NOWAIT:
+      return 2;
+  }
+  return 0;
+}
+
+Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
+                          const BoundSelect& bound,
+                          std::vector<BoundRowLockTarget>* out_targets) {
+  if (!bound.group_by.empty() || !bound.aggregates.empty() ||
+      bound.having_expr != nullptr || bound.is_distinct ||
+      bound.set_op != ast::SetOpKind::NONE) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "FOR UPDATE/SHARE is not allowed with GROUP BY, HAVING, DISTINCT, "
+        "aggregates, or UNION");
+  }
+
+  if (bound.from_ref == nullptr) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "FOR UPDATE/SHARE is not allowed without a FROM clause");
+  }
+
+  std::vector<FromLockLeaf> leaves;
+  CollectFromLockLeaves(*bound.from_ref, /*is_nullable_outer_side=*/false,
+                        &leaves);
+
+  // Deduplicate multiple locking clauses targeting the same base table
+  // (`col_offset`): keep the stronger `RowLockMode` (`EXCLUSIVE > SHARE`) and
+  // the strictest `LockWaitPolicy` (`NOWAIT > SKIP_LOCKED > BLOCK`).
+  auto add_or_merge_target = [&](const BoundBaseTableRef& base_ref,
+                                 RowLockMode mode,
+                                 LockWaitPolicy wait_policy) {
+    for (BoundRowLockTarget& existing : *out_targets) {
+      if (existing.col_offset == base_ref.col_offset) {
+        if (static_cast<uint8_t>(mode) >
+            static_cast<uint8_t>(existing.mode)) {
+          existing.mode = mode;
+        }
+        if (LockWaitPolicyRank(wait_policy) >
+            LockWaitPolicyRank(existing.wait_policy)) {
+          existing.wait_policy = wait_policy;
+        }
+        return;
+      }
+    }
+    out_targets->push_back(BoundRowLockTarget{
+        base_ref.table,
+        base_ref.col_offset,
+        mode,
+        wait_policy,
+    });
+  };
+
+  for (const ast::LockingClause& clause : clauses) {
+    if (clause.locked_rels.empty()) {
+      for (const FromLockLeaf& leaf : leaves) {
+        if (!leaf.is_base_table) {
+          return Status::Error(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "FOR UPDATE/SHARE cannot be applied to non-table relation \"" +
+                  leaf.effective_name + "\"");
+        }
+        if (leaf.is_nullable_outer_side) {
+          return Status::Error(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "FOR UPDATE/SHARE cannot be applied to the nullable side of an "
+              "outer join");
+        }
+      }
+      for (const FromLockLeaf& leaf : leaves) {
+        add_or_merge_target(*leaf.base_ref, clause.mode, clause.wait_policy);
+      }
+      continue;
+    }
+
+    for (const std::string& rel_name : clause.locked_rels) {
+      std::vector<const FromLockLeaf*> matches;
+      for (const FromLockLeaf& leaf : leaves) {
+        if (leaf.effective_name == rel_name) {
+          matches.push_back(&leaf);
+        }
+      }
+
+      if (matches.empty()) {
+        return Status::Error(
+            SqlState::UNDEFINED_TABLE,
+            "relation \"" + rel_name +
+                "\" in FOR UPDATE/SHARE clause not found in FROM clause");
+      }
+      if (matches.size() > 1) {
+        return Status::Error(
+            SqlState::AMBIGUOUS_COLUMN,
+            "relation reference \"" + rel_name +
+                "\" in FOR UPDATE/SHARE clause is ambiguous");
+      }
+
+      const FromLockLeaf& leaf = *matches[0];
+      if (!leaf.is_base_table) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "FOR UPDATE/SHARE cannot be applied to non-table relation \"" +
+                rel_name + "\"");
+      }
+      if (leaf.is_nullable_outer_side) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "FOR UPDATE/SHARE cannot be applied to the nullable side of an "
+            "outer join");
+      }
+
+      add_or_merge_target(*leaf.base_ref, clause.mode, clause.wait_policy);
+    }
+  }
+
+  return Status::Ok();
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1539,6 +1763,15 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     return off_res.status();
   }
   bound->offset = off_res.value();
+
+  // 8. Validate and bind optional `FOR UPDATE / FOR SHARE` locking clauses.
+  if (!stmt.locking_clauses.empty()) {
+    if (Status lc_st = BindLockingClauses(stmt.locking_clauses, *bound,
+                                          &bound->row_locks);
+        !lc_st.ok()) {
+      return lc_st;
+    }
+  }
 
   return bound;
 }

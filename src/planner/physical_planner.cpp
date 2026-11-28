@@ -367,6 +367,19 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::LOCK_ROWS: {
+      const auto& lr = static_cast<const LogicalLockRows&>(logical);
+      auto child = LowerSingleChild(lr, "LogicalLockRows", catalog);
+      if (!child.ok()) {
+        return child.status();
+      }
+      phys = std::make_unique<PhysicalLockRowsNode>(
+          lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
+          lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
+          lr.single_row_streaming, std::move(child.value()));
+      break;
+    }
+
     case LogicalPlanKind::INSERT: {
       const auto& ins = static_cast<const LogicalInsert&>(logical);
       auto child = LowerSingleChild(ins, "LogicalInsert", catalog);
@@ -386,7 +399,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
       phys = std::make_unique<PhysicalUpdateNode>(
           upd.table, CloneUpdateAssignments(upd.assignments),
-          std::move(child.value()));
+          std::move(child.value()),
+          upd.where_predicate ? upd.where_predicate->Clone() : nullptr);
       break;
     }
 
@@ -396,8 +410,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
-      phys = std::make_unique<PhysicalDeleteNode>(del.table,
-                                                  std::move(child.value()));
+      phys = std::make_unique<PhysicalDeleteNode>(
+          del.table, std::move(child.value()),
+          del.where_predicate ? del.where_predicate->Clone() : nullptr);
       break;
     }
   }

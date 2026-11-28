@@ -27,6 +27,8 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "parser/parser.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;
@@ -661,5 +663,258 @@ TEST(M2ParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring) {
     for (const auto& item : bsel->select_list) {
       EXPECT_EQ(item.expr->return_type, LogicalType{TypeId::BOOLEAN});
     }
+  }
+}
+
+TEST(M2ParserBinderTest, ParsesForUpdateShareClausesAndRejectsNestedContexts) {
+  auto ok_stmts = Parser::Parse(
+      "SELECT id FROM t FOR UPDATE;"
+      "SELECT id FROM t FOR NO KEY UPDATE NOWAIT;"
+      "SELECT id FROM t FOR SHARE SKIP LOCKED;"
+      "SELECT id FROM t FOR KEY SHARE;"
+      "SELECT * FROM t1, t2 FOR UPDATE OF T1, t2 NOWAIT;"
+      "SELECT * FROM t1, \"MixedCase\" FOR SHARE OF \"MixedCase\" SKIP LOCKED;"
+      "SELECT * FROM a, b FOR UPDATE OF a NOWAIT FOR SHARE OF b SKIP LOCKED;");
+  ASSERT_TRUE(ok_stmts.ok()) << ok_stmts.status().message();
+  ASSERT_EQ(ok_stmts.value().size(), 7u);
+
+  auto get_sel = [&](size_t idx) -> const ast::SelectStmt* {
+    EXPECT_EQ(ok_stmts.value()[idx]->kind, ast::StmtKind::SELECT);
+    return static_cast<const ast::SelectStmt*>(ok_stmts.value()[idx].get());
+  };
+
+  {
+    const auto* s = get_sel(0);
+    ASSERT_EQ(s->locking_clauses.size(), 1u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::BLOCK);
+    EXPECT_TRUE(s->locking_clauses[0].locked_rels.empty());
+  }
+  {
+    const auto* s = get_sel(1);
+    ASSERT_EQ(s->locking_clauses.size(), 1u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::NOWAIT);
+  }
+  {
+    const auto* s = get_sel(2);
+    ASSERT_EQ(s->locking_clauses.size(), 1u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::SHARE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::SKIP_LOCKED);
+  }
+  {
+    const auto* s = get_sel(3);
+    ASSERT_EQ(s->locking_clauses.size(), 1u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::SHARE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::BLOCK);
+  }
+  {
+    const auto* s = get_sel(4);
+    ASSERT_EQ(s->locking_clauses.size(), 1u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::NOWAIT);
+    EXPECT_EQ(s->locking_clauses[0].locked_rels,
+              (std::vector<std::string>{"t1", "t2"}));
+  }
+  {
+    const auto* s = get_sel(5);
+    ASSERT_EQ(s->locking_clauses.size(), 1u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::SHARE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::SKIP_LOCKED);
+    EXPECT_EQ(s->locking_clauses[0].locked_rels,
+              (std::vector<std::string>{"MixedCase"}));
+  }
+  {
+    const auto* s = get_sel(6);
+    ASSERT_EQ(s->locking_clauses.size(), 2u);
+    EXPECT_EQ(s->locking_clauses[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(s->locking_clauses[0].wait_policy, LockWaitPolicy::NOWAIT);
+    EXPECT_EQ(s->locking_clauses[0].locked_rels,
+              (std::vector<std::string>{"a"}));
+    EXPECT_EQ(s->locking_clauses[1].mode, RowLockMode::SHARE);
+    EXPECT_EQ(s->locking_clauses[1].wait_policy, LockWaitPolicy::SKIP_LOCKED);
+    EXPECT_EQ(s->locking_clauses[1].locked_rels,
+              (std::vector<std::string>{"b"}));
+  }
+
+  // Nested SelectStmt contexts, UNIONs, VALUES, and INSERT ... SELECT must
+  // reject FOR UPDATE / FOR SHARE with 0A000.
+  const char* unsup_lock_sqls[] = {
+      "WITH c AS (SELECT id FROM t FOR UPDATE) SELECT * FROM c",
+      "SELECT * FROM (SELECT id FROM t FOR SHARE) sub",
+      "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u FOR UPDATE)",
+      "SELECT * FROM t WHERE id IN (SELECT id FROM u FOR SHARE)",
+      "SELECT (SELECT id FROM u LIMIT 1 FOR UPDATE) FROM t",
+      "INSERT INTO t SELECT id FROM u FOR UPDATE",
+      "INSERT INTO t VALUES (1) FOR UPDATE",
+      "SELECT id FROM t UNION SELECT id FROM u FOR UPDATE",
+      "(SELECT id FROM t) UNION ALL (SELECT id FROM u) FOR UPDATE",
+      "(SELECT id FROM t FOR UPDATE) UNION ALL (SELECT id FROM u)",
+      "(SELECT id FROM t) UNION (SELECT id FROM u FOR SHARE)",
+      "VALUES (1) FOR UPDATE",
+  };
+  for (const char* sql : unsup_lock_sqls) {
+    auto res = Parser::Parse(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql << " -> " << res.status().message();
+  }
+
+  // Schema-qualified OF relation rejects with 42601.
+  auto qual_of = Parser::Parse("SELECT id FROM public.t FOR UPDATE OF public.t");
+  EXPECT_FALSE(qual_of.ok());
+  EXPECT_EQ(qual_of.status().sql_state(), SqlState::SYNTAX_ERROR);
+}
+
+TEST(M2ParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySession) {
+  TempCatalogEnv env("rocksql_m2_bind_lock_rows_test");
+
+  CreateTableRequest r1;
+  r1.table_name = "t1";
+  r1.columns = {{0, "id", {TypeId::INT4}, false},
+                {1, "v", {TypeId::INT4}, true}};
+  r1.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(r1).ok());
+
+  CreateTableRequest r2;
+  r2.table_name = "t2";
+  r2.columns = {{0, "id", {TypeId::INT4}, false},
+                {1, "v", {TypeId::INT4}, true}};
+  r2.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(r2).ok());
+
+  CreateTableRequest r3;
+  r3.table_name = "t3";
+  r3.columns = {{0, "id", {TypeId::INT4}, false}};
+  r3.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(r3).ok());
+
+  auto bind_sql = [&](const char* sql) {
+    auto stmts = Parser::Parse(sql);
+    EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
+    return Binder::Bind(*stmts.value()[0], *env.catalog);
+  };
+
+  // 1. Base table & multi-table JOIN binding + duplicate clause merging.
+  {
+    auto b = bind_sql(
+        "SELECT t1.v FROM t1 INNER JOIN t2 ON t1.id = t2.id "
+        "FOR SHARE OF t1 FOR UPDATE OF t1 NOWAIT FOR SHARE OF t2 SKIP LOCKED");
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    ASSERT_EQ(sel->row_locks.size(), 2u);
+    EXPECT_EQ(sel->row_locks[0].table->table_name, "t1");
+    EXPECT_EQ(sel->row_locks[0].col_offset, 0u);
+    EXPECT_EQ(sel->row_locks[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(sel->row_locks[0].wait_policy, LockWaitPolicy::NOWAIT);
+    EXPECT_EQ(sel->row_locks[1].table->table_name, "t2");
+    EXPECT_EQ(sel->row_locks[1].col_offset, 2u);
+    EXPECT_EQ(sel->row_locks[1].mode, RowLockMode::SHARE);
+    EXPECT_EQ(sel->row_locks[1].wait_policy, LockWaitPolicy::SKIP_LOCKED);
+  }
+
+  // 2. Non-nullable side of LEFT / RIGHT JOIN with OF <non_nullable> succeeds.
+  {
+    auto b_left = bind_sql(
+        "SELECT t1.id FROM t1 LEFT JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1");
+    ASSERT_TRUE(b_left.ok()) << b_left.status().message();
+    auto* sel_l = static_cast<const BoundSelect*>(b_left.value().get());
+    ASSERT_EQ(sel_l->row_locks.size(), 1u);
+    EXPECT_EQ(sel_l->row_locks[0].table->table_name, "t1");
+
+    auto b_right = bind_sql(
+        "SELECT t2.id FROM t1 RIGHT JOIN t2 ON t1.id = t2.id FOR SHARE OF t2");
+    ASSERT_TRUE(b_right.ok()) << b_right.status().message();
+    auto* sel_r = static_cast<const BoundSelect*>(b_right.value().get());
+    ASSERT_EQ(sel_r->row_locks.size(), 1u);
+    EXPECT_EQ(sel_r->row_locks[0].table->table_name, "t2");
+
+    // Non-nullable side joined with a subquery OF <non_nullable> also succeeds.
+    auto b_sub = bind_sql(
+        "SELECT t1.id FROM t1 LEFT JOIN (SELECT id FROM t2) s ON t1.id = s.id "
+        "FOR UPDATE OF t1");
+    ASSERT_TRUE(b_sub.ok()) << b_sub.status().message();
+    ASSERT_EQ(static_cast<const BoundSelect*>(b_sub.value().get())
+                  ->row_locks.size(),
+              1u);
+  }
+
+  // 3. Rejections with 0A000 (nullable outer-join side, GROUP BY, HAVING,
+  //    DISTINCT, aggregates, no FROM, virtual tables, CTEs, table funcs).
+  const char* unsup_bind_sqls[] = {
+      "SELECT * FROM t1 LEFT JOIN t2 ON t1.id = t2.id FOR UPDATE",
+      "SELECT * FROM t1 LEFT JOIN t2 ON t1.id = t2.id FOR UPDATE OF t2",
+      "SELECT * FROM t1 RIGHT JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1",
+      "SELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1",
+      "SELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id FOR SHARE OF t2",
+      "SELECT * FROM (t1 LEFT JOIN t2 ON t1.id = t2.id) JOIN t3 ON t1.id = t3.id FOR UPDATE OF t2",
+      "SELECT id FROM t1 GROUP BY id FOR UPDATE",
+      "SELECT id FROM t1 GROUP BY id HAVING id > 0 FOR UPDATE",
+      "SELECT COUNT(*) FROM t1 FOR UPDATE",
+      "SELECT DISTINCT v FROM t1 FOR SHARE",
+      "SELECT 1 FOR UPDATE",
+      "SELECT * FROM pg_catalog.pg_class FOR UPDATE",
+      "WITH c AS (SELECT id FROM t1) SELECT * FROM c FOR UPDATE",
+      "WITH c AS (SELECT id FROM t1) SELECT * FROM c FOR UPDATE OF c",
+      "SELECT * FROM (SELECT id FROM t1) s FOR UPDATE OF s",
+      "SELECT * FROM generate_series(1, 3) g FOR UPDATE",
+  };
+  for (const char* sql : unsup_bind_sqls) {
+    auto res = bind_sql(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql << " -> " << res.status().message();
+  }
+
+  // 4. Missing or alias-shadowed OF relation fails with 42P01.
+  for (const char* bad_of_sql : {
+           "SELECT id FROM t1 FOR UPDATE OF missing_tbl",
+           "SELECT a.id FROM t1 AS a FOR UPDATE OF t1",
+       }) {
+    auto res = bind_sql(bad_of_sql);
+    EXPECT_FALSE(res.ok()) << bad_of_sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::UNDEFINED_TABLE)
+        << bad_of_sql << " -> " << res.status().message();
+  }
+
+  // 5. READ ONLY transaction rejects SELECT ... FOR UPDATE/SHARE and EXPLAIN
+  //    ANALYZE SELECT ... FOR UPDATE with 25006, while allowing plain EXPLAIN.
+  {
+    const std::filesystem::path db_dir =
+        std::filesystem::temp_directory_path() / "rocksql_m2_ro_lock_test";
+    std::filesystem::remove_all(db_dir);
+    DbConfig cfg;
+    cfg.data_dir = db_dir.string();
+    cfg.sync_wal = false;
+    auto db = Database::Open(cfg).value();
+    auto sess = db->CreateSession();
+    ASSERT_TRUE(sess->Execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT)").ok());
+
+    ASSERT_TRUE(sess->Execute("BEGIN READ ONLY").ok());
+    auto ro_sel = sess->Execute("SELECT id FROM acct FOR UPDATE");
+    EXPECT_FALSE(ro_sel.ok());
+    EXPECT_EQ(ro_sel.status().sql_state(), SqlState::READ_ONLY_SQL_TRANSACTION);
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+
+    ASSERT_TRUE(sess->Execute("BEGIN READ ONLY").ok());
+    auto ro_share = sess->Execute("SELECT id FROM acct FOR SHARE");
+    EXPECT_FALSE(ro_share.ok());
+    EXPECT_EQ(ro_share.status().sql_state(),
+              SqlState::READ_ONLY_SQL_TRANSACTION);
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+
+    ASSERT_TRUE(sess->Execute("BEGIN READ ONLY").ok());
+    auto ro_exp = sess->Execute("EXPLAIN SELECT id FROM acct FOR UPDATE");
+    EXPECT_TRUE(ro_exp.ok()) << ro_exp.status().message();
+    auto ro_exp_an =
+        sess->Execute("EXPLAIN ANALYZE SELECT id FROM acct FOR UPDATE");
+    EXPECT_FALSE(ro_exp_an.ok());
+    EXPECT_EQ(ro_exp_an.status().sql_state(),
+              SqlState::READ_ONLY_SQL_TRANSACTION);
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+
+    sess.reset();
+    db.reset();
+    std::filesystem::remove_all(db_dir);
   }
 }

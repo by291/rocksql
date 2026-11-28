@@ -89,7 +89,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
     return Unsupported("non-SELECT subquery in FROM");
   }
 
-  auto inner_sel = ParseSelectStmtNode(*sub.subquery->select_stmt);
+  auto inner_sel = ParseSelectStmtNode(*sub.subquery->select_stmt,
+                                       /*allow_locking_clause=*/false);
   if (!inner_sel.ok()) return inner_sel.status();
 
   return std::make_unique<ast::SubqueryTableExpr>(
@@ -385,7 +386,8 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
       return Unsupported("non-SELECT CTE body");
     }
 
-    auto cte_query = ParseSelectStmtNode(*cte.ctequery->select_stmt);
+    auto cte_query = ParseSelectStmtNode(*cte.ctequery->select_stmt,
+                                         /*allow_locking_clause=*/false);
     if (!cte_query.ok()) return cte_query.status();
 
     out_ctes->push_back(ast::CteDef{std::string(ctename),
@@ -467,7 +469,7 @@ Status ParseOrderAndLimit(const PgQuery__SelectStmt& stmt,
 
 Result<std::unique_ptr<ast::Statement>> ParseSelectStmt(
     const PgQuery__SelectStmt& stmt) {
-  auto res = ParseSelectStmtNode(stmt);
+  auto res = ParseSelectStmtNode(stmt, /*allow_locking_clause=*/true);
   if (!res.ok()) return res.status();
   return std::move(res.value());
 }
@@ -1827,6 +1829,96 @@ struct PgUnpackedParseResultGuard {
       delete;
 };
 
+// Parses `SelectStmt.locking_clause` (`FOR UPDATE`, `FOR NO KEY UPDATE`,
+// `FOR SHARE`, `FOR KEY SHARE`, optional `OF tbl [, ...]`, and optional
+// `NOWAIT` / `SKIP LOCKED`).
+Status ParseLockingClauses(std::span<PgQuery__Node* const> locking_nodes,
+                           std::vector<ast::LockingClause>* out_clauses) {
+  out_clauses->reserve(locking_nodes.size());
+
+  for (const PgQuery__Node* lc_node : locking_nodes) {
+    if (lc_node == nullptr ||
+        lc_node->node_case != PG_QUERY__NODE__NODE_LOCKING_CLAUSE ||
+        lc_node->locking_clause == nullptr) {
+      return Unsupported("unexpected node in locking_clause");
+    }
+
+    const PgQuery__LockingClause& lc = *lc_node->locking_clause;
+    ast::LockingClause clause;
+
+    switch (lc.strength) {
+      case PG_QUERY__LOCK_CLAUSE_STRENGTH__LCS_FORUPDATE:
+      case PG_QUERY__LOCK_CLAUSE_STRENGTH__LCS_FORNOKEYUPDATE:
+        clause.mode = RowLockMode::EXCLUSIVE;
+        break;
+      case PG_QUERY__LOCK_CLAUSE_STRENGTH__LCS_FORSHARE:
+      case PG_QUERY__LOCK_CLAUSE_STRENGTH__LCS_FORKEYSHARE:
+        clause.mode = RowLockMode::SHARE;
+        break;
+      default:
+        return Unsupported(fmt::format(
+            "row locking strength '{}'",
+            PbEnumName(pg_query__lock_clause_strength__descriptor, lc.strength)));
+    }
+
+    switch (lc.wait_policy) {
+      case PG_QUERY__LOCK_WAIT_POLICY__LOCK_WAIT_POLICY_UNDEFINED:
+      case PG_QUERY__LOCK_WAIT_POLICY__LockWaitBlock:
+        clause.wait_policy = LockWaitPolicy::BLOCK;
+        break;
+      case PG_QUERY__LOCK_WAIT_POLICY__LockWaitError:
+        clause.wait_policy = LockWaitPolicy::NOWAIT;
+        break;
+      case PG_QUERY__LOCK_WAIT_POLICY__LockWaitSkip:
+        clause.wait_policy = LockWaitPolicy::SKIP_LOCKED;
+        break;
+      default:
+        return Unsupported(fmt::format(
+            "row locking wait policy '{}'",
+            PbEnumName(pg_query__lock_wait_policy__descriptor, lc.wait_policy)));
+    }
+
+    const auto rel_nodes = PbNodes(lc.locked_rels, lc.n_locked_rels);
+    clause.locked_rels.reserve(rel_nodes.size());
+    for (const PgQuery__Node* rel_node : rel_nodes) {
+      if (rel_node == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: null relation node in FOR UPDATE/SHARE OF");
+      }
+
+      if (rel_node->node_case == PG_QUERY__NODE__NODE_RANGE_VAR &&
+          rel_node->range_var != nullptr) {
+        const PgQuery__RangeVar& rv = *rel_node->range_var;
+        if (!PbStr(rv.catalogname).empty() || !PbStr(rv.schemaname).empty()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "FOR UPDATE/SHARE OF must not specify a schema or database name");
+        }
+        if (!rv.inh) {
+          return Unsupported("ONLY modifier in FOR UPDATE/SHARE OF");
+        }
+        const std::string_view relname = PbStr(rv.relname);
+        if (relname.empty()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Parser: RangeVar in FOR UPDATE/SHARE OF missing relname");
+        }
+        clause.locked_rels.emplace_back(relname);
+      } else if (rel_node->node_case == PG_QUERY__NODE__NODE_STRING &&
+                 rel_node->string != nullptr) {
+        clause.locked_rels.emplace_back(PbStr(rel_node->string->sval));
+      } else {
+        return Unsupported(fmt::format("relation target '{}' in FOR UPDATE/SHARE OF",
+                                       PbNodeTypeName(rel_node)));
+      }
+    }
+
+    out_clauses->push_back(std::move(clause));
+  }
+
+  return Status::Ok();
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1834,15 +1926,16 @@ struct PgUnpackedParseResultGuard {
 // -----------------------------------------------------------------------------
 
 Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
-    const PgQuery__SelectStmt& stmt) {
+    const PgQuery__SelectStmt& stmt, bool allow_locking_clause) {
   // Reject unsupported SELECT clauses explicitly with `0A000` so unsupported
   // features are never silently dropped.
   if (stmt.into_clause != nullptr) return Unsupported("SELECT ... INTO");
   if (!PbNodes(stmt.window_clause, stmt.n_window_clause).empty()) {
     return Unsupported("WINDOW clause");
   }
-  if (!PbNodes(stmt.locking_clause, stmt.n_locking_clause).empty()) {
-    return Unsupported("FOR UPDATE / FOR SHARE");
+  const auto locking_nodes = PbNodes(stmt.locking_clause, stmt.n_locking_clause);
+  if (!locking_nodes.empty() && !allow_locking_clause) {
+    return Unsupported("FOR UPDATE / FOR SHARE in subquery, CTE, or UNION branch");
   }
   if (stmt.group_distinct) return Unsupported("GROUP BY DISTINCT");
   if (stmt.limit_option == PG_QUERY__LIMIT_OPTION__LIMIT_OPTION_WITH_TIES) {
@@ -1861,15 +1954,20 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     if (stmt.op != PG_QUERY__SET_OPERATION__SETOP_UNION) {
       return Unsupported("INTERSECT / EXCEPT");
     }
+    if (!locking_nodes.empty()) {
+      return Unsupported("FOR UPDATE / FOR SHARE with UNION");
+    }
     if (stmt.larg == nullptr || stmt.rarg == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Parser: UNION SelectStmt missing larg or rarg");
     }
     out->set_op = stmt.all ? ast::SetOpKind::UNION_ALL : ast::SetOpKind::UNION;
 
-    auto left_res = ParseSelectStmtNode(*stmt.larg);
+    auto left_res =
+        ParseSelectStmtNode(*stmt.larg, /*allow_locking_clause=*/false);
     if (!left_res.ok()) return left_res.status();
-    auto right_res = ParseSelectStmtNode(*stmt.rarg);
+    auto right_res =
+        ParseSelectStmtNode(*stmt.rarg, /*allow_locking_clause=*/false);
     if (!right_res.ok()) return right_res.status();
     out->set_left = std::move(left_res.value());
     out->set_right = std::move(right_res.value());
@@ -1882,6 +1980,9 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
 
   const auto values_lists = PbNodes(stmt.values_lists, stmt.n_values_lists);
   if (!values_lists.empty()) {
+    if (!locking_nodes.empty()) {
+      return Unsupported("FOR UPDATE / FOR SHARE with VALUES");
+    }
     auto rows_res = ParseValuesLists(values_lists);
     if (!rows_res.ok()) return rows_res.status();
     out->values_rows = std::move(rows_res.value());
@@ -1990,6 +2091,15 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   // Optional `ORDER BY`, `LIMIT`, and `OFFSET`.
   if (Status ol_st = ParseOrderAndLimit(stmt, out.get()); !ol_st.ok()) {
     return ol_st;
+  }
+
+  // Optional `FOR UPDATE / FOR SHARE` locking clauses (already gated above
+  // against subqueries, CTEs, UNION, and VALUES).
+  if (!locking_nodes.empty()) {
+    if (Status lc_st = ParseLockingClauses(locking_nodes, &out->locking_clauses);
+        !lc_st.ok()) {
+      return lc_st;
+    }
   }
 
   return out;

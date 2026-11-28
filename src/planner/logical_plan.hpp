@@ -38,6 +38,7 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "txn/lock_manager.hpp"
 
 namespace rocksql {
 
@@ -102,6 +103,7 @@ enum class LogicalPlanKind {
   SORT,
   LIMIT,
   DISTINCT,
+  LOCK_ROWS,
   INSERT,
   UPDATE,
   DELETE
@@ -345,6 +347,56 @@ struct LogicalDistinct : LogicalPlanNode {
   }
 };
 
+// Target base relation descriptor carried by `LogicalLockRows` and
+// `PhysicalLockRowsNode`. `pk_col_positions` holds 0-based indices into the
+// operator's child `DataChunk` corresponding to `table->pk_col_indices`.
+struct RowLockPlanTarget {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::vector<uint32_t> pk_col_positions;
+  RowLockMode mode = RowLockMode::EXCLUSIVE;
+  LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+};
+
+// Row-level locking operator (`SELECT ... FOR UPDATE / FOR SHARE`) placed
+// AFTER `Filter`/`Sort` and BEFORE `Top Projection`/`Limit`.
+//
+// Design Invariants:
+//   - Ordering (`Sort -> LockRows -> Top Projection -> Limit`):
+//     Sorting runs before locking so `ORDER BY ... LIMIT N FOR UPDATE` locks
+//     rows in deterministic order, while placing `Top Projection` above
+//     `LockRows` lets `READ COMMITTED` EPQ refresh base columns BEFORE computed
+//     projection expressions evaluate.
+//   - `single_base_table_epq` is true STRICTLY iff `FROM` is a single base
+//     table (never on joins, even with `OF <single_table>`). When true:
+//     `epq_base_col_map` maps `(child_col_pos, table_col_idx)` for surviving
+//     pruned columns, and `epq_filter_predicate` holds the cloned `WHERE`
+//     predicate in full-table `[0 .. ncols - 1]` coordinates.
+//   - `single_row_streaming` is true whenever `LIMIT` or `OFFSET` sits above
+//     `LockRows` so execution emits 1 row per `Execute()` call via
+//     `HAVE_MORE_OUTPUT` instead of locking a full 1024-row batch.
+struct LogicalLockRows : LogicalPlanNode {
+  std::vector<RowLockPlanTarget> targets;
+  bool single_base_table_epq = false;
+  std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
+  std::unique_ptr<BoundExpr> epq_filter_predicate;
+  bool single_row_streaming = false;
+
+  LogicalLockRows(std::vector<RowLockPlanTarget> lock_targets,
+                  bool single_epq,
+                  std::vector<std::pair<uint32_t, uint32_t>> epq_cols,
+                  std::unique_ptr<BoundExpr> epq_pred,
+                  bool streaming_for_limit,
+                  std::unique_ptr<LogicalPlanNode> child)
+      : LogicalPlanNode(LogicalPlanKind::LOCK_ROWS, child->schema),
+        targets(std::move(lock_targets)),
+        single_base_table_epq(single_epq),
+        epq_base_col_map(std::move(epq_cols)),
+        epq_filter_predicate(std::move(epq_pred)),
+        single_row_streaming(streaming_for_limit) {
+    children.push_back(std::move(child));
+  }
+};
+
 // Sink inserting child rows into `table`. Produces 0 output columns.
 struct LogicalInsert : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
@@ -363,16 +415,21 @@ struct LogicalInsert : LogicalPlanNode {
 // Sink updating matched rows in `table`. Its child pipeline MUST preserve all
 // `table->columns.size()` columns (including hidden `_rowid`) so execution can
 // evaluate `assignments`, delete old PK/index entries, and write updated keys.
+// Optional `where_predicate` preserves the full-table `WHERE` predicate for
+// `READ COMMITTED` EPQ re-evaluation after acquiring row locks.
 struct LogicalUpdate : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<BoundUpdateAssignment> assignments;
+  std::unique_ptr<BoundExpr> where_predicate;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<BoundUpdateAssignment> assigns,
-                std::unique_ptr<LogicalPlanNode> child)
+                std::unique_ptr<LogicalPlanNode> child,
+                std::unique_ptr<BoundExpr> where_pred = nullptr)
       : LogicalPlanNode(LogicalPlanKind::UPDATE, {}),
         table(std::move(tbl)),
-        assignments(std::move(assigns)) {
+        assignments(std::move(assigns)),
+        where_predicate(std::move(where_pred)) {
     children.push_back(std::move(child));
   }
 };
@@ -380,13 +437,18 @@ struct LogicalUpdate : LogicalPlanNode {
 // Sink deleting matched rows from `table`. Its child pipeline MUST preserve all
 // `table->columns.size()` columns (including hidden `_rowid`) so execution can
 // construct and delete old PK and every secondary/unique index key.
+// Optional `where_predicate` preserves the full-table `WHERE` predicate for
+// `READ COMMITTED` EPQ re-evaluation after acquiring row locks.
 struct LogicalDelete : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
+  std::unique_ptr<BoundExpr> where_predicate;
 
   LogicalDelete(std::shared_ptr<const TableCatalogEntry> tbl,
-                std::unique_ptr<LogicalPlanNode> child)
+                std::unique_ptr<LogicalPlanNode> child,
+                std::unique_ptr<BoundExpr> where_pred = nullptr)
       : LogicalPlanNode(LogicalPlanKind::DELETE, {}),
-        table(std::move(tbl)) {
+        table(std::move(tbl)),
+        where_predicate(std::move(where_pred)) {
     children.push_back(std::move(child));
   }
 };

@@ -844,8 +844,24 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::INSERT:
-    case LogicalPlanKind::DELETE:
       return node;
+
+    case LogicalPlanKind::LOCK_ROWS: {
+      auto& lr = static_cast<LogicalLockRows&>(*node);
+      if (lr.epq_filter_predicate != nullptr) {
+        lr.epq_filter_predicate =
+            FoldConstantExpr(std::move(lr.epq_filter_predicate));
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::DELETE: {
+      auto& del = static_cast<LogicalDelete&>(*node);
+      if (del.where_predicate != nullptr) {
+        del.where_predicate = FoldConstantExpr(std::move(del.where_predicate));
+      }
+      return node;
+    }
 
     case LogicalPlanKind::TABLE_FUNC: {
       auto& tf = static_cast<LogicalTableFunc&>(*node);
@@ -939,6 +955,9 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       auto& upd = static_cast<LogicalUpdate&>(*node);
       for (BoundUpdateAssignment& assign : upd.assignments) {
         assign.value = FoldConstantExpr(std::move(assign.value));
+      }
+      if (upd.where_predicate != nullptr) {
+        upd.where_predicate = FoldConstantExpr(std::move(upd.where_predicate));
       }
       return node;
     }

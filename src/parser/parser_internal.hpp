@@ -190,8 +190,10 @@ struct PgQualifiedName {
 
 // Converts a `PgQuery__SelectStmt` into `ast::SelectStmt` via `parse_stmt.cpp`
 // (invoked for top-level `SELECT`, CTEs, `FROM` subqueries, and `SubLink`
-// expression subqueries).
+// expression subqueries). Locking clauses (`FOR UPDATE` / `FOR SHARE`) are
+// permitted only when `allow_locking_clause` is true (top-level non-UNION
+// queries).
 [[nodiscard]] Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
-    const PgQuery__SelectStmt& stmt);
+    const PgQuery__SelectStmt& stmt, bool allow_locking_clause = true);
 
 }  // namespace rocksql::parser_detail

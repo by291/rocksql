@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -137,10 +139,85 @@ uint32_t MinBaseColOffset(const BoundTableRef& ref) noexcept {
   return 0;
 }
 
+// Builds a column permutation from Binder's user-only `FROM` schema to an
+// expanded `FROM` schema that includes hidden `_rowid` columns for any locked
+// keyless (`has_hidden_rowid == true`) base tables.
+void CollectExpandedFromMapping(
+    const BoundTableRef& ref,
+    const std::unordered_set<uint32_t>& locked_offsets,
+    std::vector<uint32_t>* old_to_new,
+    std::unordered_map<uint32_t, uint32_t>* actual_offset_by_binder_offset,
+    uint32_t* cur_new_offset) {
+  switch (ref.kind) {
+    case BoundTableRefKind::BASE_TABLE: {
+      const auto& bref = static_cast<const BoundBaseTableRef&>(ref);
+      const uint32_t user_cols = UserColumnCount(*bref.table);
+      const bool include_rowid =
+          bref.table->has_hidden_rowid &&
+          locked_offsets.contains(bref.col_offset);
+      (*actual_offset_by_binder_offset)[bref.col_offset] = *cur_new_offset;
+      for (uint32_t i = 0; i < user_cols; ++i) {
+        old_to_new->push_back(*cur_new_offset + i);
+      }
+      *cur_new_offset += user_cols + (include_rowid ? 1u : 0u);
+      return;
+    }
+
+    case BoundTableRefKind::VIRTUAL_TABLE: {
+      const auto& vref = static_cast<const BoundVirtualTableRef&>(ref);
+      const uint32_t w =
+          vref.virtual_table != nullptr
+              ? static_cast<uint32_t>(vref.virtual_table->columns.size())
+              : 0u;
+      for (uint32_t i = 0; i < w; ++i) {
+        old_to_new->push_back(*cur_new_offset + i);
+      }
+      *cur_new_offset += w;
+      return;
+    }
+
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& sref = static_cast<const BoundSubqueryTableRef&>(ref);
+      const uint32_t w = static_cast<uint32_t>(sref.col_names.size());
+      for (uint32_t i = 0; i < w; ++i) {
+        old_to_new->push_back(*cur_new_offset + i);
+      }
+      *cur_new_offset += w;
+      return;
+    }
+
+    case BoundTableRefKind::TABLE_FUNC:
+      old_to_new->push_back(*cur_new_offset);
+      *cur_new_offset += 1;
+      return;
+
+    case BoundTableRefKind::JOIN: {
+      const auto& jref = static_cast<const BoundJoinRef&>(ref);
+      if (jref.left != nullptr) {
+        CollectExpandedFromMapping(*jref.left, locked_offsets, old_to_new,
+                                   actual_offset_by_binder_offset,
+                                   cur_new_offset);
+      }
+      if (jref.right != nullptr) {
+        CollectExpandedFromMapping(*jref.right, locked_offsets, old_to_new,
+                                   actual_offset_by_binder_offset,
+                                   cur_new_offset);
+      }
+      return;
+    }
+  }
+}
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
-    const BoundTableRef& ref) {
+    const BoundTableRef& ref,
+    const std::unordered_set<uint32_t>* locked_rowid_offsets = nullptr,
+    const std::vector<uint32_t>* old_to_new = nullptr) {
   if (ref.kind == BoundTableRefKind::BASE_TABLE) {
     const auto& bref = static_cast<const BoundBaseTableRef&>(ref);
+    if (locked_rowid_offsets != nullptr && bref.table->has_hidden_rowid &&
+        locked_rowid_offsets->contains(bref.col_offset)) {
+      return MakeFullTableGet(bref.table);
+    }
     return MakeUserTableGet(bref.table);
   }
 
@@ -183,11 +260,12 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
 
   // Binary join node: recurse on both children and localize `ON` predicates.
   const auto& jref = static_cast<const BoundJoinRef&>(ref);
-  auto left_res = BuildFromPlan(*jref.left);
+  auto left_res = BuildFromPlan(*jref.left, locked_rowid_offsets, old_to_new);
   if (!left_res.ok()) {
     return left_res.status();
   }
-  auto right_res = BuildFromPlan(*jref.right);
+  auto right_res =
+      BuildFromPlan(*jref.right, locked_rowid_offsets, old_to_new);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -198,9 +276,18 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
   // Binder binds `JOIN ON` column indices in root-FROM coordinates, so any
   // right-nested join subtree (`base_offset > 0`) must normalize its `ON`
   // condition into subtree-local `[0 .. left_w + right_w - 1]` coordinates.
-  const uint32_t base_offset = MinBaseColOffset(jref);
-  if (cond != nullptr && base_offset > 0) {
-    ShiftColumnIndices(cond.get(), -static_cast<int32_t>(base_offset));
+  if (cond != nullptr) {
+    if (old_to_new != nullptr && !old_to_new->empty()) {
+      RemapColumnIndices(cond.get(), *old_to_new);
+    }
+    const uint32_t old_base = MinBaseColOffset(jref);
+    const uint32_t base_offset =
+        (old_to_new != nullptr && old_base < old_to_new->size())
+            ? (*old_to_new)[old_base]
+            : old_base;
+    if (base_offset > 0) {
+      ShiftColumnIndices(cond.get(), -static_cast<int32_t>(base_offset));
+    }
   }
 
   return std::make_unique<LogicalJoin>(jref.join_type, std::move(cond),
@@ -654,6 +741,136 @@ Result<std::vector<BoundOrderByItem>> ResolveOrderByOnProjection(
   return final_order_by;
 }
 
+Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
+    const BoundSelect& sel) {
+  if (sel.from_ref == nullptr) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "FOR UPDATE/SHARE is not allowed without a FROM clause");
+  }
+
+  // Track locked table offsets so any keyless (`has_hidden_rowid`) target
+  // projects its hidden `_rowid` column in the FROM scan while remapping all
+  // Binder FROM coordinates cleanly around the appended `_rowid` slots.
+  std::unordered_set<uint32_t> locked_offsets;
+  locked_offsets.reserve(sel.row_locks.size());
+  for (const BoundRowLockTarget& rt : sel.row_locks) {
+    locked_offsets.insert(rt.col_offset);
+  }
+
+  std::vector<uint32_t> old_to_new;
+  std::unordered_map<uint32_t, uint32_t> actual_offsets;
+  uint32_t expanded_width = 0;
+  CollectExpandedFromMapping(*sel.from_ref, locked_offsets, &old_to_new,
+                             &actual_offsets, &expanded_width);
+  const bool has_expansion = (expanded_width != old_to_new.size());
+
+  auto from_res = BuildFromPlan(
+      *sel.from_ref, has_expansion ? &locked_offsets : nullptr,
+      has_expansion ? &old_to_new : nullptr);
+  if (!from_res.ok()) {
+    return from_res.status();
+  }
+  std::unique_ptr<LogicalPlanNode> cur = std::move(from_res.value());
+
+  if (sel.where_expr != nullptr) {
+    std::unique_ptr<BoundExpr> where_copy = sel.where_expr->Clone();
+    if (has_expansion) {
+      RemapColumnIndices(where_copy.get(), old_to_new);
+    }
+    cur = std::make_unique<LogicalFilter>(std::move(where_copy),
+                                          std::move(cur));
+  }
+
+  // Place `LogicalSort` BEFORE `LogicalLockRows` and `LogicalProjection` AFTER
+  // `LogicalLockRows`:
+  //   1. `ORDER BY ... LIMIT N FOR UPDATE` sorts candidate rows before locking,
+  //      locking rows in deterministic `ORDER BY` order and stopping at `N`.
+  //   2. `LogicalLockRows` operates on raw `FROM` columns rather than computed
+  //      projection outputs, so under single-table `READ COMMITTED` EPQ it
+  //      refreshes base columns first and downstream `LogicalProjection`
+  //      evaluates all target expressions on the fresh committed values.
+  if (!sel.order_by.empty()) {
+    std::vector<BoundOrderByItem> sort_items = CloneOrderByItems(sel.order_by);
+    if (has_expansion) {
+      for (BoundOrderByItem& ob : sort_items) {
+        RemapColumnIndices(ob.expr.get(), old_to_new);
+      }
+    }
+    cur = std::make_unique<LogicalSort>(std::move(sort_items), std::move(cur));
+  }
+
+  std::vector<RowLockPlanTarget> lock_targets;
+  lock_targets.reserve(sel.row_locks.size());
+  for (const BoundRowLockTarget& rt : sel.row_locks) {
+    const uint32_t base_offset =
+        has_expansion ? actual_offsets[rt.col_offset] : rt.col_offset;
+    std::vector<uint32_t> pk_positions;
+    pk_positions.reserve(rt.table->pk_col_indices.size());
+    for (uint32_t pk_col_idx : rt.table->pk_col_indices) {
+      pk_positions.push_back(base_offset + pk_col_idx);
+    }
+    lock_targets.push_back(RowLockPlanTarget{
+        rt.table,
+        std::move(pk_positions),
+        rt.mode,
+        rt.wait_policy,
+    });
+  }
+
+  // Enable `READ COMMITTED` EPQ re-read/re-evaluation STRICTLY for a single
+  // base table (`from_ref->kind == BASE_TABLE`), never on joins even when
+  // `OF <single_table>` is specified.
+  const bool single_base_table_epq =
+      (sel.from_ref->kind == BoundTableRefKind::BASE_TABLE);
+  std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
+  std::unique_ptr<BoundExpr> epq_filter_predicate;
+  if (single_base_table_epq) {
+    const uint32_t child_w = static_cast<uint32_t>(cur->schema.size());
+    epq_base_col_map.reserve(child_w);
+    for (uint32_t i = 0; i < child_w; ++i) {
+      epq_base_col_map.emplace_back(i, i);
+    }
+    if (sel.where_expr != nullptr) {
+      // Single base table (`col_offset == 0`): `sel.where_expr` is already
+      // bound in full-table `[0 .. ncols - 1]` coordinates.
+      epq_filter_predicate = sel.where_expr->Clone();
+    }
+  }
+
+  // Stream 1 locked row per `Execute()` call whenever `LIMIT` or `OFFSET` sits
+  // above `LockRows` so `LIMIT 1 FOR UPDATE SKIP LOCKED` never over-locks rows.
+  const bool single_row_streaming =
+      sel.limit.has_value() || sel.offset.has_value();
+
+  cur = std::make_unique<LogicalLockRows>(
+      std::move(lock_targets), single_base_table_epq,
+      std::move(epq_base_col_map), std::move(epq_filter_predicate),
+      single_row_streaming, std::move(cur));
+
+  std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+  std::vector<ColumnSchema> proj_schema;
+  proj_exprs.reserve(sel.select_list.size());
+  proj_schema.reserve(sel.select_list.size());
+  for (const BoundSelectItem& item : sel.select_list) {
+    std::unique_ptr<BoundExpr> expr_copy = item.expr->Clone();
+    if (has_expansion) {
+      RemapColumnIndices(expr_copy.get(), old_to_new);
+    }
+    proj_schema.push_back(ColumnSchema{item.name, expr_copy->return_type});
+    proj_exprs.push_back(std::move(expr_copy));
+  }
+
+  cur = std::make_unique<LogicalProjection>(
+      std::move(proj_exprs), std::move(proj_schema), std::move(cur));
+
+  if (single_row_streaming) {
+    cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset, std::move(cur));
+  }
+
+  return cur;
+}
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
     const BoundSelect& sel) {
   if (sel.set_op != ast::SetOpKind::NONE) {
@@ -661,6 +878,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
   }
   if (!sel.values_rows.empty()) {
     return BuildValuesPlan(sel);
+  }
+  if (!sel.row_locks.empty()) {
+    return BuildLockRowsSelectPlan(sel);
   }
 
   // 1. Build `FROM` tree (table scan, virtual scan, subquery, join tree, or
@@ -768,7 +988,8 @@ std::unique_ptr<LogicalPlanNode> BuildUpdatePlan(const BoundUpdate& upd) {
   }
 
   return std::make_unique<LogicalUpdate>(
-      upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur));
+      upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur),
+      upd.where_expr ? upd.where_expr->Clone() : nullptr);
 }
 
 std::unique_ptr<LogicalPlanNode> BuildDeletePlan(const BoundDelete& del) {
@@ -779,7 +1000,9 @@ std::unique_ptr<LogicalPlanNode> BuildDeletePlan(const BoundDelete& del) {
                                           std::move(cur));
   }
 
-  return std::make_unique<LogicalDelete>(del.table, std::move(cur));
+  return std::make_unique<LogicalDelete>(
+      del.table, std::move(cur),
+      del.where_expr ? del.where_expr->Clone() : nullptr);
 }
 
 }  // namespace

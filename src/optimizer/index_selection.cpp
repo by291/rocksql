@@ -571,6 +571,26 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       return node;
     }
 
+    case LogicalPlanKind::LOCK_ROWS: {
+      auto& lr = static_cast<LogicalLockRows&>(*node);
+      std::set<uint32_t> needed;
+      if (parent_needed_positions != nullptr) {
+        needed = *parent_needed_positions;
+      }
+      for (const RowLockPlanTarget& target : lr.targets) {
+        for (uint32_t pk_pos : target.pk_col_positions) {
+          needed.insert(pk_pos);
+        }
+      }
+      if (!lr.children.empty() && lr.children[0] != nullptr) {
+        lr.children[0] = SelectIndexesInSubtree(
+            std::move(lr.children[0]),
+            parent_needed_positions != nullptr ? &needed : nullptr,
+            preserve_all_columns, catalog);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::JOIN: {
       auto& join = static_cast<LogicalJoin&>(*node);
       if (join.children.size() < 2 || join.children[0] == nullptr ||

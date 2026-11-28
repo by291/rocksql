@@ -350,6 +350,53 @@ std::vector<uint32_t> PruneSubtree(LogicalPlanNode* node,
       return child_remap;
     }
 
+    case LogicalPlanKind::LOCK_ROWS: {
+      auto& lr = static_cast<LogicalLockRows&>(*node);
+      if (lr.children.empty() || lr.children[0] == nullptr) {
+        return IdentityRemap(lr.schema.size());
+      }
+      if (preserve_all) {
+        return PruneSubtree(lr.children[0].get(), {}, true);
+      }
+
+      // Retain every target table's PK columns alongside upstream projection
+      // columns so `PhysicalLockRows` can always encode the exact row logical
+      // key even when PK columns are omitted from the `SELECT` target list.
+      std::set<uint32_t> child_needed = needed_positions;
+      for (const RowLockPlanTarget& target : lr.targets) {
+        for (uint32_t pk_pos : target.pk_col_positions) {
+          child_needed.insert(pk_pos);
+        }
+      }
+
+      auto child_remap =
+          PruneSubtree(lr.children[0].get(), child_needed, false);
+      lr.schema = lr.children[0]->schema;
+
+      for (RowLockPlanTarget& target : lr.targets) {
+        for (uint32_t& pk_pos : target.pk_col_positions) {
+          if (pk_pos < child_remap.size()) {
+            pk_pos = child_remap[pk_pos];
+          }
+        }
+      }
+
+      // Filter `epq_base_col_map` strictly to columns present in
+      // `child_needed` (preventing pruned slots whose `child_remap` defaults to
+      // `0` from aliasing slot `0` during EPQ refresh) and remap positions.
+      std::vector<std::pair<uint32_t, uint32_t>> pruned_epq_map;
+      pruned_epq_map.reserve(lr.epq_base_col_map.size());
+      for (const auto& [old_child_pos, table_col_idx] : lr.epq_base_col_map) {
+        if (child_needed.contains(old_child_pos) &&
+            old_child_pos < child_remap.size()) {
+          pruned_epq_map.emplace_back(child_remap[old_child_pos],
+                                      table_col_idx);
+        }
+      }
+      lr.epq_base_col_map = std::move(pruned_epq_map);
+      return child_remap;
+    }
+
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {

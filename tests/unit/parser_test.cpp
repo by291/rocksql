@@ -266,7 +266,7 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT id FROM t GROUP BY ROLLUP(id)",
       "SELECT id FROM t ORDER BY id USING <",
       "SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES",
-      "SELECT id FROM t FOR UPDATE",
+      "WITH c AS (SELECT id FROM t FOR UPDATE) SELECT * FROM c",
       "WITH RECURSIVE cte AS (SELECT 1) SELECT * FROM cte",
       "SELECT * FROM a NATURAL JOIN b",
       "SELECT * FROM LATERAL (SELECT 1) sub",

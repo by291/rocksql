@@ -173,6 +173,7 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
 
   copy->limit = src.limit;
   copy->offset = src.offset;
+  copy->row_locks = src.row_locks;
   return copy;
 }
 
@@ -259,8 +260,18 @@ bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
       a.select_list.size() != b.select_list.size() ||
       a.group_by.size() != b.group_by.size() ||
       a.aggregates.size() != b.aggregates.size() ||
-      a.order_by.size() != b.order_by.size()) {
+      a.order_by.size() != b.order_by.size() ||
+      a.row_locks.size() != b.row_locks.size()) {
     return false;
+  }
+
+  for (size_t i = 0; i < a.row_locks.size(); ++i) {
+    if (a.row_locks[i].table != b.row_locks[i].table ||
+        a.row_locks[i].col_offset != b.row_locks[i].col_offset ||
+        a.row_locks[i].mode != b.row_locks[i].mode ||
+        a.row_locks[i].wait_policy != b.row_locks[i].wait_policy) {
+      return false;
+    }
   }
 
   if ((a.set_left == nullptr) != (b.set_left == nullptr) ||

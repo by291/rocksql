@@ -302,6 +302,10 @@ bool IsLockFreeTableExpr(const ast::TableExpr* te,
 bool IsLockFreeSelectNode(
     const ast::SelectStmt& sel,
     const std::unordered_set<std::string_view>& outer_ctes) {
+  if (!sel.locking_clauses.empty()) {
+    return false;
+  }
+
   std::unordered_set<std::string_view> ctes = outer_ctes;
   for (const ast::CteDef& cte : sel.ctes) {
     if (cte.query == nullptr || !IsLockFreeSelectNode(*cte.query, ctes)) {
@@ -760,6 +764,16 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
   }
 
   switch (stmt.kind) {
+    case ast::StmtKind::SELECT: {
+      const auto& sel = static_cast<const ast::SelectStmt&>(stmt);
+      if (!sel.locking_clauses.empty()) {
+        return Status::Error(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute SELECT FOR UPDATE/SHARE in a read-only "
+            "transaction");
+      }
+      return Status::Ok();
+    }
     case ast::StmtKind::INSERT:
       return Status::Error(
           SqlState::READ_ONLY_SQL_TRANSACTION,

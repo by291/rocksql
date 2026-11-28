@@ -50,6 +50,7 @@ enum class PhysicalPlanKind {
   SORT,
   LIMIT,
   DISTINCT,
+  LOCK_ROWS,
   INSERT,
   UPDATE,
   DELETE
@@ -302,6 +303,32 @@ struct PhysicalDistinctNode : PhysicalPlanNode {
   }
 };
 
+// Row-level locking physical operator (`SELECT ... FOR UPDATE / FOR SHARE`)
+// with single-base-table `READ COMMITTED` EPQ refresh metadata and 1-row-per-push
+// streaming mode under `LIMIT`.
+struct PhysicalLockRowsNode : PhysicalPlanNode {
+  std::vector<RowLockPlanTarget> targets;
+  bool single_base_table_epq = false;
+  std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
+  std::unique_ptr<BoundExpr> epq_filter_predicate;
+  bool single_row_streaming = false;
+
+  PhysicalLockRowsNode(std::vector<RowLockPlanTarget> lock_targets,
+                       bool single_epq,
+                       std::vector<std::pair<uint32_t, uint32_t>> epq_cols,
+                       std::unique_ptr<BoundExpr> epq_pred,
+                       bool streaming_for_limit,
+                       std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::LOCK_ROWS, child->schema),
+        targets(std::move(lock_targets)),
+        single_base_table_epq(single_epq),
+        epq_base_col_map(std::move(epq_cols)),
+        epq_filter_predicate(std::move(epq_pred)),
+        single_row_streaming(streaming_for_limit) {
+    children.push_back(std::move(child));
+  }
+};
+
 // Table insertion sink enforcing NOT NULL / PK / unique constraints and
 // buffering writes + secondary index entries into the active `Transaction`.
 struct PhysicalInsertNode : PhysicalPlanNode {
@@ -323,13 +350,16 @@ struct PhysicalInsertNode : PhysicalPlanNode {
 struct PhysicalUpdateNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<BoundUpdateAssignment> assignments;
+  std::unique_ptr<BoundExpr> where_predicate;
 
   PhysicalUpdateNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::vector<BoundUpdateAssignment> assigns,
-                     std::unique_ptr<PhysicalPlanNode> child)
+                     std::unique_ptr<PhysicalPlanNode> child,
+                     std::unique_ptr<BoundExpr> where_pred = nullptr)
       : PhysicalPlanNode(PhysicalPlanKind::UPDATE, {}),
         table(std::move(tbl)),
-        assignments(std::move(assigns)) {
+        assignments(std::move(assigns)),
+        where_predicate(std::move(where_pred)) {
     children.push_back(std::move(child));
   }
 };
@@ -338,11 +368,14 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
 // every full-width child row emitted upstream.
 struct PhysicalDeleteNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
+  std::unique_ptr<BoundExpr> where_predicate;
 
   PhysicalDeleteNode(std::shared_ptr<const TableCatalogEntry> tbl,
-                     std::unique_ptr<PhysicalPlanNode> child)
+                     std::unique_ptr<PhysicalPlanNode> child,
+                     std::unique_ptr<BoundExpr> where_pred = nullptr)
       : PhysicalPlanNode(PhysicalPlanKind::DELETE, {}),
-        table(std::move(tbl)) {
+        table(std::move(tbl)),
+        where_predicate(std::move(where_pred)) {
     children.push_back(std::move(child));
   }
 };

@@ -420,6 +420,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::LOCK_ROWS:
       if (!node.children.empty() && node.children[0] != nullptr) {
         return ResolvePhysicalColumnSources(*node.children[0], catalog);
       }
@@ -711,6 +712,7 @@ std::vector<ColumnStatSource> CostModel::ResolveLogicalColumnSources(
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::LOCK_ROWS:
       if (!node.children.empty() && node.children[0] != nullptr) {
         return ResolveLogicalColumnSources(*node.children[0], catalog);
       }
@@ -1100,6 +1102,16 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                           child_est.cost + child_est.rows * 1.2};
     }
 
+    case LogicalPlanKind::LOCK_ROWS: {
+      if (node.children.empty() || node.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0};
+      }
+      const CostEstimate child_est =
+          EstimateLogicalPlan(*node.children[0], catalog);
+      return CostEstimate{child_est.rows,
+                          child_est.cost + child_est.rows * 0.25};
+    }
+
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {
@@ -1357,6 +1369,15 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const PhysicalPlanNode& ch = *node.children[0];
       return CostEstimate{ch.estimated_rows * 0.7,
                           ch.estimated_cost + ch.estimated_rows * 1.2};
+    }
+
+    case PhysicalPlanKind::LOCK_ROWS: {
+      if (node.children.empty() || node.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0};
+      }
+      const PhysicalPlanNode& ch = *node.children[0];
+      return CostEstimate{ch.estimated_rows,
+                          ch.estimated_cost + ch.estimated_rows * 0.25};
     }
 
     case PhysicalPlanKind::INSERT:

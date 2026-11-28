@@ -68,6 +68,7 @@
 
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql::ast {
@@ -531,9 +532,18 @@ struct OrderByItem {
   std::optional<bool> nulls_first;
 };
 
+// Row-level locking clause attached to a top-level non-UNION `SELECT`:
+// `FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [OF rel [, ...]]
+//      [NOWAIT | SKIP LOCKED]`.
+struct LockingClause {
+  RowLockMode mode = RowLockMode::EXCLUSIVE;
+  LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+  std::vector<std::string> locked_rels;
+};
+
 // `[WITH ctes...] SELECT [DISTINCT] targets [FROM from_expr] [WHERE ...]
 //                 [GROUP BY ...] [HAVING ...] [ORDER BY ...]
-//                 [LIMIT ...] [OFFSET ...]`.
+//                 [LIMIT ...] [OFFSET ...] [FOR UPDATE/SHARE ...]`.
 // `from_table` remains populated when `from_expr` is a single plain `TableRef`
 // for M1/M2 compatibility.
 struct SelectStmt : Statement {
@@ -552,6 +562,7 @@ struct SelectStmt : Statement {
   std::vector<OrderByItem> order_by;
   std::unique_ptr<Expr> limit;
   std::unique_ptr<Expr> offset;
+  std::vector<LockingClause> locking_clauses;
 
   SelectStmt() noexcept;
   ~SelectStmt() override;

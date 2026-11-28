@@ -461,3 +461,245 @@ TEST(M2PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain
     EXPECT_FALSE(scan->spec.is_covering);
   }
 }
+
+TEST(M2PlannerExplainTest,
+     PlansLockRowsColumnPruningStreamingEpqExplainAndDmlWherePredicate) {
+  TempPlanEnv env("rocksql_m2_plan_lock_rows_test");
+
+  CreateTableRequest treq;
+  treq.table_name = "acct";
+  treq.columns = {{0, "id", {TypeId::INT4}, false},
+                  {1, "age", {TypeId::INT4}, true},
+                  {2, "bal", {TypeId::INT4}, true},
+                  {3, "bio", {TypeId::TEXT}, true}};
+  treq.pk_column_names = {"id"};
+  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+  ASSERT_TRUE(env.catalog
+                  ->CreateIndex({"public", "idx_age", "acct", false, false,
+                                 {{1, false}}},
+                                env.txn_mgr.get())
+                  .ok());
+
+  CreateTableRequest lreq;
+  lreq.table_name = "logs";
+  lreq.columns = {{0, "tag", {TypeId::TEXT}, true},
+                  {1, "msg", {TypeId::TEXT}, true}};
+  ASSERT_TRUE(env.catalog->CreateTable(lreq).ok());
+
+  // 1. Sort -> LockRows -> Projection -> Limit ordering, PK preservation under
+  //    ColumnPruning, single_base_table_epq, epq_filter_predicate, and
+  //    single_row_streaming under LIMIT.
+  {
+    auto p = env.PlanSql(
+        "SELECT bal * 2 FROM acct WHERE age > 10 ORDER BY id LIMIT 1 FOR "
+        "UPDATE");
+    ASSERT_EQ(p->kind, PhysicalPlanKind::LIMIT);
+    ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::PROJECTION);
+    auto* proj = static_cast<const PhysicalProjectionNode*>(p->children[0].get());
+    ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
+    auto* lr = static_cast<const PhysicalLockRowsNode*>(proj->children[0].get());
+    EXPECT_TRUE(lr->single_row_streaming);
+    EXPECT_TRUE(lr->single_base_table_epq);
+    ASSERT_TRUE(lr->epq_filter_predicate != nullptr);
+    ASSERT_EQ(lr->targets.size(), 1u);
+    EXPECT_EQ(lr->targets[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::BLOCK);
+
+    // `idx_age` absorbs `age > 10` completely into the index range scan, so
+    // `ColumnPruning` prunes both `age` (col 1) and `bio` (col 3), leaving
+    // `id` (PK col 0) and `bal` (proj col 2 -> slot 1). `epq_base_col_map`
+    // drops pruned columns cleanly (`{(0, 0), (1, 2)}`) while
+    // `epq_filter_predicate` still captures the full-table predicate, and
+    // `Sort` sits directly below `LockRows`.
+    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::SORT);
+    auto* leaf = FindLeaf(lr);
+    ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
+    auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(lr->targets[0].pk_col_positions, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(lr->epq_base_col_map,
+              (std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {1, 2}}));
+
+    std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("LockRows (mode=FOR UPDATE)"), std::string::npos) << exp;
+  }
+
+  // 2. ColumnPruning keeps PK when SELECT list omits PK (`SELECT bal FROM
+  //    acct FOR UPDATE`), and `single_row_streaming` is false without LIMIT/OFFSET.
+  {
+    auto p = env.PlanSql("SELECT bal FROM acct FOR UPDATE NOWAIT");
+    ASSERT_EQ(p->kind, PhysicalPlanKind::PROJECTION);
+    ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
+    auto* lr = static_cast<const PhysicalLockRowsNode*>(p->children[0].get());
+    EXPECT_FALSE(lr->single_row_streaming);
+    EXPECT_TRUE(lr->single_base_table_epq);
+    EXPECT_EQ(lr->epq_filter_predicate, nullptr);
+    ASSERT_EQ(lr->targets.size(), 1u);
+    EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::NOWAIT);
+    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::SEQ_SCAN);
+    auto* scan = static_cast<const PhysicalSeqScanNode*>(lr->children[0].get());
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(lr->targets[0].pk_col_positions, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(lr->epq_base_col_map,
+              (std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {1, 2}}));
+
+    std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("LockRows (mode=FOR UPDATE NOWAIT)"), std::string::npos)
+        << exp;
+
+    // Temporary Task 3 pipeline builder returns 0A000 cleanly for LOCK_ROWS.
+    auto txn = env.txn_mgr->Begin();
+    auto pipe = PipelineBuilder::Build(*p, txn.get(), env.catalog.get());
+    EXPECT_FALSE(pipe.ok());
+    EXPECT_EQ(pipe.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    env.txn_mgr->Abort(txn.get());
+  }
+
+  // 3. OFFSET alone sets `single_row_streaming = true`, and covering secondary
+  //    index remains covering when only PK (`id`) is preserved for LockRows.
+  {
+    auto p = env.PlanSql(
+        "SELECT 1 FROM acct WHERE age = 20 OFFSET 1 FOR SHARE SKIP LOCKED");
+    ASSERT_EQ(p->kind, PhysicalPlanKind::LIMIT);
+    auto* lr = static_cast<const PhysicalLockRowsNode*>(
+        p->children[0]->children[0].get());
+    EXPECT_TRUE(lr->single_row_streaming);
+    EXPECT_EQ(lr->targets[0].mode, RowLockMode::SHARE);
+    EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::SKIP_LOCKED);
+    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
+    auto* scan = static_cast<const PhysicalIndexScanNode*>(lr->children[0].get());
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0}));
+    EXPECT_TRUE(scan->spec.is_covering);
+
+    std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("LockRows (mode=FOR SHARE SKIP LOCKED)"),
+              std::string::npos)
+        << exp;
+  }
+
+  // 4. JOIN with single-table `OF a1` MUST keep `single_base_table_epq == false`.
+  {
+    auto p = env.PlanSql(
+        "SELECT a1.bal FROM acct a1 JOIN acct a2 ON a1.id = a2.id "
+        "FOR UPDATE OF a1 FOR SHARE OF a2 NOWAIT");
+    ASSERT_EQ(p->kind, PhysicalPlanKind::PROJECTION);
+    ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
+    auto* lr = static_cast<const PhysicalLockRowsNode*>(p->children[0].get());
+    EXPECT_FALSE(lr->single_base_table_epq);
+    EXPECT_TRUE(lr->epq_base_col_map.empty());
+    EXPECT_EQ(lr->epq_filter_predicate, nullptr);
+    ASSERT_EQ(lr->targets.size(), 2u);
+    EXPECT_EQ(lr->targets[0].mode, RowLockMode::EXCLUSIVE);
+    EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::BLOCK);
+    EXPECT_EQ(lr->targets[1].mode, RowLockMode::SHARE);
+    EXPECT_EQ(lr->targets[1].wait_policy, LockWaitPolicy::NOWAIT);
+
+    std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("LockRows (targets=["), std::string::npos) << exp;
+
+    auto p_single_of = env.PlanSql(
+        "SELECT a1.bal FROM acct a1 JOIN acct a2 ON a1.id = a2.id "
+        "FOR UPDATE OF a1");
+    ASSERT_EQ(p_single_of->kind, PhysicalPlanKind::PROJECTION);
+    ASSERT_EQ(p_single_of->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
+    auto* lr_single_of =
+        static_cast<const PhysicalLockRowsNode*>(p_single_of->children[0].get());
+    EXPECT_FALSE(lr_single_of->single_base_table_epq);
+    EXPECT_EQ(lr_single_of->targets.size(), 1u);
+  }
+
+  // 5. Keyless table (`has_hidden_rowid`) preserves `_rowid` (col 2) for locking.
+  {
+    auto p = env.PlanSql("SELECT msg FROM logs FOR UPDATE");
+    ASSERT_EQ(p->kind, PhysicalPlanKind::PROJECTION);
+    auto* lr = static_cast<const PhysicalLockRowsNode*>(p->children[0].get());
+    ASSERT_EQ(lr->targets.size(), 1u);
+    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::SEQ_SCAN);
+    auto* scan = static_cast<const PhysicalSeqScanNode*>(lr->children[0].get());
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{1, 2}));
+    EXPECT_EQ(lr->targets[0].pk_col_positions, (std::vector<uint32_t>{1}));
+  }
+
+  // 6. UPDATE and DELETE physical nodes forward optional `where_predicate` in
+  //    full-table coordinates for Task 4 READ COMMITTED EPQ re-evaluation.
+  {
+    auto p_upd = env.PlanSql(
+        "UPDATE acct SET bal = bal + 10 WHERE id = 1 AND bio = 'ok'");
+    ASSERT_EQ(p_upd->kind, PhysicalPlanKind::UPDATE);
+    auto* upd = static_cast<const PhysicalUpdateNode*>(p_upd.get());
+    ASSERT_TRUE(upd->where_predicate != nullptr);
+
+    auto p_del = env.PlanSql("DELETE FROM acct WHERE age > 5");
+    ASSERT_EQ(p_del->kind, PhysicalPlanKind::DELETE);
+    auto* del = static_cast<const PhysicalDeleteNode*>(p_del.get());
+    ASSERT_TRUE(del->where_predicate != nullptr);
+
+    auto p_del_all = env.PlanSql("DELETE FROM acct");
+    ASSERT_EQ(p_del_all->kind, PhysicalPlanKind::DELETE);
+    auto* del_all = static_cast<const PhysicalDeleteNode*>(p_del_all.get());
+    EXPECT_EQ(del_all->where_predicate, nullptr);
+  }
+
+  // 7. Stats-driven JoinOrder flips `big JOIN small` to `small JOIN big` and
+  //    remaps `LockRows::targets[*].pk_col_positions` accurately through
+  //    both JoinOrder and ColumnPruning.
+  {
+    CreateTableRequest big_req;
+    big_req.table_name = "big_tbl";
+    big_req.columns = {{0, "id", {TypeId::INT4}, false},
+                       {1, "x", {TypeId::INT4}, true},
+                       {2, "v", {TypeId::INT4}, true}};
+    big_req.pk_column_names = {"id"};
+    ASSERT_TRUE(env.catalog->CreateTable(big_req).ok());
+
+    CreateTableRequest small_req;
+    small_req.table_name = "small_tbl";
+    small_req.columns = {{0, "id", {TypeId::INT4}, false},
+                         {1, "y", {TypeId::INT4}, true},
+                         {2, "w", {TypeId::INT4}, true}};
+    small_req.pk_column_names = {"id"};
+    ASSERT_TRUE(env.catalog->CreateTable(small_req).ok());
+
+    auto big_entry = env.catalog->GetTable("public", "big_tbl").value();
+    auto small_entry = env.catalog->GetTable("public", "small_tbl").value();
+    ASSERT_TRUE(
+        env.catalog->UpdateTableStats({big_entry->table_id, 10000, {}}).ok());
+    ASSERT_TRUE(
+        env.catalog->UpdateTableStats({small_entry->table_id, 10, {}}).ok());
+
+    auto stmts = Parser::Parse(
+                     "SELECT big_tbl.v, small_tbl.w "
+                     "FROM big_tbl JOIN small_tbl ON big_tbl.id = small_tbl.id "
+                     "FOR UPDATE OF big_tbl FOR SHARE OF small_tbl")
+                     .value();
+    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), env.catalog.get());
+    auto phys =
+        Planner::CreatePhysicalPlan(*logical, env.catalog.get()).value();
+
+    ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
+    ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
+    auto* lr =
+        static_cast<const PhysicalLockRowsNode*>(phys->children[0].get());
+    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::HASH_JOIN);
+    const auto* join = lr->children[0].get();
+    ASSERT_EQ(join->children[0]->kind, PhysicalPlanKind::SEQ_SCAN);
+    ASSERT_EQ(join->children[1]->kind, PhysicalPlanKind::SEQ_SCAN);
+    const auto* left_scan =
+        static_cast<const PhysicalSeqScanNode*>(join->children[0].get());
+    const auto* right_scan =
+        static_cast<const PhysicalSeqScanNode*>(join->children[1].get());
+    EXPECT_EQ(left_scan->table->table_name, "small_tbl");
+    EXPECT_EQ(right_scan->table->table_name, "big_tbl");
+    EXPECT_EQ(left_scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(right_scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));
+
+    ASSERT_EQ(lr->targets.size(), 2u);
+    EXPECT_EQ(lr->targets[0].table->table_name, "big_tbl");
+    EXPECT_EQ(lr->targets[0].pk_col_positions, (std::vector<uint32_t>{2}));
+    EXPECT_EQ(lr->targets[1].table->table_name, "small_tbl");
+    EXPECT_EQ(lr->targets[1].pk_col_positions, (std::vector<uint32_t>{0}));
+  }
+}

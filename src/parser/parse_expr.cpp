@@ -1050,7 +1050,8 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
     return Unsupported("non-SELECT subquery expression");
   }
 
-  auto inner_sel = ParseSelectStmtNode(*sublink.subselect->select_stmt);
+  auto inner_sel = ParseSelectStmtNode(*sublink.subselect->select_stmt,
+                                       /*allow_locking_clause=*/false);
   if (!inner_sel.ok()) return inner_sel.status();
 
   return std::make_unique<ast::SubqueryExpr>(
@@ -1406,6 +1407,7 @@ std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
   }
   copy->limit = st.limit ? CloneExpr(*st.limit) : nullptr;
   copy->offset = st.offset ? CloneExpr(*st.offset) : nullptr;
+  copy->locking_clauses = st.locking_clauses;
   return copy;
 }
 

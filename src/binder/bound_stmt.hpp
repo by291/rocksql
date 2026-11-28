@@ -19,6 +19,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "parser/ast.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -227,6 +228,16 @@ struct BoundOrderByItem {
   bool nulls_first = false;
 };
 
+// Resolved base-table target for `SELECT ... FOR UPDATE / FOR SHARE`.
+// `col_offset` records the base table's starting column slot inside the
+// `BoundSelect::from_ref` row schema.
+struct BoundRowLockTarget {
+  std::shared_ptr<const TableCatalogEntry> table;
+  uint32_t col_offset = 0;
+  RowLockMode mode = RowLockMode::EXCLUSIVE;
+  LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+};
+
 // Bound `SELECT [DISTINCT] target_list [FROM from_ref] [WHERE ...]
 //              [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
 //
@@ -254,6 +265,7 @@ struct BoundSelect : BoundStatement {
   std::vector<BoundOrderByItem> order_by;
   std::optional<int64_t> limit;
   std::optional<int64_t> offset;
+  std::vector<BoundRowLockTarget> row_locks;
 
   BoundSelect() noexcept;
   ~BoundSelect() override;

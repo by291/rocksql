@@ -773,6 +773,30 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
       return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
     }
 
+    case LogicalPlanKind::LOCK_ROWS: {
+      auto& lr = static_cast<LogicalLockRows&>(*node);
+      if (lr.children.empty() || lr.children[0] == nullptr) {
+        const size_t w = lr.schema.size();
+        return ReorderResult{std::move(node), IdentityPerm(w)};
+      }
+      auto c_res = OptimizeNodeWithRemap(std::move(lr.children[0]), catalog);
+      lr.children[0] = std::move(c_res.node);
+      lr.schema = lr.children[0]->schema;
+      for (RowLockPlanTarget& target : lr.targets) {
+        for (uint32_t& pos : target.pk_col_positions) {
+          if (pos < c_res.old_to_new.size()) {
+            pos = c_res.old_to_new[pos];
+          }
+        }
+      }
+      for (auto& [child_pos, table_col_idx] : lr.epq_base_col_map) {
+        if (child_pos < c_res.old_to_new.size()) {
+          child_pos = c_res.old_to_new[child_pos];
+        }
+      }
+      return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
+    }
+
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::DELETE: {
       if (!node->children.empty() && node->children[0] != nullptr) {

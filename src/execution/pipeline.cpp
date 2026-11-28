@@ -590,6 +590,11 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::LOCK_ROWS:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "feature not supported: PhysicalLockRows execution pending Task 4");
+
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
     case PhysicalPlanKind::DELETE:
@@ -701,6 +706,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(
