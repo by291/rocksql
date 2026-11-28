@@ -33,6 +33,8 @@
 
 namespace rocksql {
 
+struct GcState;
+
 // Owns the RocksDB instance and its `default`, `cf_meta`, and `cf_data` handles.
 // Non-copyable and non-movable so callers manage ownership via `unique_ptr`.
 class RocksEngine {
@@ -62,6 +64,27 @@ class RocksEngine {
     return cf_data_;
   }
 
+  // Returns the lock-free MVCC GC watermark and compaction metrics state
+  // shared with `MvccCompactionFilterFactory` and `TxnManager`.
+  [[nodiscard]] std::shared_ptr<GcState> gc_state() const noexcept {
+    return gc_state_;
+  }
+
+  // Signals that a DDL operation wrote `DeleteRange` tombstones directly into
+  // `cf_data` (without advancing `TxnManager::global_ts_`) so background GC
+  // wakes on its next tick and compacts away the dropped key ranges.
+  void NotifyDataRangeDeleted() noexcept;
+
+  // Runs an exclusive full-range manual compaction over `cf_data`.
+  //
+  // Configures `exclusive_manual_compaction = true` (draining background
+  // compactions and flushing memtables internally under the exclusive gate so
+  // no auto-compaction can race between flush and compact),
+  // `bottommost_level_compaction = kForceOptimized` (re-filtering existing
+  // bottommost SSTs without double-compacting newly created files), and
+  // `max_subcompactions = 1` (preserving per-logical-key version ordering).
+  [[nodiscard]] Status CompactData();
+
   // Point-reads a metadata entry from `cf_meta`.
   // Returns `std::nullopt` when the key does not exist (NotFound is not an error).
   [[nodiscard]] Result<std::optional<std::string>> GetMeta(
@@ -76,10 +99,16 @@ class RocksEngine {
       const rocksdb::ReadOptions& opts = {}) const;
 
  private:
-  RocksEngine(std::unique_ptr<rocksdb::DB> db,
+  RocksEngine(std::shared_ptr<GcState> gc_state,
+              std::unique_ptr<rocksdb::DB> db,
               rocksdb::ColumnFamilyHandle* cf_default,
               rocksdb::ColumnFamilyHandle* cf_meta,
               rocksdb::ColumnFamilyHandle* cf_data) noexcept;
+
+  // Declared BEFORE `db_` so C++ reverse member destruction destroys `db_`
+  // before `gc_state_` as an extra lifetime safety net alongside the filter
+  // factory's own shared ownership.
+  std::shared_ptr<GcState> gc_state_;
 
   // Declaration order is deliberate as an extra safety net, while ~RocksEngine
   // explicitly destroys all CF handles before resetting `db_`.

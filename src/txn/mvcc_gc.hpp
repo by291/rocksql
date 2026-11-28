@@ -125,17 +125,23 @@ struct GcStats {
 [[nodiscard]] std::shared_ptr<rocksdb::CompactionFilterFactory>
 CreateMvccCompactionFilterFactory(std::shared_ptr<GcState> state);
 
-// Stateless MVCC garbage collector scanning `cf_data` and reclaiming dead
-// versions in bounded RocksDB WriteBatches.
+// LSM-native MVCC garbage collector backed by `MvccCompactionFilterFactory`
+// on `cf_data` and exclusive manual compaction (`RocksEngine::CompactData()`).
 class MvccGc {
  public:
-  // Scans `cf_data` grouped by logical key and reclaims all MVCC versions
-  // provably invisible to any active or future snapshot (`>= safe_gc_ts`):
+  // Triggers an exclusive manual compaction over `cf_data` while installing a
+  // scoped manual-only watermark override (`safe_gc_ts`) under
+  // `GcState::compact_mu`, reclaiming MVCC versions and safe tombstones that
+  // are provably invisible to any active or future snapshot (`>= safe_gc_ts`):
   //   - Retains all versions with `commit_ts > safe_gc_ts`.
-  //   - Among versions with `commit_ts <= safe_gc_ts`, retains only the single
-  //     newest version if it is live, or deletes it too if it is a tombstone.
-  //   - Deletes all strictly older versions (counting any older tombstones in
-  //     `tombstones_deleted`).
+  //   - Among versions with `commit_ts <= safe_gc_ts`, retains the single
+  //     newest live baseline; drops the top tombstone when RocksDB runs a
+  //     full compaction (`is_full_compaction == true`) or preserves it in
+  //     partial compactions to prevent zombie resurrection from lower SSTs.
+  //   - Drops all strictly older shadowed versions at any compaction level.
+  //
+  // `sync_wal` is retained for API compatibility; compaction writes immutable
+  // SSTs and updates MANIFEST atomically without generating WAL records.
   [[nodiscard]] static Result<GcStats> RunOnce(RocksEngine* engine,
                                                uint64_t safe_gc_ts,
                                                bool sync_wal = false);

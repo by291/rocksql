@@ -9,13 +9,17 @@
 #include <utility>
 #include <vector>
 
+#include "txn/mvcc_gc.hpp"
+
 namespace rocksql {
 
-RocksEngine::RocksEngine(std::unique_ptr<rocksdb::DB> db,
+RocksEngine::RocksEngine(std::shared_ptr<GcState> gc_state,
+                         std::unique_ptr<rocksdb::DB> db,
                          rocksdb::ColumnFamilyHandle* cf_default,
                          rocksdb::ColumnFamilyHandle* cf_meta,
                          rocksdb::ColumnFamilyHandle* cf_data) noexcept
-    : db_(std::move(db)),
+    : gc_state_(std::move(gc_state)),
+      db_(std::move(db)),
       cf_default_(cf_default),
       cf_meta_(cf_meta),
       cf_data_(cf_data) {}
@@ -57,15 +61,31 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
             "': " + ec.message());
   }
 
+  auto gc_state = std::make_shared<GcState>();
+
   rocksdb::DBOptions db_options;
   db_options.create_if_missing = true;
   db_options.create_missing_column_families = true;
 
-  const rocksdb::ColumnFamilyOptions cf_options;
+  // Invariant: Keep `max_subcompactions = 1` across the entire DB so RocksDB
+  // never splits a compaction key range across parallel threads. Parallel
+  // subcompactions could slice one `[logical_key][~commit_ts BE]` version run
+  // across separate `MvccCompactionFilter` instances, preventing the lower
+  // slice from observing the newest live/tombstone baseline above it.
+  db_options.max_subcompactions = 1;
+
+  // Only `cf_data` carries MVCC-encoded keys (`[logical_key][~commit_ts BE]`)
+  // and receives `MvccCompactionFilterFactory`. Keep `default` and `cf_meta`
+  // unfiltered so non-MVCC metadata keys are never inspected by MVCC GC.
+  const rocksdb::ColumnFamilyOptions cf_default_options;
+  rocksdb::ColumnFamilyOptions cf_data_options;
+  cf_data_options.compaction_filter_factory =
+      CreateMvccCompactionFilterFactory(gc_state);
+
   const std::vector<rocksdb::ColumnFamilyDescriptor> descriptors = {
-      {rocksdb::kDefaultColumnFamilyName, cf_options},
-      {kCfMetaName, cf_options},
-      {kCfDataName, cf_options},
+      {rocksdb::kDefaultColumnFamilyName, cf_default_options},
+      {kCfMetaName, cf_default_options},
+      {kCfDataName, cf_data_options},
   };
 
   std::vector<rocksdb::ColumnFamilyHandle*> handles;
@@ -88,7 +108,41 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   }
 
   return std::unique_ptr<RocksEngine>(
-      new RocksEngine(std::move(db), handles[0], handles[1], handles[2]));
+      new RocksEngine(std::move(gc_state), std::move(db), handles[0],
+                      handles[1], handles[2]));
+}
+
+void RocksEngine::NotifyDataRangeDeleted() noexcept {
+  if (gc_state_) {
+    // Release store pairs with `acquire` loads in `Database::RunVacuumInternal`
+    // so background GC wakes cleanly after DDL `DeleteRange` commits.
+    gc_state_->ddl_delete_gen.fetch_add(1, std::memory_order_release);
+  }
+}
+
+Status RocksEngine::CompactData() {
+  rocksdb::CompactRangeOptions compact_opts;
+  // Serialize against background compactions and flush active memtables
+  // inside RocksDB's exclusive manual-compaction gate so no background
+  // compaction can race between an external `Flush()` and `CompactRange()`.
+  compact_opts.exclusive_manual_compaction = true;
+  // Re-run existing bottommost SSTs through `MvccCompactionFilter` whenever
+  // snapshots close, while avoiding double-compacting SSTs created in this
+  // same `CompactRange()` pass.
+  compact_opts.bottommost_level_compaction =
+      rocksdb::BottommostLevelCompaction::kForceOptimized;
+  // Enforce single-threaded contiguous key scanning per compaction job.
+  compact_opts.max_subcompactions = 1;
+
+  const rocksdb::Status status =
+      db_->CompactRange(compact_opts, cf_data_, nullptr, nullptr);
+  if (!status.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksDB CompactData failed: " + status.ToString());
+  }
+
+  return Status::Ok();
 }
 
 Result<std::optional<std::string>> RocksEngine::GetMeta(
