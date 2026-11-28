@@ -1,56 +1,87 @@
 #pragma once
 
 // =============================================================================
-// txn/txn_manager.hpp — MVCC Timestamp Oracle, Snapshot Manager & Atomic Commit
+// txn/txn_manager.hpp — MVCC Timestamp Oracle, Watermark & Group Commit Manager
 // =============================================================================
 //
 // Coordinates transaction lifecycle (`Begin`, `Commit`, `Abort`), persistent
 // monotonic timestamp allocation, optimistic First-Committer-Wins / INSERT
-// uniqueness conflict checking, and atomic RocksDB durability.
+// uniqueness conflict checking, SSI dangerous-structure validation, and
+// Leader-Follower coalesced-WAL atomic durability.
 //
-// Timestamp & Crash Recovery Model:
-//   - `global_ts_` holds the latest committed MVCC timestamp (`0` on a brand
-//     new database before any read-write transaction has committed).
-//   - Every read-write `Commit()` acquires `commit_mutex_`, allocates
-//     `commit_ts = global_ts_ + 1`, and writes all `cf_data` row/tombstone
-//     versions together with `cf_meta["meta:last_commit_ts"]` (8-byte big-endian)
-//     in a SINGLE atomic WAL-enabled `rocksdb::WriteBatch`.
-//   - `global_ts_` is published ONLY after `WriteBatch` succeeds, guaranteeing
-//     that any concurrent `Begin()` reading `read_ts = CurrentTimestamp()`
-//     immediately observes all writes committed at `commit_ts <= read_ts`.
-//   - Because uncommitted mutations live solely in memory inside
-//     `TxnWriteBuffer` and committed mutations + `meta:last_commit_ts` land in
-//     one atomic WAL batch, crash recovery simply replays RocksDB's WAL and
-//     restores `global_ts_` from `cf_meta["meta:last_commit_ts"]`.
+// Timestamp, Watermark & Group Commit Model:
+//   - `CommitWatermarkTracker` decouples monotonic timestamp allocation
+//     (`alloc_ts_`) from contiguous published reader visibility (`visible_ts_`).
+//     Readers (`CurrentTimestamp()`, `Begin()`, `GetLatestCommittedRow()`)
+//     observe `watermark_->VisibleTs()` lock-free with `acquire` semantics.
+//   - Concurrent batchable DML commits (`!has_overlay && !write_buffer_.Empty()`)
+//     enqueue stack-allocated `CommitRequest` entries onto `commit_queue_`.
+//     If no Leader is active, the caller immediately assumes the Leader role
+//     with zero thread hops; otherwise it waits as a Follower on its per-request
+//     condition variable.
+//   - The Leader drains waiting non-barrier DML requests up to
+//     `max_batch_size` / `max_batch_bytes` (after an optional `delay_us` window),
+//     validates MVCC + same-batch SSI conflicts sequentially using an in-batch
+//     key overlay, merges all accepted writes together with ONE monotonic
+//     `cf_meta["meta:last_commit_ts"]` into ONE atomic `rocksdb::WriteBatch`,
+//     executes `RocksEngine::WriteBatch` (paying one WAL `fsync`), publishes
+//     `watermark_->Complete()` and `SsiManager::FinalizeCommitBatch()`, hands
+//     off leadership, and wakes Followers for parallel post-commit cleanup.
+//   - Transactional DDL (`has_overlay`) and `CommitExternalBatch` run as solo
+//     barriers on their own calling threads without coalescing with DML batches.
+//   - Crash recovery simply replays RocksDB's WAL and restores `watermark_`
+//     from `cf_meta["meta:last_commit_ts"]`.
 // =============================================================================
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 
+#include "common/config.hpp"
 #include "common/status.hpp"
+#include "txn/commit_watermark_tracker.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksdb {
+class Iterator;
 class WriteBatch;
 }  // namespace rocksdb
 
 namespace rocksql {
 
 class Catalog;
+struct CatalogCommitPlan;
 class RocksEngine;
+
+// Lightweight atomic pipeline counters summarizing Group Commit batching
+// efficiency and error counts.
+struct CommitPipelineStats {
+  uint64_t total_batches = 0;       // Total durable WriteBatches submitted (DML + barrier)
+  uint64_t coalesced_batches = 0;   // Batches containing >= 2 committed transactions
+  uint64_t committed_txns = 0;      // Total durable transactions committed via pipeline
+  uint64_t barrier_batches = 0;     // Solo barrier commits (DDL overlay + CommitExternalBatch)
+  uint64_t max_batch_size = 0;      // High-water mark of committed txns in a single batch
+  uint64_t failed_batches = 0;      // WriteBatch I/O failures
+};
 
 class TxnManager {
  public:
+  using CommitPipelineStats = rocksql::CommitPipelineStats;
+
   static constexpr const char* kLastCommitTsMetaKey = "meta:last_commit_ts";
 
-  // Initializes the manager against `engine`, recovering `global_ts_` from
-  // `cf_meta["meta:last_commit_ts"]` (or 0 if absent).
-  explicit TxnManager(RocksEngine* engine, bool sync_wal = true);
+  // Initializes the manager against `engine`, recovering the monotonic commit
+  // watermark from `cf_meta["meta:last_commit_ts"]` (or 0 if absent).
+  explicit TxnManager(RocksEngine* engine, bool sync_wal = true,
+                      GroupCommitConfig group_commit_config = {});
 
   ~TxnManager() = default;
 
@@ -99,28 +130,33 @@ class TxnManager {
   //   - Rejects writes or DDL overlays in a `READ_ONLY` transaction with
   //     SQLSTATE 25006 (`READ_ONLY_SQL_TRANSACTION`) as defense-in-depth.
   //   - Read-only / net-empty commits (no surviving `cf_data` writes and no
-  //     durable DDL changes) fast-path without acquiring `commit_mutex_`,
-  //     advancing `global_ts_`, or writing WAL, while still running SSI
+  //     durable DDL changes) fast-path without entering the commit pipeline,
+  //     advancing `watermark_`, or writing WAL, while still running SSI
   //     `OnReadOnlyCommit` before clearing any no-op overlay.
-  //   - Read-write / DDL commits extract `CatalogCommitPlan` BEFORE acquiring
-  //     `commit_mutex_` (preserving `schema_lock_ -> cache_mu_ ->
-  //     commit_mutex_`), skip buffered writes for tables/indexes dropped in the
-  //     same transaction, validate MVCC conflicts (`23505` / `40001`) and SSI
-  //     dangerous structures (`40001`, including pure-metadata DDL) strictly
-  //     BEFORE writing RocksDB, flush `DeleteRange` + surviving `cf_data` puts +
-  //     `cf_meta` puts/deletes + `meta:last_commit_ts` in ONE single atomic WAL
-  //     `WriteBatch`, publish `global_ts_` & `FinalizeCommit`, UNLOCK
-  //     `commit_mutex_`, and finally call `ApplyTxnOverlayCommit`.
+  //   - Batchable DML commits (`!has_overlay && !write_buffer_.Empty()`) enter
+  //     the Leader-Follower Group Commit pipeline, coalescing concurrent
+  //     writers into one atomic WAL `WriteBatch` while isolating per-txn
+  //     `23505` / `40001` conflicts and executing post-commit lock release /
+  //     registry cleanup in parallel after `watermark_->Complete()` and
+  //     `SsiManager::FinalizeCommitBatch()`.
+  //   - Transactional DDL commits (`has_overlay`) extract `CatalogCommitPlan`
+  //     BEFORE entering the commit pipeline (preserving `schema_lock_ ->
+  //     cache_mu_ -> [Active Leader Role]`), execute as a solo barrier on the
+  //     calling thread, release leadership BEFORE calling
+  //     `ApplyTxnOverlayCommit`, and release row locks strictly last.
   [[nodiscard]] Status Commit(Transaction* txn, Catalog* catalog = nullptr);
 
   // Atomically commits an externally constructed RocksDB batch (such as DDL
-  // index backfill + catalog metadata updates) under `commit_mutex_`:
-  //   1. Allocates candidate `commit_ts = global_ts_ + 1`.
-  //   2. Invokes `populate(commit_ts, &batch)`; if it returns an error, aborts
-  //      immediately without writing to RocksDB or advancing `global_ts_`.
-  //   3. Appends `cf_meta["meta:last_commit_ts"]` and commits the combined
-  //      `WriteBatch`.
-  //   4. Advances `global_ts_` ONLY after `WriteBatch` succeeds.
+  // index backfill + catalog metadata updates) as a solo barrier on the calling
+  // thread:
+  //   1. Acquires active leadership as a solo barrier (`is_barrier = true`).
+  //   2. Invokes `populate(commit_ts, &batch)` on the caller's thread; if it
+  //      returns an error, releases leadership cleanly without touching
+  //      RocksDB or advancing `watermark_`.
+  //   3. Allocates `commit_ts` from `watermark_`, appends
+  //      `cf_meta["meta:last_commit_ts"]`, and executes `WriteBatch`.
+  //   4. Calls `watermark_->Complete()` (or `RollbackOrSettle()` on failure),
+  //      releases/hands off leadership, and calls `registry_->OnExternalCommit`.
   [[nodiscard]] Status CommitExternalBatch(
       const std::function<Status(uint64_t commit_ts,
                                  rocksdb::WriteBatch* batch)>& populate);
@@ -128,9 +164,10 @@ class TxnManager {
   // Discards buffered writes and unregisters `txn` as aborted.
   void Abort(Transaction* txn);
 
-  // Returns the latest committed MVCC timestamp (0 before the first commit).
+  // Returns the latest durably published MVCC timestamp (0 before the first
+  // commit). Lock-free `acquire` load via `CommitWatermarkTracker::VisibleTs()`.
   [[nodiscard]] uint64_t CurrentTimestamp() const noexcept {
-    return global_ts_.load(std::memory_order_acquire);
+    return watermark_->VisibleTs();
   }
 
   // Returns any error encountered while recovering `meta:last_commit_ts`.
@@ -139,9 +176,17 @@ class TxnManager {
   }
 
   // Active transaction observability helpers (also used to compute GC safe
-  // watermarks: `min(active read_ts, global_ts_)`).
+  // watermarks: `min(active read_ts, CurrentTimestamp())`).
   [[nodiscard]] size_t ActiveTxnCount() const;
   [[nodiscard]] uint64_t OldestActiveReadTs() const;
+
+  // Returns a point-in-time snapshot of Group Commit pipeline counters.
+  [[nodiscard]] CommitPipelineStats GetCommitPipelineStats() const noexcept;
+
+  // Deterministic test hooks (no-ops unless installed by unit tests).
+  void SetBeforeWriteBatchHookForTest(
+      std::function<Status(size_t batch_txn_count)> hook);
+  [[nodiscard]] size_t PendingCommitQueueSizeForTest() const;
 
   // Exposes the shared row-level `LockManager` (e.g. for `Catalog` and live
   // `pg_catalog.pg_locks` snapshots).
@@ -156,16 +201,64 @@ class TxnManager {
   }
 
  private:
+  struct CommitRequest;
+  struct InBatchKeyState;
+
+  [[nodiscard]] bool AcquireLeadershipOrWait(CommitRequest* req);
+  void ReleaseOrHandoffLeader();
+  void NotifyFollowerLocked(CommitRequest* req, Status status,
+                            uint64_t commit_ts, bool bumped_ts);
+  [[nodiscard]] Status InvokeBeforeWriteBatchHook(size_t batch_txn_count) const;
+  void UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept;
+  void CompleteCommittedTransaction(Transaction* txn, uint64_t commit_ts,
+                                    bool bumped_ts);
+  [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(Transaction* txn,
+                                                     Catalog* catalog,
+                                                     bool has_overlay);
+
+  [[nodiscard]] static Status ValidateTxnMvccWrites(
+      const Transaction& txn, rocksdb::Iterator* iter,
+      const std::unordered_map<std::string_view, InBatchKeyState>*
+          in_batch_writes,
+      const std::function<bool(std::string_view)>& skip_key_fn,
+      bool* has_surviving_data_writes);
+
+  [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);
+  [[nodiscard]] Status ExecuteBarrierDdlCommit(
+      Transaction* txn, Catalog* catalog, bool has_overlay,
+      const CatalogCommitPlan& plan);
+
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
+  GroupCommitConfig group_commit_config_{};
   Status init_status_ = Status::Ok();
 
-  std::atomic<uint64_t> global_ts_{0};
+  std::shared_ptr<CommitWatermarkTracker> watermark_;
   std::atomic<uint64_t> next_txn_id_{1};
 
-  // Serializes read-write commit validation, timestamp allocation, and
-  // atomic WriteBatch submission.
-  std::mutex commit_mutex_;
+  // Independent leaf mutex protecting `commit_queue_`, `active_leader_`,
+  // queue accounting, and `delay_us` leader wakeup. Never held across MVCC
+  // validation, SSI calls, watermark calls, `CommitRequest::mu`, or RocksDB I/O.
+  mutable std::mutex commit_queue_mu_;
+  std::condition_variable leader_wait_cv_;
+  std::deque<CommitRequest*> commit_queue_;
+  bool active_leader_ = false;
+  size_t queued_dml_count_ = 0;
+  uint64_t queued_dml_bytes_ = 0;
+  size_t queued_barrier_count_ = 0;
+  uint64_t leader_dml_bytes_ = 0;
+
+  std::atomic<uint64_t> stat_total_batches_{0};
+  std::atomic<uint64_t> stat_coalesced_batches_{0};
+  std::atomic<uint64_t> stat_committed_txns_{0};
+  std::atomic<uint64_t> stat_barrier_batches_{0};
+  std::atomic<uint64_t> stat_max_batch_size_{0};
+  std::atomic<uint64_t> stat_failed_batches_{0};
+
+  // Leaf mutex guarding test-hook installation/copy; never held while invoking
+  // the hook callback itself.
+  mutable std::mutex test_hook_mu_;
+  std::function<Status(size_t batch_txn_count)> before_write_batch_hook_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
   // unregisters forgotten transactions and releases row locks without dangling

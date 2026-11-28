@@ -9,15 +9,20 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <rocksdb/write_batch.h>
+
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/config.hpp"
 #include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -1262,6 +1267,938 @@ TEST(TxnM1Test, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
   EXPECT_TRUE(
       MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj).empty());
   EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+  std::filesystem::remove_all(tmp);
+}
+
+namespace {
+
+bool WaitUntilQueueSize(const TxnManager& mgr, size_t expected_size) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (mgr.PendingCommitQueueSizeForTest() >= expected_size) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(TxnM1Test, GroupCommitCoalescesConcurrentWritesDeterministically) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_coalesce_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/true);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool batch1_entered = false;
+  bool release_batch1 = false;
+  std::vector<size_t> hook_batch_sizes;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    hook_batch_sizes.push_back(batch_txn_count);
+    if (hook_batch_sizes.size() == 1) {
+      batch1_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_batch1; });
+    }
+    return Status::Ok();
+  });
+
+  auto t0 = mgr.Begin();
+  t0->BufferPut(MakeRowKey(1, 0), MakeRowValue(1000), WriteIntent::INSERT);
+  t0->CommitStatement();
+
+  std::vector<std::unique_ptr<Transaction>> followers;
+  for (int i = 1; i <= 4; ++i) {
+    auto t = mgr.Begin();
+    t->BufferPut(MakeRowKey(1, i), MakeRowValue(1000 + i), WriteIntent::INSERT);
+    t->CommitStatement();
+    followers.push_back(std::move(t));
+  }
+
+  Status st0 = Status::Error(SqlState::INTERNAL_ERROR, "not run");
+  std::thread th0([&]() { st0 = mgr.Commit(t0.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch1_entered; }));
+  }
+
+  std::vector<Status> follower_statuses(4, Status::Ok());
+  std::vector<std::thread> follower_threads;
+  for (int i = 0; i < 4; ++i) {
+    follower_threads.emplace_back([&, i]() {
+      follower_statuses[i] = mgr.Commit(followers[i].get());
+    });
+  }
+
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 4));
+  EXPECT_EQ(mgr.PendingCommitQueueSizeForTest(), 4u);
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_batch1 = true;
+  }
+  hook_cv.notify_all();
+
+  th0.join();
+  for (auto& th : follower_threads) {
+    th.join();
+  }
+
+  ASSERT_TRUE(st0.ok()) << st0.message();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(follower_statuses[i].ok()) << follower_statuses[i].message();
+  }
+
+  EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1, 4}));
+  const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+  EXPECT_GE(stats.coalesced_batches, 1u);
+  EXPECT_EQ(stats.max_batch_size, 4u);
+  EXPECT_EQ(stats.total_batches, 2u);
+  EXPECT_EQ(stats.committed_txns, 5u);
+  EXPECT_EQ(stats.failed_batches, 0u);
+  EXPECT_EQ(mgr.CurrentTimestamp(), 5u);
+
+  auto reader = mgr.Begin();
+  for (int i = 0; i <= 4; ++i) {
+    auto row = reader->Get(MakeRowKey(1, i));
+    ASSERT_TRUE(row.ok());
+    ASSERT_TRUE(row.value().has_value());
+    EXPECT_EQ(row.value().value(), MakeRowValue(1000 + i));
+  }
+  mgr.Abort(reader.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GroupCommitIsolatesSameBatchConflicts23505And40001) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_conflicts_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k_hold = MakeRowKey(1, 0);
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k4 = MakeRowKey(1, 4);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  std::vector<size_t> hook_batch_sizes;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    hook_batch_sizes.push_back(batch_txn_count);
+    if (hook_batch_sizes.size() == 1) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+    }
+    return Status::Ok();
+  });
+
+  auto t_hold = mgr.Begin();
+  t_hold->BufferPut(k_hold, MakeRowValue(0), WriteIntent::INSERT);
+  t_hold->CommitStatement();
+
+  // T1 inserts k1; T2 inserts duplicate k1 (23505); T3 updates k1 conflicting
+  // with T1 in the same batch (40001); T4 inserts disjoint k4.
+  auto t1 = mgr.Begin();
+  t1->BufferPut(k1, MakeRowValue(11), WriteIntent::INSERT);
+  t1->CommitStatement();
+
+  auto t2 = mgr.Begin();
+  t2->BufferPut(k1, MakeRowValue(22), WriteIntent::INSERT);
+  t2->CommitStatement();
+
+  auto t3 = mgr.Begin();
+  t3->BufferPut(k1, MakeRowValue(33), WriteIntent::UPDATE_OR_DELETE);
+  t3->CommitStatement();
+
+  auto t4 = mgr.Begin();
+  t4->BufferPut(k4, MakeRowValue(44), WriteIntent::INSERT);
+  t4->CommitStatement();
+
+  Status st_hold = Status::Ok();
+  std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return hold_entered; }));
+  }
+
+  Status st1 = Status::Ok();
+  Status st2 = Status::Ok();
+  Status st3 = Status::Ok();
+  Status st4 = Status::Ok();
+
+  std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+  std::thread th2([&]() { st2 = mgr.Commit(t2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+  std::thread th3([&]() { st3 = mgr.Commit(t3.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 3));
+  std::thread th4([&]() { st4 = mgr.Commit(t4.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 4));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_hold.join();
+  th1.join();
+  th2.join();
+  th3.join();
+  th4.join();
+
+  ASSERT_TRUE(st_hold.ok());
+  ASSERT_TRUE(st1.ok()) << st1.message();
+  EXPECT_EQ(st2.sql_state(), SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(st3.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_TRUE(st4.ok()) << st4.message();
+
+  mgr.Abort(t2.get());
+  mgr.Abort(t3.get());
+
+  EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1, 2}));
+  EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
+  const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+  EXPECT_EQ(stats.total_batches, 2u);
+  EXPECT_EQ(stats.coalesced_batches, 1u);
+  EXPECT_EQ(stats.committed_txns, 3u);
+
+  auto reader = mgr.Begin();
+  EXPECT_EQ(reader->Get(k_hold).value().value(), MakeRowValue(0));
+  EXPECT_EQ(reader->Get(k1).value().value(), MakeRowValue(11));
+  EXPECT_EQ(reader->Get(k4).value().value(), MakeRowValue(44));
+  mgr.Abort(reader.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GroupCommitSameBatchDeleteThenInsertSucceeds) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_del_ins_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k_hold = MakeRowKey(1, 99);
+
+  {
+    auto setup = mgr.Begin();
+    setup->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT);
+    setup->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(setup.get()).ok());
+  }
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  std::vector<size_t> hook_batch_sizes;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    hook_batch_sizes.push_back(batch_txn_count);
+    if (hook_batch_sizes.size() == 1) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+    }
+    return Status::Ok();
+  });
+
+  auto t_hold = mgr.Begin();
+  t_hold->BufferPut(k_hold, MakeRowValue(999), WriteIntent::INSERT);
+  t_hold->CommitStatement();
+
+  auto t1 = mgr.Begin();
+  t1->BufferDelete(k1);
+  t1->CommitStatement();
+
+  auto t2 = mgr.Begin();
+  t2->BufferPut(k1, MakeRowValue(200), WriteIntent::INSERT);
+  t2->CommitStatement();
+
+  Status st_hold = Status::Ok();
+  std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return hold_entered; }));
+  }
+
+  Status st1 = Status::Ok();
+  Status st2 = Status::Ok();
+  std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+  std::thread th2([&]() { st2 = mgr.Commit(t2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_hold.join();
+  th1.join();
+  th2.join();
+
+  ASSERT_TRUE(st_hold.ok());
+  ASSERT_TRUE(st1.ok()) << st1.message();
+  ASSERT_TRUE(st2.ok()) << st2.message();
+  EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1, 2}));
+  EXPECT_EQ(mgr.CurrentTimestamp(), 4u);
+
+  auto reader = mgr.Begin();
+  EXPECT_EQ(reader->Get(k1).value().value(), MakeRowValue(200));
+  auto latest = reader->GetLatestCommittedRow(k1).value();
+  EXPECT_TRUE(latest.exists);
+  EXPECT_FALSE(latest.is_tombstone);
+  EXPECT_EQ(latest.commit_ts, 4u);
+  EXPECT_EQ(latest.value, MakeRowValue(200));
+  mgr.Abort(reader.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GroupCommitAllRejectedBatchSkipsWriteBatchAndHandsOffLeader) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_all_rejected_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  std::vector<size_t> hook_batch_sizes;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    hook_batch_sizes.push_back(batch_txn_count);
+    if (hook_batch_sizes.size() == 1) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+    }
+    return Status::Ok();
+  });
+
+  // Prepare T1 (INSERT k1) and T2 (UPDATE k1) before setup commits k1, then
+  // hold setup in Batch 1 so T1 & T2 coalesce into Batch 2 and both fail.
+  auto setup = mgr.Begin();
+  setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
+  setup->CommitStatement();
+
+  auto t1 = mgr.Begin();
+  t1->BufferPut(k1, MakeRowValue(20), WriteIntent::INSERT);
+  t1->CommitStatement();
+
+  auto t2 = mgr.Begin();
+  t2->BufferPut(k1, MakeRowValue(30), WriteIntent::UPDATE_OR_DELETE);
+  t2->CommitStatement();
+
+  Status st_setup = Status::Ok();
+  std::thread th_setup([&]() { st_setup = mgr.Commit(setup.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return hold_entered; }));
+  }
+
+  Status st1 = Status::Ok();
+  Status st2 = Status::Ok();
+  std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+  std::thread th2([&]() { st2 = mgr.Commit(t2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_setup.join();
+  th1.join();
+  th2.join();
+
+  ASSERT_TRUE(st_setup.ok());
+  EXPECT_EQ(st1.sql_state(), SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(t1.get());
+  mgr.Abort(t2.get());
+
+  // Rejected batch must NOT invoke WriteBatch hook or advance CurrentTimestamp.
+  EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1}));
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+  EXPECT_EQ(mgr.GetCommitPipelineStats().total_batches, 1u);
+
+  // Leadership was cleanly released/handed off so a subsequent commit succeeds.
+  auto t3 = mgr.Begin();
+  t3->BufferPut(k2, MakeRowValue(40), WriteIntent::INSERT);
+  t3->CommitStatement();
+  ASSERT_TRUE(mgr.Commit(t3.get()).ok());
+  EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1, 1}));
+  EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_wb_fail_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k_seed = MakeRowKey(1, 1);
+  const std::string k_hold = MakeRowKey(1, 2);
+  const std::string k_s1 = MakeRowKey(1, 3);
+  const std::string k_s2 = MakeRowKey(1, 4);
+  const std::string k_next = MakeRowKey(1, 5);
+
+  {
+    auto seed = mgr.Begin();
+    seed->BufferPut(k_seed, MakeRowValue(10), WriteIntent::INSERT);
+    seed->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  int hook_calls = 0;
+  size_t failed_batch_txn_count = 0;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ++hook_calls;
+    if (hook_calls == 1) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+      return Status::Ok();
+    }
+    if (hook_calls == 2) {
+      failed_batch_txn_count = batch_txn_count;
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "injected write_batch failure");
+    }
+    return Status::Ok();
+  });
+
+  auto t_hold = mgr.Begin();
+  t_hold->BufferPut(k_hold, MakeRowValue(20), WriteIntent::INSERT);
+  t_hold->CommitStatement();
+
+  auto s1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  EXPECT_EQ(s1->Get(k_seed).value().value(), MakeRowValue(10));
+  s1->BufferPut(k_s1, MakeRowValue(30), WriteIntent::INSERT);
+  s1->CommitStatement();
+
+  auto s_rej = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  s_rej->BufferPut(k_seed, MakeRowValue(99), WriteIntent::INSERT);
+  s_rej->CommitStatement();
+
+  auto s2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  EXPECT_FALSE(s2->Get(k_s2).value().has_value());
+  s2->BufferPut(k_s2, MakeRowValue(40), WriteIntent::INSERT);
+  s2->CommitStatement();
+
+  Status st_hold = Status::Ok();
+  std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return hold_entered; }));
+  }
+
+  Status st_s1 = Status::Ok();
+  Status st_rej = Status::Ok();
+  Status st_s2 = Status::Ok();
+
+  std::thread th1([&]() { st_s1 = mgr.Commit(s1.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+  std::thread th_rej([&]() { st_rej = mgr.Commit(s_rej.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+  std::thread th2([&]() { st_s2 = mgr.Commit(s2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 3));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_hold.join();
+  th1.join();
+  th_rej.join();
+  th2.join();
+
+  ASSERT_TRUE(st_hold.ok());
+  EXPECT_EQ(failed_batch_txn_count, 2u);
+  EXPECT_EQ(st_rej.sql_state(), SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(st_s1.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_EQ(st_s2.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+  EXPECT_EQ(mgr.GetCommitPipelineStats().failed_batches, 1u);
+
+  mgr.Abort(s1.get());
+  mgr.Abort(s_rej.get());
+  mgr.Abort(s2.get());
+  EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+  // Reclaimed timestamp (3) is assigned to the next successful commit.
+  auto t_next = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  t_next->BufferPut(k_next, MakeRowValue(50), WriteIntent::INSERT);
+  t_next->CommitStatement();
+  ASSERT_TRUE(mgr.Commit(t_next.get()).ok());
+  EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
+  EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+  auto reader = mgr.Begin();
+  EXPECT_FALSE(reader->Get(k_s1).value().has_value());
+  EXPECT_FALSE(reader->Get(k_s2).value().has_value());
+  EXPECT_EQ(reader->Get(k_next).value().value(), MakeRowValue(50));
+  mgr.Abort(reader.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn) {
+  // 1. max_batch_size = 2 splits 5 queued transactions into batches of 2, 2, 1.
+  {
+    auto tmp = std::filesystem::temp_directory_path() /
+               "rocksql_txn_gc_max_size_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    GroupCommitConfig cfg;
+    cfg.delay_us = 0;
+    cfg.max_batch_size = 2;
+    cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+    TxnManager mgr(eng.get(), /*sync_wal=*/false, cfg);
+
+    std::mutex hook_mu;
+    std::condition_variable hook_cv;
+    bool hold_entered = false;
+    bool release_hold = false;
+    std::vector<size_t> batch_sizes;
+
+    mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+      std::unique_lock<std::mutex> lock(hook_mu);
+      batch_sizes.push_back(batch_txn_count);
+      if (batch_sizes.size() == 1) {
+        hold_entered = true;
+        hook_cv.notify_all();
+        hook_cv.wait(lock, [&]() { return release_hold; });
+      }
+      return Status::Ok();
+    });
+
+    auto t_hold = mgr.Begin();
+    t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT);
+    t_hold->CommitStatement();
+
+    std::vector<std::unique_ptr<Transaction>> txns;
+    for (int i = 1; i <= 5; ++i) {
+      auto t = mgr.Begin();
+      t->BufferPut(MakeRowKey(1, i), MakeRowValue(i), WriteIntent::INSERT);
+      t->CommitStatement();
+      txns.push_back(std::move(t));
+    }
+
+    Status st_hold = Status::Ok();
+    std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+    {
+      std::unique_lock<std::mutex> lock(hook_mu);
+      ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&]() { return hold_entered; }));
+    }
+
+    std::vector<Status> statuses(5, Status::Ok());
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 5; ++i) {
+      threads.emplace_back(
+          [&, i]() { statuses[i] = mgr.Commit(txns[i].get()); });
+      ASSERT_TRUE(WaitUntilQueueSize(mgr, static_cast<size_t>(i + 1)));
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(hook_mu);
+      release_hold = true;
+    }
+    hook_cv.notify_all();
+
+    th_hold.join();
+    for (auto& th : threads) {
+      th.join();
+    }
+
+    ASSERT_TRUE(st_hold.ok());
+    for (const Status& st : statuses) {
+      ASSERT_TRUE(st.ok()) << st.message();
+    }
+    EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 2, 2, 1}));
+    EXPECT_EQ(mgr.CurrentTimestamp(), 6u);
+    EXPECT_EQ(mgr.GetCommitPipelineStats().max_batch_size, 2u);
+    std::filesystem::remove_all(tmp);
+  }
+
+  // 2. max_batch_bytes splits batches cleanly AND oversized single txn commits
+  // solo without stalling subsequent transactions.
+  {
+    auto tmp = std::filesystem::temp_directory_path() /
+               "rocksql_txn_gc_max_bytes_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+
+    // Measure exact EstimatedWriteBytes() of a standard single-row transaction.
+    size_t normal_bytes = 0;
+    {
+      TxnWriteBuffer probe_buf;
+      probe_buf.BufferPut(MakeRowKey(1, 1), MakeRowValue(1),
+                          WriteIntent::INSERT);
+      probe_buf.CommitStatement(0, IsolationLevel::REPEATABLE_READ);
+      normal_bytes = probe_buf.EstimatedWriteBytes();
+    }
+    ASSERT_GT(normal_bytes, 0u);
+
+    GroupCommitConfig cfg;
+    cfg.delay_us = 0;
+    cfg.max_batch_size = 64;
+    cfg.max_batch_bytes = normal_bytes * 2 + 1;  // Fits 2 normal txns, not 3.
+    TxnManager mgr(eng.get(), /*sync_wal=*/false, cfg);
+
+    std::mutex hook_mu;
+    std::condition_variable hook_cv;
+    bool hold_entered = false;
+    bool release_hold = false;
+    std::vector<size_t> batch_sizes;
+
+    mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+      std::unique_lock<std::mutex> lock(hook_mu);
+      batch_sizes.push_back(batch_txn_count);
+      if (batch_sizes.size() == 1) {
+        hold_entered = true;
+        hook_cv.notify_all();
+        hook_cv.wait(lock, [&]() { return release_hold; });
+      }
+      return Status::Ok();
+    });
+
+    auto t_hold = mgr.Begin();
+    t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT);
+    t_hold->CommitStatement();
+
+    // Queue [N1, N2, N3, Oversized, N4, N5]:
+    //   - N1 + N2 fit within 2*normal_bytes + 1 (batch of 2).
+    //   - N3 cannot coalesce with Oversized (batch of 1).
+    //   - Oversized exceeds max_batch_bytes and commits solo (batch of 1).
+    //   - N4 + N5 coalesce cleanly after Oversized (batch of 2).
+    auto make_normal = [&](int pk) {
+      auto t = mgr.Begin();
+      t->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk), WriteIntent::INSERT);
+      t->CommitStatement();
+      return t;
+    };
+    auto n1 = make_normal(1);
+    auto n2 = make_normal(2);
+    auto n3 = make_normal(3);
+
+    auto oversized = mgr.Begin();
+    const std::string big_text(cfg.max_batch_bytes + 64, 'X');
+    oversized->BufferPut(
+        MakeRowKey(1, 100),
+        RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeText(big_text)}),
+        WriteIntent::INSERT);
+    oversized->CommitStatement();
+    ASSERT_GT(oversized->write_count(), 0u);
+
+    auto n4 = make_normal(4);
+    auto n5 = make_normal(5);
+
+    Status st_hold = Status::Ok();
+    std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+    {
+      std::unique_lock<std::mutex> lock(hook_mu);
+      ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&]() { return hold_entered; }));
+    }
+
+    std::vector<Transaction*> ordered = {n1.get(), n2.get(), n3.get(),
+                                         oversized.get(), n4.get(), n5.get()};
+    std::vector<Status> statuses(ordered.size(), Status::Ok());
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+      threads.emplace_back(
+          [&, i]() { statuses[i] = mgr.Commit(ordered[i]); });
+      ASSERT_TRUE(WaitUntilQueueSize(mgr, i + 1));
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(hook_mu);
+      release_hold = true;
+    }
+    hook_cv.notify_all();
+
+    th_hold.join();
+    for (auto& th : threads) {
+      th.join();
+    }
+
+    ASSERT_TRUE(st_hold.ok());
+    for (const Status& st : statuses) {
+      ASSERT_TRUE(st.ok()) << st.message();
+    }
+    EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 2, 1, 1, 2}));
+    EXPECT_EQ(mgr.CurrentTimestamp(), 7u);
+    std::filesystem::remove_all(tmp);
+  }
+}
+
+TEST(TxnM1Test, GroupCommitDelayUsAccumulatesConcurrentWriters) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_delay_us_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  GroupCommitConfig cfg;
+  cfg.delay_us = 20000;  // 20 ms
+  cfg.max_batch_size = 64;
+  cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+  TxnManager mgr(eng.get(), /*sync_wal=*/false, cfg);
+
+  auto t1 = mgr.Begin();
+  t1->BufferPut(MakeRowKey(1, 1), MakeRowValue(11), WriteIntent::INSERT);
+  t1->CommitStatement();
+
+  auto t2 = mgr.Begin();
+  t2->BufferPut(MakeRowKey(1, 2), MakeRowValue(22), WriteIntent::INSERT);
+  t2->CommitStatement();
+
+  std::atomic<bool> t1_started{false};
+  Status st1 = Status::Ok();
+  Status st2 = Status::Ok();
+
+  std::thread th1([&]() {
+    t1_started.store(true, std::memory_order_release);
+    st1 = mgr.Commit(t1.get());
+  });
+
+  while (!t1_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+  std::thread th2([&]() { st2 = mgr.Commit(t2.get()); });
+
+  th1.join();
+  th2.join();
+
+  ASSERT_TRUE(st1.ok()) << st1.message();
+  ASSERT_TRUE(st2.ok()) << st2.message();
+  const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+  EXPECT_EQ(stats.total_batches, 1u);
+  EXPECT_EQ(stats.coalesced_batches, 1u);
+  EXPECT_EQ(stats.committed_txns, 2u);
+  EXPECT_EQ(stats.max_batch_size, 2u);
+  EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_gc_barrier_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k_hold = MakeRowKey(1, 0);
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k_ext = MakeRowKey(1, 2);
+  const std::string k2 = MakeRowKey(1, 3);
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  std::vector<size_t> batch_sizes;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    batch_sizes.push_back(batch_txn_count);
+    if (batch_sizes.size() == 1) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+    }
+    return Status::Ok();
+  });
+
+  auto t_hold = mgr.Begin();
+  t_hold->BufferPut(k_hold, MakeRowValue(0), WriteIntent::INSERT);
+  t_hold->CommitStatement();
+
+  auto dml1 = mgr.Begin();
+  dml1->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
+  dml1->CommitStatement();
+
+  auto dml2 = mgr.Begin();
+  dml2->BufferPut(k2, MakeRowValue(30), WriteIntent::INSERT);
+  dml2->CommitStatement();
+
+  Status st_hold = Status::Ok();
+  std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return hold_entered; }));
+  }
+
+  Status st1 = Status::Ok();
+  Status st_ext = Status::Ok();
+  Status st2 = Status::Ok();
+  std::thread::id ext_caller_tid{};
+  std::thread::id ext_populate_tid{};
+  uint64_t ext_commit_ts = 0;
+
+  std::thread th1([&]() { st1 = mgr.Commit(dml1.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+
+  std::thread th_ext([&]() {
+    ext_caller_tid = std::this_thread::get_id();
+    st_ext = mgr.CommitExternalBatch(
+        [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+          ext_populate_tid = std::this_thread::get_id();
+          ext_commit_ts = commit_ts;
+          batch->Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k_ext, commit_ts),
+                     MakeRowValue(20));
+          return Status::Ok();
+        });
+  });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+
+  std::thread th2([&]() { st2 = mgr.Commit(dml2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 3));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_hold.join();
+  th1.join();
+  th_ext.join();
+  th2.join();
+
+  ASSERT_TRUE(st_hold.ok());
+  ASSERT_TRUE(st1.ok()) << st1.message();
+  ASSERT_TRUE(st_ext.ok()) << st_ext.message();
+  ASSERT_TRUE(st2.ok()) << st2.message();
+
+  EXPECT_EQ(ext_populate_tid, ext_caller_tid);
+  EXPECT_EQ(ext_commit_ts, 3u);
+  EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 1, 1, 1}));
+
+  const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+  EXPECT_GE(stats.barrier_batches, 1u);
+  EXPECT_EQ(stats.total_batches, 4u);
+  EXPECT_EQ(stats.committed_txns, 4u);
+  EXPECT_EQ(mgr.CurrentTimestamp(), 4u);
+
+  auto reader = mgr.Begin();
+  EXPECT_EQ(reader->Get(k_hold).value().value(), MakeRowValue(0));
+  EXPECT_EQ(reader->Get(k1).value().value(), MakeRowValue(10));
+  EXPECT_EQ(reader->Get(k_ext).value().value(), MakeRowValue(20));
+  EXPECT_EQ(reader->Get(k2).value().value(), MakeRowValue(30));
+  mgr.Abort(reader.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, GetLatestCommittedRowBoundedByVisibleTs) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_latest_row_watermark_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+  const std::string k3 = MakeRowKey(1, 3);
+
+  // Write synthetic unpublished MVCC key at ts=10 while CurrentTimestamp() == 0.
+  {
+    rocksdb::WriteBatch raw;
+    raw.Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k1, 10), MakeRowValue(999));
+    ASSERT_TRUE(eng->WriteBatch(&raw, false).ok());
+  }
+  EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
+  {
+    auto probe = mgr.Begin();
+    auto res = probe->GetLatestCommittedRow(k1);
+    ASSERT_TRUE(res.ok());
+    EXPECT_FALSE(res.value().exists);
+    mgr.Abort(probe.get());
+  }
+
+  // Commit k2 at ts=1 via TxnManager, then write synthetic unpublished ts=100
+  // versions for k2 (live) and k3 (tombstone) without advancing watermark_.
+  {
+    auto t1 = mgr.Begin();
+    t1->BufferPut(k2, MakeRowValue(10), WriteIntent::INSERT);
+    t1->CommitStatement();
+    ASSERT_TRUE(mgr.Commit(t1.get()).ok());
+  }
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  {
+    rocksdb::WriteBatch raw;
+    raw.Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k2, 100),
+            MakeRowValue(777));
+    raw.Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k3, 100),
+            RowCodec::EncodeTombstone());
+    ASSERT_TRUE(eng->WriteBatch(&raw, false).ok());
+  }
+
+  {
+    auto probe = mgr.Begin();
+    auto res2 = probe->GetLatestCommittedRow(k2);
+    ASSERT_TRUE(res2.ok());
+    EXPECT_TRUE(res2.value().exists);
+    EXPECT_FALSE(res2.value().is_tombstone);
+    EXPECT_EQ(res2.value().commit_ts, 1u);
+    EXPECT_EQ(res2.value().value, MakeRowValue(10));
+
+    auto res3 = probe->GetLatestCommittedRow(k3);
+    ASSERT_TRUE(res3.ok());
+    EXPECT_FALSE(res3.value().exists);
+    mgr.Abort(probe.get());
+  }
 
   std::filesystem::remove_all(tmp);
 }

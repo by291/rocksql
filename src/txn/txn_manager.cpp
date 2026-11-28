@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,15 +34,16 @@ namespace detail {
 // under `mu`.
 //
 // Concurrency Proof (No Overshoot):
-//   Every `TxnManager::Begin()` acquires `mu`, loads `global_ts_`, inserts
-//   `(txn_id, read_ts)` into `active_read_ts`, and updates `latest_global_ts`.
-//   Every watermark publication (`PublishWatermarkLocked()`) runs under the
-//   exact same `mu` using `min(latest_global_ts, active_read_ts...)` where
-//   `latest_global_ts <= global_ts_` by invariant:
+//   Every `TxnManager::Begin()` acquires `mu`, loads `watermark_->VisibleTs()`,
+//   inserts `(txn_id, read_ts)` into `active_read_ts`, and updates
+//   `latest_global_ts`. Every watermark publication (`PublishWatermarkLocked()`)
+//   runs under the exact same `mu` using `min(latest_global_ts,
+//   active_read_ts...)` where `latest_global_ts <= watermark_->VisibleTs()` by
+//   invariant:
 //     1. Any active reader that entered `mu` before `PublishWatermarkLocked()`
 //        is already present in `active_read_ts`, so `live_safe_gc_ts <= read_ts`.
 //     2. Any future `Begin()` entering `mu` after `PublishWatermarkLocked()`
-//        releases `mu` observes `global_ts_ >= latest_global_ts >=
+//        releases `mu` observes `VisibleTs() >= latest_global_ts >=
 //        live_safe_gc_ts` (mutex unlock->lock happens-before).
 //   Consequently, `live_safe_gc_ts` can never overshoot any active or future
 //   snapshot, and `ActiveTxnRegistry` holds only `std::shared_ptr<GcState>`
@@ -116,6 +119,35 @@ uint64_t DecodeUint64BE(std::string_view bytes) {
   return value;
 }
 
+// Returns true iff `lk` belongs to a table or secondary index dropped (or rolled
+// back via savepoint) in the same DDL transaction, so `Commit()` neither
+// validates stale entries nor emits `Put` after `DeleteRange`.
+bool IsKeyDroppedByPlan(std::string_view lk, bool has_overlay,
+                        const CatalogCommitPlan& plan) {
+  if (!has_overlay) {
+    return false;
+  }
+
+  const uint32_t tid = SsiManager::DecodeKeyTableId(lk);
+  if (plan.dropped_table_ids.contains(tid)) {
+    return true;
+  }
+
+  if (lk.size() >= 9 &&
+      static_cast<uint8_t>(lk[0]) == KeyCodec::kIndexPrefix) {
+    const uint32_t iid =
+        (static_cast<uint32_t>(static_cast<uint8_t>(lk[5])) << 24) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(lk[6])) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(lk[7])) << 8) |
+        static_cast<uint32_t>(static_cast<uint8_t>(lk[8]));
+    const uint64_t idx_key = (static_cast<uint64_t>(tid) << 32) | iid;
+    if (plan.dropped_index_keys.contains(idx_key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -126,6 +158,7 @@ Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
                          IsolationLevel isolation_level, AccessMode access_mode,
                          bool deferrable, uint32_t session_pid,
                          RocksEngine* engine,
+                         std::shared_ptr<CommitWatermarkTracker> watermark,
                          std::shared_ptr<detail::ActiveTxnRegistry> registry,
                          std::shared_ptr<LockManager> lock_manager,
                          std::shared_ptr<SsiManager> ssi_manager)
@@ -136,6 +169,7 @@ Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
       deferrable_(deferrable),
       session_pid_(session_pid),
       engine_(engine),
+      watermark_(std::move(watermark)),
       registry_(std::move(registry)),
       lock_manager_(std::move(lock_manager)),
       ssi_manager_(std::move(ssi_manager)) {}
@@ -284,11 +318,15 @@ Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
         "Transaction::GetLatestCommittedRow called with null RocksEngine");
   }
 
-  // Seek to `(logical_key || ~UINT64_MAX)` so RocksDB lands directly on the
-  // newest committed MVCC version (live row or tombstone) regardless of
-  // `read_ts_`. Keep `upper_bound` alive past `db_iter` destruction.
-  const std::string seek_key =
-      KeyCodec::EncodeMvccKey(logical_key, std::numeric_limits<uint64_t>::max());
+  // Bound the lookup strictly to the contiguous published commit watermark
+  // (`watermark_->VisibleTs()`) so EPQ / conflict re-checks observe all
+  // durably published versions (whose holders already released row locks after
+  // `watermark_->Complete()`), while never peeking at unpublished in-flight
+  // writes above `VisibleTs()`.
+  const uint64_t visible_ts =
+      watermark_ ? watermark_->VisibleTs()
+                 : std::numeric_limits<uint64_t>::max();
+  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, visible_ts);
   const std::string upper_bound = KeyCodec::PrefixUpperBound(logical_key);
 
   rocksdb::ReadOptions read_opts;
@@ -327,7 +365,7 @@ Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
         "Transaction::GetLatestCommittedRow encountered malformed MVCC key");
   }
 
-  if (decoded_lk != logical_key) {
+  if (decoded_lk != logical_key || commit_ts > visible_ts) {
     return LatestCommittedRow{};
   }
 
@@ -459,15 +497,55 @@ std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
 }
 
 // =============================================================================
-// TxnManager
+// TxnManager Internal Pipeline Types & Constructor
 // =============================================================================
 
-TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
+// Stack-allocated request node queued onto `TxnManager::commit_queue_`.
+// Zero heap allocation on the hot commit path; lifetime is guaranteed by
+// holding `req->mu` across `req->cv.notify_one()` so a spuriously woken
+// Follower can never exit `Commit()` and unwind its stack before `notify_one()`
+// completes.
+struct TxnManager::CommitRequest {
+  enum class Role {
+    FOLLOWER,
+    LEADER,
+    DONE,
+  };
+
+  Transaction* txn = nullptr;
+  bool is_barrier = false;
+  size_t estimated_bytes = 0;
+
+  std::mutex mu;
+  std::condition_variable cv;
+  Role role = Role::FOLLOWER;
+
+  Status status = Status::Ok();
+  uint64_t commit_ts = 0;
+  bool bumped_ts = false;
+};
+
+struct TxnManager::InBatchKeyState {
+  uint64_t commit_ts = 0;
+  bool is_tombstone = false;
+};
+
+TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
+                       GroupCommitConfig group_commit_config)
     : engine_(engine),
       sync_wal_(sync_wal),
+      group_commit_config_(group_commit_config),
+      watermark_(std::make_shared<CommitWatermarkTracker>(0)),
       registry_(std::make_shared<detail::ActiveTxnRegistry>()),
       lock_manager_(std::make_shared<LockManager>()),
       ssi_manager_(std::make_shared<SsiManager>()) {
+  // Clamp batch ceilings so programmatic callers passing 0 never wedge or spin
+  // the group-commit drain loop (`always commit at least 1 txn per batch`).
+  group_commit_config_.max_batch_size =
+      std::max<uint32_t>(1, group_commit_config_.max_batch_size);
+  group_commit_config_.max_batch_bytes =
+      std::max<uint64_t>(1, group_commit_config_.max_batch_bytes);
+
   if (engine_ == nullptr) {
     init_status_ = Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -476,15 +554,16 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
     return;
   }
 
-  // Recover the monotonic commit timestamp oracle from `cf_meta`. On a fresh
-  // database the key is absent and `global_ts_` starts at 0 so the first
-  // read-write commit receives `commit_ts = 1`.
+  // Recover the monotonic commit watermark from `cf_meta`. On a fresh database
+  // the key is absent and `watermark_` starts at 0 so the first read-write
+  // commit receives `commit_ts = 1`.
   auto meta = engine_->GetMeta(kLastCommitTsMetaKey);
   if (!meta.ok()) {
     init_status_ = meta.status();
     return;
   }
 
+  uint64_t recovered_ts = 0;
   if (meta.value().has_value()) {
     if (meta.value()->size() != sizeof(uint64_t)) {
       init_status_ = Status::Error(
@@ -492,14 +571,15 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
           "TxnManager recovery failed: invalid meta:last_commit_ts length");
       return;
     }
-    global_ts_.store(DecodeUint64BE(*meta.value()), std::memory_order_release);
+    recovered_ts = DecodeUint64BE(*meta.value());
   }
+
+  watermark_ = std::make_shared<CommitWatermarkTracker>(recovered_ts);
 
   // Publish the recovered timestamp (0 on a fresh DB) into `GcState` so
   // background compactions transition from the safe boot value (0) to the
   // true recovered watermark as soon as initialization succeeds.
-  registry_->Initialize(global_ts_.load(std::memory_order_relaxed),
-                        engine_->gc_state());
+  registry_->Initialize(recovered_ts, engine_->gc_state());
 }
 
 std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
@@ -511,15 +591,15 @@ std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
   // Pin `read_ts` and publish the active entry atomically under `registry_->mu`.
   // For `SERIALIZABLE`, run sampling inside `RegisterTxnWithSnapshot` so
   // `SsiManager::State::mu -> ActiveTxnRegistry::mu` serializes snapshot
-  // selection against `FinalizeCommit`'s `global_ts_` store (eliminating any
-  // Begin/Commit retention race). Non-SERIALIZABLE levels skip SsiManager.
+  // selection against `FinalizeCommitBatch()` / `watermark_->VisibleTs()`
+  // publication (eliminating any Begin/Commit retention race).
   uint64_t read_ts = 0;
   if (iso == IsolationLevel::SERIALIZABLE && ssi_manager_) {
     ssi_manager_->RegisterTxnWithSnapshot(
         txn_id, session_pid, mode == AccessMode::READ_ONLY, deferrable,
         [&]() -> uint64_t {
           std::lock_guard<std::mutex> lock(registry_->mu);
-          read_ts = global_ts_.load(std::memory_order_acquire);
+          read_ts = watermark_->VisibleTs();
           registry_->active_read_ts.emplace(txn_id, read_ts);
           registry_->latest_global_ts =
               std::max(registry_->latest_global_ts, read_ts);
@@ -527,20 +607,21 @@ std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
         });
   } else {
     std::lock_guard<std::mutex> lock(registry_->mu);
-    read_ts = global_ts_.load(std::memory_order_acquire);
+    read_ts = watermark_->VisibleTs();
     registry_->active_read_ts.emplace(txn_id, read_ts);
     // Keep `latest_global_ts` monotonically synced with the observed
-    // `global_ts_` under `mu`. Adding a reader at `global_ts_` cannot overshoot
-    // `live_safe_gc_ts` because `read_ts >= latest_global_ts >= live_safe_gc_ts`
-    // holds by invariant, and keeping `latest_global_ts` fresh prevents stale
-    // fallback if a concurrent commit already published `global_ts_`.
+    // `VisibleTs()` under `mu`. Adding a reader at `VisibleTs()` cannot
+    // overshoot `live_safe_gc_ts` because `read_ts >= latest_global_ts >=
+    // live_safe_gc_ts` holds by invariant, and keeping `latest_global_ts` fresh
+    // prevents stale fallback if a concurrent commit already published a newer
+    // watermark.
     registry_->latest_global_ts =
         std::max(registry_->latest_global_ts, read_ts);
   }
 
-  return std::unique_ptr<Transaction>(
-      new Transaction(txn_id, read_ts, iso, mode, deferrable, session_pid,
-                      engine_, registry_, lock_manager_, ssi_manager_));
+  return std::unique_ptr<Transaction>(new Transaction(
+      txn_id, read_ts, iso, mode, deferrable, session_pid, engine_, watermark_,
+      registry_, lock_manager_, ssi_manager_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(
@@ -584,7 +665,7 @@ Status TxnManager::SetTransactionCharacteristics(
   // ActiveTxnRegistry::mu`.
   auto refresh_snapshot_fn = [&]() -> uint64_t {
     std::lock_guard<std::mutex> lock(registry_->mu);
-    const uint64_t refreshed_ts = global_ts_.load(std::memory_order_acquire);
+    const uint64_t refreshed_ts = watermark_->VisibleTs();
     txn->read_ts_ = refreshed_ts;
     registry_->latest_global_ts =
         std::max(registry_->latest_global_ts, refreshed_ts);
@@ -671,7 +752,7 @@ Status TxnManager::AcquireSafeSnapshot(Transaction* txn,
   Status st = ssi_manager_->AcquireSafeSnapshot(
       txn->txn_id_, activity, [&]() -> uint64_t {
         std::lock_guard<std::mutex> lock(registry_->mu);
-        const uint64_t sampled = global_ts_.load(std::memory_order_acquire);
+        const uint64_t sampled = watermark_->VisibleTs();
         txn->read_ts_ = sampled;
         registry_->latest_global_ts =
             std::max(registry_->latest_global_ts, sampled);
@@ -695,7 +776,7 @@ void TxnManager::BeginStatement(Transaction* txn) {
   }
 
   std::lock_guard<std::mutex> lock(registry_->mu);
-  const uint64_t new_read_ts = global_ts_.load(std::memory_order_acquire);
+  const uint64_t new_read_ts = watermark_->VisibleTs();
   txn->read_ts_ = new_read_ts;
   registry_->latest_global_ts =
       std::max(registry_->latest_global_ts, new_read_ts);
@@ -708,128 +789,189 @@ void TxnManager::BeginStatement(Transaction* txn) {
   registry_->PublishWatermarkLocked();
 }
 
-Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
-  if (txn == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "TxnManager::Commit called with null transaction");
-  }
-  if (!init_status_.ok()) {
-    return init_status_;
-  }
-  if (txn->state_ != Transaction::State::ACTIVE) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "TxnManager::Commit called on non-active transaction");
-  }
-  if (txn->write_buffer_.HasUncommittedStatementWrites()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "TxnManager::Commit called with uncommitted statement writes");
-  }
-
-  // Defense-in-depth: refuse to persist writes for a READ_ONLY transaction
-  // even if a mutation bypassed upper-layer Session checks.
-  if (txn->is_read_only() && !txn->write_buffer_.Empty()) {
-    return Status::Error(
-        SqlState::READ_ONLY_SQL_TRANSACTION,
-        "cannot execute COMMIT with buffered writes in a read-only transaction");
-  }
-
-  // Extract any transactional DDL commit plan STRICTLY BEFORE acquiring
-  // `commit_mutex_` so the global lock hierarchy (`schema_lock_ -> cache_mu_
-  // -> commit_mutex_`) is never inverted.
-  const bool has_overlay =
-      (catalog != nullptr && catalog->HasActiveTxnOverlay(txn->txn_id_));
-  CatalogCommitPlan plan;
-  if (has_overlay) {
-    if (txn->is_read_only()) {
-      return Status::Error(
-          SqlState::READ_ONLY_SQL_TRANSACTION,
-          "cannot execute COMMIT with DDL changes in a read-only transaction");
-    }
-    auto plan_res = catalog->PrepareTxnOverlayCommit(txn->txn_id_);
-    if (!plan_res.ok()) {
-      return plan_res.status();
-    }
-    plan = std::move(plan_res).value();
-  }
-
-  // Filter skipping buffered writes belonging to tables or secondary indexes
-  // that were dropped (or rolled back via savepoint) in the same transaction
-  // so `Commit()` never validates stale entries or emits `Put` after
-  // `DeleteRange`.
-  auto is_key_dropped = [&](std::string_view lk) -> bool {
-    if (!has_overlay) {
-      return false;
-    }
-    const uint32_t tid = SsiManager::DecodeKeyTableId(lk);
-    if (plan.dropped_table_ids.contains(tid)) {
+bool TxnManager::AcquireLeadershipOrWait(CommitRequest* req) {
+  {
+    std::lock_guard<std::mutex> q_lock(commit_queue_mu_);
+    if (!active_leader_) {
+      // Uncontended fast path: skip the queue and assume the active Leader
+      // role directly on the calling thread with zero context switches.
+      active_leader_ = true;
+      leader_dml_bytes_ = req->is_barrier ? 0 : req->estimated_bytes;
+      req->role = CommitRequest::Role::LEADER;
       return true;
     }
-    if (lk.size() >= 9 &&
-        static_cast<uint8_t>(lk[0]) == KeyCodec::kIndexPrefix) {
-      const uint32_t iid =
-          (static_cast<uint32_t>(static_cast<uint8_t>(lk[5])) << 24) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(lk[6])) << 16) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(lk[7])) << 8) |
-          static_cast<uint32_t>(static_cast<uint8_t>(lk[8]));
-      const uint64_t idx_key = (static_cast<uint64_t>(tid) << 32) | iid;
-      if (plan.dropped_index_keys.contains(idx_key)) {
-        return true;
-      }
-    }
-    return false;
-  };
 
-  auto run_read_only_fast_path = [&]() -> Status {
-    if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
-        !txn->safe_snapshot_exempt_ && ssi_manager_) {
-      if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(
-              txn->txn_id_, global_ts_.load(std::memory_order_acquire));
-          !ssi_st.ok()) {
-        return ssi_st;
-      }
+    commit_queue_.push_back(req);
+    if (req->is_barrier) {
+      ++queued_barrier_count_;
+    } else {
+      ++queued_dml_count_;
+      queued_dml_bytes_ += req->estimated_bytes;
     }
 
-    if (has_overlay) {
-      catalog->ApplyTxnOverlayCommit(txn->txn_id_);
+    // Wake a Leader sleeping inside `delay_us` immediately if a solo barrier
+    // arrives or if queued DML transactions saturate either batch ceiling.
+    if (req->is_barrier ||
+        queued_dml_count_ + 1 >= group_commit_config_.max_batch_size ||
+        leader_dml_bytes_ + queued_dml_bytes_ >=
+            group_commit_config_.max_batch_bytes) {
+      leader_wait_cv_.notify_one();
     }
-    txn->state_ = Transaction::State::COMMITTED;
-    if (lock_manager_) {
-      lock_manager_->ReleaseAll(txn->txn_id_);
-    }
-    registry_->Unregister(txn->txn_id_);
-    return Status::Ok();
-  };
-
-  // Read-only / net-empty fast path: skip commit lock, timestamp increment,
-  // and WAL write when neither buffered `cf_data` writes nor durable DDL
-  // mutations exist, while checking SSI read-only Pattern B anomalies BEFORE
-  // clearing any no-op overlay.
-  if (txn->write_buffer_.Empty() && (!has_overlay || !plan.has_ddl_changes)) {
-    return run_read_only_fast_path();
   }
 
-  std::unique_lock<std::mutex> commit_lock(commit_mutex_);
+  // Wait outside `commit_queue_mu_` so `commit_queue_mu_` and
+  // `CommitRequest::mu` remain strictly independent leaf mutexes.
+  std::unique_lock<std::mutex> req_lock(req->mu);
+  req->cv.wait(req_lock, [&]() {
+    return req->role != CommitRequest::Role::FOLLOWER;
+  });
+  return req->role == CommitRequest::Role::LEADER;
+}
 
-  // Step 1: Validate every surviving written logical key against the latest
-  // committed version in RocksDB `cf_data`.
-  bool has_surviving_data_writes = false;
+void TxnManager::ReleaseOrHandoffLeader() {
+  CommitRequest* next_leader = nullptr;
   {
-    auto iter = engine_->NewDataIterator();
-    if (!iter) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "TxnManager::Commit failed to allocate conflict-check iterator");
+    std::lock_guard<std::mutex> q_lock(commit_queue_mu_);
+    if (commit_queue_.empty()) {
+      assert(queued_dml_count_ == 0 && queued_dml_bytes_ == 0 &&
+             queued_barrier_count_ == 0);
+      active_leader_ = false;
+      leader_dml_bytes_ = 0;
+      return;
     }
 
-    Status validation_status = Status::Ok();
-    txn->write_buffer_.ForEachCommittedWrite(
-        [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
-          if (is_key_dropped(logical_key)) {
-            return true;
-          }
-          has_surviving_data_writes = true;
+    next_leader = commit_queue_.front();
+    commit_queue_.pop_front();
+    if (next_leader->is_barrier) {
+      --queued_barrier_count_;
+      leader_dml_bytes_ = 0;
+    } else {
+      --queued_dml_count_;
+      queued_dml_bytes_ -= next_leader->estimated_bytes;
+      leader_dml_bytes_ = next_leader->estimated_bytes;
+    }
+  }
 
+  // Critical C++ lifetime rule: `next_leader` lives on the waiter's stack.
+  // Hold `next_leader->mu` across `notify_one()` so a spuriously woken waiter
+  // cannot observe `role == LEADER`, complete its commit, and destroy its stack
+  // frame while `notify_one()` is still accessing `next_leader->cv`.
+  std::lock_guard<std::mutex> next_lock(next_leader->mu);
+  next_leader->role = CommitRequest::Role::LEADER;
+  next_leader->cv.notify_one();
+}
+
+void TxnManager::NotifyFollowerLocked(CommitRequest* req, Status status,
+                                      uint64_t commit_ts, bool bumped_ts) {
+  // Hold `req->mu` across `cv.notify_one()` for the exact same stack-lifetime
+  // UAF prevention: a spuriously woken Follower cannot unwind `Commit()` and
+  // destroy `req` before `notify_one()` returns.
+  std::lock_guard<std::mutex> lock(req->mu);
+  req->status = std::move(status);
+  req->commit_ts = commit_ts;
+  req->bumped_ts = bumped_ts;
+  req->role = CommitRequest::Role::DONE;
+  req->cv.notify_one();
+}
+
+Status TxnManager::InvokeBeforeWriteBatchHook(size_t batch_txn_count) const {
+  std::function<Status(size_t)> hook;
+  {
+    std::lock_guard<std::mutex> lock(test_hook_mu_);
+    hook = before_write_batch_hook_;
+  }
+  if (hook) {
+    return hook(batch_txn_count);
+  }
+  return Status::Ok();
+}
+
+void TxnManager::UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept {
+  uint64_t cur = stat_max_batch_size_.load(std::memory_order_relaxed);
+  while (batch_size > cur &&
+         !stat_max_batch_size_.compare_exchange_weak(
+             cur, batch_size, std::memory_order_relaxed,
+             std::memory_order_relaxed)) {
+  }
+}
+
+void TxnManager::CompleteCommittedTransaction(Transaction* txn,
+                                              uint64_t commit_ts,
+                                              bool bumped_ts) {
+  txn->state_ = Transaction::State::COMMITTED;
+  // Row locks MUST be released strictly AFTER `watermark_->Complete()` AND
+  // `SsiManager::FinalizeCommitBatch()` / `FinalizeCommit()`, guaranteeing that
+  // any woken row-lock waiter observes the committed row in RocksDB,
+  // `CurrentTimestamp()`, `GetLatestCommittedRow()`, and `SsiManager`.
+  if (lock_manager_) {
+    lock_manager_->ReleaseAll(txn->txn_id_);
+  }
+  // Atomically advance `latest_global_ts` (if bumped), drop `txn_id_`, and
+  // publish the updated `live_safe_gc_ts` watermark under `registry_->mu`.
+  if (bumped_ts) {
+    registry_->OnCommit(txn->txn_id_, commit_ts);
+  } else {
+    registry_->Unregister(txn->txn_id_);
+  }
+}
+
+Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn,
+                                                 Catalog* catalog,
+                                                 bool has_overlay) {
+  if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !txn->safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(
+            txn->txn_id_, watermark_->VisibleTs());
+        !ssi_st.ok()) {
+      return ssi_st;
+    }
+  }
+
+  if (has_overlay) {
+    catalog->ApplyTxnOverlayCommit(txn->txn_id_);
+  }
+  CompleteCommittedTransaction(txn, /*commit_ts=*/0, /*bumped_ts=*/false);
+  return Status::Ok();
+}
+
+Status TxnManager::ValidateTxnMvccWrites(
+    const Transaction& txn, rocksdb::Iterator* iter,
+    const std::unordered_map<std::string_view, InBatchKeyState>*
+        in_batch_writes,
+    const std::function<bool(std::string_view)>& skip_key_fn,
+    bool* has_surviving_data_writes) {
+  if (has_surviving_data_writes != nullptr) {
+    *has_surviving_data_writes = false;
+  }
+
+  Status validation_status = Status::Ok();
+  txn.write_buffer_.ForEachCommittedWrite(
+      [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+        if (skip_key_fn && skip_key_fn(logical_key)) {
+          return true;
+        }
+        if (has_surviving_data_writes != nullptr) {
+          *has_surviving_data_writes = true;
+        }
+
+        bool latest_exists = false;
+        bool latest_is_tombstone = false;
+        uint64_t latest_ts = 0;
+
+        // Check earlier accepted transactions in the same coalesced batch
+        // first so same-batch duplicate INSERTs (23505), conflicting
+        // UPDATE/DELETEs (40001), and post-tombstone re-INSERTs resolve
+        // accurately without writing uncommitted mutations to RocksDB.
+        if (in_batch_writes != nullptr) {
+          if (const auto batch_it = in_batch_writes->find(logical_key);
+              batch_it != in_batch_writes->end()) {
+            latest_exists = true;
+            latest_is_tombstone = batch_it->second.is_tombstone;
+            latest_ts = batch_it->second.commit_ts;
+          }
+        }
+
+        if (!latest_exists) {
           const std::string latest_seek = KeyCodec::EncodeMvccKey(
               logical_key, std::numeric_limits<uint64_t>::max());
           iter->Seek(latest_seek);
@@ -842,69 +984,392 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
             return false;
           }
 
-          if (!iter->Valid()) {
-            return true;
+          if (iter->Valid()) {
+            const rocksdb::Slice raw_slice = iter->key();
+            const std::string_view raw_key(raw_slice.data(), raw_slice.size());
+            std::string_view lk;
+            uint64_t db_ts = 0;
+            if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &db_ts)) {
+              validation_status = Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "TxnManager::Commit encountered malformed MVCC key");
+              return false;
+            }
+            if (lk == logical_key) {
+              latest_exists = true;
+              latest_ts = db_ts;
+              const rocksdb::Slice val_slice = iter->value();
+              latest_is_tombstone = RowCodec::IsTombstone(
+                  std::string_view(val_slice.data(), val_slice.size()));
+            }
           }
+        }
 
-          const rocksdb::Slice raw_slice = iter->key();
-          const std::string_view raw_key(raw_slice.data(), raw_slice.size());
-          std::string_view lk;
-          uint64_t latest_ts = 0;
-          if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &latest_ts)) {
+        if (!latest_exists) {
+          return true;
+        }
+
+        if (!entry.is_delete && entry.intent == WriteIntent::INSERT) {
+          // Concurrent INSERTs enforce uniqueness before timestamp checks so
+          // PostgreSQL clients observe SQLSTATE 23505 (unique_violation), while
+          // an INSERT following a tombstone succeeds at a newer commit_ts.
+          if (!latest_is_tombstone) {
             validation_status = Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "TxnManager::Commit encountered malformed MVCC key");
+                SqlState::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint");
             return false;
           }
+        } else {
+          uint64_t conflict_ts = txn.read_ts_;
+          if (txn.isolation_level_ == IsolationLevel::READ_COMMITTED) {
+            if (const std::optional<uint64_t> recorded_ts =
+                    txn.write_buffer_.LookupWriteConflictTs(logical_key);
+                recorded_ts.has_value()) {
+              conflict_ts = *recorded_ts;
+            }
+          }
+          if (latest_ts > conflict_ts) {
+            // First-Committer-Wins: another transaction (prior or earlier in
+            // this batch) committed a newer version after our snapshot began
+            // (SQLSTATE 40001).
+            validation_status = Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent update");
+            return false;
+          }
+        }
+        return true;
+      });
 
-          if (lk != logical_key) {
+  return validation_status;
+}
+
+Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
+  // Phase 1: Optional `delay_us` accumulation window + FIFO queue drain of
+  // non-barrier DML requests up to `max_batch_size` / `max_batch_bytes`.
+  // Stops strictly before any barrier request so transactional DDL and
+  // `CommitExternalBatch` always execute solo on their own calling threads.
+  std::vector<CommitRequest*> batch;
+  batch.push_back(leader_req);
+  uint64_t batch_bytes = leader_req->estimated_bytes;
+
+  {
+    std::unique_lock<std::mutex> q_lock(commit_queue_mu_);
+    if (group_commit_config_.delay_us > 0) {
+      // Bound wait duration to avoid `steady_clock::time_point` overflow.
+      constexpr uint64_t kMaxDelayUs = 60ULL * 1000ULL * 1000ULL;
+      const uint64_t bounded_delay_us =
+          std::min(group_commit_config_.delay_us, kMaxDelayUs);
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::microseconds(bounded_delay_us);
+      auto ready_to_seal = [&]() -> bool {
+        return queued_barrier_count_ > 0 ||
+               queued_dml_count_ + 1 >= group_commit_config_.max_batch_size ||
+               leader_req->estimated_bytes + queued_dml_bytes_ >=
+                   group_commit_config_.max_batch_bytes;
+      };
+      if (!ready_to_seal()) {
+        (void)leader_wait_cv_.wait_until(q_lock, deadline, ready_to_seal);
+      }
+    }
+
+    while (!commit_queue_.empty() && !commit_queue_.front()->is_barrier &&
+           batch.size() < group_commit_config_.max_batch_size) {
+      CommitRequest* candidate = commit_queue_.front();
+      if (batch_bytes > group_commit_config_.max_batch_bytes ||
+          candidate->estimated_bytes >
+              group_commit_config_.max_batch_bytes - batch_bytes) {
+        break;
+      }
+
+      commit_queue_.pop_front();
+      --queued_dml_count_;
+      queued_dml_bytes_ -= candidate->estimated_bytes;
+      batch_bytes += candidate->estimated_bytes;
+      batch.push_back(candidate);
+    }
+  }
+
+  // Phase 2: Sequential MVCC + same-batch SSI validation across `batch`.
+  // Accepted transactions append into `merged_batch` and update the in-batch
+  // key overlay (`in_batch_writes`), while rejected transactions (`23505` /
+  // `40001`) leave `merged_batch`, `in_batch_writes`, and `SsiManager`
+  // untouched so innocent siblings still commit together and consume no wasted
+  // timestamps.
+  auto iter = engine_->NewDataIterator();
+  if (!iter) {
+    Status err = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::Commit failed to allocate conflict-check iterator");
+    ReleaseOrHandoffLeader();
+    for (size_t i = 1; i < batch.size(); ++i) {
+      NotifyFollowerLocked(batch[i], err, /*commit_ts=*/0, /*bumped_ts=*/false);
+    }
+    return err;
+  }
+
+  struct AcceptedTxn {
+    CommitRequest* req = nullptr;
+    uint64_t commit_ts = 0;
+    bool track_ssi = false;
+    std::unordered_map<uint32_t, std::vector<std::string>>
+        written_keys_by_table;
+    SsiPreparedCommit ssi_prepared;
+  };
+
+  std::vector<AcceptedTxn> accepted_txns;
+  accepted_txns.reserve(batch.size());
+
+  // `std::string_view` keys point into `Transaction::write_buffer_` storage of
+  // accepted requests; Followers stay blocked on `req->cv` until notified,
+  // keeping every `write_buffer_` pinned and immutable for the entire batch.
+  std::unordered_map<std::string_view, InBatchKeyState> in_batch_writes;
+  rocksdb::WriteBatch merged_batch;
+  const std::string fallback_tombstone = RowCodec::EncodeTombstone();
+
+  // Only the active Leader ever allocates from `watermark_`, so `base_ts`
+  // remains constant throughout this loop and `AllocateBatch(accepted_count)`
+  // is guaranteed to return `[base_ts + 1, base_ts + accepted_count]`.
+  const uint64_t base_ts = watermark_->AllocatedTs();
+
+  for (CommitRequest* r : batch) {
+    Status mvcc_st = ValidateTxnMvccWrites(
+        *r->txn, iter.get(), &in_batch_writes, /*skip_key_fn=*/nullptr,
+        /*has_surviving_data_writes=*/nullptr);
+    if (!mvcc_st.ok()) {
+      r->status = std::move(mvcc_st);
+      continue;
+    }
+
+    const uint64_t accepted_so_far = accepted_txns.size();
+    if (base_ts == std::numeric_limits<uint64_t>::max() ||
+        accepted_so_far >= std::numeric_limits<uint64_t>::max() - base_ts) {
+      r->status = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnManager::Commit exhausted uint64_t commit timestamps");
+      continue;
+    }
+    const uint64_t candidate_ts = base_ts + accepted_so_far + 1;
+
+    const bool track_ssi =
+        r->txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+        !r->txn->safe_snapshot_exempt_ && ssi_manager_ != nullptr;
+    std::unordered_map<uint32_t, std::vector<std::string>>
+        written_keys_by_table;
+    SsiPreparedCommit ssi_prepared;
+    if (track_ssi) {
+      r->txn->write_buffer_.ForEachCommittedWrite(
+          [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+            (void)entry;
+            const uint32_t table_id = SsiManager::DecodeKeyTableId(logical_key);
+            written_keys_by_table[table_id].emplace_back(logical_key);
             return true;
-          }
+          });
 
-          if (!entry.is_delete && entry.intent == WriteIntent::INSERT) {
-            // Concurrent INSERTs enforce uniqueness before timestamp checks so
-            // PostgreSQL clients observe SQLSTATE 23505 (unique_violation).
-            const rocksdb::Slice val_slice = iter->value();
-            if (!RowCodec::IsTombstone(
-                    std::string_view(val_slice.data(), val_slice.size()))) {
-              validation_status = Status::Error(
-                  SqlState::UNIQUE_VIOLATION,
-                  "duplicate key value violates unique constraint");
-              return false;
-            }
-          } else {
-            uint64_t conflict_ts = txn->read_ts_;
-            if (txn->isolation_level_ == IsolationLevel::READ_COMMITTED) {
-              if (const std::optional<uint64_t> recorded_ts =
-                      txn->write_buffer_.LookupWriteConflictTs(logical_key);
-                  recorded_ts.has_value()) {
-                conflict_ts = *recorded_ts;
-              }
-            }
-            if (latest_ts > conflict_ts) {
-              // First-Committer-Wins: another transaction committed a newer
-              // version after our snapshot began (SQLSTATE 40001).
-              validation_status = Status::Error(
-                  SqlState::SERIALIZATION_FAILURE,
-                  "could not serialize access due to concurrent update");
-              return false;
-            }
-          }
+      if (Status ssi_st = ssi_manager_->ValidateCommit(
+              r->txn->txn_id_, candidate_ts, written_keys_by_table,
+              &ssi_prepared);
+          !ssi_st.ok()) {
+        r->status = std::move(ssi_st);
+        continue;
+      }
+    }
+
+    // Transaction accepted into the merged WAL batch. Append its MVCC keys and
+    // update `in_batch_writes` so later transactions in `batch` observe them.
+    r->txn->write_buffer_.ForEachCommittedWrite(
+        [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
+          const std::string mvcc_key =
+              KeyCodec::EncodeMvccKey(logical_key, candidate_ts);
+          const std::string& payload =
+              entry.is_delete
+                  ? (entry.value.empty() ? fallback_tombstone : entry.value)
+                  : entry.value;
+          merged_batch.Put(engine_->cf_data(), mvcc_key, payload);
+          in_batch_writes[logical_key] = InBatchKeyState{
+              .commit_ts = candidate_ts,
+              .is_tombstone = entry.is_delete,
+          };
           return true;
         });
 
+    r->status = Status::Ok();
+    r->commit_ts = candidate_ts;
+    r->bumped_ts = true;
+    accepted_txns.push_back(AcceptedTxn{
+        .req = r,
+        .commit_ts = candidate_ts,
+        .track_ssi = track_ssi,
+        .written_keys_by_table = std::move(written_keys_by_table),
+        .ssi_prepared = std::move(ssi_prepared),
+    });
+  }
+
+  // All-rejected batch (`accepted_count == 0`): skip timestamp allocation,
+  // `before_write_batch_hook_`, and `engine_->WriteBatch` (0 fsyncs), release
+  // or hand off leadership cleanly, and wake Followers with their per-txn
+  // conflict errors.
+  if (accepted_txns.empty()) {
+    ReleaseOrHandoffLeader();
+    for (size_t i = 1; i < batch.size(); ++i) {
+      NotifyFollowerLocked(batch[i], batch[i]->status, /*commit_ts=*/0,
+                           /*bumped_ts=*/false);
+    }
+    return leader_req->status;
+  }
+
+  // Phase 3: Allocate contiguous timestamps from `CommitWatermarkTracker`,
+  // stamp ONE `meta:last_commit_ts` equal to `max_ts`, and execute ONE durable
+  // RocksDB `WriteBatch`.
+  const uint64_t accepted_count = accepted_txns.size();
+  std::vector<uint64_t> pending_ssi_ids;
+  pending_ssi_ids.reserve(accepted_count);
+  for (const AcceptedTxn& item : accepted_txns) {
+    if (item.track_ssi) {
+      pending_ssi_ids.push_back(item.req->txn->txn_id_);
+    }
+  }
+
+  auto first_ts_res = watermark_->AllocateBatch(accepted_count);
+  if (!first_ts_res.ok()) {
+    if (!pending_ssi_ids.empty() && ssi_manager_) {
+      ssi_manager_->CancelPendingCommits(pending_ssi_ids);
+    }
+    for (AcceptedTxn& item : accepted_txns) {
+      item.req->status = first_ts_res.status();
+      item.req->commit_ts = 0;
+      item.req->bumped_ts = false;
+    }
+    ReleaseOrHandoffLeader();
+    for (size_t i = 1; i < batch.size(); ++i) {
+      NotifyFollowerLocked(batch[i], batch[i]->status, /*commit_ts=*/0,
+                           /*bumped_ts=*/false);
+    }
+    return leader_req->status;
+  }
+
+  const uint64_t first_ts = first_ts_res.value();
+  assert(first_ts == base_ts + 1 &&
+         "Active Leader timestamp allocation diverged from base_ts");
+  const uint64_t max_ts = base_ts + accepted_count;
+  merged_batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
+                   EncodeUint64BE(max_ts));
+
+  Status write_status = InvokeBeforeWriteBatchHook(accepted_count);
+  if (write_status.ok()) {
+    write_status = engine_->WriteBatch(&merged_batch, sync_wal_);
+  }
+
+  // WriteBatch / hook failure: nothing entered RocksDB MemTable. Immediately
+  // clear pending SSI `committing` state, rewind `watermark_` via
+  // `RollbackOrSettle` (keeping `VisibleTs()` unchanged and reclaiming tail
+  // timestamps), preserve per-txn `23505`/`40001` errors on rejected siblings,
+  // and deliver `write_status` to every accepted member.
+  if (!write_status.ok()) {
+    if (!pending_ssi_ids.empty() && ssi_manager_) {
+      ssi_manager_->CancelPendingCommits(pending_ssi_ids);
+    }
+    watermark_->RollbackOrSettle(first_ts, accepted_count);
+    stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
+
+    for (AcceptedTxn& item : accepted_txns) {
+      item.req->status = write_status;
+      item.req->commit_ts = 0;
+      item.req->bumped_ts = false;
+    }
+
+    ReleaseOrHandoffLeader();
+    for (size_t i = 1; i < batch.size(); ++i) {
+      NotifyFollowerLocked(batch[i], batch[i]->status, /*commit_ts=*/0,
+                           /*bumped_ts=*/false);
+    }
+    return leader_req->status;
+  }
+
+  // Phase 4: Strict publication & handoff order after durable `WriteBatch`:
+  //   1. `watermark_->Complete()` publishes `visible_ts_ = max_ts`.
+  //   2. `ssi_manager_->FinalizeCommitBatch()` finalizes all accepted
+  //      `SERIALIZABLE` txns in ascending `commit_ts` order under one lock.
+  //   3. `ReleaseOrHandoffLeader()` immediately promotes the next queued
+  //      Leader (allowing the next batch to start draining in parallel).
+  //   4. Notify all Followers so they release locks and unregister in parallel.
+  //   5. Run the Leader's own post-commit cleanup if `leader_req` succeeded.
+  watermark_->Complete(first_ts, accepted_count);
+
+  if (!pending_ssi_ids.empty() && ssi_manager_) {
+    std::vector<SsiBatchCommitItem> ssi_items;
+    ssi_items.reserve(pending_ssi_ids.size());
+    for (AcceptedTxn& item : accepted_txns) {
+      if (item.track_ssi) {
+        ssi_items.push_back(SsiBatchCommitItem{
+            item.req->txn->txn_id_,
+            item.commit_ts,
+            std::move(item.written_keys_by_table),
+            std::move(item.ssi_prepared),
+            {},
+        });
+      }
+    }
+    ssi_manager_->FinalizeCommitBatch(std::move(ssi_items));
+  }
+
+  stat_total_batches_.fetch_add(1, std::memory_order_relaxed);
+  if (accepted_count >= 2) {
+    stat_coalesced_batches_.fetch_add(1, std::memory_order_relaxed);
+  }
+  stat_committed_txns_.fetch_add(accepted_count, std::memory_order_relaxed);
+  UpdateMaxBatchSizeStat(accepted_count);
+
+  ReleaseOrHandoffLeader();
+
+  for (size_t i = 1; i < batch.size(); ++i) {
+    NotifyFollowerLocked(batch[i], batch[i]->status, batch[i]->commit_ts,
+                         batch[i]->bumped_ts);
+  }
+
+  if (!leader_req->status.ok()) {
+    return leader_req->status;
+  }
+
+  CompleteCommittedTransaction(leader_req->txn, leader_req->commit_ts,
+                               leader_req->bumped_ts);
+  return Status::Ok();
+}
+
+Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
+                                           bool has_overlay,
+                                           const CatalogCommitPlan& plan) {
+  auto is_key_dropped = [&](std::string_view lk) -> bool {
+    return IsKeyDroppedByPlan(lk, has_overlay, plan);
+  };
+
+  // Step 1: Validate every surviving written logical key against RocksDB.
+  bool has_surviving_data_writes = false;
+  {
+    auto iter = engine_->NewDataIterator();
+    if (!iter) {
+      ReleaseOrHandoffLeader();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnManager::Commit failed to allocate conflict-check iterator");
+    }
+
+    Status validation_status = ValidateTxnMvccWrites(
+        *txn, iter.get(), /*in_batch_writes=*/nullptr, is_key_dropped,
+        &has_surviving_data_writes);
     if (!validation_status.ok()) {
+      ReleaseOrHandoffLeader();
       return validation_status;
     }
   }
 
   // If every buffered write belonged to objects dropped (or rolled back) in the
-  // same transaction AND no net DDL mutations survive, unlock `commit_mutex_`
-  // and complete via the zero-WAL read-only fast path.
+  // same transaction AND no net DDL mutations survive, release leadership
+  // strictly BEFORE calling `ApplyTxnOverlayCommit` via the fast path.
   const bool has_ddl_changes = (has_overlay && plan.has_ddl_changes);
   if (!has_surviving_data_writes && !has_ddl_changes) {
-    commit_lock.unlock();
-    return run_read_only_fast_path();
+    ReleaseOrHandoffLeader();
+    return ExecuteReadOnlyCommitFastPath(txn, catalog, has_overlay);
   }
 
   // Step 1.5: Assign candidate `commit_ts` and perform pure SSI validation
@@ -914,8 +1379,9 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
       has_surviving_data_writes ||
       (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
        has_ddl_changes);
-  const uint64_t current_ts = global_ts_.load(std::memory_order_relaxed);
+  const uint64_t current_ts = watermark_->AllocatedTs();
   if (bump_global_ts && current_ts == std::numeric_limits<uint64_t>::max()) {
+    ReleaseOrHandoffLeader();
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "TxnManager::Commit exhausted uint64_t commit timestamps");
@@ -943,6 +1409,7 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
             txn->txn_id_, commit_ts, written_keys_by_table, &ssi_prepared,
             plan.dropped_committed_table_ids);
         !ssi_st.ok()) {
+      ReleaseOrHandoffLeader();
       return ssi_st;
     }
   }
@@ -950,8 +1417,7 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
   // Step 2: Assemble ONE single atomic WAL `WriteBatch` across both CFs:
   //   2a. `cf_data` `DeleteRange`s for pre-existing dropped tables/indexes.
   //   2b. Surviving `cf_data` MVCC puts/tombstones (never after `DeleteRange`).
-  //   2c. `cf_meta` deletes (`table:<id>`, `stats:<id>`, `seq:rowid:<id>`) and
-  //       puts (`table:<id>`, `seq:rowid:<id>`, `seq:next_*_id`).
+  //   2c. `cf_meta` deletes and puts.
   //   2d. `cf_meta["meta:last_commit_ts"]` when `bump_global_ts` is true.
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
@@ -987,57 +1453,152 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
   }
 
   if (bump_global_ts) {
+    auto alloc_res = watermark_->AllocateBatch(1);
+    if (!alloc_res.ok()) {
+      if (track_ssi) {
+        ssi_manager_->OnAbort(txn->txn_id_);
+      }
+      ReleaseOrHandoffLeader();
+      return alloc_res.status();
+    }
+    assert(alloc_res.value() == commit_ts);
     batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
               EncodeUint64BE(commit_ts));
   }
 
-  // Step 3: Commit to RocksDB BEFORE publishing `global_ts_` so concurrent
-  // `Begin()` calls reading `read_ts = commit_ts` never race ahead of the write.
-  Status write_status = engine_->WriteBatch(&batch, sync_wal_);
+  // Step 3: Persist to RocksDB BEFORE advancing `watermark_->VisibleTs()`.
+  Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
+  if (write_status.ok()) {
+    write_status = engine_->WriteBatch(&batch, sync_wal_);
+  }
   if (!write_status.ok()) {
     if (track_ssi) {
       // Clear `committing` immediately so concurrent read-only commits or
       // deferrable waiters do not observe stale in-flight commit state.
       ssi_manager_->OnAbort(txn->txn_id_);
     }
+    if (bump_global_ts) {
+      watermark_->RollbackOrSettle(commit_ts, 1);
+    }
+    stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
+    ReleaseOrHandoffLeader();
     return write_status;
   }
 
-  // Step 4: Strict publish-before-unlock invariant:
-  //   1. `WriteBatch` MUST be durable in RocksDB.
-  //   2. `global_ts_` MUST be published BEFORE `SsiManager::FinalizeCommit()`.
-  //   3. `FinalizeCommit()` transitions the `SsiTxn` to `COMMITTED`, prunes
-  //      obsolete records, and notifies `READ ONLY DEFERRABLE` waiters.
-  //   4. Unlock `commit_mutex_` strictly BEFORE calling
-  //      `ApplyTxnOverlayCommit()` so `Catalog::cache_mu_` is NEVER acquired
-  //      while holding `commit_mutex_` (`Session` still holds exclusive
-  //      `schema_lock_` so no reader can inspect `Catalog` in between).
-  //   5. `LockManager::ReleaseAll()` runs strictly last so woken row-lock
-  //      waiters observe `commit_ts` in RocksDB, `global_ts_`, AND `SsiManager`.
+  // Step 4: Strict publish-before-handoff & release order:
+  //   1. `watermark_->Complete()` BEFORE `SsiManager::FinalizeCommit()`.
+  //   2. `ReleaseOrHandoffLeader()` strictly BEFORE
+  //      `catalog->ApplyTxnOverlayCommit()` so `Catalog::cache_mu_` is NEVER
+  //      acquired while holding the active Leader role (`Session` still holds
+  //      exclusive `schema_lock_`).
+  //   3. `LockManager::ReleaseAll()` strictly last inside
+  //      `CompleteCommittedTransaction()`.
   if (bump_global_ts) {
-    global_ts_.store(commit_ts, std::memory_order_release);
+    watermark_->Complete(commit_ts, 1);
   }
   if (track_ssi) {
     ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
                                  std::move(written_keys_by_table), ssi_prepared,
                                  plan.dropped_committed_table_ids);
   }
-  commit_lock.unlock();
+
+  stat_total_batches_.fetch_add(1, std::memory_order_relaxed);
+  stat_barrier_batches_.fetch_add(1, std::memory_order_relaxed);
+  stat_committed_txns_.fetch_add(1, std::memory_order_relaxed);
+  UpdateMaxBatchSizeStat(1);
+
+  ReleaseOrHandoffLeader();
 
   if (has_overlay) {
     catalog->ApplyTxnOverlayCommit(txn->txn_id_);
   }
-  txn->state_ = Transaction::State::COMMITTED;
-  if (lock_manager_) {
-    lock_manager_->ReleaseAll(txn->txn_id_);
+  CompleteCommittedTransaction(txn, commit_ts, bump_global_ts);
+  return Status::Ok();
+}
+
+Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
+  if (txn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TxnManager::Commit called with null transaction");
   }
-  // Atomically advance `latest_global_ts` (if bumped), drop `txn_id_`, and
-  // publish the updated `live_safe_gc_ts` watermark under `registry_->mu`.
-  if (bump_global_ts) {
-    registry_->OnCommit(txn->txn_id_, commit_ts);
-  } else {
-    registry_->Unregister(txn->txn_id_);
+  if (!init_status_.ok()) {
+    return init_status_;
   }
+  if (txn->state_ != Transaction::State::ACTIVE) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TxnManager::Commit called on non-active transaction");
+  }
+  if (txn->write_buffer_.HasUncommittedStatementWrites()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnManager::Commit called with uncommitted statement writes");
+  }
+
+  // Defense-in-depth: refuse to persist writes for a READ_ONLY transaction
+  // even if a mutation bypassed upper-layer Session checks.
+  if (txn->is_read_only() && !txn->write_buffer_.Empty()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute COMMIT with buffered writes in a read-only transaction");
+  }
+
+  // Extract any transactional DDL commit plan STRICTLY BEFORE entering the
+  // commit pipeline so the global lock hierarchy (`Catalog::schema_lock_ ->
+  // Catalog::cache_mu_ -> [Active Leader Role]`) is never inverted.
+  const bool has_overlay =
+      (catalog != nullptr && catalog->HasActiveTxnOverlay(txn->txn_id_));
+  CatalogCommitPlan plan;
+  if (has_overlay) {
+    if (txn->is_read_only()) {
+      return Status::Error(
+          SqlState::READ_ONLY_SQL_TRANSACTION,
+          "cannot execute COMMIT with DDL changes in a read-only transaction");
+    }
+    auto plan_res = catalog->PrepareTxnOverlayCommit(txn->txn_id_);
+    if (!plan_res.ok()) {
+      return plan_res.status();
+    }
+    plan = std::move(plan_res).value();
+  }
+
+  // Read-only / net-empty fast path: skip commit pipeline, timestamp
+  // increment, and WAL write when neither buffered `cf_data` writes nor
+  // durable DDL mutations exist, while checking SSI read-only Pattern B
+  // anomalies BEFORE clearing any no-op overlay.
+  if (txn->write_buffer_.Empty() && (!has_overlay || !plan.has_ddl_changes)) {
+    return ExecuteReadOnlyCommitFastPath(txn, catalog, has_overlay);
+  }
+
+  // Classify commit request:
+  //   - `has_overlay == true`: solo barrier executed on the calling thread.
+  //   - `!has_overlay && !write_buffer_.Empty()`: coalesced DML group commit.
+  CommitRequest req;
+  req.txn = txn;
+  req.is_barrier = has_overlay;
+  req.estimated_bytes =
+      has_overlay ? 0 : txn->write_buffer_.EstimatedWriteBytes();
+
+  const bool is_leader = AcquireLeadershipOrWait(&req);
+  if (has_overlay) {
+    assert(is_leader &&
+           "Barrier DDL CommitRequest must always wake as Leader");
+    (void)is_leader;
+    return ExecuteBarrierDdlCommit(txn, catalog, has_overlay, plan);
+  }
+
+  if (is_leader) {
+    return ExecuteDmlGroupBatch(&req);
+  }
+
+  // Woken as Follower (`req.role == DONE`): Leader already validated, persisted
+  // to RocksDB, published `watermark_->Complete()`, and called
+  // `SsiManager::FinalizeCommitBatch()`. Perform post-commit cleanup in
+  // parallel on this caller's thread.
+  if (!req.status.ok()) {
+    return req.status;
+  }
+
+  CompleteCommittedTransaction(txn, req.commit_ts, req.bumped_ts);
   return Status::Ok();
 }
 
@@ -1058,10 +1619,20 @@ Status TxnManager::CommitExternalBatch(
         "TxnManager::CommitExternalBatch called with empty callback");
   }
 
-  std::lock_guard<std::mutex> lock(commit_mutex_);
+  // Queue as a solo barrier so `populate` always runs on the caller's own
+  // thread once promoted to the front of `commit_queue_`, preserving
+  // `Catalog::schema_lock_ -> Catalog::cache_mu_ -> [Active Leader Role]`.
+  CommitRequest req;
+  req.is_barrier = true;
+  const bool is_leader = AcquireLeadershipOrWait(&req);
+  assert(is_leader &&
+         "Barrier CommitExternalBatch must always wake as Leader on caller "
+         "thread");
+  (void)is_leader;
 
-  const uint64_t current_ts = global_ts_.load(std::memory_order_relaxed);
+  const uint64_t current_ts = watermark_->AllocatedTs();
   if (current_ts == std::numeric_limits<uint64_t>::max()) {
+    ReleaseOrHandoffLeader();
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "TxnManager::CommitExternalBatch exhausted uint64_t commit timestamps");
@@ -1070,25 +1641,46 @@ Status TxnManager::CommitExternalBatch(
 
   rocksdb::WriteBatch batch;
   if (Status st = populate(commit_ts, &batch); !st.ok()) {
-    // Return callback failures (e.g., validation/write build errors) cleanly
-    // without touching RocksDB or publishing `commit_ts`.
+    // Return callback failures cleanly without touching RocksDB, allocating a
+    // watermark span, or stalling subsequent queued commits.
+    ReleaseOrHandoffLeader();
     return st;
   }
+
+  auto alloc_res = watermark_->AllocateBatch(1);
+  if (!alloc_res.ok()) {
+    ReleaseOrHandoffLeader();
+    return alloc_res.status();
+  }
+  assert(alloc_res.value() == commit_ts);
 
   batch.Put(engine_->cf_meta(), kLastCommitTsMetaKey,
             EncodeUint64BE(commit_ts));
 
   // Persist all cf_data/cf_meta mutations together with `meta:last_commit_ts`
-  // BEFORE publishing `global_ts_` so concurrent snapshots never race ahead of
-  // uncommitted or failed writes.
-  Status write_status = engine_->WriteBatch(&batch, sync_wal_);
+  // BEFORE calling `watermark_->Complete()` so concurrent snapshots never race
+  // ahead of uncommitted or failed writes.
+  Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
+  if (write_status.ok()) {
+    write_status = engine_->WriteBatch(&batch, sync_wal_);
+  }
   if (!write_status.ok()) {
+    watermark_->RollbackOrSettle(commit_ts, 1);
+    stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
+    ReleaseOrHandoffLeader();
     return write_status;
   }
 
-  global_ts_.store(commit_ts, std::memory_order_release);
-  // External batches (e.g., DDL index backfill) advance `global_ts_` without an
-  // active `Transaction`, so publish the new watermark explicitly.
+  watermark_->Complete(commit_ts, 1);
+  stat_total_batches_.fetch_add(1, std::memory_order_relaxed);
+  stat_barrier_batches_.fetch_add(1, std::memory_order_relaxed);
+  stat_committed_txns_.fetch_add(1, std::memory_order_relaxed);
+  UpdateMaxBatchSizeStat(1);
+
+  ReleaseOrHandoffLeader();
+
+  // External batches (e.g., DDL index backfill) advance `VisibleTs()` without
+  // an active `Transaction`, so publish the new GC watermark explicitly.
   registry_->OnExternalCommit(commit_ts);
   return Status::Ok();
 }
@@ -1120,12 +1712,35 @@ size_t TxnManager::ActiveTxnCount() const {
 
 uint64_t TxnManager::OldestActiveReadTs() const {
   std::lock_guard<std::mutex> lock(registry_->mu);
-  uint64_t oldest = global_ts_.load(std::memory_order_acquire);
+  uint64_t oldest = watermark_->VisibleTs();
   for (const auto& [txn_id, read_ts] : registry_->active_read_ts) {
     (void)txn_id;
     oldest = std::min(oldest, read_ts);
   }
   return oldest;
+}
+
+CommitPipelineStats TxnManager::GetCommitPipelineStats() const noexcept {
+  return CommitPipelineStats{
+      .total_batches = stat_total_batches_.load(std::memory_order_acquire),
+      .coalesced_batches =
+          stat_coalesced_batches_.load(std::memory_order_acquire),
+      .committed_txns = stat_committed_txns_.load(std::memory_order_acquire),
+      .barrier_batches = stat_barrier_batches_.load(std::memory_order_acquire),
+      .max_batch_size = stat_max_batch_size_.load(std::memory_order_acquire),
+      .failed_batches = stat_failed_batches_.load(std::memory_order_acquire),
+  };
+}
+
+void TxnManager::SetBeforeWriteBatchHookForTest(
+    std::function<Status(size_t batch_txn_count)> hook) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  before_write_batch_hook_ = std::move(hook);
+}
+
+size_t TxnManager::PendingCommitQueueSizeForTest() const {
+  std::lock_guard<std::mutex> q_lock(commit_queue_mu_);
+  return commit_queue_.size();
 }
 
 }  // namespace rocksql

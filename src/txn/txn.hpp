@@ -36,6 +36,7 @@
 #include <string_view>
 
 #include "common/status.hpp"
+#include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -153,7 +154,8 @@ class Transaction {
 
   // --- Pessimistic Row Locking & EPQ Support -------------------------------
 
-  // Result of inspecting the newest committed MVCC version of `logical_key` in
+  // Result of inspecting the newest committed and durably published MVCC
+  // version (`commit_ts <= watermark_->VisibleTs()`) of `logical_key` in
   // RocksDB `cf_data` regardless of `read_ts_` (used after acquiring a row
   // lock to detect concurrent updates under REPEATABLE READ / READ COMMITTED).
   struct LatestCommittedRow {
@@ -184,7 +186,8 @@ class Transaction {
   [[nodiscard]] size_t CaptureLockUndoMark() const;
   void RollbackLocksToMark(size_t mark);
 
-  // Fetches the newest committed version (live row or tombstone) of
+  // Fetches the newest committed and durably published version
+  // (`commit_ts <= watermark_->VisibleTs()`, live row or tombstone) of
   // `logical_key` from RocksDB `cf_data` regardless of `read_ts_`.
   [[nodiscard]] Result<LatestCommittedRow> GetLatestCommittedRow(
       std::string_view logical_key) const;
@@ -229,6 +232,7 @@ class Transaction {
   Transaction(uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
               AccessMode access_mode, bool deferrable, uint32_t session_pid,
               RocksEngine* engine,
+              std::shared_ptr<CommitWatermarkTracker> watermark,
               std::shared_ptr<detail::ActiveTxnRegistry> registry,
               std::shared_ptr<LockManager> lock_manager,
               std::shared_ptr<SsiManager> ssi_manager);
@@ -242,6 +246,7 @@ class Transaction {
   bool query_executed_ = false;
   uint32_t session_pid_ = 0;
   RocksEngine* engine_ = nullptr;
+  std::shared_ptr<CommitWatermarkTracker> watermark_;
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;

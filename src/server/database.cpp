@@ -52,8 +52,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   }
   std::unique_ptr<RocksEngine> engine = std::move(engine_res).value();
 
-  auto txn_manager =
-      std::make_unique<TxnManager>(engine.get(), config.sync_wal);
+  const GroupCommitConfig group_commit_config{
+      .delay_us = config.group_commit_delay_us,
+      .max_batch_size = config.group_commit_max_batch_size,
+      .max_batch_bytes = config.group_commit_max_batch_bytes,
+  };
+  auto txn_manager = std::make_unique<TxnManager>(engine.get(), config.sync_wal,
+                                                  group_commit_config);
   if (!txn_manager->init_status().ok()) {
     return txn_manager->init_status();
   }
@@ -89,9 +94,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           .count();
   spdlog::info(
       "database_opened data_dir=\"{}\" tables={} global_ts={} sync_wal={} "
-      "gc_interval_ms={} elapsed_ms={:.2f}",
+      "gc_interval_ms={} group_commit_delay_us={} "
+      "group_commit_max_batch_size={} group_commit_max_batch_bytes={} "
+      "elapsed_ms={:.2f}",
       config.data_dir, table_count, recovered_ts, config.sync_wal,
-      config.gc_interval_ms, elapsed_ms);
+      config.gc_interval_ms, config.group_commit_delay_us,
+      config.group_commit_max_batch_size, config.group_commit_max_batch_bytes,
+      elapsed_ms);
 
   return db;
 }
