@@ -1,0 +1,824 @@
+# =============================================================================
+# serializable_ssi.test — Phase 2.2 SERIALIZABLE SSI, DEFERRABLE & pg_locks
+# =============================================================================
+#
+# Exercises Phase 2.2 SQL syntax, transaction GUCs, multi-connection SSI
+# serialization anomalies (40001), disjoint fine-grained concurrency, savepoint
+# SIRead lock retention, and live pg_catalog.pg_locks SIReadLock visibility:
+#   1. Classic Write Skew (40001) & Doctor-on-Call invariant preservation.
+#   2. Disjoint PK and secondary-index range non-conflict.
+#   3. PK-range and secondary-index-range phantom write skew (40001).
+#   4. 3-transaction Fekete Read-Only Anomaly (both commit orderings -> 40001)
+#      plus non-conflicting early READ ONLY transaction.
+#   5. SERIALIZABLE, [NOT] DEFERRABLE, SET TRANSACTION, SET SESSION
+#      CHARACTERISTICS, COMMIT/ROLLBACK AND CHAIN, SHOW [default_]transaction_*,
+#      RESET ALL, and READ UNCOMMITTED rejection (0A000).
+#   6. SAVEPOINT SIRead lock retention (40001) & SET SESSION CHARACTERISTICS
+#      savepoint rollback.
+#   7. pg_catalog.pg_locks SIReadLock visibility (tuple/relation, active pid,
+#      post-commit retained pid IS NULL, cleanup to 0).
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Setup
+# -----------------------------------------------------------------------------
+
+txn-state I
+
+statement ok tag=CREATE TABLE
+CREATE TABLE doctors (id INT PRIMARY KEY, on_call BOOLEAN NOT NULL)
+
+statement ok tag=INSERT 0 2
+INSERT INTO doctors VALUES (1, true), (2, true)
+
+statement ok tag=CREATE TABLE
+CREATE TABLE emp (id INT PRIMARY KEY, dept TEXT NOT NULL, salary INT NOT NULL)
+
+statement ok tag=CREATE INDEX
+CREATE INDEX idx_emp_dept ON emp (dept)
+
+statement ok tag=INSERT 0 3
+INSERT INTO emp VALUES (1, 'eng', 100), (2, 'sales', 200), (3, 'ops', 150)
+
+statement ok tag=CREATE TABLE
+CREATE TABLE acct (id INT PRIMARY KEY, bal INT NOT NULL)
+
+statement ok tag=INSERT 0 2
+INSERT INTO acct VALUES (1, 100), (2, 100)
+
+# -----------------------------------------------------------------------------
+# 1. Classic Write Skew (40001) — Doctor-on-Call
+# -----------------------------------------------------------------------------
+
+connection s1
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT COUNT(*) FROM doctors WHERE on_call = true
+----
+2
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT COUNT(*) FROM doctors WHERE on_call = true
+----
+2
+
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE doctors SET on_call = false WHERE id = 1
+
+connection s2
+
+statement ok tag=UPDATE 1
+UPDATE doctors SET on_call = false WHERE id = 2
+
+connection s1
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+connection s2
+
+statement error 40001
+COMMIT
+
+txn-state I
+
+connection default
+
+query IT nosort
+SELECT id, on_call FROM doctors ORDER BY id
+----
+1	f
+2	t
+
+# -----------------------------------------------------------------------------
+# 2. Disjoint PK & Secondary-Index-Range Non-Conflict
+# -----------------------------------------------------------------------------
+
+connection s1
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT salary FROM emp WHERE id = 1
+----
+100
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT salary FROM emp WHERE id = 2
+----
+200
+
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE emp SET salary = salary + 10 WHERE id = 1
+
+connection s2
+
+statement ok tag=UPDATE 1
+UPDATE emp SET salary = salary + 20 WHERE id = 2
+
+connection s1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s2
+
+statement ok tag=COMMIT
+COMMIT
+
+# Disjoint secondary-index ranges (`dept = 'eng'` vs `dept = 'sales'`) on the
+# same index both commit cleanly.
+connection s1
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query II nosort
+SELECT id, salary FROM emp WHERE dept = 'eng'
+----
+1	110
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query II nosort
+SELECT id, salary FROM emp WHERE dept = 'sales'
+----
+2	220
+
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE emp SET salary = salary + 5 WHERE dept = 'eng'
+
+connection s2
+
+statement ok tag=UPDATE 1
+UPDATE emp SET salary = salary + 5 WHERE dept = 'sales'
+
+statement ok tag=INSERT 0 1
+INSERT INTO emp VALUES (4, 'sales', 250)
+
+connection s1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s2
+
+statement ok tag=COMMIT
+COMMIT
+
+connection default
+
+query ITI nosort
+SELECT id, dept, salary FROM emp ORDER BY id
+----
+1	eng	115
+2	sales	225
+3	ops	150
+4	sales	250
+
+# -----------------------------------------------------------------------------
+# 3. PK-Range & Secondary-Index-Range Phantom Write Skew (40001)
+# -----------------------------------------------------------------------------
+
+# 3a. PK-range phantom skew: [10..20] vs [30..40].
+connection s1
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT id FROM emp WHERE id BETWEEN 10 AND 20
+----
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT id FROM emp WHERE id BETWEEN 30 AND 40
+----
+
+connection s1
+
+statement ok tag=INSERT 0 1
+INSERT INTO emp VALUES (35, 'hr', 350)
+
+connection s2
+
+statement ok tag=INSERT 0 1
+INSERT INTO emp VALUES (15, 'hr', 150)
+
+connection s1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s2
+
+statement error 40001
+COMMIT
+
+txn-state I
+
+# 3b. Secondary-index-range phantom skew: `dept = 'legal'` vs `dept = 'qa'`.
+connection default
+
+query T nosort
+EXPLAIN SELECT id FROM emp WHERE dept = 'legal'
+----
+Projection (id) (cost=377.00 rows=300)
+  -> IndexScan on emp using idx_emp_dept (range, covering=true, cond=[dept = 'legal'], cols=[id]) (cost=362.00 rows=300)
+
+connection s1
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT id FROM emp WHERE dept = 'legal'
+----
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT id FROM emp WHERE dept = 'qa'
+----
+
+connection s1
+
+statement ok tag=INSERT 0 1
+INSERT INTO emp VALUES (50, 'qa', 500)
+
+connection s2
+
+statement ok tag=INSERT 0 1
+INSERT INTO emp VALUES (51, 'legal', 510)
+
+connection s1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s2
+
+statement error 40001
+COMMIT
+
+txn-state I
+
+# -----------------------------------------------------------------------------
+# 4. 3-Transaction Fekete Read-Only Anomaly (40001) & Early Non-Conflict
+# -----------------------------------------------------------------------------
+
+# Case A: `T_ro` commits BEFORE `T2` -> `T2` fails at COMMIT with `40001`.
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection s3
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 200 WHERE id = 2
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s_ro
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+100
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+200
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s2
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+100
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 150 WHERE id = 1
+
+statement error 40001
+COMMIT
+
+txn-state I
+
+# Case B: `T2` commits BEFORE `T_ro` finishes reading -> `T_ro` fails `40001`.
+connection default
+
+statement ok tag=UPDATE 2
+UPDATE acct SET bal = 100
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection s3
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 200 WHERE id = 2
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s_ro
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+200
+
+connection s2
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+100
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 150 WHERE id = 1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s_ro
+
+statement error 40001
+SELECT bal FROM acct WHERE id = 1
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
+
+txn-state I
+
+# Case C: Non-conflicting early READ ONLY txn (`T_ro.read_ts < T3.commit_ts`)
+# commits cleanly alongside `T2` and `T3`.
+connection default
+
+statement ok tag=UPDATE 2
+UPDATE acct SET bal = 100
+
+connection s_ro
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection s3
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection s_ro
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+100
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+100
+
+connection s3
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 200 WHERE id = 2
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s2
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+100
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 150 WHERE id = 1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s_ro
+
+statement ok tag=COMMIT
+COMMIT
+
+# -----------------------------------------------------------------------------
+# 5. SERIALIZABLE & DEFERRABLE SQL Modes, GUCs, Chaining, RESET ALL & 0A000
+# -----------------------------------------------------------------------------
+
+connection default
+
+query T nosort
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW default_transaction_deferrable
+----
+off
+
+statement error 0A000
+BEGIN ISOLATION LEVEL READ UNCOMMITTED
+
+statement error 0A000
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+
+statement error 0A000
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE
+
+query T nosort
+SHOW transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW transaction_read_only
+----
+on
+
+query T nosort
+SHOW transaction_deferrable
+----
+on
+
+statement ok tag=SET
+SET TRANSACTION READ WRITE, NOT DEFERRABLE
+
+query T nosort
+SHOW transaction_read_only
+----
+off
+
+query T nosort
+SHOW transaction_deferrable
+----
+off
+
+statement ok tag=SET
+SET TRANSACTION READ ONLY, DEFERRABLE
+
+# Once a query consumes the snapshot, SET TRANSACTION rejects with `25001`.
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+150
+
+statement error 25001
+SET TRANSACTION NOT DEFERRABLE
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK AND CHAIN
+
+txn-state T
+
+query T nosort
+SHOW transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW transaction_read_only
+----
+on
+
+query T nosort
+SHOW transaction_deferrable
+----
+on
+
+statement ok tag=COMMIT
+COMMIT AND CHAIN
+
+txn-state T
+
+query T nosort
+SHOW transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW transaction_deferrable
+----
+on
+
+statement ok tag=COMMIT
+COMMIT
+
+txn-state I
+
+statement ok tag=SET
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE
+
+query T nosort
+SHOW default_transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW default_transaction_deferrable
+----
+on
+
+query T nosort
+SHOW transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW transaction_deferrable
+----
+on
+
+statement ok tag=BEGIN
+START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE, NOT DEFERRABLE
+
+query T nosort
+SHOW transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW transaction_read_only
+----
+off
+
+query T nosort
+SHOW transaction_deferrable
+----
+off
+
+statement ok tag=COMMIT
+COMMIT
+
+statement ok tag=RESET
+RESET ALL
+
+query T nosort
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW default_transaction_deferrable
+----
+off
+
+# -----------------------------------------------------------------------------
+# 6. Savepoint SIRead Retention & SET SESSION CHARACTERISTICS Rollback
+# -----------------------------------------------------------------------------
+
+# 6a. SIRead locks acquired before `ROLLBACK TO SAVEPOINT` are retained.
+connection s1
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp1
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+150
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp1
+
+connection s2
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT bal FROM acct WHERE id = 2
+----
+200
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 300 WHERE id = 1
+
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 400 WHERE id = 2
+
+connection s2
+
+statement ok tag=COMMIT
+COMMIT
+
+connection s1
+
+statement error 40001
+COMMIT
+
+txn-state I
+
+# 6b. `SET SESSION CHARACTERISTICS` rolls back across `ROLLBACK TO SAVEPOINT`.
+connection default
+
+statement ok tag=BEGIN
+BEGIN
+
+statement ok tag=SAVEPOINT
+SAVEPOINT sp_sess
+
+statement ok tag=SET
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE
+
+query T nosort
+SHOW default_transaction_isolation
+----
+serializable
+
+query T nosort
+SHOW default_transaction_deferrable
+----
+on
+
+statement ok tag=ROLLBACK
+ROLLBACK TO SAVEPOINT sp_sess
+
+query T nosort
+SHOW default_transaction_isolation
+----
+repeatable read
+
+query T nosort
+SHOW default_transaction_deferrable
+----
+off
+
+statement ok tag=COMMIT
+COMMIT
+
+# -----------------------------------------------------------------------------
+# 7. pg_catalog.pg_locks SIReadLock Visibility (Active & Retained)
+# -----------------------------------------------------------------------------
+
+query I nosort
+SELECT COUNT(*) FROM pg_catalog.pg_locks
+----
+0
+
+connection s1
+
+statement ok tag=SET
+SET application_name = 'slt_ssi_s1'
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query I nosort
+SELECT bal FROM acct WHERE id = 1
+----
+300
+
+query I nosort
+SELECT COUNT(*) FROM doctors
+----
+2
+
+connection s2
+
+statement ok tag=SET
+SET application_name = 'slt_ssi_s2'
+
+statement ok tag=BEGIN
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection default
+
+query TTTITTTTTT nosort
+SELECT l.locktype,
+       c.relname,
+       l.mode,
+       l.database,
+       l.transactionid > 0,
+       l.pid IS NOT NULL,
+       l.pid <> pg_backend_pid(),
+       l.granted,
+       l.waitstart IS NULL,
+       a.application_name || ':' || a.state
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON l.relation = c.oid
+JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid
+ORDER BY c.relname, l.locktype
+----
+tuple	acct	SIReadLock	16384	t	t	t	t	t	slt_ssi_s1:idle in transaction
+relation	doctors	SIReadLock	16384	t	t	t	t	t	slt_ssi_s1:idle in transaction
+
+# Commit `s1` while `s2` stays open -> `s1`'s SIRead locks are retained with
+# `pid IS NULL` until `s2` completes.
+connection s1
+
+statement ok tag=UPDATE 1
+UPDATE acct SET bal = 301 WHERE id = 1
+
+statement ok tag=COMMIT
+COMMIT
+
+connection default
+
+query TTTITTTT nosort
+SELECT l.locktype,
+       c.relname,
+       l.mode,
+       l.database,
+       l.transactionid > 0,
+       l.pid IS NULL,
+       l.granted,
+       l.waitstart IS NULL
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON l.relation = c.oid
+ORDER BY c.relname, l.locktype
+----
+tuple	acct	SIReadLock	16384	t	t	t	t
+relation	doctors	SIReadLock	16384	t	t	t	t
+
+connection s2
+
+statement ok tag=COMMIT
+COMMIT
+
+disconnect s1
+disconnect s2
+disconnect s3
+disconnect s_ro
+
+connection default
+
+query I nosort
+SELECT COUNT(*) FROM pg_catalog.pg_locks
+----
+0

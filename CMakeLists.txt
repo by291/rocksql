@@ -122,7 +122,7 @@ if(BUILD_TESTING)
   # ===========================================================================
   # Tier 1a (unit):        `rocksql_unit_tests` (26 sources) — sandbox-safe C++
   #                        subsystem tests (no TCP socket binding).
-  # Tier 1b (integration): `rocksql_integration_tests` (12 sources) — sandbox-safe
+  # Tier 1b (integration): `rocksql_integration_tests` (13 sources) — sandbox-safe
   #                        embedded Database/Session end-to-end tests.
   # Tier 2  (slt):         `sqllogictest_suite` — zero-recompile `.test` runner
   #                        auto-discovering `tests/sqllogictest/suites/*.test`.
@@ -185,6 +185,7 @@ if(BUILD_TESTING)
     tests/integration/m2_txn_concurrency_test.cpp
     tests/integration/txn_savepoint_readonly_test.cpp
     tests/integration/row_locks_deadlock_test.cpp
+    tests/integration/serializable_ssi_test.cpp
     tests/integration/session_timeouts_activity_test.cpp
     tests/integration/m3_agg_sort_limit_test.cpp
     tests/integration/m3_join_exec_test.cpp
