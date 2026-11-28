@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Defines RockSQL's strongly-typed, self-contained C++20 AST produced from
-// `libpg-query`'s PostgreSQL JSON parse trees. Downstream modules (`Binder` and
-// `Planner`) consume only these types and never depend on `<pg_query.h>` or
+// `libpg-query`'s PostgreSQL protobuf parse trees. Downstream modules (`Binder`
+// and `Planner`) consume only these types and never depend on `<pg_query.h>` or
 // raw PostgreSQL parse-tree node names.
 //
 // M1 Statement Coverage:

@@ -1,208 +1,150 @@
 #pragma once
 
 // =============================================================================
-// parser/parser_internal.hpp — Private Parser Helpers & Cross-TU Entry Points
+// parser/parser_internal.hpp — Private Protobuf-C Parser Helpers & Entry Points
 // =============================================================================
 //
-// Declares protobuf-JSON inspection helpers, shared type/relation/cloning
-// routines, and cross-translation-unit parse entry points shared strictly among
-// the parser implementation files in `src/parser/`:
-//   - `parse_expr.cpp` (TypeName/RangeVar normalization, AST deep cloning,
-//                       `ParseExpr` node-tag dispatch table, and all scalar /
-//                       subquery expression converters)
-//   - `parse_stmt.cpp` (`FROM`-clause `ParseTableExpr` dispatch table, `WITH`
-//                       CTEs, `ParseSelectStmtNode`, DDL/DML/txn/`EXPLAIN`/
-//                       `VACUUM`/`ANALYZE` statement dispatch table, and public
-//                       `Parser::Parse`)
+// Declares null-safe `protobuf-c` AST inspection helpers, shared type/relation/
+// cloning routines, and cross-translation-unit parse entry points shared
+// strictly among the parser implementation files in `src/parser/`:
+//   - `parse_expr.cpp` (`TypeName`/`RangeVar` normalization, AST deep cloning,
+//                       `ParseExpr` `node_case` switch dispatch, and all
+//                       scalar / subquery expression converters)
+//   - `parse_stmt.cpp` (`FROM`-clause `ParseTableExpr`, `WITH` CTEs,
+//                       `ParseSelectStmtNode`, DDL/DML/txn/`EXPLAIN`/`VACUUM`/
+//                       `ANALYZE` converters, and public `Parser::Parse`)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/parser/parser.hpp`,
 //   `src/parser/ast.hpp`, or any file outside `src/parser/`. Downstream modules
 //   (`Binder`, `Planner`, `Session`) consume only `parser/parser.hpp` and
-//   `parser/ast.hpp` and never depend on `<nlohmann/json.hpp>` or
-//   `<pg_query.h>`.
+//   `parser/ast.hpp` and never depend on `<pg_query.h>` or
+//   `<protobuf/pg_query.pb-c.h>`.
 //
-// Critical `libpg-query` Protobuf-JSON Invariants:
-//   1. Default Omission:
-//      Protobuf omits scalar fields equal to their type default (`0`, `false`,
-//      `""`) and empty repeated arrays. For example:
-//        - `0` integer literal -> `{"A_Const": {"ival": {}}}`
-//        - `""` string literal -> `{"A_Const": {"sval": {}}}`
-//        - `false` boolean     -> `{"A_Const": {"boolval": {}}}`
-//        - Missing `"stmts"`, `"if_not_exists"`, `"missing_ok"`, `"schemaname"`,
-//          `"aliasname"`, `"fromClause"`, etc. all mean empty / false.
-//      Every JSON accessor below treats missing keys as protobuf defaults
-//      rather than assuming keys are always materialized.
+// Key `libpg-query` Protobuf Invariants:
+//   1. Strongly-Typed Nodes & Enums:
+//      Every PostgreSQL AST node unpacks into a typed `PgQuery__*` struct with
+//      explicit enum discriminators (`PgQuery__Node__NodeCase`,
+//      `PgQuery__AConst__ValCase`, `PgQuery__AExprKind`, etc.), eliminating
+//      JSON string-key fragility and protobuf-JSON default-omission pitfalls.
 //
 //   2. Literal Promotion & Unary Negation Boundaries:
 //      PostgreSQL's scanner emits integers outside `int32_t` as `FCONST`
-//      (`Float` node with string `"fval"`). Pure-integer `fval` strings within
-//      `int64_t` are promoted to `INT8`; `-(9223372036854775808)` appearing as
-//      a unary `A_Expr` is folded cleanly to `INT64_MIN` before float widening.
+//      (`PgQuery__Float` with string `fval`). Pure-integer `fval` strings
+//      within `int64_t` promote to `INT8`; `-(9223372036854775808)` appearing as
+//      a unary `A_Expr` folds cleanly to `INT64_MIN` before float widening.
 // =============================================================================
 
-#include <cstdint>
-#include <limits>
+#include <protobuf/pg_query.pb-c.h>
+
+#include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
-#include <utility>
-
-#include <nlohmann/json.hpp>
 
 #include "common/status.hpp"
+#include "common/text_utils.hpp"
 #include "common/type.hpp"
 #include "parser/ast.hpp"
 
 namespace rocksql::parser_detail {
 
-using nlohmann::json;
-
 // -----------------------------------------------------------------------------
-// Safe Protobuf-JSON Accessors
+// Null-Safe `protobuf-c` Accessors & Diagnostic Name Helpers
 // -----------------------------------------------------------------------------
 
-// Reads an optional boolean field from a protobuf-JSON object, returning
-// `default_val` when the key was omitted due to protobuf default omission.
-inline Result<bool> ReadBoolField(const json& obj, std::string_view key,
-                                  bool default_val = false) {
-  if (!obj.is_object()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: expected JSON object");
-  }
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    return default_val;
-  }
-  if (!it->is_boolean()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Parser: expected boolean field '" + std::string(key) + "'");
-  }
-  return it->get<bool>();
+// Converts a `protobuf-c` C string pointer into `std::string_view`, treating
+// `nullptr` identically to `""`.
+[[nodiscard]] inline std::string_view PbStr(const char* s) noexcept {
+  return (s != nullptr) ? std::string_view(s) : std::string_view{};
 }
 
-// Reads an optional signed 32-bit integer field from a protobuf-JSON object,
-// validating `int32_t` bounds (`22003` on overflow) and treating omitted keys
-// as `default_val`.
-inline Result<int32_t> ReadInt32Field(const json& obj, std::string_view key,
-                                      int32_t default_val = 0) {
-  if (!obj.is_object()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: expected JSON object");
+// Wraps a `protobuf-c` repeated `PgQuery__Node**` array into a bounds-safe
+// `std::span`, collapsing null pointers to an empty span.
+[[nodiscard]] inline std::span<PgQuery__Node* const> PbNodes(
+    PgQuery__Node* const* items, size_t count) noexcept {
+  if (items == nullptr || count == 0) {
+    return {};
   }
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    return default_val;
-  }
-  if (!it->is_number_integer()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Parser: expected integer field '" + std::string(key) + "'");
-  }
-  const int64_t raw = it->get<int64_t>();
-  if (raw < std::numeric_limits<int32_t>::min() ||
-      raw > std::numeric_limits<int32_t>::max()) {
-    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                         "integer literal out of int32 range");
-  }
-  return static_cast<int32_t>(raw);
+  return {items, count};
 }
 
-// Reads an optional string field from a protobuf-JSON object, returning
-// `default_val` when omitted.
-inline Result<std::string> ReadStringField(const json& obj,
-                                           std::string_view key,
-                                           std::string default_val = {}) {
-  if (!obj.is_object()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: expected JSON object");
+// Resolves a `PgQuery__Node`'s schema field name (e.g. `"view_stmt"`,
+// `"boolean_test"`) via its `protobuf-c` descriptor for readable error text.
+[[nodiscard]] inline std::string_view PbNodeTypeName(
+    const PgQuery__Node* node) noexcept {
+  if (node == nullptr || node->node_case == PG_QUERY__NODE__NODE__NOT_SET) {
+    return "<empty>";
   }
-  const auto it = obj.find(key);
-  if (it == obj.end()) {
-    return default_val;
+  const ProtobufCFieldDescriptor* fd = protobuf_c_message_descriptor_get_field(
+      &pg_query__node__descriptor, static_cast<unsigned>(node->node_case));
+  if (fd != nullptr && fd->name != nullptr) {
+    return fd->name;
   }
-  if (!it->is_string()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Parser: expected string field '" + std::string(key) + "'");
-  }
-  return it->get<std::string>();
+  return "<unknown>";
 }
 
-// Returns true when `obj[key]` exists and is a non-empty JSON array.
-inline bool HasNonEmptyArray(const json& obj, std::string_view key) {
-  const auto it = obj.find(key);
-  return it != obj.end() && it->is_array() && !it->empty();
+// Resolves a `protobuf-c` enum value's symbolic name (e.g. `"OBJECT_VIEW"`,
+// `"TRANS_STMT_SAVEPOINT"`) for readable unsupported-feature diagnostics.
+[[nodiscard]] inline std::string_view PbEnumName(
+    const ProtobufCEnumDescriptor& desc, int value) noexcept {
+  const ProtobufCEnumValue* ev =
+      protobuf_c_enum_descriptor_get_value(&desc, value);
+  if (ev != nullptr && ev->name != nullptr) {
+    return ev->name;
+  }
+  return "<unknown>";
 }
 
-// Returns true when `obj[key]` is present and non-null.
-inline bool HasField(const json& obj, std::string_view key) {
-  const auto it = obj.find(key);
-  return it != obj.end() && !it->is_null();
-}
-
-// Extracts the single variant `(tag, payload)` from a `libpg-query` `Node`
-// wrapper object such as `{"SelectStmt": {...}}` or `{"A_Star": {}}`.
-inline Result<std::pair<std::string_view, const json*>> UnwrapNode(
-    const json& node) {
-  if (!node.is_object() || node.size() != 1) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: malformed PostgreSQL AST node wrapper");
-  }
-  const auto it = node.begin();
-  if (!it.value().is_object()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: PostgreSQL AST node payload is not an object");
-  }
-  return std::pair<std::string_view, const json*>{it.key(), &it.value()};
-}
-
-// Extracts a string from a wrapped `{"String": {"sval": "..."}}` node.
-// Missing `"sval"` represents `""` due to protobuf-JSON default omission.
-inline Result<std::string> ExtractPgStringNode(const json& node) {
-  auto unwrapped = UnwrapNode(node);
-  if (!unwrapped.ok()) {
-    return unwrapped.status();
-  }
-  const auto [tag, payload] = unwrapped.value();
-  if (tag != "String") {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "Parser: expected String identifier node, got " +
-                             std::string(tag));
-  }
-  return ReadStringField(*payload, "sval", "");
-}
-
-// Rejects unsupported non-empty PostgreSQL clauses uniformly with `0A000`.
-inline Status Unsupported(std::string_view feature) {
-  return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                       "feature not supported: " + std::string(feature));
+// Rejects unsupported PostgreSQL constructs uniformly with SQLSTATE `0A000`.
+[[nodiscard]] inline Status Unsupported(std::string_view feature) {
+  return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                        "feature not supported: {}", feature);
 }
 
 // Locale-independent ASCII lowercase normalization for SQL identifiers and
 // built-in function/type/collation names.
-inline std::string ToLowerAscii(std::string_view s) {
+[[nodiscard]] inline std::string ToLowerAscii(std::string_view s) {
   std::string out;
   out.reserve(s.size());
   for (char ch : s) {
-    out.push_back(
-        (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+    out.push_back(text_utils::ToLowerAscii(ch));
   }
   return out;
 }
 
+// Extracts a string from a `PgQuery__Node` holding `PG_QUERY__NODE__NODE_STRING`.
+[[nodiscard]] inline Result<std::string> ExtractPgStringNode(
+    const PgQuery__Node* node) {
+  if (node == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: null PostgreSQL AST node");
+  }
+  if (node->node_case != PG_QUERY__NODE__NODE_STRING) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "Parser: expected String identifier node, got {}",
+                          PbNodeTypeName(node));
+  }
+  if (node->string == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: null String identifier payload");
+  }
+  return std::string(PbStr(node->string->sval));
+}
+
 // Parsed 1- or 2-part SQL identifier (`[schema.]name`) extracted from a
-// PostgreSQL JSON list of `String` nodes.
+// PostgreSQL list of `String` nodes.
 struct PgQualifiedName {
   std::string schema;  // Empty when unqualified.
   std::string name;
 };
 
 // Extracts a 1-part (`[name]`) or 2-part (`[schema, name]`) identifier from a
-// non-empty JSON array of `String` nodes, rejecting >=3-part names with `0A000`.
-Result<PgQualifiedName> ExtractPgQualifiedName(
-    const json& name_arr, std::string_view multi_part_feature);
+// non-empty span of `String` nodes, rejecting >=3-part names with `0A000`.
+[[nodiscard]] Result<PgQualifiedName> ExtractPgQualifiedName(
+    std::span<PgQuery__Node* const> name_nodes,
+    std::string_view multi_part_feature);
 
 // -----------------------------------------------------------------------------
 // Shared TypeName, RangeVar & AST Cloning Helpers (defined in parse_expr.cpp)
@@ -210,40 +152,46 @@ Result<PgQualifiedName> ExtractPgQualifiedName(
 
 // Extracts an unqualified lowercase PostgreSQL type name from `TypeName.names`,
 // stripping an optional `pg_catalog` schema qualifier.
-Result<std::string> ExtractBaseTypeName(const json& type_name);
+[[nodiscard]] Result<std::string> ExtractBaseTypeName(
+    const PgQuery__TypeName& type_name);
 
-// Normalizes a PostgreSQL `TypeName` JSON object into a RockSQL `LogicalType`.
+// Normalizes a PostgreSQL `TypeName` into a RockSQL `LogicalType`.
 // When `allow_array == true` (for `TypeCast` expressions), array types such as
 // `int2[]` map to PG array-formatted `TEXT`.
-Result<LogicalType> ParseTypeName(const json& type_name,
-                                  bool allow_array = false);
+[[nodiscard]] Result<LogicalType> ParseTypeName(
+    const PgQuery__TypeName& type_name, bool allow_array = false);
 
-// Extracts `(schema_name, table_name, alias)` from a `RangeVar` JSON object,
-// rejecting catalog qualifiers, `ONLY` modifiers, and `TEMPORARY`/`UNLOGGED`
-// relations with `0A000`.
-Result<ast::TableRef> ParseRangeVar(const json& rv, bool allow_alias);
+// Extracts `(schema_name, table_name, alias)` from a `RangeVar`, rejecting
+// catalog qualifiers, `ONLY` modifiers, and `TEMPORARY`/`UNLOGGED` relations
+// with `0A000`.
+[[nodiscard]] Result<ast::TableRef> ParseRangeVar(const PgQuery__RangeVar& rv,
+                                                  bool allow_alias);
 
 // Deep-copies an unbound expression subtree (used when desugaring syntactic
 // sugar like `BETWEEN` and `IN` where the LHS appears multiple times).
-std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr);
+[[nodiscard]] std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr);
 
 // Deep-copies an unbound `FROM`-clause `TableExpr` subtree.
-std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node);
+[[nodiscard]] std::unique_ptr<ast::TableExpr> CloneTableExpr(
+    const ast::TableExpr& node);
 
 // Deep-copies an unbound `SelectStmt` subtree (including CTEs and subqueries).
-std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st);
+[[nodiscard]] std::unique_ptr<ast::SelectStmt> CloneSelectStmt(
+    const ast::SelectStmt& st);
 
 // -----------------------------------------------------------------------------
 // Cross-TU Entry Points
 // -----------------------------------------------------------------------------
 
-// Converts a wrapped `libpg-query` expression JSON node into `ast::Expr` via
-// the declarative dispatch table in `parse_expr.cpp`.
-Result<std::unique_ptr<ast::Expr>> ParseExpr(const json& node);
+// Converts a `PgQuery__Node` expression into `ast::Expr` via typed `node_case`
+// switch dispatch in `parse_expr.cpp`.
+[[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseExpr(
+    const PgQuery__Node* node);
 
-// Converts a `SelectStmt` payload (not wrapped) into `ast::SelectStmt` via
-// `parse_stmt.cpp` (invoked for top-level `SELECT`, CTEs, `FROM` subqueries,
-// and `SubLink` expression subqueries).
-Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(const json& stmt);
+// Converts a `PgQuery__SelectStmt` into `ast::SelectStmt` via `parse_stmt.cpp`
+// (invoked for top-level `SELECT`, CTEs, `FROM` subqueries, and `SubLink`
+// expression subqueries).
+[[nodiscard]] Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
+    const PgQuery__SelectStmt& stmt);
 
 }  // namespace rocksql::parser_detail
