@@ -123,17 +123,25 @@ uint64_t DecodeUint64BE(std::string_view bytes) {
 Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
                          IsolationLevel isolation_level, AccessMode access_mode,
                          RocksEngine* engine,
-                         std::shared_ptr<detail::ActiveTxnRegistry> registry)
+                         std::shared_ptr<detail::ActiveTxnRegistry> registry,
+                         std::shared_ptr<LockManager> lock_manager)
     : txn_id_(txn_id),
       read_ts_(read_ts),
       isolation_level_(isolation_level),
       access_mode_(access_mode),
       engine_(engine),
-      registry_(std::move(registry)) {}
+      registry_(std::move(registry)),
+      lock_manager_(std::move(lock_manager)) {}
 
 Transaction::~Transaction() {
-  if (state_ == State::ACTIVE && registry_) {
-    registry_->Unregister(txn_id_);
+  if (state_ == State::ACTIVE) {
+    // Release row locks before unregistering from the active-txn registry.
+    if (lock_manager_) {
+      lock_manager_->ReleaseAll(txn_id_);
+    }
+    if (registry_) {
+      registry_->Unregister(txn_id_);
+    }
   }
 }
 
@@ -163,9 +171,17 @@ void Transaction::BufferDelete(std::string logical_key) {
 
 void Transaction::CommitStatement() {
   write_buffer_.CommitStatement(read_ts_, isolation_level_);
+  if (lock_manager_) {
+    lock_manager_->CommitStatement(txn_id_);
+  }
 }
 
-void Transaction::RollbackStatement() { write_buffer_.RollbackStatement(); }
+void Transaction::RollbackStatement() {
+  write_buffer_.RollbackStatement();
+  if (lock_manager_) {
+    lock_manager_->RollbackStatement(txn_id_);
+  }
+}
 
 bool Transaction::HasPendingStatementWrite(std::string_view logical_key) const {
   return write_buffer_.HasPendingStatementWrite(logical_key);
@@ -173,19 +189,138 @@ bool Transaction::HasPendingStatementWrite(std::string_view logical_key) const {
 
 void Transaction::Savepoint(std::string name) {
   write_buffer_.Savepoint(std::move(name));
+  if (lock_manager_) {
+    lock_manager_->Savepoint(txn_id_);
+  }
 }
 
 Status Transaction::RollbackToSavepoint(std::string_view name) {
-  return write_buffer_.RollbackToSavepoint(name);
+  const std::optional<size_t> sp_idx = write_buffer_.FindSavepointIndex(name);
+  Status st = write_buffer_.RollbackToSavepoint(name);
+  if (!st.ok()) {
+    return st;
+  }
+  if (lock_manager_ && sp_idx.has_value()) {
+    lock_manager_->RollbackToSavepoint(txn_id_, *sp_idx);
+  }
+  return Status::Ok();
 }
 
 Status Transaction::ReleaseSavepoint(std::string_view name) {
-  return write_buffer_.ReleaseSavepoint(name);
+  const std::optional<size_t> sp_idx = write_buffer_.FindSavepointIndex(name);
+  Status st = write_buffer_.ReleaseSavepoint(name);
+  if (!st.ok()) {
+    return st;
+  }
+  if (lock_manager_ && sp_idx.has_value()) {
+    lock_manager_->ReleaseSavepoint(txn_id_, *sp_idx);
+  }
+  return Status::Ok();
 }
 
 std::optional<size_t> Transaction::FindSavepointIndex(
     std::string_view name) const {
   return write_buffer_.FindSavepointIndex(name);
+}
+
+Result<LockAcquireOutcome> Transaction::AcquireRowLock(
+    std::string_view logical_key, uint32_t table_id, RowLockMode mode,
+    LockWaitPolicy wait_policy, SessionActivity* activity,
+    uint64_t lock_timeout_ms) {
+  if (state_ != State::ACTIVE) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::AcquireRowLock called on non-active transaction");
+  }
+  if (!lock_manager_) {
+    return LockAcquireOutcome::ACQUIRED;
+  }
+  const uint32_t session_pid = activity != nullptr ? activity->pid() : 0;
+  return lock_manager_->Acquire(txn_id_, session_pid, table_id, logical_key,
+                                mode, wait_policy, activity, lock_timeout_ms);
+}
+
+void Transaction::ReleaseLastRowLockIfNew(std::string_view logical_key) {
+  if (lock_manager_) {
+    lock_manager_->RollbackUncommittedLock(txn_id_, logical_key);
+  }
+}
+
+Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
+    std::string_view logical_key) const {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow called with null RocksEngine");
+  }
+
+  // Seek to `(logical_key || ~UINT64_MAX)` so RocksDB lands directly on the
+  // newest committed MVCC version (live row or tombstone) regardless of
+  // `read_ts_`. Keep `upper_bound` alive past `db_iter` destruction.
+  const std::string seek_key =
+      KeyCodec::EncodeMvccKey(logical_key, std::numeric_limits<uint64_t>::max());
+  const std::string upper_bound = KeyCodec::PrefixUpperBound(logical_key);
+
+  rocksdb::ReadOptions read_opts;
+  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
+  if (!upper_bound.empty()) {
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+
+  auto db_iter = engine_->NewDataIterator(read_opts);
+  if (!db_iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow failed to allocate RocksDB "
+        "iterator");
+  }
+
+  db_iter->Seek(seek_key);
+  if (!db_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow RocksDB seek failed: " +
+            db_iter->status().ToString());
+  }
+
+  if (!db_iter->Valid()) {
+    return LatestCommittedRow{};
+  }
+
+  const rocksdb::Slice raw_key_slice = db_iter->key();
+  const std::string_view raw_key(raw_key_slice.data(), raw_key_slice.size());
+  std::string_view decoded_lk;
+  uint64_t commit_ts = 0;
+  if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow encountered malformed MVCC key");
+  }
+
+  if (decoded_lk != logical_key) {
+    return LatestCommittedRow{};
+  }
+
+  const rocksdb::Slice val_slice = db_iter->value();
+  const std::string_view val_view(val_slice.data(), val_slice.size());
+
+  LatestCommittedRow result;
+  result.exists = true;
+  result.commit_ts = commit_ts;
+  result.is_tombstone = RowCodec::IsTombstone(val_view);
+  if (!result.is_tombstone) {
+    result.value.assign(val_view.data(), val_view.size());
+  }
+  return result;
+}
+
+bool Transaction::HasLocalWrite(std::string_view logical_key) const {
+  return write_buffer_.FindCommitted(logical_key) != nullptr;
+}
+
+void Transaction::RecordReadCommittedConflictTs(std::string_view logical_key,
+                                                uint64_t conflict_ts) {
+  write_buffer_.RecordReadCommittedConflictTs(logical_key, conflict_ts);
 }
 
 Result<std::optional<std::string>> Transaction::Get(
@@ -281,7 +416,8 @@ std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
 TxnManager::TxnManager(RocksEngine* engine, bool sync_wal)
     : engine_(engine),
       sync_wal_(sync_wal),
-      registry_(std::make_shared<detail::ActiveTxnRegistry>()) {
+      registry_(std::make_shared<detail::ActiveTxnRegistry>()),
+      lock_manager_(std::make_shared<LockManager>()) {
   if (engine_ == nullptr) {
     init_status_ = Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -336,8 +472,8 @@ std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
         std::max(registry_->latest_global_ts, read_ts);
   }
 
-  return std::unique_ptr<Transaction>(
-      new Transaction(txn_id, read_ts, iso, mode, engine_, registry_));
+  return std::unique_ptr<Transaction>(new Transaction(
+      txn_id, read_ts, iso, mode, engine_, registry_, lock_manager_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(
@@ -438,9 +574,13 @@ Status TxnManager::Commit(Transaction* txn) {
         "cannot execute COMMIT with buffered writes in a read-only transaction");
   }
 
-  // Read-only fast path: skip commit lock, timestamp increment, and WAL write.
+  // Read-only fast path: skip commit lock, timestamp increment, and WAL write,
+  // while releasing any row locks acquired (e.g. `SELECT ... FOR UPDATE`).
   if (txn->write_buffer_.Empty()) {
     txn->state_ = Transaction::State::COMMITTED;
+    if (lock_manager_) {
+      lock_manager_->ReleaseAll(txn->txn_id_);
+    }
     registry_->Unregister(txn->txn_id_);
     return Status::Ok();
   }
@@ -556,8 +696,15 @@ Status TxnManager::Commit(Transaction* txn) {
     return write_status;
   }
 
+  // Strict publish-before-unlock invariant: `WriteBatch` MUST be durable in
+  // RocksDB and `global_ts_` MUST be published with release semantics BEFORE
+  // releasing row locks, guaranteeing every woken waiter immediately observes
+  // `commit_ts` via `GetLatestCommittedRow()` and `BeginStatement()`.
   global_ts_.store(commit_ts, std::memory_order_release);
   txn->state_ = Transaction::State::COMMITTED;
+  if (lock_manager_) {
+    lock_manager_->ReleaseAll(txn->txn_id_);
+  }
   // Atomically advance `latest_global_ts`, drop `txn_id_`, and publish the
   // new `live_safe_gc_ts` under `registry_->mu` after `global_ts_` is visible.
   registry_->OnCommit(txn->txn_id_, commit_ts);
@@ -623,6 +770,9 @@ void TxnManager::Abort(Transaction* txn) {
 
   txn->write_buffer_.Clear();
   txn->state_ = Transaction::State::ABORTED;
+  if (lock_manager_) {
+    lock_manager_->ReleaseAll(txn->txn_id_);
+  }
   registry_->Unregister(txn->txn_id_);
 }
 

@@ -36,11 +36,13 @@
 #include <string_view>
 
 #include "common/status.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
 class RocksEngine;
+class SessionActivity;
 class TxnIterator;
 class TxnManager;
 
@@ -144,6 +146,48 @@ class Transaction {
   [[nodiscard]] std::optional<size_t> FindSavepointIndex(
       std::string_view name) const;
 
+  // --- Pessimistic Row Locking & EPQ Support -------------------------------
+
+  // Result of inspecting the newest committed MVCC version of `logical_key` in
+  // RocksDB `cf_data` regardless of `read_ts_` (used after acquiring a row
+  // lock to detect concurrent updates under REPEATABLE READ / READ COMMITTED).
+  struct LatestCommittedRow {
+    bool exists = false;
+    bool is_tombstone = false;
+    uint64_t commit_ts = 0;
+    std::string value;
+  };
+
+  // Acquires a row-level lock on `logical_key` (table `table_id`) via
+  // `LockManager::Acquire`, automatically forwarding `activity->pid()` when
+  // `activity` is non-null.
+  [[nodiscard]] Result<LockAcquireOutcome> AcquireRowLock(
+      std::string_view logical_key, uint32_t table_id, RowLockMode mode,
+      LockWaitPolicy wait_policy, SessionActivity* activity = nullptr,
+      uint64_t lock_timeout_ms = 0);
+
+  // Rolls back the last uncommitted row-lock undo entry for `logical_key` if
+  // acquired during the current statement (used when EPQ or multi-table
+  // `SKIP LOCKED` skips a row without losing locks held by earlier rows or
+  // earlier statements).
+  void ReleaseLastRowLockIfNew(std::string_view logical_key);
+
+  // Fetches the newest committed version (live row or tombstone) of
+  // `logical_key` from RocksDB `cf_data` regardless of `read_ts_`.
+  [[nodiscard]] Result<LatestCommittedRow> GetLatestCommittedRow(
+      std::string_view logical_key) const;
+
+  // Returns true iff `logical_key` already has a committed-statement mutation
+  // in `write_buffer_` (meaning this transaction already holds its EXCLUSIVE
+  // lock and no concurrent writer could have modified it since).
+  [[nodiscard]] bool HasLocalWrite(std::string_view logical_key) const;
+
+  // Records a per-key `READ COMMITTED` conflict-timestamp floor observed during
+  // EPQ re-read of a concurrently committed row so `CommitStatement()` advances
+  // `write_conflict_ts_` and `Commit()` passes First-Committer-Wins cleanly.
+  void RecordReadCommittedConflictTs(std::string_view logical_key,
+                                     uint64_t conflict_ts);
+
   // --- Snapshot Reads ------------------------------------------------------
 
   // Point-reads `logical_key` from `(RocksDB @ read_ts_) MERGE write_buffer_`.
@@ -172,7 +216,8 @@ class Transaction {
 
   Transaction(uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
               AccessMode access_mode, RocksEngine* engine,
-              std::shared_ptr<detail::ActiveTxnRegistry> registry);
+              std::shared_ptr<detail::ActiveTxnRegistry> registry,
+              std::shared_ptr<LockManager> lock_manager);
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;
@@ -181,6 +226,7 @@ class Transaction {
   bool query_executed_ = false;
   RocksEngine* engine_ = nullptr;
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
+  std::shared_ptr<LockManager> lock_manager_;
   State state_ = State::ACTIVE;
 
   TxnWriteBuffer write_buffer_;

@@ -55,6 +55,8 @@ TEST(CommonTest, AllSqlStateMappingsAndMoveOnlyResult) {
   EXPECT_EQ(SqlStateCode(SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT),
             "25P03");
   EXPECT_EQ(SqlStateCode(SqlState::SERIALIZATION_FAILURE), "40001");
+  EXPECT_EQ(SqlStateCode(SqlState::DEADLOCK_DETECTED), "40P01");
+  EXPECT_EQ(SqlStateCode(SqlState::LOCK_NOT_AVAILABLE), "55P03");
   EXPECT_EQ(SqlStateCode(SqlState::QUERY_CANCELED), "57014");
   EXPECT_EQ(SqlStateCode(SqlState::ADMIN_SHUTDOWN), "57P01");
   EXPECT_EQ(SqlStateCode(SqlState::FEATURE_NOT_SUPPORTED), "0A000");

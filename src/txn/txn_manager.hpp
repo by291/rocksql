@@ -119,6 +119,12 @@ class TxnManager {
   [[nodiscard]] size_t ActiveTxnCount() const;
   [[nodiscard]] uint64_t OldestActiveReadTs() const;
 
+  // Exposes the shared row-level `LockManager` (e.g. for `Catalog` and live
+  // `pg_catalog.pg_locks` snapshots).
+  [[nodiscard]] LockManager* lock_manager() const noexcept {
+    return lock_manager_.get();
+  }
+
  private:
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
@@ -132,8 +138,10 @@ class TxnManager {
   std::mutex commit_mutex_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
-  // unregisters forgotten transactions without dangling pointers.
+  // unregisters forgotten transactions and releases row locks without dangling
+  // pointers regardless of destruction order.
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
+  std::shared_ptr<LockManager> lock_manager_;
 };
 
 }  // namespace rocksql

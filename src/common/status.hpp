@@ -57,6 +57,8 @@ enum class SqlState {
   INVALID_CURSOR_NAME,                  // 34000: invalid_cursor_name
   INVALID_SAVEPOINT_SPECIFICATION,      // 3B001: invalid_savepoint_specification
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
+  DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
+  LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
   QUERY_CANCELED,                       // 57014: query_canceled
   ADMIN_SHUTDOWN,                       // 57P01: admin_shutdown
   PROTOCOL_VIOLATION,                   // 08P01: protocol_violation
@@ -129,6 +131,10 @@ enum class SqlState {
       return "3B001";
     case SqlState::SERIALIZATION_FAILURE:
       return "40001";
+    case SqlState::DEADLOCK_DETECTED:
+      return "40P01";
+    case SqlState::LOCK_NOT_AVAILABLE:
+      return "55P03";
     case SqlState::QUERY_CANCELED:
       return "57014";
     case SqlState::ADMIN_SHUTDOWN:

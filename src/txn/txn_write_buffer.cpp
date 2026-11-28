@@ -131,11 +131,32 @@ bool TxnWriteBuffer::HasPendingStatementWrite(
   return stmt_write_set_.find(logical_key) != stmt_write_set_.end();
 }
 
+void TxnWriteBuffer::RecordReadCommittedConflictTs(std::string_view logical_key,
+                                                   uint64_t conflict_ts) {
+  const auto it = stmt_conflict_ts_overrides_.find(logical_key);
+  if (it != stmt_conflict_ts_overrides_.end()) {
+    it->second = std::max(it->second, conflict_ts);
+  } else {
+    stmt_conflict_ts_overrides_.emplace(std::string(logical_key), conflict_ts);
+  }
+}
+
 void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
                                      IsolationLevel iso) {
   if (stmt_write_set_.empty()) {
+    // Clear statement-scoped EPQ overrides even for write-free statements such
+    // as `SELECT ... FOR UPDATE` so overrides never leak into the next query.
+    stmt_conflict_ts_overrides_.clear();
     return;
   }
+
+  auto effective_conflict_ts_for = [&](std::string_view key) -> uint64_t {
+    const auto ov = stmt_conflict_ts_overrides_.find(key);
+    if (ov == stmt_conflict_ts_overrides_.end()) {
+      return stmt_read_ts;
+    }
+    return std::max(stmt_read_ts, ov->second);
+  };
 
   // Capture the pre-statement GC watermark before clamping it down with this
   // statement's snapshot timestamp. Under READ COMMITTED, `TxnManager` uses
@@ -149,10 +170,11 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
   if (savepoints_.empty()) {
     for (auto& [key, entry] : stmt_write_set_) {
       if (iso == IsolationLevel::READ_COMMITTED) {
-        // Preserve the earliest statement snapshot at which this transaction
-        // first modified `key` so subsequent BeginStatement() refreshes cannot
-        // mask a lost update.
-        write_conflict_ts_.try_emplace(key, stmt_read_ts);
+        // Preserve the earliest statement snapshot (or EPQ post-lock floor) at
+        // which this transaction first modified `key` so subsequent
+        // BeginStatement() refreshes cannot mask a lost update while serialized
+        // EPQ updates commit cleanly.
+        write_conflict_ts_.try_emplace(key, effective_conflict_ts_for(key));
       }
 
       auto it = committed_.find(key);
@@ -163,6 +185,7 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
       }
     }
     stmt_write_set_.clear();
+    stmt_conflict_ts_overrides_.clear();
     return;
   }
 
@@ -178,7 +201,7 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
     if (conflict_it != write_conflict_ts_.end()) {
       rec.prev_conflict_ts = conflict_it->second;
     } else if (iso == IsolationLevel::READ_COMMITTED) {
-      write_conflict_ts_.emplace(key, stmt_read_ts);
+      write_conflict_ts_.emplace(key, effective_conflict_ts_for(key));
     }
 
     auto committed_it = committed_.find(key);
@@ -197,10 +220,12 @@ void TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
   }
 
   stmt_write_set_.clear();
+  stmt_conflict_ts_overrides_.clear();
 }
 
 void TxnWriteBuffer::RollbackStatement() {
   stmt_write_set_.clear();
+  stmt_conflict_ts_overrides_.clear();
 }
 
 void TxnWriteBuffer::Savepoint(std::string name) {
@@ -219,6 +244,7 @@ Status TxnWriteBuffer::RollbackToSavepoint(std::string_view name) {
   }
 
   stmt_write_set_.clear();
+  stmt_conflict_ts_overrides_.clear();
 
   const SavepointEntry& target = savepoints_[*sp_idx];
   const size_t target_undo_pos = target.undo_pos;
@@ -330,6 +356,7 @@ void TxnWriteBuffer::ForEachCommittedWrite(
 
 void TxnWriteBuffer::Clear() {
   stmt_write_set_.clear();
+  stmt_conflict_ts_overrides_.clear();
   committed_.clear();
   write_conflict_ts_.clear();
   min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();

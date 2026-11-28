@@ -66,6 +66,7 @@
 
 namespace rocksql {
 
+class LockManager;
 class RocksEngine;
 class SessionActivity;
 class SessionRegistry;
@@ -110,14 +111,16 @@ class Catalog {
   }
 
   // Interruptible schema lock accessors wired to a `Session`'s active
-  // `SessionActivity`. Unblocks immediately on `CancelRequest`,
-  // `pg_cancel_backend`, `pg_terminate_backend`, server shutdown, or
-  // `statement_timeout`.
+  // `SessionActivity` and optional `lock_timeout_ms`. Unblocks immediately on
+  // `CancelRequest`, `pg_cancel_backend`, `pg_terminate_backend`, server
+  // shutdown, `statement_timeout`, or `lock_timeout`.
   [[nodiscard]] Result<std::shared_lock<SharedGate>>
-  TryAcquireSchemaSharedLock(SessionActivity* activity) const;
+  TryAcquireSchemaSharedLock(SessionActivity* activity,
+                             uint64_t lock_timeout_ms = 0) const;
 
   [[nodiscard]] Result<std::unique_lock<SharedGate>>
-  TryAcquireSchemaExclusiveLock(SessionActivity* activity);
+  TryAcquireSchemaExclusiveLock(SessionActivity* activity,
+                                uint64_t lock_timeout_ms = 0);
 
   // Attaches `Database::session_registry_` for live `pg_catalog.pg_stat_activity`
   // inspection. Standalone catalog instances keep this `nullptr`.
@@ -127,6 +130,16 @@ class Catalog {
 
   [[nodiscard]] SessionRegistry* session_registry() const noexcept {
     return session_registry_;
+  }
+
+  // Attaches `TxnManager::lock_manager()` for live `pg_catalog.pg_locks`
+  // inspection. Standalone catalog instances keep this `nullptr`.
+  void SetLockManager(LockManager* lock_manager) noexcept {
+    lock_manager_ = lock_manager;
+  }
+
+  [[nodiscard]] LockManager* lock_manager() const noexcept {
+    return lock_manager_;
   }
 
   // Validates `req`, assigns a fresh `table_id`, forces `NOT NULL` on explicit
@@ -253,6 +266,7 @@ class Catalog {
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
   SessionRegistry* session_registry_ = nullptr;
+  LockManager* lock_manager_ = nullptr;
 
   // Transaction-level schema lock held externally by `Session` / callers.
   mutable SharedGate schema_lock_;

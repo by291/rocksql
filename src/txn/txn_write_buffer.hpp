@@ -147,6 +147,13 @@ class TxnWriteBuffer {
     return !stmt_write_set_.empty();
   }
 
+  // Records a per-key conflict-timestamp floor (`std::max`) observed after
+  // `READ COMMITTED` EPQ re-reads of a concurrently committed row so
+  // `CommitStatement()` promotes `std::max(stmt_read_ts, conflict_ts)` into
+  // `write_conflict_ts_` and subsequent `Commit()` validation succeeds cleanly.
+  void RecordReadCommittedConflictTs(std::string_view logical_key,
+                                     uint64_t conflict_ts);
+
   // Promotes all staged writes in `stmt_write_set_` into `committed_`, merges
   // MVCC `WriteIntent` state, updates `READ_COMMITTED` conflict timestamps and
   // the GC watermark (`min_write_conflict_ts_`), and clears `stmt_write_set_`.
@@ -247,6 +254,7 @@ class TxnWriteBuffer {
   };
 
   WriteMap stmt_write_set_;
+  ConflictTsMap stmt_conflict_ts_overrides_;
   WriteMap committed_;
   ConflictTsMap write_conflict_ts_;
   uint64_t min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();

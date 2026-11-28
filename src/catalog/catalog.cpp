@@ -243,16 +243,20 @@ Catalog::Catalog(RocksEngine* engine, bool sync_wal) noexcept
     : engine_(engine), sync_wal_(sync_wal) {}
 
 Result<std::shared_lock<SharedGate>> Catalog::TryAcquireSchemaSharedLock(
-    SessionActivity* activity) const {
-  if (Status st = schema_lock_.LockSharedInterruptible(activity); !st.ok()) {
+    SessionActivity* activity, uint64_t lock_timeout_ms) const {
+  if (Status st =
+          schema_lock_.LockSharedInterruptible(activity, lock_timeout_ms);
+      !st.ok()) {
     return st;
   }
   return std::shared_lock<SharedGate>(schema_lock_, std::adopt_lock);
 }
 
 Result<std::unique_lock<SharedGate>> Catalog::TryAcquireSchemaExclusiveLock(
-    SessionActivity* activity) {
-  if (Status st = schema_lock_.LockExclusiveInterruptible(activity); !st.ok()) {
+    SessionActivity* activity, uint64_t lock_timeout_ms) {
+  if (Status st =
+          schema_lock_.LockExclusiveInterruptible(activity, lock_timeout_ms);
+      !st.ok()) {
     return st;
   }
   return std::unique_lock<SharedGate>(schema_lock_, std::adopt_lock);
