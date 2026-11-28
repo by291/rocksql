@@ -172,6 +172,13 @@ class Transaction {
   // earlier statements).
   void ReleaseLastRowLockIfNew(std::string_view logical_key);
 
+  // Captures the current lock undo-log mark before locking a candidate row
+  // across one or more target tables so any newly added locks/upgrades for
+  // that row can be rolled back atomically via `RollbackLocksToMark(mark)`
+  // without touching re-entrant locks already held from earlier rows.
+  [[nodiscard]] size_t CaptureLockUndoMark() const;
+  void RollbackLocksToMark(size_t mark);
+
   // Fetches the newest committed version (live row or tombstone) of
   // `logical_key` from RocksDB `cf_data` regardless of `read_ts_`.
   [[nodiscard]] Result<LatestCommittedRow> GetLatestCommittedRow(

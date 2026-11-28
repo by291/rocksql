@@ -145,7 +145,7 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
 //     `&node`) to the downstream consumer pipeline. Post-order emission
 //     guarantees topological execution order across arbitrarily nested DAGs.
 Status BuildPipelineChain(
-    const PhysicalPlanNode& node, const Transaction* txn, bool allow_m3,
+    const PhysicalPlanNode& node, Transaction* txn, bool allow_m3,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     std::vector<std::unique_ptr<Pipeline>>* pipelines,
     std::unique_ptr<PhysicalSource>* out_source,
@@ -590,10 +590,27 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
-    case PhysicalPlanKind::LOCK_ROWS:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "feature not supported: PhysicalLockRows execution pending Task 4");
+    case PhysicalPlanKind::LOCK_ROWS: {
+      const auto& lr = static_cast<const PhysicalLockRowsNode&>(node);
+      if (lr.children.size() != 1 || lr.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalLockRowsNode expected 1 child");
+      }
+      if (Status st = BuildPipelineChain(
+              *lr.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              out_source, out_source_plan, out_operators, out_op_plans);
+          !st.ok()) {
+        return st;
+      }
+      out_operators->push_back(std::make_unique<PhysicalLockRows>(
+          lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
+          lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
+          lr.single_row_streaming, ExtractSchemaTypes(lr.schema), txn,
+          exec_ctx));
+      record_op_plan(&node);
+      return Status::Ok();
+    }
 
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
@@ -666,8 +683,10 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
         assigns.push_back(BoundUpdateAssignment{
             a.col_idx, a.value ? a.value->Clone() : nullptr});
       }
-      auto s = std::make_unique<PhysicalUpdate>(upd.table, std::move(assigns),
-                                                txn, exec_ctx);
+      auto s = std::make_unique<PhysicalUpdate>(
+          upd.table, std::move(assigns), txn,
+          upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
+          exec_ctx);
       out->update_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;
@@ -687,7 +706,10 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           !st.ok()) {
         return st;
       }
-      auto s = std::make_unique<PhysicalDelete>(del.table, txn);
+      auto s = std::make_unique<PhysicalDelete>(
+          del.table, txn,
+          del.where_predicate ? del.where_predicate->Clone() : nullptr,
+          exec_ctx);
       out->delete_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;

@@ -72,24 +72,39 @@ TEST(M2TxnConcurrencyTest, SnapshotIsolationReadCommittedConflictsAndFailedTxnSt
       s1->Execute("CREATE UNIQUE INDEX idx_acct_tag ON acct (tag)").ok());
   ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (1, 100, 't1')").ok());
 
-  // 1. Snapshot Isolation: s1 & s2 both BEGIN, both update id=1 -> s1 commits,
-  //    s2 aborts with 40001 and resets cleanly to IDLE ('I').
+  // 1. Pessimistic Row Locking + Snapshot Isolation: s1 & s2 both BEGIN;
+  //    s1 updates id=1 (acquiring EXCLUSIVE row lock), s2's concurrent thread
+  //    blocks on id=1 until s1 commits, then immediately fails with 40001 at
+  //    UPDATE and rolls back cleanly to IDLE ('I').
   ASSERT_TRUE(s1->Execute("BEGIN").ok());
   EXPECT_EQ(s1->TransactionStatusChar(), 'T');
   ASSERT_TRUE(s2->Execute("BEGIN").ok());
   EXPECT_EQ(s2->TransactionStatusChar(), 'T');
 
   ASSERT_TRUE(s1->Execute("UPDATE acct SET bal = 150 WHERE id = 1").ok());
-  ASSERT_TRUE(s2->Execute("UPDATE acct SET bal = 200 WHERE id = 1").ok());
+
+  std::atomic<bool> s2_upd_done{false};
+  Result<std::vector<QueryResult>> s2_upd_res =
+      Status::Error(SqlState::INTERNAL_ERROR, "not started");
+  std::thread s2_thread([&]() {
+    s2_upd_res = s2->Execute("UPDATE acct SET bal = 200 WHERE id = 1");
+    s2_upd_done.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_FALSE(s2_upd_done.load(std::memory_order_acquire));
 
   auto c1 = s1->Execute("COMMIT");
   ASSERT_TRUE(c1.ok()) << c1.status().message();
   EXPECT_EQ(c1.value()[0].command_tag, "COMMIT");
   EXPECT_EQ(s1->TransactionStatusChar(), 'I');
 
-  auto c2 = s2->Execute("COMMIT");
-  EXPECT_FALSE(c2.ok());
-  EXPECT_EQ(c2.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  s2_thread.join();
+  EXPECT_TRUE(s2_upd_done.load(std::memory_order_acquire));
+  EXPECT_FALSE(s2_upd_res.ok());
+  EXPECT_EQ(s2_upd_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(s2->TransactionStatusChar(), 'E');
+  ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
   EXPECT_EQ(s2->TransactionStatusChar(), 'I');
 
   // 2. Concurrent duplicate INSERT returns 23505 on both PK and UNIQUE index (Review Focus #4).
@@ -322,7 +337,15 @@ TEST(M2TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart
 
           auto upd = s->Execute("UPDATE counters SET val = " +
                                 std::to_string(cur + 1) + " WHERE id = 1");
-          ASSERT_TRUE(upd.ok());
+          if (!upd.ok()) {
+            EXPECT_EQ(upd.status().sql_state(),
+                      SqlState::SERIALIZATION_FAILURE);
+            EXPECT_EQ(s->TransactionStatusChar(), 'E');
+            ASSERT_TRUE(s->Execute("ROLLBACK").ok());
+            EXPECT_EQ(s->TransactionStatusChar(), 'I');
+            conflict_aborts.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
 
           auto com = s->Execute("COMMIT");
           if (com.ok()) {
@@ -421,7 +444,8 @@ TEST(M2TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection
   ASSERT_TRUE(
       s1->Execute("CREATE TABLE acct (id INT PRIMARY KEY, bal INT NOT NULL)")
           .ok());
-  ASSERT_TRUE(s1->Execute("INSERT INTO acct VALUES (1, 100), (2, 200)").ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO acct VALUES (1, 100), (2, 200), (3, 300)").ok());
 
   // 1. Session 1 starts READ COMMITTED and updates id=1, recording its
   //    write_conflict_ts_ and pinning min_write_conflict_ts_ at `conflict_ts`.
@@ -429,8 +453,9 @@ TEST(M2TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection
   const uint64_t conflict_ts = db->txn_manager()->CurrentTimestamp();
   ASSERT_TRUE(s1->Execute("UPDATE acct SET bal = 150 WHERE id = 1").ok());
 
-  // 2. Session 2 deletes id=1 (auto-committed at T_del > conflict_ts).
-  ASSERT_TRUE(s2->Execute("DELETE FROM acct WHERE id = 1").ok());
+  // 2. Session 2 deletes a disjoint row id=3 (auto-committed at T_del >
+  //    conflict_ts) while s1 holds the row lock on id=1.
+  ASSERT_TRUE(s2->Execute("DELETE FROM acct WHERE id = 3").ok());
   const uint64_t t_del = db->txn_manager()->CurrentTimestamp();
   ASSERT_GT(t_del, conflict_ts);
 
@@ -445,13 +470,32 @@ TEST(M2TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection
   auto vac = s2->Execute("VACUUM");
   ASSERT_TRUE(vac.ok()) << vac.status().message();
   EXPECT_EQ(vac.value()[0].command_tag, "VACUUM");
+  auto gc_pinned = db->RunVacuum();
+  ASSERT_TRUE(gc_pinned.ok()) << gc_pinned.status().message();
+  EXPECT_EQ(gc_pinned.value().tombstones_deleted, 0u);
 
-  // 5. Session 1 COMMIT must detect the preserved tombstone, abort with 40001,
-  //    reset to IDLE ('I'), and NEVER resurrect the deleted row.
-  auto com = s1->Execute("COMMIT");
-  EXPECT_FALSE(com.ok());
-  EXPECT_EQ(com.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  // 5. Concurrent session 2 (READ COMMITTED) DELETE on locked row id=1 blocks
+  //    on a separate thread until s1 commits `bal = 150`, then under READ
+  //    COMMITTED EPQ refreshes `(1, 150)` and deletes id=1 cleanly.
+  ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+  std::atomic<bool> s2_del_done{false};
+  Result<std::vector<QueryResult>> s2_del_res =
+      Status::Error(SqlState::INTERNAL_ERROR, "not started");
+  std::thread s2_del_thread([&]() {
+    s2_del_res = s2->Execute("DELETE FROM acct WHERE id = 1");
+    s2_del_done.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_FALSE(s2_del_done.load(std::memory_order_acquire));
+
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
   EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  s2_del_thread.join();
+  ASSERT_TRUE(s2_del_res.ok()) << s2_del_res.status().message();
+  EXPECT_EQ(s2_del_res.value()[0].command_tag, "DELETE 1");
+  ASSERT_TRUE(s2->Execute("COMMIT").ok());
 
   auto check_deleted = s2->Execute("SELECT * FROM acct WHERE id = 1");
   ASSERT_TRUE(check_deleted.ok()) << check_deleted.status().message();

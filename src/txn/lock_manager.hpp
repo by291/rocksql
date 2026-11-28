@@ -145,6 +145,16 @@ class LockManager {
   // retained from earlier statements or earlier rows).
   void RollbackUncommittedLock(uint64_t txn_id, std::string_view logical_key);
 
+  // Captures the current `undo_log` depth for `txn_id` (used before acquiring
+  // per-row locks across one or more target tables so a partial `SKIP LOCKED`
+  // or EPQ rejection unwinds ONLY newly added locks/upgrades for that row,
+  // preserving re-entrant locks already held from earlier rows or statements).
+  [[nodiscard]] size_t CaptureUndoMark(uint64_t txn_id) const;
+
+  // Unwinds `undo_log` back to `std::max(mark, stmt_undo_mark)` and wakes any
+  // unblocked waiters outside `state_->mu`.
+  void RollbackToUndoMark(uint64_t txn_id, size_t mark);
+
   // Releases every lock held by `txn_id`, cleans up empty buckets and wait-for
   // entries, and wakes any unblocked waiters.
   void ReleaseAll(uint64_t txn_id);
@@ -224,6 +234,10 @@ class LockManager {
   [[nodiscard]] static bool UndoEntryLocked(State& state, TxnLockState& txn,
                                             uint64_t txn_id,
                                             const LockUndoEntry& entry);
+
+  [[nodiscard]] static bool RollbackToUndoMarkLocked(State& state,
+                                                     uint64_t txn_id,
+                                                     size_t mark);
 
   std::shared_ptr<State> state_;
 };

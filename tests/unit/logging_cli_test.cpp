@@ -471,15 +471,17 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
   EXPECT_EQ(bad_sql.status().sql_state(), SqlState::SYNTAX_ERROR);
 
   // Trigger a deterministic MVCC write-write conflict (`40001`), which MUST
-  // log at WARN.
+  // log at WARN. Under pessimistic row locking, `s1` commits first (releasing
+  // the row lock on id=1), and `s2`'s subsequent REPEATABLE READ UPDATE fails
+  // immediately with `40001`.
   ASSERT_TRUE(s1->Execute("BEGIN").ok());
   ASSERT_TRUE(s2->Execute("BEGIN").ok());
   ASSERT_TRUE(s1->Execute("UPDATE items SET v = 11 WHERE id = 1").ok());
-  ASSERT_TRUE(s2->Execute("UPDATE items SET v = 12 WHERE id = 1").ok());
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
-  auto conflict = s2->Execute("COMMIT");
+  auto conflict = s2->Execute("UPDATE items SET v = 12 WHERE id = 1");
   EXPECT_FALSE(conflict.ok());
   EXPECT_EQ(conflict.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
 
   // Exercise Extended Query protocol logging (success + 08P01 bind error).
   ASSERT_TRUE(s1->Parse("st1", "SELECT id, v FROM items WHERE id = $1", {23}).ok());

@@ -547,11 +547,11 @@ TEST(M2PlannerExplainTest,
     EXPECT_NE(exp.find("LockRows (mode=FOR UPDATE NOWAIT)"), std::string::npos)
         << exp;
 
-    // Temporary Task 3 pipeline builder returns 0A000 cleanly for LOCK_ROWS.
+    // Task 4 pipeline builder lowers LOCK_ROWS cleanly into PhysicalLockRows.
     auto txn = env.txn_mgr->Begin();
     auto pipe = PipelineBuilder::Build(*p, txn.get(), env.catalog.get());
-    EXPECT_FALSE(pipe.ok());
-    EXPECT_EQ(pipe.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    ASSERT_TRUE(pipe.ok()) << pipe.status().message();
+    EXPECT_TRUE(pipe.value()->Execute().ok());
     env.txn_mgr->Abort(txn.get());
   }
 

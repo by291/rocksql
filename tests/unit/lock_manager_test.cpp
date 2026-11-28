@@ -977,6 +977,59 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     EXPECT_TRUE(lm.Snapshot().empty());
   }
 
+  // 7. CaptureUndoMark / RollbackToUndoMark self-join SKIP LOCKED safety:
+  //    Row 1 locks (k1, k2). Row 2 captures mark, re-entrantly acquires k1 (no
+  //    new undo entry), acquires k3, then rolls back to row 2's mark (releasing
+  //    k3 while preserving row 1's k1 & k2, even with clamp at stmt_undo_mark).
+  {
+    auto t1 = mgr.Begin();
+    ASSERT_TRUE(
+        t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+    t1->CommitStatement();
+
+    // Row 1 inside stmt 2 locks k2(X).
+    ASSERT_TRUE(
+        t1->AcquireRowLock(k2, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+
+    // Row 2 captures mark, re-entrantly locks k1(X) & k2(X), locks new k3(X),
+    // then simulates SKIP LOCKED failure by rolling back to `row2_mark`.
+    const size_t row2_mark = t1->CaptureLockUndoMark();
+    ASSERT_TRUE(
+        t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+    ASSERT_TRUE(
+        t1->AcquireRowLock(k2, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+    const std::string k3 = MakeRowKey(1, 3);
+    ASSERT_TRUE(
+        t1->AcquireRowLock(k3, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+    EXPECT_EQ(mgr.lock_manager()->Snapshot().size(), 3u);
+
+    t1->RollbackLocksToMark(row2_mark);
+    // k3 was released, while row 1's k2 and stmt 1's k1 stay locked!
+    EXPECT_EQ(mgr.lock_manager()->Snapshot().size(), 2u);
+
+    // Clamping at stmt_undo_mark: passing 0 never pops stmt 1's k1!
+    t1->RollbackLocksToMark(0);
+    EXPECT_EQ(mgr.lock_manager()->Snapshot().size(), 1u);
+
+    auto t2 = mgr.Begin();
+    EXPECT_EQ(
+        t2->AcquireRowLock(k1, 1, RowLockMode::SHARE, LockWaitPolicy::NOWAIT)
+            .status()
+            .sql_state(),
+        SqlState::LOCK_NOT_AVAILABLE);
+    EXPECT_TRUE(
+        t2->AcquireRowLock(k3, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
+            .ok());
+    mgr.Abort(t2.get());
+    mgr.Abort(t1.get());
+    EXPECT_TRUE(mgr.lock_manager()->Snapshot().empty());
+  }
+
   std::filesystem::remove_all(tmp);
 }
 

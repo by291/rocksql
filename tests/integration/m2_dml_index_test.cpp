@@ -621,12 +621,10 @@ TEST(M2DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
     t1->CommitStatement();
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
-    ASSERT_TRUE(
-        exec_in_txn(t2.get(), "UPDATE cov_items SET payload = 't2' WHERE id = 1")
-            .ok());
-    t2->CommitStatement();
-    Status st = mgr.Commit(t2.get());
-    EXPECT_EQ(st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    auto upd2 =
+        exec_in_txn(t2.get(), "UPDATE cov_items SET payload = 't2' WHERE id = 1");
+    EXPECT_FALSE(upd2.ok());
+    EXPECT_EQ(upd2.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
     mgr.Abort(t2.get());
   }
 }

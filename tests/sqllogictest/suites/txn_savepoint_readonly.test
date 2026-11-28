@@ -61,9 +61,6 @@ SELECT bal FROM acct WHERE id = 1
 ----
 100
 
-statement ok tag=UPDATE 1
-UPDATE acct SET bal = 250 WHERE id = 1
-
 connection s1
 
 statement ok tag=COMMIT
@@ -73,9 +70,15 @@ txn-state I
 
 connection s2
 
-# s2 attempts to commit conflicting update on id=1 -> 40001 and resets to IDLE.
+# s1 committed first and released id=1's lock; s2's REPEATABLE READ UPDATE on
+# id=1 hits 40001 immediately and enters 'E' until ROLLBACK resets to 'I'.
 statement error 40001
-COMMIT
+UPDATE acct SET bal = 250 WHERE id = 1
+
+txn-state E
+
+statement ok tag=ROLLBACK
+ROLLBACK
 
 txn-state I
 
@@ -418,7 +421,7 @@ SELECT bal FROM acct WHERE id = 50
 ----
 
 # READ COMMITTED + SAVEPOINT: rolling back a post-savepoint write clears its
-# conflict check while preserving the pre-savepoint write conflict check.
+# write and releases id=2's row lock immediately, while preserving id=1's write.
 connection s1
 
 statement ok
@@ -433,32 +436,34 @@ SAVEPOINT sp_rc
 statement ok
 UPDATE acct SET bal = 222 WHERE id = 2
 
+statement ok
+ROLLBACK TO sp_rc
+
 connection s2
 
+# Post-savepoint lock on id=2 was released by ROLLBACK TO sp_rc.
 statement ok
 UPDATE acct SET bal = 400 WHERE id = 2
 
 connection s1
-
-statement ok
-ROLLBACK TO sp_rc
 
 query I nosort
 SELECT bal FROM acct WHERE id = 2
 ----
 400
 
-connection s2
-
 statement ok
-UPDATE acct SET bal = 500 WHERE id = 1
-
-connection s1
-
-statement error 40001
 COMMIT
 
 txn-state I
+
+connection s2
+
+query II nosort
+SELECT bal, id FROM acct WHERE id <= 2 ORDER BY id
+----
+111	1
+400	2
 
 connection default
 
@@ -762,22 +767,31 @@ COMMIT
 
 txn-state I
 
-# COMMIT AND CHAIN hitting 40001 aborts cleanly to 'I' without starting a chain.
+# COMMIT AND CHAIN hitting commit-time conflict (`23505` on concurrent
+# duplicate INSERT) aborts cleanly to 'I' without starting a chain.
 statement ok
 BEGIN
 
 statement ok
-UPDATE acct SET bal = 700 WHERE id = 1
+INSERT INTO acct VALUES (85, 850, 'c85')
 
 connection s2
 
 statement ok
-UPDATE acct SET bal = 750 WHERE id = 1
+INSERT INTO acct VALUES (85, 860, 'c85_s2')
 
 connection default
 
-statement error 40001
+statement error 23505
 COMMIT AND CHAIN
+
+txn-state I
+
+statement ok
+BEGIN
+
+statement ok
+ROLLBACK
 
 txn-state I
 
@@ -811,7 +825,7 @@ txn-state I
 query IIT nosort
 SELECT id, bal, code FROM acct WHERE id IN (1, 10, 11, 72, 74, 75, 90, 91) ORDER BY id
 ----
-1	750	c1
+1	600	c1
 10	10	c10
 11	11	shared_code
 72	720	c72

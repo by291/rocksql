@@ -1,0 +1,358 @@
+// =============================================================================
+// execution/operators/lock_rows.cpp — PhysicalLockRows & Shared EPQ Helpers
+// =============================================================================
+
+#include "execution/operator.hpp"
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "execution/expression_executor.hpp"
+#include "execution/operators/epq_helpers.hpp"
+#include "execution/tuple_utils.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/row_codec.hpp"
+#include "txn/txn.hpp"
+
+namespace rocksql {
+namespace detail {
+
+void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
+                                 std::vector<LogicalType>* out_types,
+                                 std::vector<uint32_t>* out_col_indices) {
+  assert(out_types != nullptr && out_col_indices != nullptr);
+  const size_t total_cols = table.columns.size();
+  out_types->clear();
+  out_types->reserve(total_cols);
+  out_col_indices->clear();
+  out_col_indices->reserve(total_cols);
+
+  for (size_t c = 0; c < total_cols; ++c) {
+    out_types->push_back(table.columns[c].type);
+    out_col_indices->push_back(static_cast<uint32_t>(c));
+  }
+}
+
+std::string EncodePkFromRowValues(const TableCatalogEntry& table,
+                                  std::span<const Value> row,
+                                  std::vector<Value>* out_pk_vals) {
+  out_pk_vals->clear();
+  out_pk_vals->reserve(table.pk_col_indices.size());
+  for (uint32_t pk_idx : table.pk_col_indices) {
+    out_pk_vals->push_back(row[pk_idx]);
+  }
+  return KeyCodec::EncodeTableLogicalKey(table.table_id, *out_pk_vals);
+}
+
+EncodedIndexRecord EncodeIndexRecordFromRow(uint32_t table_id,
+                                            const IndexCatalogEntry& idx,
+                                            std::span<const Value> row,
+                                            std::span<const Value> pk_vals) {
+  std::vector<Value> idx_vals;
+  std::vector<bool> is_desc;
+  idx_vals.reserve(idx.key_columns.size());
+  is_desc.reserve(idx.key_columns.size());
+
+  for (const IndexColumnDef& kc : idx.key_columns) {
+    idx_vals.push_back(row[kc.col_idx]);
+    is_desc.push_back(kc.is_desc);
+  }
+
+  EncodedIndexRecord rec;
+  if (idx.is_unique) {
+    bool has_null = false;
+    rec.key = KeyCodec::EncodeUniqueIndexKey(table_id, idx.index_id, idx_vals,
+                                             is_desc, pk_vals, &has_null);
+    rec.is_unique_non_null = !has_null;
+    rec.val = KeyCodec::EncodeIndexValue(rec.is_unique_non_null, pk_vals);
+  } else {
+    rec.key = KeyCodec::EncodeNonUniqueIndexKey(
+        table_id, idx.index_id, idx_vals, is_desc, pk_vals);
+    rec.is_unique_non_null = false;
+    rec.val = KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
+  }
+
+  return rec;
+}
+
+void RecordRowIndexConflictTs(const TableCatalogEntry& table,
+                              std::span<const Value> row,
+                              std::span<const Value> pk_vals,
+                              uint64_t conflict_ts, Transaction* txn) {
+  if (txn == nullptr) {
+    return;
+  }
+  for (const IndexCatalogEntry& idx : table.indexes) {
+    const EncodedIndexRecord rec =
+        EncodeIndexRecordFromRow(table.table_id, idx, row, pk_vals);
+    txn->RecordReadCommittedConflictTs(rec.key, conflict_ts);
+  }
+}
+
+void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
+                         std::span<const Value> row, DataChunk* chunk) {
+  assert(chunk != nullptr);
+  if (chunk->column_count() != schema_types.size() || chunk->capacity() < 1) {
+    chunk->Initialize(schema_types, /*capacity=*/1);
+  } else {
+    chunk->Reset();
+  }
+  WriteRowValuesToChunk(row, chunk, /*dst_row=*/0, /*dst_col_offset=*/0);
+  chunk->SetCardinality(1);
+}
+
+Result<PostLockCheckResult> CheckPostLockRow(
+    std::span<const LogicalType> full_schema_types,
+    std::span<const uint32_t> all_col_indices, std::string_view logical_key,
+    bool allow_single_table_epq, const BoundExpr* epq_predicate,
+    Transaction* txn, const ExecContext* exec_ctx) {
+  if (txn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "CheckPostLockRow called with null txn");
+  }
+
+  // Rows already modified earlier inside this same transaction hold an
+  // EXCLUSIVE lock from that earlier statement, so no concurrent transaction
+  // could have committed a newer version in RocksDB since.
+  if (txn->HasLocalWrite(logical_key)) {
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+  }
+
+  auto latest_res = txn->GetLatestCommittedRow(logical_key);
+  if (!latest_res.ok()) {
+    return latest_res.status();
+  }
+  const Transaction::LatestCommittedRow& latest = latest_res.value();
+
+  if (!latest.exists || latest.commit_ts <= txn->read_ts()) {
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+  }
+
+  // Concurrent modification committed strictly after our statement/txn
+  // snapshot began:
+  //   - REPEATABLE READ must fail immediately with 40001.
+  //   - READ COMMITTED runs single-table EvalPlanQual (EPQ) re-check.
+  if (txn->isolation_level() == IsolationLevel::REPEATABLE_READ) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update");
+  }
+
+  if (latest.is_tombstone) {
+    return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
+  }
+
+  if (!allow_single_table_epq) {
+    // Documented Phase 2.1 Non-Goal: multi-table join EPQ is deferred, so
+    // concurrent live updates to join rows serialize cleanly via 40001.
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update");
+  }
+
+  auto decoded_res =
+      RowCodec::DecodeRow(latest.value, full_schema_types, all_col_indices);
+  if (!decoded_res.ok()) {
+    return decoded_res.status();
+  }
+  std::vector<Value> fresh_row = std::move(decoded_res).value();
+
+  if (epq_predicate != nullptr) {
+    DataChunk epq_chunk;
+    PopulateOneRowChunk(full_schema_types, fresh_row, &epq_chunk);
+
+    SelectionVector sel;
+    auto sel_res =
+        ExpressionExecutor::Select(*epq_predicate, epq_chunk, &sel, exec_ctx);
+    if (!sel_res.ok()) {
+      return sel_res.status();
+    }
+    if (sel_res.value() == 0) {
+      return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
+    }
+  }
+
+  return PostLockCheckResult{PostLockCheckAction::REFRESHED, latest.commit_ts,
+                             std::move(fresh_row)};
+}
+
+}  // namespace detail
+
+PhysicalLockRows::PhysicalLockRows(
+    std::vector<RowLockPlanTarget> targets, bool single_base_table_epq,
+    std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
+    std::unique_ptr<BoundExpr> epq_filter_predicate, bool single_row_streaming,
+    std::vector<LogicalType> output_types, Transaction* txn,
+    const ExecContext* exec_ctx)
+    : targets_(std::move(targets)),
+      single_base_table_epq_(single_base_table_epq),
+      epq_base_col_map_(std::move(epq_base_col_map)),
+      epq_filter_predicate_(std::move(epq_filter_predicate)),
+      single_row_streaming_(single_row_streaming),
+      output_types_(std::move(output_types)),
+      txn_(txn),
+      exec_ctx_(exec_ctx) {
+  if (single_base_table_epq_ && !targets_.empty() &&
+      targets_[0].table != nullptr) {
+    detail::BuildFullTableSchemaTypes(*targets_[0].table,
+                                      &epq_full_schema_types_,
+                                      &epq_all_col_indices_);
+  }
+}
+
+Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
+                                                 DataChunk* output) {
+  if (output == nullptr || txn_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalLockRows::Execute called with null output or txn");
+  }
+
+  if (output->column_count() != input.column_count() ||
+      output->column_count() != output_types_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalLockRows::Execute: input/output column count mismatch");
+  }
+
+  output->Reset();
+
+  const size_t input_count = input.size();
+  if (input_count == 0) {
+    input_cursor_ = 0;
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+  const uint64_t lock_timeout_ms =
+      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+
+  std::vector<Value> pk_vals;
+  size_t out_row = 0;
+
+  while (input_cursor_ < input_count) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    const size_t r = input_cursor_;
+
+    // Capture a per-row lock undo mark BEFORE locking any target for row `r`.
+    // On a self-join (`t a JOIN t b ... FOR UPDATE SKIP LOCKED`), if row 2
+    // re-entrantly acquires a lock on `a=k1` already held from row 1 and then
+    // `b=k3` returns SKIPPED, unwinding strictly to `row_lock_mark` releases
+    // only locks newly acquired/upgraded by row 2 without touching row 1's lock.
+    const size_t row_lock_mark = txn_->CaptureLockUndoMark();
+    bool row_skipped = false;
+    std::optional<std::vector<Value>> refreshed_single_row;
+
+    for (const RowLockPlanTarget& target : targets_) {
+      if (target.table == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalLockRows::Execute encountered null target table");
+      }
+
+      pk_vals.clear();
+      pk_vals.reserve(target.pk_col_positions.size());
+      for (uint32_t pk_pos : target.pk_col_positions) {
+        if (pk_pos >= input.column_count()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalLockRows::Execute: pk_col_position out of range");
+        }
+        pk_vals.push_back(input.data(pk_pos).GetValue(r));
+      }
+
+      const std::string logical_key =
+          KeyCodec::EncodeTableLogicalKey(target.table->table_id, pk_vals);
+
+      auto lock_res = txn_->AcquireRowLock(
+          logical_key, target.table->table_id, target.mode, target.wait_policy,
+          activity, lock_timeout_ms);
+      if (!lock_res.ok()) {
+        return lock_res.status();
+      }
+
+      if (lock_res.value() == LockAcquireOutcome::SKIPPED) {
+        txn_->RollbackLocksToMark(row_lock_mark);
+        row_skipped = true;
+        break;
+      }
+
+      auto epq_res = detail::CheckPostLockRow(
+          epq_full_schema_types_, epq_all_col_indices_, logical_key,
+          single_base_table_epq_, epq_filter_predicate_.get(), txn_, exec_ctx_);
+      if (!epq_res.ok()) {
+        return epq_res.status();
+      }
+
+      if (epq_res.value().action == detail::PostLockCheckAction::SKIP_ROW) {
+        txn_->RollbackLocksToMark(row_lock_mark);
+        row_skipped = true;
+        break;
+      }
+
+      if (epq_res.value().action == detail::PostLockCheckAction::REFRESHED) {
+        txn_->RecordReadCommittedConflictTs(logical_key,
+                                            epq_res.value().commit_ts);
+        refreshed_single_row = std::move(epq_res.value().fresh_row);
+      }
+    }
+
+    ++input_cursor_;
+    if (row_skipped) {
+      continue;
+    }
+
+    CopyChunkRowToChunk(input, r, output, out_row, /*dst_col_offset=*/0);
+    if (refreshed_single_row.has_value()) {
+      for (const auto& [child_pos, table_col_idx] : epq_base_col_map_) {
+        if (child_pos >= output->column_count() ||
+            table_col_idx >= refreshed_single_row->size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalLockRows::Execute: EPQ column mapping out of range");
+        }
+        const Value& fresh_val = (*refreshed_single_row)[table_col_idx];
+        if (fresh_val.IsNull()) {
+          output->data(child_pos).SetNull(out_row);
+        } else {
+          output->data(child_pos).SetValue(out_row, fresh_val);
+        }
+      }
+    }
+    ++out_row;
+
+    // Critical LIMIT Streaming Invariant:
+    // When `LIMIT` or `OFFSET` sits above `PhysicalLockRows`, emit strictly 1
+    // locked row per `Execute()` call via `HAVE_MORE_OUTPUT` so downstream
+    // `PhysicalLimit` returns `FINISHED` as soon as `LIMIT N` is satisfied,
+    // preventing over-locking later rows in the 1024-row input batch.
+    if (single_row_streaming_ ||
+        (out_row == output->capacity() && input_cursor_ < input_count)) {
+      output->SetCardinality(out_row);
+      if (input_cursor_ < input_count) {
+        return OperatorResult::HAVE_MORE_OUTPUT;
+      }
+      input_cursor_ = 0;
+      return OperatorResult::NEED_MORE_INPUT;
+    }
+  }
+
+  output->SetCardinality(out_row);
+  input_cursor_ = 0;
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+}  // namespace rocksql

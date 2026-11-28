@@ -1,0 +1,98 @@
+#pragma once
+
+// =============================================================================
+// execution/operators/epq_helpers.hpp — Shared Row-Lock Post-Check & EPQ Helpers
+// =============================================================================
+//
+// Shared single-table EvalPlanQual (EPQ) re-read/re-evaluation and index key
+// conflict-timestamp tracking helpers used across `PhysicalLockRows`,
+// `PhysicalUpdate`, and `PhysicalDelete`.
+// =============================================================================
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "catalog/catalog_types.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+
+namespace rocksql {
+
+class Transaction;
+
+namespace detail {
+
+enum class PostLockCheckAction : uint8_t {
+  KEEP_ORIGINAL = 0,
+  SKIP_ROW = 1,
+  REFRESHED = 2,
+};
+
+struct PostLockCheckResult {
+  PostLockCheckAction action = PostLockCheckAction::KEEP_ORIGINAL;
+  uint64_t commit_ts = 0;
+  std::vector<Value> fresh_row;
+};
+
+struct EncodedIndexRecord {
+  std::string key;
+  std::string val;
+  bool is_unique_non_null = false;
+};
+
+// Populates `out_types` (`table.columns[i].type`) and `out_col_indices`
+// (`[0 .. table.columns.size() - 1]`) for full-row EPQ decoding.
+void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
+                                 std::vector<LogicalType>* out_types,
+                                 std::vector<uint32_t>* out_col_indices);
+
+// Extracts primary-key column values from `row` into `*out_pk_vals` and
+// returns `KeyCodec::EncodeTableLogicalKey(table.table_id, *out_pk_vals)`.
+[[nodiscard]] std::string EncodePkFromRowValues(
+    const TableCatalogEntry& table, std::span<const Value> row,
+    std::vector<Value>* out_pk_vals);
+
+// Encodes `(logical_key, encoded_val, is_unique_non_null)` for index `idx` on
+// `row` given `pk_vals`.
+[[nodiscard]] EncodedIndexRecord EncodeIndexRecordFromRow(
+    uint32_t table_id, const IndexCatalogEntry& idx,
+    std::span<const Value> row, std::span<const Value> pk_vals);
+
+// Records `conflict_ts` via `Transaction::RecordReadCommittedConflictTs` for
+// every secondary/unique index key derived from `row` so deleting or updating a
+// concurrently modified index entry passes `TxnManager::Commit()` validation.
+void RecordRowIndexConflictTs(const TableCatalogEntry& table,
+                              std::span<const Value> row,
+                              std::span<const Value> pk_vals,
+                              uint64_t conflict_ts, Transaction* txn);
+
+// Initializes/resets `chunk` to a 1-row `DataChunk` holding `row`.
+void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
+                         std::span<const Value> row, DataChunk* chunk);
+
+// Executes the post-lock MVCC version check on `logical_key` after `txn`
+// acquired its row lock:
+//   - If `txn->HasLocalWrite(logical_key)` or `latest.commit_ts <= read_ts`:
+//     returns `KEEP_ORIGINAL`.
+//   - If `REPEATABLE_READ` and `latest.commit_ts > read_ts`: returns `40001`.
+//   - If `READ_COMMITTED` and `latest.commit_ts > read_ts`:
+//       * Tombstone -> `SKIP_ROW`.
+//       * `!allow_single_table_epq` (join) -> `40001`.
+//       * Otherwise decodes `fresh_row`, re-checks `epq_predicate` (if any) on
+//         a 1-row `DataChunk`, and returns `SKIP_ROW` if false/NULL or
+//         `REFRESHED` with `(commit_ts, fresh_row)` if surviving.
+[[nodiscard]] Result<PostLockCheckResult> CheckPostLockRow(
+    std::span<const LogicalType> full_schema_types,
+    std::span<const uint32_t> all_col_indices, std::string_view logical_key,
+    bool allow_single_table_epq, const BoundExpr* epq_predicate,
+    Transaction* txn, const ExecContext* exec_ctx);
+
+}  // namespace detail
+}  // namespace rocksql

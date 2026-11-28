@@ -1,23 +1,35 @@
 // =============================================================================
-// execution/operators/delete.cpp — Index-Aware MVCC Delete Sink
+// execution/operators/delete.cpp — Pessimistic Row-Locking MVCC Delete Sink
 // =============================================================================
 
 #include "execution/operator.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
 
 PhysicalDelete::PhysicalDelete(std::shared_ptr<const TableCatalogEntry> table,
-                               Transaction* txn)
-    : table_(std::move(table)), txn_(txn) {}
+                               Transaction* txn,
+                               std::unique_ptr<BoundExpr> where_predicate,
+                               const ExecContext* exec_ctx)
+    : table_(std::move(table)),
+      txn_(txn),
+      where_predicate_(std::move(where_predicate)),
+      exec_ctx_(exec_ctx) {
+  if (table_ != nullptr) {
+    detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
+                                      &all_col_indices_);
+  }
+}
 
 Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   if (table_ == nullptr || txn_ == nullptr) {
@@ -33,51 +45,80 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
         "PhysicalDelete::Consume: expected full table width chunk");
   }
 
+  SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+  const uint64_t lock_timeout_ms =
+      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+
   std::vector<Value> row_vals;
   std::vector<Value> pk_vals;
-  std::vector<Value> idx_vals;
-  std::vector<bool> idx_is_desc;
 
   for (size_t r = 0; r < chunk.size(); ++r) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
     row_vals.clear();
     row_vals.reserve(total_cols);
     for (size_t c = 0; c < total_cols; ++c) {
       row_vals.push_back(chunk.data(c).GetValue(r));
     }
 
-    pk_vals.clear();
-    pk_vals.reserve(table_->pk_col_indices.size());
-    for (uint32_t pk_idx : table_->pk_col_indices) {
-      pk_vals.push_back(row_vals[pk_idx]);
+    const std::string old_pk_key =
+        detail::EncodePkFromRowValues(*table_, row_vals, &pk_vals);
+
+    const size_t row_lock_mark = txn_->CaptureLockUndoMark();
+    auto lock_res = txn_->AcquireRowLock(
+        old_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
+        LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+    if (!lock_res.ok()) {
+      return lock_res.status();
+    }
+
+    auto epq_res = detail::CheckPostLockRow(
+        full_schema_types_, all_col_indices_, old_pk_key,
+        /*allow_single_table_epq=*/true, where_predicate_.get(), txn_,
+        exec_ctx_);
+    if (!epq_res.ok()) {
+      return epq_res.status();
+    }
+
+    if (epq_res.value().action == detail::PostLockCheckAction::SKIP_ROW) {
+      txn_->RollbackLocksToMark(row_lock_mark);
+      continue;
+    }
+
+    std::optional<uint64_t> epq_conflict_ts;
+    if (epq_res.value().action == detail::PostLockCheckAction::REFRESHED) {
+      // Critical EPQ Index Tombstone Invariant:
+      // Replace stale `row_vals` with `fresh_row` so if a concurrent UPDATE
+      // changed an indexed column before our lock was granted, DELETE
+      // tombstones the NEW secondary/unique index keys (and advances per-key
+      // conflict timestamps for both PK and index keys).
+      epq_conflict_ts = epq_res.value().commit_ts;
+      row_vals = std::move(epq_res.value().fresh_row);
     }
 
     // Buffer tombstone for the clustered table row PK. Because `TxnIterator`
     // scans `(RocksDB @ read_ts_) MERGE txn_write_set_` and ignores
     // `stmt_write_set_`, buffering deletes in `Consume()` never perturbs the
     // upstream scan.
-    txn_->BufferDelete(
-        KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_vals));
+    txn_->BufferDelete(old_pk_key);
+    if (epq_conflict_ts.has_value()) {
+      txn_->RecordReadCommittedConflictTs(old_pk_key, *epq_conflict_ts);
+    }
 
-    // Buffer tombstones for every attached secondary and unique index entry.
+    // Buffer tombstones for every attached secondary and unique index entry
+    // derived from the authoritative (possibly EPQ-refreshed) `row_vals`.
     for (const IndexCatalogEntry& idx : table_->indexes) {
-      idx_vals.clear();
-      idx_is_desc.clear();
-      idx_vals.reserve(idx.key_columns.size());
-      idx_is_desc.reserve(idx.key_columns.size());
-
-      for (const IndexColumnDef& kc : idx.key_columns) {
-        idx_vals.push_back(row_vals[kc.col_idx]);
-        idx_is_desc.push_back(kc.is_desc);
-      }
-
-      if (idx.is_unique) {
-        bool has_null = false;
-        txn_->BufferDelete(KeyCodec::EncodeUniqueIndexKey(
-            table_->table_id, idx.index_id, idx_vals, idx_is_desc, pk_vals,
-            &has_null));
-      } else {
-        txn_->BufferDelete(KeyCodec::EncodeNonUniqueIndexKey(
-            table_->table_id, idx.index_id, idx_vals, idx_is_desc, pk_vals));
+      const detail::EncodedIndexRecord idx_rec =
+          detail::EncodeIndexRecordFromRow(table_->table_id, idx, row_vals,
+                                           pk_vals);
+      txn_->BufferDelete(idx_rec.key);
+      if (epq_conflict_ts.has_value()) {
+        txn_->RecordReadCommittedConflictTs(idx_rec.key, *epq_conflict_ts);
       }
     }
 

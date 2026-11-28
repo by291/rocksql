@@ -361,19 +361,25 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool covering_slots_valid_ = true;
 };
 
-// Halloween-safe two-phase MVCC update sink:
-//   1. `Consume()` evaluates `SET` expressions against each pre-statement
-//      full-width row chunk, checks `NOT NULL` (`23502`), and buffers
+// Halloween-safe two-phase MVCC update sink with pessimistic row locking
+// and single-table `READ COMMITTED` EvalPlanQual (EPQ):
+//   1. `Consume()` acquires `EXCLUSIVE` locks on each candidate `old_pk_key`,
+//      verifies post-lock MVCC versions (`40001` under `REPEATABLE READ`;
+//      tombstone/`WHERE` skip + fresh-row re-read under `READ COMMITTED`),
+//      evaluates `SET` expressions (vectorized on uncontended chunks, per-row on
+//      EPQ-refreshed rows), checks `NOT NULL` (`23502`), and buffers
 //      `(old_row, new_row)` pairs without mutating `txn_`.
-//   2. `Finalize()` validates intra-statement and snapshot PK / unique-index
-//      constraints (`23505`) while allowing vacated keys from the same statement
-//      (e.g., `UPDATE items SET id = id + 1`), then deletes vacated keys before
-//      inserting updated table and index entries.
+//   2. `Finalize()` locks any changed destination PKs (`new_pk_key != old_pk_key`)
+//      to serialize concurrent target-PK writers, validates intra-statement and
+//      snapshot PK / unique-index constraints (`23505`) while allowing vacated
+//      keys from the same statement (e.g., `UPDATE items SET id = id + 1`),
+//      then deletes vacated keys before inserting updated table/index entries.
 class PhysicalUpdate final : public PhysicalSink {
  public:
   PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
                  std::vector<BoundUpdateAssignment> assignments,
                  Transaction* txn,
+                 std::unique_ptr<BoundExpr> where_predicate = nullptr,
                  const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -392,17 +398,24 @@ class PhysicalUpdate final : public PhysicalSink {
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<BoundUpdateAssignment> assignments_;
   Transaction* txn_ = nullptr;
+  std::unique_ptr<BoundExpr> where_predicate_;
   const ExecContext* exec_ctx_ = nullptr;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<uint32_t> all_col_indices_;
   std::vector<PendingUpdateRow> pending_updates_;
   uint64_t rows_updated_ = 0;
 };
 
-// MVCC delete sink buffering `BufferDelete` tombstones for the base table PK
-// and every secondary/unique index key of each incoming full-width row.
+// MVCC delete sink acquiring `EXCLUSIVE` row locks, checking post-lock
+// concurrency (`40001` under `REPEATABLE READ`; `READ COMMITTED` EPQ re-check
+// + fresh index key computation), and buffering `BufferDelete` tombstones for
+// the base table PK and every secondary/unique index key.
 class PhysicalDelete final : public PhysicalSink {
  public:
   PhysicalDelete(std::shared_ptr<const TableCatalogEntry> table,
-                 Transaction* txn);
+                 Transaction* txn,
+                 std::unique_ptr<BoundExpr> where_predicate = nullptr,
+                 const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -414,7 +427,49 @@ class PhysicalDelete final : public PhysicalSink {
  private:
   std::shared_ptr<const TableCatalogEntry> table_;
   Transaction* txn_ = nullptr;
+  std::unique_ptr<BoundExpr> where_predicate_;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<uint32_t> all_col_indices_;
   uint64_t rows_deleted_ = 0;
+};
+
+// Stateful streaming row-locking operator (`SELECT ... FOR UPDATE / FOR SHARE`)
+// supporting `BLOCK`, `NOWAIT` (`55P03`), `SKIP LOCKED`, post-lock
+// `REPEATABLE READ` (`40001`) & single-base-table `READ COMMITTED` EPQ refresh,
+// and 1-row-per-push `HAVE_MORE_OUTPUT` streaming when `LIMIT`/`OFFSET` sits
+// above it.
+class PhysicalLockRows final : public PhysicalOperator {
+ public:
+  PhysicalLockRows(std::vector<RowLockPlanTarget> targets,
+                   bool single_base_table_epq,
+                   std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
+                   std::unique_ptr<BoundExpr> epq_filter_predicate,
+                   bool single_row_streaming,
+                   std::vector<LogicalType> output_types,
+                   Transaction* txn,
+                   const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  std::vector<RowLockPlanTarget> targets_;
+  bool single_base_table_epq_ = false;
+  std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map_;
+  std::unique_ptr<BoundExpr> epq_filter_predicate_;
+  bool single_row_streaming_ = false;
+  std::vector<LogicalType> output_types_;
+  std::vector<LogicalType> epq_full_schema_types_;
+  std::vector<uint32_t> epq_all_col_indices_;
+  Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  size_t input_cursor_ = 0;
 };
 
 // =============================================================================

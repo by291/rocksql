@@ -265,14 +265,15 @@ TEST(TxnSavepointReadOnlyTest, ReadCommittedSavepointGcWatermarkAndConflict) {
   ASSERT_TRUE(s1->Execute("INSERT INTO kv VALUES (0, 100), (1, 100)").ok());
 
   // Part A: When no pre-savepoint write pins the GC watermark, rolling back a
-  // post-savepoint write under READ COMMITTED allows OldestActiveReadTs() to
-  // advance on the next statement's snapshot refresh.
+  // post-savepoint write under READ COMMITTED releases both the write and its
+  // row lock on id=1, and allows OldestActiveReadTs() to advance on the next
+  // statement's snapshot refresh.
   ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
   ASSERT_TRUE(s1->Execute("SAVEPOINT sp_only").ok());
   const uint64_t ts_before_write = db->txn_manager()->CurrentTimestamp();
   ASSERT_TRUE(s1->Execute("UPDATE kv SET val = 200 WHERE id = 1").ok());
 
-  ASSERT_TRUE(s2->Execute("UPDATE kv SET val = 300 WHERE id = 1").ok());
+  ASSERT_TRUE(s2->Execute("UPDATE kv SET val = 300 WHERE id = 0").ok());
   const uint64_t ts_after_s2 = db->txn_manager()->CurrentTimestamp();
   ASSERT_GT(ts_after_s2, ts_before_write);
 
@@ -281,44 +282,76 @@ TEST(TxnSavepointReadOnlyTest, ReadCommittedSavepointGcWatermarkAndConflict) {
   EXPECT_EQ(db->txn_manager()->OldestActiveReadTs(), ts_before_write);
 
   ASSERT_TRUE(s1->Execute("ROLLBACK TO sp_only").ok());
+  // Post-savepoint row lock on id=1 was released so s2 updates id=1 immediately.
+  ASSERT_TRUE(s2->Execute("UPDATE kv SET val = 350 WHERE id = 1").ok());
+
   auto after_rb = s1->Execute("SELECT val FROM kv WHERE id = 1");
   ASSERT_TRUE(after_rb.ok());
   ASSERT_EQ(after_rb.value()[0].rows.size(), 1u);
-  EXPECT_EQ(after_rb.value()[0].rows[0][0].GetInt4(), 300);
+  EXPECT_EQ(after_rb.value()[0].rows[0][0].GetInt4(), 350);
   EXPECT_GE(db->txn_manager()->OldestActiveReadTs(), ts_after_s2);
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
   // Part B: Pre-savepoint write to k0 (id=0) + post-savepoint write to k1 (id=1).
-  // Rolling back to s1 clears k1's write & conflict check, while preserving k0's
-  // write & conflict check (so concurrent overwrite of k0 triggers 40001).
+  // Rolling back to s1 releases k1's write & row lock immediately while
+  // preserving k0's write, GC watermark pin, and EXCLUSIVE row lock until COMMIT.
   ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
   const uint64_t k0_conflict_ts = db->txn_manager()->CurrentTimestamp();
   ASSERT_TRUE(s1->Execute("UPDATE kv SET val = 111 WHERE id = 0").ok());
   ASSERT_TRUE(s1->Execute("SAVEPOINT s1").ok());
   ASSERT_TRUE(s1->Execute("UPDATE kv SET val = 222 WHERE id = 1").ok());
 
-  // Concurrent session updates k1 and commits; if only k1 was overwritten,
-  // ROLLBACK TO s1 avoids conflict on k1 and lets s1 commit k0 cleanly.
-  ASSERT_TRUE(s2->Execute("UPDATE kv SET val = 400 WHERE id = 1").ok());
+  // Concurrent session trying to update k1 blocks on s1's lock until
+  // ROLLBACK TO s1 releases k1's post-savepoint lock.
+  std::atomic<bool> k1_done{false};
+  Result<std::vector<QueryResult>> k1_res =
+      Status::Error(SqlState::INTERNAL_ERROR, "not started");
+  std::thread k1_thread([&]() {
+    k1_res = s2->Execute("UPDATE kv SET val = 400 WHERE id = 1");
+    k1_done.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_FALSE(k1_done.load(std::memory_order_acquire));
+
   ASSERT_TRUE(s1->Execute("ROLLBACK TO s1").ok());
+  k1_thread.join();
+  ASSERT_TRUE(k1_res.ok()) << k1_res.status().message();
+
   auto seen_k1 = s1->Execute("SELECT val FROM kv WHERE id = 1");
   ASSERT_TRUE(seen_k1.ok());
   EXPECT_EQ(seen_k1.value()[0].rows[0][0].GetInt4(), 400);
   EXPECT_EQ(db->txn_manager()->OldestActiveReadTs(), k0_conflict_ts);
 
-  // Now concurrent session overwrites k0 -> s1's COMMIT MUST fail with 40001.
-  ASSERT_TRUE(s2->Execute("UPDATE kv SET val = 500 WHERE id = 0").ok());
-  auto com = s1->Execute("COMMIT");
-  EXPECT_FALSE(com.ok());
-  EXPECT_EQ(com.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  // Meanwhile k0 remains exclusively locked by s1 until s1 commits; a
+  // REPEATABLE READ s2 updating k0 blocks until s1 commits `111`, then fails
+  // with 40001 instead of overwriting `111`.
+  ASSERT_TRUE(s2->Execute("BEGIN").ok());
+  std::atomic<bool> k0_done{false};
+  Result<std::vector<QueryResult>> k0_res =
+      Status::Error(SqlState::INTERNAL_ERROR, "not started");
+  std::thread k0_thread([&]() {
+    k0_res = s2->Execute("UPDATE kv SET val = 500 WHERE id = 0");
+    k0_done.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_FALSE(k0_done.load(std::memory_order_acquire));
+
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
   EXPECT_EQ(s1->TransactionStatusChar(), 'I');
 
-  // Verify k0 retains s2's committed value 500 and k1 retains 400.
+  k0_thread.join();
+  EXPECT_FALSE(k0_res.ok());
+  EXPECT_EQ(k0_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
+
+  // Verify k0 retains s1's committed value 111 and k1 retains 400.
   EXPECT_EQ(s2->Execute("SELECT val FROM kv WHERE id = 0")
                 .value()[0]
                 .rows[0][0]
                 .GetInt4(),
-            500);
+            111);
   EXPECT_EQ(s2->Execute("SELECT val FROM kv WHERE id = 1")
                 .value()[0]
                 .rows[0][0]
@@ -595,14 +628,15 @@ TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
   EXPECT_EQ(sess->TransactionStatusChar(), 'I');
 
-  // 3. COMMIT AND CHAIN hitting 40001 aborts cleanly to 'I' (no chained txn).
+  // 3. COMMIT AND CHAIN hitting commit-time conflict (`23505` on concurrent
+  //    duplicate INSERT) aborts cleanly to 'I' (no chained txn).
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
-  ASSERT_TRUE(sess->Execute("UPDATE c SET v = 100 WHERE id = 1").ok());
-  ASSERT_TRUE(other->Execute("UPDATE c SET v = 200 WHERE id = 1").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO c VALUES (50, 100)").ok());
+  ASSERT_TRUE(other->Execute("INSERT INTO c VALUES (50, 200)").ok());
 
   auto cc_conflict = sess->Execute("COMMIT AND CHAIN");
   EXPECT_FALSE(cc_conflict.ok());
-  EXPECT_EQ(cc_conflict.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(cc_conflict.status().sql_state(), SqlState::UNIQUE_VIOLATION);
   EXPECT_EQ(sess->TransactionStatusChar(), 'I');
 
   // Confirm we are truly in IDLE (BEGIN succeeds without 25001).

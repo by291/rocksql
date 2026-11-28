@@ -246,6 +246,16 @@ void Transaction::ReleaseLastRowLockIfNew(std::string_view logical_key) {
   }
 }
 
+size_t Transaction::CaptureLockUndoMark() const {
+  return lock_manager_ ? lock_manager_->CaptureUndoMark(txn_id_) : 0;
+}
+
+void Transaction::RollbackLocksToMark(size_t mark) {
+  if (lock_manager_) {
+    lock_manager_->RollbackToUndoMark(txn_id_, mark);
+  }
+}
+
 Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
     std::string_view logical_key) const {
   if (engine_ == nullptr) {

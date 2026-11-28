@@ -591,28 +591,38 @@ void LockManager::CommitStatement(uint64_t txn_id) {
   }
 }
 
+bool LockManager::RollbackToUndoMarkLocked(State& state, uint64_t txn_id,
+                                           size_t mark) {
+  const auto it = state.txns.find(txn_id);
+  if (it == state.txns.end()) {
+    return false;
+  }
+
+  bool should_notify = false;
+  TxnLockState& txn = it->second;
+  // Never unwind past `stmt_undo_mark` so locks owned by earlier committed
+  // statements or outer savepoints remain strictly protected.
+  const size_t effective_mark = std::max(mark, txn.stmt_undo_mark);
+  while (txn.undo_log.size() > effective_mark) {
+    LockUndoEntry rec = std::move(txn.undo_log.back());
+    txn.undo_log.pop_back();
+    if (UndoEntryLocked(state, txn, txn_id, rec)) {
+      should_notify = true;
+    }
+  }
+
+  if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
+      txn.undo_log.empty()) {
+    state.txns.erase(it);
+  }
+  return should_notify;
+}
+
 void LockManager::RollbackStatement(uint64_t txn_id) {
   bool should_notify = false;
   {
     std::lock_guard<std::mutex> lk(state_->mu);
-    const auto it = state_->txns.find(txn_id);
-    if (it == state_->txns.end()) {
-      return;
-    }
-
-    TxnLockState& txn = it->second;
-    while (txn.undo_log.size() > txn.stmt_undo_mark) {
-      LockUndoEntry rec = std::move(txn.undo_log.back());
-      txn.undo_log.pop_back();
-      if (UndoEntryLocked(*state_, txn, txn_id, rec)) {
-        should_notify = true;
-      }
-    }
-
-    if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
-        txn.undo_log.empty()) {
-      state_->txns.erase(it);
-    }
+    should_notify = RollbackToUndoMarkLocked(*state_, txn_id, /*mark=*/0);
   }
 
   if (should_notify) {
@@ -702,6 +712,27 @@ void LockManager::RollbackUncommittedLock(uint64_t txn_id,
         state_->txns.erase(it);
       }
     }
+  }
+
+  if (should_notify) {
+    state_->cv.notify_all();
+  }
+}
+
+size_t LockManager::CaptureUndoMark(uint64_t txn_id) const {
+  std::lock_guard<std::mutex> lk(state_->mu);
+  const auto it = state_->txns.find(txn_id);
+  if (it == state_->txns.end()) {
+    return 0;
+  }
+  return it->second.undo_log.size();
+}
+
+void LockManager::RollbackToUndoMark(uint64_t txn_id, size_t mark) {
+  bool should_notify = false;
+  {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    should_notify = RollbackToUndoMarkLocked(*state_, txn_id, mark);
   }
 
   if (should_notify) {
