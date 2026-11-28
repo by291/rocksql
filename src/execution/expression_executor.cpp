@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/text_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
 
 namespace rocksql {
@@ -317,15 +318,20 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
         return Status::Ok();
       }
       if (op == BinaryOp::LIKE || op == BinaryOp::ILIKE) {
-        out->SetBool(out_idx, expr_detail::MatchLike(
+        out->SetBool(out_idx, text_utils::MatchLike(
                                   l_sv, r_sv,
                                   /*case_insensitive=*/op == BinaryOp::ILIKE));
         return Status::Ok();
       }
       if (op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
           op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH) {
+        const bool case_insensitive =
+            (op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+        const bool negated =
+            (op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_NOT_IMATCH);
         bool matched = false;
-        Status st = expr_detail::EvalTextRegex(op, l_sv, r_sv, &matched);
+        Status st = text_utils::EvalPosixRegex(l_sv, r_sv, case_insensitive,
+                                               negated, &matched);
         if (!st.ok()) {
           return st;
         }

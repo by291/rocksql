@@ -7,10 +7,13 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "common/config.hpp"
 #include "common/status.hpp"
+#include "common/text_utils.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 
@@ -201,4 +204,93 @@ TEST(CommonTest, DbConfigDefaults) {
   EXPECT_TRUE(cfg.sync_wal);
   EXPECT_EQ(cfg.host, "127.0.0.1");
   EXPECT_EQ(cfg.port, 15432);
+}
+
+TEST(TextUtilsTest, LikeAndUtf8) {
+  // Verify UTF-8 lead-byte length decoding across 1..4 byte code points and
+  // truncated trailing bytes.
+  EXPECT_EQ(text_utils::Utf8CharLen("a", 0), 1u);
+  EXPECT_EQ(text_utils::Utf8CharLen("\xC3\xA9", 0), 2u);          // 'é'
+  EXPECT_EQ(text_utils::Utf8CharLen("\xE4\xB8\xAD", 0), 3u);      // '中'
+  EXPECT_EQ(text_utils::Utf8CharLen("\xF0\x9F\x98\x80", 0), 4u);  // '😀'
+  EXPECT_EQ(text_utils::Utf8CharLen("\xE4\xB8", 0), 1u);          // truncated
+
+  // Verify SQL LIKE / ILIKE wildcards (`%`, `_` as one UTF-8 char) and `\` escapes.
+  EXPECT_TRUE(text_utils::MatchLike("hello world", "hello%", false));
+  EXPECT_FALSE(text_utils::MatchLike("Hello World", "hello%", false));
+  EXPECT_TRUE(text_utils::MatchLike("Hello World", "hello%", true));
+  EXPECT_TRUE(text_utils::MatchLike("\xE4\xB8\xAD\xE6\x96\x87", "__", false));
+  EXPECT_FALSE(text_utils::MatchLike("\xE4\xB8\xAD\xE6\x96\x87", "_", false));
+  EXPECT_TRUE(text_utils::MatchLike("100%", "100\\%", false));
+  EXPECT_FALSE(text_utils::MatchLike("1000", "100\\%", false));
+}
+
+TEST(TextUtilsTest, PosixRegex) {
+  bool matched = false;
+
+  ASSERT_TRUE(text_utils::EvalPosixRegex("abc123", "[0-9]+", false, false,
+                                         &matched)
+                  .ok());
+  EXPECT_TRUE(matched);
+
+  ASSERT_TRUE(text_utils::EvalPosixRegex("abc123", "[0-9]+", false, true,
+                                         &matched)
+                  .ok());
+  EXPECT_FALSE(matched);
+
+  ASSERT_TRUE(text_utils::EvalPosixRegex("Hello", "^hello$", true, false,
+                                         &matched)
+                  .ok());
+  EXPECT_TRUE(matched);
+
+  Status bad =
+      text_utils::EvalPosixRegex("abc", "[unclosed", false, false, &matched);
+  EXPECT_FALSE(bad.ok());
+  EXPECT_EQ(bad.sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+}
+
+TEST(TextUtilsTest, PgArrayTextRoundTrip) {
+  std::vector<std::optional<std::string>> elems;
+  bool braced = false;
+
+  text_utils::ParsePgArrayText(R"({a,"b,c",NULL,"d\"e"})", &elems, &braced);
+  EXPECT_TRUE(braced);
+  ASSERT_EQ(elems.size(), 4u);
+  EXPECT_EQ(elems[0], "a");
+  EXPECT_EQ(elems[1], "b,c");
+  EXPECT_FALSE(elems[2].has_value());
+  EXPECT_EQ(elems[3], R"(d"e)");
+
+  text_utils::ParsePgArrayText("{}", &elems, &braced);
+  EXPECT_TRUE(braced);
+  EXPECT_TRUE(elems.empty());
+
+  text_utils::ParsePgArrayText("1 2 3", &elems, &braced);
+  EXPECT_FALSE(braced);
+  ASSERT_EQ(elems.size(), 3u);
+  EXPECT_EQ(elems[0], "1");
+  EXPECT_EQ(elems[1], "2");
+  EXPECT_EQ(elems[2], "3");
+
+  // Verify quoting rules for empty strings, literal "null", commas, spaces,
+  // quotes, and backslashes.
+  std::string out;
+  text_utils::FormatPgArrayElement("", &out);
+  EXPECT_EQ(out, "\"\"");
+
+  out.clear();
+  text_utils::FormatPgArrayElement("null", &out);
+  EXPECT_EQ(out, "\"null\"");
+
+  out.clear();
+  text_utils::FormatPgArrayElement("plain", &out);
+  EXPECT_EQ(out, "plain");
+
+  out.clear();
+  text_utils::FormatPgArrayElement("a, b", &out);
+  EXPECT_EQ(out, "\"a, b\"");
+
+  out.clear();
+  text_utils::FormatPgArrayElement(R"(x"y\z)", &out);
+  EXPECT_EQ(out, R"("x\"y\\z")");
 }

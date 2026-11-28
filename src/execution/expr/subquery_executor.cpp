@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/text_utils.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/planner.hpp"
@@ -177,7 +178,7 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
         if (!txt_res.ok()) {
           return txt_res.status();
         }
-        FormatPgArrayElement(txt_res.value().GetText(), &arr);
+        text_utils::FormatPgArrayElement(txt_res.value().GetText(), &arr);
       }
       arr.push_back('}');
       res.scalar_value = Value::MakeText(std::move(arr));

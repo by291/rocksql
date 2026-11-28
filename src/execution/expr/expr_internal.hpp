@@ -21,10 +21,7 @@
 // =============================================================================
 
 #include <cmath>
-#include <optional>
-#include <string>
 #include <string_view>
-#include <vector>
 
 #include "binder/bound_expr.hpp"
 #include "common/status.hpp"
@@ -37,16 +34,8 @@
 namespace rocksql::expr_detail {
 
 // -----------------------------------------------------------------------------
-// Inline ASCII, Comparison & Constant Vector Helpers
+// Inline Comparison & Constant Vector Helpers
 // -----------------------------------------------------------------------------
-
-[[nodiscard]] constexpr char ToLowerAscii(char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
-}
-
-[[nodiscard]] constexpr char ToUpperAscii(char ch) noexcept {
-  return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
-}
 
 [[nodiscard]] constexpr bool IsComparisonOp(BinaryOp op) noexcept {
   switch (op) {
@@ -202,32 +191,8 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
                                          Int128* out_num);
 
 // -----------------------------------------------------------------------------
-// Pattern, Array & Scalar Function Helpers (`src/execution/expr/scalar_functions.cpp`)
+// Scalar Function Dispatch (`src/execution/expr/scalar_functions.cpp`)
 // -----------------------------------------------------------------------------
-
-// Iterative two-pointer SQL `LIKE` / `ILIKE` wildcard matcher supporting `%`
-// (0+ chars), `_` (1 UTF-8 code point), and `\` literal escapes in O(|text| *
-// |pattern|) worst-case time and O(1) space.
-[[nodiscard]] bool MatchLike(std::string_view text, std::string_view pattern,
-                             bool case_insensitive) noexcept;
-
-// Evaluates POSIX ERE text regex operators (`~`, `!~`, `~*`, `!~*`), mapping
-// invalid patterns (`std::regex_error`) to SQLSTATE `2201B`.
-[[nodiscard]] Status EvalTextRegex(BinaryOp op, std::string_view text,
-                                   std::string_view pattern_sv,
-                                   bool* out_matched);
-
-// Parses PostgreSQL text array literals (`{a,b,"c"}` or `{}`) as well as
-// space-delimited `int2vector`/`oidvector` strings (`1 2`). Sets `*out_braced`
-// to true when enclosed in `{...}` (1-based SQL array indexing).
-void ParsePgArrayText(std::string_view raw,
-                      std::vector<std::optional<std::string>>* out,
-                      bool* out_braced = nullptr);
-
-// Appends a single non-NULL scalar element formatted for PostgreSQL `{...}`
-// array text output, quoting and escaping empty strings, `"null"`, and
-// delimiter/whitespace/backslash characters.
-void FormatPgArrayElement(std::string_view elem, std::string* out);
 
 // Evaluates a `BoundScalarFuncExpr` across `chunk` via the declarative scalar
 // function dispatch table (looking up the handler once per chunk).
