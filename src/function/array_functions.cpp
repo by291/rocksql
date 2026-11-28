@@ -464,6 +464,7 @@ void RegisterArrayFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindArraySubscript,
       .eval = &RunScalarRowLoop<&EvalArraySubscriptRow>,
+      .is_internal = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -475,6 +476,7 @@ void RegisterArrayFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindArrayQuantifiedOp,
       .eval = &RunScalarRowLoop<&EvalArrayQuantifiedRow<false>>,
+      .is_internal = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -486,6 +488,7 @@ void RegisterArrayFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindArrayQuantifiedOp,
       .eval = &RunScalarRowLoop<&EvalArrayQuantifiedRow<true>>,
+      .is_internal = true,
   });
 }
 

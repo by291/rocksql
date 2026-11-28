@@ -361,6 +361,11 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
   if (const ScalarFunction* fn =
           FunctionRegistry::Instance().LookupScalar(fc.func_name);
       fn != nullptr) {
+    if (fn->bind == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ScalarFunction '" + std::string(fn->name) + "' missing bind handler");
+    }
     return fn->bind(*fn, fc, ctx, expected_type);
   }
 

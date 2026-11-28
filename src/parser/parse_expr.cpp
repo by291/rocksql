@@ -33,6 +33,8 @@
 #include <utility>
 #include <vector>
 
+#include "function/function_registry.hpp"
+
 namespace rocksql::parser_detail {
 namespace {
 
@@ -871,33 +873,14 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(const json& nullif_expr) {
   return std::make_unique<ast::FuncCallExpr>("nullif", std::move(args));
 }
 
-// Canonical lowercase scalar & aggregate function names recognized by RockSQL.
-const std::unordered_set<std::string_view>& GetSupportedFuncSet() {
-  static const std::unordered_set<std::string_view> kFuncs = {
-      // Scalar built-ins
-      "abs",
-      "lower",
-      "upper",
-      "length",
-      "char_length",
-      "character_length",
+// Returns true iff `func_name` is a supported SQL aggregate, special syntactic
+// form (`nullif`), or non-internal scalar built-in registered in
+// `FunctionRegistry` (eliminating any duplicated scalar allowlist here).
+bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
+  static const std::unordered_set<std::string_view> kNonScalarFuncs = {
+      // Special syntactic form desugared by Binder
       "nullif",
-      // pg_catalog & session metadata built-ins
-      "pg_get_userbyid",
-      "pg_table_is_visible",
-      "format_type",
-      "pg_get_expr",
-      "pg_get_indexdef",
-      "pg_get_constraintdef",
-      "pg_partition_ancestors",
-      "pg_get_statisticsobjdef_columns",
-      "pg_relation_is_publishable",
-      "array_upper",
-      "current_schema",
-      "current_database",
-      "version",
-      "array_to_string",
-      // Aggregates
+      // Aggregate built-ins
       "count",
       "sum",
       "avg",
@@ -905,7 +888,13 @@ const std::unordered_set<std::string_view>& GetSupportedFuncSet() {
       "max",
       "string_agg",
   };
-  return kFuncs;
+  if (kNonScalarFuncs.find(func_name) != kNonScalarFuncs.end()) {
+    return true;
+  }
+
+  const ScalarFunction* fn =
+      FunctionRegistry::Instance().LookupScalar(func_name);
+  return fn != nullptr && !fn->is_internal;
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
@@ -952,8 +941,7 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const json& fc) {
   }
 
   const std::string func_name = ToLowerAscii(qname.value().name);
-  const auto& supported = GetSupportedFuncSet();
-  if (supported.find(func_name) == supported.end()) {
+  if (!IsSupportedSqlFuncName(func_name)) {
     return Unsupported("function '" + func_name + "'");
   }
 

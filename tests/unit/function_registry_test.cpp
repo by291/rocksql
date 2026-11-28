@@ -23,6 +23,7 @@
 #include "execution/vector.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "parser/parser.hpp"
 
 using namespace rocksql;
 
@@ -188,4 +189,113 @@ TEST(FunctionRegistryTest, BoundExprEqualsAndNullSafety) {
                                            &out_empty, nullptr)
                   .ok());
   EXPECT_EQ(out_empty.vector_type(), VectorType::FLAT);
+}
+
+TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
+  const FunctionRegistry& builtins = FunctionRegistry::Instance();
+  const ScalarFunction* abs_fn = builtins.LookupScalar("abs");
+  ASSERT_NE(abs_fn, nullptr);
+
+  // Local empty registry exercises always-active TryRegisterScalar validation
+  // (active even in -DNDEBUG / RelWithDebInfo builds).
+  FunctionRegistry reg;
+
+  auto make_valid = [abs_fn](std::string_view name,
+                             std::vector<std::string_view> aliases = {}) {
+    ScalarFunction fn;
+    fn.name = name;
+    fn.explain_name = name;
+    fn.aliases = std::move(aliases);
+    fn.min_args = 1;
+    fn.max_args = 1;
+    fn.bind = abs_fn->bind;
+    fn.eval = abs_fn->eval;
+    return fn;
+  };
+
+  // Missing required metadata or callbacks must fail without mutating registry.
+  ScalarFunction empty_name = make_valid("");
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(empty_name)).ok());
+
+  ScalarFunction empty_explain = make_valid("f1");
+  empty_explain.explain_name = "";
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(empty_explain)).ok());
+
+  ScalarFunction bad_arity = make_valid("f2");
+  bad_arity.min_args = 3;
+  bad_arity.max_args = 1;
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(bad_arity)).ok());
+
+  ScalarFunction null_bind = make_valid("f3");
+  null_bind.bind = nullptr;
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(null_bind)).ok());
+
+  ScalarFunction null_eval = make_valid("f4");
+  null_eval.eval = nullptr;
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(null_eval)).ok());
+
+  ScalarFunction empty_alias = make_valid("f5", {""});
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(empty_alias)).ok());
+
+  ScalarFunction self_alias = make_valid("f6", {"f6"});
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(self_alias)).ok());
+
+  ScalarFunction dup_in_self = make_valid("f7", {"a1", "a1"});
+  EXPECT_FALSE(reg.TryRegisterScalar(std::move(dup_in_self)).ok());
+
+  EXPECT_TRUE(reg.AllScalars().empty());
+
+  // Valid registration succeeds; subsequent canonical or alias collision must
+  // fail atomically without leaving a dangling canonical entry behind.
+  ASSERT_TRUE(reg.TryRegisterScalar(make_valid("alpha", {"alpha_alias"})).ok());
+  EXPECT_EQ(reg.AllScalars().size(), 1u);
+
+  EXPECT_FALSE(reg.TryRegisterScalar(make_valid("alpha")).ok());
+  EXPECT_FALSE(reg.TryRegisterScalar(make_valid("beta", {"alpha_alias"})).ok());
+  EXPECT_EQ(reg.AllScalars().size(), 1u);
+  EXPECT_EQ(reg.LookupScalar("beta"), nullptr);
+}
+
+TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
+  const FunctionRegistry& registry = FunctionRegistry::Instance();
+
+  // Internal array operator helpers must be marked internal and rejected by SQL
+  // parsing with FEATURE_NOT_SUPPORTED.
+  for (std::string_view internal_name :
+       {"__array_subscript", "__array_op_any", "__array_op_all"}) {
+    const ScalarFunction* fn = registry.LookupScalar(internal_name);
+    ASSERT_NE(fn, nullptr) << internal_name;
+    EXPECT_TRUE(fn->is_internal) << internal_name;
+
+    auto parse_res =
+        Parser::Parse("SELECT " + std::string(internal_name) + "(1)");
+    EXPECT_FALSE(parse_res.ok()) << internal_name;
+    EXPECT_EQ(parse_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << internal_name;
+  }
+
+  // Every user-facing registered scalar function (and alias) must be marked
+  // non-internal and accepted by the SQL parser.
+  size_t user_facing_count = 0;
+  for (const auto& fn : registry.AllScalars()) {
+    if (fn->is_internal) {
+      continue;
+    }
+    ++user_facing_count;
+
+    auto check_parse = [](std::string_view sql_name) {
+      auto res = Parser::Parse("SELECT " + std::string(sql_name) + "()");
+      EXPECT_TRUE(res.ok()) << sql_name << ": " << res.status().message();
+    };
+    check_parse(fn->name);
+    for (std::string_view alias : fn->aliases) {
+      check_parse(alias);
+    }
+  }
+  EXPECT_EQ(user_facing_count, 18u);
+
+  // Unknown functions still fail parse cleanly with FEATURE_NOT_SUPPORTED.
+  auto unknown = Parser::Parse("SELECT stddev(1)");
+  EXPECT_FALSE(unknown.ok());
+  EXPECT_EQ(unknown.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 }

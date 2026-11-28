@@ -115,6 +115,11 @@ struct ScalarFunction {
 
   // Non-null vectorized chunk evaluator invoked by `ExpressionExecutor`.
   ScalarFuncEvalFn eval = nullptr;
+
+  // Marks parser-synthesized internal helper operators (`__array_subscript`,
+  // `__array_op_any`, `__array_op_all`) that cannot be invoked directly by name
+  // in user SQL queries.
+  bool is_internal = false;
 };
 
 }  // namespace rocksql

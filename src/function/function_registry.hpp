@@ -19,12 +19,17 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/status.hpp"
 #include "function/scalar_function.hpp"
 
 namespace rocksql {
 
 class FunctionRegistry {
  public:
+  // Constructs an empty registry (used internally by `Instance()` and by unit
+  // tests verifying registration validation invariants in isolation).
+  FunctionRegistry() = default;
+
   // Returns the process-wide singleton registry populated once on first access
   // (thread-safe under C++11/20 static local initialization guarantees).
   [[nodiscard]] static const FunctionRegistry& Instance();
@@ -34,8 +39,15 @@ class FunctionRegistry {
   FunctionRegistry(FunctionRegistry&&) = delete;
   FunctionRegistry& operator=(FunctionRegistry&&) = delete;
 
-  // Registers a built-in scalar function under its canonical `name` and every
-  // entry in `aliases`. Asserts all descriptor invariants and uniqueness.
+  // Validates all descriptor invariants and name/alias uniqueness before
+  // mutating the registry. Runs in every build mode (including `-DNDEBUG`).
+  // On error, leaves the registry completely untouched and returns
+  // `SqlState::INTERNAL_ERROR`.
+  [[nodiscard]] Status TryRegisterScalar(ScalarFunction fn);
+
+  // Registers a built-in scalar function via `TryRegisterScalar`, aborting
+  // immediately with a diagnostic on stderr if any invariant is violated so
+  // broken built-in definitions can never fail silently in release builds.
   void RegisterScalar(ScalarFunction fn);
 
   // Looks up a scalar function by canonical lowercase name or alias. Returns
@@ -51,8 +63,6 @@ class FunctionRegistry {
   }
 
  private:
-  FunctionRegistry();
-
   std::vector<std::unique_ptr<ScalarFunction>> scalars_;
   std::unordered_map<std::string_view, const ScalarFunction*> scalar_by_name_;
 };
