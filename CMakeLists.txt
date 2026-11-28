@@ -13,6 +13,7 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
+find_package(asio CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 
 add_library(rocksql_core STATIC
@@ -103,6 +104,7 @@ target_link_libraries(rocksql_core
     fmt::fmt
   PRIVATE
     CLI11::CLI11
+    asio::asio
 )
 
 add_executable(rocksql-server src/main.cpp)
@@ -269,6 +271,11 @@ if(BUILD_TESTING)
   target_link_libraries(m4_extended_wire_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(m4_extended_wire_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME m4_extended_wire_test COMMAND m4_extended_wire_test)
+
+  add_executable(asio_server_test tests/unit/asio_server_test.cpp)
+  target_link_libraries(asio_server_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(asio_server_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME asio_server_test COMMAND asio_server_test)
 
   add_executable(psql_e2e_test tests/integration/psql_e2e_test.cpp)
   target_link_libraries(psql_e2e_test PRIVATE rocksql_core GTest::gtest_main)

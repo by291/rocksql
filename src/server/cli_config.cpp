@@ -77,6 +77,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       ->envname("ROCKSQL_SLOW_QUERY_MS")
       ->capture_default_str();
 
+  app.add_option("--worker-threads", cfg.worker_threads,
+                 "Query execution worker pool threads (0 = auto)")
+      ->envname("ROCKSQL_WORKER_THREADS")
+      ->capture_default_str();
+
+  app.add_option("--max-connections", cfg.max_connections,
+                 "Maximum concurrent client connections (0 = unlimited)")
+      ->envname("ROCKSQL_MAX_CONNECTIONS")
+      ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {

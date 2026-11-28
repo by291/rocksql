@@ -95,7 +95,9 @@ class ScopedClearRocksqlEnv {
         gc_("ROCKSQL_GC_INTERVAL_MS", nullptr),
         level_("ROCKSQL_LOG_LEVEL", nullptr),
         file_("ROCKSQL_LOG_FILE", nullptr),
-        slow_("ROCKSQL_SLOW_QUERY_MS", nullptr) {}
+        slow_("ROCKSQL_SLOW_QUERY_MS", nullptr),
+        workers_("ROCKSQL_WORKER_THREADS", nullptr),
+        max_conns_("ROCKSQL_MAX_CONNECTIONS", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -106,6 +108,8 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar level_;
   ScopedEnvVar file_;
   ScopedEnvVar slow_;
+  ScopedEnvVar workers_;
+  ScopedEnvVar max_conns_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.
@@ -168,6 +172,8 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_EQ(cfg.log_level, "info");
   EXPECT_TRUE(cfg.log_file.empty());
   EXPECT_EQ(cfg.slow_query_ms, 200u);
+  EXPECT_EQ(cfg.worker_threads, 0u);
+  EXPECT_EQ(cfg.max_connections, 1024u);
 }
 
 TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
@@ -190,6 +196,9 @@ TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
           "--log-file=/tmp/rocksql.log",
           "--slow-query-ms",
           "50",
+          "--worker-threads=8",
+          "--max-connections",
+          "256",
       },
       &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
@@ -201,6 +210,8 @@ TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
   EXPECT_EQ(cfg.log_level, "warn");
   EXPECT_EQ(cfg.log_file, "/tmp/rocksql.log");
   EXPECT_EQ(cfg.slow_query_ms, 50u);
+  EXPECT_EQ(cfg.worker_threads, 8u);
+  EXPECT_EQ(cfg.max_connections, 256u);
 }
 
 TEST(CliConfigTest, HelpReturnsExitOkWithOptionDescriptions) {

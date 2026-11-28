@@ -61,6 +61,8 @@ class PacketBuffer {
 
   [[nodiscard]] size_t size() const noexcept { return buf_.size(); }
   [[nodiscard]] bool empty() const noexcept { return buf_.empty(); }
+  [[nodiscard]] const std::string& data() const noexcept { return buf_; }
+  void Clear() noexcept { buf_.clear(); }
 
   void AppendByte(char c) { buf_.push_back(c); }
   void AppendBytes(std::string_view sv) { buf_.append(sv.data(), sv.size()); }

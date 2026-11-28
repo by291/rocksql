@@ -63,6 +63,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/shared_gate.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -244,7 +245,7 @@ class Session {
   // Destruction order invariant (C++ destroys members in reverse order):
   // `active_txn_` MUST follow `txn_schema_lock_` so the transaction handle is
   // always unregistered and destroyed before `txn_schema_lock_` unlocks.
-  std::shared_lock<std::shared_mutex> txn_schema_lock_;
+  std::shared_lock<SharedGate> txn_schema_lock_;
   std::unique_ptr<Transaction> active_txn_;
   TxnState txn_state_ = TxnState::IDLE;
 

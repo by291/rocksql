@@ -1,445 +1,492 @@
 // =============================================================================
-// server/pg_server.cpp — PostgreSQL v3 Wire Protocol TCP Server Implementation
+// server/pg_server.cpp — Asio Coroutine PostgreSQL v3 TCP Server Implementation
+// =============================================================================
+//
+// Implements `PgServer` using standalone Asio + C++20 coroutines:
+//   - Single `asio::io_context` reactor thread running `AcceptLoop()` and all
+//     per-connection `PgConnection::Serve` coroutines.
+//   - Dedicated `asio::thread_pool` executing offloaded `Session` work so
+//     compute/storage queries never block socket I/O.
+//   - Zero-lock active socket tracking strictly on the `io_context` thread with
+//     `asio::executor_work_guard` ensuring `io_context::run()` never returns
+//     while any coroutine is suspended on `worker_pool_`.
 // =============================================================================
 
 #include "server/pg_server.hpp"
 
-#include <arpa/inet.h>
+#include <asio/as_tuple.hpp>
+#include <asio/awaitable.hpp>
+#include <asio/co_spawn.hpp>
+#include <asio/detached.hpp>
+#include <asio/executor_work_guard.hpp>
+#include <asio/generic/stream_protocol.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
+#include <asio/thread_pool.hpp>
+#include <asio/use_awaitable.hpp>
 #include <fcntl.h>
 #include <fmt/format.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <spdlog/spdlog.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
-#include <cerrno>
+#include <algorithm>
+#include <atomic>
 #include <csignal>
+#include <cstdint>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
-#include <string_view>
-#include <system_error>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "server/pg_connection.hpp"
 #include "server/pg_wire.hpp"
+#include "server/pg_wire_async.hpp"
 
 namespace rocksql {
 namespace {
 
-// Formats a thread-safe errno diagnostic for POSIX socket/pipe failures.
-Status PosixError(std::string_view context, int errnum) {
-  return Status::Errorf(
-      SqlState::INTERNAL_ERROR, "{}: {}", context,
-      std::error_code(errnum, std::generic_category()).message());
-}
-
-// Formats an accepted TCP peer address (`ip:port` or `[ipv6]:port`) for logs.
-std::string FormatPeerAddress(const sockaddr_storage& addr) {
-  char ip_buf[INET6_ADDRSTRLEN]{};
-
-  if (addr.ss_family == AF_INET) {
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr);
-    if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf)) !=
-        nullptr) {
-      return fmt::format("{}:{}", ip_buf, ntohs(sin->sin_port));
-    }
-  } else if (addr.ss_family == AF_INET6) {
-    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr);
-    if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf)) !=
-        nullptr) {
-      return fmt::format("[{}]:{}", ip_buf, ntohs(sin6->sin6_port));
-    }
-  }
-
-  return "unknown";
-}
+constexpr auto kAsTuple = asio::as_tuple(asio::use_awaitable);
 
 // Marks `fd` close-on-exec so child processes (e.g. `popen("psql")`) never
 // inherit server listener or client sockets across `fork`/`exec`.
-Status SetCloexec(int fd) {
+void BestEffortSetCloexec(int fd) noexcept {
+  if (fd < 0) {
+    return;
+  }
   const int flags = ::fcntl(fd, F_GETFD, 0);
-  if (flags < 0) {
-    return PosixError("fcntl(F_GETFD) failed", errno);
+  if (flags >= 0) {
+    (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
   }
-  if (::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {
-    return PosixError("fcntl(F_SETFD, FD_CLOEXEC) failed", errno);
-  }
-  return Status::Ok();
 }
 
-// Sets or clears `O_NONBLOCK` on `fd`.
-Status SetNonBlocking(int fd, bool non_blocking) {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0) {
-    return PosixError("fcntl(F_GETFL) failed", errno);
+uint32_t ResolveWorkerThreadCount(uint32_t requested) noexcept {
+  if (requested > 0) {
+    return requested;
   }
-  const int updated =
-      non_blocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
-  if (::fcntl(fd, F_SETFL, updated) != 0) {
-    return PosixError("fcntl(F_SETFL) failed", errno);
-  }
-  return Status::Ok();
+  const unsigned hw = std::thread::hardware_concurrency();
+  return std::max<uint32_t>(4u, hw);
 }
 
-// Resolves `host:port` via `getaddrinfo` (preferring IPv4 when hostnames like
-// `"localhost"` yield both IPv4 and IPv6 addresses) and binds a listening socket.
-Result<int> BindListenSocket(const std::string& host, uint16_t port,
-                             uint16_t* out_bound_port) {
-  struct addrinfo hints {};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_PASSIVE;
-
-  const char* node = host.empty() ? "127.0.0.1" : host.c_str();
-  const std::string service = std::to_string(port);
-
-  struct addrinfo* result = nullptr;
-  const int gai_rc = ::getaddrinfo(node, service.c_str(), &hints, &result);
-  if (gai_rc != 0) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "getaddrinfo({}:{}) failed: {}", node, service,
-                          ::gai_strerror(gai_rc));
+std::string FormatTcpEndpoint(const asio::ip::tcp::endpoint& ep) {
+  if (ep.address().is_v6()) {
+    return fmt::format("[{}]:{}", ep.address().to_string(), ep.port());
   }
-
-  // Try IPv4 candidates first so `"localhost"` binds `127.0.0.1` cleanly for
-  // standard IPv4 clients (`-h 127.0.0.1`), then fall back to IPv6.
-  auto try_bind_family = [&](int target_family) -> int {
-    for (struct addrinfo* rp = result; rp != nullptr; rp = rp->ai_next) {
-      if (target_family != AF_UNSPEC && rp->ai_family != target_family) {
-        continue;
-      }
-
-      const int fd =
-          ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-      if (fd < 0) {
-        continue;
-      }
-
-      if (!SetCloexec(fd).ok()) {
-        ::close(fd);
-        continue;
-      }
-
-      const int one = 1;
-      (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-      if (::bind(fd, rp->ai_addr, rp->ai_addrlen) == 0 &&
-          ::listen(fd, 128) == 0) {
-        return fd;
-      }
-
-      ::close(fd);
-    }
-    return -1;
-  };
-
-  int listen_fd = try_bind_family(AF_INET);
-  if (listen_fd < 0) {
-    listen_fd = try_bind_family(AF_UNSPEC);
-  }
-  const int saved_errno = errno;
-  ::freeaddrinfo(result);
-
-  if (listen_fd < 0) {
-    return PosixError(fmt::format("failed to bind/listen on {}:{}", host, service),
-                      saved_errno != 0 ? saved_errno : EADDRINUSE);
-  }
-
-  if (Status st = SetNonBlocking(listen_fd, true); !st.ok()) {
-    ::close(listen_fd);
-    return st;
-  }
-
-  // Retrieve the actual assigned port (essential when `port == 0`).
-  struct sockaddr_storage ss {};
-  socklen_t ss_len = sizeof(ss);
-  if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&ss), &ss_len) !=
-      0) {
-    const int err = errno;
-    ::close(listen_fd);
-    return PosixError("getsockname failed", err);
-  }
-
-  if (ss.ss_family == AF_INET) {
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
-    *out_bound_port = ntohs(sin->sin_port);
-  } else if (ss.ss_family == AF_INET6) {
-    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-    *out_bound_port = ntohs(sin6->sin6_port);
-  } else {
-    ::close(listen_fd);
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "unexpected address family from getsockname");
-  }
-
-  return listen_fd;
+  return fmt::format("{}:{}", ep.address().to_string(), ep.port());
 }
+
+void SuppressProcessSigpipeOnce() {
+  static std::once_flag sigpipe_once;
+  std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
+}
+
+// Lightweight RAII scope guard guaranteeing coroutine teardown invariants
+// (releasing `work_guard_` / `active_sockets_`) even if an exception unwinds.
+template <typename Fn>
+class ScopeExit {
+ public:
+  explicit ScopeExit(Fn fn) noexcept : fn_(std::move(fn)) {}
+  ~ScopeExit() { fn_(); }
+
+  ScopeExit(const ScopeExit&) = delete;
+  ScopeExit& operator=(const ScopeExit&) = delete;
+
+ private:
+  Fn fn_;
+};
 
 }  // namespace
 
-PgServer::PgServer(Database* db, std::string host, uint16_t port)
-    : db_(db), host_(std::move(host)), port_(port) {}
+struct PgServer::Impl {
+  using WorkGuard =
+      asio::executor_work_guard<asio::io_context::executor_type>;
+
+  Impl(Database* db, std::string host, uint16_t port, uint32_t worker_threads,
+       uint32_t max_connections)
+      : db_(db),
+        host_(std::move(host)),
+        port_(port),
+        worker_threads_(ResolveWorkerThreadCount(worker_threads)),
+        max_connections_(max_connections) {}
+
+  // Resolves `(host_, port_)` preferring IPv4 candidates (so `"localhost"`
+  // binds `127.0.0.1` cleanly for IPv4 `psql -h 127.0.0.1` clients) and opens
+  // `acceptor_`.
+  Status OpenAcceptor() {
+    asio::ip::tcp::resolver resolver(*io_ctx_);
+    asio::error_code ec;
+    const std::string bind_host = host_.empty() ? "127.0.0.1" : host_;
+    const std::string service = std::to_string(port_);
+
+    auto endpoints = resolver.resolve(
+        bind_host, service, asio::ip::tcp::resolver::passive, ec);
+    if (ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "resolve({}:{}) failed: {}", bind_host, service,
+                            ec.message());
+    }
+
+    auto try_bind = [&](bool ipv4_only) -> asio::error_code {
+      asio::error_code last_ec = asio::error::address_in_use;
+      for (const auto& entry : endpoints) {
+        const asio::ip::tcp::endpoint ep = entry.endpoint();
+        if (ipv4_only && !ep.address().is_v4()) {
+          continue;
+        }
+
+        asio::ip::tcp::acceptor candidate(*io_ctx_);
+        asio::error_code step_ec;
+        candidate.open(ep.protocol(), step_ec);
+        if (step_ec) {
+          last_ec = step_ec;
+          continue;
+        }
+
+        BestEffortSetCloexec(candidate.native_handle());
+        candidate.set_option(asio::socket_base::reuse_address(true), step_ec);
+        candidate.bind(ep, step_ec);
+        if (step_ec) {
+          last_ec = step_ec;
+          continue;
+        }
+
+        candidate.listen(asio::socket_base::max_listen_connections, step_ec);
+        if (step_ec) {
+          last_ec = step_ec;
+          continue;
+        }
+
+        const auto local_ep = candidate.local_endpoint(step_ec);
+        if (step_ec) {
+          last_ec = step_ec;
+          continue;
+        }
+
+        bound_port_ = local_ep.port();
+        acceptor_ = std::move(candidate);
+        return {};
+      }
+      return last_ec;
+    };
+
+    asio::error_code bind_ec = try_bind(/*ipv4_only=*/true);
+    if (bind_ec) {
+      bind_ec = try_bind(/*ipv4_only=*/false);
+    }
+    if (bind_ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to bind/listen on {}:{}: {}", bind_host,
+                            service, bind_ec.message());
+    }
+
+    return Status::Ok();
+  }
+
+  // Runs exclusively on `io_thread_`. Releases `work_guard_` once shutdown has
+  // been requested, `AcceptLoop` has exited, and all client coroutines have
+  // finished unwinding.
+  void MaybeReleaseWorkGuard() noexcept {
+    if (stop_requested_.load(std::memory_order_acquire) && !accept_running_ &&
+        active_sockets_.empty()) {
+      work_guard_.reset();
+    }
+  }
+
+  // Runs exclusively on `io_thread_`.
+  asio::awaitable<void> AcceptLoop() {
+    ScopeExit on_exit([this]() noexcept {
+      accept_running_ = false;
+      MaybeReleaseWorkGuard();
+    });
+
+    while (!stop_requested_.load(std::memory_order_acquire) &&
+           acceptor_.has_value() && acceptor_->is_open()) {
+      asio::ip::tcp::socket tcp_sock(*io_ctx_);
+      auto [ec] = co_await acceptor_->async_accept(tcp_sock, kAsTuple);
+
+      // Re-check `stop_requested_` immediately upon resumption: if shutdown
+      // already ran while an `async_accept` completion was queued with `!ec`,
+      // drop the newly accepted socket instead of spawning a new connection
+      // that would never be interrupted.
+      if (stop_requested_.load(std::memory_order_acquire)) {
+        if (!ec && tcp_sock.is_open()) {
+          asio::error_code close_ec;
+          tcp_sock.shutdown(asio::socket_base::shutdown_both, close_ec);
+          tcp_sock.close(close_ec);
+        }
+        break;
+      }
+
+      if (ec) {
+        if (ec == asio::error::operation_aborted ||
+            ec == asio::error::bad_descriptor) {
+          break;
+        }
+        spdlog::warn("accept_error msg=\"{}\"", ec.message());
+        continue;
+      }
+
+      BestEffortSetCloexec(tcp_sock.native_handle());
+      (void)PgWire::DisableSigpipe(tcp_sock.native_handle());
+
+      asio::error_code opt_ec;
+      tcp_sock.set_option(asio::ip::tcp::no_delay(true), opt_ec);
+
+      asio::error_code ep_ec;
+      const auto remote_ep = tcp_sock.remote_endpoint(ep_ec);
+      const std::string peer_addr =
+          ep_ec ? std::string("unknown") : FormatTcpEndpoint(remote_ep);
+
+      if (max_connections_ > 0 && active_sockets_.size() >= max_connections_) {
+        spdlog::warn(
+            "connection_rejected_max_limit peer={} active={} max={}",
+            peer_addr, active_sockets_.size(), max_connections_);
+        asio::error_code close_ec;
+        tcp_sock.shutdown(asio::socket_base::shutdown_both, close_ec);
+        tcp_sock.close(close_ec);
+        continue;
+      }
+
+      const uint32_t backend_pid =
+          next_backend_pid_.fetch_add(1, std::memory_order_relaxed);
+      auto stream =
+          std::make_shared<wire_async::AsyncStream>(std::move(tcp_sock));
+      active_sockets_.emplace(backend_pid, stream);
+
+      try {
+        asio::co_spawn(
+            *io_ctx_,
+            [this, stream, backend_pid,
+             peer_addr = std::move(peer_addr)]() mutable
+                -> asio::awaitable<void> {
+              ScopeExit on_conn_exit([this, stream, backend_pid]() noexcept {
+                asio::error_code close_ec;
+                if (stream->is_open()) {
+                  stream->close(close_ec);
+                }
+                active_sockets_.erase(backend_pid);
+                MaybeReleaseWorkGuard();
+              });
+
+              co_await PgConnection::Serve(stream, backend_pid,
+                                           std::move(peer_addr), db_,
+                                           *worker_pool_, stop_requested_);
+            },
+            asio::detached);
+      } catch (const std::exception& ex) {
+        spdlog::error("connection_spawn_failed conn_id={} msg=\"{}\"",
+                      backend_pid, ex.what());
+        asio::error_code close_ec;
+        if (stream->is_open()) {
+          stream->close(close_ec);
+        }
+        active_sockets_.erase(backend_pid);
+      }
+    }
+  }
+
+  // Runs exclusively on `io_thread_`.
+  void InitiateShutdownOnIoThread() {
+    if (acceptor_.has_value() && acceptor_->is_open()) {
+      asio::error_code ec;
+      acceptor_->close(ec);
+    }
+
+    interrupted_clients_ = 0;
+    for (auto& [pid, stream] : active_sockets_) {
+      (void)pid;
+      if (stream && stream->is_open()) {
+        asio::error_code ec;
+        stream->shutdown(asio::socket_base::shutdown_both, ec);
+        stream->close(ec);
+        ++interrupted_clients_;
+      }
+    }
+
+    MaybeReleaseWorkGuard();
+  }
+
+  Database* db_ = nullptr;
+  std::string host_;
+  uint16_t port_ = 0;
+  uint16_t bound_port_ = 0;
+  uint32_t worker_threads_ = 4;
+  uint32_t max_connections_ = 1024;
+
+  std::atomic<bool> running_{false};
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<uint32_t> next_backend_pid_{1000};
+
+  // Serializes `Start()` and `Stop()` so concurrent `Stop()` calls are safely
+  // idempotent and never race joining `io_thread_` or tearing down `io_ctx_`.
+  std::mutex lifecycle_mu_;
+
+  // Lifecycle-scoped Asio runtime recreated cleanly per `Start()`/`Stop()` cycle.
+  std::unique_ptr<asio::io_context> io_ctx_;
+  std::optional<WorkGuard> work_guard_;
+  std::optional<asio::ip::tcp::acceptor> acceptor_;
+  std::unique_ptr<asio::thread_pool> worker_pool_;
+  std::thread io_thread_;
+
+  // Accessed strictly on `io_thread_` — no mutex required.
+  bool accept_running_ = false;
+  std::unordered_map<uint32_t, std::shared_ptr<wire_async::AsyncStream>>
+      active_sockets_;
+  size_t interrupted_clients_ = 0;
+};
+
+PgServer::PgServer(Database* db, std::string host, uint16_t port,
+                   uint32_t worker_threads, uint32_t max_connections)
+    : impl_(std::make_unique<Impl>(db, std::move(host), port, worker_threads,
+                                   max_connections)) {}
 
 PgServer::~PgServer() { Stop(); }
 
 Status PgServer::Start() {
-  if (db_ == nullptr) {
+  std::lock_guard<std::mutex> lock(impl_->lifecycle_mu_);
+
+  if (impl_->db_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PgServer::Start called with null Database");
   }
-  if (running_.load(std::memory_order_acquire)) {
+  if (impl_->running_.load(std::memory_order_acquire)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PgServer is already running");
   }
 
-  // Ensure abrupt client disconnects during server writes never raise SIGPIPE.
-  // Guard with `std::call_once` so concurrent `PgServer::Start()` calls never
-  // race mutating process-global signal disposition.
-  static std::once_flag sigpipe_once;
-  std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
+  SuppressProcessSigpipeOnce();
 
-  int wakeup[2]{-1, -1};
-  if (::pipe(wakeup) != 0) {
-    return PosixError("pipe() for server wakeup failed", errno);
-  }
-  wakeup_read_fd_ = wakeup[0];
-  wakeup_write_fd_ = wakeup[1];
+  impl_->stop_requested_.store(false, std::memory_order_release);
+  impl_->interrupted_clients_ = 0;
+  impl_->io_ctx_ = std::make_unique<asio::io_context>(/*concurrency_hint=*/1);
+  impl_->work_guard_.emplace(asio::make_work_guard(*impl_->io_ctx_));
 
-  if (Status st = SetCloexec(wakeup_read_fd_); !st.ok()) {
-    CloseServerDescriptors();
-    return st;
-  }
-  if (Status st = SetCloexec(wakeup_write_fd_); !st.ok()) {
-    CloseServerDescriptors();
-    return st;
-  }
-  if (Status st = SetNonBlocking(wakeup_read_fd_, true); !st.ok()) {
-    CloseServerDescriptors();
-    return st;
-  }
-  if (Status st = SetNonBlocking(wakeup_write_fd_, true); !st.ok()) {
-    CloseServerDescriptors();
+  if (Status st = impl_->OpenAcceptor(); !st.ok()) {
+    impl_->work_guard_.reset();
+    impl_->acceptor_.reset();
+    impl_->io_ctx_.reset();
     return st;
   }
 
-  uint16_t actual_port = 0;
-  auto fd_res = BindListenSocket(host_, port_, &actual_port);
-  if (!fd_res.ok()) {
-    CloseServerDescriptors();
-    return fd_res.status();
-  }
+  impl_->worker_pool_ =
+      std::make_unique<asio::thread_pool>(impl_->worker_threads_);
 
-  listen_fd_ = fd_res.value();
-  bound_port_ = actual_port;
-  stop_requested_.store(false, std::memory_order_release);
-  running_.store(true, std::memory_order_release);
+  // Set `accept_running_ = true` BEFORE spawning `AcceptLoop` so an immediate
+  // `Stop()` cannot release `work_guard_` before `AcceptLoop` runs its first
+  // line.
+  impl_->accept_running_ = true;
+  impl_->running_.store(true, std::memory_order_release);
 
-  accept_thread_ = std::thread(&PgServer::AcceptLoop, this);
-  spdlog::info("pg_server_listening host={} port={}", host_, bound_port_);
+  asio::co_spawn(*impl_->io_ctx_, impl_->AcceptLoop(), asio::detached);
+
+  impl_->io_thread_ = std::thread([this]() { impl_->io_ctx_->run(); });
+
+  spdlog::info(
+      "pg_server_listening host={} port={} worker_threads={} "
+      "max_connections={}",
+      impl_->host_, impl_->bound_port_, impl_->worker_threads_,
+      impl_->max_connections_);
   return Status::Ok();
 }
 
 void PgServer::Stop() {
-  const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-  if (!was_running && !accept_thread_.joinable()) {
-    CloseServerDescriptors();
+  std::lock_guard<std::mutex> lock(impl_->lifecycle_mu_);
+
+  const bool was_running =
+      impl_->running_.exchange(false, std::memory_order_acq_rel);
+  if (!was_running && !impl_->io_thread_.joinable()) {
     return;
   }
 
-  stop_requested_.store(true, std::memory_order_release);
+  impl_->stop_requested_.store(true, std::memory_order_release);
 
-  // Wake `poll()` inside `AcceptLoop()` immediately via self-pipe.
-  if (wakeup_write_fd_ >= 0) {
-    const uint8_t byte = 1;
-    (void)::write(wakeup_write_fd_, &byte, 1);
+  if (impl_->io_ctx_) {
+    asio::post(*impl_->io_ctx_,
+               [this]() { impl_->InitiateShutdownOnIoThread(); });
   }
 
-  // Join the accept loop first so no new client worker threads can be added.
-  if (accept_thread_.joinable()) {
-    accept_thread_.join();
+  if (impl_->io_thread_.joinable()) {
+    impl_->io_thread_.join();
   }
 
-  // Interrupt all still-active client sockets using `shutdown(SHUT_RDWR)`
-  // while the owning worker threads retain exclusive responsibility for closing
-  // their own file descriptors.
-  std::vector<std::unique_ptr<ClientWorker>> to_join;
-  size_t interrupted_clients = 0;
-  {
-    std::lock_guard<std::mutex> lock(clients_mu_);
-    for (const auto& worker : workers_) {
-      if (worker->fd >= 0) {
-        (void)::shutdown(worker->fd, SHUT_RDWR);
-        ++interrupted_clients;
-      }
-    }
-    to_join = std::move(workers_);
+  if (impl_->worker_pool_) {
+    impl_->worker_pool_->join();
+    impl_->worker_pool_.reset();
   }
 
-  for (const auto& worker : to_join) {
-    if (worker->thread.joinable()) {
-      worker->thread.join();
-    }
-  }
+  impl_->acceptor_.reset();
+  impl_->work_guard_.reset();
+  impl_->active_sockets_.clear();
+  impl_->accept_running_ = false;
+  impl_->io_ctx_.reset();
 
-  CloseServerDescriptors();
-  spdlog::info("pg_server_stopped interrupted_clients={}", interrupted_clients);
-}
-
-void PgServer::AcceptLoop() {
-  struct pollfd pfds[2]{};
-  pfds[0].fd = listen_fd_;
-  pfds[0].events = POLLIN;
-  pfds[1].fd = wakeup_read_fd_;
-  pfds[1].events = POLLIN;
-
-  while (!stop_requested_.load(std::memory_order_acquire)) {
-    pfds[0].revents = 0;
-    pfds[1].revents = 0;
-
-    // 50 ms timeout acts as defense-in-depth alongside instant self-pipe
-    // notification via `wakeup_read_fd_`.
-    const int rc = ::poll(pfds, 2, 50);
-    if (rc < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      const int err = errno;
-      spdlog::warn("accept_poll_error errno={} msg=\"{}\"", err,
-                   std::error_code(err, std::generic_category()).message());
-      break;
-    }
-
-    ReapFinishedWorkers();
-
-    if (stop_requested_.load(std::memory_order_acquire) ||
-        (pfds[1].revents & POLLIN) != 0) {
-      break;
-    }
-
-    if ((pfds[0].revents & POLLIN) == 0) {
-      continue;
-    }
-
-    // Drain all pending connections on the non-blocking listen socket.
-    while (!stop_requested_.load(std::memory_order_acquire)) {
-      struct sockaddr_storage client_addr {};
-      socklen_t client_len = sizeof(client_addr);
-      const int client_fd = ::accept(
-          listen_fd_, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-
-      if (client_fd < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          break;
-        }
-        const int err = errno;
-        spdlog::warn("accept_error errno={} msg=\"{}\"", err,
-                     std::error_code(err, std::generic_category()).message());
-        break;
-      }
-
-      // On BSD/macOS, accepted sockets can inherit `O_NONBLOCK` from the
-      // listening socket. Explicitly switch to blocking mode for wire I/O,
-      // set FD_CLOEXEC, disable SIGPIPE, and disable Nagle's algorithm.
-      if (!SetCloexec(client_fd).ok() ||
-          !SetNonBlocking(client_fd, false).ok() ||
-          !PgWire::DisableSigpipe(client_fd).ok()) {
-        ::close(client_fd);
-        continue;
-      }
-      const int one = 1;
-      (void)::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-      auto worker = std::make_unique<ClientWorker>();
-      worker->fd = client_fd;
-      worker->peer_addr = FormatPeerAddress(client_addr);
-      ClientWorker* raw_worker = worker.get();
-      const uint32_t backend_pid =
-          next_backend_pid_.fetch_add(1, std::memory_order_relaxed);
-
-      {
-        std::lock_guard<std::mutex> lock(clients_mu_);
-        if (stop_requested_.load(std::memory_order_acquire)) {
-          ::close(client_fd);
-          break;
-        }
-        worker->thread = std::thread(&PgServer::HandleClient, this, raw_worker,
-                                     backend_pid);
-        workers_.push_back(std::move(worker));
-      }
-    }
-  }
-}
-
-void PgServer::HandleClient(ClientWorker* worker, uint32_t backend_pid) {
-  const int client_fd = worker->fd;
-
-  ServeClientLoop(client_fd, backend_pid, worker->peer_addr);
-
-  int fd_to_close = -1;
-  {
-    std::lock_guard<std::mutex> lock(clients_mu_);
-    fd_to_close = worker->fd;
-    worker->fd = -1;
-  }
-  if (fd_to_close >= 0) {
-    ::close(fd_to_close);
-  }
-  worker->done.store(true, std::memory_order_release);
+  spdlog::info("pg_server_stopped interrupted_clients={}",
+               impl_->interrupted_clients_);
 }
 
 void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
-  static std::once_flag sigpipe_once;
-  std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
+  SuppressProcessSigpipeOnce();
   (void)PgWire::DisableSigpipe(fd);
-  ServeClientLoop(fd, backend_pid, "socketpair");
+
+  // Duplicate `fd` so Asio's socket destructor closes only the duplicate and
+  // leaves the caller-owned descriptor open upon return.
+  const int dup_fd = ::dup(fd);
+  if (dup_fd < 0) {
+    return;
+  }
+  BestEffortSetCloexec(dup_fd);
+  (void)PgWire::DisableSigpipe(dup_fd);
+
+  asio::io_context test_io(/*concurrency_hint=*/1);
+  asio::thread_pool test_pool(1);
+  const std::atomic<bool> test_stop{false};
+
+  auto stream = std::make_shared<wire_async::AsyncStream>(test_io);
+  asio::error_code ec;
+  stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), dup_fd,
+                 ec);
+  if (ec) {
+    ::close(dup_fd);
+    return;
+  }
+
+  auto work_guard = asio::make_work_guard(test_io);
+  asio::co_spawn(
+      test_io,
+      [this, stream, backend_pid, &test_pool, &test_stop,
+       &work_guard]() -> asio::awaitable<void> {
+        ScopeExit on_exit([stream, &work_guard]() noexcept {
+          asio::error_code close_ec;
+          if (stream->is_open()) {
+            stream->close(close_ec);
+          }
+          work_guard.reset();
+        });
+
+        co_await PgConnection::Serve(stream, backend_pid, "socketpair",
+                                     impl_->db_, test_pool, test_stop);
+      },
+      asio::detached);
+
+  test_io.run();
+  test_pool.join();
 }
 
-void PgServer::ServeClientLoop(int client_fd, uint32_t backend_pid,
-                               std::string_view peer_addr) {
-  PgConnection::Serve(client_fd, backend_pid, peer_addr, db_, stop_requested_);
+uint16_t PgServer::bound_port() const noexcept { return impl_->bound_port_; }
+
+uint32_t PgServer::worker_threads() const noexcept {
+  return impl_->worker_threads_;
 }
 
-void PgServer::ReapFinishedWorkers() {
-  std::vector<std::unique_ptr<ClientWorker>> finished;
-  {
-    std::lock_guard<std::mutex> lock(clients_mu_);
-    for (size_t i = 0; i < workers_.size();) {
-      if (workers_[i]->done.load(std::memory_order_acquire)) {
-        finished.push_back(std::move(workers_[i]));
-        workers_[i] = std::move(workers_.back());
-        workers_.pop_back();
-      } else {
-        ++i;
-      }
-    }
-  }
-
-  for (const auto& worker : finished) {
-    if (worker->thread.joinable()) {
-      worker->thread.join();
-    }
-  }
+uint32_t PgServer::max_connections() const noexcept {
+  return impl_->max_connections_;
 }
 
-void PgServer::CloseServerDescriptors() noexcept {
-  if (listen_fd_ >= 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-  }
-  if (wakeup_read_fd_ >= 0) {
-    ::close(wakeup_read_fd_);
-    wakeup_read_fd_ = -1;
-  }
-  if (wakeup_write_fd_ >= 0) {
-    ::close(wakeup_write_fd_);
-    wakeup_write_fd_ = -1;
-  }
+bool PgServer::is_running() const noexcept {
+  return impl_->running_.load(std::memory_order_acquire);
 }
 
 }  // namespace rocksql

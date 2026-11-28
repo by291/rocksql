@@ -9,6 +9,7 @@
     "spdlog",
     "fmt",
     "cli11",
+    "asio",
     "gtest"
   ]
 }

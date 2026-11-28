@@ -1,17 +1,21 @@
 #pragma once
 
 // =============================================================================
-// server/pg_connection.hpp — Per-Connection PostgreSQL v3 Protocol Handler
+// server/pg_connection.hpp — Async C++20 Coroutine PostgreSQL v3 Connection
 // =============================================================================
 //
-// Encapsulates the full startup handshake and Simple/Extended Query message
-// loop for a single connected PostgreSQL client, cleanly separated from
-// `PgServer`'s TCP listening and worker-thread lifecycle management.
-//
-// Each `FrontendMessage` variant alternative is dispatched via `std::visit` to
-// a dedicated, single-responsibility `Handle(...)` method while maintaining
-// PostgreSQL v3 pipelined Extended Query error-recovery state (`Sync` skip).
+// Encapsulates the full PostgreSQL v3 startup handshake and Simple/Extended
+// Query message loop for a single connected client as an Asio C++20 coroutine
+// (`asio::awaitable<void>`):
+//   - Network reads and writes suspend non-blockingly on the Asio I/O reactor.
+//   - Blocking SQL / RocksDB / catalog `Session` calls are offloaded to the
+//     shared `asio::thread_pool` worker pool via `co_await`, keeping the I/O
+//     reactor responsive while guaranteeing strictly sequential per-connection
+//     access to `Session`.
 // =============================================================================
+
+#include <asio/awaitable.hpp>
+#include <asio/thread_pool.hpp>
 
 #include <atomic>
 #include <cstdint>
@@ -20,6 +24,7 @@
 #include <string_view>
 
 #include "server/pg_wire.hpp"
+#include "server/pg_wire_async.hpp"
 
 namespace rocksql {
 
@@ -28,42 +33,47 @@ class Session;
 
 class PgConnection {
  public:
-  // Runs the full PostgreSQL v3 startup handshake and message loop on
-  // `client_fd` until `'X'` (Terminate), clean EOF, I/O failure, or
-  // `stop_requested` becomes true. Never closes `client_fd` (caller owns fd).
-  static void Serve(int client_fd, uint32_t backend_pid,
-                    std::string_view peer_addr, Database* db,
-                    const std::atomic<bool>& stop_requested);
+  // Runs the full PostgreSQL v3 startup handshake and message loop on `stream`
+  // until `'X'` (Terminate), clean EOF, I/O error, or `stop_requested` becomes
+  // true. Offloads blocking `Session` operations onto `worker_pool`.
+  static asio::awaitable<void> Serve(
+      std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
+      std::string peer_addr, Database* db, asio::thread_pool& worker_pool,
+      const std::atomic<bool>& stop_requested);
 
  private:
-  PgConnection(int client_fd, uint32_t conn_id, std::string peer_addr,
-               std::unique_ptr<Session> session) noexcept;
+  PgConnection(std::shared_ptr<wire_async::AsyncStream> stream,
+               uint32_t conn_id, std::string peer_addr,
+               std::unique_ptr<Session> session,
+               asio::thread_pool& worker_pool) noexcept;
 
   // Emits one `ErrorResponse` ('E') and enters Extended Query skip-until-Sync
   // mode; returns false iff writing to the client socket fails.
-  [[nodiscard]] bool EmitExtendedError(const Status& err);
+  [[nodiscard]] asio::awaitable<bool> EmitExtendedError(const Status& err);
 
   // Returns false iff the connection loop should terminate (EOF, `'X'`, or
   // fatal socket write error).
-  [[nodiscard]] bool DispatchMessage(const FrontendMessage& msg);
+  [[nodiscard]] asio::awaitable<bool> DispatchMessage(
+      const FrontendMessage& msg);
 
-  // Per-message handlers invoked via `std::visit`:
-  [[nodiscard]] bool Handle(const EofMsg& msg);
-  [[nodiscard]] bool Handle(const TerminateMsg& msg);
-  [[nodiscard]] bool Handle(const SimpleQueryMsg& msg);
-  [[nodiscard]] bool Handle(const ParseMsg& msg);
-  [[nodiscard]] bool Handle(const BindMsg& msg);
-  [[nodiscard]] bool Handle(const DescribeMsg& msg);
-  [[nodiscard]] bool Handle(const ExecuteMsg& msg);
-  [[nodiscard]] bool Handle(const CloseMsg& msg);
-  [[nodiscard]] bool Handle(const FlushMsg& msg);
-  [[nodiscard]] bool Handle(const SyncMsg& msg);
-  [[nodiscard]] bool Handle(const UnknownMsg& msg);
+  // Per-message coroutine handlers invoked via `std::visit`:
+  [[nodiscard]] asio::awaitable<bool> Handle(const EofMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const TerminateMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const SimpleQueryMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const ParseMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const BindMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const DescribeMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const ExecuteMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const CloseMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const FlushMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const SyncMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const UnknownMsg& msg);
 
-  int client_fd_ = -1;
+  std::shared_ptr<wire_async::AsyncStream> stream_;
   uint32_t conn_id_ = 0;
   std::string peer_addr_;
   std::unique_ptr<Session> session_;
+  asio::thread_pool& worker_pool_;
   bool in_extended_error_ = false;
   std::string_view disconnect_reason_ = "io_error";
 };

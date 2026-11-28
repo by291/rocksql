@@ -758,3 +758,74 @@ TEST(PsqlM4E2ETest, PsqlSubqueriesCtesAndDecorrelatedExplain) {
 
   srv.Stop();
 }
+
+TEST(PsqlM4E2ETest, AsioTcpMaxConnectionsAndGracefulStop) {
+  ScopedTempDir tmp("rocksql_p2_asio_tcp_limits");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // Configure max_connections=2 and worker_threads=2 to exercise connection
+  // capping and clean reactor shutdown with idle connected clients.
+  PgServer srv(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+               /*max_connections=*/2);
+  ASSERT_TRUE(srv.Start().ok());
+  const uint16_t port = srv.bound_port();
+  ASSERT_GT(port, 0);
+
+  auto open_tcp = [port]() -> int {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    EXPECT_EQ(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1);
+    EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              0);
+    return fd;
+  };
+
+  auto do_startup = [](int fd) {
+    const char kv[] = "user\0limit_test\0";
+    std::string startup;
+    AppendBe32(&startup, static_cast<uint32_t>(8 + sizeof(kv)));
+    AppendBe32(&startup, 196608u);
+    startup.append(kv, sizeof(kv));
+    WriteAll(fd, startup.data(), startup.size());
+
+    while (true) {
+      BackendPacket p = ReadBackendPacket(fd);
+      if (p.type == 'Z') {
+        break;
+      }
+    }
+  };
+
+  // 1. Open 2 live TCP sessions (filling `max_connections = 2`).
+  ScopedFd c1(open_tcp());
+  ScopedFd c2(open_tcp());
+  do_startup(c1.fd);
+  do_startup(c2.fd);
+
+  // 2. A 3rd TCP connection must be immediately closed by the server.
+  ScopedFd c3(open_tcp());
+  uint8_t byte = 0;
+  const ssize_t n = ::read(c3.fd, &byte, 1);
+  EXPECT_LE(n, 0);
+
+  // 3. `Stop()` must interrupt the 2 still-idle TCP clients cleanly and return
+  //    promptly without hanging or crashing; repeated & concurrent Stop() and
+  //    immediate Start()->Stop() cycles must also be safe.
+  srv.Stop();
+  srv.Stop();
+  EXPECT_FALSE(srv.is_running());
+
+  ASSERT_TRUE(srv.Start().ok());
+  srv.Stop();
+  EXPECT_FALSE(srv.is_running());
+}

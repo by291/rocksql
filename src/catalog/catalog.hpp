@@ -22,7 +22,7 @@
 // Concurrency & Lock Hierarchy:
 //   Four locks across `Catalog` and `TxnManager` prevent deadlocks and DDL/DML
 //   races:
-//     1. `schema_lock_` (`std::shared_mutex`): Transaction/statement-level lock
+//     1. `schema_lock_` (`SharedGate`): Transaction/statement-level lock
 //        acquired explicitly by `Session` via `AcquireSchemaSharedLock()` (DML,
 //        `SELECT`, `EXPLAIN`, `ANALYZE`) and `AcquireSchemaExclusiveLock()`
 //        (CREATE/DROP DDL). `Catalog` methods NEVER acquire `schema_lock_`
@@ -61,6 +61,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "common/shared_gate.hpp"
 #include "common/status.hpp"
 
 namespace rocksql {
@@ -98,14 +99,12 @@ class Catalog {
 
   // Transaction/statement-level schema lock accessors for `Session`.
   // Callers MUST NOT assume `Catalog` methods acquire `schema_lock_`.
-  [[nodiscard]] std::shared_lock<std::shared_mutex> AcquireSchemaSharedLock()
-      const {
-    return std::shared_lock<std::shared_mutex>(schema_lock_);
+  [[nodiscard]] std::shared_lock<SharedGate> AcquireSchemaSharedLock() const {
+    return std::shared_lock<SharedGate>(schema_lock_);
   }
 
-  [[nodiscard]] std::unique_lock<std::shared_mutex>
-  AcquireSchemaExclusiveLock() {
-    return std::unique_lock<std::shared_mutex>(schema_lock_);
+  [[nodiscard]] std::unique_lock<SharedGate> AcquireSchemaExclusiveLock() {
+    return std::unique_lock<SharedGate>(schema_lock_);
   }
 
   // Validates `req`, assigns a fresh `table_id`, forces `NOT NULL` on explicit
@@ -233,7 +232,7 @@ class Catalog {
   bool sync_wal_ = true;
 
   // Transaction-level schema lock held externally by `Session` / callers.
-  mutable std::shared_mutex schema_lock_;
+  mutable SharedGate schema_lock_;
 
   // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
   // `stats_by_table_id_`, `next_table_id_`, and `next_index_id_`.

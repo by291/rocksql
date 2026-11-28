@@ -46,6 +46,15 @@ struct DbConfig {
   // duration meets or exceeds this value emit a `WARN` log entry. Set to 0 to
   // disable slow-query logging.
   uint64_t slow_query_ms = 200;
+
+  // Number of compute/storage worker threads executing SQL queries offloaded
+  // from the Asio network I/O reactor. Set to 0 to auto-select
+  // `max(4, hardware_concurrency)`.
+  uint32_t worker_threads = 0;
+
+  // Maximum number of concurrent TCP client connections accepted by `PgServer`.
+  // Set to 0 to disable the connection cap.
+  uint32_t max_connections = 1024;
 };
 
 }  // namespace rocksql

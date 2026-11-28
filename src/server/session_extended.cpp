@@ -188,9 +188,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   // Acquire shared `schema_lock_` only when IDLE; inside IN_TXN (or FAILED_TXN)
-  // `txn_schema_lock_` is already held and std::shared_mutex is non-reentrant.
+  // `txn_schema_lock_` is already held.
   Catalog* catalog = db_->catalog();
-  std::shared_lock<std::shared_mutex> parse_schema_lock;
+  std::shared_lock<SharedGate> parse_schema_lock;
   if (!txn_schema_lock_.owns_lock()) {
     parse_schema_lock = catalog->AcquireSchemaSharedLock();
   }

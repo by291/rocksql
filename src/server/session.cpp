@@ -555,7 +555,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
 
     // Pin shared `schema_lock_` BEFORE creating `active_txn_` so DDL can never
     // run mid-transaction, while concurrent explicit transactions share the lock.
-    std::shared_lock<std::shared_mutex> schema_lock =
+    std::shared_lock<SharedGate> schema_lock =
         catalog->AcquireSchemaSharedLock();
     std::unique_ptr<Transaction> txn =
         txn_mgr->Begin(begin_stmt.isolation_level);
@@ -713,7 +713,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // ---------------------------------------------------------------------------
   // Reject immediately without trying to acquire exclusive `schema_lock_` while
   // holding shared `txn_schema_lock_` — preventing self-deadlock on
-  // `std::shared_mutex` and disallowing non-transactional maintenance inside a
+  // `SharedGate` and disallowing non-transactional maintenance inside a
   // transaction block. Transitions the block to `FAILED_TXN` (`'E'`).
   if (IsDdlStmt(stmt.kind) || stmt.kind == ast::StmtKind::VACUUM ||
       stmt.kind == ast::StmtKind::ANALYZE) {
