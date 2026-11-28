@@ -38,6 +38,7 @@
 #include <string_view>
 
 #include "common/status.hpp"
+#include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
@@ -48,32 +49,6 @@ class TxnManager;
 namespace detail {
 struct ActiveTxnRegistry;
 }  // namespace detail
-
-// Supported SQL transaction isolation levels.
-//   - REPEATABLE_READ: Snapshot Isolation; `read_ts_` is pinned at Begin() and
-//     held for the lifetime of the transaction.
-//   - READ_COMMITTED: Statement-level snapshots; `read_ts_` may be refreshed
-//     at statement boundaries via `TxnManager::BeginStatement()`.
-enum class IsolationLevel {
-  REPEATABLE_READ,
-  READ_COMMITTED,
-};
-
-// Distinguishes pure inserts (which enforce uniqueness against concurrent
-// writers) from updates/deletes (which enforce First-Committer-Wins snapshot
-// serialization).
-enum class WriteIntent {
-  INSERT,
-  UPDATE_OR_DELETE,
-};
-
-// Buffered mutation entry in `stmt_write_set_` or `txn_write_set_`, keyed by
-// logical key (without the trailing 8-byte MVCC `~commit_ts` suffix).
-struct WriteEntry {
-  bool is_delete = false;
-  WriteIntent intent = WriteIntent::UPDATE_OR_DELETE;
-  std::string value;
-};
 
 // Active MVCC transaction handle owned by callers via `std::unique_ptr`.
 // Must not outlive the `RocksEngine` passed to `TxnManager`.

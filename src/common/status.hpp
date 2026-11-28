@@ -47,10 +47,13 @@ enum class SqlState {
   DIVISION_BY_ZERO,             // 22012: division_by_zero
   INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
-  ACTIVE_SQL_TRANSACTION,       // 25001: active_sql_transaction
-  IN_FAILED_SQL_TRANSACTION,    // 25P02: in_failed_sql_transaction
-  INVALID_SQL_STATEMENT_NAME,   // 26000: invalid_sql_statement_name
-  INVALID_CURSOR_NAME,          // 34000: invalid_cursor_name
+  ACTIVE_SQL_TRANSACTION,           // 25001: active_sql_transaction
+  READ_ONLY_SQL_TRANSACTION,        // 25006: read_only_sql_transaction
+  NO_ACTIVE_SQL_TRANSACTION,        // 25P01: no_active_sql_transaction
+  IN_FAILED_SQL_TRANSACTION,        // 25P02: in_failed_sql_transaction
+  INVALID_SQL_STATEMENT_NAME,       // 26000: invalid_sql_statement_name
+  INVALID_CURSOR_NAME,              // 34000: invalid_cursor_name
+  INVALID_SAVEPOINT_SPECIFICATION,  // 3B001: invalid_savepoint_specification
   SERIALIZATION_FAILURE,        // 40001: serialization_failure (MVCC write-write conflict)
   PROTOCOL_VIOLATION,           // 08P01: protocol_violation
   FEATURE_NOT_SUPPORTED,        // 0A000: feature_not_supported
@@ -104,12 +107,18 @@ enum class SqlState {
       return "22P02";
     case SqlState::ACTIVE_SQL_TRANSACTION:
       return "25001";
+    case SqlState::READ_ONLY_SQL_TRANSACTION:
+      return "25006";
+    case SqlState::NO_ACTIVE_SQL_TRANSACTION:
+      return "25P01";
     case SqlState::IN_FAILED_SQL_TRANSACTION:
       return "25P02";
     case SqlState::INVALID_SQL_STATEMENT_NAME:
       return "26000";
     case SqlState::INVALID_CURSOR_NAME:
       return "34000";
+    case SqlState::INVALID_SAVEPOINT_SPECIFICATION:
+      return "3B001";
     case SqlState::SERIALIZATION_FAILURE:
       return "40001";
     case SqlState::PROTOCOL_VIOLATION:

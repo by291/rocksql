@@ -23,6 +23,7 @@ add_library(rocksql_core STATIC
   src/storage/rocks_engine.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
+  src/txn/txn_write_buffer.cpp
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
   src/txn/mvcc_gc.cpp
@@ -146,6 +147,11 @@ if(BUILD_TESTING)
   target_link_libraries(index_codec_range_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(index_codec_range_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME index_codec_range_test COMMAND index_codec_range_test)
+
+  add_executable(txn_write_buffer_test tests/unit/txn_write_buffer_test.cpp)
+  target_link_libraries(txn_write_buffer_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(txn_write_buffer_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME txn_write_buffer_test COMMAND txn_write_buffer_test)
 
   add_executable(txn_m1_test tests/unit/txn_m1_test.cpp)
   target_link_libraries(txn_m1_test PRIVATE rocksql_core GTest::gtest_main)
