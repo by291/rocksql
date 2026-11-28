@@ -50,6 +50,26 @@ struct ScopedTempDir {
   }
 };
 
+// Polls lock-free `pg_catalog.pg_locks` until `pid` is visibly queued as a
+// blocked lock waiter (`granted = false`), avoiding racy fixed-duration sleeps.
+bool WaitForBlockedLockWaiter(Session* obs, uint64_t pid,
+                              std::chrono::milliseconds timeout =
+                                  std::chrono::milliseconds(3000)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const std::string sql =
+      "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+      std::to_string(pid) + " AND NOT granted";
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto res = obs->Execute(sql);
+    if (res.ok() && !res.value().empty() && !res.value()[0].rows.empty() &&
+        res.value()[0].rows[0][0].GetInt8() > 0) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return false;
+}
+
 }  // namespace
 
 TEST(M2TxnConcurrencyTest, SnapshotIsolationReadCommittedConflictsAndFailedTxnState) {
@@ -91,7 +111,8 @@ TEST(M2TxnConcurrencyTest, SnapshotIsolationReadCommittedConflictsAndFailedTxnSt
     s2_upd_done.store(true, std::memory_order_release);
   });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  auto obs = db->CreateSession();
+  ASSERT_TRUE(WaitForBlockedLockWaiter(obs.get(), s2->conn_id()));
   EXPECT_FALSE(s2_upd_done.load(std::memory_order_acquire));
 
   auto c1 = s1->Execute("COMMIT");
@@ -486,7 +507,8 @@ TEST(M2TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection
     s2_del_done.store(true, std::memory_order_release);
   });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  auto obs = db->CreateSession();
+  ASSERT_TRUE(WaitForBlockedLockWaiter(obs.get(), s2->conn_id()));
   EXPECT_FALSE(s2_del_done.load(std::memory_order_acquire));
 
   ASSERT_TRUE(s1->Execute("COMMIT").ok());

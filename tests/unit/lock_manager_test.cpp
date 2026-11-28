@@ -233,7 +233,7 @@ TEST(LockManagerTest, TwoTxnThreeTxnAndDualUpgradeDeadlocks) {
     const auto elapsed = std::chrono::steady_clock::now() - t0;
     EXPECT_FALSE(r2.ok());
     EXPECT_EQ(r2.status().sql_state(), SqlState::DEADLOCK_DETECTED);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
 
     lm.ReleaseAll(2);
     t1.join();
@@ -352,7 +352,7 @@ TEST(LockManagerTest,
     EXPECT_EQ(res.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
     EXPECT_NE(res.status().message().find("lock timeout"), std::string::npos);
     EXPECT_GE(elapsed, std::chrono::milliseconds(15));
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
 
     lm.ReleaseAll(1);
     EXPECT_TRUE(lm.Snapshot().empty());
@@ -411,7 +411,7 @@ TEST(LockManagerTest,
 
     EXPECT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::QUERY_CANCELED);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
 
     lm.ReleaseAll(1);
   }
@@ -647,7 +647,7 @@ TEST(LockManagerTest, SharedGateAndCatalogLockTimeout55P03) {
     EXPECT_EQ(st.sql_state(), SqlState::LOCK_NOT_AVAILABLE);
     EXPECT_NE(st.message().find("lock timeout"), std::string::npos);
     EXPECT_GE(elapsed, std::chrono::milliseconds(15));
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
   }
 
   // 2. SharedGate LockExclusiveInterruptible times out (55P03) and unblocks

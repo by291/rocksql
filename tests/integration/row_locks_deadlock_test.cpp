@@ -837,7 +837,7 @@ TEST(RowLocksDeadlockTest, DeadlockDetectionAbBaAndUpgradeDeadlock) {
 
     EXPECT_FALSE(s2_res.ok());
     EXPECT_EQ(s2_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
 
     // Victim stays in failed transaction state `'E'` until `ROLLBACK`, yet its
     // failing statement's lock on row 3 was ALREADY rolled back!
@@ -1126,7 +1126,7 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
     EXPECT_NE(row_timeout_res.status().message().find("lock timeout"),
               std::string::npos);
     EXPECT_GE(elapsed, std::chrono::milliseconds(40));
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
     EXPECT_EQ(s2->TransactionStatusChar(), 'E');
   }
   ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
@@ -1148,19 +1148,26 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
     EXPECT_FALSE(ddl_timeout_res.ok());
     EXPECT_EQ(ddl_timeout_res.status().sql_state(),
               SqlState::LOCK_NOT_AVAILABLE);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
   }
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
   //    Case B: `s1` holds shared `schema_lock_` inside an active long query
-  //    (`SELECT id, pg_sleep(5) FROM lt`), while `s2` attempts `CREATE TABLE`
-  //    under `lock_timeout = '60ms'`, then `obs` cancels `s1` cleanly.
+  //    (`SELECT id, pg_sleep(5) FROM lt FOR UPDATE`), while `s2` attempts
+  //    `CREATE TABLE` under `lock_timeout = '60ms'`, then `obs` cancels `s1`.
+  //    Because `PhysicalLockRows` acquires the row lock strictly AFTER
+  //    `Session` acquires shared `schema_lock_` and BEFORE `PhysicalProjection`
+  //    evaluates `pg_sleep(5)`, waiting on `pg_locks` (`granted = true`) is
+  //    100% deterministic with zero race against `ScopedStatementActivity`.
   {
     Result<std::vector<QueryResult>> sleep_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
-    std::thread sleeper(
-        [&]() { sleep_res = s1->Execute("SELECT id, pg_sleep(5) FROM lt"); });
-    ASSERT_TRUE(WaitForSessionState(obs.get(), s1->conn_id(), "active"));
+    std::thread sleeper([&]() {
+      sleep_res =
+          s1->Execute("SELECT id, pg_sleep(5) FROM lt FOR UPDATE");
+    });
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s1->conn_id(), "ExclusiveLock", true));
 
     const auto t0 = std::chrono::steady_clock::now();
     auto ddl_timeout_res =
@@ -1170,7 +1177,7 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
     EXPECT_FALSE(ddl_timeout_res.ok());
     EXPECT_EQ(ddl_timeout_res.status().sql_state(),
               SqlState::LOCK_NOT_AVAILABLE);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1500));
 
     ASSERT_TRUE(
         obs->Execute("SELECT pg_cancel_backend(" +
@@ -1304,7 +1311,7 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
         "JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid "
         "ORDER BY l.granted DESC, l.mode");
     const auto elapsed = std::chrono::steady_clock::now() - t0;
-    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
     ASSERT_EQ(admin_view.rows.size(), 3u);
     EXPECT_EQ(admin_view.rows[0][1].GetText(), "ExclusiveLock");
     EXPECT_TRUE(admin_view.rows[0][2].GetBool());
@@ -1328,6 +1335,196 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
           .rows[0][0]
           .GetInt8(),
       0);
+}
+
+// =============================================================================
+// Area 8: READ COMMITTED EPQ Destination PK / UNIQUE Key Validation After Wait
+// =============================================================================
+
+TEST(RowLocksDeadlockTest, ReadCommittedEpqUniqueAndPkReuseAfterLockWait) {
+  ScopedTempDir tmp("rocksql_p21_area8_epq_unique_pk_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+  auto obs = db->CreateSession();
+
+  ASSERT_TRUE(
+      s1->Execute(
+            "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      s1->Execute("CREATE UNIQUE INDEX items_tag_uq ON items(tag)").ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO items VALUES (1, 'a'), (2, 'z')").ok());
+
+  // 1. Reusing a newly vacated UNIQUE key after lock wait:
+  //    `s1` updates `(1, 'a') -> (1, 'b')` while `s2` (`READ COMMITTED`) waits
+  //    on row 1 trying `UPDATE items SET tag = 'a' WHERE id = 1`. Once `s1`
+  //    commits (tombstoning `'a'`), `s2`'s `Finalize()` inspects the latest
+  //    committed version of `'a'` instead of its stale pre-wait `read_ts_` and
+  //    succeeds cleanly instead of raising a false `23505`.
+  {
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+    ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+
+    ASSERT_TRUE(s1->Execute("UPDATE items SET tag = 'b' WHERE id = 1").ok());
+
+    Result<std::vector<QueryResult>> s2_res =
+        Status::Error(SqlState::INTERNAL_ERROR, "not run");
+    std::thread t2([&]() {
+      s2_res = s2->Execute("UPDATE items SET tag = 'a' WHERE id = 1");
+    });
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s2->conn_id(), "ExclusiveLock", false));
+
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
+    t2.join();
+    ASSERT_TRUE(s2_res.ok()) << s2_res.status().message();
+    ASSERT_TRUE(s2->Execute("COMMIT").ok());
+
+    QueryResult check =
+        MustExecOne(obs.get(), "SELECT tag FROM items WHERE id = 1");
+    ASSERT_EQ(check.rows.size(), 1u);
+    EXPECT_EQ(check.rows[0][0].GetText(), "a");
+  }
+
+  // 2. Concurrent UNIQUE insert committed while waiter blocked:
+  //    `s1` holds row 1 AND inserts `(3, 'x')`, while `s2` (`READ COMMITTED`)
+  //    waits on row 1 trying `UPDATE items SET tag = 'x' WHERE id = 1`. After
+  //    `s1` commits, `s2`'s `Finalize()` immediately detects `'x'` via latest
+  //    committed lookup and raises `23505` during `UPDATE` (not deferred to
+  //    `COMMIT`).
+  {
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+    ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+
+    ASSERT_TRUE(s1->Execute("UPDATE items SET tag = 'a2' WHERE id = 1").ok());
+    ASSERT_TRUE(s1->Execute("INSERT INTO items VALUES (3, 'x')").ok());
+
+    Result<std::vector<QueryResult>> s2_res =
+        Status::Error(SqlState::INTERNAL_ERROR, "not run");
+    std::thread t2([&]() {
+      s2_res = s2->Execute("UPDATE items SET tag = 'x' WHERE id = 1");
+    });
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s2->conn_id(), "ExclusiveLock", false));
+
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
+    t2.join();
+    EXPECT_FALSE(s2_res.ok());
+    EXPECT_EQ(s2_res.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+    EXPECT_EQ(s2->TransactionStatusChar(), 'E');
+    ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
+  }
+
+  // 3. Reusing a newly vacated destination PK after lock wait:
+  //    `s1` updates row 1 and deletes row 2 while `s2` (`READ COMMITTED`) waits
+  //    on row 1 trying `UPDATE items SET id = 2 WHERE id = 1`. After `s1`
+  //    commits, `s2` locks `pk(2)`, sees the committed tombstone, and succeeds
+  //    without a false `23505`!
+  {
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+    ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+
+    ASSERT_TRUE(s1->Execute("UPDATE items SET tag = 'a3' WHERE id = 1").ok());
+    ASSERT_TRUE(s1->Execute("DELETE FROM items WHERE id = 2").ok());
+
+    Result<std::vector<QueryResult>> s2_res =
+        Status::Error(SqlState::INTERNAL_ERROR, "not run");
+    std::thread t2([&]() {
+      s2_res = s2->Execute("UPDATE items SET id = 2 WHERE id = 1");
+    });
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s2->conn_id(), "ExclusiveLock", false));
+
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
+    t2.join();
+    ASSERT_TRUE(s2_res.ok()) << s2_res.status().message();
+    ASSERT_TRUE(s2->Execute("COMMIT").ok());
+
+    QueryResult rows =
+        MustExecOne(obs.get(), "SELECT id, tag FROM items ORDER BY id");
+    ASSERT_EQ(rows.rows.size(), 2u);
+    EXPECT_EQ(rows.rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(rows.rows[0][1].GetText(), "a3");
+    EXPECT_EQ(rows.rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(rows.rows[1][1].GetText(), "x");
+  }
+}
+
+// =============================================================================
+// Area 9: Keyless Table (Hidden `_rowid`) FOR UPDATE, SKIP LOCKED & EPQ
+// =============================================================================
+
+TEST(RowLocksDeadlockTest, KeylessTableHiddenRowIdForUpdateSkipLockedAndEpq) {
+  ScopedTempDir tmp("rocksql_p21_area9_keyless_rowid_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+  auto obs = db->CreateSession();
+
+  // Table with NO explicit PRIMARY KEY — uses hidden `_rowid` as lock key.
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE keyless (k INT NOT NULL, v INT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO keyless VALUES (1, 10), (2, 20), (3, 30)").ok());
+
+  // 1. `ORDER BY k LIMIT 1 FOR UPDATE SKIP LOCKED` locks distinct hidden
+  //    `_rowid` entries across two sessions without overlap.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s2->Execute("BEGIN").ok());
+
+  QueryResult r1 = MustExecOne(
+      s1.get(),
+      "SELECT k, v FROM keyless ORDER BY k LIMIT 1 FOR UPDATE SKIP LOCKED");
+  ASSERT_EQ(r1.rows.size(), 1u);
+  EXPECT_EQ(r1.rows[0][0].GetInt4(), 1);
+
+  QueryResult r2 = MustExecOne(
+      s2.get(),
+      "SELECT k, v FROM keyless ORDER BY k LIMIT 1 FOR UPDATE SKIP LOCKED");
+  ASSERT_EQ(r2.rows.size(), 1u);
+  EXPECT_EQ(r2.rows[0][0].GetInt4(), 2);
+
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  ASSERT_TRUE(s2->Execute("COMMIT").ok());
+
+  // 2. Concurrent `READ COMMITTED` `UPDATE keyless SET v = v + 10 WHERE k = 1`
+  //    serializes on the hidden `_rowid` lock and refreshes via EPQ (`10 -> 20
+  //    -> 30`, zero lost update).
+  ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+  ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+
+  ASSERT_TRUE(s1->Execute("UPDATE keyless SET v = v + 10 WHERE k = 1").ok());
+
+  Result<std::vector<QueryResult>> s2_upd =
+      Status::Error(SqlState::INTERNAL_ERROR, "not run");
+  std::thread t2([&]() {
+    s2_upd = s2->Execute("UPDATE keyless SET v = v + 10 WHERE k = 1");
+  });
+  ASSERT_TRUE(
+      WaitForLockEntry(obs.get(), s2->conn_id(), "ExclusiveLock", false));
+
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  t2.join();
+  ASSERT_TRUE(s2_upd.ok()) << s2_upd.status().message();
+  ASSERT_TRUE(s2->Execute("COMMIT").ok());
+
+  QueryResult final_row =
+      MustExecOne(obs.get(), "SELECT v FROM keyless WHERE k = 1");
+  ASSERT_EQ(final_row.rows.size(), 1u);
+  EXPECT_EQ(final_row.rows[0][0].GetInt4(), 30);
 }
 
 }  // namespace

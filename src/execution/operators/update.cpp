@@ -376,6 +376,39 @@ Status PhysicalUpdate::Finalize() {
   //   - A target key differing from the row's own old key collides with
   //     `txn_->Get(target)` ONLY if that key was NOT vacated by another updated
   //     row in the same statement.
+  // Phase B: Validate destination PK and UNIQUE index constraints across the
+  // entire statement before writing anything.
+  //
+  // Check whether a non-vacated destination PK or unique-index key currently
+  // exists:
+  //   - If the current transaction already wrote `key` in an earlier statement,
+  //     `txn_->Get(key)` reflects our own RYOW state (live insert or tombstone).
+  //   - Under `REPEATABLE_READ`, snapshot visibility (`txn_->Get`) governs
+  //     pre-commit uniqueness checks (concurrent inserts are still caught at
+  //     `Commit()` with `23505`).
+  //   - Under `READ_COMMITTED`, after waiting on row locks and running EPQ, a
+  //     concurrent transaction may have tombstoned (or inserted) `key` after
+  //     this statement's initial `read_ts_`. Reading the latest committed
+  //     version prevents both false `23505` when reusing a newly vacated key
+  //     and deferred `23505` on a concurrently inserted key.
+  auto key_exists_for_unique_check =
+      [&](const std::string& key) -> Result<bool> {
+    if (txn_->HasLocalWrite(key) ||
+        txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+      auto existing = txn_->Get(key);
+      if (!existing.ok()) {
+        return existing.status();
+      }
+      return existing.value().has_value();
+    }
+
+    auto latest = txn_->GetLatestCommittedRow(key);
+    if (!latest.ok()) {
+      return latest.status();
+    }
+    return latest.value().exists && !latest.value().is_tombstone;
+  };
+
   {
     std::unordered_set<std::string> seen_target_pks;
     seen_target_pks.reserve(num_rows);
@@ -404,11 +437,11 @@ Status PhysicalUpdate::Finalize() {
 
       if (plan.old_pk_key != plan.new_pk_key &&
           !vacated_pk_keys.contains(plan.new_pk_key)) {
-        auto existing = txn_->Get(plan.new_pk_key);
-        if (!existing.ok()) {
-          return existing.status();
+        auto exists = key_exists_for_unique_check(plan.new_pk_key);
+        if (!exists.ok()) {
+          return exists.status();
         }
-        if (existing.value().has_value()) {
+        if (exists.value()) {
           return Status::Error(
               SqlState::UNIQUE_VIOLATION,
               "duplicate key value violates unique constraint \"" +
@@ -443,11 +476,11 @@ Status PhysicalUpdate::Finalize() {
 
       if (old_rec.key != new_rec.key &&
           !vacated_unique_keys[idx_i].contains(new_rec.key)) {
-        auto existing = txn_->Get(new_rec.key);
-        if (!existing.ok()) {
-          return existing.status();
+        auto exists = key_exists_for_unique_check(new_rec.key);
+        if (!exists.ok()) {
+          return exists.status();
         }
-        if (existing.value().has_value()) {
+        if (exists.value()) {
           return Status::Error(
               SqlState::UNIQUE_VIOLATION,
               "duplicate key value violates unique constraint \"" +
