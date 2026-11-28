@@ -274,8 +274,7 @@ class Session {
       const ast::Statement& stmt) noexcept;
   [[nodiscard]] static bool IsRollbackToSavepointStatement(
       const ast::Statement& stmt) noexcept;
-  [[nodiscard]] static bool IsLockFreeAdminSelect(const ast::Statement& stmt,
-                                                  const Catalog& catalog);
+  [[nodiscard]] static bool IsLockFreeAdminSelect(const ast::Statement& stmt);
   [[nodiscard]] static Status CheckReadOnlyReject(const ast::Statement& stmt,
                                                   AccessMode mode);
 

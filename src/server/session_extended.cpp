@@ -232,7 +232,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   Catalog* catalog = db_->catalog();
   std::shared_lock<SharedGate> parse_schema_lock;
   if (!txn_schema_lock_.owns_lock() &&
-      !IsLockFreeAdminSelect(*stmts[0], *catalog)) {
+      !IsLockFreeAdminSelect(*stmts[0])) {
     auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
     if (!lock_res.ok()) {
       if (lock_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {

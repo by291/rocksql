@@ -36,6 +36,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
+#include "function/function_registry.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
@@ -116,10 +117,36 @@ bool IsReadOnlyGuc(std::string_view name) noexcept {
          name == "default_transaction_read_only";
 }
 
-bool IsLockFreeSelectNode(const ast::SelectStmt& sel, const Catalog& catalog,
+// -----------------------------------------------------------------------------
+// Lock-Free Admin SELECT Classification (`schema_lock_` Bypass Safety)
+// -----------------------------------------------------------------------------
+//
+// `SharedGate` is writer-fair: once a DDL statement queues behind an open
+// transaction (`waiting_writers > 0`), every subsequent `IDLE` query that
+// acquires `Catalog::schema_lock_` also queues behind that DDL. To let
+// operators inspect `pg_catalog.pg_stat_activity` and invoke
+// `pg_cancel_backend()` / `pg_terminate_backend()` without deadlocking behind
+// a queued DDL writer, pure admin SELECTs that CANNOT touch any persistent
+// user table or catalog table map may execute without `schema_lock_`.
+//
+// Strict Safety Invariants (ZERO TOCTOU):
+//   1. Table references may ONLY name an in-scope CTE or explicitly
+//      schema-qualified `pg_catalog.pg_stat_activity`. Unqualified
+//      `pg_stat_activity` is intentionally excluded because a concurrent
+//      `CREATE TABLE public.pg_stat_activity` could shadow it between this
+//      pre-check and `Binder::Bind`, causing a user-table scan without
+//      `schema_lock_`.
+//   2. `::regclass` casts and any scalar function marked
+//      `FunctionVolatility::CATALOG_DEPENDENT` (e.g. `pg_get_indexdef`,
+//      `pg_relation_is_publishable`) consult `Catalog` user-table metadata, so
+//      they are rejected unconditionally.
+//   3. CTE bodies are validated BEFORE inserting `cte.name` into `ctes` so
+//      lexical scoping matches PostgreSQL and unreferenced CTEs referencing
+//      user tables are also caught.
+bool IsLockFreeSelectNode(const ast::SelectStmt& sel,
                           const std::unordered_set<std::string_view>& outer_ctes);
 
-bool IsLockFreeExpr(const ast::Expr* expr, const Catalog& catalog,
+bool IsLockFreeExpr(const ast::Expr* expr,
                     const std::unordered_set<std::string_view>& ctes) {
   if (expr == nullptr) {
     return true;
@@ -134,18 +161,18 @@ bool IsLockFreeExpr(const ast::Expr* expr, const Catalog& catalog,
 
     case ast::ExprKind::UNARY_OP:
       return IsLockFreeExpr(
-          static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(), catalog, ctes);
+          static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(), ctes);
 
     case ast::ExprKind::BINARY_OP: {
       const auto& bin = static_cast<const ast::BinaryOpExpr&>(*expr);
-      return IsLockFreeExpr(bin.left.get(), catalog, ctes) &&
-             IsLockFreeExpr(bin.right.get(), catalog, ctes);
+      return IsLockFreeExpr(bin.left.get(), ctes) &&
+             IsLockFreeExpr(bin.right.get(), ctes);
     }
 
     case ast::ExprKind::BOOL_OP: {
       const auto& bo = static_cast<const ast::BoolOpExpr&>(*expr);
       for (const auto& arg : bo.args) {
-        if (!IsLockFreeExpr(arg.get(), catalog, ctes)) {
+        if (!IsLockFreeExpr(arg.get(), ctes)) {
           return false;
         }
       }
@@ -154,26 +181,26 @@ bool IsLockFreeExpr(const ast::Expr* expr, const Catalog& catalog,
 
     case ast::ExprKind::NULL_TEST:
       return IsLockFreeExpr(
-          static_cast<const ast::NullTestExpr&>(*expr).arg.get(), catalog,
-          ctes);
+          static_cast<const ast::NullTestExpr&>(*expr).arg.get(), ctes);
 
     case ast::ExprKind::TYPE_CAST: {
       const auto& tc = static_cast<const ast::TypeCastExpr&>(*expr);
+      // `'t'::regclass` resolves user tables via `Catalog::GetTable`.
       if (tc.is_regclass) {
         return false;
       }
-      return IsLockFreeExpr(tc.arg.get(), catalog, ctes);
+      return IsLockFreeExpr(tc.arg.get(), ctes);
     }
 
     case ast::ExprKind::CASE: {
       const auto& cs = static_cast<const ast::CaseExpr&>(*expr);
-      if (!IsLockFreeExpr(cs.arg.get(), catalog, ctes) ||
-          !IsLockFreeExpr(cs.else_expr.get(), catalog, ctes)) {
+      if (!IsLockFreeExpr(cs.arg.get(), ctes) ||
+          !IsLockFreeExpr(cs.else_expr.get(), ctes)) {
         return false;
       }
       for (const auto& w : cs.whens) {
-        if (!IsLockFreeExpr(w.cond.get(), catalog, ctes) ||
-            !IsLockFreeExpr(w.result.get(), catalog, ctes)) {
+        if (!IsLockFreeExpr(w.cond.get(), ctes) ||
+            !IsLockFreeExpr(w.result.get(), ctes)) {
           return false;
         }
       }
@@ -183,7 +210,7 @@ bool IsLockFreeExpr(const ast::Expr* expr, const Catalog& catalog,
     case ast::ExprKind::COALESCE: {
       const auto& co = static_cast<const ast::CoalesceExpr&>(*expr);
       for (const auto& arg : co.args) {
-        if (!IsLockFreeExpr(arg.get(), catalog, ctes)) {
+        if (!IsLockFreeExpr(arg.get(), ctes)) {
           return false;
         }
       }
@@ -192,12 +219,17 @@ bool IsLockFreeExpr(const ast::Expr* expr, const Catalog& catalog,
 
     case ast::ExprKind::FUNC_CALL: {
       const auto& fc = static_cast<const ast::FuncCallExpr&>(*expr);
-      if (fc.func_name == "pg_get_indexdef" ||
-          fc.func_name == "pg_relation_is_publishable") {
+      // Reject any `CATALOG_DEPENDENT` function dynamically via
+      // `FunctionRegistry` so newly added catalog-reading functions/aliases
+      // can never silently bypass `schema_lock_`.
+      const ScalarFunction* fn =
+          FunctionRegistry::Instance().LookupScalar(fc.func_name);
+      if (fn != nullptr &&
+          fn->volatility == FunctionVolatility::CATALOG_DEPENDENT) {
         return false;
       }
       for (const auto& arg : fc.args) {
-        if (!IsLockFreeExpr(arg.get(), catalog, ctes)) {
+        if (!IsLockFreeExpr(arg.get(), ctes)) {
           return false;
         }
       }
@@ -206,55 +238,53 @@ bool IsLockFreeExpr(const ast::Expr* expr, const Catalog& catalog,
 
     case ast::ExprKind::SUBQUERY: {
       const auto& sub = static_cast<const ast::SubqueryExpr&>(*expr);
-      return IsLockFreeExpr(sub.test_expr.get(), catalog, ctes) &&
+      return IsLockFreeExpr(sub.test_expr.get(), ctes) &&
              sub.subquery != nullptr &&
-             IsLockFreeSelectNode(*sub.subquery, catalog, ctes);
+             IsLockFreeSelectNode(*sub.subquery, ctes);
     }
   }
   return false;
 }
 
-bool IsLockFreeTableExpr(const ast::TableExpr* te, const Catalog& catalog,
+bool IsLockFreeTableRef(const ast::TableRef& tr,
+                        const std::unordered_set<std::string_view>& ctes) {
+  if (tr.schema_name.empty() && ctes.contains(tr.table_name)) {
+    return true;
+  }
+
+  // Only explicitly schema-qualified `pg_catalog.pg_stat_activity` is
+  // guaranteed by `BindCatalogOrVirtualTable` to bypass `public.*` lookup and
+  // resolve strictly to the thread-safe `SessionRegistry` virtual table.
+  return tr.schema_name == "pg_catalog" && tr.table_name == "pg_stat_activity";
+}
+
+bool IsLockFreeTableExpr(const ast::TableExpr* te,
                          const std::unordered_set<std::string_view>& ctes) {
   if (te == nullptr) {
     return true;
   }
 
   switch (te->kind) {
-    case ast::TableExprKind::TABLE_REF: {
-      const ast::TableRef& tr =
-          static_cast<const ast::TableRefExpr&>(*te).ref;
-      if (tr.schema_name.empty() && ctes.contains(tr.table_name)) {
-        return true;
-      }
-      if ((tr.schema_name.empty() || tr.schema_name == "pg_catalog") &&
-          tr.table_name == "pg_stat_activity") {
-        if (tr.schema_name.empty() &&
-            catalog.GetTable("public", "pg_stat_activity").ok()) {
-          return false;
-        }
-        return true;
-      }
-      return false;
-    }
+    case ast::TableExprKind::TABLE_REF:
+      return IsLockFreeTableRef(
+          static_cast<const ast::TableRefExpr&>(*te).ref, ctes);
 
     case ast::TableExprKind::SUBQUERY: {
       const auto& sub = static_cast<const ast::SubqueryTableExpr&>(*te);
-      return sub.query != nullptr &&
-             IsLockFreeSelectNode(*sub.query, catalog, ctes);
+      return sub.query != nullptr && IsLockFreeSelectNode(*sub.query, ctes);
     }
 
     case ast::TableExprKind::JOIN: {
       const auto& j = static_cast<const ast::JoinTableExpr&>(*te);
-      return IsLockFreeTableExpr(j.left.get(), catalog, ctes) &&
-             IsLockFreeTableExpr(j.right.get(), catalog, ctes) &&
-             IsLockFreeExpr(j.condition.get(), catalog, ctes);
+      return IsLockFreeTableExpr(j.left.get(), ctes) &&
+             IsLockFreeTableExpr(j.right.get(), ctes) &&
+             IsLockFreeExpr(j.condition.get(), ctes);
     }
 
     case ast::TableExprKind::TABLE_FUNC: {
       const auto& tf = static_cast<const ast::TableFuncExpr&>(*te);
       for (const auto& arg : tf.args) {
-        if (!IsLockFreeExpr(arg.get(), catalog, ctes)) {
+        if (!IsLockFreeExpr(arg.get(), ctes)) {
           return false;
         }
       }
@@ -265,55 +295,66 @@ bool IsLockFreeTableExpr(const ast::TableExpr* te, const Catalog& catalog,
 }
 
 bool IsLockFreeSelectNode(
-    const ast::SelectStmt& sel, const Catalog& catalog,
+    const ast::SelectStmt& sel,
     const std::unordered_set<std::string_view>& outer_ctes) {
   std::unordered_set<std::string_view> ctes = outer_ctes;
   for (const ast::CteDef& cte : sel.ctes) {
-    if (cte.query == nullptr || !IsLockFreeSelectNode(*cte.query, catalog, ctes)) {
+    if (cte.query == nullptr || !IsLockFreeSelectNode(*cte.query, ctes)) {
       return false;
     }
     ctes.insert(cte.name);
   }
 
   for (const auto& ob : sel.order_by) {
-    if (!IsLockFreeExpr(ob.expr.get(), catalog, ctes)) {
+    if (!IsLockFreeExpr(ob.expr.get(), ctes)) {
       return false;
     }
   }
-  if (!IsLockFreeExpr(sel.limit.get(), catalog, ctes) ||
-      !IsLockFreeExpr(sel.offset.get(), catalog, ctes)) {
+  if (!IsLockFreeExpr(sel.limit.get(), ctes) ||
+      !IsLockFreeExpr(sel.offset.get(), ctes)) {
     return false;
   }
 
   if (sel.set_op != ast::SetOpKind::NONE) {
     return sel.set_left != nullptr &&
-           IsLockFreeSelectNode(*sel.set_left, catalog, ctes) &&
+           IsLockFreeSelectNode(*sel.set_left, ctes) &&
            sel.set_right != nullptr &&
-           IsLockFreeSelectNode(*sel.set_right, catalog, ctes);
+           IsLockFreeSelectNode(*sel.set_right, ctes);
   }
 
   for (const auto& row : sel.values_rows) {
     for (const auto& expr : row) {
-      if (!IsLockFreeExpr(expr.get(), catalog, ctes)) {
+      if (!IsLockFreeExpr(expr.get(), ctes)) {
         return false;
       }
     }
   }
 
   for (const auto& t : sel.targets) {
-    if (!IsLockFreeExpr(t.expr.get(), catalog, ctes)) {
+    if (!IsLockFreeExpr(t.expr.get(), ctes)) {
       return false;
     }
   }
 
-  if (!IsLockFreeTableExpr(sel.from_expr.get(), catalog, ctes) ||
-      !IsLockFreeExpr(sel.where_clause.get(), catalog, ctes) ||
-      !IsLockFreeExpr(sel.having.get(), catalog, ctes)) {
+  if (sel.from_expr != nullptr) {
+    if (!IsLockFreeTableExpr(sel.from_expr.get(), ctes)) {
+      return false;
+    }
+  } else if (sel.from_table.has_value()) {
+    // Defense-in-depth for callers constructing ASTs directly via `from_table`
+    // without populating `from_expr` (mirrors `BindSelectFromClause`).
+    if (!IsLockFreeTableRef(*sel.from_table, ctes)) {
+      return false;
+    }
+  }
+
+  if (!IsLockFreeExpr(sel.where_clause.get(), ctes) ||
+      !IsLockFreeExpr(sel.having.get(), ctes)) {
     return false;
   }
 
   for (const auto& g : sel.group_by) {
-    if (!IsLockFreeExpr(g.get(), catalog, ctes)) {
+    if (!IsLockFreeExpr(g.get(), ctes)) {
       return false;
     }
   }
@@ -697,14 +738,13 @@ bool Session::IsRollbackToSavepointStatement(
   return stmt.kind == ast::StmtKind::ROLLBACK_TO_SAVEPOINT;
 }
 
-bool Session::IsLockFreeAdminSelect(const ast::Statement& stmt,
-                                    const Catalog& catalog) {
+bool Session::IsLockFreeAdminSelect(const ast::Statement& stmt) {
   if (stmt.kind != ast::StmtKind::SELECT) {
     return false;
   }
   const std::unordered_set<std::string_view> empty_ctes;
   return IsLockFreeSelectNode(static_cast<const ast::SelectStmt&>(stmt),
-                              catalog, empty_ctes);
+                              empty_ctes);
 }
 
 Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
@@ -1518,7 +1558,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // admin session inspect `pg_stat_activity` and cancel a blocked DDL writer
   // even while `waiting_writers > 0`.
   std::shared_lock<SharedGate> schema_lock;
-  if (!IsLockFreeAdminSelect(stmt, *catalog)) {
+  if (!IsLockFreeAdminSelect(stmt)) {
     auto lock_res = catalog->TryAcquireSchemaSharedLock(activity_.get());
     if (!lock_res.ok()) {
       return lock_res.status();

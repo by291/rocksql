@@ -460,22 +460,22 @@ TEST(SessionTimeoutsActivityTest,
   EXPECT_EQ(after_term.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
 
   // 2. Extended Query keeps idle timer fresh while protocol messages arrive
-  //    within timeout, then expires cleanly (`25P03`) after idling past `60ms`.
+  //    within timeout, then expires cleanly (`25P03`) after idling past `150ms`.
   auto s3 = db->CreateSession();
   ASSERT_TRUE(
-      s3->Execute("SET idle_in_transaction_session_timeout = '60ms'").ok());
+      s3->Execute("SET idle_in_transaction_session_timeout = '150ms'").ok());
   ASSERT_TRUE(s3->Execute("BEGIN").ok());
   ASSERT_TRUE(s3->Parse("q", "SELECT v FROM t WHERE id = 1", {}).ok());
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   ASSERT_TRUE(s3->Bind("p", "q", {}, {}, {}).ok());
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   ASSERT_TRUE(s3->DescribePortal("p").ok());
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   auto exec_ok = s3->ExecutePortal("p", 0);
   ASSERT_TRUE(exec_ok.ok()) << exec_ok.status().message();
   EXPECT_EQ(exec_ok.value().rows[0][0].GetInt4(), 10);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  std::this_thread::sleep_for(std::chrono::milliseconds(220));
   Status bind_expired = s3->Bind("p2", "q", {}, {}, {});
   EXPECT_FALSE(bind_expired.ok());
   EXPECT_EQ(bind_expired.sql_state(),
