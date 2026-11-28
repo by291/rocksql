@@ -266,6 +266,7 @@ TEST(PgWireTest, SendStartupOkEmitsAuthParametersBackendKeyAndReady) {
   EXPECT_EQ(key_data.type, 'K');
   ASSERT_EQ(key_data.body.size(), 8u);
   EXPECT_EQ(ReadBeU32(key_data.body.data()), 4242u);
+  EXPECT_EQ(ReadBeU32(key_data.body.data() + 4), 4242u ^ 0x524f434bU);
 
   // 4. ReadyForQuery ('Z', len=5, 'I')
   BackendPacket rfq = ReadBackendPacket(sp.fds[0]);
@@ -489,4 +490,131 @@ TEST(PgWireTest, SendEmptyQueryErrorAndReadyForQuery) {
   EXPECT_EQ(rfq.type, 'Z');
   ASSERT_EQ(rfq.body.size(), 1u);
   EXPECT_EQ(static_cast<char>(rfq.body[0]), 'I');
+}
+
+TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
+  // 1. Valid 16-byte CancelRequest decoded cleanly by `ReadStartupOrCancel`.
+  {
+    SocketPairGuard sp;
+    uint32_t frame[4] = {
+        htonl(16u),
+        htonl(PgWire::kCancelRequestCode),
+        htonl(4242u),
+        htonl(0xDEADBEEFu),
+    };
+    WriteRaw(sp.fds[0], frame, sizeof(frame));
+
+    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    ASSERT_TRUE(std::holds_alternative<CancelRequestPacket>(outcome.value()));
+    const auto& cancel = std::get<CancelRequestPacket>(outcome.value());
+    EXPECT_EQ(cancel.backend_pid, 4242u);
+    EXPECT_EQ(cancel.secret_key, 0xDEADBEEFu);
+  }
+
+  // 2. Malformed CancelRequest lengths (!= 16) drained & rejected cleanly.
+  {
+    SocketPairGuard sp;
+    uint32_t bad_len_frame[3] = {
+        htonl(12u),
+        htonl(PgWire::kCancelRequestCode),
+        htonl(4242u),
+    };
+    WriteRaw(sp.fds[0], bad_len_frame, sizeof(bad_len_frame));
+
+    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    EXPECT_FALSE(outcome.ok());
+    EXPECT_EQ(outcome.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+  {
+    SocketPairGuard sp;
+    uint32_t oversized_frame[5] = {
+        htonl(20u),
+        htonl(PgWire::kCancelRequestCode),
+        htonl(4242u),
+        htonl(0x11223344u),
+        htonl(0x55667788u),
+    };
+    WriteRaw(sp.fds[0], oversized_frame, sizeof(oversized_frame));
+
+    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    EXPECT_FALSE(outcome.ok());
+    EXPECT_EQ(outcome.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 3. Normal StartupMessage returns `StartupPacket` via `ReadStartupOrCancel`.
+  {
+    SocketPairGuard sp;
+    const char kv[] = "user\0alice\0database\0rocksql\0";
+    SendStartupPacket(sp.fds[0], PgWire::kProtocolV3,
+                      std::string_view(kv, sizeof(kv)));
+
+    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    ASSERT_TRUE(outcome.ok()) << outcome.status().message();
+    ASSERT_TRUE(std::holds_alternative<StartupPacket>(outcome.value()));
+    const auto& startup = std::get<StartupPacket>(outcome.value());
+    EXPECT_EQ(startup.user, "alice");
+    EXPECT_EQ(startup.database, "rocksql");
+  }
+
+  // 4. Legacy `ReadStartup` stays backward-compatible (rejects CancelRequest
+  //    with `FEATURE_NOT_SUPPORTED`).
+  {
+    SocketPairGuard sp;
+    uint32_t frame[4] = {
+        htonl(16u),
+        htonl(PgWire::kCancelRequestCode),
+        htonl(4242u),
+        htonl(0x12345678u),
+    };
+    WriteRaw(sp.fds[0], frame, sizeof(frame));
+
+    auto startup = PgWire::ReadStartup(sp.fds[1]);
+    EXPECT_FALSE(startup.ok());
+    EXPECT_EQ(startup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+  }
+
+  // 5. `SendStartupOk` writes explicit non-zero `secret_key` into `K` frame.
+  {
+    SocketPairGuard sp;
+    ASSERT_TRUE(PgWire::SendStartupOk(sp.fds[1], 4242u, 0xCAFEBABEu).ok());
+
+    EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, 'R');
+    for (int i = 0; i < 6; ++i) {
+      EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, 'S');
+    }
+    BackendPacket key_data = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(key_data.type, 'K');
+    ASSERT_EQ(key_data.body.size(), 8u);
+    EXPECT_EQ(ReadBeU32(key_data.body.data()), 4242u);
+    EXPECT_EQ(ReadBeU32(key_data.body.data() + 4), 0xCAFEBABEu);
+    EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, 'Z');
+  }
+
+  // 6. `SendFatalErrorResponse` sets both `'S'` and `'V'` to `"FATAL"`.
+  {
+    SocketPairGuard sp;
+    const Status err = Status::Error(
+        SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+        "terminating connection due to idle-in-transaction timeout");
+    ASSERT_TRUE(PgWire::SendFatalErrorResponse(sp.fds[1], err).ok());
+
+    BackendPacket pkt = ReadBackendPacket(sp.fds[0]);
+    EXPECT_EQ(pkt.type, 'E');
+    std::unordered_map<char, std::string> fields;
+    size_t pos = 0;
+    while (pos < pkt.body.size()) {
+      const char code = static_cast<char>(pkt.body[pos++]);
+      if (code == '\0') {
+        break;
+      }
+      fields[code] = ReadCString(pkt.body, &pos);
+    }
+    EXPECT_EQ(pos, pkt.body.size());
+    EXPECT_EQ(fields['S'], "FATAL");
+    EXPECT_EQ(fields['V'], "FATAL");
+    EXPECT_EQ(fields['C'], "25P03");
+    EXPECT_EQ(fields['M'],
+              "terminating connection due to idle-in-transaction timeout");
+  }
 }

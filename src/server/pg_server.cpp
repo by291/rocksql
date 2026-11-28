@@ -37,11 +37,14 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 
+#include "common/session_activity.hpp"
+#include "server/database.hpp"
 #include "server/pg_connection.hpp"
 #include "server/pg_wire.hpp"
 #include "server/pg_wire_async.hpp"
@@ -252,6 +255,7 @@ struct PgServer::Impl {
 
       const uint32_t backend_pid =
           next_backend_pid_.fetch_add(1, std::memory_order_relaxed);
+      const uint32_t secret_key = NextSecretKey();
       auto stream =
           std::make_shared<wire_async::AsyncStream>(std::move(tcp_sock));
       active_sockets_.emplace(backend_pid, stream);
@@ -259,7 +263,7 @@ struct PgServer::Impl {
       try {
         asio::co_spawn(
             *io_ctx_,
-            [this, stream, backend_pid,
+            [this, stream, backend_pid, secret_key,
              peer_addr = std::move(peer_addr)]() mutable
                 -> asio::awaitable<void> {
               ScopeExit on_conn_exit([this, stream, backend_pid]() noexcept {
@@ -271,9 +275,9 @@ struct PgServer::Impl {
                 MaybeReleaseWorkGuard();
               });
 
-              co_await PgConnection::Serve(stream, backend_pid,
-                                           std::move(peer_addr), db_,
-                                           *worker_pool_, stop_requested_);
+              co_await PgConnection::Serve(
+                  stream, backend_pid, secret_key, std::move(peer_addr), db_,
+                  *worker_pool_, stop_requested_);
             },
             asio::detached);
       } catch (const std::exception& ex) {
@@ -331,8 +335,20 @@ struct PgServer::Impl {
   std::unique_ptr<asio::thread_pool> worker_pool_;
   std::thread io_thread_;
 
+  // Runs exclusively on `io_thread_`. Generates a non-zero 32-bit secret key
+  // for `BackendKeyData` ('K') so wire `CancelRequest` probes cannot succeed
+  // with trivial PID guesswork.
+  uint32_t NextSecretKey() noexcept {
+    uint32_t key = 0;
+    while (key == 0) {
+      key = static_cast<uint32_t>(secret_rng_());
+    }
+    return key;
+  }
+
   // Accessed strictly on `io_thread_` — no mutex required.
   bool accept_running_ = false;
+  std::mt19937 secret_rng_{std::random_device{}()};
   std::unordered_map<uint32_t, std::shared_ptr<wire_async::AsyncStream>>
       active_sockets_;
   size_t interrupted_clients_ = 0;
@@ -403,6 +419,13 @@ void PgServer::Stop() {
 
   impl_->stop_requested_.store(true, std::memory_order_release);
 
+  // Terminate all active sessions BEFORE joining `io_thread_` and
+  // `worker_pool_` so long-running SQL queries and blocked `SharedGate` lock
+  // waiters unwind in milliseconds instead of stalling shutdown.
+  if (impl_->db_ != nullptr && impl_->db_->session_registry() != nullptr) {
+    impl_->db_->session_registry()->CancelAllForShutdown();
+  }
+
   if (impl_->io_ctx_) {
     asio::post(*impl_->io_ctx_,
                [this]() { impl_->InitiateShutdownOnIoThread(); });
@@ -453,21 +476,30 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
     return;
   }
 
+  const uint32_t secret_key =
+      (backend_pid ^ 0x524f434bU) != 0 ? (backend_pid ^ 0x524f434bU)
+                                       : 0x12345678u;
+
   auto work_guard = asio::make_work_guard(test_io);
   asio::co_spawn(
       test_io,
-      [this, stream, backend_pid, &test_pool, &test_stop,
+      [this, stream, backend_pid, secret_key, &test_pool, &test_stop,
        &work_guard]() -> asio::awaitable<void> {
         ScopeExit on_exit([stream, &work_guard]() noexcept {
           asio::error_code close_ec;
           if (stream->is_open()) {
+            // Shut down before closing `dup_fd` so the caller's socketpair peer
+            // observes EOF immediately even while `SocketPairGuard` retains
+            // the original `fd`.
+            stream->shutdown(asio::socket_base::shutdown_both, close_ec);
             stream->close(close_ec);
           }
           work_guard.reset();
         });
 
-        co_await PgConnection::Serve(stream, backend_pid, "socketpair",
-                                     impl_->db_, test_pool, test_stop);
+        co_await PgConnection::Serve(stream, backend_pid, secret_key,
+                                     "socketpair", impl_->db_, test_pool,
+                                     test_stop);
       },
       asio::detached);
 

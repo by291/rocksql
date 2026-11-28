@@ -31,11 +31,15 @@ using AsyncStream = asio::generic::stream_protocol::socket;
 
 // Async equivalents of `PgWire`'s PostgreSQL v3 startup, read, and write
 // primitives, implemented in `src/server/pg_wire.cpp`.
+[[nodiscard]] asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
+    AsyncStream& stream);
+
 [[nodiscard]] asio::awaitable<Result<StartupPacket>> ReadStartup(
     AsyncStream& stream);
 
 [[nodiscard]] asio::awaitable<Status> SendStartupOk(AsyncStream& stream,
-                                                    uint32_t backend_pid);
+                                                    uint32_t backend_pid,
+                                                    uint32_t secret_key = 0);
 
 [[nodiscard]] asio::awaitable<Result<FrontendMessage>> ReadMessage(
     AsyncStream& stream);
@@ -61,6 +65,8 @@ using AsyncStream = asio::generic::stream_protocol::socket;
     AsyncStream& stream);
 [[nodiscard]] asio::awaitable<Status> SendErrorResponse(AsyncStream& stream,
                                                         const Status& err);
+[[nodiscard]] asio::awaitable<Status> SendFatalErrorResponse(
+    AsyncStream& stream, const Status& err);
 [[nodiscard]] asio::awaitable<Status> SendReadyForQuery(AsyncStream& stream,
                                                         char txn_status = 'I');
 

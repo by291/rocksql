@@ -129,7 +129,7 @@ void AppendCommandComplete(PacketBuffer* buf, std::string_view tag) {
   buf->FinishFrame(cc_frame);
 }
 
-PacketBuffer BuildStartupOkPacket(uint32_t backend_pid) {
+PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key) {
   PacketBuffer buf;
   buf.Reserve(256);
 
@@ -159,10 +159,14 @@ PacketBuffer BuildStartupOkPacket(uint32_t backend_pid) {
   }
 
   // 3. BackendKeyData ('K'): [type='K'][len=12][int32 pid][int32 secret_key]
+  // Preserve the deterministic fallback when legacy callers omit `secret_key`
+  // (`0`), while `PgServer` supplies a non-zero per-connection random key.
+  const uint32_t effective_secret =
+      (secret_key != 0) ? secret_key : (backend_pid ^ 0x524f434bU);  // "ROCK"
   {
     const size_t f = buf.BeginFrame('K');
     buf.AppendUInt32(backend_pid);
-    buf.AppendUInt32(backend_pid ^ 0x524f434bU);  // "ROCK"
+    buf.AppendUInt32(effective_secret);
     buf.FinishFrame(f);
   }
 
@@ -204,15 +208,16 @@ Result<PacketBuffer> BuildParameterDescriptionPacket(
   return buf;
 }
 
-PacketBuffer BuildErrorResponsePacket(const Status& err) {
+PacketBuffer BuildErrorResponsePacket(const Status& err,
+                                      std::string_view severity = "ERROR") {
   PacketBuffer buf;
   buf.Reserve(128);
 
   const size_t f = buf.BeginFrame('E');
   buf.AppendByte('S');
-  buf.AppendCString("ERROR");
+  buf.AppendCString(severity);
   buf.AppendByte('V');
-  buf.AppendCString("ERROR");
+  buf.AppendCString(severity);
   buf.AppendByte('C');
   buf.AppendCString(SqlStateCode(err.sql_state()));
   buf.AppendByte('M');
@@ -233,6 +238,25 @@ PacketBuffer BuildReadyForQueryPacket(char txn_status) {
 // -----------------------------------------------------------------------------
 // Shared Startup & Frontend Message Payload Decoders
 // -----------------------------------------------------------------------------
+
+// Decodes the 8-byte payload of a 16-byte PostgreSQL v3 `CancelRequest`:
+//   [uint32 target_backend_pid][uint32 secret_key]
+Result<StartupOutcome> DecodeCancelRequestPayload(std::string_view payload) {
+  PayloadReader r(payload, "CancelRequest");
+  CancelRequestPacket cancel;
+
+  if (Status st = r.ReadUInt32(&cancel.backend_pid); !st.ok()) {
+    return st;
+  }
+  if (Status st = r.ReadUInt32(&cancel.secret_key); !st.ok()) {
+    return st;
+  }
+  if (Status st = r.EnsureFullyConsumed(); !st.ok()) {
+    return st;
+  }
+
+  return StartupOutcome{cancel};
+}
 
 // Parses NUL-terminated `"key\0value\0"` parameter pairs terminated by an empty
 // key (`'\0'`) from a StartupMessage payload.
@@ -528,7 +552,7 @@ Status PgWire::DisableSigpipe(int fd) {
   return Status::Ok();
 }
 
-Result<StartupPacket> PgWire::ReadStartup(int fd) {
+Result<StartupOutcome> PgWire::ReadStartupOrCancel(int fd) {
   bool saw_ssl_request = false;
   bool saw_gss_request = false;
 
@@ -580,9 +604,20 @@ Result<StartupPacket> PgWire::ReadStartup(int fd) {
     const size_t payload_len = static_cast<size_t>(packet_len - 8u);
 
     if (code == kCancelRequestCode) {
-      (void)DrainBytes(fd, payload_len);
-      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                           "query cancellation is not supported");
+      // PG v3 CancelRequest frames are strictly 16 bytes:
+      // [int32 len=16][int32 code=80877102][uint32 pid][uint32 secret_key].
+      if (packet_len != 16u) {
+        (void)DrainBytes(fd, payload_len);
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "invalid PostgreSQL CancelRequest packet length: {}", packet_len);
+      }
+
+      std::string payload(payload_len, '\0');
+      if (Status st = ReadExact(fd, payload.data(), payload_len); !st.ok()) {
+        return st;
+      }
+      return DecodeCancelRequestPayload(payload);
     }
 
     if (code != kProtocolV3) {
@@ -604,15 +639,28 @@ Result<StartupPacket> PgWire::ReadStartup(int fd) {
     if (Status st = ParseStartupParameters(payload, &packet); !st.ok()) {
       return st;
     }
-    return packet;
+    return StartupOutcome{std::move(packet)};
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "too many negotiation probes before StartupMessage");
 }
 
-Status PgWire::SendStartupOk(int fd, uint32_t backend_pid) {
-  PacketBuffer buf = BuildStartupOkPacket(backend_pid);
+Result<StartupPacket> PgWire::ReadStartup(int fd) {
+  auto outcome_res = ReadStartupOrCancel(fd);
+  if (!outcome_res.ok()) {
+    return outcome_res.status();
+  }
+  if (std::holds_alternative<CancelRequestPacket>(outcome_res.value())) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "query cancellation is not supported");
+  }
+  return std::get<StartupPacket>(std::move(outcome_res).value());
+}
+
+Status PgWire::SendStartupOk(int fd, uint32_t backend_pid,
+                             uint32_t secret_key) {
+  PacketBuffer buf = BuildStartupOkPacket(backend_pid, secret_key);
   return buf.Flush(fd);
 }
 
@@ -802,7 +850,12 @@ Status PgWire::SendEmptyQueryResponse(int fd) {
 }
 
 Status PgWire::SendErrorResponse(int fd, const Status& err) {
-  PacketBuffer buf = BuildErrorResponsePacket(err);
+  PacketBuffer buf = BuildErrorResponsePacket(err, "ERROR");
+  return buf.Flush(fd);
+}
+
+Status PgWire::SendFatalErrorResponse(int fd, const Status& err) {
+  PacketBuffer buf = BuildErrorResponsePacket(err, "FATAL");
   return buf.Flush(fd);
 }
 
@@ -817,7 +870,8 @@ Status PgWire::SendReadyForQuery(int fd, char txn_status) {
 
 namespace wire_async {
 
-asio::awaitable<Result<StartupPacket>> ReadStartup(AsyncStream& stream) {
+asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
+    AsyncStream& stream) {
   bool saw_ssl_request = false;
   bool saw_gss_request = false;
 
@@ -872,9 +926,22 @@ asio::awaitable<Result<StartupPacket>> ReadStartup(AsyncStream& stream) {
     const size_t payload_len = static_cast<size_t>(packet_len - 8u);
 
     if (code == PgWire::kCancelRequestCode) {
-      (void)co_await AsyncDrainBytes(stream, payload_len);
-      co_return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                              "query cancellation is not supported");
+      // PG v3 CancelRequest frames are strictly 16 bytes:
+      // [int32 len=16][int32 code=80877102][uint32 pid][uint32 secret_key].
+      if (packet_len != 16u) {
+        (void)co_await AsyncDrainBytes(stream, payload_len);
+        co_return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "invalid PostgreSQL CancelRequest packet length: {}", packet_len);
+      }
+
+      std::string payload(payload_len, '\0');
+      if (Status st =
+              co_await AsyncReadExact(stream, payload.data(), payload_len);
+          !st.ok()) {
+        co_return st;
+      }
+      co_return DecodeCancelRequestPayload(payload);
     }
 
     if (code != PgWire::kProtocolV3) {
@@ -898,16 +965,28 @@ asio::awaitable<Result<StartupPacket>> ReadStartup(AsyncStream& stream) {
     if (Status st = ParseStartupParameters(payload, &packet); !st.ok()) {
       co_return st;
     }
-    co_return packet;
+    co_return StartupOutcome{std::move(packet)};
   }
 
   co_return Status::Error(SqlState::INTERNAL_ERROR,
                           "too many negotiation probes before StartupMessage");
 }
 
-asio::awaitable<Status> SendStartupOk(AsyncStream& stream,
-                                      uint32_t backend_pid) {
-  PacketBuffer buf = BuildStartupOkPacket(backend_pid);
+asio::awaitable<Result<StartupPacket>> ReadStartup(AsyncStream& stream) {
+  auto outcome_res = co_await ReadStartupOrCancel(stream);
+  if (!outcome_res.ok()) {
+    co_return outcome_res.status();
+  }
+  if (std::holds_alternative<CancelRequestPacket>(outcome_res.value())) {
+    co_return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                            "query cancellation is not supported");
+  }
+  co_return std::get<StartupPacket>(std::move(outcome_res).value());
+}
+
+asio::awaitable<Status> SendStartupOk(AsyncStream& stream, uint32_t backend_pid,
+                                      uint32_t secret_key) {
+  PacketBuffer buf = BuildStartupOkPacket(backend_pid, secret_key);
   co_return co_await AsyncFlushPacket(stream, &buf);
 }
 
@@ -1085,7 +1164,13 @@ asio::awaitable<Status> SendEmptyQueryResponse(AsyncStream& stream) {
 
 asio::awaitable<Status> SendErrorResponse(AsyncStream& stream,
                                           const Status& err) {
-  PacketBuffer buf = BuildErrorResponsePacket(err);
+  PacketBuffer buf = BuildErrorResponsePacket(err, "ERROR");
+  co_return co_await AsyncFlushPacket(stream, &buf);
+}
+
+asio::awaitable<Status> SendFatalErrorResponse(AsyncStream& stream,
+                                               const Status& err) {
+  PacketBuffer buf = BuildErrorResponsePacket(err, "FATAL");
   co_return co_await AsyncFlushPacket(stream, &buf);
 }
 

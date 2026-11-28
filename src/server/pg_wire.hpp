@@ -54,6 +54,16 @@ struct StartupPacket {
   std::unordered_map<std::string, std::string> parameters;
 };
 
+// Decoded PostgreSQL v3 CancelRequest payload (16-byte standalone frame
+// carrying the target backend's PID and BackendKeyData secret key).
+struct CancelRequestPacket {
+  uint32_t backend_pid = 0;
+  uint32_t secret_key = 0;
+};
+
+// Startup phase outcome: either a full v3.0 StartupMessage or a CancelRequest.
+using StartupOutcome = std::variant<StartupPacket, CancelRequestPacket>;
+
 // Clean EOF detected at a frontend message boundary.
 struct EofMsg {};
 
@@ -135,14 +145,20 @@ class PgWire {
 
   // Reads the connection startup sequence on `fd`. Handles optional
   // `SSLRequest` and `GSSENCRequest` probes by replying `'N'` and looping until
-  // the `StartupMessage` (v3.0) arrives.
+  // either a `StartupMessage` (v3.0) or a 16-byte `CancelRequest` arrives.
+  [[nodiscard]] static Result<StartupOutcome> ReadStartupOrCancel(int fd);
+
+  // Legacy startup helper that returns `StartupPacket` and rejects any
+  // `CancelRequest` with `SqlState::FEATURE_NOT_SUPPORTED`.
   [[nodiscard]] static Result<StartupPacket> ReadStartup(int fd);
 
   // Sends the post-startup handshake: `AuthenticationOk` ('R'), standard
   // `ParameterStatus` ('S') entries (`server_version=16.0 (RockSQL)`, UTF8,
   // DateStyle, TimeZone, standard_conforming_strings), `BackendKeyData` ('K'),
-  // and `ReadyForQuery` ('Z', 'I').
-  [[nodiscard]] static Status SendStartupOk(int fd, uint32_t backend_pid);
+  // and `ReadyForQuery` ('Z', 'I'). Uses `secret_key` when non-zero, falling
+  // back to `backend_pid ^ 0x524f434bU` for legacy callers omitting it.
+  [[nodiscard]] static Status SendStartupOk(int fd, uint32_t backend_pid,
+                                            uint32_t secret_key = 0);
 
   // Reads and decodes the next post-startup frontend frame into its typed
   // `FrontendMessage` variant alternative. Clean EOF at a message boundary
@@ -180,9 +196,13 @@ class PgWire {
   // Emits `EmptyQueryResponse` ('I', length 4) when SQL parses to 0 statements.
   [[nodiscard]] static Status SendEmptyQueryResponse(int fd);
 
-  // Emits `ErrorResponse` ('E') carrying severity ('S'/'V'), 5-char PG
-  // SQLSTATE ('C'), and human-readable message ('M').
+  // Emits `ErrorResponse` ('E') carrying severity ('S'/'V' = `"ERROR"`),
+  // 5-char PG SQLSTATE ('C'), and human-readable message ('M').
   [[nodiscard]] static Status SendErrorResponse(int fd, const Status& err);
+
+  // Emits `ErrorResponse` ('E') with severity `'S'`/`'V'` set to `"FATAL"`
+  // prior to closing the connection (must NOT be followed by `ReadyForQuery`).
+  [[nodiscard]] static Status SendFatalErrorResponse(int fd, const Status& err);
 
   // Emits `ReadyForQuery` ('Z', length 5, txn_status) e.g. 'I' / 'T' / 'E'.
   [[nodiscard]] static Status SendReadyForQuery(int fd, char txn_status = 'I');

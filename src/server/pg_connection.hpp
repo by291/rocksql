@@ -33,13 +33,15 @@ class Session;
 
 class PgConnection {
  public:
-  // Runs the full PostgreSQL v3 startup handshake and message loop on `stream`
-  // until `'X'` (Terminate), clean EOF, I/O error, or `stop_requested` becomes
-  // true. Offloads blocking `Session` operations onto `worker_pool`.
+  // Runs the full PostgreSQL v3 startup handshake (or silent `CancelRequest`
+  // dispatch) and message loop on `stream` until `'X'` (Terminate), clean EOF,
+  // I/O error, idle-in-transaction timeout (`25P03`), administrator termination
+  // (`57P01`), or `stop_requested` becomes true. Offloads blocking `Session`
+  // operations onto `worker_pool`.
   static asio::awaitable<void> Serve(
       std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
-      std::string peer_addr, Database* db, asio::thread_pool& worker_pool,
-      const std::atomic<bool>& stop_requested);
+      uint32_t secret_key, std::string peer_addr, Database* db,
+      asio::thread_pool& worker_pool, const std::atomic<bool>& stop_requested);
 
  private:
   PgConnection(std::shared_ptr<wire_async::AsyncStream> stream,
@@ -50,6 +52,13 @@ class PgConnection {
   // Emits one `ErrorResponse` ('E') and enters Extended Query skip-until-Sync
   // mode; returns false iff writing to the client socket fails.
   [[nodiscard]] asio::awaitable<bool> EmitExtendedError(const Status& err);
+
+  // Checks after a `worker_pool_` operation whether `25P03` (idle-in-txn
+  // timeout) or `57P01` / `activity_->IsTerminated()` (administrator terminate)
+  // occurred. If so, aborts any open transaction, sends a single `FATAL`
+  // `ErrorResponse` ('E') with NO `ReadyForQuery`, sets `disconnect_reason_`,
+  // and returns `true` so the caller terminates the connection loop.
+  [[nodiscard]] asio::awaitable<bool> TerminateIfFatal(const Status& st);
 
   // Returns false iff the connection loop should terminate (EOF, `'X'`, or
   // fatal socket write error).
