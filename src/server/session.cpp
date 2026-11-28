@@ -82,6 +82,8 @@ std::string_view IsolationLevelName(IsolationLevel iso) noexcept {
       return "repeatable_read";
     case IsolationLevel::READ_COMMITTED:
       return "read_committed";
+    case IsolationLevel::SERIALIZABLE:
+      return "serializable";
   }
   return "unknown";
 }
@@ -102,6 +104,8 @@ std::string_view PgIsolationDisplay(IsolationLevel iso) noexcept {
       return "repeatable read";
     case IsolationLevel::READ_COMMITTED:
       return "read committed";
+    case IsolationLevel::SERIALIZABLE:
+      return "serializable";
   }
   return "repeatable read";
 }

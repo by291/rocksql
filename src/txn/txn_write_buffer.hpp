@@ -42,9 +42,14 @@ namespace rocksql {
 //     held for the lifetime of the transaction.
 //   - READ_COMMITTED: Statement-level snapshots; `read_ts_` may be refreshed
 //     at statement boundaries via `TxnManager::BeginStatement()`.
+//   - SERIALIZABLE: Serializable Snapshot Isolation (SSI); pins `read_ts_`
+//     at Begin() and tracks byte-range SIRead predicate locks and
+//     rw-antidependencies via `SsiManager` to prevent all serialization
+//     anomalies (SQLSTATE 40001).
 enum class IsolationLevel {
   REPEATABLE_READ,
   READ_COMMITTED,
+  SERIALIZABLE,
 };
 
 // Supported SQL transaction access modes (SQL: READ WRITE / READ ONLY).
@@ -60,6 +65,7 @@ enum class AccessMode {
 struct TxnCharacteristics {
   IsolationLevel isolation_level = IsolationLevel::REPEATABLE_READ;
   AccessMode access_mode = AccessMode::READ_WRITE;
+  bool deferrable = false;
 
   bool operator==(const TxnCharacteristics&) const = default;
 };

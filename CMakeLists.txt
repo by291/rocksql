@@ -25,6 +25,7 @@ add_library(rocksql_core STATIC
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
   src/txn/lock_manager.cpp
+  src/txn/ssi_manager.cpp
   src/txn/txn_write_buffer.cpp
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
@@ -149,6 +150,7 @@ if(BUILD_TESTING)
     tests/unit/txn_write_buffer_test.cpp
     tests/unit/txn_m1_test.cpp
     tests/unit/lock_manager_test.cpp
+    tests/unit/ssi_manager_test.cpp
     tests/unit/mvcc_gc_test.cpp
     tests/unit/catalog_test.cpp
     tests/unit/catalog_index_test.cpp
