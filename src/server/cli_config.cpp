@@ -93,14 +93,14 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   app.add_option("--statement-timeout-ms", cfg.statement_timeout_ms,
                  "Default per-statement timeout in ms (0 disables)")
       ->envname("ROCKSQL_STATEMENT_TIMEOUT_MS")
-      ->check(CLI::Range(0ULL, kMaxPgTimeoutMs))
+      ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
       ->capture_default_str();
 
   app.add_option("--idle-in-transaction-timeout-ms",
                  cfg.idle_in_transaction_timeout_ms,
                  "Default idle-in-transaction timeout in ms (0 disables)")
       ->envname("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS")
-      ->check(CLI::Range(0ULL, kMaxPgTimeoutMs))
+      ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
       ->capture_default_str();
 
   try {

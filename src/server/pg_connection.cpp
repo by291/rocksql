@@ -196,7 +196,12 @@ asio::awaitable<void> PgConnection::Serve(
     // immediately without waiting for the next client packet.
     if (conn.session_->activity()) {
       conn.session_->activity()->SetTerminateCallback([exec, wake_timer]() {
-        asio::post(exec, [wake_timer]() { wake_timer->cancel(); });
+        asio::post(exec, [wake_timer]() noexcept {
+          try {
+            wake_timer->cancel();
+          } catch (...) {
+          }
+        });
       });
     }
 
