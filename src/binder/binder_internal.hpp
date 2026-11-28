@@ -1,0 +1,318 @@
+#pragma once
+
+// =============================================================================
+// binder/binder_internal.hpp — Private Binder Types & Cross-Module Helpers
+// =============================================================================
+//
+// Declares internal state structures and cross-translation-unit entry points
+// shared strictly among the binder implementation files in `src/binder/`:
+//   - `binder.cpp`         (DDL/DML/utility statements, `BindContext` scope,
+//                           `Binder::Bind` / `Binder::BindWithParams`)
+//   - `bind_expr.cpp`      (Scalar expressions, column refs, casts, `CASE`,
+//                           `COALESCE`, subqueries, and coercion helpers)
+//   - `bind_functions.cpp` (Declarative SQL/aggregate/`pg_catalog` function
+//                           binding registry and individual function handlers)
+//   - `bind_select.cpp`    (CTEs, `FROM`/`JOIN`, `UNION`, `VALUES`, `SELECT`
+//                           projection/`*` expansion, grouping, and `ORDER BY`)
+//
+// Visibility Invariant:
+//   This header MUST NEVER be included by `src/binder/binder.hpp` or any file
+//   outside `src/binder/`. External consumers depend solely on `binder/binder.hpp`.
+// =============================================================================
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "binder/binder.hpp"
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
+#include "catalog/catalog.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "parser/ast.hpp"
+
+namespace rocksql::binder_detail {
+
+// -----------------------------------------------------------------------------
+// Positional Parameter Binding State ($1..$n)
+// -----------------------------------------------------------------------------
+
+// Tracks positional query parameter ($1..$n) types across binding passes.
+//   - `param_types[i]` stores the current type for parameter `$(i + 1)` (with
+//     `SQL_NULL` denoting an unspecified hint or unresolved slot).
+//   - `hinted[i]` is true when the caller provided a concrete type hint so
+//     contextual inference never silently overrides caller-specified types.
+//   - `needs_rebind` becomes true whenever an unhinted parameter transitions
+//     from `SQL_NULL` to a concrete type or widens along `CommonSuperType`,
+//     triggering another binding pass so every occurrence of `$k` and its
+//     enclosing operators/casts are built with the converged final type.
+struct ParamBindState {
+  std::vector<LogicalType> param_types;
+  std::vector<bool> hinted;
+  std::vector<bool> referenced;
+  uint32_t max_referenced_idx = 0;
+  bool needs_rebind = false;
+
+  Status EnsureSlot(uint32_t param_idx) {
+    if (param_idx == 0) {
+      return Status::Error(SqlState::SYNTAX_ERROR, "there is no parameter $0");
+    }
+    if (param_idx > max_referenced_idx) {
+      max_referenced_idx = param_idx;
+    }
+    if (param_idx > param_types.size()) {
+      param_types.resize(param_idx, LogicalType{TypeId::SQL_NULL});
+      hinted.resize(param_idx, false);
+      referenced.resize(param_idx, false);
+    }
+    referenced[param_idx - 1] = true;
+    return Status::Ok();
+  }
+
+  LogicalType CurrentType(uint32_t param_idx) const noexcept {
+    if (param_idx == 0 || param_idx > param_types.size()) {
+      return LogicalType{TypeId::SQL_NULL};
+    }
+    return param_types[param_idx - 1];
+  }
+
+  void InferOrWiden(uint32_t param_idx, LogicalType target,
+                    bool allow_widen = true) {
+    if (param_idx == 0 || target.id == TypeId::SQL_NULL ||
+        target.id == TypeId::INVALID) {
+      return;
+    }
+    if (!EnsureSlot(param_idx).ok()) {
+      return;
+    }
+
+    const size_t slot = param_idx - 1;
+    if (hinted[slot]) {
+      return;
+    }
+
+    const LogicalType cur = param_types[slot];
+    if (cur.id == TypeId::SQL_NULL) {
+      param_types[slot] = target;
+      needs_rebind = true;
+      return;
+    }
+
+    if (!allow_widen || cur == target) {
+      return;
+    }
+
+    const LogicalType merged = CommonSuperType(cur, target);
+    if (merged.id != TypeId::INVALID && merged != cur) {
+      param_types[slot] = merged;
+      needs_rebind = true;
+    }
+  }
+};
+
+// -----------------------------------------------------------------------------
+// Relation Scope, CTE Lexical Scope & Clause Context
+// -----------------------------------------------------------------------------
+
+struct BoundRelationColumn {
+  std::string name;
+  LogicalType type;
+};
+
+// Single relation entry within a `FROM` / `UPDATE` / `DELETE` binding scope
+// (either a catalog base table or a bound derived table / CTE).
+// Its user-visible columns occupy flat indices `[col_offset, col_offset +
+// columns.size() - 1]` in the combined `FROM` row schema.
+struct TableBinding {
+  std::string schema_name;
+  std::string table_name;
+  std::string alias;
+  uint32_t col_offset = 0;
+  std::vector<BoundRelationColumn> columns;
+};
+
+// Single unqualified-visible output column in a `FROM` scope.
+// Base tables, subqueries, and `ON`/`CROSS` joins expose each underlying
+// column directly, whereas `JOIN ... USING (c1, ...)` coalesces matched common
+// columns once in PostgreSQL `USING` order while keeping all raw `TableBinding`s
+// in `BindContext::tables` so qualified `t.col` and `t.*` still see each side.
+struct OutputColumnBinding {
+  std::string name;
+  std::shared_ptr<const BoundExpr> expr;
+};
+
+struct CteScope;
+
+// Lexical CTE binding capturing the defining AST node alongside the snapshot
+// of `CteScope` visible at definition time (supporting chained CTEs and inner
+// `WITH` shadowing without leaking forward references).
+struct CteBindingEntry {
+  const ast::CteDef* def = nullptr;
+  std::shared_ptr<const CteScope> visible_scope;
+};
+
+struct CteScope {
+  std::unordered_map<std::string, CteBindingEntry> entries;
+};
+
+// Active binding scope holding 0, 1, or N joined relation bindings plus
+// aggregation rules for the current SQL clause:
+//   - `allow_aggregates`: true only in `SELECT` target list, `HAVING`, and
+//     `ORDER BY`; false in `JOIN ON`, `WHERE`, `GROUP BY`, `LIMIT`, `OFFSET`,
+//     and DML clauses (`42803` on violation).
+//   - `inside_aggregate`: prevents nested aggregates like `SUM(COUNT(*))`
+//     (`42803`).
+//   - `collected_aggs`: optional sink deduplicating every `BoundAggExpr` seen
+//     across `SELECT`, `HAVING`, and `ORDER BY` into `BoundSelect::aggregates`.
+//   - `parent`: optional enclosing `BindContext` for correlated subqueries.
+//   - `cte_scope` / `catalog`: lexical CTE and catalog context inherited by
+//     expression subqueries (`EXISTS`, `IN`, scalar).
+struct BindContext {
+  std::vector<TableBinding> tables;
+  std::vector<OutputColumnBinding> columns;
+  uint32_t total_user_cols = 0;
+  bool allow_aggregates = false;
+  bool inside_aggregate = false;
+  std::vector<std::unique_ptr<BoundAggExpr>>* collected_aggs = nullptr;
+  ParamBindState* params = nullptr;
+  const BindContext* parent = nullptr;
+  const CteScope* cte_scope = nullptr;
+  const Catalog* catalog = nullptr;
+};
+
+// -----------------------------------------------------------------------------
+// Relation Scope & Catalog Helpers (`src/binder/binder.cpp`)
+// -----------------------------------------------------------------------------
+
+// Returns the count of user-visible columns in `table` (excluding hidden
+// `_rowid` when `table.has_hidden_rowid` is true).
+[[nodiscard]] uint32_t UserColumnCount(const TableCatalogEntry& table) noexcept;
+
+// Normalizes an empty AST schema qualifier to `Catalog::kDefaultSchema`.
+[[nodiscard]] std::string NormalizeSchemaName(std::string_view schema);
+
+// Returns the effective unqualified name of `binding` (`alias` if non-empty,
+// otherwise `table_name`).
+[[nodiscard]] std::string_view EffectiveBindingName(
+    const TableBinding& binding) noexcept;
+
+// Builds the user-visible `BoundRelationColumn` vector for a persistent table.
+[[nodiscard]] std::vector<BoundRelationColumn> MakeBaseTableColumns(
+    const TableCatalogEntry& table);
+
+// Rejects DML and DDL mutations targeting `pg_catalog.*` (or unqualified
+// virtual system tables not shadowed by a user table in `public`).
+[[nodiscard]] Status RejectVirtualCatalogWrite(const Catalog& catalog,
+                                               std::string_view schema,
+                                               std::string_view table_name,
+                                               std::string_view action);
+
+// Registers a `TableBinding` into `ctx->tables`, rejecting duplicate effective
+// table names/aliases with SQLSTATE `42712`.
+[[nodiscard]] Status AddTableBinding(BindContext* ctx, TableBinding binding);
+
+// Registers a relation binding into `ctx->tables` and appends its columns to
+// `ctx->columns` for unqualified lookup and `SELECT *` expansion.
+[[nodiscard]] Status AddRelationBinding(BindContext* ctx, TableBinding binding);
+
+// Resolves a `[schema_qual.]table_qual` qualifier against `ctx.tables`
+// following PostgreSQL alias shadowing rules (`42P01` if missing, `42712` if
+// ambiguous).
+[[nodiscard]] Result<const TableBinding*> ResolveTableBinding(
+    std::string_view schema_qual, std::string_view table_qual,
+    const BindContext& ctx);
+
+// -----------------------------------------------------------------------------
+// Expression Binding & Type Coercion Entry Points (`src/binder/bind_expr.cpp`)
+// -----------------------------------------------------------------------------
+
+// True when `ast_expr` is a non-null SQL text literal (`'...'`), which acts
+// like PostgreSQL `unknown` in implicit comparison and assignment coercion.
+[[nodiscard]] bool IsStringLiteral(const ast::Expr& ast_expr) noexcept;
+
+// Wraps `expr` in a `BoundCastExpr` if its `return_type` differs from
+// `target_type` (and `target_type` is not `SQL_NULL`).
+[[nodiscard]] std::unique_ptr<BoundExpr> EnsureCast(
+    std::unique_ptr<BoundExpr> expr, LogicalType target_type);
+
+// Propagates a contextual or peer `target` type down into an unresolved
+// (`SQL_NULL`) or unhinted `BoundParamExpr` (or numeric unary wrapping one).
+void PropagateParamType(BoundExpr* expr, LogicalType target,
+                        ParamBindState* params, bool allow_widen);
+
+// Resolves a qualified (`t.col` / `s.t.col`) or unqualified (`col`) column
+// reference across `ctx` and enclosing `ctx.parent` scopes.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
+    const ast::ColumnRefExpr& col_ref, const BindContext& ctx);
+
+// Binds a comparison pair (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT
+// FROM`, simple `CASE x WHEN v`, `JOIN ... USING`, or `NULLIF(a, b)`).
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
+    BinaryOp bound_op, std::string_view op_symbol,
+    std::unique_ptr<BoundExpr> lhs, std::unique_ptr<BoundExpr> rhs,
+    const ast::Expr* ast_lhs, const ast::Expr* ast_rhs,
+    ParamBindState* params);
+
+// Resolves the unified result `LogicalType` across sibling branches (`CASE`
+// arms, `COALESCE` args, or `VALUES` column cells) and inserts casts.
+[[nodiscard]] Result<LogicalType> ResolveCommonBranchType(
+    std::vector<std::unique_ptr<BoundExpr>>* bound_exprs,
+    const std::vector<const ast::Expr*>& ast_exprs,
+    std::string_view construct_name, ParamBindState* params,
+    LogicalType fallback_expected);
+
+// Applies PostgreSQL assignment coercion when storing `expr` into `target_type`.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> CoerceForAssignment(
+    std::unique_ptr<BoundExpr> expr, const ast::Expr& ast_expr,
+    LogicalType target_type);
+
+// Binds an optional boolean predicate (`WHERE`, `JOIN ON`, or `HAVING`) in
+// `ctx`, enforcing `BOOLEAN` or untyped `SQL_NULL` (cast to `BOOLEAN`).
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindBooleanPredicate(
+    const ast::Expr* pred_ast, const BindContext& ctx,
+    std::string_view clause_name);
+
+// Recursively binds an unbound AST expression in `ctx` using optional
+// `expected_type` for immediate contextual `$n` parameter type inference.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindExpr(
+    const ast::Expr& expr, const BindContext& ctx,
+    LogicalType expected_type = LogicalType{TypeId::SQL_NULL});
+
+// -----------------------------------------------------------------------------
+// Function & Aggregate Binding Entry Point (`src/binder/bind_functions.cpp`)
+// -----------------------------------------------------------------------------
+
+// Binds a scalar built-in, aggregate, internal array operator, or `pg_catalog`
+// metadata function call via the declarative function-binding registry.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindFuncCall(
+    const ast::FuncCallExpr& fc, const BindContext& ctx,
+    LogicalType expected_type);
+
+// -----------------------------------------------------------------------------
+// Relational SELECT & Table-Expr Entry Points (`src/binder/bind_select.cpp`)
+// -----------------------------------------------------------------------------
+
+// Recursively binds a `FROM`-clause `ast::TableExpr` tree into `BoundTableRef`
+// and populates `out_ctx` with contiguous column offsets.
+[[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
+    const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
+    const CteScope* cte_scope, const BindContext* parent_ctx,
+    BindContext* out_ctx);
+
+// Binds a `SelectStmt` (CTE, `UNION`, `VALUES`, derived subquery, expression
+// subquery, or top-level query) against `catalog` and optional lexical parent.
+[[nodiscard]] Result<std::unique_ptr<BoundSelect>> BindSelectNode(
+    const ast::SelectStmt& stmt, const Catalog& catalog,
+    ParamBindState* params, const CteScope* outer_cte_scope,
+    const BindContext* parent_ctx);
+
+// Top-level entry point for binding a standalone `ast::SelectStmt`.
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindSelect(
+    const ast::SelectStmt& stmt, const Catalog& catalog,
+    ParamBindState* params);
+
+}  // namespace rocksql::binder_detail

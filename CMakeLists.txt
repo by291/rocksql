@@ -24,6 +24,9 @@ add_library(rocksql_core STATIC
   src/catalog/catalog.cpp
   src/parser/parser.cpp
   src/binder/binder.cpp
+  src/binder/bind_expr.cpp
+  src/binder/bind_functions.cpp
+  src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
   src/planner/planner.cpp
   src/planner/explain.cpp

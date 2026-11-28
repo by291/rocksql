@@ -1,0 +1,1556 @@
+// =============================================================================
+// binder/bind_select.cpp — Relational SELECT, FROM/JOIN, CTE & Grouping Binder
+// =============================================================================
+//
+// Implements relational binding for `SelectStmt` and `TableExpr`:
+//   - Lexical `WITH` CTE scope construction (chained & shadowed CTEs)
+//   - `FROM` relations: persistent `Catalog` tables, virtual `pg_catalog`
+//     metadata tables, derived subqueries, `generate_series`, and `JOIN` trees
+//     with `ON` scoping and `USING` column coalescing
+//   - `UNION` / `UNION ALL` set operations and standalone `VALUES` queries
+//   - PostgreSQL clause pipeline: `WHERE` -> `SELECT` (`*`/`t.*` expansion) ->
+//     `GROUP BY` (ordinals/aliases) -> `HAVING` -> `ORDER BY` (ordinals/aliases)
+//     -> grouped-query completeness validation -> constant `LIMIT` / `OFFSET`
+// =============================================================================
+
+#include "binder/binder_internal.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "binder/bound_expr_visitor.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
+
+namespace rocksql::binder_detail {
+namespace {
+
+// -----------------------------------------------------------------------------
+// Expression Inspection & Output Naming Helpers
+// -----------------------------------------------------------------------------
+
+std::vector<BoundRelationColumn> MakeVirtualTableColumns(
+    VirtualTableKind kind) {
+  const VirtualTableInfo& info = GetVirtualTableInfo(kind);
+  std::vector<BoundRelationColumn> cols;
+  cols.reserve(info.columns.size());
+  for (const VirtualColumnDef& col : info.columns) {
+    cols.push_back(BoundRelationColumn{std::string(col.name), col.type});
+  }
+  return cols;
+}
+
+// Infers PostgreSQL's default output column name when no explicit `AS alias`
+// was provided on a `SELECT` target expression.
+std::string InferOutputColumnName(const ast::TargetEntry& target) {
+  if (!target.alias.empty()) {
+    return target.alias;
+  }
+
+  const ast::Expr* cur = target.expr.get();
+  while (cur != nullptr && cur->kind == ast::ExprKind::TYPE_CAST) {
+    cur = static_cast<const ast::TypeCastExpr*>(cur)->arg.get();
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::COLUMN_REF) {
+    return static_cast<const ast::ColumnRefExpr*>(cur)->column_name;
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::CASE) {
+    return "case";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::COALESCE) {
+    return "coalesce";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::FUNC_CALL) {
+    return static_cast<const ast::FuncCallExpr*>(cur)->func_name;
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
+    return (static_cast<const ast::SubqueryExpr*>(cur)->sub_kind ==
+            ast::SubqueryKind::EXISTS)
+               ? "exists"
+               : "?column?";
+  }
+  return "?column?";
+}
+
+bool ContainsAggregate(const BoundExpr* expr) noexcept {
+  return expr != nullptr &&
+         AnyBoundExpr(*expr, [](const BoundExpr& node) {
+           return node.kind == BoundExprKind::AGGREGATE;
+         });
+}
+
+bool ContainsColumnRef(const BoundExpr* expr) noexcept {
+  return expr != nullptr &&
+         AnyBoundExpr(*expr, [](const BoundExpr& node) {
+           return node.kind == BoundExprKind::COLUMN_REF ||
+                  node.kind == BoundExprKind::OUTER_COLUMN_REF ||
+                  node.kind == BoundExprKind::SUBQUERY;
+         });
+}
+
+bool ContainsParam(const BoundExpr* expr) noexcept {
+  return expr != nullptr &&
+         AnyBoundExpr(*expr, [](const BoundExpr& node) {
+           return node.kind == BoundExprKind::PARAM;
+         });
+}
+
+// -----------------------------------------------------------------------------
+// FROM Relation, Table Function & Join Binders
+// -----------------------------------------------------------------------------
+
+// Resolves effective `(name, type)` output columns for a bound derived table or
+// CTE, applying optional `col_aliases` overrides and rejecting excess aliases
+// with SQLSTATE `42601`.
+Result<std::pair<std::vector<BoundRelationColumn>, std::vector<std::string>>>
+BuildSubqueryOutputColumns(const BoundSelect& sub,
+                           const std::vector<std::string>& col_aliases,
+                           std::string_view rel_label, bool is_cte) {
+  if (col_aliases.size() > sub.select_list.size()) {
+    const std::string kind = is_cte ? "WITH query" : "table";
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        kind + " \"" + std::string(rel_label) + "\" has " +
+            std::to_string(sub.select_list.size()) +
+            " columns available but " + std::to_string(col_aliases.size()) +
+            " columns specified");
+  }
+
+  std::vector<BoundRelationColumn> rel_cols;
+  std::vector<std::string> col_names;
+  rel_cols.reserve(sub.select_list.size());
+  col_names.reserve(sub.select_list.size());
+
+  for (size_t i = 0; i < sub.select_list.size(); ++i) {
+    std::string name =
+        (i < col_aliases.size()) ? col_aliases[i] : sub.select_list[i].name;
+    rel_cols.push_back(
+        BoundRelationColumn{name, sub.select_list[i].expr->return_type});
+    col_names.push_back(std::move(name));
+  }
+
+  return std::pair{std::move(rel_cols), std::move(col_names)};
+}
+
+// Binds an unqualified CTE reference or derived table into a fresh
+// `BoundSubqueryTableRef` at `out_ctx->total_user_cols` and registers its
+// columns into `out_ctx`.
+Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
+    const ast::SelectStmt& query, const std::vector<std::string>& col_aliases,
+    std::string alias, std::string_view err_label, bool is_cte,
+    const Catalog& catalog, ParamBindState* params, const CteScope* scope,
+    const BindContext* parent_ctx, BindContext* out_ctx) {
+  auto sub_res = BindSelectNode(query, catalog, params, scope, parent_ctx);
+  if (!sub_res.ok()) {
+    return sub_res.status();
+  }
+  std::unique_ptr<BoundSelect> sub = std::move(sub_res.value());
+
+  auto cols_res =
+      BuildSubqueryOutputColumns(*sub, col_aliases, err_label, is_cte);
+  if (!cols_res.ok()) {
+    return cols_res.status();
+  }
+  auto [rel_cols, col_names] = std::move(cols_res.value());
+
+  const uint32_t offset = out_ctx->total_user_cols;
+  Status st = AddRelationBinding(
+      out_ctx, TableBinding{"", "", alias, offset, std::move(rel_cols)});
+  if (!st.ok()) {
+    return st;
+  }
+
+  return std::make_unique<BoundSubqueryTableRef>(
+      std::move(sub), std::move(alias), std::move(col_names), offset);
+}
+
+// Resolves a FROM relation reference to either a persistent `Catalog` user table
+// or a virtual `pg_catalog` metadata relation (with `public` tables shadowing
+// unqualified virtual names).
+Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
+    const ast::TableRef& tr, const Catalog& catalog, BindContext* out_ctx,
+    std::shared_ptr<const TableCatalogEntry>* out_base_tbl) {
+  const uint32_t offset = out_ctx->total_user_cols;
+
+  auto bind_virtual =
+      [&](VirtualTableKind vkind) -> Result<std::unique_ptr<BoundTableRef>> {
+    const VirtualTableInfo& info = GetVirtualTableInfo(vkind);
+    Status st = AddRelationBinding(
+        out_ctx,
+        TableBinding{"pg_catalog", std::string(info.name), tr.alias, offset,
+                     MakeVirtualTableColumns(vkind)});
+    if (!st.ok()) {
+      return st;
+    }
+    if (out_base_tbl != nullptr) {
+      *out_base_tbl = nullptr;
+    }
+    return std::make_unique<BoundVirtualTableRef>(
+        vkind, std::string(info.name), tr.alias, offset);
+  };
+
+  if (tr.schema_name == "pg_catalog") {
+    const auto vkind = LookupVirtualCatalogTable(tr.table_name);
+    if (!vkind.has_value()) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "relation \"pg_catalog." + tr.table_name + "\" does not exist");
+    }
+    return bind_virtual(*vkind);
+  }
+
+  auto table_res = catalog.GetTable(tr.schema_name, tr.table_name);
+  if (table_res.ok()) {
+    std::shared_ptr<const TableCatalogEntry> table =
+        std::move(table_res.value());
+    Status st = AddRelationBinding(
+        out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
+                              offset, MakeBaseTableColumns(*table)});
+    if (!st.ok()) {
+      return st;
+    }
+    if (out_base_tbl != nullptr) {
+      *out_base_tbl = table;
+    }
+    return std::make_unique<BoundBaseTableRef>(std::move(table), tr.alias,
+                                               offset);
+  }
+
+  if (tr.schema_name.empty()) {
+    const auto vkind = LookupVirtualCatalogTable(tr.table_name);
+    if (vkind.has_value()) {
+      return bind_virtual(*vkind);
+    }
+  }
+
+  return table_res.status();
+}
+
+Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
+    const ast::TableFuncExpr& tf, const Catalog& catalog, ParamBindState* params,
+    const CteScope* cte_scope, const BindContext* parent_ctx,
+    BindContext* out_ctx) {
+  if (tf.func_name != "generate_series") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: table function '" + tf.func_name + "'");
+  }
+  if (tf.args.size() < 2 || tf.args.size() > 3) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function generate_series expects 2 or 3 arguments, got " +
+            std::to_string(tf.args.size()));
+  }
+
+  BindContext arg_ctx;
+  arg_ctx.params = params;
+  arg_ctx.parent = parent_ctx;
+  arg_ctx.cte_scope = cte_scope;
+  arg_ctx.catalog = &catalog;
+
+  std::vector<std::unique_ptr<BoundExpr>> bound_args;
+  bound_args.reserve(tf.args.size());
+  bool any_int8 = false;
+  for (const auto& a : tf.args) {
+    auto arg_res = BindExpr(*a, arg_ctx, LogicalType{TypeId::INT4});
+    if (!arg_res.ok()) {
+      return arg_res.status();
+    }
+    const LogicalType t = arg_res.value()->return_type;
+    if (t.id == TypeId::INT8) {
+      any_int8 = true;
+    } else if (t.id != TypeId::INT4 && t.id != TypeId::SQL_NULL) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "function generate_series expects integer arguments, got " +
+              t.Name());
+    }
+    bound_args.push_back(std::move(arg_res.value()));
+  }
+
+  const LogicalType col_type =
+      any_int8 ? LogicalType{TypeId::INT8} : LogicalType{TypeId::INT4};
+  for (auto& ba : bound_args) {
+    ba = EnsureCast(std::move(ba), col_type);
+  }
+
+  const std::string eff_alias = !tf.alias.empty() ? tf.alias : tf.func_name;
+  const std::string col_name =
+      !tf.col_alias.empty() ? tf.col_alias : eff_alias;
+  const uint32_t offset = out_ctx->total_user_cols;
+  TableBinding binding{
+      "pg_catalog",
+      tf.func_name,
+      eff_alias,
+      offset,
+      {BoundRelationColumn{col_name, col_type}},
+  };
+  Status st = AddRelationBinding(out_ctx, std::move(binding));
+  if (!st.ok()) {
+    return st;
+  }
+
+  return std::make_unique<BoundTableFuncRef>(
+      tf.func_name, std::move(bound_args), eff_alias, col_name, col_type,
+      offset);
+}
+
+// Desugars `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`
+// and coalesces common columns in `join_ctx->columns` per PostgreSQL rules:
+//   1. `c1, c2, ...` in listed `USING` order (`left` for INNER/LEFT,
+//      `right` for RIGHT, `COALESCE(left, right)` for FULL, cast to the
+//      common supertype when operand types differ)
+//   2. Remaining non-USING columns from `left_ctx.columns`
+//   3. Remaining non-USING columns from `right_ctx.columns`
+Result<std::unique_ptr<BoundExpr>> BindJoinUsingClause(
+    JoinType join_type, const std::vector<std::string>& using_cols,
+    const BindContext& left_ctx, const BindContext& right_ctx,
+    BindContext* join_ctx) {
+  std::vector<std::unique_ptr<BoundExpr>> eqs;
+  eqs.reserve(using_cols.size());
+  std::vector<OutputColumnBinding> coalesced_cols;
+  coalesced_cols.reserve(using_cols.size());
+  std::unordered_set<std::string_view> using_set;
+  using_set.reserve(using_cols.size());
+
+  for (const std::string& col_name : using_cols) {
+    if (!using_set.insert(col_name).second) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "column name \"" + col_name +
+              "\" appears more than once in USING clause");
+    }
+
+    const ast::ColumnRefExpr ref(col_name);
+    auto l_col = ResolveColumnRef(ref, left_ctx);
+    if (!l_col.ok()) {
+      return l_col.status();
+    }
+    auto r_col = ResolveColumnRef(ref, right_ctx);
+    if (!r_col.ok()) {
+      return r_col.status();
+    }
+
+    std::unique_ptr<BoundExpr> l_expr = std::move(l_col.value());
+    std::unique_ptr<BoundExpr> r_expr = std::move(r_col.value());
+
+    const LogicalType common_type =
+        CommonSuperType(l_expr->return_type, r_expr->return_type);
+    std::unique_ptr<BoundExpr> merged_expr;
+    if (common_type.id != TypeId::INVALID) {
+      if (join_type == JoinType::FULL) {
+        std::vector<std::unique_ptr<BoundExpr>> coalesce_args;
+        coalesce_args.reserve(2);
+        coalesce_args.push_back(EnsureCast(l_expr->Clone(), common_type));
+        coalesce_args.push_back(EnsureCast(r_expr->Clone(), common_type));
+        merged_expr = std::make_unique<BoundCoalesceExpr>(
+            common_type, std::move(coalesce_args));
+      } else if (join_type == JoinType::RIGHT) {
+        merged_expr = EnsureCast(r_expr->Clone(), common_type);
+      } else {
+        merged_expr = EnsureCast(l_expr->Clone(), common_type);
+      }
+    }
+
+    auto eq_res = BindComparisonPair(BinaryOp::EQ, "=", std::move(l_expr),
+                                     std::move(r_expr), nullptr, nullptr,
+                                     nullptr);
+    if (!eq_res.ok()) {
+      return eq_res.status();
+    }
+    eqs.push_back(std::move(eq_res.value()));
+    coalesced_cols.push_back(OutputColumnBinding{
+        col_name, std::shared_ptr<const BoundExpr>(std::move(merged_expr))});
+  }
+
+  join_ctx->columns.clear();
+  for (OutputColumnBinding& c : coalesced_cols) {
+    join_ctx->columns.push_back(std::move(c));
+  }
+  for (const OutputColumnBinding& c : left_ctx.columns) {
+    if (!using_set.contains(c.name)) {
+      join_ctx->columns.push_back(c);
+    }
+  }
+  for (const OutputColumnBinding& c : right_ctx.columns) {
+    if (!using_set.contains(c.name)) {
+      join_ctx->columns.push_back(c);
+    }
+  }
+
+  if (eqs.size() == 1) {
+    return std::move(eqs[0]);
+  }
+  return std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(eqs));
+}
+
+Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
+    const ast::JoinTableExpr& join, const Catalog& catalog,
+    ParamBindState* params, const CteScope* cte_scope,
+    const BindContext* parent_ctx, BindContext* out_ctx) {
+  if (join.left == nullptr || join.right == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Binder: JoinTableExpr missing left or right child");
+  }
+
+  // Bind left and right subtrees with contiguous offsets starting at
+  // `out_ctx->total_user_cols`.
+  BindContext left_ctx;
+  left_ctx.total_user_cols = out_ctx->total_user_cols;
+  left_ctx.params = params;
+  left_ctx.parent = parent_ctx;
+  left_ctx.cte_scope = cte_scope;
+  left_ctx.catalog = &catalog;
+  auto left_res = BindTableExpr(*join.left, catalog, params, cte_scope,
+                                parent_ctx, &left_ctx);
+  if (!left_res.ok()) {
+    return left_res.status();
+  }
+
+  BindContext right_ctx;
+  right_ctx.total_user_cols = left_ctx.total_user_cols;
+  right_ctx.params = params;
+  right_ctx.parent = parent_ctx;
+  right_ctx.cte_scope = cte_scope;
+  right_ctx.catalog = &catalog;
+  auto right_res = BindTableExpr(*join.right, catalog, params, cte_scope,
+                                 parent_ctx, &right_ctx);
+  if (!right_res.ok()) {
+    return right_res.status();
+  }
+
+  // Build the local join scope containing only `left_ctx` + `right_ctx` so
+  // `ON` predicates cannot reference sibling tables outside this join subtree
+  // (matching PostgreSQL scoping) and duplicate table/alias names fail (42712).
+  BindContext join_ctx;
+  join_ctx.total_user_cols = out_ctx->total_user_cols;
+  join_ctx.allow_aggregates = false;
+  join_ctx.params = params;
+  join_ctx.parent = parent_ctx;
+  join_ctx.cte_scope = cte_scope;
+  join_ctx.catalog = &catalog;
+  for (const TableBinding& b : left_ctx.tables) {
+    Status st = AddTableBinding(&join_ctx, b);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  for (const TableBinding& b : right_ctx.tables) {
+    Status st = AddTableBinding(&join_ctx, b);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  // Default visible column list for `ON` / `CROSS` joins (and during `ON`
+  // predicate binding): left output columns followed by right output columns.
+  join_ctx.columns.reserve(left_ctx.columns.size() + right_ctx.columns.size());
+  for (const OutputColumnBinding& c : left_ctx.columns) {
+    join_ctx.columns.push_back(c);
+  }
+  for (const OutputColumnBinding& c : right_ctx.columns) {
+    join_ctx.columns.push_back(c);
+  }
+
+  std::unique_ptr<BoundExpr> bound_cond;
+  if (join.condition != nullptr) {
+    auto cond_res =
+        BindBooleanPredicate(join.condition.get(), join_ctx, "JOIN/ON");
+    if (!cond_res.ok()) {
+      return cond_res.status();
+    }
+    bound_cond = std::move(cond_res.value());
+  } else if (!join.using_cols.empty()) {
+    auto cond_res = BindJoinUsingClause(join.join_type, join.using_cols,
+                                        left_ctx, right_ctx, &join_ctx);
+    if (!cond_res.ok()) {
+      return cond_res.status();
+    }
+    bound_cond = std::move(cond_res.value());
+  }
+
+  // Merge all validated bindings and visible output columns into `out_ctx`.
+  for (const TableBinding& b : join_ctx.tables) {
+    Status st = AddTableBinding(out_ctx, b);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  for (OutputColumnBinding& c : join_ctx.columns) {
+    out_ctx->columns.push_back(std::move(c));
+  }
+
+  return std::make_unique<BoundJoinRef>(
+      join.join_type, std::move(left_res.value()), std::move(right_res.value()),
+      std::move(bound_cond));
+}
+
+// -----------------------------------------------------------------------------
+// Grouping Completeness, Constant LIMIT/OFFSET & Alias Lookup Helpers
+// -----------------------------------------------------------------------------
+
+Status ValidateGroupedExpr(
+    const BoundExpr* expr,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by);
+
+Status ValidateGroupedSubquerySelect(
+    const BoundSelect& sel, uint32_t target_depth,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
+  Status st = Status::Ok();
+  VisitBoundSelectExprs(sel, [&](const BoundExpr& expr) -> bool {
+    VisitBoundExpr(expr, [&](const BoundExpr& node) -> bool {
+      if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+        const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+        if (oref.outer_depth == target_depth) {
+          const BoundColumnRefExpr as_local(oref.outer_col_idx,
+                                            oref.return_type, oref.col_name);
+          st = ValidateGroupedExpr(&as_local, group_by);
+        }
+      } else if (node.kind == BoundExprKind::SUBQUERY) {
+        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+        if (sub.subquery != nullptr) {
+          st = ValidateGroupedSubquerySelect(*sub.subquery, target_depth + 1,
+                                             group_by);
+        }
+      }
+      return st.ok();
+    });
+    return st.ok();
+  });
+  return st;
+}
+
+// Validates that every non-aggregated sub-expression in `expr` appears
+// structurally in `group_by` (checked via `BoundExprEquals`) rather than
+// referencing an ungrouped `BoundColumnRefExpr`. For nested `BoundSubqueryExpr`,
+// validates `test_expr` normally and checks any `BoundOuterColRefExpr` whose
+// `outer_depth == target_depth` against `group_by`.
+Status ValidateGroupedExpr(
+    const BoundExpr* expr,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
+  if (expr == nullptr || expr->kind == BoundExprKind::AGGREGATE) {
+    return Status::Ok();
+  }
+
+  for (const auto& gb : group_by) {
+    if (gb != nullptr && BoundExprEquals(*expr, *gb)) {
+      return Status::Ok();
+    }
+  }
+
+  if (expr->kind == BoundExprKind::COLUMN_REF) {
+    const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+    return Status::Error(
+        SqlState::GROUPING_ERROR,
+        "column \"" + ref.col_name +
+            "\" must appear in the GROUP BY clause or be used in an "
+            "aggregate function");
+  }
+
+  Status st = Status::Ok();
+  ForEachChildExpr(*expr, [&](const BoundExpr& child) -> bool {
+    st = ValidateGroupedExpr(&child, group_by);
+    return st.ok();
+  });
+  if (!st.ok()) {
+    return st;
+  }
+
+  if (expr->kind == BoundExprKind::SUBQUERY) {
+    const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+    if (sub.subquery != nullptr) {
+      return ValidateGroupedSubquerySelect(*sub.subquery, /*target_depth=*/1,
+                                           group_by);
+    }
+  }
+
+  return Status::Ok();
+}
+
+// Evaluates a constant integer `BoundExpr` for `LIMIT` / `OFFSET`, returning
+// `std::nullopt` for SQL `NULL` (`LIMIT ALL` / `LIMIT NULL` / `OFFSET NULL`).
+Result<std::optional<Value>> EvalConstantLimitExpr(const BoundExpr& expr) {
+  switch (expr.kind) {
+    case BoundExprKind::CONSTANT:
+      return static_cast<const BoundConstantExpr&>(expr).value;
+
+    case BoundExprKind::UNARY: {
+      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
+      auto v_res = EvalConstantLimitExpr(*u.arg);
+      if (!v_res.ok()) {
+        return v_res.status();
+      }
+      if (!v_res.value().has_value()) {
+        return std::optional<Value>{std::nullopt};
+      }
+      const Value& v = *v_res.value();
+      if (v.IsNull()) {
+        return Value::Null(u.return_type);
+      }
+      if (u.op == UnaryOp::PLUS) {
+        return v;
+      }
+      if (v.Type().id == TypeId::INT4) {
+        const int32_t x = v.GetInt4();
+        if (x == std::numeric_limits<int32_t>::min()) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "integer out of range");
+        }
+        return Value::MakeInt4(-x);
+      }
+      if (v.Type().id == TypeId::INT8) {
+        const int64_t x = v.GetInt8();
+        if (x == std::numeric_limits<int64_t>::min()) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "bigint out of range");
+        }
+        return Value::MakeInt8(-x);
+      }
+      return std::optional<Value>{std::nullopt};
+    }
+
+    case BoundExprKind::BINARY: {
+      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
+      auto l_res = EvalConstantLimitExpr(*b.left);
+      if (!l_res.ok()) {
+        return l_res.status();
+      }
+      auto r_res = EvalConstantLimitExpr(*b.right);
+      if (!r_res.ok()) {
+        return r_res.status();
+      }
+      if (!l_res.value().has_value() || !r_res.value().has_value()) {
+        return std::optional<Value>{std::nullopt};
+      }
+      const Value& lv = *l_res.value();
+      const Value& rv = *r_res.value();
+      if (lv.IsNull() || rv.IsNull()) {
+        return Value::Null(b.return_type);
+      }
+      if (b.return_type.id != TypeId::INT4 &&
+          b.return_type.id != TypeId::INT8) {
+        return std::optional<Value>{std::nullopt};
+      }
+      const int64_t l =
+          (lv.Type().id == TypeId::INT4) ? lv.GetInt4() : lv.GetInt8();
+      const int64_t r =
+          (rv.Type().id == TypeId::INT4) ? rv.GetInt4() : rv.GetInt8();
+      int64_t res = 0;
+      switch (b.op) {
+        case BinaryOp::ADD:
+          if (__builtin_add_overflow(l, r, &res)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          break;
+        case BinaryOp::SUB:
+          if (__builtin_sub_overflow(l, r, &res)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          break;
+        case BinaryOp::MUL:
+          if (__builtin_mul_overflow(l, r, &res)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          break;
+        case BinaryOp::DIV:
+          if (r == 0) {
+            return Status::Error(SqlState::DIVISION_BY_ZERO,
+                                 "division by zero");
+          }
+          if (l == std::numeric_limits<int64_t>::min() && r == -1) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          res = l / r;
+          break;
+        case BinaryOp::MOD:
+          if (r == 0) {
+            return Status::Error(SqlState::DIVISION_BY_ZERO,
+                                 "division by zero");
+          }
+          res =
+              (l == std::numeric_limits<int64_t>::min() && r == -1) ? 0
+                                                                    : (l % r);
+          break;
+        default:
+          return std::optional<Value>{std::nullopt};
+      }
+      if (b.return_type.id == TypeId::INT4) {
+        if (res < std::numeric_limits<int32_t>::min() ||
+            res > std::numeric_limits<int32_t>::max()) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "integer out of range");
+        }
+        return Value::MakeInt4(static_cast<int32_t>(res));
+      }
+      return Value::MakeInt8(res);
+    }
+
+    case BoundExprKind::CAST: {
+      const auto& c = static_cast<const BoundCastExpr&>(expr);
+      auto v_res = EvalConstantLimitExpr(*c.arg);
+      if (!v_res.ok()) {
+        return v_res.status();
+      }
+      if (!v_res.value().has_value()) {
+        return std::optional<Value>{std::nullopt};
+      }
+      auto cast_res = v_res.value()->CastTo(c.return_type);
+      if (!cast_res.ok()) {
+        return cast_res.status();
+      }
+      return cast_res.value();
+    }
+
+    default:
+      return std::optional<Value>{std::nullopt};
+  }
+}
+
+Result<std::optional<int64_t>> BindLimitOrOffset(const ast::Expr* expr,
+                                                 const BindContext& base_ctx,
+                                                 std::string_view clause_name) {
+  if (expr == nullptr) {
+    return std::optional<int64_t>{std::nullopt};
+  }
+
+  BindContext lim_ctx = base_ctx;
+  lim_ctx.allow_aggregates = false;
+  lim_ctx.inside_aggregate = false;
+  lim_ctx.collected_aggs = nullptr;
+
+  auto bound_res = BindExpr(*expr, lim_ctx);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  const BoundExpr& b = *bound_res.value();
+
+  if (ContainsColumnRef(&b) || ContainsParam(&b)) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: non-constant " + std::string(clause_name));
+  }
+
+  const TypeId tid = b.return_type.id;
+  if (tid != TypeId::INT4 && tid != TypeId::INT8 && tid != TypeId::SQL_NULL) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "argument of " + std::string(clause_name) +
+            " must be type bigint, not type " + b.return_type.Name());
+  }
+
+  auto val_res = EvalConstantLimitExpr(b);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  if (!val_res.value().has_value()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "feature not supported: non-constant " + std::string(clause_name));
+  }
+
+  const Value& v = *val_res.value();
+  if (v.IsNull()) {
+    return std::optional<int64_t>{std::nullopt};
+  }
+
+  const int64_t n =
+      (v.Type().id == TypeId::INT4) ? static_cast<int64_t>(v.GetInt4())
+                                    : v.GetInt8();
+  if (n < 0) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         std::string(clause_name) + " must not be negative");
+  }
+  return std::optional<int64_t>{n};
+}
+
+// Looks up a unique `select_list` expression matching `alias_name` (excluding
+// synthetic `"?column?"` names). Returns `nullptr` if absent, or `42702`
+// (`AMBIGUOUS_COLUMN`) if multiple distinct expressions share the same name.
+Result<const BoundExpr*> FindUniqueSelectAliasExpr(
+    const std::vector<BoundSelectItem>& select_list,
+    std::string_view alias_name, std::string_view clause_name) {
+  std::optional<size_t> alias_match;
+  for (size_t i = 0; i < select_list.size(); ++i) {
+    if (select_list[i].name != "?column?" &&
+        select_list[i].name == alias_name) {
+      if (alias_match.has_value() &&
+          !BoundExprEquals(*select_list[*alias_match].expr,
+                           *select_list[i].expr)) {
+        return Status::Error(
+            SqlState::AMBIGUOUS_COLUMN,
+            std::string(clause_name) + " \"" + std::string(alias_name) +
+                "\" is ambiguous");
+      }
+      alias_match = i;
+    }
+  }
+  return alias_match.has_value() ? select_list[*alias_match].expr.get()
+                                 : nullptr;
+}
+
+// -----------------------------------------------------------------------------
+// SelectStmt Binding Phases
+// -----------------------------------------------------------------------------
+
+// Builds lexical CTE scope in definition order:
+//   - Duplicate CTE names in the same `WITH` fail with `42712`.
+//   - Each CTE body is validated immediately against `cte_visible_scope`
+//     (outer CTEs + strictly earlier CTEs in this `WITH`, never itself or
+//     later CTEs) so unreferenced invalid CTEs and forward refs fail cleanly.
+Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
+                          const Catalog& catalog, ParamBindState* params,
+                          const CteScope* outer_cte_scope,
+                          const BindContext* parent_ctx,
+                          CteScope* out_scope) {
+  if (outer_cte_scope != nullptr) {
+    *out_scope = *outer_cte_scope;
+  }
+  if (ctes.empty()) {
+    return Status::Ok();
+  }
+
+  std::unordered_set<std::string_view> seen_in_with;
+  seen_in_with.reserve(ctes.size());
+
+  for (const ast::CteDef& cte : ctes) {
+    if (!seen_in_with.insert(cte.name).second) {
+      return Status::Error(
+          SqlState::DUPLICATE_ALIAS,
+          "WITH query name \"" + cte.name + "\" specified more than once");
+    }
+    if (cte.query == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Binder: CteDef missing query");
+    }
+
+    auto cte_visible_scope = std::make_shared<CteScope>(*out_scope);
+    auto cte_bound_res = BindSelectNode(*cte.query, catalog, params,
+                                        cte_visible_scope.get(), parent_ctx);
+    if (!cte_bound_res.ok()) {
+      return cte_bound_res.status();
+    }
+
+    if (cte.col_aliases.size() > cte_bound_res.value()->select_list.size()) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "WITH query \"" + cte.name + "\" has " +
+              std::to_string(cte_bound_res.value()->select_list.size()) +
+              " columns available but " +
+              std::to_string(cte.col_aliases.size()) + " columns specified");
+    }
+
+    out_scope->entries[cte.name] =
+        CteBindingEntry{&cte, std::move(cte_visible_scope)};
+  }
+  return Status::Ok();
+}
+
+// Binds output-column `ORDER BY` items and `LIMIT` / `OFFSET` for `UNION` and
+// standalone `VALUES` queries (where arbitrary FROM expressions are disallowed).
+Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
+                            BoundSelect* bound) {
+  bound->order_by.reserve(stmt.order_by.size());
+  for (const ast::OrderByItem& ob : stmt.order_by) {
+    const bool nulls_first =
+        ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
+
+    if (ob.expr->kind == ast::ExprKind::LITERAL) {
+      const Value& lit_val =
+          static_cast<const ast::LiteralExpr&>(*ob.expr).value;
+      if (!lit_val.IsNull() && (lit_val.Type().id == TypeId::INT4 ||
+                                lit_val.Type().id == TypeId::INT8)) {
+        const int64_t pos = (lit_val.Type().id == TypeId::INT4)
+                                ? static_cast<int64_t>(lit_val.GetInt4())
+                                : lit_val.GetInt8();
+        if (pos < 1 || static_cast<size_t>(pos) > bound->select_list.size()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "ORDER BY position " + std::to_string(pos) +
+                  " is not in select list");
+        }
+        const auto& col = bound->select_list[static_cast<size_t>(pos - 1)];
+        bound->order_by.push_back(BoundOrderByItem{
+            std::make_unique<BoundColumnRefExpr>(
+                static_cast<uint32_t>(pos - 1), col.expr->return_type,
+                col.name),
+            ob.is_desc,
+            nulls_first,
+        });
+        continue;
+      }
+    }
+
+    if (ob.expr->kind == ast::ExprKind::COLUMN_REF) {
+      const auto& cr = static_cast<const ast::ColumnRefExpr&>(*ob.expr);
+      if (cr.schema_name.empty() && cr.table_name.empty()) {
+        std::optional<uint32_t> matched;
+        for (uint32_t i = 0; i < bound->select_list.size(); ++i) {
+          if (bound->select_list[i].name == cr.column_name) {
+            if (matched.has_value()) {
+              return Status::Error(
+                  SqlState::AMBIGUOUS_COLUMN,
+                  "ORDER BY \"" + cr.column_name + "\" is ambiguous");
+            }
+            matched = i;
+          }
+        }
+        if (!matched.has_value()) {
+          return Status::Error(
+              SqlState::UNDEFINED_COLUMN,
+              "column \"" + cr.column_name + "\" does not exist");
+        }
+        const auto& col = bound->select_list[*matched];
+        bound->order_by.push_back(BoundOrderByItem{
+            std::make_unique<BoundColumnRefExpr>(
+                *matched, col.expr->return_type, col.name),
+            ob.is_desc,
+            nulls_first,
+        });
+        continue;
+      }
+    }
+
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "ORDER BY in UNION / VALUES must reference output columns");
+  }
+
+  auto lim_res = BindLimitOrOffset(stmt.limit.get(), ctx, "LIMIT");
+  if (!lim_res.ok()) {
+    return lim_res.status();
+  }
+  bound->limit = lim_res.value();
+
+  auto off_res = BindLimitOrOffset(stmt.offset.get(), ctx, "OFFSET");
+  if (!off_res.ok()) {
+    return off_res.status();
+  }
+  bound->offset = off_res.value();
+  return Status::Ok();
+}
+
+Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
+    const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
+    const CteScope* local_cte_scope, const BindContext* parent_ctx,
+    const BindContext& ctx, std::unique_ptr<BoundSelect> bound) {
+  if (stmt.set_left == nullptr || stmt.set_right == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Binder: UNION SelectStmt missing left or right");
+  }
+
+  auto left_res = BindSelectNode(*stmt.set_left, catalog, params,
+                                 local_cte_scope, parent_ctx);
+  if (!left_res.ok()) {
+    return left_res.status();
+  }
+  auto right_res = BindSelectNode(*stmt.set_right, catalog, params,
+                                  local_cte_scope, parent_ctx);
+  if (!right_res.ok()) {
+    return right_res.status();
+  }
+
+  bound->set_op = stmt.set_op;
+  bound->set_left = std::move(left_res.value());
+  bound->set_right = std::move(right_res.value());
+
+  const size_t ncols = bound->set_left->select_list.size();
+  if (bound->set_right->select_list.size() != ncols) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "each UNION query must have the same number of columns");
+  }
+
+  bound->select_list.reserve(ncols);
+  for (size_t i = 0; i < ncols; ++i) {
+    const LogicalType lt = bound->set_left->select_list[i].expr->return_type;
+    const LogicalType rt = bound->set_right->select_list[i].expr->return_type;
+    LogicalType common{TypeId::SQL_NULL};
+    if (lt.id == TypeId::SQL_NULL && rt.id == TypeId::SQL_NULL) {
+      common = LogicalType{TypeId::TEXT};
+    } else if (lt.id == TypeId::SQL_NULL) {
+      common = rt;
+    } else if (rt.id == TypeId::SQL_NULL) {
+      common = lt;
+    } else if (lt == rt) {
+      common = lt;
+    } else {
+      common = CommonSuperType(lt, rt);
+      if (common.id == TypeId::INVALID) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "UNION types " + lt.Name() + " and " + rt.Name() +
+                " cannot be matched");
+      }
+    }
+
+    // Propagate the resolved UNION column type down into uncast/unhinted
+    // `$1..$n` parameter expressions on either side so fixed-point binding
+    // converges without leaving `SQL_NULL` parameters (`42P18`).
+    if (common.id != TypeId::SQL_NULL) {
+      PropagateParamType(bound->set_left->select_list[i].expr.get(), common,
+                         params, /*allow_widen=*/true);
+      PropagateParamType(bound->set_right->select_list[i].expr.get(), common,
+                         params, /*allow_widen=*/true);
+    }
+
+    const std::string& col_name = bound->set_left->select_list[i].name;
+    bound->select_list.push_back(BoundSelectItem{
+        col_name,
+        std::make_unique<BoundColumnRefExpr>(static_cast<uint32_t>(i), common,
+                                             col_name),
+    });
+  }
+
+  if (Status st = BindSetOrderAndLimit(stmt, ctx, bound.get()); !st.ok()) {
+    return st;
+  }
+  return bound;
+}
+
+Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
+    const ast::SelectStmt& stmt, ParamBindState* params, const BindContext& ctx,
+    std::unique_ptr<BoundSelect> bound) {
+  const size_t ncols = stmt.values_rows[0].size();
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> bound_rows;
+  std::vector<std::vector<const ast::Expr*>> ast_cols(ncols);
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> col_exprs(ncols);
+
+  for (const auto& row : stmt.values_rows) {
+    if (row.size() != ncols) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "VALUES lists must all be the same length");
+    }
+    for (size_t c = 0; c < ncols; ++c) {
+      auto cell_res = BindExpr(*row[c], ctx);
+      if (!cell_res.ok()) {
+        return cell_res.status();
+      }
+      col_exprs[c].push_back(std::move(cell_res.value()));
+      ast_cols[c].push_back(row[c].get());
+    }
+  }
+
+  std::vector<LogicalType> col_types(ncols, LogicalType{TypeId::TEXT});
+  for (size_t c = 0; c < ncols; ++c) {
+    auto common_res = ResolveCommonBranchType(
+        &col_exprs[c], ast_cols[c], "VALUES", params,
+        LogicalType{TypeId::SQL_NULL});
+    if (!common_res.ok()) {
+      return common_res.status();
+    }
+    col_types[c] = (common_res.value().id == TypeId::SQL_NULL)
+                       ? LogicalType{TypeId::TEXT}
+                       : common_res.value();
+    for (auto& ce : col_exprs[c]) {
+      ce = EnsureCast(std::move(ce), col_types[c]);
+    }
+  }
+
+  bound_rows.resize(stmt.values_rows.size());
+  for (size_t r = 0; r < stmt.values_rows.size(); ++r) {
+    bound_rows[r].reserve(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+      bound_rows[r].push_back(std::move(col_exprs[c][r]));
+    }
+  }
+  bound->values_rows = std::move(bound_rows);
+
+  bound->select_list.reserve(ncols);
+  for (size_t c = 0; c < ncols; ++c) {
+    const std::string col_name = "column" + std::to_string(c + 1);
+    bound->select_list.push_back(BoundSelectItem{
+        col_name,
+        std::make_unique<BoundColumnRefExpr>(static_cast<uint32_t>(c),
+                                             col_types[c], col_name),
+    });
+  }
+
+  if (Status st = BindSetOrderAndLimit(stmt, ctx, bound.get()); !st.ok()) {
+    return st;
+  }
+  return bound;
+}
+
+Status BindSelectFromClause(const ast::SelectStmt& stmt, const Catalog& catalog,
+                            ParamBindState* params,
+                            const CteScope& local_cte_scope,
+                            const BindContext* parent_ctx, BindContext* ctx,
+                            BoundSelect* bound) {
+  if (stmt.from_expr != nullptr) {
+    auto from_res = BindTableExpr(*stmt.from_expr, catalog, params,
+                                  &local_cte_scope, parent_ctx, ctx);
+    if (!from_res.ok()) {
+      return from_res.status();
+    }
+    bound->from_ref = std::move(from_res.value());
+    if (bound->from_ref->kind == BoundTableRefKind::BASE_TABLE) {
+      bound->table =
+          static_cast<const BoundBaseTableRef&>(*bound->from_ref).table;
+    }
+    return Status::Ok();
+  }
+
+  if (stmt.from_table.has_value()) {
+    // Fallback for any AST constructed programmatically with `from_table` only.
+    if (stmt.from_table->schema_name.empty()) {
+      const auto it = local_cte_scope.entries.find(stmt.from_table->table_name);
+      if (it != local_cte_scope.entries.end()) {
+        const CteBindingEntry& entry = it->second;
+        std::string eff_alias = !stmt.from_table->alias.empty()
+                                    ? stmt.from_table->alias
+                                    : stmt.from_table->table_name;
+        auto sub_res = BindSubqueryRelation(
+            *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
+            entry.def->name, /*is_cte=*/true, catalog, params,
+            entry.visible_scope.get(), parent_ctx, ctx);
+        if (!sub_res.ok()) {
+          return sub_res.status();
+        }
+        bound->from_ref = std::move(sub_res.value());
+      }
+    }
+
+    if (bound->from_ref == nullptr) {
+      std::shared_ptr<const TableCatalogEntry> tbl;
+      auto tbl_ref_res =
+          BindCatalogOrVirtualTable(*stmt.from_table, catalog, ctx, &tbl);
+      if (!tbl_ref_res.ok()) {
+        return tbl_ref_res.status();
+      }
+      bound->table = std::move(tbl);
+      bound->from_ref = std::move(tbl_ref_res.value());
+    }
+  }
+  return Status::Ok();
+}
+
+Status BindSelectTargets(const std::vector<ast::TargetEntry>& targets,
+                         const BindContext& ctx, BoundSelect* bound,
+                         std::vector<bool>* select_has_explicit_alias) {
+  for (const ast::TargetEntry& target : targets) {
+    if (target.expr->kind == ast::ExprKind::STAR) {
+      if (ctx.tables.empty()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "SELECT * with no tables specified is not valid");
+      }
+
+      const auto& star = static_cast<const ast::StarExpr&>(*target.expr);
+      if (!star.schema_name.empty() || !star.table_name.empty()) {
+        auto b_res =
+            ResolveTableBinding(star.schema_name, star.table_name, ctx);
+        if (!b_res.ok()) {
+          return b_res.status();
+        }
+        const TableBinding& b = *b_res.value();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size());
+             ++i) {
+          const BoundRelationColumn& col = b.columns[i];
+          bound->select_list.push_back(BoundSelectItem{
+              col.name,
+              std::make_unique<BoundColumnRefExpr>(b.col_offset + i, col.type,
+                                                   col.name),
+          });
+          select_has_explicit_alias->push_back(false);
+        }
+      } else {
+        for (const OutputColumnBinding& col : ctx.columns) {
+          bound->select_list.push_back(BoundSelectItem{
+              col.name,
+              col.expr->Clone(),
+          });
+          select_has_explicit_alias->push_back(false);
+        }
+      }
+      continue;
+    }
+
+    auto bound_expr = BindExpr(*target.expr, ctx);
+    if (!bound_expr.ok()) {
+      return bound_expr.status();
+    }
+
+    bound->select_list.push_back(BoundSelectItem{
+        InferOutputColumnName(target),
+        std::move(bound_expr.value()),
+    });
+    select_has_explicit_alias->push_back(!target.alias.empty());
+  }
+  return Status::Ok();
+}
+
+Status BindGroupByClause(const std::vector<std::unique_ptr<ast::Expr>>& group_by,
+                         const BindContext& ctx, BoundSelect* bound) {
+  bound->group_by.reserve(group_by.size());
+  for (const auto& gb_ast : group_by) {
+    if (gb_ast->kind == ast::ExprKind::LITERAL) {
+      const Value& lit_val = static_cast<const ast::LiteralExpr&>(*gb_ast).value;
+      if (!lit_val.IsNull() && (lit_val.Type().id == TypeId::INT4 ||
+                                lit_val.Type().id == TypeId::INT8)) {
+        const int64_t pos = (lit_val.Type().id == TypeId::INT4)
+                                ? static_cast<int64_t>(lit_val.GetInt4())
+                                : lit_val.GetInt8();
+        if (pos < 1 || static_cast<size_t>(pos) > bound->select_list.size()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "GROUP BY position " + std::to_string(pos) +
+                  " is not in select list");
+        }
+        const BoundExpr* target_expr =
+            bound->select_list[static_cast<size_t>(pos - 1)].expr.get();
+        if (ContainsAggregate(target_expr)) {
+          return Status::Error(
+              SqlState::GROUPING_ERROR,
+              "aggregate functions are not allowed in GROUP BY");
+        }
+        bound->group_by.push_back(target_expr->Clone());
+        continue;
+      }
+    }
+
+    auto gb_res = BindExpr(*gb_ast, ctx);
+    if (!gb_res.ok() &&
+        gb_res.status().sql_state() == SqlState::UNDEFINED_COLUMN &&
+        gb_ast->kind == ast::ExprKind::COLUMN_REF) {
+      const auto& cr = static_cast<const ast::ColumnRefExpr&>(*gb_ast);
+      if (cr.schema_name.empty() && cr.table_name.empty()) {
+        auto alias_res = FindUniqueSelectAliasExpr(
+            bound->select_list, cr.column_name, "GROUP BY");
+        if (!alias_res.ok()) {
+          return alias_res.status();
+        }
+        if (alias_res.value() != nullptr) {
+          if (ContainsAggregate(alias_res.value())) {
+            return Status::Error(
+                SqlState::GROUPING_ERROR,
+                "aggregate functions are not allowed in GROUP BY");
+          }
+          bound->group_by.push_back(alias_res.value()->Clone());
+          continue;
+        }
+      }
+    }
+    if (!gb_res.ok()) {
+      return gb_res.status();
+    }
+    bound->group_by.push_back(std::move(gb_res.value()));
+  }
+  return Status::Ok();
+}
+
+// Binds `ORDER BY`:
+//   - Integer constant literal `1..select_list.size()` -> ordinal clone.
+//   - Bare unqualified identifier matching `select_list` output name ->
+//     alias clone (`42702` if multiple distinct expressions share the alias).
+//   - Otherwise bind in `FROM` scope (allowing aggregates).
+//   - Resolve PostgreSQL default `nulls_first`: `is_desc ? true : false`.
+Status BindOrderByClause(const std::vector<ast::OrderByItem>& order_by,
+                         const BindContext& ctx,
+                         const std::vector<bool>& select_has_explicit_alias,
+                         BoundSelect* bound) {
+  bound->order_by.reserve(order_by.size());
+  for (const ast::OrderByItem& ob : order_by) {
+    const bool nulls_first =
+        ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
+
+    if (ob.expr->kind == ast::ExprKind::LITERAL) {
+      const Value& lit_val =
+          static_cast<const ast::LiteralExpr&>(*ob.expr).value;
+      if (!lit_val.IsNull() && (lit_val.Type().id == TypeId::INT4 ||
+                                lit_val.Type().id == TypeId::INT8)) {
+        const int64_t pos = (lit_val.Type().id == TypeId::INT4)
+                                ? static_cast<int64_t>(lit_val.GetInt4())
+                                : lit_val.GetInt8();
+        if (pos < 1 || static_cast<size_t>(pos) > bound->select_list.size()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "ORDER BY position " + std::to_string(pos) +
+                  " is not in select list");
+        }
+        bound->order_by.push_back(BoundOrderByItem{
+            bound->select_list[static_cast<size_t>(pos - 1)].expr->Clone(),
+            ob.is_desc,
+            nulls_first,
+        });
+        continue;
+      }
+    }
+
+    if (ob.expr->kind == ast::ExprKind::COLUMN_REF) {
+      const auto& cr = static_cast<const ast::ColumnRefExpr&>(*ob.expr);
+      if (cr.schema_name.empty() && cr.table_name.empty()) {
+        auto alias_res = FindUniqueSelectAliasExpr(
+            bound->select_list, cr.column_name, "ORDER BY");
+        if (alias_res.ok()) {
+          if (alias_res.value() != nullptr) {
+            bound->order_by.push_back(BoundOrderByItem{
+                alias_res.value()->Clone(),
+                ob.is_desc,
+                nulls_first,
+            });
+            continue;
+          }
+        } else {
+          // If inferred target names collide without explicit `AS` aliases
+          // (e.g. `SELECT id, a.id, b.id FROM a FULL JOIN b USING (id) ORDER BY id`),
+          // allow unambiguous `FROM`-scope column resolution to disambiguate.
+          bool any_explicit_alias = false;
+          for (size_t i = 0; i < bound->select_list.size(); ++i) {
+            if (bound->select_list[i].name == cr.column_name &&
+                select_has_explicit_alias[i]) {
+              any_explicit_alias = true;
+              break;
+            }
+          }
+          if (any_explicit_alias) {
+            return alias_res.status();
+          }
+          auto from_col = BindExpr(*ob.expr, ctx);
+          if (!from_col.ok()) {
+            return alias_res.status();
+          }
+          bound->order_by.push_back(BoundOrderByItem{
+              std::move(from_col.value()),
+              ob.is_desc,
+              nulls_first,
+          });
+          continue;
+        }
+      }
+    }
+
+    auto ob_res = BindExpr(*ob.expr, ctx);
+    if (!ob_res.ok()) {
+      return ob_res.status();
+    }
+    bound->order_by.push_back(BoundOrderByItem{
+        std::move(ob_res.value()),
+        ob.is_desc,
+        nulls_first,
+    });
+  }
+  return Status::Ok();
+}
+
+Status ValidateGroupedSelect(const BoundSelect& bound) {
+  const bool is_agg_query = !bound.group_by.empty() ||
+                            !bound.aggregates.empty() ||
+                            bound.having_expr != nullptr;
+  if (!is_agg_query) {
+    return Status::Ok();
+  }
+
+  for (const BoundSelectItem& item : bound.select_list) {
+    Status st = ValidateGroupedExpr(item.expr.get(), bound.group_by);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  Status hst = ValidateGroupedExpr(bound.having_expr.get(), bound.group_by);
+  if (!hst.ok()) {
+    return hst;
+  }
+  for (const BoundOrderByItem& ob : bound.order_by) {
+    Status ost = ValidateGroupedExpr(ob.expr.get(), bound.group_by);
+    if (!ost.ok()) {
+      return ost;
+    }
+  }
+  return Status::Ok();
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Cross-Module Table & Select Entry Points
+// -----------------------------------------------------------------------------
+
+Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
+    const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
+    const CteScope* cte_scope, const BindContext* parent_ctx,
+    BindContext* out_ctx) {
+  out_ctx->params = params;
+  out_ctx->parent = parent_ctx;
+  out_ctx->cte_scope = cte_scope;
+  out_ctx->catalog = &catalog;
+
+  if (node.kind == ast::TableExprKind::TABLE_REF) {
+    const auto& tr = static_cast<const ast::TableRefExpr&>(node).ref;
+
+    // Unqualified table references check lexical CTE scope first so CTEs
+    // shadow base and virtual tables while explicit `schema.tbl` bypasses
+    // CTE scope and targets catalog tables directly (matching PostgreSQL).
+    if (tr.schema_name.empty() && cte_scope != nullptr) {
+      const auto it = cte_scope->entries.find(tr.table_name);
+      if (it != cte_scope->entries.end()) {
+        const CteBindingEntry& entry = it->second;
+        std::string eff_alias = !tr.alias.empty() ? tr.alias : tr.table_name;
+        auto sub_res = BindSubqueryRelation(
+            *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
+            entry.def->name, /*is_cte=*/true, catalog, params,
+            entry.visible_scope.get(), parent_ctx, out_ctx);
+        if (!sub_res.ok()) {
+          return sub_res.status();
+        }
+        return std::move(sub_res.value());
+      }
+    }
+
+    return BindCatalogOrVirtualTable(tr, catalog, out_ctx, nullptr);
+  }
+
+  if (node.kind == ast::TableExprKind::SUBQUERY) {
+    const auto& sub_ast = static_cast<const ast::SubqueryTableExpr&>(node);
+    if (sub_ast.alias.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "subquery in FROM must have an alias");
+    }
+    if (sub_ast.query == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Binder: SubqueryTableExpr missing query");
+    }
+
+    auto sub_res = BindSubqueryRelation(
+        *sub_ast.query, sub_ast.col_aliases, sub_ast.alias, sub_ast.alias,
+        /*is_cte=*/false, catalog, params, cte_scope, parent_ctx, out_ctx);
+    if (!sub_res.ok()) {
+      return sub_res.status();
+    }
+    return std::move(sub_res.value());
+  }
+
+  if (node.kind == ast::TableExprKind::TABLE_FUNC) {
+    return BindTableFuncExpr(static_cast<const ast::TableFuncExpr&>(node),
+                             catalog, params, cte_scope, parent_ctx, out_ctx);
+  }
+
+  return BindJoinTableExpr(static_cast<const ast::JoinTableExpr&>(node),
+                           catalog, params, cte_scope, parent_ctx, out_ctx);
+}
+
+Result<std::unique_ptr<BoundSelect>> BindSelectNode(
+    const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
+    const CteScope* outer_cte_scope, const BindContext* parent_ctx) {
+  CteScope local_cte_scope;
+  if (Status st = BuildLocalCteScope(stmt.ctes, catalog, params,
+                                     outer_cte_scope, parent_ctx,
+                                     &local_cte_scope);
+      !st.ok()) {
+    return st;
+  }
+
+  auto bound = std::make_unique<BoundSelect>();
+  bound->is_distinct = stmt.distinct;
+
+  BindContext ctx;
+  ctx.params = params;
+  ctx.parent = parent_ctx;
+  ctx.cte_scope = &local_cte_scope;
+  ctx.catalog = &catalog;
+
+  if (stmt.set_op != ast::SetOpKind::NONE) {
+    return BindUnionSelect(stmt, catalog, params, &local_cte_scope, parent_ctx,
+                           ctx, std::move(bound));
+  }
+
+  if (!stmt.values_rows.empty()) {
+    return BindValuesSelect(stmt, params, ctx, std::move(bound));
+  }
+
+  if (Status st = BindSelectFromClause(stmt, catalog, params, local_cte_scope,
+                                       parent_ctx, &ctx, bound.get());
+      !st.ok()) {
+    return st;
+  }
+
+  // 1. Bind `WHERE` before target expressions, disallowing aggregates (42803).
+  ctx.allow_aggregates = false;
+  ctx.collected_aggs = nullptr;
+  auto where_res = BindBooleanPredicate(stmt.where_clause.get(), ctx, "WHERE");
+  if (!where_res.ok()) {
+    return where_res.status();
+  }
+  bound->where_expr = std::move(where_res.value());
+
+  // 2. Bind `SELECT` target list and expand `*` / `t.*` / `s.t.*` in FROM
+  //    order (excluding hidden `_rowid`, and coalescing `USING` columns in
+  //    unqualified `*`), collecting aggregates.
+  ctx.allow_aggregates = true;
+  ctx.collected_aggs = &bound->aggregates;
+  std::vector<bool> select_has_explicit_alias;
+  if (Status st = BindSelectTargets(stmt.targets, ctx, bound.get(),
+                                    &select_has_explicit_alias);
+      !st.ok()) {
+    return st;
+  }
+
+  // 3. Bind `GROUP BY` (disallowing aggregates; resolving integer ordinals
+  //    `1..select_list.size()` and fallback output aliases cleanly).
+  ctx.allow_aggregates = false;
+  ctx.collected_aggs = nullptr;
+  if (Status st = BindGroupByClause(stmt.group_by, ctx, bound.get());
+      !st.ok()) {
+    return st;
+  }
+
+  // 4. Bind `HAVING` (aggregates allowed and collected).
+  ctx.allow_aggregates = true;
+  ctx.collected_aggs = &bound->aggregates;
+  auto having_res = BindBooleanPredicate(stmt.having.get(), ctx, "HAVING");
+  if (!having_res.ok()) {
+    return having_res.status();
+  }
+  bound->having_expr = std::move(having_res.value());
+
+  // 5. Bind `ORDER BY`.
+  if (Status st = BindOrderByClause(stmt.order_by, ctx,
+                                    select_has_explicit_alias, bound.get());
+      !st.ok()) {
+    return st;
+  }
+
+  // 6. Validate grouping completeness whenever the query uses `GROUP BY`,
+  //    aggregates, or `HAVING`.
+  if (Status st = ValidateGroupedSelect(*bound); !st.ok()) {
+    return st;
+  }
+
+  // 7. Bind & validate `LIMIT` and `OFFSET` as non-negative constant integers.
+  auto lim_res = BindLimitOrOffset(stmt.limit.get(), ctx, "LIMIT");
+  if (!lim_res.ok()) {
+    return lim_res.status();
+  }
+  bound->limit = lim_res.value();
+
+  auto off_res = BindLimitOrOffset(stmt.offset.get(), ctx, "OFFSET");
+  if (!off_res.ok()) {
+    return off_res.status();
+  }
+  bound->offset = off_res.value();
+
+  return bound;
+}
+
+Result<std::unique_ptr<BoundStatement>> BindSelect(const ast::SelectStmt& stmt,
+                                                   const Catalog& catalog,
+                                                   ParamBindState* params) {
+  auto res = BindSelectNode(stmt, catalog, params, /*outer_cte_scope=*/nullptr,
+                            /*parent_ctx=*/nullptr);
+  if (!res.ok()) {
+    return res.status();
+  }
+  return std::move(res.value());
+}
+
+}  // namespace rocksql::binder_detail
