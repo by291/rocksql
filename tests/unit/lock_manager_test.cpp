@@ -1033,4 +1033,249 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
   std::filesystem::remove_all(tmp);
 }
 
+TEST(LockManagerTest, HasWaiterForHolderDirectTransitiveAndCleanup) {
+  LockManager lm;
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+
+  // T1 holds k1(SHARE) and k2(EXCLUSIVE).
+  ASSERT_TRUE(
+      lm.Acquire(1, 11, 1, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK).ok());
+  ASSERT_TRUE(
+      lm.Acquire(1, 11, 1, k2, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
+  EXPECT_FALSE(lm.HasWaiterForHolder(1));
+
+  // T2 blocks on k1(EXCLUSIVE) waiting for T1.
+  SessionActivity act2(12);
+  act2.BeginStatementExecution(0);
+  Status t2_st = Status::Ok();
+  std::thread t2([&]() {
+    auto res = lm.Acquire(2, 12, 1, k1, RowLockMode::EXCLUSIVE,
+                          LockWaitPolicy::BLOCK, &act2);
+    if (!res.ok()) {
+      t2_st = res.status();
+    }
+  });
+
+  while (lm.Snapshot().size() < 3u) {
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(lm.HasWaiterForHolder(1));
+  EXPECT_FALSE(lm.HasWaiterForHolder(2));
+
+  // T3 requests k1(SHARE): writer-fairness queues T3 behind T2(EXCLUSIVE), so
+  // T3 is blocked directly by T2 (NOT T1), forming a 2-hop transitive path
+  // `T3 -> T2 -> T1`!
+  SessionActivity act3(13);
+  act3.BeginStatementExecution(0);
+  Status t3_st = Status::Ok();
+  std::thread t3([&]() {
+    auto res = lm.Acquire(3, 13, 1, k1, RowLockMode::SHARE,
+                          LockWaitPolicy::BLOCK, &act3);
+    if (!res.ok()) {
+      t3_st = res.status();
+    }
+  });
+
+  while (lm.Snapshot().size() < 4u) {
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(lm.HasWaiterForHolder(2));
+  EXPECT_TRUE(lm.HasWaiterForHolder(1));
+
+  // Cancelling T2 unblocks T3 into SHARE alongside T1; neither T2 nor T3 waits
+  // on T1 anymore!
+  act2.RequestCancel();
+  t2.join();
+  t3.join();
+  act2.EndStatementExecution();
+  act3.EndStatementExecution();
+  EXPECT_EQ(t2_st.sql_state(), SqlState::QUERY_CANCELED);
+  EXPECT_TRUE(t3_st.ok()) << t3_st.message();
+  EXPECT_FALSE(lm.HasWaiterForHolder(1));
+  EXPECT_FALSE(lm.HasWaiterForHolder(2));
+  lm.ReleaseAll(3);
+
+  // Separate 2-hop chain across two distinct rows (`T3 -> T2 -> T1` via
+  // `k2` and `k1`), verifying cleanup after `ReleaseAll(T1)`.
+  lm.ReleaseAll(1);
+  ASSERT_TRUE(
+      lm.Acquire(1, 11, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
+  ASSERT_TRUE(
+      lm.Acquire(2, 12, 1, k2, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+          .ok());
+
+  std::thread t2_wait([&]() {
+    auto res =
+        lm.Acquire(2, 12, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+  });
+  while (lm.Snapshot().size() < 3u) {
+    std::this_thread::yield();
+  }
+
+  std::thread t3_wait([&]() {
+    auto res =
+        lm.Acquire(3, 13, 1, k2, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+  });
+  while (lm.Snapshot().size() < 4u) {
+    std::this_thread::yield();
+  }
+
+  EXPECT_TRUE(lm.HasWaiterForHolder(1));
+  EXPECT_TRUE(lm.HasWaiterForHolder(2));
+  EXPECT_FALSE(lm.HasWaiterForHolder(3));
+
+  lm.ReleaseAll(1);
+  t2_wait.join();
+  lm.ReleaseAll(2);
+  t3_wait.join();
+  lm.ReleaseAll(3);
+  EXPECT_FALSE(lm.HasWaiterForHolder(1));
+  EXPECT_TRUE(lm.Snapshot().empty());
+}
+
+TEST(LockManagerTest,
+     CrossLockRowVsSchemaDeadlockInBothChronologicalOrders) {
+  auto tmp = FreshTestDir("rocksql_cross_lock_deadlock_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  // Order 1: Waiter T2 blocks on T1's row lock BEFORE T1 calls
+  // `Catalog::TryUpgradeSchemaLockToExclusive`.
+  {
+    auto lm = std::make_unique<LockManager>();
+    auto cat = Catalog::Load(eng.get(), false).value();
+    cat->SetLockManager(lm.get());
+
+    const std::string k1 = MakeRowKey(1, 1);
+    constexpr uint64_t kT1 = 101;
+    constexpr uint64_t kT2 = 102;
+
+    SessionActivity a1(1);
+    SessionActivity a2(2);
+    a1.BeginStatementExecution(0);
+    a2.BeginStatementExecution(0);
+
+    auto s1 = cat->TryAcquireSchemaSharedLock(&a1).value();
+    auto s2 = cat->TryAcquireSchemaSharedLock(&a2).value();
+    ASSERT_TRUE(
+        lm->Acquire(kT1, 1, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+
+    std::atomic<bool> t2_acquired{false};
+    std::thread t2([&]() {
+      auto res = lm->Acquire(kT2, 2, 1, k1, RowLockMode::EXCLUSIVE,
+                             LockWaitPolicy::BLOCK, &a2);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      t2_acquired.store(res.ok(), std::memory_order_release);
+      lm->ReleaseAll(kT2);
+      s2.unlock();
+    });
+
+    while (lm->Snapshot().size() < 2u) {
+      std::this_thread::yield();
+    }
+
+    std::unique_lock<SharedGate> excl1;
+    const auto t0 = std::chrono::steady_clock::now();
+    Status upg_st = cat->TryUpgradeSchemaLockToExclusive(
+        s1, &a1, 10'000, [&]() { return lm->HasWaiterForHolder(kT1); }, &excl1);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    EXPECT_FALSE(upg_st.ok());
+    EXPECT_EQ(upg_st.sql_state(), SqlState::DEADLOCK_DETECTED);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+    EXPECT_TRUE(s1.owns_lock());
+    EXPECT_FALSE(excl1.owns_lock());
+
+    // Simulate T1 rolling back after 40P01: release row lock and shared
+    // schema lock so T2 unblocks cleanly.
+    lm->ReleaseAll(kT1);
+    s1.unlock();
+    t2.join();
+    EXPECT_TRUE(t2_acquired.load(std::memory_order_acquire));
+
+    a1.EndStatementExecution();
+    a2.EndStatementExecution();
+  }
+
+  // Order 2: T1 enters `Catalog::TryUpgradeSchemaLockToExclusive` FIRST and
+  // sleeps waiting on T2's shared schema lock; T2 THEN blocks on T1's row
+  // lock, firing `SetOnWaiterBlockedCallback` -> `SharedGate::NotifyWaiters()`
+  // outside `LockManager::State::mu` and waking T1 immediately with `40P01`.
+  {
+    auto lm = std::make_unique<LockManager>();
+    auto cat = Catalog::Load(eng.get(), false).value();
+    cat->SetLockManager(lm.get());
+
+    const std::string k1 = MakeRowKey(1, 2);
+    constexpr uint64_t kT1 = 201;
+    constexpr uint64_t kT2 = 202;
+
+    SessionActivity a1(11);
+    SessionActivity a2(12);
+    a1.BeginStatementExecution(0);
+    a2.BeginStatementExecution(0);
+
+    auto s1 = cat->TryAcquireSchemaSharedLock(&a1).value();
+    auto s2 = cat->TryAcquireSchemaSharedLock(&a2).value();
+    ASSERT_TRUE(
+        lm->Acquire(kT1, 11, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+
+    std::atomic<int> checks{0};
+    std::unique_lock<SharedGate> excl1;
+    Status upg_st = Status::Ok();
+    std::chrono::steady_clock::duration upg_elapsed{};
+
+    std::thread t1([&]() {
+      const auto t0 = std::chrono::steady_clock::now();
+      upg_st = cat->TryUpgradeSchemaLockToExclusive(
+          s1, &a1, 10'000,
+          [&]() {
+            checks.fetch_add(1, std::memory_order_release);
+            return lm->HasWaiterForHolder(kT1);
+          },
+          &excl1);
+      upg_elapsed = std::chrono::steady_clock::now() - t0;
+    });
+
+    while (checks.load(std::memory_order_acquire) < 1) {
+      std::this_thread::yield();
+    }
+
+    // T2 now blocks on T1's row lock `k1`. `SetOnWaiterBlockedCallback` wakes
+    // `cat`'s schema upgrader instantaneously without polling.
+    std::atomic<bool> t2_acquired{false};
+    std::thread t2([&]() {
+      auto res = lm->Acquire(kT2, 12, 1, k1, RowLockMode::EXCLUSIVE,
+                             LockWaitPolicy::BLOCK, &a2);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      t2_acquired.store(res.ok(), std::memory_order_release);
+      lm->ReleaseAll(kT2);
+      s2.unlock();
+    });
+
+    t1.join();
+    EXPECT_FALSE(upg_st.ok());
+    EXPECT_EQ(upg_st.sql_state(), SqlState::DEADLOCK_DETECTED);
+    EXPECT_LT(upg_elapsed, std::chrono::milliseconds(1000));
+    EXPECT_TRUE(s1.owns_lock());
+    EXPECT_FALSE(excl1.owns_lock());
+
+    lm->ReleaseAll(kT1);
+    s1.unlock();
+    t2.join();
+    EXPECT_TRUE(t2_acquired.load(std::memory_order_acquire));
+
+    a1.EndStatementExecution();
+    a2.EndStatementExecution();
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
 }  // namespace

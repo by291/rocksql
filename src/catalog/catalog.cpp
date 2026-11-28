@@ -28,6 +28,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -241,6 +242,56 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
 
 Catalog::Catalog(RocksEngine* engine, bool sync_wal) noexcept
     : engine_(engine), sync_wal_(sync_wal) {}
+
+Catalog::~Catalog() {
+  // Unregister the waiter wakeup callback only if the attached `LockManager` is
+  // still alive (some unit tests declare `Catalog` before a stack `LockManager`
+  // so `LockManager` tears down first).
+  if (lock_manager_ != nullptr && !lock_manager_token_.expired()) {
+    lock_manager_->SetOnWaiterBlockedCallback({});
+  }
+}
+
+void Catalog::SetLockManager(LockManager* lock_manager) {
+  if (lock_manager_ != nullptr && !lock_manager_token_.expired()) {
+    lock_manager_->SetOnWaiterBlockedCallback({});
+  }
+
+  lock_manager_ = lock_manager;
+  if (lock_manager_ != nullptr) {
+    lock_manager_token_ = lock_manager_->AliveToken();
+    lock_manager_->SetOnWaiterBlockedCallback(
+        schema_lock_.MakeWaiterNotifier());
+  } else {
+    lock_manager_token_.reset();
+  }
+}
+
+Status Catalog::TryUpgradeSchemaLockToExclusive(
+    std::shared_lock<SharedGate>& held_shared, SessionActivity* activity,
+    uint64_t lock_timeout_ms, std::function<bool()> deadlock_check,
+    std::unique_lock<SharedGate>* out_exclusive) {
+  if (!held_shared.owns_lock() || held_shared.mutex() != &schema_lock_ ||
+      out_exclusive == nullptr || out_exclusive->owns_lock()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::TryUpgradeSchemaLockToExclusive called with invalid lock");
+  }
+
+  if (Status st = schema_lock_.UpgradeSharedToExclusiveInterruptible(
+          activity, lock_timeout_ms, std::move(deadlock_check));
+      !st.ok()) {
+    // Preserve `held_shared` untouched on any failure (`40P01`, `55P03`,
+    // `57014`, `57P01`).
+    return st;
+  }
+
+  // Transfer ownership atomically without invoking `unlock_shared()` (because
+  // `UpgradeSharedToExclusiveInterruptible` already converted the hold).
+  held_shared.release();
+  *out_exclusive = std::unique_lock<SharedGate>(schema_lock_, std::adopt_lock);
+  return Status::Ok();
+}
 
 Result<std::shared_lock<SharedGate>> Catalog::TryAcquireSchemaSharedLock(
     SessionActivity* activity, uint64_t lock_timeout_ms) const {

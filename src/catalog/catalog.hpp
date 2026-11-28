@@ -49,6 +49,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -88,7 +89,7 @@ class Catalog {
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kHiddenRowIdColumnName = "_rowid";
 
-  ~Catalog() = default;
+  ~Catalog();
 
   Catalog(const Catalog&) = delete;
   Catalog& operator=(const Catalog&) = delete;
@@ -123,6 +124,17 @@ class Catalog {
   TryAcquireSchemaExclusiveLock(SessionActivity* activity,
                                 uint64_t lock_timeout_ms = 0);
 
+  // Atomically upgrades a caller-held shared `schema_lock_` to exclusive
+  // ownership with cooperative cancellation, `lock_timeout_ms`, dual-upgrader
+  // deadlock (`40P01`), and `LockManager` cross-lock deadlock (`40P01`) checks.
+  // On `Status::Ok()`, `held_shared` is released without unlocking and
+  // `*out_exclusive` adopts exclusive ownership. On ANY error, `held_shared`
+  // remains owned intact by the caller and `*out_exclusive` is untouched.
+  [[nodiscard]] Status TryUpgradeSchemaLockToExclusive(
+      std::shared_lock<SharedGate>& held_shared, SessionActivity* activity,
+      uint64_t lock_timeout_ms, std::function<bool()> deadlock_check,
+      std::unique_lock<SharedGate>* out_exclusive);
+
   // Attaches `Database::session_registry_` for live `pg_catalog.pg_stat_activity`
   // inspection. Standalone catalog instances keep this `nullptr`.
   void SetSessionRegistry(SessionRegistry* registry) noexcept {
@@ -134,10 +146,9 @@ class Catalog {
   }
 
   // Attaches `TxnManager::lock_manager()` for live `pg_catalog.pg_locks`
-  // inspection. Standalone catalog instances keep this `nullptr`.
-  void SetLockManager(LockManager* lock_manager) noexcept {
-    lock_manager_ = lock_manager;
-  }
+  // inspection and wires cross-lock deadlock wakeup notifications into
+  // `schema_lock_`. Standalone catalog instances keep this `nullptr`.
+  void SetLockManager(LockManager* lock_manager);
 
   [[nodiscard]] LockManager* lock_manager() const noexcept {
     return lock_manager_;
@@ -278,6 +289,7 @@ class Catalog {
   bool sync_wal_ = true;
   SessionRegistry* session_registry_ = nullptr;
   LockManager* lock_manager_ = nullptr;
+  std::weak_ptr<void> lock_manager_token_;
   SsiManager* ssi_manager_ = nullptr;
 
   // Transaction-level schema lock held externally by `Session` / callers.

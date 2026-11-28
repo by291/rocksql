@@ -445,12 +445,30 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       WaitEntry{txn_id, session_pid, mode, wait_start_pg_usecs});
   state_->wait_for[txn_id] = std::move(direct_blockers);
 
-  // Removes this waiter cleanly on error exit, prunes empty buckets, and sets
-  // `*need_notify_others = true` if remaining waiters in the bucket may now be
-  // unblocked (e.g. a SHARE waiter behind our leaving EXCLUSIVE waiter).
+  TxnLockState& wait_txn = state_->txns[txn_id];
+  if (session_pid != 0) {
+    wait_txn.session_pid = session_pid;
+  }
+  wait_txn.waiting_key.assign(logical_key);
+  wait_txn.waiting_mode = mode;
+
+  // Removes this waiter cleanly on error exit, prunes empty buckets and idle
+  // `TxnLockState` records, and sets `*need_notify_others = true` if
+  // remaining waiters in the bucket may now be unblocked (e.g. a SHARE waiter
+  // behind our leaving EXCLUSIVE waiter).
   auto cleanup_waiter_locked = [&](bool* need_notify_others) {
     *need_notify_others = false;
     state_->wait_for.erase(txn_id);
+
+    if (const auto txn_it = state_->txns.find(txn_id);
+        txn_it != state_->txns.end()) {
+      txn_it->second.waiting_key.clear();
+      if (txn_it->second.held_locks.empty() &&
+          txn_it->second.savepoint_undo_marks.empty() &&
+          txn_it->second.undo_log.empty()) {
+        state_->txns.erase(txn_it);
+      }
+    }
 
     const auto it = state_->table.find(logical_key);
     if (it == state_->table.end()) {
@@ -468,43 +486,21 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     }
   };
 
+  // Fire `on_waiter_blocked_cb` strictly ONCE per blocking `Acquire()` attempt
+  // (just before entering the condition-variable wait loop) so a `SharedGate`
+  // upgrader cannot spin-loop if it wakes up while this waiter remains blocked.
+  bool notified_blocked = false;
   while (true) {
-    const int64_t stmt_deadline_ns =
-        activity != nullptr ? activity->StatementDeadlineNs() : 0;
-    const int64_t wait_deadline_ns =
-        MinPositiveDeadline(lock_deadline_ns, stmt_deadline_ns);
-
-    auto wake_pred = [&]() {
-      if (activity != nullptr && !activity->CheckCancelled().ok()) {
-        return true;
+    if (!notified_blocked) {
+      notified_blocked = true;
+      std::function<void()> blocked_cb = state_->on_waiter_blocked_cb;
+      if (blocked_cb) {
+        // Strictly unlock `state_->mu` before invoking the external callback so
+        // `LockManager::State::mu` and `SharedGate::State::mu` never nest.
+        lk.unlock();
+        blocked_cb();
+        lk.lock();
       }
-      if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
-        return true;
-      }
-
-      const auto it = state_->table.find(logical_key);
-      if (it == state_->table.end() ||
-          CanGrantLocked(it->second, txn_id, mode)) {
-        return true;
-      }
-
-      // Re-awaken if the blocker set changed so `wait_for_` stays accurate
-      // and dynamic upgrade deadlocks are caught immediately.
-      const auto wf_it = state_->wait_for.find(txn_id);
-      if (wf_it == state_->wait_for.end() ||
-          !BlockersMatchLocked(it->second, txn_id, mode, wf_it->second)) {
-        return true;
-      }
-      return false;
-    };
-
-    if (wait_deadline_ns == 0) {
-      state_->cv.wait(lk, wake_pred);
-    } else {
-      const auto deadline_tp = std::chrono::steady_clock::time_point(
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-              std::chrono::nanoseconds(wait_deadline_ns)));
-      state_->cv.wait_until(lk, deadline_tp, wake_pred);
     }
 
     // Error precedence 1: cancellation, statement_timeout, or termination
@@ -521,11 +517,16 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       }
     }
 
-    // Re-lookup the bucket after sleeping because `state_->table` may have
-    // rehashed while `lk` was released.
+    // Re-lookup the bucket after re-locking `state_->mu` (returning from
+    // `blocked_cb()` or `cv.wait()`), because `state_->table` may have
+    // changed or rehashed while `lk` was released.
     const auto it = state_->table.find(logical_key);
     if (it == state_->table.end()) {
       state_->wait_for.erase(txn_id);
+      if (const auto txn_it = state_->txns.find(txn_id);
+          txn_it != state_->txns.end()) {
+        txn_it->second.waiting_key.clear();
+      }
       auto [inserted_it, inserted] = state_->table.emplace(
           std::string(logical_key), LockBucket{table_id, {}, {}});
       (void)inserted;
@@ -538,6 +539,10 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       std::erase_if(it->second.waiters,
                     [&](const WaitEntry& w) { return w.txn_id == txn_id; });
       state_->wait_for.erase(txn_id);
+      if (const auto txn_it = state_->txns.find(txn_id);
+          txn_it != state_->txns.end()) {
+        txn_it->second.waiting_key.clear();
+      }
       GrantLockLocked(*state_, it->second, txn_id, session_pid, logical_key,
                       mode);
       return LockAcquireOutcome::ACQUIRED;
@@ -569,6 +574,44 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
     }
     state_->wait_for[txn_id] = std::move(updated_blockers);
+
+    const int64_t stmt_deadline_ns =
+        activity != nullptr ? activity->StatementDeadlineNs() : 0;
+    const int64_t wait_deadline_ns =
+        MinPositiveDeadline(lock_deadline_ns, stmt_deadline_ns);
+
+    auto wake_pred = [&]() {
+      if (activity != nullptr && !activity->CheckCancelled().ok()) {
+        return true;
+      }
+      if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
+        return true;
+      }
+
+      const auto cur_it = state_->table.find(logical_key);
+      if (cur_it == state_->table.end() ||
+          CanGrantLocked(cur_it->second, txn_id, mode)) {
+        return true;
+      }
+
+      // Re-awaken if the blocker set changed so `wait_for_` stays accurate
+      // and dynamic upgrade deadlocks are caught immediately.
+      const auto wf_it = state_->wait_for.find(txn_id);
+      if (wf_it == state_->wait_for.end() ||
+          !BlockersMatchLocked(cur_it->second, txn_id, mode, wf_it->second)) {
+        return true;
+      }
+      return false;
+    };
+
+    if (wait_deadline_ns == 0) {
+      state_->cv.wait(lk, wake_pred);
+    } else {
+      const auto deadline_tp = std::chrono::steady_clock::time_point(
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::nanoseconds(wait_deadline_ns)));
+      state_->cv.wait_until(lk, deadline_tp, wake_pred);
+    }
   }
 }
 
@@ -843,6 +886,65 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
     result.push_back(item.entry);
   }
   return result;
+}
+
+bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {
+  std::lock_guard<std::mutex> lk(state_->mu);
+
+  // Traverse the live Wait-For Graph starting from every transaction currently
+  // blocked in `Acquire()`, checking whether any direct or transitive edge
+  // path reaches `holder_txn_id`. Computing direct blockers live from each
+  // `LockBucket` (instead of cached `wait_for` sets) ensures zero stale
+  // edges if `holder_txn_id` just released a row lock before blocked waiters
+  // woke up from `cv`.
+  std::vector<uint64_t> stack;
+  std::unordered_set<uint64_t> visited;
+
+  for (const auto& [txn_id, txn_state] : state_->txns) {
+    if (txn_id == holder_txn_id || txn_state.waiting_key.empty()) {
+      continue;
+    }
+    if (visited.insert(txn_id).second) {
+      stack.push_back(txn_id);
+    }
+  }
+
+  while (!stack.empty()) {
+    const uint64_t curr = stack.back();
+    stack.pop_back();
+
+    const auto txn_it = state_->txns.find(curr);
+    if (txn_it == state_->txns.end() || txn_it->second.waiting_key.empty()) {
+      continue;
+    }
+
+    const auto bucket_it = state_->table.find(txn_it->second.waiting_key);
+    if (bucket_it == state_->table.end()) {
+      continue;
+    }
+
+    const std::unordered_set<uint64_t> blockers = ComputeDirectBlockersLocked(
+        bucket_it->second, curr, txn_it->second.waiting_mode);
+    for (uint64_t blocker : blockers) {
+      if (blocker == holder_txn_id) {
+        return true;
+      }
+      if (visited.insert(blocker).second) {
+        stack.push_back(blocker);
+      }
+    }
+  }
+
+  return false;
+}
+
+void LockManager::SetOnWaiterBlockedCallback(std::function<void()> cb) {
+  std::function<void()> old_cb;
+  {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    old_cb = std::move(state_->on_waiter_blocked_cb);
+    state_->on_waiter_blocked_cb = std::move(cb);
+  }
 }
 
 }  // namespace rocksql

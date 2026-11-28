@@ -163,6 +163,25 @@ class LockManager {
   // waiters, sorted by `(txn_id, table_id, !granted)`.
   [[nodiscard]] std::vector<LockSnapshotEntry> Snapshot() const;
 
+  // Returns true iff any currently blocked waiter in the Wait-For Graph has a
+  // direct or transitive path reaching `holder_txn_id` (excluding
+  // `holder_txn_id` itself). Used by `SharedGate` schema-lock upgrades to
+  // detect cross-lock `RowLock <-> SchemaLock` deadlocks with zero nesting.
+  [[nodiscard]] bool HasWaiterForHolder(uint64_t holder_txn_id) const;
+
+  // Installs or clears a callback invoked (strictly outside `state_->mu`) right
+  // before a blocked waiter sleeps in `Acquire()`. Wired by `Catalog` to call
+  // `SharedGate::NotifyWaiters()` so waiting schema-lock upgraders wake
+  // instantaneously when a cross-lock deadlock develops.
+  void SetOnWaiterBlockedCallback(std::function<void()> cb);
+
+  // Returns a weak lifetime token tied to this `LockManager` instance so
+  // `Catalog::~Catalog()` never dereferences a destroyed `LockManager*` if a
+  // caller tears down `LockManager` before `Catalog`.
+  [[nodiscard]] std::weak_ptr<void> AliveToken() const noexcept {
+    return alive_token_;
+  }
+
  private:
   struct TransparentStringHash {
     using is_transparent = void;
@@ -201,6 +220,12 @@ class LockManager {
     std::vector<LockUndoEntry> undo_log;
     size_t stmt_undo_mark = 0;
     std::vector<size_t> savepoint_undo_marks;
+
+    // Populated strictly while this transaction is blocked inside `Acquire()`
+    // so `HasWaiterForHolder()` can traverse live Wait-For edges directly from
+    // `state_->table` buckets.
+    std::string waiting_key;
+    RowLockMode waiting_mode = RowLockMode::SHARE;
   };
 
   struct State {
@@ -211,6 +236,7 @@ class LockManager {
         table;
     std::unordered_map<uint64_t, TxnLockState> txns;
     std::unordered_map<uint64_t, std::unordered_set<uint64_t>> wait_for;
+    std::function<void()> on_waiter_blocked_cb;
   };
 
   [[nodiscard]] static bool CanGrantLocked(const LockBucket& bucket,
@@ -240,6 +266,7 @@ class LockManager {
                                                      size_t mark);
 
   std::shared_ptr<State> state_;
+  std::shared_ptr<int> alive_token_ = std::make_shared<int>(0);
 };
 
 }  // namespace rocksql

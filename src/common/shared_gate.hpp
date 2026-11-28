@@ -37,10 +37,12 @@
 //        registered callback to lock `state_->mu` and call `cv.notify_all()`.
 // =============================================================================
 
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -93,7 +95,9 @@ class SharedGate {
     ScopedWaitCancelCallback wait_guard(
         activity, [weak = std::weak_ptr<State>(state_)]() {
           if (auto s = weak.lock()) {
-            std::lock_guard<std::mutex> g(s->mu);
+            {
+              std::lock_guard<std::mutex> g(s->mu);
+            }
             s->cv.notify_all();
           }
         });
@@ -154,21 +158,25 @@ class SharedGate {
     {
       std::unique_lock<std::mutex> lk(state_->mu);
       --state_->active_readers;
+      // When an upgrader is waiting, the target reader count is 1 (the
+      // upgrader's own preserved shared hold), NOT 0!
       notify_writers =
-          (state_->active_readers == 0 && state_->waiting_writers > 0);
+          (state_->active_readers == 0 && state_->waiting_writers > 0) ||
+          (state_->active_readers == 1 && state_->upgrader_active);
     }
     if (notify_writers) {
       state_->cv.notify_all();
     }
   }
 
-  // Acquires exclusive (writer) access once all active readers and any active
-  // writer have exited.
+  // Acquires exclusive (writer) access once all active readers, any active
+  // upgrader, and any active writer have exited.
   void lock() {
     std::unique_lock<std::mutex> lk(state_->mu);
     ++state_->waiting_writers;
     state_->cv.wait(lk, [this]() {
-      return !state_->writer_active && state_->active_readers == 0;
+      return !state_->writer_active && !state_->upgrader_active &&
+             state_->active_readers == 0;
     });
     --state_->waiting_writers;
     state_->writer_active = true;
@@ -193,7 +201,9 @@ class SharedGate {
     ScopedWaitCancelCallback wait_guard(
         activity, [weak = std::weak_ptr<State>(state_)]() {
           if (auto s = weak.lock()) {
-            std::lock_guard<std::mutex> g(s->mu);
+            {
+              std::lock_guard<std::mutex> g(s->mu);
+            }
             s->cv.notify_all();
           }
         });
@@ -218,7 +228,8 @@ class SharedGate {
         }
       }
 
-      if (!state_->writer_active && state_->active_readers == 0) {
+      if (!state_->writer_active && !state_->upgrader_active &&
+          state_->active_readers == 0) {
         --state_->waiting_writers;
         state_->writer_active = true;
         return Status::Ok();
@@ -240,7 +251,8 @@ class SharedGate {
           MinPositiveDeadline(lock_deadline_ns, stmt_deadline_ns);
 
       auto wake_pred = [this, activity, lock_deadline_ns]() {
-        if (!state_->writer_active && state_->active_readers == 0) {
+        if (!state_->writer_active && !state_->upgrader_active &&
+            state_->active_readers == 0) {
           return true;
         }
         if (activity != nullptr && !activity->CheckCancelled().ok()) {
@@ -261,6 +273,209 @@ class SharedGate {
         state_->cv.wait_until(lk, deadline_tp, wake_pred);
       }
     }
+  }
+
+  // Atomically upgrades a caller-held shared lock on this `SharedGate` into an
+  // exclusive lock without releasing the shared hold (preventing concurrent DDL
+  // or schema mutations from interleaving mid-transaction).
+  //
+  // Precondition:
+  //   Caller holds exactly 1 shared lock (`active_readers >= 1 && !writer_active`).
+  //
+  // Postcondition:
+  //   - On `Status::Ok()`: caller's shared hold is atomically converted to
+  //     exclusive ownership (`active_readers` decremented by 1 and
+  //     `writer_active = true`). Caller MUST `.release()` its
+  //     `std::shared_lock<SharedGate>` and adopt exclusive ownership via
+  //     `std::unique_lock<SharedGate>(gate, std::adopt_lock)`.
+  //   - On ANY error (`40P01`, `55P03`, `57014`, `57P01`): caller's shared hold
+  //     is 100% preserved (`active_readers` untouched, `upgrader_active` reset,
+  //     `waiting_writers` decremented, waiters notified outside `state_->mu`).
+  [[nodiscard]] Status UpgradeSharedToExclusiveInterruptible(
+      SessionActivity* activity, uint64_t lock_timeout_ms = 0,
+      std::function<bool()> deadlock_check = {}) {
+    const int64_t lock_deadline_ns =
+        (lock_timeout_ms > 0) ? SaturatedAddNs(NowSteadyNs(), lock_timeout_ms)
+                              : 0;
+
+    // Register wakeup hook BEFORE locking `state_->mu` so `activity->mu_` and
+    // `state_->mu` are strictly non-nested.
+    ScopedWaitCancelCallback wait_guard(
+        activity, [weak = std::weak_ptr<State>(state_)]() {
+          if (auto s = weak.lock()) {
+            {
+              std::lock_guard<std::mutex> g(s->mu);
+            }
+            s->cv.notify_all();
+          }
+        });
+
+    // Check cancellation FIRST so termination (`57P01`), user cancel (`57014`),
+    // or `statement_timeout` (`57014`) always wins over lock availability,
+    // deadlock detection, and `lock_timeout` (`55P03`).
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    std::unique_lock<std::mutex> lk(state_->mu);
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    assert(state_->active_readers >= 1 && !state_->writer_active);
+
+    // Two concurrent shared holders attempting to upgrade would wait forever
+    // for each other's shared hold (`active_readers` can never drop to 1).
+    // Reject the second upgrader immediately with `40P01` while preserving its
+    // shared lock intact.
+    if (state_->upgrader_active) {
+      return Status::Error(SqlState::DEADLOCK_DETECTED,
+                           "deadlock detected while upgrading schema lock");
+    }
+
+    // Fast path: caller is the sole reader, so convert shared -> exclusive
+    // directly with zero waiting.
+    if (state_->active_readers == 1) {
+      --state_->active_readers;
+      state_->writer_active = true;
+      return Status::Ok();
+    }
+
+    // Reserve the unique upgrader slot so incoming readers and external writers
+    // yield priority while existing co-readers drain down to 1.
+    state_->upgrader_active = true;
+    ++state_->waiting_writers;
+
+    auto abort_upgrade_locked = [&]() {
+      state_->upgrader_active = false;
+      --state_->waiting_writers;
+      lk.unlock();
+      state_->cv.notify_all();
+    };
+
+    while (true) {
+      if (activity != nullptr) {
+        if (Status st = activity->CheckCancelled(); !st.ok()) {
+          abort_upgrade_locked();
+          return st;
+        }
+      }
+
+      if (state_->active_readers == 1) {
+        --state_->active_readers;
+        --state_->waiting_writers;
+        state_->upgrader_active = false;
+        state_->writer_active = true;
+        return Status::Ok();
+      }
+
+      // Capture `wakeup_gen` BEFORE temporarily unlocking `lk` to run
+      // `deadlock_check()`. If `NotifyWaiters()` fires while `lk` is unlocked,
+      // `wakeup_gen != observed_gen` guarantees zero lost wakeups in `cv.wait`.
+      const uint64_t observed_gen = state_->wakeup_gen;
+      if (deadlock_check) {
+        // Strictly unlock `state_->mu` before invoking `deadlock_check()` so
+        // `SharedGate::State::mu` and `LockManager::State::mu` are never nested.
+        lk.unlock();
+        const bool deadlocked = deadlock_check();
+        lk.lock();
+
+        // Re-check cancellation and reader drain immediately upon re-locking
+        // because co-readers or cancel state may have changed while unlocked.
+        if (activity != nullptr) {
+          if (Status st = activity->CheckCancelled(); !st.ok()) {
+            abort_upgrade_locked();
+            return st;
+          }
+        }
+        if (state_->active_readers == 1) {
+          --state_->active_readers;
+          --state_->waiting_writers;
+          state_->upgrader_active = false;
+          state_->writer_active = true;
+          return Status::Ok();
+        }
+        if (deadlocked) {
+          abort_upgrade_locked();
+          return Status::Error(
+              SqlState::DEADLOCK_DETECTED,
+              "deadlock detected between row lock and schema lock");
+        }
+      }
+
+      if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
+        abort_upgrade_locked();
+        return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
+                             "canceling statement due to lock timeout");
+      }
+
+      const int64_t stmt_deadline_ns =
+          activity != nullptr ? activity->StatementDeadlineNs() : 0;
+      const int64_t wait_deadline_ns =
+          MinPositiveDeadline(lock_deadline_ns, stmt_deadline_ns);
+
+      auto wake_pred = [this, activity, lock_deadline_ns, observed_gen]() {
+        if (state_->active_readers == 1) {
+          return true;
+        }
+        if (state_->wakeup_gen != observed_gen) {
+          return true;
+        }
+        if (activity != nullptr && !activity->CheckCancelled().ok()) {
+          return true;
+        }
+        if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
+          return true;
+        }
+        return false;
+      };
+
+      if (wait_deadline_ns == 0) {
+        state_->cv.wait(lk, wake_pred);
+      } else {
+        const auto deadline_tp = std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(wait_deadline_ns)));
+        state_->cv.wait_until(lk, deadline_tp, wake_pred);
+      }
+    }
+  }
+
+  // Advances `wakeup_gen` under `state_->mu` and wakes all waiters outside the
+  // mutex so an active `UpgradeSharedToExclusiveInterruptible` caller re-checks
+  // `deadlock_check()` with zero lost wakeups.
+  void NotifyWaiters() {
+    {
+      std::lock_guard<std::mutex> lk(state_->mu);
+      ++state_->wakeup_gen;
+    }
+    state_->cv.notify_all();
+  }
+
+  // Returns a lifetime-safe notifier callback capturing `weak_ptr<State>` so
+  // external subsystems (such as `LockManager`) can invoke `NotifyWaiters()`
+  // semantics safely even during `SharedGate` teardown.
+  [[nodiscard]] std::function<void()> MakeWaiterNotifier() const {
+    return [weak = std::weak_ptr<State>(state_)]() {
+      if (auto s = weak.lock()) {
+        {
+          std::lock_guard<std::mutex> lk(s->mu);
+          ++s->wakeup_gen;
+        }
+        s->cv.notify_all();
+      }
+    };
+  }
+
+  // Observability helper returning true while an upgrader is blocked inside
+  // `UpgradeSharedToExclusiveInterruptible`.
+  [[nodiscard]] bool HasActiveUpgrader() const {
+    std::lock_guard<std::mutex> lk(state_->mu);
+    return state_->upgrader_active;
   }
 
   // Releases exclusive (writer) access. Safe to call from any thread.
@@ -309,6 +524,8 @@ class SharedGate {
     size_t active_readers = 0;
     size_t waiting_writers = 0;
     bool writer_active = false;
+    bool upgrader_active = false;
+    uint64_t wakeup_gen = 0;
   };
 
   std::shared_ptr<State> state_;
