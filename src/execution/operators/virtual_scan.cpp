@@ -11,16 +11,15 @@
 namespace rocksql {
 
 PhysicalVirtualScan::PhysicalVirtualScan(
-    VirtualTableKind kind, std::vector<uint32_t> projected_col_indices,
+    const VirtualTable* table, std::vector<uint32_t> projected_col_indices,
     const Catalog* catalog)
-    : virtual_kind_(kind),
+    : virtual_table_(table),
       projected_col_indices_(std::move(projected_col_indices)),
       catalog_(catalog) {
-  const VirtualTableInfo& info = GetVirtualTableInfo(virtual_kind_);
   output_types_.reserve(projected_col_indices_.size());
   for (uint32_t col_idx : projected_col_indices_) {
-    if (col_idx < info.columns.size()) {
-      output_types_.push_back(info.columns[col_idx].type);
+    if (virtual_table_ != nullptr && col_idx < virtual_table_->columns.size()) {
+      output_types_.push_back(virtual_table_->columns[col_idx].type);
     } else {
       output_types_.push_back(LogicalType{TypeId::INVALID});
     }
@@ -28,15 +27,15 @@ PhysicalVirtualScan::PhysicalVirtualScan(
 }
 
 Result<SourceResult> PhysicalVirtualScan::GetData(DataChunk* chunk) {
-  if (chunk == nullptr || catalog_ == nullptr) {
+  if (chunk == nullptr || catalog_ == nullptr || virtual_table_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "PhysicalVirtualScan::GetData called with null chunk or catalog");
+        "PhysicalVirtualScan::GetData called with null chunk, catalog, or "
+        "virtual table");
   }
 
-  const VirtualTableInfo& info = GetVirtualTableInfo(virtual_kind_);
   for (uint32_t col_idx : projected_col_indices_) {
-    if (col_idx >= info.columns.size()) {
+    if (col_idx >= virtual_table_->columns.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "PhysicalVirtualScan: projected column index out of bounds");
@@ -54,7 +53,7 @@ Result<SourceResult> PhysicalVirtualScan::GetData(DataChunk* chunk) {
   // Lazily snapshot live catalog state once on first pull so all output chunks
   // observe a consistent point-in-time view of `Catalog`.
   if (!materialized_) {
-    rows_ = MaterializeVirtualTableRows(virtual_kind_, catalog_,
+    rows_ = MaterializeVirtualTableRows(virtual_table_, catalog_,
                                         projected_col_indices_);
     materialized_ = true;
   }

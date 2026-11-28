@@ -138,17 +138,17 @@ struct LogicalGet : LogicalPlanNode {
 };
 
 // Non-persisted virtual `pg_catalog` table scan source with pruned column
-// indices into `GetVirtualTableInfo(virtual_kind)`.
+// indices into `virtual_table->columns`.
 struct LogicalVirtualScan : LogicalPlanNode {
-  VirtualTableKind virtual_kind;
+  const VirtualTable* virtual_table = nullptr;
   std::string table_name;
   std::vector<uint32_t> projected_col_indices;
 
-  LogicalVirtualScan(VirtualTableKind vk, std::string tbl_name,
+  LogicalVirtualScan(const VirtualTable* vt, std::string tbl_name,
                      std::vector<uint32_t> col_indices,
                      std::vector<ColumnSchema> out_schema)
       : LogicalPlanNode(LogicalPlanKind::VIRTUAL_SCAN, std::move(out_schema)),
-        virtual_kind(vk),
+        virtual_table(vt),
         table_name(std::move(tbl_name)),
         projected_col_indices(std::move(col_indices)) {}
 };

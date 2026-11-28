@@ -90,15 +90,15 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
 
 // Virtual `pg_catalog` metadata scan materializing only `projected_col_indices`.
 struct PhysicalVirtualScanNode : PhysicalPlanNode {
-  VirtualTableKind virtual_kind;
+  const VirtualTable* virtual_table = nullptr;
   std::string table_name;
   std::vector<uint32_t> projected_col_indices;
 
-  PhysicalVirtualScanNode(VirtualTableKind vk, std::string tbl_name,
+  PhysicalVirtualScanNode(const VirtualTable* vt, std::string tbl_name,
                           std::vector<uint32_t> col_indices,
                           std::vector<ColumnSchema> out_schema)
       : PhysicalPlanNode(PhysicalPlanKind::VIRTUAL_SCAN, std::move(out_schema)),
-        virtual_kind(vk),
+        virtual_table(vt),
         table_name(std::move(tbl_name)),
         projected_col_indices(std::move(col_indices)) {}
 };

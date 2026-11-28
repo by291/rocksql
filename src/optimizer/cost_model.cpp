@@ -891,43 +891,6 @@ CostEstimate CostModel::EstimateJoinStep(
   return CostEstimate{out_rows, step_cost};
 }
 
-double EstimateVirtualScanRows(VirtualTableKind kind,
-                                 const Catalog* catalog) {
-  switch (kind) {
-    case VirtualTableKind::PG_NAMESPACE:
-    case VirtualTableKind::PG_AM:
-      return 2.0;
-    case VirtualTableKind::PG_COLLATION:
-      return 1.0;
-    case VirtualTableKind::PG_TYPE:
-      return 11.0;
-    case VirtualTableKind::PG_CLASS:
-    case VirtualTableKind::PG_ATTRIBUTE:
-    case VirtualTableKind::PG_INDEX: {
-      const size_t n = catalog != nullptr ? catalog->ListTables().size() : 4u;
-      return std::max(1.0, static_cast<double>(n * 4u));
-    }
-    case VirtualTableKind::PG_ATTRDEF:
-    case VirtualTableKind::PG_CONSTRAINT:
-    case VirtualTableKind::PG_INHERITS:
-    case VirtualTableKind::PG_TABLESPACE:
-    case VirtualTableKind::PG_STATISTIC_EXT:
-    case VirtualTableKind::PG_PUBLICATION:
-    case VirtualTableKind::PG_PUBLICATION_NAMESPACE:
-    case VirtualTableKind::PG_PUBLICATION_REL:
-    case VirtualTableKind::PG_POLICY:
-    case VirtualTableKind::PG_REWRITE:
-    case VirtualTableKind::PG_TRIGGER:
-    case VirtualTableKind::PG_RULES:
-      return 0.0;
-    case VirtualTableKind::PG_ROLES:
-      return 1.0;
-    case VirtualTableKind::kCount:
-      break;
-  }
-  return 1.0;
-}
-
 CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                                             const Catalog* catalog) {
   switch (node.kind) {
@@ -940,7 +903,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
 
     case LogicalPlanKind::VIRTUAL_SCAN: {
       const auto& vs = static_cast<const LogicalVirtualScan&>(node);
-      const double rows = EstimateVirtualScanRows(vs.virtual_kind, catalog);
+      const double rows = EstimateVirtualTableRows(vs.virtual_table, catalog);
       return CostEstimate{rows, EstimateSeqScanCost(rows)};
     }
 
@@ -1166,7 +1129,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
       const auto& vs = static_cast<const PhysicalVirtualScanNode&>(node);
-      const double rows = EstimateVirtualScanRows(vs.virtual_kind, catalog);
+      const double rows = EstimateVirtualTableRows(vs.virtual_table, catalog);
       return CostEstimate{rows, EstimateSeqScanCost(rows)};
     }
 

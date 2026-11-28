@@ -106,7 +106,7 @@ Status RejectVirtualCatalogWrite(const Catalog& catalog,
             "\"");
   }
   if (schema.empty() && !catalog.GetTable("public", table_name).ok() &&
-      LookupVirtualCatalogTable(table_name).has_value()) {
+      LookupVirtualCatalogTable(table_name) != nullptr) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot " + std::string(action) + " system catalog relation \"" +

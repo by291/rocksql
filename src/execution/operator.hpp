@@ -171,7 +171,7 @@ class PhysicalSeqScan final : public PhysicalSource {
 // `kStandardVectorSize` (1024)-row batches, projecting only requested columns.
 class PhysicalVirtualScan final : public PhysicalSource {
  public:
-  PhysicalVirtualScan(VirtualTableKind kind,
+  PhysicalVirtualScan(const VirtualTable* table,
                       std::vector<uint32_t> projected_col_indices,
                       const Catalog* catalog);
 
@@ -183,7 +183,7 @@ class PhysicalVirtualScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
 
  private:
-  VirtualTableKind virtual_kind_;
+  const VirtualTable* virtual_table_ = nullptr;
   std::vector<uint32_t> projected_col_indices_;
   std::vector<LogicalType> output_types_;
   const Catalog* catalog_ = nullptr;

@@ -24,7 +24,11 @@ add_library(rocksql_core STATIC
   src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
-  src/catalog/pg_catalog_virtual.cpp
+  src/catalog/pg_catalog/registry.cpp
+  src/catalog/pg_catalog/live_tables.cpp
+  src/catalog/pg_catalog/static_tables.cpp
+  src/catalog/pg_catalog/empty_views.cpp
+  src/catalog/pg_catalog/pg_formatters.cpp
   src/parser/parse_expr.cpp
   src/parser/parse_stmt.cpp
   src/binder/binder.cpp
@@ -144,6 +148,11 @@ if(BUILD_TESTING)
   target_link_libraries(catalog_index_test PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(catalog_index_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME catalog_index_test COMMAND catalog_index_test)
+
+  add_executable(virtual_catalog_test tests/unit/virtual_catalog_test.cpp)
+  target_link_libraries(virtual_catalog_test PRIVATE rocksql_core GTest::gtest_main)
+  target_compile_options(virtual_catalog_test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME virtual_catalog_test COMMAND virtual_catalog_test)
 
   add_executable(parser_test tests/unit/parser_test.cpp)
   target_link_libraries(parser_test PRIVATE rocksql_core GTest::gtest_main)

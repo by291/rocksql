@@ -498,15 +498,17 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
       const auto& scan = static_cast<const PhysicalVirtualScanNode&>(node);
-      const VirtualTableInfo& info = GetVirtualTableInfo(scan.virtual_kind);
+      const std::span<const VirtualColumnDef> table_cols =
+          (scan.virtual_table != nullptr) ? scan.virtual_table->columns
+                                          : std::span<const VirtualColumnDef>{};
       std::string cols = "[";
       for (size_t i = 0; i < scan.projected_col_indices.size(); ++i) {
         if (i > 0) {
           cols += ", ";
         }
         const uint32_t col_idx = scan.projected_col_indices[i];
-        if (col_idx < info.columns.size()) {
-          cols += std::string(info.columns[col_idx].name);
+        if (col_idx < table_cols.size()) {
+          cols += std::string(table_cols[col_idx].name);
         } else if (i < scan.schema.size()) {
           cols += scan.schema[i].name;
         } else {

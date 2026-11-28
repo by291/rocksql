@@ -84,7 +84,7 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
 
     case BoundTableRefKind::VIRTUAL_TABLE: {
       const auto& v = static_cast<const BoundVirtualTableRef&>(ref);
-      return std::make_unique<BoundVirtualTableRef>(v.virtual_kind,
+      return std::make_unique<BoundVirtualTableRef>(v.virtual_table,
                                                     v.table_name, v.alias,
                                                     v.col_offset);
     }
@@ -200,9 +200,12 @@ bool BoundTableRefEquals(const BoundTableRef* a,
     case BoundTableRefKind::VIRTUAL_TABLE: {
       const auto& va = static_cast<const BoundVirtualTableRef&>(*a);
       const auto& vb = static_cast<const BoundVirtualTableRef&>(*b);
-      return va.virtual_kind == vb.virtual_kind &&
-             va.table_name == vb.table_name && va.alias == vb.alias &&
-             va.col_offset == vb.col_offset;
+      const bool same_table =
+          (va.virtual_table == vb.virtual_table) ||
+          (va.virtual_table != nullptr && vb.virtual_table != nullptr &&
+           va.virtual_table->name == vb.virtual_table->name);
+      return same_table && va.table_name == vb.table_name &&
+             va.alias == vb.alias && va.col_offset == vb.col_offset;
     }
 
     case BoundTableRefKind::SUBQUERY: {

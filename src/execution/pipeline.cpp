@@ -186,7 +186,7 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::VIRTUAL_SCAN: {
       const auto& scan = static_cast<const PhysicalVirtualScanNode&>(node);
       *out_source = std::make_unique<PhysicalVirtualScan>(
-          scan.virtual_kind, scan.projected_col_indices,
+          scan.virtual_table, scan.projected_col_indices,
           exec_ctx != nullptr ? exec_ctx->catalog : nullptr);
       record_source_plan(&node);
       return Status::Ok();

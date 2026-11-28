@@ -1,0 +1,457 @@
+// =============================================================================
+// catalog/pg_catalog/live_tables.cpp — Live Catalog-Backed Virtual Relations
+// =============================================================================
+//
+// Defines the three live `pg_catalog` relations synthesized on demand from
+// `Catalog::ListTables()` and `Catalog::GetTableStats()`:
+//
+//   1. `pg_class`     — user tables, primary-key indexes, and secondary indexes
+//   2. `pg_attribute` — user-visible columns and PostgreSQL type/storage flags
+//   3. `pg_index`     — primary-key and secondary index key/ordering metadata
+//
+// Each relation keeps its `constexpr` column schema, row-count estimator, and
+// row synthesizer immediately adjacent so column alignment can be verified at
+// a single glance.
+// =============================================================================
+
+#include "catalog/pg_catalog_virtual.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "catalog/catalog.hpp"
+
+namespace rocksql::pg_catalog_detail {
+namespace {
+
+// Shared cardinality estimate for live catalog-proportional relations
+// (`pg_class`, `pg_attribute`, `pg_index`).
+double EstimateLiveCatalogRows(const Catalog* catalog) noexcept {
+  const size_t table_count =
+      (catalog != nullptr) ? catalog->ListTables().size() : 4u;
+  return std::max(1.0, static_cast<double>(table_count * 4u));
+}
+
+// =============================================================================
+// 1. pg_class
+// =============================================================================
+
+constexpr VirtualColumnDef kPgClassCols[] = {
+    {"oid", LogicalType{TypeId::INT8}},
+    {"relname", LogicalType{TypeId::TEXT}},
+    {"relnamespace", LogicalType{TypeId::INT8}},
+    {"reltype", LogicalType{TypeId::INT8}},
+    {"reloftype", LogicalType{TypeId::INT8}},
+    {"relowner", LogicalType{TypeId::INT8}},
+    {"relam", LogicalType{TypeId::INT8}},
+    {"relfilenode", LogicalType{TypeId::INT8}},
+    {"reltablespace", LogicalType{TypeId::INT8}},
+    {"relpages", LogicalType{TypeId::INT4}},
+    {"reltuples", LogicalType{TypeId::FLOAT8}},
+    {"relallvisible", LogicalType{TypeId::INT4}},
+    {"reltoastrelid", LogicalType{TypeId::INT8}},
+    {"relhasindex", LogicalType{TypeId::BOOLEAN}},
+    {"relisshared", LogicalType{TypeId::BOOLEAN}},
+    {"relpersistence", LogicalType{TypeId::TEXT}},
+    {"relkind", LogicalType{TypeId::TEXT}},
+    {"relnatts", LogicalType{TypeId::INT4}},
+    {"relchecks", LogicalType{TypeId::INT4}},
+    {"relhasrules", LogicalType{TypeId::BOOLEAN}},
+    {"relhastriggers", LogicalType{TypeId::BOOLEAN}},
+    {"relhassubclass", LogicalType{TypeId::BOOLEAN}},
+    {"relrowsecurity", LogicalType{TypeId::BOOLEAN}},
+    {"relforcerowsecurity", LogicalType{TypeId::BOOLEAN}},
+    {"relispopulated", LogicalType{TypeId::BOOLEAN}},
+    {"relreplident", LogicalType{TypeId::TEXT}},
+    {"relispartition", LogicalType{TypeId::BOOLEAN}},
+    {"relrewrite", LogicalType{TypeId::INT8}},
+    {"relfrozenxid", LogicalType{TypeId::INT8}},
+    {"relminmxid", LogicalType{TypeId::INT8}},
+    {"reloptions", LogicalType{TypeId::TEXT}},
+    {"relpartbound", LogicalType{TypeId::TEXT}},
+};
+
+std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
+                                  int64_t relnamespace, int64_t relam,
+                                  bool relhasindex, std::string relkind,
+                                  int32_t relnatts, double reltuples,
+                                  std::string relreplident) {
+  return {
+      Value::MakeInt8(oid),
+      Value::MakeText(relname),
+      Value::MakeInt8(relnamespace),
+      Value::MakeInt8(0),                      // reltype
+      Value::MakeInt8(0),                      // reloftype
+      Value::MakeInt8(kDefaultOwnerOid),
+      Value::MakeInt8(relam),
+      Value::MakeInt8(oid),                    // relfilenode
+      Value::MakeInt8(0),                      // reltablespace
+      Value::MakeInt4(0),                      // relpages
+      Value::MakeFloat8(reltuples),
+      Value::MakeInt4(0),                      // relallvisible
+      Value::MakeInt8(0),                      // reltoastrelid
+      Value::MakeBool(relhasindex),
+      Value::MakeBool(false),                  // relisshared
+      Value::MakeText("p"),                    // relpersistence
+      Value::MakeText(std::move(relkind)),
+      Value::MakeInt4(relnatts),
+      Value::MakeInt4(0),                      // relchecks
+      Value::MakeBool(false),                  // relhasrules
+      Value::MakeBool(false),                  // relhastriggers
+      Value::MakeBool(false),                  // relhassubclass
+      Value::MakeBool(false),                  // relrowsecurity
+      Value::MakeBool(false),                  // relforcerowsecurity
+      Value::MakeBool(true),                   // relispopulated
+      Value::MakeText(std::move(relreplident)),
+      Value::MakeBool(false),                  // relispartition
+      Value::MakeInt8(0),                      // relrewrite
+      Value::MakeInt8(0),                      // relfrozenxid
+      Value::MakeInt8(0),                      // relminmxid
+      Value::Null(LogicalType{TypeId::TEXT}),  // reloptions
+      Value::Null(LogicalType{TypeId::TEXT}),  // relpartbound
+  };
+}
+
+std::vector<std::vector<Value>> MaterializePgClass(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    const int64_t ns_oid = (tbl->schema_name == "pg_catalog")
+                               ? kPgCatalogNsOid
+                               : kPublicNsOid;
+    const bool has_pk = HasExplicitPrimaryKey(*tbl);
+    const bool has_index = has_pk || !tbl->indexes.empty();
+    const int32_t natts = static_cast<int32_t>(VirtualUserColumnCount(*tbl));
+
+    double reltuples = 0.0;
+    if (const auto stats = catalog->GetTableStats(tbl->table_id);
+        stats.has_value()) {
+      reltuples = static_cast<double>(stats->row_count);
+    }
+
+    // Emit the table relation itself (`relkind = 'r'`).
+    const std::vector<Value> tbl_row = MakePgClassRow(
+        PgTableOid(tbl->table_id), tbl->table_name, ns_oid, kHeapAmOid,
+        has_index, "r", natts, reltuples, "d");
+    rows.push_back(ProjectVirtualRow(tbl_row, projected_col_indices));
+
+    // Emit the explicit primary-key index (`relkind = 'i'`) when present.
+    if (has_pk) {
+      const std::vector<Value> pk_row = MakePgClassRow(
+          PgPkIndexOid(tbl->table_id), tbl->table_name + "_pkey", ns_oid,
+          kBtreeAmOid, false, "i",
+          static_cast<int32_t>(tbl->pk_col_indices.size()), reltuples, "n");
+      rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
+    }
+
+    // Emit each secondary index (`relkind = 'i'`).
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      const std::vector<Value> idx_row = MakePgClassRow(
+          PgIndexOid(idx.index_id), idx.index_name, ns_oid, kBtreeAmOid, false,
+          "i", static_cast<int32_t>(idx.key_columns.size()), reltuples, "n");
+      rows.push_back(ProjectVirtualRow(idx_row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
+// =============================================================================
+// 2. pg_attribute
+// =============================================================================
+
+constexpr VirtualColumnDef kPgAttributeCols[] = {
+    {"attrelid", LogicalType{TypeId::INT8}},
+    {"attname", LogicalType{TypeId::TEXT}},
+    {"atttypid", LogicalType{TypeId::INT8}},
+    {"attstattarget", LogicalType{TypeId::INT4}},
+    {"attlen", LogicalType{TypeId::INT4}},
+    {"attnum", LogicalType{TypeId::INT4}},
+    {"attndims", LogicalType{TypeId::INT4}},
+    {"attcacheoff", LogicalType{TypeId::INT4}},
+    {"atttypmod", LogicalType{TypeId::INT4}},
+    {"attbyval", LogicalType{TypeId::BOOLEAN}},
+    {"attalign", LogicalType{TypeId::TEXT}},
+    {"attstorage", LogicalType{TypeId::TEXT}},
+    {"attcompression", LogicalType{TypeId::TEXT}},
+    {"attnotnull", LogicalType{TypeId::BOOLEAN}},
+    {"atthasdef", LogicalType{TypeId::BOOLEAN}},
+    {"atthasmissing", LogicalType{TypeId::BOOLEAN}},
+    {"attidentity", LogicalType{TypeId::TEXT}},
+    {"attgenerated", LogicalType{TypeId::TEXT}},
+    {"attisdropped", LogicalType{TypeId::BOOLEAN}},
+    {"attislocal", LogicalType{TypeId::BOOLEAN}},
+    {"attinhcount", LogicalType{TypeId::INT4}},
+    {"attcollation", LogicalType{TypeId::INT8}},
+};
+
+struct PgAttributeMeta {
+  int32_t attlen = -1;
+  int32_t atttypmod = -1;
+  bool attbyval = false;
+  const char* attalign = "i";
+  const char* attstorage = "p";
+  int64_t attcollation = 0;
+};
+
+PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
+  PgAttributeMeta meta;
+  switch (type.id) {
+    case TypeId::BOOLEAN:
+      meta.attlen = 1;
+      meta.attbyval = true;
+      meta.attalign = "c";
+      break;
+    case TypeId::INT4:
+    case TypeId::DATE:
+      meta.attlen = 4;
+      meta.attbyval = true;
+      meta.attalign = "i";
+      break;
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
+      meta.attlen = 8;
+      meta.attbyval = true;
+      meta.attalign = "d";
+      break;
+    case TypeId::TEXT:
+      meta.attlen = -1;
+      meta.attbyval = false;
+      meta.attalign = "i";
+      meta.attstorage = "x";
+      meta.attcollation = kDefaultCollationOid;
+      break;
+    case TypeId::NUMERIC: {
+      meta.attlen = -1;
+      meta.attbyval = false;
+      meta.attalign = "i";
+      meta.attstorage = "m";
+      const uint8_t p = (type.precision > 0)
+                            ? type.precision
+                            : LogicalType::kDefaultNumericPrecision;
+      const uint8_t s = (type.precision > 0)
+                            ? type.scale
+                            : LogicalType::kDefaultNumericScale;
+      meta.atttypmod = EncodeNumericTypmod(p, s);
+      break;
+    }
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      break;
+  }
+  return meta;
+}
+
+std::vector<std::vector<Value>> MaterializePgAttribute(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    const int64_t rel_oid = PgTableOid(tbl->table_id);
+    const uint32_t user_cols = VirtualUserColumnCount(*tbl);
+
+    for (uint32_t i = 0; i < user_cols; ++i) {
+      const ColumnDef& col = tbl->columns[i];
+      const PgAttributeMeta meta = BuildPgAttributeMeta(col.type);
+
+      const std::vector<Value> full_row = {
+          Value::MakeInt8(rel_oid),
+          Value::MakeText(col.name),
+          Value::MakeInt8(static_cast<int64_t>(col.type.PgOid())),
+          Value::MakeInt4(-1),                            // attstattarget
+          Value::MakeInt4(meta.attlen),
+          Value::MakeInt4(static_cast<int32_t>(i + 1)),   // 1-based attnum
+          Value::MakeInt4(0),                             // attndims
+          Value::MakeInt4(-1),                            // attcacheoff
+          Value::MakeInt4(meta.atttypmod),
+          Value::MakeBool(meta.attbyval),
+          Value::MakeText(meta.attalign),
+          Value::MakeText(meta.attstorage),
+          Value::MakeText(""),                            // attcompression
+          Value::MakeBool(!col.nullable),
+          Value::MakeBool(false),                         // atthasdef
+          Value::MakeBool(false),                         // atthasmissing
+          Value::MakeText(""),                            // attidentity
+          Value::MakeText(""),                            // attgenerated
+          Value::MakeBool(false),                         // attisdropped
+          Value::MakeBool(true),                          // attislocal
+          Value::MakeInt4(0),                             // attinhcount
+          Value::MakeInt8(meta.attcollation),
+      };
+      rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
+// =============================================================================
+// 3. pg_index
+// =============================================================================
+
+constexpr VirtualColumnDef kPgIndexCols[] = {
+    {"indexrelid", LogicalType{TypeId::INT8}},
+    {"indrelid", LogicalType{TypeId::INT8}},
+    {"indnatts", LogicalType{TypeId::INT4}},
+    {"indnkeyatts", LogicalType{TypeId::INT4}},
+    {"indisunique", LogicalType{TypeId::BOOLEAN}},
+    {"indnullsnotdistinct", LogicalType{TypeId::BOOLEAN}},
+    {"indisprimary", LogicalType{TypeId::BOOLEAN}},
+    {"indisexclusion", LogicalType{TypeId::BOOLEAN}},
+    {"indimmediate", LogicalType{TypeId::BOOLEAN}},
+    {"indisclustered", LogicalType{TypeId::BOOLEAN}},
+    {"indisvalid", LogicalType{TypeId::BOOLEAN}},
+    {"indcheckxmin", LogicalType{TypeId::BOOLEAN}},
+    {"indisready", LogicalType{TypeId::BOOLEAN}},
+    {"indislive", LogicalType{TypeId::BOOLEAN}},
+    {"indisreplident", LogicalType{TypeId::BOOLEAN}},
+    {"indkey", LogicalType{TypeId::TEXT}},
+    {"indcollation", LogicalType{TypeId::TEXT}},
+    {"indclass", LogicalType{TypeId::TEXT}},
+    {"indoption", LogicalType{TypeId::TEXT}},
+    {"indexprs", LogicalType{TypeId::TEXT}},
+    {"indpred", LogicalType{TypeId::TEXT}},
+};
+
+std::vector<std::vector<Value>> MaterializePgIndex(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    const int64_t indrelid = PgTableOid(tbl->table_id);
+
+    auto emit_index_row = [&](std::span<const uint32_t> col_indices,
+                              std::span<const uint8_t> is_descs, bool is_pk,
+                              bool is_unique, int64_t indexrelid) {
+      std::string indkey;
+      std::string indcoll;
+      std::string indclass;
+      std::string indoption;
+
+      for (size_t i = 0; i < col_indices.size(); ++i) {
+        if (i > 0) {
+          indkey.push_back(' ');
+          indcoll.push_back(' ');
+          indclass.push_back(' ');
+          indoption.push_back(' ');
+        }
+
+        const uint32_t ci = col_indices[i];
+        indkey += std::to_string(ci + 1);
+        const bool is_text =
+            (ci < tbl->columns.size() &&
+             tbl->columns[ci].type.id == TypeId::TEXT);
+        indcoll += std::to_string(is_text ? kDefaultCollationOid : int64_t{0});
+        indclass += "0";
+        const bool desc = (i < is_descs.size()) ? (is_descs[i] != 0) : false;
+        indoption += (desc ? "1" : "0");
+      }
+
+      const int32_t natts = static_cast<int32_t>(col_indices.size());
+      const std::vector<Value> full_row = {
+          Value::MakeInt8(indexrelid),
+          Value::MakeInt8(indrelid),
+          Value::MakeInt4(natts),
+          Value::MakeInt4(natts),
+          Value::MakeBool(is_unique),
+          Value::MakeBool(false),                  // indnullsnotdistinct
+          Value::MakeBool(is_pk),
+          Value::MakeBool(false),                  // indisexclusion
+          Value::MakeBool(true),                   // indimmediate
+          Value::MakeBool(false),                  // indisclustered
+          Value::MakeBool(true),                   // indisvalid
+          Value::MakeBool(false),                  // indcheckxmin
+          Value::MakeBool(true),                   // indisready
+          Value::MakeBool(true),                   // indislive
+          Value::MakeBool(false),                  // indisreplident
+          Value::MakeText(std::move(indkey)),
+          Value::MakeText(std::move(indcoll)),
+          Value::MakeText(std::move(indclass)),
+          Value::MakeText(std::move(indoption)),
+          Value::Null(LogicalType{TypeId::TEXT}),  // indexprs
+          Value::Null(LogicalType{TypeId::TEXT}),  // indpred
+      };
+      rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+    };
+
+    if (HasExplicitPrimaryKey(*tbl)) {
+      std::vector<uint8_t> pk_descs(tbl->pk_col_indices.size(), 0);
+      emit_index_row(tbl->pk_col_indices, pk_descs, /*is_pk=*/true,
+                     /*is_unique=*/true, PgPkIndexOid(tbl->table_id));
+    }
+
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      std::vector<uint32_t> cols;
+      std::vector<uint8_t> descs;
+      cols.reserve(idx.key_columns.size());
+      descs.reserve(idx.key_columns.size());
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        cols.push_back(kc.col_idx);
+        descs.push_back(kc.is_desc ? 1 : 0);
+      }
+      emit_index_row(cols, descs, /*is_pk=*/false, idx.is_unique,
+                     PgIndexOid(idx.index_id));
+    }
+  }
+
+  return rows;
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Category Registration
+// -----------------------------------------------------------------------------
+
+void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_class",
+      .columns = kPgClassCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgClass,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_attribute",
+      .columns = kPgAttributeCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgAttribute,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_index",
+      .columns = kPgIndexCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgIndex,
+  });
+}
+
+}  // namespace rocksql::pg_catalog_detail

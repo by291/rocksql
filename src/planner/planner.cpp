@@ -94,21 +94,25 @@ std::unique_ptr<LogicalGet> MakeUserTableGet(
 }
 
 std::unique_ptr<LogicalVirtualScan> MakeVirtualTableScan(
-    VirtualTableKind kind) {
-  const VirtualTableInfo& info = GetVirtualTableInfo(kind);
+    const VirtualTable* table) {
   std::vector<uint32_t> col_indices;
   std::vector<ColumnSchema> scan_schema;
-  col_indices.reserve(info.columns.size());
-  scan_schema.reserve(info.columns.size());
+  if (table == nullptr) {
+    return std::make_unique<LogicalVirtualScan>(
+        nullptr, std::string{}, std::move(col_indices), std::move(scan_schema));
+  }
 
-  for (uint32_t i = 0; i < static_cast<uint32_t>(info.columns.size()); ++i) {
+  col_indices.reserve(table->columns.size());
+  scan_schema.reserve(table->columns.size());
+
+  for (uint32_t i = 0; i < static_cast<uint32_t>(table->columns.size()); ++i) {
     col_indices.push_back(i);
-    scan_schema.push_back(
-        ColumnSchema{std::string(info.columns[i].name), info.columns[i].type});
+    scan_schema.push_back(ColumnSchema{std::string(table->columns[i].name),
+                                       table->columns[i].type});
   }
 
   return std::make_unique<LogicalVirtualScan>(
-      kind, std::string(info.name), std::move(col_indices),
+      table, std::string(table->name), std::move(col_indices),
       std::move(scan_schema));
 }
 
@@ -141,7 +145,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
 
   if (ref.kind == BoundTableRefKind::VIRTUAL_TABLE) {
     const auto& vref = static_cast<const BoundVirtualTableRef&>(ref);
-    return MakeVirtualTableScan(vref.virtual_kind);
+    return MakeVirtualTableScan(vref.virtual_table);
   }
 
   if (ref.kind == BoundTableRefKind::SUBQUERY) {
@@ -429,7 +433,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
     case LogicalPlanKind::VIRTUAL_SCAN: {
       const auto& vs = static_cast<const LogicalVirtualScan&>(logical);
       phys = std::make_unique<PhysicalVirtualScanNode>(
-          vs.virtual_kind, vs.table_name, vs.projected_col_indices, vs.schema);
+          vs.virtual_table, vs.table_name, vs.projected_col_indices, vs.schema);
       break;
     }
 

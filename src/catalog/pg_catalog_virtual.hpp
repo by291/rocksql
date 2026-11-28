@@ -6,34 +6,47 @@
 //
 // Declares RockSQL's dynamic, non-persisted `pg_catalog.*` metadata relations,
 // deterministic PostgreSQL OID mapping helpers, typmod encoding utilities, and
-// catalog formatting entry points consumed by `Binder`, `Planner`,
-// `PhysicalVirtualScan`, and `ExpressionExecutor`.
+// catalog formatting entry points consumed by `Binder`, `Planner`, `CostModel`,
+// `PhysicalVirtualScan`, and `pg_catalog` scalar functions.
 //
-// Virtual `pg_catalog` tables NEVER occupy RocksDB KV keyspace or table IDs:
-//   - Table schemas and static catalog data (`pg_namespace`, `pg_type`, `pg_am`,
-//     `pg_collation`, `pg_roles`, and empty compatibility views such as
-//     `pg_attrdef`, `pg_constraint`, `pg_inherits`, `pg_tablespace`, etc.) are
-//     registered in a single declarative `VirtualTableSpec` table inside
-//     `src/catalog/pg_catalog_virtual.cpp`.
-//   - Live tables (`pg_class`, `pg_attribute`, `pg_index`) are synthesized on
-//     demand from `Catalog::ListTables()` and `Catalog::GetTableStats()`,
-//     reflecting every `CREATE/DROP TABLE` and `CREATE/DROP INDEX` immediately.
+// Architecture:
+//   - Virtual `pg_catalog` tables NEVER occupy RocksDB KV keyspace or table IDs.
+//   - Every virtual table is described by one self-contained `VirtualTable`
+//     descriptor (`name`, direct `std::span<const VirtualColumnDef> columns`,
+//     row-count estimator, and optional row materializer) registered in
+//     `VirtualCatalogRegistry::Instance()`.
+//   - Implementation files under `src/catalog/pg_catalog/` co-locate each
+//     relation's schema, row estimator, and row synthesizer side-by-side:
+//       * `registry.cpp`      — singleton registry, atomic validation & helpers
+//       * `live_tables.cpp`   — `pg_class`, `pg_attribute`, `pg_index`
+//       * `static_tables.cpp` — `pg_namespace`, `pg_type`, `pg_am`,
+//                               `pg_collation`, `pg_roles`
+//       * `empty_views.cpp`   — 12 schema-only PostgreSQL compatibility views
+//       * `pg_formatters.cpp` — `FormatPgTypeName`, `LookupPgTypeOidByName`,
+//                               `FormatPgIndexDef`, `IsPgRelationPublishable`
 // =============================================================================
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 
 namespace rocksql {
 
 class Catalog;
+
+// -----------------------------------------------------------------------------
+// PostgreSQL-Compatible OID Constants & Packing Helpers
+// -----------------------------------------------------------------------------
 
 // Fixed PostgreSQL-compatible OID constants for static catalog objects.
 inline constexpr int64_t kPgCatalogNsOid = 11;
@@ -87,66 +100,101 @@ inline constexpr int64_t kDefaultCollationOid = 100;
   return static_cast<uint32_t>(total);
 }
 
-// Supported virtual `pg_catalog` relations.
-enum class VirtualTableKind {
-  PG_CLASS,
-  PG_NAMESPACE,
-  PG_ATTRIBUTE,
-  PG_TYPE,
-  PG_INDEX,
-  PG_AM,
-  PG_ATTRDEF,
-  PG_COLLATION,
-  PG_CONSTRAINT,
-  PG_INHERITS,
-  PG_TABLESPACE,
-  PG_STATISTIC_EXT,
-  PG_PUBLICATION,
-  PG_PUBLICATION_NAMESPACE,
-  PG_PUBLICATION_REL,
-  PG_POLICY,
-  PG_REWRITE,
-  PG_TRIGGER,
-  PG_RULES,
-  PG_ROLES,
-
-  // Sentinel enumerator used to size compile-time catalog registries (must stay
-  // last; not a valid runtime virtual table kind).
-  kCount
-};
+// -----------------------------------------------------------------------------
+// Self-Contained Virtual Table Descriptor & Registry
+// -----------------------------------------------------------------------------
 
 struct VirtualColumnDef {
   std::string_view name;
   LogicalType type;
 };
 
-struct VirtualTableInfo {
-  VirtualTableKind kind;
+// Estimates cardinality of a virtual table scan for cost-based join ordering.
+using VirtualRowEstimateFn = double (*)(const Catalog* catalog) noexcept;
+
+// Materializes live or static rows for a virtual relation, projecting only the
+// column indices listed in `projected_col_indices`.
+using VirtualMaterializeFn = std::vector<std::vector<Value>> (*)(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices);
+
+// Immutable descriptor pairing a virtual `pg_catalog` relation's canonical
+// name, static column schema span, row-count estimator, and row synthesizer.
+struct VirtualTable {
   std::string_view name;
-  std::vector<VirtualColumnDef> columns;
+  std::span<const VirtualColumnDef> columns;
+  VirtualRowEstimateFn estimate_rows = nullptr;  // nullptr => 0.0 (empty view)
+  VirtualMaterializeFn materialize = nullptr;    // nullptr => empty view
 };
 
-// Looks up a virtual `pg_catalog` relation by exact table name.
-[[nodiscard]] std::optional<VirtualTableKind> LookupVirtualCatalogTable(
+// Process-wide immutable registry of built-in virtual `pg_catalog` relations.
+// Descriptors are owned via `std::unique_ptr<VirtualTable>` so every returned
+// `const VirtualTable*` stays pointer-stable for the entire process lifetime.
+class VirtualCatalogRegistry {
+ public:
+  // Constructs an empty registry (used internally by `Instance()` and by unit
+  // tests verifying registration validation invariants in isolation).
+  VirtualCatalogRegistry() = default;
+
+  // Returns the process-wide singleton populated deterministically on first use.
+  [[nodiscard]] static const VirtualCatalogRegistry& Instance();
+
+  VirtualCatalogRegistry(const VirtualCatalogRegistry&) = delete;
+  VirtualCatalogRegistry& operator=(const VirtualCatalogRegistry&) = delete;
+  VirtualCatalogRegistry(VirtualCatalogRegistry&&) = delete;
+  VirtualCatalogRegistry& operator=(VirtualCatalogRegistry&&) = delete;
+
+  // Validates all descriptor invariants (non-empty unique table name, non-empty
+  // column span, non-empty unique column names) BEFORE mutating internal state.
+  // Runs unconditionally in every build mode (including `-DNDEBUG`).
+  [[nodiscard]] Status TryRegisterTable(VirtualTable table);
+
+  // Registers a built-in virtual table via `TryRegisterTable`, aborting with a
+  // stderr diagnostic if any invariant fails so broken built-ins fail fast.
+  void RegisterTable(VirtualTable table);
+
+  // Looks up a virtual `pg_catalog` relation by exact lowercase name, returning
+  // `nullptr` when not found.
+  [[nodiscard]] const VirtualTable* Lookup(
+      std::string_view name) const noexcept;
+
+  // Returns all registered virtual tables in deterministic registration order.
+  [[nodiscard]] const std::vector<std::unique_ptr<VirtualTable>>& AllTables()
+      const noexcept {
+    return tables_;
+  }
+
+ private:
+  std::vector<std::unique_ptr<VirtualTable>> tables_;
+  std::unordered_map<std::string_view, const VirtualTable*> table_by_name_;
+};
+
+// -----------------------------------------------------------------------------
+// Virtual Catalog Lookup, Row Estimation & Materialization Helpers
+// -----------------------------------------------------------------------------
+
+// Convenience lookup against `VirtualCatalogRegistry::Instance()`.
+[[nodiscard]] const VirtualTable* LookupVirtualCatalogTable(
     std::string_view name) noexcept;
 
-// Returns the canonical relation name for `kind`.
-[[nodiscard]] std::string_view VirtualTableName(VirtualTableKind kind) noexcept;
+// Estimates row count for `table` using `catalog` (returns `0.0` for `nullptr`
+// or empty compatibility views whose `estimate_rows == nullptr`).
+[[nodiscard]] double EstimateVirtualTableRows(const VirtualTable* table,
+                                              const Catalog* catalog) noexcept;
 
-// Returns the static column schema span for `kind`.
-[[nodiscard]] std::span<const VirtualColumnDef> VirtualTableSchema(
-    VirtualTableKind kind) noexcept;
-
-// Returns full static schema metadata (`kind`, `name`, `columns`) for `kind`.
-[[nodiscard]] const VirtualTableInfo& GetVirtualTableInfo(
-    VirtualTableKind kind);
-
-// Materializes live rows for virtual table `kind` using `catalog`, retaining
-// only the columns listed in `projected_col_indices` (which may be empty for
-// 0-column pruning such as `SELECT COUNT(*) FROM pg_catalog.pg_class`).
+// Materializes rows for `table` using `catalog`, retaining only columns in
+// `projected_col_indices` (supports 0-column pruning for `SELECT COUNT(*)`).
 [[nodiscard]] std::vector<std::vector<Value>> MaterializeVirtualTableRows(
-    VirtualTableKind kind, const Catalog* catalog,
+    const VirtualTable* table, const Catalog* catalog,
     std::span<const uint32_t> projected_col_indices);
+
+// Projects a full synthesized virtual table row down to `projected_col_indices`.
+[[nodiscard]] std::vector<Value> ProjectVirtualRow(
+    std::span<const Value> full_row,
+    std::span<const uint32_t> projected_col_indices);
+
+// -----------------------------------------------------------------------------
+// PostgreSQL Metadata & DDL Formatting Helpers (`pg_formatters.cpp`)
+// -----------------------------------------------------------------------------
 
 // Formats PostgreSQL's `format_type(type_oid, typmod)` string representation.
 [[nodiscard]] std::string FormatPgTypeName(int64_t type_oid, int32_t typmod);
@@ -168,5 +216,17 @@ struct VirtualTableInfo {
 namespace detail {
 using rocksql::IsPgRelationPublishable;
 }  // namespace detail
+
+// -----------------------------------------------------------------------------
+// Category Registrars (Called Explicitly by `VirtualCatalogRegistry::Instance`)
+// -----------------------------------------------------------------------------
+
+namespace pg_catalog_detail {
+
+void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry);
+void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry);
+void RegisterEmptyPgCatalogViews(VirtualCatalogRegistry& registry);
+
+}  // namespace pg_catalog_detail
 
 }  // namespace rocksql

@@ -161,15 +161,15 @@ struct BoundSubqueryTableRef : BoundTableRef {
 // Virtual `pg_catalog` metadata relation leaf in a `FROM` tree.
 // Materializes rows lazily from `Catalog*` via `PhysicalVirtualScan`.
 struct BoundVirtualTableRef : BoundTableRef {
-  VirtualTableKind virtual_kind;
+  const VirtualTable* virtual_table = nullptr;
   std::string table_name;
   std::string alias;
   uint32_t col_offset = 0;
 
-  BoundVirtualTableRef(VirtualTableKind vk, std::string tbl_name,
+  BoundVirtualTableRef(const VirtualTable* vt, std::string tbl_name,
                        std::string tbl_alias, uint32_t offset)
       : BoundTableRef(BoundTableRefKind::VIRTUAL_TABLE),
-        virtual_kind(vk),
+        virtual_table(vt),
         table_name(std::move(tbl_name)),
         alias(std::move(tbl_alias)),
         col_offset(offset) {}

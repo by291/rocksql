@@ -37,11 +37,13 @@ namespace {
 // -----------------------------------------------------------------------------
 
 std::vector<BoundRelationColumn> MakeVirtualTableColumns(
-    VirtualTableKind kind) {
-  const VirtualTableInfo& info = GetVirtualTableInfo(kind);
+    const VirtualTable* table) {
   std::vector<BoundRelationColumn> cols;
-  cols.reserve(info.columns.size());
-  for (const VirtualColumnDef& col : info.columns) {
+  if (table == nullptr) {
+    return cols;
+  }
+  cols.reserve(table->columns.size());
+  for (const VirtualColumnDef& col : table->columns) {
     cols.push_back(BoundRelationColumn{std::string(col.name), col.type});
   }
   return cols;
@@ -180,12 +182,11 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
   const uint32_t offset = out_ctx->total_user_cols;
 
   auto bind_virtual =
-      [&](VirtualTableKind vkind) -> Result<std::unique_ptr<BoundTableRef>> {
-    const VirtualTableInfo& info = GetVirtualTableInfo(vkind);
+      [&](const VirtualTable* vtable) -> Result<std::unique_ptr<BoundTableRef>> {
     Status st = AddRelationBinding(
         out_ctx,
-        TableBinding{"pg_catalog", std::string(info.name), tr.alias, offset,
-                     MakeVirtualTableColumns(vkind)});
+        TableBinding{"pg_catalog", std::string(vtable->name), tr.alias, offset,
+                     MakeVirtualTableColumns(vtable)});
     if (!st.ok()) {
       return st;
     }
@@ -193,17 +194,17 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
       *out_base_tbl = nullptr;
     }
     return std::make_unique<BoundVirtualTableRef>(
-        vkind, std::string(info.name), tr.alias, offset);
+        vtable, std::string(vtable->name), tr.alias, offset);
   };
 
   if (tr.schema_name == "pg_catalog") {
-    const auto vkind = LookupVirtualCatalogTable(tr.table_name);
-    if (!vkind.has_value()) {
+    const VirtualTable* vtable = LookupVirtualCatalogTable(tr.table_name);
+    if (vtable == nullptr) {
       return Status::Error(
           SqlState::UNDEFINED_TABLE,
           "relation \"pg_catalog." + tr.table_name + "\" does not exist");
     }
-    return bind_virtual(*vkind);
+    return bind_virtual(vtable);
   }
 
   auto table_res = catalog.GetTable(tr.schema_name, tr.table_name);
@@ -224,9 +225,9 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
   }
 
   if (tr.schema_name.empty()) {
-    const auto vkind = LookupVirtualCatalogTable(tr.table_name);
-    if (vkind.has_value()) {
-      return bind_virtual(*vkind);
+    if (const VirtualTable* vtable = LookupVirtualCatalogTable(tr.table_name);
+        vtable != nullptr) {
+      return bind_virtual(vtable);
     }
   }
 
