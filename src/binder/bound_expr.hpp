@@ -107,7 +107,11 @@ enum class ScalarFuncKind {
   CURRENT_SCHEMA,
   CURRENT_DATABASE,
   VERSION,
-  ARRAY_TO_STRING
+  ARRAY_TO_STRING,
+
+  // Sentinel enumerator used to size compile-time dispatch tables (must stay
+  // last; not a valid runtime function kind).
+  kCount
 };
 
 // Supported aggregate functions resolved by Binder.

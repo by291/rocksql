@@ -634,10 +634,15 @@ struct ScalarFuncEntry {
   ScalarFuncChunkFn handler;
 };
 
-// Dispatch table pairing every `ScalarFuncKind` with its allowed `[min_args,
-// max_args]` arity range and vectorized chunk evaluator. Ordered alongside
-// `ScalarFuncIndex` below and validated in both directions at compile time.
-constexpr auto kScalarFuncTable = std::to_array<ScalarFuncEntry>({
+// Dispatch table pairing every `ScalarFuncKind` (in exact enum declaration
+// order) with its allowed `[min_args, max_args]` arity range and vectorized
+// chunk evaluator. Sized directly from `ScalarFuncKind::kCount` so appending a
+// new enumerator without registering a row fails `static_assert` at compile
+// time with zero duplicated index-mapping boilerplate.
+constexpr size_t kNumScalarFuncs =
+    static_cast<size_t>(ScalarFuncKind::kCount);
+
+constexpr std::array<ScalarFuncEntry, kNumScalarFuncs> kScalarFuncTable{{
     {ScalarFuncKind::ABS, 1, 1, &RunScalarRowLoop<&EvalAbsRow>},
     {ScalarFuncKind::LOWER, 1, 1,
      &RunScalarRowLoop<&EvalTextCaseFoldRow<true>>},
@@ -678,79 +683,12 @@ constexpr auto kScalarFuncTable = std::to_array<ScalarFuncEntry>({
      &RunScalarRowLoop<&EvalConstMetadataRow<kPgVersion>>},
     {ScalarFuncKind::ARRAY_TO_STRING, 2, 3,
      &RunScalarRowLoop<&EvalArrayToStringRow>},
-});
-
-constexpr size_t kInvalidScalarFuncIndex = std::numeric_limits<size_t>::max();
-
-template <ScalarFuncKind Kind, size_t Index>
-constexpr size_t CheckedScalarFuncIndex() noexcept {
-  static_assert(Index < kScalarFuncTable.size(),
-                "kScalarFuncTable is missing an entry for ScalarFuncKind");
-  static_assert(kScalarFuncTable[Index].kind == Kind,
-                "kScalarFuncTable entry disagrees with ScalarFuncIndex");
-  return Index;
-}
-
-// Exhaustively maps every `ScalarFuncKind` enumerator to its exact index in
-// `kScalarFuncTable`. Intentionally omits `default:` inside the `switch` so
-// `-Wswitch` (under `-Wall -Wextra -Wpedantic`) immediately flags any newly
-// added `ScalarFuncKind` enumerator without updating `scalar_functions.cpp`,
-// while `CheckedScalarFuncIndex` rejects missing or colliding table entries.
-constexpr size_t ScalarFuncIndex(ScalarFuncKind kind) noexcept {
-  switch (kind) {
-    case ScalarFuncKind::ABS:
-      return CheckedScalarFuncIndex<ScalarFuncKind::ABS, 0>();
-    case ScalarFuncKind::LOWER:
-      return CheckedScalarFuncIndex<ScalarFuncKind::LOWER, 1>();
-    case ScalarFuncKind::UPPER:
-      return CheckedScalarFuncIndex<ScalarFuncKind::UPPER, 2>();
-    case ScalarFuncKind::LENGTH:
-      return CheckedScalarFuncIndex<ScalarFuncKind::LENGTH, 3>();
-    case ScalarFuncKind::PG_GET_USERBYID:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_USERBYID, 4>();
-    case ScalarFuncKind::PG_TABLE_IS_VISIBLE:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_TABLE_IS_VISIBLE, 5>();
-    case ScalarFuncKind::FORMAT_TYPE:
-      return CheckedScalarFuncIndex<ScalarFuncKind::FORMAT_TYPE, 6>();
-    case ScalarFuncKind::PG_GET_EXPR:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_EXPR, 7>();
-    case ScalarFuncKind::PG_GET_INDEXDEF:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_INDEXDEF, 8>();
-    case ScalarFuncKind::PG_GET_CONSTRAINTDEF:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_GET_CONSTRAINTDEF, 9>();
-    case ScalarFuncKind::PG_PARTITION_ANCESTORS:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_PARTITION_ANCESTORS,
-                                    10>();
-    case ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS:
-      return CheckedScalarFuncIndex<
-          ScalarFuncKind::PG_GET_STATISTICSOBJDEF_COLUMNS, 11>();
-    case ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE:
-      return CheckedScalarFuncIndex<ScalarFuncKind::PG_RELATION_IS_PUBLISHABLE,
-                                    12>();
-    case ScalarFuncKind::ARRAY_UPPER:
-      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_UPPER, 13>();
-    case ScalarFuncKind::ARRAY_SUBSCRIPT:
-      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_SUBSCRIPT, 14>();
-    case ScalarFuncKind::ARRAY_OP_ANY:
-      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_OP_ANY, 15>();
-    case ScalarFuncKind::ARRAY_OP_ALL:
-      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_OP_ALL, 16>();
-    case ScalarFuncKind::CURRENT_SCHEMA:
-      return CheckedScalarFuncIndex<ScalarFuncKind::CURRENT_SCHEMA, 17>();
-    case ScalarFuncKind::CURRENT_DATABASE:
-      return CheckedScalarFuncIndex<ScalarFuncKind::CURRENT_DATABASE, 18>();
-    case ScalarFuncKind::VERSION:
-      return CheckedScalarFuncIndex<ScalarFuncKind::VERSION, 19>();
-    case ScalarFuncKind::ARRAY_TO_STRING:
-      return CheckedScalarFuncIndex<ScalarFuncKind::ARRAY_TO_STRING, 20>();
-  }
-  return kInvalidScalarFuncIndex;
-}
+}};
 
 constexpr bool ValidateScalarFuncTable() noexcept {
   for (size_t i = 0; i < kScalarFuncTable.size(); ++i) {
     const ScalarFuncEntry& entry = kScalarFuncTable[i];
-    if (ScalarFuncIndex(entry.kind) != i) {
+    if (entry.kind != static_cast<ScalarFuncKind>(i)) {
       return false;
     }
     if (entry.min_args > entry.max_args) {
@@ -767,7 +705,7 @@ static_assert(ValidateScalarFuncTable(),
               "kScalarFuncTable must stay aligned with enum ScalarFuncKind");
 
 const ScalarFuncEntry* LookupScalarFunc(ScalarFuncKind kind) noexcept {
-  const size_t idx = ScalarFuncIndex(kind);
+  const size_t idx = static_cast<size_t>(kind);
   if (idx >= kScalarFuncTable.size()) {
     return nullptr;
   }

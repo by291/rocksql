@@ -149,6 +149,8 @@ const char* ScalarFuncName(ScalarFuncKind fn) noexcept {
       return "version";
     case ScalarFuncKind::ARRAY_TO_STRING:
       return "array_to_string";
+    case ScalarFuncKind::kCount:
+      break;
   }
   return "UNKNOWN";
 }

@@ -108,7 +108,11 @@ enum class VirtualTableKind {
   PG_REWRITE,
   PG_TRIGGER,
   PG_RULES,
-  PG_ROLES
+  PG_ROLES,
+
+  // Sentinel enumerator used to size compile-time catalog registries (must stay
+  // last; not a valid runtime virtual table kind).
+  kCount
 };
 
 struct VirtualColumnDef {

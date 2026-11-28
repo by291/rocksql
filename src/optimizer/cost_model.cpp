@@ -922,6 +922,8 @@ double EstimateVirtualScanRows(VirtualTableKind kind,
       return 0.0;
     case VirtualTableKind::PG_ROLES:
       return 1.0;
+    case VirtualTableKind::kCount:
+      break;
   }
   return 1.0;
 }
