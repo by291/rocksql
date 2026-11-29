@@ -274,6 +274,33 @@ std::pair<bool, bool> ClassifySides(
   return {uses_left, uses_right};
 }
 
+// Returns true when `expr` contains a `FunctionVolatility::VOLATILE` scalar
+// function (e.g. `nextval`, `setval`, `pg_sleep`) whose evaluation count or
+// side effects must NEVER be duplicated or altered by pushing predicates
+// across a `LogicalProjection` / `LogicalSubquery`.
+bool ExprContainsVolatileScalar(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      return sf.func != nullptr &&
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    return false;
+  });
+}
+
+bool ProjectionContainsVolatile(const LogicalProjection& proj) noexcept {
+  for (const auto& expr : proj.expressions) {
+    if (ExprContainsVolatileScalar(expr.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
   if (node == nullptr) {
     return true;
@@ -286,6 +313,19 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::LOCK_ROWS:
       return true;
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const LogicalProjection&>(*node);
+      if (ProjectionContainsVolatile(proj)) {
+        return true;
+      }
+      for (const auto& child : node->children) {
+        if (HasSubqueryPushdownBarrier(child.get())) {
+          return true;
+        }
+      }
+      return false;
+    }
 
     case LogicalPlanKind::SUBQUERY:
       // Stop inspecting at nested subquery boundaries; each LogicalSubquery
@@ -507,6 +547,17 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
       if (!proj.children.empty() && proj.children[0] != nullptr) {
+        // Never push predicates below a `LogicalProjection` that evaluates any
+        // `VOLATILE` scalar function (e.g. `nextval('s')`): substituting and
+        // pushing would either duplicate the volatile call or alter how many
+        // rows invoke it.
+        if (ProjectionContainsVolatile(proj)) {
+          proj.children[0] =
+              PushDownRecursive(std::move(proj.children[0]), {});
+          return WrapWithFilterIfNonEmpty(std::move(node),
+                                           std::move(incoming_preds));
+        }
+
         std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
         proj_map.reserve(proj.bindings.size());
         for (size_t i = 0;

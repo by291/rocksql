@@ -1152,6 +1152,14 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
         "relation \"" + req.index_name + "\" already exists");
   }
 
+  // Enforce PostgreSQL's unified schema relation namespace across tables,
+  // implicit `<tbl>_pkey` primary keys, sequences, and secondary indexes.
+  if (RelationNameExistsLocked(norm_schema, req.index_name, nullptr)) {
+    return Status::Error(
+        SqlState::DUPLICATE_TABLE,
+        "relation \"" + req.index_name + "\" already exists");
+  }
+
   if (Status st = catalog_detail::ValidateIndexKeyColumns(
           old_table, req.index_name, req.key_columns);
       !st.ok()) {

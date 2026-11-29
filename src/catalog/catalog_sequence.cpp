@@ -347,6 +347,53 @@ std::optional<SequenceCatalogEntry> Catalog::ResolveSequenceByNameLocked(
   return ResolveSequenceByIdLocked(it->second, overlay);
 }
 
+// Formats a SQL identifier with PostgreSQL double-quoting (`"` -> `""`) when
+// it contains uppercase characters, spaces, dots, quotes, or other non-simple
+// identifier characters so re-parsing preserves the exact normalized name.
+std::string QuoteSqlIdent(std::string_view ident) {
+  bool simple = !ident.empty();
+  if (simple) {
+    const unsigned char c0 = static_cast<unsigned char>(ident[0]);
+    if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+      simple = false;
+    }
+  }
+  for (size_t i = 1; simple && i < ident.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(ident[i]);
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) {
+      simple = false;
+    }
+  }
+  if (simple) {
+    return std::string(ident);
+  }
+
+  std::string out;
+  out.reserve(ident.size() + 2);
+  out.push_back('"');
+  for (char ch : ident) {
+    if (ch == '"') {
+      out.push_back('"');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('"');
+  return out;
+}
+
+// Escapes single quotes (`'` -> `''`) for embedding inside a SQL string literal.
+std::string EscapeSqlSingleQuotes(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (char ch : text) {
+    if (ch == '\'') {
+      out.push_back('\'');
+    }
+    out.push_back(ch);
+  }
+  return out;
+}
+
 bool Catalog::RelationNameExistsLocked(
     std::string_view norm_schema, std::string_view name,
     const TxnCatalogOverlay* overlay) const {
@@ -360,6 +407,19 @@ bool Catalog::RelationNameExistsLocked(
   if (idx_res.ok() && idx_res.value().has_value()) {
     return true;
   }
+
+  // Also check implicit primary-key index names (`<table>_pkey`) across live
+  // tables in `norm_schema` so no index, sequence, or table can shadow a PK.
+  constexpr std::string_view kPkeySuffix = "_pkey";
+  if (name.size() > kPkeySuffix.size() && name.ends_with(kPkeySuffix)) {
+    const std::string_view stem(name.data(), name.size() - kPkeySuffix.size());
+    const auto tbl = ResolveTableByNameLocked(norm_schema, stem, overlay);
+    if (tbl != nullptr && !tbl->has_hidden_rowid &&
+        !tbl->pk_col_indices.empty()) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -408,6 +468,14 @@ Status Catalog::PrepareCreateTableExtrasLocked(
   out_sequences->clear();
   std::unordered_set<std::string> reserved_names;
   reserved_names.insert(new_entry->table_name);
+  if (!new_entry->has_hidden_rowid && !new_entry->pk_col_indices.empty()) {
+    reserved_names.insert(new_entry->table_name + "_pkey");
+  }
+  for (const CheckConstraintDef& chk : req.check_constraints) {
+    if (!chk.name.empty()) {
+      reserved_names.insert(chk.name);
+    }
+  }
 
   // 1. Materialize `CREATE TABLE ... UNIQUE` constraints as `is_constraint =
   //    true` unique indexes attached directly to `new_entry`.
@@ -532,9 +600,14 @@ Status Catalog::PrepareCreateTableExtrasLocked(
       col.default_expr_sql.reset();
     } else {
       // `SERIAL` / `BIGSERIAL` / `SMALLSERIAL`: synthesize canonical
-      // `nextval('<schema>.<seq_name>'::regclass)`-equivalent text default.
+      // `nextval('<quoted_schema>.<quoted_seq>')` default with proper SQL
+      // identifier double-quoting and single-quote escaping so mixed-case,
+      // dotted, or apostrophe table/column names round-trip cleanly.
+      const std::string qualified_seq =
+          QuoteSqlIdent(seq_entry.schema_name) + "." +
+          QuoteSqlIdent(seq_entry.seq_name);
       col.default_expr_sql =
-          "nextval('" + seq_entry.schema_name + "." + seq_entry.seq_name + "')";
+          "nextval('" + EscapeSqlSingleQuotes(qualified_seq) + "')";
     }
 
     out_sequences->push_back(std::move(seq_entry));
@@ -748,8 +821,14 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
   batch.Put(engine_->cf_meta(), catalog_detail::SeqDefMetaKey(validated.seq_id),
             def_json.value());
 
-  if (req.has_restart || rt.persisted_hwm < validated.min_value ||
-      rt.persisted_hwm > validated.max_value) {
+  const bool direction_flipped =
+      (updated.increment > 0) != (validated.increment > 0);
+  const bool flush_val =
+      req.has_restart || direction_flipped ||
+      rt.persisted_hwm < validated.min_value ||
+      rt.persisted_hwm > validated.max_value;
+
+  if (flush_val) {
     auto val_json =
         catalog_detail::SerializeSequenceValueJson(new_val, new_is_called);
     if (!val_json.ok()) {
@@ -765,8 +844,7 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
   }
 
   sequences_by_id_[validated.seq_id] = validated;
-  if (req.has_restart || rt.persisted_hwm < validated.min_value ||
-      rt.persisted_hwm > validated.max_value) {
+  if (flush_val) {
     rt.cur_val = new_val;
     rt.is_called = new_is_called;
     rt.persisted_hwm = new_val;
@@ -1041,10 +1119,18 @@ Status Catalog::AlterSequenceInTxn(const AlterSequenceRequest& req,
   st.upserted_sequences[validated.seq_id] = validated;
   st.seq_name_overrides[SchemaObjectKey{validated.schema_name,
                                         validated.seq_name}] = validated.seq_id;
+  // Stage runtime counter state ONLY when `RESTART` was requested or this
+  // sequence was already created/restarted in this transaction's overlay.
+  // Plain metadata `ALTER SEQUENCE` (e.g. `MAXVALUE`/`INCREMENT` without
+  // `RESTART`) leaves committed `seq_runtime_` authoritative so `nextval` /
+  // `setval` stay non-transactional and concurrent dynamic `nextval(col)`
+  // advances are never rewound on `COMMIT`.
   {
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
-    st.staged_seq_runtime[validated.seq_id] = SequenceRuntimeState{
-        new_val, new_is_called, new_val, new_is_called};
+    if (req.has_restart || st.staged_seq_runtime.contains(validated.seq_id)) {
+      st.staged_seq_runtime[validated.seq_id] = SequenceRuntimeState{
+          new_val, new_is_called, new_val, new_is_called};
+    }
   }
 
   return Status::Ok();

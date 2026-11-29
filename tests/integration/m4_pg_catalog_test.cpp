@@ -639,6 +639,10 @@ TEST(M4PgCatalogTest, VirtualOidRangesRemainDisjointAbove8191) {
   EXPECT_NE(PgPkIndexOid(10000), PgIndexOid(0));
   EXPECT_LT(PgTableOid(100000), PgPkIndexOid(0));
   EXPECT_LT(PgPkIndexOid(100000), PgIndexOid(0));
+  EXPECT_LT(PgIndexOid(1000000), PgAttrdefOid(0, 0));
+  EXPECT_LT(PgAttrdefOid(1000000, 65535), PgPkConstraintOid(0));
+  EXPECT_LT(PgPkConstraintOid(1000000), PgUniqueConstraintOid(0));
+  EXPECT_LT(PgUniqueConstraintOid(1000000), PgCheckConstraintOid(0, 0));
 }
 
 }  // namespace

@@ -107,8 +107,44 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name) {
 }
 
 // -----------------------------------------------------------------------------
-// Live Index DDL & Publishability Inspection
+// Live Index & Constraint DDL + Publishability Inspection
 // -----------------------------------------------------------------------------
+
+namespace {
+
+// Double-quotes a SQL identifier when it contains uppercase characters, spaces,
+// punctuation, or starts with a digit so formatted DDL stays valid PG SQL.
+std::string QuotePgIdentIfNeeded(std::string_view ident) {
+  bool simple = !ident.empty();
+  if (simple) {
+    const unsigned char c0 = static_cast<unsigned char>(ident[0]);
+    if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+      simple = false;
+    }
+  }
+  for (size_t i = 1; simple && i < ident.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(ident[i]);
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) {
+      simple = false;
+    }
+  }
+  if (simple) {
+    return std::string(ident);
+  }
+  std::string out;
+  out.reserve(ident.size() + 2);
+  out.push_back('"');
+  for (char ch : ident) {
+    if (ch == '"') {
+      out.push_back('"');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('"');
+  return out;
+}
+
+}  // namespace
 
 std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
                                             int64_t indexrelid, int32_t colno) {
@@ -121,7 +157,8 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
       continue;
     }
 
-    const std::string& schema = tbl->schema_name;
+    const std::string schema = QuotePgIdentIfNeeded(tbl->schema_name);
+    const std::string q_tbl = QuotePgIdentIfNeeded(tbl->table_name);
 
     // Case 1: Explicit PRIMARY KEY index (`<table>_pkey`).
     if (HasExplicitPrimaryKey(*tbl) &&
@@ -135,19 +172,20 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
         if (col_idx >= tbl->columns.size()) {
           return std::nullopt;
         }
-        return tbl->columns[col_idx].name;
+        return QuotePgIdentIfNeeded(tbl->columns[col_idx].name);
       }
 
-      std::vector<std::string_view> pk_cols;
+      std::vector<std::string> pk_cols;
       pk_cols.reserve(tbl->pk_col_indices.size());
       for (uint32_t col_idx : tbl->pk_col_indices) {
-        pk_cols.push_back((col_idx < tbl->columns.size())
-                              ? std::string_view(tbl->columns[col_idx].name)
-                              : std::string_view("?"));
+        pk_cols.push_back(
+            (col_idx < tbl->columns.size())
+                ? QuotePgIdentIfNeeded(tbl->columns[col_idx].name)
+                : std::string("?"));
       }
-      return fmt::format("CREATE UNIQUE INDEX {}_pkey ON {}.{} USING btree ({})",
-                         tbl->table_name, schema, tbl->table_name,
-                         fmt::join(pk_cols, ", "));
+      return fmt::format("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})",
+                         QuotePgIdentIfNeeded(tbl->table_name + "_pkey"),
+                         schema, q_tbl, fmt::join(pk_cols, ", "));
     }
 
     // Case 2: Secondary indexes declared via `CREATE [UNIQUE] INDEX`.
@@ -165,22 +203,22 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
         if (col_idx >= tbl->columns.size()) {
           return std::nullopt;
         }
-        return tbl->columns[col_idx].name;
+        return QuotePgIdentIfNeeded(tbl->columns[col_idx].name);
       }
 
       std::vector<std::string> key_parts;
       key_parts.reserve(idx.key_columns.size());
       for (const IndexColumnDef& kc : idx.key_columns) {
-        const std::string_view col_name =
+        const std::string col_name =
             (kc.col_idx < tbl->columns.size())
-                ? std::string_view(tbl->columns[kc.col_idx].name)
-                : std::string_view("?");
+                ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
+                : std::string("?");
         key_parts.push_back(kc.is_desc ? fmt::format("{} DESC", col_name)
-                                       : std::string(col_name));
+                                       : col_name);
       }
       return fmt::format("{} {} ON {}.{} USING btree ({})",
                          idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
-                         idx.index_name, schema, tbl->table_name,
+                         QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
                          fmt::join(key_parts, ", "));
     }
   }
@@ -198,12 +236,13 @@ std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
     // 1. Primary key constraint (`'p'`).
     if (HasExplicitPrimaryKey(*tbl) &&
         con_oid == PgPkConstraintOid(tbl->table_id)) {
-      std::vector<std::string_view> pk_cols;
+      std::vector<std::string> pk_cols;
       pk_cols.reserve(tbl->pk_col_indices.size());
       for (uint32_t col_idx : tbl->pk_col_indices) {
-        pk_cols.push_back((col_idx < tbl->columns.size())
-                              ? std::string_view(tbl->columns[col_idx].name)
-                              : std::string_view("?"));
+        pk_cols.push_back(
+            (col_idx < tbl->columns.size())
+                ? QuotePgIdentIfNeeded(tbl->columns[col_idx].name)
+                : std::string("?"));
       }
       return fmt::format("PRIMARY KEY ({})", fmt::join(pk_cols, ", "));
     }
@@ -214,12 +253,13 @@ std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
         continue;
       }
       if (con_oid == PgUniqueConstraintOid(idx.index_id)) {
-        std::vector<std::string_view> uq_cols;
+        std::vector<std::string> uq_cols;
         uq_cols.reserve(idx.key_columns.size());
         for (const IndexColumnDef& kc : idx.key_columns) {
-          uq_cols.push_back((kc.col_idx < tbl->columns.size())
-                                ? std::string_view(tbl->columns[kc.col_idx].name)
-                                : std::string_view("?"));
+          uq_cols.push_back(
+              (kc.col_idx < tbl->columns.size())
+                  ? QuotePgIdentIfNeeded(tbl->columns[kc.col_idx].name)
+                  : std::string("?"));
         }
         return fmt::format("UNIQUE ({})", fmt::join(uq_cols, ", "));
       }

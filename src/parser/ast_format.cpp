@@ -40,11 +40,46 @@ std::string FormatSqlStringLiteral(std::string_view s) {
   return out;
 }
 
+// Returns true when `ident` is a PostgreSQL reserved / type-function keyword
+// that must be double-quoted to avoid syntax errors when re-parsed via
+// `Parser::ParseExpr` (e.g. column named `"order"`, `"user"`, `"default"`).
+bool IsReservedSqlKeyword(std::string_view ident) noexcept {
+  static constexpr std::string_view kKeywords[] = {
+      "all",          "analyse",   "analyze",   "and",       "any",
+      "array",        "as",        "asc",       "asymmetric","authorization",
+      "between",      "binary",    "both",      "case",      "cast",
+      "check",        "collate",   "collation", "column",    "concurrently",
+      "constraint",   "create",    "cross",     "current_catalog",
+      "current_date", "current_role", "current_schema", "current_time",
+      "current_timestamp", "current_user", "default", "deferrable", "desc",
+      "distinct",     "do",        "else",      "end",       "except",
+      "false",        "fetch",     "for",       "foreign",   "freeze",
+      "from",         "full",      "grant",     "group",     "having",
+      "ilike",        "in",        "initially", "inner",     "intersect",
+      "into",         "is",        "isnull",    "join",      "lateral",
+      "leading",      "left",      "like",      "limit",     "localtime",
+      "localtimestamp", "natural", "not",       "notnull",   "null",
+      "offset",       "on",        "only",      "or",        "order",
+      "outer",        "overlaps",  "placing",   "primary",   "references",
+      "returning",    "right",     "select",    "session_user", "similar",
+      "some",         "symmetric", "system_user", "table",   "tablesample",
+      "then",         "to",        "trailing",  "true",      "union",
+      "unique",       "user",      "using",     "variadic",  "verbose",
+      "when",         "where",     "window",    "with",
+  };
+  for (std::string_view kw : kKeywords) {
+    if (ident == kw) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Formats a SQL identifier, double-quoting (`"` -> `""`) whenever it contains
-// uppercase letters, punctuation, spaces, or begins with a digit so re-parsing
-// preserves the exact normalized name.
+// uppercase letters, punctuation, spaces, begins with a digit, or matches a
+// reserved SQL keyword so re-parsing preserves the exact normalized name.
 std::string FormatSqlIdentifier(std::string_view ident) {
-  bool needs_quotes = ident.empty();
+  bool needs_quotes = ident.empty() || IsReservedSqlKeyword(ident);
   if (!needs_quotes) {
     const char first = ident.front();
     if (!((first >= 'a' && first <= 'z') || first == '_')) {
@@ -340,6 +375,34 @@ std::string FormatExpr(const Expr& expr) {
 
     case ExprKind::FUNC_CALL: {
       const auto& e = static_cast<const FuncCallExpr&>(expr);
+
+      // Deparse internal array-operator helpers back into standard PostgreSQL
+      // SQL syntax so `CHECK`/`DEFAULT` expressions round-trip cleanly through
+      // `Parser::ParseExpr` and `pg_get_constraintdef` never leaks internal
+      // `__array_*` helper names.
+      if (e.func_name == "__array_subscript" && e.args.size() == 2 &&
+          e.args[0] != nullptr && e.args[1] != nullptr) {
+        const std::string base = FormatExpr(*e.args[0]);
+        const std::string idx = FormatExpr(*e.args[1]);
+        if (e.args[0]->kind == ExprKind::COLUMN_REF) {
+          return base + "[" + idx + "]";
+        }
+        return "(" + base + ")[" + idx + "]";
+      }
+
+      if ((e.func_name == "__array_op_any" ||
+           e.func_name == "__array_op_all") &&
+          e.args.size() == 3 && e.args[0] != nullptr && e.args[1] != nullptr &&
+          e.args[2] != nullptr && e.args[0]->kind == ExprKind::LITERAL) {
+        const auto& op_lit = static_cast<const LiteralExpr&>(*e.args[0]);
+        if (!op_lit.value.IsNull() && op_lit.value.Type().id == TypeId::TEXT) {
+          const char* quant =
+              (e.func_name == "__array_op_any") ? "ANY" : "ALL";
+          return "(" + FormatExpr(*e.args[1]) + " " + op_lit.value.GetText() +
+                 " " + quant + " (" + FormatExpr(*e.args[2]) + "))";
+        }
+      }
+
       std::string out = e.func_name + "(";
       if (e.agg_star) {
         out += "*";

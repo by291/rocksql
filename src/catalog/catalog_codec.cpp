@@ -502,10 +502,11 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
       // `identity_seq_id` fields (absent in pre-Phase-2.2a table metadata).
       if (const auto def_it = col_json.find("default_expr_sql");
           def_it != col_json.end() && !def_it->is_null()) {
-        if (!def_it->is_string()) {
+        if (!def_it->is_string() || def_it->get<std::string>().empty()) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
-              "Catalog: malformed 'default_expr_sql' in JSON column metadata");
+              "Catalog: malformed or empty 'default_expr_sql' in JSON column "
+              "metadata");
         }
         col.default_expr_sql = def_it->get<std::string>();
       }

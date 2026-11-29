@@ -660,5 +660,160 @@ TEST(P22aSequencesDefaultsCheckUniqueTest,
   EXPECT_EQ(oc_idx.rows_affected, 0u);
 }
 
+TEST(P22aSequencesDefaultsCheckUniqueTest, ReviewFindingsRegressionSuite) {
+  P22aTestDb env("review_findings");
+
+  // ---------------------------------------------------------------------------
+  // Critical #1: Cross-namespace & transactional auto-generated name collisions
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE TABLE ns_tbl (id INT PRIMARY KEY, v INT)");
+  EXPECT_FALSE(env.ExecStatus("CREATE INDEX ns_tbl ON ns_tbl (v)").ok());
+  EXPECT_FALSE(env.ExecStatus("CREATE INDEX ns_tbl_pkey ON ns_tbl (v)").ok());
+  EXPECT_FALSE(env.ExecStatus("CREATE SEQUENCE ns_tbl_pkey").ok());
+
+  // Concurrent Tx1 stages `CREATE TABLE t_race (id SERIAL, code TEXT UNIQUE)`
+  // while Tx2 commits `CREATE SEQUENCE t_race_id_seq` -> Tx1 COMMIT MUST fail
+  // cleanly rather than writing duplicate sequence names to `cf_meta`.
+  auto s1 = env.db->CreateSession();
+  auto s2 = env.db->CreateSession();
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE t_race (id SERIAL, code TEXT UNIQUE)").ok());
+  ASSERT_TRUE(s2->Execute("CREATE SEQUENCE t_race_id_seq").ok());
+  auto commit_res = s1->Execute("COMMIT");
+  EXPECT_FALSE(commit_res.ok());
+
+  // ---------------------------------------------------------------------------
+  // Important #1: `FormatExpr` / `ParseExpr` on array ops & reserved keywords
+  // ---------------------------------------------------------------------------
+  env.MustExec(
+      "CREATE TABLE t_arr ("
+      "  id INT PRIMARY KEY,"
+      "  status TEXT CHECK (status = ANY('{a,b}')),"
+      "  arr TEXT CHECK (arr[1] = 'x')"
+      ")");
+  env.MustExec("INSERT INTO t_arr VALUES (1, 'a', '{x,y}')");
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO t_arr VALUES (2, 'z', '{x,y}')").sql_state(),
+      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO t_arr VALUES (3, 'a', '{z,y}')").sql_state(),
+      SqlState::CHECK_VIOLATION);
+
+  auto arr_cons = env.MustExec(
+      "SELECT pg_catalog.pg_get_constraintdef(c.oid) "
+      "FROM pg_catalog.pg_constraint c "
+      "JOIN pg_catalog.pg_class r ON r.oid = c.conrelid "
+      "WHERE r.relname = 't_arr' AND c.contype = 'c'");
+  for (const auto& row : arr_cons.rows) {
+    EXPECT_EQ(row[0].GetText().find("__array_"), std::string::npos)
+        << row[0].GetText();
+  }
+
+  env.MustExec("CREATE TABLE t_kw (\"order\" INT CHECK (\"order\" > 0))");
+  env.MustExec("INSERT INTO t_kw VALUES (5)");
+  EXPECT_EQ(env.ExecStatus("INSERT INTO t_kw VALUES (-1)").sql_state(),
+            SqlState::CHECK_VIOLATION);
+
+  // ---------------------------------------------------------------------------
+  // Important #2: Quoted/mixed-case/apostrophe `SERIAL` table & column names
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE TABLE \"Orders\" (\"Id\" SERIAL PRIMARY KEY, v INT)");
+  auto r_q1 =
+      env.MustExec("INSERT INTO \"Orders\" (v) VALUES (10), (20) RETURNING \"Id\"");
+  ASSERT_EQ(r_q1.rows.size(), 2u);
+  EXPECT_EQ(r_q1.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(r_q1.rows[1][0].GetInt4(), 2);
+
+  env.MustExec("CREATE TABLE \"a'b\" (id SERIAL PRIMARY KEY, v INT)");
+  auto r_q2 = env.MustExec("INSERT INTO \"a'b\" (v) VALUES (7) RETURNING id");
+  ASSERT_EQ(r_q2.rows.size(), 1u);
+  EXPECT_EQ(r_q2.rows[0][0].GetInt4(), 1);
+
+  // ---------------------------------------------------------------------------
+  // Important #3: `PredicatePushdown` must NOT duplicate `VOLATILE` `nextval`
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE SEQUENCE s_push");
+  auto push_res = env.MustExec(
+      "SELECT id FROM ("
+      "  SELECT nextval('s_push') AS id, x FROM (VALUES (1), (2), (3)) AS v(x)"
+      ") AS sub WHERE id > 1");
+  ASSERT_EQ(push_res.rows.size(), 2u);
+  EXPECT_EQ(push_res.rows[0][0].GetInt8(), 2);
+  EXPECT_EQ(push_res.rows[1][0].GetInt8(), 3);
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_push')").rows[0][0].GetInt8(), 4);
+
+  // ---------------------------------------------------------------------------
+  // Important #4: Transactional `ALTER SEQUENCE` without `RESTART` preserves
+  // non-transactional `nextval` and does not rewind concurrent dynamic `nextval`
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE SEQUENCE s_alt");
+  env.MustExec("BEGIN");
+  env.MustExec("ALTER SEQUENCE s_alt MAXVALUE 1000");
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_alt')").rows[0][0].GetInt8(), 1);
+  env.MustExec("ROLLBACK");
+  // Non-transactional `nextval` MUST NOT rewind on rollback.
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_alt')").rows[0][0].GetInt8(), 2);
+
+  // Dynamic `nextval(col)` on Tx2 while Tx1 runs `ALTER SEQUENCE` (no RESTART).
+  env.MustExec("CREATE SEQUENCE s_dyn");
+  env.MustExec("CREATE TABLE seq_names (name TEXT)");
+  env.MustExec("INSERT INTO seq_names VALUES ('s_dyn'), ('s_dyn'), ('s_dyn')");
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s1->Execute("ALTER SEQUENCE s_dyn MAXVALUE 1000").ok());
+  ASSERT_TRUE(s2->Execute("SELECT nextval(name) FROM seq_names").ok());
+  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  // Next value MUST continue from 4, never rewinding back to 1!
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_dyn')").rows[0][0].GetInt8(), 4);
+
+  // ---------------------------------------------------------------------------
+  // Important #5: Constraint-name uniqueness across PK, UNIQUE, and CHECK
+  // ---------------------------------------------------------------------------
+  EXPECT_EQ(
+      env.ExecStatus(
+             "CREATE TABLE dup_c1 (id INT PRIMARY KEY, "
+             "CONSTRAINT dup_c1_pkey CHECK (id > 0))")
+          .sql_state(),
+      SqlState::DUPLICATE_OBJECT);
+  EXPECT_EQ(
+      env.ExecStatus(
+             "CREATE TABLE dup_c2 (a INT, CONSTRAINT c_same UNIQUE (a), "
+             "CONSTRAINT c_same CHECK (a > 0))")
+          .sql_state(),
+      SqlState::DUPLICATE_OBJECT);
+
+  // ---------------------------------------------------------------------------
+  // Minor #1: `::regclass` unescaping `""` -> `"`
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE SEQUENCE \"q\"\"seq\"");
+  EXPECT_EQ(
+      env.MustExec("SELECT nextval('\"q\"\"seq\"'::regclass)").rows[0][0].GetInt8(),
+      1);
+
+  // ---------------------------------------------------------------------------
+  // Minor #5: `ALTER SEQUENCE` direction flip flushes `seq_val` on disk
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE SEQUENCE s_flip START WITH 1 INCREMENT BY 1 CACHE 16");
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_flip')").rows[0][0].GetInt8(), 1);
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_flip')").rows[0][0].GetInt8(), 2);
+  env.MustExec(
+      "ALTER SEQUENCE s_flip INCREMENT BY -1 MINVALUE -100 MAXVALUE 100");
+  // Simulate crash/reopen right after direction flip without calling nextval.
+  s1.reset();
+  s2.reset();
+  env.session.reset();
+  env.db.reset();
+  {
+    DbConfig cfg;
+    cfg.data_dir = env.dir.string();
+    cfg.gc_interval_ms = 0;
+    env.db = Database::Open(cfg).value();
+    env.session = env.db->CreateSession();
+  }
+  // After restart, descending sequence MUST step down from 2 -> 1 (not from old
+  // ascending HWM 16 -> 15!).
+  EXPECT_EQ(env.MustExec("SELECT nextval('s_flip')").rows[0][0].GetInt8(), 1);
+}
+
 }  // namespace
 }  // namespace rocksql

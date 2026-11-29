@@ -484,9 +484,23 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         "column name \"_rowid\" conflicts with internal row identifier");
   }
 
-  // 3. Validate column-level and table-level `UNIQUE` constraints.
+  // 3. Validate column-level and table-level `UNIQUE` constraints and enforce
+  //    one shared per-table constraint-name namespace across PRIMARY KEY
+  //    (`<table>_pkey`), UNIQUE, and CHECK constraints (`42710` on duplicates).
+  std::unordered_set<std::string> used_constraint_names;
+  if (!req.pk_column_names.empty()) {
+    used_constraint_names.insert(req.table_name + "_pkey");
+  }
+
   for (const ast::ColumnSpec& spec : stmt.columns) {
     if (spec.is_unique) {
+      if (!spec.unique_constraint_name.empty() &&
+          !used_constraint_names.insert(spec.unique_constraint_name).second) {
+        return Status::Errorf(
+            SqlState::DUPLICATE_OBJECT,
+            "duplicate constraint name \"{}\" on table \"{}\"",
+            spec.unique_constraint_name, req.table_name);
+      }
       req.unique_constraints.push_back(
           CreateTableUniqueSpec{spec.unique_constraint_name, {spec.name}});
     }
@@ -495,6 +509,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     if (uq.columns.empty()) {
       return Status::Error(SqlState::SYNTAX_ERROR,
                            "UNIQUE constraint must specify at least one column");
+    }
+    if (!uq.name.empty() && !used_constraint_names.insert(uq.name).second) {
+      return Status::Errorf(
+          SqlState::DUPLICATE_OBJECT,
+          "duplicate constraint name \"{}\" on table \"{}\"", uq.name,
+          req.table_name);
     }
     std::unordered_set<uint32_t> seen_uq_cols;
     for (const std::string& col_name : uq.columns) {
@@ -533,7 +553,6 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     return st;
   }
 
-  std::unordered_set<std::string> used_check_names;
   auto add_check_constraint = [&](const ast::CheckConstraintSpec& chk,
                                   const std::string& auto_base) -> Status {
     if (chk.expr == nullptr) {
@@ -565,16 +584,16 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
     std::string final_name = chk.name;
     if (!final_name.empty()) {
-      if (!used_check_names.insert(final_name).second) {
+      if (!used_constraint_names.insert(final_name).second) {
         return Status::Errorf(
             SqlState::DUPLICATE_OBJECT,
-            "duplicate check constraint name \"{}\" on table \"{}\"",
+            "duplicate constraint name \"{}\" on table \"{}\"",
             final_name, req.table_name);
       }
     } else {
       final_name = auto_base;
-      for (uint32_t suffix = 1; !used_check_names.insert(final_name).second;
-           ++suffix) {
+      for (uint32_t suffix = 1;
+           !used_constraint_names.insert(final_name).second; ++suffix) {
         final_name = auto_base + std::to_string(suffix);
       }
     }

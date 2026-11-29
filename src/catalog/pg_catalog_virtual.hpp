@@ -86,24 +86,27 @@ inline constexpr int64_t kDefaultCollationOid = 100;
   return 1'000'000'000LL + static_cast<int64_t>(index_id);
 }
 
+// Non-overlapping 64-bit virtual OID ranges for `pg_attrdef` and
+// `pg_constraint` (`p`/`u`/`c`) using wide disjoint bit prefixes so `table_id`
+// values can grow past millions without ever colliding across ranges.
 [[nodiscard]] constexpr int64_t PgAttrdefOid(uint32_t table_id,
                                              uint32_t attnum) noexcept {
-  return 1'200'000'000LL + static_cast<int64_t>(table_id) * 10'000LL +
+  return (int64_t{1} << 40) + (static_cast<int64_t>(table_id) << 16) +
          static_cast<int64_t>(attnum);
 }
 
 [[nodiscard]] constexpr int64_t PgPkConstraintOid(uint32_t table_id) noexcept {
-  return 1'500'000'000LL + static_cast<int64_t>(table_id);
+  return (int64_t{2} << 40) + static_cast<int64_t>(table_id);
 }
 
 [[nodiscard]] constexpr int64_t PgUniqueConstraintOid(
     uint32_t index_id) noexcept {
-  return 1'600'000'000LL + static_cast<int64_t>(index_id);
+  return (int64_t{3} << 40) + static_cast<int64_t>(index_id);
 }
 
 [[nodiscard]] constexpr int64_t PgCheckConstraintOid(
     uint32_t table_id, uint32_t check_idx) noexcept {
-  return 1'800'000'000LL + static_cast<int64_t>(table_id) * 10'000LL +
+  return (int64_t{4} << 40) + (static_cast<int64_t>(table_id) << 16) +
          static_cast<int64_t>(check_idx) + 1LL;
 }
 

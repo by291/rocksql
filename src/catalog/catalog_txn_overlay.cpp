@@ -595,6 +595,14 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
           "relation \"" + req.index_name + "\" already exists");
     }
 
+    // Reject collisions against tables, implicit `<tbl>_pkey` PKs, or
+    // sequences in the same schema.
+    if (RelationNameExistsLocked(norm_schema, req.index_name, existing_ov)) {
+      return Status::Error(
+          SqlState::DUPLICATE_TABLE,
+          "relation \"" + req.index_name + "\" already exists");
+    }
+
     if (Status st = catalog_detail::ValidateIndexKeyColumns(
             *old_table_ptr, req.index_name, req.key_columns);
         !st.ok()) {
@@ -984,6 +992,66 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   //    `seq:rowid:<tid>`). Tables containing newly created indexes defer
   //    JSON serialization until `ExecuteBarrierDdlCommit` assigns
   //    `effective_commit_ts` so `created_commit_ts` matches the commit batch.
+  //
+  // First, enforce global cross-namespace relation-name uniqueness against
+  // committed catalog state (excluding objects dropped by THIS transaction) so
+  // concurrent `CREATE TABLE` (with auto-named `SERIAL`/`UNIQUE`), `CREATE
+  // SEQUENCE`, and `CREATE INDEX` can NEVER commit duplicate `(schema, name)`
+  // entries into `cf_meta`.
+  auto committed_name_conflicts = [&](const std::string& schema,
+                                      const std::string& name,
+                                      uint32_t self_tid,
+                                      uint32_t self_iid,
+                                      uint32_t self_sid) -> bool {
+    if (const auto tit = tables_by_name_.find(SchemaObjectView{schema, name});
+        tit != tables_by_name_.end() &&
+        tit->second->table_id != self_tid &&
+        !st.deleted_table_ids.contains(tit->second->table_id)) {
+      return true;
+    }
+    if (const auto sit = sequences_by_name_.find(SchemaObjectView{schema, name});
+        sit != sequences_by_name_.end() &&
+        sit->second != self_sid &&
+        !st.deleted_seq_ids.contains(sit->second)) {
+      return true;
+    }
+    if (const auto iit = indexes_by_name_.find(SchemaObjectView{schema, name});
+        iit != indexes_by_name_.end() &&
+        iit->second.index_id != self_iid &&
+        !st.deleted_table_ids.contains(iit->second.table_id)) {
+      // Check whether this committed index was dropped in `st.upserted_tables`.
+      bool idx_dropped_in_txn = false;
+      if (const auto ut_it = st.upserted_tables.find(iit->second.table_id);
+          ut_it != st.upserted_tables.end()) {
+        idx_dropped_in_txn = true;
+        for (const IndexCatalogEntry& u_idx : ut_it->second->indexes) {
+          if (u_idx.index_id == iit->second.index_id) {
+            idx_dropped_in_txn = false;
+            break;
+          }
+        }
+      }
+      if (!idx_dropped_in_txn) {
+        return true;
+      }
+    }
+    constexpr std::string_view kPkeySuffix = "_pkey";
+    if (name.size() > kPkeySuffix.size() &&
+        std::string_view(name).ends_with(kPkeySuffix)) {
+      const std::string_view stem(name.data(),
+                                  name.size() - kPkeySuffix.size());
+      if (const auto ptit = tables_by_name_.find(SchemaObjectView{schema, stem});
+          ptit != tables_by_name_.end() &&
+          ptit->second->table_id != self_tid &&
+          !st.deleted_table_ids.contains(ptit->second->table_id) &&
+          !ptit->second->has_hidden_rowid &&
+          !ptit->second->pk_col_indices.empty()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   std::vector<uint32_t> surviving_tids;
   surviving_tids.reserve(st.upserted_tables.size());
   for (const auto& [tid, entry_ptr] : st.upserted_tables) {
@@ -993,6 +1061,40 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     }
   }
   std::sort(surviving_tids.begin(), surviving_tids.end());
+
+  for (uint32_t tid : surviving_tids) {
+    const std::shared_ptr<const TableCatalogEntry>& entry_ptr =
+        st.upserted_tables.at(tid);
+    if (st.created_table_ids.contains(tid)) {
+      if (committed_name_conflicts(entry_ptr->schema_name,
+                                   entry_ptr->table_name, tid, 0, 0)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + entry_ptr->table_name + "\" already exists");
+      }
+      if (!entry_ptr->has_hidden_rowid && !entry_ptr->pk_col_indices.empty()) {
+        const std::string pkey_name = entry_ptr->table_name + "_pkey";
+        if (committed_name_conflicts(entry_ptr->schema_name, pkey_name, tid, 0,
+                                     0)) {
+          return Status::Error(
+              SqlState::DUPLICATE_TABLE,
+              "relation \"" + pkey_name + "\" already exists");
+        }
+      }
+    }
+    for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
+      const uint64_t key_id = EncodeIndexKeyId(tid, idx.index_id);
+      if (st.created_index_keys.contains(key_id) ||
+          st.created_table_ids.contains(tid)) {
+        if (committed_name_conflicts(idx.schema_name, idx.index_name, 0,
+                                     idx.index_id, 0)) {
+          return Status::Error(
+              SqlState::DUPLICATE_TABLE,
+              "relation \"" + idx.index_name + "\" already exists");
+        }
+      }
+    }
+  }
 
   bool has_surviving_created_table = false;
   {
@@ -1058,6 +1160,15 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
     for (uint32_t sid : surviving_sids) {
       const SequenceCatalogEntry& seq_entry = st.upserted_sequences.at(sid);
+      if (st.created_seq_ids.contains(sid)) {
+        if (committed_name_conflicts(seq_entry.schema_name, seq_entry.seq_name,
+                                     0, 0, sid)) {
+          return Status::Error(
+              SqlState::DUPLICATE_TABLE,
+              "relation \"" + seq_entry.seq_name + "\" already exists");
+        }
+      }
+
       auto def_json = catalog_detail::SerializeSequenceJson(seq_entry);
       if (!def_json.ok()) {
         return def_json.status();
@@ -1074,6 +1185,39 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         }
         plan.meta_puts.emplace_back(catalog_detail::SeqValMetaKey(sid),
                                     std::move(val_json).value());
+      } else if (const auto prev_it = sequences_by_id_.find(sid);
+                 prev_it != sequences_by_id_.end()) {
+        // Pre-existing sequence altered WITHOUT `RESTART`: re-validate live
+        // committed `cur_val` against the new `[min_value, max_value]` (in case
+        // concurrent dynamic `nextval(col)` advanced it) and flush `seq_val`
+        // whenever increment direction flipped or `persisted_hwm` fell outside
+        // the tightened bounds.
+        if (const auto live_it = seq_runtime_.find(sid);
+            live_it != seq_runtime_.end()) {
+          const SequenceRuntimeState& live_rt = live_it->second;
+          if (live_rt.is_called &&
+              (live_rt.cur_val < seq_entry.min_value ||
+               live_rt.cur_val > seq_entry.max_value)) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "current value ({}) of sequence \"{}\" is out of bounds "
+                "({}..{})",
+                live_rt.cur_val, seq_entry.seq_name, seq_entry.min_value,
+                seq_entry.max_value);
+          }
+          const bool dir_flipped =
+              (prev_it->second.increment > 0) != (seq_entry.increment > 0);
+          if (dir_flipped || live_rt.persisted_hwm < seq_entry.min_value ||
+              live_rt.persisted_hwm > seq_entry.max_value) {
+            auto val_json = catalog_detail::SerializeSequenceValueJson(
+                live_rt.cur_val, live_rt.is_called);
+            if (!val_json.ok()) {
+              return val_json.status();
+            }
+            plan.meta_puts.emplace_back(catalog_detail::SeqValMetaKey(sid),
+                                        std::move(val_json).value());
+          }
+        }
       }
 
       if (st.created_seq_ids.contains(sid)) {
@@ -1245,12 +1389,25 @@ void Catalog::ApplyTxnOverlayCommit(
         if (st.deleted_seq_ids.contains(sid)) {
           continue;
         }
+        const auto prev_it = sequences_by_id_.find(sid);
+        const bool had_prev = (prev_it != sequences_by_id_.end());
+        const bool dir_flipped =
+            had_prev &&
+            ((prev_it->second.increment > 0) != (seq_entry.increment > 0));
         sequences_by_id_[sid] = seq_entry;
         sequences_by_name_[SchemaObjectKey{seq_entry.schema_name,
                                            seq_entry.seq_name}] = sid;
         if (const auto rt_it = st.staged_seq_runtime.find(sid);
             rt_it != st.staged_seq_runtime.end()) {
           seq_runtime_[sid] = rt_it->second;
+        } else if (const auto live_it = seq_runtime_.find(sid);
+                   live_it != seq_runtime_.end()) {
+          if (dir_flipped ||
+              live_it->second.persisted_hwm < seq_entry.min_value ||
+              live_it->second.persisted_hwm > seq_entry.max_value) {
+            live_it->second.persisted_hwm = live_it->second.cur_val;
+            live_it->second.persisted_is_called = live_it->second.is_called;
+          }
         }
       }
     }
