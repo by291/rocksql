@@ -84,6 +84,35 @@ bool IsCurrentBlocker(const auto& bucket, uint64_t txn_id, RowLockMode mode,
 
 }  // namespace
 
+std::string LockManager::EncodeTableMdlKey(std::string_view norm_schema,
+                                           std::string_view table_name) {
+  // Leading '\0' separates MDL keys from `KeyCodec::kTablePrefix (0x01)` and
+  // `KeyCodec::kIndexPrefix (0x02)` KV keys; embedded '\0' avoids delimiter
+  // collisions between schema and table identifiers.
+  std::string key;
+  key.reserve(1 + 8 + norm_schema.size() + 1 + table_name.size());
+  key.push_back('\0');
+  key.append("mdl:tbl:");
+  key.append(norm_schema);
+  key.push_back('\0');
+  key.append(table_name);
+  return key;
+}
+
+std::string LockManager::EncodeIndexMdlKey(std::string_view norm_schema,
+                                           std::string_view index_name) {
+  // Distinct `"mdl:idx:"` prefix ensures index-name MDL keys never collide with
+  // table MDL keys or data-layer `0x01`/`0x02` KV keys.
+  std::string key;
+  key.reserve(1 + 8 + norm_schema.size() + 1 + index_name.size());
+  key.push_back('\0');
+  key.append("mdl:idx:");
+  key.append(norm_schema);
+  key.push_back('\0');
+  key.append(index_name);
+  return key;
+}
+
 bool LockManager::CanGrantLocked(const LockBucket& bucket, uint64_t txn_id,
                                  RowLockMode mode) {
   const auto held_it = bucket.holders.find(txn_id);
@@ -281,8 +310,18 @@ bool LockManager::HasCycleLocked(
 
 void LockManager::GrantLockLocked(State& state, LockBucket& bucket,
                                   uint64_t txn_id, uint32_t session_pid,
+                                  uint32_t table_id, LockResourceKind kind,
                                   std::string_view logical_key,
                                   RowLockMode mode) {
+  if (bucket.holders.empty() && bucket.waiters.empty()) {
+    bucket.kind = kind;
+    bucket.table_id = table_id;
+  } else if (bucket.table_id == 0 && table_id != 0) {
+    // Refresh placeholder OID `0` once a statement with a resolved table ID
+    // grants on this bucket so `pg_locks` reports the real `pg_class.oid`.
+    bucket.table_id = table_id;
+  }
+
   const auto prev_it = bucket.holders.find(txn_id);
   if (prev_it != bucket.holders.end() &&
       static_cast<uint8_t>(prev_it->second) >= static_cast<uint8_t>(mode)) {
@@ -346,7 +385,8 @@ bool LockManager::UndoEntryLocked(State& state, TxnLockState& txn,
 Result<LockAcquireOutcome> LockManager::Acquire(
     uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
     std::string_view logical_key, RowLockMode mode, LockWaitPolicy wait_policy,
-    SessionActivity* activity, uint64_t lock_timeout_ms) {
+    SessionActivity* activity, uint64_t lock_timeout_ms,
+    LockResourceKind kind) {
   // Phase 1: Fast path & non-blocking conflict handling under `state_->mu`
   // without touching `SessionActivity::mu_` in the uncontended case.
   {
@@ -360,16 +400,16 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     auto bucket_it = state_->table.find(logical_key);
     if (bucket_it == state_->table.end()) {
       auto [inserted_it, inserted] = state_->table.emplace(
-          std::string(logical_key), LockBucket{table_id, {}, {}});
+          std::string(logical_key), LockBucket{table_id, kind, {}, {}});
       (void)inserted;
       GrantLockLocked(*state_, inserted_it->second, txn_id, session_pid,
-                      logical_key, mode);
+                      table_id, kind, logical_key, mode);
       return LockAcquireOutcome::ACQUIRED;
     }
 
     if (CanGrantLocked(bucket_it->second, txn_id, mode)) {
       GrantLockLocked(*state_, bucket_it->second, txn_id, session_pid,
-                      logical_key, mode);
+                      table_id, kind, logical_key, mode);
       return LockAcquireOutcome::ACQUIRED;
     }
 
@@ -419,16 +459,16 @@ Result<LockAcquireOutcome> LockManager::Acquire(
   auto initial_it = state_->table.find(logical_key);
   if (initial_it == state_->table.end()) {
     auto [inserted_it, inserted] = state_->table.emplace(
-        std::string(logical_key), LockBucket{table_id, {}, {}});
+        std::string(logical_key), LockBucket{table_id, kind, {}, {}});
     (void)inserted;
     GrantLockLocked(*state_, inserted_it->second, txn_id, session_pid,
-                    logical_key, mode);
+                    table_id, kind, logical_key, mode);
     return LockAcquireOutcome::ACQUIRED;
   }
 
   if (CanGrantLocked(initial_it->second, txn_id, mode)) {
     GrantLockLocked(*state_, initial_it->second, txn_id, session_pid,
-                    logical_key, mode);
+                    table_id, kind, logical_key, mode);
     return LockAcquireOutcome::ACQUIRED;
   }
 
@@ -530,10 +570,10 @@ Result<LockAcquireOutcome> LockManager::Acquire(
         txn_it->second.waiting_key.clear();
       }
       auto [inserted_it, inserted] = state_->table.emplace(
-          std::string(logical_key), LockBucket{table_id, {}, {}});
+          std::string(logical_key), LockBucket{table_id, kind, {}, {}});
       (void)inserted;
       GrantLockLocked(*state_, inserted_it->second, txn_id, session_pid,
-                      logical_key, mode);
+                      table_id, kind, logical_key, mode);
       return LockAcquireOutcome::ACQUIRED;
     }
 
@@ -545,8 +585,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
           txn_it != state_->txns.end()) {
         txn_it->second.waiting_key.clear();
       }
-      GrantLockLocked(*state_, it->second, txn_id, session_pid, logical_key,
-                      mode);
+      GrantLockLocked(*state_, it->second, txn_id, session_pid, table_id, kind,
+                      logical_key, mode);
       return LockAcquireOutcome::ACQUIRED;
     }
 
@@ -850,6 +890,7 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
                 mode,
                 /*granted=*/true,
                 /*wait_start_pg_usecs=*/std::nullopt,
+                bucket.kind,
             },
         });
       }
@@ -864,16 +905,24 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
                 w.requested_mode,
                 /*granted=*/false,
                 w.wait_start_pg_usecs,
+                bucket.kind,
             },
         });
       }
     }
   }
 
+  // Sort deterministically by `(txn_id, kind, table_id, !granted)` (breaking
+  // remaining ties by mode and canonical key) so `pg_locks` and tests see a
+  // stable, reproducible lock table order.
   std::sort(items.begin(), items.end(),
             [](const SortableEntry& a, const SortableEntry& b) {
               if (a.entry.txn_id != b.entry.txn_id) {
                 return a.entry.txn_id < b.entry.txn_id;
+              }
+              if (a.entry.kind != b.entry.kind) {
+                return static_cast<uint8_t>(a.entry.kind) <
+                       static_cast<uint8_t>(b.entry.kind);
               }
               if (a.entry.table_id != b.entry.table_id) {
                 return a.entry.table_id < b.entry.table_id;
@@ -894,6 +943,12 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
     result.push_back(item.entry);
   }
   return result;
+}
+
+bool LockManager::HasWaiterOnKey(std::string_view logical_key) const {
+  std::lock_guard<std::mutex> lk(state_->mu);
+  const auto it = state_->table.find(logical_key);
+  return it != state_->table.end() && !it->second.waiters.empty();
 }
 
 bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {

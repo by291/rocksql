@@ -1,0 +1,417 @@
+// =============================================================================
+// tests/unit/mdl_extractor_test.cpp — AST-Level MDL Target Extractor Unit Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "catalog/catalog.hpp"
+#include "catalog/catalog_types.hpp"
+#include "parser/parser.hpp"
+#include "server/mdl_extractor.hpp"
+#include "storage/rocks_engine.hpp"
+#include "txn/txn_manager.hpp"
+
+namespace {
+
+using namespace rocksql;
+
+std::filesystem::path FreshTestDir(const std::string& name) {
+  auto dir = std::filesystem::temp_directory_path() / name;
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+std::unique_ptr<ast::Statement> ParseOne(std::string_view sql) {
+  auto res = Parser::Parse(sql);
+  EXPECT_TRUE(res.ok()) << sql << ": " << res.status().message();
+  EXPECT_EQ(res.value().size(), 1u) << sql;
+  return std::move(res.value()[0]);
+}
+
+CreateTableRequest MakeSimpleTableReq(std::string schema, std::string name) {
+  CreateTableRequest req;
+  req.schema_name = std::move(schema);
+  req.table_name = std::move(name);
+  req.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}};
+  req.pk_column_names = {"id"};
+  return req;
+}
+
+TEST(MdlExtractorTest, SelectJoinsSubqueriesAndUnionExtractShareTargets) {
+  {
+    auto stmt = ParseOne(
+        "SELECT * FROM z_tbl z JOIN a_tbl a ON z.id = a.id "
+        "LEFT JOIN custom.m_tbl m ON a.id = m.id");
+    auto targets = ExtractMdlTargets(*stmt);
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "custom", "m_tbl", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "a_tbl", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "z_tbl", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // Subqueries across SELECT target list, scalar, IN, EXISTS, FROM derived
+  // table, and table-valued function arguments.
+  {
+    auto stmt = ParseOne(
+        "SELECT (SELECT count(*) FROM t_sel), a.id "
+        "FROM (SELECT id FROM t_from) a, "
+        "generate_series(1, (SELECT max(id) FROM t_func)) g "
+        "WHERE a.id IN (SELECT id FROM t_in) "
+        "AND EXISTS (SELECT 1 FROM t_exists WHERE id = (SELECT min(id) FROM t_scalar))");
+    auto targets = ExtractMdlTargets(*stmt);
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t_exists", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t_from", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t_func", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t_in", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t_scalar", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t_sel", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // UNION / UNION ALL branches.
+  {
+    auto stmt = ParseOne(
+        "SELECT id FROM t_right UNION ALL SELECT id FROM t_left");
+    auto targets = ExtractMdlTargets(*stmt);
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t_left", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t_right", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // Standalone VALUES containing a scalar subquery.
+  {
+    auto stmt = ParseOne("VALUES ((SELECT id FROM t_val))");
+    auto targets = ExtractMdlTargets(*stmt);
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t_val", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+}
+
+TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
+  auto tmp = FreshTestDir("rocksql_mdl_cte_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  auto cat = Catalog::Load(eng.get(), false).value();
+  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "t1")).ok());
+  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "t2")).ok());
+
+  // CTE named `t1` shadows real table `public.t1` -> zero MDL locks.
+  {
+    auto stmt = ParseOne("WITH t1 AS (SELECT 1 AS id) SELECT * FROM t1");
+    EXPECT_TRUE(ExtractMdlTargets(*stmt, cat.get()).empty());
+  }
+
+  // CTE referencing base table `t1` -> extracts `public.t1` ONLY, not `cte`.
+  {
+    auto stmt = ParseOne(
+        "WITH cte AS (SELECT id FROM t1), "
+        "cte2 AS (SELECT id FROM cte JOIN t2 ON true) "
+        "SELECT * FROM cte2");
+    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // Non-recursive CTE whose own body references real table `t1` BEFORE `t1`
+  // enters CTE scope -> extracts `public.t1`.
+  {
+    auto stmt = ParseOne("WITH t1 AS (SELECT id FROM t1) SELECT * FROM t1");
+    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // Explicit `public.t1` bypasses CTE shadowing.
+  {
+    auto stmt = ParseOne("WITH t1 AS (SELECT 1 AS id) SELECT * FROM public.t1");
+    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // Nested CTEs inside derived subquery inherit outer CTE scope.
+  {
+    auto stmt = ParseOne(
+        "WITH outer_c AS (SELECT id FROM t1) "
+        "SELECT * FROM ("
+        "  WITH inner_c AS (SELECT id FROM t2) "
+        "  SELECT outer_c.id FROM outer_c JOIN inner_c ON true"
+        ") sub");
+    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
+  auto tmp = FreshTestDir("rocksql_mdl_dml_ddl_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  auto cat = Catalog::Load(eng.get(), false).value();
+  TxnManager txn_mgr(eng.get(), false);
+
+  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "b_tbl")).ok());
+  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "a_tbl")).ok());
+  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("s1", "c_tbl")).ok());
+
+  CreateIndexRequest idx_req;
+  idx_req.schema_name = "public";
+  idx_req.index_name = "idx_b";
+  idx_req.table_name = "b_tbl";
+  idx_req.key_columns = {IndexColumnDef{0, false}};
+  ASSERT_TRUE(cat->CreateIndex(idx_req, &txn_mgr).ok());
+
+  // INSERT / UPDATE / DELETE including nested subqueries.
+  {
+    auto ins = ParseOne("INSERT INTO t1 VALUES ((SELECT max(id) FROM t2))");
+    std::vector<MdlLockTarget> exp_ins = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*ins), exp_ins);
+
+    auto upd = ParseOne(
+        "UPDATE t1 SET id = (SELECT id FROM t2) "
+        "WHERE id IN (SELECT id FROM t3)");
+    std::vector<MdlLockTarget> exp_upd = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t3", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*upd), exp_upd);
+
+    auto del = ParseOne(
+        "DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)");
+    std::vector<MdlLockTarget> exp_del = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*del), exp_del);
+  }
+
+  // EXPLAIN & EXPLAIN ANALYZE forward inner targets.
+  {
+    auto exp1 = ParseOne("EXPLAIN SELECT * FROM t2 JOIN t1 ON true");
+    auto exp2 = ParseOne("EXPLAIN ANALYZE DELETE FROM t1");
+    std::vector<MdlLockTarget> e1 = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+    };
+    std::vector<MdlLockTarget> e2 = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*exp1), e1);
+    EXPECT_EQ(ExtractMdlTargets(*exp2), e2);
+  }
+
+  // Named and bare ANALYZE.
+  {
+    auto named = ParseOne("ANALYZE s1.c_tbl");
+    std::vector<MdlLockTarget> exp_named = {
+        {LockResourceKind::RELATION, "s1", "c_tbl", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*named, cat.get()), exp_named);
+
+    auto bare = ParseOne("ANALYZE");
+    EXPECT_TRUE(ExtractMdlTargets(*bare, nullptr).empty());
+
+    std::vector<MdlLockTarget> exp_bare = {
+        {LockResourceKind::RELATION, "public", "a_tbl", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "b_tbl", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "s1", "c_tbl", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*bare, cat.get()), exp_bare);
+  }
+
+  // CREATE/DROP TABLE|INDEX.
+  {
+    auto ct = ParseOne("CREATE TABLE custom.t_new (id INT PRIMARY KEY)");
+    std::vector<MdlLockTarget> exp_ct = {
+        {LockResourceKind::RELATION, "custom", "t_new", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*ct), exp_ct);
+
+    auto dt = ParseOne("DROP TABLE t_old");
+    std::vector<MdlLockTarget> exp_dt = {
+        {LockResourceKind::RELATION, "public", "t_old", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*dt), exp_dt);
+
+    auto ci = ParseOne("CREATE INDEX idx_b ON b_tbl (id)");
+    std::vector<MdlLockTarget> exp_ci = {
+        {LockResourceKind::RELATION, "public", "b_tbl", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::OBJECT, "public", "idx_b", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*ci, cat.get()), exp_ci);
+
+    // DROP INDEX without catalog -> OBJECT only; with catalog -> RELATION +
+    // OBJECT sorted identically to CREATE INDEX.
+    auto di = ParseOne("DROP INDEX idx_b");
+    std::vector<MdlLockTarget> exp_di_no_cat = {
+        {LockResourceKind::OBJECT, "public", "idx_b", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*di, nullptr), exp_di_no_cat);
+    EXPECT_EQ(ExtractMdlTargets(*di, cat.get()), exp_ci);
+
+    auto di_missing = ParseOne("DROP INDEX IF EXISTS no_such_idx");
+    std::vector<MdlLockTarget> exp_di_missing = {
+        {LockResourceKind::OBJECT, "public", "no_such_idx",
+         RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*di_missing, cat.get()), exp_di_missing);
+  }
+
+  // Transaction control, GUC, and VACUUM emit zero MDL locks.
+  const char* zero_lock_sqls[] = {
+      "BEGIN",
+      "COMMIT",
+      "ROLLBACK",
+      "SAVEPOINT sp1",
+      "ROLLBACK TO sp1",
+      "RELEASE sp1",
+      "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+      "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+      "SET lock_timeout = '1s'",
+      "SHOW lock_timeout",
+      "VACUUM",
+  };
+  for (const char* sql : zero_lock_sqls) {
+    auto stmt = ParseOne(sql);
+    EXPECT_TRUE(ExtractMdlTargets(*stmt, cat.get()).empty()) << sql;
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
+  auto tmp = FreshTestDir("rocksql_mdl_virtual_bypass_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  auto cat = Catalog::Load(eng.get(), false).value();
+
+  // Unshadowed virtual pg_catalog tables and explicit pg_catalog.* are skipped.
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), nullptr).empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), cat.get())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_stat_activity"), cat.get())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_class"), cat.get())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_catalog.pg_class"),
+                        cat.get())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("CREATE TABLE pg_catalog.x (id INT)"),
+                        cat.get())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("DROP TABLE pg_catalog.x"), cat.get())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("DROP INDEX pg_catalog.ix"), cat.get())
+          .empty());
+
+  // `information_schema` MUST NOT be skipped because `Binder` permits ordinary
+  // persistent user tables in `information_schema`.
+  {
+    auto sel_info = ParseOne("SELECT * FROM information_schema.tables");
+    std::vector<MdlLockTarget> exp_sel_info = {
+        {LockResourceKind::RELATION, "information_schema", "tables",
+         RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*sel_info, cat.get()), exp_sel_info);
+
+    auto ddl_info =
+        ParseOne("CREATE TABLE information_schema.custom_t (id INT)");
+    std::vector<MdlLockTarget> exp_ddl_info = {
+        {LockResourceKind::RELATION, "information_schema", "custom_t",
+         RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*ddl_info, cat.get()), exp_ddl_info);
+  }
+
+  // A user table in `"public"` named `pg_class` shadows unqualified `pg_class`
+  // so MDL IS extracted, while `pg_catalog.pg_class` stays bypassed.
+  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "pg_class")).ok());
+  {
+    auto sel_shadow = ParseOne("SELECT * FROM pg_class");
+    std::vector<MdlLockTarget> exp_shadow = {
+        {LockResourceKind::RELATION, "public", "pg_class", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*sel_shadow, cat.get()), exp_shadow);
+
+    auto sel_explicit = ParseOne("SELECT * FROM pg_catalog.pg_class");
+    EXPECT_TRUE(ExtractMdlTargets(*sel_explicit, cat.get()).empty());
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(MdlExtractorTest, DeduplicationExclusiveMergeAndCanonicalSorting) {
+  // Duplicate references across `t1`, `public.t1`, and subqueries collapse to a
+  // single canonical target.
+  {
+    auto stmt = ParseOne(
+        "SELECT * FROM public.t1 a JOIN t1 b ON a.id = b.id "
+        "WHERE EXISTS (SELECT 1 FROM t1)");
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*stmt), expected);
+  }
+
+  // CanonicalMerge: deduplicates `(kind, schema, name)`, merges modes with
+  // `EXCLUSIVE > SHARE`, and sorts canonically by `(kind, schema, name)`.
+  {
+    std::vector<MdlLockTarget> targets = {
+        {LockResourceKind::OBJECT, "public", "idx_a", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "alpha", "t9", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+        {LockResourceKind::OBJECT, "public", "idx_a", RowLockMode::EXCLUSIVE},
+    };
+    CanonicalizeMdlTargets(&targets);
+
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "alpha", "t9", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::OBJECT, "public", "idx_a", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+}
+
+}  // namespace

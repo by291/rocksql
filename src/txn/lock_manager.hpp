@@ -62,11 +62,19 @@
 
 namespace rocksql {
 
-// Row-level lock strength. Ordered so numeric comparison (`>=`) encodes mode
-// dominance (`EXCLUSIVE > SHARE`).
+// Row-level and metadata lock strength. Ordered so numeric comparison (`>=`)
+// encodes mode dominance (`EXCLUSIVE > SHARE`).
 enum class RowLockMode : uint8_t {
   SHARE = 1,
   EXCLUSIVE = 2,
+};
+
+// Resource granularity / category managed by `LockManager` and projected into
+// `pg_catalog.pg_locks.locktype`. Ordered canonically for `Snapshot()` sorting.
+enum class LockResourceKind : uint8_t {
+  TUPLE = 0,
+  RELATION = 1,
+  OBJECT = 2,
 };
 
 // PostgreSQL lock wait conflict policy for row-level lock acquisition.
@@ -82,7 +90,7 @@ enum class LockAcquireOutcome : uint8_t {
   SKIPPED = 1,
 };
 
-// Point-in-time immutable snapshot of one held or waiting row lock for
+// Point-in-time immutable snapshot of one held or waiting lock for
 // `pg_catalog.pg_locks`.
 struct LockSnapshotEntry {
   uint32_t table_id = 0;
@@ -91,6 +99,7 @@ struct LockSnapshotEntry {
   RowLockMode mode = RowLockMode::SHARE;
   bool granted = true;
   std::optional<int64_t> wait_start_pg_usecs;
+  LockResourceKind kind = LockResourceKind::TUPLE;
 };
 
 class LockManager {
@@ -103,8 +112,27 @@ class LockManager {
   LockManager(LockManager&&) = delete;
   LockManager& operator=(LockManager&&) = delete;
 
-  // Acquires a row lock in `mode` on `logical_key` (belonging to `table_id`)
-  // on behalf of `txn_id`.
+  // Encodes a canonical table-level Metadata Lock (MDL) key:
+  // `"\x00mdl:tbl:" + norm_schema + "\x00" + table_name`.
+  //
+  // The leading NUL byte keeps the MDL namespace strictly disjoint from
+  // `KeyCodec::kTablePrefix (0x01)` and `KeyCodec::kIndexPrefix (0x02)` KV
+  // keys, while the embedded NUL separator prevents schema/name boundary
+  // ambiguity (e.g., `("a:b", "c")` vs `("a", "b:c")`).
+  [[nodiscard]] static std::string EncodeTableMdlKey(
+      std::string_view norm_schema, std::string_view table_name);
+
+  // Encodes a canonical index-name MDL key:
+  // `"\x00mdl:idx:" + norm_schema + "\x00" + index_name`.
+  //
+  // Disjoint from both KV row keys and table MDL keys so an index and table
+  // sharing the same name never contend inside `LockManager`.
+  [[nodiscard]] static std::string EncodeIndexMdlKey(
+      std::string_view norm_schema, std::string_view index_name);
+
+  // Acquires a row or metadata lock in `mode` on `logical_key` (belonging to
+  // `table_id`, or `0` for not-yet-resolved/not-yet-created MDL targets) on
+  // behalf of `txn_id`.
   //
   // Behavior under conflict depends on `wait_policy`:
   //   - `NOWAIT`: immediately returns `55P03` (`LOCK_NOT_AVAILABLE`).
@@ -116,7 +144,8 @@ class LockManager {
       uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
       std::string_view logical_key, RowLockMode mode,
       LockWaitPolicy wait_policy, SessionActivity* activity = nullptr,
-      uint64_t lock_timeout_ms = 0);
+      uint64_t lock_timeout_ms = 0,
+      LockResourceKind kind = LockResourceKind::TUPLE);
 
   // Advances `stmt_undo_mark` to the current end of `undo_log` (reclaiming
   // `undo_log` memory immediately when no savepoints are active).
@@ -160,8 +189,12 @@ class LockManager {
   void ReleaseAll(uint64_t txn_id);
 
   // Returns a deterministic snapshot of all currently granted holders and active
-  // waiters, sorted by `(txn_id, table_id, !granted)`.
+  // waiters, sorted by `(txn_id, kind, table_id, !granted)`.
   [[nodiscard]] std::vector<LockSnapshotEntry> Snapshot() const;
+
+  // Returns true iff at least one transaction is currently queued waiting on
+  // `logical_key` (enables deterministic concurrency tests without sleeps).
+  [[nodiscard]] bool HasWaiterOnKey(std::string_view logical_key) const;
 
   // Returns true iff any currently blocked waiter in the Wait-For Graph has a
   // direct or transitive path reaching `holder_txn_id` (excluding
@@ -203,6 +236,7 @@ class LockManager {
 
   struct LockBucket {
     uint32_t table_id = 0;
+    LockResourceKind kind = LockResourceKind::TUPLE;
     std::unordered_map<uint64_t, RowLockMode> holders;
     std::vector<WaitEntry> waiters;
   };
@@ -254,7 +288,8 @@ class LockManager {
       const std::unordered_set<uint64_t>& direct_blockers);
 
   static void GrantLockLocked(State& state, LockBucket& bucket, uint64_t txn_id,
-                              uint32_t session_pid,
+                              uint32_t session_pid, uint32_t table_id,
+                              LockResourceKind kind,
                               std::string_view logical_key, RowLockMode mode);
 
   [[nodiscard]] static bool UndoEntryLocked(State& state, TxnLockState& txn,

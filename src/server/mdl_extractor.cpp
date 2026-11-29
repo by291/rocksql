@@ -1,0 +1,484 @@
+// =============================================================================
+// server/mdl_extractor.cpp — Pre-Bind AST Metadata Lock (MDL) Target Extractor
+// =============================================================================
+
+#include "server/mdl_extractor.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "catalog/catalog.hpp"
+#include "catalog/catalog_types.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
+#include "parser/ast.hpp"
+
+namespace rocksql {
+namespace {
+
+using CteNameSet = std::unordered_set<std::string_view>;
+
+// Collects raw MDL targets from unbound AST nodes while faithfully mirroring
+// `Binder`'s lexical CTE shadowing and virtual `pg_catalog` resolution rules.
+class MdlCollector {
+ public:
+  explicit MdlCollector(const Catalog* catalog) noexcept : catalog_(catalog) {}
+
+  void WalkStatement(const ast::Statement& stmt) {
+    switch (stmt.kind) {
+      case ast::StmtKind::CREATE_TABLE: {
+        const auto& s = static_cast<const ast::CreateTableStmt&>(stmt);
+        // `Binder::BindCreateTable` only rejects explicit `pg_catalog.*`;
+        // unqualified `CREATE TABLE pg_class` targets `"public"."pg_class"`,
+        // so we must NOT treat unqualified virtual names as bypassed here.
+        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
+                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        return;
+      }
+
+      case ast::StmtKind::DROP_TABLE: {
+        const auto& s = static_cast<const ast::DropTableStmt&>(stmt);
+        // Same as `CREATE TABLE`: `Binder::BindDropTable` allows dropping a
+        // `"public"` table even if its name matches a virtual `pg_catalog`
+        // table, so only explicit `pg_catalog` schema is bypassed.
+        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
+                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        return;
+      }
+
+      case ast::StmtKind::CREATE_INDEX: {
+        const auto& s = static_cast<const ast::CreateIndexStmt&>(stmt);
+        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
+                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/true);
+        AddTarget(LockResourceKind::OBJECT, s.schema_name, s.index_name,
+                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        return;
+      }
+
+      case ast::StmtKind::DROP_INDEX: {
+        const auto& s = static_cast<const ast::DropIndexStmt&>(stmt);
+        AddTarget(LockResourceKind::OBJECT, s.schema_name, s.index_name,
+                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+
+        // When `catalog_` is provided and the index currently exists, emit the
+        // owning table's `RELATION` MDL target as well so `CanonicalizeMdlTargets`
+        // orders `(RELATION, schema, table)` strictly before `(OBJECT, schema,
+        // index)`, matching `CREATE INDEX` acquisition order.
+        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+            !s.index_name.empty()) {
+          if (auto idx_res = catalog_->GetIndex(s.schema_name, s.index_name);
+              idx_res.ok()) {
+            if (auto tbl_res =
+                    catalog_->GetTableById(idx_res.value().table_id);
+                tbl_res.ok()) {
+              AddTarget(LockResourceKind::RELATION,
+                        tbl_res.value()->schema_name,
+                        tbl_res.value()->table_name, RowLockMode::EXCLUSIVE,
+                        /*check_virtual_unqualified=*/false);
+            }
+          }
+        }
+        return;
+      }
+
+      case ast::StmtKind::INSERT: {
+        const auto& s = static_cast<const ast::InsertStmt&>(stmt);
+        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
+                  RowLockMode::SHARE, /*check_virtual_unqualified=*/true);
+
+        const CteNameSet empty_ctes;
+        for (const auto& row : s.values_rows) {
+          for (const auto& cell : row) {
+            WalkExpr(cell.get(), empty_ctes);
+          }
+        }
+        return;
+      }
+
+      case ast::StmtKind::SELECT:
+        WalkSelect(static_cast<const ast::SelectStmt&>(stmt), CteNameSet{});
+        return;
+
+      case ast::StmtKind::UPDATE: {
+        const auto& s = static_cast<const ast::UpdateStmt&>(stmt);
+        AddTarget(LockResourceKind::RELATION, s.target.schema_name,
+                  s.target.table_name, RowLockMode::SHARE,
+                  /*check_virtual_unqualified=*/true);
+
+        const CteNameSet empty_ctes;
+        for (const ast::UpdateAssignment& assign : s.assignments) {
+          WalkExpr(assign.value.get(), empty_ctes);
+        }
+        WalkExpr(s.where_clause.get(), empty_ctes);
+        return;
+      }
+
+      case ast::StmtKind::DELETE: {
+        const auto& s = static_cast<const ast::DeleteStmt&>(stmt);
+        AddTarget(LockResourceKind::RELATION, s.target.schema_name,
+                  s.target.table_name, RowLockMode::SHARE,
+                  /*check_virtual_unqualified=*/true);
+        WalkExpr(s.where_clause.get(), CteNameSet{});
+        return;
+      }
+
+      case ast::StmtKind::EXPLAIN: {
+        const auto& s = static_cast<const ast::ExplainStmt&>(stmt);
+        if (s.inner != nullptr) {
+          WalkStatement(*s.inner);
+        }
+        return;
+      }
+
+      case ast::StmtKind::ANALYZE: {
+        const auto& s = static_cast<const ast::AnalyzeStmt&>(stmt);
+        if (s.table.has_value()) {
+          AddTarget(LockResourceKind::RELATION, s.table->schema_name,
+                    s.table->table_name, RowLockMode::SHARE,
+                    /*check_virtual_unqualified=*/true);
+          return;
+        }
+
+        // Bare `ANALYZE;` inspects every persistent table in the catalog.
+        if (catalog_ != nullptr) {
+          for (const auto& tbl : catalog_->ListTables()) {
+            if (tbl != nullptr) {
+              AddTarget(LockResourceKind::RELATION, tbl->schema_name,
+                        tbl->table_name, RowLockMode::SHARE,
+                        /*check_virtual_unqualified=*/false);
+            }
+          }
+        }
+        return;
+      }
+
+      case ast::StmtKind::BEGIN:
+      case ast::StmtKind::COMMIT:
+      case ast::StmtKind::ROLLBACK:
+      case ast::StmtKind::SAVEPOINT:
+      case ast::StmtKind::ROLLBACK_TO_SAVEPOINT:
+      case ast::StmtKind::RELEASE_SAVEPOINT:
+      case ast::StmtKind::SET_TRANSACTION:
+      case ast::StmtKind::SET_SESSION_CHARACTERISTICS:
+      case ast::StmtKind::SET_GUC:
+      case ast::StmtKind::SHOW_GUC:
+      case ast::StmtKind::VACUUM:
+        // Transaction control, GUC commands, and bare `VACUUM` touch no
+        // individual table schemas via MDL.
+        return;
+    }
+  }
+
+  std::vector<MdlLockTarget> Finish() {
+    CanonicalizeMdlTargets(&targets_);
+    return std::move(targets_);
+  }
+
+ private:
+  void AddTarget(LockResourceKind kind, std::string_view raw_schema,
+                 std::string_view name, RowLockMode mode,
+                 bool check_virtual_unqualified) {
+    if (name.empty()) {
+      return;
+    }
+
+    // Explicit `pg_catalog.*` always resolves to virtual metadata or is
+    // rejected for writes/DDL by `Binder`, so it never acquires user MDL.
+    if (raw_schema == "pg_catalog") {
+      return;
+    }
+
+    // Unqualified virtual `pg_catalog` names (e.g. `pg_locks`,
+    // `pg_stat_activity`, `pg_class`) bypass MDL so admin queries never block
+    // behind DDL — unless shadowed by an ordinary persistent user table in
+    // `"public"` (`catalog_ != nullptr && catalog_->GetTable("public", name).ok()`).
+    //
+    // `information_schema` is intentionally NOT bypassed here because `Binder`
+    // permits creating and querying persistent user tables inside
+    // `information_schema`.
+    if (check_virtual_unqualified && raw_schema.empty() &&
+        LookupVirtualCatalogTable(name) != nullptr) {
+      const bool shadowed_in_public =
+          (catalog_ != nullptr &&
+           catalog_->GetTable(Catalog::kDefaultSchema, name).ok());
+      if (!shadowed_in_public) {
+        return;
+      }
+    }
+
+    std::string norm_schema = raw_schema.empty()
+                                  ? std::string(Catalog::kDefaultSchema)
+                                  : std::string(raw_schema);
+    targets_.push_back(MdlLockTarget{
+        kind,
+        std::move(norm_schema),
+        std::string(name),
+        mode,
+    });
+  }
+
+  void WalkTableRef(const ast::TableRef& tr, const CteNameSet& active_ctes) {
+    // Unqualified references matching an in-scope CTE resolve to that CTE
+    // (shadowing both base and virtual tables), while explicit `schema.tbl`
+    // bypasses CTE scope just like `Binder::BindTableExpr`.
+    if (tr.schema_name.empty() && active_ctes.contains(tr.table_name)) {
+      return;
+    }
+    AddTarget(LockResourceKind::RELATION, tr.schema_name, tr.table_name,
+              RowLockMode::SHARE, /*check_virtual_unqualified=*/true);
+  }
+
+  void WalkTableExpr(const ast::TableExpr& node,
+                     const CteNameSet& active_ctes) {
+    switch (node.kind) {
+      case ast::TableExprKind::TABLE_REF:
+        WalkTableRef(static_cast<const ast::TableRefExpr&>(node).ref,
+                     active_ctes);
+        return;
+
+      case ast::TableExprKind::SUBQUERY: {
+        const auto& sub = static_cast<const ast::SubqueryTableExpr&>(node);
+        if (sub.query != nullptr) {
+          WalkSelect(*sub.query, active_ctes);
+        }
+        return;
+      }
+
+      case ast::TableExprKind::JOIN: {
+        const auto& join = static_cast<const ast::JoinTableExpr&>(node);
+        if (join.left != nullptr) {
+          WalkTableExpr(*join.left, active_ctes);
+        }
+        if (join.right != nullptr) {
+          WalkTableExpr(*join.right, active_ctes);
+        }
+        WalkExpr(join.condition.get(), active_ctes);
+        return;
+      }
+
+      case ast::TableExprKind::TABLE_FUNC: {
+        const auto& tf = static_cast<const ast::TableFuncExpr&>(node);
+        for (const auto& arg : tf.args) {
+          WalkExpr(arg.get(), active_ctes);
+        }
+        return;
+      }
+    }
+  }
+
+  void WalkOrderAndLimit(const ast::SelectStmt& sel,
+                         const CteNameSet& active_ctes) {
+    for (const ast::OrderByItem& ob : sel.order_by) {
+      WalkExpr(ob.expr.get(), active_ctes);
+    }
+    WalkExpr(sel.limit.get(), active_ctes);
+    WalkExpr(sel.offset.get(), active_ctes);
+  }
+
+  void WalkSelect(const ast::SelectStmt& sel, const CteNameSet& outer_ctes) {
+    // Mirror `Binder::BuildLocalCteScope`'s non-recursive sequential lexical
+    // visibility: each CTE query sees outer CTEs plus strictly preceding CTEs
+    // in the same `WITH` list, NOT itself, before its name enters `local_ctes`.
+    CteNameSet local_ctes = outer_ctes;
+    for (const ast::CteDef& cte : sel.ctes) {
+      if (cte.query != nullptr) {
+        WalkSelect(*cte.query, local_ctes);
+      }
+      if (!cte.name.empty()) {
+        local_ctes.insert(cte.name);
+      }
+    }
+
+    if (sel.set_op != ast::SetOpKind::NONE) {
+      if (sel.set_left != nullptr) {
+        WalkSelect(*sel.set_left, local_ctes);
+      }
+      if (sel.set_right != nullptr) {
+        WalkSelect(*sel.set_right, local_ctes);
+      }
+      WalkOrderAndLimit(sel, local_ctes);
+      return;
+    }
+
+    if (!sel.values_rows.empty()) {
+      for (const auto& row : sel.values_rows) {
+        for (const auto& cell : row) {
+          WalkExpr(cell.get(), local_ctes);
+        }
+      }
+      WalkOrderAndLimit(sel, local_ctes);
+      return;
+    }
+
+    if (sel.from_expr != nullptr) {
+      WalkTableExpr(*sel.from_expr, local_ctes);
+    } else if (sel.from_table.has_value()) {
+      WalkTableRef(*sel.from_table, local_ctes);
+    }
+
+    WalkExpr(sel.where_clause.get(), local_ctes);
+    for (const ast::TargetEntry& target : sel.targets) {
+      WalkExpr(target.expr.get(), local_ctes);
+    }
+    for (const auto& gb : sel.group_by) {
+      WalkExpr(gb.get(), local_ctes);
+    }
+    WalkExpr(sel.having.get(), local_ctes);
+    WalkOrderAndLimit(sel, local_ctes);
+  }
+
+  void WalkExpr(const ast::Expr* expr, const CteNameSet& active_ctes) {
+    if (expr == nullptr) {
+      return;
+    }
+
+    switch (expr->kind) {
+      case ast::ExprKind::LITERAL:
+      case ast::ExprKind::PARAM:
+      case ast::ExprKind::COLUMN_REF:
+      case ast::ExprKind::STAR:
+        return;
+
+      case ast::ExprKind::UNARY_OP:
+        WalkExpr(static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(),
+                 active_ctes);
+        return;
+
+      case ast::ExprKind::BINARY_OP: {
+        const auto& b = static_cast<const ast::BinaryOpExpr&>(*expr);
+        WalkExpr(b.left.get(), active_ctes);
+        WalkExpr(b.right.get(), active_ctes);
+        return;
+      }
+
+      case ast::ExprKind::BOOL_OP: {
+        const auto& b = static_cast<const ast::BoolOpExpr&>(*expr);
+        for (const auto& arg : b.args) {
+          WalkExpr(arg.get(), active_ctes);
+        }
+        return;
+      }
+
+      case ast::ExprKind::NULL_TEST:
+        WalkExpr(static_cast<const ast::NullTestExpr&>(*expr).arg.get(),
+                 active_ctes);
+        return;
+
+      case ast::ExprKind::TYPE_CAST:
+        WalkExpr(static_cast<const ast::TypeCastExpr&>(*expr).arg.get(),
+                 active_ctes);
+        return;
+
+      case ast::ExprKind::CASE: {
+        const auto& c = static_cast<const ast::CaseExpr&>(*expr);
+        WalkExpr(c.arg.get(), active_ctes);
+        for (const ast::CaseWhen& w : c.whens) {
+          WalkExpr(w.cond.get(), active_ctes);
+          WalkExpr(w.result.get(), active_ctes);
+        }
+        WalkExpr(c.else_expr.get(), active_ctes);
+        return;
+      }
+
+      case ast::ExprKind::COALESCE: {
+        const auto& c = static_cast<const ast::CoalesceExpr&>(*expr);
+        for (const auto& arg : c.args) {
+          WalkExpr(arg.get(), active_ctes);
+        }
+        return;
+      }
+
+      case ast::ExprKind::FUNC_CALL: {
+        const auto& f = static_cast<const ast::FuncCallExpr&>(*expr);
+        for (const auto& arg : f.args) {
+          WalkExpr(arg.get(), active_ctes);
+        }
+        return;
+      }
+
+      case ast::ExprKind::SUBQUERY: {
+        const auto& s = static_cast<const ast::SubqueryExpr&>(*expr);
+        WalkExpr(s.test_expr.get(), active_ctes);
+        if (s.subquery != nullptr) {
+          WalkSelect(*s.subquery, active_ctes);
+        }
+        return;
+      }
+    }
+  }
+
+  const Catalog* catalog_ = nullptr;
+  std::vector<MdlLockTarget> targets_;
+};
+
+}  // namespace
+
+void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets) {
+  if (targets == nullptr || targets->empty()) {
+    return;
+  }
+
+  for (MdlLockTarget& t : *targets) {
+    if (t.schema.empty()) {
+      t.schema = Catalog::kDefaultSchema;
+    }
+  }
+
+  // Sort canonically by `(kind, schema, name)` so every session acquires MDL
+  // in identical global order (preventing AB-BA lock inversions on multi-table
+  // queries and aligning `CREATE INDEX` / `DROP INDEX` `RELATION -> OBJECT`
+  // acquisition order). Breaking ties by descending `mode` places `EXCLUSIVE`
+  // ahead of `SHARE` at the start of each duplicate run.
+  std::sort(targets->begin(), targets->end(),
+            [](const MdlLockTarget& a, const MdlLockTarget& b) {
+              if (a.kind != b.kind) {
+                return static_cast<uint8_t>(a.kind) <
+                       static_cast<uint8_t>(b.kind);
+              }
+              if (a.schema != b.schema) {
+                return a.schema < b.schema;
+              }
+              if (a.name != b.name) {
+                return a.name < b.name;
+              }
+              return static_cast<uint8_t>(a.mode) >
+                     static_cast<uint8_t>(b.mode);
+            });
+
+  // Deduplicate adjacent `(kind, schema, name)` entries while merging modes
+  // with `EXCLUSIVE > SHARE`.
+  size_t write_idx = 0;
+  for (size_t i = 0; i < targets->size(); ++i) {
+    MdlLockTarget& cur = (*targets)[i];
+    if (write_idx > 0) {
+      MdlLockTarget& prev = (*targets)[write_idx - 1];
+      if (prev.kind == cur.kind && prev.schema == cur.schema &&
+          prev.name == cur.name) {
+        if (static_cast<uint8_t>(cur.mode) >
+            static_cast<uint8_t>(prev.mode)) {
+          prev.mode = cur.mode;
+        }
+        continue;
+      }
+    }
+    if (write_idx != i) {
+      (*targets)[write_idx] = std::move(cur);
+    }
+    ++write_idx;
+  }
+  targets->resize(write_idx);
+}
+
+std::vector<MdlLockTarget> ExtractMdlTargets(const ast::Statement& stmt,
+                                             const Catalog* catalog) {
+  MdlCollector collector(catalog);
+  collector.WalkStatement(stmt);
+  return collector.Finish();
+}
+
+}  // namespace rocksql

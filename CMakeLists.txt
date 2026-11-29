@@ -89,6 +89,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/union_table_func.cpp
   src/server/cli_config.cpp
   src/server/database.cpp
+  src/server/mdl_extractor.cpp
   src/server/session.cpp
   src/server/session_extended.cpp
   src/server/wire_codec.cpp
@@ -168,6 +169,7 @@ if(BUILD_TESTING)
     tests/unit/m2_planner_explain_test.cpp
     tests/unit/m3_optimizer_test.cpp
     tests/unit/vector_exec_test.cpp
+    tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/m4_extended_wire_test.cpp
     tests/unit/asio_server_test.cpp

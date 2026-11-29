@@ -28,12 +28,14 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "common/session_activity.hpp"
 #include "common/shared_gate.hpp"
 #include "common/status.hpp"
@@ -1298,6 +1300,496 @@ TEST(LockManagerTest,
   }
 
   std::filesystem::remove_all(tmp);
+}
+
+TEST(LockManagerTest, MdlKeysAreDisjointFromTupleKeysAndUpgradeTableIdInSnapshot) {
+  LockManager lm;
+
+  const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "t1");
+  const std::string idx_key = LockManager::EncodeIndexMdlKey("public", "t1");
+  const std::string row_key = MakeRowKey(1, 1);
+  const std::string idx_data_prefix = KeyCodec::EncodeIndexPrefix(1, 1);
+
+  // Leading '\0' keeps MDL keys disjoint from 0x01 table keys and 0x02 index
+  // keys, while distinct prefixes and NUL delimiter avoid table/index and
+  // schema/name boundary collisions.
+  ASSERT_FALSE(tbl_key.empty());
+  ASSERT_FALSE(idx_key.empty());
+  EXPECT_EQ(tbl_key[0], '\0');
+  EXPECT_EQ(idx_key[0], '\0');
+  EXPECT_NE(tbl_key, idx_key);
+  EXPECT_NE(tbl_key, row_key);
+  EXPECT_NE(tbl_key, idx_data_prefix);
+  EXPECT_NE(LockManager::EncodeTableMdlKey("a:b", "c"),
+            LockManager::EncodeTableMdlKey("a", "b:c"));
+
+  // Holding an EXCLUSIVE row lock on `row_key` must never block an EXCLUSIVE
+  // RELATION MDL lock (or vice versa) across different transactions.
+  ASSERT_TRUE(lm.Acquire(1, 101, 1, row_key, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::NOWAIT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(2, 102, 1, tbl_key, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::NOWAIT, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+  lm.ReleaseAll(1);
+  lm.ReleaseAll(2);
+
+  // `table_id` upgrades `0 -> non-zero` when a subsequent holder grants with a
+  // known `table_id` (and also on re-entrant acquisition).
+  ASSERT_TRUE(lm.Acquire(1, 101, /*table_id=*/0, tbl_key, RowLockMode::SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+  {
+    auto snap = lm.Snapshot();
+    ASSERT_EQ(snap.size(), 1u);
+    EXPECT_EQ(snap[0].kind, LockResourceKind::RELATION);
+    EXPECT_EQ(snap[0].table_id, 0u);
+    EXPECT_EQ(snap[0].txn_id, 1u);
+    EXPECT_EQ(snap[0].mode, RowLockMode::SHARE);
+    EXPECT_TRUE(snap[0].granted);
+  }
+
+  ASSERT_TRUE(lm.Acquire(2, 102, /*table_id=*/42, tbl_key, RowLockMode::SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+  {
+    auto snap = lm.Snapshot();
+    ASSERT_EQ(snap.size(), 2u);
+    EXPECT_EQ(snap[0].table_id, 42u);
+    EXPECT_EQ(snap[1].table_id, 42u);
+  }
+
+  // Test HasWaiterOnKey and deterministic Snapshot() ordering by
+  // `(txn_id, kind, table_id, !granted)`.
+  EXPECT_FALSE(lm.HasWaiterOnKey(tbl_key));
+  lm.ReleaseAll(2);
+
+  const std::string tbl_key2 = LockManager::EncodeTableMdlKey("public", "t2");
+  const std::string idx_key2 = LockManager::EncodeIndexMdlKey("public", "idx2");
+  const std::string row_key2 = MakeRowKey(9, 1);
+
+  // Acquire locks in scrambled order across txn_id 1 & 2 and all 3 resource
+  // kinds. Note txn 2 holds RELATION(table_id=42) on `tbl_key2` and waits on
+  // RELATION(table_id=42) on `tbl_key` (held by txn 1) so both granted=true and
+  // granted=false share `(txn_id=2, kind=RELATION, table_id=42)`.
+  ASSERT_TRUE(lm.Acquire(1, 101, 10, idx_key2, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(1, 101, 5, row_key2, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::TUPLE)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(2, 102, 20, idx_key, RowLockMode::SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(2, 102, 42, tbl_key2, RowLockMode::SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(2, 102, 3, row_key, RowLockMode::SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::TUPLE)
+                  .ok());
+
+  std::thread t2_waiter([&]() {
+    auto res = lm.Acquire(2, 102, 42, tbl_key, RowLockMode::EXCLUSIVE,
+                          LockWaitPolicy::BLOCK, nullptr, 0,
+                          LockResourceKind::RELATION);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+  });
+
+  while (!lm.HasWaiterOnKey(tbl_key)) {
+    std::this_thread::yield();
+  }
+
+  {
+    auto snap = lm.Snapshot();
+    ASSERT_EQ(snap.size(), 7u);
+
+    // txn_id = 1: TUPLE(5), RELATION(42), OBJECT(10)
+    EXPECT_EQ(snap[0].txn_id, 1u);
+    EXPECT_EQ(snap[0].kind, LockResourceKind::TUPLE);
+    EXPECT_EQ(snap[0].table_id, 5u);
+    EXPECT_TRUE(snap[0].granted);
+
+    EXPECT_EQ(snap[1].txn_id, 1u);
+    EXPECT_EQ(snap[1].kind, LockResourceKind::RELATION);
+    EXPECT_EQ(snap[1].table_id, 42u);
+    EXPECT_TRUE(snap[1].granted);
+
+    EXPECT_EQ(snap[2].txn_id, 1u);
+    EXPECT_EQ(snap[2].kind, LockResourceKind::OBJECT);
+    EXPECT_EQ(snap[2].table_id, 10u);
+    EXPECT_TRUE(snap[2].granted);
+
+    // txn_id = 2: TUPLE(3), RELATION(42, granted=true), RELATION(42, granted=false), OBJECT(20)
+    EXPECT_EQ(snap[3].txn_id, 2u);
+    EXPECT_EQ(snap[3].kind, LockResourceKind::TUPLE);
+    EXPECT_EQ(snap[3].table_id, 3u);
+    EXPECT_TRUE(snap[3].granted);
+
+    EXPECT_EQ(snap[4].txn_id, 2u);
+    EXPECT_EQ(snap[4].kind, LockResourceKind::RELATION);
+    EXPECT_EQ(snap[4].table_id, 42u);
+    EXPECT_TRUE(snap[4].granted);
+
+    EXPECT_EQ(snap[5].txn_id, 2u);
+    EXPECT_EQ(snap[5].kind, LockResourceKind::RELATION);
+    EXPECT_EQ(snap[5].table_id, 42u);
+    EXPECT_FALSE(snap[5].granted);
+
+    EXPECT_EQ(snap[6].txn_id, 2u);
+    EXPECT_EQ(snap[6].kind, LockResourceKind::OBJECT);
+    EXPECT_EQ(snap[6].table_id, 20u);
+    EXPECT_TRUE(snap[6].granted);
+  }
+
+  lm.ReleaseAll(1);
+  t2_waiter.join();
+  EXPECT_FALSE(lm.HasWaiterOnKey(tbl_key));
+  lm.ReleaseAll(2);
+  EXPECT_TRUE(lm.Snapshot().empty());
+}
+
+TEST(LockManagerTest, MdlAbBaCrossTableAndDualUpgradeDeadlocks) {
+  const std::string k_t1 = LockManager::EncodeTableMdlKey("public", "t1");
+  const std::string k_t2 = LockManager::EncodeTableMdlKey("public", "t2");
+  const std::string k_idx = LockManager::EncodeIndexMdlKey("public", "idx1");
+  const std::string row1 = MakeRowKey(1, 1);
+
+  // 1. Classic AB-BA cross-table MDL cycle (40P01).
+  {
+    LockManager lm;
+    ASSERT_TRUE(lm.Acquire(1, 11, 1, k_t1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(2, 12, 2, k_t2, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+
+    std::thread t1([&]() {
+      auto res = lm.Acquire(1, 11, 2, k_t2, RowLockMode::SHARE,
+                            LockWaitPolicy::BLOCK, nullptr, 0,
+                            LockResourceKind::RELATION);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+    });
+
+    while (!lm.HasWaiterOnKey(k_t2)) {
+      std::this_thread::yield();
+    }
+
+    auto r2 = lm.Acquire(2, 12, 1, k_t1, RowLockMode::SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION);
+    EXPECT_FALSE(r2.ok());
+    EXPECT_EQ(r2.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+
+    lm.ReleaseAll(2);
+    t1.join();
+    lm.ReleaseAll(1);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+
+  // 2. Same-table dual SHARE -> EXCLUSIVE MDL upgrade deadlock (40P01).
+  {
+    LockManager lm;
+    ASSERT_TRUE(lm.Acquire(1, 11, 1, k_t1, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(2, 12, 1, k_t1, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+
+    std::thread t1([&]() {
+      auto res = lm.Acquire(1, 11, 1, k_t1, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, nullptr, 0,
+                            LockResourceKind::RELATION);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+    });
+
+    while (!lm.HasWaiterOnKey(k_t1)) {
+      std::this_thread::yield();
+    }
+
+    auto r2 = lm.Acquire(2, 12, 1, k_t1, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION);
+    EXPECT_FALSE(r2.ok());
+    EXPECT_EQ(r2.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+
+    lm.ReleaseAll(2);
+    t1.join();
+    lm.ReleaseAll(1);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+
+  // 3. 2-hop MDL <-> RowLock mixed cycle (40P01):
+  //    T1 holds k_t1(SHARE) & waits on row1(X) held by T2;
+  //    T2 requests k_t1(EXCLUSIVE) -> 40P01.
+  {
+    LockManager lm;
+    ASSERT_TRUE(lm.Acquire(1, 11, 1, k_t1, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(2, 12, 1, row1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::TUPLE)
+                    .ok());
+
+    std::thread t1([&]() {
+      auto res = lm.Acquire(1, 11, 1, row1, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, nullptr, 0,
+                            LockResourceKind::TUPLE);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+    });
+
+    while (!lm.HasWaiterOnKey(row1)) {
+      std::this_thread::yield();
+    }
+
+    auto r2 = lm.Acquire(2, 12, 1, k_t1, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION);
+    EXPECT_FALSE(r2.ok());
+    EXPECT_EQ(r2.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+
+    lm.ReleaseAll(2);
+    t1.join();
+    lm.ReleaseAll(1);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+
+  // 4. 3-hop MDL <-> RowLock <-> OBJECT mixed cycle (40P01):
+  //    T1 holds k_t1(S) -> waits on row1(X) held by T2;
+  //    T2 holds row1(X) -> waits on k_idx(X) held by T3;
+  //    T3 holds k_idx(X) -> requests k_t1(X) -> 40P01.
+  {
+    LockManager lm;
+    ASSERT_TRUE(lm.Acquire(1, 11, 1, k_t1, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(2, 12, 1, row1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::TUPLE)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(3, 13, 1, k_idx, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::OBJECT)
+                    .ok());
+
+    std::thread t1([&]() {
+      auto res = lm.Acquire(1, 11, 1, row1, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, nullptr, 0,
+                            LockResourceKind::TUPLE);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+    });
+    std::thread t2([&]() {
+      auto res = lm.Acquire(2, 12, 1, k_idx, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, nullptr, 0,
+                            LockResourceKind::OBJECT);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+    });
+
+    while (!lm.HasWaiterOnKey(row1) || !lm.HasWaiterOnKey(k_idx)) {
+      std::this_thread::yield();
+    }
+
+    auto r3 = lm.Acquire(3, 13, 1, k_t1, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION);
+    EXPECT_FALSE(r3.ok());
+    EXPECT_EQ(r3.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+
+    lm.ReleaseAll(3);
+    t2.join();
+    lm.ReleaseAll(2);
+    t1.join();
+    lm.ReleaseAll(1);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+}
+
+TEST(LockManagerTest,
+     MdlSavepointRollbackReleasesPostSavepointMdlAndPgLocksRendersRelationModes) {
+  const std::string k_t1 = LockManager::EncodeTableMdlKey("public", "t1");
+  const std::string k_t2 = LockManager::EncodeTableMdlKey("public", "t2");
+  const std::string k_idx = LockManager::EncodeIndexMdlKey("public", "idx1");
+
+  // 1. Savepoint / RollbackToSavepoint releases post-savepoint
+  //    AccessExclusiveLock while retaining pre-savepoint AccessShareLock.
+  {
+    LockManager lm;
+    ASSERT_TRUE(lm.Acquire(1, 101, 1, k_t1, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    lm.CommitStatement(1);
+
+    lm.Savepoint(1);
+    ASSERT_TRUE(lm.Acquire(1, 101, 1, k_t1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(1, 101, 2, k_t2, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(1, 101, 1, k_idx, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::OBJECT)
+                    .ok());
+    lm.CommitStatement(1);
+
+    EXPECT_EQ(lm.Acquire(2, 102, 1, k_t1, RowLockMode::SHARE,
+                         LockWaitPolicy::NOWAIT, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .status()
+                  .sql_state(),
+              SqlState::LOCK_NOT_AVAILABLE);
+    EXPECT_EQ(lm.Acquire(2, 102, 2, k_t2, RowLockMode::SHARE,
+                         LockWaitPolicy::NOWAIT, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .status()
+                  .sql_state(),
+              SqlState::LOCK_NOT_AVAILABLE);
+
+    lm.RollbackToSavepoint(1, 0);
+
+    // Post-savepoint locks (`k_t2`, `k_idx`) are completely released.
+    ASSERT_TRUE(lm.Acquire(2, 102, 2, k_t2, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::NOWAIT, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(2, 102, 1, k_idx, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::NOWAIT, nullptr, 0,
+                           LockResourceKind::OBJECT)
+                    .ok());
+    lm.ReleaseAll(2);
+
+    // Pre-savepoint `k_t1` downgraded to SHARE: T2 can SHARE, cannot EXCLUSIVE.
+    ASSERT_TRUE(lm.Acquire(2, 102, 1, k_t1, RowLockMode::SHARE,
+                           LockWaitPolicy::NOWAIT, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    lm.ReleaseAll(2);
+    EXPECT_EQ(lm.Acquire(2, 102, 1, k_t1, RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::NOWAIT, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .status()
+                  .sql_state(),
+              SqlState::LOCK_NOT_AVAILABLE);
+
+    lm.ReleaseAll(1);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+
+  // 2. MaterializeVirtualTableRows on `pg_locks` renders TUPLE, RELATION
+  //    (including NULL relation when table_id == 0), and OBJECT locks.
+  {
+    auto tmp = FreshTestDir("rocksql_pg_locks_mdl_render_test");
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), false).value();
+    LockManager lm;
+    cat->SetLockManager(&lm);
+
+    const std::string row_key = MakeRowKey(3, 1);
+    const std::string k_pending =
+        LockManager::EncodeTableMdlKey("public", "pending_tbl");
+    const std::string k_live =
+        LockManager::EncodeTableMdlKey("public", "live_tbl");
+
+    ASSERT_TRUE(lm.Acquire(10, 101, 3, row_key, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::TUPLE)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(11, 102, 0, k_pending, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(12, 103, 7, k_live, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(13, 0, 7, k_idx, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::OBJECT)
+                    .ok());
+
+    std::thread waiter([&]() {
+      auto res = lm.Acquire(14, 105, 7, k_live, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, nullptr, 0,
+                            LockResourceKind::RELATION);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+    });
+
+    while (!lm.HasWaiterOnKey(k_live)) {
+      std::this_thread::yield();
+    }
+
+    const VirtualTable* pg_locks = LookupVirtualCatalogTable("pg_locks");
+    ASSERT_NE(pg_locks, nullptr);
+    std::vector<uint32_t> full_proj(pg_locks->columns.size());
+    std::iota(full_proj.begin(), full_proj.end(), 0u);
+
+    auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+    ASSERT_EQ(rows.size(), 5u);
+
+    // txn 10: TUPLE
+    EXPECT_EQ(rows[0][0].GetText(), "tuple");
+    EXPECT_EQ(rows[0][2].GetInt8(), PgTableOid(3));
+    EXPECT_EQ(rows[0][3].GetInt8(), 10);
+    EXPECT_EQ(rows[0][5].GetText(), "ExclusiveLock");
+    EXPECT_TRUE(rows[0][6].GetBool());
+
+    // txn 11: RELATION with table_id == 0 -> relation is NULL
+    EXPECT_EQ(rows[1][0].GetText(), "relation");
+    EXPECT_TRUE(rows[1][2].IsNull());
+    EXPECT_EQ(rows[1][3].GetInt8(), 11);
+    EXPECT_EQ(rows[1][5].GetText(), "AccessExclusiveLock");
+    EXPECT_TRUE(rows[1][6].GetBool());
+
+    // txn 12: RELATION with table_id == 7 -> AccessShareLock
+    EXPECT_EQ(rows[2][0].GetText(), "relation");
+    EXPECT_EQ(rows[2][2].GetInt8(), PgTableOid(7));
+    EXPECT_EQ(rows[2][3].GetInt8(), 12);
+    EXPECT_EQ(rows[2][5].GetText(), "AccessShareLock");
+    EXPECT_TRUE(rows[2][6].GetBool());
+
+    // txn 13: OBJECT with table_id == 7 -> AccessExclusiveLock
+    EXPECT_EQ(rows[3][0].GetText(), "object");
+    EXPECT_EQ(rows[3][2].GetInt8(), PgTableOid(7));
+    EXPECT_EQ(rows[3][3].GetInt8(), 13);
+    EXPECT_TRUE(rows[3][4].IsNull());
+    EXPECT_EQ(rows[3][5].GetText(), "AccessExclusiveLock");
+    EXPECT_TRUE(rows[3][6].GetBool());
+
+    // txn 14: waiting RELATION -> AccessExclusiveLock, granted = false
+    EXPECT_EQ(rows[4][0].GetText(), "relation");
+    EXPECT_EQ(rows[4][2].GetInt8(), PgTableOid(7));
+    EXPECT_EQ(rows[4][3].GetInt8(), 14);
+    EXPECT_EQ(rows[4][5].GetText(), "AccessExclusiveLock");
+    EXPECT_FALSE(rows[4][6].GetBool());
+    EXPECT_FALSE(rows[4][7].IsNull());
+
+    lm.ReleaseAll(12);
+    waiter.join();
+    lm.ReleaseAll(10);
+    lm.ReleaseAll(11);
+    lm.ReleaseAll(13);
+    lm.ReleaseAll(14);
+    std::filesystem::remove_all(tmp);
+  }
 }
 
 }  // namespace

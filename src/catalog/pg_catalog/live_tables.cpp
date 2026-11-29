@@ -557,16 +557,44 @@ std::vector<std::vector<Value>> MaterializePgLocks(
     // Align `relation` with `pg_class.oid` (`PgTableOid(table_id)` = 16384 +
     // table_id) and `database` with `pg_stat_activity.datid` (`16384`) so
     // `pg_locks` joins directly with `pg_class` and `pg_stat_activity`.
+    //
+    // Table-level (`RELATION`) and index-name (`OBJECT`) MDL entries render
+    // PostgreSQL's `AccessShareLock` / `AccessExclusiveLock` mode names and
+    // emit SQL `NULL` for `relation` when `table_id == 0` (e.g., an object
+    // being created or dropped before/after OID lookup).
+    const char* locktype = "tuple";
+    switch (entry.kind) {
+      case LockResourceKind::TUPLE:
+        locktype = "tuple";
+        break;
+      case LockResourceKind::RELATION:
+        locktype = "relation";
+        break;
+      case LockResourceKind::OBJECT:
+        locktype = "object";
+        break;
+    }
+
+    const bool is_mdl = (entry.kind != LockResourceKind::TUPLE);
+    Value relation_val =
+        (!is_mdl || entry.table_id != 0)
+            ? Value::MakeInt8(PgTableOid(entry.table_id))
+            : Value::Null(LogicalType{TypeId::INT8});
+    const char* mode_str =
+        is_mdl ? (entry.mode == RowLockMode::EXCLUSIVE ? "AccessExclusiveLock"
+                                                       : "AccessShareLock")
+               : (entry.mode == RowLockMode::EXCLUSIVE ? "ExclusiveLock"
+                                                       : "ShareLock");
+
     const std::vector<Value> full_row = {
-        Value::MakeText("tuple"),
+        Value::MakeText(locktype),
         Value::MakeInt8(16384),
-        Value::MakeInt8(PgTableOid(entry.table_id)),
+        std::move(relation_val),
         Value::MakeInt8(static_cast<int64_t>(entry.txn_id)),
         entry.session_pid != 0
             ? Value::MakeInt4(static_cast<int32_t>(entry.session_pid))
             : Value::Null(LogicalType{TypeId::INT4}),
-        Value::MakeText(entry.mode == RowLockMode::EXCLUSIVE ? "ExclusiveLock"
-                                                             : "ShareLock"),
+        Value::MakeText(mode_str),
         Value::MakeBool(entry.granted),
         entry.wait_start_pg_usecs.has_value()
             ? Value::MakeTimestamp(*entry.wait_start_pg_usecs)
