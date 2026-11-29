@@ -37,6 +37,7 @@ add_library(rocksql_core STATIC
   src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
+  src/catalog/catalog_txn_overlay.cpp
   src/catalog/pg_catalog/registry.cpp
   src/catalog/pg_catalog/live_tables.cpp
   src/catalog/pg_catalog/static_tables.cpp

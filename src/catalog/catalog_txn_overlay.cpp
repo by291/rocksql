@@ -1,0 +1,1104 @@
+// =============================================================================
+// catalog/catalog_txn_overlay.cpp — Transactional DDL Overlay & Deferred Drop GC
+// =============================================================================
+//
+// Implements `ScopedCatalogTxnView`, persistent deferred physical drop
+// garbage collection (`ReclaimDeferredDrops`, monotonic `seq:next_*_id` CAS
+// watermarks), and per-transaction `TxnCatalogOverlay` DDL staging, savepoint
+// synchronization, commit planning (`PrepareTxnOverlayCommit`), and atomic
+// post-commit cache publication (`ApplyTxnOverlayCommit`).
+//
+// Lock Hierarchy & Invariants (see `catalog/catalog.hpp` for full lattice):
+//   - `cache_mu_` -> `seq_mu_` (leaf)
+//   - `PrepareTxnOverlayCommit()` runs BEFORE `TxnManager::Commit()` enters
+//     the Active Leader Role; `ApplyTxnOverlayCommit()` runs strictly AFTER
+//     leadership is released so `cache_mu_` is NEVER acquired inside
+//     `[Active Leader Role]`.
+//   - `ReclaimDeferredDrops()` snapshots eligible drops under shared
+//     `cache_mu_`, UNLOCKS `cache_mu_` BEFORE issuing RocksDB `WriteBatch`
+//     (`DeleteRange(cf_data)` + `Delete(cf_meta, "gc_drop:<id>")`), and erases
+//     reclaimed IDs under unique `cache_mu_` only after disk persistence.
+// =============================================================================
+
+#include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
+#include "catalog/catalog_internal.hpp"
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <rocksdb/iterator.h>
+#include <rocksdb/options.h>
+#include <rocksdb/slice.h>
+#include <rocksdb/write_batch.h>
+
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_iterator.hpp"
+#include "txn/txn_write_buffer.hpp"
+
+namespace rocksql {
+namespace {
+
+// Thread-local catalog viewer transaction ID (`0` = committed global metadata
+// only). Controlled exclusively via RAII `ScopedCatalogTxnView`.
+thread_local uint64_t tls_catalog_viewer_txn_id = 0;
+
+// Computes the chunk-aligned high-water mark to persist in `seq:rowid:<tid>`
+// when a newly created keyless table commits with `next_id > 1` staged IDs.
+int64_t ComputeStagedRowIdHwm(int64_t next_id) noexcept {
+  const int64_t used = next_id - 1;
+  constexpr int64_t kMaxRowId = std::numeric_limits<int64_t>::max();
+  const int64_t chunks = (used - 1) / Catalog::kRowIdChunkSize + 1;
+  if (chunks > kMaxRowId / Catalog::kRowIdChunkSize) {
+    return kMaxRowId;
+  }
+  return chunks * Catalog::kRowIdChunkSize;
+}
+
+}  // namespace
+
+ScopedCatalogTxnView::ScopedCatalogTxnView(uint64_t txn_id) noexcept
+    : prev_txn_id_(tls_catalog_viewer_txn_id) {
+  tls_catalog_viewer_txn_id = txn_id;
+}
+
+ScopedCatalogTxnView::~ScopedCatalogTxnView() {
+  tls_catalog_viewer_txn_id = prev_txn_id_;
+}
+
+uint64_t ScopedCatalogTxnView::CurrentTxnId() noexcept {
+  return tls_catalog_viewer_txn_id;
+}
+
+// =============================================================================
+// Deferred Physical Drop Queue & Monotonic Persistence Helpers
+// =============================================================================
+
+std::string Catalog::GcDropMetaKey(uint64_t drop_id) {
+  // 20-digit zero-padding aligns lexicographical `cf_meta` prefix iteration
+  // with ascending numeric `drop_id` order.
+  return fmt::format("{}{:020}", kGcDropKeyPrefix, drop_id);
+}
+
+Result<std::string> Catalog::BuildTableMetaJsonWithStampedIndexes(
+    const TableCatalogEntry& table,
+    const std::unordered_set<uint64_t>& created_index_keys,
+    uint64_t commit_ts) {
+  TableCatalogEntry stamped = table;
+  for (IndexCatalogEntry& idx : stamped.indexes) {
+    if (created_index_keys.contains(
+            EncodeIndexKeyId(stamped.table_id, idx.index_id))) {
+      idx.created_commit_ts = commit_ts;
+    }
+  }
+  return catalog_detail::SerializeTableJson(stamped);
+}
+
+uint64_t Catalog::AllocateDeferredDropId() noexcept {
+  return next_gc_drop_id_.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32_t Catalog::ComputeMonotonicNextTableIdToPersist(
+    uint32_t min_val) noexcept {
+  // Lock-free CAS high-water mark: when concurrent DDL transactions commit
+  // out of ID-allocation order (`T2` with `tid=2` commits before `T1` with
+  // `tid=1`), `persisted_next_table_id_` advances once to `3` and never drops
+  // back to `2`.
+  uint32_t cur = persisted_next_table_id_.load(std::memory_order_acquire);
+  while (cur < min_val &&
+         !persisted_next_table_id_.compare_exchange_weak(
+             cur, min_val, std::memory_order_acq_rel,
+             std::memory_order_acquire)) {
+  }
+  return std::max(cur, min_val);
+}
+
+uint32_t Catalog::ComputeMonotonicNextIndexIdToPersist(
+    uint32_t min_val) noexcept {
+  uint32_t cur = persisted_next_index_id_.load(std::memory_order_acquire);
+  while (cur < min_val &&
+         !persisted_next_index_id_.compare_exchange_weak(
+             cur, min_val, std::memory_order_acq_rel,
+             std::memory_order_acquire)) {
+  }
+  return std::max(cur, min_val);
+}
+
+Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::ReclaimDeferredDrops called with null RocksEngine");
+  }
+
+  // Phase 1: Snapshot all deferred drop records eligible for physical purge
+  // (`drop_ts <= safe_gc_ts`) under shared `cache_mu_`.
+  std::vector<DeferredDropEntry> eligible;
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    for (const auto& [drop_id, entry] : pending_drops_) {
+      (void)drop_id;
+      if (entry.drop_ts <= safe_gc_ts) {
+        eligible.push_back(entry);
+      }
+    }
+  }
+
+  if (eligible.empty()) {
+    return size_t{0};
+  }
+
+  // Phase 2: UNLOCK `cache_mu_` strictly BEFORE issuing RocksDB `WriteBatch`
+  // disk I/O so concurrent readers and unrelated DDL never stall behind range
+  // tombstone persistence. Putting both `DeleteRange(cf_data)` and
+  // `Delete(cf_meta, "gc_drop:<id>")` in ONE atomic `WriteBatch` guarantees
+  // crash atomicity (either both replay or neither replays on WAL recovery).
+  rocksdb::WriteBatch batch;
+  for (const DeferredDropEntry& entry : eligible) {
+    for (const auto& [start, end] : entry.data_delete_ranges) {
+      batch.DeleteRange(engine_->cf_data(), start, end);
+    }
+    batch.Delete(engine_->cf_meta(), GcDropMetaKey(entry.drop_id));
+  }
+
+  if (Status st = engine_->WriteBatch(&batch, /*sync_wal=*/false); !st.ok()) {
+    return st;
+  }
+
+  // Phase 3: Remove reclaimed entries from `pending_drops_` ONLY after the
+  // atomic `WriteBatch` succeeds.
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    for (const DeferredDropEntry& entry : eligible) {
+      pending_drops_.erase(entry.drop_id);
+    }
+  }
+
+  return eligible.size();
+}
+
+size_t Catalog::PendingDeferredDropCount() const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  return pending_drops_.size();
+}
+
+bool Catalog::HasReclaimableDeferredDrops(uint64_t safe_gc_ts) const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  for (const auto& [drop_id, entry] : pending_drops_) {
+    (void)drop_id;
+    if (entry.drop_ts <= safe_gc_ts) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// =============================================================================
+// Transactional DDL Overlay Helpers & Staging Methods
+// =============================================================================
+
+const Catalog::TxnCatalogOverlay* Catalog::FindOverlayLocked(
+    uint64_t txn_id) const noexcept {
+  if (txn_id == 0) {
+    return nullptr;
+  }
+  const auto it = txn_overlays_.find(txn_id);
+  return (it != txn_overlays_.end()) ? it->second.get() : nullptr;
+}
+
+Catalog::TxnCatalogOverlay* Catalog::FindMutableOverlayLocked(
+    uint64_t txn_id) noexcept {
+  if (txn_id == 0) {
+    return nullptr;
+  }
+  const auto it = txn_overlays_.find(txn_id);
+  return (it != txn_overlays_.end()) ? it->second.get() : nullptr;
+}
+
+std::shared_ptr<const TableCatalogEntry> Catalog::ResolveTableByIdLocked(
+    uint32_t table_id, const TxnCatalogOverlay* overlay) const {
+  if (overlay != nullptr) {
+    const auto& st = overlay->state;
+    if (st.deleted_table_ids.contains(table_id)) {
+      return nullptr;
+    }
+    if (const auto up_it = st.upserted_tables.find(table_id);
+        up_it != st.upserted_tables.end()) {
+      return up_it->second;
+    }
+  }
+
+  const auto it = tables_by_id_.find(table_id);
+  return (it != tables_by_id_.end()) ? it->second : nullptr;
+}
+
+std::shared_ptr<const TableCatalogEntry> Catalog::ResolveTableByNameLocked(
+    std::string_view norm_schema, std::string_view name,
+    const TxnCatalogOverlay* overlay) const {
+  if (overlay != nullptr) {
+    const auto& overrides = overlay->state.name_overrides;
+    if (const auto ov_it = overrides.find(SchemaObjectView{norm_schema, name});
+        ov_it != overrides.end()) {
+      if (!ov_it->second.has_value()) {
+        return nullptr;
+      }
+      return ResolveTableByIdLocked(*ov_it->second, overlay);
+    }
+  }
+
+  const auto it = tables_by_name_.find(SchemaObjectView{norm_schema, name});
+  if (it == tables_by_name_.end()) {
+    return nullptr;
+  }
+  return ResolveTableByIdLocked(it->second->table_id, overlay);
+}
+
+Result<std::optional<IndexCatalogEntry>> Catalog::ResolveIndexLocked(
+    std::string_view norm_schema, std::string_view index_name,
+    const TxnCatalogOverlay* overlay) const {
+  std::optional<IndexLocation> loc;
+  if (overlay != nullptr) {
+    const auto& overrides = overlay->state.index_name_overrides;
+    if (const auto ov_it =
+            overrides.find(SchemaObjectView{norm_schema, index_name});
+        ov_it != overrides.end()) {
+      if (!ov_it->second.has_value()) {
+        return std::optional<IndexCatalogEntry>{std::nullopt};
+      }
+      loc = *ov_it->second;
+    }
+  }
+
+  if (!loc.has_value()) {
+    const auto idx_it =
+        indexes_by_name_.find(SchemaObjectView{norm_schema, index_name});
+    if (idx_it == indexes_by_name_.end()) {
+      return std::optional<IndexCatalogEntry>{std::nullopt};
+    }
+    loc = idx_it->second;
+  }
+
+  if (overlay != nullptr &&
+      overlay->state.dropped_index_keys.contains(
+          EncodeIndexKeyId(loc->table_id, loc->index_id))) {
+    return std::optional<IndexCatalogEntry>{std::nullopt};
+  }
+
+  const std::shared_ptr<const TableCatalogEntry> owner =
+      ResolveTableByIdLocked(loc->table_id, overlay);
+  if (!owner) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: missing owning table for index \"" +
+            std::string(index_name) + "\"");
+  }
+
+  for (const IndexCatalogEntry& entry : owner->indexes) {
+    if (entry.index_id == loc->index_id) {
+      return std::optional<IndexCatalogEntry>{entry};
+    }
+  }
+
+  return Status::Error(
+      SqlState::INTERNAL_ERROR,
+      "Catalog: inconsistent indexes_by_name_ entry for index \"" +
+          std::string(index_name) + "\"");
+}
+
+Result<Catalog::TxnCatalogOverlay*> Catalog::EnsureTxnOverlayLocked(
+    uint64_t txn_id, size_t savepoint_depth) {
+  if (txn_id == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::EnsureTxnOverlayLocked called with invalid txn_id 0");
+  }
+
+  if (const auto it = txn_overlays_.find(txn_id); it != txn_overlays_.end()) {
+    return it->second.get();
+  }
+
+  auto overlay = std::make_unique<TxnCatalogOverlay>();
+  overlay->txn_id = txn_id;
+  // Pre-pad empty `OverlayState` snapshots for any savepoints established
+  // earlier in the transaction before its first DDL so rolling back to an
+  // outer pre-DDL savepoint restores a clean empty overlay.
+  overlay->savepoint_states.resize(savepoint_depth);
+  TxnCatalogOverlay* ptr = overlay.get();
+  txn_overlays_.emplace(txn_id, std::move(overlay));
+  return ptr;
+}
+
+Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTableInTxn(
+    const CreateTableRequest& req, uint64_t txn_id, size_t savepoint_depth) {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateTableInTxn called with null RocksEngine");
+  }
+
+  TableCatalogEntry new_entry;
+  if (Status st = catalog_detail::BuildValidatedTableEntry(req, &new_entry);
+      !st.ok()) {
+    return st;
+  }
+
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  if (const std::shared_ptr<const TableCatalogEntry> existing =
+          ResolveTableByNameLocked(new_entry.schema_name, new_entry.table_name,
+                                   existing_ov);
+      existing != nullptr) {
+    if (req.if_not_exists) {
+      return existing;
+    }
+    return Status::Error(
+        SqlState::DUPLICATE_TABLE,
+        "relation \"" + new_entry.table_name + "\" already exists");
+  }
+
+  if (next_table_id_ == std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateTableInTxn exhausted uint32_t table IDs");
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  const uint32_t assigned_id = next_table_id_;
+  new_entry.table_id = assigned_id;
+
+  // Validate JSON serialization eagerly before advancing global monotonic IDs
+  // or publishing into `ov->state`.
+  auto serialized = catalog_detail::SerializeTableJson(new_entry);
+  if (!serialized.ok()) {
+    return serialized.status();
+  }
+
+  // Allocate directly from global `Catalog::next_table_id_` under unique
+  // `cache_mu_` so concurrent transactional DDL overlays never collide on IDs.
+  next_table_id_ = assigned_id + 1;
+  ov->min_next_table_id = std::max(ov->min_next_table_id, next_table_id_);
+  ov->all_ever_created_table_ids.insert(assigned_id);
+
+  auto entry_ptr =
+      std::make_shared<const TableCatalogEntry>(std::move(new_entry));
+  auto& st = ov->state;
+  st.upserted_tables[assigned_id] = entry_ptr;
+  st.name_overrides[SchemaObjectKey{entry_ptr->schema_name,
+                                    entry_ptr->table_name}] = assigned_id;
+  st.created_table_ids.insert(assigned_id);
+
+  return entry_ptr;
+}
+
+Status Catalog::DropTableInTxn(std::string_view schema, std::string_view name,
+                               bool if_exists, uint64_t txn_id,
+                               size_t savepoint_depth) {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropTableInTxn called with null RocksEngine");
+  }
+
+  const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  const std::shared_ptr<const TableCatalogEntry> entry =
+      ResolveTableByNameLocked(norm_schema, name, existing_ov);
+  if (!entry) {
+    if (if_exists) {
+      return Status::Ok();
+    }
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "table \"" + std::string(name) + "\" does not exist");
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  auto& st = ov->state;
+  st.deleted_table_ids.insert(entry->table_id);
+  st.upserted_tables.erase(entry->table_id);
+  st.name_overrides[SchemaObjectKey{entry->schema_name, entry->table_name}] =
+      std::nullopt;
+  for (const IndexCatalogEntry& idx : entry->indexes) {
+    st.index_name_overrides[SchemaObjectKey{idx.schema_name, idx.index_name}] =
+        std::nullopt;
+    st.dropped_index_keys.insert(
+        EncodeIndexKeyId(entry->table_id, idx.index_id));
+  }
+
+  return Status::Ok();
+}
+
+Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
+    const CreateIndexRequest& req, Transaction* txn, size_t savepoint_depth) {
+  if (engine_ == nullptr || txn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateIndexInTxn called with null RocksEngine or Transaction");
+  }
+  if (txn->state() != Transaction::State::ACTIVE) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateIndexInTxn called on non-active transaction");
+  }
+  if (txn->is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute CREATE INDEX in a read-only transaction");
+  }
+  if (Status st = catalog_detail::ValidateCreateIndexRequest(req); !st.ok()) {
+    return st;
+  }
+
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
+  std::shared_ptr<const TableCatalogEntry> old_table_ptr;
+  bool is_created_in_txn = false;
+
+  // Phase 1: Validate target table, duplicate index name (`if_not_exists`),
+  // and key columns under unique `cache_mu_` against `txn`'s own overlay.
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn->txn_id());
+
+    old_table_ptr =
+        ResolveTableByNameLocked(norm_schema, req.table_name, existing_ov);
+    if (!old_table_ptr) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "relation \"" + std::string(norm_schema) + "." + req.table_name +
+              "\" does not exist");
+    }
+
+    auto existing_idx =
+        ResolveIndexLocked(norm_schema, req.index_name, existing_ov);
+    if (!existing_idx.ok()) {
+      return existing_idx.status();
+    }
+    if (existing_idx.value().has_value()) {
+      if (req.if_not_exists) {
+        return *existing_idx.value();
+      }
+      return Status::Error(
+          SqlState::DUPLICATE_OBJECT,
+          "relation \"" + req.index_name + "\" already exists");
+    }
+
+    if (Status st = catalog_detail::ValidateIndexKeyColumns(
+            *old_table_ptr, req.index_name, req.key_columns);
+        !st.ok()) {
+      return st;
+    }
+
+    is_created_in_txn =
+        (existing_ov != nullptr &&
+         existing_ov->state.created_table_ids.contains(
+             old_table_ptr->table_id));
+  }
+
+  const std::string table_prefix =
+      KeyCodec::EncodeTablePrefix(old_table_ptr->table_id);
+  auto table_upper_res = catalog_detail::ComputePrefixUpper(
+      table_prefix, "Catalog::CreateIndexInTxn table");
+  if (!table_upper_res.ok()) {
+    return table_upper_res.status();
+  }
+  const std::string& table_upper = table_upper_res.value();
+
+  // Phase 2: Under REPEATABLE READ or SERIALIZABLE, a pre-existing committed
+  // table MUST NOT have any committed MVCC entry in RocksDB `cf_data` with
+  // `commit_ts > txn->read_ts()`. Because `OldestActiveReadTs() <=
+  // txn->read_ts()`, MVCC GC cannot have purged any version newer than
+  // `txn->read_ts()`. Rejecting with `40001` prevents omitting concurrent
+  // inserts or indexing stale values.
+  if (!is_created_in_txn &&
+      txn->isolation_level() != IsolationLevel::READ_COMMITTED) {
+    rocksdb::ReadOptions ro;
+    rocksdb::Slice upper_slice(table_upper.data(), table_upper.size());
+    ro.iterate_upper_bound = &upper_slice;
+    auto db_iter = engine_->NewDataIterator(ro);
+    if (!db_iter) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::CreateIndexInTxn failed to allocate RocksDB iterator");
+    }
+
+    for (db_iter->Seek(
+             rocksdb::Slice(table_prefix.data(), table_prefix.size()));
+         db_iter->Valid(); db_iter->Next()) {
+      const rocksdb::Slice raw_key_slice = db_iter->key();
+      std::string_view lk;
+      uint64_t commit_ts = 0;
+      if (!KeyCodec::DecodeMvccKey(
+              std::string_view(raw_key_slice.data(), raw_key_slice.size()),
+              &lk, &commit_ts)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog::CreateIndexInTxn encountered malformed MVCC key");
+      }
+      if (commit_ts > txn->read_ts()) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent update on table "
+            "during CREATE INDEX");
+      }
+    }
+    if (!db_iter->status().ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::CreateIndexInTxn failed scanning table versions: " +
+              db_iter->status().ToString());
+    }
+  }
+
+  // Phase 3: Allocate `assigned_index_id` directly from global
+  // `Catalog::next_index_id_` under `cache_mu_` right after validation +
+  // concurrency checks pass, and validate JSON eagerly before releasing
+  // `cache_mu_` for backfill. Keep `created_commit_ts = 0` inside the
+  // uncommitted overlay so the creating transaction can scan its own index via
+  // RYOW; `ExecuteBarrierDdlCommit` and `ApplyTxnOverlayCommit` stamp the real
+  // commit timestamp at `COMMIT`.
+  uint32_t assigned_index_id = 0;
+  TableCatalogEntry updated_table = *old_table_ptr;
+  IndexCatalogEntry new_index;
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (next_index_id_ == std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::CreateIndexInTxn exhausted uint32_t index IDs");
+    }
+
+    auto ov_res = EnsureTxnOverlayLocked(txn->txn_id(), savepoint_depth);
+    if (!ov_res.ok()) {
+      return ov_res.status();
+    }
+    TxnCatalogOverlay* ov = ov_res.value();
+
+    assigned_index_id = next_index_id_;
+    new_index = IndexCatalogEntry{
+        assigned_index_id,
+        old_table_ptr->table_id,
+        old_table_ptr->schema_name,
+        req.index_name,
+        req.is_unique,
+        req.key_columns,
+        /*created_commit_ts=*/0,
+    };
+    updated_table.indexes.push_back(new_index);
+    if (auto serialized = catalog_detail::SerializeTableJson(updated_table);
+        !serialized.ok()) {
+      return serialized.status();
+    }
+
+    next_index_id_ = assigned_index_id + 1;
+    ov->min_next_index_id = std::max(ov->min_next_index_id, next_index_id_);
+    ov->all_ever_created_index_keys.insert(
+        EncodeIndexKeyId(old_table_ptr->table_id, assigned_index_id));
+  }
+
+  // Phase 4: Backfill strictly OUTSIDE `cache_mu_` (preventing any
+  // `cache_mu_ <-> SsiManager::State::mu` nesting) via `txn->ScanPrefix()`,
+  // covering both committed rows at `txn->read_ts()` and uncommitted rows
+  // buffered earlier in `txn`.
+  std::unique_ptr<TxnIterator> iter = txn->ScanPrefix(table_prefix);
+  if (!iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateIndexInTxn failed to open TxnIterator");
+  }
+
+  Status backfill_st = catalog_detail::CollectIndexBackfillEntries(
+      *old_table_ptr, assigned_index_id, req, iter.get(),
+      [&](std::string idx_key, std::string idx_val) -> Status {
+        return txn->BufferPut(std::move(idx_key), std::move(idx_val),
+                              WriteIntent::INSERT);
+      });
+  // Close `iter` strictly BEFORE `CommitStatement()` / `RollbackStatement()`
+  // so no live `TxnIterator` remains active across statement boundaries.
+  iter.reset();
+  if (!backfill_st.ok()) {
+    txn->RollbackStatement();
+    return backfill_st;
+  }
+
+  if (Status commit_stmt_st = txn->CommitStatement(); !commit_stmt_st.ok()) {
+    txn->RollbackStatement();
+    return commit_stmt_st;
+  }
+
+  // Phase 5: Publish the new index into `txn_overlays_[txn_id]->state`.
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    TxnCatalogOverlay* ov = FindMutableOverlayLocked(txn->txn_id());
+    if (ov == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::CreateIndexInTxn overlay lost during backfill");
+    }
+
+    auto updated_ptr =
+        std::make_shared<const TableCatalogEntry>(std::move(updated_table));
+    auto& st = ov->state;
+    st.upserted_tables[old_table_ptr->table_id] = std::move(updated_ptr);
+    st.index_name_overrides
+        [SchemaObjectKey{new_index.schema_name, new_index.index_name}] =
+        IndexLocation{old_table_ptr->table_id, assigned_index_id};
+    st.created_index_keys.insert(
+        EncodeIndexKeyId(old_table_ptr->table_id, assigned_index_id));
+  }
+
+  return new_index;
+}
+
+Status Catalog::DropIndexInTxn(std::string_view schema,
+                               std::string_view index_name, bool if_exists,
+                               uint64_t txn_id, size_t savepoint_depth) {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropIndexInTxn called with null RocksEngine");
+  }
+
+  const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  auto resolved = ResolveIndexLocked(norm_schema, index_name, existing_ov);
+  if (!resolved.ok()) {
+    return resolved.status();
+  }
+  if (!resolved.value().has_value()) {
+    if (if_exists) {
+      return Status::Ok();
+    }
+    return Status::Error(
+        SqlState::UNDEFINED_OBJECT,
+        "index \"" + std::string(index_name) + "\" does not exist");
+  }
+
+  const IndexCatalogEntry& target_idx = *resolved.value();
+  const std::shared_ptr<const TableCatalogEntry> tbl =
+      ResolveTableByIdLocked(target_idx.table_id, existing_ov);
+  if (!tbl) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropIndexInTxn missing owning table for index \"" +
+            std::string(index_name) + "\"");
+  }
+
+  TableCatalogEntry updated_table = *tbl;
+  const size_t removed = std::erase_if(
+      updated_table.indexes, [&](const IndexCatalogEntry& entry) {
+        return entry.index_id == target_idx.index_id;
+      });
+  if (removed != 1) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::DropIndexInTxn failed to locate index entry on owning table");
+  }
+
+  auto serialized = catalog_detail::SerializeTableJson(updated_table);
+  if (!serialized.ok()) {
+    return serialized.status();
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  auto& st = ov->state;
+  st.upserted_tables[target_idx.table_id] =
+      std::make_shared<const TableCatalogEntry>(std::move(updated_table));
+  st.index_name_overrides
+      [SchemaObjectKey{target_idx.schema_name, target_idx.index_name}] =
+      std::nullopt;
+  st.dropped_index_keys.insert(
+      EncodeIndexKeyId(target_idx.table_id, target_idx.index_id));
+
+  return Status::Ok();
+}
+
+void Catalog::OnTxnSavepoint(uint64_t txn_id) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  if (TxnCatalogOverlay* ov = FindMutableOverlayLocked(txn_id);
+      ov != nullptr) {
+    ov->savepoint_states.push_back(ov->state);
+  }
+}
+
+void Catalog::OnTxnRollbackToSavepoint(uint64_t txn_id, size_t sp_idx) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  if (TxnCatalogOverlay* ov = FindMutableOverlayLocked(txn_id);
+      ov != nullptr && sp_idx < ov->savepoint_states.size()) {
+    ov->state = ov->savepoint_states[sp_idx];
+    // Preserve savepoint frame `sp_idx` for repeated rollbacks while
+    // discarding inner savepoints, matching `TxnWriteBuffer`.
+    ov->savepoint_states.resize(sp_idx + 1);
+  }
+}
+
+void Catalog::OnTxnReleaseSavepoint(uint64_t txn_id, size_t sp_idx) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  if (TxnCatalogOverlay* ov = FindMutableOverlayLocked(txn_id);
+      ov != nullptr && sp_idx < ov->savepoint_states.size()) {
+    ov->savepoint_states.resize(sp_idx);
+  }
+}
+
+bool Catalog::HasActiveTxnOverlay(uint64_t txn_id) const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  return FindOverlayLocked(txn_id) != nullptr;
+}
+
+Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
+    uint64_t txn_id) const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* ov_ptr = FindOverlayLocked(txn_id);
+  if (ov_ptr == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::PrepareTxnOverlayCommit called without matching active "
+        "overlay");
+  }
+
+  const TxnCatalogOverlay& ov = *ov_ptr;
+  const TxnCatalogOverlay::OverlayState& st = ov.state;
+  CatalogCommitPlan plan;
+
+  // 1. Dropped tables: record deferred `DeleteRange` intervals and `cf_meta`
+  //    deletes strictly for pre-existing committed tables, while recording ALL
+  //    dropped/rolled-back `table_id`s so `TxnManager::Commit` filters out
+  //    their stale buffered writes.
+  for (uint32_t tid : st.deleted_table_ids) {
+    plan.dropped_table_ids.insert(tid);
+    const auto global_it = tables_by_id_.find(tid);
+    if (global_it == tables_by_id_.end()) {
+      continue;
+    }
+
+    plan.dropped_committed_table_ids.insert(tid);
+    if (Status range_st = catalog_detail::AppendTableAndIndexDeleteRanges(
+            tid, *global_it->second, "Catalog::PrepareTxnOverlayCommit",
+            &plan.deferred_drop_ranges);
+        !range_st.ok()) {
+      return range_st;
+    }
+    for (const IndexCatalogEntry& idx : global_it->second->indexes) {
+      plan.dropped_index_keys.insert(EncodeIndexKeyId(tid, idx.index_id));
+    }
+    plan.meta_deletes.push_back(catalog_detail::TableMetaKey(tid));
+    plan.meta_deletes.push_back(catalog_detail::StatsMetaKey(tid));
+    plan.meta_deletes.push_back(catalog_detail::RowIdSeqMetaKey(tid));
+  }
+
+  for (uint32_t ever_tid : ov.all_ever_created_table_ids) {
+    if (st.deleted_table_ids.contains(ever_tid) ||
+        st.upserted_tables.find(ever_tid) == st.upserted_tables.end()) {
+      plan.dropped_table_ids.insert(ever_tid);
+    }
+  }
+
+  // 2. Dropped indexes: include explicit drops AND savepoint-rolled-back
+  //    indexes for write-buffer filtering, and enqueue deferred drop ranges
+  //    strictly for pre-existing committed indexes removed from surviving
+  //    tables.
+  for (uint64_t idx_key : st.dropped_index_keys) {
+    plan.dropped_index_keys.insert(idx_key);
+  }
+
+  for (uint64_t ever_idx_key : ov.all_ever_created_index_keys) {
+    const uint32_t tid = static_cast<uint32_t>(ever_idx_key >> 32);
+    const uint32_t iid = static_cast<uint32_t>(ever_idx_key & 0xFFFFFFFFu);
+    if (st.deleted_table_ids.contains(tid)) {
+      plan.dropped_index_keys.insert(ever_idx_key);
+      continue;
+    }
+    const auto up_it = st.upserted_tables.find(tid);
+    bool surviving = false;
+    if (up_it != st.upserted_tables.end()) {
+      for (const IndexCatalogEntry& idx : up_it->second->indexes) {
+        if (idx.index_id == iid) {
+          surviving = true;
+          break;
+        }
+      }
+    }
+    if (!surviving) {
+      plan.dropped_index_keys.insert(ever_idx_key);
+    }
+  }
+
+  for (const auto& [tid, updated_entry] : st.upserted_tables) {
+    if (st.deleted_table_ids.contains(tid)) {
+      continue;
+    }
+    const auto global_it = tables_by_id_.find(tid);
+    if (global_it == tables_by_id_.end()) {
+      continue;
+    }
+    for (const IndexCatalogEntry& g_idx : global_it->second->indexes) {
+      bool still_present = false;
+      for (const IndexCatalogEntry& u_idx : updated_entry->indexes) {
+        if (u_idx.index_id == g_idx.index_id) {
+          still_present = true;
+          break;
+        }
+      }
+      if (!still_present) {
+        const std::string idx_prefix =
+            KeyCodec::EncodeIndexPrefix(tid, g_idx.index_id);
+        auto idx_upper_res = catalog_detail::ComputePrefixUpper(
+            idx_prefix, "Catalog::PrepareTxnOverlayCommit index");
+        if (!idx_upper_res.ok()) {
+          return idx_upper_res.status();
+        }
+        plan.deferred_drop_ranges.emplace_back(
+            idx_prefix, std::move(idx_upper_res).value());
+        plan.dropped_index_keys.insert(EncodeIndexKeyId(tid, g_idx.index_id));
+      }
+    }
+  }
+
+  // 3. Surviving upserted tables (`table:<tid>` JSON and staged
+  //    `seq:rowid:<tid>`). Tables containing newly created indexes defer
+  //    JSON serialization until `ExecuteBarrierDdlCommit` assigns
+  //    `effective_commit_ts` so `created_commit_ts` matches the commit batch.
+  std::vector<uint32_t> surviving_tids;
+  surviving_tids.reserve(st.upserted_tables.size());
+  for (const auto& [tid, entry_ptr] : st.upserted_tables) {
+    (void)entry_ptr;
+    if (!st.deleted_table_ids.contains(tid)) {
+      surviving_tids.push_back(tid);
+    }
+  }
+  std::sort(surviving_tids.begin(), surviving_tids.end());
+
+  bool has_surviving_created_table = false;
+  {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    for (uint32_t tid : surviving_tids) {
+      const std::shared_ptr<const TableCatalogEntry>& entry_ptr =
+          st.upserted_tables.at(tid);
+
+      bool has_created_index = false;
+      for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
+        const uint64_t key_id = EncodeIndexKeyId(tid, idx.index_id);
+        if (st.created_index_keys.contains(key_id)) {
+          plan.created_index_keys.insert(key_id);
+          has_created_index = true;
+        }
+      }
+
+      if (has_created_index) {
+        plan.tables_with_created_indexes.push_back(entry_ptr);
+      } else {
+        auto serialized = catalog_detail::SerializeTableJson(*entry_ptr);
+        if (!serialized.ok()) {
+          return serialized.status();
+        }
+        plan.meta_puts.emplace_back(catalog_detail::TableMetaKey(tid),
+                                    std::move(serialized).value());
+      }
+
+      if (st.created_table_ids.contains(tid)) {
+        has_surviving_created_table = true;
+        if (const auto seq_it = ov.staged_rowid_next.find(tid);
+            seq_it != ov.staged_rowid_next.end() && seq_it->second > 1) {
+          const int64_t hwm = ComputeStagedRowIdHwm(seq_it->second);
+          plan.meta_puts.emplace_back(catalog_detail::RowIdSeqMetaKey(tid),
+                                      std::to_string(hwm));
+        }
+      }
+    }
+  }
+
+  // 4. Record minimum monotonic sequence watermarks to enforce inside
+  //    `ExecuteBarrierDdlCommit` so concurrent out-of-order commits never
+  //    regress `seq:next_table_id` or `seq:next_index_id` on disk.
+  if (has_surviving_created_table) {
+    plan.min_next_table_id = ov.min_next_table_id;
+  }
+  if (!plan.created_index_keys.empty()) {
+    plan.min_next_index_id = ov.min_next_index_id;
+  }
+
+  plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
+                         !plan.meta_puts.empty() || !plan.meta_deletes.empty() ||
+                         !plan.tables_with_created_indexes.empty();
+  return plan;
+}
+
+void Catalog::ApplyTxnOverlayCommit(
+    uint64_t txn_id, uint64_t commit_ts,
+    std::optional<DeferredDropEntry> committed_drop) {
+  bool has_deferred_drop = false;
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    const auto ov_it = txn_overlays_.find(txn_id);
+    if (ov_it == txn_overlays_.end()) {
+      return;
+    }
+
+    std::unique_ptr<TxnCatalogOverlay> ov = std::move(ov_it->second);
+    txn_overlays_.erase(ov_it);
+    const auto& st = ov->state;
+
+    // 1. Remove dropped pre-existing tables first (clearing old names,
+    //    attached index names, stats, and `_rowid` sequence state before
+    //    inserting any same-name recreated objects).
+    for (uint32_t tid : st.deleted_table_ids) {
+      if (const auto git = tables_by_id_.find(tid);
+          git != tables_by_id_.end()) {
+        for (const IndexCatalogEntry& idx : git->second->indexes) {
+          const auto idx_it = indexes_by_name_.find(
+              SchemaObjectView{idx.schema_name, idx.index_name});
+          if (idx_it != indexes_by_name_.end() &&
+              idx_it->second.table_id == tid &&
+              idx_it->second.index_id == idx.index_id) {
+            indexes_by_name_.erase(idx_it);
+          }
+        }
+        const auto tbl_it = tables_by_name_.find(SchemaObjectView{
+            git->second->schema_name, git->second->table_name});
+        if (tbl_it != tables_by_name_.end() &&
+            tbl_it->second->table_id == tid) {
+          tables_by_name_.erase(tbl_it);
+        }
+        tables_by_id_.erase(git);
+      }
+      stats_by_table_id_.erase(tid);
+      {
+        std::lock_guard<std::mutex> seq_lock(seq_mu_);
+        rowid_seqs_.erase(tid);
+      }
+    }
+
+    // 2. Remove dropped pre-existing index names on surviving tables before
+    //    applying recreated same-name indexes.
+    for (uint64_t idx_key : st.dropped_index_keys) {
+      const uint32_t tid = static_cast<uint32_t>(idx_key >> 32);
+      const uint32_t iid = static_cast<uint32_t>(idx_key & 0xFFFFFFFFu);
+      const auto git = tables_by_id_.find(tid);
+      if (git == tables_by_id_.end()) {
+        continue;
+      }
+      for (const IndexCatalogEntry& idx : git->second->indexes) {
+        if (idx.index_id == iid) {
+          const auto idx_it = indexes_by_name_.find(
+              SchemaObjectView{idx.schema_name, idx.index_name});
+          if (idx_it != indexes_by_name_.end() &&
+              idx_it->second.table_id == tid &&
+              idx_it->second.index_id == iid) {
+            indexes_by_name_.erase(idx_it);
+          }
+          break;
+        }
+      }
+    }
+
+    // 3. Promote all surviving upserted tables (stamping `created_commit_ts =
+    //    commit_ts` on newly created indexes), their index-name entries, and
+    //    staged `_rowid` high-water marks into global maps.
+    for (const auto& [tid, entry_ptr] : st.upserted_tables) {
+      if (st.deleted_table_ids.contains(tid)) {
+        continue;
+      }
+
+      std::shared_ptr<const TableCatalogEntry> promoted = entry_ptr;
+      if (commit_ts != 0 && !st.created_index_keys.empty()) {
+        bool has_created_idx = false;
+        for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
+          if (st.created_index_keys.contains(
+                  EncodeIndexKeyId(tid, idx.index_id))) {
+            has_created_idx = true;
+            break;
+          }
+        }
+        if (has_created_idx) {
+          TableCatalogEntry stamped = *entry_ptr;
+          for (IndexCatalogEntry& idx : stamped.indexes) {
+            if (st.created_index_keys.contains(
+                    EncodeIndexKeyId(tid, idx.index_id))) {
+              idx.created_commit_ts = commit_ts;
+            }
+          }
+          promoted =
+              std::make_shared<const TableCatalogEntry>(std::move(stamped));
+        }
+      }
+
+      tables_by_id_[tid] = promoted;
+      tables_by_name_[SchemaObjectKey{promoted->schema_name,
+                                      promoted->table_name}] = promoted;
+      for (const IndexCatalogEntry& idx : promoted->indexes) {
+        indexes_by_name_[SchemaObjectKey{idx.schema_name, idx.index_name}] =
+            IndexLocation{tid, idx.index_id};
+      }
+
+      if (st.created_table_ids.contains(tid)) {
+        std::lock_guard<std::mutex> seq_lock(seq_mu_);
+        if (const auto seq_it = ov->staged_rowid_next.find(tid);
+            seq_it != ov->staged_rowid_next.end() && seq_it->second > 1) {
+          const int64_t hwm = ComputeStagedRowIdHwm(seq_it->second);
+          rowid_seqs_[tid] = RowIdSequence{seq_it->second, hwm};
+        }
+      }
+    }
+
+    // 4. Register any committed deferred physical drop entry so `VACUUM` /
+    //    background GC reclaims its ranges once `safe_gc_ts >= drop_ts`.
+    if (committed_drop.has_value()) {
+      pending_drops_.emplace(committed_drop->drop_id,
+                             std::move(*committed_drop));
+      has_deferred_drop = true;
+    }
+
+    next_table_id_ = std::max(next_table_id_, ov->min_next_table_id);
+    next_index_id_ = std::max(next_index_id_, ov->min_next_index_id);
+  }
+
+  if (has_deferred_drop && engine_ != nullptr) {
+    engine_->NotifyDataRangeDeleted();
+  }
+}
+
+void Catalog::AbortTxnOverlay(uint64_t txn_id) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  // Erasing `txn_id`'s overlay discards staged metadata while keeping global
+  // `next_table_id_` / `next_index_id_` monotonic so aborted IDs never reuse
+  // in-process (and writes zero `cf_meta` bytes).
+  txn_overlays_.erase(txn_id);
+}
+
+}  // namespace rocksql
