@@ -89,13 +89,18 @@ PhysicalUpdate::PhysicalUpdate(
     std::shared_ptr<const TableCatalogEntry> table,
     std::vector<BoundUpdateAssignment> assignments, Transaction* txn,
     std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
-    std::shared_ptr<DmlReturningState> returning_state)
+    std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
+    std::vector<uint32_t> target_col_slots,
+    std::vector<uint32_t> extra_returning_col_slots)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
       exec_ctx_(exec_ctx),
-      returning_state_(std::move(returning_state)) {
+      returning_state_(std::move(returning_state)),
+      has_from_clause_(has_from_clause),
+      target_col_slots_(std::move(target_col_slots)),
+      extra_returning_col_slots_(std::move(extra_returning_col_slots)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -106,6 +111,33 @@ PhysicalUpdate::PhysicalUpdate(
     user_col_indices_.reserve(user_col_count_);
     for (size_t c = 0; c < user_col_count_; ++c) {
       user_col_indices_.push_back(static_cast<uint32_t>(c));
+    }
+
+    // Plain single-table `UPDATE` receives full table-width chunks in schema
+    // order, so defaulting `target_col_slots_` to `[0 .. total-1]` lets every
+    // column lookup in `Consume()` use one uniform slot indirection path.
+    if (target_col_slots_.empty()) {
+      target_col_slots_.reserve(total);
+      for (size_t c = 0; c < total; ++c) {
+        target_col_slots_.push_back(static_cast<uint32_t>(c));
+      }
+    }
+
+    // For `UPDATE ... FROM ... RETURNING`, cache the LogicalTypes and 0-based
+    // decode indices of the extra joined `FROM` columns appended after target
+    // user columns so `FinalizeSlowPath()` can decode `returning_extra_encoded`
+    // even after plans spill to disk.
+    if (returning_state_ != nullptr && !extra_returning_col_slots_.empty() &&
+        returning_state_->output_types.size() ==
+            user_col_count_ + extra_returning_col_slots_.size()) {
+      extra_returning_types_.assign(
+          returning_state_->output_types.begin() +
+              static_cast<std::ptrdiff_t>(user_col_count_),
+          returning_state_->output_types.end());
+      extra_returning_indices_.reserve(extra_returning_types_.size());
+      for (size_t i = 0; i < extra_returning_types_.size(); ++i) {
+        extra_returning_indices_.push_back(static_cast<uint32_t>(i));
+      }
     }
 
     std::vector<bool> assigned_col_mask(table_->columns.size(), false);
@@ -157,9 +189,9 @@ PhysicalUpdate::~PhysicalUpdate() {
   }
 }
 
-Status PhysicalUpdate::ApplyStreamingUpdateRow(std::span<const Value> old_row,
-                                               std::span<const Value> new_row,
-                                               std::vector<Value>* pk_vals) {
+Status PhysicalUpdate::ApplyStreamingUpdateRow(
+    std::span<const Value> old_row, std::span<const Value> new_row,
+    std::vector<Value>* pk_vals, std::span<const Value> extra_returning_vals) {
   // Fast-path invariant: `!modifies_pk_ && !modifies_unique_index_`, so
   // `old_pk_key == new_pk_key`, no unique index keys change, and every
   // affected non-unique index key includes immutable `pk_vals`, preventing
@@ -205,22 +237,35 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(std::span<const Value> old_row,
   }
 
   if (returning_state_ != nullptr) {
-    returning_state_->AppendRow(new_row.subspan(0, user_col_count_));
+    if (extra_returning_vals.empty()) {
+      returning_state_->AppendRow(new_row.subspan(0, user_col_count_));
+    } else {
+      std::vector<Value> ret_row;
+      ret_row.reserve(user_col_count_ + extra_returning_vals.size());
+      ret_row.insert(
+          ret_row.end(), new_row.begin(),
+          new_row.begin() + static_cast<std::ptrdiff_t>(user_col_count_));
+      ret_row.insert(ret_row.end(), extra_returning_vals.begin(),
+                     extra_returning_vals.end());
+      returning_state_->AppendRow(ret_row);
+    }
   }
 
   ++rows_updated_;
   return Status::Ok();
 }
 
-Status PhysicalUpdate::EmitOrBufferRow(std::span<const Value> old_row,
-                                       std::span<const Value> new_row,
-                                       std::vector<Value>* old_pk_vals,
-                                       std::vector<Value>* new_pk_vals) {
+Status PhysicalUpdate::EmitOrBufferRow(
+    std::span<const Value> old_row, std::span<const Value> new_row,
+    std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
+    std::span<const Value> extra_returning_vals) {
   if (!modifies_pk_ && !modifies_unique_index_) {
-    return ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals);
+    return ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals,
+                                   extra_returning_vals);
   }
   assert(slow_path_buffer_ != nullptr);
-  return slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals);
+  return slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals,
+                                   extra_returning_vals);
 }
 
 Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
@@ -231,10 +276,39 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   }
 
   const size_t total_cols = table_->columns.size();
-  if (chunk.column_count() != total_cols) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalUpdate::Consume: expected full table width chunk");
+  if (!has_from_clause_) {
+    if (chunk.column_count() != total_cols) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalUpdate::Consume: expected full table width chunk");
+    }
+  } else {
+    if (target_col_slots_.size() != total_cols) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalUpdate::Consume: target_col_slots size mismatch");
+    }
+    for (uint32_t slot : target_col_slots_) {
+      if (slot >= chunk.column_count()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalUpdate::Consume: target_col_slot out of range");
+      }
+    }
+    for (uint32_t slot : extra_returning_col_slots_) {
+      if (slot >= chunk.column_count()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalUpdate::Consume: extra_returning_col_slot out of range");
+      }
+    }
+    if (returning_state_ != nullptr && !extra_returning_col_slots_.empty() &&
+        extra_returning_types_.size() != extra_returning_col_slots_.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalUpdate::Consume: RETURNING extra output type count "
+          "mismatch");
+    }
   }
 
   const size_t row_count = chunk.size();
@@ -259,10 +333,13 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
   // Phase 1: Acquire an EXCLUSIVE row lock on every candidate `old_pk_key`
   // BEFORE evaluating `SET` assignments so:
-  //   - `REPEATABLE READ` immediately detects concurrent updates (`40001`).
-  //   - `READ COMMITTED` skips rows concurrently deleted or moved out of
-  //     `WHERE` (avoiding spurious `SET` faults such as `/ 0` on skipped rows)
-  //     and re-evaluates `SET` against the fresh committed row.
+  //   - Duplicate target PK matches from `UPDATE ... FROM` are deduplicated
+  //     immediately without re-locking or re-running EPQ.
+  //   - `REPEATABLE READ` (and multi-table `UPDATE ... FROM` under RC)
+  //     immediately detects concurrent updates (`40001`).
+  //   - Single-table `READ COMMITTED` skips rows concurrently deleted or moved
+  //     out of `WHERE` (avoiding spurious `SET` faults such as `/ 0` on
+  //     skipped rows) and re-evaluates `SET` against the fresh committed row.
   struct RowEvalPrep {
     bool skipped = false;
     bool epq_refreshed = false;
@@ -286,10 +363,19 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
     pk_vals.clear();
     for (uint32_t pk_idx : table_->pk_col_indices) {
-      pk_vals.push_back(chunk.data(pk_idx).GetValue(r));
+      pk_vals.push_back(chunk.data(target_col_slots_[pk_idx]).GetValue(r));
     }
     const std::string old_pk_key =
         KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_vals);
+
+    // PostgreSQL `UPDATE ... FROM` semantics: when multiple joined `FROM` rows
+    // match the same target row, only the first matched row updates the target;
+    // subsequent matches are silently skipped.
+    if (has_from_clause_ && !seen_target_pks_.insert(old_pk_key).second) {
+      prep[r].skipped = true;
+      any_skipped = true;
+      continue;
+    }
 
     const size_t row_lock_mark = txn_->CaptureLockUndoMark();
     auto lock_res = txn_->AcquireRowLock(
@@ -299,10 +385,14 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       return lock_res.status();
     }
 
+    // Multi-table `UPDATE ... FROM` disables single-table EPQ refresh because
+    // re-evaluating the joined `FROM` predicate and `SET` expressions against
+    // a newly updated target row requires re-joining; concurrent updates fail
+    // cleanly with `40001` while concurrent deletes resolve as `SKIP_ROW`.
     auto epq_res = detail::CheckPostLockRow(
         full_schema_types_, all_col_indices_, old_pk_key,
-        /*allow_single_table_epq=*/true, where_predicate_.get(), txn_,
-        exec_ctx_);
+        /*allow_single_table_epq=*/!has_from_clause_, where_predicate_.get(),
+        txn_, exec_ctx_);
     if (!epq_res.ok()) {
       return epq_res.status();
     }
@@ -342,9 +432,20 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   std::vector<Value> old_row_buf;
   std::vector<Value> new_row_buf;
   std::vector<Value> new_pk_vals;
+  std::vector<Value> extra_ret_buf;
   old_row_buf.reserve(total_cols);
   new_row_buf.reserve(total_cols);
   new_pk_vals.reserve(table_->pk_col_indices.size());
+  extra_ret_buf.reserve(extra_returning_col_slots_.size());
+
+  auto extract_extra_returning = [&](size_t r) {
+    extra_ret_buf.clear();
+    if (returning_state_ != nullptr && !extra_returning_col_slots_.empty()) {
+      for (uint32_t slot : extra_returning_col_slots_) {
+        extra_ret_buf.push_back(chunk.data(slot).GetValue(r));
+      }
+    }
+  };
 
   if (!any_skipped && !any_epq_refreshed) {
     // Uncontended vectorized fast path over the full incoming chunk.
@@ -358,7 +459,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     for (size_t r = 0; r < row_count; ++r) {
       old_row_buf.clear();
       for (size_t c = 0; c < total_cols; ++c) {
-        old_row_buf.push_back(chunk.data(c).GetValue(r));
+        old_row_buf.push_back(chunk.data(target_col_slots_[c]).GetValue(r));
       }
 
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
@@ -368,8 +469,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
         return st;
       }
 
-      if (Status st =
-              EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals);
+      extract_extra_returning(r);
+      if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
+                                      &new_pk_vals, extra_ret_buf);
           !st.ok()) {
         return st;
       }
@@ -379,15 +481,17 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
-  // Contended EPQ path: slice surviving non-refreshed rows into one vectorized
-  // batch, and evaluate `SET` per row on a 1-row `DataChunk` for concurrently
-  // updated rows so `SET bal = bal + 10` sees `fresh_row` values (`150 -> 160`).
+  // Contended EPQ or `UPDATE ... FROM` deduplicated path: slice surviving
+  // non-refreshed rows into one vectorized batch preserving the full incoming
+  // chunk width (`chunk.types()`) so joined `FROM` columns stay at their
+  // lowered physical slots for `EvaluateAssignmentsOverChunk`, and evaluate
+  // `SET` per row on a 1-row `DataChunk` for single-table EPQ refreshed rows.
   std::vector<Vector> fast_assigned_vecs;
   if (!unrefreshed_rows.empty()) {
     DataChunk fast_chunk;
-    fast_chunk.Initialize(full_schema_types_, unrefreshed_rows.size());
+    fast_chunk.Initialize(chunk.types(), unrefreshed_rows.size());
     SelectionVector fast_sel{unrefreshed_rows};
-    for (size_t c = 0; c < total_cols; ++c) {
+    for (size_t c = 0; c < chunk.column_count(); ++c) {
       fast_chunk.data(c).ReferenceAndSlice(chunk.data(c), fast_sel,
                                            unrefreshed_rows.size());
     }
@@ -410,7 +514,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     if (!prep[r].epq_refreshed) {
       old_row_buf.clear();
       for (size_t c = 0; c < total_cols; ++c) {
-        old_row_buf.push_back(chunk.data(c).GetValue(r));
+        old_row_buf.push_back(chunk.data(target_col_slots_[c]).GetValue(r));
       }
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, fast_assigned_vecs, fast_idx++,
@@ -434,8 +538,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
     }
 
-    if (Status st =
-            EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals);
+    extract_extra_returning(r);
+    if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
+                                    &new_pk_vals, extra_ret_buf);
         !st.ok()) {
       return st;
     }
@@ -649,10 +754,12 @@ Status PhysicalUpdate::FinalizeSlowPath() {
 
   // Step C2: Buffer puts for all updated rows and changed affected index
   // entries with exact `WriteIntent`. When `RETURNING` is requested, decode
-  // the user-visible columns from `plan.new_encoded_row` BEFORE moving it into
-  // `txn_->BufferPut` and append them only after all puts for this row succeed.
-  // Because Step C2 runs strictly after all intra-statement and external
-  // uniqueness checks (Steps B0–B2) pass, a `23505` abort never leaks rows.
+  // the user-visible columns from `plan.new_encoded_row` (plus any staged
+  // extra `FROM` columns in `plan.returning_extra_encoded`) BEFORE moving it
+  // into `txn_->BufferPut` and append them only after all puts for this row
+  // succeed. Because Step C2 runs strictly after all intra-statement and
+  // external uniqueness checks (Steps B0–B2) pass, a `23505` abort never leaks
+  // rows.
   const Status c2_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
         std::vector<Value> decoded_user_row;
@@ -663,6 +770,20 @@ Status PhysicalUpdate::FinalizeSlowPath() {
             return dec_res.status();
           }
           decoded_user_row = std::move(dec_res.value());
+
+          if (!extra_returning_types_.empty()) {
+            auto extra_res = RowCodec::DecodeRow(
+                plan.returning_extra_encoded, extra_returning_types_,
+                extra_returning_indices_);
+            if (!extra_res.ok()) {
+              return extra_res.status();
+            }
+            decoded_user_row.reserve(decoded_user_row.size() +
+                                     extra_res.value().size());
+            for (Value& v : extra_res.value()) {
+              decoded_user_row.push_back(std::move(v));
+            }
+          }
         }
 
         WriteIntent pk_intent = WriteIntent::UPDATE_OR_DELETE;

@@ -800,13 +800,15 @@ Status BuildPipelineChain(
         dml_sink = std::make_unique<PhysicalUpdate>(
             upd.table, std::move(assigns), txn,
             upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
-            exec_ctx, ret_state);
+            exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
+            upd.extra_returning_col_slots);
       } else {
         const auto& del = static_cast<const PhysicalDeleteNode&>(node);
         dml_sink = std::make_unique<PhysicalDelete>(
             del.table, txn,
             del.where_predicate ? del.where_predicate->Clone() : nullptr,
-            exec_ctx, ret_state);
+            exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
+            del.extra_returning_col_slots);
       }
 
       if (out_dml_returning_state != nullptr) {
@@ -894,7 +896,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       auto s = std::make_unique<PhysicalUpdate>(
           upd.table, std::move(assigns), txn,
           upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
-          exec_ctx);
+          exec_ctx, /*returning_state=*/nullptr, upd.has_from_clause,
+          upd.target_col_slots, upd.extra_returning_col_slots);
       out->update_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;
@@ -917,7 +920,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       auto s = std::make_unique<PhysicalDelete>(
           del.table, txn,
           del.where_predicate ? del.where_predicate->Clone() : nullptr,
-          exec_ctx);
+          exec_ctx, /*returning_state=*/nullptr, del.has_from_clause,
+          del.target_col_slots, del.extra_returning_col_slots);
       out->delete_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;

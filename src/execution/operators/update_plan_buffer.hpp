@@ -43,6 +43,11 @@ struct PhysicalUpdate::UpdatePlanBuffer {
     std::string old_pk_key;
     std::string new_pk_key;
     std::string new_encoded_row;
+    // Encoded extra `FROM` columns needed by `UPDATE ... FROM ... RETURNING`
+    // when the PK/UNIQUE-shifting slow path stages or spills rows before
+    // emitting `RETURNING` output in `FinalizeSlowPath()` Step C2. Empty for
+    // plain single-table `UPDATE` or statements without `FROM` `RETURNING`.
+    std::string returning_extra_encoded;
     std::vector<detail::EncodedIndexRecord> old_idx;
     std::vector<detail::EncodedIndexRecord> new_idx;
   };
@@ -56,10 +61,10 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   UpdatePlanBuffer(const UpdatePlanBuffer&) = delete;
   UpdatePlanBuffer& operator=(const UpdatePlanBuffer&) = delete;
 
-  [[nodiscard]] Status Append(std::span<const Value> old_row,
-                              std::span<const Value> new_row,
-                              std::vector<Value>* old_pk_vals,
-                              std::vector<Value>* new_pk_vals);
+  [[nodiscard]] Status Append(
+      std::span<const Value> old_row, std::span<const Value> new_row,
+      std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
+      std::span<const Value> extra_returning_vals = {});
 
   // Step B0: Detect cross-run duplicate target PKs / non-NULL unique index
   // keys via a single linear K-Way merge before Step B1 acquires destination

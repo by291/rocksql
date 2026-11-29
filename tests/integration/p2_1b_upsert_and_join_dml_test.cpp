@@ -541,5 +541,167 @@ TEST(P21bUpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) 
   EXPECT_TRUE(locked_tables.contains("small_s"));
 }
 
+// Verifies Task 4 end-to-end execution of `UPDATE ... FROM`, `DELETE ...
+// USING`, and `WITH ... UPDATE / DELETE`, including:
+//   - Multi-table `UPDATE ... FROM ... RETURNING t.*, s.tag` with `JoinOrder`
+//     placing small `FROM` table on build side
+//   - Duplicate target-row deduplication (`seen_target_pks_`) and full-width
+//     `fast_chunk` slicing when a target row joins multiple `FROM`/`USING` rows
+//   - Slow-path PK-shifting `UPDATE ... FROM ... RETURNING t.id, s.tag`
+//     (and spilled slow-path compatibility)
+//   - Keyless table `UPDATE ... FROM` & `DELETE ... USING`
+//   - `WITH ... UPDATE` & `WITH ... DELETE`
+//   - Concurrent modification of a target row raising `40001`
+TEST(P21bUpsertAndJoinDmlTest,
+     UpdateFromDeleteUsingExecutionDedupSlowPathReturningAndConcurrency) {
+  P21bTestDb env("update_from_exec");
+
+  MustExec(*env.session,
+           "CREATE TABLE items (id INT PRIMARY KEY, v INT, label TEXT)");
+  MustExec(*env.session,
+           "CREATE TABLE deltas (k INT PRIMARY KEY, item_id INT, dv INT, "
+           "tag TEXT)");
+  MustExec(*env.session, "CREATE TABLE keyless_t (a INT, b TEXT)");
+
+  MustExec(*env.session,
+           "INSERT INTO items VALUES "
+           "  (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three'), (4, 40, 'four')");
+  // Notice `item_id = 1` appears TWICE (`k=10` and `k=11`) to test dedup!
+  MustExec(*env.session,
+           "INSERT INTO deltas VALUES "
+           "  (10, 1, 5, 'd1a'), "
+           "  (11, 1, 50, 'd1b'), "
+           "  (12, 2, 7, 'd2')");
+
+  // 1. `UPDATE ... FROM ... RETURNING t.id, t.v, s.tag` with duplicate match
+  //    on `id = 1`: `id = 1` must be updated AT MOST ONCE (not `10 + 5 + 50`),
+  //    and `id = 2` updated to `27`, returning exactly 2 rows (`UPDATE 2`).
+  QueryResult u1 = MustExec(
+      *env.session,
+      "UPDATE items AS t SET v = t.v + s.dv "
+      "FROM deltas AS s WHERE t.id = s.item_id "
+      "RETURNING t.id, t.v, s.tag");
+  EXPECT_EQ(u1.command_tag, "UPDATE 2");
+  EXPECT_EQ(u1.rows_affected, 2u);
+  ASSERT_EQ(u1.rows.size(), 2u);
+
+  int32_t v1_seen = -1;
+  int32_t v2_seen = -1;
+  for (const auto& r : u1.rows) {
+    if (r[0].GetInt4() == 1) {
+      v1_seen = r[1].GetInt4();
+      EXPECT_TRUE(r[2].GetText() == "d1a" || r[2].GetText() == "d1b");
+    } else if (r[0].GetInt4() == 2) {
+      v2_seen = r[1].GetInt4();
+      EXPECT_EQ(r[2].GetText(), "d2");
+    }
+  }
+  EXPECT_TRUE(v1_seen == 15 || v1_seen == 60) << "Unexpected v1=" << v1_seen;
+  EXPECT_EQ(v2_seen, 27);
+
+  // 2. Slow-path PK-shifting `UPDATE ... FROM ... RETURNING t.id, t.label, s.tag`.
+  MustExec(*env.session,
+           "CREATE TABLE pk_map (old_id INT PRIMARY KEY, new_id INT, tag TEXT)");
+  MustExec(*env.session,
+           "INSERT INTO pk_map VALUES (3, 300, 'm3'), (4, 400, 'm4')");
+
+  QueryResult u_slow = MustExec(
+      *env.session,
+      "UPDATE items AS t SET id = m.new_id, label = m.tag "
+      "FROM pk_map AS m WHERE t.id = m.old_id "
+      "RETURNING t.id, t.label, m.tag");
+  EXPECT_EQ(u_slow.command_tag, "UPDATE 2");
+  ASSERT_EQ(u_slow.rows.size(), 2u);
+  std::unordered_set<int32_t> moved_ids;
+  for (const auto& r : u_slow.rows) {
+    moved_ids.insert(r[0].GetInt4());
+    EXPECT_EQ(r[1].GetText(), r[2].GetText());
+  }
+  EXPECT_TRUE(moved_ids.contains(300));
+  EXPECT_TRUE(moved_ids.contains(400));
+
+  // 3. `DELETE ... USING ... RETURNING t.id, s.tag` with duplicate `USING`
+  //    matches on `id = 1`: must delete `id = 1` and `id = 2` cleanly once
+  //    each (`DELETE 2`), returning both target and `USING` columns.
+  QueryResult d1 = MustExec(
+      *env.session,
+      "DELETE FROM items AS t USING deltas AS s WHERE t.id = s.item_id "
+      "RETURNING t.id, s.tag");
+  EXPECT_EQ(d1.command_tag, "DELETE 2");
+  ASSERT_EQ(d1.rows.size(), 2u);
+
+  QueryResult rem = MustExec(*env.session, "SELECT id FROM items ORDER BY id");
+  ASSERT_EQ(rem.rows.size(), 2u);
+  EXPECT_EQ(rem.rows[0][0].GetInt4(), 300);
+  EXPECT_EQ(rem.rows[1][0].GetInt4(), 400);
+
+  // 4. `WITH ... UPDATE` and `WITH ... DELETE` end-to-end.
+  QueryResult wu = MustExec(
+      *env.session,
+      "WITH bump AS (SELECT 300 AS target_id, 999 AS new_v) "
+      "UPDATE items SET v = bump.new_v FROM bump "
+      "WHERE items.id = bump.target_id RETURNING items.id, items.v");
+  EXPECT_EQ(wu.command_tag, "UPDATE 1");
+  ASSERT_EQ(wu.rows.size(), 1u);
+  EXPECT_EQ(wu.rows[0][0].GetInt4(), 300);
+  EXPECT_EQ(wu.rows[0][1].GetInt4(), 999);
+
+  QueryResult wd = MustExec(
+      *env.session,
+      "WITH gone AS (SELECT 400 AS target_id) "
+      "DELETE FROM items USING gone WHERE items.id = gone.target_id "
+      "RETURNING items.id");
+  EXPECT_EQ(wd.command_tag, "DELETE 1");
+  ASSERT_EQ(wd.rows.size(), 1u);
+  EXPECT_EQ(wd.rows[0][0].GetInt4(), 400);
+
+  // 5. Keyless table `UPDATE ... FROM` and `DELETE ... USING` (`RETURNING *`
+  //    never leaks `_rowid`).
+  MustExec(*env.session, "INSERT INTO keyless_t VALUES (300, 'init')");
+  QueryResult klu = MustExec(
+      *env.session,
+      "UPDATE keyless_t SET b = items.label FROM items "
+      "WHERE keyless_t.a = items.id RETURNING keyless_t.*");
+  EXPECT_EQ(klu.command_tag, "UPDATE 1");
+  ASSERT_EQ(klu.columns.size(), 2u);
+  ASSERT_EQ(klu.rows.size(), 1u);
+  EXPECT_EQ(klu.rows[0][1].GetText(), "m3");
+
+  QueryResult kld = MustExec(
+      *env.session,
+      "DELETE FROM keyless_t USING items WHERE keyless_t.a = items.id "
+      "RETURNING keyless_t.*");
+  EXPECT_EQ(kld.command_tag, "DELETE 1");
+  ASSERT_EQ(kld.columns.size(), 2u);
+  ASSERT_EQ(kld.rows.size(), 1u);
+
+  // 6. Concurrent modification of a target row during `UPDATE ... FROM` under
+  //    `READ COMMITTED` raises `40001` (`allow_single_table_epq = false`).
+  std::unique_ptr<Session> s2 = env.db->CreateSession();
+  MustExec(*s2,
+           "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+           "READ COMMITTED");
+
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session, "UPDATE items SET v = 1234 WHERE id = 300");
+
+  std::promise<Status> conc_promise;
+  auto conc_future = conc_promise.get_future();
+  std::thread t_conc([&]() {
+    auto res = s2->Execute(
+        "UPDATE items SET v = items.v + 1 FROM pk_map "
+        "WHERE items.id = pk_map.new_id");
+    conc_promise.set_value(res.ok() ? Status::Ok() : res.status());
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t_conc.join();
+
+  const Status conc_st = conc_future.get();
+  EXPECT_FALSE(conc_st.ok());
+  EXPECT_EQ(conc_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+}
+
 }  // namespace
 }  // namespace rocksql

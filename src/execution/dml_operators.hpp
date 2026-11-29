@@ -162,7 +162,10 @@ class PhysicalUpdate final : public PhysicalSink {
                  Transaction* txn,
                  std::unique_ptr<BoundExpr> where_predicate = nullptr,
                  const ExecContext* exec_ctx = nullptr,
-                 std::shared_ptr<DmlReturningState> returning_state = nullptr);
+                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
+                 bool has_from_clause = false,
+                 std::vector<uint32_t> target_col_slots = {},
+                 std::vector<uint32_t> extra_returning_col_slots = {});
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -177,11 +180,12 @@ class PhysicalUpdate final : public PhysicalSink {
 
   [[nodiscard]] Status ApplyStreamingUpdateRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
-      std::vector<Value>* pk_vals);
-  [[nodiscard]] Status EmitOrBufferRow(std::span<const Value> old_row,
-                                       std::span<const Value> new_row,
-                                       std::vector<Value>* old_pk_vals,
-                                       std::vector<Value>* new_pk_vals);
+      std::vector<Value>* pk_vals,
+      std::span<const Value> extra_returning_vals);
+  [[nodiscard]] Status EmitOrBufferRow(
+      std::span<const Value> old_row, std::span<const Value> new_row,
+      std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
+      std::span<const Value> extra_returning_vals);
   [[nodiscard]] Status FinalizeSlowPath();
 
   std::shared_ptr<const TableCatalogEntry> table_;
@@ -190,6 +194,24 @@ class PhysicalUpdate final : public PhysicalSink {
   std::unique_ptr<BoundExpr> where_predicate_;
   const ExecContext* exec_ctx_ = nullptr;
   std::shared_ptr<DmlReturningState> returning_state_;
+
+  // `UPDATE ... FROM` execution state:
+  //   - `target_col_slots_` maps each target table column (including hidden
+  //     `_rowid` if keyless) to its physical slot inside the joined child
+  //     chunk, surviving arbitrary `JoinOrder` swaps. Defaults to `[0..N-1]`
+  //     for plain single-table `UPDATE`.
+  //   - `extra_returning_col_slots_` holds the physical slots of joined `FROM`
+  //     columns appended after target user columns in `RETURNING` output.
+  //   - `seen_target_pks_` enforces PostgreSQL's "update each target row at
+  //     most once" rule when multiple `FROM` rows match the same target PK
+  //     (only populated when `has_from_clause_ == true`).
+  bool has_from_clause_ = false;
+  std::vector<uint32_t> target_col_slots_;
+  std::vector<uint32_t> extra_returning_col_slots_;
+  std::vector<LogicalType> extra_returning_types_;
+  std::vector<uint32_t> extra_returning_indices_;
+  std::unordered_set<std::string> seen_target_pks_;
+
   std::vector<LogicalType> full_schema_types_;
   std::vector<uint32_t> all_col_indices_;
   std::vector<uint32_t> user_col_indices_;
@@ -203,15 +225,20 @@ class PhysicalUpdate final : public PhysicalSink {
 
 // MVCC delete sink acquiring `EXCLUSIVE` row locks, checking post-lock
 // concurrency (`40001` under `REPEATABLE READ`; `READ COMMITTED` EPQ re-check
-// + fresh index key computation), and buffering `BufferDelete` tombstones for
-// the base table PK and every secondary/unique index key.
+// + fresh index key computation for single-table `DELETE`, or `40001` on
+// concurrent update for multi-table `DELETE ... USING`), and buffering
+// `BufferDelete` tombstones for the base table PK and every secondary/unique
+// index key.
 class PhysicalDelete final : public PhysicalSink {
  public:
   PhysicalDelete(std::shared_ptr<const TableCatalogEntry> table,
                  Transaction* txn,
                  std::unique_ptr<BoundExpr> where_predicate = nullptr,
                  const ExecContext* exec_ctx = nullptr,
-                 std::shared_ptr<DmlReturningState> returning_state = nullptr);
+                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
+                 bool has_from_clause = false,
+                 std::vector<uint32_t> target_col_slots = {},
+                 std::vector<uint32_t> extra_returning_col_slots = {});
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -226,6 +253,18 @@ class PhysicalDelete final : public PhysicalSink {
   std::unique_ptr<BoundExpr> where_predicate_;
   const ExecContext* exec_ctx_ = nullptr;
   std::shared_ptr<DmlReturningState> returning_state_;
+
+  // `DELETE ... USING` execution state mirroring `PhysicalUpdate`:
+  //   - `target_col_slots_` locates each target column in joined child chunks.
+  //   - `extra_returning_col_slots_` locates joined `USING` columns appended
+  //     after target user columns for `RETURNING`.
+  //   - `seen_target_pks_` deduplicates repeated target PK matches across
+  //     multiple joined `USING` rows.
+  bool has_from_clause_ = false;
+  std::vector<uint32_t> target_col_slots_;
+  std::vector<uint32_t> extra_returning_col_slots_;
+  std::unordered_set<std::string> seen_target_pks_;
+
   std::vector<LogicalType> full_schema_types_;
   std::vector<uint32_t> all_col_indices_;
   size_t user_col_count_ = 0;

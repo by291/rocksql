@@ -20,18 +20,33 @@ namespace rocksql {
 PhysicalDelete::PhysicalDelete(
     std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
     std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
-    std::shared_ptr<DmlReturningState> returning_state)
+    std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
+    std::vector<uint32_t> target_col_slots,
+    std::vector<uint32_t> extra_returning_col_slots)
     : table_(std::move(table)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
       exec_ctx_(exec_ctx),
-      returning_state_(std::move(returning_state)) {
+      returning_state_(std::move(returning_state)),
+      has_from_clause_(has_from_clause),
+      target_col_slots_(std::move(target_col_slots)),
+      extra_returning_col_slots_(std::move(extra_returning_col_slots)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
     const size_t total = table_->columns.size();
     user_col_count_ =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
+
+    // Default to identity column mapping `[0 .. total-1]` for plain single-table
+    // `DELETE` so joined `DELETE ... USING` and plain `DELETE` share one slot
+    // extraction path.
+    if (target_col_slots_.empty()) {
+      target_col_slots_.reserve(total);
+      for (size_t c = 0; c < total; ++c) {
+        target_col_slots_.push_back(static_cast<uint32_t>(c));
+      }
+    }
   }
 }
 
@@ -43,10 +58,32 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   }
 
   const size_t total_cols = table_->columns.size();
-  if (chunk.column_count() != total_cols) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalDelete::Consume: expected full table width chunk");
+  if (!has_from_clause_) {
+    if (chunk.column_count() != total_cols) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalDelete::Consume: expected full table width chunk");
+    }
+  } else {
+    if (target_col_slots_.size() != total_cols) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalDelete::Consume: target_col_slots size mismatch");
+    }
+    for (uint32_t slot : target_col_slots_) {
+      if (slot >= chunk.column_count()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalDelete::Consume: target_col_slot out of range");
+      }
+    }
+    for (uint32_t slot : extra_returning_col_slots_) {
+      if (slot >= chunk.column_count()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalDelete::Consume: extra_returning_col_slot out of range");
+      }
+    }
   }
 
   SessionActivity* activity =
@@ -56,6 +93,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
 
   std::vector<Value> row_vals;
   std::vector<Value> pk_vals;
+  std::vector<Value> returning_row;
 
   for (size_t r = 0; r < chunk.size(); ++r) {
     if (exec_ctx_ != nullptr) {
@@ -67,11 +105,18 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     row_vals.clear();
     row_vals.reserve(total_cols);
     for (size_t c = 0; c < total_cols; ++c) {
-      row_vals.push_back(chunk.data(c).GetValue(r));
+      row_vals.push_back(chunk.data(target_col_slots_[c]).GetValue(r));
     }
 
     const std::string old_pk_key =
         detail::EncodePkFromRowValues(*table_, row_vals, &pk_vals);
+
+    // PostgreSQL `DELETE ... USING` deduplication: when multiple joined `USING`
+    // rows match the same target row, delete the target row at most once (on
+    // the first match) and skip subsequent duplicates without re-locking.
+    if (has_from_clause_ && !seen_target_pks_.insert(old_pk_key).second) {
+      continue;
+    }
 
     const size_t row_lock_mark = txn_->CaptureLockUndoMark();
     auto lock_res = txn_->AcquireRowLock(
@@ -81,10 +126,15 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       return lock_res.status();
     }
 
+    // Multi-table `DELETE ... USING` cannot safely run single-table EPQ because
+    // re-evaluating the joined `USING` predicate would require re-joining the
+    // updated row; pass `allow_single_table_epq = !has_from_clause_` so any
+    // concurrent update surfaces `40001` cleanly (while concurrent delete still
+    // resolves as `SKIP_ROW` under `READ COMMITTED`).
     auto epq_res = detail::CheckPostLockRow(
         full_schema_types_, all_col_indices_, old_pk_key,
-        /*allow_single_table_epq=*/true, where_predicate_.get(), txn_,
-        exec_ctx_);
+        /*allow_single_table_epq=*/!has_from_clause_, where_predicate_.get(),
+        txn_, exec_ctx_);
     if (!epq_res.ok()) {
       return epq_res.status();
     }
@@ -139,8 +189,21 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     }
 
     if (returning_state_ != nullptr) {
-      returning_state_->AppendRow(
-          std::span<const Value>(row_vals.data(), user_col_count_));
+      if (extra_returning_col_slots_.empty()) {
+        returning_state_->AppendRow(
+            std::span<const Value>(row_vals.data(), user_col_count_));
+      } else {
+        returning_row.clear();
+        returning_row.reserve(user_col_count_ +
+                              extra_returning_col_slots_.size());
+        returning_row.insert(
+            returning_row.end(), row_vals.begin(),
+            row_vals.begin() + static_cast<std::ptrdiff_t>(user_col_count_));
+        for (uint32_t slot : extra_returning_col_slots_) {
+          returning_row.push_back(chunk.data(slot).GetValue(r));
+        }
+        returning_state_->AppendRow(returning_row);
+      }
     }
 
     ++rows_deleted_;

@@ -125,12 +125,21 @@ PhysicalUpdate::UpdatePlanBuffer::~UpdatePlanBuffer() noexcept { Reset(); }
 
 Status PhysicalUpdate::UpdatePlanBuffer::Append(
     std::span<const Value> old_row, std::span<const Value> new_row,
-    std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals) {
+    std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
+    std::span<const Value> extra_returning_vals) {
   RowMutationPlan plan;
   plan.old_pk_key = detail::EncodePkFromRowValues(*table_, old_row, old_pk_vals);
   plan.new_pk_key = detail::EncodePkFromRowValues(*table_, new_row, new_pk_vals);
   plan.new_encoded_row =
       RowCodec::EncodeLiveRow(table_->schema_version, new_row);
+
+  // Preserve joined `FROM` column values alongside the staged mutation plan so
+  // `FinalizeSlowPath()` can decode and emit them into `RETURNING` even after
+  // `plans_mem_` spills to disk.
+  if (!extra_returning_vals.empty()) {
+    plan.returning_extra_encoded =
+        RowCodec::EncodeLiveRow(/*schema_version=*/0, extra_returning_vals);
+  }
 
   uint64_t delta_projected_bytes = 0;
   if (plan.old_pk_key != plan.new_pk_key) {
@@ -309,7 +318,8 @@ void PhysicalUpdate::UpdatePlanBuffer::Reset() noexcept {
 size_t PhysicalUpdate::UpdatePlanBuffer::ComputePlanMemBytes(
     const RowMutationPlan& plan) noexcept {
   size_t bytes = kPlanOverheadBytes + plan.old_pk_key.size() +
-                 plan.new_pk_key.size() + plan.new_encoded_row.size();
+                 plan.new_pk_key.size() + plan.new_encoded_row.size() +
+                 plan.returning_extra_encoded.size();
   for (size_t j = 0; j < plan.old_idx.size(); ++j) {
     bytes += kIndexRecPairOverheadBytes + plan.old_idx[j].key.size() +
              plan.old_idx[j].val.size() + plan.new_idx[j].key.size() +
@@ -378,6 +388,10 @@ Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
   if (Status st = AppendLengthPrefixed(plan.new_encoded_row, out); !st.ok()) {
     return st;
   }
+  if (Status st = AppendLengthPrefixed(plan.returning_extra_encoded, out);
+      !st.ok()) {
+    return st;
+  }
   if (plan.old_idx.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PhysicalUpdate plan index count overflow");
@@ -416,6 +430,11 @@ Status PhysicalUpdate::UpdatePlanBuffer::DecodePlan(
     return st;
   }
   if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_encoded_row);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st =
+          ReadLengthPrefixed(payload, &pos, &out->returning_extra_encoded);
       !st.ok()) {
     return st;
   }
