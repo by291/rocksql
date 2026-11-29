@@ -11,6 +11,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -955,10 +956,10 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const CostEstimate child_est =
           EstimateLogicalPlan(*filter.children[0], catalog);
-      const auto col_srcs =
-          ResolveLogicalColumnSources(*filter.children[0], catalog);
+      const auto stat_map =
+          ResolveLogicalColumnStatMap(*filter.children[0], catalog);
       const double sel =
-          EstimateSelectivity(filter.predicate.get(), col_srcs);
+          EstimateLogicalSelectivity(filter.predicate.get(), stat_map);
       return CostEstimate{child_est.rows * sel,
                           child_est.cost + child_est.rows * 0.1};
     }
@@ -989,13 +990,20 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const CostEstimate l_est = EstimateLogicalPlan(*join.children[0], catalog);
       const CostEstimate r_est = EstimateLogicalPlan(*join.children[1], catalog);
-      auto l_srcs = ResolveLogicalColumnSources(*join.children[0], catalog);
-      auto r_srcs = ResolveLogicalColumnSources(*join.children[1], catalog);
-      const size_t left_cols = l_srcs.size();
-      l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
+      auto combined_stats =
+          ResolveLogicalColumnStatMap(*join.children[0], catalog);
+      auto r_stats = ResolveLogicalColumnStatMap(*join.children[1], catalog);
+      for (auto& [b, src] : r_stats) {
+        combined_stats.emplace(b, std::move(src));
+      }
 
-      // Detect whether at least one equi-join pair exists so DP join ordering
-      // prices HashJoin vs NestedLoopJoin accurately.
+      const std::unordered_set<ColumnBinding> left_bindings(
+          join.children[0]->bindings.begin(), join.children[0]->bindings.end());
+      const std::unordered_set<ColumnBinding> right_bindings(
+          join.children[1]->bindings.begin(), join.children[1]->bindings.end());
+
+      // Detect whether at least one equi-join pair spans left and right so DP
+      // join ordering prices HashJoin vs NestedLoopJoin accurately.
       bool has_equi = false;
       if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
         std::vector<const BoundExpr*> conjuncts;
@@ -1008,32 +1016,29 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           if (bin.op != BinaryOp::EQ) {
             continue;
           }
-          std::set<uint32_t> lset, rset;
-          CollectReferencedColumns(bin.left.get(), &lset);
-          CollectReferencedColumns(bin.right.get(), &rset);
-          auto all_lt = [left_cols](const std::set<uint32_t>& s) {
-            return !s.empty() &&
-                   std::all_of(s.begin(), s.end(),
-                               [left_cols](uint32_t cidx) {
-                                 return cidx < left_cols;
+          std::unordered_set<ColumnBinding> lset;
+          std::unordered_set<ColumnBinding> rset;
+          CollectReferencedBindings(bin.left.get(), &lset);
+          CollectReferencedBindings(bin.right.get(), &rset);
+
+          auto all_in = [](const std::unordered_set<ColumnBinding>& refs,
+                           const std::unordered_set<ColumnBinding>& side) {
+            return !refs.empty() &&
+                   std::all_of(refs.begin(), refs.end(),
+                               [&](const ColumnBinding& b) {
+                                 return side.contains(b);
                                });
           };
-          auto all_ge = [left_cols](const std::set<uint32_t>& s) {
-            return !s.empty() &&
-                   std::all_of(s.begin(), s.end(),
-                               [left_cols](uint32_t cidx) {
-                                 return cidx >= left_cols;
-                               });
-          };
-          if ((all_lt(lset) && all_ge(rset)) ||
-              (all_ge(lset) && all_lt(rset))) {
+          if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
+              (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
             has_equi = true;
             break;
           }
         }
       }
-      return EstimateJoinStep(join.join_type, l_est, r_est, join.condition.get(),
-                              l_srcs, has_equi);
+      return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
+                                     join.condition.get(), combined_stats,
+                                     has_equi);
     }
 
     case LogicalPlanKind::AGGREGATE: {
@@ -1046,16 +1051,18 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       if (agg.group_by.empty()) {
         return CostEstimate{1.0, child_est.cost + child_est.rows * 1.5};
       }
-      const auto child_srcs =
-          ResolveLogicalColumnSources(*agg.children[0], catalog);
+      const auto child_stats =
+          ResolveLogicalColumnStatMap(*agg.children[0], catalog);
       double est_groups = 1.0;
       for (const auto& gb : agg.group_by) {
         if (const auto* ref = UnwrapCastColumnRef(gb.get())) {
-          if (ref->col_idx < child_srcs.size() &&
-              child_srcs[ref->col_idx].col_stats.has_value()) {
-            est_groups *= static_cast<double>(
-                std::max<uint64_t>(1, child_srcs[ref->col_idx].col_stats->ndv));
-            continue;
+          if (ref->binding.IsValid()) {
+            const auto it = child_stats.find(ref->binding);
+            if (it != child_stats.end() && it->second.col_stats.has_value()) {
+              est_groups *= static_cast<double>(
+                  std::max<uint64_t>(1, it->second.col_stats->ndv));
+              continue;
+            }
           }
         }
         est_groups *= 10.0;

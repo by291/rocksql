@@ -925,11 +925,15 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
         const Value& v =
             static_cast<const BoundConstantExpr&>(*filter->predicate).value;
         // `WHERE FALSE` short-circuits immediately to an empty 0-row
-        // LogicalValues preserving the child's exact output schema.
+        // LogicalValues preserving the child's exact output schema AND
+        // `ColumnBinding` vector so upstream projections, joins, and
+        // aggregates still resolve every column binding during physical
+        // lowering.
         if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && !v.GetBool()) {
           return std::make_unique<LogicalValues>(
               filter->children[0]->schema,
-              std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
+              std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+              AllocateTableIndex(), filter->children[0]->bindings);
         }
         // Eliminate redundant `Filter(TRUE)` over scans/joins/etc. (keeping
         // `Filter(TRUE)` directly over `LogicalValues` so existing table-less

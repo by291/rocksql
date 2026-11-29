@@ -3,23 +3,23 @@
 // =============================================================================
 //
 // Optimizes maximal connected subtrees of `INNER` / `CROSS` `LogicalJoin`
-// operators while preserving outer joins (`LEFT`, `RIGHT`, `FULL`) as strict
-// optimization barriers (optimizing their left and right subtrees independently):
+// operators while preserving outer joins (`LEFT`, `RIGHT`, `FULL`) and
+// semi/anti joins (`SEMI`, `ANTI`) as strict optimization barriers (optimizing
+// their left and right subtrees independently):
 //
 //   - For `2 <= n <= 8` leaf relations: runs subset DP over bitmasks
 //     `mask in [1 .. (1 << n) - 1]`. Every split `mask = sub | (mask ^ sub)`
-//     combines two sub-plans using `CostModel::EstimateJoinStep` over all
-//     join edges spanned by `(sub, other)`. Connected splits are strictly
+//     combines two sub-plans using `CostModel::EstimateLogicalJoinStep` over
+//     all join edges spanned by `(sub, other)`. Connected splits are strictly
 //     preferred over Cartesian cross-product splits unless no connected split
 //     exists for `mask`.
 //   - For `n > 8` leaf relations: runs deterministic greedy pair-merging with
 //     the same connectivity preference and cost function.
-//   - Column-Index Tracking: each conjunct inside the `INNER`/`CROSS` region
-//     is rewritten to `(leaf_id, local_col)` coordinates before permutation. As
-//     the chosen join tree is reconstructed, every leaf's new offset in
-//     `L->schema || R->schema` is computed and a full `old_col -> new_col`
-//     permutation is returned upward to remap parent `Filter`, `Aggregate`,
-//     `Projection`, `Sort`, and enclosing `Join` expressions cleanly.
+//   - Stable `ColumnBinding` Identity: because every logical expression refers
+//     to columns by `(table_index, column_index)` rather than tuple position,
+//     reordering leaves requires ZERO coordinate encoding, ZERO edge decoding,
+//     and ZERO parent `Filter` / `Projection` / `Aggregate` / `Sort` /
+//     `LockRows` remapping.
 // =============================================================================
 
 #include "optimizer/optimizer.hpp"
@@ -30,6 +30,8 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,171 +42,17 @@ namespace {
 
 constexpr size_t kMaxDpRelations = 8;
 
-struct LeafSlotMapping {
-  size_t leaf_id = 0;
-  uint32_t local_col = 0;
-};
-
 struct JoinEdge {
   std::unique_ptr<BoundExpr> expr;
   std::set<size_t> touched_leaves;
   bool is_equi = false;
 };
 
-// Rewrites `expr` into encoded column indices `(leaf_id << 16) | local_col`
-// so `JoinEdge` remains completely invariant to leaf permutations.
-void EncodeLeafSlotCoords(BoundExpr* expr,
-                          const std::vector<LeafSlotMapping>& flat_to_leaf) {
-  RewriteColumnIndices(expr, [&](uint32_t old_col) -> uint32_t {
-    const LeafSlotMapping& m = flat_to_leaf[old_col];
-    return static_cast<uint32_t>((m.leaf_id << 16) | m.local_col);
-  });
-}
-
-std::unique_ptr<BoundExpr> DecodeAndMaterializeEdgeExpr(
-    const BoundExpr& encoded_expr,
-    const std::vector<uint32_t>& leaf_offsets) {
-  std::unique_ptr<BoundExpr> cloned = encoded_expr.Clone();
-  RewriteColumnIndices(cloned.get(), [&](uint32_t encoded) -> uint32_t {
-    const size_t leaf_id = static_cast<size_t>(encoded >> 16);
-    const uint32_t local_col = encoded & 0xFFFFu;
-    return leaf_offsets[leaf_id] + local_col;
-  });
-  return cloned;
-}
-
-bool IsEquiJoinEdge(const BoundExpr& encoded_expr) noexcept {
-  if (encoded_expr.kind != BoundExprKind::BINARY) {
-    return false;
-  }
-  const auto& bin = static_cast<const BoundBinaryExpr&>(encoded_expr);
-  if (bin.op != BinaryOp::EQ) {
-    return false;
-  }
-  std::set<uint32_t> lcols;
-  std::set<uint32_t> rcols;
-  CollectReferencedColumns(bin.left.get(), &lcols);
-  CollectReferencedColumns(bin.right.get(), &rcols);
-  if (lcols.empty() || rcols.empty()) {
-    return false;
-  }
-  auto leaf_set_of = [](const std::set<uint32_t>& cols) {
-    std::set<size_t> ls;
-    for (uint32_t enc : cols) {
-      ls.insert(static_cast<size_t>(enc >> 16));
-    }
-    return ls;
-  };
-  const auto l_leaves = leaf_set_of(lcols);
-  const auto r_leaves = leaf_set_of(rcols);
-  // Disjoint leaf sets on LHS and RHS mean each side evaluates cleanly on one
-  // join input if those sides are separated across the join!
-  for (size_t lid : l_leaves) {
-    if (r_leaves.contains(lid)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-struct ReorderResult {
-  std::unique_ptr<LogicalPlanNode> node;
-  std::vector<uint32_t> old_to_new;
-};
-
-std::vector<uint32_t> IdentityPerm(size_t n) {
-  std::vector<uint32_t> p(n);
-  for (size_t i = 0; i < n; ++i) {
-    p[i] = static_cast<uint32_t>(i);
-  }
-  return p;
-}
-
-// Forward declaration for mutual recursion across optimization barriers.
-ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
-                                    const Catalog* catalog);
-
 struct LeafEntry {
   std::unique_ptr<LogicalPlanNode> node;
-  std::vector<uint32_t> internal_remap;
-  uint32_t orig_width = 0;
   CostEstimate est;
-  std::vector<ColumnStatSource> col_sources;
+  LogicalColumnStatMap stat_map;
 };
-
-// Recursively flattens a maximal contiguous tree of `INNER` / `CROSS` joins
-// into `leaves` and `raw_edges`, returning the flat `old_to_internal` column
-// mapping for each leaf's original columns `[0 .. total_orig_width - 1]`.
-void CollectInnerJoinRegion(
-    std::unique_ptr<LogicalPlanNode> node,
-    std::vector<LeafEntry>* leaves,
-    std::vector<std::unique_ptr<BoundExpr>>* raw_edges,
-    std::vector<LeafSlotMapping>* flat_to_leaf,
-    const Catalog* catalog) {
-  if (node->kind == LogicalPlanKind::JOIN) {
-    auto join = std::unique_ptr<LogicalJoin>(
-        static_cast<LogicalJoin*>(node.release()));
-    if (join->join_type == JoinType::INNER ||
-        join->join_type == JoinType::CROSS) {
-      const size_t base_flat = flat_to_leaf->size();
-      CollectInnerJoinRegion(std::move(join->children[0]), leaves, raw_edges,
-                             flat_to_leaf, catalog);
-      CollectInnerJoinRegion(std::move(join->children[1]), leaves, raw_edges,
-                             flat_to_leaf, catalog);
-
-      if (join->condition != nullptr) {
-        std::vector<std::unique_ptr<BoundExpr>> conjuncts;
-        FlattenAndConjuncts(std::move(join->condition), &conjuncts);
-        for (auto& c : conjuncts) {
-          // Shift condition indices from region-local `[0..]` into global
-          // flat `[base_flat..]` BEFORE encoding `(leaf_id, local_col)`!
-          ShiftColumnIndices(c.get(), static_cast<int32_t>(base_flat));
-          raw_edges->push_back(std::move(c));
-        }
-      }
-      return;
-    }
-
-    // Outer join acts as a barrier: optimize it independently and register it
-    // as a single opaque leaf of the surrounding INNER/CROSS region.
-    ReorderResult inner_res = OptimizeNodeWithRemap(std::move(join), catalog);
-    const size_t leaf_id = leaves->size();
-    const uint32_t w = static_cast<uint32_t>(inner_res.node->schema.size());
-    for (uint32_t c = 0; c < w; ++c) {
-      const uint32_t mapped =
-          (c < inner_res.old_to_new.size()) ? inner_res.old_to_new[c] : c;
-      flat_to_leaf->push_back(LeafSlotMapping{leaf_id, mapped});
-    }
-    LeafEntry entry;
-    entry.est = CostModel::EstimateLogicalPlan(*inner_res.node, catalog);
-    entry.col_sources =
-        CostModel::ResolveLogicalColumnSources(*inner_res.node, catalog);
-    entry.node = std::move(inner_res.node);
-    entry.internal_remap = std::move(inner_res.old_to_new);
-    entry.orig_width = w;
-    leaves->push_back(std::move(entry));
-    return;
-  }
-
-  // Non-join leaf (Scan, Filter, Projection, Aggregate, etc.): optimize any
-  // nested joins inside its descendants, then register as a leaf.
-  ReorderResult leaf_res = OptimizeNodeWithRemap(std::move(node), catalog);
-  const size_t leaf_id = leaves->size();
-  const uint32_t w = static_cast<uint32_t>(leaf_res.node->schema.size());
-  for (uint32_t c = 0; c < w; ++c) {
-    const uint32_t mapped =
-        (c < leaf_res.old_to_new.size()) ? leaf_res.old_to_new[c] : c;
-    flat_to_leaf->push_back(LeafSlotMapping{leaf_id, mapped});
-  }
-  LeafEntry entry;
-  entry.est = CostModel::EstimateLogicalPlan(*leaf_res.node, catalog);
-  entry.col_sources =
-      CostModel::ResolveLogicalColumnSources(*leaf_res.node, catalog);
-  entry.node = std::move(leaf_res.node);
-  entry.internal_remap = std::move(leaf_res.old_to_new);
-  entry.orig_width = w;
-  leaves->push_back(std::move(entry));
-}
 
 struct PlanTreeShape {
   bool is_leaf = true;
@@ -217,30 +65,127 @@ struct PlanTreeShape {
   CostEstimate est;
 };
 
-// Computes `EstimateJoinStep` for joining two sub-plans (`left`, `right`)
-// using all `edges` newly satisfied by `left.leaf_set U right.leaf_set`
+// Forward declaration for mutual recursion across optimization barriers.
+std::unique_ptr<LogicalPlanNode> OptimizeNode(
+    std::unique_ptr<LogicalPlanNode> node, const Catalog* catalog);
+
+// Returns true when `expr` is an equality comparison `lhs = rhs` whose LHS and
+// RHS reference non-empty, disjoint sets of leaf relations inside the current
+// `INNER` / `CROSS` join region.
+bool IsEquiJoinEdge(
+    const BoundExpr& expr,
+    const std::unordered_map<ColumnBinding, size_t>& binding_to_leaf) noexcept {
+  if (expr.kind != BoundExprKind::BINARY) {
+    return false;
+  }
+
+  const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
+  if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
+    return false;
+  }
+
+  std::unordered_set<ColumnBinding> l_bindings;
+  std::unordered_set<ColumnBinding> r_bindings;
+  CollectReferencedBindings(bin.left.get(), &l_bindings);
+  CollectReferencedBindings(bin.right.get(), &r_bindings);
+  if (l_bindings.empty() || r_bindings.empty()) {
+    return false;
+  }
+
+  auto resolve_leaves = [&](const std::unordered_set<ColumnBinding>& bindings,
+                            std::set<size_t>* out_leaves) -> bool {
+    for (const ColumnBinding& b : bindings) {
+      const auto it = binding_to_leaf.find(b);
+      if (it == binding_to_leaf.end()) {
+        return false;
+      }
+      out_leaves->insert(it->second);
+    }
+    return !out_leaves->empty();
+  };
+
+  std::set<size_t> l_leaves;
+  std::set<size_t> r_leaves;
+  if (!resolve_leaves(l_bindings, &l_leaves) ||
+      !resolve_leaves(r_bindings, &r_leaves)) {
+    return false;
+  }
+
+  // Disjoint leaf sets on LHS and RHS mean each side evaluates cleanly on one
+  // join input when separated across a hash join.
+  for (size_t lid : l_leaves) {
+    if (r_leaves.contains(lid)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Recursively flattens a maximal contiguous tree of `INNER` / `CROSS` joins
+// into `leaves` and `raw_edges`, indexing each leaf's output `ColumnBinding`s
+// directly in `binding_to_leaf`.
+void CollectInnerJoinRegion(
+    std::unique_ptr<LogicalPlanNode> node, std::vector<LeafEntry>* leaves,
+    std::vector<std::unique_ptr<BoundExpr>>* raw_edges,
+    std::unordered_map<ColumnBinding, size_t>* binding_to_leaf,
+    const Catalog* catalog) {
+  if (node->kind == LogicalPlanKind::JOIN) {
+    auto join = std::unique_ptr<LogicalJoin>(
+        static_cast<LogicalJoin*>(node.release()));
+    if (join->join_type == JoinType::INNER ||
+        join->join_type == JoinType::CROSS) {
+      CollectInnerJoinRegion(std::move(join->children[0]), leaves, raw_edges,
+                             binding_to_leaf, catalog);
+      CollectInnerJoinRegion(std::move(join->children[1]), leaves, raw_edges,
+                             binding_to_leaf, catalog);
+
+      if (join->condition != nullptr) {
+        FlattenAndConjuncts(std::move(join->condition), raw_edges);
+      }
+      return;
+    }
+
+    // Outer and semi/anti joins act as optimization barriers: optimize their
+    // subtrees independently and register the barrier as one opaque leaf.
+    node = std::move(join);
+  }
+
+  std::unique_ptr<LogicalPlanNode> opt_leaf =
+      OptimizeNode(std::move(node), catalog);
+  const size_t leaf_id = leaves->size();
+
+  for (const ColumnBinding& b : opt_leaf->bindings) {
+    (*binding_to_leaf)[b] = leaf_id;
+  }
+
+  LeafEntry entry;
+  entry.est = CostModel::EstimateLogicalPlan(*opt_leaf, catalog);
+  entry.stat_map = CostModel::ResolveLogicalColumnStatMap(*opt_leaf, catalog);
+  entry.node = std::move(opt_leaf);
+  leaves->push_back(std::move(entry));
+}
+
+// Computes `EstimateLogicalJoinStep` for joining two sub-plans (`left`,
+// `right`) using all `edges` newly satisfied by `left.leaf_set U right.leaf_set`
 // (and not yet completely inside `left` or `right`).
-CostEstimate EvaluateJoinSplit(
-    const PlanTreeShape& left, const PlanTreeShape& right,
-    const std::vector<LeafEntry>& leaves, const std::vector<JoinEdge>& edges,
-    bool* out_connected) {
+CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
+                               const PlanTreeShape& right,
+                               const std::vector<LeafEntry>& leaves,
+                               const std::vector<JoinEdge>& edges,
+                               bool* out_connected) {
   std::set<size_t> union_leaves = left.leaf_set;
   union_leaves.insert(right.leaf_set.begin(), right.leaf_set.end());
 
-  std::vector<uint32_t> leaf_offsets(leaves.size(), 0);
-  std::vector<ColumnStatSource> combined_srcs;
-  uint32_t cursor = 0;
+  LogicalColumnStatMap combined_stats;
   for (size_t lid : left.leaf_order) {
-    leaf_offsets[lid] = cursor;
-    cursor += static_cast<uint32_t>(leaves[lid].node->schema.size());
-    combined_srcs.insert(combined_srcs.end(), leaves[lid].col_sources.begin(),
-                         leaves[lid].col_sources.end());
+    for (const auto& [b, src] : leaves[lid].stat_map) {
+      combined_stats.emplace(b, src);
+    }
   }
   for (size_t lid : right.leaf_order) {
-    leaf_offsets[lid] = cursor;
-    cursor += static_cast<uint32_t>(leaves[lid].node->schema.size());
-    combined_srcs.insert(combined_srcs.end(), leaves[lid].col_sources.begin(),
-                         leaves[lid].col_sources.end());
+    for (const auto& [b, src] : leaves[lid].stat_map) {
+      combined_stats.emplace(b, src);
+    }
   }
 
   std::vector<std::unique_ptr<BoundExpr>> cond_exprs;
@@ -251,12 +196,14 @@ CostEstimate EvaluateJoinSplit(
     if (edge.touched_leaves.empty()) {
       continue;
     }
+
     const bool in_union = std::all_of(
         edge.touched_leaves.begin(), edge.touched_leaves.end(),
         [&](size_t lid) { return union_leaves.contains(lid); });
     if (!in_union) {
       continue;
     }
+
     const bool all_left = std::all_of(
         edge.touched_leaves.begin(), edge.touched_leaves.end(),
         [&](size_t lid) { return left.leaf_set.contains(lid); });
@@ -271,68 +218,57 @@ CostEstimate EvaluateJoinSplit(
     if (edge.is_equi) {
       any_equi = true;
     }
-    cond_exprs.push_back(
-        DecodeAndMaterializeEdgeExpr(*edge.expr, leaf_offsets));
+    cond_exprs.push_back(edge.expr->Clone());
   }
 
   *out_connected = touches_both;
   if (!touches_both) {
-    return CostModel::EstimateJoinStep(JoinType::CROSS, left.est, right.est,
-                                       nullptr, combined_srcs, false);
+    return CostModel::EstimateLogicalJoinStep(JoinType::CROSS, left.est,
+                                              right.est, nullptr,
+                                              combined_stats, false);
   }
 
   auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
-  return CostModel::EstimateJoinStep(JoinType::INNER, left.est, right.est,
-                                     combined_cond.get(), combined_srcs,
-                                     any_equi);
+  return CostModel::EstimateLogicalJoinStep(JoinType::INNER, left.est,
+                                            right.est, combined_cond.get(),
+                                            combined_stats, any_equi);
 }
 
 // Reconstructs the concrete `LogicalJoin` tree from the chosen `PlanTreeShape`
-// pool, assigning decoded `BoundExpr` join conditions at each internal node and
-// returning the ordered list of leaf IDs + final region permutation.
+// pool, attaching each satisfied join edge directly without coordinate decoding.
 std::unique_ptr<LogicalPlanNode> BuildLogicalJoinFromShape(
     size_t shape_idx, const std::vector<PlanTreeShape>& shapes,
-    std::vector<LeafEntry>* leaves, const std::vector<JoinEdge>& edges,
-    std::vector<bool>* edge_used, std::vector<uint32_t>* out_leaf_offsets) {
+    std::vector<LeafEntry>* leaves, std::vector<JoinEdge>* edges,
+    std::vector<bool>* edge_used) {
   const PlanTreeShape& s = shapes[shape_idx];
   if (s.is_leaf) {
     return std::move((*leaves)[s.leaf_id].node);
   }
 
   auto left_node = BuildLogicalJoinFromShape(
-      static_cast<size_t>(s.left_idx), shapes, leaves, edges, edge_used,
-      out_leaf_offsets);
+      static_cast<size_t>(s.left_idx), shapes, leaves, edges, edge_used);
   auto right_node = BuildLogicalJoinFromShape(
-      static_cast<size_t>(s.right_idx), shapes, leaves, edges, edge_used,
-      out_leaf_offsets);
+      static_cast<size_t>(s.right_idx), shapes, leaves, edges, edge_used);
 
-  const uint32_t left_w = static_cast<uint32_t>(left_node->schema.size());
   const PlanTreeShape& left_shape = shapes[static_cast<size_t>(s.left_idx)];
   const PlanTreeShape& right_shape = shapes[static_cast<size_t>(s.right_idx)];
-
-  // Track exact offsets in `left_node || right_node`: `left_shape`'s leaves
-  // keep their offsets `[0 .. left_w - 1]`, while `right_shape`'s leaves shift
-  // by `+ left_w`.
-  for (size_t lid : right_shape.leaf_order) {
-    (*out_leaf_offsets)[lid] += left_w;
-  }
 
   std::set<size_t> union_leaves = left_shape.leaf_set;
   union_leaves.insert(right_shape.leaf_set.begin(),
                       right_shape.leaf_set.end());
 
   std::vector<std::unique_ptr<BoundExpr>> conds;
-  for (size_t ei = 0; ei < edges.size(); ++ei) {
-    if ((*edge_used)[ei] || edges[ei].touched_leaves.empty()) {
+  for (size_t ei = 0; ei < edges->size(); ++ei) {
+    if ((*edge_used)[ei] || (*edges)[ei].touched_leaves.empty()) {
       continue;
     }
+
     const bool covered = std::all_of(
-        edges[ei].touched_leaves.begin(), edges[ei].touched_leaves.end(),
+        (*edges)[ei].touched_leaves.begin(), (*edges)[ei].touched_leaves.end(),
         [&](size_t lid) { return union_leaves.contains(lid); });
     if (covered) {
       (*edge_used)[ei] = true;
-      conds.push_back(
-          DecodeAndMaterializeEdgeExpr(*edges[ei].expr, *out_leaf_offsets));
+      conds.push_back(std::move((*edges)[ei].expr));
     }
   }
 
@@ -343,28 +279,30 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalJoinFromShape(
                                        std::move(right_node));
 }
 
-ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
-                                      const Catalog* catalog) {
+std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
+    std::unique_ptr<LogicalPlanNode> root, const Catalog* catalog) {
   std::vector<LeafEntry> leaves;
   std::vector<std::unique_ptr<BoundExpr>> raw_edges;
-  std::vector<LeafSlotMapping> flat_to_leaf;
+  std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
 
-  CollectInnerJoinRegion(std::move(root), &leaves, &raw_edges, &flat_to_leaf,
+  CollectInnerJoinRegion(std::move(root), &leaves, &raw_edges, &binding_to_leaf,
                          catalog);
 
   const size_t n = leaves.size();
   std::vector<JoinEdge> edges;
   edges.reserve(raw_edges.size());
   for (auto& e : raw_edges) {
-    EncodeLeafSlotCoords(e.get(), flat_to_leaf);
-    std::set<uint32_t> enc_cols;
-    CollectReferencedColumns(e.get(), &enc_cols);
+    std::unordered_set<ColumnBinding> refs;
+    CollectReferencedBindings(e.get(), &refs);
+
     JoinEdge edge;
-    for (uint32_t enc : enc_cols) {
-      const size_t lid = static_cast<size_t>(enc >> 16);
-      edge.touched_leaves.insert(lid);
+    for (const ColumnBinding& b : refs) {
+      const auto it = binding_to_leaf.find(b);
+      if (it != binding_to_leaf.end()) {
+        edge.touched_leaves.insert(it->second);
+      }
     }
-    edge.is_equi = IsEquiJoinEdge(*e);
+    edge.is_equi = IsEquiJoinEdge(*e, binding_to_leaf);
     edge.expr = std::move(e);
     edges.push_back(std::move(edge));
   }
@@ -490,8 +428,10 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
     while (active.size() > 1) {
       double best_connected_cost = std::numeric_limits<double>::infinity();
       double best_any_cost = std::numeric_limits<double>::infinity();
-      size_t best_ci = 0, best_cj = 0;
-      size_t best_ai = 0, best_aj = 0;
+      size_t best_ci = 0;
+      size_t best_cj = 0;
+      size_t best_ai = 0;
+      size_t best_aj = 0;
       bool found_connected = false;
       CostEstimate best_c_est{};
       CostEstimate best_a_est{};
@@ -503,11 +443,13 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
           if (shapes[rj].est.rows < shapes[li].est.rows) {
             std::swap(li, rj);
           }
+
           bool edge_bridges = false;
           const CostEstimate je = EvaluateJoinSplit(
               shapes[li], shapes[rj], leaves, edges, &edge_bridges);
           const bool split_connected =
               shapes[li].is_connected && shapes[rj].is_connected && edge_bridges;
+
           if (split_connected && je.cost < best_connected_cost) {
             found_connected = true;
             best_connected_cost = je.cost;
@@ -558,17 +500,15 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
   }
 
   std::vector<bool> edge_used(edges.size(), false);
-  std::vector<uint32_t> new_leaf_offsets(n, 0);
-  auto new_root = BuildLogicalJoinFromShape(
-      root_shape_idx, shapes, &leaves, edges, &edge_used, &new_leaf_offsets);
+  auto new_root = BuildLogicalJoinFromShape(root_shape_idx, shapes, &leaves,
+                                            &edges, &edge_used);
 
   // Any 0-leaf constant conjuncts (e.g. `1 = 1` or `1 / 0 = 1`) not attached to
   // an internal join edge stay directly above the join region in a LogicalFilter.
   std::vector<std::unique_ptr<BoundExpr>> leftover_const_preds;
   for (size_t ei = 0; ei < edges.size(); ++ei) {
-    if (!edge_used[ei]) {
-      leftover_const_preds.push_back(
-          DecodeAndMaterializeEdgeExpr(*edges[ei].expr, new_leaf_offsets));
+    if (!edge_used[ei] && edges[ei].expr != nullptr) {
+      leftover_const_preds.push_back(std::move(edges[ei].expr));
     }
   }
   if (!leftover_const_preds.empty()) {
@@ -577,20 +517,13 @@ ReorderResult OptimizeInnerJoinRegion(std::unique_ptr<LogicalPlanNode> root,
         std::move(new_root));
   }
 
-  // Compute exact flat `old_col -> new_col` permutation across the entire region.
-  std::vector<uint32_t> old_to_new(flat_to_leaf.size(), 0);
-  for (size_t old_col = 0; old_col < flat_to_leaf.size(); ++old_col) {
-    const LeafSlotMapping& m = flat_to_leaf[old_col];
-    old_to_new[old_col] = new_leaf_offsets[m.leaf_id] + m.local_col;
-  }
-
-  return ReorderResult{std::move(new_root), std::move(old_to_new)};
+  return new_root;
 }
 
-ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
-                                    const Catalog* catalog) {
+std::unique_ptr<LogicalPlanNode> OptimizeNode(
+    std::unique_ptr<LogicalPlanNode> node, const Catalog* catalog) {
   if (node == nullptr) {
-    return ReorderResult{nullptr, {}};
+    return nullptr;
   }
 
   switch (node->kind) {
@@ -598,45 +531,40 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
-    case LogicalPlanKind::VALUES: {
-      const size_t w = node->schema.size();
-      return ReorderResult{std::move(node), IdentityPerm(w)};
-    }
+    case LogicalPlanKind::VALUES:
+      return node;
 
     case LogicalPlanKind::UNION: {
       for (auto& child : node->children) {
-        if (child != nullptr) {
-          auto c_res = OptimizeNodeWithRemap(std::move(child), catalog);
+        if (child == nullptr) {
+          continue;
+        }
 
-          // Union branches must preserve the positional output schema expected
-          // by `LogicalUnion`. If inner join reordering permuted a branch
-          // without an enclosing projection, restore column positions via a
-          // lightweight projection wrapper.
-          bool identity = (c_res.old_to_new.size() == node->schema.size());
-          for (size_t i = 0; identity && i < c_res.old_to_new.size(); ++i) {
-            if (c_res.old_to_new[i] != i) {
-              identity = false;
-            }
+        // Union branches must preserve positional column alignment with
+        // `LogicalUnion::schema`. Record the branch's original bindings before
+        // join reordering; if a bare join branch was permuted without an
+        // enclosing projection, restore positional order via a lightweight
+        // `LogicalProjection`.
+        const std::vector<ColumnBinding> orig_bindings = child->bindings;
+        const std::vector<ColumnSchema> orig_schema = child->schema;
+
+        child = OptimizeNode(std::move(child), catalog);
+
+        if (child != nullptr && child->bindings != orig_bindings &&
+            orig_bindings.size() == node->schema.size() &&
+            orig_schema.size() == node->schema.size()) {
+          std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+          proj_exprs.reserve(orig_bindings.size());
+          for (size_t i = 0; i < orig_bindings.size(); ++i) {
+            proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+                orig_bindings[i], orig_schema[i].type, node->schema[i].name));
           }
-          if (!identity && c_res.old_to_new.size() == node->schema.size() &&
-              c_res.node != nullptr) {
-            std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
-            proj_exprs.reserve(node->schema.size());
-            for (size_t i = 0; i < node->schema.size(); ++i) {
-              const uint32_t mapped_col = c_res.old_to_new[i];
-              proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-                  mapped_col, c_res.node->schema[mapped_col].type,
-                  node->schema[i].name));
-            }
-            c_res.node = std::make_unique<LogicalProjection>(
-                std::move(proj_exprs), node->schema, std::move(c_res.node));
-          }
-          child = std::move(c_res.node);
+          child = std::make_unique<LogicalProjection>(
+              std::move(proj_exprs), node->schema, std::move(child),
+              AllocateTableIndex());
         }
       }
-
-      const size_t w = node->schema.size();
-      return ReorderResult{std::move(node), IdentityPerm(w)};
+      return node;
     }
 
     case LogicalPlanKind::JOIN: {
@@ -648,186 +576,98 @@ ReorderResult OptimizeNodeWithRemap(std::unique_ptr<LogicalPlanNode> node,
 
       // Outer joins (`LEFT`, `RIGHT`, `FULL`) and semi/anti joins (`SEMI`,
       // `ANTI`) are optimization barriers: optimize left and right subtrees
-      // independently and propagate column permutations upward.
-      auto l_res = OptimizeNodeWithRemap(std::move(join.children[0]), catalog);
-      auto r_res = OptimizeNodeWithRemap(std::move(join.children[1]), catalog);
-
-      const uint32_t left_w = static_cast<uint32_t>(l_res.node->schema.size());
-      const size_t right_w = r_res.node->schema.size();
-
-      std::vector<uint32_t> cond_remap(left_w + right_w, 0);
-      for (size_t i = 0; i < left_w && i < l_res.old_to_new.size(); ++i) {
-        cond_remap[i] = l_res.old_to_new[i];
-      }
-      for (size_t j = 0; j < right_w && j < r_res.old_to_new.size(); ++j) {
-        cond_remap[left_w + j] = left_w + r_res.old_to_new[j];
-      }
-
-      join.children[0] = std::move(l_res.node);
-      join.children[1] = std::move(r_res.node);
+      // independently and refresh output schema + bindings.
+      join.children[0] = OptimizeNode(std::move(join.children[0]), catalog);
+      join.children[1] = OptimizeNode(std::move(join.children[1]), catalog);
       join.schema = LogicalJoin::JoinOutputSchema(
           join.join_type, join.children[0]->schema, join.children[1]->schema);
-      RemapColumnIndices(join.condition.get(), cond_remap);
-      if (join.join_type == JoinType::SEMI ||
-          join.join_type == JoinType::ANTI) {
-        return ReorderResult{std::move(node), std::move(l_res.old_to_new)};
-      }
-      return ReorderResult{std::move(node), std::move(cond_remap)};
-    }
-
-    case LogicalPlanKind::FILTER: {
-      auto& filter = static_cast<LogicalFilter&>(*node);
-      if (filter.children.empty() || filter.children[0] == nullptr) {
-        const size_t w = node->schema.size();
-        return ReorderResult{std::move(node), IdentityPerm(w)};
-      }
-      auto c_res =
-          OptimizeNodeWithRemap(std::move(filter.children[0]), catalog);
-      filter.children[0] = std::move(c_res.node);
-      filter.schema = filter.children[0]->schema;
-      RemapColumnIndices(filter.predicate.get(), c_res.old_to_new);
-      return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
-    }
-
-    case LogicalPlanKind::PROJECTION: {
-      auto& proj = static_cast<LogicalProjection&>(*node);
-      if (!proj.children.empty() && proj.children[0] != nullptr) {
-        auto c_res =
-            OptimizeNodeWithRemap(std::move(proj.children[0]), catalog);
-        proj.children[0] = std::move(c_res.node);
-        for (auto& e : proj.expressions) {
-          RemapColumnIndices(e.get(), c_res.old_to_new);
-        }
-      }
-      const size_t w = proj.schema.size();
-      return ReorderResult{std::move(node), IdentityPerm(w)};
+      join.bindings = LogicalJoin::JoinOutputBindings(
+          join.join_type, join.children[0]->bindings,
+          join.children[1]->bindings);
+      return node;
     }
 
     case LogicalPlanKind::SUBQUERY: {
       auto& sub = static_cast<LogicalSubquery&>(*node);
       if (sub.children.empty() || sub.children[0] == nullptr) {
-        const size_t w = sub.schema.size();
-        return ReorderResult{std::move(node), IdentityPerm(w)};
+        return node;
       }
 
-      // Optimize any joins inside the derived table / CTE independently while
-      // presenting the subquery itself as an opaque leaf relation to enclosing
-      // join-ordering passes.
-      auto c_res = OptimizeNodeWithRemap(std::move(sub.children[0]), catalog);
-      sub.children[0] = std::move(c_res.node);
+      // Preserve 1:1 positional alignment between `sub.bindings` and
+      // `sub.children[0]->bindings`: if join reordering inside a projectionless
+      // derived table permuted child bindings, permute `sub.schema` and
+      // `sub.bindings` identically so outer references remain invariant.
+      const std::vector<ColumnBinding> orig_child_bindings =
+          sub.children[0]->bindings;
+      sub.children[0] = OptimizeNode(std::move(sub.children[0]), catalog);
 
-      const size_t w = sub.children[0]->schema.size();
-      if (c_res.old_to_new.size() == sub.schema.size() &&
-          sub.schema.size() == w) {
-        std::vector<ColumnSchema> new_schema(w);
-        for (size_t i = 0; i < w; ++i) {
-          new_schema[c_res.old_to_new[i]] = sub.schema[i];
+      const auto& new_child_bindings = sub.children[0]->bindings;
+      if (orig_child_bindings != new_child_bindings &&
+          orig_child_bindings.size() == sub.bindings.size() &&
+          new_child_bindings.size() == sub.bindings.size()) {
+        std::unordered_map<ColumnBinding, size_t> orig_pos;
+        orig_pos.reserve(orig_child_bindings.size());
+        for (size_t i = 0; i < orig_child_bindings.size(); ++i) {
+          orig_pos.emplace(orig_child_bindings[i], i);
         }
-        sub.schema = std::move(new_schema);
-        return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
-      }
-      const size_t sub_w = sub.schema.size();
-      return ReorderResult{std::move(node), IdentityPerm(sub_w)};
-    }
 
-    case LogicalPlanKind::AGGREGATE: {
-      auto& agg = static_cast<LogicalAggregate&>(*node);
-      if (!agg.children.empty() && agg.children[0] != nullptr) {
-        auto c_res = OptimizeNodeWithRemap(std::move(agg.children[0]), catalog);
-        agg.children[0] = std::move(c_res.node);
-        for (auto& gb : agg.group_by) {
-          RemapColumnIndices(gb.get(), c_res.old_to_new);
-        }
-        for (auto& a : agg.aggregates) {
-          RemapColumnIndices(a.get(), c_res.old_to_new);
-        }
-      }
-      const size_t w = agg.schema.size();
-      return ReorderResult{std::move(node), IdentityPerm(w)};
-    }
+        std::vector<ColumnSchema> reordered_schema;
+        std::vector<ColumnBinding> reordered_bindings;
+        reordered_schema.reserve(sub.schema.size());
+        reordered_bindings.reserve(sub.bindings.size());
 
-    case LogicalPlanKind::SORT: {
-      auto& sort = static_cast<LogicalSort&>(*node);
-      if (sort.children.empty() || sort.children[0] == nullptr) {
-        const size_t w = node->schema.size();
-        return ReorderResult{std::move(node), IdentityPerm(w)};
-      }
-      auto c_res = OptimizeNodeWithRemap(std::move(sort.children[0]), catalog);
-      sort.children[0] = std::move(c_res.node);
-      sort.schema = sort.children[0]->schema;
-      for (auto& ob : sort.order_by) {
-        RemapColumnIndices(ob.expr.get(), c_res.old_to_new);
-      }
-      return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
-    }
-
-    case LogicalPlanKind::LIMIT:
-    case LogicalPlanKind::DISTINCT: {
-      if (node->children.empty() || node->children[0] == nullptr) {
-        const size_t w = node->schema.size();
-        return ReorderResult{std::move(node), IdentityPerm(w)};
-      }
-      auto c_res = OptimizeNodeWithRemap(std::move(node->children[0]), catalog);
-      node->children[0] = std::move(c_res.node);
-      node->schema = node->children[0]->schema;
-      return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
-    }
-
-    case LogicalPlanKind::LOCK_ROWS: {
-      auto& lr = static_cast<LogicalLockRows&>(*node);
-      if (lr.children.empty() || lr.children[0] == nullptr) {
-        const size_t w = lr.schema.size();
-        return ReorderResult{std::move(node), IdentityPerm(w)};
-      }
-      auto c_res = OptimizeNodeWithRemap(std::move(lr.children[0]), catalog);
-      lr.children[0] = std::move(c_res.node);
-      lr.schema = lr.children[0]->schema;
-      for (RowLockPlanTarget& target : lr.targets) {
-        for (uint32_t& pos : target.pk_col_positions) {
-          if (pos < c_res.old_to_new.size()) {
-            pos = c_res.old_to_new[pos];
+        bool all_found = true;
+        for (const ColumnBinding& nb : new_child_bindings) {
+          const auto it = orig_pos.find(nb);
+          if (it == orig_pos.end()) {
+            all_found = false;
+            break;
           }
+          reordered_schema.push_back(sub.schema[it->second]);
+          reordered_bindings.push_back(sub.bindings[it->second]);
+        }
+
+        if (all_found) {
+          sub.schema = std::move(reordered_schema);
+          sub.bindings = std::move(reordered_bindings);
         }
       }
-      for (auto& [child_pos, table_col_idx] : lr.epq_base_col_map) {
-        if (child_pos < c_res.old_to_new.size()) {
-          child_pos = c_res.old_to_new[child_pos];
-        }
-      }
-      return ReorderResult{std::move(node), std::move(c_res.old_to_new)};
+      return node;
     }
 
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::LOCK_ROWS: {
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog);
+        node->schema = node->children[0]->schema;
+        node->bindings = node->children[0]->bindings;
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::PROJECTION:
+    case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {
       if (!node->children.empty() && node->children[0] != nullptr) {
-        auto c_res =
-            OptimizeNodeWithRemap(std::move(node->children[0]), catalog);
-        node->children[0] = std::move(c_res.node);
+        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog);
       }
-      return ReorderResult{std::move(node), {}};
-    }
-
-    case LogicalPlanKind::UPDATE: {
-      auto& upd = static_cast<LogicalUpdate&>(*node);
-      if (!upd.children.empty() && upd.children[0] != nullptr) {
-        auto c_res = OptimizeNodeWithRemap(std::move(upd.children[0]), catalog);
-        upd.children[0] = std::move(c_res.node);
-        for (auto& assign : upd.assignments) {
-          RemapColumnIndices(assign.value.get(), c_res.old_to_new);
-        }
-      }
-      return ReorderResult{std::move(node), {}};
+      return node;
     }
   }
 
-  return ReorderResult{std::move(node), {}};
+  return node;
 }
 
 }  // namespace
 
 std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
-  return OptimizeNodeWithRemap(std::move(plan), catalog).node;
+  return OptimizeNode(std::move(plan), catalog);
 }
 
 }  // namespace rocksql

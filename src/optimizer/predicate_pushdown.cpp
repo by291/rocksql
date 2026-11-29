@@ -37,7 +37,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -331,15 +332,21 @@ std::unique_ptr<BoundExpr> SubstituteColumnRefs(
 
 namespace {
 
-std::pair<bool, bool> ClassifySides(const BoundExpr* expr, size_t left_cols) {
-  std::set<uint32_t> refs;
-  CollectReferencedColumns(expr, &refs);
+// Classifies which join inputs (`left_bindings`, `right_bindings`) are
+// referenced by `expr` using stable `ColumnBinding` identity.
+std::pair<bool, bool> ClassifySides(
+    const BoundExpr* expr,
+    const std::unordered_set<ColumnBinding>& left_bindings,
+    const std::unordered_set<ColumnBinding>& right_bindings) {
+  std::unordered_set<ColumnBinding> refs;
+  CollectReferencedBindings(expr, &refs);
+
   bool uses_left = false;
   bool uses_right = false;
-  for (uint32_t c : refs) {
-    if (c < left_cols) {
+  for (const ColumnBinding& b : refs) {
+    if (left_bindings.contains(b)) {
       uses_left = true;
-    } else {
+    } else if (right_bindings.contains(b)) {
       uses_right = true;
     }
   }
@@ -396,7 +403,10 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     return WrapWithFilterIfNonEmpty(std::move(join), std::move(incoming_preds));
   }
 
-  const size_t left_cols = join->children[0]->schema.size();
+  const std::unordered_set<ColumnBinding> left_bindings(
+      join->children[0]->bindings.begin(), join->children[0]->bindings.end());
+  const std::unordered_set<ColumnBinding> right_bindings(
+      join->children[1]->bindings.begin(), join->children[1]->bindings.end());
   const bool had_on_cond = (join->condition != nullptr);
 
   std::vector<std::unique_ptr<BoundExpr>> on_preds;
@@ -409,18 +419,20 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
 
   if (join->join_type == JoinType::INNER ||
       join->join_type == JoinType::CROSS) {
-    // Combine WHERE and ON conjuncts freely for INNER/CROSS joins.
+    // Combine WHERE and ON conjuncts freely for INNER/CROSS joins. Because
+    // expressions carry stable `ColumnBinding`s, right-only predicates push
+    // directly into `children[1]` with zero column-index shifting.
     std::vector<std::unique_ptr<BoundExpr>> all_preds;
     all_preds.reserve(incoming_preds.size() + on_preds.size());
     for (auto& p : incoming_preds) all_preds.push_back(std::move(p));
     for (auto& p : on_preds) all_preds.push_back(std::move(p));
 
     for (auto& p : all_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (uses_left && !uses_right) {
         left_push.push_back(std::move(p));
       } else if (!uses_left && uses_right) {
-        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
         right_push.push_back(std::move(p));
       } else if (uses_left && uses_right) {
         new_on_preds.push_back(std::move(p));
@@ -436,19 +448,21 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     // WHERE predicates: ONLY left-only may push down; right-only or cross-side
     // MUST stay above the LEFT join.
     for (auto& p : incoming_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (uses_left && !uses_right) {
         left_push.push_back(std::move(p));
       } else {
         stay_above.push_back(std::move(p));
       }
     }
+
     // ON predicates: right-only (nullable side) may push into right;
     // left-only, cross-side, or constant stay in ON.
     for (auto& p : on_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (!uses_left && uses_right) {
-        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
         right_push.push_back(std::move(p));
       } else {
         new_on_preds.push_back(std::move(p));
@@ -458,18 +472,20 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     // Symmetric mirror of LEFT: WHERE right-only pushes into right;
     // WHERE left-only/cross-side/constant stays above.
     for (auto& p : incoming_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (!uses_left && uses_right) {
-        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
         right_push.push_back(std::move(p));
       } else {
         stay_above.push_back(std::move(p));
       }
     }
+
     // ON predicates: left-only (nullable side) may push into left;
     // right-only, cross-side, or constant stay in ON.
     for (auto& p : on_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (uses_left && !uses_right) {
         left_push.push_back(std::move(p));
       } else {
@@ -484,17 +500,19 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     //     build input before matching); left-only and cross-side ON predicates
     //     MUST stay in `join->condition`.
     for (auto& p : incoming_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (uses_left && !uses_right) {
         left_push.push_back(std::move(p));
       } else {
         stay_above.push_back(std::move(p));
       }
     }
+
     for (auto& p : on_preds) {
-      const auto [uses_left, uses_right] = ClassifySides(p.get(), left_cols);
+      const auto [uses_left, uses_right] =
+          ClassifySides(p.get(), left_bindings, right_bindings);
       if (!uses_left && uses_right) {
-        ShiftColumnIndices(p.get(), -static_cast<int32_t>(left_cols));
         right_push.push_back(std::move(p));
       } else {
         new_on_preds.push_back(std::move(p));
@@ -517,6 +535,9 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       PushDownRecursive(std::move(join->children[1]), std::move(right_push));
   join->schema = LogicalJoin::JoinOutputSchema(
       join->join_type, join->children[0]->schema, join->children[1]->schema);
+  join->bindings = LogicalJoin::JoinOutputBindings(
+      join->join_type, join->children[0]->bindings,
+      join->children[1]->bindings);
 
   join->condition = CombineAndConjuncts(std::move(new_on_preds));
   if (join->condition == nullptr && had_on_cond &&
@@ -565,13 +586,22 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
       if (!proj.children.empty() && proj.children[0] != nullptr) {
+        std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
+        proj_map.reserve(proj.bindings.size());
+        for (size_t i = 0;
+             i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+          proj_map.emplace(proj.bindings[i], proj.expressions[i].get());
+        }
+
         std::vector<std::unique_ptr<BoundExpr>> pushed;
         pushed.reserve(incoming_preds.size());
         for (auto& p : incoming_preds) {
-          auto sub = FoldConstantExpr(optimizer_detail::SubstituteColumnRefs(
-              std::move(p), proj.expressions));
+          auto sub = FoldConstantExpr(
+              optimizer_detail::SubstituteColumnBindings(std::move(p),
+                                                         proj_map));
           pushed.push_back(std::move(sub));
         }
+
         proj.children[0] =
             PushDownRecursive(std::move(proj.children[0]), std::move(pushed));
       }
@@ -587,18 +617,45 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       }
 
       // Push outer predicates into the subquery ONLY when no blocking operator
-      // (`LIMIT`, `DISTINCT`, `AGGREGATE`, `UNION`) lies inside its top SPJ
-      // pipeline.
+      // (`LIMIT`, `DISTINCT`, `AGGREGATE`, `UNION`, `LOCK_ROWS`) lies inside
+      // its top SPJ pipeline, and when outer subquery bindings map 1:1 onto
+      // the inner root's output bindings.
+      const auto& inner_bindings = sub->children[0]->bindings;
+      const auto& inner_schema = sub->children[0]->schema;
       if (incoming_preds.empty() ||
-          HasSubqueryPushdownBarrier(sub->children[0].get())) {
+          HasSubqueryPushdownBarrier(sub->children[0].get()) ||
+          sub->bindings.size() != inner_bindings.size() ||
+          inner_schema.size() != inner_bindings.size()) {
         sub->children[0] =
             PushDownRecursive(std::move(sub->children[0]), {});
         return WrapWithFilterIfNonEmpty(std::move(sub),
                                          std::move(incoming_preds));
       }
 
+      // Translate outer references to `sub->bindings[i]` into inner references
+      // targeting `inner_bindings[i]` (also lifting any depth-1 outer refs
+      // inside correlated subqueries appearing in `incoming_preds`).
+      std::vector<std::unique_ptr<BoundExpr>> inner_col_refs;
+      inner_col_refs.reserve(inner_bindings.size());
+      std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+      sub_map.reserve(sub->bindings.size());
+
+      for (size_t i = 0; i < sub->bindings.size(); ++i) {
+        inner_col_refs.push_back(std::make_unique<BoundColumnRefExpr>(
+            inner_bindings[i], static_cast<uint32_t>(i), inner_schema[i].type,
+            inner_schema[i].name));
+        sub_map.emplace(sub->bindings[i], inner_col_refs.back().get());
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> rewritten_preds;
+      rewritten_preds.reserve(incoming_preds.size());
+      for (auto& p : incoming_preds) {
+        rewritten_preds.push_back(
+            optimizer_detail::SubstituteColumnBindings(std::move(p), sub_map));
+      }
+
       sub->children[0] = PushDownRecursive(std::move(sub->children[0]),
-                                           std::move(incoming_preds));
+                                           std::move(rewritten_preds));
       return sub;
     }
 
@@ -607,6 +664,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       if (!node->children.empty() && node->children[0] != nullptr) {
         node->children[0] = PushDownRecursive(std::move(node->children[0]),
                                               std::move(incoming_preds));
+        node->schema = node->children[0]->schema;
+        node->bindings = node->children[0]->bindings;
       }
       return node;
     }

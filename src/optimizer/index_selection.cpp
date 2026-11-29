@@ -154,11 +154,12 @@ std::optional<ExtractedComparison> TryExtractColComparison(
     return std::nullopt;
   }
 
-  if (col_ref->col_idx >= get.projected_col_indices.size()) {
+  if (!col_ref->binding.IsValid() ||
+      col_ref->binding.table_index != get.table_index) {
     return std::nullopt;
   }
 
-  const uint32_t table_col_idx = get.projected_col_indices[col_ref->col_idx];
+  const uint32_t table_col_idx = col_ref->binding.column_index;
   if (table_col_idx >= get.table->columns.size() ||
       IsHiddenRowIdColumn(*get.table, table_col_idx)) {
     return std::nullopt;
@@ -217,7 +218,7 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
     const std::vector<std::optional<ExtractedComparison>>& extracted,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::vector<ColumnStatSource>& get_col_sources,
+    const LogicalColumnStatMap& get_stat_map,
     const std::optional<TableStats>& tbl_stats) {
   std::vector<uint32_t> key_cols;
   if (!index.has_value()) {
@@ -306,15 +307,15 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
     eval.no_extra_lookup = true;
   } else {
     std::set<uint32_t> needed_cols = parent_needed_table_cols;
-    std::set<uint32_t> residual_positions;
+    std::unordered_set<ColumnBinding> residual_bindings;
     for (size_t i = 0; i < conjuncts.size(); ++i) {
       if (!eval.consumed[i]) {
-        CollectReferencedColumns(conjuncts[i].get(), &residual_positions);
+        CollectReferencedBindings(conjuncts[i].get(), &residual_bindings);
       }
     }
-    for (uint32_t pos : residual_positions) {
-      if (pos < get.projected_col_indices.size()) {
-        needed_cols.insert(get.projected_col_indices[pos]);
+    for (const ColumnBinding& b : residual_bindings) {
+      if (b.table_index == get.table_index) {
+        needed_cols.insert(b.column_index);
       }
     }
     std::vector<uint32_t> needed_vec(needed_cols.begin(), needed_cols.end());
@@ -331,8 +332,8 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
         consumed_exprs.push_back(conjuncts[i].get());
       }
     }
-    const double sel = CostModel::EstimateAndConjunctsSelectivity(
-        consumed_exprs, get_col_sources);
+    const double sel = CostModel::EstimateLogicalAndConjunctsSelectivity(
+        consumed_exprs, get_stat_map);
     double est_rows = static_cast<double>(tbl_stats->row_count) * sel;
     if (eval.spec.is_point_lookup) {
       est_rows = std::min(est_rows, 1.0);
@@ -377,12 +378,12 @@ bool IsBetterCostedCandidate(const IndexCandidateEval& a,
   return IsBetterM2RboCandidate(a, b);
 }
 
-std::set<uint32_t> MapPositionsToTableCols(
-    const std::set<uint32_t>& positions, const LogicalGet& get) {
+std::set<uint32_t> MapBindingsToTableCols(
+    const std::unordered_set<ColumnBinding>& bindings, const LogicalGet& get) {
   std::set<uint32_t> out;
-  for (uint32_t pos : positions) {
-    if (pos < get.projected_col_indices.size()) {
-      out.insert(get.projected_col_indices[pos]);
+  for (const ColumnBinding& b : bindings) {
+    if (b.table_index == get.table_index) {
+      out.insert(b.column_index);
     }
   }
   return out;
@@ -390,7 +391,7 @@ std::set<uint32_t> MapPositionsToTableCols(
 
 std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     std::unique_ptr<LogicalFilter> filter_owner,
-    const std::set<uint32_t>* parent_needed_positions,
+    const std::unordered_set<ColumnBinding>* parent_needed_bindings,
     bool preserve_all_columns, const Catalog* catalog,
     uint64_t snapshot_read_ts) {
   auto& get = static_cast<LogicalGet&>(*filter_owner->children[0]);
@@ -399,17 +400,13 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   std::set<uint32_t> parent_needed_table_cols;
-  if (preserve_all_columns) {
+  if (preserve_all_columns || parent_needed_bindings == nullptr) {
     for (uint32_t col_idx : get.projected_col_indices) {
       parent_needed_table_cols.insert(col_idx);
     }
-  } else if (parent_needed_positions != nullptr) {
-    parent_needed_table_cols =
-        MapPositionsToTableCols(*parent_needed_positions, get);
   } else {
-    for (uint32_t col_idx : get.projected_col_indices) {
-      parent_needed_table_cols.insert(col_idx);
-    }
+    parent_needed_table_cols =
+        MapBindingsToTableCols(*parent_needed_bindings, get);
   }
 
   std::vector<std::unique_ptr<BoundExpr>> conjuncts;
@@ -426,14 +423,14 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     tbl_stats = catalog->GetTableStats(get.table->table_id);
   }
   const bool has_stats = tbl_stats.has_value();
-  const auto get_col_sources =
-      CostModel::ResolveLogicalColumnSources(get, catalog);
+  const auto get_stat_map =
+      CostModel::ResolveLogicalColumnStatMap(get, catalog);
 
   std::optional<IndexCandidateEval> best;
   auto consider = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
     auto cand = EvaluateIndexCandidate(
         *get.table, idx_opt, conjuncts, extracted, get,
-        parent_needed_table_cols, get_col_sources, tbl_stats);
+        parent_needed_table_cols, get_stat_map, tbl_stats);
     if (cand.has_value() &&
         (!best.has_value() ||
          IsBetterCostedCandidate(*cand, *best, has_stats))) {
@@ -471,8 +468,11 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     }
   }
 
+  // Preserve `get.table_index` verbatim so `LogicalIndexScan::bindings` match
+  // `get.bindings` identically for all upstream references.
   auto index_scan = std::make_unique<LogicalIndexScan>(
-      get.table, std::move(best->spec), get.projected_col_indices, get.schema);
+      get.table, std::move(best->spec), get.projected_col_indices, get.schema,
+      get.table_index);
 
   std::vector<std::unique_ptr<BoundExpr>> residual;
   for (size_t i = 0; i < conjuncts.size(); ++i) {
@@ -487,15 +487,18 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
 
   filter_owner->predicate = CombineAndConjuncts(std::move(residual));
   filter_owner->children[0] = std::move(index_scan);
+  filter_owner->schema = filter_owner->children[0]->schema;
+  filter_owner->bindings = filter_owner->children[0]->bindings;
   return filter_owner;
 }
 
 // Recursively selects the cheapest access path (`LogicalIndexScan` vs
-// `LogicalGet`) for `Filter(Get)` subtrees while propagating `parent_needed`
-// column positions down to accurately evaluate covering-index eligibility.
+// `LogicalGet`) for `Filter(Get)` subtrees while propagating
+// `parent_needed_bindings` down to accurately evaluate covering-index
+// eligibility.
 std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     std::unique_ptr<LogicalPlanNode> node,
-    const std::set<uint32_t>* parent_needed_positions,
+    const std::unordered_set<ColumnBinding>* parent_needed_bindings,
     bool preserve_all_columns, const Catalog* catalog,
     uint64_t snapshot_read_ts) {
   if (node == nullptr) {
@@ -505,9 +508,9 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
   switch (node->kind) {
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
-      std::set<uint32_t> needed;
+      std::unordered_set<ColumnBinding> needed;
       for (const auto& expr : proj.expressions) {
-        CollectReferencedColumns(expr.get(), &needed);
+        CollectReferencedBindings(expr.get(), &needed);
       }
       if (!proj.children.empty()) {
         proj.children[0] = SelectIndexesInSubtree(
@@ -520,21 +523,34 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::SUBQUERY: {
       auto& sub = static_cast<LogicalSubquery&>(*node);
       if (!sub.children.empty() && sub.children[0] != nullptr) {
-        sub.children[0] = SelectIndexesInSubtree(
-            std::move(sub.children[0]), parent_needed_positions,
-            preserve_all_columns, catalog, snapshot_read_ts);
+        if (parent_needed_bindings != nullptr &&
+            sub.bindings.size() == sub.children[0]->bindings.size()) {
+          std::unordered_set<ColumnBinding> inner_needed;
+          for (size_t i = 0; i < sub.bindings.size(); ++i) {
+            if (parent_needed_bindings->contains(sub.bindings[i])) {
+              inner_needed.insert(sub.children[0]->bindings[i]);
+            }
+          }
+          sub.children[0] = SelectIndexesInSubtree(
+              std::move(sub.children[0]), &inner_needed, preserve_all_columns,
+              catalog, snapshot_read_ts);
+        } else {
+          sub.children[0] = SelectIndexesInSubtree(
+              std::move(sub.children[0]), nullptr, preserve_all_columns,
+              catalog, snapshot_read_ts);
+        }
       }
       return node;
     }
 
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
-      std::set<uint32_t> needed;
+      std::unordered_set<ColumnBinding> needed;
       for (const auto& gb : agg.group_by) {
-        CollectReferencedColumns(gb.get(), &needed);
+        CollectReferencedBindings(gb.get(), &needed);
       }
       for (const auto& a : agg.aggregates) {
-        CollectReferencedColumns(a.get(), &needed);
+        CollectReferencedBindings(a.get(), &needed);
       }
       if (!agg.children.empty()) {
         agg.children[0] = SelectIndexesInSubtree(
@@ -546,17 +562,18 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::SORT: {
       auto& sort = static_cast<LogicalSort&>(*node);
-      std::set<uint32_t> needed;
-      if (parent_needed_positions != nullptr) {
-        needed = *parent_needed_positions;
+      std::unordered_set<ColumnBinding> needed;
+      if (parent_needed_bindings != nullptr) {
+        needed = *parent_needed_bindings;
       }
       for (const auto& ob : sort.order_by) {
-        CollectReferencedColumns(ob.expr.get(), &needed);
+        CollectReferencedBindings(ob.expr.get(), &needed);
       }
       if (!sort.children.empty()) {
         sort.children[0] = SelectIndexesInSubtree(
-            std::move(sort.children[0]), &needed, preserve_all_columns, catalog,
-            snapshot_read_ts);
+            std::move(sort.children[0]),
+            parent_needed_bindings != nullptr ? &needed : nullptr,
+            preserve_all_columns, catalog, snapshot_read_ts);
       }
       return node;
     }
@@ -564,7 +581,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::LIMIT: {
       if (!node->children.empty()) {
         node->children[0] = SelectIndexesInSubtree(
-            std::move(node->children[0]), parent_needed_positions,
+            std::move(node->children[0]), parent_needed_bindings,
             preserve_all_columns, catalog, snapshot_read_ts);
       }
       return node;
@@ -572,13 +589,11 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::DISTINCT: {
       if (!node->children.empty() && node->children[0] != nullptr) {
-        std::set<uint32_t> all_cols;
-        for (uint32_t i = 0;
-             i < static_cast<uint32_t>(node->children[0]->schema.size()); ++i) {
-          all_cols.insert(i);
-        }
+        std::unordered_set<ColumnBinding> all_bindings(
+            node->children[0]->bindings.begin(),
+            node->children[0]->bindings.end());
         node->children[0] = SelectIndexesInSubtree(
-            std::move(node->children[0]), &all_cols, preserve_all_columns,
+            std::move(node->children[0]), &all_bindings, preserve_all_columns,
             catalog, snapshot_read_ts);
       }
       return node;
@@ -586,19 +601,19 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::LOCK_ROWS: {
       auto& lr = static_cast<LogicalLockRows&>(*node);
-      std::set<uint32_t> needed;
-      if (parent_needed_positions != nullptr) {
-        needed = *parent_needed_positions;
+      std::unordered_set<ColumnBinding> needed;
+      if (parent_needed_bindings != nullptr) {
+        needed = *parent_needed_bindings;
       }
-      for (const RowLockPlanTarget& target : lr.targets) {
-        for (uint32_t pk_pos : target.pk_col_positions) {
-          needed.insert(pk_pos);
+      for (const LogicalRowLockTarget& lt : lr.logical_targets) {
+        for (const ColumnBinding& pk_b : lt.pk_col_bindings) {
+          needed.insert(pk_b);
         }
       }
       if (!lr.children.empty() && lr.children[0] != nullptr) {
         lr.children[0] = SelectIndexesInSubtree(
             std::move(lr.children[0]),
-            parent_needed_positions != nullptr ? &needed : nullptr,
+            parent_needed_bindings != nullptr ? &needed : nullptr,
             preserve_all_columns, catalog, snapshot_read_ts);
       }
       return node;
@@ -610,34 +625,39 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           join.children[1] == nullptr) {
         return node;
       }
-      const size_t left_w = join.children[0]->schema.size();
+
+      const std::unordered_set<ColumnBinding> left_avail(
+          join.children[0]->bindings.begin(), join.children[0]->bindings.end());
+      const std::unordered_set<ColumnBinding> right_avail(
+          join.children[1]->bindings.begin(), join.children[1]->bindings.end());
       const bool is_semi_anti =
           (join.join_type == JoinType::SEMI ||
            join.join_type == JoinType::ANTI);
-      std::set<uint32_t> left_needed;
-      std::set<uint32_t> right_needed;
 
-      auto split_refs = [&](const std::set<uint32_t>& refs) {
-        for (uint32_t pos : refs) {
-          if (pos < left_w) {
-            left_needed.insert(pos);
-          } else {
-            right_needed.insert(pos - static_cast<uint32_t>(left_w));
+      std::unordered_set<ColumnBinding> left_needed;
+      std::unordered_set<ColumnBinding> right_needed;
+
+      auto split_refs = [&](const std::unordered_set<ColumnBinding>& refs) {
+        for (const ColumnBinding& b : refs) {
+          if (left_avail.contains(b)) {
+            left_needed.insert(b);
+          } else if (right_avail.contains(b)) {
+            right_needed.insert(b);
           }
         }
       };
 
-      if (parent_needed_positions != nullptr) {
-        split_refs(*parent_needed_positions);
+      if (parent_needed_bindings != nullptr) {
+        split_refs(*parent_needed_bindings);
       }
-      std::set<uint32_t> cond_refs;
-      CollectReferencedColumns(join.condition.get(), &cond_refs);
+      std::unordered_set<ColumnBinding> cond_refs;
+      CollectReferencedBindings(join.condition.get(), &cond_refs);
       split_refs(cond_refs);
 
       const bool left_preserve_all = is_semi_anti && preserve_all_columns;
       join.children[0] = SelectIndexesInSubtree(
           std::move(join.children[0]),
-          left_preserve_all && parent_needed_positions == nullptr
+          left_preserve_all && parent_needed_bindings == nullptr
               ? nullptr
               : &left_needed,
           left_preserve_all, catalog, snapshot_read_ts);
@@ -666,20 +686,20 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
 
       if (filter_owner->children[0]->kind != LogicalPlanKind::GET) {
-        std::set<uint32_t> child_needed;
-        if (parent_needed_positions != nullptr) {
-          child_needed = *parent_needed_positions;
+        std::unordered_set<ColumnBinding> child_needed;
+        if (parent_needed_bindings != nullptr) {
+          child_needed = *parent_needed_bindings;
         }
-        CollectReferencedColumns(filter_owner->predicate.get(), &child_needed);
+        CollectReferencedBindings(filter_owner->predicate.get(), &child_needed);
         filter_owner->children[0] = SelectIndexesInSubtree(
             std::move(filter_owner->children[0]),
-            parent_needed_positions != nullptr ? &child_needed : nullptr,
+            parent_needed_bindings != nullptr ? &child_needed : nullptr,
             preserve_all_columns, catalog, snapshot_read_ts);
         return filter_owner;
       }
 
       return SelectBestIndexForGetFilter(std::move(filter_owner),
-                                         parent_needed_positions,
+                                         parent_needed_bindings,
                                          preserve_all_columns, catalog,
                                          snapshot_read_ts);
     }
@@ -695,13 +715,10 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::UNION: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
-          std::set<uint32_t> all_cols;
-          for (uint32_t i = 0; i < static_cast<uint32_t>(ch->schema.size());
-               ++i) {
-            all_cols.insert(i);
-          }
-          ch = SelectIndexesInSubtree(std::move(ch), &all_cols, false, catalog,
-                                      snapshot_read_ts);
+          std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),
+                                                         ch->bindings.end());
+          ch = SelectIndexesInSubtree(std::move(ch), &all_bindings, false,
+                                      catalog, snapshot_read_ts);
         }
       }
       return node;

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -34,7 +35,10 @@
 #include "optimizer/optimizer.hpp"
 #include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -537,6 +541,291 @@ TEST(ColumnBindingTest, CostModelLogicalBindingSelectivity) {
   const double sel =
       CostModel::EstimateLogicalSelectivity(filter.predicate.get(), stat_map);
   EXPECT_NEAR(sel, 0.1, 1e-6);
+}
+
+TEST(ColumnBindingTest, PhysicalPlanFailsFastOnUnresolvedBinding) {
+  ColumnBindingTestEnv env("phys_unresolved");
+
+  auto tbl = env.catalog->GetTable("public", "t").value();
+  auto get = std::make_unique<LogicalGet>(
+      tbl, std::vector<uint32_t>{0, 1},
+      std::vector<ColumnSchema>{
+          {"id", LogicalType{TypeId::INT4}},
+          {"val", LogicalType{TypeId::TEXT}},
+      },
+      AllocateTableIndex());
+
+  // Deliberately reference an unproduced `ColumnBinding{999999, 0}` inside a
+  // `LogicalFilter` above `LogicalGet(t)`. Physical lowering MUST reject it
+  // with `SqlState::INTERNAL_ERROR` instead of silently emitting a bad slot.
+  auto dangling_pred = std::make_unique<BoundColumnRefExpr>(
+      ColumnBinding{999999, 0}, LogicalType{TypeId::BOOLEAN}, "dangling");
+  auto filter =
+      std::make_unique<LogicalFilter>(std::move(dangling_pred), std::move(get));
+
+  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog.get());
+  EXPECT_FALSE(phys_res.ok());
+  EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+}
+
+TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_cb_test_where_false";
+  std::filesystem::remove_all(tmp);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto s = db->CreateSession();
+
+  ASSERT_TRUE(s->Execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)").ok());
+  ASSERT_TRUE(s->Execute("INSERT INTO t VALUES (1, 10), (2, 20)").ok());
+
+  const std::vector<std::string_view> queries = {
+      "SELECT a + 1 FROM t WHERE FALSE",
+      "SELECT t1.a FROM t t1 JOIN t t2 ON t1.id = t2.id WHERE FALSE",
+  };
+
+  for (std::string_view sql : queries) {
+    auto stmts = Parser::Parse(sql).value();
+    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    auto logical = Planner::CreateLogicalPlan(*bound).value();
+    auto optimized =
+        Planner::OptimizeLogicalPlan(std::move(logical), db->catalog());
+
+    AssertLogicalPlanBindingsInvariant(*optimized);
+
+    auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog());
+    ASSERT_TRUE(phys.ok()) << sql << ": " << phys.status().message();
+
+    auto exec_res = s->Execute(sql);
+    ASSERT_TRUE(exec_res.ok()) << sql << ": " << exec_res.status().message();
+    ASSERT_EQ(exec_res.value().size(), 1u) << sql;
+    EXPECT_TRUE(exec_res.value()[0].rows.empty()) << sql;
+  }
+
+  db.reset();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_cb_test_multilevel_corr";
+  std::filesystem::remove_all(tmp);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto s = db->CreateSession();
+
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE big (id INT PRIMARY KEY, pad1 INT, k INT, tag INT)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE med (id INT PRIMARY KEY, pad2 INT, bk INT, k INT)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE small (id INT PRIMARY KEY, pad3 INT, mk INT, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE inner1 (id INT PRIMARY KEY, b_tag INT, u_val INT)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE inner2 (id INT PRIMARY KEY, s_v INT, i1_val INT)")
+          .ok());
+
+  // Seed skewed table statistics so Subset DP reorders `big JOIN med JOIN
+  // small` into `(small JOIN med) JOIN big` while ColumnPruning drops the
+  // unused `pad1`, `pad2`, `pad3` columns from each scan.
+  auto big_t = db->catalog()->GetTable("public", "big").value();
+  auto med_t = db->catalog()->GetTable("public", "med").value();
+  auto small_t = db->catalog()->GetTable("public", "small").value();
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {big_t->table_id,
+               50000,
+               {{0, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
+                {1, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
+                {2, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
+                {3, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)}}})
+          .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {med_t->table_id,
+               500,
+               {{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+                {1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+                {2, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+                {3, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)}}})
+          .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(
+              {small_t->table_id,
+               10,
+               {{0, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
+                {1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
+                {2, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
+                {3, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)}}})
+          .ok());
+
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO big VALUES (1, 901, 10, 7), (2, 902, 20, 8)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO med VALUES (10, 801, 10, 100), (20, 802, 20, 200)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO small VALUES (100, 701, 100, 7), (200, 702, 200, 9)")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO inner1 VALUES (1, 7, 42), (2, 8, 99)").ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO inner2 VALUES (1, 7, 42), (2, 7, 50), (3, 9, 10)")
+          .ok());
+
+  // Outer 3-way join (reordered + pruned) with:
+  //   - A correlated scalar subquery in SELECT referencing `small.v` (depth 1).
+  //   - A 2-level correlated EXISTS referencing BOTH grandparent `big.tag`
+  //     (`outer_depth == 2`) AND immediate parent `inner1.u_val` (`depth == 1`).
+  // Only `big.id = 1` (tag = 7) satisfies the nested EXISTS (`inner1(7, 42)`
+  // matches `inner2(7, 42)`), and its scalar subquery returns `MAX(i1_val) = 50`.
+  constexpr std::string_view kSql =
+      "SELECT big.id, small.id, "
+      "       (SELECT MAX(inner2.i1_val) FROM inner2 WHERE inner2.s_v = small.v) "
+      "FROM big, med, small "
+      "WHERE big.k = med.bk "
+      "  AND med.k = small.mk "
+      "  AND EXISTS ("
+      "    SELECT 1 FROM inner1 "
+      "    WHERE inner1.b_tag = big.tag "
+      "      AND EXISTS ("
+      "        SELECT 1 FROM inner2 "
+      "        WHERE inner2.i1_val = inner1.u_val "
+      "          AND inner2.s_v = big.tag"
+      "      )"
+      "  ) "
+      "ORDER BY big.id";
+
+  auto stmts = Parser::Parse(kSql).value();
+  auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+  auto logical = Planner::CreateLogicalPlan(*bound).value();
+  auto optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog());
+
+  AssertLogicalPlanBindingsInvariant(*optimized);
+
+  auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog());
+  ASSERT_TRUE(phys.ok()) << phys.status().message();
+
+  auto exec_res = s->Execute(kSql);
+  ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+  ASSERT_EQ(exec_res.value().size(), 1u);
+  const auto& rows = exec_res.value()[0].rows;
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(rows[0][1].GetInt4(), 100);
+  EXPECT_EQ(rows[0][2].GetInt4(), 50);
+
+  db.reset();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_cb_test_keyless_lock";
+  std::filesystem::remove_all(tmp);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto s = db->CreateSession();
+
+  ASSERT_TRUE(s->Execute("CREATE TABLE keyless_t (pad INT, val INT)").ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO keyless_t VALUES (100, 5), (200, 1), (300, 3)")
+          .ok());
+
+  constexpr std::string_view kSql =
+      "SELECT val FROM keyless_t WHERE val > 1 ORDER BY val LIMIT 1 FOR UPDATE";
+
+  auto stmts = Parser::Parse(kSql).value();
+  auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+  auto logical = Planner::CreateLogicalPlan(*bound).value();
+  auto optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog());
+
+  AssertLogicalPlanBindingsInvariant(*optimized);
+
+  // Locate `LogicalLockRows` and `LogicalGet` in the optimized logical plan.
+  const LogicalLockRows* lock_rows = nullptr;
+  const LogicalGet* scan = nullptr;
+  std::function<void(const LogicalPlanNode*)> find_nodes =
+      [&](const LogicalPlanNode* node) {
+        if (node == nullptr) return;
+        if (node->kind == LogicalPlanKind::LOCK_ROWS) {
+          lock_rows = static_cast<const LogicalLockRows*>(node);
+        } else if (node->kind == LogicalPlanKind::GET) {
+          scan = static_cast<const LogicalGet*>(node);
+        }
+        for (const auto& ch : node->children) {
+          find_nodes(ch.get());
+        }
+      };
+  find_nodes(optimized.get());
+
+  ASSERT_NE(lock_rows, nullptr);
+  ASSERT_NE(scan, nullptr);
+  ASSERT_EQ(lock_rows->logical_targets.size(), 1u);
+  ASSERT_EQ(lock_rows->logical_targets[0].pk_col_bindings.size(), 1u);
+  // Hidden `_rowid` sits at base column index 2 (after `pad=0`, `val=1`).
+  EXPECT_EQ(lock_rows->logical_targets[0].pk_col_bindings[0],
+            (ColumnBinding{scan->table_index, 2}));
+  // Column pruning drops unused `pad(0)` while preserving `val(1)` and
+  // `_rowid(2)`.
+  EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{1, 2}));
+
+  auto phys_res = Planner::CreatePhysicalPlan(*optimized, db->catalog());
+  ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
+
+  const PhysicalLockRowsNode* phys_lock = nullptr;
+  std::function<void(const PhysicalPlanNode*)> find_phys_lock =
+      [&](const PhysicalPlanNode* node) {
+        if (node == nullptr) return;
+        if (node->kind == PhysicalPlanKind::LOCK_ROWS) {
+          phys_lock = static_cast<const PhysicalLockRowsNode*>(node);
+          return;
+        }
+        for (const auto& ch : node->children) {
+          find_phys_lock(ch.get());
+        }
+      };
+  find_phys_lock(phys_res.value().get());
+
+  ASSERT_NE(phys_lock, nullptr);
+  ASSERT_EQ(phys_lock->targets.size(), 1u);
+  // After pruning `pad(0)`, child outputs `[val(0), _rowid(1)]`.
+  EXPECT_EQ(phys_lock->targets[0].pk_col_positions,
+            (std::vector<uint32_t>{1}));
+  EXPECT_EQ(phys_lock->epq_base_col_map,
+            (std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {1, 2}}));
+
+  auto exec_res = s->Execute(kSql);
+  ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+  ASSERT_EQ(exec_res.value().size(), 1u);
+  ASSERT_EQ(exec_res.value()[0].rows.size(), 1u);
+  EXPECT_EQ(exec_res.value()[0].rows[0][0].GetInt4(), 3);
+
+  db.reset();
+  std::filesystem::remove_all(tmp);
 }
 
 }  // namespace

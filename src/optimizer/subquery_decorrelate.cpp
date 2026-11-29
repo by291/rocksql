@@ -38,7 +38,7 @@
 
 #include <cstdint>
 #include <memory>
-#include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -234,22 +234,21 @@ bool IsCorrelatedEquiConjunct(const BoundExpr* expr) noexcept {
   return (l_pure_outer && r_pure_inner) || (l_pure_inner && r_pure_outer);
 }
 
-// Rewrites depth-1 `BoundOuterColRefExpr(1, outer_idx)` -> `BoundColumnRefExpr(
-// outer_idx)` and inner `BoundColumnRefExpr(inner_idx)` -> `BoundColumnRefExpr(
-// left_cols + inner_idx)` in a single traversal so join conditions evaluate
-// cleanly in `[left_cols..., right_cols...]` coordinates.
-std::unique_ptr<BoundExpr> RewriteCorrelatedToJoinCoords(
-    std::unique_ptr<BoundExpr> expr, uint32_t left_cols) {
-  TransformBoundExpr(expr, [left_cols](std::unique_ptr<BoundExpr>& slot) {
+// Rewrites depth-1 `BoundOuterColRefExpr(1, binding)` directly into a local
+// `BoundColumnRefExpr(binding)` for the decorrelated `LogicalJoin::condition`.
+// Inner `BoundColumnRefExpr` nodes already carry stable `ColumnBinding`s
+// matching `right_plan->bindings`, so zero column-index shifting is required.
+std::unique_ptr<BoundExpr> RewriteCorrelatedToJoinBindings(
+    std::unique_ptr<BoundExpr> expr) {
+  TransformBoundExpr(expr, [](std::unique_ptr<BoundExpr>& slot) {
     if (slot->kind == BoundExprKind::COLUMN_REF) {
-      static_cast<BoundColumnRefExpr&>(*slot).col_idx += left_cols;
       return VisitControl::SKIP_CHILDREN;
     }
 
     if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
       const auto& oref = static_cast<const BoundOuterColRefExpr&>(*slot);
       slot = std::make_unique<BoundColumnRefExpr>(
-          oref.outer_col_idx, oref.return_type, oref.col_name);
+          oref.binding, oref.outer_col_idx, oref.return_type, oref.col_name);
       return VisitControl::SKIP_CHILDREN;
     }
 
@@ -265,7 +264,7 @@ std::unique_ptr<BoundExpr> RewriteCorrelatedToJoinCoords(
 bool TryDecorrelateUncorrelatedIn(std::unique_ptr<LogicalPlanNode>* current,
                                   BoundSubqueryExpr& sub) {
   if (sub.sub_kind != SubqueryKind::IN_SUBQUERY || sub.is_correlated ||
-      !sub.outer_col_indices.empty() || sub.test_expr == nullptr ||
+      !sub.outer_col_bindings.empty() || sub.test_expr == nullptr ||
       sub.subquery == nullptr || sub.subquery->select_list.size() != 1) {
     return false;
   }
@@ -275,9 +274,9 @@ bool TryDecorrelateUncorrelatedIn(std::unique_ptr<LogicalPlanNode>* current,
     return false;
   }
 
-  std::set<uint32_t> test_cols;
-  CollectReferencedColumns(sub.test_expr.get(), &test_cols);
-  if (test_cols.empty()) {
+  std::unordered_set<ColumnBinding> test_bindings;
+  CollectReferencedBindings(sub.test_expr.get(), &test_bindings);
+  if (test_bindings.empty()) {
     return false;
   }
 
@@ -293,6 +292,7 @@ bool TryDecorrelateUncorrelatedIn(std::unique_ptr<LogicalPlanNode>* current,
 
   std::unique_ptr<LogicalPlanNode> right_plan = std::move(plan_res.value());
   if (right_plan == nullptr || right_plan->schema.size() != 1 ||
+      right_plan->bindings.size() != 1 || !right_plan->bindings[0].IsValid() ||
       right_plan->schema[0].type != lhs_type) {
     return false;
   }
@@ -302,9 +302,11 @@ bool TryDecorrelateUncorrelatedIn(std::unique_ptr<LogicalPlanNode>* current,
   right_plan = FoldConstantsAndSimplifyPlan(std::move(right_plan));
   right_plan = Optimizer::DecorrelateSubqueries(std::move(right_plan));
 
-  const uint32_t left_cols = static_cast<uint32_t>((*current)->schema.size());
+  // Reference the single output binding produced by `right_plan` directly —
+  // `ColumnBinding` identity eliminates any dependence on `left_cols`.
   auto rhs_ref = std::make_unique<BoundColumnRefExpr>(
-      left_cols, right_plan->schema[0].type, right_plan->schema[0].name);
+      right_plan->bindings[0], right_plan->schema[0].type,
+      right_plan->schema[0].name);
   auto join_cond = std::make_unique<BoundBinaryExpr>(
       BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, std::move(sub.test_expr),
       std::move(rhs_ref));
@@ -405,12 +407,10 @@ bool TryDecorrelateCorrelatedExists(std::unique_ptr<LogicalPlanNode>* current,
   right_plan = FoldConstantsAndSimplifyPlan(std::move(right_plan));
   right_plan = Optimizer::DecorrelateSubqueries(std::move(right_plan));
 
-  const uint32_t left_cols = static_cast<uint32_t>((*current)->schema.size());
   std::vector<std::unique_ptr<BoundExpr>> join_conds;
   join_conds.reserve(correlated_views.size());
   for (const BoundExpr* cv : correlated_views) {
-    join_conds.push_back(
-        RewriteCorrelatedToJoinCoords(cv->Clone(), left_cols));
+    join_conds.push_back(RewriteCorrelatedToJoinBindings(cv->Clone()));
   }
 
   *current = std::make_unique<LogicalJoin>(

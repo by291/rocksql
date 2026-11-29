@@ -1,16 +1,32 @@
 // =============================================================================
-// planner/physical_planner.cpp — LogicalPlanNode Lowering & Cost Annotation
+// planner/physical_planner.cpp — LogicalPlanNode Lowering & Slot Resolution
 // =============================================================================
 //
 // Implements `Planner::OptimizeLogicalPlan` (forwarding to `Optimizer`) and
 // `Planner::CreatePhysicalPlan`, lowering an optimized `LogicalPlanNode` tree
-// 1:1 into `PhysicalPlanNode` operators while:
-//   - Splitting join predicates into hash equi-keys vs residual conditions and
-//     selecting the smaller input as Build side (`PhysicalHashJoinNode`) or
-//     falling back to `PhysicalNestedLoopJoinNode` for non-equi / CROSS joins;
-//   - Eliminating `LogicalSubquery` barriers transparently while preserving
-//     derived-table / CTE column aliases;
-//   - Annotating every lowered physical node with `CostModel::EstimatePhysicalNode`.
+// 1:1 into `PhysicalPlanNode` operators while performing the single, strict
+// logical-to-physical boundary translation (`ResolvePhysicalSlots`):
+//
+//   - Converts every local `BoundColumnRefExpr::binding` -> physical 0-based
+//     `col_idx` against the operator's direct input `LogicalPlanNode::bindings`,
+//     failing fast with `SqlState::INTERNAL_ERROR` on any unresolved binding.
+//   - Recursively resolves correlated `BoundOuterColRefExpr::binding` ->
+//     `outer_col_idx` inside `BoundSubqueryExpr::subquery` strictly at
+//     `outer_depth == target_depth`, leaving deeper outer-scope references
+//     (`outer_depth > target_depth`, already lowered by ancestor scopes)
+//     completely untouched.
+//   - Partitions `LogicalJoin` predicates into hash equi-keys (`left_keys`
+//     resolved in `left_slots`, `right_keys` resolved in `right_slots`) and
+//     residual predicates (resolved in `left || right`), flipping Build/Probe
+//     to put the smaller estimated input on Build (`PhysicalHashJoinNode`) or
+//     falling back to `PhysicalNestedLoopJoinNode`.
+//   - Lowers `LogicalLockRows` target `pk_col_bindings` -> `pk_col_positions`,
+//     derives `epq_base_col_map` from surviving `epq_base_table_index` child
+//     bindings, and resolves `epq_filter_predicate` against the full base-table
+//     column layout.
+//   - Eliminates `LogicalSubquery` barriers transparently while preserving
+//     derived-table / CTE column aliases and annotates every lowered physical
+//     node with `CostModel::EstimatePhysicalNode`.
 // =============================================================================
 
 #include "planner/planner.hpp"
@@ -18,9 +34,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,9 +52,161 @@ namespace {
 using planner_detail::CloneAggList;
 using planner_detail::CloneOrderByItems;
 using planner_detail::CloneUpdateAssignments;
+using SlotMap = std::unordered_map<ColumnBinding, uint32_t>;
 
 Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
     const LogicalPlanNode& logical, const Catalog* catalog);
+
+// -----------------------------------------------------------------------------
+// Physical Slot Resolution (`ColumnBinding` -> Physical `DataChunk` Slot)
+// -----------------------------------------------------------------------------
+
+Result<SlotMap> BuildSlotMap(const std::vector<ColumnBinding>& bindings,
+                             std::string_view context_label) {
+  SlotMap slots;
+  slots.reserve(bindings.size());
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    if (!bindings[i].IsValid()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Planner::CreatePhysicalPlan: invalid ColumnBinding in " +
+              std::string(context_label));
+    }
+    slots[bindings[i]] = static_cast<uint32_t>(i);
+  }
+  return slots;
+}
+
+// Walks `sel` recursively and resolves `BoundOuterColRefExpr::outer_col_idx`
+// strictly for references whose `outer_depth == target_depth`. Deeper outer
+// refs (`outer_depth > target_depth`) belong to an enclosing ancestor scope
+// whose `CreatePhysicalPlan` already resolved them, and shallower refs belong
+// to nested subqueries resolved when those subqueries lower.
+Status ResolveSubqueryOuterSlots(BoundSelect* sel, uint32_t target_depth,
+                                 const SlotMap& outer_slots) {
+  if (sel == nullptr) {
+    return Status::Ok();
+  }
+
+  Status err = Status::Ok();
+  VisitBoundSelectExprsMut(
+      *sel, [target_depth, &outer_slots, &err](std::unique_ptr<BoundExpr>& e) {
+        if (!err.ok() || e == nullptr) {
+          return;
+        }
+        VisitBoundExprMut(*e, [target_depth, &outer_slots,
+                               &err](BoundExpr& node) -> bool {
+          if (!err.ok()) {
+            return false;
+          }
+
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth == target_depth) {
+              if (!oref.binding.IsValid()) {
+                err = Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Planner::CreatePhysicalPlan: BoundOuterColRefExpr missing "
+                    "ColumnBinding for '" +
+                        oref.col_name + "'");
+                return false;
+              }
+              const auto it = outer_slots.find(oref.binding);
+              if (it == outer_slots.end()) {
+                err = Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Planner::CreatePhysicalPlan: unresolved outer "
+                    "ColumnBinding (" +
+                        std::to_string(oref.binding.table_index) + ", " +
+                        std::to_string(oref.binding.column_index) + ") for '" +
+                        oref.col_name + "'");
+                return false;
+              }
+              oref.outer_col_idx = it->second;
+            }
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            auto& sub = static_cast<BoundSubqueryExpr&>(node);
+            if (sub.subquery != nullptr) {
+              Status nested = ResolveSubqueryOuterSlots(
+                  sub.subquery.get(), target_depth + 1, outer_slots);
+              if (!nested.ok()) {
+                err = std::move(nested);
+                return false;
+              }
+            }
+          }
+          return true;
+        });
+      });
+  return err;
+}
+
+// Lowers every local `BoundColumnRefExpr::binding` -> `col_idx` and every
+// correlated `BoundSubqueryExpr`'s `outer_depth == target_depth` outer column
+// bindings -> `outer_col_idx` against `input_slots`.
+Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots) {
+  if (expr == nullptr) {
+    return Status::Ok();
+  }
+
+  Status err = Status::Ok();
+  VisitBoundExprMut(*expr, [&input_slots, &err](BoundExpr& node) -> bool {
+    if (!err.ok()) {
+      return false;
+    }
+
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      auto& ref = static_cast<BoundColumnRefExpr&>(node);
+      if (!ref.binding.IsValid()) {
+        err = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner::CreatePhysicalPlan: BoundColumnRefExpr missing "
+            "ColumnBinding for '" +
+                ref.col_name + "'");
+        return false;
+      }
+
+      const auto it = input_slots.find(ref.binding);
+      if (it == input_slots.end()) {
+        err = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner::CreatePhysicalPlan: unresolved ColumnBinding (" +
+                std::to_string(ref.binding.table_index) + ", " +
+                std::to_string(ref.binding.column_index) + ") for '" +
+                ref.col_name + "'");
+        return false;
+      }
+      ref.col_idx = it->second;
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(node);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        Status sub_st = ResolveSubqueryOuterSlots(
+            sub.subquery.get(), /*target_depth=*/1, input_slots);
+        if (!sub_st.ok()) {
+          err = std::move(sub_st);
+          return false;
+        }
+        // Assign a fresh `subquery_id` whenever correlated outer slots are
+        // materialized so two operators sharing a cloned subquery AST with
+        // different input layouts never collide in `compiled_plans`.
+        sub.ReassignSubqueryId();
+      }
+    }
+    return true;
+  });
+  return err;
+}
+
+Status ResolvePhysicalExprList(
+    std::vector<std::unique_ptr<BoundExpr>>& exprs,
+    const SlotMap& input_slots) {
+  for (auto& e : exprs) {
+    if (Status st = ResolvePhysicalExpr(e.get(), input_slots); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
 
 // -----------------------------------------------------------------------------
 // Join Lowering & Child Validation Helpers
@@ -59,19 +228,16 @@ JoinType FlipOuterJoinType(JoinType jt) noexcept {
   return jt;
 }
 
-// Returns true iff `expr` references at least one column and all referenced
-// columns lie strictly on the requested side of `left_cols`.
-bool ExprUsesOnlySide(const BoundExpr* expr, size_t left_cols, bool want_left) {
-  std::set<uint32_t> refs;
-  CollectReferencedColumns(expr, &refs);
+// Returns true iff `expr` references at least one binding and all referenced
+// bindings belong exclusively to `allowed_slots`.
+bool ExprUsesOnlyBindings(const BoundExpr* expr, const SlotMap& allowed_slots) {
+  std::unordered_set<ColumnBinding> refs;
+  CollectReferencedBindings(expr, &refs);
   if (refs.empty()) {
     return false;
   }
-  for (uint32_t c : refs) {
-    if (want_left && c >= left_cols) {
-      return false;
-    }
-    if (!want_left && c < left_cols) {
+  for (const ColumnBinding& b : refs) {
+    if (!allowed_slots.contains(b)) {
       return false;
     }
   }
@@ -113,10 +279,37 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
 
   auto left_phys = std::move(left_res.value());
   auto right_phys = std::move(right_res.value());
-  const size_t left_cols = left_phys->schema.size();
+
+  auto left_slots_res =
+      BuildSlotMap(join.children[0]->bindings, "LogicalJoin.left");
+  if (!left_slots_res.ok()) {
+    return left_slots_res.status();
+  }
+  auto right_slots_res =
+      BuildSlotMap(join.children[1]->bindings, "LogicalJoin.right");
+  if (!right_slots_res.ok()) {
+    return right_slots_res.status();
+  }
+
+  const SlotMap& left_slots = left_slots_res.value();
+  const SlotMap& right_slots = right_slots_res.value();
+
+  // Residual conditions and NestedLoopJoin predicates ALWAYS evaluate over
+  // `logical_left || logical_right`, independent of Build/Probe flip or
+  // `SEMI`/`ANTI` output truncation.
+  std::vector<ColumnBinding> combined_bindings = join.children[0]->bindings;
+  combined_bindings.insert(combined_bindings.end(),
+                           join.children[1]->bindings.begin(),
+                           join.children[1]->bindings.end());
+  auto combined_slots_res =
+      BuildSlotMap(combined_bindings, "LogicalJoin.combined");
+  if (!combined_slots_res.ok()) {
+    return combined_slots_res.status();
+  }
+  const SlotMap& combined_slots = combined_slots_res.value();
 
   // Partition `ON` conjuncts into equi-join `(left_key, right_key)` pairs vs
-  // residual non-equi filter predicates.
+  // residual non-equi filter predicates using stable `ColumnBinding` sets.
   std::vector<std::unique_ptr<BoundExpr>> left_keys;
   std::vector<std::unique_ptr<BoundExpr>> right_keys;
   std::vector<std::unique_ptr<BoundExpr>> residual;
@@ -134,22 +327,16 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
         if (bin.op == BinaryOp::EQ && bin.left != nullptr &&
             bin.right != nullptr &&
             bin.left->return_type == bin.right->return_type) {
-          if (ExprUsesOnlySide(bin.left.get(), left_cols, true) &&
-              ExprUsesOnlySide(bin.right.get(), left_cols, false)) {
-            auto lk = bin.left->Clone();
-            auto rk = bin.right->Clone();
-            ShiftColumnIndices(rk.get(), -static_cast<int32_t>(left_cols));
-            left_keys.push_back(std::move(lk));
-            right_keys.push_back(std::move(rk));
+          if (ExprUsesOnlyBindings(bin.left.get(), left_slots) &&
+              ExprUsesOnlyBindings(bin.right.get(), right_slots)) {
+            left_keys.push_back(bin.left->Clone());
+            right_keys.push_back(bin.right->Clone());
             continue;
           }
-          if (ExprUsesOnlySide(bin.left.get(), left_cols, false) &&
-              ExprUsesOnlySide(bin.right.get(), left_cols, true)) {
-            auto lk = bin.right->Clone();
-            auto rk = bin.left->Clone();
-            ShiftColumnIndices(rk.get(), -static_cast<int32_t>(left_cols));
-            left_keys.push_back(std::move(lk));
-            right_keys.push_back(std::move(rk));
+          if (ExprUsesOnlyBindings(bin.left.get(), right_slots) &&
+              ExprUsesOnlyBindings(bin.right.get(), left_slots)) {
+            left_keys.push_back(bin.right->Clone());
+            right_keys.push_back(bin.left->Clone());
             continue;
           }
         }
@@ -159,9 +346,26 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
   }
 
   if (left_keys.empty()) {
+    auto nlj_cond = join.condition ? join.condition->Clone() : nullptr;
+    if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots);
+        !st.ok()) {
+      return st;
+    }
     return std::make_unique<PhysicalNestedLoopJoinNode>(
-        join.join_type, join.condition ? join.condition->Clone() : nullptr,
-        std::move(left_phys), std::move(right_phys));
+        join.join_type, std::move(nlj_cond), std::move(left_phys),
+        std::move(right_phys));
+  }
+
+  // Resolve each side's hash keys against its own child's `SlotMap`, and
+  // resolve residual predicates against `logical_left || logical_right`.
+  if (Status st = ResolvePhysicalExprList(left_keys, left_slots); !st.ok()) {
+    return st;
+  }
+  if (Status st = ResolvePhysicalExprList(right_keys, right_slots); !st.ok()) {
+    return st;
+  }
+  if (Status st = ResolvePhysicalExprList(residual, combined_slots); !st.ok()) {
+    return st;
   }
 
   const bool is_semi_anti =
@@ -235,10 +439,16 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::VALUES: {
       const auto& vals = static_cast<const LogicalValues&>(logical);
+      const SlotMap empty_slots;
       std::vector<std::vector<std::unique_ptr<BoundExpr>>> cloned_rows;
       cloned_rows.reserve(vals.rows.size());
       for (const auto& row : vals.rows) {
-        cloned_rows.push_back(CloneExprList(row));
+        auto cloned = CloneExprList(row);
+        if (Status st = ResolvePhysicalExprList(cloned, empty_slots);
+            !st.ok()) {
+          return st;
+        }
+        cloned_rows.push_back(std::move(cloned));
       }
       phys = std::make_unique<PhysicalValuesNode>(vals.schema,
                                                   std::move(cloned_rows));
@@ -247,8 +457,13 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const LogicalTableFunc&>(logical);
+      const SlotMap empty_slots;
+      auto args = CloneExprList(tf.args);
+      if (Status st = ResolvePhysicalExprList(args, empty_slots); !st.ok()) {
+        return st;
+      }
       phys = std::make_unique<PhysicalTableFuncNode>(
-          tf.func_name, CloneExprList(tf.args), tf.schema);
+          tf.func_name, std::move(args), tf.schema);
       break;
     }
 
@@ -278,9 +493,21 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      auto slots_res =
+          BuildSlotMap(filter.children[0]->bindings, "LogicalFilter");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+
+      auto pred = filter.predicate ? filter.predicate->Clone() : nullptr;
+      if (Status st = ResolvePhysicalExpr(pred.get(), slots_res.value());
+          !st.ok()) {
+        return st;
+      }
+
       phys = std::make_unique<PhysicalFilterNode>(
-          filter.predicate ? filter.predicate->Clone() : nullptr, filter.schema,
-          std::move(child.value()));
+          std::move(pred), filter.schema, std::move(child.value()));
       break;
     }
 
@@ -290,9 +517,21 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      auto slots_res =
+          BuildSlotMap(proj.children[0]->bindings, "LogicalProjection");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+
+      auto exprs = CloneExprList(proj.expressions);
+      if (Status st = ResolvePhysicalExprList(exprs, slots_res.value());
+          !st.ok()) {
+        return st;
+      }
+
       phys = std::make_unique<PhysicalProjectionNode>(
-          CloneExprList(proj.expressions), proj.schema,
-          std::move(child.value()));
+          std::move(exprs), proj.schema, std::move(child.value()));
       break;
     }
 
@@ -329,8 +568,29 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      auto slots_res =
+          BuildSlotMap(agg.children[0]->bindings, "LogicalAggregate");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+
+      auto group_by = CloneExprList(agg.group_by);
+      if (Status st = ResolvePhysicalExprList(group_by, slots_res.value());
+          !st.ok()) {
+        return st;
+      }
+
+      auto aggs = CloneAggList(agg.aggregates);
+      for (auto& a : aggs) {
+        if (Status st = ResolvePhysicalExpr(a.get(), slots_res.value());
+            !st.ok()) {
+          return st;
+        }
+      }
+
       phys = std::make_unique<PhysicalHashAggNode>(
-          CloneExprList(agg.group_by), CloneAggList(agg.aggregates), agg.schema,
+          std::move(group_by), std::move(aggs), agg.schema,
           std::move(child.value()));
       break;
     }
@@ -341,8 +601,22 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
-      phys = std::make_unique<PhysicalSortNode>(
-          CloneOrderByItems(sort.order_by), std::move(child.value()));
+
+      auto slots_res = BuildSlotMap(sort.children[0]->bindings, "LogicalSort");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+
+      auto order_by = CloneOrderByItems(sort.order_by);
+      for (auto& ob : order_by) {
+        if (Status st = ResolvePhysicalExpr(ob.expr.get(), slots_res.value());
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      phys = std::make_unique<PhysicalSortNode>(std::move(order_by),
+                                                std::move(child.value()));
       break;
     }
 
@@ -373,9 +647,79 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      const auto& child_bindings = lr.children[0]->bindings;
+      auto child_slots_res = BuildSlotMap(child_bindings, "LogicalLockRows");
+      if (!child_slots_res.ok()) {
+        return child_slots_res.status();
+      }
+      const SlotMap& child_slots = child_slots_res.value();
+
+      // Resolve each target table's PK / `_rowid` bindings into physical
+      // positions inside the child's output chunk.
+      std::vector<RowLockPlanTarget> phys_targets;
+      phys_targets.reserve(lr.logical_targets.size());
+      for (const LogicalRowLockTarget& lt : lr.logical_targets) {
+        RowLockPlanTarget pt;
+        pt.table = lt.table;
+        pt.mode = lt.mode;
+        pt.wait_policy = lt.wait_policy;
+        pt.pk_col_positions.reserve(lt.pk_col_bindings.size());
+        for (const ColumnBinding& pk_b : lt.pk_col_bindings) {
+          const auto it = child_slots.find(pk_b);
+          if (it == child_slots.end()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Planner::CreatePhysicalPlan: unresolved LockRows PK "
+                "ColumnBinding (" +
+                    std::to_string(pk_b.table_index) + ", " +
+                    std::to_string(pk_b.column_index) + ")");
+          }
+          pt.pk_col_positions.push_back(it->second);
+        }
+        phys_targets.push_back(std::move(pt));
+      }
+
+      // Derive `epq_base_col_map` directly from surviving child bindings
+      // belonging to `lr.epq_base_table_index`, mapping each surviving child
+      // slot back to its full base-table column index.
+      std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
+      if (lr.single_base_table_epq &&
+          lr.epq_base_table_index != ColumnBinding::kInvalidTableIndex) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(child_bindings.size());
+             ++i) {
+          if (child_bindings[i].table_index == lr.epq_base_table_index) {
+            epq_base_col_map.emplace_back(i, child_bindings[i].column_index);
+          }
+        }
+      }
+
+      // Resolve `epq_filter_predicate` against the full base-table layout
+      // (`{epq_base_table_index, c} -> c`) because EPQ re-evaluates the filter
+      // on a complete re-fetched base-table row.
+      auto epq_pred =
+          lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr;
+      if (epq_pred != nullptr) {
+        SlotMap full_table_slots;
+        if (lr.epq_base_table_index != ColumnBinding::kInvalidTableIndex &&
+            !lr.logical_targets.empty() &&
+            lr.logical_targets[0].table != nullptr) {
+          const size_t ncols = lr.logical_targets[0].table->columns.size();
+          full_table_slots.reserve(ncols);
+          for (uint32_t c = 0; c < static_cast<uint32_t>(ncols); ++c) {
+            full_table_slots.emplace(
+                ColumnBinding{lr.epq_base_table_index, c}, c);
+          }
+        }
+        if (Status st = ResolvePhysicalExpr(epq_pred.get(), full_table_slots);
+            !st.ok()) {
+          return st;
+        }
+      }
+
       phys = std::make_unique<PhysicalLockRowsNode>(
-          lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
-          lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
+          std::move(phys_targets), lr.single_base_table_epq,
+          std::move(epq_base_col_map), std::move(epq_pred),
           lr.single_row_streaming, std::move(child.value()));
       break;
     }
@@ -397,10 +741,32 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      auto slots_res = BuildSlotMap(upd.children[0]->bindings, "LogicalUpdate");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+
+      auto assigns = CloneUpdateAssignments(upd.assignments);
+      for (BoundUpdateAssignment& assign : assigns) {
+        if (Status st =
+                ResolvePhysicalExpr(assign.value.get(), slots_res.value());
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      auto where_pred =
+          upd.where_predicate ? upd.where_predicate->Clone() : nullptr;
+      if (Status st =
+              ResolvePhysicalExpr(where_pred.get(), slots_res.value());
+          !st.ok()) {
+        return st;
+      }
+
       phys = std::make_unique<PhysicalUpdateNode>(
-          upd.table, CloneUpdateAssignments(upd.assignments),
-          std::move(child.value()),
-          upd.where_predicate ? upd.where_predicate->Clone() : nullptr);
+          upd.table, std::move(assigns), std::move(child.value()),
+          std::move(where_pred));
       break;
     }
 
@@ -410,9 +776,22 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      auto slots_res = BuildSlotMap(del.children[0]->bindings, "LogicalDelete");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+
+      auto where_pred =
+          del.where_predicate ? del.where_predicate->Clone() : nullptr;
+      if (Status st =
+              ResolvePhysicalExpr(where_pred.get(), slots_res.value());
+          !st.ok()) {
+        return st;
+      }
+
       phys = std::make_unique<PhysicalDeleteNode>(
-          del.table, std::move(child.value()),
-          del.where_predicate ? del.where_predicate->Clone() : nullptr);
+          del.table, std::move(child.value()), std::move(where_pred));
       break;
     }
   }
