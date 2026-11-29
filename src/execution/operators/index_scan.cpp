@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/expression_executor.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
@@ -21,6 +22,8 @@
 
 namespace rocksql {
 namespace {
+
+using ResolvedRangeBound = PhysicalIndexScan::ResolvedRangeBound;
 
 // Implements PostgreSQL's total ordering over IEEE-754 doubles:
 //   -Inf < finite < +Inf < NaN, with -0.0 == +0.0 and NaN == NaN.
@@ -105,8 +108,8 @@ int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
 // SQL range predicates (`<`, `<=`, `>`, `>=`) never match `NULL`, so any NULL
 // value on the range column is strictly rejected here as well as at seek time.
 bool MatchesRangeBounds(const Value& val,
-                        const std::optional<IndexKeyBound>& range_low,
-                        const std::optional<IndexKeyBound>& range_high) {
+                        const std::optional<ResolvedRangeBound>& range_low,
+                        const std::optional<ResolvedRangeBound>& range_high) {
   if (!range_low.has_value() && !range_high.has_value()) {
     return true;
   }
@@ -178,8 +181,8 @@ void AppendOrderedKeyValue(const Value& val, bool is_desc, std::string* out) {
 // naturally produce `start_key >= end_key`, causing `TxnIterator` to yield 0 rows.
 std::pair<std::string, std::string> BuildRangeForBasePrefix(
     const std::string& base_prefix,
-    const std::optional<IndexKeyBound>& range_low,
-    const std::optional<IndexKeyBound>& range_high, bool rcol_is_desc) {
+    const std::optional<ResolvedRangeBound>& range_low,
+    const std::optional<ResolvedRangeBound>& range_high, bool rcol_is_desc) {
   if (!range_low.has_value() && !range_high.has_value()) {
     return {base_prefix, KeyCodec::PrefixUpperBound(base_prefix)};
   }
@@ -250,11 +253,13 @@ void PopulateChunkRow(DataChunk* chunk, size_t row_idx,
 
 PhysicalIndexScan::PhysicalIndexScan(
     std::shared_ptr<const TableCatalogEntry> table, IndexScanSpec spec,
-    std::vector<uint32_t> projected_col_indices, const Transaction* txn)
+    std::vector<uint32_t> projected_col_indices, const Transaction* txn,
+    const ExecContext* exec_ctx)
     : table_(std::move(table)),
       spec_(std::move(spec)),
       projected_col_indices_(std::move(projected_col_indices)),
-      txn_(txn) {
+      txn_(txn),
+      exec_ctx_(exec_ctx) {
   if (table_ == nullptr) {
     return;
   }
@@ -329,6 +334,87 @@ PhysicalIndexScan::~PhysicalIndexScan() = default;
 
 void PhysicalIndexScan::Close() noexcept { iter_.reset(); }
 
+Status PhysicalIndexScan::EnsureBoundsEvaluated() {
+  if (bounds_evaluated_) {
+    return Status::Ok();
+  }
+
+  DataChunk single_row;
+  single_row.Initialize(std::vector<LogicalType>{}, 1);
+  single_row.SetCardinality(1);
+
+  auto eval_bound_expr = [&](const BoundExpr* expr) -> Result<Value> {
+    if (expr == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalIndexScan: null BoundExpr inside IndexScanSpec");
+    }
+
+    Vector out(expr->return_type, 1);
+    if (Status st =
+            ExpressionExecutor::Evaluate(*expr, single_row, &out, exec_ctx_);
+        !st.ok()) {
+      return st;
+    }
+    return out.GetValue(0);
+  };
+
+  resolved_eq_prefix_.clear();
+  resolved_eq_prefix_.reserve(spec_.eq_prefix_exprs.size());
+  for (const auto& eq_expr : spec_.eq_prefix_exprs) {
+    auto val_res = eval_bound_expr(eq_expr.get());
+    if (!val_res.ok()) {
+      return val_res.status();
+    }
+    if (val_res.value().IsNull()) {
+      // SQL equality/range against `NULL` yields UNKNOWN (never matches any
+      // row); mark evaluated and short-circuit cleanly without invoking
+      // `KeyCodec`.
+      has_null_bound_ = true;
+      bounds_evaluated_ = true;
+      return Status::Ok();
+    }
+    resolved_eq_prefix_.push_back(std::move(val_res.value()));
+  }
+
+  resolved_range_low_.reset();
+  if (spec_.range_low.has_value()) {
+    auto low_res = eval_bound_expr(spec_.range_low->expr.get());
+    if (!low_res.ok()) {
+      return low_res.status();
+    }
+    if (low_res.value().IsNull()) {
+      has_null_bound_ = true;
+      bounds_evaluated_ = true;
+      return Status::Ok();
+    }
+    resolved_range_low_ = ResolvedRangeBound{
+        std::move(low_res.value()),
+        spec_.range_low->inclusive,
+    };
+  }
+
+  resolved_range_high_.reset();
+  if (spec_.range_high.has_value()) {
+    auto high_res = eval_bound_expr(spec_.range_high->expr.get());
+    if (!high_res.ok()) {
+      return high_res.status();
+    }
+    if (high_res.value().IsNull()) {
+      has_null_bound_ = true;
+      bounds_evaluated_ = true;
+      return Status::Ok();
+    }
+    resolved_range_high_ = ResolvedRangeBound{
+        std::move(high_res.value()),
+        spec_.range_high->inclusive,
+    };
+  }
+
+  bounds_evaluated_ = true;
+  return Status::Ok();
+}
+
 Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   if (chunk == nullptr || table_ == nullptr || txn_ == nullptr) {
     return Status::Error(
@@ -359,6 +445,13 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
 
   chunk->Reset();
 
+  if (Status st = EnsureBoundsEvaluated(); !st.ok()) {
+    return st;
+  }
+  if (has_null_bound_) {
+    return SourceResult::FINISHED;
+  }
+
   if (spec_.is_point_lookup) {
     return GetDataPointLookup(chunk);
   }
@@ -371,7 +464,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
   }
   point_finished_ = true;
 
-  for (const Value& eq_val : spec_.eq_prefix_values) {
+  for (const Value& eq_val : resolved_eq_prefix_) {
     if (eq_val.IsNull()) {
       return SourceResult::FINISHED;
     }
@@ -379,14 +472,14 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 
   // Primary Key point lookup: single `txn_->Get(pk_key)` directly on `cf_data`.
   if (!spec_.index.has_value()) {
-    if (spec_.eq_prefix_values.size() != table_->pk_col_indices.size()) {
+    if (resolved_eq_prefix_.size() != table_->pk_col_indices.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "PhysicalIndexScan: PK point lookup arity mismatch");
     }
 
     const std::string pk_key = KeyCodec::EncodeTableLogicalKey(
-        table_->table_id, spec_.eq_prefix_values);
+        table_->table_id, resolved_eq_prefix_);
     auto row_res = txn_->Get(pk_key);
     if (!row_res.ok()) {
       return row_res.status();
@@ -410,7 +503,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
   // the `[0x02][tid][iid][0x01]` non-NULL partition.
   const IndexCatalogEntry& idx = *spec_.index;
   if (!idx.is_unique ||
-      spec_.eq_prefix_values.size() != idx.key_columns.size()) {
+      resolved_eq_prefix_.size() != idx.key_columns.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalIndexScan: secondary point lookup requires full unique key");
@@ -418,7 +511,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 
   const std::string idx_key = KeyCodec::EncodeIndexSearchPrefix(
       table_->table_id, idx.index_id, /*is_unique=*/true,
-      spec_.eq_prefix_values, idx_is_desc_);
+      resolved_eq_prefix_, idx_is_desc_);
 
   auto idx_res = txn_->Get(idx_key);
   if (!idx_res.ok()) {
@@ -475,34 +568,36 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 }
 
 Status PhysicalIndexScan::InitRangeScans() {
-  for (const Value& eq_val : spec_.eq_prefix_values) {
+  for (const Value& eq_val : resolved_eq_prefix_) {
     if (eq_val.IsNull()) {
       return Status::Ok();
     }
   }
-  if (spec_.range_low.has_value() && spec_.range_low->value.IsNull()) {
+  if (resolved_range_low_.has_value() && resolved_range_low_->value.IsNull()) {
     return Status::Ok();
   }
-  if (spec_.range_high.has_value() && spec_.range_high->value.IsNull()) {
+  if (resolved_range_high_.has_value() &&
+      resolved_range_high_->value.IsNull()) {
     return Status::Ok();
   }
 
   const bool has_range =
-      spec_.range_low.has_value() || spec_.range_high.has_value();
+      resolved_range_low_.has_value() || resolved_range_high_.has_value();
 
   if (!spec_.index.has_value()) {
-    if (spec_.eq_prefix_values.size() > table_->pk_col_indices.size() ||
+    if (resolved_eq_prefix_.size() > table_->pk_col_indices.size() ||
         (has_range &&
-         spec_.eq_prefix_values.size() >= table_->pk_col_indices.size())) {
+         resolved_eq_prefix_.size() >= table_->pk_col_indices.size())) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "PhysicalIndexScan: PK scan prefix exceeds primary key width");
     }
 
     const std::string base_prefix = KeyCodec::EncodeTableLogicalKey(
-        table_->table_id, spec_.eq_prefix_values);
+        table_->table_id, resolved_eq_prefix_);
     auto [start_key, end_key] = BuildRangeForBasePrefix(
-        base_prefix, spec_.range_low, spec_.range_high, /*rcol_is_desc=*/false);
+        base_prefix, resolved_range_low_, resolved_range_high_,
+        /*rcol_is_desc=*/false);
     scan_ranges_.push_back(
         ScanRange{std::move(start_key), std::move(end_key)});
     return Status::Ok();
@@ -510,17 +605,17 @@ Status PhysicalIndexScan::InitRangeScans() {
 
   const IndexCatalogEntry& idx = *spec_.index;
   const size_t key_col_count = idx.key_columns.size();
-  if (spec_.eq_prefix_values.size() > key_col_count ||
-      (has_range && spec_.eq_prefix_values.size() >= key_col_count)) {
+  if (resolved_eq_prefix_.size() > key_col_count ||
+      (has_range && resolved_eq_prefix_.size() >= key_col_count)) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalIndexScan: index scan prefix exceeds key column count");
   }
 
   const size_t matched_prefix =
-      spec_.eq_prefix_values.size() + (has_range ? 1u : 0u);
+      resolved_eq_prefix_.size() + (has_range ? 1u : 0u);
   const bool rcol_is_desc =
-      has_range ? idx_is_desc_[spec_.eq_prefix_values.size()] : false;
+      has_range ? idx_is_desc_[resolved_eq_prefix_.size()] : false;
 
   // Unique indexes partition rows into `0x00` (any key column is NULL, with PK
   // suffix) and `0x01` (all key columns non-NULL). When a composite unique
@@ -531,21 +626,22 @@ Status PhysicalIndexScan::InitRangeScans() {
     std::string null_part_prefix =
         KeyCodec::EncodeIndexPrefix(table_->table_id, idx.index_id);
     null_part_prefix.push_back(static_cast<char>(KeyCodec::kUniqueNullMarker));
-    for (size_t i = 0; i < spec_.eq_prefix_values.size(); ++i) {
-      AppendOrderedKeyValue(spec_.eq_prefix_values[i], idx_is_desc_[i],
+    for (size_t i = 0; i < resolved_eq_prefix_.size(); ++i) {
+      AppendOrderedKeyValue(resolved_eq_prefix_[i], idx_is_desc_[i],
                             &null_part_prefix);
     }
     auto [null_start, null_end] = BuildRangeForBasePrefix(
-        null_part_prefix, spec_.range_low, spec_.range_high, rcol_is_desc);
+        null_part_prefix, resolved_range_low_, resolved_range_high_,
+        rcol_is_desc);
     scan_ranges_.push_back(
         ScanRange{std::move(null_start), std::move(null_end)});
   }
 
   const std::string main_prefix = KeyCodec::EncodeIndexSearchPrefix(
-      table_->table_id, idx.index_id, idx.is_unique, spec_.eq_prefix_values,
+      table_->table_id, idx.index_id, idx.is_unique, resolved_eq_prefix_,
       idx_is_desc_);
   auto [main_start, main_end] = BuildRangeForBasePrefix(
-      main_prefix, spec_.range_low, spec_.range_high, rcol_is_desc);
+      main_prefix, resolved_range_low_, resolved_range_high_, rcol_is_desc);
   scan_ranges_.push_back(
       ScanRange{std::move(main_start), std::move(main_end)});
 
@@ -591,8 +687,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
   }
 
   const bool has_range =
-      spec_.range_low.has_value() || spec_.range_high.has_value();
-  const size_t rcol_pos = spec_.eq_prefix_values.size();
+      resolved_range_low_.has_value() || resolved_range_high_.has_value();
+  const size_t rcol_pos = resolved_eq_prefix_.size();
 
   size_t row_count = 0;
   while (row_count < kStandardVectorSize && iter_ != nullptr &&
@@ -605,8 +701,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
         if (!pk_vals.ok()) {
           return pk_vals.status();
         }
-        if (!MatchesRangeBounds(pk_vals.value()[rcol_pos], spec_.range_low,
-                                spec_.range_high)) {
+        if (!MatchesRangeBounds(pk_vals.value()[rcol_pos], resolved_range_low_,
+                                resolved_range_high_)) {
           iter_->Next();
           if (!iter_->status().ok()) {
             return iter_->status();
@@ -639,8 +735,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       const auto& idx_vals = decoded_idx.value().idx_vals;
       const auto& pk_vals = decoded_idx.value().pk_vals;
 
-      if (!has_range || MatchesRangeBounds(idx_vals[rcol_pos], spec_.range_low,
-                                           spec_.range_high)) {
+      if (!has_range ||
+          MatchesRangeBounds(idx_vals[rcol_pos], resolved_range_low_,
+                             resolved_range_high_)) {
         if (spec_.is_covering) {
           // Covering index scan: extract all projected columns straight from
           // `(idx_vals, pk_vals)` with zero base-table `Get()` calls.

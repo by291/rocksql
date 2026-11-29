@@ -341,7 +341,7 @@ double EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
   }
 
   double sel = 1.0;
-  for (size_t i = 0; i < spec.eq_prefix_values.size() && i < key_cols.size();
+  for (size_t i = 0; i < spec.eq_prefix_exprs.size() && i < key_cols.size();
        ++i) {
     const uint32_t col_idx = key_cols[i];
     const ColumnStats* cs =
@@ -357,7 +357,7 @@ double EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
     }
   }
 
-  const size_t range_pos = spec.eq_prefix_values.size();
+  const size_t range_pos = spec.eq_prefix_exprs.size();
   if ((spec.range_low.has_value() || spec.range_high.has_value()) &&
       range_pos < key_cols.size()) {
     const uint32_t col_idx = key_cols[range_pos];
@@ -366,14 +366,19 @@ double EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
             ? FindColumnStats(*tbl_stats, table.columns[col_idx].col_id)
             : nullptr;
     if (cs != nullptr) {
-      std::optional<double> lo_d =
-          spec.range_low.has_value()
-              ? NumericLikeToDouble(spec.range_low->value)
-              : std::nullopt;
-      std::optional<double> hi_d =
-          spec.range_high.has_value()
-              ? NumericLikeToDouble(spec.range_high->value)
-              : std::nullopt;
+      auto extract_const_double =
+          [](const std::optional<IndexKeyBound>& bound)
+              -> std::optional<double> {
+        if (!bound.has_value() || bound->expr == nullptr ||
+            bound->expr->kind != BoundExprKind::CONSTANT) {
+          return std::nullopt;
+        }
+        return NumericLikeToDouble(
+            static_cast<const BoundConstantExpr&>(*bound->expr).value);
+      };
+
+      const std::optional<double> lo_d = extract_const_double(spec.range_low);
+      const std::optional<double> hi_d = extract_const_double(spec.range_high);
       const bool lo_inc = spec.range_low ? spec.range_low->inclusive : true;
       const bool hi_inc = spec.range_high ? spec.range_high->inclusive : true;
       if ((spec.range_low.has_value() && !lo_d.has_value()) ||

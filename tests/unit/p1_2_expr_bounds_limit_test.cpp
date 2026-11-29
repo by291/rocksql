@@ -29,6 +29,8 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/scan_operators.hpp"
 #include "parser/parser.hpp"
@@ -38,6 +40,7 @@
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -195,6 +198,115 @@ TEST(P12ExprBoundsLimitTest, ScalarExprAndSubqueryInLimitOffset) {
   }
   EXPECT_NE(plan_text.find("limit=$1"), std::string::npos) << plan_text;
   EXPECT_NE(plan_text.find("offset=$2"), std::string::npos) << plan_text;
+}
+
+TEST(P12ExprBoundsLimitTest, PhysicalIndexScanEvaluatesParamAndNullShortCircuit) {
+  P12TestDb env("phys_idx_param_null");
+
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE items (id INT PRIMARY KEY, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)")
+          .ok());
+
+  auto tbl_res = env.db->catalog()->GetTable("public", "items");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  const auto& table = tbl_res.value();
+
+  auto run_pk_lookup = [&](const Value& param_val) -> Result<std::vector<int32_t>> {
+    std::unique_ptr<Transaction> txn = env.db->txn_manager()->Begin();
+
+    IndexScanSpec spec;
+    spec.eq_prefix_exprs.push_back(
+        std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4}));
+    spec.is_point_lookup = true;
+
+    std::vector<Value> params{param_val};
+    ExecContext exec_ctx;
+    exec_ctx.txn = txn.get();
+    exec_ctx.catalog = env.db->catalog();
+    exec_ctx.params = &params;
+
+    PhysicalIndexScan scan(table, std::move(spec), {0u, 1u}, txn.get(),
+                           &exec_ctx);
+    DataChunk chunk;
+    chunk.Initialize(scan.OutputTypes());
+
+    std::vector<int32_t> vals;
+    while (true) {
+      auto step = scan.GetData(&chunk);
+      if (!step.ok()) {
+        (void)env.db->txn_manager()->Abort(txn.get());
+        return step.status();
+      }
+      if (step.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        vals.push_back(chunk.data(1).GetValue(r).GetInt4());
+      }
+    }
+
+    (void)env.db->txn_manager()->Commit(txn.get());
+    return vals;
+  };
+
+  // 1. Matching parameter `$1 = 2` -> returns row (2, 20).
+  auto hit = run_pk_lookup(Value::MakeInt4(2));
+  ASSERT_TRUE(hit.ok()) << hit.status().message();
+  EXPECT_EQ(hit.value(), (std::vector<int32_t>{20}));
+
+  // 2. Missing parameter `$1 = 999` -> returns 0 rows cleanly.
+  auto miss = run_pk_lookup(Value::MakeInt4(999));
+  ASSERT_TRUE(miss.ok()) << miss.status().message();
+  EXPECT_TRUE(miss.value().empty());
+
+  // 3. NULL parameter `$1 = NULL` -> short-circuits cleanly to 0 rows without
+  //    reaching `KeyCodec` encoding.
+  auto null_hit = run_pk_lookup(Value::Null(TypeId::INT4));
+  ASSERT_TRUE(null_hit.ok()) << null_hit.status().message();
+  EXPECT_TRUE(null_hit.value().empty());
+}
+
+TEST(P12ExprBoundsLimitTest, PhysicalIndexScanPropagatesBoundEvalError) {
+  P12TestDb env("phys_idx_eval_err");
+
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE items (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(env.session->Execute("INSERT INTO items VALUES (1), (2)").ok());
+
+  auto tbl_res = env.db->catalog()->GetTable("public", "items");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  std::unique_ptr<Transaction> txn = env.db->txn_manager()->Begin();
+
+  // Construct an `IndexScanSpec` whose runtime bound expression divides by `$1`
+  // (`1 / $1`), then bind `$1 = 0` so `EnsureBoundsEvaluated()` propagates
+  // `SqlState::DIVISION_BY_ZERO` (`22012`).
+  IndexScanSpec spec;
+  spec.eq_prefix_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+      BinaryOp::DIV, LogicalType{TypeId::INT4},
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4})));
+  spec.is_point_lookup = true;
+
+  std::vector<Value> params{Value::MakeInt4(0)};
+  ExecContext exec_ctx;
+  exec_ctx.txn = txn.get();
+  exec_ctx.catalog = env.db->catalog();
+  exec_ctx.params = &params;
+
+  PhysicalIndexScan scan(tbl_res.value(), std::move(spec), {0u}, txn.get(),
+                         &exec_ctx);
+  DataChunk chunk;
+  chunk.Initialize(scan.OutputTypes());
+
+  auto step = scan.GetData(&chunk);
+  EXPECT_FALSE(step.ok());
+  EXPECT_EQ(step.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+  (void)env.db->txn_manager()->Abort(txn.get());
 }
 
 }  // namespace

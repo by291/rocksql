@@ -441,8 +441,36 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const LogicalIndexScan&>(logical);
+
+      // Deep-clone `IndexScanSpec` and validate every bound expression against
+      // an empty `SlotMap{}` so parameters, outer column refs, and uncorrelated
+      // subqueries survive while any illegal local `BoundColumnRefExpr` fails
+      // fast during physical lowering.
+      IndexScanSpec phys_spec = scan.spec.Clone();
+      const SlotMap empty_slots;
+      if (Status st =
+              ResolvePhysicalExprList(phys_spec.eq_prefix_exprs, empty_slots);
+          !st.ok()) {
+        return st;
+      }
+      if (phys_spec.range_low.has_value()) {
+        if (Status st = ResolvePhysicalExpr(phys_spec.range_low->expr.get(),
+                                            empty_slots);
+            !st.ok()) {
+          return st;
+        }
+      }
+      if (phys_spec.range_high.has_value()) {
+        if (Status st = ResolvePhysicalExpr(phys_spec.range_high->expr.get(),
+                                            empty_slots);
+            !st.ok()) {
+          return st;
+        }
+      }
+
       phys = std::make_unique<PhysicalIndexScanNode>(
-          scan.table, scan.spec, scan.projected_col_indices, scan.schema);
+          scan.table, std::move(phys_spec), scan.projected_col_indices,
+          scan.schema);
       break;
     }
 

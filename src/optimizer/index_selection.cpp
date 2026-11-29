@@ -175,26 +175,30 @@ std::optional<ExtractedComparison> TryExtractColComparison(
 void TightenLowerBound(std::optional<IndexKeyBound>* low, const Value& val,
                        bool inclusive) {
   if (!low->has_value()) {
-    *low = IndexKeyBound{val, inclusive};
+    *low = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
     return;
   }
 
-  const int cmp = CompareNonNullSqlValues(val, (*low)->value);
+  const Value& cur_val =
+      static_cast<const BoundConstantExpr&>(*(*low)->expr).value;
+  const int cmp = CompareNonNullSqlValues(val, cur_val);
   if (cmp > 0 || (cmp == 0 && !inclusive && (*low)->inclusive)) {
-    *low = IndexKeyBound{val, inclusive};
+    *low = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
   }
 }
 
 void TightenUpperBound(std::optional<IndexKeyBound>* high, const Value& val,
                        bool inclusive) {
   if (!high->has_value()) {
-    *high = IndexKeyBound{val, inclusive};
+    *high = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
     return;
   }
 
-  const int cmp = CompareNonNullSqlValues(val, (*high)->value);
+  const Value& cur_val =
+      static_cast<const BoundConstantExpr&>(*(*high)->expr).value;
+  const int cmp = CompareNonNullSqlValues(val, cur_val);
   if (cmp < 0 || (cmp == 0 && !inclusive && (*high)->inclusive)) {
-    *high = IndexKeyBound{val, inclusive};
+    *high = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
   }
 }
 
@@ -252,7 +256,8 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
 
       if (!eq_val.has_value()) {
         eq_val = extracted[i]->value;
-        eval.spec.eq_prefix_values.push_back(*eq_val);
+        eval.spec.eq_prefix_exprs.push_back(
+            std::make_unique<BoundConstantExpr>(*eq_val));
         eval.consumed[i] = true;
       } else if (CompareNonNullSqlValues(extracted[i]->value, *eq_val) == 0) {
         eval.consumed[i] = true;
@@ -288,7 +293,7 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
   const bool has_range =
       eval.spec.range_low.has_value() || eval.spec.range_high.has_value();
   eval.matched_prefix =
-      eval.spec.eq_prefix_values.size() + (has_range ? 1u : 0u);
+      eval.spec.eq_prefix_exprs.size() + (has_range ? 1u : 0u);
   if (eval.matched_prefix == 0) {
     return std::nullopt;
   }
@@ -296,7 +301,7 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
   const bool unique_candidate = eval.is_pk || index->is_unique;
   eval.spec.is_point_lookup =
       !has_range &&
-      eval.spec.eq_prefix_values.size() == key_cols.size() &&
+      eval.spec.eq_prefix_exprs.size() == key_cols.size() &&
       unique_candidate;
 
   eval.is_pk_point = eval.is_pk && eval.spec.is_point_lookup;
@@ -354,8 +359,8 @@ bool IsBetterM2RboCandidate(const IndexCandidateEval& a,
     return a.matched_prefix > b.matched_prefix;
   }
   if (a.no_extra_lookup != b.no_extra_lookup) return a.no_extra_lookup;
-  const size_t a_eq = a.spec.eq_prefix_values.size();
-  const size_t b_eq = b.spec.eq_prefix_values.size();
+  const size_t a_eq = a.spec.eq_prefix_exprs.size();
+  const size_t b_eq = b.spec.eq_prefix_exprs.size();
   if (a_eq != b_eq) return a_eq > b_eq;
   if (a.is_pk != b.is_pk) return a.is_pk;
   return a.tie_index_id < b.tie_index_id;

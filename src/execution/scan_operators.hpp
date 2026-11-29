@@ -99,12 +99,21 @@ class PhysicalVirtualScan final : public PhysicalSource {
 // When `spec.is_covering` is true on a secondary/unique index scan, projected
 // columns are decoded straight from `(index_key, index_val)` without reading
 // the base table row.
+//
+// Runtime bound evaluation (P1.2 / `R2-a`):
+//   On the first `GetData()` call, `EnsureBoundsEvaluated()` evaluates every
+//   expression in `spec_.eq_prefix_exprs`, `spec_.range_low`, and
+//   `spec_.range_high` once against a 1-row, 0-column synthetic `DataChunk`
+//   using `exec_ctx_`. If any bound evaluates to `NULL`, `has_null_bound_` is
+//   set and the scan short-circuits cleanly to `SourceResult::FINISHED` (0 rows)
+//   without reaching `KeyCodec`.
 class PhysicalIndexScan final : public PhysicalSource {
  public:
   PhysicalIndexScan(std::shared_ptr<const TableCatalogEntry> table,
                     IndexScanSpec spec,
                     std::vector<uint32_t> projected_col_indices,
-                    const Transaction* txn);
+                    const Transaction* txn,
+                    const ExecContext* exec_ctx = nullptr);
 
   ~PhysicalIndexScan() override;
 
@@ -115,6 +124,12 @@ class PhysicalIndexScan final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
+
+  // Materialized scalar range bound produced once by `EnsureBoundsEvaluated()`.
+  struct ResolvedRangeBound {
+    Value value;
+    bool inclusive = true;
+  };
 
  private:
   struct CoveringSlot {
@@ -127,6 +142,7 @@ class PhysicalIndexScan final : public PhysicalSource {
     std::string end_key;
   };
 
+  [[nodiscard]] Status EnsureBoundsEvaluated();
   [[nodiscard]] Result<SourceResult> GetDataPointLookup(DataChunk* chunk);
   [[nodiscard]] Result<SourceResult> GetDataRangeScan(DataChunk* chunk);
   [[nodiscard]] Status InitRangeScans();
@@ -142,6 +158,13 @@ class PhysicalIndexScan final : public PhysicalSource {
   std::vector<bool> idx_is_desc_;
   std::vector<CoveringSlot> covering_slots_;
   const Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  std::vector<Value> resolved_eq_prefix_;
+  std::optional<ResolvedRangeBound> resolved_range_low_;
+  std::optional<ResolvedRangeBound> resolved_range_high_;
+  bool bounds_evaluated_ = false;
+  bool has_null_bound_ = false;
 
   std::vector<ScanRange> scan_ranges_;
   size_t range_cursor_ = 0;

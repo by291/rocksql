@@ -775,12 +775,29 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
   switch (node->kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::INSERT:
       return node;
+
+    case LogicalPlanKind::INDEX_SCAN: {
+      auto& scan = static_cast<LogicalIndexScan&>(*node);
+      for (auto& expr : scan.spec.eq_prefix_exprs) {
+        expr = FoldConstantExpr(std::move(expr));
+      }
+      if (scan.spec.range_low.has_value() &&
+          scan.spec.range_low->expr != nullptr) {
+        scan.spec.range_low->expr =
+            FoldConstantExpr(std::move(scan.spec.range_low->expr));
+      }
+      if (scan.spec.range_high.has_value() &&
+          scan.spec.range_high->expr != nullptr) {
+        scan.spec.range_high->expr =
+            FoldConstantExpr(std::move(scan.spec.range_high->expr));
+      }
+      return node;
+    }
 
     case LogicalPlanKind::LIMIT: {
       auto& lim = static_cast<LogicalLimit&>(*node);

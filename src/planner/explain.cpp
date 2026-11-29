@@ -449,22 +449,25 @@ std::string FormatIndexConditions(const TableCatalogEntry* table,
   };
 
   std::vector<std::string> parts;
-  parts.reserve(spec.eq_prefix_values.size() + 2);
-  for (size_t i = 0; i < spec.eq_prefix_values.size(); ++i) {
-    parts.push_back(fmt::format("{} = {}", col_name_for(i),
-                                FormatValue(spec.eq_prefix_values[i])));
+  parts.reserve(spec.eq_prefix_exprs.size() + 2);
+  for (size_t i = 0; i < spec.eq_prefix_exprs.size(); ++i) {
+    parts.push_back(fmt::format(
+        "{} = {}", col_name_for(i),
+        FormatBoundExpr(spec.eq_prefix_exprs[i].get(), nullptr)));
   }
 
-  const size_t range_pos = spec.eq_prefix_values.size();
+  const size_t range_pos = spec.eq_prefix_exprs.size();
   if (spec.range_low.has_value()) {
     const char* op = spec.range_low->inclusive ? ">=" : ">";
-    parts.push_back(fmt::format("{} {} {}", col_name_for(range_pos), op,
-                                FormatValue(spec.range_low->value)));
+    parts.push_back(fmt::format(
+        "{} {} {}", col_name_for(range_pos), op,
+        FormatBoundExpr(spec.range_low->expr.get(), nullptr)));
   }
   if (spec.range_high.has_value()) {
     const char* op = spec.range_high->inclusive ? "<=" : "<";
-    parts.push_back(fmt::format("{} {} {}", col_name_for(range_pos), op,
-                                FormatValue(spec.range_high->value)));
+    parts.push_back(fmt::format(
+        "{} {} {}", col_name_for(range_pos), op,
+        FormatBoundExpr(spec.range_high->expr.get(), nullptr)));
   }
 
   return fmt::format("[{}]", fmt::join(parts, ", "));

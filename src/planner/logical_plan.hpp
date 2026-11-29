@@ -52,22 +52,28 @@ struct ColumnSchema {
 };
 
 // Inclusive or exclusive boundary value (in SQL value space) on the key column
-// immediately following `IndexScanSpec::eq_prefix_values`.
+// Single range bound on the index key column immediately following
+// `IndexScanSpec::eq_prefix_exprs`. `expr` is a scan-invariant scalar
+// expression (constant, parameter `$n`, outer column reference, or pure scalar
+// expression) evaluated once at `PhysicalIndexScan` startup.
 struct IndexKeyBound {
-  Value value;
+  std::unique_ptr<BoundExpr> expr;
   bool inclusive = true;
 
-  bool operator==(const IndexKeyBound&) const = default;
+  [[nodiscard]] IndexKeyBound Clone() const {
+    return IndexKeyBound{expr ? expr->Clone() : nullptr, inclusive};
+  }
 };
 
 // Access-path specification selected by the Planner/Optimizer:
 //   - `index == std::nullopt`: Primary Key scan on `table->pk_col_indices`.
 //   - `index.has_value()`: Secondary or unique index scan on `*index`.
-//   - `eq_prefix_values`: Non-NULL constants matching leading key columns
-//     `[0 .. m-1]`.
-//   - `range_low` / `range_high`: Optional lower/upper bounds on key column `m`
-//     expressed in SQL value space (even when `index->key_columns[m].is_desc`
-//     is true; `PhysicalIndexScan` translates `DESC` bounds into bytewise
+//   - `eq_prefix_exprs`: Scan-invariant scalar expressions matching leading
+//     key columns `[0 .. m-1]`, coerced to each key column's exact `LogicalType`.
+//   - `range_low` / `range_high`: Optional lower/upper bound expressions on key
+//     column `m` expressed in SQL value space (even when
+//     `index->key_columns[m].is_desc` is true; `PhysicalIndexScan` evaluates
+//     each bound once at startup and translates `DESC` bounds into bytewise
 //     `[start_key, end_key)` scans).
 //   - `is_point_lookup`: True iff `range_low` and `range_high` are both absent,
 //     all key columns are equality-matched, and the candidate is unique
@@ -78,13 +84,35 @@ struct IndexKeyBound {
 //     the clustered table row directly).
 struct IndexScanSpec {
   std::optional<IndexCatalogEntry> index;
-  std::vector<Value> eq_prefix_values;
+  std::vector<std::unique_ptr<BoundExpr>> eq_prefix_exprs;
   std::optional<IndexKeyBound> range_low;
   std::optional<IndexKeyBound> range_high;
   bool is_point_lookup = false;
   bool is_covering = false;
 
-  bool operator==(const IndexScanSpec&) const = default;
+  IndexScanSpec() = default;
+  IndexScanSpec(const IndexScanSpec&) = delete;
+  IndexScanSpec& operator=(const IndexScanSpec&) = delete;
+  IndexScanSpec(IndexScanSpec&&) noexcept = default;
+  IndexScanSpec& operator=(IndexScanSpec&&) noexcept = default;
+
+  [[nodiscard]] IndexScanSpec Clone() const {
+    IndexScanSpec copy;
+    copy.index = index;
+    copy.eq_prefix_exprs.reserve(eq_prefix_exprs.size());
+    for (const auto& e : eq_prefix_exprs) {
+      copy.eq_prefix_exprs.push_back(e ? e->Clone() : nullptr);
+    }
+    if (range_low.has_value()) {
+      copy.range_low = range_low->Clone();
+    }
+    if (range_high.has_value()) {
+      copy.range_high = range_high->Clone();
+    }
+    copy.is_point_lookup = is_point_lookup;
+    copy.is_covering = is_covering;
+    return copy;
+  }
 };
 
 // Discriminator for logical plan operators across M1–M4.

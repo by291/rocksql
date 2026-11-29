@@ -254,7 +254,8 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
       *out_source = std::make_unique<PhysicalIndexScan>(
-          scan.table, scan.spec, scan.projected_col_indices, txn);
+          scan.table, scan.spec.Clone(), scan.projected_col_indices, txn,
+          exec_ctx);
       record_source_plan(&node);
       return Status::Ok();
     }
