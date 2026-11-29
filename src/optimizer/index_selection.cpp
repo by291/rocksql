@@ -36,6 +36,8 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr_visitor.hpp"
+#include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
 
 namespace rocksql {
@@ -110,10 +112,82 @@ bool IsRangeOrEqOp(BinaryOp op) noexcept {
          op == BinaryOp::GT || op == BinaryOp::GTE;
 }
 
+// Returns true iff `expr` is invariant across every row of the scanned table
+// and can therefore be evaluated once at `PhysicalIndexScan` startup:
+//   - Rejects local `COLUMN_REF` (row-dependent on the scanned relation).
+//   - Rejects `AGGREGATE` (illegal in scan predicates).
+//   - Rejects `VOLATILE` scalar functions (e.g. `pg_backend_pid()`, future
+//     `random()`), which must be evaluated per row in a residual filter.
+//   - Rejects correlated or non-scalar `SUBQUERY` nodes (`EXISTS`/`IN`/`ARRAY`,
+//     or subqueries depending on local/outer columns that are not cached once).
+//   - Accepts constants, parameters (`$n`), `OUTER_COLUMN_REF` (invariant
+//     within each correlated inner invocation), immutable/catalog-dependent
+//     scalar expressions, and uncorrelated scalar subqueries.
+bool IsScanInvariantIndexBound(const BoundExpr& expr) noexcept {
+  bool invariant = true;
+  VisitBoundExpr(expr, [&invariant](const BoundExpr& node) -> VisitControl {
+    switch (node.kind) {
+      case BoundExprKind::COLUMN_REF:
+      case BoundExprKind::AGGREGATE:
+        invariant = false;
+        return VisitControl::STOP;
+
+      case BoundExprKind::SCALAR_FUNC: {
+        const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+        if (sf.func == nullptr ||
+            sf.func->volatility == FunctionVolatility::VOLATILE) {
+          invariant = false;
+          return VisitControl::STOP;
+        }
+        return VisitControl::CONTINUE;
+      }
+
+      case BoundExprKind::SUBQUERY: {
+        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+        if (sub.sub_kind != SubqueryKind::SCALAR || sub.is_correlated ||
+            !sub.outer_col_bindings.empty()) {
+          invariant = false;
+          return VisitControl::STOP;
+        }
+        return VisitControl::SKIP_CHILDREN;
+      }
+
+      case BoundExprKind::CONSTANT:
+      case BoundExprKind::PARAM:
+      case BoundExprKind::OUTER_COLUMN_REF:
+      case BoundExprKind::UNARY:
+      case BoundExprKind::BINARY:
+      case BoundExprKind::BOOL:
+      case BoundExprKind::NULL_TEST:
+      case BoundExprKind::CAST:
+      case BoundExprKind::CASE:
+      case BoundExprKind::COALESCE:
+        return VisitControl::CONTINUE;
+    }
+
+    invariant = false;
+    return VisitControl::STOP;
+  });
+  return invariant;
+}
+
+bool AreBoundExprsEquivalentForIndex(const BoundExpr& a,
+                                     const BoundExpr& b) noexcept {
+  if (a.kind == BoundExprKind::CONSTANT && b.kind == BoundExprKind::CONSTANT) {
+    const Value& va = static_cast<const BoundConstantExpr&>(a).value;
+    const Value& vb = static_cast<const BoundConstantExpr&>(b).value;
+    if (va.IsNull() || vb.IsNull() || va.Type() != vb.Type()) {
+      return false;
+    }
+    return CompareNonNullSqlValues(va, vb) == 0;
+  }
+  return BoundExprEquals(a, b);
+}
+
 struct ExtractedComparison {
   uint32_t table_col_idx = 0;
   BinaryOp op = BinaryOp::EQ;
-  Value value;
+  const BoundExpr* bound_expr = nullptr;
 };
 
 std::optional<ExtractedComparison> TryExtractColComparison(
@@ -128,29 +202,35 @@ std::optional<ExtractedComparison> TryExtractColComparison(
   }
 
   const BoundColumnRefExpr* col_ref = nullptr;
-  const BoundConstantExpr* const_expr = nullptr;
+  const BoundExpr* bound_expr = nullptr;
   BinaryOp norm_op = bin.op;
 
   if (bin.left->kind == BoundExprKind::COLUMN_REF &&
-      bin.right->kind == BoundExprKind::CONSTANT) {
+      IsScanInvariantIndexBound(*bin.right)) {
     col_ref = static_cast<const BoundColumnRefExpr*>(bin.left.get());
-    const_expr = static_cast<const BoundConstantExpr*>(bin.right.get());
-  } else if (bin.left->kind == BoundExprKind::CONSTANT &&
-             bin.right->kind == BoundExprKind::COLUMN_REF) {
-    const_expr = static_cast<const BoundConstantExpr*>(bin.left.get());
+    bound_expr = bin.right.get();
+  } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
+             IsScanInvariantIndexBound(*bin.left)) {
     col_ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+    bound_expr = bin.left.get();
     norm_op = FlipComparison(bin.op);
   } else {
     return std::nullopt;
   }
 
-  if (const_expr->value.IsNull() ||
-      const_expr->value.Type().id == TypeId::SQL_NULL ||
-      const_expr->value.Type().id == TypeId::INVALID) {
+  if (bound_expr->return_type.id == TypeId::SQL_NULL ||
+      bound_expr->return_type.id == TypeId::INVALID) {
     return std::nullopt;
   }
 
-  if (col_ref->return_type != const_expr->value.Type()) {
+  // Compile-time NULL constant comparisons (`col = NULL`, `col < NULL`) never
+  // match and must remain in the residual filter rather than creating a bound.
+  if (bound_expr->kind == BoundExprKind::CONSTANT &&
+      static_cast<const BoundConstantExpr&>(*bound_expr).value.IsNull()) {
+    return std::nullopt;
+  }
+
+  if (col_ref->return_type != bound_expr->return_type) {
     return std::nullopt;
   }
 
@@ -169,37 +249,75 @@ std::optional<ExtractedComparison> TryExtractColComparison(
     return std::nullopt;
   }
 
-  return ExtractedComparison{table_col_idx, norm_op, const_expr->value};
+  return ExtractedComparison{table_col_idx, norm_op, bound_expr};
 }
 
-void TightenLowerBound(std::optional<IndexKeyBound>* low, const Value& val,
-                       bool inclusive) {
+// Attempts to merge a lower bound (`col > expr` / `col >= expr`) into `*low`.
+// Returns `true` iff this conjunct is completely represented by `*low` and can
+// be dropped from the residual filter; returns `false` when `*low` and `expr`
+// cannot be ordered at plan time (e.g. `k >= $1 AND k >= $2`), preserving the
+// extra conjunct in the residual `LogicalFilter` for soundness.
+bool TightenLowerBound(std::optional<IndexKeyBound>* low,
+                       const BoundExpr& expr, bool inclusive) {
   if (!low->has_value()) {
-    *low = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
-    return;
+    *low = IndexKeyBound{expr.Clone(), inclusive};
+    return true;
   }
 
-  const Value& cur_val =
-      static_cast<const BoundConstantExpr&>(*(*low)->expr).value;
-  const int cmp = CompareNonNullSqlValues(val, cur_val);
-  if (cmp > 0 || (cmp == 0 && !inclusive && (*low)->inclusive)) {
-    *low = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
+  const BoundExpr& cur_expr = *(*low)->expr;
+  if (expr.kind == BoundExprKind::CONSTANT &&
+      cur_expr.kind == BoundExprKind::CONSTANT) {
+    const Value& new_val = static_cast<const BoundConstantExpr&>(expr).value;
+    const Value& cur_val =
+        static_cast<const BoundConstantExpr&>(cur_expr).value;
+    const int cmp = CompareNonNullSqlValues(new_val, cur_val);
+    if (cmp > 0 || (cmp == 0 && !inclusive && (*low)->inclusive)) {
+      *low = IndexKeyBound{expr.Clone(), inclusive};
+    }
+    return true;
   }
+
+  if (AreBoundExprsEquivalentForIndex(expr, cur_expr)) {
+    if (!inclusive && (*low)->inclusive) {
+      (*low)->inclusive = false;
+    }
+    return true;
+  }
+
+  return false;
 }
 
-void TightenUpperBound(std::optional<IndexKeyBound>* high, const Value& val,
-                       bool inclusive) {
+// Attempts to merge an upper bound (`col < expr` / `col <= expr`) into `*high`.
+// Returns `true` iff completely absorbed, or `false` to preserve the extra
+// conjunct in the residual `LogicalFilter`.
+bool TightenUpperBound(std::optional<IndexKeyBound>* high,
+                       const BoundExpr& expr, bool inclusive) {
   if (!high->has_value()) {
-    *high = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
-    return;
+    *high = IndexKeyBound{expr.Clone(), inclusive};
+    return true;
   }
 
-  const Value& cur_val =
-      static_cast<const BoundConstantExpr&>(*(*high)->expr).value;
-  const int cmp = CompareNonNullSqlValues(val, cur_val);
-  if (cmp < 0 || (cmp == 0 && !inclusive && (*high)->inclusive)) {
-    *high = IndexKeyBound{std::make_unique<BoundConstantExpr>(val), inclusive};
+  const BoundExpr& cur_expr = *(*high)->expr;
+  if (expr.kind == BoundExprKind::CONSTANT &&
+      cur_expr.kind == BoundExprKind::CONSTANT) {
+    const Value& new_val = static_cast<const BoundConstantExpr&>(expr).value;
+    const Value& cur_val =
+        static_cast<const BoundConstantExpr&>(cur_expr).value;
+    const int cmp = CompareNonNullSqlValues(new_val, cur_val);
+    if (cmp < 0 || (cmp == 0 && !inclusive && (*high)->inclusive)) {
+      *high = IndexKeyBound{expr.Clone(), inclusive};
+    }
+    return true;
   }
+
+  if (AreBoundExprsEquivalentForIndex(expr, cur_expr)) {
+    if (!inclusive && (*high)->inclusive) {
+      (*high)->inclusive = false;
+    }
+    return true;
+  }
+
+  return false;
 }
 
 struct IndexCandidateEval {
@@ -247,24 +365,27 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
   eval.tie_index_id = eval.is_pk ? 0u : index->index_id;
 
   for (uint32_t key_col : key_cols) {
-    std::optional<Value> eq_val;
+    const BoundExpr* eq_expr = nullptr;
     for (size_t i = 0; i < extracted.size(); ++i) {
       if (!extracted[i].has_value() || extracted[i]->table_col_idx != key_col ||
           extracted[i]->op != BinaryOp::EQ) {
         continue;
       }
 
-      if (!eq_val.has_value()) {
-        eq_val = extracted[i]->value;
-        eval.spec.eq_prefix_exprs.push_back(
-            std::make_unique<BoundConstantExpr>(*eq_val));
+      if (eq_expr == nullptr) {
+        eq_expr = extracted[i]->bound_expr;
+        eval.spec.eq_prefix_exprs.push_back(eq_expr->Clone());
         eval.consumed[i] = true;
-      } else if (CompareNonNullSqlValues(extracted[i]->value, *eq_val) == 0) {
+      } else if (AreBoundExprsEquivalentForIndex(*extracted[i]->bound_expr,
+                                                 *eq_expr)) {
         eval.consumed[i] = true;
       }
+      // Conflicting constants (`id = 1 AND id = 2`) or distinct dynamic
+      // expressions (`id = $1 AND id = $2`) remain unconsumed in the residual
+      // `LogicalFilter`.
     }
 
-    if (eq_val.has_value()) {
+    if (eq_expr != nullptr) {
       continue;
     }
 
@@ -277,13 +398,15 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
 
       const BinaryOp op = extracted[i]->op;
       if (op == BinaryOp::GT || op == BinaryOp::GTE) {
-        TightenLowerBound(&eval.spec.range_low, extracted[i]->value,
-                          op == BinaryOp::GTE);
-        eval.consumed[i] = true;
+        if (TightenLowerBound(&eval.spec.range_low, *extracted[i]->bound_expr,
+                              op == BinaryOp::GTE)) {
+          eval.consumed[i] = true;
+        }
       } else if (op == BinaryOp::LT || op == BinaryOp::LTE) {
-        TightenUpperBound(&eval.spec.range_high, extracted[i]->value,
-                          op == BinaryOp::LTE);
-        eval.consumed[i] = true;
+        if (TightenUpperBound(&eval.spec.range_high, *extracted[i]->bound_expr,
+                              op == BinaryOp::LTE)) {
+          eval.consumed[i] = true;
+        }
       }
     }
 

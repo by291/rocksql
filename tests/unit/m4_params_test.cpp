@@ -454,12 +454,33 @@ TEST(M4ParamsTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
   ASSERT_TRUE(phys.ok());
 
   const std::string plan_text = Planner::FormatExplain(*phys.value());
-  // Constant `1 = 1` simplifies away, while `$1` stays un-folded and falls back
-  // cleanly to SeqScan + Filter (no static IndexScan bounds from $1).
-  EXPECT_NE(plan_text.find("SeqScan on items"), std::string::npos) << plan_text;
-  EXPECT_NE(plan_text.find("Filter (cond=id = $1)"), std::string::npos)
+  // Constant `1 = 1` simplifies away, while `$1` stays un-folded and P1.2
+  // (`R2-a`) pushes `id = $1` into a PK point-lookup `IndexScan`!
+  EXPECT_NE(plan_text.find("IndexScan on items using PRIMARY"),
+            std::string::npos)
       << plan_text;
+  EXPECT_NE(plan_text.find("cond=[id = $1]"), std::string::npos) << plan_text;
   EXPECT_NE(plan_text.find("$1 + 1"), std::string::npos) << plan_text;
+
+  // Unindexed parameterized predicates still stay in `Filter` over `SeqScan`.
+  {
+    auto seq_stmts =
+        Parser::Parse("SELECT id FROM items WHERE name = $1 AND 1 = 1");
+    ASSERT_TRUE(seq_stmts.ok());
+    std::vector<LogicalType> seq_types;
+    auto seq_bound = Binder::BindWithParams(*seq_stmts.value()[0], *env.catalog,
+                                            {}, &seq_types);
+    ASSERT_TRUE(seq_bound.ok()) << seq_bound.status().message();
+    auto seq_opt = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*seq_bound.value()).value(),
+        env.catalog.get());
+    auto seq_phys =
+        Planner::CreatePhysicalPlan(*seq_opt, env.catalog.get()).value();
+    const std::string seq_text = Planner::FormatExplain(*seq_phys);
+    EXPECT_NE(seq_text.find("SeqScan on items"), std::string::npos) << seq_text;
+    EXPECT_NE(seq_text.find("Filter (cond=name = $1)"), std::string::npos)
+        << seq_text;
+  }
 }
 
 TEST(M4ParamsTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) {

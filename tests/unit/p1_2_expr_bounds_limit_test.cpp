@@ -309,5 +309,396 @@ TEST(P12ExprBoundsLimitTest, PhysicalIndexScanPropagatesBoundEvalError) {
   (void)env.db->txn_manager()->Abort(txn.get());
 }
 
+// Helper returning the deepest leaf `PhysicalPlanNode` along the left spine.
+const PhysicalPlanNode* FindPlanLeaf(const PhysicalPlanNode* node) {
+  while (node != nullptr && !node->children.empty() &&
+         node->children[0] != nullptr) {
+    node = node->children[0].get();
+  }
+  return node;
+}
+
+TEST(P12ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
+  P12TestDb env("param_idx_selection");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE users (id INT PRIMARY KEY, k INT, val INT, "
+              "note TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE INDEX idx_k ON users (k)").ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE INDEX idx_val ON users (val)").ok());
+
+  // Populate enough rows and run ANALYZE so `CostModel` uses live `TableStats`
+  // when comparing parameterized `IndexScan` against `SeqScan`.
+  for (int i = 1; i <= 100; ++i) {
+    ASSERT_TRUE(env.session
+                    ->Execute("INSERT INTO users VALUES (" + std::to_string(i) +
+                              ", " + std::to_string(i * 10) + ", " +
+                              std::to_string(i % 25) + ", 'row" +
+                              std::to_string(i) + "')")
+                    .ok());
+  }
+  ASSERT_TRUE(env.session->Execute("ANALYZE users").ok());
+
+  auto plan_and_explain = [&](std::string_view sql)
+      -> std::pair<std::unique_ptr<PhysicalPlanNode>, std::string> {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok()) << sql;
+    std::vector<LogicalType> param_types;
+    auto bound = Binder::BindWithParams(*parsed.value()[0], *env.db->catalog(),
+                                        {}, &param_types);
+    EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok()) << sql;
+    auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
+                                            env.db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog());
+    EXPECT_TRUE(phys.ok()) << sql << ": " << phys.status().message();
+    std::string exp = Planner::FormatExplain(*phys.value());
+    return {std::move(phys).value(), std::move(exp)};
+  };
+
+  // 1. Parameterized PK point lookup (`WHERE id = $1`) eliminates Filter.
+  {
+    auto [plan, exp] =
+        plan_and_explain("SELECT note FROM users WHERE id = $1");
+    ASSERT_EQ(plan->kind, PhysicalPlanKind::PROJECTION);
+    ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
+    const auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(plan->children[0].get());
+    EXPECT_FALSE(scan->spec.index.has_value());
+    EXPECT_TRUE(scan->spec.is_point_lookup);
+    EXPECT_NE(exp.find("IndexScan on users using PRIMARY"), std::string::npos)
+        << exp;
+    EXPECT_NE(exp.find("cond=[id = $1]"), std::string::npos) << exp;
+
+    auto res = env.ExecPrepared(
+        "s_pk_eq", "SELECT note FROM users WHERE id = $1", {"42"});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().rows.size(), 1u);
+    EXPECT_EQ(res.value().rows[0][0].GetText(), "row42");
+
+    // NULL parameter returns 0 rows cleanly.
+    auto res_null = env.ExecPrepared(
+        "s_pk_null", "SELECT note FROM users WHERE id = $1", {std::nullopt});
+    ASSERT_TRUE(res_null.ok()) << res_null.status().message();
+    EXPECT_TRUE(res_null.value().rows.empty());
+  }
+
+  // 2. Scan-invariant scalar arithmetic (`WHERE id = $1 + 1`) uses PK point
+  //    lookup and evaluates `$1 + 1` at runtime.
+  {
+    auto [plan, exp] =
+        plan_and_explain("SELECT note FROM users WHERE id = $1 + 1");
+    ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
+    EXPECT_NE(exp.find("cond=[id = $1 + 1]"), std::string::npos) << exp;
+
+    auto res = env.ExecPrepared(
+        "s_pk_expr", "SELECT note FROM users WHERE id = $1 + 1", {"41"});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().rows.size(), 1u);
+    EXPECT_EQ(res.value().rows[0][0].GetText(), "row42");
+  }
+
+  // 3. Covering secondary index equality (`SELECT id FROM users WHERE val = $1`)
+  //    with live `TableStats` still picks covering `IndexScan`.
+  {
+    auto [plan, exp] =
+        plan_and_explain("SELECT id FROM users WHERE val = $1");
+    ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
+    const auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(plan->children[0].get());
+    ASSERT_TRUE(scan->spec.index.has_value());
+    EXPECT_EQ(scan->spec.index->index_name, "idx_val");
+    EXPECT_TRUE(scan->spec.is_covering);
+    EXPECT_NE(exp.find("cond=[val = $1]"), std::string::npos) << exp;
+
+    auto res = env.ExecPrepared(
+        "s_cov_eq", "SELECT id FROM users WHERE val = $1 ORDER BY id", {"7"});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().rows.size(), 4u);
+    EXPECT_EQ(res.value().rows[0][0].GetInt4(), 7);
+    EXPECT_EQ(res.value().rows[3][0].GetInt4(), 82);
+  }
+
+  // 4. Parameterized secondary range scan (`WHERE k >= $1 AND k <= $2`).
+  {
+    auto [plan, exp] = plan_and_explain(
+        "SELECT id FROM users WHERE k >= $1 AND k <= $2");
+    ASSERT_EQ(plan->children[0]->kind, PhysicalPlanKind::INDEX_SCAN) << exp;
+    const auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(plan->children[0].get());
+    ASSERT_TRUE(scan->spec.index.has_value());
+    EXPECT_EQ(scan->spec.index->index_name, "idx_k");
+    EXPECT_NE(exp.find("k >= $1"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("k <= $2"), std::string::npos) << exp;
+
+    auto res = env.ExecPrepared(
+        "s_range",
+        "SELECT id FROM users WHERE k >= $1 AND k <= $2 ORDER BY id",
+        {"200", "230"});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().rows.size(), 4u);
+    EXPECT_EQ(res.value().rows[0][0].GetInt4(), 20);
+    EXPECT_EQ(res.value().rows[3][0].GetInt4(), 23);
+
+    // Inverted runtime bounds (`$1 > $2`) yield 0 rows cleanly.
+    auto empty_res = env.ExecPrepared(
+        "s_range_inv",
+        "SELECT id FROM users WHERE k >= $1 AND k <= $2 ORDER BY id",
+        {"300", "200"});
+    ASSERT_TRUE(empty_res.ok()) << empty_res.status().message();
+    EXPECT_TRUE(empty_res.value().rows.empty());
+  }
+}
+
+TEST(P12ExprBoundsLimitTest,
+     VolatileFunctionRejectedAndDynamicMultiBoundPreservesResidual) {
+  P12TestDb env("volatile_and_multibound");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE t (id INT PRIMARY KEY, k INT)")
+          .ok());
+  ASSERT_TRUE(env.session->Execute("CREATE INDEX idx_k ON t (k)").ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), "
+              "(5, 50)")
+          .ok());
+
+  // 1. Volatile function (`pg_backend_pid()`) MUST NOT be pushed into an
+  //    `IndexScanSpec` bound (must remain `SeqScan` + `Filter`).
+  {
+    auto parsed =
+        Parser::Parse("SELECT id FROM t WHERE id = pg_backend_pid()");
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], *env.db->catalog());
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
+    auto opt = Planner::OptimizeLogicalPlan(std::move(logical),
+                                            env.db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()).value();
+    EXPECT_EQ(FindPlanLeaf(phys.get())->kind, PhysicalPlanKind::SEQ_SCAN)
+        << Planner::FormatExplain(*phys);
+    ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::FILTER)
+        << Planner::FormatExplain(*phys);
+  }
+
+  // 2. Duplicate dynamic lower bounds (`WHERE k >= $1 AND k >= $2`): only one
+  //    enters `spec.range_low`; the other MUST stay in a residual `Filter` so
+  //    both `($1=20, $2=40)` and `($1=40, $2=20)` return `{4, 5}`.
+  {
+    constexpr std::string_view kSql =
+        "SELECT id FROM t WHERE k >= $1 AND k >= $2 ORDER BY id";
+    auto parsed = Parser::Parse(kSql);
+    ASSERT_TRUE(parsed.ok());
+    std::vector<LogicalType> pt;
+    auto bound = Binder::BindWithParams(*parsed.value()[0], *env.db->catalog(),
+                                        {}, &pt);
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto opt = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound.value()).value(), env.db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()).value();
+    const std::string exp = Planner::FormatExplain(*phys);
+    EXPECT_EQ(FindPlanLeaf(phys.get())->kind, PhysicalPlanKind::INDEX_SCAN)
+        << exp;
+    EXPECT_NE(exp.find("Filter"), std::string::npos) << exp;
+
+    auto r1 = env.ExecPrepared("s_multi_lo_1", kSql, {"20", "40"});
+    ASSERT_TRUE(r1.ok()) << r1.status().message();
+    ASSERT_EQ(r1.value().rows.size(), 2u);
+    EXPECT_EQ(r1.value().rows[0][0].GetInt4(), 4);
+    EXPECT_EQ(r1.value().rows[1][0].GetInt4(), 5);
+
+    auto r2 = env.ExecPrepared("s_multi_lo_2", kSql, {"40", "20"});
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    ASSERT_EQ(r2.value().rows.size(), 2u);
+    EXPECT_EQ(r2.value().rows[0][0].GetInt4(), 4);
+    EXPECT_EQ(r2.value().rows[1][0].GetInt4(), 5);
+  }
+
+  // 3. Conflicting dynamic PK equalities (`WHERE id = $1 AND id = $2`): keeps
+  //    second equality in residual `Filter` so mismatching params yield 0 rows
+  //    and matching params yield 1 row.
+  {
+    constexpr std::string_view kSql =
+        "SELECT id FROM t WHERE id = $1 AND id = $2";
+    auto mismatch = env.ExecPrepared("s_eq_diff", kSql, {"2", "3"});
+    ASSERT_TRUE(mismatch.ok()) << mismatch.status().message();
+    EXPECT_TRUE(mismatch.value().rows.empty());
+
+    auto match = env.ExecPrepared("s_eq_same", kSql, {"2", "2"});
+    ASSERT_TRUE(match.ok()) << match.status().message();
+    ASSERT_EQ(match.value().rows.size(), 1u);
+    EXPECT_EQ(match.value().rows[0][0].GetInt4(), 2);
+  }
+}
+
+TEST(P12ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
+  P12TestDb env("correlated_inner_idx");
+
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE t (id INT PRIMARY KEY, ref_id INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v TEXT)").ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (4, 999)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO u VALUES (10, 'ten'), (20, 'twenty')")
+          .ok());
+
+  constexpr std::string_view kSql =
+      "SELECT t.id, (SELECT u.v FROM u WHERE u.id = t.ref_id) "
+      "FROM t ORDER BY t.id";
+
+  // Verify the inner correlated subquery plan selects PK `PhysicalIndexScanNode`
+  // with `BoundOuterColRefExpr` (`outer#ref_id`).
+  {
+    auto parsed = Parser::Parse(kSql);
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], *env.db->catalog());
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    const auto& outer_sel = static_cast<const BoundSelect&>(*bound.value());
+    ASSERT_EQ(outer_sel.select_list.size(), 2u);
+    ASSERT_EQ(outer_sel.select_list[1].expr->kind, BoundExprKind::SUBQUERY);
+    const auto& sub_expr =
+        static_cast<const BoundSubqueryExpr&>(*outer_sel.select_list[1].expr);
+    ASSERT_NE(sub_expr.subquery, nullptr);
+
+    auto inner_logical = Planner::CreateLogicalPlan(*sub_expr.subquery).value();
+    auto inner_opt = Planner::OptimizeLogicalPlan(std::move(inner_logical),
+                                                  env.db->catalog());
+    auto inner_phys =
+        Planner::CreatePhysicalPlan(*inner_opt, env.db->catalog()).value();
+    const std::string inner_exp = Planner::FormatExplain(*inner_phys);
+
+    ASSERT_EQ(inner_phys->children.size(), 1u);
+    ASSERT_EQ(inner_phys->children[0]->kind, PhysicalPlanKind::INDEX_SCAN)
+        << inner_exp;
+    const auto* scan =
+        static_cast<const PhysicalIndexScanNode*>(inner_phys->children[0].get());
+    EXPECT_TRUE(scan->spec.is_point_lookup);
+    ASSERT_EQ(scan->spec.eq_prefix_exprs.size(), 1u);
+    EXPECT_EQ(scan->spec.eq_prefix_exprs[0]->kind,
+              BoundExprKind::OUTER_COLUMN_REF);
+    EXPECT_NE(inner_exp.find("cond=[id = outer#ref_id]"), std::string::npos)
+        << inner_exp;
+  }
+
+  // Execute end-to-end and verify matching, NULL outer key, and missing rows.
+  auto res = env.session->Execute(kSql);
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  ASSERT_EQ(res.value().size(), 1u);
+  const auto& rows = res.value()[0].rows;
+  ASSERT_EQ(rows.size(), 4u);
+  EXPECT_EQ(rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(rows[0][1].GetText(), "ten");
+  EXPECT_EQ(rows[1][0].GetInt4(), 2);
+  EXPECT_EQ(rows[1][1].GetText(), "twenty");
+  EXPECT_EQ(rows[2][0].GetInt4(), 3);
+  EXPECT_TRUE(rows[2][1].IsNull());
+  EXPECT_EQ(rows[3][0].GetInt4(), 4);
+  EXPECT_TRUE(rows[3][1].IsNull());
+}
+
+TEST(P12ExprBoundsLimitTest, CompositeDescAndUniquePartialPrefixDynamicRange) {
+  P12TestDb env("composite_desc_unique_dyn");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE events ("
+              "id INT PRIMARY KEY, grp INT, ts INT, tag TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE INDEX idx_grp_ts_desc ON events (grp ASC, ts DESC)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE UNIQUE INDEX idx_u_grp_tag ON events (grp, tag)")
+          .ok());
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO events VALUES "
+              "(1, 1, 100, 'a'), "
+              "(2, 1, 200, NULL), "
+              "(3, 1, 300, 'b'), "
+              "(4, 1, NULL, 'c'), "
+              "(5, 2, 200, 'a')")
+          .ok());
+
+  // 1. Composite `(grp ASC, ts DESC)` with parameterized equality + range:
+  //    MUST exclude NULL `ts` rows and handle inverted DESC byte order.
+  {
+    constexpr std::string_view kSql =
+        "SELECT id FROM events WHERE grp = $1 AND ts >= $2 AND ts <= $3 "
+        "ORDER BY id";
+    auto r1 = env.ExecPrepared("s_desc_1", kSql, {"1", "100", "250"});
+    ASSERT_TRUE(r1.ok()) << r1.status().message();
+    ASSERT_EQ(r1.value().rows.size(), 2u);
+    EXPECT_EQ(r1.value().rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(r1.value().rows[1][0].GetInt4(), 2);
+
+    // One-sided lower bound on DESC column (`ts > $2`) must still exclude NULL.
+    auto r2 = env.ExecPrepared(
+        "s_desc_2",
+        "SELECT id FROM events WHERE grp = $1 AND ts > $2 ORDER BY id",
+        {"1", "150"});
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    ASSERT_EQ(r2.value().rows.size(), 2u);
+    EXPECT_EQ(r2.value().rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(r2.value().rows[1][0].GetInt4(), 3);
+  }
+
+  // 2. Partial-prefix lookup on composite UNIQUE index `(grp, tag)` via
+  //    `WHERE grp = $1` MUST return BOTH non-NULL-tag rows (`0x01` partition)
+  //    and NULL-tag rows (`0x00` partition) including row id=2!
+  {
+    ASSERT_TRUE(
+        env.session->Execute("DROP INDEX idx_grp_ts_desc").ok());
+
+    constexpr std::string_view kSql =
+        "SELECT id FROM events WHERE grp = $1 ORDER BY id";
+    auto parsed = Parser::Parse(kSql);
+    ASSERT_TRUE(parsed.ok());
+    std::vector<LogicalType> pt;
+    auto bound = Binder::BindWithParams(*parsed.value()[0], *env.db->catalog(),
+                                        {}, &pt);
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto opt = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound.value()).value(), env.db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()).value();
+    const auto* leaf = FindPlanLeaf(phys.get());
+    ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN)
+        << Planner::FormatExplain(*phys);
+    const auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
+    ASSERT_TRUE(scan->spec.index.has_value());
+    EXPECT_EQ(scan->spec.index->index_name, "idx_u_grp_tag");
+    EXPECT_FALSE(scan->spec.is_point_lookup);
+
+    auto res = env.ExecPrepared("s_uniq_partial", kSql, {"1"});
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value().rows.size(), 4u);
+    EXPECT_EQ(res.value().rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.value().rows[1][0].GetInt4(), 2);
+    EXPECT_EQ(res.value().rows[2][0].GetInt4(), 3);
+    EXPECT_EQ(res.value().rows[3][0].GetInt4(), 4);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

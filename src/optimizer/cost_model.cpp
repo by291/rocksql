@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr_visitor.hpp"
 #include "optimizer/optimizer.hpp"
 
 namespace rocksql {
@@ -210,6 +211,45 @@ double EstimateEqualitySelectivity(
   return CostModel::kDefaultEqSelectivity;
 }
 
+// Returns true when `expr` references any local `BoundColumnRefExpr` in the
+// current query scope (distinguishing `col = col2` join/column comparisons from
+// `col = $1` / `col = outer#x` / `col = $1 + 1` dynamic scalar bounds).
+bool HasLocalColumnRef(const BoundExpr* expr) noexcept {
+  return expr != nullptr &&
+         AnyBoundExpr(*expr, [](const BoundExpr& node) {
+           return node.kind == BoundExprKind::COLUMN_REF;
+         });
+}
+
+// Estimates selectivity for a dynamic `col <op> <non-col expr>` comparison
+// (e.g. `id = $1`, `k >= $1`, `u.id = outer#ref_id`) using `cs` when available.
+double EstimateDynamicComparisonSelectivity(BinaryOp op,
+                                            const ColumnStats* cs) noexcept {
+  if (cs != nullptr) {
+    const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+    const double ndv = static_cast<double>(std::max<uint64_t>(1, cs->ndv));
+    if (op == BinaryOp::EQ) {
+      return std::clamp(non_null / ndv, 0.0, 1.0);
+    }
+    if (op == BinaryOp::NEQ) {
+      return std::clamp(1.0 - (non_null / ndv), 0.0, 1.0);
+    }
+    if (op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
+        op == BinaryOp::GTE) {
+      return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
+                        1.0);
+    }
+  }
+
+  if (op == BinaryOp::EQ) {
+    return CostModel::kDefaultEqSelectivity;
+  }
+  if (op == BinaryOp::NEQ) {
+    return 1.0 - CostModel::kDefaultEqSelectivity;
+  }
+  return CostModel::kDefaultRangeSelectivity;
+}
+
 double EstimateSingleComparisonSelectivity(
     const BoundBinaryExpr& bin,
     const std::vector<ColumnStatSource>& col_sources) {
@@ -222,14 +262,26 @@ double EstimateSingleComparisonSelectivity(
 
   auto cmp_opt = ExtractColConstComparison(bin);
   if (!cmp_opt.has_value()) {
-    // Column-to-column or complex comparison fallback.
-    if (bin.op == BinaryOp::EQ) {
-      return CostModel::kDefaultEqSelectivity;
+    // Dynamic scalar bound (`col <op> $1`, `col <op> outer#x`, etc.) uses the
+    // column's NDV / `null_frac` rather than falling back to blind defaults.
+    const BoundColumnRefExpr* dyn_col = nullptr;
+    BinaryOp dyn_op = bin.op;
+    if ((dyn_col = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
+        !HasLocalColumnRef(bin.right.get())) {
+      // `col <op> dynamic_expr`
+    } else if ((dyn_col = UnwrapCastColumnRef(bin.right.get())) != nullptr &&
+               !HasLocalColumnRef(bin.left.get())) {
+      dyn_op = FlipCmpOp(bin.op);
+    } else {
+      dyn_col = nullptr;
     }
-    if (bin.op == BinaryOp::NEQ) {
-      return 1.0 - CostModel::kDefaultEqSelectivity;
-    }
-    return CostModel::kDefaultRangeSelectivity;
+
+    const ColumnStats* dyn_cs =
+        (dyn_col != nullptr && dyn_col->col_idx < col_sources.size() &&
+         col_sources[dyn_col->col_idx].col_stats.has_value())
+            ? &(*col_sources[dyn_col->col_idx].col_stats)
+            : nullptr;
+    return EstimateDynamicComparisonSelectivity(dyn_op, dyn_cs);
   }
 
   const ColComparison& cmp = *cmp_opt;
@@ -383,7 +435,9 @@ double EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
       const bool hi_inc = spec.range_high ? spec.range_high->inclusive : true;
       if ((spec.range_low.has_value() && !lo_d.has_value()) ||
           (spec.range_high.has_value() && !hi_d.has_value())) {
-        sel *= CostModel::kDefaultRangeSelectivity;
+        const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+        sel *= std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
+                          1.0);
       } else {
         sel *= EstimateRangeFraction(*cs, lo_d, lo_inc, hi_d, hi_inc);
       }
@@ -1426,13 +1480,26 @@ double EstimateLogicalSingleComparisonSelectivity(
 
   auto cmp_opt = ExtractLogicalColConstComparison(bin);
   if (!cmp_opt.has_value()) {
-    if (bin.op == BinaryOp::EQ) {
-      return CostModel::kDefaultEqSelectivity;
+    // Dynamic scalar bound (`col <op> $1`, `col <op> outer#x`, etc.) uses the
+    // logical column's NDV / `null_frac` so CBO prices parameterized index
+    // scans accurately against `SeqScan`.
+    const BoundColumnRefExpr* dyn_col = nullptr;
+    BinaryOp dyn_op = bin.op;
+    if ((dyn_col = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
+        !HasLocalColumnRef(bin.right.get())) {
+      // `col <op> dynamic_expr`
+    } else if ((dyn_col = UnwrapCastColumnRef(bin.right.get())) != nullptr &&
+               !HasLocalColumnRef(bin.left.get())) {
+      dyn_op = FlipCmpOp(bin.op);
+    } else {
+      dyn_col = nullptr;
     }
-    if (bin.op == BinaryOp::NEQ) {
-      return 1.0 - CostModel::kDefaultEqSelectivity;
-    }
-    return CostModel::kDefaultRangeSelectivity;
+
+    const ColumnStats* dyn_cs =
+        (dyn_col != nullptr)
+            ? FindLogicalStats(dyn_col->binding, col_sources)
+            : nullptr;
+    return EstimateDynamicComparisonSelectivity(dyn_op, dyn_cs);
   }
 
   const LogicalColComparison& cmp = *cmp_opt;
