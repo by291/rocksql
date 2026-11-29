@@ -45,6 +45,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterStringFunctions(*reg);
     function_detail::RegisterArrayFunctions(*reg);
     function_detail::RegisterPgCatalogFunctions(*reg);
+    function_detail::RegisterSequenceFunctions(*reg);
     function_detail::RegisterAggregateFunctions(*reg);
     function_detail::RegisterTableFunctions(*reg);
     return reg;

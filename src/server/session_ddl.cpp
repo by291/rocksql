@@ -742,6 +742,47 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
       return QueryResult{.command_tag = "DROP INDEX"};
     }
 
+    case BoundStmtKind::CREATE_SEQUENCE: {
+      const auto& create_seq = static_cast<const BoundCreateSequence&>(bound);
+      auto seq_res = catalog->CreateSequence(create_seq.request);
+      if (!seq_res.ok()) {
+        return seq_res.status();
+      }
+      spdlog::info(
+          "ddl_create_sequence conn_id={} schema={} seq={} elapsed_ms={:.2f}",
+          conn_id_, create_seq.request.schema_name, create_seq.request.seq_name,
+          elapsed_ms());
+      return QueryResult{.command_tag = "CREATE SEQUENCE"};
+    }
+
+    case BoundStmtKind::ALTER_SEQUENCE: {
+      const auto& alter_seq = static_cast<const BoundAlterSequence&>(bound);
+      if (Status st = catalog->AlterSequence(alter_seq.request); !st.ok()) {
+        return st;
+      }
+      spdlog::info(
+          "ddl_alter_sequence conn_id={} schema={} seq={} elapsed_ms={:.2f}",
+          conn_id_, alter_seq.request.schema_name, alter_seq.request.seq_name,
+          elapsed_ms());
+      return QueryResult{.command_tag = "ALTER SEQUENCE"};
+    }
+
+    case BoundStmtKind::DROP_SEQUENCE: {
+      const auto& drop_seq = static_cast<const BoundDropSequence&>(bound);
+      if (Status st = catalog->DropSequence(drop_seq.schema_name,
+                                            drop_seq.seq_name,
+                                            drop_seq.if_exists);
+          !st.ok()) {
+        return st;
+      }
+      spdlog::info(
+          "ddl_drop_sequence conn_id={} schema={} seq={} if_exists={} "
+          "elapsed_ms={:.2f}",
+          conn_id_, drop_seq.schema_name, drop_seq.seq_name, drop_seq.if_exists,
+          elapsed_ms());
+      return QueryResult{.command_tag = "DROP SEQUENCE"};
+    }
+
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session::ExecuteDdl encountered non-DDL statement");
@@ -838,6 +879,53 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt) {
           conn_id_, txn_id, drop_idx.schema_name, drop_idx.index_name,
           drop_idx.if_exists, elapsed_ms());
       return QueryResult{.command_tag = "DROP INDEX"};
+    }
+
+    case BoundStmtKind::CREATE_SEQUENCE: {
+      const auto& create_seq = static_cast<const BoundCreateSequence&>(bound);
+      auto seq_res =
+          catalog->CreateSequenceInTxn(create_seq.request, txn_id, sp_depth);
+      if (!seq_res.ok()) {
+        return seq_res.status();
+      }
+      spdlog::info(
+          "ddl_create_sequence conn_id={} txn_id={} in_txn=true schema={} "
+          "seq={} elapsed_ms={:.2f}",
+          conn_id_, txn_id, create_seq.request.schema_name,
+          create_seq.request.seq_name, elapsed_ms());
+      return QueryResult{.command_tag = "CREATE SEQUENCE"};
+    }
+
+    case BoundStmtKind::ALTER_SEQUENCE: {
+      const auto& alter_seq = static_cast<const BoundAlterSequence&>(bound);
+      if (Status st =
+              catalog->AlterSequenceInTxn(alter_seq.request, txn_id, sp_depth);
+          !st.ok()) {
+        return st;
+      }
+      spdlog::info(
+          "ddl_alter_sequence conn_id={} txn_id={} in_txn=true schema={} "
+          "seq={} elapsed_ms={:.2f}",
+          conn_id_, txn_id, alter_seq.request.schema_name,
+          alter_seq.request.seq_name, elapsed_ms());
+      return QueryResult{.command_tag = "ALTER SEQUENCE"};
+    }
+
+    case BoundStmtKind::DROP_SEQUENCE: {
+      const auto& drop_seq = static_cast<const BoundDropSequence&>(bound);
+      if (Status st = catalog->DropSequenceInTxn(drop_seq.schema_name,
+                                                 drop_seq.seq_name,
+                                                 drop_seq.if_exists, txn_id,
+                                                 sp_depth);
+          !st.ok()) {
+        return st;
+      }
+      spdlog::info(
+          "ddl_drop_sequence conn_id={} txn_id={} in_txn=true schema={} "
+          "seq={} if_exists={} elapsed_ms={:.2f}",
+          conn_id_, txn_id, drop_seq.schema_name, drop_seq.seq_name,
+          drop_seq.if_exists, elapsed_ms());
+      return QueryResult{.command_tag = "DROP SEQUENCE"};
     }
 
     default:
@@ -1150,7 +1238,7 @@ Result<QueryResult> Session::ExecuteExplain(
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms);
+      gucs_.effective.lock_timeout_ms, &seq_state_);
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

@@ -41,6 +41,9 @@ enum class BoundStmtKind {
   SET_SESSION_CHARACTERISTICS,
   CREATE_INDEX,
   DROP_INDEX,
+  CREATE_SEQUENCE,
+  ALTER_SEQUENCE,
+  DROP_SEQUENCE,
   UPDATE,
   DELETE,
   EXPLAIN,
@@ -81,6 +84,37 @@ struct BoundDropTable : BoundStatement {
       : BoundStatement(BoundStmtKind::DROP_TABLE),
         schema_name(std::move(sch)),
         table_name(std::move(tbl)),
+        if_exists(missing_ok) {}
+};
+
+// Bound `CREATE SEQUENCE`: carries a validated `CreateSequenceRequest`.
+struct BoundCreateSequence : BoundStatement {
+  CreateSequenceRequest request;
+
+  explicit BoundCreateSequence(CreateSequenceRequest req)
+      : BoundStatement(BoundStmtKind::CREATE_SEQUENCE),
+        request(std::move(req)) {}
+};
+
+// Bound `ALTER SEQUENCE`: carries a validated `AlterSequenceRequest`.
+struct BoundAlterSequence : BoundStatement {
+  AlterSequenceRequest request;
+
+  explicit BoundAlterSequence(AlterSequenceRequest req)
+      : BoundStatement(BoundStmtKind::ALTER_SEQUENCE),
+        request(std::move(req)) {}
+};
+
+// Bound `DROP SEQUENCE`: carries normalized `(schema_name, seq_name, if_exists)`.
+struct BoundDropSequence : BoundStatement {
+  std::string schema_name;
+  std::string seq_name;
+  bool if_exists = false;
+
+  BoundDropSequence(std::string sch, std::string seq, bool missing_ok)
+      : BoundStatement(BoundStmtKind::DROP_SEQUENCE),
+        schema_name(std::move(sch)),
+        seq_name(std::move(seq)),
         if_exists(missing_ok) {}
 };
 

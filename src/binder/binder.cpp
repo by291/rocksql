@@ -300,6 +300,147 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
                                           stmt.if_exists);
 }
 
+// Translates parsed `ast::SequenceOptions` into a `CreateSequenceRequest` (also
+// reused by `CREATE TABLE` `IDENTITY` columns in Task 4).
+Result<CreateSequenceRequest> BuildCreateSequenceRequest(
+    const std::string& schema_name, const std::string& seq_name,
+    bool if_not_exists, const ast::SequenceOptions& opts,
+    LogicalType default_type) {
+  CreateSequenceRequest req;
+  req.schema_name = schema_name;
+  req.seq_name = seq_name;
+  req.if_not_exists = if_not_exists;
+  req.data_type = opts.data_type.value_or(default_type);
+  if (req.data_type.id != TypeId::INT4 && req.data_type.id != TypeId::INT8) {
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "sequence type must be smallint, integer, or bigint");
+  }
+
+  if (opts.increment.has_value()) {
+    req.increment = *opts.increment;
+  }
+  if (!opts.no_min_value) {
+    req.min_value = opts.min_value;
+  }
+  if (!opts.no_max_value) {
+    req.max_value = opts.max_value;
+  }
+  if (opts.start_value.has_value()) {
+    req.start_value = opts.start_value;
+  }
+  if (opts.cache_size.has_value()) {
+    req.cache_size = *opts.cache_size;
+  }
+  if (opts.cycle.has_value()) {
+    req.cycle = *opts.cycle;
+  }
+
+  if (opts.has_owned_by && !opts.owned_by_none) {
+    req.owned_by_schema = opts.owned_by_schema.empty()
+                              ? schema_name
+                              : NormalizeSchemaName(opts.owned_by_schema);
+    req.owned_by_table = opts.owned_by_table;
+    req.owned_by_col = opts.owned_by_col;
+  }
+
+  return req;
+}
+
+Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
+    const ast::CreateSequenceStmt& stmt) {
+  if (stmt.seq_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "sequence name cannot be empty");
+  }
+
+  std::string schema = NormalizeSchemaName(stmt.schema_name);
+  if (schema == "pg_catalog") {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot create sequence \"pg_catalog.{}\" in system catalog",
+        stmt.seq_name);
+  }
+
+  auto req_res = BuildCreateSequenceRequest(
+      schema, stmt.seq_name, stmt.if_not_exists, stmt.options,
+      LogicalType{TypeId::INT8});
+  if (!req_res.ok()) {
+    return req_res.status();
+  }
+
+  return std::make_unique<BoundCreateSequence>(std::move(req_res.value()));
+}
+
+Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
+    const ast::AlterSequenceStmt& stmt) {
+  if (stmt.seq_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "sequence name cannot be empty");
+  }
+
+  std::string schema = NormalizeSchemaName(stmt.schema_name);
+  if (schema == "pg_catalog") {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot alter system catalog sequence \"pg_catalog.{}\"",
+        stmt.seq_name);
+  }
+
+  AlterSequenceRequest req;
+  req.schema_name = std::move(schema);
+  req.seq_name = stmt.seq_name;
+  req.if_exists = stmt.if_exists;
+  req.data_type = stmt.options.data_type;
+  if (req.data_type.has_value() && req.data_type->id != TypeId::INT4 &&
+      req.data_type->id != TypeId::INT8) {
+    return Status::Error(SqlState::DATATYPE_MISMATCH,
+                         "sequence type must be smallint, integer, or bigint");
+  }
+
+  req.increment = stmt.options.increment;
+  req.min_value = stmt.options.min_value;
+  req.no_min_value = stmt.options.no_min_value;
+  req.max_value = stmt.options.max_value;
+  req.no_max_value = stmt.options.no_max_value;
+  req.start_value = stmt.options.start_value;
+  req.has_restart = stmt.options.has_restart;
+  req.restart_value = stmt.options.restart_value;
+  req.cache_size = stmt.options.cache_size;
+  req.cycle = stmt.options.cycle;
+  req.has_owned_by = stmt.options.has_owned_by;
+  req.owned_by_none = stmt.options.owned_by_none;
+  if (stmt.options.has_owned_by && !stmt.options.owned_by_none) {
+    req.owned_by_schema = stmt.options.owned_by_schema.empty()
+                              ? req.schema_name
+                              : NormalizeSchemaName(
+                                    stmt.options.owned_by_schema);
+    req.owned_by_table = stmt.options.owned_by_table;
+    req.owned_by_col = stmt.options.owned_by_col;
+  }
+
+  return std::make_unique<BoundAlterSequence>(std::move(req));
+}
+
+Result<std::unique_ptr<BoundStatement>> BindDropSequence(
+    const ast::DropSequenceStmt& stmt) {
+  if (stmt.seq_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "sequence name cannot be empty");
+  }
+
+  std::string schema = NormalizeSchemaName(stmt.schema_name);
+  if (schema == "pg_catalog") {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot drop system catalog sequence \"pg_catalog.{}\"",
+        stmt.seq_name);
+  }
+
+  return std::make_unique<BoundDropSequence>(std::move(schema), stmt.seq_name,
+                                             stmt.if_exists);
+}
+
 // Propagates target column type `target_type` down into unresolved `$n`
 // parameters sitting at output position `col_idx` of an `INSERT ... SELECT`
 // source query (including across `UNION` branches and standalone `VALUES`),
@@ -1299,10 +1440,15 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
       return BindDropIndex(static_cast<const ast::DropIndexStmt&>(stmt));
 
     case ast::StmtKind::CREATE_SEQUENCE:
+      return BindCreateSequence(
+          static_cast<const ast::CreateSequenceStmt&>(stmt));
+
     case ast::StmtKind::ALTER_SEQUENCE:
+      return BindAlterSequence(
+          static_cast<const ast::AlterSequenceStmt&>(stmt));
+
     case ast::StmtKind::DROP_SEQUENCE:
-      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                           "SEQUENCE DDL binding is not yet enabled");
+      return BindDropSequence(static_cast<const ast::DropSequenceStmt&>(stmt));
 
     case ast::StmtKind::UPDATE:
       return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog,

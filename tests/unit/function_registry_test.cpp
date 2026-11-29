@@ -41,9 +41,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 25 built-in scalar functions must be registered with valid metadata
+  // All 30 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 25u);
+  EXPECT_EQ(all.size(), 30u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -84,8 +84,8 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
 
   // Catalog-dependent pg_catalog helpers must NOT be folded in stateless RBO.
-  for (std::string_view name :
-       {"pg_get_indexdef", "pg_relation_is_publishable"}) {
+  for (std::string_view name : {"pg_get_indexdef", "pg_relation_is_publishable",
+                                "pg_get_serial_sequence"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::CATALOG_DEPENDENT) << name;
@@ -106,9 +106,11 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
     EXPECT_TRUE(IsConstantFoldable(fn->volatility)) << name;
   }
 
-  // Volatile session & backend control functions must NEVER be constant-folded.
-  for (std::string_view name : {"pg_backend_pid", "pg_cancel_backend",
-                                "pg_terminate_backend", "pg_sleep"}) {
+  // Volatile session, sequence & backend control functions must NEVER be
+  // constant-folded.
+  for (std::string_view name :
+       {"pg_backend_pid", "pg_cancel_backend", "pg_terminate_backend",
+        "pg_sleep", "nextval", "currval", "setval", "lastval"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::VOLATILE) << name;
@@ -301,7 +303,7 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 22u);
+  EXPECT_EQ(user_facing_count, 27u);
 
   // Unknown functions still fail parse cleanly with FEATURE_NOT_SUPPORTED.
   auto unknown = Parser::Parse("SELECT stddev(1)");

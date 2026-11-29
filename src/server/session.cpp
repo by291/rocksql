@@ -1739,7 +1739,7 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms);
+      gucs_.effective.lock_timeout_ms, &seq_state_);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       physical_plan, txn, catalog, /*collect_telemetry=*/false, &effective_ctx,

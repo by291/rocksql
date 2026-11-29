@@ -68,6 +68,20 @@ inline constexpr int64_t kDefaultCollationOid = 100;
   return 100'000'000LL + static_cast<int64_t>(table_id);
 }
 
+[[nodiscard]] constexpr int64_t PgSequenceOid(uint32_t seq_id) noexcept {
+  return 500'000'000LL + static_cast<int64_t>(seq_id);
+}
+
+[[nodiscard]] constexpr std::optional<uint32_t> DecodePgSequenceOid(
+    int64_t oid) noexcept {
+  constexpr int64_t kSeqBase = 500'000'000LL;
+  constexpr int64_t kSeqMax = 999'999'999LL;
+  if (oid <= kSeqBase || oid > kSeqMax) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(oid - kSeqBase);
+}
+
 [[nodiscard]] constexpr int64_t PgIndexOid(uint32_t index_id) noexcept {
   return 1'000'000'000LL + static_cast<int64_t>(index_id);
 }

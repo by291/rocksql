@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -65,6 +66,24 @@ struct SubqueryExecCache {
   std::unordered_map<uint64_t, CachedSubqueryResult> uncorrelated_results;
 };
 
+// Per-session sequence state backing PostgreSQL `currval()` and `lastval()`.
+//
+// Lifetime & Semantics:
+//   - Owned by `Session` and persists across transaction boundaries (including
+//     `COMMIT` and `ROLLBACK`) for the entire lifetime of the connection.
+//   - Isolated per session so concurrent sessions calling `nextval()` on the
+//     same sequence observe their own last-returned values in `currval()` and
+//     `lastval()`.
+struct SessionSequenceState {
+  // Maps `seq_id` -> most recent value returned by `nextval()` / `setval()`
+  // in this session.
+  std::unordered_map<uint32_t, int64_t> last_values;
+
+  // Most recent value returned by `nextval()` / `setval()` for ANY sequence in
+  // this session (`std::nullopt` until the first sequence call -> `55000`).
+  std::optional<int64_t> last_val;
+};
+
 // Per-execution runtime state threaded into `PipelineBuilder`, physical
 // operators, and `ExpressionExecutor::{Evaluate, Select}`.
 //
@@ -109,6 +128,11 @@ struct ExecContext {
   // nested `InitPlan` / `SubPlan` executions so their `actual_rows`,
   // `elapsed_ms`, and `loops` accumulate directly into the root report.
   detail::PipelineTelemetryTable* telemetry = nullptr;
+
+  // Non-owning pointer to the owning `Session`'s `SessionSequenceState` for
+  // `nextval` / `currval` / `setval` / `lastval` (`nullptr` in standalone unit
+  // tests that do not execute sequence functions).
+  SessionSequenceState* seq_state = nullptr;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).

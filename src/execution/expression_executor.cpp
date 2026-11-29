@@ -1306,6 +1306,14 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
         all_const &= (arg_vecs.back().vector_type() == VectorType::CONSTANT);
       }
 
+      // Never allow `VOLATILE` scalar functions (e.g. `nextval`, `setval`,
+      // `pg_sleep`) to collapse a multi-row chunk into a single
+      // `VectorType::CONSTANT` result even when every argument is a constant
+      // literal: each input row must invoke the function independently.
+      if (sf.func->volatility == FunctionVolatility::VOLATILE) {
+        all_const = false;
+      }
+
       return sf.func->eval(sf, arg_vecs, all_const, count, out, ctx);
     }
 

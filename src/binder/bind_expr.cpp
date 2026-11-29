@@ -106,6 +106,9 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
   if (auto idx = catalog->GetIndex(schema, rel); idx.ok()) {
     return PgIndexOid(idx.value().index_id);
   }
+  if (auto seq = catalog->GetSequence(schema, rel); seq.ok()) {
+    return PgSequenceOid(seq.value().seq_id);
+  }
   constexpr std::string_view kPkeySuffix = "_pkey";
   if (rel.size() > kPkeySuffix.size() &&
       std::string_view(rel).ends_with(kPkeySuffix)) {

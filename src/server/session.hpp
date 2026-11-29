@@ -76,6 +76,7 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/exec_context.hpp"
 #include "planner/logical_plan.hpp"
 #include "server/mdl_extractor.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -431,6 +432,10 @@ class Session {
 
   std::unique_ptr<Transaction> active_txn_;
   TxnState txn_state_ = TxnState::IDLE;
+
+  // Per-session `currval()` / `lastval()` sequence cache (persists across
+  // transaction boundaries for the lifetime of this connection).
+  SessionSequenceState seq_state_;
 
   std::unordered_map<std::string, PreparedStatement> prepared_statements_;
   std::unordered_map<std::string, Portal> portals_;

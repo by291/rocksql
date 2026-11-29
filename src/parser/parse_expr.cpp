@@ -891,9 +891,7 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(
 // registered aggregate function, or a non-internal built-in scalar function in
 // `FunctionRegistry` (zero duplicated allowlists in Parser).
 bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
-  if (func_name == "nullif" || func_name == "nextval" ||
-      func_name == "currval" || func_name == "setval" ||
-      func_name == "lastval" || func_name == "pg_get_serial_sequence") {
+  if (func_name == "nullif") {
     return true;
   }
 

@@ -563,6 +563,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     exec_ctx.activity = activity_.get();
     exec_ctx.session_registry = db_->session_registry();
     exec_ctx.lock_timeout_ms = gucs_.effective.lock_timeout_ms;
+    exec_ctx.seq_state = &seq_state_;
 
     auto exec_res = ExecuteStatement(*stmts[0], &param_types, &exec_ctx);
     if (!exec_res.ok()) {

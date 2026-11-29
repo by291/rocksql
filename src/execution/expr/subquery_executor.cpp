@@ -307,6 +307,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.session_registry = ctx->session_registry;
       uncorr_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
       uncorr_ctx.telemetry = ctx->telemetry;
+      uncorr_ctx.seq_state = ctx->seq_state;
 
       auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -382,6 +383,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   row_ctx.session_registry = ctx->session_registry;
   row_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
   row_ctx.telemetry = ctx->telemetry;
+  row_ctx.seq_state = ctx->seq_state;
 
   out->Reset(count);
   std::string scratch_key;

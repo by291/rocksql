@@ -1108,6 +1108,9 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     case BoundStmtKind::DROP_TABLE:
     case BoundStmtKind::CREATE_INDEX:
     case BoundStmtKind::DROP_INDEX:
+    case BoundStmtKind::CREATE_SEQUENCE:
+    case BoundStmtKind::ALTER_SEQUENCE:
+    case BoundStmtKind::DROP_SEQUENCE:
     case BoundStmtKind::BEGIN:
     case BoundStmtKind::COMMIT:
     case BoundStmtKind::ROLLBACK:
