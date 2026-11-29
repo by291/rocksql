@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "execution/operator.hpp"
+#include "execution/operator_base.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

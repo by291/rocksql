@@ -25,8 +25,8 @@
 #include <vector>
 
 #include "common/text_utils.hpp"
-#include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/tuple_utils.hpp"
 #include "planner/planner.hpp"
 #include "storage/key_codec.hpp"
 

@@ -1,0 +1,353 @@
+#pragma once
+
+// =============================================================================
+// execution/scan_operators.hpp — Scan, Streaming, Row-Lock & Union Operators
+// =============================================================================
+//
+// Declares leaf scan sources, streaming row operators, pessimistic row-locking,
+// and union/table-function pipeline operators:
+//   - Scans & Sources: `PhysicalSeqScan`, `PhysicalVirtualScan`,
+//     `PhysicalIndexScan`, `PhysicalValues`, `PhysicalTableFuncSource`
+//   - Streaming Ops:   `PhysicalFilter`, `PhysicalProjection`,
+//     `PhysicalLockRows`, `PhysicalLimit`
+//   - Union Breaker:   `UnionState`, `UnionSink`, `UnionSource`
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "catalog/catalog_types.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/operator_base.hpp"
+#include "planner/logical_plan.hpp"
+
+namespace rocksql {
+
+class Catalog;
+class Transaction;
+class TxnIterator;
+
+// Sequential MVCC table scan decoding only the column indices retained after
+// Planner column pruning directly from `TxnIterator` into columnar `Vector`s.
+class PhysicalSeqScan final : public PhysicalSource {
+ public:
+  PhysicalSeqScan(std::shared_ptr<const TableCatalogEntry> table,
+                  std::vector<uint32_t> projected_col_indices,
+                  const Transaction* txn);
+
+  ~PhysicalSeqScan() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  std::shared_ptr<const TableCatalogEntry> table_;
+  std::vector<uint32_t> projected_col_indices_;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<LogicalType> output_types_;
+  const Transaction* txn_ = nullptr;
+
+  // Initialized lazily on the first `GetData()` call so constructor remains
+  // infallible and any RocksDB scan error propagates cleanly via `Result`.
+  std::unique_ptr<TxnIterator> iter_;
+  bool initialized_ = false;
+};
+
+// Materializes live `pg_catalog` metadata rows from `Catalog*` on demand in
+// `kStandardVectorSize` (1024)-row batches, projecting only requested columns.
+class PhysicalVirtualScan final : public PhysicalSource {
+ public:
+  PhysicalVirtualScan(const VirtualTable* table,
+                      std::vector<uint32_t> projected_col_indices,
+                      const Catalog* catalog);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  const VirtualTable* virtual_table_ = nullptr;
+  std::vector<uint32_t> projected_col_indices_;
+  std::vector<LogicalType> output_types_;
+  const Catalog* catalog_ = nullptr;
+  std::vector<std::vector<Value>> rows_;
+  size_t row_cursor_ = 0;
+  bool materialized_ = false;
+};
+
+// Index-backed point lookup (`txn->Get`) or range scan (`txn->ScanRange`) over
+// either the table's clustered Primary Key or a secondary/unique index.
+// When `spec.is_covering` is true on a secondary/unique index scan, projected
+// columns are decoded straight from `(index_key, index_val)` without reading
+// the base table row.
+class PhysicalIndexScan final : public PhysicalSource {
+ public:
+  PhysicalIndexScan(std::shared_ptr<const TableCatalogEntry> table,
+                    IndexScanSpec spec,
+                    std::vector<uint32_t> projected_col_indices,
+                    const Transaction* txn);
+
+  ~PhysicalIndexScan() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  struct CoveringSlot {
+    bool from_idx = false;
+    size_t pos = 0;
+  };
+
+  struct ScanRange {
+    std::string start_key;
+    std::string end_key;
+  };
+
+  [[nodiscard]] Result<SourceResult> GetDataPointLookup(DataChunk* chunk);
+  [[nodiscard]] Result<SourceResult> GetDataRangeScan(DataChunk* chunk);
+  [[nodiscard]] Status InitRangeScans();
+  [[nodiscard]] Status AdvanceToNextValidRange();
+
+  std::shared_ptr<const TableCatalogEntry> table_;
+  IndexScanSpec spec_;
+  std::vector<uint32_t> projected_col_indices_;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<LogicalType> pk_types_;
+  std::vector<LogicalType> idx_types_;
+  std::vector<bool> idx_is_desc_;
+  std::vector<CoveringSlot> covering_slots_;
+  const Transaction* txn_ = nullptr;
+
+  std::vector<ScanRange> scan_ranges_;
+  size_t range_cursor_ = 0;
+  std::unique_ptr<TxnIterator> iter_;
+  bool initialized_ = false;
+  bool point_finished_ = false;
+  bool covering_slots_valid_ = true;
+};
+
+// Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row
+// `SELECT`) in batches of up to `kStandardVectorSize` rows.
+class PhysicalValues final : public PhysicalSource {
+ public:
+  PhysicalValues(std::vector<LogicalType> output_types,
+                 std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows,
+                 const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::vector<LogicalType> output_types_;
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows_;
+  const ExecContext* exec_ctx_ = nullptr;
+  DataChunk one_row_dummy_;
+  size_t row_cursor_ = 0;
+};
+
+// Vectorized row filter using `ExpressionExecutor::Select` and zero-copy lazy
+// `Vector::ReferenceAndSlice` over a `SelectionVector`.
+class PhysicalFilter final : public PhysicalOperator {
+ public:
+  PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
+                 std::vector<LogicalType> output_types,
+                 const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  std::unique_ptr<BoundExpr> predicate_;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Vectorized expression projection evaluating each output `BoundExpr` over the
+// incoming `DataChunk` (including `DICTIONARY`-sliced and 0-column chunks).
+class PhysicalProjection final : public PhysicalOperator {
+ public:
+  PhysicalProjection(std::vector<std::unique_ptr<BoundExpr>> expressions,
+                     std::vector<LogicalType> output_types,
+                     const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  std::vector<std::unique_ptr<BoundExpr>> expressions_;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Stateful streaming row-locking operator (`SELECT ... FOR UPDATE / FOR SHARE`)
+// supporting `BLOCK`, `NOWAIT` (`55P03`), `SKIP LOCKED`, post-lock
+// `REPEATABLE READ` (`40001`) & single-base-table `READ COMMITTED` EPQ refresh,
+// and 1-row-per-push `HAVE_MORE_OUTPUT` streaming when `LIMIT`/`OFFSET` sits
+// above it.
+class PhysicalLockRows final : public PhysicalOperator {
+ public:
+  PhysicalLockRows(std::vector<RowLockPlanTarget> targets,
+                   bool single_base_table_epq,
+                   std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
+                   std::unique_ptr<BoundExpr> epq_filter_predicate,
+                   bool single_row_streaming,
+                   std::vector<LogicalType> output_types,
+                   Transaction* txn,
+                   const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  std::vector<RowLockPlanTarget> targets_;
+  bool single_base_table_epq_ = false;
+  std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map_;
+  std::unique_ptr<BoundExpr> epq_filter_predicate_;
+  bool single_row_streaming_ = false;
+  std::vector<LogicalType> output_types_;
+  std::vector<LogicalType> epq_full_schema_types_;
+  std::vector<uint32_t> epq_all_col_indices_;
+  Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  size_t input_cursor_ = 0;
+};
+
+// Streaming `LIMIT` / `OFFSET` slicing operator using zero-copy
+// `SelectionVector` views (`Reference` / `ReferenceAndSlice`) and returning
+// `OperatorResult::FINISHED` as soon as `remaining_limit_ == 0`.
+class PhysicalLimit final : public PhysicalOperator {
+ public:
+  PhysicalLimit(std::optional<int64_t> limit, std::optional<int64_t> offset,
+                std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  int64_t remaining_offset_ = 0;
+  std::optional<int64_t> remaining_limit_;
+  std::vector<LogicalType> output_types_;
+};
+
+// Streaming table-valued function source (currently `generate_series(start,
+// stop[, step])`) evaluating bound argument expressions once against
+// `ExecContext` and emitting up to `kStandardVectorSize` rows per batch.
+class PhysicalTableFuncSource final : public PhysicalSource {
+ public:
+  PhysicalTableFuncSource(std::string func_name,
+                          std::vector<std::unique_ptr<BoundExpr>> args,
+                          std::vector<LogicalType> output_types,
+                          const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::string func_name_;
+  std::vector<std::unique_ptr<BoundExpr>> args_;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+  DataChunk one_row_dummy_;
+  bool initialized_ = false;
+  bool empty_ = false;
+  int64_t current_ = 0;
+  int64_t stop_ = 0;
+  int64_t step_ = 1;
+};
+
+// Shared materialization buffer owned jointly by upstream `UnionSink`s and
+// the downstream `UnionSource` for `PhysicalUnionNode`.
+struct UnionState {
+  std::vector<LogicalType> output_types;
+  std::vector<std::vector<Value>> rows;
+  bool finalized = false;
+};
+
+// Pipeline sink appending one `UNION` branch's tuples into `UnionState`. The
+// final branch passes `mark_finalized == true` so `Finalize()` opens `rows`
+// to `UnionSource` after all upstream union inputs have completed.
+class UnionSink final : public PhysicalSink {
+ public:
+  UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<UnionState> state_;
+  bool mark_finalized_ = false;
+};
+
+// Streaming source emitting concatenated rows from `UnionState`.
+class UnionSource final : public PhysicalSource {
+ public:
+  UnionSource(std::shared_ptr<UnionState> state,
+              std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<UnionState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
+};
+
+}  // namespace rocksql

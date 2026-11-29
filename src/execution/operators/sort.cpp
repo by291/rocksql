@@ -2,7 +2,7 @@
 // execution/operators/sort.cpp — Blocking Sort Breaker (`SortSink` & `SortSource`)
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/analytics_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 

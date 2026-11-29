@@ -2,7 +2,7 @@
 // execution/operators/delete.cpp — Pessimistic Row-Locking MVCC Delete Sink
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/dml_operators.hpp"
 
 #include <cstddef>
 #include <cstdint>

@@ -2,7 +2,7 @@
 // execution/operators/hash_agg.cpp — Hash Grouping & Aggregation Breaker
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/analytics_operators.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 namespace {

@@ -2,12 +2,14 @@
 // execution/operators/distinct.cpp — Hash Duplicate Elimination Breaker
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/analytics_operators.hpp"
 
 #include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 

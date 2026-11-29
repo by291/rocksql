@@ -2,7 +2,7 @@
 // execution/operators/union_table_func.cpp — UNION & Table-Function Operators
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/scan_operators.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 

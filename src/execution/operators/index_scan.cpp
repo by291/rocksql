@@ -2,7 +2,7 @@
 // execution/operators/index_scan.cpp — MVCC Point & Range Index Scan Source
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/scan_operators.hpp"
 
 #include <cmath>
 #include <cstddef>

@@ -28,7 +28,7 @@
 //      `Limit`, `Distinct`, or parent joins) process one unified stream.
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/analytics_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 namespace {

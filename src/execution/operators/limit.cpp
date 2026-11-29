@@ -2,7 +2,7 @@
 // execution/operators/limit.cpp — Zero-Copy Streaming LIMIT / OFFSET Operator
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/scan_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>

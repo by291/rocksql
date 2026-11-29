@@ -2,7 +2,7 @@
 // execution/operators/filter.cpp — Lazy SelectionVector Filter Operator
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/scan_operators.hpp"
 
 #include <cstddef>
 #include <utility>

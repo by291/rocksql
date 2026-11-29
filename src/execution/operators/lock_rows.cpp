@@ -2,7 +2,7 @@
 // execution/operators/lock_rows.cpp — PhysicalLockRows & Shared EPQ Helpers
 // =============================================================================
 
-#include "execution/operator.hpp"
+#include "execution/scan_operators.hpp"
 
 #include <cassert>
 #include <cstddef>

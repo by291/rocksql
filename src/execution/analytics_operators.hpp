@@ -1,0 +1,455 @@
+#pragma once
+
+// =============================================================================
+// execution/analytics_operators.hpp — Blocking & Join Physical Operators
+// =============================================================================
+//
+// Declares analytical pipeline breakers and join operators:
+//   - Sort:             `SortState`, `SortSink`, `SortSource`
+//   - Distinct:         `DistinctState`, `DistinctSink`, `DistinctSource`
+//   - Hash Aggregate:   `HashAggSpec`, `HashAggAccumulator`,
+//                       `HashAggGroupState`, `HashAggState`, `HashAggSink`,
+//                       `HashAggSource`
+//   - Hash Join:        `HashJoinState`, `HashJoinBuildSink`,
+//                       `HashJoinProbeOp`, `HashJoinProbeSink`,
+//                       `HashJoinUnmatchedSource`
+//   - Nested-Loop Join: `NestedLoopJoinState`, `NestedLoopBuildSink`,
+//                       `NestedLoopProbeOp`, `NestedLoopProbeSink`,
+//                       `NestedLoopUnmatchedSource`
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/operator_base.hpp"
+#include "planner/logical_plan.hpp"
+
+namespace rocksql {
+
+// Shared materialization and sort-permutation buffer owned jointly by
+// `SortSink` (child pipeline tail) and `SortSource` (parent pipeline head).
+struct SortState {
+  std::vector<bool> is_desc;
+  std::vector<bool> nulls_first;
+  std::vector<std::vector<Value>> payload_rows;
+  std::vector<std::vector<Value>> sort_keys;
+  bool finalized = false;
+};
+
+// Blocking sort sink evaluating `order_by` key expressions, buffering incoming
+// rows, and computing a stable PG-ordered permutation in `Finalize()`.
+class SortSink final : public PhysicalSink {
+ public:
+  SortSink(std::shared_ptr<SortState> state,
+           std::vector<BoundOrderByItem> order_by,
+           std::vector<LogicalType> schema_types,
+           const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<SortState> state_;
+  std::vector<BoundOrderByItem> order_by_;
+  std::vector<LogicalType> schema_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Streaming source emitting sorted tuples from `SortState` in batches of at
+// most `kStandardVectorSize` (`1024`) rows.
+class SortSource final : public PhysicalSource {
+ public:
+  SortSource(std::shared_ptr<SortState> state,
+             std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<SortState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
+};
+
+// Shared deduplication state owned jointly by `DistinctSink` and
+// `DistinctSource`, retaining first-seen row order under PostgreSQL
+// distinctness (`NULL == NULL`, `-0.0 == +0.0`, `NaN == NaN`).
+struct DistinctState {
+  std::unordered_set<std::string> seen_keys;
+  std::vector<std::vector<Value>> rows;
+  bool finalized = false;
+};
+
+// Blocking duplicate-elimination sink hashing full canonicalized row keys.
+class DistinctSink final : public PhysicalSink {
+ public:
+  DistinctSink(std::shared_ptr<DistinctState> state,
+               std::vector<LogicalType> schema_types);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<DistinctState> state_;
+  std::vector<LogicalType> schema_types_;
+};
+
+// Streaming source emitting deduplicated rows from `DistinctState` in batches
+// of at most `kStandardVectorSize` (`1024`) rows.
+class DistinctSource final : public PhysicalSource {
+ public:
+  DistinctSource(std::shared_ptr<DistinctState> state,
+                 std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<DistinctState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
+};
+
+// Descriptor for a single aggregate function inside `PhysicalHashAgg`.
+struct HashAggSpec {
+  AggFuncKind func = AggFuncKind::COUNT_STAR;
+  LogicalType arg_type{TypeId::INVALID};
+  LogicalType return_type{TypeId::INVALID};
+};
+
+// Per-aggregate accumulator supporting `COUNT(*)`, `COUNT(x)`, `SUM(x)`,
+// `AVG(x)`, `MIN(x)`, `MAX(x)`, and `STRING_AGG(x, delim)` across all RockSQL
+// scalar types.
+struct HashAggAccumulator {
+  int64_t count = 0;
+  bool has_value = false;
+  int64_t int_sum = 0;
+  Int128 int128_sum = 0;
+  double float_sum = 0.0;
+  bool num_neg = false;
+  UInt128 num_mag_hi = 0;
+  UInt128 num_mag_lo = 0;
+  std::optional<Value> min_max_val;
+  std::string str_acc;
+};
+
+// Per-group state tracking the group's output key columns and aggregate states.
+struct HashAggGroupState {
+  std::vector<Value> group_values;
+  std::vector<HashAggAccumulator> aggs;
+};
+
+// Shared aggregation hash table and finalized output rows passed from
+// `HashAggSink` (child pipeline) to `HashAggSource` (parent pipeline).
+struct HashAggState {
+  std::vector<LogicalType> output_types;
+  size_t num_group_cols = 0;
+  std::vector<HashAggSpec> agg_specs;
+  std::unordered_map<std::string, size_t> group_index;
+  std::vector<HashAggGroupState> groups;
+  std::vector<std::vector<Value>> result_rows;
+  bool finalized = false;
+};
+
+// Blocking hash-aggregation sink grouping rows via canonicalized PG keys and
+// finalizing all groups (including 0-input-row global aggregates) in
+// `Finalize()`.
+class HashAggSink final : public PhysicalSink {
+ public:
+  HashAggSink(std::shared_ptr<HashAggState> state,
+              std::vector<std::unique_ptr<BoundExpr>> group_by,
+              std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+              const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<HashAggState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> group_by_;
+  std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Streaming source emitting finalized `[group_by..., aggregates...]` tuples from
+// `HashAggState` in batches of at most `kStandardVectorSize` (`1024`) rows.
+class HashAggSource final : public PhysicalSource {
+ public:
+  HashAggSource(std::shared_ptr<HashAggState> state,
+                std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<HashAggState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t cursor_ = 0;
+};
+
+// Shared hash-table, build-tuple storage, and optional outer-join probe output
+// buffer passed across `HashJoinBuildSink`, `HashJoinProbeOp` /
+// `HashJoinProbeSink`, and `HashJoinUnmatchedSource`.
+//
+// Physical Plan Orientation (`PhysicalHashJoinNode`):
+//   - `children[0]` is ALWAYS Build; `children[1]` is ALWAYS Probe.
+//   - `join_type` is expressed in `(Build, Probe)` orientation:
+//       * `build_outer = (join_type == LEFT || join_type == FULL)`
+//       * `probe_outer = (join_type == RIGHT || join_type == FULL)`
+//   - `output_build_first == true` emits `build || probe`; `false` emits
+//     `probe || build` (matching `PhysicalHashJoinNode::schema`).
+struct HashJoinState {
+  JoinType join_type = JoinType::INNER;
+  bool build_outer = false;
+  bool probe_outer = false;
+  bool output_build_first = true;
+  std::vector<LogicalType> build_types;
+  std::vector<LogicalType> probe_types;
+  std::vector<LogicalType> output_types;
+
+  std::vector<std::vector<Value>> build_rows;
+  std::vector<uint8_t> build_matched;
+  std::unordered_map<std::string, std::vector<size_t>> buckets;
+  std::vector<DataChunk> probe_output_chunks;
+
+  bool build_finalized = false;
+  bool probe_finalized = false;
+};
+
+// Build-side pipeline sink materializing `children[0]` rows into `HashJoinState`.
+// Rows with any NULL join key never enter `buckets` (since SQL `NULL = NULL`
+// never joins), but ARE retained in `build_rows` with `build_matched == 0`
+// whenever `build_outer == true` so they emit NULL-padded on the unmatched pass.
+class HashJoinBuildSink final : public PhysicalSink {
+ public:
+  HashJoinBuildSink(std::shared_ptr<HashJoinState> state,
+                    std::vector<std::unique_ptr<BoundExpr>> build_keys,
+                    const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> build_keys_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Streaming hash-probe operator supporting `INNER`, `LEFT`, `RIGHT`, `FULL`,
+// `SEMI`, and `ANTI` semantics, `output_build_first` column ordering, optional
+// `residual_condition` filtering, and unbounded > `kStandardVectorSize` fan-out
+// via `OperatorResult::HAVE_MORE_OUTPUT`.
+class HashJoinProbeOp final : public PhysicalOperator {
+ public:
+  HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
+                  std::vector<std::unique_ptr<BoundExpr>> probe_keys,
+                  std::unique_ptr<BoundExpr> residual_condition,
+                  const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return state_->output_types;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
+                                                        DataChunk* output);
+  void ResetInputCursor() noexcept;
+
+  std::shared_ptr<HashJoinState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> probe_keys_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t probe_cursor_ = 0;
+  size_t bucket_pos_ = 0;
+  std::vector<const std::vector<size_t>*> probe_buckets_;
+  std::vector<uint8_t> probe_matched_;
+
+  DataChunk cand_chunk_;
+  std::vector<size_t> cand_build_indices_;
+  std::vector<size_t> cand_probe_rows_;
+  std::vector<size_t> direct_unmatched_probes_;
+  std::vector<size_t> finished_cand_probes_;
+};
+
+// Probe-side pipeline sink used when `state_->build_outer == true` (`LEFT` or
+// `FULL` in `(Build, Probe)` orientation). Drives `HashJoinProbeOp` across each
+// incoming probe batch and buffers emitted chunks in `HashJoinState` so
+// `HashJoinUnmatchedSource` can stream probe matches followed by unmatched build
+// rows into a single downstream operator chain.
+class HashJoinProbeSink final : public PhysicalSink {
+ public:
+  HashJoinProbeSink(std::shared_ptr<HashJoinState> state,
+                    std::vector<std::unique_ptr<BoundExpr>> probe_keys,
+                    std::unique_ptr<BoundExpr> residual_condition,
+                    const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  HashJoinProbeOp probe_op_;
+};
+
+// Downstream source paired with `HashJoinProbeSink` when `build_outer == true`.
+// Drains buffered probe-phase batches first, then streams every build row with
+// `build_matched[idx] == 0` padded with NULLs for probe columns.
+class HashJoinUnmatchedSource final : public PhysicalSource {
+ public:
+  HashJoinUnmatchedSource(std::shared_ptr<HashJoinState> state,
+                          std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t probe_chunk_cursor_ = 0;
+  size_t build_cursor_ = 0;
+};
+
+// Shared right-side materialization and match tracking state for
+// `PhysicalNestedLoopJoin` (`CROSS`, `INNER`, `LEFT`, `RIGHT`, `FULL`).
+// `children[0]` is `left_probe`, `children[1]` is `right_build`, and output
+// `schema` is ALWAYS `left || right`.
+struct NestedLoopJoinState {
+  JoinType join_type = JoinType::INNER;
+  bool left_outer = false;
+  bool right_outer = false;
+  std::vector<LogicalType> left_types;
+  std::vector<LogicalType> right_types;
+  std::vector<LogicalType> output_types;
+
+  std::vector<std::vector<Value>> right_rows;
+  std::vector<uint8_t> right_matched;
+  std::vector<DataChunk> probe_output_chunks;
+
+  bool build_finalized = false;
+  bool probe_finalized = false;
+};
+
+// Right-side build sink materializing `children[1]` rows for nested-loop join.
+class NestedLoopBuildSink final : public PhysicalSink {
+ public:
+  explicit NestedLoopBuildSink(std::shared_ptr<NestedLoopJoinState> state);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<NestedLoopJoinState> state_;
+};
+
+// Streaming nested-loop probe operator evaluating `CROSS`, `SEMI`, `ANTI`,
+// or arbitrary non-equi `condition` predicates over `(left_input, right_rows)`
+// pairs with `HAVE_MORE_OUTPUT` pagination across batches exceeding
+// `kStandardVectorSize`.
+class NestedLoopProbeOp final : public PhysicalOperator {
+ public:
+  NestedLoopProbeOp(std::shared_ptr<NestedLoopJoinState> state,
+                    std::unique_ptr<BoundExpr> condition,
+                    const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return state_->output_types;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+ private:
+  [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
+                                                        DataChunk* output);
+  void ResetInputCursor() noexcept;
+
+  std::shared_ptr<NestedLoopJoinState> state_;
+  std::unique_ptr<BoundExpr> condition_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t left_cursor_ = 0;
+  size_t right_cursor_ = 0;
+  std::vector<uint8_t> left_matched_;
+
+  DataChunk cand_chunk_;
+  std::vector<size_t> cand_left_rows_;
+  std::vector<size_t> cand_right_indices_;
+  std::vector<size_t> finished_left_rows_;
+};
+
+// Probe-side sink used when `state_->right_outer == true` (`RIGHT` or `FULL`).
+class NestedLoopProbeSink final : public PhysicalSink {
+ public:
+  NestedLoopProbeSink(std::shared_ptr<NestedLoopJoinState> state,
+                      std::unique_ptr<BoundExpr> condition,
+                      const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<NestedLoopJoinState> state_;
+  NestedLoopProbeOp probe_op_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Downstream source emitting probe-phase batches followed by unmatched right
+// build rows (NULL-padded on left columns) for `RIGHT` / `FULL` nested-loop
+// joins.
+class NestedLoopUnmatchedSource final : public PhysicalSource {
+ public:
+  NestedLoopUnmatchedSource(std::shared_ptr<NestedLoopJoinState> state,
+                            std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+ private:
+  std::shared_ptr<NestedLoopJoinState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t probe_chunk_cursor_ = 0;
+  size_t right_cursor_ = 0;
+};
+
+}  // namespace rocksql
