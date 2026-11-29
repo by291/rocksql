@@ -340,3 +340,107 @@ def test_subqueries_ctes_and_decorrelated_explain(
         assert "actual rows=" in semi_plan, semi_plan
         assert "HashJoin [ANTI]" in anti_plan, anti_plan
         assert "actual rows=" in anti_plan, anti_plan
+
+
+def test_p1_2_parameterized_index_scans_and_limit_offset(
+    server: RockSqlServer,
+) -> None:
+    """Verify P1.2 parameterized IndexScan, EXPLAIN, LIMIT/OFFSET, and correlated inner index lookup over PG wire."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE products ("
+            "  id INT PRIMARY KEY,"
+            "  price INT,"
+            "  title TEXT"
+            ")"
+        )
+        conn.execute("CREATE INDEX idx_price ON products (price)")
+        conn.execute("CREATE TABLE empty_tbl (id INT PRIMARY KEY)")
+        conn.execute("CREATE TABLE lookup_keys (id INT PRIMARY KEY, prod_id INT)")
+
+        for i in range(1, 21):
+            conn.execute(
+                "INSERT INTO products VALUES (%t, %t, %t)",
+                (i, i * 10, f"item_{i}"),
+            )
+        conn.execute(
+            "INSERT INTO lookup_keys VALUES (1, 5), (2, 12), (3, NULL), (4, 999)"
+        )
+        conn.execute("ANALYZE products")
+
+        # 1. EXPLAIN over extended query confirms PK IndexScan with `$1`
+        #    and Limit with `$1` / `$2`.
+        pk_plan = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN SELECT title FROM products WHERE id = %t", (5,)
+            ).fetchall()
+        )
+        assert "IndexScan on products using PRIMARY" in pk_plan, pk_plan
+        assert "cond=[id = $1]" in pk_plan, pk_plan
+
+        lim_plan = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN SELECT id FROM products ORDER BY id LIMIT %t OFFSET %t",
+                (3, 2),
+            ).fetchall()
+        )
+        assert "Limit (" in lim_plan, lim_plan
+        assert "limit=" in lim_plan and "$1" in lim_plan, lim_plan
+        assert "offset=" in lim_plan and "$2" in lim_plan, lim_plan
+
+        # 2. Repeated PK lookup with hit, miss, and NULL (`None`) parameter.
+        assert conn.execute(
+            "SELECT title FROM products WHERE id = %t", (7,)
+        ).fetchall() == [("item_7",)]
+        assert conn.execute(
+            "SELECT title FROM products WHERE id = %t", (999,)
+        ).fetchall() == []
+        assert conn.execute(
+            "SELECT title FROM products WHERE id = %t", (None,)
+        ).fetchall() == []
+
+        # 3. Parameterized secondary range scan + dynamic LIMIT/OFFSET slices.
+        range_sql = (
+            "SELECT id FROM products "
+            "WHERE price >= %t AND price <= %t "
+            "ORDER BY id LIMIT %t OFFSET %t"
+        )
+        assert conn.execute(range_sql, (50, 120, 3, 2)).fetchall() == [
+            (7,),
+            (8,),
+            (9,),
+        ]
+        assert conn.execute(range_sql, (50, 120, 0, 0)).fetchall() == []
+        assert conn.execute(range_sql, (50, 80, None, 1)).fetchall() == [
+            (6,),
+            (7,),
+            (8,),
+        ]
+        assert conn.execute(range_sql, (50, 80, 2, None)).fetchall() == [
+            (5,),
+            (6,),
+        ]
+
+        # 4. Negative dynamic LIMIT/OFFSET on empty table raises DataError (22003)
+        #    and leaves the live session healthy.
+        with pytest.raises(psycopg.errors.DataError) as neg_lim_exc:
+            conn.execute("SELECT id FROM empty_tbl LIMIT %t", (-1,))
+        assert neg_lim_exc.value.sqlstate == "22003"
+
+        with pytest.raises(psycopg.errors.DataError) as neg_off_exc:
+            conn.execute("SELECT id FROM empty_tbl OFFSET %t", (-3,))
+        assert neg_off_exc.value.sqlstate == "22003"
+
+        # 5. Correlated scalar subquery hitting inner PK index lookup over wire.
+        corr_rows = conn.execute(
+            "SELECT k.id, (SELECT p.title FROM products p WHERE p.id = k.prod_id) "
+            "FROM lookup_keys k ORDER BY k.id"
+        ).fetchall()
+        assert corr_rows == [
+            (1, "item_5"),
+            (2, "item_12"),
+            (3, None),
+            (4, None),
+        ]
