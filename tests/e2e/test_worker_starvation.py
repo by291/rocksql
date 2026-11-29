@@ -486,8 +486,8 @@ def test_max_worker_threads_saturated_holder_progresses_via_reserved_lane(
             "SELECT COUNT(*) FROM pg_catalog.pg_locks"
         ).fetchone() == (0,)
 
-    # Confirm `rocksql-server` stops cleanly with exit code 0 on `SIGTERM` after
-    # spawning and retiring/joining reserved-lane threads.
+    # Confirm `rocksql-server` stops cleanly with exit code 0 after spawning and
+    # draining/joining reserved-lane threads on SIGTERM.
     exit_code = srv.stop(timeout=10.0)
     assert exit_code == 0, f"Expected clean SIGTERM exit 0, got {exit_code}"
 

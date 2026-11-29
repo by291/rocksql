@@ -14,10 +14,13 @@
 //      deferred strictly to `ReapExitedThreads()` inside `Submit()` and
 //      `Stop()`, so `OnEnterBlocking` never stalls waiting on OS thread teardown
 //      while holding an engine wait mutex.
-//   3. Zero detached threads: `workers_` is pre-reserved to the hard OS-thread
-//      ceiling (`max_threads_ + reserved_high_threads_`) so handle insertion
-//      never allocates or throws, and `Stop()` drains `pending_spawns_` and
-//      `pending_reaps_` before joining every remaining thread handle.
+//   3. Zero detached threads & OOM-safe handle tracking: `workers_` is a
+//      `std::list<WorkerSlot>` so `FinishSpawnWorker()` pre-allocates each list
+//      node before constructing `std::thread` and moves it into `workers_` via
+//      unconditionally `noexcept` `std::list::splice`, eliminating any
+//      allocation failure after OS thread creation. `Stop()` drains
+//      `pending_spawns_` and `pending_reaps_` before splicing and joining every
+//      remaining handle.
 // =============================================================================
 
 #include "server/worker_pool.hpp"
@@ -25,8 +28,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <list>
 #include <mutex>
-#include <stdexcept>
+#include <new>
 #include <system_error>
 #include <utility>
 
@@ -47,7 +51,9 @@ uint32_t ResolveMaxThreads(uint32_t requested, uint32_t core_threads) noexcept {
   if (requested > 0) {
     return std::max(requested, core_threads);
   }
-  return std::max<uint32_t>(core_threads * 8u, 64u);
+  const uint64_t scaled = uint64_t{core_threads} * 8u;
+  return static_cast<uint32_t>(
+      std::min<uint64_t>(std::max<uint64_t>(scaled, 64u), UINT32_MAX));
 }
 
 uint32_t ResolveReservedHighThreads(uint32_t requested,
@@ -75,19 +81,11 @@ WorkerPool::WorkerPool(WorkerPoolConfig config)
                                      core_threads_)),
       idle_shrink_timeout_(
           ResolveIdleTimeout(config.idle_shrink_timeout_ms)) {
-  // Pre-reserve `workers_` to the Option 1 hard OS-thread ceiling so future
-  // elastic worker insertions under `threads_mu_` are allocation-free and
-  // noexcept even during `OnEnterBlocking`.
-  {
-    std::lock_guard<std::mutex> tlk(threads_mu_);
-    workers_.reserve(static_cast<size_t>(max_threads_) +
-                     static_cast<size_t>(reserved_high_threads_));
-  }
-
-  // Launch permanent core threads. Each slot is reserved under `mu_` first and
-  // the `std::thread` is constructed strictly outside `mu_`; if thread creation
-  // fails mid-constructor, we cleanly roll back and `Stop()` already-started
-  // threads so zero threads ever leak.
+  // Launch permanent core threads. Each slot is reserved under `mu_` first, and
+  // `FinishSpawnWorker()` pre-allocates a 1-element `std::list<WorkerSlot>`
+  // before constructing `std::thread` outside `mu_` so OOM or thread-creation
+  // failure leaves zero leaked OS threads and `Stop()` cleanly joins any
+  // already-started core threads.
   for (uint32_t i = 0; i < core_threads_; ++i) {
     SpawnTicket ticket;
     {
@@ -212,7 +210,7 @@ void WorkerPool::Stop() {
   general_cv_.notify_all();
   reserved_cv_.notify_all();
 
-  std::vector<WorkerSlot> to_join;
+  std::list<WorkerSlot> to_join;
   {
     std::lock_guard<std::mutex> tlk(threads_mu_);
     to_join.swap(workers_);
@@ -396,28 +394,36 @@ bool WorkerPool::FinishSpawnWorker(const SpawnTicket& ticket) noexcept {
     return false;
   }
 
-  std::thread spawned;
   bool spawn_ok = false;
   try {
+    // Pre-allocate the 1-element `std::list<WorkerSlot>` node BEFORE
+    // constructing `std::thread`: if `std::bad_alloc` or `std::system_error`
+    // throws, zero OS threads are created and the reserved slot rolls back
+    // cleanly under `mu_`.
+    std::list<WorkerSlot> staged(1);
+    staged.front().id = ticket.worker_id;
     if (ticket.is_reserved) {
-      spawned = std::thread(&WorkerPool::ReservedWorkerLoop, this,
-                            ticket.worker_id);
+      staged.front().thread =
+          std::thread(&WorkerPool::ReservedWorkerLoop, this, ticket.worker_id);
     } else {
-      spawned = std::thread(&WorkerPool::GeneralWorkerLoop, this,
-                            ticket.worker_id, ticket.is_core);
+      staged.front().thread = std::thread(&WorkerPool::GeneralWorkerLoop, this,
+                                          ticket.worker_id, ticket.is_core);
+    }
+
+    // Move the pre-allocated node into `workers_` under `threads_mu_` via
+    // `std::list::splice`, which is unconditionally `noexcept` and
+    // allocation-free — guaranteeing OOM can never occur after OS thread spawn.
+    {
+      std::lock_guard<std::mutex> tlk(threads_mu_);
+      workers_.splice(workers_.end(), staged);
     }
     spawn_ok = true;
+  } catch (const std::bad_alloc&) {
+    spawn_ok = false;
   } catch (const std::system_error&) {
     spawn_ok = false;
   } catch (...) {
     spawn_ok = false;
-  }
-
-  if (spawn_ok) {
-    // `workers_` was pre-reserved to `max_threads_ + reserved_high_threads_`
-    // in the constructor, so `push_back` cannot reallocate or throw.
-    std::lock_guard<std::mutex> tlk(threads_mu_);
-    workers_.push_back(WorkerSlot{ticket.worker_id, std::move(spawned)});
   }
 
   bool notify_lifecycle = false;
@@ -492,26 +498,27 @@ void WorkerPool::ReapExitedThreads() {
   } reap_guard{this, &unfound_ids};
 
   std::vector<WorkerSlot> to_join;
+  // Reserve both vectors before locking `threads_mu_` and mutating `workers_`
+  // so neither `push_back` can throw `std::bad_alloc` after moving joinable
+  // thread handles out of `workers_`.
+  unfound_ids.reserve(exited_ids.size());
   to_join.reserve(exited_ids.size());
 
   {
     std::lock_guard<std::mutex> tlk(threads_mu_);
     for (const uint64_t id : exited_ids) {
       bool found = false;
-      for (size_t i = 0; i < workers_.size(); ++i) {
-        if (workers_[i].id == id) {
-          to_join.push_back(std::move(workers_[i]));
-          if (i + 1 < workers_.size()) {
-            workers_[i] = std::move(workers_.back());
-          }
-          workers_.pop_back();
+      for (auto it = workers_.begin(); it != workers_.end(); ++it) {
+        if (it->id == id) {
+          to_join.push_back(std::move(*it));
+          workers_.erase(it);
           found = true;
           break;
         }
       }
       if (!found) {
         // Rare race: a retiring thread exited before its spawner finished
-        // `workers_.push_back`. Re-queue under `mu_` so a subsequent `Submit()`
+        // `workers_.splice`. Re-queue under `mu_` so a subsequent `Submit()`
         // or `Stop()` still joins it.
         unfound_ids.push_back(id);
       }

@@ -5,10 +5,14 @@
 // Exercises:
 //   - `SharedGate`: cross-thread shared lock handoff (`BEGIN` on thread A,
 //     `COMMIT` on thread B) and writer-fairness under concurrent readers.
-//   - `PgServer` configuration defaults (`worker_threads()`, `max_connections()`).
+//   - `PgServer` configuration defaults (`worker_threads()`,
+//     `max_worker_threads()`, `max_connections()`, `GetWorkerPoolStats()`).
 //   - Concurrent Asio C++20 coroutine wire connections over `socketpair()`
 //     running explicit `BEGIN` / DML / `COMMIT` transactions and Extended Query
 //     frames concurrently without blocking or corrupting state.
+//   - Small-pool lock-starvation protection (`WorkerPool` `Priority::HIGH`
+//     reserved lane keeping active and failed transactions progressing under
+//     full `max_threads` `IDLE` saturation across Simple and Extended Query).
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -810,6 +814,13 @@ TEST(AsioServerTest, PgServerMaxWorkerThreadsAndStatsDefaults) {
                        /*max_connections=*/16, /*max_worker_threads=*/2);
   EXPECT_EQ(clamped_cap.worker_threads(), 4u);
   EXPECT_EQ(clamped_cap.max_worker_threads(), 4u);
+
+  // Verify `core_threads * 8` saturates to `UINT32_MAX` without `uint32_t`
+  // multiplication overflow.
+  PgServer overflow_clamped(db.get(), "127.0.0.1", 0,
+                            /*worker_threads=*/600000000u,
+                            /*max_connections=*/16, /*max_worker_threads=*/0);
+  EXPECT_EQ(overflow_clamped.max_worker_threads(), UINT32_MAX);
 }
 
 TEST(AsioServerTest,

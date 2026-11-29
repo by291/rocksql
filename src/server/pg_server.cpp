@@ -84,7 +84,9 @@ uint32_t ResolveMaxWorkerThreadCount(uint32_t requested,
   if (requested > 0) {
     return std::max(requested, core_threads);
   }
-  return std::max<uint32_t>(core_threads * 8u, 64u);
+  const uint64_t scaled = uint64_t{core_threads} * 8u;
+  return static_cast<uint32_t>(
+      std::min<uint64_t>(std::max<uint64_t>(scaled, 64u), UINT32_MAX));
 }
 
 std::string FormatTcpEndpoint(const asio::ip::tcp::endpoint& ep) {

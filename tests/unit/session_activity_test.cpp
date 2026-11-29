@@ -909,6 +909,24 @@ struct BlockingHookCounter {
   }
 };
 
+// Joins a `std::thread` on scope exit so an early `ASSERT_TRUE` failure never
+// destroys a joinable thread handle and triggers `std::terminate()`.
+class ScopedThreadJoin {
+ public:
+  explicit ScopedThreadJoin(std::thread* thread) noexcept : thread_(thread) {}
+  ~ScopedThreadJoin() {
+    if (thread_ != nullptr && thread_->joinable()) {
+      thread_->join();
+    }
+  }
+
+  ScopedThreadJoin(const ScopedThreadJoin&) = delete;
+  ScopedThreadJoin& operator=(const ScopedThreadJoin&) = delete;
+
+ private:
+  std::thread* thread_;
+};
+
 }  // namespace
 
 TEST(SessionActivityTest, BlockingWaitScopeReentrantNestingAndNoOpWithoutHooks) {
@@ -1079,6 +1097,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       gate.unlock();
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     gate.lock_shared();
     gate.unlock_shared();
     unlocker.join();
@@ -1096,6 +1115,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       gate.unlock();
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     ASSERT_TRUE(gate.LockSharedInterruptible(&act).ok());
     gate.unlock_shared();
     unlocker.join();
@@ -1112,6 +1132,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       gate.unlock_shared();
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     gate.lock();
     gate.unlock();
     unlocker.join();
@@ -1129,6 +1150,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       gate.unlock_shared();
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     ASSERT_TRUE(gate.LockExclusiveInterruptible(&act).ok());
     gate.unlock();
     unlocker.join();
@@ -1148,6 +1170,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       gate.unlock_shared();
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     ASSERT_TRUE(gate.UpgradeSharedToExclusiveInterruptible(&act).ok());
     r1.release();
     gate.unlock();
@@ -1169,6 +1192,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       lm.ReleaseAll(10);
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     auto res = lm.Acquire(11, 202, 10, k1, RowLockMode::EXCLUSIVE,
                           LockWaitPolicy::BLOCK, &act);
     ASSERT_TRUE(res.ok()) << res.status().message();
@@ -1192,6 +1216,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       ssi_wait.OnAbort(10);
     });
+    ScopedThreadJoin join_unlocker(&unlocker);
     ASSERT_TRUE(
         ssi_wait
             .AcquireSafeSnapshot(20, &act, []() { return uint64_t{1}; })
@@ -1211,6 +1236,7 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
       counter.WaitForEnterOrTimeout();
       act.RequestCancel();
     });
+    ScopedThreadJoin join_canceller(&canceller);
     Status cancel_st = act.SleepUntilInterruptible(
         std::chrono::steady_clock::now() + std::chrono::seconds(5));
     canceller.join();
@@ -1219,10 +1245,12 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
     EXPECT_GE(counter.enters.load(), 1);
     EXPECT_EQ(counter.exits.load(), counter.enters.load());
 
+    // Use a 50ms sleep window so brief OS scheduler preemptions cannot expire
+    // the deadline before `SleepUntilInterruptible` enters `ScopedBlockingWait`.
     counter.Reset();
     act.BeginStatementExecution(0);
     ASSERT_TRUE(act.SleepUntilInterruptible(std::chrono::steady_clock::now() +
-                                            std::chrono::milliseconds(10))
+                                            std::chrono::milliseconds(50))
                     .ok());
     act.EndStatementExecution();
     EXPECT_GE(counter.enters.load(), 1);

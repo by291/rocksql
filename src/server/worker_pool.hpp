@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -150,9 +151,11 @@ class WorkerPool {
   SpawnTicket ReserveWorkerSlotLocked(bool is_reserved, bool is_core,
                                       bool count_as_elastic) noexcept;
 
-  // Constructs the `std::thread` outside `mu_`, registers the handle under
-  // `threads_mu_`, and releases `pending_spawns_`. On `std::system_error`,
-  // rolls back the reserved slot counters cleanly under `mu_`.
+  // Pre-allocates a staged `std::list<WorkerSlot>` node before constructing
+  // `std::thread` outside `mu_`, moves it into `workers_` via `noexcept`
+  // `std::list::splice` under `threads_mu_`, and releases `pending_spawns_`.
+  // On `std::bad_alloc` or `std::system_error`, rolls back the reserved slot
+  // counters cleanly under `mu_` with zero OS thread created.
   bool FinishSpawnWorker(const SpawnTicket& ticket) noexcept;
 
   // Joins and removes worker handles whose OS threads already exited on idle
@@ -206,8 +209,11 @@ class WorkerPool {
   // Separate leaf mutex strictly for registering/extracting `std::thread`
   // handles. Never acquired while holding `mu_`, and `join()` is always
   // invoked after unlocking `threads_mu_`.
+  // Stored in `std::list` so `FinishSpawnWorker()` can pre-allocate the node
+  // before `std::thread` construction and move it in via unconditionally
+  // `noexcept`, allocation-free `std::list::splice`.
   std::mutex threads_mu_;
-  std::vector<WorkerSlot> workers_;
+  std::list<WorkerSlot> workers_;
 };
 
 }  // namespace rocksql

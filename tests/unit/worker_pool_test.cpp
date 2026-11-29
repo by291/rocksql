@@ -61,6 +61,26 @@ class BlockingLatch {
   bool released_ = false;
 };
 
+// Declared immediately AFTER `WorkerPool` so C++ reverse destruction releases
+// `BlockingLatch` first, unblocking any waiting workers before `~WorkerPool()`
+// joins them and before task-captured atomics / `BlockingLatch` are destroyed.
+class ScopedLatchRelease {
+ public:
+  explicit ScopedLatchRelease(BlockingLatch* latch) noexcept
+      : latch_(latch) {}
+  ~ScopedLatchRelease() {
+    if (latch_ != nullptr) {
+      latch_->Release();
+    }
+  }
+
+  ScopedLatchRelease(const ScopedLatchRelease&) = delete;
+  ScopedLatchRelease& operator=(const ScopedLatchRelease&) = delete;
+
+ private:
+  BlockingLatch* latch_;
+};
+
 template <typename Pred>
 bool WaitUntil(Pred&& pred,
                std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
@@ -77,17 +97,18 @@ bool WaitUntil(Pred&& pred,
 }  // namespace
 
 TEST(WorkerPoolTest, CompensationThreadUnblocksHolderWhenAllCoreThreadsBlocked) {
+  BlockingLatch latch;
+  std::atomic<int> completed{0};
+  std::atomic<bool> task3_saw_compensation{false};
+  std::atomic<bool> task3_saw_peak{false};
+
   WorkerPool pool(WorkerPoolConfig{
       .core_threads = 2,
       .max_threads = 6,
       .reserved_high_threads = 2,
       .idle_shrink_timeout_ms = 30000,
   });
-
-  BlockingLatch latch;
-  std::atomic<int> completed{0};
-  std::atomic<bool> task3_saw_compensation{false};
-  std::atomic<bool> task3_saw_peak{false};
+  ScopedLatchRelease release_guard(&latch);
 
   for (int i = 0; i < 2; ++i) {
     ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
@@ -128,6 +149,12 @@ TEST(WorkerPoolTest, CompensationThreadUnblocksHolderWhenAllCoreThreadsBlocked) 
 }
 
 TEST(WorkerPoolTest, NestedScopedBlockingWaitIsReentrantAndNoOpOutsidePool) {
+  std::atomic<bool> done{false};
+  uint32_t observed_outer = 99;
+  uint32_t observed_inner = 99;
+  uint32_t observed_after_inner = 99;
+  uint32_t observed_after_outer = 99;
+
   WorkerPool pool(WorkerPoolConfig{
       .core_threads = 2,
       .max_threads = 4,
@@ -140,12 +167,6 @@ TEST(WorkerPoolTest, NestedScopedBlockingWaitIsReentrantAndNoOpOutsidePool) {
     EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
   }
   EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
-
-  std::atomic<bool> done{false};
-  uint32_t observed_outer = 99;
-  uint32_t observed_inner = 99;
-  uint32_t observed_after_inner = 99;
-  uint32_t observed_after_outer = 99;
 
   ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
     {
@@ -173,17 +194,18 @@ TEST(WorkerPoolTest, NestedScopedBlockingWaitIsReentrantAndNoOpOutsidePool) {
 }
 
 TEST(WorkerPoolTest, HighPriorityReservedLaneSurvivesFullNormalSaturation) {
+  BlockingLatch latch;
+  std::atomic<int> normal_completed{0};
+  std::atomic<bool> high_executed{false};
+  std::atomic<bool> high_ran_while_normals_blocked{false};
+
   WorkerPool pool(WorkerPoolConfig{
       .core_threads = 2,
       .max_threads = 2,
       .reserved_high_threads = 2,
       .idle_shrink_timeout_ms = 30000,
   });
-
-  BlockingLatch latch;
-  std::atomic<int> normal_completed{0};
-  std::atomic<bool> high_executed{false};
-  std::atomic<bool> high_ran_while_normals_blocked{false};
+  ScopedLatchRelease release_guard(&latch);
 
   // Saturate both general threads with blocked NORMAL tasks.
   for (int i = 0; i < 2; ++i) {
@@ -245,15 +267,17 @@ TEST(WorkerPoolTest, HighPriorityReservedLaneSurvivesFullNormalSaturation) {
 }
 
 TEST(WorkerPoolTest, IdleCompensationAndReservedThreadsShrinkBackToCore) {
+  BlockingLatch latch;
+  std::atomic<int> completed{0};
+  std::atomic<int> post_shrink_done{0};
+
   WorkerPool pool(WorkerPoolConfig{
       .core_threads = 2,
       .max_threads = 6,
       .reserved_high_threads = 2,
       .idle_shrink_timeout_ms = 50,
   });
-
-  BlockingLatch latch;
-  std::atomic<int> completed{0};
+  ScopedLatchRelease release_guard(&latch);
 
   // Spike general pool all the way to max_threads = 6 with blocked NORMAL tasks.
   for (int i = 0; i < 6; ++i) {
@@ -297,7 +321,6 @@ TEST(WorkerPoolTest, IdleCompensationAndReservedThreadsShrinkBackToCore) {
   EXPECT_GE(shrunk_stats.idle_retirements, 5u);
 
   // Verify the shrunk pool still executes fresh NORMAL and HIGH tasks cleanly.
-  std::atomic<int> post_shrink_done{0};
   ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
     post_shrink_done.fetch_add(1, std::memory_order_release);
   }));
@@ -311,12 +334,12 @@ TEST(WorkerPoolTest, IdleCompensationAndReservedThreadsShrinkBackToCore) {
 }
 
 TEST(WorkerPoolTest, StopDrainsQueuedWorkAndJoinsAllThreads) {
+  std::atomic<int> executed{0};
   WorkerPool pool(WorkerPoolConfig{
       .core_threads = 2,
       .max_threads = 4,
   });
 
-  std::atomic<int> executed{0};
   for (int i = 0; i < 32; ++i) {
     const auto prio = (i % 2 == 0) ? WorkerPool::Priority::NORMAL
                                    : WorkerPool::Priority::HIGH;
@@ -343,12 +366,17 @@ TEST(WorkerPoolTest, StopDrainsQueuedWorkAndJoinsAllThreads) {
 }
 
 TEST(WorkerPoolTest, ExceptionInsideTaskDoesNotLeakWorkerOrSlot) {
+  BlockingLatch latch;
+  std::atomic<int> blocked_completed{0};
+  std::atomic<int> followup_done{0};
+
   WorkerPool pool(WorkerPoolConfig{
       .core_threads = 2,
       .max_threads = 2,
       .reserved_high_threads = 2,
       .idle_shrink_timeout_ms = 30000,
   });
+  ScopedLatchRelease release_guard(&latch);
 
   // 1. Throw inside a NORMAL task on a general thread.
   ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, []() {
@@ -362,8 +390,6 @@ TEST(WorkerPoolTest, ExceptionInsideTaskDoesNotLeakWorkerOrSlot) {
 
   // 2. Saturate both general threads and throw inside a HIGH task on the
   //    reserved lane, verifying reserved running slots also remain balanced.
-  BlockingLatch latch;
-  std::atomic<int> blocked_completed{0};
   for (int i = 0; i < 2; ++i) {
     ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
       latch.Wait();
@@ -393,7 +419,6 @@ TEST(WorkerPoolTest, ExceptionInsideTaskDoesNotLeakWorkerOrSlot) {
   }));
 
   // 3. Verify subsequent NORMAL and HIGH tasks still execute cleanly.
-  std::atomic<int> followup_done{0};
   ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
     followup_done.fetch_add(1, std::memory_order_release);
   }));

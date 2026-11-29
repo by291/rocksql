@@ -705,6 +705,14 @@ TEST(LoggingCliTest, MaxWorkerThreadsDefaultsCliEnvAndBounds) {
   EXPECT_NE(help_res.message.find("--max-worker-threads"), std::string::npos);
 
   // 3. Valid CLI bounds (`0`, `128`, `4096`) in space and equals forms.
+  DbConfig zero_cfg;
+  zero_cfg.max_worker_threads = 99;
+  ASSERT_EQ(
+      RunCli({"rocksql-server", "--max-worker-threads", "0"}, &zero_cfg)
+          .status,
+      CliParseStatus::OK);
+  EXPECT_EQ(zero_cfg.max_worker_threads, 0u);
+
   DbConfig cli_cfg;
   ASSERT_EQ(
       RunCli({"rocksql-server", "--max-worker-threads", "128"}, &cli_cfg)
