@@ -629,5 +629,222 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
   EXPECT_EQ(engine_res.value()->data_dir(), db_dir.string());
 }
 
+TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
+  ScopedTempDir tmp("merge_cursor");
+  SortedSpillStore store(tmp.path().string(), "merge_runs");
+
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"k10", "r0_10"},
+                               {"k20", "r0_20"},
+                               {"k30", "r0_30"},
+                               {"k50", "r0_50"},
+                           })
+                  .ok());
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"k20", "r1_20"},
+                               {"k35", "r1_35"},
+                               {"k40", "r1_40"},
+                           })
+                  .ok());
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"k15", "r2_15"},
+                               {"k20", "r2_20"},
+                               {"k40", "r2_40"},
+                           })
+                  .ok());
+
+  class MapMemorySource final : public SpillMergeCursor::MemorySource {
+   public:
+    explicit MapMemorySource(const std::map<std::string, std::string>& m)
+        : it_(m.begin()), end_(m.end()) {}
+
+    [[nodiscard]] bool Valid() const noexcept override { return it_ != end_; }
+    [[nodiscard]] std::string_view Key() const noexcept override {
+      return it_->first;
+    }
+    [[nodiscard]] std::string_view Value() const noexcept override {
+      return it_->second;
+    }
+    void Next() override { ++it_; }
+
+   private:
+    std::map<std::string, std::string>::const_iterator it_;
+    std::map<std::string, std::string>::const_iterator end_;
+  };
+
+  const std::map<std::string, std::string> mem_entries{
+      {"k05", "mem_05"},
+      {"k20", "mem_20"},
+      {"k35", "mem_35"},
+      {"k45", "mem_45"},
+      {"k60", "mem_60"},
+  };
+
+  struct SeenEntry {
+    std::string key;
+    std::string val;
+    size_t gen;
+    bool is_mem;
+
+    bool operator==(const SeenEntry& rhs) const = default;
+  };
+
+  auto collect = [](SpillMergeCursor* cursor) {
+    std::vector<SeenEntry> out;
+    while (cursor->Valid()) {
+      out.push_back(SeenEntry{
+          std::string(cursor->Key()),
+          std::string(cursor->Value()),
+          cursor->Generation(),
+          cursor->IsMemory(),
+      });
+      cursor->Next();
+    }
+    return out;
+  };
+
+  // 1. OLDEST_FIRST full scan across all 3 runs + memory source.
+  {
+    MapMemorySource mem_src(mem_entries);
+    SpillMergeCursor cursor(store, MergeOrder::OLDEST_FIRST, "", "", &mem_src);
+    ASSERT_TRUE(cursor.status().ok()) << cursor.status().message();
+    const std::vector<SeenEntry> got = collect(&cursor);
+    ASSERT_TRUE(cursor.status().ok());
+
+    const std::vector<SeenEntry> expected{
+        {"k05", "mem_05", 3, true}, {"k10", "r0_10", 0, false},
+        {"k15", "r2_15", 2, false}, {"k20", "r0_20", 0, false},
+        {"k20", "r1_20", 1, false}, {"k20", "r2_20", 2, false},
+        {"k20", "mem_20", 3, true}, {"k30", "r0_30", 0, false},
+        {"k35", "r1_35", 1, false}, {"k35", "mem_35", 3, true},
+        {"k40", "r1_40", 1, false}, {"k40", "r2_40", 2, false},
+        {"k45", "mem_45", 3, true}, {"k50", "r0_50", 0, false},
+        {"k60", "mem_60", 3, true},
+    };
+    EXPECT_EQ(got, expected);
+  }
+
+  // 2. NEWEST_FIRST bounded scan [k20, k45) (inclusive start, exclusive end).
+  {
+    MapMemorySource mem_src(mem_entries);
+    SpillMergeCursor cursor(store, MergeOrder::NEWEST_FIRST, "k20", "k45",
+                            &mem_src);
+    ASSERT_TRUE(cursor.status().ok()) << cursor.status().message();
+    const std::vector<SeenEntry> got = collect(&cursor);
+    ASSERT_TRUE(cursor.status().ok());
+
+    const std::vector<SeenEntry> expected{
+        {"k20", "mem_20", 3, true}, {"k20", "r2_20", 2, false},
+        {"k20", "r1_20", 1, false}, {"k20", "r0_20", 0, false},
+        {"k30", "r0_30", 0, false}, {"k35", "mem_35", 3, true},
+        {"k35", "r1_35", 1, false}, {"k40", "r2_40", 2, false},
+        {"k40", "r1_40", 1, false},
+    };
+    EXPECT_EQ(got, expected);
+  }
+
+  // 3. Move construction & move assignment mid-scan preserve SSO keys & state.
+  {
+    MapMemorySource mem_src(mem_entries);
+    SpillMergeCursor cursor(store, MergeOrder::NEWEST_FIRST, "k35", "",
+                            &mem_src);
+    ASSERT_TRUE(cursor.Valid());
+    EXPECT_EQ(cursor.Key(), "k35");
+    EXPECT_EQ(cursor.Value(), "mem_35");
+    EXPECT_TRUE(cursor.IsMemory());
+
+    SpillMergeCursor moved_ctor(std::move(cursor));
+    EXPECT_FALSE(cursor.Valid());
+    ASSERT_TRUE(moved_ctor.Valid());
+    EXPECT_EQ(moved_ctor.Key(), "k35");
+    moved_ctor.Next();
+
+    SpillMergeCursor moved_assign;
+    moved_assign = std::move(moved_ctor);
+    EXPECT_FALSE(moved_ctor.Valid());
+    const std::vector<SeenEntry> tail = collect(&moved_assign);
+    ASSERT_TRUE(moved_assign.status().ok());
+
+    const std::vector<SeenEntry> expected_tail{
+        {"k35", "r1_35", 1, false}, {"k40", "r2_40", 2, false},
+        {"k40", "r1_40", 1, false}, {"k45", "mem_45", 3, true},
+        {"k50", "r0_50", 0, false}, {"k60", "mem_60", 3, true},
+    };
+    EXPECT_EQ(tail, expected_tail);
+  }
+
+  // 4. Empty half-open range [k30, k30) and [k40, k20) yield invalid with Ok.
+  {
+    MapMemorySource mem_src(mem_entries);
+    SpillMergeCursor eq_bounds(store, MergeOrder::OLDEST_FIRST, "k30", "k30",
+                               &mem_src);
+    EXPECT_FALSE(eq_bounds.Valid());
+    EXPECT_TRUE(eq_bounds.status().ok());
+
+    SpillMergeCursor rev_bounds(store, MergeOrder::NEWEST_FIRST, "k40", "k20",
+                                &mem_src);
+    EXPECT_FALSE(rev_bounds.Valid());
+    EXPECT_TRUE(rev_bounds.status().ok());
+  }
+
+  // 5. 0-run store + memory source yields bounded memory entries cleanly.
+  {
+    SortedSpillStore empty_store(tmp.path().string(), "empty_runs");
+    MapMemorySource mem_src(mem_entries);
+    SpillMergeCursor mem_only(empty_store, MergeOrder::NEWEST_FIRST, "k10",
+                              "k50", &mem_src);
+    ASSERT_TRUE(mem_only.status().ok());
+    const std::vector<SeenEntry> got = collect(&mem_only);
+    EXPECT_EQ(got, (std::vector<SeenEntry>{
+                       {"k20", "mem_20", 0, true},
+                       {"k35", "mem_35", 0, true},
+                       {"k45", "mem_45", 0, true},
+                   }));
+  }
+}
+
+TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
+  ScopedTempDir tmp("merge_cursor_err");
+  SortedSpillStore store(tmp.path().string(), "corrupt_runs");
+
+  // Write a multi-block run (> 64 KiB) so initial construction succeeds on the
+  // first read-ahead buffer and subsequent `Next()` triggers an EOF refill error
+  // after file truncation.
+  std::map<std::string, std::string> big_run;
+  for (int i = 0; i < 300; ++i) {
+    big_run.emplace(MakeKey(i), std::string(400, 'z'));
+  }
+  ASSERT_TRUE(AppendMapRun(&store, big_run).ok());
+  const uint64_t orig_size = fs::file_size(store.file_path());
+  ASSERT_GT(orig_size, SortedSpillStore::kIoBufferBytes);
+
+  // Truncate inside the second 64 KiB block: cursor starts valid, then latches
+  // error and stops yielding on `Next()`.
+  fs::resize_file(store.file_path(), orig_size - 64);
+  {
+    SpillMergeCursor cursor(store, MergeOrder::OLDEST_FIRST);
+    ASSERT_TRUE(cursor.status().ok());
+    ASSERT_TRUE(cursor.Valid());
+    while (cursor.Valid()) {
+      cursor.Next();
+    }
+    EXPECT_FALSE(cursor.Valid());
+    EXPECT_FALSE(cursor.status().ok());
+    EXPECT_EQ(cursor.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // Truncate within the very first block: cursor latches error at construction.
+  fs::resize_file(store.file_path(), 4);
+  {
+    SpillMergeCursor cursor(store, MergeOrder::NEWEST_FIRST);
+    EXPECT_FALSE(cursor.Valid());
+    EXPECT_FALSE(cursor.status().ok());
+    EXPECT_EQ(cursor.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -30,6 +30,7 @@ add_library(rocksql_core STATIC
   src/txn/ssi_manager.cpp
   src/txn/spill_store.cpp
   src/txn/txn_write_buffer.cpp
+  src/txn/txn_write_buffer_codec.cpp
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
   src/txn/mvcc_gc.cpp

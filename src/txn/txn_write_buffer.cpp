@@ -8,62 +8,21 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstring>
-#include <queue>
 #include <utility>
 
 #include "storage/row_codec.hpp"
+#include "txn/txn_write_buffer_codec.hpp"
 
 namespace rocksql {
+
+using txn_write_buffer_detail::DecodeU64Le;
+using txn_write_buffer_detail::EncodeU64Le;
+using txn_write_buffer_detail::TxnWriteBufferCodec;
+
 namespace {
 
 // -----------------------------------------------------------------------------
-// Little-Endian Fixed-Width Serialization Helpers
-// -----------------------------------------------------------------------------
-
-void AppendU32Le(uint32_t value, std::string* dst) {
-  const uint8_t bytes[4] = {
-      static_cast<uint8_t>(value & 0xFFU),
-      static_cast<uint8_t>((value >> 8) & 0xFFU),
-      static_cast<uint8_t>((value >> 16) & 0xFFU),
-      static_cast<uint8_t>((value >> 24) & 0xFFU),
-  };
-  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-}
-
-uint32_t DecodeU32Le(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-
-void AppendU64Le(uint64_t value, std::string* dst) {
-  uint8_t bytes[8];
-  for (size_t i = 0; i < 8; ++i) {
-    bytes[i] = static_cast<uint8_t>((value >> (i * 8U)) & 0xFFU);
-  }
-  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-}
-
-uint64_t DecodeU64Le(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  uint64_t value = 0;
-  for (size_t i = 0; i < 8; ++i) {
-    value |= static_cast<uint64_t>(p[i]) << (i * 8U);
-  }
-  return value;
-}
-
-std::string EncodeU64Le(uint64_t value) {
-  std::string out;
-  out.reserve(sizeof(uint64_t));
-  AppendU64Le(value, &out);
-  return out;
-}
-
-// -----------------------------------------------------------------------------
-// MVCC Write-Intent Merging & Payload Byte Estimators
+// MVCC Write-Intent Merging
 // -----------------------------------------------------------------------------
 
 // Merges `incoming` statement mutation into `existing` write-set entry while
@@ -97,85 +56,125 @@ WriteEntry MergeStatementEntry(const WriteEntry* existing,
   return incoming;
 }
 
-// Computes the estimated serialized WriteBatch footprint for one MVCC entry:
-// `logical_key` + 8-byte trailing `~commit_ts` suffix + encoded value (or
-// 1-byte tombstone). Maintained incrementally in `committed_bytes_` across all
-// live committed entries so batch-byte sizing and `max_write_bytes` stay O(1).
-[[nodiscard]] size_t EntryEstimatedBytes(std::string_view logical_key,
-                                         const WriteEntry& entry) noexcept {
-  return logical_key.size() + entry.value.size() + sizeof(uint64_t);
-}
-
-[[nodiscard]] size_t StmtMemEntryBytes(std::string_view key,
-                                       const WriteEntry& entry) noexcept {
-  return TxnWriteBuffer::kMapNodeOverheadBytes + key.size() +
-         entry.value.size();
-}
-
-[[nodiscard]] size_t OverrideMemEntryBytes(std::string_view key) noexcept {
-  return TxnWriteBuffer::kMapNodeOverheadBytes + key.size() + sizeof(uint64_t);
-}
-
 // -----------------------------------------------------------------------------
-// Binary Record Codecs for `stmt_spill_` and `stmt_override_spill_`
+// Statement-Tier K-Way Merge Cursors (Backed by `SpillMergeCursor`)
 // -----------------------------------------------------------------------------
 
-std::string EncodeStmtEntry(const WriteEntry& entry) {
-  std::string out;
-  out.reserve(2 + entry.value.size());
-  out.push_back(static_cast<char>(entry.is_delete ? 1 : 0));
-  out.push_back(static_cast<char>(
-      entry.intent == WriteIntent::INSERT ? 0 : 1));
-  out.append(entry.value);
-  return out;
-}
+// Iterates and folds staged statement writes across `stmt_spill_` runs and
+// `stmt_mem_` in ascending key order (`OLDEST_FIRST`), combining multi-run
+// updates to the same key via `MergeStatementEntry`.
+class StmtEntryCursor {
+ public:
+  StmtEntryCursor(std::map<std::string, WriteEntry, std::less<>>* mem,
+                  const SortedSpillStore& spill)
+      : mem_src_{mem->begin(), mem->end()},
+        cursor_(spill, MergeOrder::OLDEST_FIRST, {}, {}, &mem_src_) {}
 
-Status DecodeStmtEntry(std::string_view payload, WriteEntry* out) {
-  if (payload.size() < 2) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "corrupted statement spill record: truncated header");
-  }
-  const uint8_t del_flag = static_cast<uint8_t>(payload[0]);
-  const uint8_t intent_flag = static_cast<uint8_t>(payload[1]);
-  if (del_flag > 1 || intent_flag > 1) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "corrupted statement spill record: invalid flags");
-  }
-  out->is_delete = (del_flag == 1);
-  out->intent = (intent_flag == 0) ? WriteIntent::INSERT
-                                   : WriteIntent::UPDATE_OR_DELETE;
-  out->value.assign(payload.data() + 2, payload.size() - 2);
-  return Status::Ok();
-}
+  StmtEntryCursor(const StmtEntryCursor&) = delete;
+  StmtEntryCursor& operator=(const StmtEntryCursor&) = delete;
+  StmtEntryCursor(StmtEntryCursor&&) = delete;
+  StmtEntryCursor& operator=(StmtEntryCursor&&) = delete;
 
-// Helper for iterating and max-merging `stmt_conflict_ts_overrides_` across
-// `stmt_override_spill_` runs + `stmt_conflict_ts_overrides_` in ascending key
-// order during `CommitStatement()`.
+  [[nodiscard]] const Status& status() const noexcept {
+    return cursor_.status();
+  }
+
+  // Advances to the next distinct key, folding all generations oldest-to-newest
+  // into `*out_entry`. Returns false on clean EOF or error (setting `*out_st`
+  // on error).
+  [[nodiscard]] bool NextKey(std::string* out_key, WriteEntry* out_entry,
+                             Status* out_st) {
+    if (!cursor_.status().ok()) {
+      *out_st = cursor_.status();
+      return false;
+    }
+    if (!cursor_.Valid()) {
+      return false;
+    }
+
+    // Materialize the key BEFORE calling `cursor_.Next()`, since advancing the
+    // winning `RunCursor` overwrites its internal `cur_key_` buffer.
+    out_key->assign(cursor_.Key());
+    if (!ReadCurrentAndAdvance(out_entry, out_st)) {
+      return false;
+    }
+
+    while (cursor_.Valid() && cursor_.Key() == *out_key) {
+      WriteEntry next_entry;
+      if (!ReadCurrentAndAdvance(&next_entry, out_st)) {
+        return false;
+      }
+      *out_entry = MergeStatementEntry(out_entry, std::move(next_entry));
+    }
+
+    if (!cursor_.status().ok()) {
+      *out_st = cursor_.status();
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  struct StmtMemSource final : SpillMergeCursor::MemorySource {
+    StmtMemSource(std::map<std::string, WriteEntry, std::less<>>::iterator b,
+                  std::map<std::string, WriteEntry, std::less<>>::iterator e)
+        : it(b), end(e) {}
+
+    std::map<std::string, WriteEntry, std::less<>>::iterator it{};
+    std::map<std::string, WriteEntry, std::less<>>::iterator end{};
+
+    [[nodiscard]] bool Valid() const noexcept override { return it != end; }
+    [[nodiscard]] std::string_view Key() const noexcept override {
+      return it->first;
+    }
+    void Next() override { ++it; }
+  };
+
+  bool ReadCurrentAndAdvance(WriteEntry* out_entry, Status* out_st) {
+    if (cursor_.IsMemory()) {
+      *out_entry = std::move(mem_src_.it->second);
+    } else {
+      if (Status st =
+              TxnWriteBufferCodec::DecodeStmtEntry(cursor_.Value(), out_entry);
+          !st.ok()) {
+        *out_st = std::move(st);
+        return false;
+      }
+    }
+    cursor_.Next();
+    if (!cursor_.status().ok()) {
+      *out_st = cursor_.status();
+      return false;
+    }
+    return true;
+  }
+
+  StmtMemSource mem_src_;
+  SpillMergeCursor cursor_;
+};
+
+// Iterates and max-merges `stmt_conflict_ts_overrides_` across
+// `stmt_override_spill_` runs + in-memory map in ascending key order during
+// `CommitStatement()`.
 class StmtOverrideCursor {
  public:
   StmtOverrideCursor(const std::map<std::string, uint64_t, std::less<>>& mem,
                      const SortedSpillStore& spill)
-      : mem_it_(mem.begin()),
-        mem_end_(mem.end()),
+      : mem_src_{mem.begin(), mem.end()},
         has_any_(!mem.empty() || spill.HasRuns()) {
-    if (!spill.HasRuns()) {
-      return;
-    }
-    cursors_.reserve(spill.RunCount());
-    for (size_t r = 0; r < spill.RunCount(); ++r) {
-      SortedSpillStore::RunCursor rc = spill.NewRunCursor(r, {}, {});
-      if (!rc.status().ok()) {
-        status_ = rc.status();
-        return;
-      }
-      cursors_.push_back(std::move(rc));
-    }
-    for (size_t r = 0; r < cursors_.size(); ++r) {
-      if (cursors_[r].Valid()) {
-        heap_.push(HeapItem{r, cursors_[r].Key()});
+    if (has_any_) {
+      cursor_ =
+          SpillMergeCursor(spill, MergeOrder::OLDEST_FIRST, {}, {}, &mem_src_);
+      if (!cursor_.status().ok()) {
+        status_ = cursor_.status();
       }
     }
   }
+
+  StmtOverrideCursor(const StmtOverrideCursor&) = delete;
+  StmtOverrideCursor& operator=(const StmtOverrideCursor&) = delete;
+  StmtOverrideCursor(StmtOverrideCursor&&) = delete;
+  StmtOverrideCursor& operator=(StmtOverrideCursor&&) = delete;
 
   [[nodiscard]] const Status& status() const noexcept { return status_; }
 
@@ -189,74 +188,56 @@ class StmtOverrideCursor {
       return std::nullopt;
     }
 
-    while (mem_it_ != mem_end_ && mem_it_->first < key) {
-      ++mem_it_;
-    }
-
-    while (!heap_.empty() && heap_.top().key < key) {
-      if (!PopAndAdvanceTop(nullptr)) {
-        *out_st = status_;
-        return std::nullopt;
-      }
+    while (cursor_.Valid() && cursor_.Key() < key) {
+      cursor_.Next();
     }
 
     std::optional<uint64_t> result;
-    if (mem_it_ != mem_end_ && mem_it_->first == key) {
-      result = mem_it_->second;
-      ++mem_it_;
-    }
-
-    while (!heap_.empty() && heap_.top().key == key) {
-      uint64_t run_ts = 0;
-      if (!PopAndAdvanceTop(&run_ts)) {
-        *out_st = status_;
-        return std::nullopt;
+    while (cursor_.Valid() && cursor_.Key() == key) {
+      uint64_t ts = 0;
+      if (cursor_.IsMemory()) {
+        ts = mem_src_.it->second;
+      } else {
+        if (cursor_.Value().size() != sizeof(uint64_t)) {
+          status_ = Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "corrupted statement conflict_ts spill record length");
+          *out_st = status_;
+          return std::nullopt;
+        }
+        ts = DecodeU64Le(cursor_.Value().data());
       }
-      result = result.has_value() ? std::max(*result, run_ts) : run_ts;
+      result = result.has_value() ? std::max(*result, ts) : ts;
+      cursor_.Next();
     }
 
+    if (!cursor_.status().ok()) {
+      status_ = cursor_.status();
+      *out_st = status_;
+      return std::nullopt;
+    }
     return result;
   }
 
  private:
-  struct HeapItem {
-    size_t run_idx = 0;
-    std::string_view key;
-  };
-  struct HeapCompare {
-    bool operator()(const HeapItem& lhs, const HeapItem& rhs) const noexcept {
-      return lhs.key > rhs.key;
+  struct OverrideMemSource final : SpillMergeCursor::MemorySource {
+    OverrideMemSource(
+        std::map<std::string, uint64_t, std::less<>>::const_iterator b,
+        std::map<std::string, uint64_t, std::less<>>::const_iterator e)
+        : it(b), end(e) {}
+
+    std::map<std::string, uint64_t, std::less<>>::const_iterator it{};
+    std::map<std::string, uint64_t, std::less<>>::const_iterator end{};
+
+    [[nodiscard]] bool Valid() const noexcept override { return it != end; }
+    [[nodiscard]] std::string_view Key() const noexcept override {
+      return it->first;
     }
+    void Next() override { ++it; }
   };
 
-  bool PopAndAdvanceTop(uint64_t* out_ts) {
-    const size_t r = heap_.top().run_idx;
-    heap_.pop();
-    SortedSpillStore::RunCursor& rc = cursors_[r];
-    if (out_ts != nullptr) {
-      if (rc.Value().size() != sizeof(uint64_t)) {
-        status_ = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "corrupted statement conflict_ts spill record length");
-        return false;
-      }
-      *out_ts = DecodeU64Le(rc.Value().data());
-    }
-    rc.Next();
-    if (!rc.status().ok()) {
-      status_ = rc.status();
-      return false;
-    }
-    if (rc.Valid()) {
-      heap_.push(HeapItem{r, rc.Key()});
-    }
-    return true;
-  }
-
-  std::map<std::string, uint64_t, std::less<>>::const_iterator mem_it_;
-  std::map<std::string, uint64_t, std::less<>>::const_iterator mem_end_;
-  std::vector<SortedSpillStore::RunCursor> cursors_;
-  std::priority_queue<HeapItem, std::vector<HeapItem>, HeapCompare> heap_;
+  OverrideMemSource mem_src_;
+  SpillMergeCursor cursor_;
   bool has_any_ = false;
   Status status_ = Status::Ok();
 };
@@ -264,272 +245,23 @@ class StmtOverrideCursor {
 }  // namespace
 
 // =============================================================================
-// Internal Committed & Undo Binary Codecs (Nested-Type Helpers)
-// =============================================================================
-//
-// Declared as static file-scope helpers friend/nested via `TxnWriteBuffer`
-// private types inside `rocksql` using an internal helper struct.
-
-struct TxnWriteBufferCodec {
-  static size_t CommittedMemEntryBytes(
-      std::string_view key,
-      const TxnWriteBuffer::InternalCommittedEntry& entry) noexcept {
-    return TxnWriteBuffer::kMapNodeOverheadBytes + key.size() +
-           entry.write_entry.value.size();
-  }
-
-  static size_t UndoMemRecordBytes(
-      const TxnWriteBuffer::UndoRecord& rec) noexcept {
-    return TxnWriteBuffer::kMapNodeOverheadBytes + rec.key.size() +
-           (rec.prev_entry.has_value() ? rec.prev_entry->write_entry.value.size()
-                                       : 0);
-  }
-
-  static size_t SerializedUndoRecordSize(
-      const TxnWriteBuffer::UndoRecord& rec) noexcept {
-    size_t sz = sizeof(uint32_t) + rec.key.size() + sizeof(uint64_t) + 1;
-    if (rec.prev_entry.has_value()) {
-      sz += 3;
-      if (rec.prev_entry->conflict_ts.has_value()) {
-        sz += sizeof(uint64_t);
-      }
-      sz += sizeof(uint32_t) + rec.prev_entry->write_entry.value.size();
-    }
-    return sz;
-  }
-
-  static std::string EncodeCommittedEntry(
-      const TxnWriteBuffer::InternalCommittedEntry& entry) {
-    std::string out;
-    out.reserve(3 + (entry.conflict_ts.has_value() ? sizeof(uint64_t) : 0) +
-                entry.write_entry.value.size());
-    out.push_back(static_cast<char>(static_cast<uint8_t>(entry.kind)));
-    out.push_back(static_cast<char>(
-        entry.write_entry.intent == WriteIntent::INSERT ? 0 : 1));
-    out.push_back(static_cast<char>(entry.conflict_ts.has_value() ? 1 : 0));
-    if (entry.conflict_ts.has_value()) {
-      AppendU64Le(*entry.conflict_ts, &out);
-    }
-    out.append(entry.write_entry.value);
-    return out;
-  }
-
-  static Status DecodeCommittedHeader(
-      std::string_view payload, TxnWriteBuffer::CommittedEntryKind* out_kind,
-      WriteIntent* out_intent, std::optional<uint64_t>* out_conflict_ts,
-      size_t* out_header_len) {
-    if (payload.size() < 3) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "corrupted committed spill record: truncated header");
-    }
-    const uint8_t kind_raw = static_cast<uint8_t>(payload[0]);
-    const uint8_t intent_raw = static_cast<uint8_t>(payload[1]);
-    const uint8_t has_ts_raw = static_cast<uint8_t>(payload[2]);
-    if (kind_raw > 2 || intent_raw > 1 || has_ts_raw > 1) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "corrupted committed spill record: invalid header");
-    }
-
-    size_t hdr_len = 3;
-    std::optional<uint64_t> ts;
-    if (has_ts_raw == 1) {
-      if (payload.size() < 3 + sizeof(uint64_t)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "corrupted committed spill record: truncated conflict_ts");
-      }
-      ts = DecodeU64Le(payload.data() + 3);
-      hdr_len += sizeof(uint64_t);
-    }
-
-    *out_kind = static_cast<TxnWriteBuffer::CommittedEntryKind>(kind_raw);
-    if (out_intent != nullptr) {
-      *out_intent = (intent_raw == 0) ? WriteIntent::INSERT
-                                      : WriteIntent::UPDATE_OR_DELETE;
-    }
-    if (out_conflict_ts != nullptr) {
-      *out_conflict_ts = ts;
-    }
-    if (out_header_len != nullptr) {
-      *out_header_len = hdr_len;
-    }
-    return Status::Ok();
-  }
-
-  static Status DecodeCommittedEntry(
-      std::string_view payload, TxnWriteBuffer::InternalCommittedEntry* out) {
-    TxnWriteBuffer::CommittedEntryKind kind{};
-    WriteIntent intent = WriteIntent::UPDATE_OR_DELETE;
-    std::optional<uint64_t> conflict_ts;
-    size_t hdr_len = 0;
-    if (Status st = DecodeCommittedHeader(payload, &kind, &intent,
-                                          &conflict_ts, &hdr_len);
-        !st.ok()) {
-      return st;
-    }
-
-    out->kind = kind;
-    out->conflict_ts = conflict_ts;
-    out->write_entry.is_delete =
-        (kind == TxnWriteBuffer::CommittedEntryKind::DELETE);
-    out->write_entry.intent = intent;
-    out->write_entry.value.assign(payload.data() + hdr_len,
-                                  payload.size() - hdr_len);
-    return Status::Ok();
-  }
-
-  static Status AppendUndoRecord(const TxnWriteBuffer::UndoRecord& rec,
-                                 std::string* dst) {
-    if (rec.key.size() > std::numeric_limits<uint32_t>::max()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "undo record key exceeds uint32 length limit");
-    }
-    AppendU32Le(static_cast<uint32_t>(rec.key.size()), dst);
-    dst->append(rec.key);
-    AppendU64Le(rec.prev_min_write_conflict_ts, dst);
-    dst->push_back(static_cast<char>(rec.prev_entry.has_value() ? 1 : 0));
-
-    if (rec.prev_entry.has_value()) {
-      const TxnWriteBuffer::InternalCommittedEntry& prev = *rec.prev_entry;
-      if (prev.write_entry.value.size() >
-          std::numeric_limits<uint32_t>::max()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "undo record value exceeds uint32 length limit");
-      }
-      dst->push_back(static_cast<char>(static_cast<uint8_t>(prev.kind)));
-      dst->push_back(static_cast<char>(
-          prev.write_entry.intent == WriteIntent::INSERT ? 0 : 1));
-      dst->push_back(static_cast<char>(prev.conflict_ts.has_value() ? 1 : 0));
-      if (prev.conflict_ts.has_value()) {
-        AppendU64Le(*prev.conflict_ts, dst);
-      }
-      AppendU32Le(static_cast<uint32_t>(prev.write_entry.value.size()), dst);
-      dst->append(prev.write_entry.value);
-    }
-    return Status::Ok();
-  }
-
-  static Status DecodeUndoRecords(std::string_view chunk, size_t expected_count,
-                                  std::vector<TxnWriteBuffer::UndoRecord>* out,
-                                  size_t* out_mem_bytes) {
-    size_t pos = 0;
-    const size_t start_size = out->size();
-    out->reserve(start_size + expected_count);
-    size_t added_mem_bytes = 0;
-
-    for (size_t i = 0; i < expected_count; ++i) {
-      if (pos + sizeof(uint32_t) > chunk.size()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "corrupted undo spill chunk: truncated key_len");
-      }
-      const uint32_t key_len = DecodeU32Le(chunk.data() + pos);
-      pos += sizeof(uint32_t);
-      if (pos + key_len + sizeof(uint64_t) + 1 > chunk.size()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "corrupted undo spill chunk: truncated header");
-      }
-
-      TxnWriteBuffer::UndoRecord rec;
-      rec.key.assign(chunk.data() + pos, key_len);
-      pos += key_len;
-      rec.prev_min_write_conflict_ts = DecodeU64Le(chunk.data() + pos);
-      pos += sizeof(uint64_t);
-      const uint8_t has_prev = static_cast<uint8_t>(chunk[pos]);
-      pos += 1;
-      if (has_prev > 1) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "corrupted undo spill chunk: invalid has_prev");
-      }
-
-      if (has_prev == 1) {
-        if (pos + 3 > chunk.size()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "corrupted undo spill chunk: truncated prev_entry flags");
-        }
-        const uint8_t kind_raw = static_cast<uint8_t>(chunk[pos]);
-        const uint8_t intent_raw = static_cast<uint8_t>(chunk[pos + 1]);
-        const uint8_t has_ts_raw = static_cast<uint8_t>(chunk[pos + 2]);
-        pos += 3;
-        if (kind_raw > 1 || intent_raw > 1 || has_ts_raw > 1) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "corrupted undo spill chunk: invalid prev_entry flags");
-        }
-
-        TxnWriteBuffer::InternalCommittedEntry prev;
-        prev.kind =
-            static_cast<TxnWriteBuffer::CommittedEntryKind>(kind_raw);
-        prev.write_entry.is_delete =
-            (prev.kind == TxnWriteBuffer::CommittedEntryKind::DELETE);
-        prev.write_entry.intent = (intent_raw == 0)
-                                      ? WriteIntent::INSERT
-                                      : WriteIntent::UPDATE_OR_DELETE;
-        if (has_ts_raw == 1) {
-          if (pos + sizeof(uint64_t) > chunk.size()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "corrupted undo spill chunk: truncated prev conflict_ts");
-          }
-          prev.conflict_ts = DecodeU64Le(chunk.data() + pos);
-          pos += sizeof(uint64_t);
-        }
-
-        if (pos + sizeof(uint32_t) > chunk.size()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "corrupted undo spill chunk: truncated prev value_len");
-        }
-        const uint32_t val_len = DecodeU32Le(chunk.data() + pos);
-        pos += sizeof(uint32_t);
-        if (pos + val_len > chunk.size()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "corrupted undo spill chunk: truncated prev value");
-        }
-        prev.write_entry.value.assign(chunk.data() + pos, val_len);
-        pos += val_len;
-        rec.prev_entry = std::move(prev);
-      }
-
-      added_mem_bytes += UndoMemRecordBytes(rec);
-      out->push_back(std::move(rec));
-    }
-
-    if (pos != chunk.size()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "corrupted undo spill chunk: trailing bytes");
-    }
-    *out_mem_bytes += added_mem_bytes;
-    return Status::Ok();
-  }
-};
-
-// =============================================================================
 // TxnWriteBuffer::Iterator
 // =============================================================================
 
 struct TxnWriteBuffer::Iterator::MergeState {
-  struct HeapItem {
-    size_t gen = 0;  // 0..run_count-1 for spill runs, run_count for memory.
-    std::string_view key;
-  };
+  struct CommittedMemSource final : SpillMergeCursor::MemorySource {
+    CommittedMap::const_iterator cur{};
+    CommittedMap::const_iterator end{};
 
-  struct HeapCompare {
-    bool operator()(const HeapItem& lhs, const HeapItem& rhs) const noexcept {
-      if (lhs.key != rhs.key) {
-        return lhs.key > rhs.key;  // Min-heap by ascending key.
-      }
-      return lhs.gen < rhs.gen;  // Max-heap by generation so newest wins.
+    [[nodiscard]] bool Valid() const noexcept override { return cur != end; }
+    [[nodiscard]] std::string_view Key() const noexcept override {
+      return cur->first;
     }
+    void Next() override { ++cur; }
   };
 
-  std::vector<SortedSpillStore::RunCursor> run_cursors;
-  CommittedMap::const_iterator mem_cur{};
-  CommittedMap::const_iterator mem_end{};
-  size_t mem_gen = 0;
-  std::priority_queue<HeapItem, std::vector<HeapItem>, HeapCompare> heap;
+  CommittedMemSource mem_source;
+  SpillMergeCursor cursor;
 
   std::string cur_key;
   WriteEntry cur_entry;
@@ -566,33 +298,15 @@ TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
     owner_->active_iterators_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  const size_t run_count = owner->committed_spill_.RunCount();
-  merge_->mem_gen = run_count;
-  merge_->mem_cur = owner->committed_mem_.lower_bound(start_key);
-  merge_->mem_end = owner->committed_mem_.end();
-  if (merge_->mem_cur != merge_->mem_end &&
-      (end_key_.empty() || merge_->mem_cur->first < end_key_)) {
-    merge_->heap.push(
-        MergeState::HeapItem{merge_->mem_gen, merge_->mem_cur->first});
-  }
-
-  merge_->run_cursors.reserve(run_count);
-  for (size_t r = 0; r < run_count; ++r) {
-    SortedSpillStore::RunCursor rc =
-        owner->committed_spill_.NewRunCursor(r, start_key, end_key_);
-    if (!rc.status().ok()) {
-      status_ = rc.status();
-      valid_ = false;
-      return;
-    }
-    merge_->run_cursors.push_back(std::move(rc));
-  }
-
-  for (size_t r = 0; r < run_count; ++r) {
-    if (merge_->run_cursors[r].Valid()) {
-      merge_->heap.push(
-          MergeState::HeapItem{r, merge_->run_cursors[r].Key()});
-    }
+  merge_->mem_source.cur = owner->committed_mem_.lower_bound(start_key);
+  merge_->mem_source.end = owner->committed_mem_.end();
+  merge_->cursor =
+      SpillMergeCursor(owner->committed_spill_, MergeOrder::NEWEST_FIRST,
+                       start_key, end_key_, &merge_->mem_source);
+  if (!merge_->cursor.status().ok()) {
+    status_ = merge_->cursor.status();
+    valid_ = false;
+    return;
   }
 
   AdvanceMerge();
@@ -648,33 +362,24 @@ void TxnWriteBuffer::Iterator::AdvanceMemoryPastErased() {
 
 void TxnWriteBuffer::Iterator::AdvanceMerge() {
   valid_ = false;
-  while (status_.ok() && !merge_->heap.empty()) {
-    const MergeState::HeapItem top = merge_->heap.top();
-    merge_->heap.pop();
-
-    // Copy the winning key and entry BEFORE calling `Next()` on the underlying
+  while (status_.ok() && merge_->cursor.Valid()) {
+    // Copy the winning key and entry BEFORE calling `Next()` on the merge
     // cursor because `RunCursor::Next()` mutates `cur_key_` in place.
-    merge_->cur_key.assign(top.key.data(), top.key.size());
+    const std::string_view top_key = merge_->cursor.Key();
+    merge_->cur_key.assign(top_key.data(), top_key.size());
     CommittedEntryKind top_kind = CommittedEntryKind::PUT;
 
-    if (top.gen == merge_->mem_gen) {
-      const InternalCommittedEntry& entry = merge_->mem_cur->second;
+    if (merge_->cursor.IsMemory()) {
+      const InternalCommittedEntry& entry = merge_->mem_source.cur->second;
       top_kind = entry.kind;
       merge_->cur_conflict_ts = entry.conflict_ts;
       if (top_kind != CommittedEntryKind::ERASED) {
         merge_->cur_entry = entry.write_entry;
       }
-      ++merge_->mem_cur;
-      if (merge_->mem_cur != merge_->mem_end &&
-          (end_key_.empty() || merge_->mem_cur->first < end_key_)) {
-        merge_->heap.push(
-            MergeState::HeapItem{merge_->mem_gen, merge_->mem_cur->first});
-      }
     } else {
-      SortedSpillStore::RunCursor& rc = merge_->run_cursors[top.gen];
       InternalCommittedEntry decoded;
-      const Status dec_st =
-          TxnWriteBufferCodec::DecodeCommittedEntry(rc.Value(), &decoded);
+      const Status dec_st = TxnWriteBufferCodec::DecodeCommittedEntry(
+          merge_->cursor.Value(), &decoded);
       if (!dec_st.ok()) {
         status_ = dec_st;
         return;
@@ -684,39 +389,18 @@ void TxnWriteBuffer::Iterator::AdvanceMerge() {
       if (top_kind != CommittedEntryKind::ERASED) {
         merge_->cur_entry = std::move(decoded.write_entry);
       }
-      rc.Next();
-      if (!rc.status().ok()) {
-        status_ = rc.status();
-        return;
-      }
-      if (rc.Valid()) {
-        merge_->heap.push(MergeState::HeapItem{top.gen, rc.Key()});
-      }
     }
 
-    // Drain strictly older generations of `merge_->cur_key`.
-    while (!merge_->heap.empty() &&
-           merge_->heap.top().key == merge_->cur_key) {
-      const MergeState::HeapItem dup = merge_->heap.top();
-      merge_->heap.pop();
-      if (dup.gen == merge_->mem_gen) {
-        ++merge_->mem_cur;
-        if (merge_->mem_cur != merge_->mem_end &&
-            (end_key_.empty() || merge_->mem_cur->first < end_key_)) {
-          merge_->heap.push(
-              MergeState::HeapItem{merge_->mem_gen, merge_->mem_cur->first});
-        }
-      } else {
-        SortedSpillStore::RunCursor& rc = merge_->run_cursors[dup.gen];
-        rc.Next();
-        if (!rc.status().ok()) {
-          status_ = rc.status();
-          return;
-        }
-        if (rc.Valid()) {
-          merge_->heap.push(MergeState::HeapItem{dup.gen, rc.Key()});
-        }
-      }
+    // Advance past the winning entry and drain strictly older generations of
+    // `merge_->cur_key`.
+    merge_->cursor.Next();
+    while (merge_->cursor.Valid() &&
+           merge_->cursor.Key() == merge_->cur_key) {
+      merge_->cursor.Next();
+    }
+    if (!merge_->cursor.status().ok()) {
+      status_ = merge_->cursor.status();
+      return;
     }
 
     if (top_kind == CommittedEntryKind::ERASED) {
@@ -935,7 +619,7 @@ Status TxnWriteBuffer::FlushStmt() {
         if (it == stmt_mem_.end()) {
           return false;
         }
-        encoded_val = EncodeStmtEntry(it->second);
+        encoded_val = TxnWriteBufferCodec::EncodeStmtEntry(it->second);
         *out_key = it->first;
         *out_val = encoded_val;
         ++it;
@@ -956,15 +640,19 @@ Status TxnWriteBuffer::FlushStmt() {
             std::string_view newer_val) -> std::string {
           WriteEntry existing;
           WriteEntry newer;
-          if (Status s1 = DecodeStmtEntry(existing_val, &existing); !s1.ok()) {
+          if (Status s1 =
+                  TxnWriteBufferCodec::DecodeStmtEntry(existing_val, &existing);
+              !s1.ok()) {
             compact_err = s1;
             return {};
           }
-          if (Status s2 = DecodeStmtEntry(newer_val, &newer); !s2.ok()) {
+          if (Status s2 =
+                  TxnWriteBufferCodec::DecodeStmtEntry(newer_val, &newer);
+              !s2.ok()) {
             compact_err = s2;
             return {};
           }
-          return EncodeStmtEntry(
+          return TxnWriteBufferCodec::EncodeStmtEntry(
               MergeStatementEntry(&existing, std::move(newer)));
         });
     if (!compact_err.ok()) {
@@ -1095,18 +783,10 @@ Status TxnWriteBuffer::FlushUndo() {
   }
 
   std::string serialized_chunk;
-  size_t total_chunk_bytes = 0;
-  for (const UndoRecord& rec : undo_mem_) {
-    total_chunk_bytes += TxnWriteBufferCodec::SerializedUndoRecordSize(rec);
-  }
-  serialized_chunk.reserve(total_chunk_bytes);
-
-  for (const UndoRecord& rec : undo_mem_) {
-    if (Status st =
-            TxnWriteBufferCodec::AppendUndoRecord(rec, &serialized_chunk);
-        !st.ok()) {
-      return st;
-    }
+  if (Status st =
+          TxnWriteBufferCodec::EncodeUndoChunk(undo_mem_, &serialized_chunk);
+      !st.ok()) {
+    return st;
   }
 
   if (Status st = undo_spill_.PushChunk(serialized_chunk, undo_mem_.size());
@@ -1126,8 +806,8 @@ Status TxnWriteBuffer::PopUndoChunk() {
   if (Status st = undo_spill_.PopChunk(&chunk, &count); !st.ok()) {
     return st;
   }
-  return TxnWriteBufferCodec::DecodeUndoRecords(chunk, count, &undo_mem_,
-                                                  &undo_mem_bytes_);
+  return TxnWriteBufferCodec::DecodeUndoChunk(chunk, count, &undo_mem_,
+                                              &undo_mem_bytes_);
 }
 
 Result<std::optional<TxnWriteBuffer::InternalCommittedEntry>>
@@ -1175,8 +855,10 @@ Status TxnWriteBuffer::BufferPut(std::string logical_key,
 
   auto it = stmt_mem_.find(logical_key);
   if (it != stmt_mem_.end()) {
-    const size_t old_payload = EntryEstimatedBytes(it->first, it->second);
-    const size_t new_payload = EntryEstimatedBytes(it->first, incoming);
+    const size_t old_payload =
+        TxnWriteBufferCodec::EntryEstimatedBytes(it->first, it->second);
+    const size_t new_payload =
+        TxnWriteBufferCodec::EntryEstimatedBytes(it->first, incoming);
     assert(stmt_payload_bytes_ >= old_payload &&
            "stmt_payload_bytes_ underflow on BufferPut overwrite");
     const size_t base_stmt = stmt_payload_bytes_ - old_payload;
@@ -1185,21 +867,25 @@ Status TxnWriteBuffer::BufferPut(std::string logical_key,
       return cap_st;
     }
 
-    const size_t old_mem = StmtMemEntryBytes(it->first, it->second);
+    const size_t old_mem =
+        TxnWriteBufferCodec::StmtMemEntryBytes(it->first, it->second);
     it->second = MergeStatementEntry(&it->second, std::move(incoming));
-    const size_t new_mem = StmtMemEntryBytes(it->first, it->second);
+    const size_t new_mem =
+        TxnWriteBufferCodec::StmtMemEntryBytes(it->first, it->second);
     assert(stmt_mem_bytes_ >= old_mem &&
            "stmt_mem_bytes_ underflow on BufferPut overwrite");
     stmt_mem_bytes_ = (stmt_mem_bytes_ - old_mem) + new_mem;
     stmt_payload_bytes_ = base_stmt + new_payload;
   } else {
-    const size_t new_payload = EntryEstimatedBytes(logical_key, incoming);
+    const size_t new_payload =
+        TxnWriteBufferCodec::EntryEstimatedBytes(logical_key, incoming);
     if (Status cap_st = CheckMaxWriteCap(stmt_payload_bytes_, new_payload);
         !cap_st.ok()) {
       return cap_st;
     }
 
-    const size_t new_mem = StmtMemEntryBytes(logical_key, incoming);
+    const size_t new_mem =
+        TxnWriteBufferCodec::StmtMemEntryBytes(logical_key, incoming);
     stmt_mem_.emplace(std::move(logical_key), std::move(incoming));
     stmt_mem_bytes_ += new_mem;
     stmt_payload_bytes_ += new_payload;
@@ -1217,8 +903,10 @@ Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
 
   auto it = stmt_mem_.find(logical_key);
   if (it != stmt_mem_.end()) {
-    const size_t old_payload = EntryEstimatedBytes(it->first, it->second);
-    const size_t new_payload = EntryEstimatedBytes(it->first, tombstone);
+    const size_t old_payload =
+        TxnWriteBufferCodec::EntryEstimatedBytes(it->first, it->second);
+    const size_t new_payload =
+        TxnWriteBufferCodec::EntryEstimatedBytes(it->first, tombstone);
     assert(stmt_payload_bytes_ >= old_payload &&
            "stmt_payload_bytes_ underflow on BufferDelete overwrite");
     const size_t base_stmt = stmt_payload_bytes_ - old_payload;
@@ -1227,21 +915,25 @@ Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
       return cap_st;
     }
 
-    const size_t old_mem = StmtMemEntryBytes(it->first, it->second);
-    const size_t new_mem = StmtMemEntryBytes(it->first, tombstone);
+    const size_t old_mem =
+        TxnWriteBufferCodec::StmtMemEntryBytes(it->first, it->second);
+    const size_t new_mem =
+        TxnWriteBufferCodec::StmtMemEntryBytes(it->first, tombstone);
     assert(stmt_mem_bytes_ >= old_mem &&
            "stmt_mem_bytes_ underflow on BufferDelete overwrite");
     it->second = std::move(tombstone);
     stmt_mem_bytes_ = (stmt_mem_bytes_ - old_mem) + new_mem;
     stmt_payload_bytes_ = base_stmt + new_payload;
   } else {
-    const size_t new_payload = EntryEstimatedBytes(logical_key, tombstone);
+    const size_t new_payload =
+        TxnWriteBufferCodec::EntryEstimatedBytes(logical_key, tombstone);
     if (Status cap_st = CheckMaxWriteCap(stmt_payload_bytes_, new_payload);
         !cap_st.ok()) {
       return cap_st;
     }
 
-    const size_t new_mem = StmtMemEntryBytes(logical_key, tombstone);
+    const size_t new_mem =
+        TxnWriteBufferCodec::StmtMemEntryBytes(logical_key, tombstone);
     stmt_mem_.emplace(std::move(logical_key), std::move(tombstone));
     stmt_mem_bytes_ += new_mem;
     stmt_payload_bytes_ += new_payload;
@@ -1269,7 +961,8 @@ Status TxnWriteBuffer::RecordReadCommittedConflictTs(
     return Status::Ok();
   }
 
-  const size_t add_mem = OverrideMemEntryBytes(logical_key);
+  const size_t add_mem =
+      TxnWriteBufferCodec::OverrideMemEntryBytes(logical_key);
   stmt_conflict_ts_overrides_.emplace(std::string(logical_key), conflict_ts);
   stmt_override_mem_bytes_ += add_mem;
   return MaybeSpillStatement();
@@ -1290,7 +983,9 @@ Status TxnWriteBuffer::PromoteStatementEntry(
   std::optional<InternalCommittedEntry> prior = std::move(prior_res).value();
   const bool had_live = prior.has_value();
   const size_t prior_est_bytes =
-      had_live ? EntryEstimatedBytes(key, prior->write_entry) : 0;
+      had_live ? TxnWriteBufferCodec::EntryEstimatedBytes(key,
+                                                          prior->write_entry)
+               : 0;
 
   WriteEntry merged_we = MergeStatementEntry(
       had_live ? &prior->write_entry : nullptr, std::move(entry));
@@ -1336,7 +1031,7 @@ Status TxnWriteBuffer::PromoteStatementEntry(
   }
 
   const size_t next_est_bytes =
-      EntryEstimatedBytes(key, next_entry.write_entry);
+      TxnWriteBufferCodec::EntryEstimatedBytes(key, next_entry.write_entry);
   const size_t next_mem_bytes =
       TxnWriteBufferCodec::CommittedMemEntryBytes(key, next_entry);
 
@@ -1427,89 +1122,15 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
     // K-Way merge across `stmt_spill_` runs + `stmt_mem_` in ascending key
     // order, folding duplicate keys oldest-to-newest (`run_0 -> ... ->
     // stmt_mem_`) to compute the net statement mutation per key.
-    struct StmtHeapItem {
-      size_t gen = 0;  // 0..run_count-1 for spill runs, run_count for stmt_mem_
-      std::string_view key;
-    };
-    struct StmtHeapCompare {
-      bool operator()(const StmtHeapItem& lhs,
-                      const StmtHeapItem& rhs) const noexcept {
-        if (lhs.key != rhs.key) {
-          return lhs.key > rhs.key;
-        }
-        return lhs.gen > rhs.gen;  // Oldest generation first for folding.
-      }
-    };
-
-    const size_t run_count = stmt_spill_.RunCount();
-    const size_t mem_gen = run_count;
-    std::vector<SortedSpillStore::RunCursor> cursors;
-    cursors.reserve(run_count);
-    for (size_t r = 0; r < run_count; ++r) {
-      SortedSpillStore::RunCursor rc = stmt_spill_.NewRunCursor(r, {}, {});
-      if (!rc.status().ok()) {
-        return abort_partial_commit(rc.status());
-      }
-      cursors.push_back(std::move(rc));
+    StmtEntryCursor entry_cursor(&stmt_mem_, stmt_spill_);
+    if (!entry_cursor.status().ok()) {
+      return abort_partial_commit(entry_cursor.status());
     }
-
-    std::priority_queue<StmtHeapItem, std::vector<StmtHeapItem>,
-                        StmtHeapCompare>
-        heap;
-    for (size_t r = 0; r < run_count; ++r) {
-      if (cursors[r].Valid()) {
-        heap.push(StmtHeapItem{r, cursors[r].Key()});
-      }
-    }
-    auto mem_it = stmt_mem_.begin();
-    if (mem_it != stmt_mem_.end()) {
-      heap.push(StmtHeapItem{mem_gen, mem_it->first});
-    }
-
-    auto read_and_advance = [&](size_t gen, WriteEntry* out_entry) -> Status {
-      if (gen == mem_gen) {
-        *out_entry = std::move(mem_it->second);
-        ++mem_it;
-        if (mem_it != stmt_mem_.end()) {
-          heap.push(StmtHeapItem{mem_gen, mem_it->first});
-        }
-        return Status::Ok();
-      }
-      SortedSpillStore::RunCursor& rc = cursors[gen];
-      if (Status st = DecodeStmtEntry(rc.Value(), out_entry); !st.ok()) {
-        return st;
-      }
-      rc.Next();
-      if (!rc.status().ok()) {
-        return rc.status();
-      }
-      if (rc.Valid()) {
-        heap.push(StmtHeapItem{gen, rc.Key()});
-      }
-      return Status::Ok();
-    };
 
     std::string cur_key;
-    while (!heap.empty()) {
-      const StmtHeapItem first = heap.top();
-      heap.pop();
-      cur_key.assign(first.key.data(), first.key.size());
-
-      WriteEntry acc_entry;
-      if (Status st = read_and_advance(first.gen, &acc_entry); !st.ok()) {
-        return abort_partial_commit(st);
-      }
-
-      while (!heap.empty() && heap.top().key == cur_key) {
-        const size_t next_gen = heap.top().gen;
-        heap.pop();
-        WriteEntry next_entry;
-        if (Status st = read_and_advance(next_gen, &next_entry); !st.ok()) {
-          return abort_partial_commit(st);
-        }
-        acc_entry = MergeStatementEntry(&acc_entry, std::move(next_entry));
-      }
-
+    WriteEntry acc_entry;
+    Status entry_st = Status::Ok();
+    while (entry_cursor.NextKey(&cur_key, &acc_entry, &entry_st)) {
       Status ov_st = Status::Ok();
       std::optional<uint64_t> ov_ts =
           override_cursor.TakeOverrideFor(cur_key, &ov_st);
@@ -1523,6 +1144,9 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
           !st.ok()) {
         return abort_partial_commit(st);
       }
+    }
+    if (!entry_st.ok()) {
+      return abort_partial_commit(entry_st);
     }
   }
 
@@ -1576,8 +1200,8 @@ Status TxnWriteBuffer::UnwindUndoTo(size_t target_undo_pos) {
     if (mem_it != committed_mem_.end()) {
       assert(mem_it->second.kind != CommittedEntryKind::ERASED &&
              "UndoRecord key cannot currently be ERASED");
-      const size_t cur_est =
-          EntryEstimatedBytes(mem_it->first, mem_it->second.write_entry);
+      const size_t cur_est = TxnWriteBufferCodec::EntryEstimatedBytes(
+          mem_it->first, mem_it->second.write_entry);
       assert(committed_bytes_ >= cur_est &&
              "committed_bytes_ underflow during savepoint rollback");
       committed_bytes_ -= cur_est;
@@ -1597,8 +1221,8 @@ Status TxnWriteBuffer::UnwindUndoTo(size_t target_undo_pos) {
         }
         assert(decoded.kind != CommittedEntryKind::ERASED &&
                "UndoRecord spilled key cannot currently be ERASED");
-        const size_t cur_est =
-            EntryEstimatedBytes(rec.key, decoded.write_entry);
+        const size_t cur_est = TxnWriteBufferCodec::EntryEstimatedBytes(
+            rec.key, decoded.write_entry);
         assert(committed_bytes_ >= cur_est &&
                "committed_bytes_ underflow during savepoint rollback");
         committed_bytes_ -= cur_est;
@@ -1609,8 +1233,8 @@ Status TxnWriteBuffer::UnwindUndoTo(size_t target_undo_pos) {
     }
 
     if (rec.prev_entry.has_value()) {
-      const size_t prev_est =
-          EntryEstimatedBytes(rec.key, rec.prev_entry->write_entry);
+      const size_t prev_est = TxnWriteBufferCodec::EntryEstimatedBytes(
+          rec.key, rec.prev_entry->write_entry);
       committed_bytes_ += prev_est;
       const size_t next_mem_bytes =
           TxnWriteBufferCodec::CommittedMemEntryBytes(rec.key, *rec.prev_entry);

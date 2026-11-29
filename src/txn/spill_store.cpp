@@ -11,12 +11,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <limits>
-#include <queue>
 #include <system_error>
 #include <utility>
 
@@ -646,82 +646,37 @@ Status SortedSpillStore::CompactRuns(
     return Status::Ok();
   }
 
-  std::vector<RunCursor> cursors;
-  cursors.reserve(runs_.size());
-  for (size_t r = 0; r < runs_.size(); ++r) {
-    RunCursor cur = NewRunCursor(r, {}, {});
-    if (!cur.status().ok()) {
-      return cur.status();
-    }
-    cursors.push_back(std::move(cur));
-  }
-
-  struct HeapItem {
-    size_t run_idx;
-  };
-  auto heap_cmp = [&cursors](const HeapItem& lhs, const HeapItem& rhs) {
-    const std::string_view lk = cursors[lhs.run_idx].Key();
-    const std::string_view rk = cursors[rhs.run_idx].Key();
-    if (lk != rk) {
-      return lk > rk;  // Min-heap by ascending key.
-    }
-    return lhs.run_idx > rhs.run_idx;  // Oldest run (smaller index) first.
-  };
-
-  std::priority_queue<HeapItem, std::vector<HeapItem>, decltype(heap_cmp)> heap(
-      heap_cmp);
-  for (size_t r = 0; r < cursors.size(); ++r) {
-    if (cursors[r].Valid()) {
-      heap.push(HeapItem{r});
-    }
+  SpillMergeCursor cursor(*this, MergeOrder::OLDEST_FIRST);
+  if (!cursor.status().ok()) {
+    return cursor.status();
   }
 
   SortedSpillStore compacted(spill_dir_, file_prefix_);
-  Status merge_status = Status::Ok();
   std::string merged_key;
   std::string merged_val;
 
   const Status append_st = compacted.AppendSortedRun(
       [&](std::string_view* out_key, std::string_view* out_val) -> bool {
-        while (!heap.empty()) {
-          const size_t first_idx = heap.top().run_idx;
-          heap.pop();
-          RunCursor& first = cursors[first_idx];
-
-          merged_key.assign(first.Key());
-          merged_val.assign(first.Value());
-
-          first.Next();
-          if (!first.status().ok()) {
-            merge_status = first.status();
-            return false;
-          }
-          if (first.Valid()) {
-            heap.push(HeapItem{first_idx});
-          }
+        while (cursor.Valid()) {
+          // Copy the oldest key+value BEFORE calling `cursor.Next()` because
+          // `RunCursor::Next()` overwrites `cur_key_` / `cur_val_` in place.
+          merged_key.assign(cursor.Key());
+          merged_val.assign(cursor.Value());
+          cursor.Next();
 
           // Fold duplicate keys across newer runs in strictly oldest-to-newest
           // order so `merge_fn` sees exact MVCC intent/state progression.
-          while (!heap.empty() &&
-                 cursors[heap.top().run_idx].Key() == merged_key) {
-            const size_t next_idx = heap.top().run_idx;
-            heap.pop();
-            RunCursor& cur = cursors[next_idx];
-
+          while (cursor.Valid() && cursor.Key() == merged_key) {
             if (merge_fn) {
-              merged_val = merge_fn(merged_val, cur.Value());
+              merged_val = merge_fn(merged_val, cursor.Value());
             } else {
-              merged_val.assign(cur.Value());
+              merged_val.assign(cursor.Value());
             }
+            cursor.Next();
+          }
 
-            cur.Next();
-            if (!cur.status().ok()) {
-              merge_status = cur.status();
-              return false;
-            }
-            if (cur.Valid()) {
-              heap.push(HeapItem{next_idx});
-            }
+          if (!cursor.status().ok()) {
+            return false;
           }
 
           if (drop_fn && drop_fn(merged_val)) {
@@ -735,9 +690,9 @@ Status SortedSpillStore::CompactRuns(
         return false;
       });
 
-  if (!merge_status.ok()) {
+  if (!cursor.status().ok()) {
     compacted.Reset();
-    return merge_status;
+    return cursor.status();
   }
   if (!append_st.ok()) {
     compacted.Reset();
@@ -893,6 +848,166 @@ void SortedSpillStore::Reset() noexcept {
   CloseAndUnlink(&fd_, &file_path_);
   total_disk_bytes_ = 0;
   runs_.clear();
+}
+
+// =============================================================================
+// SpillMergeCursor
+// =============================================================================
+
+struct SpillMergeCursor::HeapLess {
+  const SpillMergeCursor* cursor = nullptr;
+
+  // `std::make_heap` / `push_heap` / `pop_heap` place the element that is
+  // greatest under `HeapLess` at `heap_.front()`. Returning `true` when `lhs`
+  // has LOWER priority ensures `heap_.front()` always holds the smallest key
+  // and, on ties, the requested generation direction (`OLDEST_FIRST` vs
+  // `NEWEST_FIRST`).
+  bool operator()(size_t lhs, size_t rhs) const noexcept {
+    const std::string_view lk = cursor->SourceKey(lhs);
+    const std::string_view rk = cursor->SourceKey(rhs);
+    if (lk != rk) {
+      return lk > rk;
+    }
+    return (cursor->order_ == MergeOrder::OLDEST_FIRST) ? (lhs > rhs)
+                                                        : (lhs < rhs);
+  }
+};
+
+SpillMergeCursor::SpillMergeCursor(const SortedSpillStore& store,
+                                   MergeOrder order, std::string_view start_key,
+                                   std::string_view end_key,
+                                   MemorySource* mem_source)
+    : order_(order),
+      end_key_(end_key),
+      mem_source_(mem_source),
+      mem_gen_(store.RunCount()) {
+  if (!end_key_.empty() && start_key >= end_key_) {
+    return;
+  }
+
+  const size_t run_count = store.RunCount();
+  cursors_.reserve(run_count);
+  for (size_t r = 0; r < run_count; ++r) {
+    SortedSpillStore::RunCursor rc =
+        store.NewRunCursor(r, start_key, end_key_);
+    if (!rc.status().ok()) {
+      status_ = rc.status();
+      cursors_.clear();
+      return;
+    }
+    cursors_.push_back(std::move(rc));
+  }
+
+  heap_.reserve(run_count + (mem_source_ != nullptr ? 1 : 0));
+  for (size_t r = 0; r < run_count; ++r) {
+    if (cursors_[r].Valid()) {
+      heap_.push_back(r);
+    }
+  }
+
+  if (mem_source_ != nullptr) {
+    if (!start_key.empty()) {
+      while (mem_source_->Valid() && mem_source_->Key() < start_key) {
+        mem_source_->Next();
+      }
+    }
+    if (mem_source_->Valid() &&
+        (end_key_.empty() || mem_source_->Key() < end_key_)) {
+      heap_.push_back(mem_gen_);
+    }
+  }
+
+  if (heap_.size() > 1) {
+    std::make_heap(heap_.begin(), heap_.end(), HeapLess{this});
+  }
+}
+
+SpillMergeCursor::SpillMergeCursor(SpillMergeCursor&& other) noexcept
+    : order_(other.order_),
+      end_key_(std::move(other.end_key_)),
+      mem_source_(std::exchange(other.mem_source_, nullptr)),
+      mem_gen_(std::exchange(other.mem_gen_, 0)),
+      cursors_(std::move(other.cursors_)),
+      heap_(std::move(other.heap_)),
+      status_(std::move(other.status_)) {}
+
+SpillMergeCursor& SpillMergeCursor::operator=(
+    SpillMergeCursor&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  order_ = other.order_;
+  end_key_ = std::move(other.end_key_);
+  mem_source_ = std::exchange(other.mem_source_, nullptr);
+  mem_gen_ = std::exchange(other.mem_gen_, 0);
+  cursors_ = std::move(other.cursors_);
+  heap_ = std::move(other.heap_);
+  status_ = std::move(other.status_);
+  return *this;
+}
+
+std::string_view SpillMergeCursor::SourceKey(size_t gen) const noexcept {
+  return (gen == mem_gen_) ? mem_source_->Key() : cursors_[gen].Key();
+}
+
+std::string_view SpillMergeCursor::SourceValue(size_t gen) const noexcept {
+  return (gen == mem_gen_) ? mem_source_->Value() : cursors_[gen].Value();
+}
+
+std::string_view SpillMergeCursor::Key() const noexcept {
+  assert(Valid() && "SpillMergeCursor::Key() called on invalid cursor");
+  if (!Valid()) {
+    return {};
+  }
+  return SourceKey(heap_.front());
+}
+
+std::string_view SpillMergeCursor::Value() const noexcept {
+  assert(Valid() && "SpillMergeCursor::Value() called on invalid cursor");
+  if (!Valid()) {
+    return {};
+  }
+  return SourceValue(heap_.front());
+}
+
+size_t SpillMergeCursor::Generation() const noexcept {
+  assert(Valid() && "SpillMergeCursor::Generation() called on invalid cursor");
+  if (!Valid()) {
+    return 0;
+  }
+  return heap_.front();
+}
+
+void SpillMergeCursor::Next() {
+  if (!Valid()) {
+    return;
+  }
+
+  const size_t top = heap_.front();
+  std::pop_heap(heap_.begin(), heap_.end(), HeapLess{this});
+  heap_.pop_back();
+
+  if (top == mem_gen_) {
+    mem_source_->Next();
+    if (mem_source_->Valid() &&
+        (end_key_.empty() || mem_source_->Key() < end_key_)) {
+      heap_.push_back(mem_gen_);
+      std::push_heap(heap_.begin(), heap_.end(), HeapLess{this});
+    }
+    return;
+  }
+
+  SortedSpillStore::RunCursor& rc = cursors_[top];
+  rc.Next();
+  if (!rc.status().ok()) {
+    status_ = rc.status();
+    heap_.clear();
+    return;
+  }
+  if (rc.Valid()) {
+    heap_.push_back(top);
+    std::push_heap(heap_.begin(), heap_.end(), HeapLess{this});
+  }
 }
 
 // =============================================================================

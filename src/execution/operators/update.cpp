@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <queue>
 #include <set>
 #include <span>
 #include <string>
@@ -322,75 +321,46 @@ struct PhysicalUpdate::UpdatePlanBuffer {
       return Status::Ok();
     }
 
-    const size_t run_count = target_spill_.RunCount();
-    const size_t mem_idx = run_count;
+    class SetMemorySource final : public SpillMergeCursor::MemorySource {
+     public:
+      explicit SetMemorySource(const std::set<std::string, std::less<>>& set)
+          : it_(set.begin()), end_(set.end()) {}
 
-    struct HeapItem {
-      size_t src_idx = 0;
-      std::string_view key;
+      [[nodiscard]] bool Valid() const noexcept override { return it_ != end_; }
+      [[nodiscard]] std::string_view Key() const noexcept override {
+        return *it_;
+      }
+      void Next() override { ++it_; }
+
+     private:
+      std::set<std::string, std::less<>>::const_iterator it_;
+      std::set<std::string, std::less<>>::const_iterator end_;
     };
-    struct HeapCompare {
-      bool operator()(const HeapItem& lhs, const HeapItem& rhs) const noexcept {
-        return lhs.key > rhs.key;
-      }
-    };
 
-    std::vector<SortedSpillStore::RunCursor> cursors;
-    cursors.reserve(run_count);
-    for (size_t r = 0; r < run_count; ++r) {
-      SortedSpillStore::RunCursor rc = target_spill_.NewRunCursor(r, {}, {});
-      if (!rc.status().ok()) {
-        return rc.status();
-      }
-      cursors.push_back(std::move(rc));
-    }
-
-    std::priority_queue<HeapItem, std::vector<HeapItem>, HeapCompare> heap;
-    for (size_t r = 0; r < run_count; ++r) {
-      if (cursors[r].Valid()) {
-        heap.push(HeapItem{r, cursors[r].Key()});
-      }
-    }
-
-    auto mem_it = target_mem_.begin();
-    if (mem_it != target_mem_.end()) {
-      heap.push(HeapItem{mem_idx, *mem_it});
+    SetMemorySource mem_src(target_mem_);
+    SpillMergeCursor cursor(target_spill_, MergeOrder::OLDEST_FIRST, {}, {},
+                            &mem_src);
+    if (!cursor.status().ok()) {
+      return cursor.status();
     }
 
     bool has_prev = false;
     std::string prev_key;
 
-    while (!heap.empty()) {
-      const HeapItem top = heap.top();
-      heap.pop();
-
-      if (has_prev && top.key == prev_key) {
-        return BuildUniqueViolationFromTag(ConstraintTagForKey(top.key));
+    while (cursor.Valid()) {
+      const std::string_view key = cursor.Key();
+      if (has_prev && key == prev_key) {
+        return BuildUniqueViolationFromTag(ConstraintTagForKey(key));
       }
 
-      // Materialize `top.key` BEFORE advancing `cursors[top.src_idx]`, since
-      // `RunCursor::Next()` overwrites `cur_key_` in place.
-      prev_key.assign(top.key.data(), top.key.size());
+      // Materialize `key` BEFORE advancing `cursor`, since `RunCursor::Next()`
+      // overwrites `cur_key_` in place.
+      prev_key.assign(key.data(), key.size());
       has_prev = true;
-
-      if (top.src_idx == mem_idx) {
-        ++mem_it;
-        if (mem_it != target_mem_.end()) {
-          heap.push(HeapItem{mem_idx, *mem_it});
-        }
-      } else {
-        SortedSpillStore::RunCursor& rc = cursors[top.src_idx];
-        rc.Next();
-        if (!rc.status().ok()) {
-          return rc.status();
-        }
-        if (rc.Valid()) {
-          heap.push(HeapItem{top.src_idx, rc.Key()});
-        }
-      }
+      cursor.Next();
     }
 
-    return Status::Ok();
+    return cursor.status();
   }
 
   [[nodiscard]] Result<bool> VacatedContains(std::string_view key) const {

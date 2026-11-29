@@ -113,6 +113,10 @@ struct TxnBufferStats {
   bool has_spilled = false;
 };
 
+namespace txn_write_buffer_detail {
+struct TxnWriteBufferCodec;
+}  // namespace txn_write_buffer_detail
+
 // Per-transaction write buffer managing statement staging, committed-statement
 // mutations, MVCC write-intent merging, embedded READ COMMITTED conflict
 // timestamps, spill-to-disk tiers, and undo-log-backed savepoints.
@@ -124,7 +128,7 @@ class TxnWriteBuffer {
   static constexpr size_t kMapNodeOverheadBytes = 64;
 
  private:
-  friend struct TxnWriteBufferCodec;
+  friend struct txn_write_buffer_detail::TxnWriteBufferCodec;
 
   enum class CommittedEntryKind : uint8_t {
     PUT = 0,     // Live row/index mutation (`is_delete = false`)

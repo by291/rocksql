@@ -15,10 +15,14 @@
 //      `pread()` point lookups (`FindNewest` / `Contains`) and concurrent
 //      `RunCursor` range scans, and supports K-Way `CompactRuns` to a fresh
 //      replacement file with atomic fd swap and old-file `unlink()`.
-//   3. `UndoSpillLog`: chunked LIFO spill log for savepoint undo records using
+//   3. `SpillMergeCursor`: reusable lock-free K-Way min-heap merge cursor
+//      across all overlapping `SortedSpillStore::RunCursor`s and an optional
+//      in-memory sorted `MemorySource` over `[start_key, end_key)` with
+//      configurable `MergeOrder` (`OLDEST_FIRST` or `NEWEST_FIRST`).
+//   4. `UndoSpillLog`: chunked LIFO spill log for savepoint undo records using
 //      positional `pwrite()`/`pread()` + `ftruncate()` on `PopChunk()` so
 //      partial rollbacks reclaim disk space immediately.
-//   4. `SequentialSpillFile`: buffered append-only record stream with
+//   5. `SequentialSpillFile`: buffered append-only record stream with
 //      multi-pass positional `pread()` `Reader` used by `PhysicalUpdate`'s
 //      PK/UNIQUE-shifting slow path.
 //
@@ -208,6 +212,100 @@ class SortedSpillStore {
   int fd_ = -1;
   uint64_t total_disk_bytes_ = 0;
   std::vector<RunMeta> runs_;
+};
+
+// =============================================================================
+// SpillMergeCursor — Lock-Free K-Way Min-Heap Merge Cursor
+// =============================================================================
+
+// Generation tie-breaking order when multiple runs (or a run and an in-memory
+// source) hold identical keys during a `SpillMergeCursor` scan.
+enum class MergeOrder {
+  OLDEST_FIRST,  // Ascending generation: run 0, run 1, ..., memory source
+  NEWEST_FIRST,  // Descending generation: memory source, run N-1, ..., run 0
+};
+
+// Reusable K-Way min-heap cursor merging all overlapping runs of a
+// `SortedSpillStore` restricted to `[start_key, end_key)` (empty `end_key` =
+// unbounded) with an optional in-memory sorted `MemorySource` (assigned
+// generation `store.RunCount()`).
+//
+// Invariants:
+//   - Lock-free: uses independent caller-local `RunCursor` `pread()` buffers.
+//   - Zero-copy current view: keeps the winning source positioned at its
+//     current entry until `Next()` is called, allowing `Key()`, `Value()`, and
+//     caller inspection of `*mem_source` when `IsMemory()` is true without
+//     intermediate buffer copies or serialization.
+//   - Index-based heap: `heap_` stores source generation indices rather than
+//     `std::string_view`s into `RunCursor::cur_key_`, preventing SSO pointer
+//     invalidation if `SpillMergeCursor` is moved.
+//   - Error latching: if any `RunCursor` fails at construction or during
+//     `Next()`, `status()` latches the error and `Valid()` becomes false.
+class SpillMergeCursor {
+ public:
+  // Optional caller-owned sorted cursor over an in-memory tier (such as a
+  // `std::map` or `std::set`) merged alongside disk runs as generation
+  // `store.RunCount()`. Must outlive the `SpillMergeCursor` when non-null.
+  class MemorySource {
+   public:
+    virtual ~MemorySource() = default;
+
+    [[nodiscard]] virtual bool Valid() const noexcept = 0;
+    [[nodiscard]] virtual std::string_view Key() const noexcept = 0;
+    [[nodiscard]] virtual std::string_view Value() const noexcept { return {}; }
+    virtual void Next() = 0;
+  };
+
+  SpillMergeCursor() noexcept = default;
+  SpillMergeCursor(const SortedSpillStore& store, MergeOrder order,
+                   std::string_view start_key = {},
+                   std::string_view end_key = {},
+                   MemorySource* mem_source = nullptr);
+  ~SpillMergeCursor() = default;
+
+  SpillMergeCursor(const SpillMergeCursor&) = delete;
+  SpillMergeCursor& operator=(const SpillMergeCursor&) = delete;
+  SpillMergeCursor(SpillMergeCursor&& other) noexcept;
+  SpillMergeCursor& operator=(SpillMergeCursor&& other) noexcept;
+
+  [[nodiscard]] bool Valid() const noexcept {
+    return status_.ok() && !heap_.empty();
+  }
+
+  void Next();
+
+  // Returns the current record's key. Precondition: `Valid()` is true.
+  [[nodiscard]] std::string_view Key() const noexcept;
+
+  // Returns the current record's value (or `mem_source->Value()` when
+  // `IsMemory()` is true). Precondition: `Valid()` is true.
+  [[nodiscard]] std::string_view Value() const noexcept;
+
+  // Returns true iff the current record originates from `mem_source` rather
+  // than an on-disk `RunCursor`. Precondition: `Valid()` is true.
+  [[nodiscard]] bool IsMemory() const noexcept {
+    return Valid() && heap_.front() == mem_gen_;
+  }
+
+  // Returns the current record's source generation (`0..RunCount()-1` for disk
+  // runs, `RunCount()` for `mem_source`). Precondition: `Valid()` is true.
+  [[nodiscard]] size_t Generation() const noexcept;
+
+  [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+ private:
+  struct HeapLess;
+
+  [[nodiscard]] std::string_view SourceKey(size_t gen) const noexcept;
+  [[nodiscard]] std::string_view SourceValue(size_t gen) const noexcept;
+
+  MergeOrder order_ = MergeOrder::OLDEST_FIRST;
+  std::string end_key_;
+  MemorySource* mem_source_ = nullptr;
+  size_t mem_gen_ = 0;
+  std::vector<SortedSpillStore::RunCursor> cursors_;
+  std::vector<size_t> heap_;
+  Status status_ = Status::Ok();
 };
 
 // =============================================================================
