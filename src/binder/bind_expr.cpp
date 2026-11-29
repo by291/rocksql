@@ -130,7 +130,7 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
     if (slot->kind == BoundExprKind::COLUMN_REF) {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
       slot = std::make_unique<BoundOuterColRefExpr>(
-          outer_depth, ref.col_idx, ref.return_type, ref.col_name);
+          outer_depth, ref.binding, ref.col_idx, ref.return_type, ref.col_name);
       return VisitControl::SKIP_CHILDREN;
     }
     return VisitControl::CONTINUE;
@@ -911,10 +911,19 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   std::vector<uint32_t> outer_cols(outer_cols_set.begin(),
                                    outer_cols_set.end());
 
+  std::set<ColumnBinding> outer_bindings_set;
+  bool is_correlated_bindings = false;
+  CollectSelectOuterBindings(*bound_sub, /*target_depth=*/1,
+                             &outer_bindings_set, &is_correlated_bindings);
+  is_correlated = is_correlated || is_correlated_bindings;
+  std::vector<ColumnBinding> outer_bindings(outer_bindings_set.begin(),
+                                            outer_bindings_set.end());
+
   if (sub_ast.sub_kind == ast::SubqueryKind::EXISTS) {
     return std::make_unique<BoundSubqueryExpr>(
         SubqueryKind::EXISTS, LogicalType{TypeId::BOOLEAN}, nullptr,
-        std::move(bound_sub), std::move(outer_cols), is_correlated);
+        std::move(bound_sub), std::move(outer_cols), is_correlated, /*id=*/0,
+        std::move(outer_bindings));
   }
 
   if (bound_sub->select_list.size() != 1) {
@@ -926,13 +935,15 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
     const LogicalType ret_type = bound_sub->select_list[0].expr->return_type;
     return std::make_unique<BoundSubqueryExpr>(
         SubqueryKind::SCALAR, ret_type, nullptr, std::move(bound_sub),
-        std::move(outer_cols), is_correlated);
+        std::move(outer_cols), is_correlated, /*id=*/0,
+        std::move(outer_bindings));
   }
 
   if (sub_ast.sub_kind == ast::SubqueryKind::ARRAY) {
     return std::make_unique<BoundSubqueryExpr>(
         SubqueryKind::ARRAY, LogicalType{TypeId::TEXT}, nullptr,
-        std::move(bound_sub), std::move(outer_cols), is_correlated);
+        std::move(bound_sub), std::move(outer_cols), is_correlated, /*id=*/0,
+        std::move(outer_bindings));
   }
 
   // SubqueryKind::IN_SUBQUERY: bind `test_expr` in `ctx`, propagate `$n`
@@ -990,7 +1001,7 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   return std::make_unique<BoundSubqueryExpr>(
       SubqueryKind::IN_SUBQUERY, LogicalType{TypeId::BOOLEAN},
       std::move(bound_test), std::move(bound_sub), std::move(outer_cols),
-      is_correlated);
+      is_correlated, /*id=*/0, std::move(outer_bindings));
 }
 
 }  // namespace
@@ -1086,12 +1097,13 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
       }
 
       const BoundRelationColumn& col = b.columns[*matched_idx];
+      const ColumnBinding col_binding{b.table_index, *matched_idx};
       if (depth == 0) {
-        return std::make_unique<BoundColumnRefExpr>(b.col_offset + *matched_idx,
-                                                    col.type, col.name);
+        return std::make_unique<BoundColumnRefExpr>(
+            col_binding, b.col_offset + *matched_idx, col.type, col.name);
       }
       return std::make_unique<BoundOuterColRefExpr>(
-          depth, b.col_offset + *matched_idx, col.type, col.name);
+          depth, col_binding, b.col_offset + *matched_idx, col.type, col.name);
     }
 
     return *innermost_table_err;

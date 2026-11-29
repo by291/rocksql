@@ -137,8 +137,9 @@ Status AddRelationBinding(BindContext* ctx, TableBinding binding) {
     const BoundRelationColumn& col = binding.columns[i];
     out_cols.push_back(OutputColumnBinding{
         col.name,
-        std::make_shared<BoundColumnRefExpr>(binding.col_offset + i, col.type,
-                                             col.name),
+        std::make_shared<BoundColumnRefExpr>(
+            ColumnBinding{binding.table_index, i}, binding.col_offset + i,
+            col.type, col.name),
     });
   }
 
@@ -507,18 +508,22 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
   const uint32_t user_col_count = UserColumnCount(*table);
 
+  const uint64_t target_table_index = AllocateTableIndex();
+
   BindContext ctx;
   ctx.params = params;
   ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
-                         stmt.target.alias, 0, MakeBaseTableColumns(*table)});
+                         stmt.target.alias, 0, MakeBaseTableColumns(*table),
+                         target_table_index});
   if (!ctx_st.ok()) {
     return ctx_st;
   }
 
   auto bound = std::make_unique<BoundUpdate>();
   bound->table = table;
+  bound->table_index = target_table_index;
   bound->assignments.reserve(stmt.assignments.size());
 
   std::unordered_set<uint32_t> seen_cols;
@@ -581,18 +586,22 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
 
+  const uint64_t target_table_index = AllocateTableIndex();
+
   BindContext ctx;
   ctx.params = params;
   ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
-                         stmt.target.alias, 0, MakeBaseTableColumns(*table)});
+                         stmt.target.alias, 0, MakeBaseTableColumns(*table),
+                         target_table_index});
   if (!ctx_st.ok()) {
     return ctx_st;
   }
 
   auto bound = std::make_unique<BoundDelete>();
   bound->table = table;
+  bound->table_index = target_table_index;
 
   auto where_res = BindBooleanPredicate(stmt.where_clause.get(), ctx, "WHERE");
   if (!where_res.ok()) {

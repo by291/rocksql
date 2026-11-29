@@ -154,22 +154,21 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
   switch (ref.kind) {
     case BoundTableRefKind::BASE_TABLE: {
       const auto& b = static_cast<const BoundBaseTableRef&>(ref);
-      return std::make_unique<BoundBaseTableRef>(b.table, b.alias,
-                                                 b.col_offset);
+      return std::make_unique<BoundBaseTableRef>(b.table, b.alias, b.col_offset,
+                                                 b.table_index);
     }
 
     case BoundTableRefKind::VIRTUAL_TABLE: {
       const auto& v = static_cast<const BoundVirtualTableRef&>(ref);
-      return std::make_unique<BoundVirtualTableRef>(v.virtual_table,
-                                                    v.table_name, v.alias,
-                                                    v.col_offset);
+      return std::make_unique<BoundVirtualTableRef>(
+          v.virtual_table, v.table_name, v.alias, v.col_offset, v.table_index);
     }
 
     case BoundTableRefKind::SUBQUERY: {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(ref);
       return std::make_unique<BoundSubqueryTableRef>(
           s.subquery ? CloneBoundSelect(*s.subquery) : nullptr, s.alias,
-          s.col_names, s.col_offset);
+          s.col_names, s.col_offset, s.table_index);
     }
 
     case BoundTableRefKind::JOIN: {
@@ -189,7 +188,7 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
       }
       return std::make_unique<BoundTableFuncRef>(
           tf.func_name, std::move(cloned_args), tf.alias, tf.col_name,
-          tf.col_type, tf.col_offset);
+          tf.col_type, tf.col_offset, tf.table_index);
     }
   }
 
@@ -250,6 +249,7 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
   copy->limit = src.limit;
   copy->offset = src.offset;
   copy->row_locks = src.row_locks;
+  copy->output_table_index = src.output_table_index;
   return copy;
 }
 
@@ -272,8 +272,10 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
     case BoundTableRefKind::BASE_TABLE: {
       const auto& ba = static_cast<const BoundBaseTableRef&>(*a);
       const auto& bb = static_cast<const BoundBaseTableRef&>(*b);
-      return ba.table == bb.table && ba.alias == bb.alias &&
-             ba.col_offset == bb.col_offset;
+      if (ba.table != bb.table || ba.alias != bb.alias) {
+        return false;
+      }
+      return env->BindPair(ba.table_index, bb.table_index);
     }
 
     case BoundTableRefKind::VIRTUAL_TABLE: {
@@ -283,15 +285,20 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
           (va.virtual_table == vb.virtual_table) ||
           (va.virtual_table != nullptr && vb.virtual_table != nullptr &&
            va.virtual_table->name == vb.virtual_table->name);
-      return same_table && va.table_name == vb.table_name &&
-             va.alias == vb.alias && va.col_offset == vb.col_offset;
+      if (!same_table || va.table_name != vb.table_name ||
+          va.alias != vb.alias) {
+        return false;
+      }
+      return env->BindPair(va.table_index, vb.table_index);
     }
 
     case BoundTableRefKind::SUBQUERY: {
       const auto& sa = static_cast<const BoundSubqueryTableRef&>(*a);
       const auto& sb = static_cast<const BoundSubqueryTableRef&>(*b);
-      if (sa.alias != sb.alias || sa.col_offset != sb.col_offset ||
-          sa.col_names != sb.col_names) {
+      if (sa.alias != sb.alias || sa.col_names != sb.col_names) {
+        return false;
+      }
+      if (!env->BindPair(sa.table_index, sb.table_index)) {
         return false;
       }
       if (sa.subquery == nullptr || sb.subquery == nullptr) {
@@ -315,8 +322,10 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
       const auto& tb = static_cast<const BoundTableFuncRef&>(*b);
       if (ta.func_name != tb.func_name || ta.alias != tb.alias ||
           ta.col_name != tb.col_name || ta.col_type != tb.col_type ||
-          ta.col_offset != tb.col_offset ||
           ta.args.size() != tb.args.size()) {
+        return false;
+      }
+      if (!env->BindPair(ta.table_index, tb.table_index)) {
         return false;
       }
       for (size_t i = 0; i < ta.args.size(); ++i) {
@@ -349,6 +358,9 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
   // Open a child alpha-equivalence environment inheriting enclosing mappings so
   // inner-introduced `table_index`es pair up without polluting outer scopes.
   TableIndexEnv env = parent_env;
+  if (!env.BindPair(a.output_table_index, b.output_table_index)) {
+    return false;
+  }
 
   if ((a.set_left == nullptr) != (b.set_left == nullptr) ||
       (a.set_left != nullptr &&
@@ -365,7 +377,8 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
 
   for (size_t i = 0; i < a.row_locks.size(); ++i) {
     if (a.row_locks[i].table != b.row_locks[i].table ||
-        a.row_locks[i].col_offset != b.row_locks[i].col_offset ||
+        !env.TableIndexMatches(a.row_locks[i].table_index,
+                               b.row_locks[i].table_index) ||
         a.row_locks[i].mode != b.row_locks[i].mode ||
         a.row_locks[i].wait_policy != b.row_locks[i].wait_policy) {
       return false;

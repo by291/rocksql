@@ -124,15 +124,17 @@ struct BoundRelationColumn {
 };
 
 // Single relation entry within a `FROM` / `UPDATE` / `DELETE` binding scope
-// (either a catalog base table or a bound derived table / CTE).
-// Its user-visible columns occupy flat indices `[col_offset, col_offset +
-// columns.size() - 1]` in the combined `FROM` row schema.
+// (either a catalog base table, virtual table, table function, or bound
+// derived table / CTE).
+// Each relation owns a globally unique `table_index` so every bound column
+// carries a stable `ColumnBinding{table_index, i}` independent of join layout.
 struct TableBinding {
   std::string schema_name;
   std::string table_name;
   std::string alias;
   uint32_t col_offset = 0;
   std::vector<BoundRelationColumn> columns;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 };
 
 // Single unqualified-visible output column in a `FROM` scope.

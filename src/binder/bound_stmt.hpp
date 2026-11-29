@@ -133,34 +133,40 @@ struct BoundTableRef {
   BoundTableRef& operator=(BoundTableRef&&) = delete;
 };
 
-// Leaf table binding in a `FROM` tree. User columns occupy flat indices
-// `[col_offset, col_offset + user_col_count - 1]` in the combined `FROM` row.
+// Leaf table binding in a `FROM` tree.
+// `table_index` uniquely identifies this scan scope for `ColumnBinding`
+// (`{table_index, col}`), while `col_offset` is retained temporarily during
+// P1.1 migration for legacy positional callers.
 struct BoundBaseTableRef : BoundTableRef {
   std::shared_ptr<const TableCatalogEntry> table;
   std::string alias;
   uint32_t col_offset = 0;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundBaseTableRef(std::shared_ptr<const TableCatalogEntry> tbl,
-                    std::string tbl_alias, uint32_t offset)
+                    std::string tbl_alias, uint32_t offset,
+                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::BASE_TABLE),
         table(std::move(tbl)),
         alias(std::move(tbl_alias)),
-        col_offset(offset) {}
+        col_offset(offset),
+        table_index(tbl_idx) {}
 };
 
 // Derived-table or non-recursive CTE binding in a `FROM` tree.
-// Output columns occupy flat indices `[col_offset, col_offset +
-// col_names.size() - 1]` in the combined `FROM` row, with optional column alias
-// overrides already resolved in `col_names`.
+// Output columns are exposed to the enclosing query under `{table_index, i}`
+// with optional column alias overrides resolved in `col_names`.
 struct BoundSubqueryTableRef : BoundTableRef {
   std::unique_ptr<BoundSelect> subquery;
   std::string alias;
   std::vector<std::string> col_names;
   uint32_t col_offset = 0;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundSubqueryTableRef(std::unique_ptr<BoundSelect> sub,
                         std::string sub_alias, std::vector<std::string> cols,
-                        uint32_t offset);
+                        uint32_t offset,
+                        uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex);
   ~BoundSubqueryTableRef() override;
 };
 
@@ -171,14 +177,17 @@ struct BoundVirtualTableRef : BoundTableRef {
   std::string table_name;
   std::string alias;
   uint32_t col_offset = 0;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundVirtualTableRef(const VirtualTable* vt, std::string tbl_name,
-                       std::string tbl_alias, uint32_t offset)
+                       std::string tbl_alias, uint32_t offset,
+                       uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::VIRTUAL_TABLE),
         virtual_table(vt),
         table_name(std::move(tbl_name)),
         alias(std::move(tbl_alias)),
-        col_offset(offset) {}
+        col_offset(offset),
+        table_index(tbl_idx) {}
 };
 
 // Binary relational join node inside a bound `FROM` tree.
@@ -207,18 +216,21 @@ struct BoundTableFuncRef : BoundTableRef {
   std::string col_name;
   LogicalType col_type;
   uint32_t col_offset = 0;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundTableFuncRef(std::string fn,
                     std::vector<std::unique_ptr<BoundExpr>> fn_args,
                     std::string tbl_alias, std::string column_name,
-                    LogicalType column_type, uint32_t offset)
+                    LogicalType column_type, uint32_t offset,
+                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
         func_name(std::move(fn)),
         args(std::move(fn_args)),
         alias(std::move(tbl_alias)),
         col_name(std::move(column_name)),
         col_type(column_type),
-        col_offset(offset) {}
+        col_offset(offset),
+        table_index(tbl_idx) {}
 };
 
 // Single bound `ORDER BY` sort key with resolved `is_desc` and `nulls_first`.
@@ -229,13 +241,13 @@ struct BoundOrderByItem {
 };
 
 // Resolved base-table target for `SELECT ... FOR UPDATE / FOR SHARE`.
-// `col_offset` records the base table's starting column slot inside the
-// `BoundSelect::from_ref` row schema.
+// `table_index` identifies the locked `BoundBaseTableRef` scope in `from_ref`.
 struct BoundRowLockTarget {
   std::shared_ptr<const TableCatalogEntry> table;
   uint32_t col_offset = 0;
   RowLockMode mode = RowLockMode::EXCLUSIVE;
   LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 };
 
 // Bound `SELECT [DISTINCT] target_list [FROM from_ref] [WHERE ...]
@@ -267,18 +279,24 @@ struct BoundSelect : BoundStatement {
   std::optional<int64_t> offset;
   std::vector<BoundRowLockTarget> row_locks;
 
+  // Logical output scope allocated for `UNION` / `UNION ALL` and standalone
+  // `VALUES` queries so their `select_list` and top-level `ORDER BY` items
+  // carry stable `ColumnBinding{output_table_index, i}` references.
+  uint64_t output_table_index = ColumnBinding::kInvalidTableIndex;
+
   BoundSelect() noexcept;
   ~BoundSelect() override;
 };
 
 inline BoundSubqueryTableRef::BoundSubqueryTableRef(
     std::unique_ptr<BoundSelect> sub, std::string sub_alias,
-    std::vector<std::string> cols, uint32_t offset)
+    std::vector<std::string> cols, uint32_t offset, uint64_t tbl_idx)
     : BoundTableRef(BoundTableRefKind::SUBQUERY),
       subquery(std::move(sub)),
       alias(std::move(sub_alias)),
       col_names(std::move(cols)),
-      col_offset(offset) {}
+      col_offset(offset),
+      table_index(tbl_idx) {}
 
 inline BoundSubqueryTableRef::~BoundSubqueryTableRef() = default;
 
@@ -406,10 +424,11 @@ struct BoundUpdateAssignment {
 };
 
 // Bound `UPDATE table SET ... [WHERE predicate]`.
-// Every assignment's RHS expression is bound in the target table's scope and
-// coerced to the target column's declared `LogicalType`.
+// Every assignment's RHS expression is bound in the target table's scope
+// (`table_index`) and coerced to the target column's declared `LogicalType`.
 struct BoundUpdate : BoundStatement {
   std::shared_ptr<const TableCatalogEntry> table;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_expr;
 
@@ -419,6 +438,7 @@ struct BoundUpdate : BoundStatement {
 // Bound `DELETE FROM table [WHERE predicate]`.
 struct BoundDelete : BoundStatement {
   std::shared_ptr<const TableCatalogEntry> table;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::unique_ptr<BoundExpr> where_expr;
 
   BoundDelete() noexcept : BoundStatement(BoundStmtKind::DELETE) {}
