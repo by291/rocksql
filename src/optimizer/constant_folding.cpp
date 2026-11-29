@@ -120,14 +120,6 @@ void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
     return;
   }
 
-  std::set<uint32_t> outer_cols;
-  bool any_outer_ref = false;
-  if (sub->subquery != nullptr) {
-    CollectSelectOuterRefs(*sub->subquery, /*target_depth=*/1, &outer_cols,
-                           &any_outer_ref);
-  }
-  sub->outer_col_indices.assign(outer_cols.begin(), outer_cols.end());
-
   std::set<ColumnBinding> outer_bindings;
   bool any_outer_binding = false;
   if (sub->subquery != nullptr) {
@@ -135,56 +127,7 @@ void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
                                &outer_bindings, &any_outer_binding);
   }
   sub->outer_col_bindings.assign(outer_bindings.begin(), outer_bindings.end());
-  sub->is_correlated = any_outer_ref || any_outer_binding;
-}
-
-void RewriteSelectOuterColRefs(
-    BoundSelect* sel, uint32_t target_depth,
-    const std::function<uint32_t(uint32_t)>& map_fn) {
-  if (sel == nullptr) {
-    return;
-  }
-
-  VisitBoundSelectExprsMut(
-      *sel, [target_depth, &map_fn](std::unique_ptr<BoundExpr>& expr) {
-        if (expr == nullptr) {
-          return;
-        }
-        VisitBoundExprMut(*expr, [target_depth, &map_fn](BoundExpr& node) {
-          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
-            if (oref.outer_depth == target_depth) {
-              oref.outer_col_idx = map_fn(oref.outer_col_idx);
-            }
-          } else if (node.kind == BoundExprKind::SUBQUERY) {
-            auto& sub = static_cast<BoundSubqueryExpr&>(node);
-            if (sub.subquery != nullptr) {
-              RewriteSelectOuterColRefs(sub.subquery.get(), target_depth + 1,
-                                        map_fn);
-            }
-          }
-        });
-      });
-}
-
-void CollectReferencedColumns(const BoundExpr* expr,
-                              std::set<uint32_t>* out_cols) {
-  if (expr == nullptr || out_cols == nullptr) {
-    return;
-  }
-
-  VisitBoundExpr(*expr, [out_cols](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::COLUMN_REF) {
-      out_cols->insert(static_cast<const BoundColumnRefExpr&>(node).col_idx);
-    } else if (node.kind == BoundExprKind::SUBQUERY) {
-      // `VisitBoundExpr` descends into `sub.test_expr` and stops at
-      // `sub.subquery`; incorporate cached immediate outer-scope column refs.
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
-      for (uint32_t c : sub.outer_col_indices) {
-        out_cols->insert(c);
-      }
-    }
-  });
+  sub->is_correlated = any_outer_binding;
 }
 
 void CollectReferencedBindings(const BoundExpr* expr,
@@ -209,45 +152,6 @@ void CollectReferencedBindings(const BoundExpr* expr,
         }
       }
     }
-  });
-}
-
-void RewriteColumnIndices(BoundExpr* expr,
-                          const std::function<uint32_t(uint32_t)>& map_fn) {
-  if (expr == nullptr) {
-    return;
-  }
-
-  VisitBoundExprMut(*expr, [&map_fn](BoundExpr& node) {
-    if (node.kind == BoundExprKind::COLUMN_REF) {
-      auto& ref = static_cast<BoundColumnRefExpr&>(node);
-      ref.col_idx = map_fn(ref.col_idx);
-    } else if (node.kind == BoundExprKind::SUBQUERY) {
-      auto& sub = static_cast<BoundSubqueryExpr&>(node);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        RewriteSelectOuterColRefs(sub.subquery.get(), /*target_depth=*/1,
-                                  map_fn);
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-    }
-  });
-}
-
-void RemapColumnIndices(BoundExpr* expr,
-                        const std::vector<uint32_t>& old_to_new) {
-  RewriteColumnIndices(expr, [&old_to_new](uint32_t old_idx) -> uint32_t {
-    return (old_idx < old_to_new.size()) ? old_to_new[old_idx] : old_idx;
-  });
-}
-
-void ShiftColumnIndices(BoundExpr* expr, int32_t delta) {
-  if (expr == nullptr || delta == 0) {
-    return;
-  }
-
-  RewriteColumnIndices(expr, [delta](uint32_t old_idx) -> uint32_t {
-    return static_cast<uint32_t>(static_cast<int32_t>(old_idx) + delta);
   });
 }
 

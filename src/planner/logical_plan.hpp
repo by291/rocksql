@@ -470,30 +470,26 @@ struct RowLockPlanTarget {
 
 // Row-level locking operator (`SELECT ... FOR UPDATE / FOR SHARE`) placed
 // AFTER `Filter`/`Sort` and BEFORE `Top Projection`/`Limit`.
+// All target keys are tracked via stable `ColumnBinding`s (`logical_targets`,
+// `epq_base_table_index`) and lowered once into physical `pk_col_positions`
+// and `epq_base_col_map` during `Planner::CreatePhysicalPlan`.
 struct LogicalLockRows : LogicalPlanNode {
-  std::vector<RowLockPlanTarget> targets;
   std::vector<LogicalRowLockTarget> logical_targets;
   bool single_base_table_epq = false;
   uint64_t epq_base_table_index = ColumnBinding::kInvalidTableIndex;
-  std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
   std::unique_ptr<BoundExpr> epq_filter_predicate;
   bool single_row_streaming = false;
 
-  LogicalLockRows(std::vector<RowLockPlanTarget> lock_targets,
-                  bool single_epq,
-                  std::vector<std::pair<uint32_t, uint32_t>> epq_cols,
+  LogicalLockRows(std::vector<LogicalRowLockTarget> logical_lock_targets,
+                  bool single_epq, uint64_t epq_tbl_idx,
                   std::unique_ptr<BoundExpr> epq_pred,
                   bool streaming_for_limit,
-                  std::unique_ptr<LogicalPlanNode> child,
-                  std::vector<LogicalRowLockTarget> logical_lock_targets = {},
-                  uint64_t epq_tbl_idx = ColumnBinding::kInvalidTableIndex)
+                  std::unique_ptr<LogicalPlanNode> child)
       : LogicalPlanNode(LogicalPlanKind::LOCK_ROWS, child->schema,
                         child->bindings),
-        targets(std::move(lock_targets)),
         logical_targets(std::move(logical_lock_targets)),
         single_base_table_epq(single_epq),
         epq_base_table_index(epq_tbl_idx),
-        epq_base_col_map(std::move(epq_cols)),
         epq_filter_predicate(std::move(epq_pred)),
         single_row_streaming(streaming_for_limit) {
     children.push_back(std::move(child));

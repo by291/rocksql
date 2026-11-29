@@ -125,7 +125,6 @@ Status AddTableBinding(BindContext* ctx, TableBinding binding) {
               "\" specified more than once");
     }
   }
-  ctx->total_user_cols += static_cast<uint32_t>(binding.columns.size());
   ctx->tables.push_back(std::move(binding));
   return Status::Ok();
 }
@@ -138,8 +137,7 @@ Status AddRelationBinding(BindContext* ctx, TableBinding binding) {
     out_cols.push_back(OutputColumnBinding{
         col.name,
         std::make_shared<BoundColumnRefExpr>(
-            ColumnBinding{binding.table_index, i}, binding.col_offset + i,
-            col.type, col.name),
+            ColumnBinding{binding.table_index, i}, col.type, col.name),
     });
   }
 
@@ -515,7 +513,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
-                         stmt.target.alias, 0, MakeBaseTableColumns(*table),
+                         stmt.target.alias, MakeBaseTableColumns(*table),
                          target_table_index});
   if (!ctx_st.ok()) {
     return ctx_st;
@@ -593,7 +591,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
-                         stmt.target.alias, 0, MakeBaseTableColumns(*table),
+                         stmt.target.alias, MakeBaseTableColumns(*table),
                          target_table_index});
   if (!ctx_st.ok()) {
     return ctx_st;

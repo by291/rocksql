@@ -248,7 +248,7 @@ std::unique_ptr<BoundExpr> RewriteCorrelatedToJoinBindings(
     if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
       const auto& oref = static_cast<const BoundOuterColRefExpr&>(*slot);
       slot = std::make_unique<BoundColumnRefExpr>(
-          oref.binding, oref.outer_col_idx, oref.return_type, oref.col_name);
+          oref.binding, oref.return_type, oref.col_name);
       return VisitControl::SKIP_CHILDREN;
     }
 

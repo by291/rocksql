@@ -136,8 +136,7 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
     if (slot->kind == BoundExprKind::COLUMN_REF) {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
       slot = std::make_unique<BoundOuterColRefExpr>(
-          target_depth, ref.binding, ref.col_idx, ref.return_type,
-          ref.col_name);
+          target_depth, ref.binding, ref.return_type, ref.col_name);
       return VisitControl::SKIP_CHILDREN;
     }
 
@@ -159,56 +158,6 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
     return VisitControl::CONTINUE;
   });
   return copy;
-}
-
-std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
-    std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping);
-
-void SubstituteSelectOuterRefs(
-    BoundSelect* sel, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
-  if (sel == nullptr) {
-    return;
-  }
-
-  VisitBoundSelectExprsMut(
-      *sel, [target_depth, &mapping](std::unique_ptr<BoundExpr>& expr) {
-        expr = SubstituteSubqueryOuterRefs(std::move(expr), target_depth,
-                                           mapping);
-      });
-}
-
-std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
-    std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
-  TransformBoundExpr(
-      expr, [target_depth, &mapping](std::unique_ptr<BoundExpr>& slot) {
-        if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
-          const auto& oref = static_cast<const BoundOuterColRefExpr&>(*slot);
-          if (oref.outer_depth == target_depth &&
-              oref.outer_col_idx < mapping.size() &&
-              mapping[oref.outer_col_idx] != nullptr) {
-            slot = LiftExprForOuterDepth(*mapping[oref.outer_col_idx],
-                                         target_depth);
-          }
-          // Never descend into the freshly lifted substitution subtree.
-          return VisitControl::SKIP_CHILDREN;
-        }
-
-        if (slot->kind == BoundExprKind::SUBQUERY) {
-          auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
-          if (sub.is_correlated && sub.subquery != nullptr) {
-            SubstituteSelectOuterRefs(sub.subquery.get(), target_depth + 1,
-                                      mapping);
-            RefreshSubqueryOuterRefs(&sub);
-            sub.ReassignSubqueryId();
-          }
-        }
-
-        return VisitControl::CONTINUE;
-      });
-  return expr;
 }
 
 std::unique_ptr<BoundExpr> SubstituteSubqueryOuterBindings(
@@ -286,34 +235,6 @@ std::unique_ptr<BoundExpr> SubstituteColumnBindings(
       if (sub.is_correlated && sub.subquery != nullptr) {
         SubstituteSelectOuterBindings(sub.subquery.get(), /*target_depth=*/1,
                                       mapping);
-        RefreshSubqueryOuterRefs(&sub);
-        sub.ReassignSubqueryId();
-      }
-    }
-
-    return VisitControl::CONTINUE;
-  });
-  return expr;
-}
-
-std::unique_ptr<BoundExpr> SubstituteColumnRefs(
-    std::unique_ptr<BoundExpr> expr,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping) {
-  TransformBoundExpr(expr, [&mapping](std::unique_ptr<BoundExpr>& slot) {
-    if (slot->kind == BoundExprKind::COLUMN_REF) {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
-      if (ref.col_idx < mapping.size() && mapping[ref.col_idx] != nullptr) {
-        slot = mapping[ref.col_idx]->Clone();
-      }
-      // Never descend into the replacement subtree (prevents double remapping).
-      return VisitControl::SKIP_CHILDREN;
-    }
-
-    if (slot->kind == BoundExprKind::SUBQUERY) {
-      auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        SubstituteSelectOuterRefs(sub.subquery.get(), /*target_depth=*/1,
-                                  mapping);
         RefreshSubqueryOuterRefs(&sub);
         sub.ReassignSubqueryId();
       }
@@ -642,8 +563,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       for (size_t i = 0; i < sub->bindings.size(); ++i) {
         inner_col_refs.push_back(std::make_unique<BoundColumnRefExpr>(
-            inner_bindings[i], static_cast<uint32_t>(i), inner_schema[i].type,
-            inner_schema[i].name));
+            inner_bindings[i], inner_schema[i].type, inner_schema[i].name));
         sub_map.emplace(sub->bindings[i], inner_col_refs.back().get());
       }
 

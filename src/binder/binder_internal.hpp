@@ -132,7 +132,6 @@ struct TableBinding {
   std::string schema_name;
   std::string table_name;
   std::string alias;
-  uint32_t col_offset = 0;
   std::vector<BoundRelationColumn> columns;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 };
@@ -176,7 +175,6 @@ struct CteScope {
 struct BindContext {
   std::vector<TableBinding> tables;
   std::vector<OutputColumnBinding> columns;
-  uint32_t total_user_cols = 0;
   bool allow_aggregates = false;
   bool inside_aggregate = false;
   std::vector<std::unique_ptr<BoundAggExpr>>* collected_aggs = nullptr;

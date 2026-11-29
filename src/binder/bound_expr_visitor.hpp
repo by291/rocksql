@@ -666,14 +666,6 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
 [[nodiscard]] std::unique_ptr<BoundSelect> CloneBoundSelect(
     const BoundSelect& src);
 
-// Collects all 0-based `BoundOuterColRefExpr::outer_col_idx` references
-// pointing at `target_depth` relative to `sel` into `*out_cols`, and sets
-// `*out_any_outer_ref = true` if ANY outer column reference at depth
-// `>= target_depth` exists anywhere inside `sel` (including nested subqueries).
-void CollectSelectOuterRefs(const BoundSelect& sel, uint32_t target_depth,
-                            std::set<uint32_t>* out_cols,
-                            bool* out_any_outer_ref);
-
 // Collects all logical `BoundOuterColRefExpr::binding` values pointing at
 // `target_depth` relative to `sel` into `*out_bindings`, and sets
 // `*out_any_outer_ref = true` if ANY outer reference at depth `>= target_depth`

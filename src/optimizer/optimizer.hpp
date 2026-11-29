@@ -13,10 +13,8 @@
 // =============================================================================
 
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
-#include <set>
 #include <unordered_set>
 #include <vector>
 
@@ -39,39 +37,15 @@ namespace rocksql {
 // Total SQL value comparison over two non-NULL values of identical `LogicalType`.
 [[nodiscard]] int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept;
 
-// Collects all 0-based `BoundColumnRefExpr::col_idx` values inside `expr`.
-void CollectReferencedColumns(const BoundExpr* expr,
-                              std::set<uint32_t>* out_cols);
-
 // Collects all logical `ColumnBinding` values referenced inside `expr` (both
 // local `BoundColumnRefExpr::binding` and `BoundSubqueryExpr::outer_col_bindings`
 // for correlated subqueries).
 void CollectReferencedBindings(const BoundExpr* expr,
                                std::unordered_set<ColumnBinding>* out_bindings);
 
-// Applies `map_fn(old_col) -> new_col` to every local
-// `BoundColumnRefExpr::col_idx` inside `expr` (and depth-1
-// `BoundOuterColRefExpr::outer_col_idx` inside nested correlated subqueries).
-void RewriteColumnIndices(BoundExpr* expr,
-                          const std::function<uint32_t(uint32_t)>& map_fn);
-
-// Remaps every `BoundColumnRefExpr::col_idx` inside `expr` via `old_to_new`.
-void RemapColumnIndices(BoundExpr* expr,
-                        const std::vector<uint32_t>& old_to_new);
-
-// Shifts every `BoundColumnRefExpr::col_idx` inside `expr` by `delta`.
-void ShiftColumnIndices(BoundExpr* expr, int32_t delta);
-
-// Recomputes `BoundSubqueryExpr::outer_col_indices` (depth-1 outer refs in the
-// immediate enclosing FROM schema) and `is_correlated` from `sub->subquery`.
+// Recomputes `BoundSubqueryExpr::outer_col_bindings` (depth-1 outer refs in
+// the immediate enclosing scope) and `is_correlated` from `sub->subquery`.
 void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub);
-
-// Applies `map_fn(old_col)` to every `BoundOuterColRefExpr::outer_col_idx` at
-// `target_depth` inside `sel` (including derived tables at `target_depth` and
-// nested expression subqueries at `target_depth + 1`).
-void RewriteSelectOuterColRefs(
-    BoundSelect* sel, uint32_t target_depth,
-    const std::function<uint32_t(uint32_t)>& map_fn);
 
 // Flattens top-level `BoolOp::AND` trees into a flat list of conjuncts.
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,

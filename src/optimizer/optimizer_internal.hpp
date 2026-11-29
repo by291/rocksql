@@ -36,13 +36,6 @@ namespace rocksql::optimizer_detail {
 // does not silently drop a peer expression that may fault at runtime.
 [[nodiscard]] bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept;
 
-// Replaces every `BoundColumnRefExpr(col_idx)` in `expr` with a clone of
-// `mapping[col_idx]` (when non-null), and lifts depth-1 `BoundOuterColRefExpr`
-// entries inside correlated subqueries into matching outer scopes.
-[[nodiscard]] std::unique_ptr<BoundExpr> SubstituteColumnRefs(
-    std::unique_ptr<BoundExpr> expr,
-    const std::vector<std::unique_ptr<BoundExpr>>& mapping);
-
 // Position-independent `ColumnBinding` substitution replacing every local
 // `BoundColumnRefExpr` matching `mapping` (and depth-1 `BoundOuterColRefExpr`
 // inside correlated subqueries, lifting depth appropriately) with a clone of

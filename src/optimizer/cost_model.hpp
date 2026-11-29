@@ -76,11 +76,6 @@ class CostModel {
   [[nodiscard]] static double EstimateIndexScanCost(double est_rows,
                                                     bool no_extra_lookup) noexcept;
 
-  // Resolves column stat sources for any `LogicalPlanNode` schema by walking
-  // down through filters, projections, aggregates, and joins.
-  [[nodiscard]] static std::vector<ColumnStatSource> ResolveLogicalColumnSources(
-      const LogicalPlanNode& node, const Catalog* catalog);
-
   // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
   // and `PhysicalPlanNode` annotation).
   [[nodiscard]] static CostEstimate EstimateLogicalPlan(

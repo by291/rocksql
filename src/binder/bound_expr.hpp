@@ -519,10 +519,11 @@ struct BoundAggExpr : BoundExpr {
 
 // Bound expression subquery (`EXISTS (SELECT ...)`, `test_expr IN (SELECT ...)`,
 // or scalar `(SELECT ...)`).
-//   - `outer_col_indices` records the sorted, deduplicated 0-based column
-//     indices in the immediate enclosing FROM schema that `subquery` reads
-//     (at depth 1 directly, or via nested depth-k subqueries) so RBO column
-//     pruning always retains them.
+//   - `outer_col_bindings` records the sorted, deduplicated logical
+//     `ColumnBinding`s in the immediate enclosing scope that `subquery` reads
+//     (at depth 1 directly, or via nested depth-k subqueries) so optimizer
+//     passes (`PredicatePushdown`, `JoinOrder`, `IndexSelection`,
+//     `ColumnPruning`) always track them without descending into `subquery`.
 //   - `is_correlated` is true whenever `subquery` contains any
 //     `BoundOuterColRefExpr` referencing ANY ancestor (`outer_depth >= 1`
 //     relative to `subquery`), preventing unsafe global caching when a nested
@@ -535,7 +536,6 @@ struct BoundSubqueryExpr : BoundExpr {
   SubqueryKind sub_kind;
   std::unique_ptr<BoundExpr> test_expr;
   std::unique_ptr<BoundSelect> subquery;
-  std::vector<uint32_t> outer_col_indices;
   std::vector<ColumnBinding> outer_col_bindings;
   bool is_correlated = false;
   uint64_t subquery_id = 0;
@@ -543,9 +543,8 @@ struct BoundSubqueryExpr : BoundExpr {
   BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
                     std::unique_ptr<BoundExpr> test,
                     std::unique_ptr<BoundSelect> sub,
-                    std::vector<uint32_t> outer_cols,
-                    bool correlated = false, uint64_t id = 0,
-                    std::vector<ColumnBinding> outer_bindings = {});
+                    std::vector<ColumnBinding> outer_bindings = {},
+                    bool correlated = false, uint64_t id = 0);
   ~BoundSubqueryExpr() override;
 
   // Assigns a fresh unique `subquery_id` after an optimizer rewrite mutates a

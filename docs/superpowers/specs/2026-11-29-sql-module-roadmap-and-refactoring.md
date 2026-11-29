@@ -89,7 +89,7 @@
 ### Phase 1：核心 IR 地基加固（高杠杆前置重构，避免后续大规模返工）
 - **目标**：消除 R1、R2（轻量部分）、R5（函数部分）、R6（前移规划与参数化），让后续所有功能开发在干净的抽象上推进。
 - **关键交付**：
-  1. [ ] **R1**：Binder / LogicalPlan / Optimizer 全面迁移到 `ColumnBinding { table_index, column_index }`，在物理化边界统一降级为 `slot_idx`。
+  1. [x] **R1**：Binder / LogicalPlan / Optimizer 全面迁移到 `ColumnBinding { table_index, column_index }`，在物理化边界统一降级为 `slot_idx`。
   2. [ ] **R2-a / R6-a**：`IndexScanSpec` 边界表达式化（`BoundExpr`）+ `BoundSelect::limit/offset` 表达式化，打通 `WHERE pk = $1` 走索引与 `LIMIT $1 OFFSET $2`。
   3. [ ] **R5-a**：抽离 `AggregateFunctionRegistry` 与 `TableFunctionRegistry`（同步支撑后续 `COUNT(DISTINCT)`、`FILTER`、窗口函数和并行聚合）。
   4. [ ] **R6-b**：将 `SubqueryExecutor` 的子查询规划前移至 `Planner`，切断 `execution → planner` 运行时反向依赖，并让 `EXPLAIN [ANALYZE]` 展示嵌套子计划。

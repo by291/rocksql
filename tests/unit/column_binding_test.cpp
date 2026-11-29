@@ -828,5 +828,215 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   std::filesystem::remove_all(tmp);
 }
 
+void AssertExprSlotsUnsetRecursive(const BoundExpr* expr);
+
+void AssertSelectSlotsUnsetRecursive(const BoundSelect& sel) {
+  VisitBoundSelectExprs(sel, [](const BoundExpr& expr) {
+    AssertExprSlotsUnsetRecursive(&expr);
+  });
+}
+
+void AssertExprSlotsUnsetRecursive(const BoundExpr* expr) {
+  if (expr == nullptr) {
+    return;
+  }
+  VisitBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(node);
+      EXPECT_TRUE(ref.binding.IsValid()) << ref.col_name;
+      EXPECT_EQ(ref.col_idx, BoundColumnRefExpr::kInvalidSlot) << ref.col_name;
+    } else if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+      EXPECT_TRUE(oref.binding.IsValid()) << oref.col_name;
+      EXPECT_EQ(oref.outer_col_idx, BoundOuterColRefExpr::kInvalidSlot)
+          << oref.col_name;
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      if (sub.subquery != nullptr) {
+        AssertSelectSlotsUnsetRecursive(*sub.subquery);
+      }
+    }
+  });
+}
+
+void AssertLogicalPlanSlotsUnset(const LogicalPlanNode& node) {
+  for (const auto& ch : node.children) {
+    ASSERT_NE(ch, nullptr);
+    AssertLogicalPlanSlotsUnset(*ch);
+  }
+
+  switch (node.kind) {
+    case LogicalPlanKind::FILTER:
+      AssertExprSlotsUnsetRecursive(
+          static_cast<const LogicalFilter&>(node).predicate.get());
+      break;
+    case LogicalPlanKind::PROJECTION:
+      for (const auto& e :
+           static_cast<const LogicalProjection&>(node).expressions) {
+        AssertExprSlotsUnsetRecursive(e.get());
+      }
+      break;
+    case LogicalPlanKind::JOIN:
+      AssertExprSlotsUnsetRecursive(
+          static_cast<const LogicalJoin&>(node).condition.get());
+      break;
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(node);
+      for (const auto& gb : agg.group_by) AssertExprSlotsUnsetRecursive(gb.get());
+      for (const auto& a : agg.aggregates) AssertExprSlotsUnsetRecursive(a.get());
+      break;
+    }
+    case LogicalPlanKind::SORT:
+      for (const auto& ob : static_cast<const LogicalSort&>(node).order_by) {
+        AssertExprSlotsUnsetRecursive(ob.expr.get());
+      }
+      break;
+    case LogicalPlanKind::LOCK_ROWS:
+      AssertExprSlotsUnsetRecursive(
+          static_cast<const LogicalLockRows&>(node).epq_filter_predicate.get());
+      break;
+    case LogicalPlanKind::UPDATE: {
+      const auto& u = static_cast<const LogicalUpdate&>(node);
+      for (const auto& a : u.assignments) AssertExprSlotsUnsetRecursive(a.value.get());
+      AssertExprSlotsUnsetRecursive(u.where_predicate.get());
+      break;
+    }
+    case LogicalPlanKind::DELETE:
+      AssertExprSlotsUnsetRecursive(
+          static_cast<const LogicalDelete&>(node).where_predicate.get());
+      break;
+    case LogicalPlanKind::VALUES:
+      for (const auto& row : static_cast<const LogicalValues&>(node).rows) {
+        for (const auto& cell : row) AssertExprSlotsUnsetRecursive(cell.get());
+      }
+      break;
+    case LogicalPlanKind::TABLE_FUNC:
+      for (const auto& arg : static_cast<const LogicalTableFunc&>(node).args) {
+        AssertExprSlotsUnsetRecursive(arg.get());
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void AssertSubqueryOuterSlotsResolved(const BoundSelect& sel,
+                                      uint32_t target_depth) {
+  VisitBoundSelectExprs(sel, [target_depth](const BoundExpr& expr) {
+    VisitBoundExpr(expr, [target_depth](const BoundExpr& node) {
+      if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+        const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+        if (oref.outer_depth == target_depth) {
+          EXPECT_NE(oref.outer_col_idx, BoundOuterColRefExpr::kInvalidSlot)
+              << oref.col_name;
+        }
+      } else if (node.kind == BoundExprKind::SUBQUERY) {
+        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+        if (sub.subquery != nullptr) {
+          AssertSubqueryOuterSlotsResolved(*sub.subquery, target_depth + 1);
+        }
+      }
+    });
+  });
+}
+
+void AssertPhysicalExprSlotsResolved(const BoundExpr* expr) {
+  if (expr == nullptr) {
+    return;
+  }
+  VisitBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(node);
+      EXPECT_NE(ref.col_idx, BoundColumnRefExpr::kInvalidSlot) << ref.col_name;
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        AssertSubqueryOuterSlotsResolved(*sub.subquery, /*target_depth=*/1);
+      }
+    }
+  });
+}
+
+void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node) {
+  for (const auto& ch : node.children) {
+    ASSERT_NE(ch, nullptr);
+    AssertPhysicalPlanSlotsResolved(*ch);
+  }
+
+  switch (node.kind) {
+    case PhysicalPlanKind::FILTER:
+      AssertPhysicalExprSlotsResolved(
+          static_cast<const PhysicalFilterNode&>(node).predicate.get());
+      break;
+    case PhysicalPlanKind::PROJECTION:
+      for (const auto& e :
+           static_cast<const PhysicalProjectionNode&>(node).expressions) {
+        AssertPhysicalExprSlotsResolved(e.get());
+      }
+      break;
+    case PhysicalPlanKind::HASH_JOIN: {
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
+      for (const auto& k : hj.build_keys) AssertPhysicalExprSlotsResolved(k.get());
+      for (const auto& k : hj.probe_keys) AssertPhysicalExprSlotsResolved(k.get());
+      AssertPhysicalExprSlotsResolved(hj.residual_condition.get());
+      break;
+    }
+    case PhysicalPlanKind::NESTED_LOOP_JOIN:
+      AssertPhysicalExprSlotsResolved(
+          static_cast<const PhysicalNestedLoopJoinNode&>(node).condition.get());
+      break;
+    case PhysicalPlanKind::HASH_AGG: {
+      const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
+      for (const auto& gb : agg.group_by) AssertPhysicalExprSlotsResolved(gb.get());
+      for (const auto& a : agg.aggregates) AssertPhysicalExprSlotsResolved(a.get());
+      break;
+    }
+    case PhysicalPlanKind::SORT:
+      for (const auto& ob : static_cast<const PhysicalSortNode&>(node).order_by) {
+        AssertPhysicalExprSlotsResolved(ob.expr.get());
+      }
+      break;
+    case PhysicalPlanKind::LOCK_ROWS:
+      AssertPhysicalExprSlotsResolved(
+          static_cast<const PhysicalLockRowsNode&>(node)
+              .epq_filter_predicate.get());
+      break;
+    default:
+      break;
+  }
+}
+
+TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
+  ColumnBindingTestEnv env("strict_k_invalid_slot");
+
+  const std::vector<std::string_view> queries = {
+      "SELECT t.id, COUNT(u.v), "
+      "       (SELECT MAX(k.val) FROM keyless_t k WHERE k.val = t.id) "
+      "FROM t JOIN u ON t.id = u.id "
+      "WHERE EXISTS (SELECT 1 FROM keyless_t k2 WHERE k2.val = u.v) "
+      "GROUP BY t.id HAVING COUNT(u.v) > 0 ORDER BY t.id",
+      "SELECT val FROM keyless_t WHERE val > 1 ORDER BY val LIMIT 1 FOR UPDATE",
+  };
+
+  for (std::string_view sql : queries) {
+    auto bound_res = env.BindSql(sql);
+    ASSERT_TRUE(bound_res.ok()) << sql << ": " << bound_res.status().message();
+    const auto& sel = static_cast<const BoundSelect&>(*bound_res.value());
+    AssertSelectSlotsUnsetRecursive(sel);
+
+    auto logical_res = Planner::CreateLogicalPlan(sel);
+    ASSERT_TRUE(logical_res.ok()) << sql << ": " << logical_res.status().message();
+    AssertLogicalPlanSlotsUnset(*logical_res.value());
+
+    auto opt_plan = Planner::OptimizeLogicalPlan(std::move(logical_res.value()),
+                                                 env.catalog.get());
+    AssertLogicalPlanSlotsUnset(*opt_plan);
+
+    auto phys_res = Planner::CreatePhysicalPlan(*opt_plan, env.catalog.get());
+    ASSERT_TRUE(phys_res.ok()) << sql << ": " << phys_res.status().message();
+    AssertPhysicalPlanSlotsResolved(*phys_res.value());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

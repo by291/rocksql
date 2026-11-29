@@ -105,17 +105,20 @@ TEST(M3ParserBinderTest,
   EXPECT_EQ(sel->limit, 10);
   EXPECT_EQ(sel->offset, 2);
 
-  // Verify flat col_idx offsets across joined tables (dept: 0..1, emp: 2..4).
+  // Verify distinct `table_index` scopes across joined tables (dept, emp).
   ASSERT_TRUE(sel->from_ref != nullptr);
   ASSERT_EQ(sel->from_ref->kind, BoundTableRefKind::JOIN);
   auto* jref = static_cast<const BoundJoinRef*>(sel->from_ref.get());
   EXPECT_EQ(jref->join_type, JoinType::LEFT);
   ASSERT_EQ(jref->left->kind, BoundTableRefKind::BASE_TABLE);
   ASSERT_EQ(jref->right->kind, BoundTableRefKind::BASE_TABLE);
-  EXPECT_EQ(static_cast<const BoundBaseTableRef*>(jref->left.get())->col_offset,
-            0u);
-  EXPECT_EQ(static_cast<const BoundBaseTableRef*>(jref->right.get())->col_offset,
-            2u);
+  const uint64_t dept_tbl_idx =
+      static_cast<const BoundBaseTableRef*>(jref->left.get())->table_index;
+  const uint64_t emp_tbl_idx =
+      static_cast<const BoundBaseTableRef*>(jref->right.get())->table_index;
+  EXPECT_NE(dept_tbl_idx, ColumnBinding::kInvalidTableIndex);
+  EXPECT_NE(emp_tbl_idx, ColumnBinding::kInvalidTableIndex);
+  EXPECT_NE(dept_tbl_idx, emp_tbl_idx);
 
   // Deduplicated aggregates: COUNT(*) and SUM(e.sal).
   EXPECT_EQ(sel->aggregates.size(), 2u);
@@ -133,8 +136,8 @@ TEST(M3ParserBinderTest,
   EXPECT_FALSE(sel->order_by[1].nulls_first);
   EXPECT_EQ(sel->order_by[1].expr->kind, BoundExprKind::COLUMN_REF);
   EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->order_by[1].expr.get())
-                ->col_idx,
-            1u);
+                ->binding,
+            (ColumnBinding{dept_tbl_idx, 1}));
 
   // Ambiguous column across joined tables -> 42702
   auto amb =
@@ -196,7 +199,7 @@ TEST(M3ParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
                   .ok());
 
   // Comma joins fold left-deep as CROSS; USING binds equality with promotions;
-  // * and t.* expand with flat col_offsets; self-joins use aliases cleanly.
+  // * and t.* expand with stable ColumnBindings; self-joins use aliases cleanly.
   {
     auto p = Parser::Parse(
         "SELECT *, b.*, c.label "
@@ -205,6 +208,16 @@ TEST(M3ParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
     auto b = Binder::Bind(*p[0], *env.catalog);
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
+
+    // Outer join is RIGHT, left child is INNER(a, b).
+    auto* top_j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
+    auto* inner_j = static_cast<const BoundJoinRef*>(top_j->left.get());
+    const uint64_t a_idx =
+        static_cast<const BoundBaseTableRef*>(inner_j->left.get())->table_index;
+    const uint64_t b_idx =
+        static_cast<const BoundBaseTableRef*>(inner_j->right.get())->table_index;
+    const uint64_t c_idx =
+        static_cast<const BoundBaseTableRef*>(top_j->right.get())->table_index;
 
     // a JOIN b USING (id, k) coalesces (id, k) once in USING order followed by
     // remaining left (a.aval) and right (b.bval) columns: 4 cols, plus c(2) = 6
@@ -216,40 +229,38 @@ TEST(M3ParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(
                   static_cast<const BoundCastExpr*>(sel->select_list[0].expr.get())
                       ->arg.get())
-                  ->col_idx,
-              0u);
+                  ->binding,
+              (ColumnBinding{a_idx, 0}));
     EXPECT_EQ(sel->select_list[1].name, "k");
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[1].expr.get())
-                  ->col_idx,
-              1u);
+                  ->binding,
+              (ColumnBinding{a_idx, 1}));
     EXPECT_EQ(sel->select_list[2].name, "aval");
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[2].expr.get())
-                  ->col_idx,
-              2u);
+                  ->binding,
+              (ColumnBinding{a_idx, 2}));
     EXPECT_EQ(sel->select_list[3].name, "bval");
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[3].expr.get())
-                  ->col_idx,
-              5u);
+                  ->binding,
+              (ColumnBinding{b_idx, 2}));
     EXPECT_EQ(sel->select_list[4].name, "cid");
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[4].expr.get())
-                  ->col_idx,
-              6u);
+                  ->binding,
+              (ColumnBinding{c_idx, 0}));
     EXPECT_EQ(sel->select_list[5].name, "label");
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[5].expr.get())
-                  ->col_idx,
-              7u);
-    // b.* still exposes all 3 uncoalesced columns of b (offsets 3..5)
+                  ->binding,
+              (ColumnBinding{c_idx, 1}));
+    // b.* still exposes all 3 uncoalesced columns of b (`{b_idx, 0..2}`)
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[6].expr.get())
-                  ->col_idx,
-              3u);
+                  ->binding,
+              (ColumnBinding{b_idx, 0}));
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[9].expr.get())
-                  ->col_idx,
-              7u);
+                  ->binding,
+              (ColumnBinding{c_idx, 1}));
 
     // Outer join is RIGHT, left child is INNER(a, b) with USING condition (AND of 2 EQs)
-    auto* top_j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
     EXPECT_EQ(top_j->join_type, JoinType::RIGHT);
-    auto* inner_j = static_cast<const BoundJoinRef*>(top_j->left.get());
     EXPECT_EQ(inner_j->join_type, JoinType::INNER);
     ASSERT_TRUE(inner_j->condition != nullptr);
     EXPECT_EQ(inner_j->condition->kind, BoundExprKind::BOOL);
@@ -336,33 +347,41 @@ TEST(M3ParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
     auto b = Binder::Bind(*p[0], *env.catalog);
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    const auto* j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
+    const uint64_t a_idx =
+        static_cast<const BoundBaseTableRef*>(j->left.get())->table_index;
+    const uint64_t b_idx =
+        static_cast<const BoundBaseTableRef*>(j->right.get())->table_index;
     ASSERT_EQ(sel->select_list.size(), 3u);
     EXPECT_EQ(sel->select_list[0].expr->kind, BoundExprKind::COALESCE);
     EXPECT_EQ(sel->select_list[0].expr->return_type, LogicalType{TypeId::INT8});
     EXPECT_EQ(sel->select_list[1].expr->kind, BoundExprKind::COLUMN_REF);
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[1].expr.get())
-                  ->col_idx,
-              0u);
+                  ->binding,
+              (ColumnBinding{a_idx, 0}));
     EXPECT_EQ(sel->select_list[2].expr->kind, BoundExprKind::COLUMN_REF);
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[2].expr.get())
-                  ->col_idx,
-              3u);
+                  ->binding,
+              (ColumnBinding{b_idx, 0}));
     ASSERT_EQ(sel->order_by.size(), 1u);
     EXPECT_EQ(sel->order_by[0].expr->kind, BoundExprKind::COALESCE);
   }
 
-  // RIGHT JOIN USING binds unqualified `id` to right side `b.id` (col 3).
+  // RIGHT JOIN USING binds unqualified `id` to right side `b.id` (`{b_idx, 0}`).
   {
     auto p = Parser::Parse(
         "SELECT id, aval, bval FROM a RIGHT JOIN b USING (id)").value();
     auto b = Binder::Bind(*p[0], *env.catalog);
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    const auto* j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
+    const uint64_t b_idx =
+        static_cast<const BoundBaseTableRef*>(j->right.get())->table_index;
     ASSERT_EQ(sel->select_list.size(), 3u);
     EXPECT_EQ(sel->select_list[0].expr->kind, BoundExprKind::COLUMN_REF);
     EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(sel->select_list[0].expr.get())
-                  ->col_idx,
-              3u);
+                  ->binding,
+              (ColumnBinding{b_idx, 0}));
   }
 
   // Chained USING: a LEFT JOIN b USING (id) LEFT JOIN d USING (id)

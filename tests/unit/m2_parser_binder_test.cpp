@@ -803,13 +803,18 @@ TEST(M2ParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySession) {
         "FOR SHARE OF t1 FOR UPDATE OF t1 NOWAIT FOR SHARE OF t2 SKIP LOCKED");
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
+    const auto* jref = static_cast<const BoundJoinRef*>(sel->from_ref.get());
+    const uint64_t t1_idx =
+        static_cast<const BoundBaseTableRef*>(jref->left.get())->table_index;
+    const uint64_t t2_idx =
+        static_cast<const BoundBaseTableRef*>(jref->right.get())->table_index;
     ASSERT_EQ(sel->row_locks.size(), 2u);
     EXPECT_EQ(sel->row_locks[0].table->table_name, "t1");
-    EXPECT_EQ(sel->row_locks[0].col_offset, 0u);
+    EXPECT_EQ(sel->row_locks[0].table_index, t1_idx);
     EXPECT_EQ(sel->row_locks[0].mode, RowLockMode::EXCLUSIVE);
     EXPECT_EQ(sel->row_locks[0].wait_policy, LockWaitPolicy::NOWAIT);
     EXPECT_EQ(sel->row_locks[1].table->table_name, "t2");
-    EXPECT_EQ(sel->row_locks[1].col_offset, 2u);
+    EXPECT_EQ(sel->row_locks[1].table_index, t2_idx);
     EXPECT_EQ(sel->row_locks[1].mode, RowLockMode::SHARE);
     EXPECT_EQ(sel->row_locks[1].wait_policy, LockWaitPolicy::SKIP_LOCKED);
   }

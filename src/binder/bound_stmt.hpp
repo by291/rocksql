@@ -135,21 +135,18 @@ struct BoundTableRef {
 
 // Leaf table binding in a `FROM` tree.
 // `table_index` uniquely identifies this scan scope for `ColumnBinding`
-// (`{table_index, col}`), while `col_offset` is retained temporarily during
-// P1.1 migration for legacy positional callers.
+// (`{table_index, col}`).
 struct BoundBaseTableRef : BoundTableRef {
   std::shared_ptr<const TableCatalogEntry> table;
   std::string alias;
-  uint32_t col_offset = 0;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundBaseTableRef(std::shared_ptr<const TableCatalogEntry> tbl,
-                    std::string tbl_alias, uint32_t offset,
+                    std::string tbl_alias,
                     uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::BASE_TABLE),
         table(std::move(tbl)),
         alias(std::move(tbl_alias)),
-        col_offset(offset),
         table_index(tbl_idx) {}
 };
 
@@ -160,12 +157,10 @@ struct BoundSubqueryTableRef : BoundTableRef {
   std::unique_ptr<BoundSelect> subquery;
   std::string alias;
   std::vector<std::string> col_names;
-  uint32_t col_offset = 0;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundSubqueryTableRef(std::unique_ptr<BoundSelect> sub,
                         std::string sub_alias, std::vector<std::string> cols,
-                        uint32_t offset,
                         uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex);
   ~BoundSubqueryTableRef() override;
 };
@@ -176,17 +171,15 @@ struct BoundVirtualTableRef : BoundTableRef {
   const VirtualTable* virtual_table = nullptr;
   std::string table_name;
   std::string alias;
-  uint32_t col_offset = 0;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundVirtualTableRef(const VirtualTable* vt, std::string tbl_name,
-                       std::string tbl_alias, uint32_t offset,
+                       std::string tbl_alias,
                        uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::VIRTUAL_TABLE),
         virtual_table(vt),
         table_name(std::move(tbl_name)),
         alias(std::move(tbl_alias)),
-        col_offset(offset),
         table_index(tbl_idx) {}
 };
 
@@ -215,13 +208,12 @@ struct BoundTableFuncRef : BoundTableRef {
   std::string alias;
   std::string col_name;
   LogicalType col_type;
-  uint32_t col_offset = 0;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   BoundTableFuncRef(std::string fn,
                     std::vector<std::unique_ptr<BoundExpr>> fn_args,
                     std::string tbl_alias, std::string column_name,
-                    LogicalType column_type, uint32_t offset,
+                    LogicalType column_type,
                     uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
         func_name(std::move(fn)),
@@ -229,7 +221,6 @@ struct BoundTableFuncRef : BoundTableRef {
         alias(std::move(tbl_alias)),
         col_name(std::move(column_name)),
         col_type(column_type),
-        col_offset(offset),
         table_index(tbl_idx) {}
 };
 
@@ -244,7 +235,6 @@ struct BoundOrderByItem {
 // `table_index` identifies the locked `BoundBaseTableRef` scope in `from_ref`.
 struct BoundRowLockTarget {
   std::shared_ptr<const TableCatalogEntry> table;
-  uint32_t col_offset = 0;
   RowLockMode mode = RowLockMode::EXCLUSIVE;
   LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
@@ -290,12 +280,11 @@ struct BoundSelect : BoundStatement {
 
 inline BoundSubqueryTableRef::BoundSubqueryTableRef(
     std::unique_ptr<BoundSelect> sub, std::string sub_alias,
-    std::vector<std::string> cols, uint32_t offset, uint64_t tbl_idx)
+    std::vector<std::string> cols, uint64_t tbl_idx)
     : BoundTableRef(BoundTableRefKind::SUBQUERY),
       subquery(std::move(sub)),
       alias(std::move(sub_alias)),
       col_names(std::move(cols)),
-      col_offset(offset),
       table_index(tbl_idx) {}
 
 inline BoundSubqueryTableRef::~BoundSubqueryTableRef() = default;

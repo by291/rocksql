@@ -142,7 +142,7 @@ BuildSubqueryOutputColumns(const BoundSelect& sub,
 }
 
 // Binds an unqualified CTE reference or derived table into a fresh
-// `BoundSubqueryTableRef` at `out_ctx->total_user_cols` and registers its
+// `BoundSubqueryTableRef` with a unique `table_index` and registers its
 // columns into `out_ctx`.
 Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
     const ast::SelectStmt& query, const std::vector<std::string>& col_aliases,
@@ -162,19 +162,17 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
   }
   auto [rel_cols, col_names] = std::move(cols_res.value());
 
-  const uint32_t offset = out_ctx->total_user_cols;
   const uint64_t table_index = AllocateTableIndex();
 
   Status st = AddRelationBinding(
       out_ctx,
-      TableBinding{"", "", alias, offset, std::move(rel_cols), table_index});
+      TableBinding{"", "", alias, std::move(rel_cols), table_index});
   if (!st.ok()) {
     return st;
   }
 
   return std::make_unique<BoundSubqueryTableRef>(
-      std::move(sub), std::move(alias), std::move(col_names), offset,
-      table_index);
+      std::move(sub), std::move(alias), std::move(col_names), table_index);
 }
 
 // Resolves a FROM relation reference to either a persistent `Catalog` user table
@@ -183,14 +181,13 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
 Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     const ast::TableRef& tr, const Catalog& catalog, BindContext* out_ctx,
     std::shared_ptr<const TableCatalogEntry>* out_base_tbl) {
-  const uint32_t offset = out_ctx->total_user_cols;
   const uint64_t table_index = AllocateTableIndex();
 
   auto bind_virtual =
       [&](const VirtualTable* vtable) -> Result<std::unique_ptr<BoundTableRef>> {
     Status st = AddRelationBinding(
         out_ctx,
-        TableBinding{"pg_catalog", std::string(vtable->name), tr.alias, offset,
+        TableBinding{"pg_catalog", std::string(vtable->name), tr.alias,
                      MakeVirtualTableColumns(vtable), table_index});
     if (!st.ok()) {
       return st;
@@ -199,7 +196,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
       *out_base_tbl = nullptr;
     }
     return std::make_unique<BoundVirtualTableRef>(
-        vtable, std::string(vtable->name), tr.alias, offset, table_index);
+        vtable, std::string(vtable->name), tr.alias, table_index);
   };
 
   if (tr.schema_name == "pg_catalog") {
@@ -218,8 +215,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
         std::move(table_res.value());
     Status st = AddRelationBinding(
         out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
-                              offset, MakeBaseTableColumns(*table),
-                              table_index});
+                              MakeBaseTableColumns(*table), table_index});
     if (!st.ok()) {
       return st;
     }
@@ -227,7 +223,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
       *out_base_tbl = table;
     }
     return std::make_unique<BoundBaseTableRef>(std::move(table), tr.alias,
-                                               offset, table_index);
+                                               table_index);
   }
 
   if (tr.schema_name.empty()) {
@@ -291,13 +287,11 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   const std::string eff_alias = !tf.alias.empty() ? tf.alias : tf.func_name;
   const std::string col_name =
       !tf.col_alias.empty() ? tf.col_alias : eff_alias;
-  const uint32_t offset = out_ctx->total_user_cols;
   const uint64_t table_index = AllocateTableIndex();
   TableBinding binding{
       "pg_catalog",
       tf.func_name,
       eff_alias,
-      offset,
       {BoundRelationColumn{col_name, col_type}},
       table_index,
   };
@@ -308,7 +302,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
 
   return std::make_unique<BoundTableFuncRef>(
       tf.func_name, std::move(bound_args), eff_alias, col_name, col_type,
-      offset, table_index);
+      table_index);
 }
 
 // Desugars `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`
@@ -409,10 +403,9 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
                          "Binder: JoinTableExpr missing left or right child");
   }
 
-  // Bind left and right subtrees with contiguous offsets starting at
-  // `out_ctx->total_user_cols`.
+  // Bind left and right subtrees independently; every leaf allocates a fresh
+  // globally unique `table_index`.
   BindContext left_ctx;
-  left_ctx.total_user_cols = out_ctx->total_user_cols;
   left_ctx.params = params;
   left_ctx.parent = parent_ctx;
   left_ctx.cte_scope = cte_scope;
@@ -424,7 +417,6 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   }
 
   BindContext right_ctx;
-  right_ctx.total_user_cols = left_ctx.total_user_cols;
   right_ctx.params = params;
   right_ctx.parent = parent_ctx;
   right_ctx.cte_scope = cte_scope;
@@ -439,7 +431,6 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   // `ON` predicates cannot reference sibling tables outside this join subtree
   // (matching PostgreSQL scoping) and duplicate table/alias names fail (42712).
   BindContext join_ctx;
-  join_ctx.total_user_cols = out_ctx->total_user_cols;
   join_ctx.allow_aggregates = false;
   join_ctx.params = params;
   join_ctx.parent = parent_ctx;
@@ -518,8 +509,8 @@ Status ValidateGroupedSubquerySelect(
       if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
         const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
         if (oref.outer_depth == target_depth) {
-          const BoundColumnRefExpr as_local(oref.binding, oref.outer_col_idx,
-                                            oref.return_type, oref.col_name);
+          const BoundColumnRefExpr as_local(oref.binding, oref.return_type,
+                                            oref.col_name);
           st = ValidateGroupedExpr(&as_local, group_by);
         }
       } else if (node.kind == BoundExprKind::SUBQUERY) {
@@ -892,7 +883,7 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
         const auto& col = bound->select_list[slot];
         bound->order_by.push_back(BoundOrderByItem{
             std::make_unique<BoundColumnRefExpr>(
-                ColumnBinding{bound->output_table_index, slot}, slot,
+                ColumnBinding{bound->output_table_index, slot},
                 col.expr->return_type, col.name),
             ob.is_desc,
             nulls_first,
@@ -923,7 +914,7 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
         const auto& col = bound->select_list[*matched];
         bound->order_by.push_back(BoundOrderByItem{
             std::make_unique<BoundColumnRefExpr>(
-                ColumnBinding{bound->output_table_index, *matched}, *matched,
+                ColumnBinding{bound->output_table_index, *matched},
                 col.expr->return_type, col.name),
             ob.is_desc,
             nulls_first,
@@ -1021,8 +1012,8 @@ Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
     bound->select_list.push_back(BoundSelectItem{
         col_name,
         std::make_unique<BoundColumnRefExpr>(
-            ColumnBinding{bound->output_table_index, col_slot}, col_slot,
-            common, col_name),
+            ColumnBinding{bound->output_table_index, col_slot}, common,
+            col_name),
     });
   }
 
@@ -1093,8 +1084,8 @@ Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
     bound->select_list.push_back(BoundSelectItem{
         col_name,
         std::make_unique<BoundColumnRefExpr>(
-            ColumnBinding{bound->output_table_index, col_slot}, col_slot,
-            col_types[c], col_name),
+            ColumnBinding{bound->output_table_index, col_slot}, col_types[c],
+            col_name),
     });
   }
 
@@ -1187,8 +1178,7 @@ Status BindSelectTargets(const std::vector<ast::TargetEntry>& targets,
           bound->select_list.push_back(BoundSelectItem{
               col.name,
               std::make_unique<BoundColumnRefExpr>(
-                  ColumnBinding{b.table_index, i}, b.col_offset + i, col.type,
-                  col.name),
+                  ColumnBinding{b.table_index, i}, col.type, col.name),
           });
           select_has_explicit_alias->push_back(false);
         }
@@ -1522,7 +1512,7 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
                         &leaves);
 
   // Deduplicate multiple locking clauses targeting the same base table
-  // (`col_offset`): keep the stronger `RowLockMode` (`EXCLUSIVE > SHARE`) and
+  // (`table_index`): keep the stronger `RowLockMode` (`EXCLUSIVE > SHARE`) and
   // the strictest `LockWaitPolicy` (`NOWAIT > SKIP_LOCKED > BLOCK`).
   auto add_or_merge_target = [&](const BoundBaseTableRef& base_ref,
                                  RowLockMode mode,
@@ -1542,7 +1532,6 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
     }
     out_targets->push_back(BoundRowLockTarget{
         base_ref.table,
-        base_ref.col_offset,
         mode,
         wait_policy,
         base_ref.table_index,
