@@ -2486,7 +2486,7 @@ Result<QueryResult> Session::ExecuteAnalyze(
   // so `OldestActiveReadTs()` stays `<= txn->read_ts()` throughout the scan
   // across one or all tables, preventing concurrent `MvccGc` / `VACUUM` from
   // reclaiming versions visible to `ANALYZE`. Read-only `Commit()` fast-paths
-  // without acquiring `commit_mutex_` or touching WAL.
+  // without entering the commit pipeline or touching WAL.
   std::unique_ptr<Transaction> txn =
       txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
                      /*deferrable=*/false, conn_id_);

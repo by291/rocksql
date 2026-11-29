@@ -151,10 +151,10 @@ class TxnManager {
   //     registry cleanup in parallel after `watermark_->Complete()` and
   //     `SsiManager::FinalizeCommitBatch()`.
   //   - Transactional DDL commits (`has_overlay`) extract `CatalogCommitPlan`
-  //     BEFORE entering the commit pipeline (preserving `schema_lock_ ->
-  //     cache_mu_ -> [Active Leader Role]`), execute as a solo barrier on the
-  //     calling thread, release leadership BEFORE calling
-  //     `ApplyTxnOverlayCommit`, and release row locks strictly last.
+  //     BEFORE entering the commit pipeline (preserving `LockManager` MDL ->
+  //     `Catalog::cache_mu_` -> `[Active Leader Role]`), execute as a solo
+  //     barrier on the calling thread, release leadership BEFORE calling
+  //     `ApplyTxnOverlayCommit`, and release MDL/row locks strictly last.
   [[nodiscard]] Status Commit(Transaction* txn, Catalog* catalog = nullptr);
 
   // Atomically commits an externally constructed RocksDB batch (such as DDL

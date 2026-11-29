@@ -1674,8 +1674,8 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
   }
 
   // Extract any transactional DDL commit plan STRICTLY BEFORE entering the
-  // commit pipeline so the global lock hierarchy (`Catalog::schema_lock_ ->
-  // Catalog::cache_mu_ -> [Active Leader Role]`) is never inverted.
+  // commit pipeline so the global lock hierarchy (`LockManager` MDL ->
+  // `Catalog::cache_mu_` -> `[Active Leader Role]`) is never inverted.
   const bool has_overlay =
       (catalog != nullptr && catalog->HasActiveTxnOverlay(txn->txn_id_));
   CatalogCommitPlan plan;
@@ -1755,7 +1755,7 @@ Status TxnManager::CommitExternalBatch(
 
   // Queue as a solo barrier so `populate` always runs on the caller's own
   // thread once promoted to the front of `commit_queue_`, preserving
-  // `Catalog::schema_lock_ -> Catalog::cache_mu_ -> [Active Leader Role]`.
+  // `LockManager` MDL -> `Catalog::cache_mu_` -> `[Active Leader Role]`.
   CommitRequest req;
   req.is_barrier = true;
   const bool is_leader = AcquireLeadershipOrWait(&req);

@@ -483,7 +483,7 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
   }
 
   // Close the `ValidateCommit -> WriteBatch -> FinalizeCommit` concurrency
-  // window for read-only commits (which do not acquire `commit_mutex_`):
+  // window for read-only commits (which fast-path outside the commit pipeline):
   // if an active RW transaction `T2` has already passed `ValidateCommit`
   // (`T2.committing == true`) with an earlier committed or same-batch
   // `committing` out-conflict visible to `T` (`eff_out <= T.read_ts <

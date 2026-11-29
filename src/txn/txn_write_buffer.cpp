@@ -1315,7 +1315,11 @@ Status TxnWriteBuffer::PromoteStatementEntry(
 
     const size_t rec_ser = TxnWriteBufferCodec::SerializedUndoRecordSize(rec);
     if (config_.max_write_bytes > 0) {
-      const uint64_t undo_cap = 2ULL * config_.max_write_bytes;
+      constexpr uint64_t kMaxHalfU64 = std::numeric_limits<uint64_t>::max() / 2;
+      const uint64_t undo_cap =
+          (config_.max_write_bytes > kMaxHalfU64)
+              ? std::numeric_limits<uint64_t>::max()
+              : (2ULL * config_.max_write_bytes);
       if (undo_total_bytes_ > undo_cap ||
           rec_ser > undo_cap - undo_total_bytes_) {
         return Status::Errorf(
@@ -1385,13 +1389,12 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
   auto abort_partial_commit = [&](const Status& err) -> Status {
     if (!savepoints_.empty()) {
       (void)UnwindUndoTo(pre_stmt_undo_pos);
-      if (err.sql_state() == SqlState::CONFIGURATION_LIMIT_EXCEEDED) {
-        (void)MaybeSpillBoundary();
-      }
       if (live_committed_count_ == 0) {
         committed_mem_.clear();
         committed_mem_bytes_ = 0;
         committed_spill_.Reset();
+      } else if (err.sql_state() == SqlState::CONFIGURATION_LIMIT_EXCEEDED) {
+        (void)MaybeSpillBoundary();
       }
     }
     min_write_conflict_ts_ = pre_stmt_min_ts;

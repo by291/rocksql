@@ -109,8 +109,8 @@ struct DbConfig {
 
   // Default lock acquisition wait timeout in milliseconds for newly created
   // sessions (0 disables). Bounded to `kMaxPgTimeoutMs` (`INT32_MAX`).
-  // Enforced on both row-level locks (`LockManager`) and DDL/schema locks
-  // (`Catalog::schema_lock_`), failing with SQLSTATE `55P03` on expiration.
+  // Enforced uniformly on both row-level locks and table-level MDL inside
+  // `LockManager`, failing with SQLSTATE `55P03` on expiration.
   // Sessions may override this via `SET [LOCAL] lock_timeout`.
   uint64_t lock_timeout_ms = 0;
 

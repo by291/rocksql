@@ -125,7 +125,7 @@ if(BUILD_TESTING)
   # ===========================================================================
   # Three-Tier Testing Architecture
   # ===========================================================================
-  # Tier 1a (unit):        `rocksql_unit_tests` (28 sources) — sandbox-safe C++
+  # Tier 1a (unit):        `rocksql_unit_tests` (32 sources) — sandbox-safe C++
   #                        subsystem tests (no TCP socket binding).
   # Tier 1b (integration): `rocksql_integration_tests` (17 sources) — sandbox-safe
   #                        embedded Database/Session end-to-end tests.

@@ -55,7 +55,7 @@
 //          entries when idle.
 //
 // Global Engine Lock Hierarchy (Strict DAG — Zero Nesting Cycles):
-//   `Catalog::schema_lock_` -> `TxnManager::commit_mutex_` ->
+//   `LockManager` MDL -> `Catalog::cache_mu_` -> `[TxnManager Active Leader Role]` ->
 //   `SsiManager::State::mu` -> `ActiveTxnRegistry::mu` (leaf).
 //   `LockManager::State::mu` and `SessionActivity::mu_` are never held together
 //   with `SsiManager::State::mu`.
@@ -168,8 +168,8 @@ class SsiManager {
   [[nodiscard]] Status OnReadOnlyCommit(uint64_t txn_id,
                                         uint64_t current_global_ts);
 
-  // Pure Phase-1 read-write commit validation under `TxnManager::commit_mutex_`
-  // BEFORE writing RocksDB. Discovers `R --rw--> T` edges and checks Patterns
+  // Pure Phase-1 read-write commit validation under `[TxnManager Active Leader
+  // Role]` BEFORE writing RocksDB. Discovers `R --rw--> T` edges and checks Patterns
   // A, B, and C (including table-level conflicts when `dropped_table_ids`
   // removes tables observed by `R`). If returning `40001`, performs ZERO
   // mutations to `state_->txns` or any peer's conflict edges.

@@ -354,8 +354,9 @@ asio::awaitable<void> PgConnection::Serve(
 
           if (idle_timeout_ms > 0 && !timer_ec) {
             // Idle-in-transaction deadline elapsed: abort the explicit txn
-            // immediately (releasing MVCC watermarks & `schema_lock_`), emit
-            // `FATAL 25P03` with NO `ReadyForQuery`, and close the socket.
+            // immediately (releasing MVCC watermarks & `LockManager` MDL/row
+            // locks), emit `FATAL 25P03` with NO `ReadyForQuery`, and close
+            // the socket.
             conn.session_->OnIdleInTransactionTimeout();
             (void)co_await wire_async::SendFatalErrorResponse(
                 *conn.stream_,

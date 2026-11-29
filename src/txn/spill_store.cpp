@@ -1086,20 +1086,26 @@ Status SequentialSpillFile::AppendRecord(std::string_view payload) {
     if (const Status st = Flush(); !st.ok()) {
       return st;
     }
-    if (const Status st =
-            PwriteAll(fd_, header, sizeof(header), flushed_disk_bytes_);
+
+    // Track `start_offset` and advance `flushed_disk_bytes_` only after both
+    // writes succeed so a partial failure (e.g. ENOSPC between header and
+    // payload) truncates cleanly back to the pre-record boundary.
+    const uint64_t start_offset = flushed_disk_bytes_;
+    if (const Status st = PwriteAll(fd_, header, sizeof(header), start_offset);
         !st.ok()) {
+      (void)FtruncateAll(fd_, start_offset);
       return st;
     }
-    flushed_disk_bytes_ += sizeof(header);
     if (!payload.empty()) {
       if (const Status st = PwriteAll(fd_, payload.data(), payload.size(),
-                                      flushed_disk_bytes_);
+                                      start_offset + sizeof(header));
           !st.ok()) {
+        (void)FtruncateAll(fd_, start_offset);
         return st;
       }
-      flushed_disk_bytes_ += payload.size();
     }
+
+    flushed_disk_bytes_ = start_offset + static_cast<uint64_t>(rec_size);
     ++record_count_;
     return Status::Ok();
   }
