@@ -150,10 +150,10 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
                                    qname.value().schema, qname.value().name));
   }
 
+  // Defer table-function resolution and column-alias arity validation to
+  // `Binder` via `FunctionRegistry::Instance().LookupTable(...)` so new
+  // built-in multi-column table functions require zero Parser edits.
   const std::string func_name = ToLowerAscii(qname.value().name);
-  if (func_name != "generate_series") {
-    return Unsupported(fmt::format("table function '{}'", func_name));
-  }
 
   const auto raw_args = PbNodes(fc.args, fc.n_args);
   std::vector<std::unique_ptr<ast::Expr>> args;
@@ -165,25 +165,24 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
   }
 
   std::string alias_name = func_name;
-  std::string col_alias;
+  std::vector<std::string> col_aliases;
   if (rf.alias != nullptr) {
     const std::string_view an = PbStr(rf.alias->aliasname);
     if (!an.empty()) {
       alias_name = std::string(an);
     }
     const auto colnames = PbNodes(rf.alias->colnames, rf.alias->n_colnames);
-    if (!colnames.empty()) {
-      if (colnames.size() != 1) {
-        return Unsupported("multi-column table function alias");
-      }
-      auto cn = ExtractPgStringNode(colnames[0]);
+    col_aliases.reserve(colnames.size());
+    for (const PgQuery__Node* col_node : colnames) {
+      auto cn = ExtractPgStringNode(col_node);
       if (!cn.ok()) return cn.status();
-      col_alias = std::move(cn.value());
+      col_aliases.push_back(std::move(cn.value()));
     }
   }
 
   return std::make_unique<ast::TableFuncExpr>(
-      func_name, std::move(args), std::move(alias_name), std::move(col_alias));
+      func_name, std::move(args), std::move(alias_name),
+      std::move(col_aliases));
 }
 
 Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(

@@ -1348,7 +1348,7 @@ std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
         cloned_args.push_back(a ? CloneExpr(*a) : nullptr);
       }
       return std::make_unique<ast::TableFuncExpr>(
-          tf.func_name, std::move(cloned_args), tf.alias, tf.col_alias);
+          tf.func_name, std::move(cloned_args), tf.alias, tf.col_aliases);
     }
   }
   return nullptr;

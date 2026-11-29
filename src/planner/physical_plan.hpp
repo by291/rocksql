@@ -133,17 +133,21 @@ struct PhysicalValuesNode : PhysicalPlanNode {
         rows(std::move(r)) {}
 };
 
-// Table-valued function row source (e.g., `generate_series`).
+// Table-valued function row source driven by `func->init` / `func->scan`
+// (e.g., `generate_series` or any registered multi-column TVF).
 struct PhysicalTableFuncNode : PhysicalPlanNode {
-  std::string func_name;
+  const TableFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
+  std::shared_ptr<const TableFuncBindData> bind_data;
 
-  PhysicalTableFuncNode(std::string fn,
+  PhysicalTableFuncNode(const TableFunction* fn,
                         std::vector<std::unique_ptr<BoundExpr>> fn_args,
+                        std::shared_ptr<const TableFuncBindData> bdata,
                         std::vector<ColumnSchema> out_schema)
       : PhysicalPlanNode(PhysicalPlanKind::TABLE_FUNC, std::move(out_schema)),
-        func_name(std::move(fn)),
-        args(std::move(fn_args)) {}
+        func(fn),
+        args(std::move(fn_args)),
+        bind_data(std::move(bdata)) {}
 };
 
 // Bag-union physical breaker concatenating `children[0]` and `children[1]`.

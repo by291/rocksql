@@ -499,8 +499,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (Status st = ResolvePhysicalExprList(args, empty_slots); !st.ok()) {
         return st;
       }
+
       phys = std::make_unique<PhysicalTableFuncNode>(
-          tf.func_name, std::move(args), tf.schema);
+          tf.func, std::move(args), tf.bind_data, tf.schema);
       break;
     }
 

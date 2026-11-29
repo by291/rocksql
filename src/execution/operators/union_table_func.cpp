@@ -15,16 +15,21 @@
 namespace rocksql {
 
 // -----------------------------------------------------------------------------
-// PhysicalTableFuncSource (`generate_series`)
+// PhysicalTableFuncSource (Generic TableFunction Driver)
 // -----------------------------------------------------------------------------
 
 PhysicalTableFuncSource::PhysicalTableFuncSource(
-    std::string func_name, std::vector<std::unique_ptr<BoundExpr>> args,
+    const TableFunction* func, std::vector<std::unique_ptr<BoundExpr>> args,
+    std::shared_ptr<const TableFuncBindData> bind_data,
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx)
-    : func_name_(std::move(func_name)),
+    : func_(func),
       args_(std::move(args)),
+      bind_data_(std::move(bind_data)),
       output_types_(std::move(output_types)),
       exec_ctx_(exec_ctx) {
+  // Prepare a 1-row, 0-column dummy chunk used to evaluate scan-invariant
+  // argument expressions (constants, `$n` parameters, pure scalar expressions)
+  // once at execution startup.
   one_row_dummy_.Initialize(std::vector<LogicalType>{}, 1);
   one_row_dummy_.SetCardinality(1);
 }
@@ -35,101 +40,53 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
         SqlState::INTERNAL_ERROR,
         "PhysicalTableFuncSource::GetData called with null chunk");
   }
-  if (chunk->column_count() != output_types_.size() ||
-      output_types_.size() != 1) {
+  if (chunk->column_count() != output_types_.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalTableFuncSource::GetData: column count mismatch");
+  }
+  if (func_ == nullptr || func_->init == nullptr || func_->scan == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalTableFuncSource::GetData: missing TableFunction descriptor "
+        "or runtime hooks");
   }
 
   chunk->Reset();
 
   if (!initialized_) {
     initialized_ = true;
-    if (func_name_ != "generate_series" || args_.size() < 2 ||
-        args_.size() > 3) {
-      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                           "feature not supported: table function '" +
-                               func_name_ + "'");
-    }
 
-    auto eval_int_arg = [&](const BoundExpr& expr, bool* out_null,
-                            int64_t* out_val) -> Status {
-      Vector vec(expr.return_type, 1);
-      if (Status st = ExpressionExecutor::Evaluate(expr, one_row_dummy_, &vec,
+    // Evaluate each bound argument expression once against the 1-row dummy
+    // chunk and materialize its scalar `Value` for `TableFunction::init`.
+    std::vector<Value> evaluated_args;
+    evaluated_args.reserve(args_.size());
+
+    for (const auto& arg : args_) {
+      if (arg == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalTableFuncSource::GetData: null argument expression");
+      }
+
+      Vector vec(arg->return_type, 1);
+      if (Status st = ExpressionExecutor::Evaluate(*arg, one_row_dummy_, &vec,
                                                    exec_ctx_);
           !st.ok()) {
         return st;
       }
-      if (vec.IsNull(0)) {
-        *out_null = true;
-        return Status::Ok();
-      }
-      *out_null = false;
-      *out_val = (vec.type().id == TypeId::INT4)
-                     ? static_cast<int64_t>(vec.GetInt4(0))
-                     : vec.GetInt8(0);
-      return Status::Ok();
-    };
-
-    bool start_null = false;
-    bool stop_null = false;
-    bool step_null = false;
-    if (Status st = eval_int_arg(*args_[0], &start_null, &current_);
-        !st.ok()) {
-      return st;
-    }
-    if (Status st = eval_int_arg(*args_[1], &stop_null, &stop_); !st.ok()) {
-      return st;
-    }
-    if (args_.size() == 3) {
-      if (Status st = eval_int_arg(*args_[2], &step_null, &step_); !st.ok()) {
-        return st;
-      }
-    } else {
-      step_ = 1;
+      evaluated_args.push_back(vec.GetValue(0));
     }
 
-    if (start_null || stop_null || step_null) {
-      empty_ = true;
-      return SourceResult::FINISHED;
+    auto state_res = func_->init(*func_, evaluated_args, bind_data_.get(),
+                                 output_types_, exec_ctx_);
+    if (!state_res.ok()) {
+      return state_res.status();
     }
-    if (step_ == 0) {
-      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                           "step size cannot equal zero");
-    }
-    if ((step_ > 0 && current_ > stop_) || (step_ < 0 && current_ < stop_)) {
-      empty_ = true;
-      return SourceResult::FINISHED;
-    }
+    state_ = std::move(state_res.value());
   }
 
-  if (empty_) {
-    return SourceResult::FINISHED;
-  }
-
-  size_t emitted = 0;
-  const bool want_int4 = (output_types_[0].id == TypeId::INT4);
-  while (emitted < kStandardVectorSize && !empty_) {
-    if (want_int4) {
-      chunk->data(0).SetInt4(emitted, static_cast<int32_t>(current_));
-    } else {
-      chunk->data(0).SetInt8(emitted, current_);
-    }
-    ++emitted;
-
-    int64_t next = 0;
-    if (__builtin_add_overflow(current_, step_, &next) ||
-        (step_ > 0 && next > stop_) || (step_ < 0 && next < stop_)) {
-      empty_ = true;
-    } else {
-      current_ = next;
-    }
-  }
-
-  chunk->SetCardinality(emitted);
-  return (emitted > 0) ? SourceResult::HAVE_MORE_OUTPUT
-                       : SourceResult::FINISHED;
+  return func_->scan(state_.get(), chunk);
 }
 
 // -----------------------------------------------------------------------------

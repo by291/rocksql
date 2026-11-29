@@ -38,6 +38,7 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "function/table_function.hpp"
 #include "txn/lock_manager.hpp"
 
 namespace rocksql {
@@ -273,21 +274,27 @@ struct LogicalValues : LogicalPlanNode {
   }
 };
 
-// Table-valued function row generator (e.g., `generate_series`).
+// Table-valued function row generator backed by a `FunctionRegistry`
+// `TableFunction` descriptor (e.g., `generate_series` or any multi-column TVF).
+// Carries the resolved non-owning descriptor `func`, coerced bound arguments,
+// and optional immutable `bind_data` forwarded to execution.
 struct LogicalTableFunc : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
-  std::string func_name;
+  const TableFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
+  std::shared_ptr<const TableFuncBindData> bind_data;
 
-  LogicalTableFunc(std::string fn,
+  LogicalTableFunc(const TableFunction* fn,
                    std::vector<std::unique_ptr<BoundExpr>> fn_args,
+                   std::shared_ptr<const TableFuncBindData> bdata,
                    std::vector<ColumnSchema> out_schema,
                    uint64_t tbl_idx = AllocateTableIndex())
       : LogicalPlanNode(LogicalPlanKind::TABLE_FUNC, std::move(out_schema),
                         MakeSequentialBindings(tbl_idx, 0)),
         table_index(tbl_idx),
-        func_name(std::move(fn)),
-        args(std::move(fn_args)) {
+        func(fn),
+        args(std::move(fn_args)),
+        bind_data(std::move(bdata)) {
     bindings = MakeSequentialBindings(table_index, schema.size());
   }
 };

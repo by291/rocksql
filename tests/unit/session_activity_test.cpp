@@ -29,6 +29,7 @@
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
+#include "function/function_registry.hpp"
 #include "planner/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -694,13 +695,17 @@ TEST(SharedGateInterruptibleTest,
 namespace {
 
 std::unique_ptr<PhysicalTableFuncNode> MakeGenerateSeriesNode(int64_t stop) {
+  const TableFunction* fn =
+      FunctionRegistry::Instance().LookupTable("generate_series");
+  EXPECT_NE(fn, nullptr);
+
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt8(1)));
   args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt8(stop)));
   std::vector<ColumnSchema> schema{
       ColumnSchema{"v", LogicalType{TypeId::INT8}}};
   return std::make_unique<PhysicalTableFuncNode>(
-      "generate_series", std::move(args), std::move(schema));
+      fn, std::move(args), nullptr, std::move(schema));
 }
 
 }  // namespace

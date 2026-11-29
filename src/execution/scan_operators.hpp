@@ -30,6 +30,7 @@
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
+#include "function/table_function.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
@@ -301,13 +302,16 @@ class PhysicalLimit final : public PhysicalOperator {
   std::vector<LogicalType> output_types_;
 };
 
-// Streaming table-valued function source (currently `generate_series(start,
-// stop[, step])`) evaluating bound argument expressions once against
-// `ExecContext` and emitting up to `kStandardVectorSize` rows per batch.
+// Generic streaming table-valued function source driven by a `FunctionRegistry`
+// `TableFunction` descriptor. Evaluates bound argument expressions once on the
+// first `GetData()` call against `ExecContext`, invokes `func_->init(...)` to
+// allocate per-execution `TableFuncState`, and delegates batch production to
+// `func_->scan(state_.get(), chunk)` without any per-function branching.
 class PhysicalTableFuncSource final : public PhysicalSource {
  public:
-  PhysicalTableFuncSource(std::string func_name,
+  PhysicalTableFuncSource(const TableFunction* func,
                           std::vector<std::unique_ptr<BoundExpr>> args,
+                          std::shared_ptr<const TableFuncBindData> bind_data,
                           std::vector<LogicalType> output_types,
                           const ExecContext* exec_ctx = nullptr);
 
@@ -319,16 +323,14 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
 
  private:
-  std::string func_name_;
+  const TableFunction* func_ = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args_;
+  std::shared_ptr<const TableFuncBindData> bind_data_;
   std::vector<LogicalType> output_types_;
   const ExecContext* exec_ctx_ = nullptr;
   DataChunk one_row_dummy_;
   bool initialized_ = false;
-  bool empty_ = false;
-  int64_t current_ = 0;
-  int64_t stop_ = 0;
-  int64_t step_ = 1;
+  std::unique_ptr<TableFuncState> state_;
 };
 
 // Shared materialization buffer owned jointly by upstream `UnionSink`s and

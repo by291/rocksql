@@ -34,6 +34,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/operator.hpp"
+#include "execution/scan_operators.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
@@ -640,6 +641,140 @@ TEST(P13AggTableRegistryTest, HashAggOverflowDestroysNonTrivialStatesCleanly) {
       "FROM big_nums GROUP BY grp");
   EXPECT_FALSE(res.ok());
   EXPECT_EQ(res.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+}
+
+TEST(P13AggTableRegistryTest,
+     GenerateSeriesRegisteredAndUnknownTableFuncRejectedAtBind) {
+  const FunctionRegistry& reg = FunctionRegistry::Instance();
+  const TableFunction* gs = reg.LookupTable("generate_series");
+  ASSERT_NE(gs, nullptr);
+  EXPECT_EQ(gs->name, "generate_series");
+  EXPECT_EQ(gs->min_args, 2u);
+  EXPECT_EQ(gs->max_args, 3u);
+
+  P13TestDb env("tvf_bind_errors");
+
+  // 1. Parser must accept arbitrary table-valued functions and multi-column
+  //    aliases (`AS t(a, b)`), deferring registry resolution to Binder.
+  auto parsed_unknown =
+      Parser::Parse("SELECT * FROM unknown_tvf(1, 2) AS t(a, b)");
+  ASSERT_TRUE(parsed_unknown.ok()) << parsed_unknown.status().message();
+  auto bound_unknown =
+      Binder::Bind(*parsed_unknown.value()[0], *env.db->catalog());
+  EXPECT_FALSE(bound_unknown.ok());
+  EXPECT_EQ(bound_unknown.status().sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // 2. Excess column aliases on `generate_series` (1 output column, 2 aliases)
+  //    must fail at bind time with SQLSTATE `42601` (`SYNTAX_ERROR`).
+  auto parsed_excess =
+      Parser::Parse("SELECT * FROM generate_series(1, 3) AS g(a, b)");
+  ASSERT_TRUE(parsed_excess.ok()) << parsed_excess.status().message();
+  auto bound_excess =
+      Binder::Bind(*parsed_excess.value()[0], *env.db->catalog());
+  EXPECT_FALSE(bound_excess.ok());
+  EXPECT_EQ(bound_excess.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // 3. Standard `generate_series` with table alias & column alias still works
+  //    and formats `FunctionScan on generate_series` in EXPLAIN.
+  auto ok_res = env.session->Execute(
+      "SELECT x FROM generate_series(2, 6, 2) AS g(x) ORDER BY x");
+  ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
+  ASSERT_EQ(ok_res.value()[0].rows.size(), 3u);
+  EXPECT_EQ(ok_res.value()[0].rows[0][0].GetInt4(), 2);
+  EXPECT_EQ(ok_res.value()[0].rows[1][0].GetInt4(), 4);
+  EXPECT_EQ(ok_res.value()[0].rows[2][0].GetInt4(), 6);
+}
+
+TEST(P13AggTableRegistryTest,
+     CustomMultiColumnTableFunctionExecutesViaPhysicalSource) {
+  // Define a custom 2-column table function `(idx INT4, label TEXT)` emitting
+  // `n` rows (`n` passed as runtime argument) to verify zero-core-edit
+  // extensibility through `PhysicalTableFuncSource`.
+  struct PairState : TableFuncState {
+    int32_t next = 1;
+    int32_t limit = 0;
+  };
+
+  auto init_fn = [](const TableFunction& /*self*/,
+                    const std::vector<Value>& evaluated_args,
+                    const TableFuncBindData* /*bind_data*/,
+                    const std::vector<LogicalType>& /*output_types*/,
+                    const ExecContext* /*ctx*/)
+      -> Result<std::unique_ptr<TableFuncState>> {
+    auto st = std::make_unique<PairState>();
+    st->limit =
+        (evaluated_args.empty() || evaluated_args[0].IsNull())
+            ? 0
+            : evaluated_args[0].GetInt4();
+    return st;
+  };
+
+  auto scan_fn = [](TableFuncState* base_state,
+                    DataChunk* chunk) -> Result<SourceResult> {
+    auto* st = static_cast<PairState*>(base_state);
+    if (st->next > st->limit) {
+      return SourceResult::FINISHED;
+    }
+
+    size_t count = 0;
+    while (count < kStandardVectorSize && st->next <= st->limit) {
+      chunk->data(0).SetInt4(count, st->next);
+      chunk->data(1).SetValue(count,
+                              Value::MakeText("v" + std::to_string(st->next)));
+      ++st->next;
+      ++count;
+    }
+    chunk->SetCardinality(count);
+    return (count > 0) ? SourceResult::HAVE_MORE_OUTPUT
+                       : SourceResult::FINISHED;
+  };
+
+  TableFunction custom_tvf{
+      .name = "pair_series",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .bind = &DummyTableBind,
+      .init = init_fn,
+      .scan = scan_fn,
+  };
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(1500)));
+
+  const std::vector<LogicalType> out_types{
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+  };
+  PhysicalTableFuncSource src(&custom_tvf, std::move(args), nullptr, out_types,
+                              nullptr);
+  DataChunk chunk;
+  chunk.Initialize(out_types);
+
+  int32_t total = 0;
+  std::string first_label;
+  std::string last_label;
+  while (true) {
+    auto step = src.GetData(&chunk);
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    if (step.value() == SourceResult::FINISHED) {
+      break;
+    }
+    for (size_t r = 0; r < chunk.size(); ++r) {
+      ++total;
+      EXPECT_EQ(chunk.data(0).GetInt4(r), total);
+      const std::string lbl = chunk.data(1).GetValue(r).GetText();
+      if (total == 1) {
+        first_label = lbl;
+      }
+      last_label = lbl;
+    }
+  }
+
+  EXPECT_EQ(total, 1500);
+  EXPECT_EQ(first_label, "v1");
+  EXPECT_EQ(last_label, "v1500");
 }
 
 }  // namespace

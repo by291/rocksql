@@ -489,20 +489,21 @@ struct JoinTableExpr : TableExpr {
         using_cols(std::move(using_columns)) {}
 };
 
-// Table-valued function in `FROM` (`generate_series(start, stop[, step])`).
+// Table-valued function in `FROM` (`fn(args...) [AS alias[(c1, c2, ...)]]`).
 struct TableFuncExpr : TableExpr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
   std::string alias;
-  std::string col_alias;
+  std::vector<std::string> col_aliases;
 
   TableFuncExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
-                std::string tbl_alias, std::string column_alias = {})
+                std::string tbl_alias,
+                std::vector<std::string> column_aliases = {})
       : TableExpr(TableExprKind::TABLE_FUNC),
         func_name(std::move(name)),
         args(std::move(arguments)),
         alias(std::move(tbl_alias)),
-        col_alias(std::move(column_alias)) {}
+        col_aliases(std::move(column_aliases)) {}
 };
 
 // Single non-recursive Common Table Expression inside a `WITH` clause:

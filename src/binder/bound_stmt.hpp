@@ -18,6 +18,7 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "function/table_function.hpp"
 #include "parser/ast.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
@@ -201,26 +202,29 @@ struct BoundJoinRef : BoundTableRef {
         condition(std::move(cond)) {}
 };
 
-// Bound table-valued function leaf (`generate_series(start, stop[, step])`).
+// Bound table-valued function leaf referencing an immutable `TableFunction`
+// descriptor owned by `FunctionRegistry::Instance()` (e.g. `generate_series`)
+// with multi-column output definitions and optional `bind_data`.
 struct BoundTableFuncRef : BoundTableRef {
-  std::string func_name;
+  const TableFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
+  std::shared_ptr<const TableFuncBindData> bind_data;
   std::string alias;
-  std::string col_name;
-  LogicalType col_type;
+  std::vector<TableFuncColumn> columns;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
-  BoundTableFuncRef(std::string fn,
+  BoundTableFuncRef(const TableFunction* fn,
                     std::vector<std::unique_ptr<BoundExpr>> fn_args,
-                    std::string tbl_alias, std::string column_name,
-                    LogicalType column_type,
+                    std::shared_ptr<const TableFuncBindData> fn_bind_data,
+                    std::string tbl_alias,
+                    std::vector<TableFuncColumn> out_columns,
                     uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
       : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
-        func_name(std::move(fn)),
+        func(fn),
         args(std::move(fn_args)),
+        bind_data(std::move(fn_bind_data)),
         alias(std::move(tbl_alias)),
-        col_name(std::move(column_name)),
-        col_type(column_type),
+        columns(std::move(out_columns)),
         table_index(tbl_idx) {}
 };
 

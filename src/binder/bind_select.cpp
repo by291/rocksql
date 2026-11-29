@@ -28,6 +28,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "function/function_registry.hpp"
 
 namespace rocksql::binder_detail {
 namespace {
@@ -249,16 +250,17 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     const ast::TableFuncExpr& tf, const Catalog& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx) {
-  if (tf.func_name != "generate_series") {
+  const TableFunction* fn =
+      FunctionRegistry::Instance().LookupTable(tf.func_name);
+  if (fn == nullptr) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "feature not supported: table function '" + tf.func_name + "'");
   }
-  if (tf.args.size() < 2 || tf.args.size() > 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function generate_series expects 2 or 3 arguments, got " +
-            std::to_string(tf.args.size()));
+  if (fn->bind == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TableFunction '" + std::string(fn->name) +
+                             "' missing bind handler");
   }
 
   BindContext arg_ctx;
@@ -267,51 +269,55 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   arg_ctx.cte_scope = cte_scope;
   arg_ctx.catalog = &catalog;
 
-  std::vector<std::unique_ptr<BoundExpr>> bound_args;
-  bound_args.reserve(tf.args.size());
-  bool any_int8 = false;
-  for (const auto& a : tf.args) {
-    auto arg_res = BindExpr(*a, arg_ctx, LogicalType{TypeId::INT4});
-    if (!arg_res.ok()) {
-      return arg_res.status();
-    }
-    const LogicalType t = arg_res.value()->return_type;
-    if (t.id == TypeId::INT8) {
-      any_int8 = true;
-    } else if (t.id != TypeId::INT4 && t.id != TypeId::SQL_NULL) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function generate_series expects integer arguments, got " +
-              t.Name());
-    }
-    bound_args.push_back(std::move(arg_res.value()));
+  auto bind_res = fn->bind(*fn, tf, arg_ctx);
+  if (!bind_res.ok()) {
+    return bind_res.status();
+  }
+  TableFuncBindResult bound = std::move(bind_res.value());
+
+  const std::string eff_alias =
+      !tf.alias.empty() ? tf.alias : std::string(fn->name);
+
+  if (tf.col_aliases.size() > bound.columns.size()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "table \"" + eff_alias + "\" has " +
+            std::to_string(bound.columns.size()) + " columns available but " +
+            std::to_string(tf.col_aliases.size()) + " columns specified");
   }
 
-  const LogicalType col_type =
-      any_int8 ? LogicalType{TypeId::INT8} : LogicalType{TypeId::INT4};
-  for (auto& ba : bound_args) {
-    ba = EnsureCast(std::move(ba), col_type);
+  // Apply explicit `AS alias(c1, c2, ...)` column renames. For single-column
+  // table functions with a table alias and no column list (`FROM
+  // generate_series(1, 5) AS g`), PostgreSQL aliases the single column to `g`.
+  if (!tf.col_aliases.empty()) {
+    for (size_t i = 0; i < tf.col_aliases.size(); ++i) {
+      bound.columns[i].name = tf.col_aliases[i];
+    }
+  } else if (bound.columns.size() == 1 && !tf.alias.empty()) {
+    bound.columns[0].name = eff_alias;
   }
 
-  const std::string eff_alias = !tf.alias.empty() ? tf.alias : tf.func_name;
-  const std::string col_name =
-      !tf.col_alias.empty() ? tf.col_alias : eff_alias;
+  std::vector<BoundRelationColumn> rel_cols;
+  rel_cols.reserve(bound.columns.size());
+  for (const TableFuncColumn& col : bound.columns) {
+    rel_cols.push_back(BoundRelationColumn{col.name, col.type});
+  }
+
   const uint64_t table_index = AllocateTableIndex();
   TableBinding binding{
       "pg_catalog",
-      tf.func_name,
+      std::string(fn->name),
       eff_alias,
-      {BoundRelationColumn{col_name, col_type}},
+      std::move(rel_cols),
       table_index,
   };
-  Status st = AddRelationBinding(out_ctx, std::move(binding));
-  if (!st.ok()) {
+  if (Status st = AddRelationBinding(out_ctx, std::move(binding)); !st.ok()) {
     return st;
   }
 
   return std::make_unique<BoundTableFuncRef>(
-      tf.func_name, std::move(bound_args), eff_alias, col_name, col_type,
-      table_index);
+      fn, std::move(bound.bound_args), std::move(bound.bind_data), eff_alias,
+      std::move(bound.columns), table_index);
 }
 
 // Desugars `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`
@@ -1475,7 +1481,9 @@ void CollectFromLockLeaves(const BoundTableRef& ref,
 
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& tf = static_cast<const BoundTableFuncRef&>(ref);
-      std::string eff = !tf.alias.empty() ? tf.alias : tf.func_name;
+      const std::string fn_label =
+          (tf.func != nullptr) ? std::string(tf.func->name) : std::string{};
+      std::string eff = !tf.alias.empty() ? tf.alias : fn_label;
       out->push_back(FromLockLeaf{
           std::move(eff),
           /*is_base_table=*/false,

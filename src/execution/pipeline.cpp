@@ -271,8 +271,8 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
       *out_source = std::make_unique<PhysicalTableFuncSource>(
-          tf.func_name, CloneBoundExprs(tf.args), ExtractSchemaTypes(tf.schema),
-          exec_ctx);
+          tf.func, CloneBoundExprs(tf.args), tf.bind_data,
+          ExtractSchemaTypes(tf.schema), exec_ctx);
       record_source_plan(&node);
       return Status::Ok();
     }

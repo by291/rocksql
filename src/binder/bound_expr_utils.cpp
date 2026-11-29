@@ -185,8 +185,8 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
         cloned_args.push_back(a ? a->Clone() : nullptr);
       }
       return std::make_unique<BoundTableFuncRef>(
-          tf.func_name, std::move(cloned_args), tf.alias, tf.col_name,
-          tf.col_type, tf.table_index);
+          tf.func, std::move(cloned_args), tf.bind_data, tf.alias, tf.columns,
+          tf.table_index);
     }
   }
 
@@ -318,8 +318,11 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& ta = static_cast<const BoundTableFuncRef&>(*a);
       const auto& tb = static_cast<const BoundTableFuncRef&>(*b);
-      if (ta.func_name != tb.func_name || ta.alias != tb.alias ||
-          ta.col_name != tb.col_name || ta.col_type != tb.col_type ||
+      const bool same_func =
+          (ta.func == tb.func) ||
+          (ta.func != nullptr && tb.func != nullptr &&
+           ta.func->name == tb.func->name);
+      if (!same_func || ta.alias != tb.alias || ta.columns != tb.columns ||
           ta.args.size() != tb.args.size()) {
         return false;
       }

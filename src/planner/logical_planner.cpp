@@ -178,15 +178,28 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
 
   if (ref.kind == BoundTableRefKind::TABLE_FUNC) {
     const auto& tf = static_cast<const BoundTableFuncRef&>(ref);
-    std::vector<ColumnSchema> out_schema{
-        ColumnSchema{tf.col_name, tf.col_type},
-    };
+    if (tf.func == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Planner: BoundTableFuncRef missing TableFunction descriptor");
+    }
+
+    // Materialize the full multi-column output schema produced by the
+    // function's bind hook (already incorporating any `AS alias(c1, ...)`
+    // column renames applied during binding).
+    std::vector<ColumnSchema> out_schema;
+    out_schema.reserve(tf.columns.size());
+    for (const TableFuncColumn& col : tf.columns) {
+      out_schema.push_back(ColumnSchema{col.name, col.type});
+    }
+
     const uint64_t tbl_idx =
         (tf.table_index != ColumnBinding::kInvalidTableIndex)
             ? tf.table_index
             : AllocateTableIndex();
     return std::make_unique<LogicalTableFunc>(
-        tf.func_name, CloneExprList(tf.args), std::move(out_schema), tbl_idx);
+        tf.func, CloneExprList(tf.args), tf.bind_data, std::move(out_schema),
+        tbl_idx);
   }
 
   // Binary join node: recurse on both children and attach `ON` condition

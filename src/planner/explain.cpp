@@ -168,9 +168,11 @@ std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
     }
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
-      return tf.alias.empty()
-                 ? fmt::format("{}(...)", tf.func_name)
-                 : fmt::format("{}(...) {}", tf.func_name, tf.alias);
+      const std::string_view fn_name = (tf.func != nullptr)
+                                           ? tf.func->name
+                                           : std::string_view{"<unknown>"};
+      return tf.alias.empty() ? fmt::format("{}(...)", fn_name)
+                              : fmt::format("{}(...) {}", fn_name, tf.alias);
     }
   }
   return "<unknown>";
@@ -721,7 +723,10 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
 
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
-      return fmt::format("FunctionScan on {}", tf.func_name);
+      const std::string_view fn_name = (tf.func != nullptr)
+                                           ? tf.func->name
+                                           : std::string_view{"<unknown>"};
+      return fmt::format("FunctionScan on {}", fn_name);
     }
 
     case PhysicalPlanKind::UNION:
