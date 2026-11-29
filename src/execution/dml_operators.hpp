@@ -100,7 +100,8 @@ class PhysicalInsert final : public PhysicalSink {
                  Transaction* txn, Catalog* catalog,
                  std::shared_ptr<DmlReturningState> returning_state = nullptr,
                  std::optional<BoundOnConflict> on_conflict = std::nullopt,
-                 const ExecContext* exec_ctx = nullptr);
+                 const ExecContext* exec_ctx = nullptr,
+                 std::vector<BoundCheckConstraint> check_constraints = {});
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -120,6 +121,8 @@ class PhysicalInsert final : public PhysicalSink {
   Catalog* catalog_ = nullptr;
   std::shared_ptr<DmlReturningState> returning_state_;
   std::optional<BoundOnConflict> on_conflict_;
+  std::vector<BoundCheckConstraint> check_constraints_;
+  std::vector<LogicalType> user_schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
 
   // Lazily populated only when `on_conflict_.has_value()` (zero overhead for
@@ -165,7 +168,8 @@ class PhysicalUpdate final : public PhysicalSink {
                  std::shared_ptr<DmlReturningState> returning_state = nullptr,
                  bool has_from_clause = false,
                  std::vector<uint32_t> target_col_slots = {},
-                 std::vector<uint32_t> extra_returning_col_slots = {});
+                 std::vector<uint32_t> extra_returning_col_slots = {},
+                 std::vector<BoundCheckConstraint> check_constraints = {});
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -215,6 +219,8 @@ class PhysicalUpdate final : public PhysicalSink {
   std::unordered_set<std::string> seen_target_pks_;
 
   std::vector<LogicalType> full_schema_types_;
+  std::vector<LogicalType> user_schema_types_;
+  std::vector<BoundCheckConstraint> check_constraints_;
   std::vector<uint32_t> all_col_indices_;
   std::vector<uint32_t> user_col_indices_;
   size_t user_col_count_ = 0;

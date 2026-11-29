@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -77,6 +78,18 @@ void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
 // Initializes/resets `chunk` to a 1-row `DataChunk` holding `row`.
 void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
                          std::span<const Value> row, DataChunk* chunk);
+
+// Evaluates all table `CHECK` constraints against `row_vals[0 .. user_cols-1]`
+// following PostgreSQL SQL-standard semantics:
+//   - Returns `Status::Ok()` immediately when `check_constraints` is empty.
+//   - `TRUE` and SQL `NULL` (UNKNOWN) pass.
+//   - Non-NULL `FALSE` returns SQLSTATE `23514` (`CHECK_VIOLATION`) naming both
+//     the relation and the violated constraint.
+[[nodiscard]] Status EvaluateCheckConstraints(
+    const TableCatalogEntry& table,
+    std::span<const BoundCheckConstraint> check_constraints,
+    std::span<const LogicalType> user_schema_types,
+    std::span<const Value> row_vals, const ExecContext* exec_ctx);
 
 // Executes the post-lock MVCC version check on `logical_key` after `txn`
 // acquired its row lock:

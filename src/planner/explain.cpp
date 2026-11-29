@@ -824,6 +824,9 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
                 : std::string_view("DO NOTHING");
         meta.push_back(fmt::format("on_conflict={}", action_str));
       }
+      if (!ins.check_constraints.empty()) {
+        meta.push_back(fmt::format("checks={}", ins.check_constraints.size()));
+      }
       if (ins.has_returning) {
         meta.push_back("returning=true");
       }
@@ -851,9 +854,16 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
             FormatBoundExpr(a.value.get(), child_schema, false,
                             subplan_labels)));
       }
+      std::vector<std::string> extras;
+      if (!upd.check_constraints.empty()) {
+        extras.push_back(fmt::format("checks={}", upd.check_constraints.size()));
+      }
       if (upd.has_returning) {
-        return fmt::format("Update {} (set=[{}], returning=true)", tbl,
-                           fmt::join(sets, ", "));
+        extras.push_back("returning=true");
+      }
+      if (!extras.empty()) {
+        return fmt::format("Update {} (set=[{}], {})", tbl,
+                           fmt::join(sets, ", "), fmt::join(extras, ", "));
       }
       return fmt::format("Update {} (set=[{}])", tbl, fmt::join(sets, ", "));
     }

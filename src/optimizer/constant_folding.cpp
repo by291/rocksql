@@ -791,6 +791,11 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
               FoldConstantExpr(std::move(ins.on_conflict->where_expr));
         }
       }
+      for (BoundCheckConstraint& chk : ins.check_constraints) {
+        if (chk.expr != nullptr) {
+          chk.expr = FoldConstantExpr(std::move(chk.expr));
+        }
+      }
       return node;
     }
 
@@ -957,6 +962,11 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       }
       if (upd.where_predicate != nullptr) {
         upd.where_predicate = FoldConstantExpr(std::move(upd.where_predicate));
+      }
+      for (BoundCheckConstraint& chk : upd.check_constraints) {
+        if (chk.expr != nullptr) {
+          chk.expr = FoldConstantExpr(std::move(chk.expr));
+        }
       }
       return node;
     }

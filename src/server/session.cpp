@@ -1729,6 +1729,14 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
   const BoundStatement& bound = *bound_res.value();
 
+  // Acquire canonical `SHARE` sequence MDL (`TABLE < SEQUENCE`) for any
+  // `IDENTITY` or `DEFAULT nextval(...)` sequences referenced by target table
+  // columns on `INSERT` / `UPDATE`.
+  if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), bound);
+      !seq_mdl_st.ok()) {
+    return seq_mdl_st;
+  }
+
   auto physical_res =
       session_detail::BuildPhysicalPlan(bound, catalog, txn->read_ts());
   if (!physical_res.ok()) {

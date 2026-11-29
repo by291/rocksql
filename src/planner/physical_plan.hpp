@@ -349,18 +349,21 @@ struct PhysicalInsertNode : PhysicalPlanNode {
 
   bool has_returning = false;
   std::optional<BoundOnConflict> on_conflict;
+  std::vector<BoundCheckConstraint> check_constraints;
 
   PhysicalInsertNode(
       std::shared_ptr<const TableCatalogEntry> tbl,
       std::vector<uint32_t> col_indices,
       std::unique_ptr<PhysicalPlanNode> child, bool returning_flag = false,
       std::vector<ColumnSchema> out_schema = {},
-      std::optional<BoundOnConflict> conflict_clause = std::nullopt)
+      std::optional<BoundOnConflict> conflict_clause = std::nullopt,
+      std::vector<BoundCheckConstraint> checks = {})
       : PhysicalPlanNode(PhysicalPlanKind::INSERT, std::move(out_schema)),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)),
         has_returning(returning_flag),
-        on_conflict(std::move(conflict_clause)) {
+        on_conflict(std::move(conflict_clause)),
+        check_constraints(std::move(checks)) {
     children.push_back(std::move(child));
   }
 };
@@ -378,6 +381,7 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
   bool has_from_clause = false;
   std::vector<uint32_t> target_col_slots;
   std::vector<uint32_t> extra_returning_col_slots;
+  std::vector<BoundCheckConstraint> check_constraints;
 
   PhysicalUpdateNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::vector<BoundUpdateAssignment> assigns,
@@ -387,7 +391,8 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
                      std::vector<ColumnSchema> out_schema = {},
                      bool from_clause_flag = false,
                      std::vector<uint32_t> target_slots = {},
-                     std::vector<uint32_t> extra_ret_slots = {})
+                     std::vector<uint32_t> extra_ret_slots = {},
+                     std::vector<BoundCheckConstraint> checks = {})
       : PhysicalPlanNode(PhysicalPlanKind::UPDATE, std::move(out_schema)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
@@ -395,7 +400,8 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
         has_returning(returning_flag),
         has_from_clause(from_clause_flag),
         target_col_slots(std::move(target_slots)),
-        extra_returning_col_slots(std::move(extra_ret_slots)) {
+        extra_returning_col_slots(std::move(extra_ret_slots)),
+        check_constraints(std::move(checks)) {
     children.push_back(std::move(child));
   }
 };
@@ -465,6 +471,9 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
           visit(a.value.get());
         }
         visit(ins.on_conflict->where_expr.get());
+      }
+      for (const BoundCheckConstraint& chk : ins.check_constraints) {
+        visit(chk.expr.get());
       }
       return;
     }
@@ -579,6 +588,9 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
       for (const BoundUpdateAssignment& a : upd.assignments) {
         visit(a.value.get());
+      }
+      for (const BoundCheckConstraint& chk : upd.check_constraints) {
+        visit(chk.expr.get());
       }
       if (include_epq_predicates) {
         visit(upd.where_predicate.get());

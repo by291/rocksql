@@ -191,6 +191,45 @@ Result<PostLockCheckResult> CheckPostLockRow(
                              std::move(fresh_row)};
 }
 
+Status EvaluateCheckConstraints(
+    const TableCatalogEntry& table,
+    std::span<const BoundCheckConstraint> check_constraints,
+    std::span<const LogicalType> user_schema_types,
+    std::span<const Value> row_vals, const ExecContext* exec_ctx) {
+  if (check_constraints.empty()) {
+    return Status::Ok();
+  }
+
+  DataChunk row_chunk;
+  PopulateOneRowChunk(user_schema_types,
+                      row_vals.subspan(0, user_schema_types.size()),
+                      &row_chunk);
+
+  for (const BoundCheckConstraint& chk : check_constraints) {
+    if (chk.expr == nullptr) {
+      continue;
+    }
+
+    Vector res_vec(LogicalType{TypeId::BOOLEAN}, 1);
+    if (Status st = ExpressionExecutor::Evaluate(*chk.expr, row_chunk, &res_vec,
+                                                 exec_ctx);
+        !st.ok()) {
+      return st;
+    }
+
+    // Per SQL standard and PostgreSQL, `CHECK` fails ONLY on non-NULL `false`
+    // (`true` and `NULL`/UNKNOWN both pass).
+    if (!res_vec.IsNull(0) && !res_vec.GetBool(0)) {
+      return Status::Errorf(
+          SqlState::CHECK_VIOLATION,
+          "new row for relation \"{}\" violates check constraint \"{}\"",
+          table.table_name, chk.name);
+    }
+  }
+
+  return Status::Ok();
+}
+
 }  // namespace detail
 
 PhysicalLockRows::PhysicalLockRows(

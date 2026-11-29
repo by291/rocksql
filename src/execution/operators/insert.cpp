@@ -80,13 +80,25 @@ Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
 PhysicalInsert::PhysicalInsert(
     std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
     Catalog* catalog, std::shared_ptr<DmlReturningState> returning_state,
-    std::optional<BoundOnConflict> on_conflict, const ExecContext* exec_ctx)
+    std::optional<BoundOnConflict> on_conflict, const ExecContext* exec_ctx,
+    std::vector<BoundCheckConstraint> check_constraints)
     : table_(std::move(table)),
       txn_(txn),
       catalog_(catalog),
       returning_state_(std::move(returning_state)),
       on_conflict_(std::move(on_conflict)),
+      check_constraints_(std::move(check_constraints)),
       exec_ctx_(exec_ctx) {
+  if (table_ != nullptr && !check_constraints_.empty()) {
+    const size_t total = table_->columns.size();
+    const size_t user_cols =
+        (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
+    user_schema_types_.reserve(user_cols);
+    for (size_t c = 0; c < user_cols; ++c) {
+      user_schema_types_.push_back(table_->columns[c].type);
+    }
+  }
+
   if (table_ != nullptr && on_conflict_.has_value()) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -627,6 +639,15 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
       }
 
+      // Enforce table `CHECK` constraints (`23514`) on the `DO UPDATE` result
+      // row immediately after `NOT NULL` checks and before PK/index locking.
+      if (Status chk_st = detail::EvaluateCheckConstraints(
+              *table_, check_constraints_, user_schema_types_, updated_full_row,
+              exec_ctx_);
+          !chk_st.ok()) {
+        return chk_st;
+      }
+
       std::vector<Value> new_pk_vals;
       const std::string new_pk_key = detail::EncodePkFromRowValues(
           *table_, updated_full_row, &new_pk_vals);
@@ -1003,6 +1024,16 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       }
 
       full_row_values.push_back(std::move(val));
+    }
+
+    // Enforce table `CHECK` constraints (`23514`) on the proposed row
+    // immediately after `NOT NULL` checks and BEFORE `ON CONFLICT` arbiter
+    // probing (matching PostgreSQL's exact validation order).
+    if (Status chk_st = detail::EvaluateCheckConstraints(
+            *table_, check_constraints_, user_schema_types_, full_row_values,
+            exec_ctx_);
+        !chk_st.ok()) {
+      return chk_st;
     }
 
     // Route `INSERT ... ON CONFLICT` rows through lock-serialized arbiter

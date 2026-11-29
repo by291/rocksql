@@ -891,9 +891,32 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         }
       }
 
+      std::vector<BoundCheckConstraint> phys_checks;
+      if (!ins.check_constraints.empty() && ins.table != nullptr) {
+        const size_t total = ins.table->columns.size();
+        const uint32_t user_cols = static_cast<uint32_t>(
+            (ins.table->has_hidden_rowid && total > 0) ? (total - 1) : total);
+        SlotMap check_slots;
+        check_slots.reserve(user_cols);
+        for (uint32_t c = 0; c < user_cols; ++c) {
+          check_slots.emplace(ColumnBinding{ins.table_index, c}, c);
+        }
+        phys_checks.reserve(ins.check_constraints.size());
+        for (const BoundCheckConstraint& chk : ins.check_constraints) {
+          BoundCheckConstraint lowered = chk.Clone();
+          if (Status st =
+                  ResolvePhysicalExpr(lowered.expr.get(), check_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+          phys_checks.push_back(std::move(lowered));
+        }
+      }
+
       phys = std::make_unique<PhysicalInsertNode>(
           ins.table, ins.column_indices, std::move(child.value()),
-          ins.has_returning, ins.schema, std::move(phys_conflict));
+          ins.has_returning, ins.schema, std::move(phys_conflict),
+          std::move(phys_checks));
       break;
     }
 
@@ -959,11 +982,33 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         return st;
       }
 
+      std::vector<BoundCheckConstraint> phys_checks;
+      if (!upd.check_constraints.empty() && upd.table != nullptr) {
+        const size_t total = upd.table->columns.size();
+        const uint32_t user_cols = static_cast<uint32_t>(
+            (upd.table->has_hidden_rowid && total > 0) ? (total - 1) : total);
+        SlotMap check_slots;
+        check_slots.reserve(user_cols);
+        for (uint32_t c = 0; c < user_cols; ++c) {
+          check_slots.emplace(ColumnBinding{upd.table_index, c}, c);
+        }
+        phys_checks.reserve(upd.check_constraints.size());
+        for (const BoundCheckConstraint& chk : upd.check_constraints) {
+          BoundCheckConstraint lowered = chk.Clone();
+          if (Status st =
+                  ResolvePhysicalExpr(lowered.expr.get(), check_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+          phys_checks.push_back(std::move(lowered));
+        }
+      }
+
       phys = std::make_unique<PhysicalUpdateNode>(
           upd.table, std::move(assigns), std::move(child.value()),
           std::move(where_pred), upd.has_returning, upd.schema,
           upd.has_from_clause, std::move(target_col_slots),
-          std::move(extra_returning_col_slots));
+          std::move(extra_returning_col_slots), std::move(phys_checks));
       break;
     }
 

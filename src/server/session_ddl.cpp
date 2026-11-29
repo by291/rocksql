@@ -40,6 +40,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/ast.hpp"
+#include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
@@ -654,6 +655,60 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
   return AcquireMdlTargets(owner_id, targets);
 }
 
+Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
+                                              const BoundStatement& bound) {
+  const TableCatalogEntry* target_table = nullptr;
+  if (bound.kind == BoundStmtKind::INSERT) {
+    target_table = static_cast<const BoundInsert&>(bound).table.get();
+  } else if (bound.kind == BoundStmtKind::UPDATE) {
+    target_table = static_cast<const BoundUpdate&>(bound).table.get();
+  }
+  if (target_table == nullptr || db_ == nullptr || db_->catalog() == nullptr) {
+    return Status::Ok();
+  }
+
+  Catalog* catalog = db_->catalog();
+  std::vector<MdlLockTarget> seq_targets;
+
+  // Inspect the target table's `IDENTITY` columns and static `DEFAULT`
+  // expressions (`nextval('...')`) to acquire `SHARE` sequence MDL strictly
+  // AFTER table MDL (`TABLE < SEQUENCE`), keeping concurrent `ALTER/DROP
+  // SEQUENCE` serialized cleanly behind active DML with zero AB-BA cycles.
+  for (const ColumnDef& col : target_table->columns) {
+    if (col.identity != IdentityKind::NONE && col.identity_seq_id != 0) {
+      if (auto seq_res = catalog->GetSequenceById(col.identity_seq_id);
+          seq_res.ok()) {
+        seq_targets.push_back(MdlLockTarget{
+            LockResourceKind::OBJECT,
+            seq_res.value().schema_name,
+            seq_res.value().seq_name,
+            RowLockMode::SHARE,
+            MdlObjectDomain::SEQUENCE,
+        });
+      }
+    } else if (col.default_expr_sql.has_value()) {
+      auto parsed = Parser::Parse("SELECT " + *col.default_expr_sql);
+      if (parsed.ok() && !parsed.value().empty() &&
+          parsed.value()[0] != nullptr) {
+        for (MdlLockTarget& t :
+             ExtractMdlTargets(*parsed.value()[0], catalog)) {
+          if (t.domain == MdlObjectDomain::SEQUENCE) {
+            t.mode = RowLockMode::SHARE;
+            seq_targets.push_back(std::move(t));
+          }
+        }
+      }
+    }
+  }
+
+  if (seq_targets.empty()) {
+    return Status::Ok();
+  }
+
+  CanonicalizeMdlTargets(&seq_targets);
+  return AcquireMdlTargets(owner_id, seq_targets);
+}
+
 Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
@@ -1235,6 +1290,15 @@ Result<QueryResult> Session::ExecuteExplain(
   // the active explicit transaction (leaving it open for subsequent COMMIT or
   // ROLLBACK) or inside the dedicated auto-commit transaction (committing DML
   // changes and releasing MDL/row locks upon completion).
+  if (Status seq_mdl_st =
+          AcquirePostBindDmlSequenceMdl(run_txn->txn_id(), *explain.inner);
+      !seq_mdl_st.ok()) {
+    if (owned_txn) {
+      txn_mgr->Abort(owned_txn.get());
+    }
+    return seq_mdl_st;
+  }
+
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,

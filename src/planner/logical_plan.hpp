@@ -563,20 +563,23 @@ struct LogicalInsert : LogicalPlanNode {
   bool has_returning = false;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::optional<BoundOnConflict> on_conflict;
+  std::vector<BoundCheckConstraint> check_constraints;
 
   LogicalInsert(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<uint32_t> col_indices,
                 std::unique_ptr<LogicalPlanNode> child,
                 bool returning_flag = false,
                 uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
-                std::optional<BoundOnConflict> conflict_clause = std::nullopt)
+                std::optional<BoundOnConflict> conflict_clause = std::nullopt,
+                std::vector<BoundCheckConstraint> checks = {})
       : LogicalPlanNode(LogicalPlanKind::INSERT,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)),
         has_returning(returning_flag),
         table_index(tbl_idx),
-        on_conflict(std::move(conflict_clause)) {
+        on_conflict(std::move(conflict_clause)),
+        check_constraints(std::move(checks)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
     }
@@ -602,6 +605,7 @@ struct LogicalUpdate : LogicalPlanNode {
   bool has_returning = false;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   bool has_from_clause = false;
+  std::vector<BoundCheckConstraint> check_constraints;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<BoundUpdateAssignment> assigns,
@@ -611,7 +615,8 @@ struct LogicalUpdate : LogicalPlanNode {
                 uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
                 bool from_clause_flag = false,
                 std::vector<ColumnSchema> extra_returning_schema = {},
-                std::vector<ColumnBinding> extra_returning_bindings = {})
+                std::vector<ColumnBinding> extra_returning_bindings = {},
+                std::vector<BoundCheckConstraint> checks = {})
       : LogicalPlanNode(LogicalPlanKind::UPDATE,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
@@ -619,7 +624,8 @@ struct LogicalUpdate : LogicalPlanNode {
         where_predicate(std::move(where_pred)),
         has_returning(returning_flag),
         table_index(tbl_idx),
-        has_from_clause(from_clause_flag) {
+        has_from_clause(from_clause_flag),
+        check_constraints(std::move(checks)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
       if (has_from_clause &&

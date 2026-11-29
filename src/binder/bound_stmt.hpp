@@ -441,6 +441,18 @@ struct BoundUpdateAssignment {
   std::unique_ptr<BoundExpr> value;
 };
 
+// Bound table `CHECK` constraint evaluated against the proposed/updated row's
+// user-visible columns `[0 .. user_col_count - 1]` in `PhysicalInsert` and
+// `PhysicalUpdate`.
+struct BoundCheckConstraint {
+  std::string name;
+  std::unique_ptr<BoundExpr> expr;
+
+  [[nodiscard]] BoundCheckConstraint Clone() const {
+    return BoundCheckConstraint{name, expr ? expr->Clone() : nullptr};
+  }
+};
+
 // Resolved uniqueness arbiter for `INSERT ... ON CONFLICT`.
 enum class OnConflictArbiterKind : uint8_t {
   ANY_UNIQUE = 0,    // `ON CONFLICT DO NOTHING` with no explicit arbiter
@@ -501,7 +513,12 @@ struct BoundInsert : BoundStatement {
   std::vector<uint32_t> column_indices;
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
   std::unique_ptr<BoundSelect> source_query;
+  // For `INSERT ... SELECT`, full-width (`user_col_count`) override/default
+  // expressions for columns that are omitted or replaced via `OVERRIDING USER
+  // VALUE` (`nullptr` means pass through the corresponding `source_query` col).
+  std::vector<std::unique_ptr<BoundExpr>> select_col_exprs;
   std::optional<BoundOnConflict> on_conflict;
+  std::vector<BoundCheckConstraint> check_constraints;
   std::vector<BoundSelectItem> returning_list;
 
   BoundInsert() noexcept : BoundStatement(BoundStmtKind::INSERT) {}
@@ -518,6 +535,7 @@ struct BoundUpdate : BoundStatement {
   std::unique_ptr<BoundTableRef> from_ref;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_expr;
+  std::vector<BoundCheckConstraint> check_constraints;
   std::vector<BoundSelectItem> returning_list;
 
   BoundUpdate() noexcept : BoundStatement(BoundStmtKind::UPDATE) {}

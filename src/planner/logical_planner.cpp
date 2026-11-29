@@ -923,6 +923,16 @@ std::unique_ptr<LogicalPlanNode> WrapDmlReturning(
       AllocateTableIndex());
 }
 
+std::vector<BoundCheckConstraint> CloneCheckConstraints(
+    const std::vector<BoundCheckConstraint>& checks) {
+  std::vector<BoundCheckConstraint> out;
+  out.reserve(checks.size());
+  for (const BoundCheckConstraint& chk : checks) {
+    out.push_back(chk.Clone());
+  }
+  return out;
+}
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     const BoundInsert& ins) {
   const uint32_t user_col_count = UserColumnCount(*ins.table);
@@ -961,11 +971,19 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
 
     // Align source columns to all user-visible target positions
     // `[0 .. user_col_count - 1]`, inserting assignment casts where types
-    // differ and filling omitted columns with typed NULL constants so
-    // `PhysicalInsert` receives uniform full-user-width chunks.
+    // differ and substituting `select_col_exprs[c]` (identity/default
+    // expressions or typed NULLs) for omitted or `OVERRIDING USER VALUE`
+    // columns so `PhysicalInsert` receives uniform full-user-width chunks.
     std::vector<std::unique_ptr<BoundExpr>> aligned_exprs(user_col_count);
     for (size_t i = 0; i < ins.column_indices.size(); ++i) {
       const uint32_t target_col_idx = ins.column_indices[i];
+      if (target_col_idx < ins.select_col_exprs.size() &&
+          ins.select_col_exprs[target_col_idx] != nullptr) {
+        aligned_exprs[target_col_idx] =
+            ins.select_col_exprs[target_col_idx]->Clone();
+        continue;
+      }
+
       const LogicalType target_type = ins.table->columns[target_col_idx].type;
       std::unique_ptr<BoundExpr> col_ref = std::make_unique<BoundColumnRefExpr>(
           child->bindings[i], child->schema[i].type, child->schema[i].name);
@@ -979,8 +997,13 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
 
     for (uint32_t c = 0; c < user_col_count; ++c) {
       if (aligned_exprs[c] == nullptr) {
-        aligned_exprs[c] = std::make_unique<BoundConstantExpr>(
-            Value::Null(ins.table->columns[c].type));
+        if (c < ins.select_col_exprs.size() &&
+            ins.select_col_exprs[c] != nullptr) {
+          aligned_exprs[c] = ins.select_col_exprs[c]->Clone();
+        } else {
+          aligned_exprs[c] = std::make_unique<BoundConstantExpr>(
+              Value::Null(ins.table->columns[c].type));
+        }
       }
     }
 
@@ -989,7 +1012,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
         AllocateTableIndex());
     dml_node = std::make_unique<LogicalInsert>(
         ins.table, ins.column_indices, std::move(aligned_proj), has_returning,
-        tbl_idx, std::move(cloned_conflict));
+        tbl_idx, std::move(cloned_conflict),
+        CloneCheckConstraints(ins.check_constraints));
   } else {
     std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
     values_rows.reserve(ins.rows.size());
@@ -1001,7 +1025,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
         std::move(target_schema), std::move(values_rows), AllocateTableIndex());
     dml_node = std::make_unique<LogicalInsert>(
         ins.table, ins.column_indices, std::move(values_node), has_returning,
-        tbl_idx, std::move(cloned_conflict));
+        tbl_idx, std::move(cloned_conflict),
+        CloneCheckConstraints(ins.check_constraints));
   }
 
   return WrapDmlReturning(std::move(dml_node), ins.returning_list);
@@ -1048,7 +1073,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
   auto dml_node = std::make_unique<LogicalUpdate>(
       upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur),
       std::move(epq_where), has_returning, tbl_idx, has_from,
-      std::move(extra_returning_schema), std::move(extra_returning_bindings));
+      std::move(extra_returning_schema), std::move(extra_returning_bindings),
+      CloneCheckConstraints(upd.check_constraints));
   return WrapDmlReturning(std::move(dml_node), upd.returning_list);
 }
 

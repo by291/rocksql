@@ -788,8 +788,14 @@ Status BuildPipelineChain(
         if (ins.on_conflict.has_value()) {
           oc = ins.on_conflict->Clone();
         }
+        std::vector<BoundCheckConstraint> checks;
+        checks.reserve(ins.check_constraints.size());
+        for (const BoundCheckConstraint& chk : ins.check_constraints) {
+          checks.push_back(chk.Clone());
+        }
         dml_sink = std::make_unique<PhysicalInsert>(
-            ins.table, txn, catalog, ret_state, std::move(oc), exec_ctx);
+            ins.table, txn, catalog, ret_state, std::move(oc), exec_ctx,
+            std::move(checks));
       } else if (node.kind == PhysicalPlanKind::UPDATE) {
         const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
         std::vector<BoundUpdateAssignment> assigns;
@@ -798,11 +804,16 @@ Status BuildPipelineChain(
           assigns.push_back(BoundUpdateAssignment{
               a.col_idx, a.value ? a.value->Clone() : nullptr});
         }
+        std::vector<BoundCheckConstraint> checks;
+        checks.reserve(upd.check_constraints.size());
+        for (const BoundCheckConstraint& chk : upd.check_constraints) {
+          checks.push_back(chk.Clone());
+        }
         dml_sink = std::make_unique<PhysicalUpdate>(
             upd.table, std::move(assigns), txn,
             upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
             exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
-            upd.extra_returning_col_slots);
+            upd.extra_returning_col_slots, std::move(checks));
       } else {
         const auto& del = static_cast<const PhysicalDeleteNode&>(node);
         dml_sink = std::make_unique<PhysicalDelete>(
@@ -866,9 +877,14 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       if (ins.on_conflict.has_value()) {
         oc = ins.on_conflict->Clone();
       }
+      std::vector<BoundCheckConstraint> checks;
+      checks.reserve(ins.check_constraints.size());
+      for (const BoundCheckConstraint& chk : ins.check_constraints) {
+        checks.push_back(chk.Clone());
+      }
       auto s = std::make_unique<PhysicalInsert>(
           ins.table, txn, catalog, /*returning_state=*/nullptr, std::move(oc),
-          exec_ctx);
+          exec_ctx, std::move(checks));
       out->insert_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;
@@ -894,11 +910,17 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
         assigns.push_back(BoundUpdateAssignment{
             a.col_idx, a.value ? a.value->Clone() : nullptr});
       }
+      std::vector<BoundCheckConstraint> checks;
+      checks.reserve(upd.check_constraints.size());
+      for (const BoundCheckConstraint& chk : upd.check_constraints) {
+        checks.push_back(chk.Clone());
+      }
       auto s = std::make_unique<PhysicalUpdate>(
           upd.table, std::move(assigns), txn,
           upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
           exec_ctx, /*returning_state=*/nullptr, upd.has_from_clause,
-          upd.target_col_slots, upd.extra_returning_col_slots);
+          upd.target_col_slots, upd.extra_returning_col_slots,
+          std::move(checks));
       out->update_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;

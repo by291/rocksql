@@ -33,7 +33,10 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "function/function_registry.hpp"
+#include "parser/parser.hpp"
 
 namespace rocksql {
 
@@ -201,8 +204,134 @@ using binder_detail::UserColumnCount;
 // DDL, DML & Utility Statement Binders
 // -----------------------------------------------------------------------------
 
+Result<CreateSequenceRequest> BuildCreateSequenceRequest(
+    const std::string& schema_name, const std::string& seq_name,
+    bool if_not_exists, const ast::SequenceOptions& opts,
+    LogicalType default_type);
+
+// Returns true when `expr` contains a subquery node (`0A000` in `DEFAULT` and
+// `CHECK` expressions).
+bool ExprContainsSubquery(const BoundExpr& expr) noexcept {
+  return AnyBoundExpr(expr, [](const BoundExpr& node) {
+    return node.kind == BoundExprKind::SUBQUERY;
+  });
+}
+
+// Returns true when `expr` contains a positional `$n` parameter (`42601` in
+// `CREATE TABLE` `DEFAULT` and `CHECK` expressions).
+bool ExprContainsParam(const BoundExpr& expr) noexcept {
+  return AnyBoundExpr(expr, [](const BoundExpr& node) {
+    return node.kind == BoundExprKind::PARAM;
+  });
+}
+
+// Synthesizes a bound expression evaluating the default value for `col`:
+//   - `IDENTITY` columns invoke `nextval(INT8(PgSequenceOid(identity_seq_id)))`
+//     (cast to `INT4` for 32-bit integer columns), avoiding string-lookup
+//     overhead and remaining resilient across future sequence renames.
+//   - Columns with persisted `default_expr_sql` (including `SERIAL` columns)
+//     re-parse via `Parser::ParseExpr`, bind in an empty `BindContext`, and
+//     coerce to `col.type`.
+//   - Columns with neither yield typed SQL `NULL`.
+Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExpr(
+    const ColumnDef& col, const Catalog& catalog) {
+  if (col.identity != IdentityKind::NONE) {
+    const ScalarFunction* nextval_fn =
+        FunctionRegistry::Instance().LookupScalar("nextval");
+    if (nextval_fn == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Binder: missing built-in nextval() function");
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::make_unique<BoundConstantExpr>(
+        Value::MakeInt8(PgSequenceOid(col.identity_seq_id))));
+    std::unique_ptr<BoundExpr> call = std::make_unique<BoundScalarFuncExpr>(
+        nextval_fn, LogicalType{TypeId::INT8}, std::move(args));
+    if (col.type.id != TypeId::INT8) {
+      call = std::make_unique<BoundCastExpr>(std::move(call), col.type);
+    }
+    return call;
+  }
+
+  if (col.default_expr_sql.has_value()) {
+    auto parsed_res = Parser::ParseExpr(*col.default_expr_sql);
+    if (!parsed_res.ok()) {
+      return parsed_res.status();
+    }
+
+    BindContext empty_ctx;
+    empty_ctx.allow_aggregates = false;
+    empty_ctx.catalog = &catalog;
+
+    auto bound_res = BindExpr(*parsed_res.value(), empty_ctx, col.type);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+
+    return CoerceForAssignment(std::move(bound_res.value()),
+                               *parsed_res.value(), col.type);
+  }
+
+  return std::unique_ptr<BoundExpr>(
+      std::make_unique<BoundConstantExpr>(Value::Null(col.type)));
+}
+
+// Re-parses and binds every table-level / column-level `CHECK` constraint
+// persisted on `table` against `table`'s user-visible columns under
+// `table_index`.
+Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
+    const TableCatalogEntry& table, uint64_t table_index,
+    const Catalog& catalog) {
+  std::vector<BoundCheckConstraint> out;
+  if (table.check_constraints.empty()) {
+    return out;
+  }
+
+  BindContext chk_ctx;
+  chk_ctx.allow_aggregates = false;
+  chk_ctx.catalog = &catalog;
+  if (Status st = AddRelationBinding(
+          &chk_ctx, TableBinding{table.schema_name, table.table_name, "",
+                                 MakeBaseTableColumns(table), table_index});
+      !st.ok()) {
+    return st;
+  }
+
+  out.reserve(table.check_constraints.size());
+  for (const CheckConstraintDef& def : table.check_constraints) {
+    auto parsed_res = Parser::ParseExpr(def.expr_sql);
+    if (!parsed_res.ok()) {
+      return parsed_res.status();
+    }
+
+    auto bound_res =
+        BindExpr(*parsed_res.value(), chk_ctx, LogicalType{TypeId::BOOLEAN});
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+
+    std::unique_ptr<BoundExpr> expr = std::move(bound_res.value());
+    if (expr->return_type.id != TypeId::BOOLEAN &&
+        expr->return_type.id != TypeId::SQL_NULL) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "argument of CHECK must be type boolean, not type {}",
+          expr->return_type.Name());
+    }
+    if (expr->return_type.id == TypeId::SQL_NULL) {
+      expr = binder_detail::EnsureCast(std::move(expr),
+                                       LogicalType{TypeId::BOOLEAN});
+    }
+
+    out.push_back(BoundCheckConstraint{def.name, std::move(expr)});
+  }
+
+  return out;
+}
+
 Result<std::unique_ptr<BoundStatement>> BindCreateTable(
-    const ast::CreateTableStmt& stmt) {
+    const ast::CreateTableStmt& stmt, const Catalog& catalog) {
   if (stmt.table_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }
@@ -227,6 +356,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
   std::unordered_map<std::string_view, uint32_t> col_indices;
   col_indices.reserve(stmt.columns.size());
 
+  // 1. Validate column definitions, `SERIAL`/`IDENTITY` rules, and `DEFAULT`
+  //    expressions (empty scope; no columns, aggregates, subqueries, or `$n`).
   for (size_t i = 0; i < stmt.columns.size(); ++i) {
     const ast::ColumnSpec& spec = stmt.columns[i];
     if (spec.name.empty()) {
@@ -234,13 +365,63 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
                            "column name cannot be empty");
     }
 
+    if (spec.is_serial &&
+        (spec.default_expr != nullptr || spec.identity != IdentityKind::NONE)) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "multiple default values specified for column \"{}\" of table \"{}\"",
+          spec.name, stmt.table_name);
+    }
+    if (spec.identity != IdentityKind::NONE && spec.default_expr != nullptr) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "both default and identity specified for column \"{}\" of table "
+          "\"{}\"",
+          spec.name, stmt.table_name);
+    }
+    if (spec.identity != IdentityKind::NONE && spec.type.id != TypeId::INT4 &&
+        spec.type.id != TypeId::INT8) {
+      return Status::Error(
+          SqlState::DATATYPE_MISMATCH,
+          "identity column type must be smallint, integer, or bigint");
+    }
+
     const uint32_t idx = static_cast<uint32_t>(i);
-    req.columns.push_back(ColumnDef{
-        idx,
-        spec.name,
-        spec.type,
-        spec.nullable,
-    });
+    ColumnDef col_def(idx, spec.name, spec.type, spec.nullable);
+    if (spec.is_serial || spec.identity != IdentityKind::NONE) {
+      col_def.nullable = false;
+    }
+    col_def.identity = spec.identity;
+
+    if (spec.default_expr != nullptr) {
+      BindContext default_ctx;
+      default_ctx.allow_aggregates = false;
+      default_ctx.catalog = &catalog;
+
+      auto bound_def = BindExpr(*spec.default_expr, default_ctx, spec.type);
+      if (!bound_def.ok()) {
+        return bound_def.status();
+      }
+      if (ExprContainsSubquery(*bound_def.value())) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "cannot use subquery in column default expression");
+      }
+      if (ExprContainsParam(*bound_def.value())) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "cannot use parameter in column default expression");
+      }
+
+      auto coerced_def = CoerceForAssignment(std::move(bound_def.value()),
+                                             *spec.default_expr, spec.type);
+      if (!coerced_def.ok()) {
+        return coerced_def.status();
+      }
+      col_def.default_expr_sql = spec.default_expr_sql;
+    }
+
+    req.columns.push_back(std::move(col_def));
 
     if (!col_indices.emplace(req.columns.back().name, idx).second) {
       return Status::Error(
@@ -252,8 +433,30 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       req.columns.back().nullable = false;
       req.pk_column_names.push_back(spec.name);
     }
+
+    if (spec.is_serial) {
+      CreateSequenceRequest seq_req;
+      seq_req.schema_name = req.schema_name;
+      seq_req.data_type = spec.type;
+      req.auto_sequences.push_back(
+          CreateTableAutoSeqSpec{idx, /*is_identity=*/false,
+                                 std::move(seq_req)});
+    } else if (spec.identity != IdentityKind::NONE) {
+      ast::SequenceOptions id_opts =
+          spec.identity_options.value_or(ast::SequenceOptions{});
+      auto seq_req_res = BuildCreateSequenceRequest(
+          req.schema_name, /*seq_name=*/"", /*if_not_exists=*/false, id_opts,
+          spec.type);
+      if (!seq_req_res.ok()) {
+        return seq_req_res.status();
+      }
+      req.auto_sequences.push_back(
+          CreateTableAutoSeqSpec{idx, /*is_identity=*/true,
+                                 std::move(seq_req_res.value())});
+    }
   }
 
+  // 2. Validate PRIMARY KEY columns.
   if (!stmt.table_pk_cols.empty()) {
     std::unordered_set<uint32_t> seen_pk;
     for (const std::string& pk_name : stmt.table_pk_cols) {
@@ -279,6 +482,121 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     return Status::Error(
         SqlState::SYNTAX_ERROR,
         "column name \"_rowid\" conflicts with internal row identifier");
+  }
+
+  // 3. Validate column-level and table-level `UNIQUE` constraints.
+  for (const ast::ColumnSpec& spec : stmt.columns) {
+    if (spec.is_unique) {
+      req.unique_constraints.push_back(
+          CreateTableUniqueSpec{spec.unique_constraint_name, {spec.name}});
+    }
+  }
+  for (const ast::UniqueConstraintSpec& uq : stmt.unique_constraints) {
+    if (uq.columns.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "UNIQUE constraint must specify at least one column");
+    }
+    std::unordered_set<uint32_t> seen_uq_cols;
+    for (const std::string& col_name : uq.columns) {
+      const auto it = col_indices.find(col_name);
+      if (it == col_indices.end()) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + col_name + "\" named in key does not exist");
+      }
+      if (!seen_uq_cols.insert(it->second).second) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "column \"" + col_name +
+                "\" appears twice in unique constraint");
+      }
+    }
+    req.unique_constraints.push_back(CreateTableUniqueSpec{uq.name, uq.columns});
+  }
+
+  // 4. Validate column-level and table-level `CHECK` constraints in a single-
+  //    table `BindContext` (no aggregates `42803`, no subqueries `0A000`, no
+  //    params `42601`, boolean result `42804`), auto-naming unnamed checks.
+  std::vector<binder_detail::BoundRelationColumn> temp_cols;
+  temp_cols.reserve(req.columns.size());
+  for (const ColumnDef& c : req.columns) {
+    temp_cols.push_back(binder_detail::BoundRelationColumn{c.name, c.type});
+  }
+
+  BindContext check_ctx;
+  check_ctx.allow_aggregates = false;
+  check_ctx.catalog = &catalog;
+  if (Status st = AddRelationBinding(
+          &check_ctx, TableBinding{req.schema_name, req.table_name, "",
+                                   std::move(temp_cols), AllocateTableIndex()});
+      !st.ok()) {
+    return st;
+  }
+
+  std::unordered_set<std::string> used_check_names;
+  auto add_check_constraint = [&](const ast::CheckConstraintSpec& chk,
+                                  const std::string& auto_base) -> Status {
+    if (chk.expr == nullptr) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "CHECK constraint missing expression");
+    }
+
+    auto bound_res =
+        BindExpr(*chk.expr, check_ctx, LogicalType{TypeId::BOOLEAN});
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    if (ExprContainsSubquery(*bound_res.value())) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot use subquery in check constraint");
+    }
+    if (ExprContainsParam(*bound_res.value())) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "cannot use parameter in check constraint");
+    }
+
+    const TypeId ret_id = bound_res.value()->return_type.id;
+    if (ret_id != TypeId::BOOLEAN && ret_id != TypeId::SQL_NULL) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "argument of CHECK must be type boolean, not type {}",
+          bound_res.value()->return_type.Name());
+    }
+
+    std::string final_name = chk.name;
+    if (!final_name.empty()) {
+      if (!used_check_names.insert(final_name).second) {
+        return Status::Errorf(
+            SqlState::DUPLICATE_OBJECT,
+            "duplicate check constraint name \"{}\" on table \"{}\"",
+            final_name, req.table_name);
+      }
+    } else {
+      final_name = auto_base;
+      for (uint32_t suffix = 1; !used_check_names.insert(final_name).second;
+           ++suffix) {
+        final_name = auto_base + std::to_string(suffix);
+      }
+    }
+
+    req.check_constraints.push_back(
+        CheckConstraintDef{std::move(final_name), chk.expr_sql});
+    return Status::Ok();
+  };
+
+  for (const ast::ColumnSpec& spec : stmt.columns) {
+    const std::string col_base = req.table_name + "_" + spec.name + "_check";
+    for (const ast::CheckConstraintSpec& chk : spec.checks) {
+      if (Status st = add_check_constraint(chk, col_base); !st.ok()) {
+        return st;
+      }
+    }
+  }
+  const std::string tbl_base = req.table_name + "_check";
+  for (const ast::CheckConstraintSpec& chk : stmt.check_constraints) {
+    if (Status st = add_check_constraint(chk, tbl_base); !st.ok()) {
+      return st;
+    }
   }
 
   return std::make_unique<BoundCreateTable>(std::move(req));
@@ -796,21 +1114,34 @@ Result<BoundOnConflict> BindOnConflictClause(
           "multiple assignments to same column \"" + assign.col_name + "\"");
     }
 
-    auto rhs_res =
-        BindExpr(*assign.value, conflict_ctx, table.columns[*col_idx].type);
-    if (!rhs_res.ok()) {
-      return rhs_res.status();
-    }
+    const ColumnDef& target_col = table.columns[*col_idx];
+    std::unique_ptr<BoundExpr> coerced_rhs;
+    if (assign.value->kind == ast::ExprKind::DEFAULT_VALUE) {
+      auto def_res = BindColumnDefaultExpr(target_col, catalog);
+      if (!def_res.ok()) {
+        return def_res.status();
+      }
+      coerced_rhs = std::move(def_res.value());
+    } else if (target_col.identity == IdentityKind::ALWAYS) {
+      return Status::Errorf(
+          SqlState::GENERATED_ALWAYS,
+          "column \"{}\" can only be updated to DEFAULT", target_col.name);
+    } else {
+      auto rhs_res = BindExpr(*assign.value, conflict_ctx, target_col.type);
+      if (!rhs_res.ok()) {
+        return rhs_res.status();
+      }
 
-    auto coerced_res = CoerceForAssignment(
-        std::move(rhs_res.value()), *assign.value,
-        table.columns[*col_idx].type);
-    if (!coerced_res.ok()) {
-      return coerced_res.status();
+      auto coerced_res = CoerceForAssignment(
+          std::move(rhs_res.value()), *assign.value, target_col.type);
+      if (!coerced_res.ok()) {
+        return coerced_res.status();
+      }
+      coerced_rhs = std::move(coerced_res.value());
     }
 
     out.assignments.push_back(
-        BoundUpdateAssignment{*col_idx, std::move(coerced_res.value())});
+        BoundUpdateAssignment{*col_idx, std::move(coerced_rhs)});
   }
 
   auto where_res =
@@ -883,9 +1214,27 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
   bound->table_index = AllocateTableIndex();
   bound->column_indices = target_col_indices;
 
-  // Branch A: `INSERT INTO t [(cols...)] <SelectStmt>` (including `WITH`,
-  // `UNION`, and `VALUES ... ORDER BY / LIMIT`).
-  if (stmt.query != nullptr) {
+  // Branch 0: `INSERT INTO t DEFAULT VALUES [ON CONFLICT ...] [RETURNING ...]`.
+  if (stmt.default_values) {
+    if (!stmt.columns.empty()) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "INSERT ... DEFAULT VALUES cannot specify a column list");
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> default_row;
+    default_row.reserve(user_col_count);
+    for (uint32_t c = 0; c < user_col_count; ++c) {
+      auto def_res = BindColumnDefaultExpr(table->columns[c], catalog);
+      if (!def_res.ok()) {
+        return def_res.status();
+      }
+      default_row.push_back(std::move(def_res.value()));
+    }
+    bound->rows.push_back(std::move(default_row));
+  } else if (stmt.query != nullptr) {
+    // Branch A: `INSERT INTO t [(cols...)] <SelectStmt>` (including `WITH`,
+    // `UNION`, and `VALUES ... ORDER BY / LIMIT`).
     std::vector<LogicalType> target_col_types;
     target_col_types.reserve(target_col_indices.size());
     for (uint32_t col_idx : target_col_indices) {
@@ -907,8 +1256,37 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
       return Status::Error(SqlState::SYNTAX_ERROR, msg);
     }
 
+    bound->select_col_exprs.resize(user_col_count);
+    std::vector<bool> targeted(user_col_count, false);
+
     for (size_t i = 0; i < target_col_indices.size(); ++i) {
-      const ColumnDef& target_col = table->columns[target_col_indices[i]];
+      const uint32_t col_idx = target_col_indices[i];
+      const ColumnDef& target_col = table->columns[col_idx];
+      targeted[col_idx] = true;
+
+      if (target_col.identity == IdentityKind::ALWAYS) {
+        if (stmt.overriding == ast::OverridingKind::NONE) {
+          return Status::Errorf(
+              SqlState::GENERATED_ALWAYS,
+              "cannot insert a non-DEFAULT value into column \"{}\"",
+              target_col.name);
+        }
+        if (stmt.overriding == ast::OverridingKind::USER_VALUE) {
+          auto def_res = BindColumnDefaultExpr(target_col, catalog);
+          if (!def_res.ok()) {
+            return def_res.status();
+          }
+          bound->select_col_exprs[col_idx] = std::move(def_res.value());
+        }
+      } else if (target_col.identity == IdentityKind::BY_DEFAULT &&
+                 stmt.overriding == ast::OverridingKind::USER_VALUE) {
+        auto def_res = BindColumnDefaultExpr(target_col, catalog);
+        if (!def_res.ok()) {
+          return def_res.status();
+        }
+        bound->select_col_exprs[col_idx] = std::move(def_res.value());
+      }
+
       PropagateInsertSelectParamType(src_bound.get(), i, target_col.type,
                                      params);
 
@@ -922,6 +1300,18 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
               target_col, src_type, is_str_lit);
           !type_st.ok()) {
         return type_st;
+      }
+    }
+
+    // Populate default/identity expressions for every omitted user column so
+    // `LogicalPlanner::BuildInsertPlan` evaluates them per input row.
+    for (uint32_t c = 0; c < user_col_count; ++c) {
+      if (!targeted[c]) {
+        auto def_res = BindColumnDefaultExpr(table->columns[c], catalog);
+        if (!def_res.ok()) {
+          return def_res.status();
+        }
+        bound->select_col_exprs[c] = std::move(def_res.value());
       }
     }
 
@@ -953,33 +1343,78 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
       std::vector<std::unique_ptr<BoundExpr>> aligned_row(user_col_count);
       for (size_t i = 0; i < target_col_indices.size(); ++i) {
         const uint32_t col_idx = target_col_indices[i];
-        auto expr_res =
-            BindExpr(*ast_row[i], empty_ctx, table->columns[col_idx].type);
+        const ColumnDef& target_col = table->columns[col_idx];
+
+        if (ast_row[i]->kind == ast::ExprKind::DEFAULT_VALUE) {
+          auto def_res = BindColumnDefaultExpr(target_col, catalog);
+          if (!def_res.ok()) {
+            return def_res.status();
+          }
+          aligned_row[col_idx] = std::move(def_res.value());
+          continue;
+        }
+
+        if (target_col.identity == IdentityKind::ALWAYS) {
+          if (stmt.overriding == ast::OverridingKind::NONE) {
+            return Status::Errorf(
+                SqlState::GENERATED_ALWAYS,
+                "cannot insert a non-DEFAULT value into column \"{}\"",
+                target_col.name);
+          }
+          if (stmt.overriding == ast::OverridingKind::USER_VALUE) {
+            auto def_res = BindColumnDefaultExpr(target_col, catalog);
+            if (!def_res.ok()) {
+              return def_res.status();
+            }
+            aligned_row[col_idx] = std::move(def_res.value());
+            continue;
+          }
+        } else if (target_col.identity == IdentityKind::BY_DEFAULT &&
+                   stmt.overriding == ast::OverridingKind::USER_VALUE) {
+          auto def_res = BindColumnDefaultExpr(target_col, catalog);
+          if (!def_res.ok()) {
+            return def_res.status();
+          }
+          aligned_row[col_idx] = std::move(def_res.value());
+          continue;
+        }
+
+        auto expr_res = BindExpr(*ast_row[i], empty_ctx, target_col.type);
         if (!expr_res.ok()) {
           return expr_res.status();
         }
 
-        auto coerced_res = CoerceForAssignment(std::move(expr_res.value()),
-                                               *ast_row[i],
-                                               table->columns[col_idx].type);
+        auto coerced_res = CoerceForAssignment(
+            std::move(expr_res.value()), *ast_row[i], target_col.type);
         if (!coerced_res.ok()) {
           return coerced_res.status();
         }
         aligned_row[col_idx] = std::move(coerced_res.value());
       }
 
-      // Fill any omitted columns with typed NULLs so PhysicalInsert validates
-      // NOT NULL constraints uniformly with SQLSTATE 23502.
+      // Fill any omitted columns with their `IDENTITY` / `DEFAULT` expression
+      // (or typed NULL if none), evaluated per row in `VALUES`.
       for (uint32_t c = 0; c < user_col_count; ++c) {
         if (aligned_row[c] == nullptr) {
-          aligned_row[c] = std::make_unique<BoundConstantExpr>(
-              Value::Null(table->columns[c].type));
+          auto def_res = BindColumnDefaultExpr(table->columns[c], catalog);
+          if (!def_res.ok()) {
+            return def_res.status();
+          }
+          aligned_row[c] = std::move(def_res.value());
         }
       }
 
       bound->rows.push_back(std::move(aligned_row));
     }
   }
+
+  // Bind table `CHECK` constraints for proposed-row & `DO UPDATE` enforcement.
+  auto checks_res =
+      BindTableCheckConstraints(*table, bound->table_index, catalog);
+  if (!checks_res.ok()) {
+    return checks_res.status();
+  }
+  bound->check_constraints = std::move(checks_res.value());
 
   // Bind optional `ON CONFLICT` clause before `RETURNING` (`EXCLUDED` is only
   // visible inside `DO UPDATE`, never inside `RETURNING`).
@@ -1200,21 +1635,42 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
           "multiple assignments to same column \"" + assign.col_name + "\"");
     }
 
-    auto rhs_res =
-        BindExpr(*assign.value, ctx, table->columns[*col_idx].type);
-    if (!rhs_res.ok()) {
-      return rhs_res.status();
-    }
+    const ColumnDef& target_col = table->columns[*col_idx];
+    std::unique_ptr<BoundExpr> coerced_rhs;
+    if (assign.value->kind == ast::ExprKind::DEFAULT_VALUE) {
+      auto def_res = BindColumnDefaultExpr(target_col, catalog);
+      if (!def_res.ok()) {
+        return def_res.status();
+      }
+      coerced_rhs = std::move(def_res.value());
+    } else if (target_col.identity == IdentityKind::ALWAYS) {
+      return Status::Errorf(
+          SqlState::GENERATED_ALWAYS,
+          "column \"{}\" can only be updated to DEFAULT", target_col.name);
+    } else {
+      auto rhs_res = BindExpr(*assign.value, ctx, target_col.type);
+      if (!rhs_res.ok()) {
+        return rhs_res.status();
+      }
 
-    auto coerced_res = CoerceForAssignment(
-        std::move(rhs_res.value()), *assign.value, table->columns[*col_idx].type);
-    if (!coerced_res.ok()) {
-      return coerced_res.status();
+      auto coerced_res = CoerceForAssignment(
+          std::move(rhs_res.value()), *assign.value, target_col.type);
+      if (!coerced_res.ok()) {
+        return coerced_res.status();
+      }
+      coerced_rhs = std::move(coerced_res.value());
     }
 
     bound->assignments.push_back(
-        BoundUpdateAssignment{*col_idx, std::move(coerced_res.value())});
+        BoundUpdateAssignment{*col_idx, std::move(coerced_rhs)});
   }
+
+  auto checks_res =
+      BindTableCheckConstraints(*table, bound->table_index, catalog);
+  if (!checks_res.ok()) {
+    return checks_res.status();
+  }
+  bound->check_constraints = std::move(checks_res.value());
 
   auto where_res = BindBooleanPredicate(stmt.where_clause.get(), ctx, "WHERE");
   if (!where_res.ok()) {
@@ -1371,7 +1827,8 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
     ParamBindState* params) {
   switch (stmt.kind) {
     case ast::StmtKind::CREATE_TABLE:
-      return BindCreateTable(static_cast<const ast::CreateTableStmt&>(stmt));
+      return BindCreateTable(static_cast<const ast::CreateTableStmt&>(stmt),
+                             catalog);
 
     case ast::StmtKind::DROP_TABLE:
       return BindDropTable(static_cast<const ast::DropTableStmt&>(stmt));

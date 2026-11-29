@@ -84,6 +84,7 @@
 namespace rocksql {
 
 class Database;
+struct BoundStatement;
 struct ExecContext;
 struct SessionInitInfo;
 class Transaction;
@@ -339,6 +340,8 @@ class Session {
   [[nodiscard]] Status AcquireStatementMdl(uint64_t owner_id,
                                            const ast::Statement& stmt,
                                            bool force_share = false);
+  [[nodiscard]] Status AcquirePostBindDmlSequenceMdl(
+      uint64_t owner_id, const BoundStatement& bound);
   [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
   [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
       bool chain, std::string_view reason);

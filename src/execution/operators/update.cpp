@@ -92,7 +92,8 @@ PhysicalUpdate::PhysicalUpdate(
     std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
-    std::vector<uint32_t> extra_returning_col_slots)
+    std::vector<uint32_t> extra_returning_col_slots,
+    std::vector<BoundCheckConstraint> check_constraints)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       txn_(txn),
@@ -101,7 +102,8 @@ PhysicalUpdate::PhysicalUpdate(
       returning_state_(std::move(returning_state)),
       has_from_clause_(has_from_clause),
       target_col_slots_(std::move(target_col_slots)),
-      extra_returning_col_slots_(std::move(extra_returning_col_slots)) {
+      extra_returning_col_slots_(std::move(extra_returning_col_slots)),
+      check_constraints_(std::move(check_constraints)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -110,8 +112,14 @@ PhysicalUpdate::PhysicalUpdate(
     user_col_count_ =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
     user_col_indices_.reserve(user_col_count_);
+    if (!check_constraints_.empty()) {
+      user_schema_types_.reserve(user_col_count_);
+    }
     for (size_t c = 0; c < user_col_count_; ++c) {
       user_col_indices_.push_back(static_cast<uint32_t>(c));
+      if (!check_constraints_.empty()) {
+        user_schema_types_.push_back(table_->columns[c].type);
+      }
     }
 
     // Plain single-table `UPDATE` receives full table-width chunks in schema
@@ -470,6 +478,13 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
         return st;
       }
 
+      if (Status chk_st = detail::EvaluateCheckConstraints(
+              *table_, check_constraints_, user_schema_types_, new_row_buf,
+              exec_ctx_);
+          !chk_st.ok()) {
+        return chk_st;
+      }
+
       extract_extra_returning(r);
       if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
                                       &new_pk_vals, extra_ret_buf);
@@ -537,6 +552,13 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
           !st.ok()) {
         return st;
       }
+    }
+
+    if (Status chk_st = detail::EvaluateCheckConstraints(
+            *table_, check_constraints_, user_schema_types_, new_row_buf,
+            exec_ctx_);
+        !chk_st.ok()) {
+      return chk_st;
     }
 
     extract_extra_returning(r);
