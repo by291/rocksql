@@ -46,6 +46,7 @@ add_library(rocksql_core STATIC
   src/catalog/pg_catalog/pg_formatters.cpp
   src/parser/parse_expr.cpp
   src/parser/parse_stmt.cpp
+  src/parser/ast_format.cpp
   src/binder/binder.cpp
   src/binder/bind_expr.cpp
   src/binder/bind_functions.cpp

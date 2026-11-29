@@ -27,9 +27,14 @@ namespace rocksql {
 
 class Parser {
  public:
-  // Parses `sql` into zero or more M1 AST statements without throwing exceptions.
+  // Parses `sql` into zero or more AST statements without throwing exceptions.
   [[nodiscard]] static Result<std::vector<std::unique_ptr<ast::Statement>>>
   Parse(std::string_view sql);
+
+  // Parses a standalone SQL scalar expression (e.g. a persisted column
+  // `DEFAULT` or `CHECK` expression string) by wrapping it in `SELECT <expr>`.
+  [[nodiscard]] static Result<std::unique_ptr<ast::Expr>> ParseExpr(
+      std::string_view expr_sql);
 };
 
 }  // namespace rocksql

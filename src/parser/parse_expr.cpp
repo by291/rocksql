@@ -891,7 +891,9 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(
 // registered aggregate function, or a non-internal built-in scalar function in
 // `FunctionRegistry` (zero duplicated allowlists in Parser).
 bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
-  if (func_name == "nullif") {
+  if (func_name == "nullif" || func_name == "nextval" ||
+      func_name == "currval" || func_name == "setval" ||
+      func_name == "lastval" || func_name == "pg_get_serial_sequence") {
     return true;
   }
 
@@ -1493,6 +1495,8 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
           e.sub_kind, e.test_expr ? CloneExpr(*e.test_expr) : nullptr,
           e.subquery ? CloneSelectStmt(*e.subquery) : nullptr);
     }
+    case ast::ExprKind::DEFAULT_VALUE:
+      return std::make_unique<ast::DefaultExpr>();
   }
   return nullptr;
 }
@@ -1567,6 +1571,9 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
     case PG_QUERY__NODE__NODE_A_INDIRECTION:
       if (node->a_indirection == nullptr) break;
       return ParseIndirection(*node->a_indirection);
+
+    case PG_QUERY__NODE__NODE_SET_TO_DEFAULT:
+      return std::make_unique<ast::DefaultExpr>();
 
     default:
       return Unsupported(

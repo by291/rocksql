@@ -261,23 +261,25 @@ Status Session::AcquireMdlTargets(uint64_t owner_id,
     // Resolve `table_id` outside `LockManager::State::mu` so `pg_locks`
     // renders real `pg_class.oid` values for existing tables/indexes while
     // keeping `Catalog::cache_mu_` and `LockManager::State::mu` disjoint.
+    // Sequences live in the `OBJECT` lock namespace (`mdl:seq:`) and leave
+    // `table_id = 0` so `pg_locks` does not conflate sequence IDs with tables.
     uint32_t table_id = 0;
-    if (target.kind == LockResourceKind::RELATION) {
+    std::string mdl_key;
+    if (target.domain == MdlObjectDomain::TABLE) {
       if (auto tbl_res = catalog->GetTable(schema_sv, target.name);
           tbl_res.ok()) {
         table_id = tbl_res.value()->table_id;
       }
-    } else if (target.kind == LockResourceKind::OBJECT) {
+      mdl_key = LockManager::EncodeTableMdlKey(schema_sv, target.name);
+    } else if (target.domain == MdlObjectDomain::INDEX) {
       if (auto idx_res = catalog->GetIndex(schema_sv, target.name);
           idx_res.ok()) {
         table_id = idx_res.value().table_id;
       }
+      mdl_key = LockManager::EncodeIndexMdlKey(schema_sv, target.name);
+    } else {
+      mdl_key = LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
     }
-
-    const std::string mdl_key =
-        (target.kind == LockResourceKind::OBJECT)
-            ? LockManager::EncodeIndexMdlKey(schema_sv, target.name)
-            : LockManager::EncodeTableMdlKey(schema_sv, target.name);
 
     auto acq_res = lock_mgr->Acquire(
         owner_id, session_pid, table_id, mdl_key, target.mode,
@@ -393,12 +395,252 @@ Status Session::AcquireDropIndexMdl(uint64_t owner_id,
       "could not serialize access due to concurrent DDL during DROP INDEX");
 }
 
+Status Session::AcquireDropTableMdl(uint64_t owner_id,
+                                    const ast::DropTableStmt& stmt) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+  LockManager* lock_mgr = txn_mgr->lock_manager();
+
+  if (stmt.schema_name == "pg_catalog" || stmt.table_name.empty()) {
+    return AcquireMdlTargets(owner_id, {});
+  }
+  if (lock_mgr == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::AcquireDropTableMdl called without LockManager");
+  }
+
+  const std::string norm_schema =
+      stmt.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                               : stmt.schema_name;
+
+  // Bounded peek-sort-lock-verify retry loop for `DROP TABLE`:
+  //
+  // Why `DROP TABLE` peeks owned sequences before locking and re-verifies:
+  //   `DROP TABLE` cascades deletion to every sequence owned by the table
+  //   (`owned_by_table_id == table.table_id`). Acquiring `EXCLUSIVE` MDL on
+  //   `TABLE` first and all owned `SEQUENCE`s second (in canonical `(TABLE <
+  //   SEQUENCE, schema, name)` order) ensures concurrent `ALTER/DROP SEQUENCE`
+  //   and `nextval('owned_seq')` serialize cleanly without AB-BA cycles, and
+  //   re-verifying after grant catches any concurrent `CREATE/ALTER SEQUENCE
+  //   OWNED BY` that attached a new sequence before our table lock landed.
+  constexpr int kMaxDropTableRetries = 8;
+  for (int attempt = 0; attempt <= kMaxDropTableRetries; ++attempt) {
+    bool peek_exists = false;
+    uint32_t peek_table_id = 0;
+    std::vector<std::pair<std::string, std::string>> peek_owned;
+
+    if (auto tbl_res = catalog->GetTable(norm_schema, stmt.table_name);
+        tbl_res.ok()) {
+      peek_exists = true;
+      peek_table_id = tbl_res.value()->table_id;
+      for (const SequenceCatalogEntry& seq :
+           catalog->ListOwnedSequences(peek_table_id)) {
+        peek_owned.emplace_back(seq.schema_name, seq.seq_name);
+      }
+      std::sort(peek_owned.begin(), peek_owned.end());
+    }
+
+    std::vector<MdlLockTarget> targets;
+    targets.push_back(MdlLockTarget{
+        LockResourceKind::RELATION,
+        norm_schema,
+        stmt.table_name,
+        RowLockMode::EXCLUSIVE,
+        MdlObjectDomain::TABLE,
+    });
+    for (const auto& [seq_schema, seq_name] : peek_owned) {
+      targets.push_back(MdlLockTarget{
+          LockResourceKind::OBJECT,
+          seq_schema,
+          seq_name,
+          RowLockMode::EXCLUSIVE,
+          MdlObjectDomain::SEQUENCE,
+      });
+    }
+    CanonicalizeMdlTargets(&targets);
+
+    const size_t undo_mark = lock_mgr->CaptureUndoMark(owner_id);
+    if (Status acq_st = AcquireMdlTargets(owner_id, targets); !acq_st.ok()) {
+      return acq_st;
+    }
+
+    // Re-verify table existence and its owned sequence set strictly under MDL.
+    auto verify_tbl = catalog->GetTable(norm_schema, stmt.table_name);
+    bool matches = false;
+    if (!peek_exists) {
+      matches = !verify_tbl.ok();
+    } else if (verify_tbl.ok() &&
+               verify_tbl.value()->table_id == peek_table_id) {
+      std::vector<std::pair<std::string, std::string>> verify_owned;
+      for (const SequenceCatalogEntry& seq :
+           catalog->ListOwnedSequences(peek_table_id)) {
+        verify_owned.emplace_back(seq.schema_name, seq.seq_name);
+      }
+      std::sort(verify_owned.begin(), verify_owned.end());
+      matches = (verify_owned == peek_owned);
+    }
+
+    if (matches) {
+      return Status::Ok();
+    }
+
+    lock_mgr->RollbackToUndoMark(owner_id, undo_mark);
+  }
+
+  return Status::Error(
+      SqlState::SERIALIZATION_FAILURE,
+      "could not serialize access due to concurrent DDL during DROP TABLE");
+}
+
+Status Session::AcquireSequenceMdl(uint64_t owner_id,
+                                   const ast::Statement& stmt) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+  LockManager* lock_mgr = txn_mgr->lock_manager();
+
+  std::string raw_schema;
+  std::string seq_name;
+  std::string new_owner_schema;
+  std::string new_owner_table;
+
+  if (stmt.kind == ast::StmtKind::ALTER_SEQUENCE) {
+    const auto& s = static_cast<const ast::AlterSequenceStmt&>(stmt);
+    raw_schema = s.schema_name;
+    seq_name = s.seq_name;
+    if (s.options.has_owned_by && !s.options.owned_by_none &&
+        !s.options.owned_by_table.empty()) {
+      new_owner_schema = s.options.owned_by_schema.empty()
+                             ? raw_schema
+                             : s.options.owned_by_schema;
+      new_owner_table = s.options.owned_by_table;
+    }
+  } else if (stmt.kind == ast::StmtKind::DROP_SEQUENCE) {
+    const auto& s = static_cast<const ast::DropSequenceStmt&>(stmt);
+    raw_schema = s.schema_name;
+    seq_name = s.seq_name;
+  } else {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Session::AcquireSequenceMdl called with non-sequence "
+                         "statement");
+  }
+
+  if (raw_schema == "pg_catalog" || seq_name.empty()) {
+    return AcquireMdlTargets(owner_id, {});
+  }
+  if (lock_mgr == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::AcquireSequenceMdl called without LockManager");
+  }
+
+  const std::string norm_schema =
+      raw_schema.empty() ? std::string(Catalog::kDefaultSchema) : raw_schema;
+
+  // Bounded peek-sort-lock-verify retry loop for `ALTER/DROP SEQUENCE`:
+  //   Acquires `SHARE` MDL on current (and any new `OWNED BY`) owning table(s)
+  //   strictly BEFORE `EXCLUSIVE` MDL on the sequence (`TABLE < SEQUENCE`),
+  //   matching `DROP TABLE` and DML lock order and preventing AB-BA cycles.
+  constexpr int kMaxSequenceMdlRetries = 8;
+  for (int attempt = 0; attempt <= kMaxSequenceMdlRetries; ++attempt) {
+    bool peek_exists = false;
+    uint32_t peek_owner_table_id = 0;
+    std::string peek_owner_schema;
+    std::string peek_owner_table;
+
+    if (auto seq_res = catalog->GetSequence(norm_schema, seq_name);
+        seq_res.ok()) {
+      peek_exists = true;
+      peek_owner_table_id = seq_res.value().owned_by_table_id;
+      if (peek_owner_table_id != 0) {
+        auto tbl_res = catalog->GetTableById(peek_owner_table_id);
+        if (!tbl_res.ok()) {
+          // Owning table vanished concurrently; re-peek cleanly.
+          continue;
+        }
+        peek_owner_schema = tbl_res.value()->schema_name;
+        peek_owner_table = tbl_res.value()->table_name;
+      }
+    }
+
+    std::vector<MdlLockTarget> targets;
+    targets.push_back(MdlLockTarget{
+        LockResourceKind::OBJECT,
+        norm_schema,
+        seq_name,
+        RowLockMode::EXCLUSIVE,
+        MdlObjectDomain::SEQUENCE,
+    });
+    if (!peek_owner_table.empty()) {
+      targets.push_back(MdlLockTarget{
+          LockResourceKind::RELATION,
+          peek_owner_schema,
+          peek_owner_table,
+          RowLockMode::SHARE,
+          MdlObjectDomain::TABLE,
+      });
+    }
+    if (!new_owner_table.empty() && new_owner_schema != "pg_catalog") {
+      targets.push_back(MdlLockTarget{
+          LockResourceKind::RELATION,
+          new_owner_schema.empty() ? std::string(Catalog::kDefaultSchema)
+                                   : new_owner_schema,
+          new_owner_table,
+          RowLockMode::SHARE,
+          MdlObjectDomain::TABLE,
+      });
+    }
+    CanonicalizeMdlTargets(&targets);
+
+    const size_t undo_mark = lock_mgr->CaptureUndoMark(owner_id);
+    if (Status acq_st = AcquireMdlTargets(owner_id, targets); !acq_st.ok()) {
+      return acq_st;
+    }
+
+    auto verify_seq = catalog->GetSequence(norm_schema, seq_name);
+    bool matches = false;
+    if (!peek_exists) {
+      matches = !verify_seq.ok();
+    } else if (verify_seq.ok() &&
+               verify_seq.value().owned_by_table_id == peek_owner_table_id) {
+      if (peek_owner_table_id == 0) {
+        matches = true;
+      } else {
+        auto verify_tbl = catalog->GetTableById(peek_owner_table_id);
+        matches = verify_tbl.ok() &&
+                  verify_tbl.value()->schema_name == peek_owner_schema &&
+                  verify_tbl.value()->table_name == peek_owner_table;
+      }
+    }
+
+    if (matches) {
+      return Status::Ok();
+    }
+
+    lock_mgr->RollbackToUndoMark(owner_id, undo_mark);
+  }
+
+  return Status::Error(
+      SqlState::SERIALIZATION_FAILURE,
+      "could not serialize access due to concurrent DDL during sequence DDL");
+}
+
 Status Session::AcquireStatementMdl(uint64_t owner_id,
                                     const ast::Statement& stmt,
                                     bool force_share) {
-  if (!force_share && stmt.kind == ast::StmtKind::DROP_INDEX) {
-    return AcquireDropIndexMdl(
-        owner_id, static_cast<const ast::DropIndexStmt&>(stmt));
+  if (!force_share) {
+    if (stmt.kind == ast::StmtKind::DROP_INDEX) {
+      return AcquireDropIndexMdl(
+          owner_id, static_cast<const ast::DropIndexStmt&>(stmt));
+    }
+    if (stmt.kind == ast::StmtKind::DROP_TABLE) {
+      return AcquireDropTableMdl(
+          owner_id, static_cast<const ast::DropTableStmt&>(stmt));
+    }
+    if (stmt.kind == ast::StmtKind::ALTER_SEQUENCE ||
+        stmt.kind == ast::StmtKind::DROP_SEQUENCE) {
+      return AcquireSequenceMdl(owner_id, stmt);
+    }
   }
 
   std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, db_->catalog());

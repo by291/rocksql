@@ -1298,6 +1298,12 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
     case ast::StmtKind::DROP_INDEX:
       return BindDropIndex(static_cast<const ast::DropIndexStmt&>(stmt));
 
+    case ast::StmtKind::CREATE_SEQUENCE:
+    case ast::StmtKind::ALTER_SEQUENCE:
+    case ast::StmtKind::DROP_SEQUENCE:
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "SEQUENCE DDL binding is not yet enabled");
+
     case ast::StmtKind::UPDATE:
       return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog,
                         params);

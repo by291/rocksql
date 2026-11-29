@@ -31,12 +31,42 @@ namespace ast {
 struct Statement;
 }  // namespace ast
 
+// Canonical MDL object domain ordered strictly as `TABLE < INDEX < SEQUENCE`
+// so multi-object DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`,
+// `CREATE/ALTER/DROP SEQUENCE`) and DML defaults acquire locks in one globally
+// consistent order without AB-BA deadlocks.
+enum class MdlObjectDomain : uint8_t {
+  TABLE = 0,
+  INDEX = 1,
+  SEQUENCE = 2,
+};
+
 // One metadata lock target extracted from an unbound SQL AST.
 struct MdlLockTarget {
   LockResourceKind kind = LockResourceKind::RELATION;
   std::string schema;  // Normalized: empty -> "public"
   std::string name;
   RowLockMode mode = RowLockMode::SHARE;
+  MdlObjectDomain domain = MdlObjectDomain::TABLE;
+
+  MdlLockTarget() = default;
+  MdlLockTarget(LockResourceKind res_kind, std::string obj_schema,
+                std::string obj_name, RowLockMode lock_mode)
+      : kind(res_kind),
+        schema(std::move(obj_schema)),
+        name(std::move(obj_name)),
+        mode(lock_mode),
+        domain(res_kind == LockResourceKind::RELATION
+                   ? MdlObjectDomain::TABLE
+                   : MdlObjectDomain::INDEX) {}
+  MdlLockTarget(LockResourceKind res_kind, std::string obj_schema,
+                std::string obj_name, RowLockMode lock_mode,
+                MdlObjectDomain obj_domain)
+      : kind(res_kind),
+        schema(std::move(obj_schema)),
+        name(std::move(obj_name)),
+        mode(lock_mode),
+        domain(obj_domain) {}
 
   bool operator==(const MdlLockTarget&) const = default;
 };

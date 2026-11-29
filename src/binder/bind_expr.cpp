@@ -1382,6 +1382,10 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
           SqlState::SYNTAX_ERROR,
           "'*' is only valid in a top-level SELECT target list");
 
+    case ast::ExprKind::DEFAULT_VALUE:
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "DEFAULT is not allowed in this context");
+
     case ast::ExprKind::CASE:
       return BindCaseExpr(static_cast<const ast::CaseExpr&>(expr), ctx,
                           expected_type);

@@ -23,6 +23,114 @@ namespace {
 
 using CteNameSet = std::unordered_set<std::string_view>;
 
+// Parses a static `[schema.]sequence_name` string argument passed to
+// `nextval('...')`, `currval('...')`, `setval('...', ...)`, or `'...'::regclass`
+// for pre-bind `SHARE` sequence MDL extraction. Strips ASCII whitespace and
+// simple matching double-quotes around each identifier segment; returns false
+// for empty or malformed inputs so runtime binding reports the exact SQL error.
+bool ParseStaticSequenceName(std::string_view raw, std::string* schema_out,
+                             std::string* name_out) {
+  auto trim = [](std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\n' || sv.front() == '\r')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\n' || sv.back() == '\r')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  auto unquote = [](std::string_view seg) -> std::string {
+    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
+      seg.remove_prefix(1);
+      seg.remove_suffix(1);
+      std::string out;
+      out.reserve(seg.size());
+      for (size_t i = 0; i < seg.size(); ++i) {
+        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
+          out.push_back('"');
+          ++i;
+        } else {
+          out.push_back(seg[i]);
+        }
+      }
+      return out;
+    }
+    std::string out(seg);
+    for (char& ch : out) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+    return out;
+  };
+
+  raw = trim(raw);
+  if (raw.empty()) {
+    return false;
+  }
+
+  // Split on the first unquoted `.` if schema-qualified.
+  bool in_quotes = false;
+  size_t dot_pos = std::string_view::npos;
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '"') {
+      if (in_quotes && i + 1 < raw.size() && raw[i + 1] == '"') {
+        ++i;
+      } else {
+        in_quotes = !in_quotes;
+      }
+    } else if (raw[i] == '.' && !in_quotes) {
+      if (dot_pos != std::string_view::npos) {
+        return false;
+      }
+      dot_pos = i;
+    }
+  }
+
+  if (dot_pos == std::string_view::npos) {
+    schema_out->clear();
+    *name_out = unquote(raw);
+  } else {
+    *schema_out = unquote(trim(raw.substr(0, dot_pos)));
+    *name_out = unquote(trim(raw.substr(dot_pos + 1)));
+  }
+  return !name_out->empty();
+}
+
+// Extracts a static sequence string literal from either `'seq'` or
+// `'seq'::regclass` (the two canonical forms used in `DEFAULT nextval(...)`
+// and explicit SQL calls).
+bool TryExtractStaticSeqLiteral(const ast::Expr* arg, std::string* schema_out,
+                                std::string* name_out) {
+  if (arg == nullptr) {
+    return false;
+  }
+
+  const ast::Expr* inner = arg;
+  if (inner->kind == ast::ExprKind::TYPE_CAST) {
+    const auto& tc = static_cast<const ast::TypeCastExpr&>(*inner);
+    if (!tc.is_regclass) {
+      return false;
+    }
+    inner = tc.arg.get();
+    if (inner == nullptr) {
+      return false;
+    }
+  }
+
+  if (inner->kind != ast::ExprKind::LITERAL) {
+    return false;
+  }
+  const auto& lit = static_cast<const ast::LiteralExpr&>(*inner);
+  if (lit.value.Type().id != TypeId::TEXT || lit.value.IsNull()) {
+    return false;
+  }
+  return ParseStaticSequenceName(lit.value.GetText(), schema_out, name_out);
+}
+
 // Collects raw MDL targets from unbound AST nodes while faithfully mirroring
 // `Binder`'s lexical CTE shadowing and virtual `pg_catalog` resolution rules.
 class MdlCollector {
@@ -36,8 +144,27 @@ class MdlCollector {
         // `Binder::BindCreateTable` only rejects explicit `pg_catalog.*`;
         // unqualified `CREATE TABLE pg_class` targets `"public"."pg_class"`,
         // so we must NOT treat unqualified virtual names as bypassed here.
-        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
-                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        // Explicitly named `UNIQUE` constraints reserve an index name in the
+        // same schema; lock them in `INDEX` domain (`TABLE < INDEX`).
+        for (const ast::ColumnSpec& col : s.columns) {
+          if (col.is_unique && !col.unique_constraint_name.empty()) {
+            AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                      s.schema_name, col.unique_constraint_name,
+                      RowLockMode::EXCLUSIVE,
+                      /*check_virtual_unqualified=*/false);
+          }
+        }
+        for (const ast::UniqueConstraintSpec& uq : s.unique_constraints) {
+          if (!uq.name.empty()) {
+            AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                      s.schema_name, uq.name, RowLockMode::EXCLUSIVE,
+                      /*check_virtual_unqualified=*/false);
+          }
+        }
         return;
       }
 
@@ -46,29 +173,53 @@ class MdlCollector {
         // Same as `CREATE TABLE`: `Binder::BindDropTable` allows dropping a
         // `"public"` table even if its name matches a virtual `pg_catalog`
         // table, so only explicit `pg_catalog` schema is bypassed.
-        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
-                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        // When `catalog_` is provided and the table currently exists, also emit
+        // `EXCLUSIVE` MDL on every sequence owned by this table so
+        // `CanonicalizeMdlTargets` orders `TABLE < SEQUENCE` identically to
+        // `CREATE/ALTER/DROP SEQUENCE` and DML default locking.
+        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+            !s.table_name.empty()) {
+          const std::string_view norm_schema =
+              s.schema_name.empty() ? std::string_view{Catalog::kDefaultSchema}
+                                    : std::string_view{s.schema_name};
+          if (auto tbl_res = catalog_->GetTable(norm_schema, s.table_name);
+              tbl_res.ok()) {
+            for (const SequenceCatalogEntry& seq :
+                 catalog_->ListOwnedSequences(tbl_res.value()->table_id)) {
+              AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
+                        seq.schema_name, seq.seq_name, RowLockMode::EXCLUSIVE,
+                        /*check_virtual_unqualified=*/false);
+            }
+          }
+        }
         return;
       }
 
       case ast::StmtKind::CREATE_INDEX: {
         const auto& s = static_cast<const ast::CreateIndexStmt&>(stmt);
-        AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
-                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/true);
-        AddTarget(LockResourceKind::OBJECT, s.schema_name, s.index_name,
-                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/true);
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                  s.schema_name, s.index_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
         return;
       }
 
       case ast::StmtKind::DROP_INDEX: {
         const auto& s = static_cast<const ast::DropIndexStmt&>(stmt);
-        AddTarget(LockResourceKind::OBJECT, s.schema_name, s.index_name,
-                  RowLockMode::EXCLUSIVE, /*check_virtual_unqualified=*/false);
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                  s.schema_name, s.index_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
 
         // When `catalog_` is provided and the index currently exists, emit the
-        // owning table's `RELATION` MDL target as well so `CanonicalizeMdlTargets`
-        // orders `(RELATION, schema, table)` strictly before `(OBJECT, schema,
-        // index)`, matching `CREATE INDEX` acquisition order.
+        // owning table's `RELATION` MDL target as well so
+        // `CanonicalizeMdlTargets` orders `(TABLE, schema, table)` strictly
+        // before `(INDEX, schema, index)`, matching `CREATE INDEX` order.
         if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
             !s.index_name.empty()) {
           if (auto idx_res = catalog_->GetIndex(s.schema_name, s.index_name);
@@ -76,9 +227,89 @@ class MdlCollector {
             if (auto tbl_res =
                     catalog_->GetTableById(idx_res.value().table_id);
                 tbl_res.ok()) {
-              AddTarget(LockResourceKind::RELATION,
+              AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         tbl_res.value()->schema_name,
                         tbl_res.value()->table_name, RowLockMode::EXCLUSIVE,
+                        /*check_virtual_unqualified=*/false);
+            }
+          }
+        }
+        return;
+      }
+
+      case ast::StmtKind::CREATE_SEQUENCE: {
+        const auto& s = static_cast<const ast::CreateSequenceStmt&>(stmt);
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
+                  s.schema_name, s.seq_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        if (s.options.has_owned_by && !s.options.owned_by_none &&
+            !s.options.owned_by_table.empty()) {
+          const std::string& tbl_schema = s.options.owned_by_schema.empty()
+                                              ? s.schema_name
+                                              : s.options.owned_by_schema;
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    tbl_schema, s.options.owned_by_table, RowLockMode::SHARE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
+      case ast::StmtKind::ALTER_SEQUENCE: {
+        const auto& s = static_cast<const ast::AlterSequenceStmt&>(stmt);
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
+                  s.schema_name, s.seq_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        if (s.options.has_owned_by && !s.options.owned_by_none &&
+            !s.options.owned_by_table.empty()) {
+          const std::string& tbl_schema = s.options.owned_by_schema.empty()
+                                              ? s.schema_name
+                                              : s.options.owned_by_schema;
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    tbl_schema, s.options.owned_by_table, RowLockMode::SHARE,
+                    /*check_virtual_unqualified=*/false);
+        }
+
+        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+            !s.seq_name.empty()) {
+          const std::string_view norm_schema =
+              s.schema_name.empty() ? std::string_view{Catalog::kDefaultSchema}
+                                    : std::string_view{s.schema_name};
+          if (auto seq_res = catalog_->GetSequence(norm_schema, s.seq_name);
+              seq_res.ok() && seq_res.value().owned_by_table_id != 0) {
+            if (auto tbl_res =
+                    catalog_->GetTableById(seq_res.value().owned_by_table_id);
+                tbl_res.ok()) {
+              AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                        tbl_res.value()->schema_name,
+                        tbl_res.value()->table_name, RowLockMode::SHARE,
+                        /*check_virtual_unqualified=*/false);
+            }
+          }
+        }
+        return;
+      }
+
+      case ast::StmtKind::DROP_SEQUENCE: {
+        const auto& s = static_cast<const ast::DropSequenceStmt&>(stmt);
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
+                  s.schema_name, s.seq_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+            !s.seq_name.empty()) {
+          const std::string_view norm_schema =
+              s.schema_name.empty() ? std::string_view{Catalog::kDefaultSchema}
+                                    : std::string_view{s.schema_name};
+          if (auto seq_res = catalog_->GetSequence(norm_schema, s.seq_name);
+              seq_res.ok() && seq_res.value().owned_by_table_id != 0) {
+            if (auto tbl_res =
+                    catalog_->GetTableById(seq_res.value().owned_by_table_id);
+                tbl_res.ok()) {
+              AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                        tbl_res.value()->schema_name,
+                        tbl_res.value()->table_name, RowLockMode::SHARE,
                         /*check_virtual_unqualified=*/false);
             }
           }
@@ -244,6 +475,15 @@ class MdlCollector {
   void AddTarget(LockResourceKind kind, std::string_view raw_schema,
                  std::string_view name, RowLockMode mode,
                  bool check_virtual_unqualified) {
+    const MdlObjectDomain domain = (kind == LockResourceKind::RELATION)
+                                       ? MdlObjectDomain::TABLE
+                                       : MdlObjectDomain::INDEX;
+    AddTarget(kind, domain, raw_schema, name, mode, check_virtual_unqualified);
+  }
+
+  void AddTarget(LockResourceKind kind, MdlObjectDomain domain,
+                 std::string_view raw_schema, std::string_view name,
+                 RowLockMode mode, bool check_virtual_unqualified) {
     if (name.empty()) {
       return;
     }
@@ -262,8 +502,8 @@ class MdlCollector {
     // `information_schema` is intentionally NOT bypassed here because `Binder`
     // permits creating and querying persistent user tables inside
     // `information_schema`.
-    if (check_virtual_unqualified && raw_schema.empty() &&
-        LookupVirtualCatalogTable(name) != nullptr) {
+    if (check_virtual_unqualified && domain == MdlObjectDomain::TABLE &&
+        raw_schema.empty() && LookupVirtualCatalogTable(name) != nullptr) {
       const bool shadowed_in_public =
           (catalog_ != nullptr &&
            catalog_->GetTable(Catalog::kDefaultSchema, name).ok());
@@ -280,6 +520,7 @@ class MdlCollector {
         std::move(norm_schema),
         std::string(name),
         mode,
+        domain,
     });
   }
 
@@ -403,6 +644,7 @@ class MdlCollector {
       case ast::ExprKind::PARAM:
       case ast::ExprKind::COLUMN_REF:
       case ast::ExprKind::STAR:
+      case ast::ExprKind::DEFAULT_VALUE:
         return;
 
       case ast::ExprKind::UNARY_OP:
@@ -456,6 +698,24 @@ class MdlCollector {
 
       case ast::ExprKind::FUNC_CALL: {
         const auto& f = static_cast<const ast::FuncCallExpr&>(*expr);
+
+        // Extract static sequence names from `nextval('s')`, `currval('s')`,
+        // `setval('s', ...)` (including `'s'::regclass`) so queries and DML
+        // serialize cleanly against concurrent `ALTER/DROP SEQUENCE` in the
+        // canonical `TABLE < INDEX < SEQUENCE` order.
+        if (!f.args.empty() &&
+            (f.func_name == "nextval" || f.func_name == "currval" ||
+             f.func_name == "setval")) {
+          std::string seq_schema;
+          std::string seq_name;
+          if (TryExtractStaticSeqLiteral(f.args[0].get(), &seq_schema,
+                                         &seq_name)) {
+            AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
+                      seq_schema, seq_name, RowLockMode::SHARE,
+                      /*check_virtual_unqualified=*/false);
+          }
+        }
+
         for (const auto& arg : f.args) {
           WalkExpr(arg.get(), active_ctes);
         }
@@ -490,16 +750,17 @@ void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets) {
     }
   }
 
-  // Sort canonically by `(kind, schema, name)` so every session acquires MDL
-  // in identical global order (preventing AB-BA lock inversions on multi-table
-  // queries and aligning `CREATE INDEX` / `DROP INDEX` `RELATION -> OBJECT`
-  // acquisition order). Breaking ties by descending `mode` places `EXCLUSIVE`
-  // ahead of `SHARE` at the start of each duplicate run.
+  // Sort canonically by `(domain, schema, name)` (`TABLE < INDEX < SEQUENCE`)
+  // so every session acquires MDL in identical global order (preventing AB-BA
+  // lock inversions across multi-table queries, `CREATE/DROP INDEX`,
+  // `CREATE/DROP TABLE` owned sequences, `CREATE/ALTER/DROP SEQUENCE`, and
+  // DML default sequences). Breaking ties by descending `mode` places
+  // `EXCLUSIVE` ahead of `SHARE` at the start of each duplicate run.
   std::sort(targets->begin(), targets->end(),
             [](const MdlLockTarget& a, const MdlLockTarget& b) {
-              if (a.kind != b.kind) {
-                return static_cast<uint8_t>(a.kind) <
-                       static_cast<uint8_t>(b.kind);
+              if (a.domain != b.domain) {
+                return static_cast<uint8_t>(a.domain) <
+                       static_cast<uint8_t>(b.domain);
               }
               if (a.schema != b.schema) {
                 return a.schema < b.schema;
@@ -511,14 +772,14 @@ void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets) {
                      static_cast<uint8_t>(b.mode);
             });
 
-  // Deduplicate adjacent `(kind, schema, name)` entries while merging modes
+  // Deduplicate adjacent `(domain, schema, name)` entries while merging modes
   // with `EXCLUSIVE > SHARE`.
   size_t write_idx = 0;
   for (size_t i = 0; i < targets->size(); ++i) {
     MdlLockTarget& cur = (*targets)[i];
     if (write_idx > 0) {
       MdlLockTarget& prev = (*targets)[write_idx - 1];
-      if (prev.kind == cur.kind && prev.schema == cur.schema &&
+      if (prev.domain == cur.domain && prev.schema == cur.schema &&
           prev.name == cur.name) {
         if (static_cast<uint8_t>(cur.mode) >
             static_cast<uint8_t>(prev.mode)) {

@@ -1,0 +1,367 @@
+// =============================================================================
+// parser/ast_format.cpp — Canonical SQL Expression Deparser (`ast::FormatExpr`)
+// =============================================================================
+//
+// Converts RockSQL's unbound `ast::Expr` trees into canonical, unambiguously
+// parenthesized PostgreSQL SQL text for persistent `DEFAULT` and `CHECK`
+// catalog definitions (`ColumnDef::default_expr_sql`,
+// `CheckConstraintDef::expr_sql`) and `pg_catalog` introspection
+// (`pg_attrdef.adbin`, `pg_constraint` via `pg_get_constraintdef`).
+//
+// Round-Trip Invariant:
+//   For every scalar expression accepted in `DEFAULT` or `CHECK`,
+//   `Parser::ParseExpr(ast::FormatExpr(expr))` parses back into an equivalent
+//   `ast::Expr` with zero syntactic or precedence ambiguity.
+// =============================================================================
+
+#include "parser/ast.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
+
+namespace rocksql::ast {
+namespace {
+
+// Escapes a SQL single-quoted string literal (`'` -> `''`).
+std::string FormatSqlStringLiteral(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('\'');
+  for (char ch : s) {
+    if (ch == '\'') {
+      out.push_back('\'');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('\'');
+  return out;
+}
+
+// Formats a SQL identifier, double-quoting (`"` -> `""`) whenever it contains
+// uppercase letters, punctuation, spaces, or begins with a digit so re-parsing
+// preserves the exact normalized name.
+std::string FormatSqlIdentifier(std::string_view ident) {
+  bool needs_quotes = ident.empty();
+  if (!needs_quotes) {
+    const char first = ident.front();
+    if (!((first >= 'a' && first <= 'z') || first == '_')) {
+      needs_quotes = true;
+    }
+    for (char ch : ident) {
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+            ch == '_')) {
+        needs_quotes = true;
+        break;
+      }
+    }
+  }
+  if (!needs_quotes) {
+    return std::string(ident);
+  }
+
+  std::string out;
+  out.reserve(ident.size() + 2);
+  out.push_back('"');
+  for (char ch : ident) {
+    if (ch == '"') {
+      out.push_back('"');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::string FormatLogicalTypeSql(LogicalType t) {
+  switch (t.id) {
+    case TypeId::BOOLEAN:
+      return "boolean";
+    case TypeId::INT4:
+      return "integer";
+    case TypeId::INT8:
+      return "bigint";
+    case TypeId::FLOAT8:
+      return "double precision";
+    case TypeId::TEXT:
+      return "text";
+    case TypeId::NUMERIC:
+      if (t.precision > 0) {
+        return "numeric(" + std::to_string(t.precision) + "," +
+               std::to_string(t.scale) + ")";
+      }
+      return "numeric";
+    case TypeId::DATE:
+      return "date";
+    case TypeId::TIMESTAMP:
+      return "timestamp";
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return "text";
+  }
+  return "text";
+}
+
+std::string FormatLiteralValue(const Value& val) {
+  if (val.IsNull()) {
+    if (val.Type().id == TypeId::SQL_NULL || val.Type().id == TypeId::INVALID) {
+      return "NULL";
+    }
+    return "CAST(NULL AS " + FormatLogicalTypeSql(val.Type()) + ")";
+  }
+
+  switch (val.Type().id) {
+    case TypeId::BOOLEAN:
+      return val.GetBool() ? "true" : "false";
+
+    case TypeId::INT4: {
+      const int32_t v = val.GetInt4();
+      return (v < 0) ? ("(" + std::to_string(v) + ")") : std::to_string(v);
+    }
+
+    case TypeId::INT8: {
+      const int64_t v = val.GetInt8();
+      if (v == std::numeric_limits<int64_t>::min()) {
+        return "CAST('-9223372036854775808' AS bigint)";
+      }
+      return (v < 0) ? ("(" + std::to_string(v) + ")") : std::to_string(v);
+    }
+
+    case TypeId::FLOAT8: {
+      const double d = val.GetFloat8();
+      if (std::isnan(d)) {
+        return "CAST('NaN' AS double precision)";
+      }
+      if (std::isinf(d)) {
+        return (d < 0) ? "CAST('-Infinity' AS double precision)"
+                       : "CAST('Infinity' AS double precision)";
+      }
+      std::string text = val.ToPgText();
+      if (text.find('.') == std::string::npos &&
+          text.find('e') == std::string::npos &&
+          text.find('E') == std::string::npos) {
+        text += ".0";
+      }
+      return (d < 0) ? ("(" + text + ")") : text;
+    }
+
+    case TypeId::TEXT:
+      return FormatSqlStringLiteral(val.GetText());
+
+    case TypeId::NUMERIC:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS " +
+             FormatLogicalTypeSql(val.Type()) + ")";
+
+    case TypeId::DATE:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS date)";
+
+    case TypeId::TIMESTAMP:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) +
+             " AS timestamp)";
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return "NULL";
+  }
+  return "NULL";
+}
+
+std::string_view BinaryOpSql(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::ADD:
+      return "+";
+    case BinaryOp::SUB:
+      return "-";
+    case BinaryOp::MUL:
+      return "*";
+    case BinaryOp::DIV:
+      return "/";
+    case BinaryOp::MOD:
+      return "%";
+    case BinaryOp::EQ:
+      return "=";
+    case BinaryOp::NEQ:
+      return "<>";
+    case BinaryOp::LT:
+      return "<";
+    case BinaryOp::LE:
+      return "<=";
+    case BinaryOp::GT:
+      return ">";
+    case BinaryOp::GE:
+      return ">=";
+    case BinaryOp::CONCAT:
+      return "||";
+    case BinaryOp::LIKE:
+      return "LIKE";
+    case BinaryOp::ILIKE:
+      return "ILIKE";
+    case BinaryOp::REGEX_MATCH:
+      return "~";
+    case BinaryOp::REGEX_NOT_MATCH:
+      return "!~";
+    case BinaryOp::REGEX_IMATCH:
+      return "~*";
+    case BinaryOp::REGEX_NOT_IMATCH:
+      return "!~*";
+    case BinaryOp::IS_DISTINCT_FROM:
+      return "IS DISTINCT FROM";
+    case BinaryOp::IS_NOT_DISTINCT_FROM:
+      return "IS NOT DISTINCT FROM";
+  }
+  return "=";
+}
+
+}  // namespace
+
+std::string FormatExpr(const Expr& expr) {
+  switch (expr.kind) {
+    case ExprKind::LITERAL: {
+      const auto& e = static_cast<const LiteralExpr&>(expr);
+      return FormatLiteralValue(e.value);
+    }
+
+    case ExprKind::PARAM: {
+      const auto& e = static_cast<const ParamExpr&>(expr);
+      return "$" + std::to_string(e.param_idx);
+    }
+
+    case ExprKind::COLUMN_REF: {
+      const auto& e = static_cast<const ColumnRefExpr&>(expr);
+      std::string out;
+      if (!e.schema_name.empty()) {
+        out += FormatSqlIdentifier(e.schema_name) + ".";
+      }
+      if (!e.table_name.empty()) {
+        out += FormatSqlIdentifier(e.table_name) + ".";
+      }
+      out += FormatSqlIdentifier(e.column_name);
+      return out;
+    }
+
+    case ExprKind::UNARY_OP: {
+      const auto& e = static_cast<const UnaryOpExpr&>(expr);
+      const std::string inner = e.arg ? FormatExpr(*e.arg) : "NULL";
+      return (e.op == UnaryOp::MINUS) ? ("(-(" + inner + "))")
+                                      : ("(+(" + inner + "))");
+    }
+
+    case ExprKind::BINARY_OP: {
+      const auto& e = static_cast<const BinaryOpExpr&>(expr);
+      const std::string lhs = e.left ? FormatExpr(*e.left) : "NULL";
+      const std::string rhs = e.right ? FormatExpr(*e.right) : "NULL";
+      return "(" + lhs + " " + std::string(BinaryOpSql(e.op)) + " " + rhs + ")";
+    }
+
+    case ExprKind::BOOL_OP: {
+      const auto& e = static_cast<const BoolOpExpr&>(expr);
+      if (e.op == BoolOp::NOT) {
+        const std::string inner =
+            (!e.args.empty() && e.args[0]) ? FormatExpr(*e.args[0]) : "NULL";
+        return "(NOT " + inner + ")";
+      }
+      const std::string sep = (e.op == BoolOp::AND) ? " AND " : " OR ";
+      std::string out = "(";
+      for (size_t i = 0; i < e.args.size(); ++i) {
+        if (i > 0) {
+          out += sep;
+        }
+        out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
+      }
+      out += ")";
+      return out;
+    }
+
+    case ExprKind::NULL_TEST: {
+      const auto& e = static_cast<const NullTestExpr&>(expr);
+      const std::string inner = e.arg ? FormatExpr(*e.arg) : "NULL";
+      return "(" + inner +
+             ((e.test_kind == NullTestKind::IS_NULL) ? " IS NULL)"
+                                                     : " IS NOT NULL)");
+    }
+
+    case ExprKind::TYPE_CAST: {
+      const auto& e = static_cast<const TypeCastExpr&>(expr);
+      const std::string inner = e.arg ? FormatExpr(*e.arg) : "NULL";
+      if (e.is_regclass) {
+        return "(" + inner + ")::regclass";
+      }
+      if (e.is_regtype) {
+        return "(" + inner + ")::regtype";
+      }
+      return "CAST(" + inner + " AS " + FormatLogicalTypeSql(e.target_type) +
+             ")";
+    }
+
+    case ExprKind::STAR: {
+      const auto& e = static_cast<const StarExpr&>(expr);
+      std::string out;
+      if (!e.schema_name.empty()) {
+        out += FormatSqlIdentifier(e.schema_name) + ".";
+      }
+      if (!e.table_name.empty()) {
+        out += FormatSqlIdentifier(e.table_name) + ".";
+      }
+      out += "*";
+      return out;
+    }
+
+    case ExprKind::CASE: {
+      const auto& e = static_cast<const CaseExpr&>(expr);
+      std::string out = "(CASE";
+      if (e.arg != nullptr) {
+        out += " " + FormatExpr(*e.arg);
+      }
+      for (const CaseWhen& w : e.whens) {
+        out += " WHEN " + (w.cond ? FormatExpr(*w.cond) : "NULL");
+        out += " THEN " + (w.result ? FormatExpr(*w.result) : "NULL");
+      }
+      if (e.else_expr != nullptr) {
+        out += " ELSE " + FormatExpr(*e.else_expr);
+      }
+      out += " END)";
+      return out;
+    }
+
+    case ExprKind::COALESCE: {
+      const auto& e = static_cast<const CoalesceExpr&>(expr);
+      std::string out = "COALESCE(";
+      for (size_t i = 0; i < e.args.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
+      }
+      out += ")";
+      return out;
+    }
+
+    case ExprKind::FUNC_CALL: {
+      const auto& e = static_cast<const FuncCallExpr&>(expr);
+      std::string out = e.func_name + "(";
+      if (e.agg_star) {
+        out += "*";
+      } else {
+        for (size_t i = 0; i < e.args.size(); ++i) {
+          if (i > 0) {
+            out += ", ";
+          }
+          out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
+        }
+      }
+      out += ")";
+      return out;
+    }
+
+    case ExprKind::SUBQUERY:
+      return "(<subquery>)";
+
+    case ExprKind::DEFAULT_VALUE:
+      return "DEFAULT";
+  }
+  return "NULL";
+}
+
+}  // namespace rocksql::ast

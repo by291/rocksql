@@ -89,6 +89,7 @@ class Transaction;
 
 namespace ast {
 struct DropIndexStmt;
+struct DropTableStmt;
 struct SetGucStmt;
 struct SetSessionCharacteristicsStmt;
 struct ShowGucStmt;
@@ -330,6 +331,10 @@ class Session {
       uint64_t owner_id, const std::vector<MdlLockTarget>& targets);
   [[nodiscard]] Status AcquireDropIndexMdl(uint64_t owner_id,
                                            const ast::DropIndexStmt& stmt);
+  [[nodiscard]] Status AcquireDropTableMdl(uint64_t owner_id,
+                                           const ast::DropTableStmt& stmt);
+  [[nodiscard]] Status AcquireSequenceMdl(uint64_t owner_id,
+                                          const ast::Statement& stmt);
   [[nodiscard]] Status AcquireStatementMdl(uint64_t owner_id,
                                            const ast::Statement& stmt,
                                            bool force_share = false);

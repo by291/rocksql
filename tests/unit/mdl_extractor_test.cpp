@@ -414,4 +414,52 @@ TEST(MdlExtractorTest, DeduplicationExclusiveMergeAndCanonicalSorting) {
   }
 }
 
+TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
+  auto tmp = FreshTestDir("rocksql_mdl_p22a_seq_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  auto cat = Catalog::Load(eng.get(), false).value();
+
+  CreateTableRequest treq;
+  treq.table_name = "orders";
+  treq.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false,
+                            std::nullopt, IdentityKind::ALWAYS, 0}};
+  treq.pk_column_names = {"id"};
+  treq.auto_sequences = {
+      CreateTableAutoSeqSpec{0, /*is_identity=*/true, CreateSequenceRequest{}}};
+  ASSERT_TRUE(cat->CreateTable(treq).ok());
+
+  // 1. `CREATE SEQUENCE ... OWNED BY orders.id` -> `TABLE` before `SEQUENCE`.
+  auto cs = ParseOne("CREATE SEQUENCE s1 OWNED BY orders.id");
+  auto cs_targets = ExtractMdlTargets(*cs, cat.get());
+  ASSERT_EQ(cs_targets.size(), 2u);
+  EXPECT_EQ(cs_targets[0].domain, MdlObjectDomain::TABLE);
+  EXPECT_EQ(cs_targets[0].name, "orders");
+  EXPECT_EQ(cs_targets[0].mode, RowLockMode::SHARE);
+  EXPECT_EQ(cs_targets[1].domain, MdlObjectDomain::SEQUENCE);
+  EXPECT_EQ(cs_targets[1].name, "s1");
+  EXPECT_EQ(cs_targets[1].mode, RowLockMode::EXCLUSIVE);
+
+  // 2. `DROP TABLE orders` with catalog -> `TABLE orders` BEFORE owned
+  //    `SEQUENCE orders_id_seq` (both `EXCLUSIVE`).
+  auto dt = ParseOne("DROP TABLE orders");
+  auto dt_targets = ExtractMdlTargets(*dt, cat.get());
+  ASSERT_EQ(dt_targets.size(), 2u);
+  EXPECT_EQ(dt_targets[0].domain, MdlObjectDomain::TABLE);
+  EXPECT_EQ(dt_targets[0].name, "orders");
+  EXPECT_EQ(dt_targets[0].mode, RowLockMode::EXCLUSIVE);
+  EXPECT_EQ(dt_targets[1].domain, MdlObjectDomain::SEQUENCE);
+  EXPECT_EQ(dt_targets[1].name, "orders_id_seq");
+  EXPECT_EQ(dt_targets[1].mode, RowLockMode::EXCLUSIVE);
+
+  // 3. `SELECT nextval('orders_id_seq')` -> `SHARE` sequence MDL.
+  auto nv = ParseOne("SELECT nextval('orders_id_seq')");
+  auto nv_targets = ExtractMdlTargets(*nv, cat.get());
+  ASSERT_EQ(nv_targets.size(), 1u);
+  EXPECT_EQ(nv_targets[0].domain, MdlObjectDomain::SEQUENCE);
+  EXPECT_EQ(nv_targets[0].name, "orders_id_seq");
+  EXPECT_EQ(nv_targets[0].mode, RowLockMode::SHARE);
+
+  std::filesystem::remove_all(tmp);
+}
+
 }  // namespace

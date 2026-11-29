@@ -66,6 +66,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "txn/lock_manager.hpp"
@@ -89,7 +90,8 @@ enum class ExprKind {
   CASE,
   COALESCE,
   FUNC_CALL,
-  SUBQUERY
+  SUBQUERY,
+  DEFAULT_VALUE
 };
 
 // Supported expression subquery forms parsed from PostgreSQL `SubLink`.
@@ -322,10 +324,23 @@ struct SubqueryExpr : Expr {
   ~SubqueryExpr() override;
 };
 
+// Explicit SQL `DEFAULT` keyword parsed from PostgreSQL `SetToDefault` (valid
+// ONLY inside `INSERT ... VALUES (...)` cells and `UPDATE ... SET col = DEFAULT`).
+struct DefaultExpr : Expr {
+  DefaultExpr() noexcept : Expr(ExprKind::DEFAULT_VALUE) {}
+};
+
+// Formats an unbound `ast::Expr` into canonical, unambiguously parenthesized
+// PostgreSQL SQL text for persistent `DEFAULT` / `CHECK` catalog storage.
+[[nodiscard]] std::string FormatExpr(const Expr& expr);
+
 // Discriminator for top-level SQL statement AST nodes.
 enum class StmtKind {
   CREATE_TABLE,
   DROP_TABLE,
+  CREATE_SEQUENCE,
+  ALTER_SEQUENCE,
+  DROP_SEQUENCE,
   INSERT,
   SELECT,
   BEGIN,
@@ -360,6 +375,69 @@ struct Statement {
   Statement& operator=(Statement&&) = delete;
 };
 
+// Parsed PostgreSQL sequence options shared across `CREATE SEQUENCE`,
+// `ALTER SEQUENCE`, and `GENERATED ... AS IDENTITY (<sequence_options>)`.
+struct SequenceOptions {
+  std::optional<LogicalType> data_type;
+  std::optional<int64_t> increment;
+  std::optional<int64_t> min_value;
+  bool no_min_value = false;
+  std::optional<int64_t> max_value;
+  bool no_max_value = false;
+  std::optional<int64_t> start_value;
+  bool has_restart = false;
+  std::optional<int64_t> restart_value;
+  std::optional<int64_t> cache_size;
+  std::optional<bool> cycle;
+  bool has_owned_by = false;
+  bool owned_by_none = false;
+  std::string owned_by_schema;
+  std::string owned_by_table;
+  std::string owned_by_col;
+};
+
+// `CREATE SEQUENCE [IF NOT EXISTS] [schema.]seq_name [options...]`.
+struct CreateSequenceStmt : Statement {
+  std::string schema_name;
+  std::string seq_name;
+  bool if_not_exists = false;
+  SequenceOptions options;
+
+  CreateSequenceStmt() noexcept : Statement(StmtKind::CREATE_SEQUENCE) {}
+};
+
+// `ALTER SEQUENCE [IF EXISTS] [schema.]seq_name [options...]`.
+struct AlterSequenceStmt : Statement {
+  std::string schema_name;
+  std::string seq_name;
+  bool if_exists = false;
+  SequenceOptions options;
+
+  AlterSequenceStmt() noexcept : Statement(StmtKind::ALTER_SEQUENCE) {}
+};
+
+// `DROP SEQUENCE [IF EXISTS] [schema.]seq_name`.
+struct DropSequenceStmt : Statement {
+  std::string schema_name;
+  std::string seq_name;
+  bool if_exists = false;
+
+  DropSequenceStmt() noexcept : Statement(StmtKind::DROP_SEQUENCE) {}
+};
+
+// Unbound column-level or table-level `[CONSTRAINT name] CHECK (expr)`.
+struct CheckConstraintSpec {
+  std::string name;
+  std::unique_ptr<Expr> expr;
+  std::string expr_sql;
+};
+
+// Unbound table-level `[CONSTRAINT name] UNIQUE (col1, col2, ...)`.
+struct UniqueConstraintSpec {
+  std::string name;
+  std::vector<std::string> columns;
+};
+
 // Unbound column definition inside `CREATE TABLE`.
 // Inline `PRIMARY KEY` sets `is_primary_key = true` and `nullable = false`.
 struct ColumnSpec {
@@ -367,6 +445,14 @@ struct ColumnSpec {
   LogicalType type;
   bool nullable = true;
   bool is_primary_key = false;
+  bool is_serial = false;
+  IdentityKind identity = IdentityKind::NONE;
+  std::optional<SequenceOptions> identity_options;
+  std::unique_ptr<Expr> default_expr;
+  std::string default_expr_sql;
+  bool is_unique = false;
+  std::string unique_constraint_name;
+  std::vector<CheckConstraintSpec> checks;
 };
 
 // `CREATE TABLE [IF NOT EXISTS] [schema.]table (...)`.
@@ -377,6 +463,8 @@ struct CreateTableStmt : Statement {
   std::string table_name;
   std::vector<ColumnSpec> columns;
   std::vector<std::string> table_pk_cols;
+  std::vector<UniqueConstraintSpec> unique_constraints;
+  std::vector<CheckConstraintSpec> check_constraints;
   bool if_not_exists = false;
 
   CreateTableStmt() noexcept : Statement(StmtKind::CREATE_TABLE) {}
@@ -771,19 +859,34 @@ struct OnConflictClause {
   std::unique_ptr<Expr> where_clause;
 };
 
+// Identity override policy on `INSERT`:
+//   - `NONE`: default PostgreSQL behavior (reject explicit non-DEFAULT values
+//     for `GENERATED ALWAYS AS IDENTITY` columns with `428C9`).
+//   - `SYSTEM_VALUE`: accept user-supplied values for `ALWAYS` identity cols.
+//   - `USER_VALUE`: ignore user-supplied values and generate via sequence.
+enum class OverridingKind : uint8_t {
+  NONE = 0,
+  SYSTEM_VALUE = 1,
+  USER_VALUE = 2,
+};
+
 // `[WITH ctes...] INSERT INTO [schema.]table [AS alias] [(columns...)]
-//  { VALUES (...), ... | <SelectStmt> } [ON CONFLICT ...] [RETURNING ...]`.
+//  [OVERRIDING {SYSTEM | USER} VALUE]
+//  { DEFAULT VALUES | VALUES (...), ... | <SelectStmt> }
+//  [ON CONFLICT ...] [RETURNING ...]`.
 //
 // Plain `INSERT ... VALUES (...), ...` without `ORDER BY`/`LIMIT`/`WITH`/
 // set-ops populates `values_rows` (`query == nullptr`). `INSERT ... SELECT`,
 // `UNION`, and `VALUES ... ORDER BY / LIMIT` populate `query` (`values_rows`
-// empty).
+// empty). `INSERT ... DEFAULT VALUES` sets `default_values = true`.
 struct InsertStmt : Statement {
   std::string schema_name;
   std::string table_name;
   std::string alias;
   std::vector<CteDef> ctes;
   std::vector<std::string> columns;
+  OverridingKind overriding = OverridingKind::NONE;
+  bool default_values = false;
   std::vector<std::vector<std::unique_ptr<Expr>>> values_rows;
   std::unique_ptr<SelectStmt> query;
   std::optional<OnConflictClause> on_conflict;

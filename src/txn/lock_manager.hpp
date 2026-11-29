@@ -130,6 +130,13 @@ class LockManager {
   [[nodiscard]] static std::string EncodeIndexMdlKey(
       std::string_view norm_schema, std::string_view index_name);
 
+  // Encodes a canonical sequence-name MDL key:
+  // `"\x00mdl:seq:" + norm_schema + "\x00" + seq_name`.
+  //
+  // Disjoint from KV row keys, table MDL keys, and index MDL keys.
+  [[nodiscard]] static std::string EncodeSequenceMdlKey(
+      std::string_view norm_schema, std::string_view seq_name);
+
   // Acquires a row or metadata lock in `mode` on `logical_key` (belonging to
   // `table_id`, or `0` for not-yet-resolved/not-yet-created MDL targets) on
   // behalf of `txn_id`.

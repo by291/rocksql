@@ -275,9 +275,6 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT 1 INTERSECT SELECT 2",
       "ALTER TABLE t ADD COLUMN x INT",
       "GRANT SELECT ON t TO PUBLIC",
-      "CREATE TABLE t (id INT DEFAULT 0)",
-      "CREATE TABLE t (id INT CHECK (id > 0))",
-      "CREATE TABLE t (id INT UNIQUE)",
       "CREATE TABLE t (id INT REFERENCES other(id))",
       "CREATE TABLE t (x TIMESTAMPTZ)",
       "CREATE TABLE t (x INT[])",
@@ -431,7 +428,6 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
       "SELECT db.s.t.col FROM t",
       "SELECT 1 IS DOCUMENT",
       "CREATE TEMP TABLE tmp (id INT)",
-      "INSERT INTO t DEFAULT VALUES",
       "DROP TABLE t1, t2",
   };
   for (const char* sql : extra_unsup) {
@@ -439,5 +435,132 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
     EXPECT_FALSE(res.ok()) << sql;
     EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
         << "SQL: " << sql << " -> " << res.status().message();
+  }
+}
+
+TEST(ParserTest, P22aSequencesDefaultsCheckUniqueAndFormatRoundTrip) {
+  // 1. CREATE / ALTER / DROP SEQUENCE with full options.
+  auto seq_res = Parser::Parse(
+      "CREATE SEQUENCE IF NOT EXISTS my_seq AS integer INCREMENT BY -2 "
+      "MINVALUE -100 MAXVALUE 100 START WITH 50 CACHE 4 CYCLE "
+      "OWNED BY public.orders.id;"
+      "ALTER SEQUENCE IF EXISTS my_seq INCREMENT BY 5 NO MINVALUE NO MAXVALUE "
+      "RESTART WITH 10 NO CYCLE OWNED BY NONE;"
+      "DROP SEQUENCE IF EXISTS my_seq;");
+  ASSERT_TRUE(seq_res.ok()) << seq_res.status().message();
+  ASSERT_EQ(seq_res.value().size(), 3u);
+
+  ASSERT_EQ(seq_res.value()[0]->kind, ast::StmtKind::CREATE_SEQUENCE);
+  const auto& cs =
+      static_cast<const ast::CreateSequenceStmt&>(*seq_res.value()[0]);
+  EXPECT_EQ(cs.seq_name, "my_seq");
+  EXPECT_TRUE(cs.if_not_exists);
+  EXPECT_EQ(cs.options.data_type, LogicalType{TypeId::INT4});
+  EXPECT_EQ(cs.options.increment, -2);
+  EXPECT_EQ(cs.options.min_value, -100);
+  EXPECT_EQ(cs.options.max_value, 100);
+  EXPECT_EQ(cs.options.start_value, 50);
+  EXPECT_EQ(cs.options.cache_size, 4);
+  EXPECT_EQ(cs.options.cycle, true);
+  EXPECT_EQ(cs.options.owned_by_table, "orders");
+  EXPECT_EQ(cs.options.owned_by_col, "id");
+
+  ASSERT_EQ(seq_res.value()[1]->kind, ast::StmtKind::ALTER_SEQUENCE);
+  const auto& as =
+      static_cast<const ast::AlterSequenceStmt&>(*seq_res.value()[1]);
+  EXPECT_TRUE(as.if_exists);
+  EXPECT_EQ(as.options.increment, 5);
+  EXPECT_TRUE(as.options.no_min_value);
+  EXPECT_TRUE(as.options.no_max_value);
+  EXPECT_TRUE(as.options.has_restart);
+  EXPECT_EQ(as.options.restart_value, 10);
+  EXPECT_EQ(as.options.cycle, false);
+  EXPECT_TRUE(as.options.has_owned_by);
+  EXPECT_TRUE(as.options.owned_by_none);
+
+  ASSERT_EQ(seq_res.value()[2]->kind, ast::StmtKind::DROP_SEQUENCE);
+
+  // 2. CREATE TABLE with SERIAL / BIGSERIAL / IDENTITY / DEFAULT / CHECK /
+  //    UNIQUE (column & table level).
+  auto ct_res = Parser::Parse(
+      "CREATE TABLE orders ("
+      "  id INT GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 2) "
+      "     PRIMARY KEY,"
+      "  seq_no BIGSERIAL,"
+      "  code TEXT DEFAULT 'NEW' UNIQUE,"
+      "  qty INT DEFAULT 1 CHECK (qty > 0),"
+      "  CONSTRAINT uq_pair UNIQUE (seq_no, code),"
+      "  CONSTRAINT chk_qty CHECK (qty < 1000)"
+      ")");
+  ASSERT_TRUE(ct_res.ok()) << ct_res.status().message();
+  const auto& ct =
+      static_cast<const ast::CreateTableStmt&>(*ct_res.value()[0]);
+  ASSERT_EQ(ct.columns.size(), 4u);
+  EXPECT_EQ(ct.columns[0].identity, IdentityKind::ALWAYS);
+  ASSERT_TRUE(ct.columns[0].identity_options.has_value());
+  EXPECT_EQ(ct.columns[0].identity_options->start_value, 10);
+  EXPECT_EQ(ct.columns[0].identity_options->increment, 2);
+  EXPECT_TRUE(ct.columns[1].is_serial);
+  EXPECT_EQ(ct.columns[1].type, LogicalType{TypeId::INT8});
+  EXPECT_FALSE(ct.columns[2].default_expr_sql.empty());
+  EXPECT_TRUE(ct.columns[2].is_unique);
+  ASSERT_EQ(ct.columns[3].checks.size(), 1u);
+  ASSERT_EQ(ct.unique_constraints.size(), 1u);
+  EXPECT_EQ(ct.unique_constraints[0].name, "uq_pair");
+  ASSERT_EQ(ct.check_constraints.size(), 1u);
+  EXPECT_EQ(ct.check_constraints[0].name, "chk_qty");
+
+  // 3. INSERT DEFAULT VALUES, OVERRIDING SYSTEM/USER VALUE, VALUES (DEFAULT),
+  //    UPDATE SET col = DEFAULT.
+  auto dml_res = Parser::Parse(
+      "INSERT INTO orders DEFAULT VALUES;"
+      "INSERT INTO orders OVERRIDING SYSTEM VALUE VALUES (1, DEFAULT, 'a', 2);"
+      "INSERT INTO orders OVERRIDING USER VALUE VALUES (2, 3, 'b', 4);"
+      "UPDATE orders SET qty = DEFAULT WHERE id = 1;");
+  ASSERT_TRUE(dml_res.ok()) << dml_res.status().message();
+  ASSERT_EQ(dml_res.value().size(), 4u);
+  EXPECT_TRUE(
+      static_cast<const ast::InsertStmt&>(*dml_res.value()[0]).default_values);
+  const auto& ins1 = static_cast<const ast::InsertStmt&>(*dml_res.value()[1]);
+  EXPECT_EQ(ins1.overriding, ast::OverridingKind::SYSTEM_VALUE);
+  EXPECT_EQ(ins1.values_rows[0][1]->kind, ast::ExprKind::DEFAULT_VALUE);
+  EXPECT_EQ(
+      static_cast<const ast::InsertStmt&>(*dml_res.value()[2]).overriding,
+      ast::OverridingKind::USER_VALUE);
+  EXPECT_EQ(static_cast<const ast::UpdateStmt&>(*dml_res.value()[3])
+                .assignments[0]
+                .value->kind,
+            ast::ExprKind::DEFAULT_VALUE);
+
+  // 4. `ast::FormatExpr` + `Parser::ParseExpr` canonical round-trip.
+  const char* round_trip_exprs[] = {
+      "'it''s ok'",
+      "COALESCE(a, 0) + 1",
+      "CASE WHEN qty > 0 THEN qty * 2 ELSE -1 END",
+      "nextval('public.orders_id_seq'::regclass)",
+      "a IS NOT NULL AND (b <> 'x' OR c >= 10.5)",
+  };
+  for (const char* expr_sql : round_trip_exprs) {
+    auto p1 = Parser::ParseExpr(expr_sql);
+    ASSERT_TRUE(p1.ok()) << expr_sql << ": " << p1.status().message();
+    const std::string formatted = ast::FormatExpr(*p1.value());
+    auto p2 = Parser::ParseExpr(formatted);
+    ASSERT_TRUE(p2.ok()) << formatted << ": " << p2.status().message();
+    EXPECT_EQ(ast::FormatExpr(*p2.value()), formatted);
+  }
+
+  // 5. Unsupported 2.2a constraint modifiers -> `0A000`.
+  const char* unsup_22a[] = {
+      "CREATE TABLE t (a INT CHECK (a > 0) NO INHERIT)",
+      "CREATE TABLE t (a INT UNIQUE NULLS NOT DISTINCT)",
+      "CREATE TABLE t (a INT UNIQUE DEFERRABLE)",
+      "CREATE TABLE t (a INT GENERATED ALWAYS AS (1) STORED)",
+      "DROP SEQUENCE my_seq CASCADE",
+  };
+  for (const char* sql : unsup_22a) {
+    auto r_unsup = Parser::Parse(sql);
+    EXPECT_FALSE(r_unsup.ok()) << sql;
+    EXPECT_EQ(r_unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql;
   }
 }

@@ -60,6 +60,12 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
       return "CREATE INDEX";
     case ast::StmtKind::DROP_INDEX:
       return "DROP INDEX";
+    case ast::StmtKind::CREATE_SEQUENCE:
+      return "CREATE SEQUENCE";
+    case ast::StmtKind::ALTER_SEQUENCE:
+      return "ALTER SEQUENCE";
+    case ast::StmtKind::DROP_SEQUENCE:
+      return "DROP SEQUENCE";
     case ast::StmtKind::VACUUM:
       return "VACUUM";
     case ast::StmtKind::ANALYZE:
@@ -73,7 +79,10 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
   return kind == ast::StmtKind::CREATE_TABLE ||
          kind == ast::StmtKind::DROP_TABLE ||
          kind == ast::StmtKind::CREATE_INDEX ||
-         kind == ast::StmtKind::DROP_INDEX;
+         kind == ast::StmtKind::DROP_INDEX ||
+         kind == ast::StmtKind::CREATE_SEQUENCE ||
+         kind == ast::StmtKind::ALTER_SEQUENCE ||
+         kind == ast::StmtKind::DROP_SEQUENCE;
 }
 
 // -----------------------------------------------------------------------------
@@ -116,6 +125,7 @@ bool IsLockFreeExpr(const ast::Expr* expr,
     case ast::ExprKind::PARAM:
     case ast::ExprKind::COLUMN_REF:
     case ast::ExprKind::STAR:
+    case ast::ExprKind::DEFAULT_VALUE:
       return true;
 
     case ast::ExprKind::UNARY_OP:
@@ -178,6 +188,14 @@ bool IsLockFreeExpr(const ast::Expr* expr,
 
     case ast::ExprKind::FUNC_CALL: {
       const auto& fc = static_cast<const ast::FuncCallExpr&>(*expr);
+      // Sequence manipulation functions read/mutate persistent Catalog sequence
+      // state and require MDL / read-only transaction enforcement, so they
+      // must never take the lock-free admin fast path.
+      if (fc.func_name == "nextval" || fc.func_name == "currval" ||
+          fc.func_name == "setval" || fc.func_name == "lastval") {
+        return false;
+      }
+
       // Reject any `CATALOG_DEPENDENT` function dynamically via
       // `FunctionRegistry` so newly added catalog-reading functions/aliases
       // can never silently bypass `DEFERRABLE` checks.
@@ -585,6 +603,9 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
     case ast::StmtKind::DROP_TABLE:
     case ast::StmtKind::CREATE_INDEX:
     case ast::StmtKind::DROP_INDEX:
+    case ast::StmtKind::CREATE_SEQUENCE:
+    case ast::StmtKind::ALTER_SEQUENCE:
+    case ast::StmtKind::DROP_SEQUENCE:
       return Status::Errorf(
           SqlState::READ_ONLY_SQL_TRANSACTION,
           "cannot execute {} in a read-only transaction",
