@@ -635,8 +635,25 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
-      phys = std::make_unique<PhysicalLimitNode>(lim.limit, lim.offset,
-                                                 std::move(child.value()));
+
+      // Resolve `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:
+      // parameters and uncorrelated scalar subqueries pass cleanly while any
+      // illegal local `BoundColumnRefExpr` fails fast at physical planning.
+      auto limit_expr = lim.limit ? lim.limit->Clone() : nullptr;
+      auto offset_expr = lim.offset ? lim.offset->Clone() : nullptr;
+      const SlotMap empty_slots;
+      if (Status st = ResolvePhysicalExpr(limit_expr.get(), empty_slots);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = ResolvePhysicalExpr(offset_expr.get(), empty_slots);
+          !st.ok()) {
+        return st;
+      }
+
+      phys = std::make_unique<PhysicalLimitNode>(
+          std::move(limit_expr), std::move(offset_expr),
+          std::move(child.value()));
       break;
     }
 

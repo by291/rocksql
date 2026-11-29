@@ -88,12 +88,21 @@ bool ContainsAggregate(const BoundExpr* expr) noexcept {
          });
 }
 
-bool ContainsColumnRef(const BoundExpr* expr) noexcept {
+// Returns true when a `LIMIT` / `OFFSET` expression illegally references local
+// `FROM` columns, enclosing outer columns, or a correlated subquery.
+// Uncorrelated scalar subqueries (e.g. `LIMIT (SELECT MAX(n) FROM cfg)`) are
+// permitted because they evaluate once independently of input rows.
+bool ContainsDisallowedLimitVar(const BoundExpr* expr) noexcept {
   return expr != nullptr &&
          AnyBoundExpr(*expr, [](const BoundExpr& node) {
-           return node.kind == BoundExprKind::COLUMN_REF ||
-                  node.kind == BoundExprKind::OUTER_COLUMN_REF ||
-                  node.kind == BoundExprKind::SUBQUERY;
+           if (node.kind == BoundExprKind::COLUMN_REF ||
+               node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+             return true;
+           }
+           if (node.kind == BoundExprKind::SUBQUERY) {
+             return static_cast<const BoundSubqueryExpr&>(node).is_correlated;
+           }
+           return false;
          });
 }
 
@@ -717,11 +726,25 @@ Result<std::optional<Value>> EvalConstantLimitExpr(const BoundExpr& expr) {
   }
 }
 
-Result<std::optional<int64_t>> BindLimitOrOffset(const ast::Expr* expr,
-                                                 const BindContext& base_ctx,
-                                                 std::string_view clause_name) {
+// Binds an optional `LIMIT` or `OFFSET` clause into an `INT8`-typed `BoundExpr`
+// (or `nullptr` when omitted / folded from `LIMIT ALL` / `NULL`).
+//
+// Rules:
+//   - Parameters (`$1`) receive `LogicalType{TypeId::INT8}` as their expected
+//     type hint so prepared statements infer `INT8` automatically.
+//   - Local columns, outer column references, aggregates, and correlated
+//     subqueries are rejected at bind time.
+//   - Compile-time constant expressions are eagerly folded and validated here
+//     so `LIMIT -1` / `OFFSET -5` still fail fast during `Binder::Bind`, while
+//     `LIMIT NULL` / `OFFSET NULL` normalize to `nullptr`.
+//   - Dynamic integer expressions (parameters, `COALESCE($1, 2)`, uncorrelated
+//     scalar subqueries, etc.) are coerced to `INT8` and evaluated once at
+//     pipeline startup.
+Result<std::unique_ptr<BoundExpr>> BindLimitOrOffset(
+    const ast::Expr* expr, const BindContext& base_ctx,
+    std::string_view clause_name) {
   if (expr == nullptr) {
-    return std::optional<int64_t>{std::nullopt};
+    return std::unique_ptr<BoundExpr>{nullptr};
   }
 
   BindContext lim_ctx = base_ctx;
@@ -729,49 +752,53 @@ Result<std::optional<int64_t>> BindLimitOrOffset(const ast::Expr* expr,
   lim_ctx.inside_aggregate = false;
   lim_ctx.collected_aggs = nullptr;
 
-  auto bound_res = BindExpr(*expr, lim_ctx);
+  auto bound_res = BindExpr(*expr, lim_ctx, LogicalType{TypeId::INT8});
   if (!bound_res.ok()) {
     return bound_res.status();
   }
-  const BoundExpr& b = *bound_res.value();
+  std::unique_ptr<BoundExpr> bound_expr = std::move(bound_res.value());
 
-  if (ContainsColumnRef(&b) || ContainsParam(&b)) {
+  if (ContainsDisallowedLimitVar(bound_expr.get())) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "feature not supported: non-constant " + std::string(clause_name));
   }
 
-  const TypeId tid = b.return_type.id;
+  const TypeId tid = bound_expr->return_type.id;
   if (tid != TypeId::INT4 && tid != TypeId::INT8 && tid != TypeId::SQL_NULL) {
     return Status::Error(
         SqlState::UNDEFINED_FUNCTION,
         "argument of " + std::string(clause_name) +
-            " must be type bigint, not type " + b.return_type.Name());
+            " must be type bigint, not type " + bound_expr->return_type.Name());
   }
 
-  auto val_res = EvalConstantLimitExpr(b);
-  if (!val_res.ok()) {
-    return val_res.status();
-  }
-  if (!val_res.value().has_value()) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "feature not supported: non-constant " + std::string(clause_name));
+  // Eagerly evaluate pure compile-time constant arithmetic/casts so invalid
+  // literals (`LIMIT -1`, `LIMIT 1 / 0`) fail at bind time and `LIMIT 2 + 3`
+  // normalizes to a single `INT8` constant node.
+  if (!ContainsParam(bound_expr.get())) {
+    auto val_res = EvalConstantLimitExpr(*bound_expr);
+    if (!val_res.ok()) {
+      return val_res.status();
+    }
+    if (val_res.value().has_value()) {
+      const Value& v = *val_res.value();
+      if (v.IsNull()) {
+        return std::unique_ptr<BoundExpr>{nullptr};
+      }
+
+      const int64_t n =
+          (v.Type().id == TypeId::INT4) ? static_cast<int64_t>(v.GetInt4())
+                                        : v.GetInt8();
+      if (n < 0) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             std::string(clause_name) + " must not be negative");
+      }
+
+      return std::make_unique<BoundConstantExpr>(Value::MakeInt8(n));
+    }
   }
 
-  const Value& v = *val_res.value();
-  if (v.IsNull()) {
-    return std::optional<int64_t>{std::nullopt};
-  }
-
-  const int64_t n =
-      (v.Type().id == TypeId::INT4) ? static_cast<int64_t>(v.GetInt4())
-                                    : v.GetInt8();
-  if (n < 0) {
-    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                         std::string(clause_name) + " must not be negative");
-  }
-  return std::optional<int64_t>{n};
+  return EnsureCast(std::move(bound_expr), LogicalType{TypeId::INT8});
 }
 
 // Looks up a unique `select_list` expression matching `alias_name` (excluding
@@ -932,13 +959,13 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
   if (!lim_res.ok()) {
     return lim_res.status();
   }
-  bound->limit = lim_res.value();
+  bound->limit = std::move(lim_res.value());
 
   auto off_res = BindLimitOrOffset(stmt.offset.get(), ctx, "OFFSET");
   if (!off_res.ok()) {
     return off_res.status();
   }
-  bound->offset = off_res.value();
+  bound->offset = std::move(off_res.value());
   return Status::Ok();
 }
 
@@ -1758,18 +1785,18 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     return st;
   }
 
-  // 7. Bind & validate `LIMIT` and `OFFSET` as non-negative constant integers.
+  // 7. Bind & validate `LIMIT` and `OFFSET` expressions (coerced to `INT8`).
   auto lim_res = BindLimitOrOffset(stmt.limit.get(), ctx, "LIMIT");
   if (!lim_res.ok()) {
     return lim_res.status();
   }
-  bound->limit = lim_res.value();
+  bound->limit = std::move(lim_res.value());
 
   auto off_res = BindLimitOrOffset(stmt.offset.get(), ctx, "OFFSET");
   if (!off_res.ok()) {
     return off_res.status();
   }
-  bound->offset = off_res.value();
+  bound->offset = std::move(off_res.value());
 
   // 8. Validate and bind optional `FOR UPDATE / FOR SHARE` locking clauses.
   if (!stmt.locking_clauses.empty()) {

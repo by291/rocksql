@@ -778,10 +778,30 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SUBQUERY:
-    case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::INSERT:
       return node;
+
+    case LogicalPlanKind::LIMIT: {
+      auto& lim = static_cast<LogicalLimit&>(*node);
+
+      // Fold scalar expressions inside `LIMIT` / `OFFSET` and normalize a
+      // folded constant `NULL` to `nullptr` (unlimited / zero offset).
+      auto fold_limit_slot = [](std::unique_ptr<BoundExpr>& slot) {
+        if (slot == nullptr) {
+          return;
+        }
+        slot = FoldConstantExpr(std::move(slot));
+        if (slot != nullptr && slot->kind == BoundExprKind::CONSTANT &&
+            static_cast<const BoundConstantExpr&>(*slot).value.IsNull()) {
+          slot.reset();
+        }
+      };
+
+      fold_limit_slot(lim.limit);
+      fold_limit_slot(lim.offset);
+      return node;
+    }
 
     case LogicalPlanKind::LOCK_ROWS: {
       auto& lr = static_cast<LogicalLockRows&>(*node);

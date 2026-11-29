@@ -102,8 +102,14 @@ TEST(M3ParserBinderTest,
   EXPECT_EQ(sel->group_by.size(), 1u);
   EXPECT_TRUE(sel->having_expr != nullptr);
   EXPECT_EQ(sel->order_by.size(), 2u);
-  EXPECT_EQ(sel->limit, 10);
-  EXPECT_EQ(sel->offset, 2);
+  ASSERT_NE(sel->limit, nullptr);
+  ASSERT_EQ(sel->limit->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*sel->limit).value.GetInt8(),
+            10);
+  ASSERT_NE(sel->offset, nullptr);
+  ASSERT_EQ(sel->offset->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*sel->offset).value.GetInt8(),
+            2);
 
   // Verify distinct `table_index` scopes across joined tables (dept, emp).
   ASSERT_TRUE(sel->from_ref != nullptr);
@@ -475,9 +481,12 @@ TEST(M3ParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections
     EXPECT_FALSE(sel->order_by[2].is_desc);
     EXPECT_FALSE(sel->order_by[2].nulls_first);  // ASC default -> NULLS LAST
 
-    // LIMIT 2 + 3 = 5, OFFSET NULL = nullopt
-    EXPECT_EQ(sel->limit, 5);
-    EXPECT_FALSE(sel->offset.has_value());
+    // LIMIT 2 + 3 = 5, OFFSET NULL = nullptr
+    ASSERT_NE(sel->limit, nullptr);
+    ASSERT_EQ(sel->limit->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(
+        static_cast<const BoundConstantExpr&>(*sel->limit).value.GetInt8(), 5);
+    EXPECT_EQ(sel->offset, nullptr);
   }
 
   // GROUP BY position ordinal, GROUP BY alias, table-less aggregate, and
@@ -494,14 +503,21 @@ TEST(M3ParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     auto* sel0 = static_cast<const BoundSelect*>(b0.value().get());
     EXPECT_EQ(sel0->group_by.size(), 1u);
-    EXPECT_FALSE(sel0->limit.has_value());
-    EXPECT_EQ(sel0->offset, 0);
+    EXPECT_EQ(sel0->limit, nullptr);
+    ASSERT_NE(sel0->offset, nullptr);
+    ASSERT_EQ(sel0->offset->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(
+        static_cast<const BoundConstantExpr&>(*sel0->offset).value.GetInt8(),
+        0);
 
     auto b1 = Binder::Bind(*p[1], *env.catalog);
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     auto* sel1 = static_cast<const BoundSelect*>(b1.value().get());
     EXPECT_EQ(sel1->group_by.size(), 1u);
-    EXPECT_EQ(sel1->limit, 0);
+    ASSERT_NE(sel1->limit, nullptr);
+    ASSERT_EQ(sel1->limit->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(
+        static_cast<const BoundConstantExpr&>(*sel1->limit).value.GetInt8(), 0);
 
     auto b2 = Binder::Bind(*p[2], *env.catalog);
     ASSERT_TRUE(b2.ok()) << b2.status().message();

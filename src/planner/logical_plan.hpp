@@ -425,16 +425,17 @@ struct LogicalSort : LogicalPlanNode {
 };
 
 // Row count limit and offset slicing operator preserving `child->schema` and
-// `child->bindings`.
+// `child->bindings`. `limit` and `offset` are optional `INT8`-coerced scalar
+// expressions (constant literals, parameters `$n`, or uncorrelated subqueries).
 struct LogicalLimit : LogicalPlanNode {
-  std::optional<int64_t> limit;
-  std::optional<int64_t> offset;
+  std::unique_ptr<BoundExpr> limit;
+  std::unique_ptr<BoundExpr> offset;
 
-  LogicalLimit(std::optional<int64_t> lim, std::optional<int64_t> off,
+  LogicalLimit(std::unique_ptr<BoundExpr> lim, std::unique_ptr<BoundExpr> off,
                std::unique_ptr<LogicalPlanNode> child)
       : LogicalPlanNode(LogicalPlanKind::LIMIT, child->schema, child->bindings),
-        limit(lim),
-        offset(off) {
+        limit(std::move(lim)),
+        offset(std::move(off)) {
     children.push_back(std::move(child));
   }
 };

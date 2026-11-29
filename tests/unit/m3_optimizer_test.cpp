@@ -700,8 +700,14 @@ TEST(M3OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) 
   //   HashJoin [LEFT] -> (Filter(d.id > 0) -> SeqScan/IndexScan(dept), SeqScan(emp))
   ASSERT_EQ(phys->kind, PhysicalPlanKind::LIMIT);
   const auto* lim = static_cast<const PhysicalLimitNode*>(phys.get());
-  EXPECT_EQ(lim->limit, 10);
-  EXPECT_EQ(lim->offset, 2);
+  ASSERT_NE(lim->limit, nullptr);
+  ASSERT_EQ(lim->limit->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*lim->limit).value.GetInt8(),
+            10);
+  ASSERT_NE(lim->offset, nullptr);
+  ASSERT_EQ(lim->offset->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*lim->offset).value.GetInt8(),
+            2);
 
   ASSERT_EQ(lim->children[0]->kind, PhysicalPlanKind::SORT);
   const auto* sort = static_cast<const PhysicalSortNode*>(lim->children[0].get());

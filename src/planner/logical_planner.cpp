@@ -496,8 +496,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUnionPlan(
     cur = std::make_unique<LogicalSort>(CloneOrderByItems(sel.order_by),
                                         std::move(cur));
   }
-  if (sel.limit.has_value() || sel.offset.has_value()) {
-    cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset, std::move(cur));
+  if (sel.limit != nullptr || sel.offset != nullptr) {
+    cur = std::make_unique<LogicalLimit>(
+        sel.limit ? sel.limit->Clone() : nullptr,
+        sel.offset ? sel.offset->Clone() : nullptr, std::move(cur));
   }
   return cur;
 }
@@ -526,8 +528,10 @@ std::unique_ptr<LogicalPlanNode> BuildValuesPlan(const BoundSelect& sel) {
     cur = std::make_unique<LogicalSort>(CloneOrderByItems(sel.order_by),
                                         std::move(cur));
   }
-  if (sel.limit.has_value() || sel.offset.has_value()) {
-    cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset, std::move(cur));
+  if (sel.limit != nullptr || sel.offset != nullptr) {
+    cur = std::make_unique<LogicalLimit>(
+        sel.limit ? sel.limit->Clone() : nullptr,
+        sel.offset ? sel.offset->Clone() : nullptr, std::move(cur));
   }
   return cur;
 }
@@ -767,7 +771,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
   // Stream 1 locked row per `Execute()` call whenever `LIMIT` or `OFFSET` sits
   // above `LockRows` so `LIMIT 1 FOR UPDATE SKIP LOCKED` never over-locks rows.
   const bool single_row_streaming =
-      sel.limit.has_value() || sel.offset.has_value();
+      sel.limit != nullptr || sel.offset != nullptr;
 
   cur = std::make_unique<LogicalLockRows>(
       std::move(logical_lock_targets), single_base_table_epq,
@@ -788,7 +792,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
       std::move(proj_exprs), std::move(proj_schema), std::move(cur));
 
   if (single_row_streaming) {
-    cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset, std::move(cur));
+    cur = std::make_unique<LogicalLimit>(
+        sel.limit ? sel.limit->Clone() : nullptr,
+        sel.offset ? sel.offset->Clone() : nullptr, std::move(cur));
   }
 
   return cur;
@@ -878,8 +884,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
         AllocateTableIndex());
   }
 
-  if (sel.limit.has_value() || sel.offset.has_value()) {
-    cur = std::make_unique<LogicalLimit>(sel.limit, sel.offset, std::move(cur));
+  if (sel.limit != nullptr || sel.offset != nullptr) {
+    cur = std::make_unique<LogicalLimit>(
+        sel.limit ? sel.limit->Clone() : nullptr,
+        sel.offset ? sel.offset->Clone() : nullptr, std::move(cur));
   }
 
   return cur;

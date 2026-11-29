@@ -19,11 +19,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "execution/expression_executor.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
@@ -63,6 +66,56 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->subquery_cache = std::make_shared<SubqueryExecCache>();
   }
   return effective;
+}
+
+// Evaluates an optional `LIMIT` or `OFFSET` expression once against a 1-row,
+// 0-column synthetic `DataChunk` before constructing `PhysicalLimit`.
+//
+// Evaluating at pipeline startup guarantees that dynamic negative values
+// (`LIMIT $1` / `OFFSET $1` with `$1 = -1`) always fail with SQLSTATE `22003`
+// (`NUMERIC_OUT_OF_RANGE`) even when the input relation is empty and
+// `PhysicalLimit::Execute()` would never be reached.
+Result<std::optional<int64_t>> EvaluateLimitOrOffsetExpr(
+    const BoundExpr* expr, std::string_view clause_name,
+    const ExecContext* exec_ctx) {
+  if (expr == nullptr) {
+    return std::optional<int64_t>{std::nullopt};
+  }
+
+  DataChunk single_row;
+  single_row.Initialize(std::vector<LogicalType>{}, 1);
+  single_row.SetCardinality(1);
+
+  Vector out(expr->return_type, 1);
+  if (Status st =
+          ExpressionExecutor::Evaluate(*expr, single_row, &out, exec_ctx);
+      !st.ok()) {
+    return st;
+  }
+
+  const Value val = out.GetValue(0);
+  if (val.IsNull()) {
+    return std::optional<int64_t>{std::nullopt};
+  }
+
+  int64_t count = 0;
+  if (val.Type().id == TypeId::INT8) {
+    count = val.GetInt8();
+  } else if (val.Type().id == TypeId::INT4) {
+    count = static_cast<int64_t>(val.GetInt4());
+  } else {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "argument of " + std::string(clause_name) +
+            " must be type bigint, not type " + val.Type().Name());
+  }
+
+  if (count < 0) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         std::string(clause_name) + " must not be negative");
+  }
+
+  return std::optional<int64_t>{count};
 }
 
 std::vector<LogicalType> ExtractSchemaTypes(
@@ -321,14 +374,30 @@ Status BuildPipelineChain(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: PhysicalLimitNode expected 1 child");
       }
+
+      // Resolve dynamic `LIMIT` / `OFFSET` expressions once at startup so
+      // negative bounds fail immediately even on empty input tables.
+      auto limit_val =
+          EvaluateLimitOrOffsetExpr(lim.limit.get(), "LIMIT", exec_ctx);
+      if (!limit_val.ok()) {
+        return limit_val.status();
+      }
+      auto offset_val =
+          EvaluateLimitOrOffsetExpr(lim.offset.get(), "OFFSET", exec_ctx);
+      if (!offset_val.ok()) {
+        return offset_val.status();
+      }
+
       if (Status st = BuildPipelineChain(
               *lim.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans);
           !st.ok()) {
         return st;
       }
+
       out_operators->push_back(std::make_unique<PhysicalLimit>(
-          lim.limit, lim.offset, ExtractSchemaTypes(lim.schema)));
+          limit_val.value(), offset_val.value(),
+          ExtractSchemaTypes(lim.schema)));
       record_op_plan(&node);
       return Status::Ok();
     }

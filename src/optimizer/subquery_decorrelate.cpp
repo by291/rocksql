@@ -329,8 +329,8 @@ bool TryDecorrelateCorrelatedExists(std::unique_ptr<LogicalPlanNode>* current,
   if (inner.set_op != ast::SetOpKind::NONE || !inner.values_rows.empty() ||
       inner.from_ref == nullptr || inner.where_expr == nullptr ||
       !inner.group_by.empty() || !inner.aggregates.empty() ||
-      inner.having_expr != nullptr || inner.limit.has_value() ||
-      inner.offset.has_value()) {
+      inner.having_expr != nullptr || inner.limit != nullptr ||
+      inner.offset != nullptr) {
     return false;
   }
 

@@ -228,8 +228,8 @@ std::string FormatBoundSelectSummary(const BoundSelect* sel) {
     fmt::format_to(out, " HAVING {}",
                    FormatBoundExpr(sel->having_expr.get(), nullptr));
   }
-  if (sel->limit.has_value()) {
-    fmt::format_to(out, " LIMIT {}", *sel->limit);
+  if (sel->limit != nullptr) {
+    fmt::format_to(out, " LIMIT {}", FormatBoundExpr(sel->limit.get(), nullptr));
   }
 
   return fmt::to_string(buf);
@@ -674,11 +674,13 @@ std::string FormatNodeLine(const PhysicalPlanNode& node) {
     case PhysicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const PhysicalLimitNode&>(node);
       std::vector<std::string> parts;
-      if (lim.limit.has_value()) {
-        parts.push_back(fmt::format("limit={}", *lim.limit));
+      if (lim.limit != nullptr) {
+        parts.push_back(
+            fmt::format("limit={}", FormatBoundExpr(lim.limit.get(), nullptr)));
       }
-      if (lim.offset.has_value()) {
-        parts.push_back(fmt::format("offset={}", *lim.offset));
+      if (lim.offset != nullptr) {
+        parts.push_back(fmt::format(
+            "offset={}", FormatBoundExpr(lim.offset.get(), nullptr)));
       }
       return fmt::format("Limit ({})", fmt::join(parts, ", "));
     }

@@ -244,8 +244,8 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
     });
   }
 
-  copy->limit = src.limit;
-  copy->offset = src.offset;
+  copy->limit = src.limit ? src.limit->Clone() : nullptr;
+  copy->offset = src.offset ? src.offset->Clone() : nullptr;
   copy->row_locks = src.row_locks;
   copy->output_table_index = src.output_table_index;
   return copy;
@@ -342,8 +342,7 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
 bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
                            const TableIndexEnv& parent_env) {
   if (a.set_op != b.set_op || a.table != b.table ||
-      a.is_distinct != b.is_distinct || a.limit != b.limit ||
-      a.offset != b.offset ||
+      a.is_distinct != b.is_distinct ||
       a.values_rows.size() != b.values_rows.size() ||
       a.select_list.size() != b.select_list.size() ||
       a.group_by.size() != b.group_by.size() ||
@@ -431,6 +430,11 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
                                      b.order_by[i].expr.get(), env)) {
       return false;
     }
+  }
+
+  if (!NullableBoundExprEqualsImpl(a.limit.get(), b.limit.get(), env) ||
+      !NullableBoundExprEqualsImpl(a.offset.get(), b.offset.get(), env)) {
+    return false;
   }
 
   return true;

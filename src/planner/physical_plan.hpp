@@ -281,16 +281,18 @@ struct PhysicalSortNode : PhysicalPlanNode {
   }
 };
 
-// Streaming LIMIT / OFFSET slicing operator.
+// Streaming LIMIT / OFFSET slicing operator carrying optional `INT8`-coerced
+// scalar expressions evaluated once at pipeline startup.
 struct PhysicalLimitNode : PhysicalPlanNode {
-  std::optional<int64_t> limit;
-  std::optional<int64_t> offset;
+  std::unique_ptr<BoundExpr> limit;
+  std::unique_ptr<BoundExpr> offset;
 
-  PhysicalLimitNode(std::optional<int64_t> lim, std::optional<int64_t> off,
+  PhysicalLimitNode(std::unique_ptr<BoundExpr> lim,
+                    std::unique_ptr<BoundExpr> off,
                     std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::LIMIT, child->schema),
-        limit(lim),
-        offset(off) {
+        limit(std::move(lim)),
+        offset(std::move(off)) {
     children.push_back(std::move(child));
   }
 };

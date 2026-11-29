@@ -265,8 +265,12 @@ struct BoundSelect : BoundStatement {
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
   std::unique_ptr<BoundExpr> having_expr;
   std::vector<BoundOrderByItem> order_by;
-  std::optional<int64_t> limit;
-  std::optional<int64_t> offset;
+
+  // Optional `LIMIT` and `OFFSET` expressions coerced to `INT8` (or `nullptr`
+  // when omitted / folded from `LIMIT ALL` / `LIMIT NULL` / `OFFSET NULL`).
+  std::unique_ptr<BoundExpr> limit;
+  std::unique_ptr<BoundExpr> offset;
+
   std::vector<BoundRowLockTarget> row_locks;
 
   // Logical output scope allocated for `UNION` / `UNION ALL` and standalone

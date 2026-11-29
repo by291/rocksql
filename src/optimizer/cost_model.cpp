@@ -508,6 +508,50 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
   return {};
 }
 
+// Extracts a non-negative compile-time constant integer from a `LIMIT` or
+// `OFFSET` `BoundExpr`, returning `std::nullopt` for dynamic expressions
+// (parameters, scalar functions, or subqueries) or `NULL`.
+std::optional<int64_t> ExtractConstLimitValue(const BoundExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::CONSTANT) {
+    return std::nullopt;
+  }
+
+  const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
+  if (v.IsNull()) {
+    return std::nullopt;
+  }
+
+  if (v.Type().id == TypeId::INT8) {
+    return std::max<int64_t>(0, v.GetInt8());
+  }
+  if (v.Type().id == TypeId::INT4) {
+    return std::max<int64_t>(0, static_cast<int64_t>(v.GetInt4()));
+  }
+  return std::nullopt;
+}
+
+// Estimates post-LIMIT/OFFSET row cardinality. Constant expressions use exact
+// arithmetic; non-constant dynamic `LIMIT` expressions fall back to a
+// conservative cap so upstream operators remain reasonably priced.
+double EstimateLimitRows(double child_rows, const BoundExpr* limit_expr,
+                         const BoundExpr* offset_expr) noexcept {
+  const double offset_rows =
+      static_cast<double>(ExtractConstLimitValue(offset_expr).value_or(0));
+  double rem = std::max(0.0, child_rows - offset_rows);
+
+  if (limit_expr != nullptr) {
+    if (const auto const_limit = ExtractConstLimitValue(limit_expr);
+        const_limit.has_value()) {
+      rem = std::min(rem, static_cast<double>(*const_limit));
+    } else {
+      constexpr double kDefaultDynamicLimitRows = 10.0;
+      rem = std::min(rem, kDefaultDynamicLimitRows);
+    }
+  }
+
+  return rem;
+}
+
 }  // namespace
 
 double CostModel::EstimateSelectivity(
@@ -993,11 +1037,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const CostEstimate child_est =
           EstimateLogicalPlan(*lim.children[0], catalog);
-      double rem = std::max(0.0, child_est.rows -
-                                     static_cast<double>(lim.offset.value_or(0)));
-      if (lim.limit.has_value()) {
-        rem = std::min(rem, static_cast<double>(*lim.limit));
-      }
+      const double rem = EstimateLimitRows(child_est.rows, lim.limit.get(),
+                                           lim.offset.get());
       return CostEstimate{rem, child_est.cost};
     }
 
@@ -1264,11 +1305,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{0.0, 0.0};
       }
       const PhysicalPlanNode& ch = *lim.children[0];
-      double rem = std::max(0.0, ch.estimated_rows -
-                                     static_cast<double>(lim.offset.value_or(0)));
-      if (lim.limit.has_value()) {
-        rem = std::min(rem, static_cast<double>(*lim.limit));
-      }
+      const double rem = EstimateLimitRows(ch.estimated_rows, lim.limit.get(),
+                                           lim.offset.get());
       return CostEstimate{rem, ch.estimated_cost};
     }
 

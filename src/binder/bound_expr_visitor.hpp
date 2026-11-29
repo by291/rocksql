@@ -506,8 +506,9 @@ bool VisitBoundTableRefExprsMut(BoundTableRef& ref, ExprFn&& fn) {
 
 // Traverses every expression slot across `sel` (`set_left`, `set_right`,
 // `values_rows`, `from_ref` joins/subqueries/table_funcs, `where_expr`,
-// `select_list`, `group_by`, `aggregates`, `having_expr`, and `order_by`),
-// invoking `fn(const BoundExpr&)` on each clause-level expression.
+// `select_list`, `group_by`, `aggregates`, `having_expr`, `order_by`,
+// `limit`, and `offset`), invoking `fn(const BoundExpr&)` on each clause-level
+// expression.
 //
 // Callers may descend into `BoundSubqueryExpr::subquery` from within `fn`
 // (incrementing correlation depth) while derived tables in `from_ref` stay at
@@ -565,6 +566,10 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
     if (!visit(ob.expr)) {
       return false;
     }
+  }
+
+  if (!visit(sel.limit) || !visit(sel.offset)) {
+    return false;
   }
 
   return true;
@@ -634,6 +639,10 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
     if (!visit(ob.expr)) {
       return false;
     }
+  }
+
+  if (!visit(sel.limit) || !visit(sel.offset)) {
+    return false;
   }
 
   return true;

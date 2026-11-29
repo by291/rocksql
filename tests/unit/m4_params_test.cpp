@@ -409,7 +409,7 @@ TEST(M4ParamsTest, BinderInferenceAndValidation) {
     EXPECT_FALSE(bound.ok());
     EXPECT_EQ(bound.status().sql_state(), SqlState::INDETERMINATE_DATATYPE);
   }
-  //    - Ruling M4-2: LIMIT $1 / OFFSET $2 rejected with 0A000
+  //    - P1.2 (R6-a): LIMIT $1 / OFFSET $1 bind cleanly and infer INT8.
   {
     auto stmts = Parser::Parse("SELECT id FROM items LIMIT $1");
     ASSERT_TRUE(stmts.ok());
@@ -417,8 +417,9 @@ TEST(M4ParamsTest, BinderInferenceAndValidation) {
     auto bound = Binder::BindWithParams(
         *stmts.value()[0], *env.catalog, {LogicalType{TypeId::INT8}},
         &out_types);
-    EXPECT_FALSE(bound.ok());
-    EXPECT_EQ(bound.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    ASSERT_EQ(out_types.size(), 1u);
+    EXPECT_EQ(out_types[0], LogicalType{TypeId::INT8});
   }
   {
     auto stmts = Parser::Parse("SELECT id FROM items OFFSET $1");
@@ -426,8 +427,9 @@ TEST(M4ParamsTest, BinderInferenceAndValidation) {
     std::vector<LogicalType> out_types;
     auto bound = Binder::BindWithParams(*stmts.value()[0], *env.catalog, {},
                                         &out_types);
-    EXPECT_FALSE(bound.ok());
-    EXPECT_EQ(bound.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    ASSERT_EQ(out_types.size(), 1u);
+    EXPECT_EQ(out_types[0], LogicalType{TypeId::INT8});
   }
 }
 
