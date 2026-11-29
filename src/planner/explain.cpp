@@ -770,6 +770,21 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
+      if (subplan_labels != nullptr && !subplan_labels->empty()) {
+        std::vector<std::string> row_strs;
+        row_strs.reserve(vals.rows.size());
+        for (const auto& row : vals.rows) {
+          std::vector<std::string> cells;
+          cells.reserve(row.size());
+          for (const auto& cell : row) {
+            cells.push_back(
+                FormatBoundExpr(cell.get(), nullptr, false, subplan_labels));
+          }
+          row_strs.push_back(fmt::format("({})", fmt::join(cells, ", ")));
+        }
+        return fmt::format("Values (rows={}, exprs=[{}])", vals.rows.size(),
+                           fmt::join(row_strs, ", "));
+      }
       return fmt::format("Values (rows={})", vals.rows.size());
     }
 
@@ -778,6 +793,17 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
       const std::string_view fn_name = (tf.func != nullptr)
                                            ? tf.func->name
                                            : std::string_view{"<unknown>"};
+      if (subplan_labels != nullptr && !subplan_labels->empty() &&
+          !tf.args.empty()) {
+        std::vector<std::string> arg_strs;
+        arg_strs.reserve(tf.args.size());
+        for (const auto& arg : tf.args) {
+          arg_strs.push_back(
+              FormatBoundExpr(arg.get(), nullptr, false, subplan_labels));
+        }
+        return fmt::format("FunctionScan on {} (args=[{}])", fn_name,
+                           fmt::join(arg_strs, ", "));
+      }
       return fmt::format("FunctionScan on {}", fn_name);
     }
 

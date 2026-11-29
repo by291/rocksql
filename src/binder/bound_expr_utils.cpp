@@ -139,10 +139,16 @@ void BoundSubqueryExpr::ReassignSubqueryId() noexcept {
 }
 
 std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
+  // When cloning an uncompiled logical subquery (e.g. during `PredicatePushdown`
+  // or `ORDER BY` alias expansion), assign a fresh `subquery_id` (`0`) so each
+  // cloned `InitPlan` gets its own cache key once lowered. Once `compiled_plan`
+  // is attached (physical cloning inside `PipelineBuilder`), preserve both
+  // `subquery_id` and the shared `compiled_plan` pointer together.
+  const uint64_t cloned_id = (compiled_plan != nullptr) ? subquery_id : 0;
   return std::make_unique<BoundSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_bindings,
-      is_correlated, subquery_id, compiled_plan);
+      is_correlated, cloned_id, compiled_plan);
 }
 
 // -----------------------------------------------------------------------------

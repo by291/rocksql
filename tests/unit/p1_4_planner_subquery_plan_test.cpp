@@ -35,12 +35,14 @@
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/vector.hpp"
 #include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -303,6 +305,17 @@ TEST(P14PlannerSubqueryPlanTest,
   Status st = ExpressionExecutor::Evaluate(uncompiled, chunk, &out, &ctx);
   EXPECT_FALSE(st.ok());
   EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
+
+  // Even on a 0-row `DataChunk`, an uncompiled `BoundSubqueryExpr` must fail
+  // fast with `INTERNAL_ERROR` rather than silently succeeding.
+  DataChunk empty_chunk;
+  empty_chunk.Initialize(std::vector<LogicalType>{}, 0);
+  empty_chunk.SetCardinality(0);
+  Vector empty_out(uncompiled.return_type, 0);
+  Status empty_st =
+      ExpressionExecutor::Evaluate(uncompiled, empty_chunk, &empty_out, &ctx);
+  EXPECT_FALSE(empty_st.ok());
+  EXPECT_EQ(empty_st.sql_state(), SqlState::INTERNAL_ERROR);
 }
 
 TEST(P14PlannerSubqueryPlanTest,
@@ -394,7 +407,31 @@ TEST(P14PlannerSubqueryPlanTest,
   EXPECT_EQ(count_occurrences(lock_plan, "InitPlan 1\n"), 1u) << lock_plan;
   EXPECT_EQ(lock_plan.find("InitPlan 2"), std::string::npos) << lock_plan;
 
-  // 4. 2-level nested correlated subquery shows `SubPlan 1` containing
+  const std::string del_plan = run_explain(
+      "EXPLAIN DELETE FROM t "
+      "WHERE t.ref_id NOT IN (SELECT u.id FROM u)");
+  EXPECT_NE(del_plan.find("IN(InitPlan 1)"), std::string::npos) << del_plan;
+  EXPECT_EQ(count_occurrences(del_plan, "InitPlan 1\n"), 1u) << del_plan;
+  EXPECT_EQ(del_plan.find("InitPlan 2"), std::string::npos) << del_plan;
+
+  // 4. `VALUES` and `FunctionScan` (`generate_series`) reference their attached
+  //    `InitPlan` inline so no orphan subplan blocks are emitted.
+  const std::string vals_plan =
+      run_explain("EXPLAIN VALUES ((SELECT COUNT(*) FROM u))");
+  EXPECT_NE(vals_plan.find("Values (rows=1, exprs=[(SCALAR(InitPlan 1))])"),
+            std::string::npos)
+      << vals_plan;
+  EXPECT_NE(vals_plan.find("InitPlan 1\n"), std::string::npos) << vals_plan;
+
+  const std::string tvf_plan = run_explain(
+      "EXPLAIN SELECT * FROM generate_series(1, (SELECT COUNT(*) FROM u))");
+  EXPECT_NE(tvf_plan.find(
+                "FunctionScan on generate_series (args=[1, SCALAR(InitPlan 1)])"),
+            std::string::npos)
+      << tvf_plan;
+  EXPECT_NE(tvf_plan.find("InitPlan 1\n"), std::string::npos) << tvf_plan;
+
+  // 5. 2-level nested correlated subquery shows `SubPlan 1` containing
   //    `SubPlan 2` with both inner physical trees expanded.
   ASSERT_TRUE(
       env.session->Execute("CREATE TABLE w (id INT PRIMARY KEY, u_id INT)")
@@ -496,6 +533,108 @@ TEST(P14PlannerSubqueryPlanTest,
   EXPECT_NE(two_lvl_an.find("SubPlan 2\n"), std::string::npos) << two_lvl_an;
   EXPECT_NE(two_lvl_an.find("loops=4)"), std::string::npos) << two_lvl_an;
   EXPECT_NE(two_lvl_an.find("loops=2)"), std::string::npos) << two_lvl_an;
+}
+
+TEST(P14PlannerSubqueryPlanTest,
+     ClonedInitPlansTelemetryOptOutOperatorsAndSnapshotReadTs) {
+  P14TestDb env("review_fixes_coverage");
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE t (id INT PRIMARY KEY, ref_id INT, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO t VALUES (1, 10, 5), (2, 20, 10), (3, 30, 15)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("INSERT INTO u VALUES (10, 1), (20, 2)").ok());
+
+  auto run_explain = [&](std::string_view sql) -> std::string {
+    auto res = env.session->Execute(sql);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    std::string out;
+    if (res.ok() && !res.value().empty()) {
+      for (const auto& row : res.value()[0].rows) {
+        out += row[0].GetText();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+
+  // 1. Cloned uncorrelated subqueries (via derived-table `PredicatePushdown`
+  //    and `ORDER BY` alias expansion) receive distinct `subquery_id`s per
+  //    `compiled_plan` so `EXPLAIN ANALYZE` never reports bogus
+  //    `(never executed)` on an executed `InitPlan`.
+  const std::string pushed_an = run_explain(
+      "EXPLAIN ANALYZE "
+      "SELECT d.id, d.m "
+      "FROM (SELECT t.id, (SELECT MAX(u.id) FROM u) AS m FROM t) d "
+      "WHERE d.m > 0 AND d.m < 100");
+  EXPECT_NE(pushed_an.find("InitPlan 1\n"), std::string::npos) << pushed_an;
+  EXPECT_EQ(pushed_an.find("(never executed)"), std::string::npos) << pushed_an;
+
+  const std::string ord_an = run_explain(
+      "EXPLAIN ANALYZE "
+      "SELECT (SELECT COUNT(*) FROM u) AS cnt, id FROM t ORDER BY cnt, id");
+  EXPECT_NE(ord_an.find("InitPlan 1\n"), std::string::npos) << ord_an;
+  EXPECT_EQ(ord_an.find("(never executed)"), std::string::npos) << ord_an;
+
+  // 2. `EXPLAIN ANALYZE` on `HashAgg` and `NestedLoopJoin` containing scalar
+  //    subqueries renders and executes `InitPlan` cleanly with `loops=1`.
+  const std::string agg_an = run_explain(
+      "EXPLAIN ANALYZE "
+      "SELECT id, SUM(v + (SELECT MIN(u.id) FROM u)) FROM t GROUP BY id");
+  EXPECT_NE(agg_an.find("InitPlan 1\n"), std::string::npos) << agg_an;
+  EXPECT_NE(agg_an.find("loops=1)"), std::string::npos) << agg_an;
+
+  const std::string nlj_an = run_explain(
+      "EXPLAIN ANALYZE "
+      "SELECT t.id, u.id FROM t INNER JOIN u "
+      "ON t.id < u.id AND u.id = (SELECT MAX(id) FROM u)");
+  EXPECT_NE(nlj_an.find("NestedLoopJoin"), std::string::npos) << nlj_an;
+  EXPECT_NE(nlj_an.find("InitPlan 1\n"), std::string::npos) << nlj_an;
+  EXPECT_NE(nlj_an.find("loops=1)"), std::string::npos) << nlj_an;
+
+  // 3. `PipelineBuilder::BuildExecutor(..., /*collect_telemetry=*/false, &ctx)`
+  //    honors opt-out even when `ctx.telemetry != nullptr`.
+  auto sub_phys = BuildPhysPlan(
+      *env.db, "SELECT id FROM t WHERE ref_id NOT IN (SELECT id FROM u)");
+  detail::PipelineTelemetryTable foreign_table;
+  ExecContext opt_out_ctx;
+  opt_out_ctx.telemetry = &foreign_table;
+
+  auto txn = env.db->txn_manager()->Begin();
+  auto exec_res = PipelineBuilder::BuildExecutor(
+      *sub_phys, txn.get(), env.db->catalog(), /*collect_telemetry=*/false,
+      &opt_out_ctx);
+  ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+  ASSERT_TRUE(exec_res.value()->Execute().ok());
+  EXPECT_TRUE(foreign_table.records.empty());
+  EXPECT_TRUE(env.db->txn_manager()->Commit(txn.get()).ok());
+
+  // 4. `snapshot_read_ts` forwarded into `Planner::CreatePhysicalPlan` gives
+  //    inner subqueries consistent MVCC statistics visibility (after ANALYZE,
+  //    `u` row estimate drops from the 1000-row default to 2 rows).
+  ASSERT_TRUE(env.session->Execute("ANALYZE u").ok());
+  auto parsed =
+      Parser::Parse("SELECT id FROM t WHERE ref_id NOT IN (SELECT id FROM u)");
+  ASSERT_TRUE(parsed.ok());
+  auto bound = Binder::Bind(*parsed.value()[0], *env.db->catalog());
+  ASSERT_TRUE(bound.ok());
+  auto logical = Planner::CreateLogicalPlan(*bound.value());
+  ASSERT_TRUE(logical.ok());
+  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
+                                          env.db->catalog());
+  auto phys_live = Planner::CreatePhysicalPlan(*opt, env.db->catalog());
+  ASSERT_TRUE(phys_live.ok());
+  std::vector<const BoundSubqueryExpr*> live_subs;
+  CollectPlanSubqueries(*phys_live.value(), &live_subs);
+  ASSERT_EQ(live_subs.size(), 1u);
+  ASSERT_NE(live_subs[0]->compiled_plan, nullptr);
+  EXPECT_DOUBLE_EQ(live_subs[0]->compiled_plan->estimated_rows, 2.0);
 }
 
 }  // namespace

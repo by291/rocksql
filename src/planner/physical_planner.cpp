@@ -241,11 +241,13 @@ Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots,
           err = std::move(sub_st);
           return false;
         }
-        // Assign a fresh `subquery_id` whenever correlated outer slots are
-        // materialized so cloned subqueries with distinct outer layouts stay
-        // uniquely identified.
-        sub.ReassignSubqueryId();
       }
+
+      // Assign a fresh `subquery_id` for every newly compiled physical subplan
+      // (both correlated `SubPlan` and uncorrelated `InitPlan`) so each distinct
+      // `compiled_plan` tree owns a unique cache key and `EXPLAIN ANALYZE`
+      // never reports false `(never executed)` on cloned `InitPlan`s.
+      sub.ReassignSubqueryId();
 
       // 2. Eagerly compile the subquery into an immutable `PhysicalPlanNode`
       //    (recursively lowering any deeper nested subqueries inside it).

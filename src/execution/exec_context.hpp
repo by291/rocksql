@@ -30,7 +30,6 @@
 namespace rocksql {
 
 class Catalog;
-struct PhysicalPlanNode;
 class Transaction;
 
 namespace detail {
@@ -88,8 +87,8 @@ struct ExecContext {
   // `(*outer_rows)[outer_rows->size() - outer_depth]`.
   const std::vector<std::vector<Value>>* outer_rows = nullptr;
 
-  // Shared per-statement cache for compiled subquery plans and uncorrelated
-  // results; lazily populated by `PipelineBuilder`.
+  // Shared per-statement cache for uncorrelated subquery results; lazily
+  // populated by `PipelineBuilder`.
   std::shared_ptr<SubqueryExecCache> subquery_cache;
 
   // Non-owning pointer to the owning session's cooperative cancellation,

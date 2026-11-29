@@ -40,7 +40,7 @@ namespace {
 // Materializes a shared effective `ExecContext` carrying `txn`, `catalog`,
 // inherited `params` / `outer_rows`, and a statement-scoped `SubqueryExecCache`.
 // Reuses the caller's `subquery_cache` when already present so nested
-// correlated subqueries share one compiled-plan and uncorrelated-result cache.
+// subqueries share one uncorrelated-result cache.
 std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx) {
   auto effective = std::make_shared<ExecContext>();
@@ -1267,6 +1267,10 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
     const ExecContext* exec_ctx) {
   std::shared_ptr<ExecContext> effective_ctx =
       MakeEffectiveExecContext(txn, catalog, exec_ctx);
+  // Standalone `PipelineBuilder::Build` does not collect telemetry; clear any
+  // inherited telemetry pointer so nested subqueries or dynamic LIMIT startup
+  // evaluation never mutate a caller's telemetry table unexpectedly.
+  effective_ctx->telemetry = nullptr;
 
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/false,
@@ -1288,16 +1292,20 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   std::shared_ptr<ExecContext> effective_ctx =
       MakeEffectiveExecContext(txn, catalog, exec_ctx);
 
-  // Two telemetry modes:
-  //   1. Borrowed (`exec_ctx->telemetry != nullptr`): nested `InitPlan` or
-  //      `SubPlan` execution under an enclosing `EXPLAIN ANALYZE`; accumulate
-  //      rows, timing, and `loops += 1` directly into the root telemetry table.
-  //   2. Owned (`collect_telemetry == true` at top level): allocate a fresh
+  // Three telemetry modes:
+  //   1. Borrowed (`collect_telemetry && exec_ctx->telemetry != nullptr`):
+  //      nested `InitPlan` or `SubPlan` execution under an enclosing
+  //      `EXPLAIN ANALYZE`; accumulate rows, timing, and `loops += 1` directly
+  //      into the root telemetry table.
+  //   2. Owned (`collect_telemetry` at top level): allocate a fresh
   //      `PipelineTelemetryTable`, pre-register root nodes (`loops = 1`) and
   //      nested subplan nodes (`loops = 0`), and publish it on `effective_ctx`.
+  //   3. Disabled (`!collect_telemetry`): explicitly clear `telemetry` on
+  //      `effective_ctx` so callers opting out never mutate an inherited table.
   std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry;
   detail::PipelineTelemetryTable* active_telemetry = nullptr;
-  if (exec_ctx != nullptr && exec_ctx->telemetry != nullptr) {
+  if (collect_telemetry && exec_ctx != nullptr &&
+      exec_ctx->telemetry != nullptr) {
     active_telemetry = exec_ctx->telemetry;
     IncrementPlanLoops(plan, active_telemetry);
   } else if (collect_telemetry) {
@@ -1305,6 +1313,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     active_telemetry = owned_telemetry.get();
     effective_ctx->telemetry = active_telemetry;
     RegisterPlanTelemetry(plan, active_telemetry, /*increment_loops=*/true);
+  } else {
+    effective_ctx->telemetry = nullptr;
   }
 
   std::vector<std::unique_ptr<Pipeline>> pipelines;

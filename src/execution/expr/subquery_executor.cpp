@@ -241,18 +241,21 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
 
 Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
                     Vector* out, const ExecContext* ctx) {
-  const size_t count = chunk.size();
-  if (count == 0) {
-    out->Reset(0);
-    return Status::Ok();
-  }
-
+  // Always enforce the precompiled-plan invariant up front, even on an empty
+  // `DataChunk`, so an unlowered `BoundSubqueryExpr` never slips silently past.
   if (sub.compiled_plan == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor: BoundSubqueryExpr missing precompiled "
         "PhysicalPlanNode (must be lowered by Planner::CreatePhysicalPlan)");
   }
+
+  const size_t count = chunk.size();
+  if (count == 0) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
   if (ctx == nullptr || ctx->txn == nullptr || ctx->catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

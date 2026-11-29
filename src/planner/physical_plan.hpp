@@ -9,6 +9,7 @@
 // construct push-based vectorized execution pipelines and by `Planner::FormatExplain`.
 // =============================================================================
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -466,11 +467,19 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::HASH_JOIN: {
       const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
-      for (const auto& k : hj.build_keys) {
-        visit(k.get());
+      // Interleave `build_keys[i]` and `probe_keys[i]` to match `EXPLAIN`'s
+      // left-to-right `build = probe` key formatting order.
+      const size_t pair_count =
+          std::min(hj.build_keys.size(), hj.probe_keys.size());
+      for (size_t i = 0; i < pair_count; ++i) {
+        visit(hj.build_keys[i].get());
+        visit(hj.probe_keys[i].get());
       }
-      for (const auto& k : hj.probe_keys) {
-        visit(k.get());
+      for (size_t i = pair_count; i < hj.build_keys.size(); ++i) {
+        visit(hj.build_keys[i].get());
+      }
+      for (size_t i = pair_count; i < hj.probe_keys.size(); ++i) {
+        visit(hj.probe_keys[i].get());
       }
       visit(hj.residual_condition.get());
       return;
