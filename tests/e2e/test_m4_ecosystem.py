@@ -611,3 +611,87 @@ def test_p1_4_planner_subquery_preplanning_and_nested_explain(
             (15,),
         ).fetchall()
         assert rows == [(1, None), (2, "twenty"), (3, None), (4, None)]
+
+
+def test_p2_1a_insert_select_and_dml_returning(server: RockSqlServer) -> None:
+    """Verify P2.1a INSERT ... SELECT and INSERT/UPDATE/DELETE ... RETURNING over PG wire."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE p2_1a_src (id INT PRIMARY KEY, label TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE p2_1a_dst (id INT PRIMARY KEY, label TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO p2_1a_src VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+        )
+
+        # 1. Parameterized `INSERT ... SELECT ... RETURNING` over Extended Query.
+        cur = conn.execute(
+            "INSERT INTO p2_1a_dst (id, label) "
+            "SELECT id, label FROM p2_1a_src WHERE id >= %t "
+            "RETURNING id, label",
+            (2,),
+        )
+        assert [col.name for col in cur.description] == ["id", "label"]
+        assert cur.fetchall() == [(2, "b"), (3, "c")]
+        assert cur.statusmessage == "INSERT 0 2"
+
+        # 2. Halloween-safe self-insert `INSERT INTO dst SELECT ... FROM dst RETURNING`.
+        cur_self = conn.execute(
+            "INSERT INTO p2_1a_dst "
+            "SELECT id + 10, label FROM p2_1a_dst "
+            "RETURNING id"
+        )
+        assert sorted(r[0] for r in cur_self.fetchall()) == [12, 13]
+        assert cur_self.statusmessage == "INSERT 0 2"
+
+        # 3. Fast-path non-PK `UPDATE ... RETURNING`.
+        cur_fast = conn.execute(
+            "UPDATE p2_1a_dst SET label = label || '_fast' "
+            "WHERE id = %t RETURNING id, label",
+            (2,),
+        )
+        assert cur_fast.fetchall() == [(2, "b_fast")]
+        assert cur_fast.statusmessage == "UPDATE 1"
+
+        # 4. Slow-path PK-shifting `UPDATE ... RETURNING` with parameter.
+        cur_slow = conn.execute(
+            "UPDATE p2_1a_dst SET id = id + 100, label = label || '!' "
+            "WHERE id < %t RETURNING id, label",
+            (10,),
+        )
+        assert sorted(cur_slow.fetchall()) == [
+            (102, "b_fast!"),
+            (103, "c!"),
+        ]
+        assert cur_slow.statusmessage == "UPDATE 2"
+
+        # 5. `DELETE ... RETURNING` with parameter and authentic `DELETE N` tag.
+        cur_del = conn.execute(
+            "DELETE FROM p2_1a_dst WHERE id > %t RETURNING id",
+            (100,),
+        )
+        assert sorted(r[0] for r in cur_del.fetchall()) == [102, 103]
+        assert cur_del.statusmessage == "DELETE 2"
+
+        # 6. `EXPLAIN ANALYZE INSERT ... RETURNING *` renders `returning=true`
+        #    and `actual rows=1`.
+        ea_text = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN ANALYZE INSERT INTO p2_1a_dst VALUES (50, 'ea') "
+                "RETURNING *"
+            ).fetchall()
+        )
+        assert "Insert into p2_1a_dst (returning=true)" in ea_text, ea_text
+        assert "actual rows=1" in ea_text, ea_text
+
+        # 7. Aggregates in `RETURNING` fail cleanly with `42803` leaving the
+        #    connection healthy.
+        with pytest.raises(psycopg.errors.GroupingError) as grp_exc:
+            conn.execute(
+                "INSERT INTO p2_1a_dst VALUES (51, 'bad') RETURNING COUNT(*)"
+            )
+        assert grp_exc.value.sqlstate == "42803"
+        assert conn.execute("SELECT 1").fetchall() == [(1,)]
