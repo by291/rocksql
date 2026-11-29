@@ -17,6 +17,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -64,5 +65,16 @@ namespace rocksql::catalog_detail {
 // `table` (including column `LogicalType`s) has already been loaded.
 [[nodiscard]] Result<TableStats> DeserializeTableStatsJson(
     std::string_view raw_json, const TableCatalogEntry& table);
+
+// Serializes `entry` to compact JSON for `cf_meta["gc_drop:<20-digit-id>"]`,
+// hex-encoding binary `cf_data` `[start, end)` key ranges cleanly.
+[[nodiscard]] Result<std::string> SerializeDeferredDropJson(
+    const DeferredDropEntry& entry);
+
+// Parses and validates a `DeferredDropEntry` JSON payload loaded from
+// `cf_meta`, verifying `drop_id == *expected_drop_id` when provided.
+[[nodiscard]] Result<DeferredDropEntry> DeserializeDeferredDropJson(
+    std::string_view raw_json,
+    std::optional<uint64_t> expected_drop_id = std::nullopt);
 
 }  // namespace rocksql::catalog_detail

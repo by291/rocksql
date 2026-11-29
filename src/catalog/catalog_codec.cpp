@@ -131,6 +131,18 @@ Result<IndexCatalogEntry> DeserializeIndexJson(const nlohmann::json& idx_json,
     });
   }
 
+  // Backward-compatible optional `created_commit_ts` (absent in pre-Phase-3.3
+  // metadata, defaulting to `0` so older indexes remain visible to all snaps).
+  if (idx_json.contains("created_commit_ts")) {
+    auto created_ts = ReadJsonUintField<uint64_t>(
+        idx_json, "created_commit_ts", 0u,
+        std::numeric_limits<uint64_t>::max());
+    if (!created_ts.ok()) {
+      return created_ts.status();
+    }
+    idx.created_commit_ts = created_ts.value();
+  }
+
   return idx;
 }
 
@@ -301,6 +313,7 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
           {"index_name", idx.index_name},
           {"is_unique", idx.is_unique},
           {"key_columns", std::move(key_cols)},
+          {"created_commit_ts", idx.created_commit_ts},
       });
     }
 
@@ -719,6 +732,171 @@ Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         std::string("Catalog: unexpected error parsing stats JSON: ") +
+            e.what());
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Deferred Physical Drop JSON Serialization & Deserialization
+// -----------------------------------------------------------------------------
+
+namespace {
+
+std::string HexEncodeBytes(std::string_view raw) {
+  static constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string out;
+  out.resize(raw.size() * 2);
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const auto byte = static_cast<unsigned char>(raw[i]);
+    out[i * 2] = kHexDigits[(byte >> 4) & 0x0F];
+    out[i * 2 + 1] = kHexDigits[byte & 0x0F];
+  }
+  return out;
+}
+
+Result<std::string> HexDecodeBytes(std::string_view hex,
+                                   std::string_view field_name) {
+  if ((hex.size() % 2) != 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: deferred drop hex field '" + std::string(field_name) +
+            "' has odd length");
+  }
+
+  auto decode_nibble = [](char ch) -> int {
+    if (ch >= '0' && ch <= '9') {
+      return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+      return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+      return 10 + (ch - 'A');
+    }
+    return -1;
+  };
+
+  std::string out;
+  out.resize(hex.size() / 2);
+  for (size_t i = 0; i < out.size(); ++i) {
+    const int hi = decode_nibble(hex[i * 2]);
+    const int lo = decode_nibble(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: deferred drop hex field '" + std::string(field_name) +
+              "' contains non-hex character");
+    }
+    out[i] = static_cast<char>((hi << 4) | lo);
+  }
+  return out;
+}
+
+}  // namespace
+
+Result<std::string> SerializeDeferredDropJson(const DeferredDropEntry& entry) {
+  if (entry.drop_id == 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: deferred drop entry requires drop_id >= 1");
+  }
+
+  try {
+    nlohmann::json ranges = nlohmann::json::array();
+    for (const auto& [start_bytes, end_bytes] : entry.data_delete_ranges) {
+      ranges.push_back({
+          {"start_hex", HexEncodeBytes(start_bytes)},
+          {"end_hex", HexEncodeBytes(end_bytes)},
+      });
+    }
+
+    nlohmann::json doc = {
+        {"drop_id", entry.drop_id},
+        {"drop_ts", entry.drop_ts},
+        {"ranges", std::move(ranges)},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: deferred drop JSON serialization failed: ") +
+            e.what());
+  }
+}
+
+Result<DeferredDropEntry> DeserializeDeferredDropJson(
+    std::string_view raw_json, std::optional<uint64_t> expected_drop_id) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: corrupt JSON deferred drop metadata");
+    }
+
+    auto drop_id = ReadJsonUintField<uint64_t>(
+        doc, "drop_id", 1u, std::numeric_limits<uint64_t>::max());
+    if (!drop_id.ok()) {
+      return drop_id.status();
+    }
+    if (expected_drop_id.has_value() && drop_id.value() != *expected_drop_id) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: deferred drop_id mismatch between cf_meta key and JSON");
+    }
+
+    auto drop_ts = ReadJsonUintField<uint64_t>(
+        doc, "drop_ts", 0u, std::numeric_limits<uint64_t>::max());
+    if (!drop_ts.ok()) {
+      return drop_ts.status();
+    }
+
+    if (!doc.contains("ranges") || !doc["ranges"].is_array()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: missing or malformed 'ranges' in deferred drop JSON");
+    }
+
+    DeferredDropEntry entry;
+    entry.drop_id = drop_id.value();
+    entry.drop_ts = drop_ts.value();
+
+    const auto& ranges_json = doc["ranges"];
+    entry.data_delete_ranges.reserve(ranges_json.size());
+    for (const auto& range_json : ranges_json) {
+      if (!range_json.is_object() ||
+          !range_json.contains("start_hex") ||
+          !range_json["start_hex"].is_string() ||
+          !range_json.contains("end_hex") ||
+          !range_json["end_hex"].is_string()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed range entry in deferred drop JSON");
+      }
+
+      auto start_bytes =
+          HexDecodeBytes(range_json["start_hex"].get<std::string>(), "start_hex");
+      if (!start_bytes.ok()) {
+        return start_bytes.status();
+      }
+      auto end_bytes =
+          HexDecodeBytes(range_json["end_hex"].get<std::string>(), "end_hex");
+      if (!end_bytes.ok()) {
+        return end_bytes.status();
+      }
+      entry.data_delete_ranges.emplace_back(std::move(start_bytes).value(),
+                                            std::move(end_bytes).value());
+    }
+
+    return entry;
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: deferred drop JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing deferred drop JSON: ") +
             e.what());
   }
 }

@@ -391,7 +391,8 @@ std::set<uint32_t> MapPositionsToTableCols(
 std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     std::unique_ptr<LogicalFilter> filter_owner,
     const std::set<uint32_t>* parent_needed_positions,
-    bool preserve_all_columns, const Catalog* catalog) {
+    bool preserve_all_columns, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
   auto& get = static_cast<LogicalGet&>(*filter_owner->children[0]);
   if (get.table == nullptr || filter_owner->predicate == nullptr) {
     return filter_owner;
@@ -442,6 +443,14 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
 
   consider(std::nullopt);
   for (const IndexCatalogEntry& idx : get.table->indexes) {
+    // MVCC index snapshot safety (`created_commit_ts`): skip any secondary
+    // index backfilled strictly after the caller's snapshot (`idx.created_commit_ts
+    // > snapshot_read_ts`), falling back to `SeqScan` (or older indexes).
+    // Uncommitted indexes in the creating transaction's own overlay carry
+    // `created_commit_ts == 0` so RYOW scans succeed immediately.
+    if (idx.created_commit_ts > snapshot_read_ts) {
+      continue;
+    }
     consider(idx);
   }
 
@@ -487,7 +496,8 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
 std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     std::unique_ptr<LogicalPlanNode> node,
     const std::set<uint32_t>* parent_needed_positions,
-    bool preserve_all_columns, const Catalog* catalog) {
+    bool preserve_all_columns, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -501,7 +511,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
       if (!proj.children.empty()) {
         proj.children[0] = SelectIndexesInSubtree(
-            std::move(proj.children[0]), &needed, false, catalog);
+            std::move(proj.children[0]), &needed, false, catalog,
+            snapshot_read_ts);
       }
       return node;
     }
@@ -511,7 +522,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (!sub.children.empty() && sub.children[0] != nullptr) {
         sub.children[0] = SelectIndexesInSubtree(
             std::move(sub.children[0]), parent_needed_positions,
-            preserve_all_columns, catalog);
+            preserve_all_columns, catalog, snapshot_read_ts);
       }
       return node;
     }
@@ -527,7 +538,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
       if (!agg.children.empty()) {
         agg.children[0] = SelectIndexesInSubtree(
-            std::move(agg.children[0]), &needed, false, catalog);
+            std::move(agg.children[0]), &needed, false, catalog,
+            snapshot_read_ts);
       }
       return node;
     }
@@ -543,7 +555,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
       if (!sort.children.empty()) {
         sort.children[0] = SelectIndexesInSubtree(
-            std::move(sort.children[0]), &needed, preserve_all_columns, catalog);
+            std::move(sort.children[0]), &needed, preserve_all_columns, catalog,
+            snapshot_read_ts);
       }
       return node;
     }
@@ -552,7 +565,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (!node->children.empty()) {
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), parent_needed_positions,
-            preserve_all_columns, catalog);
+            preserve_all_columns, catalog, snapshot_read_ts);
       }
       return node;
     }
@@ -566,7 +579,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         }
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), &all_cols, preserve_all_columns,
-            catalog);
+            catalog, snapshot_read_ts);
       }
       return node;
     }
@@ -586,7 +599,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         lr.children[0] = SelectIndexesInSubtree(
             std::move(lr.children[0]),
             parent_needed_positions != nullptr ? &needed : nullptr,
-            preserve_all_columns, catalog);
+            preserve_all_columns, catalog, snapshot_read_ts);
       }
       return node;
     }
@@ -627,9 +640,10 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           left_preserve_all && parent_needed_positions == nullptr
               ? nullptr
               : &left_needed,
-          left_preserve_all, catalog);
+          left_preserve_all, catalog, snapshot_read_ts);
       join.children[1] = SelectIndexesInSubtree(
-          std::move(join.children[1]), &right_needed, false, catalog);
+          std::move(join.children[1]), &right_needed, false, catalog,
+          snapshot_read_ts);
       return node;
     }
 
@@ -638,7 +652,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (!node->children.empty()) {
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), nullptr, /*preserve_all=*/true,
-            catalog);
+            catalog, snapshot_read_ts);
       }
       return node;
     }
@@ -660,13 +674,14 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         filter_owner->children[0] = SelectIndexesInSubtree(
             std::move(filter_owner->children[0]),
             parent_needed_positions != nullptr ? &child_needed : nullptr,
-            preserve_all_columns, catalog);
+            preserve_all_columns, catalog, snapshot_read_ts);
         return filter_owner;
       }
 
       return SelectBestIndexForGetFilter(std::move(filter_owner),
                                          parent_needed_positions,
-                                         preserve_all_columns, catalog);
+                                         preserve_all_columns, catalog,
+                                         snapshot_read_ts);
     }
 
     case LogicalPlanKind::GET:
@@ -685,7 +700,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
                ++i) {
             all_cols.insert(i);
           }
-          ch = SelectIndexesInSubtree(std::move(ch), &all_cols, false, catalog);
+          ch = SelectIndexesInSubtree(std::move(ch), &all_cols, false, catalog,
+                                      snapshot_read_ts);
         }
       }
       return node;
@@ -698,8 +714,10 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 }  // namespace
 
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
-  return SelectIndexesInSubtree(std::move(plan), nullptr, false, catalog);
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
+  return SelectIndexesInSubtree(std::move(plan), nullptr, false, catalog,
+                                snapshot_read_ts);
 }
 
 }  // namespace rocksql

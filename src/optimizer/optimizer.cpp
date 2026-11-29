@@ -40,39 +40,45 @@ namespace {
 
 struct OptimizerPass {
   using RunFn = std::unique_ptr<LogicalPlanNode> (*)(
-      std::unique_ptr<LogicalPlanNode>, const Catalog*);
+      std::unique_ptr<LogicalPlanNode>, const Catalog*, uint64_t);
 
   std::string_view name;
   RunFn run;
 };
 
 std::unique_ptr<LogicalPlanNode> RunConstantFoldingPass(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/) {
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
+    uint64_t /*snapshot_read_ts*/) {
   return FoldConstantsAndSimplifyPlan(std::move(plan));
 }
 
 std::unique_ptr<LogicalPlanNode> RunSubqueryDecorrelationPass(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/) {
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
+    uint64_t /*snapshot_read_ts*/) {
   return Optimizer::DecorrelateSubqueries(std::move(plan));
 }
 
 std::unique_ptr<LogicalPlanNode> RunPredicatePushdownPass(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/) {
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
+    uint64_t /*snapshot_read_ts*/) {
   return PushDownPredicatesInPlan(std::move(plan));
 }
 
 std::unique_ptr<LogicalPlanNode> RunJoinReorderingPass(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t /*snapshot_read_ts*/) {
   return ReorderJoinsInPlan(std::move(plan), catalog);
 }
 
 std::unique_ptr<LogicalPlanNode> RunIndexSelectionPass(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
-  return SelectIndexesInPlan(std::move(plan), catalog);
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
+  return SelectIndexesInPlan(std::move(plan), catalog, snapshot_read_ts);
 }
 
 std::unique_ptr<LogicalPlanNode> RunColumnPruningPass(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/) {
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
+    uint64_t /*snapshot_read_ts*/) {
   PruneColumnsInPlan(plan.get());
   FinalizeCoveringFlags(plan.get());
   return plan;
@@ -91,13 +97,14 @@ constexpr std::array<OptimizerPass, 6> kOptimizerPipeline = {{
 }  // namespace
 
 std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
   if (plan == nullptr) {
     return nullptr;
   }
 
   for (const OptimizerPass& pass : kOptimizerPipeline) {
-    plan = pass.run(std::move(plan), catalog);
+    plan = pass.run(std::move(plan), catalog, snapshot_read_ts);
     if (plan == nullptr) {
       return nullptr;
     }

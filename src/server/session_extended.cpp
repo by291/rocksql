@@ -254,6 +254,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     }
   }
 
+  // Expose `active_txn_`'s catalog overlay when preparing inside `IN_TXN`.
+  ScopedCatalogTxnView catalog_view(active_txn_ ? active_txn_->txn_id() : 0);
+
   std::vector<LogicalType> resolved_params;
   auto bound_res = Binder::BindWithParams(*stmts[0], *catalog, param_hints,
                                           &resolved_params);

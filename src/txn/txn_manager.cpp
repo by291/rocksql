@@ -20,6 +20,7 @@
 #include <rocksdb/write_batch.h>
 
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -582,11 +583,13 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
   registry_->Initialize(recovered_ts, engine_->gc_state());
 }
 
-std::unique_ptr<Transaction> TxnManager::Begin(IsolationLevel iso,
-                                               AccessMode mode,
-                                               bool deferrable,
-                                               uint32_t session_pid) {
-  const uint64_t txn_id = next_txn_id_.fetch_add(1, std::memory_order_relaxed);
+std::unique_ptr<Transaction> TxnManager::Begin(
+    IsolationLevel iso, AccessMode mode, bool deferrable, uint32_t session_pid,
+    std::optional<uint64_t> preallocated_txn_id) {
+  const uint64_t txn_id =
+      (preallocated_txn_id.has_value() && *preallocated_txn_id != 0)
+          ? *preallocated_txn_id
+          : next_txn_id_.fetch_add(1, std::memory_order_relaxed);
 
   // Pin `read_ts` and publish the active entry atomically under `registry_->mu`.
   // For `SERIALIZABLE`, run sampling inside `RegisterTxnWithSnapshot` so
@@ -1375,8 +1378,17 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   // Step 1.5: Assign candidate `commit_ts` and perform pure SSI validation
   // strictly BEFORE writing RocksDB (covering ALL durable commits, including
   // pure-metadata `SERIALIZABLE` DDL with zero `cf_data` writes).
+  //
+  // Why deferred drops MUST force `bump_global_ts = true`:
+  //   Any pre-existing active transaction `T1` holds `T1.read_ts < commit_ts ==
+  //   drop_ts`, so `OldestActiveReadTs() < drop_ts` guarantees `ReclaimDeferredDrops`
+  //   never emits `DeleteRange(cf_data)` while `T1` is open, even with zero
+  //   intervening DML writes. Once `T1` closes, `safe_gc_ts` advances to
+  //   `>= drop_ts` and unlocks physical reclamation immediately.
+  const bool has_deferred_drops =
+      has_overlay && !plan.deferred_drop_ranges.empty();
   const bool bump_global_ts =
-      has_surviving_data_writes ||
+      has_surviving_data_writes || has_deferred_drops ||
       (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
        has_ddl_changes);
   const uint64_t current_ts = watermark_->AllocatedTs();
@@ -1387,6 +1399,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
         "TxnManager::Commit exhausted uint64_t commit timestamps");
   }
   const uint64_t commit_ts = current_ts + 1;
+  const uint64_t effective_commit_ts = bump_global_ts ? commit_ts : current_ts;
 
   const bool track_ssi =
       txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
@@ -1415,19 +1428,14 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   }
 
   // Step 2: Assemble ONE single atomic WAL `WriteBatch` across both CFs:
-  //   2a. `cf_data` `DeleteRange`s for pre-existing dropped tables/indexes.
-  //   2b. Surviving `cf_data` MVCC puts/tombstones (never after `DeleteRange`).
-  //   2c. `cf_meta` deletes and puts.
-  //   2d. `cf_meta["meta:last_commit_ts"]` when `bump_global_ts` is true.
+  //   2a. Surviving `cf_data` MVCC puts/tombstones (NO `cf_data` `DeleteRange`
+  //       is emitted during commit — drops enqueue `cf_meta["gc_drop:<id>"]`).
+  //   2b. `cf_meta` deletes, puts, stamped `table:<tid>` entries, and
+  //       `cf_meta["gc_drop:<20-digit-id>"]`.
+  //   2c. `cf_meta["meta:last_commit_ts"]` when `bump_global_ts` is true.
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
   rocksdb::WriteBatch batch;
-  if (has_overlay) {
-    for (const auto& [range_start, range_end] : plan.data_delete_ranges) {
-      batch.DeleteRange(engine_->cf_data(), range_start, range_end);
-    }
-  }
-
   txn->write_buffer_.ForEachCommittedWrite(
       [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
         if (is_key_dropped(logical_key)) {
@@ -1443,12 +1451,47 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
         return true;
       });
 
+  std::optional<DeferredDropEntry> committed_drop;
   if (has_overlay) {
     for (const std::string& meta_del_key : plan.meta_deletes) {
       batch.Delete(engine_->cf_meta(), meta_del_key);
     }
     for (const auto& [meta_key, meta_val] : plan.meta_puts) {
       batch.Put(engine_->cf_meta(), meta_key, meta_val);
+    }
+
+    for (const std::shared_ptr<const TableCatalogEntry>& tbl_ptr :
+         plan.tables_with_created_indexes) {
+      auto stamped_json = Catalog::BuildTableMetaJsonWithStampedIndexes(
+          *tbl_ptr, plan.created_index_keys, effective_commit_ts);
+      if (!stamped_json.ok()) {
+        if (track_ssi) {
+          ssi_manager_->OnAbort(txn->txn_id_);
+        }
+        ReleaseOrHandoffLeader();
+        return stamped_json.status();
+      }
+      batch.Put(engine_->cf_meta(),
+                std::string(Catalog::kTableKeyPrefix) +
+                    std::to_string(tbl_ptr->table_id),
+                stamped_json.value());
+    }
+
+    if (has_deferred_drops) {
+      const uint64_t drop_id = catalog->AllocateDeferredDropId();
+      DeferredDropEntry drop_entry{drop_id, effective_commit_ts,
+                                   plan.deferred_drop_ranges};
+      auto drop_json = catalog_detail::SerializeDeferredDropJson(drop_entry);
+      if (!drop_json.ok()) {
+        if (track_ssi) {
+          ssi_manager_->OnAbort(txn->txn_id_);
+        }
+        ReleaseOrHandoffLeader();
+        return drop_json.status();
+      }
+      batch.Put(engine_->cf_meta(), Catalog::GcDropMetaKey(drop_id),
+                drop_json.value());
+      committed_drop = std::move(drop_entry);
     }
   }
 
@@ -1467,9 +1510,34 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   }
 
   // Step 3: Persist to RocksDB BEFORE advancing `watermark_->VisibleTs()`.
+  // When persisting `seq:next_table_id` / `seq:next_index_id`, serialize
+  // `(ComputeMonotonicNext*IdToPersist + batch.Put + WriteBatch)` under
+  // `Catalog::meta_seq_persist_mu_` so concurrent out-of-order commits or
+  // `Catalog::CreateTable` calls never regress persisted sequence high-water
+  // marks on disk.
   Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
   if (write_status.ok()) {
-    write_status = engine_->WriteBatch(&batch, sync_wal_);
+    if (has_overlay && catalog != nullptr &&
+        (plan.min_next_table_id > 0 || plan.min_next_index_id > 0)) {
+      auto persist_lock = catalog->AcquireMetaSeqPersistLock();
+      if (plan.min_next_table_id > 0) {
+        const uint32_t next_tid =
+            catalog->ComputeMonotonicNextTableIdToPersist(
+                plan.min_next_table_id);
+        batch.Put(engine_->cf_meta(), Catalog::kNextTableIdKey,
+                  std::to_string(next_tid));
+      }
+      if (plan.min_next_index_id > 0) {
+        const uint32_t next_iid =
+            catalog->ComputeMonotonicNextIndexIdToPersist(
+                plan.min_next_index_id);
+        batch.Put(engine_->cf_meta(), Catalog::kNextIndexIdKey,
+                  std::to_string(next_iid));
+      }
+      write_status = engine_->WriteBatch(&batch, sync_wal_);
+    } else {
+      write_status = engine_->WriteBatch(&batch, sync_wal_);
+    }
   }
   if (!write_status.ok()) {
     if (track_ssi) {
@@ -1489,8 +1557,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   //   1. `watermark_->Complete()` BEFORE `SsiManager::FinalizeCommit()`.
   //   2. `ReleaseOrHandoffLeader()` strictly BEFORE
   //      `catalog->ApplyTxnOverlayCommit()` so `Catalog::cache_mu_` is NEVER
-  //      acquired while holding the active Leader role (`Session` still holds
-  //      exclusive `schema_lock_`).
+  //      acquired while holding the active Leader role.
   //   3. `LockManager::ReleaseAll()` strictly last inside
   //      `CompleteCommittedTransaction()`.
   if (bump_global_ts) {
@@ -1510,7 +1577,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   ReleaseOrHandoffLeader();
 
   if (has_overlay) {
-    catalog->ApplyTxnOverlayCommit(txn->txn_id_);
+    catalog->ApplyTxnOverlayCommit(txn->txn_id_, effective_commit_ts,
+                                   std::move(committed_drop));
   }
   CompleteCommittedTransaction(txn, commit_ts, bump_global_ts);
   return Status::Ok();

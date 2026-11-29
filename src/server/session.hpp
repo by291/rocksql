@@ -196,6 +196,7 @@ class Session {
 
   [[nodiscard]] TxnState txn_state() const noexcept { return txn_state_; }
   [[nodiscard]] uint32_t conn_id() const noexcept { return conn_id_; }
+  [[nodiscard]] uint64_t active_txn_id() const noexcept;
   [[nodiscard]] uint64_t idle_in_txn_timeout_ms() const noexcept {
     return gucs_.effective.idle_in_txn_timeout_ms;
   }

@@ -613,6 +613,9 @@ TEST(TransactionalDdlTest,
     const uint32_t new_t_tid =
         db->catalog()->GetTable("public", "t").value()->table_id;
     EXPECT_GT(new_t_tid, old_t_tid);
+    EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
+    ASSERT_TRUE(db->RunVacuum().ok());
+    EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
     EXPECT_EQ(CountDataKeysInPrefix(db->engine(),
                                     KeyCodec::EncodeTablePrefix(old_t_tid)),
               0);
@@ -635,6 +638,9 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_reuse ON other_tbl(x)").ok());
     ASSERT_TRUE(s->Execute("COMMIT").ok());
 
+    EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
+    ASSERT_TRUE(db->RunVacuum().ok());
+    EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
     EXPECT_EQ(CountDataKeysInPrefix(
                   db->engine(), KeyCodec::EncodeIndexPrefix(src_tid, old_src_iid)),
               0);
@@ -651,8 +657,11 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(
         s->Execute("CREATE TABLE ephemeral (id INT PRIMARY KEY)").ok());
-    ephem_tid =
-        db->catalog()->GetTable("public", "ephemeral").value()->table_id;
+    {
+      ScopedCatalogTxnView view(s->active_txn_id());
+      ephem_tid =
+          db->catalog()->GetTable("public", "ephemeral").value()->table_id;
+    }
     ASSERT_TRUE(s->Execute("INSERT INTO ephemeral VALUES (1), (2)").ok());
     ASSERT_TRUE(s->Execute("DROP TABLE ephemeral").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO victim VALUES (99)").ok());
@@ -662,6 +671,9 @@ TEST(TransactionalDdlTest,
     EXPECT_EQ(CountDataKeysInPrefix(db->engine(),
                                     KeyCodec::EncodeTablePrefix(ephem_tid)),
               0);
+    EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
+    ASSERT_TRUE(db->RunVacuum().ok());
+    EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
     EXPECT_EQ(CountDataKeysInPrefix(db->engine(),
                                     KeyCodec::EncodeTablePrefix(victim_tid)),
               0);
@@ -683,8 +695,11 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp_kl_gone").ok());
     ASSERT_TRUE(s->Execute("CREATE TABLE kl_gone (a INT NOT NULL)").ok());
-    kl_gone_tid =
-        db->catalog()->GetTable("public", "kl_gone").value()->table_id;
+    {
+      ScopedCatalogTxnView view(s->active_txn_id());
+      kl_gone_tid =
+          db->catalog()->GetTable("public", "kl_gone").value()->table_id;
+    }
     ASSERT_TRUE(s->Execute("INSERT INTO kl_gone VALUES (1)").ok());
     EXPECT_FALSE(db->engine()
                      ->GetMeta("seq:rowid:" + std::to_string(kl_gone_tid))
@@ -694,8 +709,11 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("RELEASE sp_kl_gone").ok());
 
     ASSERT_TRUE(s->Execute("CREATE TABLE keyless (a INT NOT NULL)").ok());
-    keyless_tid =
-        db->catalog()->GetTable("public", "keyless").value()->table_id;
+    {
+      ScopedCatalogTxnView view(s->active_txn_id());
+      keyless_tid =
+          db->catalog()->GetTable("public", "keyless").value()->table_id;
+    }
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (10), (20)").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp_kl").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (30)").ok());
@@ -1459,8 +1477,12 @@ TEST(TransactionalDdlTest,
       // `COMMIT` -> must fail `40001` BEFORE touching `cf_meta`.
       ASSERT_TRUE(
           s1->Execute("CREATE TABLE doomed_t (id INT PRIMARY KEY)").ok());
-      const uint32_t doomed_tid =
-          db->catalog()->GetTable("public", "doomed_t").value()->table_id;
+      uint32_t doomed_tid = 0;
+      {
+        ScopedCatalogTxnView view(s1->active_txn_id());
+        doomed_tid =
+            db->catalog()->GetTable("public", "doomed_t").value()->table_id;
+      }
 
       auto doomed_commit = s1->Execute("COMMIT");
       EXPECT_FALSE(doomed_commit.ok());

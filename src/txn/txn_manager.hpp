@@ -90,14 +90,24 @@ class TxnManager {
   TxnManager(TxnManager&&) = delete;
   TxnManager& operator=(TxnManager&&) = delete;
 
+  // Allocates a unique monotonic lock-owner ID for standalone `IDLE` MDL
+  // statements or pre-allocated `Begin(..., preallocated_txn_id)` calls so
+  // pre-acquired MDL locks share the transaction's exact `txn_id`.
+  [[nodiscard]] uint64_t AllocateLockOwnerId() noexcept {
+    return next_txn_id_.fetch_add(1, std::memory_order_relaxed);
+  }
+
   // Starts a new transaction whose snapshot `read_ts` equals
   // `CurrentTimestamp()` and registers it in the active transaction registry.
   // `SERIALIZABLE` transactions additionally register with `SsiManager`
   // atomically under `SsiManager::State::mu -> ActiveTxnRegistry::mu`.
+  // When `preallocated_txn_id` is supplied (non-zero), adopts that ID so any
+  // MDL locks already acquired under it share the same `LockManager` owner.
   [[nodiscard]] std::unique_ptr<Transaction> Begin(
       IsolationLevel iso = IsolationLevel::REPEATABLE_READ,
       AccessMode mode = AccessMode::READ_WRITE, bool deferrable = false,
-      uint32_t session_pid = 0);
+      uint32_t session_pid = 0,
+      std::optional<uint64_t> preallocated_txn_id = std::nullopt);
 
   // Updates `txn`'s isolation level, access mode, and/or deferrable flag before
   // any query has consumed its snapshot (`!txn->query_executed()`) and outside

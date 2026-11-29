@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/type.hpp"
@@ -61,6 +62,13 @@ struct IndexCatalogEntry {
   std::string index_name;
   bool is_unique = false;
   std::vector<IndexColumnDef> key_columns;
+  // Commit timestamp at which this index's backfill entries became durably
+  // visible in `cf_data`. Older snapshots (`snapshot_read_ts <
+  // created_commit_ts`) skip scanning this index and fall back to `SeqScan` so
+  // they never observe post-snapshot backfill entries. `0` for legacy metadata
+  // or while staged uncommitted inside the creating transaction's own overlay
+  // (allowing RYOW index scans by the creator).
+  uint64_t created_commit_ts = 0;
 
   bool operator==(const IndexCatalogEntry&) const = default;
 };
@@ -135,6 +143,24 @@ struct TableStats {
   std::vector<ColumnStats> column_stats;
 
   bool operator==(const TableStats&) const = default;
+};
+
+// Persistent deferred physical drop record (`cf_meta["gc_drop:<20-digit-id>"]`).
+//
+// Why deferred physical drops exist:
+//   Logical `DropTable` / `DropIndex` removes catalog metadata atomically and
+//   persists the half-open `cf_data` key ranges here together with a monotonic
+//   `drop_ts` (advancing `global_ts` when a `TxnManager` is attached). Physical
+//   `WriteBatch::DeleteRange` + `CompactData()` are deferred until
+//   `OldestActiveReadTs() >= drop_ts`, ensuring older active snapshots never
+//   read across deleted ranges beneath their read timestamp while still
+//   surviving crashes cleanly via `Catalog::Load()`.
+struct DeferredDropEntry {
+  uint64_t drop_id = 0;
+  uint64_t drop_ts = 0;
+  std::vector<std::pair<std::string, std::string>> data_delete_ranges;
+
+  bool operator==(const DeferredDropEntry&) const = default;
 };
 
 }  // namespace rocksql

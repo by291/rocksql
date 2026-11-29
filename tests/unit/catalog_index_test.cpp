@@ -122,10 +122,14 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     ASSERT_TRUE(fetched.ok());
     EXPECT_EQ(fetched.value().index_id, idx_id);
 
-    ASSERT_TRUE(cat->DropIndex("public", "idx_users_email", false).ok());
+    ASSERT_TRUE(cat->DropIndex("public", "idx_users_email", false, &mgr).ok());
     EXPECT_TRUE(cat->GetTable("public", "users").value()->indexes.empty());
     EXPECT_EQ(cat->GetIndex("public", "idx_users_email").status().sql_state(),
               SqlState::UNDEFINED_OBJECT);
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
+    ASSERT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp()).value(), 1u);
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
+    ASSERT_TRUE(eng->CompactData().ok());
 
     auto reader = mgr.Begin();
     auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
@@ -488,7 +492,11 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t1_id, t1_idx2)), 1);
     ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t2_id, t2_idx)), 1);
 
-    ASSERT_TRUE(cat->DropTable("public", "t1", false).ok());
+    ASSERT_TRUE(cat->DropTable("public", "t1", false, &mgr).ok());
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
+    ASSERT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp()).value(), 1u);
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
+    ASSERT_TRUE(eng->CompactData().ok());
 
     // t1 table & secondary index key ranges must all be purged; t2 untouched.
     EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeTablePrefix(t1_id)), 0);

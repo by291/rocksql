@@ -64,7 +64,7 @@ Result<std::shared_ptr<const PhysicalPlanNode>> GetOrCompileSubqueryPlan(
   }
 
   auto opt_logical = Planner::OptimizeLogicalPlan(
-      std::move(logical_res).value(), ctx->catalog);
+      std::move(logical_res).value(), ctx->catalog, ctx->txn->read_ts());
 
   auto phys_res = Planner::CreatePhysicalPlan(*opt_logical, ctx->catalog);
   if (!phys_res.ok()) {

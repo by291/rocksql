@@ -436,8 +436,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 // -----------------------------------------------------------------------------
 
 std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
-  return Optimizer::Optimize(std::move(plan), catalog);
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
+  return Optimizer::Optimize(std::move(plan), catalog, snapshot_read_ts);
 }
 
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(

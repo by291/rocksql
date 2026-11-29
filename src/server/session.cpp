@@ -748,6 +748,10 @@ char Session::TransactionStatusChar() const noexcept {
   return 'I';
 }
 
+uint64_t Session::active_txn_id() const noexcept {
+  return active_txn_ ? active_txn_->txn_id() : 0;
+}
+
 bool Session::IsTxnEndStatement(const ast::Statement& stmt) noexcept {
   return stmt.kind == ast::StmtKind::COMMIT ||
          stmt.kind == ast::StmtKind::ROLLBACK;
@@ -1822,6 +1826,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx) {
   TxnManager* txn_mgr = db_->txn_manager();
+  // Expose only this transaction's uncommitted DDL overlay to all catalog
+  // lookups/allocations during statement execution inside `IN_TXN`.
+  ScopedCatalogTxnView catalog_view(active_txn_ ? active_txn_->txn_id() : 0);
 
   // ---------------------------------------------------------------------------
   // Transaction Control in IN_TXN (`'T'`)
@@ -2201,7 +2208,7 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
     case BoundStmtKind::DROP_TABLE: {
       const auto& drop = static_cast<const BoundDropTable&>(bound);
       if (Status st = catalog->DropTable(drop.schema_name, drop.table_name,
-                                         drop.if_exists);
+                                         drop.if_exists, txn_mgr);
           !st.ok()) {
         return st;
       }
@@ -2230,8 +2237,9 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
 
     case BoundStmtKind::DROP_INDEX: {
       const auto& drop_idx = static_cast<const BoundDropIndex&>(bound);
-      if (Status st = catalog->DropIndex(
-              drop_idx.schema_name, drop_idx.index_name, drop_idx.if_exists);
+      if (Status st = catalog->DropIndex(drop_idx.schema_name,
+                                         drop_idx.index_name,
+                                         drop_idx.if_exists, txn_mgr);
           !st.ok()) {
         return st;
       }

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <set>
 #include <vector>
@@ -104,10 +105,12 @@ class Optimizer {
   //      -> `SEMI` / `ANTI` joins)
   //   3. Predicate pushdown across Projections and Joins
   //   4. Subset DP / greedy join ordering
-  //   5. Stats-aware access-path selection (`SeqScan` vs `IndexScan`)
+  //   5. Stats-aware access-path selection (`SeqScan` vs `IndexScan`, skipping
+  //      secondary indexes with `created_commit_ts > snapshot_read_ts`)
   //   6. Top-down multi-table column pruning & covering recomputation
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
-      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+      uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
   // Rewrites eligible top-level `LogicalFilter` subquery conjuncts into
   // `JoinType::SEMI` and `JoinType::ANTI` `LogicalJoin` nodes while preserving
@@ -130,7 +133,8 @@ class Optimizer {
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 void PruneColumnsInPlan(LogicalPlanNode* root);
 void FinalizeCoveringFlags(LogicalPlanNode* node);

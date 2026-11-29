@@ -4,6 +4,8 @@
 // planner/planner.hpp — Logical Plan Builder, Optimizer Entry, Lowering & EXPLAIN
 // =============================================================================
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,7 +44,8 @@ class Planner {
   //   6. Top-down multi-table column pruning, `col_idx` remapping, and exact
   //      `spec.is_covering` recomputation.
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
-      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog = nullptr);
+      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog = nullptr,
+      uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
   // Lowers an optimized `LogicalPlanNode` tree 1:1 into `PhysicalPlanNode`,
   // splitting hash join equi-keys vs residual conditions, choosing the smaller

@@ -131,13 +131,16 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
       gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire) : 0;
 
   // Idle-zero-I/O fast path for background `GcLoop()` ticks: when no new
-  // commits, active-snapshot advances, or DDL range-deletes occurred since the
-  // last successful sweep, skip compaction completely so an idle DB incurs
-  // strictly zero RocksDB read/write I/O. Explicit `VACUUM` (`trigger !=
-  // "background"`) always executes unconditionally.
+  // commits, active-snapshot advances, DDL range-deletes, or newly reclaimable
+  // deferred physical drops exist since the last successful sweep, skip
+  // compaction completely so an idle DB incurs strictly zero RocksDB
+  // read/write I/O. Explicit `VACUUM` (`trigger != "background"`) always
+  // executes unconditionally.
+  const bool has_reclaimable_drops =
+      catalog_->HasReclaimableDeferredDrops(safe_gc_ts);
   if (trigger == "background" && current_global_ts <= last_gc_global_ts_ &&
       safe_gc_ts <= last_gc_safe_ts_ &&
-      current_ddl_gen <= last_gc_ddl_gen_) {
+      current_ddl_gen <= last_gc_ddl_gen_ && !has_reclaimable_drops) {
     spdlog::debug(
         "mvcc_gc_skipped trigger=background global_ts={} safe_gc_ts={} "
         "ddl_delete_gen={}",
@@ -148,6 +151,26 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   }
 
   const auto t0 = std::chrono::steady_clock::now();
+
+  // Reclaim eligible persistent deferred drops (`drop_ts <= safe_gc_ts`)
+  // strictly BEFORE `MvccGc::RunOnce(...)` so `RocksEngine::CompactData()`
+  // immediately compacts away the newly emitted `DeleteRange` tombstones and
+  // SST files in the same sweep.
+  auto drop_reclaim_res = catalog_->ReclaimDeferredDrops(safe_gc_ts);
+  if (!drop_reclaim_res.ok()) {
+    const double fail_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    spdlog::warn(
+        "deferred_drop_reclaim_failed trigger={} safe_gc_ts={} "
+        "elapsed_ms={:.2f} sqlstate={} msg=\"{}\"",
+        trigger, safe_gc_ts, fail_ms,
+        SqlStateCode(drop_reclaim_res.status().sql_state()),
+        drop_reclaim_res.status().message());
+    return drop_reclaim_res.status();
+  }
+  const size_t reclaimed_drops = drop_reclaim_res.value();
 
   // `sync_wal = false`: compaction writes immutable SSTs and MANIFEST entries
   // atomically without issuing WAL fsyncs, avoiding writer stalls.
@@ -166,25 +189,27 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
     return res.status();
   }
 
-  // Advance tracked watermarks ONLY after `RunOnce()` succeeds, using the
-  // pre-sweep snapshots so any commit/snapshot-release/DDL that occurred while
-  // compaction was running is picked up on the next background tick.
+  // Advance tracked watermarks ONLY after `ReclaimDeferredDrops()` and
+  // `RunOnce()` both succeed, using the pre-sweep snapshots so any
+  // commit/snapshot-release/DDL that occurred while compaction was running is
+  // picked up on the next background tick.
   last_gc_global_ts_ = std::max(last_gc_global_ts_, current_global_ts);
   last_gc_safe_ts_ = std::max(last_gc_safe_ts_, safe_gc_ts);
   last_gc_ddl_gen_ = std::max(last_gc_ddl_gen_, current_ddl_gen);
 
   const GcStats& stats = res.value();
   const bool reclaimed =
-      (stats.versions_deleted > 0 || stats.tombstones_deleted > 0);
+      (reclaimed_drops > 0 || stats.versions_deleted > 0 ||
+       stats.tombstones_deleted > 0);
 
   // Explicit VACUUM or background sweeps that actually reclaimed dead data
   // log at INFO; no-op background ticks stay at DEBUG to avoid idle log noise.
   if (trigger == "vacuum" || reclaimed) {
     spdlog::info(
-        "mvcc_gc trigger={} safe_gc_ts={} keys_scanned={} "
+        "mvcc_gc trigger={} safe_gc_ts={} reclaimed_drops={} keys_scanned={} "
         "versions_deleted={} tombstones_deleted={} elapsed_ms={:.2f}",
-        trigger, stats.safe_gc_ts, stats.keys_scanned, stats.versions_deleted,
-        stats.tombstones_deleted, elapsed_ms);
+        trigger, stats.safe_gc_ts, reclaimed_drops, stats.keys_scanned,
+        stats.versions_deleted, stats.tombstones_deleted, elapsed_ms);
   } else {
     spdlog::debug(
         "mvcc_gc trigger={} safe_gc_ts={} keys_scanned={} "

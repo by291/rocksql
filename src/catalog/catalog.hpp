@@ -20,36 +20,42 @@
 //                                   water mark (advanced in chunks of 64)
 //
 // Concurrency & Lock Hierarchy:
-//   Four locks across `Catalog` and `TxnManager` prevent deadlocks and DDL/DML
+//   Locks across `Catalog` and `TxnManager` prevent deadlocks and DDL/DML
 //   races:
-//     1. `schema_lock_` (`SharedGate`): Transaction/statement-level lock
-//        acquired explicitly by `Session` via `AcquireSchemaSharedLock()` (DML,
-//        `SELECT`, `EXPLAIN`, `ANALYZE`) and `AcquireSchemaExclusiveLock()`
-//        (CREATE/DROP DDL). `Catalog` methods NEVER acquire `schema_lock_`
-//        internally so callers that already hold it never self-deadlock, while
-//        standalone `Catalog` callers remain safe via `cache_mu_` and `seq_mu_`.
+//     1. `schema_lock_` (`SharedGate`, temporary until Task 3 swaps `Session`
+//        to unified table-level MDL in `LockManager`): Transaction/statement
+//        lock acquired explicitly by `Session`. `Catalog` methods NEVER acquire
+//        `schema_lock_` or MDL internally.
 //     2. `cache_mu_` (`std::shared_mutex`): Protects the in-memory table/index
 //        and optimizer stats maps (`tables_by_name_`, `tables_by_id_`,
-//        `indexes_by_name_`, `stats_by_table_id_`), `next_table_id_`, and
-//        `next_index_id_`.
-//   3. `TxnManager::commit_mutex_` (`std::mutex`): Acquired by `CreateIndex`
-//      (via `TxnManager::CommitExternalBatch`) while holding `cache_mu_`, and
-//      by `TxnManager::Commit()` when flushing transactional DDL + DML
-//      mutations in one single atomic RocksDB `WriteBatch`.
-//      Strict Lock Order:
-//        `schema_lock_` -> `cache_mu_` -> `commit_mutex_`
-//        `schema_lock_` -> `cache_mu_` -> `seq_mu_`
-//      Consequently, `TxnManager::Commit()` MUST call
-//      `PrepareTxnOverlayCommit()` BEFORE acquiring `commit_mutex_` and
-//      `ApplyTxnOverlayCommit()` strictly AFTER releasing `commit_mutex_` (while
-//      `Session` still holds exclusive `schema_lock_`) so `cache_mu_` is NEVER
-//      acquired inside `commit_mutex_`.
-//   4. `seq_mu_` (`std::mutex`): Protects `_rowid` chunk allocation state
-//      (`rowid_seqs_` and `active_txn_overlay_->staged_rowid_next`), allowing
-//      concurrent DML transactions holding shared `schema_lock_` to allocate
-//      unique `_rowid`s safely.
+//        `indexes_by_name_`, `stats_by_table_id_`), `next_table_id_`,
+//        `next_index_id_`, per-transaction `txn_overlays_`, and
+//        `pending_drops_`.
+//     3. `TxnManager` Active Leader Role (`commit_queue_mu_`): Acquired by
+//        `CreateIndex` / `DropTable` / `DropIndex` (via
+//        `TxnManager::CommitExternalBatch`) while holding `cache_mu_`, and by
+//        `TxnManager::Commit()` when flushing transactional DDL + DML
+//        mutations in one single atomic RocksDB `WriteBatch`.
+//        Strict Lock Order:
+//          `schema_lock_` -> `cache_mu_` -> `[Active Leader Role]`
+//                         -> `meta_seq_persist_mu_` (leaf)
+//          `schema_lock_` -> `cache_mu_` -> `seq_mu_` (leaf)
+//        Consequently, `TxnManager::Commit()` MUST call
+//        `PrepareTxnOverlayCommit()` BEFORE entering the commit pipeline and
+//        `ApplyTxnOverlayCommit()` strictly AFTER releasing leadership so
+//        `cache_mu_` is NEVER acquired inside `[Active Leader Role]`.
+//     4. `seq_mu_` (`std::mutex`): Protects `_rowid` chunk allocation state
+//        (`rowid_seqs_` and `ov->staged_rowid_next`), allowing concurrent DML
+//        transactions to allocate unique `_rowid`s safely.
+//     5. `meta_seq_persist_mu_` (`std::mutex`): Leaf mutex serializing
+//        `(ComputeMonotonicNext*IdToPersist + batch.Put + engine_->WriteBatch)`
+//        between `Catalog::CreateTable` (holding `cache_mu_`) and
+//        `TxnManager::ExecuteBarrierDdlCommit` (holding Active Leader) so
+//        `cf_meta["seq:next_table_id"]` and `cf_meta["seq:next_index_id"]` can
+//        never regress on disk under out-of-order concurrent DDL commits.
 // =============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -70,6 +76,10 @@
 #include "common/shared_gate.hpp"
 #include "common/status.hpp"
 
+namespace rocksdb {
+class WriteBatch;
+}  // namespace rocksdb
+
 namespace rocksql {
 
 class LockManager;
@@ -80,12 +90,39 @@ class SsiManager;
 class Transaction;
 class TxnManager;
 
-// Prepared RocksDB mutations and drop-filter sets extracted from `Catalog`'s
-// active transactional overlay for atomic inclusion in `TxnManager::Commit()`'s
-// single WAL `WriteBatch`.
+// RAII thread-local catalog view selector.
+//
+// Why `ScopedCatalogTxnView` exists:
+//   With concurrent per-transaction `TxnCatalogOverlay` entries in
+//   `Catalog::txn_overlays_`, a thread executing queries or binding DDL inside
+//   an explicit transaction must observe ONLY its own uncommitted schema
+//   overlay (plus committed global metadata), while viewer `0` (and other
+//   concurrent transactions) observe zero uncommitted DDL from any other
+//   transaction. Nesting restores the prior thread-local viewer ID cleanly on
+//   scope exit.
+class ScopedCatalogTxnView {
+ public:
+  explicit ScopedCatalogTxnView(uint64_t txn_id) noexcept;
+  ~ScopedCatalogTxnView();
+
+  ScopedCatalogTxnView(const ScopedCatalogTxnView&) = delete;
+  ScopedCatalogTxnView& operator=(const ScopedCatalogTxnView&) = delete;
+  ScopedCatalogTxnView(ScopedCatalogTxnView&&) = delete;
+  ScopedCatalogTxnView& operator=(ScopedCatalogTxnView&&) = delete;
+
+  // Returns the calling thread's active viewer transaction ID (`0` = committed
+  // global metadata only).
+  [[nodiscard]] static uint64_t CurrentTxnId() noexcept;
+
+ private:
+  uint64_t prev_txn_id_ = 0;
+};
+
+// Prepared RocksDB mutations, deferred drop ranges, and drop-filter sets
+// extracted from `Catalog`'s per-transaction overlay for atomic inclusion in
+// `TxnManager::Commit()`'s single WAL `WriteBatch`.
 struct CatalogCommitPlan {
   bool has_ddl_changes = false;
-  bool has_delete_range = false;
 
   // All `table_id`s dropped or savepoint-rolled-back in this transaction (both
   // pre-existing dropped tables AND created-then-dropped or rolled-back
@@ -94,7 +131,8 @@ struct CatalogCommitPlan {
   std::unordered_set<uint32_t> dropped_table_ids;
 
   // Pre-existing committed `table_id`s dropped in this transaction (used to
-  // emit `DeleteRange` and notify `SsiManager` of table-level conflicts).
+  // enqueue deferred physical drop ranges and notify `SsiManager` of
+  // table-level conflicts).
   std::unordered_set<uint32_t> dropped_committed_table_ids;
 
   // All dropped or rolled-back `(table_id, index_id)` pairs encoded as
@@ -102,14 +140,32 @@ struct CatalogCommitPlan {
   // out stale buffered `cf_data` index writes from `TxnWriteBuffer`.
   std::unordered_set<uint64_t> dropped_index_keys;
 
-  // Half-open `cf_data` `[start, end)` ranges to wipe via
-  // `WriteBatch::DeleteRange` (strictly for pre-existing committed tables or
-  // indexes dropped in this transaction).
-  std::vector<std::pair<std::string, std::string>> data_delete_ranges;
+  // Surviving `(table_id, index_id)` keys created inside this transaction whose
+  // `created_commit_ts` must be stamped with `effective_commit_ts` inside
+  // `TxnManager::ExecuteBarrierDdlCommit`.
+  std::unordered_set<uint64_t> created_index_keys;
 
-  // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`, `seq:next_table_id`,
-  // `seq:next_index_id`) and deletes (`table:<id>`, `stats:<id>`,
-  // `seq:rowid:<id>`).
+  // Surviving table snapshots containing one or more newly created indexes in
+  // `created_index_keys`. Serialized into `table:<tid>` inside
+  // `ExecuteBarrierDdlCommit` once `effective_commit_ts` is known.
+  std::vector<std::shared_ptr<const TableCatalogEntry>>
+      tables_with_created_indexes;
+
+  // Half-open `cf_data` `[start, end)` ranges for pre-existing committed tables
+  // or indexes dropped in this transaction. Persisted atomically into
+  // `cf_meta["gc_drop:<20-digit-id>"]` with `drop_ts = commit_ts` rather than
+  // issuing synchronous `WriteBatch::DeleteRange` during DDL commit.
+  std::vector<std::pair<std::string, std::string>> deferred_drop_ranges;
+
+  // Minimum monotonic `seq:next_table_id` / `seq:next_index_id` required on
+  // disk if this transaction created surviving tables or indexes (`0` if none).
+  uint32_t min_next_table_id = 0;
+  uint32_t min_next_index_id = 0;
+
+  // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`) and deletes (`table:<id>`,
+  // `stats:<id>`, `seq:rowid:<id>`). Monotonic `seq:next_*_id`, stamped
+  // `table:<id>` records in `tables_with_created_indexes`, and `gc_drop:<id>`
+  // are appended atomically inside `TxnManager::ExecuteBarrierDdlCommit`.
   std::vector<std::pair<std::string, std::string>> meta_puts;
   std::vector<std::string> meta_deletes;
 };
@@ -126,6 +182,7 @@ class Catalog {
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
   static constexpr const char* kNextIndexIdKey = "seq:next_index_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
+  static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kHiddenRowIdColumnName = "_rowid";
 
@@ -223,52 +280,100 @@ class Catalog {
   [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>> CreateTable(
       const CreateTableRequest& req);
 
-  // Atomically deletes the table's `cf_data` keyspace range
-  // `[EncodeTablePrefix(id), PrefixUpperBound(EncodeTablePrefix(id)))` AND
-  // every secondary index prefix `[EncodeIndexPrefix(id, idx_id), ...)` via
-  // `WriteBatch::DeleteRange`, removing `"table:<id>"`, `"seq:rowid:<id>"`,
-  // and `"stats:<id>"` from `cf_meta` in a single `WriteBatch`.
+  // Atomically removes `"table:<id>"`, `"seq:rowid:<id>"`, and `"stats:<id>"`
+  // from `cf_meta` and enqueues a persistent deferred physical drop entry
+  // `cf_meta["gc_drop:<20-digit-id>"]` carrying all table and secondary-index
+  // `cf_data` ranges. When `txn_mgr != nullptr`, commits via
+  // `txn_mgr->CommitExternalBatch` advancing `global_ts` as `drop_ts` so older
+  // active snapshots satisfy `safe_gc_ts < drop_ts`; standalone callers without
+  // a `TxnManager` pass `nullptr` (`drop_ts = 0`).
   //
   // Returns `42P01` (`UNDEFINED_TABLE`) if missing and `!if_exists`.
   [[nodiscard]] Status DropTable(std::string_view schema, std::string_view name,
-                                 bool if_exists);
+                                 bool if_exists, TxnManager* txn_mgr = nullptr);
 
   // Validates `req`, verifies the target table exists (`42P01`) and index name
   // is unique in the target schema (`42710` unless `if_not_exists`), scans all
   // live committed rows at `txn_mgr->CurrentTimestamp()` to build index KV
   // entries (enforcing PostgreSQL `UNIQUE` non-NULL uniqueness `23505` while
-  // permitting multiple NULLs), and commits all index KV entries + updated
-  // table JSON + `seq:next_index_id` atomically via
-  // `txn_mgr->CommitExternalBatch`.
+  // permitting multiple NULLs), stamps `created_commit_ts = commit_ts`, and
+  // commits all index KV entries + updated table JSON + monotonic
+  // `seq:next_index_id` atomically via `txn_mgr->CommitExternalBatch`.
   [[nodiscard]] Result<IndexCatalogEntry> CreateIndex(
       const CreateIndexRequest& req, TxnManager* txn_mgr);
 
   // Atomically updates `"table:<table_id>"` JSON in `cf_meta` without the
-  // dropped index and deletes `[EncodeIndexPrefix(tid, iid), ...)` from
-  // `cf_data` in a single `WriteBatch`. Preserves `seq:next_index_id` so
-  // dropped index IDs are never reused.
+  // dropped index and enqueues a persistent deferred physical drop entry
+  // `cf_meta["gc_drop:<20-digit-id>"]` for `[EncodeIndexPrefix(tid, iid), ...)`.
+  // When `txn_mgr != nullptr`, advances `global_ts` as `drop_ts` atomically.
+  // Preserves `seq:next_index_id` so dropped index IDs are never reused.
   //
   // Returns `42704` (`UNDEFINED_OBJECT`) if missing and `!if_exists`.
   [[nodiscard]] Status DropIndex(std::string_view schema,
-                                 std::string_view index_name, bool if_exists);
+                                 std::string_view index_name, bool if_exists,
+                                 TxnManager* txn_mgr = nullptr);
+
+  // --- Deferred Physical Drop Queue & Monotonic ID Helpers ------------------
+
+  // Formats `cf_meta` key `"gc_drop:<20-digit-zero-padded-drop_id>"`.
+  [[nodiscard]] static std::string GcDropMetaKey(uint64_t drop_id);
+
+  // Serializes `table` into `table:<tid>` JSON while stamping `created_commit_ts
+  // = commit_ts` on every index whose `(table_id, index_id)` belongs to
+  // `created_index_keys`. Pure-memory helper requiring zero locks.
+  [[nodiscard]] static Result<std::string> BuildTableMetaJsonWithStampedIndexes(
+      const TableCatalogEntry& table,
+      const std::unordered_set<uint64_t>& created_index_keys,
+      uint64_t commit_ts);
+
+  // Allocates the next strictly monotonic deferred-drop record ID.
+  [[nodiscard]] uint64_t AllocateDeferredDropId() noexcept;
+
+  // Lock-free CAS high-water-mark helpers ensuring out-of-order concurrent DDL
+  // commits never regress `cf_meta["seq:next_table_id"]` or
+  // `cf_meta["seq:next_index_id"]` on disk.
+  [[nodiscard]] uint32_t ComputeMonotonicNextTableIdToPersist(
+      uint32_t min_val) noexcept;
+  [[nodiscard]] uint32_t ComputeMonotonicNextIndexIdToPersist(
+      uint32_t min_val) noexcept;
+
+  // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
+  // engine_->WriteBatch)` across `Catalog::CreateTable` and
+  // `TxnManager::ExecuteBarrierDdlCommit`.
+  [[nodiscard]] std::unique_lock<std::mutex> AcquireMetaSeqPersistLock() const {
+    return std::unique_lock<std::mutex>(meta_seq_persist_mu_);
+  }
+
+  // Reclaims all persisted deferred drops with `drop_ts <= safe_gc_ts`:
+  // snapshots eligible entries under shared `cache_mu_`, UNLOCKS `cache_mu_`
+  // BEFORE issuing one atomic `WriteBatch` containing `DeleteRange(cf_data)`
+  // + `Delete(cf_meta, "gc_drop:<id>")`, then erases reclaimed IDs under
+  // unique `cache_mu_`. Returns the count of reclaimed entries.
+  [[nodiscard]] Result<size_t> ReclaimDeferredDrops(uint64_t safe_gc_ts);
+
+  // Returns the number of queued deferred physical drop entries in memory.
+  [[nodiscard]] size_t PendingDeferredDropCount() const;
+
+  // Returns true iff at least one queued deferred drop satisfies
+  // `drop_ts <= safe_gc_ts` (pure in-memory check under shared `cache_mu_`).
+  [[nodiscard]] bool HasReclaimableDeferredDrops(uint64_t safe_gc_ts) const;
 
   // --- Transactional DDL Staging (`TxnCatalogOverlay`) ----------------------
   //
-  // All `*InTxn` methods require the calling `Session` to hold exclusive
-  // `schema_lock_` and own the active `Transaction`. They stage metadata
-  // mutations purely in memory inside `active_txn_overlay_` (writing ZERO bytes
-  // to `cf_meta` or `cf_data` before `COMMIT`) while remaining immediately
-  // visible to `GetTable`, `GetTableById`, `ListTables`, `GetIndex`,
-  // `GetTableStats`, and `AllocateRowId`.
+  // All `*InTxn` methods stage metadata mutations purely in memory inside
+  // `txn_overlays_[txn_id]` (writing ZERO bytes to `cf_meta` or `cf_data`
+  // before `COMMIT`) while remaining immediately visible ONLY to callers
+  // wrapped in `ScopedCatalogTxnView(txn_id)` (and to `*InTxn` calls for
+  // `txn_id` itself).
 
-  // Validates `req`, assigns a fresh monotonic `table_id`, and stages the new
-  // table in `active_txn_overlay_` without touching RocksDB.
+  // Validates `req`, assigns a fresh global monotonic `table_id`, and stages
+  // the new table in `txn_overlays_[txn_id]` without touching RocksDB.
   [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>>
   CreateTableInTxn(const CreateTableRequest& req, uint64_t txn_id,
                    size_t savepoint_depth);
 
-  // Marks `(schema, name)` dropped inside `active_txn_overlay_` (together with
-  // all attached indexes) without touching RocksDB until `COMMIT`.
+  // Marks `(schema, name)` dropped inside `txn_overlays_[txn_id]` (together
+  // with all attached indexes) without touching RocksDB until `COMMIT`.
   [[nodiscard]] Status DropTableInTxn(std::string_view schema,
                                       std::string_view name, bool if_exists,
                                       uint64_t txn_id, size_t savepoint_depth);
@@ -277,39 +382,44 @@ class Catalog {
   // safety on pre-existing tables (`40001` if any `commit_ts > txn->read_ts()`
   // exists in `cf_data`), backfills index entries outside `cache_mu_` via
   // `txn->ScanPrefix()`, calls `txn->CommitStatement()`, and publishes the
-  // index into `active_txn_overlay_`.
+  // index (with `created_commit_ts = 0` for RYOW) into
+  // `txn_overlays_[txn_id]`.
   [[nodiscard]] Result<IndexCatalogEntry> CreateIndexInTxn(
       const CreateIndexRequest& req, Transaction* txn, size_t savepoint_depth);
 
   // Stages removal of `(schema, index_name)` from its owning table in
-  // `active_txn_overlay_` without touching RocksDB until `COMMIT`.
+  // `txn_overlays_[txn_id]` without touching RocksDB until `COMMIT`.
   [[nodiscard]] Status DropIndexInTxn(std::string_view schema,
                                       std::string_view index_name,
                                       bool if_exists, uint64_t txn_id,
                                       size_t savepoint_depth);
 
-  // Synchronizes `active_txn_overlay_` savepoint snapshots 1:1 with
+  // Synchronizes `txn_overlays_[txn_id]` savepoint snapshots 1:1 with
   // `Transaction`'s savepoint stack (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`).
   void OnTxnSavepoint(uint64_t txn_id);
   void OnTxnRollbackToSavepoint(uint64_t txn_id, size_t sp_idx);
   void OnTxnReleaseSavepoint(uint64_t txn_id, size_t sp_idx);
 
-  // Returns true iff `active_txn_overlay_` currently belongs to `txn_id`.
+  // Returns true iff `txn_overlays_` currently holds an overlay for `txn_id`.
   [[nodiscard]] bool HasActiveTxnOverlay(uint64_t txn_id) const;
 
-  // Extracts all `cf_data` `DeleteRange`s, `cf_meta` puts/deletes, and dropped
-  // object filter sets for `txn_id`'s overlay. Must be called by
-  // `TxnManager::Commit()` strictly BEFORE acquiring `commit_mutex_`.
+  // Extracts deferred drop ranges, `cf_meta` puts/deletes, created-index
+  // tables, monotonic ID watermarks, and dropped object filter sets for
+  // `txn_id`'s overlay. Must be called by `TxnManager::Commit()` strictly
+  // BEFORE entering the commit pipeline.
   [[nodiscard]] Result<CatalogCommitPlan> PrepareTxnOverlayCommit(
       uint64_t txn_id) const;
 
-  // Promotes surviving `active_txn_overlay_` mutations into `Catalog`'s global
-  // in-memory maps and advances `next_table_id_` / `next_index_id_` /
-  // `rowid_seqs_` strictly AFTER `TxnManager::Commit()`'s `WriteBatch` succeeds
-  // and `commit_mutex_` is released.
-  void ApplyTxnOverlayCommit(uint64_t txn_id);
+  // Promotes surviving `txn_overlays_[txn_id]` mutations into `Catalog`'s
+  // global in-memory maps (stamping `created_commit_ts = commit_ts` on newly
+  // created indexes), registers any `committed_drop` into `pending_drops_`, and
+  // advances `rowid_seqs_` strictly AFTER `TxnManager::Commit()`'s `WriteBatch`
+  // succeeds and leadership is released.
+  void ApplyTxnOverlayCommit(
+      uint64_t txn_id, uint64_t commit_ts = 0,
+      std::optional<DeferredDropEntry> committed_drop = std::nullopt);
 
-  // Discards `active_txn_overlay_` on transaction rollback/abort while
+  // Discards `txn_overlays_[txn_id]` on transaction rollback/abort while
   // preserving monotonic in-process `next_table_id_` / `next_index_id_` so
   // aborted IDs are never reused in-process (zero `cf_meta` writes).
   void AbortTxnOverlay(uint64_t txn_id);
@@ -393,11 +503,12 @@ class Catalog {
     int64_t persisted_hwm = 0;
   };
 
-  // Delta-based transactional DDL overlay owned exclusively by the single
-  // transaction holding exclusive `schema_lock_`. Separating rollbackable
-  // `OverlayState` from monotonic allocators ensures `ROLLBACK TO SAVEPOINT`
-  // cleanly unwinds visible schema changes while never reusing `table_id`,
-  // `index_id`, or `_rowid` values.
+  // Delta-based transactional DDL overlay owned by a single transaction
+  // (`txn_overlays_[txn_id]`). Separating rollbackable `OverlayState` from
+  // non-rollbackable ever-created trackers ensures `ROLLBACK TO SAVEPOINT`
+  // cleanly unwinds visible schema changes while global monotonic ID
+  // allocation (`Catalog::next_table_id_` / `next_index_id_`) guarantees
+  // concurrent DDL transactions never collide on `table_id` or `index_id`.
   struct TxnCatalogOverlay {
     struct OverlayState {
       std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
@@ -415,11 +526,12 @@ class Catalog {
     uint64_t txn_id = 0;
     OverlayState state;
 
-    // Non-rollbackable monotonic allocators and ever-created trackers that
-    // survive `ROLLBACK TO SAVEPOINT` so IDs never repeat and stale buffered
-    // writes from rolled-back statements are always filtered out at `COMMIT`.
-    uint32_t next_table_id = 1;
-    uint32_t next_index_id = 1;
+    // Minimum monotonic ID watermarks (`next_table_id_`, `next_index_id_`)
+    // observed when this transaction allocated table/index IDs, plus
+    // non-rollbackable `_rowid` and ever-created trackers surviving
+    // `ROLLBACK TO SAVEPOINT`.
+    uint32_t min_next_table_id = 0;
+    uint32_t min_next_index_id = 0;
     std::unordered_map<uint32_t, int64_t> staged_rowid_next;
     std::unordered_set<uint32_t> all_ever_created_table_ids;
     std::unordered_set<uint64_t> all_ever_created_index_keys;
@@ -433,18 +545,36 @@ class Catalog {
     return (static_cast<uint64_t>(table_id) << 32) | index_id;
   }
 
-  [[nodiscard]] std::shared_ptr<const TableCatalogEntry>
-  ResolveTableByIdLocked(uint32_t table_id) const;
+  [[nodiscard]] const TxnCatalogOverlay* FindOverlayLocked(
+      uint64_t txn_id) const noexcept;
+  [[nodiscard]] TxnCatalogOverlay* FindMutableOverlayLocked(
+      uint64_t txn_id) noexcept;
 
   [[nodiscard]] std::shared_ptr<const TableCatalogEntry>
-  ResolveTableByNameLocked(std::string_view norm_schema,
-                           std::string_view name) const;
+  ResolveTableByIdLocked(uint32_t table_id,
+                         const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::shared_ptr<const TableCatalogEntry>
+  ResolveTableByNameLocked(std::string_view norm_schema, std::string_view name,
+                           const TxnCatalogOverlay* overlay) const;
 
   [[nodiscard]] Result<std::optional<IndexCatalogEntry>> ResolveIndexLocked(
-      std::string_view norm_schema, std::string_view index_name) const;
+      std::string_view norm_schema, std::string_view index_name,
+      const TxnCatalogOverlay* overlay) const;
 
-  [[nodiscard]] Status EnsureTxnOverlayLocked(uint64_t txn_id,
-                                              size_t savepoint_depth);
+  [[nodiscard]] Result<TxnCatalogOverlay*> EnsureTxnOverlayLocked(
+      uint64_t txn_id, size_t savepoint_depth);
+
+  // Atomically persists non-transactional `cf_meta` drop mutations together
+  // with `cf_meta["gc_drop:<20-digit-id>"]` (via `txn_mgr->CommitExternalBatch`
+  // advancing `global_ts` as `drop_ts` when `txn_mgr != nullptr`, or direct
+  // `engine_->WriteBatch` with `drop_ts = 0` when `txn_mgr == nullptr`).
+  // Must be called with unique `cache_mu_` held.
+  [[nodiscard]] Status PersistDeferredDropBatchLocked(
+      TxnManager* txn_mgr,
+      std::vector<std::pair<std::string, std::string>> delete_ranges,
+      const std::function<void(rocksdb::WriteBatch*)>& add_meta_mutations,
+      DeferredDropEntry* out_drop);
 
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
@@ -453,12 +583,13 @@ class Catalog {
   std::weak_ptr<void> lock_manager_token_;
   SsiManager* ssi_manager_ = nullptr;
 
-  // Transaction-level schema lock held externally by `Session` / callers.
+  // Transaction-level schema lock held externally by `Session` / callers
+  // (temporary until Task 3 completes migration to Table-Level MDL).
   mutable SharedGate schema_lock_;
 
   // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
-  // `stats_by_table_id_`, `next_table_id_`, `next_index_id_`, and
-  // `active_txn_overlay_`.
+  // `stats_by_table_id_`, `next_table_id_`, `next_index_id_`, `txn_overlays_`,
+  // and `pending_drops_`.
   mutable std::shared_mutex cache_mu_;
   std::map<SchemaObjectKey, std::shared_ptr<const TableCatalogEntry>,
            SchemaObjectLess>
@@ -469,11 +600,23 @@ class Catalog {
   std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
   uint32_t next_table_id_ = 1;
   uint32_t next_index_id_ = 1;
-  std::unique_ptr<TxnCatalogOverlay> active_txn_overlay_;
+  std::unordered_map<uint64_t, std::unique_ptr<TxnCatalogOverlay>>
+      txn_overlays_;
+  std::map<uint64_t, DeferredDropEntry> pending_drops_;
 
-  // Protects `rowid_seqs_` and `active_txn_overlay_->staged_rowid_next`
-  // independently from `schema_lock_` so concurrent DML transactions holding
-  // shared `schema_lock_` can allocate `_rowid`s safely.
+  // Atomic high-water marks tracking the maximum `seq:next_table_id` /
+  // `seq:next_index_id` committed or queued for disk persistence so concurrent
+  // out-of-order DDL commits never regress persisted ID counters.
+  std::atomic<uint32_t> persisted_next_table_id_{1};
+  std::atomic<uint32_t> persisted_next_index_id_{1};
+  std::atomic<uint64_t> next_gc_drop_id_{1};
+
+  // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
+  // engine_->WriteBatch)` across `CreateTable` and `ExecuteBarrierDdlCommit`.
+  mutable std::mutex meta_seq_persist_mu_;
+
+  // Protects `rowid_seqs_` and `ov->staged_rowid_next` independently from
+  // `schema_lock_` so concurrent DML transactions allocate `_rowid`s safely.
   mutable std::mutex seq_mu_;
   std::unordered_map<uint32_t, RowIdSequence> rowid_seqs_;
 };
