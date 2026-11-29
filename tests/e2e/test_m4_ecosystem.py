@@ -525,3 +525,89 @@ def test_p1_3_aggregate_and_table_function_registries(
         assert alias_exc.value.sqlstate == "42601"
 
         assert conn.execute("SELECT 42").fetchall() == [(42,)]
+
+
+def test_p1_4_planner_subquery_preplanning_and_nested_explain(
+    server: RockSqlServer,
+) -> None:
+    """Verify P1.4 eager subquery pre-planning and nested InitPlan/SubPlan EXPLAIN ANALYZE over PG wire."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE p1_4_outer (id INT PRIMARY KEY, ref_id INT)"
+        )
+        conn.execute(
+            "CREATE TABLE p1_4_inner (id INT PRIMARY KEY, label TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE p1_4_empty (id INT PRIMARY KEY, ref_id INT)"
+        )
+        conn.execute(
+            "INSERT INTO p1_4_outer VALUES (1, 10), (2, 20), (3, NULL), (4, 99)"
+        )
+        conn.execute(
+            "INSERT INTO p1_4_inner VALUES (10, 'ten'), (20, 'twenty')"
+        )
+
+        # 1. EXPLAIN on correlated scalar subquery exposes `SCALAR(SubPlan 1)`
+        #    and the inner PK `IndexScan on p1_4_inner using PRIMARY`.
+        explain_corr = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN SELECT o.id, "
+                "  (SELECT i.label FROM p1_4_inner i WHERE i.id = o.ref_id) "
+                "FROM p1_4_outer o ORDER BY o.id"
+            ).fetchall()
+        )
+        assert "SCALAR(SubPlan 1)" in explain_corr, explain_corr
+        assert "SubPlan 1" in explain_corr, explain_corr
+        assert "IndexScan on p1_4_inner using PRIMARY" in explain_corr, (
+            explain_corr
+        )
+        assert "cond=[id = outer#ref_id]" in explain_corr, explain_corr
+
+        # 2. EXPLAIN ANALYZE reports correlated `loops=4` and summed `actual rows=2`.
+        analyze_corr = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN ANALYZE SELECT o.id, "
+                "  (SELECT i.label FROM p1_4_inner i WHERE i.id = o.ref_id) "
+                "FROM p1_4_outer o ORDER BY o.id"
+            ).fetchall()
+        )
+        assert "SubPlan 1" in analyze_corr, analyze_corr
+        assert "loops=4)" in analyze_corr, analyze_corr
+        assert "actual rows=2 " in analyze_corr, analyze_corr
+
+        # 3. EXPLAIN ANALYZE on uncorrelated `NOT IN` exposes `InitPlan 1`
+        #    with `loops=1` (cached once per statement).
+        analyze_init = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN ANALYZE SELECT id FROM p1_4_outer "
+                "WHERE ref_id NOT IN (SELECT id FROM p1_4_inner)"
+            ).fetchall()
+        )
+        assert "InitPlan 1" in analyze_init, analyze_init
+        assert "loops=1)" in analyze_init, analyze_init
+
+        # 4. EXPLAIN ANALYZE on empty outer table reports `(never executed)`.
+        analyze_empty = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN ANALYZE SELECT e.id, "
+                "  (SELECT i.label FROM p1_4_inner i WHERE i.id = e.ref_id) "
+                "FROM p1_4_empty e"
+            ).fetchall()
+        )
+        assert "SubPlan 1" in analyze_empty, analyze_empty
+        assert "(never executed)" in analyze_empty, analyze_empty
+
+        # 5. Parameterized correlated subquery over extended query protocol.
+        rows = conn.execute(
+            "SELECT o.id, "
+            "  (SELECT i.label FROM p1_4_inner i "
+            "   WHERE i.id = o.ref_id AND i.id >= %t) "
+            "FROM p1_4_outer o ORDER BY o.id",
+            (15,),
+        ).fetchall()
+        assert rows == [(1, None), (2, "twenty"), (3, None), (4, None)]

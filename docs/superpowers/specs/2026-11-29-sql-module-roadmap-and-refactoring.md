@@ -92,7 +92,7 @@
   1. [x] **R1**：Binder / LogicalPlan / Optimizer 全面迁移到 `ColumnBinding { table_index, column_index }`，在物理化边界统一降级为 `slot_idx`。
   2. [x] **R2-a / R6-a**：`IndexScanSpec` 边界表达式化（`BoundExpr`）+ `BoundSelect::limit/offset` 表达式化，打通 `WHERE pk = $1` 走索引与 `LIMIT $1 OFFSET $2`。
   3. [x] **R5-a**：抽离 `AggregateFunctionRegistry` 与 `TableFunctionRegistry`（同步支撑后续 `COUNT(DISTINCT)`、`FILTER`、窗口函数和并行聚合）。
-  4. [ ] **R6-b**：将 `SubqueryExecutor` 的子查询规划前移至 `Planner`，切断 `execution → planner` 运行时反向依赖，并让 `EXPLAIN [ANALYZE]` 展示嵌套子计划。
+  4. [x] **R6-b**：将 `SubqueryExecutor` 的子查询规划前移至 `Planner`，切断 `execution → planner` 运行时反向依赖，并让 `EXPLAIN [ANALYZE]` 展示嵌套子计划。
 
 ### Phase 2：OLTP 生产完备性（补齐核心业务 SQL、DDL 与并发吞吐）
 - **目标**：满足真实 OLTP 应用与主流 PG 驱动/ORM 的日常生产需求。
