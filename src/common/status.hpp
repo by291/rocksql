@@ -31,6 +31,7 @@ enum class SqlState {
   UNDEFINED_TABLE,              // 42P01: undefined_table
   DUPLICATE_PREPARED_STATEMENT, // 42P05: duplicate_prepared_statement
   DUPLICATE_TABLE,              // 42P07: duplicate_table
+  INVALID_COLUMN_REFERENCE,     // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
   AMBIGUOUS_COLUMN,             // 42702: ambiguous_column
   UNDEFINED_COLUMN,             // 42703: undefined_column
   UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
@@ -80,6 +81,8 @@ enum class SqlState {
       return "42P05";
     case SqlState::DUPLICATE_TABLE:
       return "42P07";
+    case SqlState::INVALID_COLUMN_REFERENCE:
+      return "42P10";
     case SqlState::AMBIGUOUS_COLUMN:
       return "42702";
     case SqlState::UNDEFINED_COLUMN:

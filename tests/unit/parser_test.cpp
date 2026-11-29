@@ -283,7 +283,6 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "CREATE TABLE t (x INT[])",
       "DROP VIEW v",
       "DROP TABLE t CASCADE",
-      "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
   };
 
   for (const char* sql : unsupported_queries) {

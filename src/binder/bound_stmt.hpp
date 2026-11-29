@@ -400,8 +400,58 @@ struct BoundDropIndex : BoundStatement {
         if_exists(missing_ok) {}
 };
 
-// Bound `INSERT INTO table [(cols...)] { VALUES ... | SELECT ... } [RETURNING ...]`.
-//   - `table_index` identifies the target relation scope for `RETURNING`.
+// Single validated `col_idx = coerced_value` assignment shared by `BoundUpdate`
+// and `BoundOnConflict` (`DO UPDATE SET`).
+struct BoundUpdateAssignment {
+  uint32_t col_idx = 0;
+  std::unique_ptr<BoundExpr> value;
+};
+
+// Resolved uniqueness arbiter for `INSERT ... ON CONFLICT`.
+enum class OnConflictArbiterKind : uint8_t {
+  ANY_UNIQUE = 0,    // `ON CONFLICT DO NOTHING` with no explicit arbiter
+  PRIMARY_KEY = 1,   // Matched target table's explicit PRIMARY KEY
+  UNIQUE_INDEX = 2,  // Matched target table's unique index (`arbiter_index_id`)
+};
+
+// Bound `ON CONFLICT` clause carried by `BoundInsert`, `LogicalInsert`, and
+// `PhysicalInsertNode`.
+//
+// For `DO_UPDATE`, expressions in `assignments` and `where_expr` reference
+// existing target columns under `BoundInsert::table_index` and proposed
+// `EXCLUDED` columns under `excluded_table_index`; `PhysicalPlanner` lowers
+// them into combined slots `[0 .. user_cols - 1]` (existing) and
+// `[user_cols .. 2 * user_cols - 1]` (`EXCLUDED`).
+struct BoundOnConflict {
+  ast::OnConflictAction action = ast::OnConflictAction::NONE;
+  OnConflictArbiterKind arbiter_kind = OnConflictArbiterKind::ANY_UNIQUE;
+  uint32_t arbiter_index_id = 0;
+  uint64_t excluded_table_index = ColumnBinding::kInvalidTableIndex;
+  std::vector<BoundUpdateAssignment> assignments;
+  std::unique_ptr<BoundExpr> where_expr;
+
+  [[nodiscard]] BoundOnConflict Clone() const {
+    BoundOnConflict out;
+    out.action = action;
+    out.arbiter_kind = arbiter_kind;
+    out.arbiter_index_id = arbiter_index_id;
+    out.excluded_table_index = excluded_table_index;
+    out.assignments.reserve(assignments.size());
+    for (const BoundUpdateAssignment& a : assignments) {
+      out.assignments.push_back(BoundUpdateAssignment{
+          a.col_idx, a.value ? a.value->Clone() : nullptr});
+    }
+    if (where_expr != nullptr) {
+      out.where_expr = where_expr->Clone();
+    }
+    return out;
+  }
+};
+
+// Bound `INSERT INTO table [(cols...)] { VALUES ... | SELECT ... }
+//  [ON CONFLICT ...] [RETURNING ...]`.
+//   - `table_index` identifies the target relation scope for `ON CONFLICT DO
+//     UPDATE` and `RETURNING`.
 //   - `column_indices` records the explicitly targeted (or all) user column
 //     indices in statement order.
 //   - For plain `INSERT ... VALUES`, `source_query == nullptr` and every row in
@@ -417,15 +467,10 @@ struct BoundInsert : BoundStatement {
   std::vector<uint32_t> column_indices;
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
   std::unique_ptr<BoundSelect> source_query;
+  std::optional<BoundOnConflict> on_conflict;
   std::vector<BoundSelectItem> returning_list;
 
   BoundInsert() noexcept : BoundStatement(BoundStmtKind::INSERT) {}
-};
-
-// Single validated `col_idx = coerced_value` assignment in `BoundUpdate`.
-struct BoundUpdateAssignment {
-  uint32_t col_idx = 0;
-  std::unique_ptr<BoundExpr> value;
 };
 
 // Bound `UPDATE table SET ... [WHERE predicate] [RETURNING ...]`.

@@ -939,6 +939,11 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     target_schema.push_back(ColumnSchema{col.name, col.type});
   }
 
+  std::optional<BoundOnConflict> cloned_conflict;
+  if (ins.on_conflict.has_value()) {
+    cloned_conflict = ins.on_conflict->Clone();
+  }
+
   std::unique_ptr<LogicalPlanNode> dml_node;
   if (ins.source_query != nullptr) {
     auto src_res = BuildSelectPlan(*ins.source_query);
@@ -982,9 +987,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     auto aligned_proj = std::make_unique<LogicalProjection>(
         std::move(aligned_exprs), std::move(target_schema), std::move(child),
         AllocateTableIndex());
-    dml_node = std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
-                                               std::move(aligned_proj),
-                                               has_returning, tbl_idx);
+    dml_node = std::make_unique<LogicalInsert>(
+        ins.table, ins.column_indices, std::move(aligned_proj), has_returning,
+        tbl_idx, std::move(cloned_conflict));
   } else {
     std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
     values_rows.reserve(ins.rows.size());
@@ -994,9 +999,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
 
     auto values_node = std::make_unique<LogicalValues>(
         std::move(target_schema), std::move(values_rows), AllocateTableIndex());
-    dml_node = std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
-                                               std::move(values_node),
-                                               has_returning, tbl_idx);
+    dml_node = std::make_unique<LogicalInsert>(
+        ins.table, ins.column_indices, std::move(values_node), has_returning,
+        tbl_idx, std::move(cloned_conflict));
   }
 
   return WrapDmlReturning(std::move(dml_node), ins.returning_list);

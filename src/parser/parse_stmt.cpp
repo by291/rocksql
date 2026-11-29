@@ -942,11 +942,127 @@ Result<std::vector<ast::TargetEntry>> ParseReturningClause(
   return out;
 }
 
+// Converts a PostgreSQL `OnConflictClause` into `ast::OnConflictClause`.
+// Supports `DO NOTHING` (with optional column-list or `ON CONSTRAINT` arbiter)
+// and `DO UPDATE SET ... [WHERE ...]`. Rejects partial index arbiter
+// predicates (`infer->where_clause`) and expression/collation/opclass index
+// elements with `0A000`.
+Result<ast::OnConflictClause> ParseOnConflictClause(
+    const PgQuery__OnConflictClause& clause) {
+  ast::OnConflictClause out;
+
+  switch (clause.action) {
+    case PG_QUERY__ON_CONFLICT_ACTION__ONCONFLICT_NOTHING:
+      out.action = ast::OnConflictAction::DO_NOTHING;
+      break;
+    case PG_QUERY__ON_CONFLICT_ACTION__ONCONFLICT_UPDATE:
+      out.action = ast::OnConflictAction::DO_UPDATE;
+      break;
+    default:
+      return Unsupported("unknown ON CONFLICT action");
+  }
+
+  if (clause.infer != nullptr) {
+    const PgQuery__InferClause& infer = *clause.infer;
+
+    if (infer.where_clause != nullptr) {
+      return Unsupported("partial index predicate in ON CONFLICT");
+    }
+
+    out.constraint_name = std::string(PbStr(infer.conname));
+
+    const auto elems = PbNodes(infer.index_elems, infer.n_index_elems);
+    out.arbiter_columns.reserve(elems.size());
+    for (const PgQuery__Node* elem_node : elems) {
+      if (elem_node == nullptr ||
+          elem_node->node_case != PG_QUERY__NODE__NODE_INDEX_ELEM ||
+          elem_node->index_elem == nullptr) {
+        return Unsupported("unexpected ON CONFLICT arbiter element");
+      }
+
+      const PgQuery__IndexElem& elem = *elem_node->index_elem;
+      if (elem.expr != nullptr) {
+        return Unsupported("expression arbiter in ON CONFLICT");
+      }
+      if (!PbNodes(elem.collation, elem.n_collation).empty() ||
+          !PbNodes(elem.opclass, elem.n_opclass).empty() ||
+          !PbNodes(elem.opclassopts, elem.n_opclassopts).empty()) {
+        return Unsupported("collation or opclass in ON CONFLICT arbiter");
+      }
+
+      const std::string_view col_name = PbStr(elem.name);
+      if (col_name.empty()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: ON CONFLICT IndexElem missing column name");
+      }
+      out.arbiter_columns.emplace_back(col_name);
+    }
+  }
+
+  const auto targets = PbNodes(clause.target_list, clause.n_target_list);
+  if (out.action == ast::OnConflictAction::DO_NOTHING) {
+    if (!targets.empty() || clause.where_clause != nullptr) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "ON CONFLICT DO NOTHING cannot specify SET or WHERE");
+    }
+    return out;
+  }
+
+  // `DO UPDATE` requires a non-empty `SET` target list and optional `WHERE`.
+  if (targets.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "ON CONFLICT DO UPDATE must specify SET assignments");
+  }
+
+  out.assignments.reserve(targets.size());
+  for (const PgQuery__Node* t_node : targets) {
+    if (t_node == nullptr ||
+        t_node->node_case != PG_QUERY__NODE__NODE_RES_TARGET ||
+        t_node->res_target == nullptr) {
+      return Unsupported("unexpected ON CONFLICT DO UPDATE target node");
+    }
+
+    const PgQuery__ResTarget& rt = *t_node->res_target;
+    if (!PbNodes(rt.indirection, rt.n_indirection).empty()) {
+      return Unsupported(
+          "subscripted or composite field target in ON CONFLICT DO UPDATE");
+    }
+
+    const std::string_view col_name = PbStr(rt.name);
+    if (col_name.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Parser: ON CONFLICT DO UPDATE ResTarget missing column name");
+    }
+    if (rt.val == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: ON CONFLICT DO UPDATE ResTarget missing val");
+    }
+
+    auto val_expr = ParseExpr(rt.val);
+    if (!val_expr.ok()) {
+      return val_expr.status();
+    }
+
+    out.assignments.push_back(ast::UpdateAssignment{
+        std::string(col_name), std::move(val_expr.value())});
+  }
+
+  if (clause.where_clause != nullptr) {
+    auto where_expr = ParseExpr(clause.where_clause);
+    if (!where_expr.ok()) {
+      return where_expr.status();
+    }
+    out.where_clause = std::move(where_expr.value());
+  }
+
+  return out;
+}
+
 Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
     const PgQuery__InsertStmt& stmt) {
-  if (stmt.on_conflict_clause != nullptr) {
-    return Unsupported("ON CONFLICT in INSERT");
-  }
   if (stmt.override != PG_QUERY__OVERRIDING_KIND__OVERRIDING_KIND_UNDEFINED &&
       stmt.override != PG_QUERY__OVERRIDING_KIND__OVERRIDING_NOT_SET) {
     return Unsupported("OVERRIDING clause in INSERT");
@@ -1026,6 +1142,12 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
         ParseSelectStmtNode(inner_sel, /*allow_locking_clause=*/false);
     if (!query_res.ok()) return query_res.status();
     out->query = std::move(query_res.value());
+  }
+
+  if (stmt.on_conflict_clause != nullptr) {
+    auto oc_res = ParseOnConflictClause(*stmt.on_conflict_clause);
+    if (!oc_res.ok()) return oc_res.status();
+    out->on_conflict = std::move(oc_res.value());
   }
 
   if (stmt.returning_clause != nullptr) {

@@ -562,18 +562,21 @@ struct LogicalInsert : LogicalPlanNode {
   std::vector<uint32_t> column_indices;
   bool has_returning = false;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  std::optional<BoundOnConflict> on_conflict;
 
   LogicalInsert(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<uint32_t> col_indices,
                 std::unique_ptr<LogicalPlanNode> child,
                 bool returning_flag = false,
-                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                std::optional<BoundOnConflict> conflict_clause = std::nullopt)
       : LogicalPlanNode(LogicalPlanKind::INSERT,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)),
         has_returning(returning_flag),
-        table_index(tbl_idx) {
+        table_index(tbl_idx),
+        on_conflict(std::move(conflict_clause)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
     }

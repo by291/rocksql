@@ -778,8 +778,21 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::DISTINCT:
-    case LogicalPlanKind::INSERT:
       return node;
+
+    case LogicalPlanKind::INSERT: {
+      auto& ins = static_cast<LogicalInsert&>(*node);
+      if (ins.on_conflict.has_value()) {
+        for (BoundUpdateAssignment& assign : ins.on_conflict->assignments) {
+          assign.value = FoldConstantExpr(std::move(assign.value));
+        }
+        if (ins.on_conflict->where_expr != nullptr) {
+          ins.on_conflict->where_expr =
+              FoldConstantExpr(std::move(ins.on_conflict->where_expr));
+        }
+      }
+      return node;
+    }
 
     case LogicalPlanKind::INDEX_SCAN: {
       auto& scan = static_cast<LogicalIndexScan&>(*node);

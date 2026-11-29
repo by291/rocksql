@@ -815,8 +815,21 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
       const std::string_view tbl =
           ins.table ? std::string_view(ins.table->table_name)
                     : std::string_view("<unknown>");
+
+      std::vector<std::string> meta;
+      if (ins.on_conflict.has_value()) {
+        const std::string_view action_str =
+            (ins.on_conflict->action == ast::OnConflictAction::DO_UPDATE)
+                ? std::string_view("DO UPDATE")
+                : std::string_view("DO NOTHING");
+        meta.push_back(fmt::format("on_conflict={}", action_str));
+      }
       if (ins.has_returning) {
-        return fmt::format("Insert into {} (returning=true)", tbl);
+        meta.push_back("returning=true");
+      }
+
+      if (!meta.empty()) {
+        return fmt::format("Insert into {} ({})", tbl, fmt::join(meta, ", "));
       }
       return fmt::format("Insert into {}", tbl);
     }

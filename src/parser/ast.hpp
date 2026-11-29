@@ -746,8 +746,33 @@ struct DropIndexStmt : Statement {
   DropIndexStmt() noexcept : Statement(StmtKind::DROP_INDEX) {}
 };
 
+// Single `col = value` assignment inside `UPDATE ... SET` or
+// `INSERT ... ON CONFLICT DO UPDATE SET`.
+struct UpdateAssignment {
+  std::string col_name;
+  std::unique_ptr<Expr> value;
+};
+
+// Action performed when an `INSERT ... ON CONFLICT` arbiter detects a
+// uniqueness violation.
+enum class OnConflictAction : uint8_t {
+  NONE = 0,
+  DO_NOTHING = 1,
+  DO_UPDATE = 2,
+};
+
+// Unbound `ON CONFLICT [ (arbiter_columns...) | ON CONSTRAINT constraint_name ]
+//  DO { NOTHING | UPDATE SET assignments... [WHERE where_clause] }` clause.
+struct OnConflictClause {
+  OnConflictAction action = OnConflictAction::NONE;
+  std::vector<std::string> arbiter_columns;
+  std::string constraint_name;
+  std::vector<UpdateAssignment> assignments;
+  std::unique_ptr<Expr> where_clause;
+};
+
 // `[WITH ctes...] INSERT INTO [schema.]table [AS alias] [(columns...)]
-//  { VALUES (...), ... | <SelectStmt> } [RETURNING ...]`.
+//  { VALUES (...), ... | <SelectStmt> } [ON CONFLICT ...] [RETURNING ...]`.
 //
 // Plain `INSERT ... VALUES (...), ...` without `ORDER BY`/`LIMIT`/`WITH`/
 // set-ops populates `values_rows` (`query == nullptr`). `INSERT ... SELECT`,
@@ -761,15 +786,10 @@ struct InsertStmt : Statement {
   std::vector<std::string> columns;
   std::vector<std::vector<std::unique_ptr<Expr>>> values_rows;
   std::unique_ptr<SelectStmt> query;
+  std::optional<OnConflictClause> on_conflict;
   std::vector<TargetEntry> returning;
 
   InsertStmt() noexcept : Statement(StmtKind::INSERT) {}
-};
-
-// Single `col = value` assignment inside `UPDATE ... SET`.
-struct UpdateAssignment {
-  std::string col_name;
-  std::unique_ptr<Expr> value;
 };
 
 // `UPDATE [schema.]table [AS alias] SET assignments... [WHERE where_clause]

@@ -114,6 +114,14 @@ class MdlCollector {
           }
         }
 
+        if (s.on_conflict.has_value()) {
+          for (const ast::UpdateAssignment& assign :
+               s.on_conflict->assignments) {
+            WalkExpr(assign.value.get(), insert_ctes);
+          }
+          WalkExpr(s.on_conflict->where_clause.get(), insert_ctes);
+        }
+
         for (const ast::TargetEntry& ret : s.returning) {
           WalkExpr(ret.expr.get(), insert_ctes);
         }

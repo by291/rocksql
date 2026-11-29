@@ -851,9 +851,49 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
+
+      std::optional<BoundOnConflict> phys_conflict;
+      if (ins.on_conflict.has_value()) {
+        phys_conflict = ins.on_conflict->Clone();
+        if (phys_conflict->action == ast::OnConflictAction::DO_UPDATE &&
+            ins.table != nullptr) {
+          // Lower `DO UPDATE SET` and `WHERE` expressions against a combined
+          // `2 * user_col_count` slot layout:
+          //   - `[0 .. user_cols - 1]`: existing target row (`ins.table_index`)
+          //   - `[user_cols .. 2 * user_cols - 1]`: proposed `EXCLUDED` row
+          const size_t total = ins.table->columns.size();
+          const uint32_t user_cols =
+              (ins.table->has_hidden_rowid && total > 0)
+                  ? static_cast<uint32_t>(total - 1)
+                  : static_cast<uint32_t>(total);
+
+          SlotMap conflict_slots;
+          conflict_slots.reserve(static_cast<size_t>(user_cols) * 2);
+          for (uint32_t c = 0; c < user_cols; ++c) {
+            conflict_slots.emplace(ColumnBinding{ins.table_index, c}, c);
+            conflict_slots.emplace(
+                ColumnBinding{phys_conflict->excluded_table_index, c},
+                user_cols + c);
+          }
+
+          for (BoundUpdateAssignment& assign : phys_conflict->assignments) {
+            if (Status st = ResolvePhysicalExpr(assign.value.get(),
+                                                conflict_slots, lctx);
+                !st.ok()) {
+              return st;
+            }
+          }
+          if (Status st = ResolvePhysicalExpr(phys_conflict->where_expr.get(),
+                                              conflict_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+
       phys = std::make_unique<PhysicalInsertNode>(
           ins.table, ins.column_indices, std::move(child.value()),
-          ins.has_returning, ins.schema);
+          ins.has_returning, ins.schema, std::move(phys_conflict));
       break;
     }
 

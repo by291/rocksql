@@ -219,6 +219,7 @@ if(BUILD_TESTING)
     tests/integration/table_mdl_deferred_drop_test.cpp
     tests/integration/large_txn_spill_test.cpp
     tests/integration/p2_1a_insert_select_returning_test.cpp
+    tests/integration/p2_1b_upsert_and_join_dml_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

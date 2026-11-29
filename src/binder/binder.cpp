@@ -473,6 +473,215 @@ Status BindReturningClause(const std::vector<ast::TargetEntry>& returning_ast,
   return Status::Ok();
 }
 
+// Binds an `INSERT ... ON CONFLICT` clause against `table`:
+//   - Resolves the arbiter specification:
+//       * Omitted arbiter (permitted for `DO NOTHING` only; `42601` for
+//         `DO UPDATE`) -> `ANY_UNIQUE`.
+//       * `ON CONSTRAINT <name>` -> matches `<table>_pkey` (for keyed tables)
+//         or any unique secondary index by name (`42704` if missing).
+//       * `ON CONFLICT (c1, c2, ...)` -> order-insensitive set match against
+//         PK or any unique secondary index (`42P10` if no unique constraint
+//         matches; `42703` for unknown/`_rowid` col; `42601` for duplicates).
+//   - For `DO UPDATE`, constructs `conflict_ctx` containing BOTH the target
+//     table (respecting `target_alias`) and the `EXCLUDED` pseudo-relation so
+//     unqualified columns present in both fail with `42702` (matching PG),
+//     target aliased `"excluded"` fails with `42712`, and `SET` / `WHERE`
+//     expressions (including subqueries) bind cleanly.
+Result<BoundOnConflict> BindOnConflictClause(
+    const ast::OnConflictClause& oc, const TableCatalogEntry& table,
+    std::string_view target_alias, uint64_t target_table_index,
+    const Catalog& catalog, ParamBindState* params,
+    const binder_detail::CteScope* cte_scope) {
+  const uint32_t user_col_count = UserColumnCount(table);
+
+  BoundOnConflict out;
+  out.action = oc.action;
+
+  const bool has_conname = !oc.constraint_name.empty();
+  const bool has_cols = !oc.arbiter_columns.empty();
+
+  if (oc.action == ast::OnConflictAction::DO_UPDATE && !has_conname &&
+      !has_cols) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "ON CONFLICT DO UPDATE requires inference specification or constraint "
+        "name");
+  }
+
+  if (has_conname && has_cols) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "ON CONFLICT cannot specify both constraint name and column list");
+  }
+
+  if (!has_conname && !has_cols) {
+    out.arbiter_kind = OnConflictArbiterKind::ANY_UNIQUE;
+  } else if (has_conname) {
+    const std::string pkey_name = table.table_name + "_pkey";
+    if (!table.has_hidden_rowid && oc.constraint_name == pkey_name) {
+      out.arbiter_kind = OnConflictArbiterKind::PRIMARY_KEY;
+    } else {
+      bool matched = false;
+      for (const IndexCatalogEntry& idx : table.indexes) {
+        if (idx.is_unique && idx.index_name == oc.constraint_name) {
+          out.arbiter_kind = OnConflictArbiterKind::UNIQUE_INDEX;
+          out.arbiter_index_id = idx.index_id;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return Status::Error(
+            SqlState::UNDEFINED_OBJECT,
+            "constraint \"" + oc.constraint_name + "\" for table \"" +
+                table.table_name + "\" does not exist");
+      }
+    }
+  } else {
+    // Resolve column names to an unordered set of user-visible column indices.
+    std::unordered_set<uint32_t> arbiter_set;
+    arbiter_set.reserve(oc.arbiter_columns.size());
+    for (const std::string& col_name : oc.arbiter_columns) {
+      const std::optional<uint32_t> col_idx = table.FindColumnIndex(col_name);
+      if (!col_idx.has_value() || *col_idx >= user_col_count) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + col_name + "\" of relation \"" + table.table_name +
+                "\" does not exist");
+      }
+      if (!arbiter_set.insert(*col_idx).second) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "ON CONFLICT arbiter specifies column \"" + col_name +
+                "\" more than once");
+      }
+    }
+
+    bool matched = false;
+
+    // 1. Check explicit PRIMARY KEY (ignoring hidden `_rowid` on keyless tables).
+    if (!table.has_hidden_rowid &&
+        table.pk_col_indices.size() == arbiter_set.size()) {
+      bool pk_match = true;
+      for (uint32_t pk_col : table.pk_col_indices) {
+        if (!arbiter_set.contains(pk_col)) {
+          pk_match = false;
+          break;
+        }
+      }
+      if (pk_match) {
+        out.arbiter_kind = OnConflictArbiterKind::PRIMARY_KEY;
+        matched = true;
+      }
+    }
+
+    // 2. Otherwise search unique secondary indexes by column-index set.
+    if (!matched) {
+      for (const IndexCatalogEntry& idx : table.indexes) {
+        if (!idx.is_unique || idx.key_columns.size() != arbiter_set.size()) {
+          continue;
+        }
+        bool idx_match = true;
+        for (const IndexColumnDef& kc : idx.key_columns) {
+          if (!arbiter_set.contains(kc.col_idx)) {
+            idx_match = false;
+            break;
+          }
+        }
+        if (idx_match) {
+          out.arbiter_kind = OnConflictArbiterKind::UNIQUE_INDEX;
+          out.arbiter_index_id = idx.index_id;
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    if (!matched) {
+      return Status::Error(
+          SqlState::INVALID_COLUMN_REFERENCE,
+          "there is no unique or exclusion constraint matching the ON CONFLICT "
+          "specification");
+    }
+  }
+
+  if (oc.action == ast::OnConflictAction::DO_NOTHING) {
+    return out;
+  }
+
+  // Build `DO UPDATE` binding scope exposing BOTH the target table (with
+  // optional alias) and the `EXCLUDED` pseudo-table.
+  out.excluded_table_index = AllocateTableIndex();
+
+  BindContext conflict_ctx;
+  conflict_ctx.allow_aggregates = false;
+  conflict_ctx.params = params;
+  conflict_ctx.cte_scope = cte_scope;
+  conflict_ctx.catalog = &catalog;
+
+  if (Status st = AddRelationBinding(
+          &conflict_ctx,
+          TableBinding{table.schema_name, table.table_name,
+                       std::string(target_alias), MakeBaseTableColumns(table),
+                       target_table_index});
+      !st.ok()) {
+    return st;
+  }
+
+  if (Status st = AddRelationBinding(
+          &conflict_ctx,
+          TableBinding{"", "excluded", "excluded", MakeBaseTableColumns(table),
+                       out.excluded_table_index});
+      !st.ok()) {
+    return st;
+  }
+
+  out.assignments.reserve(oc.assignments.size());
+  std::unordered_set<uint32_t> seen_cols;
+  seen_cols.reserve(oc.assignments.size());
+
+  for (const ast::UpdateAssignment& assign : oc.assignments) {
+    const std::optional<uint32_t> col_idx =
+        table.FindColumnIndex(assign.col_name);
+    if (!col_idx.has_value() || *col_idx >= user_col_count) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "column \"" + assign.col_name + "\" of relation \"" +
+              table.table_name + "\" does not exist");
+    }
+    if (!seen_cols.insert(*col_idx).second) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "multiple assignments to same column \"" + assign.col_name + "\"");
+    }
+
+    auto rhs_res =
+        BindExpr(*assign.value, conflict_ctx, table.columns[*col_idx].type);
+    if (!rhs_res.ok()) {
+      return rhs_res.status();
+    }
+
+    auto coerced_res = CoerceForAssignment(
+        std::move(rhs_res.value()), *assign.value,
+        table.columns[*col_idx].type);
+    if (!coerced_res.ok()) {
+      return coerced_res.status();
+    }
+
+    out.assignments.push_back(
+        BoundUpdateAssignment{*col_idx, std::move(coerced_res.value())});
+  }
+
+  auto where_res =
+      BindBooleanPredicate(oc.where_clause.get(), conflict_ctx, "WHERE");
+  if (!where_res.ok()) {
+    return where_res.status();
+  }
+  out.where_expr = std::move(where_res.value());
+
+  return out;
+}
+
 Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
                                                    const Catalog& catalog,
                                                    ParamBindState* params) {
@@ -629,6 +838,18 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
 
       bound->rows.push_back(std::move(aligned_row));
     }
+  }
+
+  // Bind optional `ON CONFLICT` clause before `RETURNING` (`EXCLUDED` is only
+  // visible inside `DO UPDATE`, never inside `RETURNING`).
+  if (stmt.on_conflict.has_value()) {
+    auto oc_res = BindOnConflictClause(*stmt.on_conflict, *table, stmt.alias,
+                                       bound->table_index, catalog, params,
+                                       cte_scope_ptr);
+    if (!oc_res.ok()) {
+      return oc_res.status();
+    }
+    bound->on_conflict = std::move(oc_res.value());
   }
 
   // Bind optional `RETURNING` clause against the target relation (including

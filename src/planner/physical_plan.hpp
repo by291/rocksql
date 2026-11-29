@@ -348,16 +348,19 @@ struct PhysicalInsertNode : PhysicalPlanNode {
   std::vector<uint32_t> column_indices;
 
   bool has_returning = false;
+  std::optional<BoundOnConflict> on_conflict;
 
-  PhysicalInsertNode(std::shared_ptr<const TableCatalogEntry> tbl,
-                     std::vector<uint32_t> col_indices,
-                     std::unique_ptr<PhysicalPlanNode> child,
-                     bool returning_flag = false,
-                     std::vector<ColumnSchema> out_schema = {})
+  PhysicalInsertNode(
+      std::shared_ptr<const TableCatalogEntry> tbl,
+      std::vector<uint32_t> col_indices,
+      std::unique_ptr<PhysicalPlanNode> child, bool returning_flag = false,
+      std::vector<ColumnSchema> out_schema = {},
+      std::optional<BoundOnConflict> conflict_clause = std::nullopt)
       : PhysicalPlanNode(PhysicalPlanKind::INSERT, std::move(out_schema)),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)),
-        has_returning(returning_flag) {
+        has_returning(returning_flag),
+        on_conflict(std::move(conflict_clause)) {
     children.push_back(std::move(child));
   }
 };
@@ -433,8 +436,18 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::DISTINCT:
-    case PhysicalPlanKind::INSERT:
       return;
+
+    case PhysicalPlanKind::INSERT: {
+      const auto& ins = static_cast<const PhysicalInsertNode&>(node);
+      if (ins.on_conflict.has_value()) {
+        for (const BoundUpdateAssignment& a : ins.on_conflict->assignments) {
+          visit(a.value.get());
+        }
+        visit(ins.on_conflict->where_expr.get());
+      }
+      return;
+    }
 
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
