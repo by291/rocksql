@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -314,10 +315,14 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 
 // Binds a `SelectStmt` (CTE, `UNION`, `VALUES`, derived subquery, expression
 // subquery, or top-level query) against `catalog` and optional lexical parent.
+// Optional `fallback_col_types` provides target column hints (e.g. from
+// `INSERT ... SELECT` / `VALUES ... LIMIT` / `UNION`) for untyped `$n`
+// parameters and `SQL_NULL` branches before defaulting to `TEXT`.
 [[nodiscard]] Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     const ast::SelectStmt& stmt, const Catalog& catalog,
     ParamBindState* params, const CteScope* outer_cte_scope,
-    const BindContext* parent_ctx);
+    const BindContext* parent_ctx,
+    std::span<const LogicalType> fallback_col_types = {});
 
 // Top-level entry point for binding a standalone `ast::SelectStmt`.
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindSelect(

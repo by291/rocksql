@@ -971,19 +971,22 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
 Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
     const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
     const CteScope* local_cte_scope, const BindContext* parent_ctx,
-    const BindContext& ctx, std::unique_ptr<BoundSelect> bound) {
+    const BindContext& ctx, std::unique_ptr<BoundSelect> bound,
+    std::span<const LogicalType> fallback_col_types) {
   if (stmt.set_left == nullptr || stmt.set_right == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Binder: UNION SelectStmt missing left or right");
   }
 
   auto left_res = BindSelectNode(*stmt.set_left, catalog, params,
-                                 local_cte_scope, parent_ctx);
+                                 local_cte_scope, parent_ctx,
+                                 fallback_col_types);
   if (!left_res.ok()) {
     return left_res.status();
   }
   auto right_res = BindSelectNode(*stmt.set_right, catalog, params,
-                                  local_cte_scope, parent_ctx);
+                                  local_cte_scope, parent_ctx,
+                                  fallback_col_types);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -1006,7 +1009,10 @@ Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
     const LogicalType rt = bound->set_right->select_list[i].expr->return_type;
     LogicalType common{TypeId::SQL_NULL};
     if (lt.id == TypeId::SQL_NULL && rt.id == TypeId::SQL_NULL) {
-      common = LogicalType{TypeId::TEXT};
+      common = (i < fallback_col_types.size() &&
+                fallback_col_types[i].id != TypeId::SQL_NULL)
+                   ? fallback_col_types[i]
+                   : LogicalType{TypeId::TEXT};
     } else if (lt.id == TypeId::SQL_NULL) {
       common = rt;
     } else if (rt.id == TypeId::SQL_NULL) {
@@ -1056,7 +1062,8 @@ Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
 
 Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
     const ast::SelectStmt& stmt, ParamBindState* params, const BindContext& ctx,
-    std::unique_ptr<BoundSelect> bound) {
+    std::unique_ptr<BoundSelect> bound,
+    std::span<const LogicalType> fallback_col_types) {
   const size_t ncols = stmt.values_rows[0].size();
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> bound_rows;
   std::vector<std::vector<const ast::Expr*>> ast_cols(ncols);
@@ -1068,7 +1075,10 @@ Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
                            "VALUES lists must all be the same length");
     }
     for (size_t c = 0; c < ncols; ++c) {
-      auto cell_res = BindExpr(*row[c], ctx);
+      const LogicalType expected =
+          (c < fallback_col_types.size()) ? fallback_col_types[c]
+                                          : LogicalType{TypeId::SQL_NULL};
+      auto cell_res = BindExpr(*row[c], ctx, expected);
       if (!cell_res.ok()) {
         return cell_res.status();
       }
@@ -1079,9 +1089,11 @@ Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
 
   std::vector<LogicalType> col_types(ncols, LogicalType{TypeId::TEXT});
   for (size_t c = 0; c < ncols; ++c) {
+    const LogicalType fallback =
+        (c < fallback_col_types.size()) ? fallback_col_types[c]
+                                        : LogicalType{TypeId::SQL_NULL};
     auto common_res = ResolveCommonBranchType(
-        &col_exprs[c], ast_cols[c], "VALUES", params,
-        LogicalType{TypeId::SQL_NULL});
+        &col_exprs[c], ast_cols[c], "VALUES", params, fallback);
     if (!common_res.ok()) {
       return common_res.status();
     }
@@ -1089,6 +1101,7 @@ Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
                        ? LogicalType{TypeId::TEXT}
                        : common_res.value();
     for (auto& ce : col_exprs[c]) {
+      PropagateParamType(ce.get(), col_types[c], params, /*allow_widen=*/false);
       ce = EnsureCast(std::move(ce), col_types[c]);
     }
   }
@@ -1181,9 +1194,13 @@ Status BindSelectFromClause(const ast::SelectStmt& stmt, const Catalog& catalog,
 
 Status BindSelectTargets(const std::vector<ast::TargetEntry>& targets,
                          const BindContext& ctx, BoundSelect* bound,
-                         std::vector<bool>* select_has_explicit_alias) {
-  for (const ast::TargetEntry& target : targets) {
+                         std::vector<bool>* select_has_explicit_alias,
+                         std::span<const LogicalType> fallback_col_types = {}) {
+  bool seen_star = false;
+  for (size_t idx = 0; idx < targets.size(); ++idx) {
+    const ast::TargetEntry& target = targets[idx];
     if (target.expr->kind == ast::ExprKind::STAR) {
+      seen_star = true;
       if (ctx.tables.empty()) {
         return Status::Error(
             SqlState::SYNTAX_ERROR,
@@ -1220,7 +1237,11 @@ Status BindSelectTargets(const std::vector<ast::TargetEntry>& targets,
       continue;
     }
 
-    auto bound_expr = BindExpr(*target.expr, ctx);
+    const LogicalType expected_type =
+        (!seen_star && targets.size() == fallback_col_types.size())
+            ? fallback_col_types[idx]
+            : LogicalType{TypeId::SQL_NULL};
+    auto bound_expr = BindExpr(*target.expr, ctx, expected_type);
     if (!bound_expr.ok()) {
       return bound_expr.status();
     }
@@ -1701,7 +1722,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
 
 Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
-    const CteScope* outer_cte_scope, const BindContext* parent_ctx) {
+    const CteScope* outer_cte_scope, const BindContext* parent_ctx,
+    std::span<const LogicalType> fallback_col_types) {
   CteScope local_cte_scope;
   if (Status st = BuildLocalCteScope(stmt.ctes, catalog, params,
                                      outer_cte_scope, parent_ctx,
@@ -1721,11 +1743,12 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 
   if (stmt.set_op != ast::SetOpKind::NONE) {
     return BindUnionSelect(stmt, catalog, params, &local_cte_scope, parent_ctx,
-                           ctx, std::move(bound));
+                           ctx, std::move(bound), fallback_col_types);
   }
 
   if (!stmt.values_rows.empty()) {
-    return BindValuesSelect(stmt, params, ctx, std::move(bound));
+    return BindValuesSelect(stmt, params, ctx, std::move(bound),
+                            fallback_col_types);
   }
 
   if (Status st = BindSelectFromClause(stmt, catalog, params, local_cte_scope,
@@ -1750,7 +1773,8 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   ctx.collected_aggs = &bound->aggregates;
   std::vector<bool> select_has_explicit_alias;
   if (Status st = BindSelectTargets(stmt.targets, ctx, bound.get(),
-                                    &select_has_explicit_alias);
+                                    &select_has_explicit_alias,
+                                    fallback_col_types);
       !st.ok()) {
     return st;
   }

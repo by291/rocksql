@@ -6,7 +6,7 @@
 // RETURNING` with `R4` columnar DML output streaming):
 //   - `INSERT ... SELECT` (full, reordered, omitted nullable cols, assignment
 //     casts, `WITH` CTEs, `UNION` / `ORDER BY` / `LIMIT`, `$n` parameter
-//     inference, `42601` arity mismatch, `42804` type mismatch, `23502` NOT NULL)
+//     inference, `42601` arity mismatch, `42883` type mismatch, `23502` NOT NULL)
 //   - Halloween-safe self-insert (`INSERT INTO t SELECT ... FROM t`), Optimizer
 //     `IndexScan` & column pruning on `INSERT` child, and canonical MDL targets
 //   - `RETURNING` parsing, binding (`*`, `alias.*`, expressions, subqueries,
@@ -626,6 +626,120 @@ TEST(P21aInsertSelectReturningTest,
   EXPECT_EQ(epq_del_res.command_tag, "DELETE 1");
   ASSERT_EQ(epq_del_res.rows.size(), 1u);
   EXPECT_EQ(epq_del_res.rows[0][0].GetInt4(), 1);
+}
+
+// Verifies whole-branch review edge cases:
+//   - `$n` parameter type inference in `INSERT ... VALUES ($1) LIMIT 1`,
+//     `INSERT ... SELECT $1 UNION SELECT $2`, and `SELECT COALESCE($1, $2)` /
+//     `CASE` expressions
+//   - Bare string literal coercion (`'2025-01-01'` -> `DATE`) in
+//     `INSERT ... VALUES (...) LIMIT 1` and `INSERT ... UNION ALL`
+TEST(P21aInsertSelectReturningTest,
+     InsertSelectParamInferenceAndBareLiteralEdgeCases) {
+  P21aTestDb env("review_edge_cases");
+
+  MustExec(*env.session, "CREATE TABLE nums (id INT PRIMARY KEY, v INT)");
+  MustExec(*env.session,
+           "CREATE TABLE events (id INT PRIMARY KEY, dt DATE NOT NULL)");
+
+  // 1. `INSERT INTO nums (id, v) VALUES ($1, $2) ORDER BY 1 LIMIT 1`
+  ASSERT_TRUE(
+      env.session
+          ->Parse("s_val_lim",
+                  "INSERT INTO nums (id, v) VALUES ($1, $2) ORDER BY 1 LIMIT 1 "
+                  "RETURNING id, v",
+                  {})
+          .ok());
+  auto val_desc = env.session->DescribeStatement("s_val_lim");
+  ASSERT_TRUE(val_desc.ok()) << val_desc.status().message();
+  ASSERT_EQ(val_desc.value().param_types.size(), 2u);
+  EXPECT_EQ(val_desc.value().param_types[0].id, TypeId::INT4);
+  EXPECT_EQ(val_desc.value().param_types[1].id, TypeId::INT4);
+
+  ASSERT_TRUE(
+      env.session
+          ->Bind("p_val_lim", "s_val_lim", {},
+                 {std::string("1"), std::string("10")}, {})
+          .ok());
+  auto val_exec = env.session->ExecutePortal("p_val_lim", /*max_rows=*/0);
+  ASSERT_TRUE(val_exec.ok()) << val_exec.status().message();
+  EXPECT_EQ(val_exec.value().command_tag, "INSERT 0 1");
+  ASSERT_EQ(val_exec.value().rows.size(), 1u);
+  EXPECT_EQ(val_exec.value().rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(val_exec.value().rows[0][1].GetInt4(), 10);
+
+  // 2. `INSERT INTO nums (id, v) SELECT $1, 20 UNION SELECT $2, 30`
+  ASSERT_TRUE(
+      env.session
+          ->Parse("s_union_p",
+                  "INSERT INTO nums (id, v) "
+                  "SELECT $1, 20 UNION SELECT $2, 30 RETURNING id",
+                  {})
+          .ok());
+  auto union_desc = env.session->DescribeStatement("s_union_p");
+  ASSERT_TRUE(union_desc.ok()) << union_desc.status().message();
+  ASSERT_EQ(union_desc.value().param_types.size(), 2u);
+  EXPECT_EQ(union_desc.value().param_types[0].id, TypeId::INT4);
+  EXPECT_EQ(union_desc.value().param_types[1].id, TypeId::INT4);
+
+  ASSERT_TRUE(
+      env.session
+          ->Bind("p_union_p", "s_union_p", {},
+                 {std::string("2"), std::string("3")}, {})
+          .ok());
+  auto union_exec = env.session->ExecutePortal("p_union_p", /*max_rows=*/0);
+  ASSERT_TRUE(union_exec.ok()) << union_exec.status().message();
+  EXPECT_EQ(union_exec.value().command_tag, "INSERT 0 2");
+  EXPECT_EQ(union_exec.value().rows.size(), 2u);
+
+  // 3. `INSERT INTO nums (id, v) SELECT COALESCE($1, $2), CASE WHEN true THEN $3 ELSE $4 END`
+  ASSERT_TRUE(
+      env.session
+          ->Parse("s_coal_case",
+                  "INSERT INTO nums (id, v) "
+                  "SELECT COALESCE($1, $2), CASE WHEN true THEN $3 ELSE $4 END "
+                  "RETURNING id, v",
+                  {})
+          .ok());
+  auto cc_desc = env.session->DescribeStatement("s_coal_case");
+  ASSERT_TRUE(cc_desc.ok()) << cc_desc.status().message();
+  ASSERT_EQ(cc_desc.value().param_types.size(), 4u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(cc_desc.value().param_types[i].id, TypeId::INT4);
+  }
+
+  ASSERT_TRUE(env.session
+                  ->Bind("p_coal_case", "s_coal_case", {},
+                         {std::nullopt, std::string("4"), std::string("40"),
+                          std::string("41")},
+                         {})
+                  .ok());
+  auto cc_exec = env.session->ExecutePortal("p_coal_case", /*max_rows=*/0);
+  ASSERT_TRUE(cc_exec.ok()) << cc_exec.status().message();
+  EXPECT_EQ(cc_exec.value().command_tag, "INSERT 0 1");
+  ASSERT_EQ(cc_exec.value().rows.size(), 1u);
+  EXPECT_EQ(cc_exec.value().rows[0][0].GetInt4(), 4);
+  EXPECT_EQ(cc_exec.value().rows[0][1].GetInt4(), 40);
+
+  // 4. Bare string literal `'2025-01-01'` coerced to `DATE` in
+  //    `INSERT ... VALUES (...) LIMIT 1` and `INSERT ... UNION ALL`.
+  QueryResult ev1 = MustExec(
+      *env.session,
+      "INSERT INTO events (id, dt) VALUES (1, '2025-01-01') LIMIT 1 "
+      "RETURNING id, dt");
+  EXPECT_EQ(ev1.command_tag, "INSERT 0 1");
+  ASSERT_EQ(ev1.rows.size(), 1u);
+  EXPECT_EQ(ev1.rows[0][1].ToPgText(), "2025-01-01");
+
+  QueryResult ev2 = MustExec(
+      *env.session,
+      "INSERT INTO events (id, dt) "
+      "SELECT 2, '2025-02-02' UNION ALL SELECT 3, '2025-03-03' "
+      "RETURNING id, dt");
+  EXPECT_EQ(ev2.command_tag, "INSERT 0 2");
+  ASSERT_EQ(ev2.rows.size(), 2u);
+  EXPECT_EQ(ev2.rows[0][1].ToPgText(), "2025-02-02");
+  EXPECT_EQ(ev2.rows[1][1].ToPgText(), "2025-03-03");
 }
 
 }  // namespace

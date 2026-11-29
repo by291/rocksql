@@ -1035,6 +1035,29 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     if (u.arg != nullptr) {
       u.return_type = u.arg->return_type;
     }
+    return;
+  }
+
+  if (expr->kind == BoundExprKind::COALESCE) {
+    auto& c = static_cast<BoundCoalesceExpr&>(*expr);
+    for (auto& arg : c.args) {
+      PropagateParamType(arg.get(), target, params, allow_widen);
+    }
+    if (c.return_type.id == TypeId::SQL_NULL) {
+      c.return_type = target;
+    }
+    return;
+  }
+
+  if (expr->kind == BoundExprKind::CASE) {
+    auto& c = static_cast<BoundCaseExpr&>(*expr);
+    for (auto& w : c.whens) {
+      PropagateParamType(w.result.get(), target, params, allow_widen);
+    }
+    PropagateParamType(c.else_expr.get(), target, params, allow_widen);
+    if (c.return_type.id == TypeId::SQL_NULL) {
+      c.return_type = target;
+    }
   }
 }
 

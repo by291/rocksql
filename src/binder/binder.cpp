@@ -341,6 +341,51 @@ void PropagateInsertSelectParamType(BoundSelect* sel, size_t col_idx,
   }
 }
 
+// Returns true when output column `col_idx` of `q` is composed solely of bare
+// SQL string literals (or `NULL` literals) across plain `SELECT`, standalone
+// `VALUES ... ORDER BY / LIMIT`, and recursive `UNION` branches — matching
+// PostgreSQL's `unknown` literal assignment coercion (e.g. `'2025-01-01'` ->
+// `DATE`) without allowing arbitrary typed `TEXT` columns to coerce implicitly.
+bool IsBareStringLiteralOrNull(const ast::Expr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  if (binder_detail::IsStringLiteral(*expr)) {
+    return true;
+  }
+  return expr->kind == ast::ExprKind::LITERAL &&
+         static_cast<const ast::LiteralExpr&>(*expr).value.IsNull();
+}
+
+bool IsBareStringLiteralQueryColumn(const ast::SelectStmt& q,
+                                    size_t col_idx) noexcept {
+  if (q.set_op != ast::SetOpKind::NONE) {
+    return q.set_left != nullptr && q.set_right != nullptr &&
+           IsBareStringLiteralQueryColumn(*q.set_left, col_idx) &&
+           IsBareStringLiteralQueryColumn(*q.set_right, col_idx);
+  }
+
+  if (!q.values_rows.empty()) {
+    for (const auto& row : q.values_rows) {
+      if (col_idx >= row.size() || !IsBareStringLiteralOrNull(row[col_idx].get())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (col_idx >= q.targets.size()) {
+    return false;
+  }
+  for (size_t i = 0; i <= col_idx; ++i) {
+    if (q.targets[i].expr == nullptr ||
+        q.targets[i].expr->kind == ast::ExprKind::STAR) {
+      return false;
+    }
+  }
+  return IsBareStringLiteralOrNull(q.targets[col_idx].expr.get());
+}
+
 // Validates that an `INSERT ... SELECT` source column type `src_type` can be
 // assigned to `target_col` following the same rules as `CoerceForAssignment`.
 Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
@@ -491,8 +536,14 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
   // Branch A: `INSERT INTO t [(cols...)] <SelectStmt>` (including `WITH`,
   // `UNION`, and `VALUES ... ORDER BY / LIMIT`).
   if (stmt.query != nullptr) {
+    std::vector<LogicalType> target_col_types;
+    target_col_types.reserve(target_col_indices.size());
+    for (uint32_t col_idx : target_col_indices) {
+      target_col_types.push_back(table->columns[col_idx].type);
+    }
+
     auto src_res = BindSelectNode(*stmt.query, catalog, params, cte_scope_ptr,
-                                  /*parent_ctx=*/nullptr);
+                                  /*parent_ctx=*/nullptr, target_col_types);
     if (!src_res.ok()) {
       return src_res.status();
     }
@@ -506,11 +557,6 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
       return Status::Error(SqlState::SYNTAX_ERROR, msg);
     }
 
-    const bool can_inspect_ast_targets =
-        (stmt.query->set_op == ast::SetOpKind::NONE &&
-         stmt.query->values_rows.empty() &&
-         stmt.query->targets.size() == src_bound->select_list.size());
-
     for (size_t i = 0; i < target_col_indices.size(); ++i) {
       const ColumnDef& target_col = table->columns[target_col_indices[i]];
       PropagateInsertSelectParamType(src_bound.get(), i, target_col.type,
@@ -520,9 +566,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
           src_bound->select_list[i].expr != nullptr
               ? src_bound->select_list[i].expr->return_type
               : LogicalType{TypeId::SQL_NULL};
-      const bool is_str_lit =
-          can_inspect_ast_targets && stmt.query->targets[i].expr != nullptr &&
-          binder_detail::IsStringLiteral(*stmt.query->targets[i].expr);
+      const bool is_str_lit = IsBareStringLiteralQueryColumn(*stmt.query, i);
 
       if (Status type_st = ValidateInsertSelectAssignmentType(
               target_col, src_type, is_str_lit);

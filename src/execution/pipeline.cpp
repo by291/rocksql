@@ -251,7 +251,8 @@ Status BuildPipelineChain(
     std::unique_ptr<PhysicalSource>* out_source,
     const PhysicalPlanNode** out_source_plan,
     std::vector<std::unique_ptr<PhysicalOperator>>* out_operators,
-    std::vector<const PhysicalPlanNode*>* out_op_plans) {
+    std::vector<const PhysicalPlanNode*>* out_op_plans,
+    std::shared_ptr<DmlReturningState>* out_dml_returning_state = nullptr) {
   auto record_source_plan = [&](const PhysicalPlanNode* p) {
     if (out_source_plan != nullptr) {
       *out_source_plan = p;
@@ -398,7 +399,8 @@ Status BuildPipelineChain(
       }
       if (Status st = BuildPipelineChain(
               *proj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              out_source, out_source_plan, out_operators, out_op_plans,
+              out_dml_returning_state);
           !st.ok()) {
         return st;
       }
@@ -803,6 +805,10 @@ Status BuildPipelineChain(
             exec_ctx, ret_state);
       }
 
+      if (out_dml_returning_state != nullptr) {
+        *out_dml_returning_state = ret_state;
+      }
+
       emit_breaker(std::move(dml_sink),
                    std::make_unique<DmlReturningSource>(std::move(ret_state)),
                    std::move(child_src), child_src_plan, std::move(child_ops),
@@ -826,6 +832,7 @@ struct RootPipelineComponents {
   PhysicalInsert* insert_sink = nullptr;
   PhysicalUpdate* update_sink = nullptr;
   PhysicalDelete* delete_sink = nullptr;
+  std::shared_ptr<DmlReturningState> dml_returning_state;
 };
 
 Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
@@ -924,7 +931,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(
               plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,
-              &out->source_plan, &out->ops, &out->op_plans);
+              &out->source_plan, &out->ops, &out->op_plans,
+              &out->dml_returning_state);
           !st.ok()) {
         return st;
       }
@@ -1248,7 +1256,8 @@ PipelineExecutor::PipelineExecutor(
     std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
     const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
     PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
-    PhysicalDelete* delete_sink)
+    PhysicalDelete* delete_sink,
+    std::shared_ptr<DmlReturningState> dml_returning_state)
     : telemetry_(std::move(owned_telemetry)),
       active_telemetry_(active_telemetry),
       exec_ctx_(std::move(exec_ctx)),
@@ -1258,7 +1267,8 @@ PipelineExecutor::PipelineExecutor(
       result_sink_(result_sink),
       insert_sink_(insert_sink),
       update_sink_(update_sink),
-      delete_sink_(delete_sink) {}
+      delete_sink_(delete_sink),
+      dml_returning_state_(std::move(dml_returning_state)) {}
 
 Status PipelineExecutor::Execute() {
   if (executed_) {
@@ -1319,6 +1329,9 @@ uint64_t PipelineExecutor::rows_affected() const noexcept {
   }
   if (delete_sink_ != nullptr) {
     return delete_sink_->rows_deleted();
+  }
+  if (dml_returning_state_ != nullptr) {
+    return dml_returning_state_->rows_affected;
   }
   return 0;
 }
@@ -1408,7 +1421,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   return std::make_unique<PipelineExecutor>(
       std::move(pipelines), std::move(owned_telemetry), active_telemetry,
       std::move(effective_ctx), plan.kind, &plan, root.result_sink,
-      root.insert_sink, root.update_sink, root.delete_sink);
+      root.insert_sink, root.update_sink, root.delete_sink,
+      std::move(root.dml_returning_state));
 }
 
 }  // namespace rocksql

@@ -132,14 +132,15 @@ class Pipeline {
 // Executes a topologically ordered multi-pipeline DAG for M1-M3 queries/DML.
 class PipelineExecutor {
  public:
-  PipelineExecutor(std::vector<std::unique_ptr<Pipeline>> pipelines,
-                   std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry,
-                   detail::PipelineTelemetryTable* active_telemetry,
-                   std::shared_ptr<ExecContext> exec_ctx,
-                   PhysicalPlanKind root_kind,
-                   const PhysicalPlanNode* root_plan_node,
-                   QueryResultSink* result_sink, PhysicalInsert* insert_sink,
-                   PhysicalUpdate* update_sink, PhysicalDelete* delete_sink);
+  PipelineExecutor(
+      std::vector<std::unique_ptr<Pipeline>> pipelines,
+      std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry,
+      detail::PipelineTelemetryTable* active_telemetry,
+      std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
+      const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
+      PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
+      PhysicalDelete* delete_sink,
+      std::shared_ptr<DmlReturningState> dml_returning_state = nullptr);
 
   PipelineExecutor(const PipelineExecutor&) = delete;
   PipelineExecutor& operator=(const PipelineExecutor&) = delete;
@@ -189,6 +190,7 @@ class PipelineExecutor {
   PhysicalInsert* insert_sink_ = nullptr;
   PhysicalUpdate* update_sink_ = nullptr;
   PhysicalDelete* delete_sink_ = nullptr;
+  std::shared_ptr<DmlReturningState> dml_returning_state_;
   bool executed_ = false;
 };
 
