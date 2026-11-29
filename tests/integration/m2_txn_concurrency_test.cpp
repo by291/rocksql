@@ -393,8 +393,8 @@ TEST(M2TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart
               kWorkers * kIncrementsPerWorker);
 
     // Explicit transaction rejects non-transactional ANALYZE with 0A000 and
-    // holds shared `txn_schema_lock_`, serializing concurrent DDL cleanly
-    // until COMMIT without deadlock.
+    // holds table-level `AccessShareLock` MDL on `counters`, serializing
+    // concurrent DDL on `counters` cleanly until COMMIT without deadlock.
     auto holder = db->CreateSession();
     ASSERT_TRUE(holder->Execute("BEGIN").ok());
     EXPECT_EQ(
@@ -405,7 +405,7 @@ TEST(M2TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart
     EXPECT_EQ(holder->TransactionStatusChar(), 'E');
     ASSERT_TRUE(holder->Execute("ROLLBACK").ok());
 
-    ASSERT_TRUE(holder->Execute("BEGIN").ok());
+    ASSERT_TRUE(holder->Execute("BEGIN; SELECT COUNT(*) FROM counters;").ok());
     std::atomic<bool> ddl_done{false};
     std::thread ddl_thread([&]() {
       auto ddl_sess = db->CreateSession();

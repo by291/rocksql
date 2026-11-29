@@ -7,10 +7,10 @@
 #      `BackendKeyData` secret keys interrupting `SELECT pg_sleep(10)` ->
 #      `QueryCanceled` (`57014`) while keeping the connection healthy.
 #   2. Proactive Asio-timer `idle_in_transaction_session_timeout` (`25P03`)
-#      terminating an idle connection mid-transaction and releasing
-#      `schema_lock_` so concurrent DDL succeeds immediately.
+#      terminating an idle connection mid-transaction and releasing table MDL
+#      so concurrent same-table DDL succeeds immediately.
 #   3. `pg_cancel_backend(pid)` interrupting another TCP connection running
-#      `pg_sleep(10)` and DDL blocked on `schema_lock_` (`57014`).
+#      `pg_sleep(10)` and same-table DDL blocked on table MDL (`57014`).
 #   4. `pg_terminate_backend(pid)` terminating both an active TCP query and an
 #      idle TCP connection holding `BEGIN` (`57P01` / closed socket).
 #   5. Live `pg_catalog.pg_stat_activity` metadata (`pid`, `usename`, `datname`,
@@ -161,7 +161,7 @@ def test_wire_cancel_request_interrupts_pg_sleep_and_keeps_connection_healthy(
 def test_wire_idle_in_transaction_timeout_terminates_and_unlocks_ddl(
     server: RockSqlServer,
 ) -> None:
-    """Verify Asio idle-in-txn timer fires proactively and releases `schema_lock_`."""
+    """Verify Asio idle-in-txn timer fires proactively and releases table MDL."""
     with server.connect(autocommit=True) as conn2:
         conn2.execute("CREATE TABLE idle_probe (id INT PRIMARY KEY, v INT)")
         conn2.execute("INSERT INTO idle_probe VALUES (1, 10)")
@@ -178,12 +178,14 @@ def test_wire_idle_in_transaction_timeout_terminates_and_unlocks_ddl(
 
             # Sit completely idle without sending any packet from `conn1`: the
             # server's Asio `steady_timer` must fire at ~150ms, abort the active
-            # txn, unlock `schema_lock_`, emit `FATAL 25P03`, and close `conn1`.
+            # txn, release table MDL, emit `FATAL 25P03`, and close `conn1`.
             time.sleep(0.35)
             _wait_for_session_absent(conn2, pid1, timeout=2.0)
 
-            # `conn2` DDL succeeds immediately and uncommitted writes are rolled back.
-            conn2.execute("CREATE TABLE after_idle_timeout (id INT)")
+            # `conn2` same-table DDL succeeds immediately and uncommitted writes
+            # are rolled back.
+            conn2.execute("CREATE INDEX idx_after_idle_timeout ON idle_probe (v)")
+            conn2.execute("DROP INDEX idx_after_idle_timeout")
             assert conn2.execute(
                 "SELECT v FROM idle_probe WHERE id = 1"
             ).fetchone() == (10,)
@@ -249,8 +251,8 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
         assert sleep_err[0].sqlstate == "57014"
         assert conn_sleep.execute("SELECT 99").fetchone() == (99,)
 
-        # 2. Cancel a TCP connection whose `CREATE TABLE` is blocked waiting on
-        #    `Catalog::schema_lock_` behind `conn_holder`'s open `BEGIN`.
+        # 2. Cancel a TCP connection whose `CREATE INDEX` is blocked waiting on
+        #    `lock_probe`'s table MDL behind `conn_holder`'s open `BEGIN`.
         conn_holder.execute("BEGIN")
         conn_holder.execute("SELECT COUNT(*) FROM lock_probe")
 
@@ -258,7 +260,7 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
 
         def run_blocked_ddl() -> None:
             try:
-                conn_ddl.execute("CREATE TABLE blocked_ddl (id INT)")
+                conn_ddl.execute("CREATE INDEX idx_blocked_ddl ON lock_probe (id)")
             except BaseException as exc:  # noqa: BLE001
                 ddl_err.append(exc)
 
@@ -266,12 +268,12 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
         ddl_thread.start()
 
         # `conn_admin` uses schema-qualified `pg_catalog.pg_stat_activity`
-        # (`IsLockFreeAdminSelect`) so it never deadlocks behind `waiting_writers`.
+        # (`IsLockFreeAdminSelect`) so it never blocks on user-table MDL.
         _wait_for_session_state(
             conn_admin,
             ddl_pid,
             "active",
-            query_substring="blocked_ddl",
+            query_substring="idx_blocked_ddl",
         )
 
         assert conn_admin.execute(
@@ -284,11 +286,10 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
         assert isinstance(ddl_err[0], psycopg.errors.QueryCanceled)
         assert ddl_err[0].sqlstate == "57014"
 
-        # Release the holder's shared lock and confirm `conn_ddl` now succeeds.
+        # Release the holder's shared MDL and confirm `conn_ddl` now succeeds.
         conn_holder.execute("COMMIT")
-        conn_ddl.execute("CREATE TABLE blocked_ddl (id INT)")
-        conn_ddl.execute("INSERT INTO blocked_ddl VALUES (7)")
-        assert conn_ddl.execute("SELECT id FROM blocked_ddl").fetchone() == (7,)
+        conn_ddl.execute("CREATE INDEX idx_blocked_ddl ON lock_probe (id)")
+        conn_ddl.execute("DROP INDEX idx_blocked_ddl")
 
 
 def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
@@ -340,12 +341,13 @@ def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
                 assert active_err[0].sqlstate == "57P01"
 
             _wait_for_session_absent(conn_admin, active_pid, timeout=3.0)
-            conn_admin.execute("CREATE TABLE after_active_terminate (id INT)")
+            conn_admin.execute("CREATE INDEX idx_after_active_term ON term_probe (id)")
+            conn_admin.execute("DROP INDEX idx_after_active_term")
             assert conn_admin.execute("SELECT COUNT(*) FROM term_probe").fetchone() == (
                 0,
             )
 
-        # 2. Terminate an idle TCP connection holding `BEGIN` + `schema_lock_`.
+        # 2. Terminate an idle TCP connection holding `BEGIN` + table MDL.
         with server.connect(
             autocommit=True, application_name="idle_term_victim"
         ) as conn_idle:
@@ -362,9 +364,10 @@ def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
             ).fetchone() == (True,)
 
             # Asio `wake_timer` wakes the idle TCP coroutine without waiting for
-            # any packet from `conn_idle`, closing it and freeing `schema_lock_`.
+            # any packet from `conn_idle`, closing it and freeing table MDL.
             _wait_for_session_absent(conn_admin, idle_pid, timeout=3.0)
-            conn_admin.execute("CREATE TABLE after_idle_terminate (id INT)")
+            conn_admin.execute("CREATE INDEX idx_after_idle_term ON term_probe (id)")
+            conn_admin.execute("DROP INDEX idx_after_idle_term")
             assert conn_admin.execute("SELECT COUNT(*) FROM term_probe").fetchone() == (
                 0,
             )

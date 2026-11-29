@@ -362,7 +362,7 @@ def test_pg_locks_sireadlock_join_pg_class_and_pg_stat_activity(
             "FROM pg_catalog.pg_locks l "
             "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
             "JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid "
-            "WHERE l.pid = %t "
+            "WHERE l.pid = %t AND l.mode = 'SIReadLock' "
             "ORDER BY c.relname, l.locktype",
             (s1_pid,),
         ).fetchall()

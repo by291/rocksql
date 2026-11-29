@@ -773,6 +773,7 @@ SELECT l.locktype,
 FROM pg_catalog.pg_locks l
 JOIN pg_catalog.pg_class c ON l.relation = c.oid
 JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid
+WHERE l.mode = 'SIReadLock'
 ORDER BY c.relname, l.locktype
 ----
 tuple	acct	SIReadLock	16384	t	t	t	t	t	slt_ssi_s1:idle in transaction

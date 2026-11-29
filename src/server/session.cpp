@@ -127,25 +127,24 @@ bool IsReadOnlyGuc(std::string_view name) noexcept {
 }
 
 // -----------------------------------------------------------------------------
-// Lock-Free Admin SELECT Classification (`schema_lock_` Bypass Safety)
+// Lock-Free Admin SELECT Classification (Zero-MDL & DEFERRABLE Bypass Safety)
 // -----------------------------------------------------------------------------
 //
-// `SharedGate` is writer-fair: once a DDL statement queues behind an open
-// transaction (`waiting_writers > 0`), every subsequent `IDLE` query that
-// acquires `Catalog::schema_lock_` also queues behind that DDL. To let
-// operators inspect `pg_catalog.pg_stat_activity` / `pg_catalog.pg_locks` and
-// invoke `pg_cancel_backend()` / `pg_terminate_backend()` without deadlocking
-// behind a queued DDL writer, pure admin SELECTs that CANNOT touch any
-// persistent user table or catalog table map may execute without `schema_lock_`.
+// Pure monitoring/admin SELECTs (`SELECT pg_cancel_backend(...)`,
+// `SELECT pg_terminate_backend(...)`, `SELECT * FROM pg_catalog.pg_locks`,
+// `SELECT * FROM pg_catalog.pg_stat_activity`) must never stall behind blocked
+// table MDL writers or `SERIALIZABLE READ ONLY DEFERRABLE` safe-snapshot waits
+// so operators can always inspect lock chains and cancel/terminate blocked
+// sessions.
 //
 // Strict Safety Invariants (ZERO TOCTOU):
 //   1. Table references may ONLY name an in-scope CTE or explicitly
 //      schema-qualified `pg_catalog.pg_stat_activity` /
 //      `pg_catalog.pg_locks`. Unqualified `pg_stat_activity` / `pg_locks` are
-//      intentionally excluded because a concurrent
+//      intentionally excluded here because a concurrent
 //      `CREATE TABLE public.pg_stat_activity` (or `public.pg_locks`) could
 //      shadow them between this pre-check and `Binder::Bind`, causing a
-//      user-table scan without `schema_lock_`.
+//      user-table scan to bypass `DEFERRABLE` safe-snapshot waits.
 //   2. `::regclass` casts and any scalar function marked
 //      `FunctionVolatility::CATALOG_DEPENDENT` (e.g. `pg_get_indexdef`,
 //      `pg_relation_is_publishable`) consult `Catalog` user-table metadata, so
@@ -231,7 +230,7 @@ bool IsLockFreeExpr(const ast::Expr* expr,
       const auto& fc = static_cast<const ast::FuncCallExpr&>(*expr);
       // Reject any `CATALOG_DEPENDENT` function dynamically via
       // `FunctionRegistry` so newly added catalog-reading functions/aliases
-      // can never silently bypass `schema_lock_`.
+      // can never silently bypass `DEFERRABLE` checks.
       const ScalarFunction* fn =
           FunctionRegistry::Instance().LookupScalar(fc.func_name);
       if (fn != nullptr &&
@@ -267,7 +266,7 @@ bool IsLockFreeTableRef(const ast::TableRef& tr,
   // bypass `public.*` lookup and resolve strictly to thread-safe live virtual
   // snapshots (`SessionRegistry::Snapshot()` / `LockManager::Snapshot()`)
   // without touching persistent user-table metadata — letting operators inspect
-  // blocking lock chains even while a DDL writer is queued on `schema_lock_`.
+  // blocking lock chains immediately without waiting on MDL or `DEFERRABLE`.
   return tr.schema_name == "pg_catalog" &&
          (tr.table_name == "pg_stat_activity" || tr.table_name == "pg_locks");
 }
@@ -532,17 +531,19 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
 }
 
 // Lowers a bound DML/SELECT statement through M1-M3 logical optimization (using
-// persisted CBO statistics when `catalog` is non-null) into a `PhysicalPlanNode`
-// tree ready for `EXPLAIN` formatting or `PipelineBuilder::BuildExecutor`.
+// persisted CBO statistics and skipping secondary indexes with
+// `created_commit_ts > snapshot_read_ts`) into a `PhysicalPlanNode` tree ready
+// for `EXPLAIN` formatting or `PipelineBuilder::BuildExecutor`.
 Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
-    const BoundStatement& bound, const Catalog* catalog) {
+    const BoundStatement& bound, const Catalog* catalog,
+    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max()) {
   auto logical_res = Planner::CreateLogicalPlan(bound);
   if (!logical_res.ok()) {
     return logical_res.status();
   }
 
-  std::unique_ptr<LogicalPlanNode> optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical_res).value(), catalog);
+  std::unique_ptr<LogicalPlanNode> optimized = Planner::OptimizeLogicalPlan(
+      std::move(logical_res).value(), catalog, snapshot_read_ts);
 
   return Planner::CreatePhysicalPlan(*optimized, catalog);
 }
@@ -662,10 +663,9 @@ Session::Session(Database* db, SessionInitInfo init)
 }
 
 Session::~Session() {
-  // Always abort & destroy any catalog overlay and `active_txn_` BEFORE
-  // unlocking `txn_schema_excl_lock_` / `txn_schema_lock_`, and unregister
-  // from `SessionRegistry` ONLY AFTER any active txn and schema lock are
-  // released cleanly.
+  // Always abort & destroy any uncommitted catalog overlay BEFORE
+  // `TxnManager::Abort()` releases MDL/row locks in `LockManager`, and
+  // unregister from `SessionRegistry` ONLY AFTER locks are released cleanly.
   AbortAndResetExplicitTxn("disconnect");
   if (db_ != nullptr && db_->session_registry() != nullptr &&
       activity_ != nullptr) {
@@ -858,47 +858,16 @@ bool Session::NeedsSafeSnapshot(const Transaction* txn) const noexcept {
          !txn->safe_snapshot_exempt();
 }
 
-Status Session::EnsureSafeSnapshot(
-    Transaction* txn, std::shared_lock<SharedGate>* held_shared_lock) {
+Status Session::EnsureSafeSnapshot(Transaction* txn) {
   if (!NeedsSafeSnapshot(txn)) {
     return Status::Ok();
   }
 
-  // `READ ONLY` transactions can never hold an exclusive schema lock.
-  // Temporarily releasing any held shared `schema_lock_` while sleeping on
-  // `SsiManager::State::cv` prevents cross-subsystem deadlocks when a
-  // concurrent `SERIALIZABLE` RW transaction tries to upgrade `schema_lock_`
-  // to exclusive for DDL before committing.
-  assert(!txn_schema_excl_lock_.owns_lock());
-  if (held_shared_lock != nullptr && held_shared_lock->owns_lock()) {
-    held_shared_lock->unlock();
-  }
-
-  // Wait zero-polling on `SsiManager` until a provably safe snapshot is
-  // obtained (honoring `statement_timeout`, `pg_cancel_backend`, and
-  // termination).
-  Status safe_st = db_->txn_manager()->AcquireSafeSnapshot(txn, activity_.get());
-  if (!safe_st.ok()) {
-    return safe_st;
-  }
-
-  // Re-acquire the caller's shared `schema_lock_` immediately after acquiring
-  // the safe snapshot (still before binding/planning any query).
-  if (held_shared_lock != nullptr) {
-    if (db_->catalog() == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session missing Catalog while re-acquiring schema lock");
-    }
-    auto lock_res = db_->catalog()->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      return lock_res.status();
-    }
-    *held_shared_lock = std::move(lock_res).value();
-  }
-
-  return Status::Ok();
+  // Callers MUST invoke `EnsureSafeSnapshot()` strictly BEFORE acquiring any
+  // MDL locks for the statement (and before any prior query has acquired MDL)
+  // so sleeping on `SsiManager::State::cv` holds zero MDL locks and cannot
+  // deadlock against concurrent RW transactions running DDL before committing.
+  return db_->txn_manager()->AcquireSafeSnapshot(txn, activity_.get());
 }
 
 void Session::SyncApplicationName() noexcept {
@@ -1002,59 +971,193 @@ Status Session::CheckSessionAliveAndIdleTimeout() {
   return Status::Ok();
 }
 
-bool Session::HoldsAnyTxnSchemaLock() const noexcept {
-  return txn_schema_lock_.owns_lock() || txn_schema_excl_lock_.owns_lock();
-}
+Status Session::AcquireMdlTargets(uint64_t owner_id,
+                                  const std::vector<MdlLockTarget>& targets) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+  LockManager* lock_mgr = txn_mgr->lock_manager();
 
-void Session::UnlockTxnSchemaLocks() noexcept {
-  if (txn_schema_excl_lock_.owns_lock()) {
-    txn_schema_excl_lock_.unlock();
-  }
-  if (txn_schema_lock_.owns_lock()) {
-    txn_schema_lock_.unlock();
-  }
-}
-
-Status Session::UpgradeTxnSchemaLockToExclusive() {
-  if (db_ == nullptr || db_->catalog() == nullptr ||
-      db_->txn_manager() == nullptr || !active_txn_) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Session::UpgradeTxnSchemaLockToExclusive called without active "
-        "transaction");
-  }
-
-  if (txn_schema_excl_lock_.owns_lock()) {
+  if (targets.empty()) {
+    // Even statements requiring zero table/index MDL (e.g., scalar queries,
+    // `pg_catalog.pg_locks`, transaction control) must still observe pending
+    // cancellation, termination, or statement timeout promptly.
+    if (activity_) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
     return Status::Ok();
   }
 
-  Catalog* catalog = db_->catalog();
-
-  // Defensive guard: an active `IN_TXN` session normally holds shared
-  // `txn_schema_lock_`, unless a prior safe-snapshot wait left it unlocked
-  // before recovery. Acquire shared lock first so
-  // `TryUpgradeSchemaLockToExclusive` always observes a held shared lock.
-  if (!txn_schema_lock_.owns_lock()) {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      return lock_res.status();
-    }
-    txn_schema_lock_ = std::move(lock_res).value();
+  if (lock_mgr == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::AcquireMdlTargets called without LockManager");
   }
 
-  // Supply a zero-nesting `LockManager` WFG probe so `SharedGate` can detect
-  // cross-lock `RowLock <-> SchemaLock` cycles immediately while waiting for
-  // concurrent readers to drain.
-  auto deadlock_check = [txn_mgr = db_->txn_manager(),
-                         txn_id = active_txn_->txn_id()]() {
-    return txn_mgr->lock_manager() != nullptr &&
-           txn_mgr->lock_manager()->HasWaiterForHolder(txn_id);
-  };
+  // Capture undo mark before acquiring multi-target MDL so any mid-list failure
+  // (`40P01`, `55P03`, `57014`, `57P01`) atomically rolls back locks granted in
+  // this call while preserving any pre-existing transaction locks.
+  const size_t undo_mark = lock_mgr->CaptureUndoMark(owner_id);
+  const uint32_t session_pid = activity_ ? activity_->pid() : conn_id_;
 
-  return catalog->TryUpgradeSchemaLockToExclusive(
-      txn_schema_lock_, activity_.get(), gucs_.effective.lock_timeout_ms,
-      std::move(deadlock_check), &txn_schema_excl_lock_);
+  for (const MdlLockTarget& target : targets) {
+    const std::string_view schema_sv =
+        target.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                              : std::string_view{target.schema};
+
+    // Resolve `table_id` outside `LockManager::State::mu` so `pg_locks`
+    // renders real `pg_class.oid` values for existing tables/indexes while
+    // keeping `Catalog::cache_mu_` and `LockManager::State::mu` disjoint.
+    uint32_t table_id = 0;
+    if (target.kind == LockResourceKind::RELATION) {
+      if (auto tbl_res = catalog->GetTable(schema_sv, target.name);
+          tbl_res.ok()) {
+        table_id = tbl_res.value()->table_id;
+      }
+    } else if (target.kind == LockResourceKind::OBJECT) {
+      if (auto idx_res = catalog->GetIndex(schema_sv, target.name);
+          idx_res.ok()) {
+        table_id = idx_res.value().table_id;
+      }
+    }
+
+    const std::string mdl_key =
+        (target.kind == LockResourceKind::OBJECT)
+            ? LockManager::EncodeIndexMdlKey(schema_sv, target.name)
+            : LockManager::EncodeTableMdlKey(schema_sv, target.name);
+
+    auto acq_res = lock_mgr->Acquire(
+        owner_id, session_pid, table_id, mdl_key, target.mode,
+        LockWaitPolicy::BLOCK, activity_.get(),
+        gucs_.effective.lock_timeout_ms, target.kind);
+    if (!acq_res.ok()) {
+      lock_mgr->RollbackToUndoMark(owner_id, undo_mark);
+      return acq_res.status();
+    }
+  }
+
+  return Status::Ok();
+}
+
+Status Session::AcquireDropIndexMdl(uint64_t owner_id,
+                                    const ast::DropIndexStmt& stmt) {
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+  LockManager* lock_mgr = txn_mgr->lock_manager();
+
+  if (stmt.schema_name == "pg_catalog" || stmt.index_name.empty()) {
+    return AcquireMdlTargets(owner_id, {});
+  }
+  if (lock_mgr == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::AcquireDropIndexMdl called without LockManager");
+  }
+
+  const std::string norm_schema =
+      stmt.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                               : stmt.schema_name;
+
+  // Bounded peek-sort-lock-verify retry loop for `DROP INDEX`:
+  //
+  // Why `DROP INDEX` peeks before locking and re-verifies after locking:
+  //   `CREATE INDEX` acquires `(RELATION, table)` strictly before `(OBJECT,
+  //   index)`. If `DROP INDEX` locked `(OBJECT, index)` before discovering its
+  //   owning table and locking `(RELATION, table)`, concurrent DDL/DML could
+  //   invert lock order into an AB-BA cycle. Peeking first lets
+  //   `CanonicalizeMdlTargets` sort `(RELATION, table)` before `(OBJECT,
+  //   index)` identically to `CREATE INDEX`, and re-verifying after grant
+  //   catches any concurrent table drop / index move between peek and grant.
+  constexpr int kMaxDropIndexRetries = 8;
+  for (int attempt = 0; attempt <= kMaxDropIndexRetries; ++attempt) {
+    bool peek_exists = false;
+    uint32_t peek_table_id = 0;
+    std::string peek_tbl_schema;
+    std::string peek_tbl_name;
+
+    if (auto idx_res = catalog->GetIndex(norm_schema, stmt.index_name);
+        idx_res.ok()) {
+      auto tbl_res = catalog->GetTableById(idx_res.value().table_id);
+      if (!tbl_res.ok()) {
+        // Owning table vanished concurrently between `GetIndex` and
+        // `GetTableById`; re-peek cleanly without holding stale locks.
+        continue;
+      }
+      peek_exists = true;
+      peek_table_id = tbl_res.value()->table_id;
+      peek_tbl_schema = tbl_res.value()->schema_name;
+      peek_tbl_name = tbl_res.value()->table_name;
+    }
+
+    std::vector<MdlLockTarget> targets;
+    targets.push_back(MdlLockTarget{
+        LockResourceKind::OBJECT,
+        norm_schema,
+        stmt.index_name,
+        RowLockMode::EXCLUSIVE,
+    });
+    if (peek_exists) {
+      targets.push_back(MdlLockTarget{
+          LockResourceKind::RELATION,
+          peek_tbl_schema,
+          peek_tbl_name,
+          RowLockMode::EXCLUSIVE,
+      });
+    }
+    CanonicalizeMdlTargets(&targets);
+
+    const size_t undo_mark = lock_mgr->CaptureUndoMark(owner_id);
+    if (Status acq_st = AcquireMdlTargets(owner_id, targets); !acq_st.ok()) {
+      return acq_st;
+    }
+
+    // Re-verify index ownership strictly under the acquired MDL locks.
+    auto verify_idx = catalog->GetIndex(norm_schema, stmt.index_name);
+    bool matches = false;
+    if (!peek_exists) {
+      matches = !verify_idx.ok();
+    } else if (verify_idx.ok() &&
+               verify_idx.value().table_id == peek_table_id) {
+      auto verify_tbl = catalog->GetTableById(verify_idx.value().table_id);
+      if (verify_tbl.ok() &&
+          verify_tbl.value()->schema_name == peek_tbl_schema &&
+          verify_tbl.value()->table_name == peek_tbl_name) {
+        matches = true;
+      }
+    }
+
+    if (matches) {
+      return Status::Ok();
+    }
+
+    // Concurrent DDL created, dropped, or moved this index before our locks
+    // landed: unwind only this attempt's locks and retry with fresh metadata.
+    lock_mgr->RollbackToUndoMark(owner_id, undo_mark);
+  }
+
+  return Status::Error(
+      SqlState::SERIALIZATION_FAILURE,
+      "could not serialize access due to concurrent DDL during DROP INDEX");
+}
+
+Status Session::AcquireStatementMdl(uint64_t owner_id,
+                                    const ast::Statement& stmt,
+                                    bool force_share) {
+  if (!force_share && stmt.kind == ast::StmtKind::DROP_INDEX) {
+    return AcquireDropIndexMdl(
+        owner_id, static_cast<const ast::DropIndexStmt&>(stmt));
+  }
+
+  std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, db_->catalog());
+  if (force_share) {
+    // Extended Query `Parse` downgrades every extracted MDL target to `SHARE`
+    // so prepare-time validation never acquires `EXCLUSIVE` DDL locks early.
+    for (MdlLockTarget& target : targets) {
+      target.mode = RowLockMode::SHARE;
+    }
+  }
+  return AcquireMdlTargets(owner_id, targets);
 }
 
 void Session::AbortAndResetExplicitTxn(std::string_view reason) {
@@ -1062,8 +1165,8 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
     const uint64_t txn_id = active_txn_->txn_id();
 
     // Discard any uncommitted transactional catalog overlay strictly BEFORE
-    // unlocking `txn_schema_excl_lock_` so no concurrent session can ever
-    // observe uncommitted DDL state or collide on the single active overlay.
+    // `TxnManager::Abort()` releases MDL/row locks in `LockManager`, so no
+    // woken waiter can ever observe uncommitted DDL state.
     if (db_ != nullptr && db_->catalog() != nullptr) {
       db_->catalog()->AbortTxnOverlay(txn_id);
     }
@@ -1075,8 +1178,6 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
                   txn_id, reason);
     active_txn_.reset();
   }
-
-  UnlockTxnSchemaLocks();
 
   // `SET SESSION CHARACTERISTICS` is transactional in PostgreSQL: when an
   // explicit transaction aborts (full ROLLBACK, failed COMMIT, or disconnect),
@@ -1103,28 +1204,10 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
 }
 
 Status Session::BeginChainedTxn(TxnCharacteristics chars) {
-  Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
 
-  // DDL fairness invariant: always release any previous shared or exclusive
-  // schema lock BEFORE acquiring the chained transaction's fresh shared lock.
-  // `SharedGate` blocks readers whenever `waiting_writers_ > 0`, so dropping
-  // and re-acquiring the shared lock gives any queued DDL writer immediate
-  // priority between chained transactions instead of starving it indefinitely.
-  // `active_txn_` is always reset/aborted prior to calling `BeginChainedTxn`
-  // so no `Transaction` handle ever outlives its schema lock.
-  UnlockTxnSchemaLocks();
-
-  auto lock_res = catalog->TryAcquireSchemaSharedLock(
-      activity_.get(), gucs_.effective.lock_timeout_ms);
-  if (!lock_res.ok()) {
-    txn_state_ = TxnState::IDLE;
-    idle_in_txn_since_ns_ = 0;
-    SyncActivityTxnState();
-    return lock_res.status();
-  }
-  std::shared_lock<SharedGate> schema_lock = std::move(lock_res).value();
-
+  // Lazy per-statement MDL: chained transactions start with ZERO MDL locks so
+  // unrelated tables never contend across transaction boundaries.
   std::unique_ptr<Transaction> txn =
       txn_mgr->Begin(chars.isolation_level, chars.access_mode,
                      chars.deferrable, conn_id_);
@@ -1136,7 +1219,6 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
                          "Session failed to begin chained transaction");
   }
 
-  txn_schema_lock_ = std::move(schema_lock);
   active_txn_ = std::move(txn);
   txn_state_ = TxnState::IN_TXN;
   txn_saved_session_chars_ = session_default_txn_chars_;
@@ -1208,29 +1290,8 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
     return item.second.created_at_savepoint_depth > target_depth;
   });
 
-  // If this transaction entered `FAILED_TXN` while `txn_schema_lock_` was
-  // temporarily unlocked during a `DEFERRABLE` safe-snapshot wait, re-acquire
-  // shared `txn_schema_lock_` BEFORE transitioning back to `IN_TXN` (keeping
-  // `FAILED_TXN` intact on timeout/cancel or aborting on `57P01`).
-  if (!HoldsAnyTxnSchemaLock()) {
-    if (db_ == nullptr || db_->catalog() == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session missing Catalog on ROLLBACK TO SAVEPOINT");
-    }
-    auto lock_res = db_->catalog()->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      if (lock_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      }
-      return lock_res.status();
-    }
-    txn_schema_lock_ = std::move(lock_res).value();
-  }
-
   // `ROLLBACK TO SAVEPOINT` recovers an aborted (`FAILED_TXN` / `'E'`) block
-  // back to active `IN_TXN` (`'T'`).
+  // back to active `IN_TXN` (`'T'`) while keeping pre-savepoint MDL/row locks.
   txn_state_ = TxnState::IN_TXN;
 
   spdlog::debug(
@@ -1509,8 +1570,9 @@ Result<QueryResult> Session::ExecuteStatement(
 
   Result<QueryResult> res = dispatch();
   if (!res.ok() && res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-    // Ensure a terminated session (`57P01`) never leaves `active_txn_` or
-    // `txn_schema_lock_` pinned regardless of which statement phase triggered it.
+    // Ensure a terminated session (`57P01`) never leaves `active_txn_`,
+    // uncommitted catalog overlays, or MDL/row locks pinned regardless of
+    // which statement phase triggered it.
     AbortForTermination();
   }
   return res;
@@ -1549,7 +1611,6 @@ Result<QueryResult> Session::ExecuteInIdleState(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx) {
-  Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
 
   // ---------------------------------------------------------------------------
@@ -1564,14 +1625,14 @@ Result<QueryResult> Session::ExecuteInIdleState(
     const bool deferrable =
         begin_stmt.deferrable.value_or(session_default_txn_chars_.deferrable);
 
-    // Pin shared `schema_lock_` BEFORE creating `active_txn_` so DDL can never
-    // run mid-transaction, while concurrent explicit transactions share the lock.
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      return lock_res.status();
+    if (activity_) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
     }
-    std::shared_lock<SharedGate> schema_lock = std::move(lock_res).value();
+
+    // Lazy per-statement MDL: `BEGIN` acquires ZERO metadata locks so long-lived
+    // explicit transactions touching `t1` never block DDL on unrelated tables.
     std::unique_ptr<Transaction> txn =
         txn_mgr->Begin(iso, mode, deferrable, conn_id_);
     if (!txn) {
@@ -1579,7 +1640,6 @@ Result<QueryResult> Session::ExecuteInIdleState(
                            "Session::Execute failed to begin transaction");
     }
 
-    txn_schema_lock_ = std::move(schema_lock);
     active_txn_ = std::move(txn);
     txn_state_ = TxnState::IN_TXN;
     txn_saved_session_chars_ = session_default_txn_chars_;
@@ -1697,18 +1757,18 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   // `ANALYZE [table]` (Table & Column Optimizer Statistics Collection)
   // ---------------------------------------------------------------------------
-  // Holds `schema_lock_` SHARED so concurrent SELECT/DML sessions run freely
-  // while `DROP TABLE` / DDL serialize around it. `Catalog::UpdateTableStats`
-  // takes `cache_mu_` uniquely under shared `schema_lock_` (`schema_lock_` ->
-  // `cache_mu_`).
+  // Holds `SHARE` MDL on the target table(s) so concurrent SELECT/DML runs
+  // freely while DDL on those same tables serializes around `ANALYZE`.
   if (stmt.kind == ast::StmtKind::ANALYZE) {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      return lock_res.status();
+    const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+    ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+
+    std::vector<MdlLockTarget> targets =
+        ExtractMdlTargets(stmt, db_->catalog());
+    if (Status mdl_st = AcquireMdlTargets(owner_id, targets); !mdl_st.ok()) {
+      return mdl_st;
     }
-    auto schema_lock = std::move(lock_res).value();
-    return ExecuteAnalyze(stmt);
+    return ExecuteAnalyze(stmt, &targets);
   }
 
   // ---------------------------------------------------------------------------
@@ -1734,57 +1794,56 @@ Result<QueryResult> Session::ExecuteInIdleState(
     return ro_st;
   }
 
-  // Hold `schema_lock_` SHARED across bind -> optimize -> plan -> execute ->
-  // commit whenever the statement may touch persistent user tables or catalog
-  // schema tables. Pure scalar queries (`pg_cancel_backend`,
-  // `pg_terminate_backend`, `pg_backend_pid`, `pg_sleep`) and
-  // `pg_stat_activity` / `pg_locks` scans never touch user table keyspaces, so
-  // skipping `schema_lock_` lets an admin session inspect live sessions and
-  // locks and cancel a blocked DDL writer even while `waiting_writers > 0`.
+  // Acquire table/index `SHARE` MDL across bind -> optimize -> plan -> execute
+  // -> commit using a pre-allocated `owner_id` adopted into `Transaction` so
+  // MDL locks and any row locks share the exact same `LockManager` owner ID.
   //
-  // For `SERIALIZABLE READ ONLY DEFERRABLE`, defer acquiring shared
-  // `schema_lock_` until AFTER `EnsureSafeSnapshot()` returns so sleeping on
-  // `SsiManager::State::cv` never blocks a concurrent RW transaction from
-  // upgrading `schema_lock_` for DDL. For all other modes, acquire
-  // `schema_lock_` strictly BEFORE `txn_mgr->Begin()` so `read_ts_` observes
-  // any just-committed DDL.
-  std::shared_lock<SharedGate> schema_lock;
-  std::unique_ptr<Transaction> txn;
+  // Lock-free admin SELECTs (`pg_catalog.pg_locks`,
+  // `pg_catalog.pg_stat_activity`, `pg_cancel_backend`, `pg_sleep`) emit zero
+  // MDL targets and skip `EnsureSafeSnapshot()` so monitoring never stalls.
+  //
+  // For `SERIALIZABLE READ ONLY DEFERRABLE`, start `Transaction` and finish
+  // `EnsureSafeSnapshot()` FIRST before acquiring MDL so sleeping on
+  // `SsiManager::State::cv` holds zero MDL locks and cannot deadlock against
+  // concurrent RW DDL. For all other modes, acquire MDL strictly BEFORE
+  // `txn_mgr->Begin(..., owner_id)` so `read_ts_` observes all committed DDL
+  // on target tables.
+  const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+  ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+
   const bool lock_free_admin = IsLockFreeAdminSelect(stmt);
-  const bool defer_schema_lock =
+  const bool defer_mdl =
       !lock_free_admin &&
       session_default_txn_chars_.isolation_level ==
           IsolationLevel::SERIALIZABLE &&
       session_default_txn_chars_.access_mode == AccessMode::READ_ONLY &&
       session_default_txn_chars_.deferrable;
 
-  if (lock_free_admin || defer_schema_lock) {
+  if (lock_free_admin || defer_mdl) {
     if (activity_) {
       if (Status st = activity_->CheckCancelled(); !st.ok()) {
         return st;
       }
     }
   } else {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      return lock_res.status();
+    if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
+      return mdl_st;
     }
-    schema_lock = std::move(lock_res).value();
   }
 
-  txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
-                       session_default_txn_chars_.access_mode,
-                       session_default_txn_chars_.deferrable, conn_id_);
+  std::unique_ptr<Transaction> txn = txn_mgr->Begin(
+      session_default_txn_chars_.isolation_level,
+      session_default_txn_chars_.access_mode,
+      session_default_txn_chars_.deferrable, conn_id_, owner_id);
   if (!txn) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::Execute failed to begin transaction");
   }
+  owner_guard.Disarm();
   last_txn_id_ = txn->txn_id();
 
   if (!lock_free_admin) {
-    if (Status safe_st = EnsureSafeSnapshot(txn.get(), nullptr);
-        !safe_st.ok()) {
+    if (Status safe_st = EnsureSafeSnapshot(txn.get()); !safe_st.ok()) {
       txn_mgr->Abort(txn.get());
       if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         AbortForTermination();
@@ -1792,17 +1851,15 @@ Result<QueryResult> Session::ExecuteInIdleState(
       return safe_st;
     }
 
-    if (defer_schema_lock) {
-      auto lock_res = catalog->TryAcquireSchemaSharedLock(
-          activity_.get(), gucs_.effective.lock_timeout_ms);
-      if (!lock_res.ok()) {
+    if (defer_mdl) {
+      if (Status mdl_st = AcquireStatementMdl(txn->txn_id(), stmt);
+          !mdl_st.ok()) {
         txn_mgr->Abort(txn.get());
-        if (lock_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
           AbortForTermination();
         }
-        return lock_res.status();
+        return mdl_st;
       }
-      schema_lock = std::move(lock_res).value();
     }
   }
 
@@ -1858,11 +1915,11 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     const TxnCharacteristics prev_chars = active_txn_->characteristics();
     last_txn_id_ = txn_id;
 
-    // Attempt atomic MVCC + transactional catalog commit BEFORE releasing
-    // `txn_schema_lock_` / `txn_schema_excl_lock_`. Regardless of whether
-    // Commit succeeds or fails (e.g. `40001` / `23505`), PostgreSQL ends the
-    // transaction block, clears open portals, and restores `'I'` (without
-    // chaining on commit failure).
+    // Attempt atomic MVCC + transactional catalog commit BEFORE
+    // `CompleteCommittedTransaction()` releases MDL/row locks in `LockManager`.
+    // Regardless of whether Commit succeeds or fails (e.g. `40001` / `23505`),
+    // PostgreSQL ends the transaction block, clears open portals, and restores
+    // `'I'` (without chaining on commit failure).
     Status commit_st = txn_mgr->Commit(active_txn_.get(), db_->catalog());
     if (!commit_st.ok()) {
       AbortAndResetExplicitTxn("commit_failed");
@@ -1892,7 +1949,6 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
       return QueryResult{.command_tag = "COMMIT"};
     }
 
-    UnlockTxnSchemaLocks();
     txn_state_ = TxnState::IDLE;
     idle_in_txn_since_ns_ = 0;
     SyncActivityTxnState();
@@ -2036,7 +2092,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
   // ---------------------------------------------------------------------------
   // Transactional DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`) Inside
-  // `IN_TXN` (Upgrades Shared `txn_schema_lock_` -> Exclusive)
+  // `IN_TXN` (Per-Object `AccessExclusiveLock` MDL)
   // ---------------------------------------------------------------------------
   if (IsDdlStmt(stmt.kind)) {
     if (!active_txn_) {
@@ -2045,26 +2101,28 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
                            "Session missing active transaction");
     }
 
-    // Check read-only rejection (`25006`) strictly BEFORE upgrading
-    // `schema_lock_` so a `READ ONLY` transaction never blocks DDL writers or
-    // triggers upgrade deadlock detection.
+    // Check read-only rejection (`25006`) strictly BEFORE acquiring
+    // `AccessExclusiveLock` MDL so a `READ ONLY` transaction never blocks DDL
+    // writers or triggers deadlock detection.
     if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
         !ro_st.ok()) {
       return FailInTxn(std::move(ro_st));
     }
 
-    if (Status up_st = UpgradeTxnSchemaLockToExclusive(); !up_st.ok()) {
-      if (up_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+    if (Status mdl_st = AcquireStatementMdl(active_txn_->txn_id(), stmt);
+        !mdl_st.ok()) {
+      active_txn_->RollbackStatement();
+      if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         AbortForTermination();
-        return up_st;
+        return mdl_st;
       }
-      return FailInTxn(std::move(up_st));
+      return FailInTxn(std::move(mdl_st));
     }
 
     // Mark the transaction as having consumed snapshot/catalog state (forbidding
     // subsequent `SET TRANSACTION` with `25001`), and refresh `READ COMMITTED`
-    // `read_ts_` strictly AFTER acquiring exclusive `schema_lock_` so
-    // `CREATE INDEX` backfills observe `read_ts_ == global_ts_`.
+    // `read_ts_` strictly AFTER acquiring `AccessExclusiveLock` MDL so
+    // `CREATE INDEX` backfills observe `read_ts_ == global_ts_` on the table.
     active_txn_->MarkQueryExecuted();
     txn_mgr->BeginStatement(active_txn_.get());
 
@@ -2078,11 +2136,17 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
       }
       return ddl_res.status();
     }
+
+    // Promote newly acquired `AccessExclusiveLock` MDL past `stmt_undo_mark`
+    // even for pure-metadata DDL (`CREATE/DROP TABLE`, `DROP INDEX`) so a
+    // later statement failure cannot unwind an earlier succeeded DDL's MDL,
+    // while `ROLLBACK TO SAVEPOINT` still unwinds it cleanly.
+    active_txn_->CommitStatement();
     return ddl_res;
   }
 
   // ---------------------------------------------------------------------------
-  // `EXPLAIN [ANALYZE]` Inside `IN_TXN` (Reuses Held `txn_schema_lock_`)
+  // `EXPLAIN [ANALYZE]` Inside `IN_TXN` (Statement Table-Level `SHARE` MDL)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
     if (!active_txn_) {
@@ -2099,6 +2163,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     auto explain_res =
         ExecuteExplain(stmt, active_txn_.get(), param_type_hints, exec_ctx);
     if (!explain_res.ok()) {
+      active_txn_->RollbackStatement();
       if (explain_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
         AbortForTermination();
       } else {
@@ -2110,7 +2175,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   }
 
   // ---------------------------------------------------------------------------
-  // DML & `SELECT` Inside `IN_TXN` (Reuses Held `txn_schema_lock_`)
+  // DML & `SELECT` Inside `IN_TXN` (Lazy Per-Statement `SHARE` MDL)
   // ---------------------------------------------------------------------------
   if (!active_txn_) {
     txn_state_ = TxnState::FAILED_TXN;
@@ -2124,17 +2189,25 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   }
 
   // Acquire a provably safe snapshot on the first snapshot-consuming query of
-  // a `SERIALIZABLE READ ONLY DEFERRABLE` transaction (rather than on `BEGIN`
-  // or `SET TRANSACTION`), temporarily releasing `txn_schema_lock_` around
-  // `AcquireSafeSnapshot` so concurrent DDL upgrades cannot deadlock, then
-  // re-acquiring shared `txn_schema_lock_` before marking `query_executed_`.
-  if (Status safe_st = EnsureSafeSnapshot(active_txn_.get(), &txn_schema_lock_);
-      !safe_st.ok()) {
+  // a `SERIALIZABLE READ ONLY DEFERRABLE` transaction strictly BEFORE
+  // acquiring statement MDL so sleeping on `SsiManager::State::cv` holds zero
+  // MDL locks and cannot deadlock against concurrent RW DDL.
+  if (Status safe_st = EnsureSafeSnapshot(active_txn_.get()); !safe_st.ok()) {
     if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();
       return safe_st;
     }
     return FailInTxn(std::move(safe_st));
+  }
+
+  if (Status mdl_st = AcquireStatementMdl(active_txn_->txn_id(), stmt);
+      !mdl_st.ok()) {
+    active_txn_->RollbackStatement();
+    if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+      AbortForTermination();
+      return mdl_st;
+    }
+    return FailInTxn(std::move(mdl_st));
   }
 
   // Record that a snapshot-consuming query/DML ran in this transaction so any
@@ -2147,9 +2220,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   auto exec_res =
       ExecutePlanInTxn(stmt, active_txn_.get(), param_type_hints, exec_ctx);
   if (!exec_res.ok()) {
-    // Discard only the failing statement's buffered mutations, then mark the
-    // explicit transaction block aborted (`'E'`) until `ROLLBACK`/`COMMIT`
-    // (or abort the entire transaction immediately on `57P01`).
+    // Discard only the failing statement's buffered mutations and newly
+    // acquired locks, then mark the explicit transaction block aborted (`'E'`)
+    // until `ROLLBACK`/`COMMIT` (or abort immediately on `57P01`).
     active_txn_->RollbackStatement();
     if (exec_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();
@@ -2173,16 +2246,15 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
         .count();
   };
 
-  // Acquire `schema_lock_` EXCLUSIVELY so no concurrent DML/SELECT transaction
-  // reads or writes a table while its catalog definition, index metadata, or
-  // keyspace range is modified. Lock order: `schema_lock_` -> `cache_mu_` ->
-  // `commit_mutex_`. Enforces `lock_timeout` (`55P03`) alongside cancellation.
-  auto lock_res = catalog->TryAcquireSchemaExclusiveLock(
-      activity_.get(), gucs_.effective.lock_timeout_ms);
-  if (!lock_res.ok()) {
-    return lock_res.status();
+  // Acquire `AccessExclusiveLock` MDL strictly on the target table/index-name
+  // resources under a temporary `owner_id` so DDL on disjoint tables executes
+  // concurrently while same-table DML/SELECT/DDL serializes cleanly. Lock
+  // order: `LockManager::State::mu` -> `Catalog::cache_mu_` -> `Active Leader`.
+  const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+  ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+  if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
+    return mdl_st;
   }
-  auto schema_lock = std::move(lock_res).value();
 
   auto bound_res = Binder::Bind(stmt, *catalog);
   if (!bound_res.ok()) {
@@ -2275,8 +2347,9 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt) {
         .count();
   };
 
-  // Exclusive `txn_schema_excl_lock_` is already held, and `Binder::Bind`
-  // observes `Catalog`'s `active_txn_overlay_` transparently.
+  // Per-object `AccessExclusiveLock` MDL is already held under `txn_id`, and
+  // `Binder::Bind` observes `Catalog`'s per-transaction `txn_overlays_[txn_id]`
+  // transparently via `ScopedCatalogTxnView`.
   auto bound_res = Binder::Bind(stmt, *catalog);
   if (!bound_res.ok()) {
     return bound_res.status();
@@ -2355,7 +2428,9 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt) {
   }
 }
 
-Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
+Result<QueryResult> Session::ExecuteAnalyze(
+    const ast::Statement& stmt,
+    const std::vector<MdlLockTarget>* locked_targets) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
   const auto t0 = std::chrono::steady_clock::now();
@@ -2375,6 +2450,24 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     targets.push_back(*bound.table);
   } else {
     targets = catalog->ListTables();
+    if (locked_targets != nullptr) {
+      // Bare `ANALYZE;` only inspects tables whose `SHARE` MDL was acquired
+      // before execution so concurrently created tables without MDL are skipped
+      // safely rather than racing with concurrent `DROP TABLE`.
+      std::erase_if(targets, [&](const std::shared_ptr<const TableCatalogEntry>&
+                                     tbl) {
+        if (!tbl) {
+          return true;
+        }
+        return std::none_of(
+            locked_targets->begin(), locked_targets->end(),
+            [&](const MdlLockTarget& mdl) {
+              return mdl.kind == LockResourceKind::RELATION &&
+                     mdl.schema == tbl->schema_name &&
+                     mdl.name == tbl->table_name;
+            });
+      });
+    }
   }
 
   // Pin a read-only REPEATABLE_READ snapshot in `TxnManager::ActiveTxnRegistry`
@@ -2446,27 +2539,43 @@ Result<QueryResult> Session::ExecuteExplain(
       (explain_ast != nullptr && explain_ast->inner != nullptr &&
        IsLockFreeAdminSelect(*explain_ast->inner));
 
-  // Destruction order invariant: `owned_txn` MUST follow `owned_schema_lock`
-  // so any auto-commit transaction aborts/destroys before unlocking
-  // `schema_lock_`.
-  std::shared_lock<SharedGate> owned_schema_lock;
+  // For `IDLE` `EXPLAIN [ANALYZE]`, pre-allocate `owner_id` so MDL locks and
+  // any `EXPLAIN ANALYZE` transaction share the exact `LockManager` owner ID
+  // (released automatically on scope exit unless adopted by `Begin`).
+  ScopedLockOwnerGuard idle_owner_guard(
+      txn_mgr->lock_manager(),
+      (active_txn == nullptr) ? txn_mgr->AllocateLockOwnerId() : 0);
   std::unique_ptr<Transaction> owned_txn;
   Transaction* run_txn = active_txn;
+
+  // If plain `EXPLAIN` (without `ANALYZE`) runs inside an unstarted
+  // `DEFERRABLE` transaction (`NeedsSafeSnapshot(active_txn) == true`), release
+  // its transient `SHARE` MDL immediately on return so a subsequent
+  // snapshot-consuming `SELECT` never enters `EnsureSafeSnapshot()` holding MDL.
+  std::optional<size_t> transient_explain_undo_mark;
+  auto rollback_transient_explain_mdl = [&]() {
+    if (transient_explain_undo_mark.has_value() && active_txn != nullptr &&
+        txn_mgr->lock_manager() != nullptr) {
+      txn_mgr->lock_manager()->RollbackToUndoMark(
+          active_txn->txn_id(), *transient_explain_undo_mark);
+      transient_explain_undo_mark.reset();
+    }
+  };
 
   if (active_txn == nullptr) {
     // IDLE `EXPLAIN [ANALYZE]`:
     // When `EXPLAIN ANALYZE` runs on a non-lock-free query under
-    // `SERIALIZABLE READ ONLY DEFERRABLE`, acquire the safe snapshot BEFORE
-    // acquiring temporary `schema_lock_` so sleeping on `SsiManager::State::cv`
-    // never blocks concurrent DDL schema-lock upgrades.
-    const bool defer_schema_lock =
+    // `SERIALIZABLE READ ONLY DEFERRABLE`, start `Transaction` and acquire the
+    // safe snapshot BEFORE acquiring MDL so sleeping on `SsiManager::State::cv`
+    // holds zero MDL locks and cannot deadlock against concurrent DDL.
+    const bool defer_mdl =
         ast_analyze && !inner_lock_free_admin &&
         session_default_txn_chars_.isolation_level ==
             IsolationLevel::SERIALIZABLE &&
         session_default_txn_chars_.access_mode == AccessMode::READ_ONLY &&
         session_default_txn_chars_.deferrable;
 
-    if (defer_schema_lock) {
+    if (defer_mdl) {
       if (activity_) {
         if (Status st = activity_->CheckCancelled(); !st.ok()) {
           return st;
@@ -2476,40 +2585,87 @@ Result<QueryResult> Session::ExecuteExplain(
       owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
                                  session_default_txn_chars_.access_mode,
                                  session_default_txn_chars_.deferrable,
-                                 conn_id_);
+                                 conn_id_, idle_owner_guard.owner_id());
       if (!owned_txn) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "Session::ExecuteExplain failed to begin transaction");
       }
+      idle_owner_guard.Disarm();
       last_txn_id_ = owned_txn->txn_id();
       run_txn = owned_txn.get();
 
-      if (Status safe_st = EnsureSafeSnapshot(run_txn, nullptr);
-          !safe_st.ok()) {
+      if (Status safe_st = EnsureSafeSnapshot(run_txn); !safe_st.ok()) {
         txn_mgr->Abort(owned_txn.get());
         return safe_st;
       }
-    }
 
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      if (owned_txn) {
+      if (Status mdl_st = AcquireStatementMdl(run_txn->txn_id(), stmt);
+          !mdl_st.ok()) {
         txn_mgr->Abort(owned_txn.get());
+        return mdl_st;
       }
-      return lock_res.status();
+    } else {
+      if (Status mdl_st = AcquireStatementMdl(idle_owner_guard.owner_id(), stmt);
+          !mdl_st.ok()) {
+        return mdl_st;
+      }
+
+      if (ast_analyze) {
+        owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
+                                   session_default_txn_chars_.access_mode,
+                                   session_default_txn_chars_.deferrable,
+                                   conn_id_, idle_owner_guard.owner_id());
+        if (!owned_txn) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Session::ExecuteExplain failed to begin transaction");
+        }
+        idle_owner_guard.Disarm();
+        last_txn_id_ = owned_txn->txn_id();
+        run_txn = owned_txn.get();
+      }
     }
-    owned_schema_lock = std::move(lock_res).value();
   } else if (ast_analyze) {
-    // `IN_TXN` `EXPLAIN ANALYZE`: release `txn_schema_lock_` around
-    // `AcquireSafeSnapshot` and re-acquire it strictly BEFORE `Binder::Bind`
-    // and `BuildPhysicalPlan` so the physical plan never references stale
-    // catalog entries modified while waiting.
-    if (Status safe_st = EnsureSafeSnapshot(active_txn, &txn_schema_lock_);
-        !safe_st.ok()) {
+    // `IN_TXN` `EXPLAIN ANALYZE`: acquire safe snapshot BEFORE acquiring MDL
+    // for this statement so `DEFERRABLE` waits hold zero MDL locks, then bind
+    // and optimize under the newly acquired `SHARE` MDL.
+    if (Status safe_st = EnsureSafeSnapshot(active_txn); !safe_st.ok()) {
       return safe_st;
     }
+
+    if (Status mdl_st = AcquireStatementMdl(active_txn->txn_id(), stmt);
+        !mdl_st.ok()) {
+      return mdl_st;
+    }
+  } else {
+    if (NeedsSafeSnapshot(active_txn) && txn_mgr->lock_manager() != nullptr) {
+      transient_explain_undo_mark =
+          txn_mgr->lock_manager()->CaptureUndoMark(active_txn->txn_id());
+    }
+    if (Status mdl_st = AcquireStatementMdl(active_txn->txn_id(), stmt);
+        !mdl_st.ok()) {
+      return mdl_st;
+    }
+  }
+
+  // Finalize snapshot consumption and `READ_COMMITTED` statement `read_ts_`
+  // strictly BEFORE `BuildPhysicalPlan` so `IndexSelection` enforces
+  // `created_commit_ts <= snapshot_read_ts` using the exact execution snapshot.
+  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+  if (ast_analyze) {
+    run_txn->MarkQueryExecuted();
+    if (active_txn != nullptr) {
+      txn_mgr->BeginStatement(run_txn);
+    }
+    snapshot_read_ts = run_txn->read_ts();
+  } else if (active_txn == nullptr) {
+    snapshot_read_ts = txn_mgr->CurrentTimestamp();
+  } else {
+    snapshot_read_ts =
+        (active_txn->isolation_level() == IsolationLevel::READ_COMMITTED)
+            ? txn_mgr->CurrentTimestamp()
+            : active_txn->read_ts();
   }
 
   auto bound_res =
@@ -2517,12 +2673,14 @@ Result<QueryResult> Session::ExecuteExplain(
           ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
           : Binder::Bind(stmt, *catalog);
   if (!bound_res.ok()) {
+    rollback_transient_explain_mdl();
     if (owned_txn) {
       txn_mgr->Abort(owned_txn.get());
     }
     return bound_res.status();
   }
   if (bound_res.value()->kind != BoundStmtKind::EXPLAIN) {
+    rollback_transient_explain_mdl();
     if (owned_txn) {
       txn_mgr->Abort(owned_txn.get());
     }
@@ -2532,6 +2690,7 @@ Result<QueryResult> Session::ExecuteExplain(
 
   const auto& explain = static_cast<const BoundExplain&>(*bound_res.value());
   if (explain.inner == nullptr) {
+    rollback_transient_explain_mdl();
     if (owned_txn) {
       txn_mgr->Abort(owned_txn.get());
     }
@@ -2539,8 +2698,10 @@ Result<QueryResult> Session::ExecuteExplain(
                          "Session::ExecuteExplain missing inner statement");
   }
 
-  auto physical_res = BuildPhysicalPlan(*explain.inner, catalog);
+  auto physical_res =
+      BuildPhysicalPlan(*explain.inner, catalog, snapshot_read_ts);
   if (!physical_res.ok()) {
+    rollback_transient_explain_mdl();
     if (owned_txn) {
       txn_mgr->Abort(owned_txn.get());
     }
@@ -2549,52 +2710,20 @@ Result<QueryResult> Session::ExecuteExplain(
   const PhysicalPlanNode& physical_plan = *physical_res.value();
 
   if (!explain.analyze) {
+    if (active_txn != nullptr) {
+      if (transient_explain_undo_mark.has_value()) {
+        rollback_transient_explain_mdl();
+      } else {
+        active_txn->CommitStatement();
+      }
+    }
     return FormatExplainQueryResult(Planner::FormatExplain(physical_plan));
   }
 
   // `EXPLAIN ANALYZE`: execute the inner plan with per-operator telemetry inside
   // the active explicit transaction (leaving it open for subsequent COMMIT or
-  // ROLLBACK) or inside a dedicated auto-commit transaction (committing DML
-  // changes immediately upon completion, matching PostgreSQL). Because
-  // `EXPLAIN ANALYZE` actually consumes the MVCC snapshot, it marks
-  // `query_executed_` (unlike plain `EXPLAIN`, which only formats the plan).
-  if (run_txn == nullptr) {
-    owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
-                               session_default_txn_chars_.access_mode,
-                               session_default_txn_chars_.deferrable, conn_id_);
-    if (!owned_txn) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session::ExecuteExplain failed to begin transaction");
-    }
-    last_txn_id_ = owned_txn->txn_id();
-    run_txn = owned_txn.get();
-  }
-
-  // Acquire a safe snapshot before marking `query_executed_` when running
-  // `EXPLAIN ANALYZE` (plain `EXPLAIN` returned above without consuming a
-  // snapshot). Autocommit `EXPLAIN ANALYZE` over lock-free admin SELECTs
-  // skips waiting so monitoring queries stay non-blocking.
-  const bool skip_safe_snapshot =
-      (active_txn == nullptr) && inner_lock_free_admin;
-  if (!skip_safe_snapshot) {
-    if (Status safe_st = EnsureSafeSnapshot(
-            run_txn, (active_txn != nullptr) ? &txn_schema_lock_
-                                             : &owned_schema_lock);
-        !safe_st.ok()) {
-      if (owned_txn) {
-        txn_mgr->Abort(owned_txn.get());
-      }
-      return safe_st;
-    }
-  }
-
-  run_txn->MarkQueryExecuted();
-  if (active_txn != nullptr) {
-    // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
-    txn_mgr->BeginStatement(run_txn);
-  }
-
+  // ROLLBACK) or inside the dedicated auto-commit transaction (committing DML
+  // changes and releasing MDL/row locks upon completion).
   ExecContext effective_ctx;
   if (exec_ctx != nullptr) {
     effective_ctx = *exec_ctx;
@@ -2648,7 +2777,7 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
   const BoundStatement& bound = *bound_res.value();
 
-  auto physical_res = BuildPhysicalPlan(bound, catalog);
+  auto physical_res = BuildPhysicalPlan(bound, catalog, txn->read_ts());
   if (!physical_res.ok()) {
     return physical_res.status();
   }

@@ -567,10 +567,17 @@ TEST(AsioServerTest, IdleInTransactionTimeoutEmitsFatal25P03AndUnlocksSchema) {
   DrainUntilReadyForQuery(sp.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'I');
 
+  // Seed a table first so the explicit transaction holds table-level MDL.
+  SendSimpleQuery(sp.fds[0], "CREATE TABLE idle_mdl_t (id INT PRIMARY KEY);");
+  DrainUntilReadyForQuery(sp.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
   // Set an 80ms idle-in-transaction timeout and open an explicit transaction
-  // holding `txn_schema_lock_`, then sit idle without sending another packet.
+  // holding `AccessShareLock` MDL on `idle_mdl_t`, then sit idle without
+  // sending another packet.
   SendSimpleQuery(sp.fds[0],
-                  "SET idle_in_transaction_session_timeout = '80ms'; BEGIN;");
+                  "SET idle_in_transaction_session_timeout = '80ms'; "
+                  "BEGIN; SELECT * FROM idle_mdl_t;");
   DrainUntilReadyForQuery(sp.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'T');
 
@@ -587,11 +594,9 @@ TEST(AsioServerTest, IdleInTransactionTimeoutEmitsFatal25P03AndUnlocksSchema) {
   EXPECT_FALSE(TryReadBackendPacket(sp.fds[0], &trailing));
   srv.join();
 
-  // Verify `txn_schema_lock_` was released on timeout unwind.
+  // Verify `idle_mdl_t`'s MDL lock was released on timeout unwind.
   auto verify = db->CreateSession();
-  ASSERT_TRUE(
-      verify->Execute("CREATE TABLE after_idle_timeout (id INT PRIMARY KEY)")
-          .ok());
+  ASSERT_TRUE(verify->Execute("DROP TABLE idle_mdl_t").ok());
 }
 
 TEST(AsioServerTest, SelfTerminateBackendEmitsFatal57P01WithoutReadyForQuery) {

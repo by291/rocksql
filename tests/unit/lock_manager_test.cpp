@@ -690,8 +690,8 @@ TEST(LockManagerTest, SharedGateAndCatalogLockTimeout55P03) {
     EXPECT_EQ(st.sql_state(), SqlState::ADMIN_SHUTDOWN);
   }
 
-  // 4. Catalog TryAcquireSchemaSharedLock / ExclusiveLock forward lock_timeout
-  //    and SetLockManager / lock_manager work cleanly.
+  // 4. Catalog SetLockManager / lock_manager wiring and LockManager RELATION
+  //    MDL lock_timeout (55P03) enforcement.
   {
     auto tmp = FreshTestDir("rocksql_catalog_lock_timeout_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
@@ -702,33 +702,45 @@ TEST(LockManagerTest, SharedGateAndCatalogLockTimeout55P03) {
     cat->SetLockManager(&lm);
     EXPECT_EQ(cat->lock_manager(), &lm);
 
+    const std::string mdl_key = LockManager::EncodeTableMdlKey("public", "t1");
     SessionActivity s1(1);
     SessionActivity s2(2);
     s1.BeginStatementExecution(0);
-    auto excl = cat->TryAcquireSchemaExclusiveLock(&s1, 0);
-    ASSERT_TRUE(excl.ok());
+    ASSERT_TRUE(lm.Acquire(/*txn_id=*/10, /*session_pid=*/1, /*table_id=*/1,
+                           mdl_key, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, &s1, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
 
     s2.BeginStatementExecution(0);
-    auto shared_timeout = cat->TryAcquireSchemaSharedLock(&s2, 25);
+    auto shared_timeout = lm.Acquire(
+        /*txn_id=*/11, /*session_pid=*/2, /*table_id=*/1, mdl_key,
+        RowLockMode::SHARE, LockWaitPolicy::BLOCK, &s2, /*lock_timeout_ms=*/25,
+        LockResourceKind::RELATION);
     EXPECT_FALSE(shared_timeout.ok());
     EXPECT_EQ(shared_timeout.status().sql_state(),
               SqlState::LOCK_NOT_AVAILABLE);
     s2.EndStatementExecution();
 
-    excl.value().unlock();
+    lm.ReleaseAll(10);
     s1.EndStatementExecution();
 
     s1.BeginStatementExecution(0);
-    auto shared = cat->TryAcquireSchemaSharedLock(&s1, 0);
-    ASSERT_TRUE(shared.ok());
+    ASSERT_TRUE(lm.Acquire(/*txn_id=*/12, /*session_pid=*/1, /*table_id=*/1,
+                           mdl_key, RowLockMode::SHARE, LockWaitPolicy::BLOCK,
+                           &s1, 0, LockResourceKind::RELATION)
+                    .ok());
 
     s2.BeginStatementExecution(0);
-    auto excl_timeout = cat->TryAcquireSchemaExclusiveLock(&s2, 25);
+    auto excl_timeout = lm.Acquire(
+        /*txn_id=*/13, /*session_pid=*/2, /*table_id=*/1, mdl_key,
+        RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK, &s2,
+        /*lock_timeout_ms=*/25, LockResourceKind::RELATION);
     EXPECT_FALSE(excl_timeout.ok());
     EXPECT_EQ(excl_timeout.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
     s2.EndStatementExecution();
 
-    shared.value().unlock();
+    lm.ReleaseAll(12);
     s1.EndStatementExecution();
     std::filesystem::remove_all(tmp);
   }
@@ -1141,17 +1153,15 @@ TEST(LockManagerTest, HasWaiterForHolderDirectTransitiveAndCleanup) {
 }
 
 TEST(LockManagerTest,
-     CrossLockRowVsSchemaDeadlockInBothChronologicalOrders) {
+     CrossLockRowVsMdlDeadlockAndCatalogRebindSafety) {
   auto tmp = FreshTestDir("rocksql_cross_lock_deadlock_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
+  const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "t1");
 
-  // Order 1: Waiter T2 blocks on T1's row lock BEFORE T1 calls
-  // `Catalog::TryUpgradeSchemaLockToExclusive`.
+  // Order 1: Waiter T2 holds RELATION SHARE and blocks on T1's row lock BEFORE
+  // T1 requests RELATION EXCLUSIVE upgrade -> T1 immediately gets 40P01.
   {
-    auto lm = std::make_unique<LockManager>();
-    auto cat = Catalog::Load(eng.get(), false).value();
-    cat->SetLockManager(lm.get());
-
+    LockManager lm;
     const std::string k1 = MakeRowKey(1, 1);
     constexpr uint64_t kT1 = 101;
     constexpr uint64_t kT2 = 102;
@@ -1161,58 +1171,57 @@ TEST(LockManagerTest,
     a1.BeginStatementExecution(0);
     a2.BeginStatementExecution(0);
 
-    auto s1 = cat->TryAcquireSchemaSharedLock(&a1).value();
-    auto s2 = cat->TryAcquireSchemaSharedLock(&a2).value();
+    ASSERT_TRUE(lm.Acquire(kT1, 1, 1, tbl_key, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, &a1, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(kT2, 2, 1, tbl_key, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, &a2, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
     ASSERT_TRUE(
-        lm->Acquire(kT1, 1, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+        lm.Acquire(kT1, 1, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
             .ok());
 
     std::atomic<bool> t2_acquired{false};
     std::thread t2([&]() {
-      auto res = lm->Acquire(kT2, 2, 1, k1, RowLockMode::EXCLUSIVE,
-                             LockWaitPolicy::BLOCK, &a2);
+      auto res = lm.Acquire(kT2, 2, 1, k1, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, &a2);
       EXPECT_TRUE(res.ok()) << res.status().message();
       t2_acquired.store(res.ok(), std::memory_order_release);
-      lm->ReleaseAll(kT2);
-      s2.unlock();
+      lm.ReleaseAll(kT2);
     });
 
-    while (lm->Snapshot().size() < 2u) {
+    while (!lm.HasWaiterOnKey(k1)) {
       std::this_thread::yield();
     }
 
-    std::unique_lock<SharedGate> excl1;
     const auto t0 = std::chrono::steady_clock::now();
-    Status upg_st = cat->TryUpgradeSchemaLockToExclusive(
-        s1, &a1, 10'000, [&]() { return lm->HasWaiterForHolder(kT1); }, &excl1);
+    auto upg_res = lm.Acquire(kT1, 1, 1, tbl_key, RowLockMode::EXCLUSIVE,
+                              LockWaitPolicy::BLOCK, &a1, 10'000,
+                              LockResourceKind::RELATION);
     const auto elapsed = std::chrono::steady_clock::now() - t0;
 
-    EXPECT_FALSE(upg_st.ok());
-    EXPECT_EQ(upg_st.sql_state(), SqlState::DEADLOCK_DETECTED);
+    EXPECT_FALSE(upg_res.ok());
+    EXPECT_EQ(upg_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
     EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
-    EXPECT_TRUE(s1.owns_lock());
-    EXPECT_FALSE(excl1.owns_lock());
 
-    // Simulate T1 rolling back after 40P01: release row lock and shared
-    // schema lock so T2 unblocks cleanly.
-    lm->ReleaseAll(kT1);
-    s1.unlock();
+    // Simulate T1 rolling back after 40P01: release all locks so T2 unblocks.
+    lm.ReleaseAll(kT1);
     t2.join();
     EXPECT_TRUE(t2_acquired.load(std::memory_order_acquire));
+    EXPECT_TRUE(lm.Snapshot().empty());
 
     a1.EndStatementExecution();
     a2.EndStatementExecution();
   }
 
-  // Order 2: T1 enters `Catalog::TryUpgradeSchemaLockToExclusive` FIRST and
-  // sleeps waiting on T2's shared schema lock; T2 THEN blocks on T1's row
-  // lock, firing `SetOnWaiterBlockedCallback` -> `SharedGate::NotifyWaiters()`
-  // outside `LockManager::State::mu` and waking T1 immediately with `40P01`.
+  // Order 2: T1 requests RELATION EXCLUSIVE FIRST (blocking on T2's RELATION
+  // SHARE); T2 THEN requests TUPLE EXCLUSIVE on T1's row lock -> T2 detects the
+  // unified WFG cycle immediately with 40P01, releases RELATION SHARE, and T1
+  // acquires RELATION EXCLUSIVE cleanly.
   {
-    auto lm = std::make_unique<LockManager>();
-    auto cat = Catalog::Load(eng.get(), false).value();
-    cat->SetLockManager(lm.get());
-
+    LockManager lm;
     const std::string k1 = MakeRowKey(1, 2);
     constexpr uint64_t kT1 = 201;
     constexpr uint64_t kT2 = 202;
@@ -1222,57 +1231,46 @@ TEST(LockManagerTest,
     a1.BeginStatementExecution(0);
     a2.BeginStatementExecution(0);
 
-    auto s1 = cat->TryAcquireSchemaSharedLock(&a1).value();
-    auto s2 = cat->TryAcquireSchemaSharedLock(&a2).value();
-    ASSERT_TRUE(
-        lm->Acquire(kT1, 11, 1, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
-            .ok());
+    ASSERT_TRUE(lm.Acquire(kT1, 11, 1, tbl_key, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, &a1, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(kT2, 12, 1, tbl_key, RowLockMode::SHARE,
+                           LockWaitPolicy::BLOCK, &a2, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    ASSERT_TRUE(lm.Acquire(kT1, 11, 1, k1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK)
+                    .ok());
 
-    std::atomic<int> checks{0};
-    std::unique_lock<SharedGate> excl1;
-    Status upg_st = Status::Ok();
-    std::chrono::steady_clock::duration upg_elapsed{};
-
+    Status t1_upg_st = Status::Ok();
     std::thread t1([&]() {
-      const auto t0 = std::chrono::steady_clock::now();
-      upg_st = cat->TryUpgradeSchemaLockToExclusive(
-          s1, &a1, 10'000,
-          [&]() {
-            const bool has_waiter = lm->HasWaiterForHolder(kT1);
-            checks.fetch_add(1, std::memory_order_release);
-            return has_waiter;
-          },
-          &excl1);
-      upg_elapsed = std::chrono::steady_clock::now() - t0;
+      auto res = lm.Acquire(kT1, 11, 1, tbl_key, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::BLOCK, &a1, 10'000,
+                            LockResourceKind::RELATION);
+      if (!res.ok()) {
+        t1_upg_st = res.status();
+      }
     });
 
-    while (checks.load(std::memory_order_acquire) < 1) {
+    while (!lm.HasWaiterOnKey(tbl_key)) {
       std::this_thread::yield();
     }
 
-    // T2 now blocks on T1's row lock `k1`. `SetOnWaiterBlockedCallback` wakes
-    // `cat`'s schema upgrader instantaneously without polling.
-    std::atomic<bool> t2_acquired{false};
-    std::thread t2([&]() {
-      auto res = lm->Acquire(kT2, 12, 1, k1, RowLockMode::EXCLUSIVE,
+    const auto t0 = std::chrono::steady_clock::now();
+    auto t2_res = lm.Acquire(kT2, 12, 1, k1, RowLockMode::EXCLUSIVE,
                              LockWaitPolicy::BLOCK, &a2);
-      EXPECT_TRUE(res.ok()) << res.status().message();
-      t2_acquired.store(res.ok(), std::memory_order_release);
-      lm->ReleaseAll(kT2);
-      s2.unlock();
-    });
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
 
+    EXPECT_FALSE(t2_res.ok());
+    EXPECT_EQ(t2_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+
+    lm.ReleaseAll(kT2);
     t1.join();
-    EXPECT_FALSE(upg_st.ok());
-    EXPECT_EQ(upg_st.sql_state(), SqlState::DEADLOCK_DETECTED);
-    EXPECT_LT(upg_elapsed, std::chrono::milliseconds(1000));
-    EXPECT_TRUE(s1.owns_lock());
-    EXPECT_FALSE(excl1.owns_lock());
-
-    lm->ReleaseAll(kT1);
-    s1.unlock();
-    t2.join();
-    EXPECT_TRUE(t2_acquired.load(std::memory_order_acquire));
+    EXPECT_TRUE(t1_upg_st.ok()) << t1_upg_st.message();
+    lm.ReleaseAll(kT1);
+    EXPECT_TRUE(lm.Snapshot().empty());
 
     a1.EndStatementExecution();
     a2.EndStatementExecution();

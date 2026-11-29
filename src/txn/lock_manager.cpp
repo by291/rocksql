@@ -528,23 +528,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     }
   };
 
-  // Fire `on_waiter_blocked_cb` strictly ONCE per blocking `Acquire()` attempt
-  // (just before entering the condition-variable wait loop) so a `SharedGate`
-  // upgrader cannot spin-loop if it wakes up while this waiter remains blocked.
-  bool notified_blocked = false;
   while (true) {
-    if (!notified_blocked) {
-      notified_blocked = true;
-      std::function<void()> blocked_cb = state_->on_waiter_blocked_cb;
-      if (blocked_cb) {
-        // Strictly unlock `state_->mu` before invoking the external callback so
-        // `LockManager::State::mu` and `SharedGate::State::mu` never nest.
-        lk.unlock();
-        blocked_cb();
-        lk.lock();
-      }
-    }
-
     // Error precedence 1: cancellation, statement_timeout, or termination
     // (`57P01` / `57014`) always wins over grant availability and `lock_timeout`.
     if (activity != nullptr) {
@@ -560,8 +544,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     }
 
     // Re-lookup the bucket after re-locking `state_->mu` (returning from
-    // `blocked_cb()` or `cv.wait()`), because `state_->table` may have
-    // changed or rehashed while `lk` was released.
+    // `cv.wait()`), because `state_->table` may have changed or rehashed while
+    // `lk` was released.
     const auto it = state_->table.find(logical_key);
     if (it == state_->table.end()) {
       state_->wait_for.erase(txn_id);
@@ -999,15 +983,6 @@ bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {
   }
 
   return false;
-}
-
-void LockManager::SetOnWaiterBlockedCallback(std::function<void()> cb) {
-  std::function<void()> old_cb;
-  {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    old_cb = std::move(state_->on_waiter_blocked_cb);
-    state_->on_waiter_blocked_cb = std::move(cb);
-  }
 }
 
 }  // namespace rocksql

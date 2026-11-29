@@ -496,7 +496,7 @@ RESET lock_timeout
 statement ok tag=ROLLBACK
 ROLLBACK
 
-# Enforce `lock_timeout` (`55P03`) on both row locks and DDL `schema_lock_`.
+# Enforce `lock_timeout` (`55P03`) on both row locks and same-table DDL MDL.
 connection conn1
 
 statement ok tag=BEGIN
@@ -516,7 +516,7 @@ statement error 55P03
 SELECT id FROM jobs WHERE id = 1 FOR UPDATE
 
 statement error 55P03
-CREATE TABLE blocked_slt_ddl (id INT PRIMARY KEY)
+DROP TABLE jobs
 
 statement ok tag=RESET
 RESET lock_timeout
@@ -615,6 +615,7 @@ SELECT l.locktype,
 FROM pg_catalog.pg_locks l
 JOIN pg_catalog.pg_class c ON l.relation = c.oid
 JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid
+WHERE l.locktype = 'tuple'
 ORDER BY c.relname, l.mode, a.application_name
 ----
 tuple	jobs	ExclusiveLock	16384	t	t	t	t	t	slt_lock_c1:idle in transaction

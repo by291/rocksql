@@ -395,13 +395,14 @@ TEST(SessionTimeoutsActivityTest,
   ASSERT_EQ(after_sp.rows.size(), 1u);
   EXPECT_EQ(after_sp.rows[0][0].GetInt4(), 1);
 
-  // 5. DDL (`CREATE TABLE`) blocked on `Catalog::schema_lock_` held by `peer`'s
-  //    open transaction times out promptly at `40ms` (`57014`) and succeeds once
-  //    `peer` commits.
+  // 5. Same-table DDL (`CREATE INDEX ... ON items`) blocked on `items` MDL
+  //    held by `peer`'s open transaction times out promptly at `40ms` (`57014`)
+  //    and succeeds once `peer` commits.
   ASSERT_TRUE(peer->Execute("BEGIN; SELECT * FROM items;").ok());
   {
     const auto t0 = std::chrono::steady_clock::now();
-    auto ddl_res = sess->Execute("CREATE TABLE blocked_tbl (id INT PRIMARY KEY)");
+    auto ddl_res =
+        sess->Execute("CREATE INDEX idx_blocked_items ON items (id)");
     const auto elapsed = std::chrono::steady_clock::now() - t0;
     EXPECT_FALSE(ddl_res.ok());
     EXPECT_EQ(ddl_res.status().sql_state(), SqlState::QUERY_CANCELED);
@@ -410,7 +411,7 @@ TEST(SessionTimeoutsActivityTest,
 
   ASSERT_TRUE(peer->Execute("COMMIT").ok());
   ASSERT_TRUE(
-      sess->Execute("CREATE TABLE blocked_tbl (id INT PRIMARY KEY)").ok());
+      sess->Execute("CREATE INDEX idx_blocked_items ON items (id)").ok());
 }
 
 TEST(SessionTimeoutsActivityTest,
@@ -446,9 +447,10 @@ TEST(SessionTimeoutsActivityTest,
   EXPECT_EQ(s1->TransactionStatusChar(), 'I');
   EXPECT_TRUE(s1->activity()->IsTerminated());
 
-  // `s1`'s held `txn_schema_lock_` MUST be released so `s2` DDL succeeds
+  // `s1`'s held table MDL MUST be released so `s2` DDL on `t` succeeds
   // immediately without blocking, and uncommitted update `v = 99` is rolled back.
-  ASSERT_TRUE(s2->Execute("CREATE TABLE ddl_unblocked (id INT)").ok());
+  ASSERT_TRUE(s2->Execute("CREATE INDEX idx_t_unblock ON t (v)").ok());
+  ASSERT_TRUE(s2->Execute("DROP INDEX idx_t_unblock").ok());
   EXPECT_EQ(MustExecOne(s2.get(), "SELECT v FROM t WHERE id = 1")
                 .rows[0][0]
                 .GetInt4(),
@@ -481,7 +483,8 @@ TEST(SessionTimeoutsActivityTest,
   EXPECT_EQ(bind_expired.sql_state(),
             SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT);
   EXPECT_EQ(s3->TransactionStatusChar(), 'I');
-  ASSERT_TRUE(s2->Execute("CREATE TABLE ddl_unblocked_ext (id INT)").ok());
+  ASSERT_TRUE(s2->Execute("CREATE INDEX idx_t_unblock_ext ON t (v)").ok());
+  ASSERT_TRUE(s2->Execute("DROP INDEX idx_t_unblock_ext").ok());
 }
 
 TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
@@ -641,13 +644,13 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     EXPECT_EQ(MustExecOne(s1.get(), "SELECT 42").rows[0][0].GetInt4(), 42);
   }
 
-  // 5. `pg_cancel_backend(pid1)` cancels DDL blocked on `schema_lock_`.
+  // 5. `pg_cancel_backend(pid1)` cancels DDL blocked on table `t` MDL.
   {
     ASSERT_TRUE(s2->Execute("BEGIN; SELECT * FROM t;").ok());
     Result<std::vector<QueryResult>> ddl_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
     std::thread ddl_worker([&]() {
-      ddl_res = s1->Execute("CREATE TABLE cancelled_ddl (id INT PRIMARY KEY)");
+      ddl_res = s1->Execute("CREATE INDEX idx_cancelled_ddl ON t (v)");
     });
 
     auto s3 = db->CreateSession();
@@ -665,12 +668,12 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
   }
 
   // 6. `pg_terminate_backend` terminates an active query in an explicit txn
-  //    (`57P01`) and immediately releases `txn_schema_lock_` so `s2` DDL runs.
+  //    (`57P01`) and immediately releases table `t` MDL so `s2` DDL runs.
   {
     Result<std::vector<QueryResult>> term_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
     std::thread worker([&]() {
-      term_res = s1->Execute("BEGIN; SELECT pg_sleep(5);");
+      term_res = s1->Execute("BEGIN; SELECT * FROM t; SELECT pg_sleep(5);");
     });
 
     ASSERT_TRUE(WaitForSessionState(s2.get(), pid1, "active"));
@@ -687,19 +690,19 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
 
     // `s1`'s lock and active txn were released immediately on `57P01`.
     ASSERT_TRUE(
-        s2->Execute("CREATE TABLE after_active_term (id INT PRIMARY KEY)")
-            .ok());
+        s2->Execute("CREATE INDEX idx_after_active_term ON t (v)").ok());
+    ASSERT_TRUE(s2->Execute("DROP INDEX idx_after_active_term").ok());
     EXPECT_EQ(s1->Execute("SELECT 1").status().sql_state(),
               SqlState::ADMIN_SHUTDOWN);
   }
 
-  // 7. `pg_terminate_backend` on an idle embedded session holding `BEGIN`
-  //    causes its next call to return `57P01` and release `txn_schema_lock_`,
+  // 7. `pg_terminate_backend` on an idle embedded session holding table MDL
+  //    causes its next call to return `57P01` and release `t`'s MDL lock,
   //    and destroying a session unregisters it from `pg_stat_activity`.
   {
     auto s_idle = db->CreateSession();
     const uint32_t pid_idle = s_idle->conn_id();
-    ASSERT_TRUE(s_idle->Execute("BEGIN; SELECT 1;").ok());
+    ASSERT_TRUE(s_idle->Execute("BEGIN; SELECT * FROM t;").ok());
 
     EXPECT_TRUE(MustExecOne(s2.get(),
                             "SELECT pg_terminate_backend(" +
@@ -710,7 +713,8 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
               SqlState::ADMIN_SHUTDOWN);
     EXPECT_EQ(s_idle->TransactionStatusChar(), 'I');
     ASSERT_TRUE(
-        s2->Execute("CREATE TABLE after_idle_term (id INT PRIMARY KEY)").ok());
+        s2->Execute("CREATE INDEX idx_after_idle_term ON t (v)").ok());
+    ASSERT_TRUE(s2->Execute("DROP INDEX idx_after_idle_term").ok());
 
     s_idle.reset();
     EXPECT_EQ(

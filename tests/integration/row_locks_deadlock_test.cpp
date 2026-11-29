@@ -90,27 +90,6 @@ std::string ShowOne(Session* sess, std::string_view param) {
   return qr.rows[0][0].GetText();
 }
 
-// Polls `pg_catalog.pg_stat_activity` (lock-free admin view) until `target_pid`
-// enters `expected_state`, avoiding fragile fixed-duration sleeps under load.
-bool WaitForSessionState(Session* observer, uint32_t target_pid,
-                         std::string_view expected_state) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  const std::string sql =
-      "SELECT state FROM pg_catalog.pg_stat_activity WHERE pid = " +
-      std::to_string(target_pid);
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto res = observer->Execute(sql);
-    if (res.ok() && !res.value().empty() && !res.value()[0].rows.empty()) {
-      if (res.value()[0].rows[0][0].GetText() == expected_state) {
-        return true;
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  return false;
-}
-
 // Polls `pg_catalog.pg_locks` (lock-free admin view) until `target_pid` has at
 // least one lock entry matching `(mode, granted)` so concurrent thread tests
 // synchronize directly on `LockManager` state rather than guessing with sleep.
@@ -138,8 +117,10 @@ bool WaitForLockEntry(Session* observer, uint32_t target_pid,
 
 int64_t CountLocksForPid(Session* observer, uint32_t target_pid,
                          std::optional<bool> granted = std::nullopt) {
-  std::string sql = "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                    std::to_string(target_pid);
+  std::string sql =
+      "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'tuple' "
+      "AND pid = " +
+      std::to_string(target_pid);
   if (granted.has_value()) {
     sql += " AND granted = ";
     sql += (*granted ? "true" : "false");
@@ -1136,9 +1117,9 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
   EXPECT_EQ(CountLocksForPid(obs.get(), s1->conn_id(), true), 1);
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
-  // 3. `lock_timeout` aborts blocked DDL (`CREATE TABLE` / `DROP TABLE`)
-  //    waiting on `Catalog::schema_lock_` (`SharedGate`) with `55P03`:
-  //    Case A: `s1` holds `txn_schema_lock_` via open `BEGIN; SELECT * FROM lt;`.
+  // 3. `lock_timeout` aborts blocked same-table DDL (`DROP TABLE`) waiting on
+  //    table-level `AccessShareLock` MDL with `55P03`:
+  //    Case A: `s1` holds `AccessShareLock` via open `BEGIN; SELECT * FROM lt;`.
   ASSERT_TRUE(s1->Execute("BEGIN; SELECT * FROM lt;").ok());
   {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1152,13 +1133,13 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
   }
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
-  //    Case B: `s1` holds shared `schema_lock_` inside an active long query
+  //    Case B: `s1` holds `AccessShareLock` MDL inside an active long query
   //    (`SELECT id, pg_sleep(5) FROM lt FOR UPDATE`), while `s2` attempts
-  //    `CREATE TABLE` under `lock_timeout = '60ms'`, then `obs` cancels `s1`.
+  //    `DROP TABLE lt` under `lock_timeout = '60ms'`, then `obs` cancels `s1`.
   //    Because `PhysicalLockRows` acquires the row lock strictly AFTER
-  //    `Session` acquires shared `schema_lock_` and BEFORE `PhysicalProjection`
-  //    evaluates `pg_sleep(5)`, waiting on `pg_locks` (`granted = true`) is
-  //    100% deterministic with zero race against `ScopedStatementActivity`.
+  //    `Session` acquires table MDL and BEFORE `PhysicalProjection` evaluates
+  //    `pg_sleep(5)`, waiting on `pg_locks` (`granted = true`) is 100%
+  //    deterministic with zero race against `ScopedStatementActivity`.
   {
     Result<std::vector<QueryResult>> sleep_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
@@ -1170,8 +1151,7 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
         WaitForLockEntry(obs.get(), s1->conn_id(), "ExclusiveLock", true));
 
     const auto t0 = std::chrono::steady_clock::now();
-    auto ddl_timeout_res =
-        s2->Execute("CREATE TABLE blocked_during_query (id INT PRIMARY KEY)");
+    auto ddl_timeout_res = s2->Execute("DROP TABLE lt");
     const auto elapsed = std::chrono::steady_clock::now() - t0;
 
     EXPECT_FALSE(ddl_timeout_res.ok());
@@ -1188,7 +1168,7 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
     EXPECT_EQ(sleep_res.status().sql_state(), SqlState::QUERY_CANCELED);
   }
 
-  // Once `s1` releases `schema_lock_`, `s2`'s DDL succeeds immediately.
+  // Once `s1` releases `lt`'s MDL lock, `s2`'s DDL succeeds immediately.
   ASSERT_TRUE(s2->Execute("CREATE TABLE unblocked_ddl (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s2->Execute("DROP TABLE lt").ok());
 }
@@ -1249,7 +1229,7 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
 
   // Verify full join `pg_catalog.pg_locks l JOIN pg_catalog.pg_class c JOIN
   // pg_catalog.pg_stat_activity a` showing both granted holders AND blocked
-  // waiter live!
+  // waiter live (plus `AccessShareLock` relation MDL rows)!
   {
     QueryResult joined = MustExecOne(
         obs.get(),
@@ -1259,6 +1239,7 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
         "FROM pg_catalog.pg_locks l "
         "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
         "JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid "
+        "WHERE l.locktype = 'tuple' "
         "ORDER BY l.granted DESC, c.relname");
     ASSERT_EQ(joined.rows.size(), 3u);
 
@@ -1293,14 +1274,16 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
     EXPECT_TRUE(joined.rows[2][8].GetBool());
   }
 
-  // Queue a DDL writer (`DROP TABLE t_ddl`) on `Catalog::schema_lock_` so
-  // `waiting_writers > 0`: explicitly schema-qualified `pg_catalog.pg_locks`
-  // joined with `pg_catalog.pg_stat_activity` must remain lock-free and
-  // immediately observable without blocking behind the queued DDL writer!
+  // Queue a DDL writer (`DROP TABLE t_a`) behind `holder`'s `AccessShareLock`
+  // on `t_a`, while verifying `DROP TABLE t_ddl` on an unrelated table does
+  // not block and `pg_catalog.pg_locks` joined with `pg_catalog.pg_stat_activity`
+  // remains lock-free and immediately observable!
+  ASSERT_TRUE(obs->Execute("DROP TABLE t_ddl").ok());
   Result<std::vector<QueryResult>> ddl_res =
       Status::Error(SqlState::INTERNAL_ERROR, "not run");
-  std::thread t_ddl([&]() { ddl_res = ddl_sess->Execute("DROP TABLE t_ddl"); });
-  ASSERT_TRUE(WaitForSessionState(obs.get(), ddl_sess->conn_id(), "active"));
+  std::thread t_ddl([&]() { ddl_res = ddl_sess->Execute("DROP TABLE t_a"); });
+  ASSERT_TRUE(WaitForLockEntry(obs.get(), ddl_sess->conn_id(),
+                               "AccessExclusiveLock", false));
 
   {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1309,6 +1292,7 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
         "SELECT l.pid, l.mode, l.granted, a.application_name, a.state "
         "FROM pg_catalog.pg_locks l "
         "JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid "
+        "WHERE l.locktype = 'tuple' "
         "ORDER BY l.granted DESC, l.mode");
     const auto elapsed = std::chrono::steady_clock::now() - t0;
     EXPECT_LT(elapsed, std::chrono::milliseconds(2000));

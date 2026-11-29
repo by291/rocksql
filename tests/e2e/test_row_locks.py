@@ -218,7 +218,8 @@ def test_skip_locked_job_queue_across_three_connections(
         )
 
         lock_rows = obs.execute(
-            "SELECT pid, mode, granted FROM pg_catalog.pg_locks ORDER BY pid"
+            "SELECT pid, mode, granted FROM pg_catalog.pg_locks "
+            "WHERE locktype = 'tuple' ORDER BY pid"
         ).fetchall()
         assert len(lock_rows) == 3
         assert all(
@@ -239,7 +240,8 @@ def test_skip_locked_job_queue_across_three_connections(
             "SELECT id FROM big_jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
         ).fetchone() == (1,)
         assert obs.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = %t",
+            "SELECT COUNT(*) FROM pg_catalog.pg_locks "
+            "WHERE pid = %t AND locktype = 'tuple'",
             (c1.info.backend_pid,),
         ).fetchone() == (1,)
         assert c2.execute(
@@ -417,6 +419,7 @@ def test_pg_locks_join_pg_stat_activity_holder_and_waiter(
             "FROM pg_catalog.pg_locks l "
             "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
             "JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid "
+            "WHERE l.locktype = 'tuple' "
             "ORDER BY l.granted DESC, l.pid"
         ).fetchall()
 

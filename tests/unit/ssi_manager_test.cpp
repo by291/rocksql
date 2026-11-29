@@ -1226,7 +1226,6 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
 
     uint32_t doomed_tid = 0;
     {
-      auto excl = cat->AcquireSchemaExclusiveLock();
       CreateTableRequest req;
       req.table_name = "should_not_persist";
       req.columns = {{0, "id", {TypeId::INT4}, false}};
@@ -1270,7 +1269,6 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     ASSERT_TRUE(mgr.Commit(t_w.get()).ok());
 
     {
-      auto excl = cat->AcquireSchemaExclusiveLock();
       ASSERT_TRUE(
           cat->DropTableInTxn("public", "target_tbl", false, t_drop->txn_id(),
                               0)

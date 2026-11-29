@@ -696,9 +696,10 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     // Exempt safe snapshot produces zero `SIReadLock` entries even while open,
     // and never receives `40001` when concurrent RW txns modify the same rows.
     EXPECT_EQ(
-        QueryInt8Scalar(obs.get(),
-                        "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
-                            std::to_string(s_def->conn_id())),
+        QueryInt8Scalar(
+            obs.get(),
+            "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE pid = " +
+                std::to_string(s_def->conn_id()) + " AND mode = 'SIReadLock'"),
         0);
 
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
@@ -996,11 +997,11 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     EXPECT_EQ(victim->TransactionStatusChar(), 'I');
 
     MustExecOne(s_rw.get(), "COMMIT");
-    // Victim already released `txn_schema_lock_` upon `57P01`, so DDL succeeds
-    // immediately without timing out.
+    // Victim held zero MDL locks during safe-snapshot wait and cleaned up
+    // cleanly upon `57P01`, so DDL on `acct` succeeds immediately.
     MustExecOne(obs.get(), "SET lock_timeout = '500ms'");
-    MustExecOne(obs.get(), "CREATE TABLE post_term_ddl (id INT PRIMARY KEY)");
-    MustExecOne(obs.get(), "DROP TABLE post_term_ddl");
+    MustExecOne(obs.get(), "CREATE INDEX idx_post_term ON acct(bal)");
+    MustExecOne(obs.get(), "DROP INDEX idx_post_term");
     MustExecOne(obs.get(), "RESET lock_timeout");
   }
 
@@ -1132,7 +1133,7 @@ TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
         "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
         "JOIN pg_catalog.pg_stat_activity a ON l.pid = a.pid "
         "WHERE l.pid = " +
-            std::to_string(s1->conn_id()));
+            std::to_string(s1->conn_id()) + " AND l.mode = 'SIReadLock'");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetText(), "tuple");
     EXPECT_EQ(qr.rows[0][1].GetText(), "esc_tbl");
@@ -1153,7 +1154,7 @@ TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
         "JOIN pg_catalog.pg_class c ON l.relation = c.oid "
         "WHERE l.pid = " +
             std::to_string(s1->conn_id()) +
-            " AND c.relname = 'other_tbl'");
+            " AND c.relname = 'other_tbl' AND l.mode = 'SIReadLock'");
     ASSERT_EQ(qr_rel.rows.size(), 1u);
     EXPECT_EQ(qr_rel.rows[0][0].GetText(), "relation");
     EXPECT_EQ(qr_rel.rows[0][1].GetText(), "SIReadLock");

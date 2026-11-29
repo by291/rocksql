@@ -11,20 +11,23 @@
 // PostgreSQL Transaction Block State Machine (`TxnState` / `ReadyForQuery`):
 //   - `IDLE` (`'I'`):
 //       Not inside an explicit `BEGIN` block. DML/SELECT statements execute in
-//       isolated auto-commit MVCC transactions under a temporary shared
-//       `schema_lock_`. `CREATE/DROP TABLE|INDEX` acquire an exclusive
-//       `schema_lock_`. `VACUUM` triggers `Database::RunVacuum()` without
-//       blocking concurrent transactions. `ANALYZE` runs under shared
-//       `schema_lock_` to collect and persist table/column optimizer stats.
-//       `COMMIT` / `ROLLBACK` are no-ops.
+//       isolated auto-commit MVCC transactions acquiring per-table `SHARE` MDL
+//       locks (`AccessShareLock` in `LockManager`). `CREATE/DROP TABLE|INDEX`
+//       acquire `EXCLUSIVE` (`AccessExclusiveLock`) MDL strictly on the target
+//       table(s)/index name so concurrent work on disjoint tables never stalls.
+//       `VACUUM` triggers `Database::RunVacuum()` lock-free without blocking
+//       concurrent transactions. `ANALYZE` acquires `SHARE` MDL on target
+//       table(s) to collect and persist optimizer stats. `COMMIT` / `ROLLBACK`
+//       are no-ops.
 //   - `IN_TXN` (`'T'`):
 //       Active explicit transaction started by `BEGIN` / `START TRANSACTION`.
-//       Initially holds `txn_schema_lock_` (shared `Catalog::schema_lock_`)
-//       and `active_txn_` across statements, upgrading atomically to
-//       `txn_schema_excl_lock_` (exclusive `Catalog::schema_lock_`) on the
-//       first transactional DDL (`CREATE/DROP TABLE|INDEX`) until `COMMIT`,
-//       `ROLLBACK`, or disconnect. Any parse, bind, describe, plan, runtime,
-//       DDL, or disallowed `VACUUM`/`ANALYZE` error rolls back only the failing
+//       `BEGIN` acquires ZERO MDL locks (`lazy per-statement MDL`): each
+//       statement acquires `SHARE` or `EXCLUSIVE` table/index MDL under
+//       `active_txn_->txn_id()`, promotes surviving statement locks past
+//       `stmt_undo_mark` on `CommitStatement()`, and unwinds failed statement
+//       locks on `RollbackStatement()` (and post-savepoint locks on `ROLLBACK
+//       TO SAVEPOINT`). Any parse, bind, describe, plan, runtime, DDL, or
+//       disallowed `VACUUM`/`ANALYZE` error rolls back only the failing
 //       statement and transitions to `FAILED_TXN`.
 //   - `FAILED_TXN` (`'E'`):
 //       Aborted explicit transaction block. Only `ROLLBACK`, `COMMIT` (which
@@ -36,9 +39,11 @@
 // Extended Query Protocol State:
 //   - `prepared_statements_`: maps statement name (`""` = unnamed) to the
 //     parsed SQL text, inferred/hinted parameter types, and result schema.
-//     Survives `COMMIT` / `ROLLBACK` and re-parses/re-binds under
-//     `schema_lock_` on `ExecutePortal` so concurrent DDL between `Parse` and
-//     `Execute` never dereferences stale `TableCatalogEntry` pointers.
+//     Survives `COMMIT` / `ROLLBACK`. `Parse` acquires only transient `SHARE`
+//     MDL (releasing on exit without taking `EXCLUSIVE` DDL locks or leaking
+//     into `DEFERRABLE`), and `ExecutePortal` re-parses and re-binds under
+//     full statement MDL so concurrent DDL between `Parse` and `Execute` never
+//     dereferences stale `TableCatalogEntry` pointers.
 //   - `portals_`: maps portal name (`""` = unnamed) to bound parameter `Value`s
 //     and cached execution results supporting `max_rows` cursor slicing. Open
 //     portals are cleared on `COMMIT` / `ROLLBACK` (including `AND CHAIN`) and
@@ -46,41 +51,33 @@
 //
 // Deadlock-Freedom & Teardown Invariants:
 //   - `VACUUM` and `ANALYZE` are rejected immediately with `0A000` inside
-//     `IN_TXN` (non-transactional maintenance). Transactional DDL (`CREATE/DROP
-//     TABLE|INDEX`) inside `IN_TXN` upgrades `txn_schema_lock_` ->
-//     `txn_schema_excl_lock_` via `SharedGate`'s deadlock-checked upgrade path
-//     (`40P01` on dual upgrader or `RowLock <-> SchemaLock` cycle).
-//   - `SERIALIZABLE READ ONLY DEFERRABLE` queries temporarily release / defer
-//     shared `schema_lock_` while sleeping on `SsiManager`'s safe-snapshot
-//     condition variable so concurrent DDL transactions can upgrade without
-//     deadlock (and `ROLLBACK TO SAVEPOINT` re-acquires shared
-//     `txn_schema_lock_` if recovering from a cancelled safe-snapshot wait).
-//   - Inside `IN_TXN`, `Parse`, `EXPLAIN [ANALYZE]`, and DML/SELECT reuse the
-//     already-held `txn_schema_lock_` or `txn_schema_excl_lock_` without
-//     re-locking `schema_lock_`.
-//   - Member declaration order places `txn_schema_lock_` and
-//     `txn_schema_excl_lock_` BEFORE `active_txn_`, and `~Session()`
-//     explicitly aborts the catalog overlay and resets `active_txn_` BEFORE
-//     unlocking either schema lock, guaranteeing no active `Transaction` ever
-//     outlives its schema lock on disconnect or exception unwind.
+//     `IN_TXN` (non-transactional maintenance).
+//   - Unified `LockManager` WFG detects cross-table `MDL <-> MDL` AB-BA cycles,
+//     same-table dual `SHARE -> EXCLUSIVE` upgrades, and multi-hop `MDL <->
+//     RowLock` cycles immediately with `40P01`.
+//   - `SERIALIZABLE READ ONLY DEFERRABLE` queries run `EnsureSafeSnapshot()`
+//     BEFORE acquiring statement MDL so sleeping on `SsiManager::State::cv`
+//     holds zero MDL locks and cannot deadlock against concurrent RW DDL.
+//   - `~Session()` explicitly aborts `Catalog::AbortTxnOverlay()` BEFORE
+//     `TxnManager::Abort()` releases MDL/row locks in `LockManager`, ensuring
+//     woken waiters always observe cleaned-up catalog state.
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "common/session_activity.hpp"
-#include "common/shared_gate.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "planner/logical_plan.hpp"
+#include "server/mdl_extractor.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -91,6 +88,7 @@ struct SessionInitInfo;
 class Transaction;
 
 namespace ast {
+struct DropIndexStmt;
 struct SetGucStmt;
 struct SetSessionCharacteristicsStmt;
 struct ShowGucStmt;
@@ -255,6 +253,40 @@ class Session {
     Session* session_ = nullptr;
   };
 
+  // RAII guard owning a pre-allocated or temporary `LockManager` owner ID.
+  //
+  // Why `ScopedLockOwnerGuard` exists:
+  //   `IDLE` statements acquire table/index MDL locks BEFORE `TxnManager::Begin`
+  //   (so `read_ts_` observes all committed DDL on target tables), or acquire
+  //   transient MDL locks for `IDLE` DDL, `ANALYZE`, plain `EXPLAIN`, and
+  //   `Parse`. Wrapping `owner_id` guarantees any error or early return before
+  //   `Transaction` adoption releases all acquired MDL locks immediately, while
+  //   `Disarm()` transfers ownership atomically to `Transaction` once `Begin`
+  //   adopts `owner_id`.
+  class ScopedLockOwnerGuard {
+   public:
+    ScopedLockOwnerGuard(LockManager* lock_manager,
+                         uint64_t owner_id) noexcept
+        : lock_manager_(lock_manager), owner_id_(owner_id) {}
+    ~ScopedLockOwnerGuard() {
+      if (lock_manager_ != nullptr && owner_id_ != 0) {
+        lock_manager_->ReleaseAll(owner_id_);
+      }
+    }
+
+    ScopedLockOwnerGuard(const ScopedLockOwnerGuard&) = delete;
+    ScopedLockOwnerGuard& operator=(const ScopedLockOwnerGuard&) = delete;
+    ScopedLockOwnerGuard(ScopedLockOwnerGuard&&) = delete;
+    ScopedLockOwnerGuard& operator=(ScopedLockOwnerGuard&&) = delete;
+
+    void Disarm() noexcept { owner_id_ = 0; }
+    [[nodiscard]] uint64_t owner_id() const noexcept { return owner_id_; }
+
+   private:
+    LockManager* lock_manager_ = nullptr;
+    uint64_t owner_id_ = 0;
+  };
+
   struct PreparedStatement {
     std::string sql;
     std::vector<uint32_t> param_oids;
@@ -293,8 +325,14 @@ class Session {
   [[nodiscard]] Status FailInTxn(Status err);
   [[nodiscard]] Status HandleParseError(Status err);
   [[nodiscard]] bool NeedsSafeSnapshot(const Transaction* txn) const noexcept;
-  [[nodiscard]] Status EnsureSafeSnapshot(
-      Transaction* txn, std::shared_lock<SharedGate>* held_shared_lock);
+  [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
+  [[nodiscard]] Status AcquireMdlTargets(
+      uint64_t owner_id, const std::vector<MdlLockTarget>& targets);
+  [[nodiscard]] Status AcquireDropIndexMdl(uint64_t owner_id,
+                                           const ast::DropIndexStmt& stmt);
+  [[nodiscard]] Status AcquireStatementMdl(uint64_t owner_id,
+                                           const ast::Statement& stmt,
+                                           bool force_share = false);
   [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
   [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
       bool chain, std::string_view reason);
@@ -330,7 +368,9 @@ class Session {
 
   [[nodiscard]] Result<QueryResult> ExecuteDdl(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteDdlInTxn(const ast::Statement& stmt);
-  [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);
+  [[nodiscard]] Result<QueryResult> ExecuteAnalyze(
+      const ast::Statement& stmt,
+      const std::vector<MdlLockTarget>* locked_targets = nullptr);
   [[nodiscard]] Result<QueryResult> ExecuteExplain(
       const ast::Statement& stmt, Transaction* active_txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
@@ -340,9 +380,6 @@ class Session {
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr);
 
-  [[nodiscard]] bool HoldsAnyTxnSchemaLock() const noexcept;
-  void UnlockTxnSchemaLocks() noexcept;
-  [[nodiscard]] Status UpgradeTxnSchemaLockToExclusive();
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
 
   [[nodiscard]] bool ShouldLogQueryComplete(double elapsed_ms) const noexcept;
@@ -387,12 +424,6 @@ class Session {
   uint64_t activity_txn_id_ = 0;
   std::shared_ptr<SessionActivity> activity_;
 
-  // Destruction order invariant (C++ destroys members in reverse order):
-  // `active_txn_` MUST follow BOTH `txn_schema_lock_` and
-  // `txn_schema_excl_lock_` so the transaction handle is always unregistered
-  // and destroyed before either schema lock unlocks.
-  std::shared_lock<SharedGate> txn_schema_lock_;
-  std::unique_lock<SharedGate> txn_schema_excl_lock_;
   std::unique_ptr<Transaction> active_txn_;
   TxnState txn_state_ = TxnState::IDLE;
 

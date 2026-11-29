@@ -5,10 +5,11 @@
 // Implements `Session`'s stateful PostgreSQL v3 Extended Query operations
 // (keeping Simple Query execution, transaction state machine transitions, DDL,
 // `ANALYZE`, and `EXPLAIN` in `src/server/session.cpp`):
-//   - `Parse`: parses SQL, rejects multi-command strings (`42601`), binds with
-//     parameter type OID hints (`Binder::BindWithParams`) under shared
-//     `schema_lock_` (without re-locking when inside `IN_TXN`), and records
-//     prepared statement metadata.
+//   - `Parse`: parses SQL, rejects multi-command strings (`42601`), installs
+//     `ScopedCatalogTxnView` when `IN_TXN`, acquires transient `SHARE` MDL
+//     (never `EXCLUSIVE` at prepare time, and never leaking locks across
+//     `Parse` return), binds with parameter type OID hints
+//     (`Binder::BindWithParams`), and records prepared statement metadata.
 //   - `Bind`: validates PG v3 parameter/result format codes (`0` text only;
 //     `1` binary rejects cleanly with `0A000`), parses text parameters via
 //     `Value::ParseFromText`, and snapshots SQL/metadata into a named or
@@ -16,8 +17,9 @@
 //   - `DescribeStatement` & `DescribePortal`: return parameter OIDs and
 //     `RowDescription` column schemas (`StatementDescription`).
 //   - `ExecutePortal`: lazily re-parses and re-binds on first execution under
-//     current `schema_lock_` (preventing stale catalog pointers across concurrent
-//     DDL) and slices materialized rows across `max_rows` cursor calls.
+//     full statement Table-Level MDL (`ExecuteStatement`), preventing stale
+//     catalog pointers across concurrent DDL, and slices materialized rows
+//     across `max_rows` cursor calls.
 //   - `CloseStatement`, `ClosePortal`, `Sync`, and `OnProtocolError`.
 // =============================================================================
 
@@ -29,7 +31,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -44,6 +45,7 @@
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "txn/txn.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -122,7 +124,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   // Arm statement timeout & `pg_stat_activity` state around `Parse` so
-  // `TryAcquireSchemaSharedLock` wakes promptly on timeout/cancel/terminate.
+  // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
   ScopedStatementActivity stmt_guard(this, sql);
 
   auto parsed_res = Parser::Parse(sql);
@@ -226,36 +228,47 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return Status::Ok();
   }
 
-  // Acquire shared `schema_lock_` only when IDLE (or when a cancelled
-  // safe-snapshot wait left no schema lock held) and the statement may read
-  // catalog metadata; inside `IN_TXN`, `txn_schema_lock_` or
-  // `txn_schema_excl_lock_` is already held. Never re-acquire `schema_lock_`
-  // if `txn_schema_excl_lock_` is already held (would self-deadlock!).
+  // Expose `active_txn_`'s catalog overlay BEFORE extracting/acquiring MDL and
+  // binding when preparing inside `IN_TXN`.
   Catalog* catalog = db_->catalog();
-  std::shared_lock<SharedGate> parse_schema_lock;
-  if (!HoldsAnyTxnSchemaLock() && !IsLockFreeAdminSelect(*stmts[0]) &&
-      !IsTxnEndStatement(*stmts[0]) &&
-      !IsRollbackToSavepointStatement(*stmts[0])) {
-    auto lock_res = catalog->TryAcquireSchemaSharedLock(
-        activity_.get(), gucs_.effective.lock_timeout_ms);
-    if (!lock_res.ok()) {
-      if (lock_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      }
-      return fail(FailInTxn(lock_res.status()));
-    }
-    parse_schema_lock = std::move(lock_res).value();
-  } else if (activity_) {
-    if (Status st = activity_->CheckCancelled(); !st.ok()) {
-      if (st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      }
-      return fail(FailInTxn(std::move(st)));
-    }
-  }
-
-  // Expose `active_txn_`'s catalog overlay when preparing inside `IN_TXN`.
+  TxnManager* txn_mgr = db_->txn_manager();
   ScopedCatalogTxnView catalog_view(active_txn_ ? active_txn_->txn_id() : 0);
+
+  // `Parse` only validates/binds metadata and `ExecutePortal` re-parses and
+  // re-binds on first execution. Therefore `Parse` NEVER acquires `EXCLUSIVE`
+  // DDL locks at prepare time (`force_share = true`), and acquires `SHARE` MDL
+  // strictly transiently for the duration of `Parse`:
+  //   - `IDLE`: under a temporary `owner_id` released on scope exit.
+  //   - `IN_TXN`: under `active_txn_->txn_id()` wrapped in `CaptureUndoMark` /
+  //     `RollbackToUndoMark` so pre-existing locks held by `active_txn_` stay
+  //     intact while `Parse`-only locks release immediately upon `Parse` return
+  //     (guaranteeing `DEFERRABLE` holds zero MDL before `EnsureSafeSnapshot`).
+  ScopedLockOwnerGuard idle_parse_guard(
+      txn_mgr->lock_manager(),
+      active_txn_ ? 0 : txn_mgr->AllocateLockOwnerId());
+  const uint64_t mdl_owner_id =
+      active_txn_ ? active_txn_->txn_id() : idle_parse_guard.owner_id();
+  std::optional<size_t> in_txn_parse_undo_mark;
+  if (active_txn_ && txn_mgr->lock_manager() != nullptr) {
+    in_txn_parse_undo_mark =
+        txn_mgr->lock_manager()->CaptureUndoMark(mdl_owner_id);
+  }
+  ScopeExit release_in_txn_parse_mdl{[&]() {
+    if (in_txn_parse_undo_mark.has_value() && active_txn_ &&
+        txn_mgr->lock_manager() != nullptr) {
+      txn_mgr->lock_manager()->RollbackToUndoMark(mdl_owner_id,
+                                                  *in_txn_parse_undo_mark);
+    }
+  }};
+
+  if (Status mdl_st =
+          AcquireStatementMdl(mdl_owner_id, *stmts[0], /*force_share=*/true);
+      !mdl_st.ok()) {
+    if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+      AbortForTermination();
+    }
+    return fail(FailInTxn(std::move(mdl_st)));
+  }
 
   std::vector<LogicalType> resolved_params;
   auto bound_res = Binder::BindWithParams(*stmts[0], *catalog, param_hints,
@@ -502,7 +515,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
           .count();
     };
 
-    // Re-parse and re-bind from `portal.sql` under `schema_lock_` on first
+    // Re-parse and re-bind from `portal.sql` under Table-Level MDL on first
     // execution so any concurrent DDL (e.g. `DROP TABLE`) between `Parse` and
     // `Execute` fails cleanly with `42P01` and never touches stale catalog
     // pointers. Copy `is_txn_end` and `is_rollback_to_savepoint` locally

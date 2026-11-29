@@ -6,7 +6,7 @@
 // `SessionActivity` atomic cancel/timeout/terminate and zero-polling
 // `SleepUntilInterruptible`, `SessionRegistry` dispatch outside internal locks,
 // zero-polling interruptible `SharedGate` shared/exclusive waits, and
-// `Catalog::TryAcquireSchema*Lock`.
+// interruptible `LockManager` MDL waits wired to `Catalog`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -397,7 +397,7 @@ TEST(SharedGateInterruptibleTest,
   EXPECT_TRUE(second_reader.owns_lock());
 }
 
-TEST(SharedGateInterruptibleTest, CatalogTryAcquireSchemaLocksAndRegistry) {
+TEST(SharedGateInterruptibleTest, LockManagerMdlInterruptibleAndCatalogRegistry) {
   auto tmp = FreshTestDir("rocksql_catalog_interruptible_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -407,34 +407,42 @@ TEST(SharedGateInterruptibleTest, CatalogTryAcquireSchemaLocksAndRegistry) {
   cat->SetSessionRegistry(&registry);
   EXPECT_EQ(cat->session_registry(), &registry);
 
+  LockManager lm;
+  cat->SetLockManager(&lm);
+  EXPECT_EQ(cat->lock_manager(), &lm);
+
+  const std::string mdl_key = LockManager::EncodeTableMdlKey("public", "t1");
   SessionActivity s1(1);
   SessionActivity s2(2);
 
-  // Acquire exclusive schema lock via `TryAcquireSchemaExclusiveLock`.
+  // Acquire exclusive MDL via `LockManager::Acquire(..., RELATION)`.
   s1.BeginStatementExecution(0);
-  auto excl_res = cat->TryAcquireSchemaExclusiveLock(&s1);
-  ASSERT_TRUE(excl_res.ok());
-  auto excl_lock = std::move(excl_res).value();
-  EXPECT_TRUE(excl_lock.owns_lock());
+  ASSERT_TRUE(lm.Acquire(/*txn_id=*/101, /*session_pid=*/1, /*table_id=*/1,
+                         mdl_key, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK,
+                         &s1, 0, LockResourceKind::RELATION)
+                  .ok());
 
-  // Blocked shared lock attempt times out cleanly with `57014`.
+  // Blocked shared MDL attempt times out cleanly with `57014`.
   s2.BeginStatementExecution(25);
-  auto blocked_shared = cat->TryAcquireSchemaSharedLock(&s2);
+  auto blocked_shared = lm.Acquire(
+      /*txn_id=*/102, /*session_pid=*/2, /*table_id=*/1, mdl_key,
+      RowLockMode::SHARE, LockWaitPolicy::BLOCK, &s2, 0,
+      LockResourceKind::RELATION);
   EXPECT_FALSE(blocked_shared.ok());
   EXPECT_EQ(blocked_shared.status().sql_state(), SqlState::QUERY_CANCELED);
   s2.EndStatementExecution();
 
-  excl_lock.unlock();
+  lm.ReleaseAll(101);
   s1.EndStatementExecution();
 
-  // After release, `TryAcquireSchemaSharedLock` succeeds immediately and owns
-  // the adopted lock.
+  // After release, shared MDL succeeds immediately.
   s2.BeginStatementExecution(0);
-  auto ok_shared = cat->TryAcquireSchemaSharedLock(&s2);
+  auto ok_shared = lm.Acquire(
+      /*txn_id=*/103, /*session_pid=*/2, /*table_id=*/1, mdl_key,
+      RowLockMode::SHARE, LockWaitPolicy::BLOCK, &s2, 0,
+      LockResourceKind::RELATION);
   ASSERT_TRUE(ok_shared.ok());
-  auto shared_lock = std::move(ok_shared).value();
-  EXPECT_TRUE(shared_lock.owns_lock());
-  shared_lock.unlock();
+  lm.ReleaseAll(103);
   s2.EndStatementExecution();
 
   std::filesystem::remove_all(tmp);
@@ -641,65 +649,8 @@ TEST(SharedGateInterruptibleTest,
   }
 
   // 3. `deadlock_check` + `NotifyWaiters()` wakes a sleeping upgrader
-  //    immediately with `40P01` and preserves its shared hold, and
-  //    `Catalog::TryUpgradeSchemaLockToExclusive` transfers/preserves locks.
+  //    immediately with `40P01` and preserves its shared hold.
   {
-    auto tmp = FreshTestDir("rocksql_catalog_upgrade_test");
-    auto eng = RocksEngine::Open(tmp.string()).value();
-    auto cat = Catalog::Load(eng.get(), false).value();
-
-    SessionActivity a1(630);
-    SessionActivity a2(631);
-    a1.BeginStatementExecution(0);
-    a2.BeginStatementExecution(0);
-
-    auto s1 = cat->TryAcquireSchemaSharedLock(&a1).value();
-    auto s2 = cat->TryAcquireSchemaSharedLock(&a2).value();
-
-    std::atomic<bool> deadlock_flag{false};
-    std::atomic<int> checks{0};
-    std::unique_lock<SharedGate> excl1;
-    Status upg_st = Status::Ok();
-
-    std::thread upgrader([&]() {
-      const auto t0 = std::chrono::steady_clock::now();
-      upg_st = cat->TryUpgradeSchemaLockToExclusive(
-          s1, &a1, 10'000,
-          [&]() {
-            const bool deadlocked =
-                deadlock_flag.load(std::memory_order_acquire);
-            checks.fetch_add(1, std::memory_order_release);
-            return deadlocked;
-          },
-          &excl1);
-      EXPECT_LT(std::chrono::steady_clock::now() - t0,
-                std::chrono::milliseconds(1000));
-    });
-
-    while (checks.load(std::memory_order_acquire) < 1) {
-      std::this_thread::yield();
-    }
-
-    // Keep `deadlock_flag` false so `RequestCancel()` deterministically wins
-    // with `57014` and preserves `s1` while leaving `excl1` unowned.
-    a1.RequestCancel();
-    upgrader.join();
-    EXPECT_EQ(upg_st.sql_state(), SqlState::QUERY_CANCELED);
-    EXPECT_TRUE(s1.owns_lock());
-    EXPECT_FALSE(excl1.owns_lock());
-    a1.EndStatementExecution();
-
-    // Release `s2`, then `TryUpgradeSchemaLockToExclusive` succeeds on `s1`.
-    s2.unlock();
-    a1.BeginStatementExecution(0);
-    ASSERT_TRUE(
-        cat->TryUpgradeSchemaLockToExclusive(s1, &a1, 0, {}, &excl1).ok());
-    EXPECT_FALSE(s1.owns_lock());
-    EXPECT_TRUE(excl1.owns_lock());
-    excl1.unlock();
-    a1.EndStatementExecution();
-    a2.EndStatementExecution();
-
     // Direct `SharedGate::NotifyWaiters()` + `deadlock_check` -> `40P01`.
     SharedGate gate;
     std::shared_lock<SharedGate> g1(gate);
@@ -733,8 +684,6 @@ TEST(SharedGateInterruptibleTest,
     EXPECT_EQ(gate_st.sql_state(), SqlState::DEADLOCK_DETECTED);
     EXPECT_LT(gate_elapsed, std::chrono::milliseconds(1000));
     EXPECT_TRUE(g1.owns_lock());
-
-    std::filesystem::remove_all(tmp);
   }
 }
 

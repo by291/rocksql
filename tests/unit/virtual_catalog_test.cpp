@@ -356,20 +356,23 @@ TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
   ASSERT_EQ(show_ext.value().rows.size(), 1u);
   EXPECT_EQ(show_ext.value().rows[0][0].GetText(), "40ms");
 
-  // 2. DDL blocked on `Catalog::schema_lock_` respects `lock_timeout` (`55P03`)
-  //    AND `pg_catalog.pg_locks` executes lock-free while a DDL writer queues.
+  // 2. Same-table DDL blocked on `AccessShareLock` MDL respects `lock_timeout`
+  //    (`55P03`) AND `pg_catalog.pg_locks` executes lock-free while a DDL
+  //    writer queues.
   ASSERT_TRUE(s1->Execute("CREATE TABLE items (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s1->Execute("BEGIN; SELECT * FROM items;").ok());
 
-  // `s1` has `lock_timeout = 40ms`; DDL blocked on `s1`'s open txn hits `55P03`.
+  // `s1` holds `AccessShareLock` on `items`; DDL on `items` hits `55P03`,
+  // while unrelated `CREATE TABLE` succeeds immediately.
   ASSERT_TRUE(s2->Execute("SET lock_timeout = '30ms'").ok());
-  auto ddl_timeout = s2->Execute("CREATE TABLE blocked_a (id INT PRIMARY KEY)");
+  ASSERT_TRUE(s2->Execute("CREATE TABLE unrelated_a (id INT PRIMARY KEY)").ok());
+  auto ddl_timeout = s2->Execute("DROP TABLE items");
   EXPECT_FALSE(ddl_timeout.ok());
   EXPECT_EQ(ddl_timeout.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 
-  // Now queue `s2` on `schema_lock_` with `lock_timeout = 0` so `waiting_writers`
-  // > 0, and verify `s3` can query `pg_catalog.pg_locks` lock-free and observe
-  // live locks wired through `Database::Open`.
+  // Now queue `s2` on `items`'s MDL with `lock_timeout = 0` and verify `s3`
+  // can query `pg_catalog.pg_locks` lock-free and observe live tuple and
+  // relation locks wired through `Database::Open`.
   ASSERT_TRUE(s2->Execute("SET lock_timeout = 0").ok());
   ASSERT_TRUE(db->txn_manager()
                   ->lock_manager()
@@ -380,9 +383,8 @@ TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
 
   Result<std::vector<QueryResult>> ddl_thread_res =
       Status::Error(SqlState::INTERNAL_ERROR, "not run");
-  std::thread ddl_waiter([&]() {
-    ddl_thread_res = s2->Execute("CREATE TABLE unblocked_after (id INT PRIMARY KEY)");
-  });
+  std::thread ddl_waiter(
+      [&]() { ddl_thread_res = s2->Execute("DROP TABLE items"); });
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -400,7 +402,7 @@ TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
 
   auto locks_res = s3->Execute(
       "SELECT locktype, database, relation, transactionid, pid, mode, granted, "
-      "waitstart FROM pg_catalog.pg_locks");
+      "waitstart FROM pg_catalog.pg_locks WHERE locktype = 'tuple'");
   ASSERT_TRUE(locks_res.ok()) << locks_res.status().message();
   ASSERT_EQ(locks_res.value().size(), 1u);
   ASSERT_EQ(locks_res.value()[0].rows.size(), 1u);

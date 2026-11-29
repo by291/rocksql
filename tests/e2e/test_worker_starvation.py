@@ -27,10 +27,11 @@
 #          occupy both core threads while an `admin` session inspects
 #          `pg_stat_activity` via compensation threads and terminates both with
 #          `pg_terminate_backend(pid)` (`57P01`).
-#        - Sub-case B (`SharedGate` DDL): 2 `CREATE TABLE` connections block all
-#          2 core threads waiting for exclusive `schema_lock_` behind Conn 1's
-#          open transaction; Conn 1 runs another `SELECT` + `COMMIT` promptly
-#          and unblocks both DDLs cleanly.
+#        - Sub-case B (`Table-Level MDL` DDL): 2 `CREATE INDEX ... ON items`
+#          connections block all 2 core threads waiting for
+#          `AccessExclusiveLock` behind Conn 1's open `SHARE` MDL on `items`;
+#          Conn 1 runs another `SELECT` + `COMMIT` promptly and unblocks both
+#          DDLs cleanly.
 #        - Sub-case C (`SERIALIZABLE READ ONLY DEFERRABLE`): 2 `DEFERRABLE`
 #          readers block all 2 core threads inside `SsiManager::AcquireSafeSnapshot`
 #          behind Conn 1's active RW `SERIALIZABLE` txn; Conn 1 commits promptly
@@ -576,10 +577,10 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
         _wait_for_session_absent(admin, pid2, timeout=5.0)
 
     # -------------------------------------------------------------------------
-    # Sub-case B (`SharedGate` DDL starvation): 2 `CREATE TABLE` waiters block
-    # both core threads on exclusive `schema_lock_` behind Conn 1's shared
-    # hold. Conn 1's `IN_TXN` `SELECT` + `COMMIT` still complete immediately
-    # (reusing `txn_schema_lock_` on compensation/reserved threads) and unblock
+    # Sub-case B (Table-Level MDL DDL starvation): 2 same-table `CREATE INDEX`
+    # waiters block both core threads on `AccessExclusiveLock` MDL behind
+    # Conn 1's `AccessShareLock` hold. Conn 1's `IN_TXN` `SELECT` + `COMMIT`
+    # still complete immediately on compensation/reserved threads and unblock
     # both DDL statements cleanly.
     # -------------------------------------------------------------------------
     with (
@@ -603,32 +604,32 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
 
         t_d1 = threading.Thread(
             target=run_ddl,
-            args=(c2, "CREATE TABLE ddl_waiter_1 (id INT PRIMARY KEY)"),
+            args=(c2, "CREATE INDEX idx_starve_1 ON items (v)"),
             daemon=True,
         )
         t_d2 = threading.Thread(
             target=run_ddl,
-            args=(c3, "CREATE TABLE ddl_waiter_2 (id INT PRIMARY KEY)"),
+            args=(c3, "CREATE INDEX idx_starve_2 ON items (id)"),
             daemon=True,
         )
         try:
             t_d1.start()
             t_d2.start()
 
-            # `pg_catalog.pg_stat_activity` is lock-free (`IsLockFreeAdminSelect`)
-            # so `obs` skips `SharedGate`'s `waiting_writers` queue and runs on a
-            # compensation thread while `c2` & `c3` hold both core worker threads.
+            # `pg_catalog.pg_stat_activity` and `pg_catalog.pg_locks` are
+            # lock-free (`IsLockFreeAdminSelect`) so `obs` runs on a
+            # compensation thread while `c2` & `c3` block in `LockManager`.
             _wait_for_active_queries(
                 obs,
                 {
-                    c2.info.backend_pid: "ddl_waiter_1",
-                    c3.info.backend_pid: "ddl_waiter_2",
+                    c2.info.backend_pid: "idx_starve_1",
+                    c3.info.backend_pid: "idx_starve_2",
                 },
                 timeout=5.0,
             )
-            # Allow both worker threads to step from `ScopedStatementActivity`
-            # into `SharedGate::LockExclusiveInterruptible` before `c1` commits.
-            time.sleep(0.05)
+            _wait_for_ungranted_lock_count(
+                obs, expected_count=2, use_extended=False, timeout=5.0
+            )
 
             t_ddl_unblock = time.monotonic()
             assert c1.execute("SELECT v FROM items WHERE id = 1").fetchone() == (10,)
@@ -650,10 +651,9 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
                 holder_conn=c1,
             )
 
-        obs.execute("INSERT INTO ddl_waiter_1 VALUES (1)")
-        obs.execute("INSERT INTO ddl_waiter_2 VALUES (2)")
-        assert obs.execute("SELECT id FROM ddl_waiter_1").fetchone() == (1,)
-        assert obs.execute("SELECT id FROM ddl_waiter_2").fetchone() == (2,)
+        assert obs.execute("SELECT id FROM items WHERE v = 10").fetchone() == (1,)
+        obs.execute("DROP INDEX idx_starve_1")
+        obs.execute("DROP INDEX idx_starve_2")
 
     # -------------------------------------------------------------------------
     # Sub-case C (`SERIALIZABLE READ ONLY DEFERRABLE` safe-snapshot starvation):

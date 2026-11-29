@@ -5,7 +5,7 @@
 //   - Input validation errors (empty columns, duplicates, unknown PK columns)
 //   - Chunked _rowid high-water mark persistence across restarts (Review Focus #3)
 //   - Atomic DropTable purging cf_data range + cf_meta catalog/sequence entries
-//   - Concurrent schema locks + thread-safe AllocateRowId without deadlock
+//   - Concurrent table MDL locks + thread-safe AllocateRowId without deadlock
 
 #include <gtest/gtest.h>
 
@@ -411,18 +411,26 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(CatalogTest, ConcurrentSchemaLockAndRowIdAllocation) {
+TEST(CatalogTest, ConcurrentTableMdlAndRowIdAllocation) {
   auto tmp = FreshTestDir("rocksql_catalog_conc_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
+  LockManager lm;
+  const std::string mdl_key =
+      LockManager::EncodeTableMdlKey("public", "concurrent_tbl");
 
   uint32_t tid = 0;
   {
-    auto excl = cat->AcquireSchemaExclusiveLock();
+    ASSERT_TRUE(lm.Acquire(/*txn_id=*/1, /*session_pid=*/1, /*table_id=*/0,
+                           mdl_key, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
     CreateTableRequest req;
     req.table_name = "concurrent_tbl";
     req.columns = {{0, "x", {TypeId::INT4}, true}};
     tid = cat->CreateTable(req).value()->table_id;
+    lm.ReleaseAll(1);
   }
   ASSERT_GT(tid, 0u);
 
@@ -434,7 +442,11 @@ TEST(CatalogTest, ConcurrentSchemaLockAndRowIdAllocation) {
 
   for (int t = 0; t < kThreads; ++t) {
     workers.emplace_back([&, t]() {
-      auto shared = cat->AcquireSchemaSharedLock();
+      const uint64_t owner_id = static_cast<uint64_t>(t + 10);
+      ASSERT_TRUE(lm.Acquire(owner_id, static_cast<uint32_t>(t + 10), tid,
+                             mdl_key, RowLockMode::SHARE, LockWaitPolicy::BLOCK,
+                             nullptr, 0, LockResourceKind::RELATION)
+                      .ok());
       auto tbl = cat->GetTable("public", "concurrent_tbl");
       ASSERT_TRUE(tbl.ok());
       EXPECT_EQ(tbl.value()->table_id, tid);
@@ -443,6 +455,7 @@ TEST(CatalogTest, ConcurrentSchemaLockAndRowIdAllocation) {
         ASSERT_TRUE(rid.ok());
         thread_ids[t].push_back(rid.value());
       }
+      lm.ReleaseAll(owner_id);
     });
   }
   for (auto& w : workers) {
@@ -525,7 +538,6 @@ TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
     auto cat = Catalog::Load(eng.get(), true).value();
 
     auto txn = mgr.Begin();
-    auto excl = cat->AcquireSchemaExclusiveLock();
 
     CreateTableRequest req;
     req.table_name = "ephemeral";
@@ -678,7 +690,6 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
     old_idx_id = cat->CreateIndex(seed_idx, &mgr).value().index_id;
 
     auto txn = mgr.Begin();
-    auto excl = cat->AcquireSchemaExclusiveLock();
 
     // Savepoint BEFORE first DDL: `EnsureTxnOverlayLocked` must pre-pad an
     // empty frame at index 0.
@@ -871,7 +882,6 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
 
   // Review Focus #1: Both REPEATABLE READ and SERIALIZABLE MUST fail 40001.
   {
-    auto excl = cat->AcquireSchemaExclusiveLock();
     auto rr_res = cat->CreateIndexInTxn(ireq, rr_txn.get(), 0);
     EXPECT_FALSE(rr_res.ok());
     EXPECT_EQ(rr_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
@@ -891,7 +901,6 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
   {
     auto rc_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
     mgr.BeginStatement(rc_txn.get());
-    auto excl = cat->AcquireSchemaExclusiveLock();
     {
       ScopedCatalogTxnView view(rc_txn->txn_id());
       auto uniq_fail = cat->CreateIndexInTxn(ireq, rc_txn.get(), 0);
@@ -950,7 +959,6 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
   // and `idx_keep`), then drop `t_drop`, `t_ephem`, and `idx_drop` before
   // COMMIT.
   auto txn = mgr.Begin();
-  auto excl = cat->AcquireSchemaExclusiveLock();
 
   // 1. Buffer write on `t_drop` + its index.
   txn->BufferPut(KeyCodec::EncodeTableLogicalKey(

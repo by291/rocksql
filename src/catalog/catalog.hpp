@@ -20,12 +20,12 @@
 //                                   water mark (advanced in chunks of 64)
 //
 // Concurrency & Lock Hierarchy:
-//   Locks across `Catalog` and `TxnManager` prevent deadlocks and DDL/DML
-//   races:
-//     1. `schema_lock_` (`SharedGate`, temporary until Task 3 swaps `Session`
-//        to unified table-level MDL in `LockManager`): Transaction/statement
-//        lock acquired explicitly by `Session`. `Catalog` methods NEVER acquire
-//        `schema_lock_` or MDL internally.
+//   Locks across `Catalog`, `LockManager`, and `TxnManager` prevent deadlocks
+//   and DDL/DML races:
+//     1. Table/Index MDL (`LockManager`, acquired by `Session` strictly BEFORE
+//        binding/executing): Coordinates DDL vs DML/SELECT at per-table and
+//        per-index-name granularity (`RELATION` / `OBJECT`). `Catalog` methods
+//        NEVER acquire MDL locks internally.
 //     2. `cache_mu_` (`std::shared_mutex`): Protects the in-memory table/index
 //        and optimizer stats maps (`tables_by_name_`, `tables_by_id_`,
 //        `indexes_by_name_`, `stats_by_table_id_`), `next_table_id_`,
@@ -37,9 +37,9 @@
 //        `TxnManager::Commit()` when flushing transactional DDL + DML
 //        mutations in one single atomic RocksDB `WriteBatch`.
 //        Strict Lock Order:
-//          `schema_lock_` -> `cache_mu_` -> `[Active Leader Role]`
-//                         -> `meta_seq_persist_mu_` (leaf)
-//          `schema_lock_` -> `cache_mu_` -> `seq_mu_` (leaf)
+//          `LockManager::State::mu` (leaf, acquired/released outside `Catalog`)
+//          `cache_mu_` -> `[Active Leader Role]` -> `meta_seq_persist_mu_` (leaf)
+//          `cache_mu_` -> `seq_mu_` (leaf)
 //        Consequently, `TxnManager::Commit()` MUST call
 //        `PrepareTxnOverlayCommit()` BEFORE entering the commit pipeline and
 //        `ApplyTxnOverlayCommit()` strictly AFTER releasing leadership so
@@ -73,7 +73,6 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/shared_gate.hpp"
 #include "common/status.hpp"
 
 namespace rocksdb {
@@ -84,7 +83,6 @@ namespace rocksql {
 
 class LockManager;
 class RocksEngine;
-class SessionActivity;
 class SessionRegistry;
 class SsiManager;
 class Transaction;
@@ -199,47 +197,6 @@ class Catalog {
   [[nodiscard]] static Result<std::unique_ptr<Catalog>> Load(
       RocksEngine* engine, bool sync_wal = true);
 
-  // Transaction/statement-level schema lock accessors for `Session`.
-  // Callers MUST NOT assume `Catalog` methods acquire `schema_lock_`.
-  [[nodiscard]] std::shared_lock<SharedGate> AcquireSchemaSharedLock() const {
-    return std::shared_lock<SharedGate>(schema_lock_);
-  }
-
-  [[nodiscard]] std::unique_lock<SharedGate> AcquireSchemaExclusiveLock() {
-    return std::unique_lock<SharedGate>(schema_lock_);
-  }
-
-  // Interruptible schema lock accessors wired to a `Session`'s active
-  // `SessionActivity` and optional `lock_timeout_ms`. Unblocks immediately on
-  // `CancelRequest`, `pg_cancel_backend`, `pg_terminate_backend`, server
-  // shutdown, `statement_timeout`, or `lock_timeout`.
-  [[nodiscard]] Result<std::shared_lock<SharedGate>>
-  TryAcquireSchemaSharedLock(SessionActivity* activity,
-                             uint64_t lock_timeout_ms = 0) const;
-
-  [[nodiscard]] Result<std::unique_lock<SharedGate>>
-  TryAcquireSchemaExclusiveLock(SessionActivity* activity,
-                                uint64_t lock_timeout_ms = 0);
-
-  // Atomically upgrades a caller-held shared `schema_lock_` to exclusive
-  // ownership with cooperative cancellation, `lock_timeout_ms`, dual-upgrader
-  // deadlock (`40P01`), and `LockManager` cross-lock deadlock (`40P01`) checks.
-  // On `Status::Ok()`, `held_shared` is released without unlocking and
-  // `*out_exclusive` adopts exclusive ownership. On ANY error, `held_shared`
-  // remains owned intact by the caller and `*out_exclusive` is untouched.
-  [[nodiscard]] Status TryUpgradeSchemaLockToExclusive(
-      std::shared_lock<SharedGate>& held_shared, SessionActivity* activity,
-      uint64_t lock_timeout_ms, std::function<bool()> deadlock_check,
-      std::unique_lock<SharedGate>* out_exclusive);
-
-  // Returns true iff a transaction is currently waiting inside
-  // `TryUpgradeSchemaLockToExclusive()` to upgrade its shared `schema_lock_`
-  // to exclusive ownership (exact happens-before signal for deterministic
-  // concurrency tests without fixed-duration sleeps).
-  [[nodiscard]] bool HasActiveSchemaLockUpgrader() const {
-    return schema_lock_.HasActiveUpgrader();
-  }
-
   // Attaches `Database::session_registry_` for live `pg_catalog.pg_stat_activity`
   // inspection. Standalone catalog instances keep this `nullptr`.
   void SetSessionRegistry(SessionRegistry* registry) noexcept {
@@ -251,9 +208,10 @@ class Catalog {
   }
 
   // Attaches `TxnManager::lock_manager()` for live `pg_catalog.pg_locks`
-  // inspection and wires cross-lock deadlock wakeup notifications into
-  // `schema_lock_`. Standalone catalog instances keep this `nullptr`.
-  void SetLockManager(LockManager* lock_manager);
+  // inspection. Standalone catalog instances keep this `nullptr`.
+  void SetLockManager(LockManager* lock_manager) noexcept {
+    lock_manager_ = lock_manager;
+  }
 
   [[nodiscard]] LockManager* lock_manager() const noexcept {
     return lock_manager_;
@@ -580,12 +538,7 @@ class Catalog {
   bool sync_wal_ = true;
   SessionRegistry* session_registry_ = nullptr;
   LockManager* lock_manager_ = nullptr;
-  std::weak_ptr<void> lock_manager_token_;
   SsiManager* ssi_manager_ = nullptr;
-
-  // Transaction-level schema lock held externally by `Session` / callers
-  // (temporary until Task 3 completes migration to Table-Level MDL).
-  mutable SharedGate schema_lock_;
 
   // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
   // `stats_by_table_id_`, `next_table_id_`, `next_index_id_`, `txn_overlays_`,
@@ -615,8 +568,8 @@ class Catalog {
   // engine_->WriteBatch)` across `CreateTable` and `ExecuteBarrierDdlCommit`.
   mutable std::mutex meta_seq_persist_mu_;
 
-  // Protects `rowid_seqs_` and `ov->staged_rowid_next` independently from
-  // `schema_lock_` so concurrent DML transactions allocate `_rowid`s safely.
+  // Protects `rowid_seqs_` and `ov->staged_rowid_next` under `cache_mu_` so
+  // concurrent DML transactions allocate `_rowid`s safely.
   mutable std::mutex seq_mu_;
   std::unordered_map<uint32_t, RowIdSequence> rowid_seqs_;
 };

@@ -206,22 +206,6 @@ std::vector<int64_t> CollectCommittedKeylessRowIds(const RocksEngine* eng,
   return rowids;
 }
 
-// Polls `Catalog::HasActiveSchemaLockUpgrader()` until an explicit DDL
-// transaction has acquired `SharedGate::State::mu`, set `upgrader_active =
-// true`, and entered the wait loop — providing an exact happens-before signal
-// without racing against `ScopedStatementActivity` setting `state = "active"`.
-bool WaitForSchemaLockUpgrader(const Catalog* catalog) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (catalog != nullptr && catalog->HasActiveSchemaLockUpgrader()) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return false;
-}
-
 // Polls lock-free `pg_catalog.pg_locks` until `target_pid` exposes at least one
 // lock entry matching `(mode, granted)`.
 bool WaitForLockEntry(Session* observer, uint32_t target_pid,
@@ -908,9 +892,9 @@ TEST(TransactionalDdlTest,
           .ok());
   ASSERT_TRUE(s1->Execute("INSERT INTO upg_base VALUES (1, 10)").ok());
 
-  // 1. Reader-drain upgrade + lock-free admin views (`pg_stat_activity`,
-  //    `pg_locks`) unblocked both while `s2` waits on `s1` AND while `s2` holds
-  //    exclusive `schema_lock_`.
+  // 1. Reader-drain table MDL upgrade + lock-free admin views
+  //    (`pg_stat_activity`, `pg_locks`) unblocked both while `s2` waits on `s1`
+  //    AND while `s2` holds `AccessExclusiveLock` MDL on `upg_base`.
   {
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
     EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM upg_base WHERE id = 1"),
@@ -921,13 +905,14 @@ TEST(TransactionalDdlTest,
     auto upg_future = upg_promise.get_future();
     std::thread upg_thread([&]() {
       upg_promise.set_value(
-          s2->Execute("CREATE TABLE upg_t (id INT PRIMARY KEY)"));
+          s2->Execute("CREATE INDEX idx_upg_v ON upg_base (v)"));
     });
 
-    ASSERT_TRUE(WaitForSchemaLockUpgrader(db->catalog()));
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s2->conn_id(), "AccessExclusiveLock", false));
 
     // Lock-free admin views remain immediately readable while `s2` awaits
-    // `s1`'s shared `schema_lock_` drain.
+    // `s1`'s `AccessShareLock` drain.
     const auto t_admin_wait = std::chrono::steady_clock::now();
     QueryResult act = MustExecOne(
         obs.get(),
@@ -935,18 +920,18 @@ TEST(TransactionalDdlTest,
             std::to_string(s2->conn_id()));
     ASSERT_EQ(act.rows.size(), 1u);
     EXPECT_EQ(act.rows[0][0].GetText(), "active");
-    EXPECT_NE(act.rows[0][1].GetText().find("upg_t"), std::string::npos);
+    EXPECT_NE(act.rows[0][1].GetText().find("idx_upg_v"), std::string::npos);
     EXPECT_GE(
         QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-        0);
+        2);
     EXPECT_LT(std::chrono::steady_clock::now() - t_admin_wait,
               std::chrono::milliseconds(2000));
 
-    // `s2` cannot finish upgrading while `s1` holds shared `schema_lock_`.
+    // `s2` cannot finish upgrading while `s1` holds `AccessShareLock`.
     EXPECT_EQ(upg_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
-    // Draining `s1` (`COMMIT`) wakes `s2` (`active_readers: 2 -> 1`) promptly.
+    // Draining `s1` (`COMMIT`) wakes `s2` promptly.
     const auto t_drain = std::chrono::steady_clock::now();
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
     auto upg_res = upg_future.get();
@@ -956,8 +941,8 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(upg_res.ok()) << upg_res.status().message();
     EXPECT_EQ(s2->TransactionStatusChar(), 'T');
 
-    // While `s2` holds exclusive `txn_schema_excl_lock_`, new user-table
-    // readers (`s3`) block (`lock_timeout` -> `55P03`), while lock-free admin
+    // While `s2` holds `AccessExclusiveLock` on `upg_base`, new readers on
+    // `upg_base` (`s3`) block (`lock_timeout` -> `55P03`), while lock-free admin
     // views stay immediately readable!
     const auto t_admin_held = std::chrono::steady_clock::now();
     EXPECT_EQ(QueryTextScalar(
@@ -967,7 +952,7 @@ TEST(TransactionalDdlTest,
               "idle in transaction");
     EXPECT_GE(
         QueryInt8Scalar(obs.get(), "SELECT COUNT(*) FROM pg_catalog.pg_locks"),
-        0);
+        2);
     EXPECT_LT(std::chrono::steady_clock::now() - t_admin_held,
               std::chrono::milliseconds(2000));
 
@@ -978,16 +963,22 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s3->Execute("RESET lock_timeout").ok());
 
     ASSERT_TRUE(s2->Execute("COMMIT").ok());
-    ASSERT_TRUE(s3->Execute("INSERT INTO upg_t VALUES (7)").ok());
-    EXPECT_EQ(QueryInt4Scalar(s3.get(), "SELECT id FROM upg_t"), 7);
+    ASSERT_TRUE(s3->Execute("INSERT INTO upg_base VALUES (7, 70)").ok());
+    EXPECT_EQ(QueryInt4Scalar(s3.get(), "SELECT id FROM upg_base WHERE v = 70"),
+              7);
   }
 
-  // 2. Symmetric dual-session upgrade deadlock (`s1` & `s2` both `BEGIN`, both
-  //    attempt `CREATE TABLE` concurrently): strictly ONE receives `40P01`,
-  //    rolls back releasing its shared lock, and the OTHER upgrades & commits.
+  // 2. Symmetric dual-session MDL upgrade deadlock (`s1` & `s2` both hold
+  //    `AccessShareLock` on `upg_base`, both attempt `CREATE INDEX ... ON
+  //    upg_base` concurrently): strictly ONE receives `40P01`, rolls back, and
+  //    the OTHER upgrades & commits.
   {
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
+    EXPECT_EQ(QueryInt4Scalar(s1.get(), "SELECT v FROM upg_base WHERE id = 1"),
+              10);
+    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT v FROM upg_base WHERE id = 1"),
+              10);
 
     std::promise<void> go_p;
     std::shared_future<void> go_sf = go_p.get_future().share();
@@ -997,12 +988,12 @@ TEST(TransactionalDdlTest,
     auto f1 = std::async(std::launch::async, [&]() {
       ready1_p.set_value();
       go_sf.wait();
-      return s1->Execute("CREATE TABLE dual_d1 (id INT PRIMARY KEY)");
+      return s1->Execute("CREATE INDEX dual_idx_1 ON upg_base (v)");
     });
     auto f2 = std::async(std::launch::async, [&]() {
       ready2_p.set_value();
       go_sf.wait();
-      return s2->Execute("CREATE TABLE dual_d2 (id INT PRIMARY KEY)");
+      return s2->Execute("CREATE INDEX dual_idx_2 ON upg_base (v)");
     });
 
     ready1_p.get_future().wait();
@@ -1041,23 +1032,20 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(winner_res.ok()) << winner_res.status().message();
     ASSERT_TRUE(winner->Execute("COMMIT").ok());
 
-    const char* win_tbl = (first_done == 1) ? "dual_d2" : "dual_d1";
-    const char* lose_tbl = (first_done == 1) ? "dual_d1" : "dual_d2";
-    EXPECT_EQ(QueryInt8Scalar(
-                  obs.get(),
-                  std::string("SELECT COUNT(*) FROM pg_catalog.pg_class "
-                              "WHERE relname = '") +
-                      win_tbl + "'"),
-              1);
-    EXPECT_EQ(obs->Execute(std::string("SELECT * FROM ") + lose_tbl)
+    const char* win_idx = (first_done == 1) ? "dual_idx_2" : "dual_idx_1";
+    const char* lose_idx = (first_done == 1) ? "dual_idx_1" : "dual_idx_2";
+    ASSERT_TRUE(
+        obs->Execute(std::string("DROP INDEX ") + win_idx).ok());
+    EXPECT_EQ(obs->Execute(std::string("DROP INDEX ") + lose_idx)
                   .status()
                   .sql_state(),
-              SqlState::UNDEFINED_TABLE);
+              SqlState::UNDEFINED_OBJECT);
   }
 
-  // 3. Cross-lock `RowLock <-> SchemaLock` deadlock in BOTH orders:
+  // 3. Cross-lock `RowLock <-> Table MDL` deadlock in BOTH orders:
   //    Order 1: `s1` holds row lock on `upg_base(1)`, `s2` (`BEGIN`) blocks in
-  //    `LockManager` on `upg_base(1)` first, THEN `s1` runs `CREATE TABLE cl1`.
+  //    `LockManager` on `upg_base(1)` first, THEN `s1` runs `CREATE INDEX` on
+  //    `upg_base` -> `s1` immediately hits `40P01`.
   {
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
     ASSERT_TRUE(
@@ -1075,7 +1063,7 @@ TEST(TransactionalDdlTest,
         WaitForLockEntry(obs.get(), s2->conn_id(), "ExclusiveLock", false));
 
     const auto t0 = std::chrono::steady_clock::now();
-    auto ddl_res = s1->Execute("CREATE TABLE cl1 (id INT PRIMARY KEY)");
+    auto ddl_res = s1->Execute("CREATE INDEX cl1_idx ON upg_base (v)");
     EXPECT_LT(std::chrono::steady_clock::now() - t0,
               std::chrono::milliseconds(2000));
     EXPECT_FALSE(ddl_res.ok());
@@ -1090,60 +1078,55 @@ TEST(TransactionalDdlTest,
 
     EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT v FROM upg_base WHERE id = 1"),
               55);
-    EXPECT_EQ(obs->Execute("SELECT * FROM cl1").status().sql_state(),
-              SqlState::UNDEFINED_TABLE);
+    EXPECT_EQ(obs->Execute("DROP INDEX cl1_idx").status().sql_state(),
+              SqlState::UNDEFINED_OBJECT);
   }
 
-  //    Order 2: `s1` holds row lock on `upg_base(1)`, `s2` holds `BEGIN`,
-  //    `s1` enters `CREATE TABLE cl2` FIRST (blocking on `s2`), THEN `s2`
-  //    runs `UPDATE upg_base SET v = 99 WHERE id = 1` (triggering
-  //    `LockManager`'s `on_waiter_blocked_cb` -> `NotifyWaiters()`!).
+  //    Order 2: `s1` holds row lock on `upg_base(1)`, `s2` holds `SHARE` MDL on
+  //    `upg_base`, `s1` enters `CREATE INDEX cl2_idx ON upg_base` FIRST
+  //    (blocking on `s2`), THEN `s2` runs `UPDATE upg_base SET v = 99 WHERE id
+  //    = 1` -> unified `LockManager` WFG detects `s2 -> s1 -> s2` immediately
+  //    with `40P01` on `s2`, and rolling back `s2` lets `s1` complete!
   {
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
     ASSERT_TRUE(
         s1->Execute("SELECT id FROM upg_base WHERE id = 1 FOR UPDATE").ok());
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        s2->Execute("SELECT id FROM upg_base WHERE id = 1").ok());
 
     std::promise<Result<std::vector<QueryResult>>> ddl_promise;
     auto ddl_future = ddl_promise.get_future();
     std::thread ddl_thread([&]() {
       ddl_promise.set_value(
-          s1->Execute("CREATE TABLE cl2 (id INT PRIMARY KEY)"));
+          s1->Execute("CREATE INDEX cl2_idx ON upg_base (v)"));
     });
 
-    ASSERT_TRUE(WaitForSchemaLockUpgrader(db->catalog()));
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s1->conn_id(), "AccessExclusiveLock", false));
     EXPECT_EQ(ddl_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
-    std::promise<Result<std::vector<QueryResult>>> upd_promise;
-    auto upd_future = upd_promise.get_future();
     const auto t0 = std::chrono::steady_clock::now();
-    std::thread upd_thread([&]() {
-      upd_promise.set_value(
-          s2->Execute("UPDATE upg_base SET v = 99 WHERE id = 1"));
-    });
-
-    auto ddl_res = ddl_future.get();
-    ddl_thread.join();
+    auto upd_res = s2->Execute("UPDATE upg_base SET v = 99 WHERE id = 1");
     EXPECT_LT(std::chrono::steady_clock::now() - t0,
               std::chrono::milliseconds(2000));
-    EXPECT_FALSE(ddl_res.ok());
-    EXPECT_EQ(ddl_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
-    EXPECT_EQ(s1->TransactionStatusChar(), 'E');
+    EXPECT_FALSE(upd_res.ok());
+    EXPECT_EQ(upd_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+    EXPECT_EQ(s2->TransactionStatusChar(), 'E');
 
-    ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
-    auto upd_res = upd_future.get();
-    upd_thread.join();
-    ASSERT_TRUE(upd_res.ok()) << upd_res.status().message();
-    ASSERT_TRUE(s2->Execute("COMMIT").ok());
+    ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
+    auto ddl_res = ddl_future.get();
+    ddl_thread.join();
+    ASSERT_TRUE(ddl_res.ok()) << ddl_res.status().message();
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
     EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT v FROM upg_base WHERE id = 1"),
-              99);
-    EXPECT_EQ(obs->Execute("SELECT * FROM cl2").status().sql_state(),
-              SqlState::UNDEFINED_TABLE);
+              55);
+    ASSERT_TRUE(obs->Execute("DROP INDEX cl2_idx").ok());
   }
 
-  // 4. `lock_timeout = '60ms'` aborts blocked DDL upgrade with `55P03` while
+  // 4. `lock_timeout = '60ms'` aborts blocked same-table DDL with `55P03` while
   //    preserving `s2`'s transaction block in `'E'` until `ROLLBACK`.
   {
     ASSERT_TRUE(s1->Execute("BEGIN; SELECT v FROM upg_base WHERE id = 1;").ok());
@@ -1151,7 +1134,7 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
 
     const auto t0 = std::chrono::steady_clock::now();
-    auto lt_res = s2->Execute("CREATE TABLE lt_ddl (id INT PRIMARY KEY)");
+    auto lt_res = s2->Execute("CREATE INDEX lt_ddl_idx ON upg_base (v)");
     const auto elapsed = std::chrono::steady_clock::now() - t0;
     EXPECT_FALSE(lt_res.ok());
     EXPECT_EQ(lt_res.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
@@ -1162,13 +1145,14 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s2->Execute("RESET lock_timeout").ok());
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
 
-    // Confirm `upgrader_active` was cleanly cleared on timeout.
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
-    ASSERT_TRUE(s2->Execute("CREATE TABLE lt_ddl (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(
+        s2->Execute("CREATE INDEX lt_ddl_idx ON upg_base (v)").ok());
     ASSERT_TRUE(s2->Execute("COMMIT").ok());
+    ASSERT_TRUE(obs->Execute("DROP INDEX lt_ddl_idx").ok());
   }
 
-  // 5. `pg_cancel_backend` aborts a blocked DDL upgrade with `57014`.
+  // 5. `pg_cancel_backend` aborts a blocked same-table DDL upgrade with `57014`.
   {
     ASSERT_TRUE(s1->Execute("BEGIN; SELECT v FROM upg_base WHERE id = 1;").ok());
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
@@ -1177,10 +1161,11 @@ TEST(TransactionalDdlTest,
     auto cancel_future = cancel_promise.get_future();
     std::thread cancel_thread([&]() {
       cancel_promise.set_value(
-          s2->Execute("CREATE TABLE cancel_ddl (id INT PRIMARY KEY)"));
+          s2->Execute("CREATE INDEX cancel_ddl_idx ON upg_base (v)"));
     });
 
-    ASSERT_TRUE(WaitForSchemaLockUpgrader(db->catalog()));
+    ASSERT_TRUE(
+        WaitForLockEntry(obs.get(), s2->conn_id(), "AccessExclusiveLock", false));
     const auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE(obs->Execute("SELECT pg_cancel_backend(" +
                              std::to_string(s2->conn_id()) + ")")
@@ -1196,8 +1181,8 @@ TEST(TransactionalDdlTest,
 
     ASSERT_TRUE(s2->Execute("ROLLBACK").ok());
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
-    EXPECT_EQ(obs->Execute("SELECT * FROM cancel_ddl").status().sql_state(),
-              SqlState::UNDEFINED_TABLE);
+    EXPECT_EQ(obs->Execute("DROP INDEX cancel_ddl_idx").status().sql_state(),
+              SqlState::UNDEFINED_OBJECT);
   }
 }
 

@@ -242,36 +242,48 @@ def test_transactional_ddl_savepoint_mixed_ddl_and_dml(
 def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
     server: RockSqlServer,
 ) -> None:
-    """Verify dual-upgrade (`40P01`) and row-vs-schema (`40P01`) deadlocks."""
+    """Verify dual-upgrade (`40P01`) and row-vs-MDL (`40P01`) deadlocks."""
     with (
         server.connect(autocommit=True, application_name="dl_c1") as c1,
         server.connect(autocommit=True, application_name="dl_c2") as c2,
         server.connect(autocommit=True, application_name="dl_obs") as obs,
     ):
-        # 1. Dual-connection schema-lock upgrade deadlock: both `BEGIN`, both
-        #    attempt `CREATE TABLE` concurrently; strictly one gets `40P01`
-        #    and rolls back while the other succeeds and commits.
+        # 1. Dual-connection MDL upgrade deadlock: both hold `AccessShareLock`
+        #    on `dual_base`, both attempt `CREATE INDEX ... ON dual_base`
+        #    concurrently; strictly one gets `40P01` and rolls back while the
+        #    other upgrades and commits.
+        c1.execute("CREATE TABLE dual_base (id INT PRIMARY KEY, v INT NOT NULL)")
+        c1.execute("INSERT INTO dual_base VALUES (1, 10)")
+
         c1.execute("BEGIN")
         c2.execute("BEGIN")
+        assert c1.execute("SELECT v FROM dual_base WHERE id = 1").fetchone() == (10,)
+        assert c2.execute("SELECT v FROM dual_base WHERE id = 1").fetchone() == (10,)
 
         barrier = threading.Barrier(2)
         outcomes: dict[int, BaseException | None] = {}
 
-        def run_create(idx: int, conn: psycopg.Connection[Any], tbl: str) -> None:
+        def run_create_index(
+            idx: int, conn: psycopg.Connection[Any], idx_name: str
+        ) -> None:
             try:
                 barrier.wait(timeout=3.0)
-                conn.execute(f"CREATE TABLE {tbl} (id INT PRIMARY KEY)")
+                conn.execute(f"CREATE INDEX {idx_name} ON dual_base (v)")
                 outcomes[idx] = None
             except BaseException as exc:  # noqa: BLE001
                 outcomes[idx] = exc
 
-        t1 = threading.Thread(target=run_create, args=(1, c1, "dual_t1"), daemon=True)
-        t2 = threading.Thread(target=run_create, args=(2, c2, "dual_t2"), daemon=True)
+        t1 = threading.Thread(
+            target=run_create_index, args=(1, c1, "idx_dual_1"), daemon=True
+        )
+        t2 = threading.Thread(
+            target=run_create_index, args=(2, c2, "idx_dual_2"), daemon=True
+        )
         t1.start()
         t2.start()
 
         # Wait deterministically for the loser to fail with `40P01` while the
-        # winner stays blocked on the loser's shared `schema_lock_`.
+        # winner stays blocked on the loser's `AccessShareLock`.
         def _one_finished() -> int | None:
             if not t1.is_alive():
                 return 1
@@ -302,18 +314,14 @@ def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
         assert outcomes[winner_idx] is None
         winner_conn.execute("COMMIT")
 
-        surviving_tbl = "dual_t2" if loser_idx == 1 else "dual_t1"
-        dropped_tbl = "dual_t1" if loser_idx == 1 else "dual_t2"
-        assert obs.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = %t",
-            (surviving_tbl,),
-        ).fetchone() == (1,)
-        assert obs.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = %t",
-            (dropped_tbl,),
-        ).fetchone() == (0,)
+        surviving_idx = "idx_dual_2" if loser_idx == 1 else "idx_dual_1"
+        dropped_idx = "idx_dual_1" if loser_idx == 1 else "idx_dual_2"
+        obs.execute(f"DROP INDEX {surviving_idx}")
+        with pytest.raises(psycopg.errors.UndefinedObject) as missing_idx:
+            obs.execute(f"DROP INDEX {dropped_idx}")
+        assert missing_idx.value.sqlstate == "42704"
 
-        # 2. Cross-lock `RowLock <-> SchemaLock` deadlock (`40P01`).
+        # 2. Cross-lock `RowLock <-> Table MDL` deadlock (`40P01`).
         c1.execute("CREATE TABLE cross_dl (id INT PRIMARY KEY, v INT NOT NULL)")
         c1.execute("INSERT INTO cross_dl VALUES (1, 10)")
 
@@ -337,7 +345,7 @@ def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
 
         t0 = time.monotonic()
         with pytest.raises(psycopg.errors.DeadlockDetected) as cross_exc:
-            c1.execute("CREATE TABLE cross_blocked (id INT PRIMARY KEY)")
+            c1.execute("CREATE INDEX idx_cross_blocked ON cross_dl (v)")
         elapsed = time.monotonic() - t0
         assert cross_exc.value.sqlstate == "40P01"
         assert elapsed < 2.0
@@ -350,15 +358,15 @@ def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
         c2.execute("COMMIT")
 
         assert obs.execute("SELECT v FROM cross_dl WHERE id = 1").fetchone() == (88,)
-        assert obs.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'cross_blocked'"
-        ).fetchone() == (0,)
+        with pytest.raises(psycopg.errors.UndefinedObject) as missing_cross:
+            obs.execute("DROP INDEX idx_cross_blocked")
+        assert missing_cross.value.sqlstate == "42704"
 
 
 def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
     server: RockSqlServer,
 ) -> None:
-    """Verify `conn.cancel()` on blocked DDL upgrade and `DEFERRABLE` + DDL."""
+    """Verify `conn.cancel()` on blocked MDL upgrade and `DEFERRABLE` + DDL."""
     with (
         server.connect(autocommit=True, application_name="ddl_holder") as holder,
         server.connect(autocommit=True, application_name="ddl_upgrader") as upg,
@@ -369,7 +377,7 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
         holder.execute("INSERT INTO probe VALUES (1, 10)")
 
         # 1. Live wire `CancelRequest` (`upg.cancel()` -> `57014`) interrupts
-        #    blocked schema-lock upgrade while `pg_stat_activity` stays visible.
+        #    blocked table MDL upgrade while `pg_stat_activity` stays visible.
         holder.execute("BEGIN")
         assert holder.execute("SELECT v FROM probe WHERE id = 1").fetchone() == (10,)
 
@@ -378,7 +386,7 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
 
         def run_blocked_upgrade() -> None:
             try:
-                upg.execute("CREATE TABLE canceled_upg (id INT PRIMARY KEY)")
+                upg.execute("CREATE INDEX idx_canceled_upg ON probe (v)")
             except BaseException as exc:  # noqa: BLE001
                 upg_err.append(exc)
 
@@ -390,13 +398,15 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
             obs,
             upg.info.backend_pid,
             "active",
-            query_substring="canceled_upg",
+            query_substring="idx_canceled_upg",
         )
         assert row[1] == "active"
-        # Allow the worker thread to enter `SharedGate::UpgradeSharedToExclusive`
-        # before sending wire `CancelRequest` (even if cancel arrives earlier,
-        # `SessionActivity::CheckCancelled()` still returns `57014` race-free).
-        time.sleep(0.05)
+        _wait_for_lock(
+            obs,
+            upg.info.backend_pid,
+            granted=False,
+            mode="AccessExclusiveLock",
+        )
 
         upg.cancel()
         upg_worker.join(timeout=5.0)
@@ -412,6 +422,8 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
         upg.execute("ROLLBACK")
         assert upg.info.transaction_status == TransactionStatus.IDLE
         holder.execute("COMMIT")
+        upg.execute("CREATE INDEX idx_canceled_upg ON probe (v)")
+        upg.execute("DROP INDEX idx_canceled_upg")
         assert upg.execute("SELECT 42").fetchone() == (42,)
 
         # 2. `SERIALIZABLE READ ONLY DEFERRABLE` waiting behind an active RW
