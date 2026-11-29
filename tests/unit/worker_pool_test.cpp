@@ -111,7 +111,9 @@ TEST(WorkerPoolTest, CompensationThreadUnblocksHolderWhenAllCoreThreadsBlocked) 
   }));
 
   ASSERT_TRUE(WaitUntil([&]() {
-    return completed.load(std::memory_order_acquire) == 3;
+    const WorkerPoolStats s = pool.GetStats();
+    return completed.load(std::memory_order_acquire) == 3 &&
+           s.blocked_threads == 0 && s.active_running_threads == 0;
   }));
 
   EXPECT_TRUE(task3_saw_compensation.load(std::memory_order_acquire));
@@ -225,8 +227,10 @@ TEST(WorkerPoolTest, HighPriorityReservedLaneSurvivesFullNormalSaturation) {
   }));
 
   ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
     return high_executed.load(std::memory_order_acquire) &&
-           normal_completed.load(std::memory_order_acquire) == 6;
+           normal_completed.load(std::memory_order_acquire) == 6 &&
+           s.blocked_threads == 0 && s.active_running_threads == 0;
   }));
 
   EXPECT_TRUE(high_ran_while_normals_blocked.load(std::memory_order_acquire));
@@ -398,7 +402,9 @@ TEST(WorkerPoolTest, ExceptionInsideTaskDoesNotLeakWorkerOrSlot) {
   }));
 
   ASSERT_TRUE(WaitUntil([&]() {
-    return followup_done.load(std::memory_order_acquire) == 2;
+    const WorkerPoolStats s = pool.GetStats();
+    return followup_done.load(std::memory_order_acquire) == 2 &&
+           s.active_running_threads == 0 && s.blocked_threads == 0;
   }));
   EXPECT_EQ(pool.GetStats().active_running_threads, 0u);
   EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
