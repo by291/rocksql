@@ -13,7 +13,11 @@
 //   - `ExpressionExecutor` (vectorized evaluation over `DataChunk` / `Vector`)
 // =============================================================================
 
+#include <compare>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -24,6 +28,44 @@
 #include "function/scalar_function.hpp"
 
 namespace rocksql {
+
+// -----------------------------------------------------------------------------
+// Stable Logical Column Identifier (`ColumnBinding`)
+// -----------------------------------------------------------------------------
+
+// Position-independent logical column identifier used across `Binder`,
+// `LogicalPlanNode`, and all `Optimizer` passes:
+//   - `table_index` uniquely identifies the logical relation or operator scope
+//     that introduced the column (`>= 1` when allocated via
+//     `AllocateTableIndex()`).
+//   - `column_index` identifies the 0-based column slot within that logical
+//     producer (for base-table / virtual / index scans, this is the stable
+//     0-based column index inside `table->columns`, including hidden `_rowid`).
+//
+// `Planner::CreatePhysicalPlan` lowers every `ColumnBinding` once to a 0-based
+// physical `DataChunk` slot index (`col_idx` / `outer_col_idx`).
+struct ColumnBinding {
+  static constexpr uint64_t kInvalidTableIndex =
+      std::numeric_limits<uint64_t>::max();
+  static constexpr uint32_t kInvalidColumnIndex =
+      std::numeric_limits<uint32_t>::max();
+
+  uint64_t table_index = kInvalidTableIndex;
+  uint32_t column_index = kInvalidColumnIndex;
+
+  [[nodiscard]] constexpr bool IsValid() const noexcept {
+    return table_index != kInvalidTableIndex &&
+           column_index != kInvalidColumnIndex;
+  }
+
+  constexpr bool operator==(const ColumnBinding&) const noexcept = default;
+  constexpr auto operator<=>(const ColumnBinding&) const noexcept = default;
+};
+
+// Allocates a globally unique, monotonically increasing logical `table_index`
+// (`>= 1`) so outer plans, correlated subqueries, CTE expansions, UNION
+// branches, and optimizer-created operators never collide.
+[[nodiscard]] uint64_t AllocateTableIndex() noexcept;
 
 // Discriminator for bound expression nodes.
 enum class BoundExprKind {
@@ -159,42 +201,104 @@ struct BoundParamExpr : BoundExpr {
   }
 };
 
-// Resolved reference to a 0-based column slot in the child operator's schema.
-// Binder sets `col_idx` relative to the full table schema; Planner's column
-// pruning pass remaps `col_idx` to the compact slot inside the pruned scan.
+// Resolved reference to a column in the enclosing operator's input schema.
+//
+// Two-Phase Lifecycle:
+//   1. Logical phase (`Binder`, `LogicalPlanner`, `Optimizer`):
+//      `binding` holds the stable `ColumnBinding { table_index, column_index }`
+//      and `col_idx` stays `kInvalidSlot` (`UINT32_MAX`) so un-lowered logical
+//      expressions fail fast if accidentally handed to `ExpressionExecutor`.
+//   2. Physical phase (`Planner::CreatePhysicalPlan`, `ExpressionExecutor`):
+//      `CreatePhysicalPlan` resolves `binding` against the input operator's
+//      `bindings` list and writes the 0-based physical `DataChunk` slot into
+//      `col_idx` while retaining `binding` for provenance.
 struct BoundColumnRefExpr : BoundExpr {
-  uint32_t col_idx = 0;
+  static constexpr uint32_t kInvalidSlot = std::numeric_limits<uint32_t>::max();
+
+  ColumnBinding binding;
+  uint32_t col_idx = kInvalidSlot;
   std::string col_name;
 
-  BoundColumnRefExpr(uint32_t idx, LogicalType type, std::string name = {})
+  // Logical constructor (used by `Binder`, `LogicalPlanner`, and `Optimizer`).
+  BoundColumnRefExpr(ColumnBinding col_binding, LogicalType type,
+                     std::string name = {})
       : BoundExpr(BoundExprKind::COLUMN_REF, type),
-        col_idx(idx),
+        binding(col_binding),
+        col_idx(kInvalidSlot),
+        col_name(std::move(name)) {}
+
+  // Physical constructor (used by physical plan lowering and execution-level
+  // unit tests that address `DataChunk` slots directly).
+  BoundColumnRefExpr(uint32_t physical_col_idx, LogicalType type,
+                     std::string name = {})
+      : BoundExpr(BoundExprKind::COLUMN_REF, type),
+        binding{},
+        col_idx(physical_col_idx),
+        col_name(std::move(name)) {}
+
+  // Lowered constructor preserving both logical `ColumnBinding` provenance and
+  // the resolved physical `DataChunk` slot index.
+  BoundColumnRefExpr(ColumnBinding col_binding, uint32_t physical_col_idx,
+                     LogicalType type, std::string name = {})
+      : BoundExpr(BoundExprKind::COLUMN_REF, type),
+        binding(col_binding),
+        col_idx(physical_col_idx),
         col_name(std::move(name)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
-    return std::make_unique<BoundColumnRefExpr>(col_idx, return_type, col_name);
+    return std::make_unique<BoundColumnRefExpr>(binding, col_idx, return_type,
+                                                col_name);
   }
 };
 
-// Resolved reference to an enclosing query's FROM-schema column inside a
-// correlated subquery (`outer_depth` is 1-based: 1 = immediate parent query,
-// 2 = grandparent query, etc.). `outer_col_idx` tracks the 0-based flat slot
-// in that ancestor's schema and is updated by column pruning & join reordering.
+// Resolved reference to an enclosing query's column inside a correlated
+// subquery (`outer_depth` is 1-based: 1 = immediate parent query,
+// 2 = grandparent query, etc.).
+//
+// Just like `BoundColumnRefExpr`, `binding` identifies the ancestor column
+// throughout `Binder`, `LogicalPlanner`, and `Optimizer`, while `outer_col_idx`
+// is populated once during the corresponding ancestor's `CreatePhysicalPlan`
+// pass to index `ExecContext::outer_rows[size - outer_depth]`.
 struct BoundOuterColRefExpr : BoundExpr {
+  static constexpr uint32_t kInvalidSlot = std::numeric_limits<uint32_t>::max();
+
   uint32_t outer_depth = 1;
-  uint32_t outer_col_idx = 0;
+  ColumnBinding binding;
+  uint32_t outer_col_idx = kInvalidSlot;
   std::string col_name;
 
-  BoundOuterColRefExpr(uint32_t depth, uint32_t idx, LogicalType type,
+  // Logical constructor (used by `Binder` and `LogicalPlanner`).
+  BoundOuterColRefExpr(uint32_t depth, ColumnBinding outer_binding,
+                       LogicalType type, std::string name = {})
+      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
+        outer_depth(depth),
+        binding(outer_binding),
+        outer_col_idx(kInvalidSlot),
+        col_name(std::move(name)) {}
+
+  // Physical/compatibility constructor.
+  BoundOuterColRefExpr(uint32_t depth, uint32_t physical_idx, LogicalType type,
                        std::string name = {})
       : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
         outer_depth(depth),
-        outer_col_idx(idx),
+        binding{},
+        outer_col_idx(physical_idx),
+        col_name(std::move(name)) {}
+
+  // Lowered constructor preserving both logical `ColumnBinding` and resolved
+  // physical outer-row slot index.
+  BoundOuterColRefExpr(uint32_t depth, ColumnBinding outer_binding,
+                       uint32_t physical_idx, LogicalType type,
+                       std::string name = {})
+      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
+        outer_depth(depth),
+        binding(outer_binding),
+        outer_col_idx(physical_idx),
         col_name(std::move(name)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
-    return std::make_unique<BoundOuterColRefExpr>(outer_depth, outer_col_idx,
-                                                 return_type, col_name);
+    return std::make_unique<BoundOuterColRefExpr>(
+        outer_depth, binding, outer_col_idx, return_type, col_name);
   }
 };
 
@@ -432,6 +536,7 @@ struct BoundSubqueryExpr : BoundExpr {
   std::unique_ptr<BoundExpr> test_expr;
   std::unique_ptr<BoundSelect> subquery;
   std::vector<uint32_t> outer_col_indices;
+  std::vector<ColumnBinding> outer_col_bindings;
   bool is_correlated = false;
   uint64_t subquery_id = 0;
 
@@ -439,14 +544,32 @@ struct BoundSubqueryExpr : BoundExpr {
                     std::unique_ptr<BoundExpr> test,
                     std::unique_ptr<BoundSelect> sub,
                     std::vector<uint32_t> outer_cols,
-                    bool correlated = false, uint64_t id = 0);
+                    bool correlated = false, uint64_t id = 0,
+                    std::vector<ColumnBinding> outer_bindings = {});
   ~BoundSubqueryExpr() override;
 
   // Assigns a fresh unique `subquery_id` after an optimizer rewrite mutates a
-  // cloned correlated subquery's outer column indices differently from siblings.
+  // cloned correlated subquery's outer column bindings differently from siblings.
   void ReassignSubqueryId() noexcept;
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override;
 };
 
 }  // namespace rocksql
+
+namespace std {
+
+template <>
+struct hash<rocksql::ColumnBinding> {
+  [[nodiscard]] size_t operator()(
+      const rocksql::ColumnBinding& b) const noexcept {
+    // Golden-ratio mix of `table_index` and `column_index` to avoid bucket
+    // clustering when many columns share the same `table_index`.
+    size_t h = std::hash<uint64_t>{}(b.table_index);
+    h ^= std::hash<uint32_t>{}(b.column_index) + 0x9e3779b97f4a7c15ULL +
+         (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+}  // namespace std

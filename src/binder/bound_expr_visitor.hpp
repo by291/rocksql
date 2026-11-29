@@ -674,4 +674,12 @@ void CollectSelectOuterRefs(const BoundSelect& sel, uint32_t target_depth,
                             std::set<uint32_t>* out_cols,
                             bool* out_any_outer_ref);
 
+// Collects all logical `BoundOuterColRefExpr::binding` values pointing at
+// `target_depth` relative to `sel` into `*out_bindings`, and sets
+// `*out_any_outer_ref = true` if ANY outer reference at depth `>= target_depth`
+// exists anywhere inside `sel` (including nested subqueries).
+void CollectSelectOuterBindings(const BoundSelect& sel, uint32_t target_depth,
+                                std::set<ColumnBinding>* out_bindings,
+                                bool* out_any_outer_ref);
+
 }  // namespace rocksql

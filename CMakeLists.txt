@@ -169,6 +169,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_index_test.cpp
     tests/unit/virtual_catalog_test.cpp
     tests/unit/parser_test.cpp
+    tests/unit/column_binding_test.cpp
     tests/unit/binder_planner_test.cpp
     tests/unit/m2_parser_binder_test.cpp
     tests/unit/m3_parser_binder_test.cpp

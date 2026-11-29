@@ -23,6 +23,12 @@
 #include "common/value.hpp"
 
 namespace rocksql {
+
+uint64_t AllocateTableIndex() noexcept {
+  static std::atomic<uint64_t> next_table_index{1};
+  return next_table_index.fetch_add(1, std::memory_order_relaxed);
+}
+
 namespace {
 
 uint64_t NextBoundSubqueryId() noexcept {
@@ -30,12 +36,80 @@ uint64_t NextBoundSubqueryId() noexcept {
   return next_id.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool NullableBoundExprEquals(const BoundExpr* a,
-                             const BoundExpr* b) noexcept {
+// Scoped alpha-equivalence bijection mapping inner-introduced `table_index`
+// values from left (`a`) to right (`b`) while comparing two `BoundSelect` /
+// `BoundTableRef` / `BoundExpr` trees.
+//
+// Invariants:
+//   - Pairs registered inside a `BoundSelect` comparison establish a strict
+//     1-to-1 bijection (`a_id <-> b_id`) for relations introduced inside that
+//     subquery scope.
+//   - Any `table_index` NOT present in `pairs` is a free (outer-scope)
+//     reference and must match literally (`ta == tb`).
+struct TableIndexEnv {
+  std::vector<std::pair<uint64_t, uint64_t>> pairs;
+
+  // Registers `ta <-> tb` as an alpha-equivalent inner relation pair.
+  // Returns false if either side is already mapped to a different partner.
+  [[nodiscard]] bool BindPair(uint64_t ta, uint64_t tb) {
+    if (ta == ColumnBinding::kInvalidTableIndex &&
+        tb == ColumnBinding::kInvalidTableIndex) {
+      return true;
+    }
+    if (ta == ColumnBinding::kInvalidTableIndex ||
+        tb == ColumnBinding::kInvalidTableIndex) {
+      return false;
+    }
+
+    for (const auto& [lhs, rhs] : pairs) {
+      if (lhs == ta) {
+        return rhs == tb;
+      }
+      if (rhs == tb) {
+        return false;
+      }
+    }
+
+    pairs.emplace_back(ta, tb);
+    return true;
+  }
+
+  // Compares two `table_index` values under this scope: bound inner tables
+  // must obey the registered bijection; unbound free tables must match literally.
+  [[nodiscard]] bool TableIndexMatches(uint64_t ta,
+                                       uint64_t tb) const noexcept {
+    for (const auto& [lhs, rhs] : pairs) {
+      if (lhs == ta) {
+        return rhs == tb;
+      }
+      if (rhs == tb) {
+        return false;
+      }
+    }
+    return ta == tb;
+  }
+
+  // Compares two valid `ColumnBinding`s under this scope.
+  [[nodiscard]] bool BindingsMatch(ColumnBinding a,
+                                   ColumnBinding b) const noexcept {
+    return a.column_index == b.column_index &&
+           TableIndexMatches(a.table_index, b.table_index);
+  }
+};
+
+bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
+                         const TableIndexEnv& env);
+bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
+                             TableIndexEnv* env);
+bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
+                           const TableIndexEnv& parent_env);
+
+bool NullableBoundExprEqualsImpl(const BoundExpr* a, const BoundExpr* b,
+                                 const TableIndexEnv& env) {
   if (a == nullptr || b == nullptr) {
     return a == b;
   }
-  return BoundExprEquals(*a, *b);
+  return BoundExprEqualsImpl(*a, *b, env);
 }
 
 }  // namespace
@@ -48,12 +122,14 @@ BoundSubqueryExpr::BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
                                      std::unique_ptr<BoundExpr> test,
                                      std::unique_ptr<BoundSelect> sub,
                                      std::vector<uint32_t> outer_cols,
-                                     bool correlated, uint64_t id)
+                                     bool correlated, uint64_t id,
+                                     std::vector<ColumnBinding> outer_bindings)
     : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
       sub_kind(kind_in),
       test_expr(std::move(test)),
       subquery(std::move(sub)),
       outer_col_indices(std::move(outer_cols)),
+      outer_col_bindings(std::move(outer_bindings)),
       is_correlated(correlated),
       subquery_id(id != 0 ? id : NextBoundSubqueryId()) {}
 
@@ -67,7 +143,7 @@ std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
   return std::make_unique<BoundSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_indices,
-      is_correlated, subquery_id);
+      is_correlated, subquery_id, outer_col_bindings);
 }
 
 // -----------------------------------------------------------------------------
@@ -178,11 +254,13 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
 }
 
 // -----------------------------------------------------------------------------
-// Canonical Structural Equality
+// Canonical Structural Equality (with Scoped Alpha-Equivalence)
 // -----------------------------------------------------------------------------
 
-bool BoundTableRefEquals(const BoundTableRef* a,
-                         const BoundTableRef* b) noexcept {
+namespace {
+
+bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
+                             TableIndexEnv* env) {
   if (a == nullptr || b == nullptr) {
     return a == b;
   }
@@ -219,16 +297,17 @@ bool BoundTableRefEquals(const BoundTableRef* a,
       if (sa.subquery == nullptr || sb.subquery == nullptr) {
         return sa.subquery == sb.subquery;
       }
-      return BoundSelectEquals(*sa.subquery, *sb.subquery);
+      return BoundSelectEqualsImpl(*sa.subquery, *sb.subquery, *env);
     }
 
     case BoundTableRefKind::JOIN: {
       const auto& ja = static_cast<const BoundJoinRef&>(*a);
       const auto& jb = static_cast<const BoundJoinRef&>(*b);
       return ja.join_type == jb.join_type &&
-             BoundTableRefEquals(ja.left.get(), jb.left.get()) &&
-             BoundTableRefEquals(ja.right.get(), jb.right.get()) &&
-             NullableBoundExprEquals(ja.condition.get(), jb.condition.get());
+             BoundTableRefEqualsImpl(ja.left.get(), jb.left.get(), env) &&
+             BoundTableRefEqualsImpl(ja.right.get(), jb.right.get(), env) &&
+             NullableBoundExprEqualsImpl(ja.condition.get(), jb.condition.get(),
+                                         *env);
     }
 
     case BoundTableRefKind::TABLE_FUNC: {
@@ -241,7 +320,8 @@ bool BoundTableRefEquals(const BoundTableRef* a,
         return false;
       }
       for (size_t i = 0; i < ta.args.size(); ++i) {
-        if (!NullableBoundExprEquals(ta.args[i].get(), tb.args[i].get())) {
+        if (!NullableBoundExprEqualsImpl(ta.args[i].get(), tb.args[i].get(),
+                                         *env)) {
           return false;
         }
       }
@@ -252,7 +332,8 @@ bool BoundTableRefEquals(const BoundTableRef* a,
   return false;
 }
 
-bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
+bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
+                           const TableIndexEnv& parent_env) {
   if (a.set_op != b.set_op || a.table != b.table ||
       a.is_distinct != b.is_distinct || a.limit != b.limit ||
       a.offset != b.offset ||
@@ -265,6 +346,23 @@ bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
     return false;
   }
 
+  // Open a child alpha-equivalence environment inheriting enclosing mappings so
+  // inner-introduced `table_index`es pair up without polluting outer scopes.
+  TableIndexEnv env = parent_env;
+
+  if ((a.set_left == nullptr) != (b.set_left == nullptr) ||
+      (a.set_left != nullptr &&
+       !BoundSelectEqualsImpl(*a.set_left, *b.set_left, env)) ||
+      (a.set_right == nullptr) != (b.set_right == nullptr) ||
+      (a.set_right != nullptr &&
+       !BoundSelectEqualsImpl(*a.set_right, *b.set_right, env))) {
+    return false;
+  }
+
+  if (!BoundTableRefEqualsImpl(a.from_ref.get(), b.from_ref.get(), &env)) {
+    return false;
+  }
+
   for (size_t i = 0; i < a.row_locks.size(); ++i) {
     if (a.row_locks[i].table != b.row_locks[i].table ||
         a.row_locks[i].col_offset != b.row_locks[i].col_offset ||
@@ -274,50 +372,43 @@ bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
     }
   }
 
-  if ((a.set_left == nullptr) != (b.set_left == nullptr) ||
-      (a.set_left != nullptr &&
-       !BoundSelectEquals(*a.set_left, *b.set_left)) ||
-      (a.set_right == nullptr) != (b.set_right == nullptr) ||
-      (a.set_right != nullptr &&
-       !BoundSelectEquals(*a.set_right, *b.set_right))) {
-    return false;
-  }
-
   for (size_t r = 0; r < a.values_rows.size(); ++r) {
     if (a.values_rows[r].size() != b.values_rows[r].size()) {
       return false;
     }
     for (size_t c = 0; c < a.values_rows[r].size(); ++c) {
-      if (!NullableBoundExprEquals(a.values_rows[r][c].get(),
-                                   b.values_rows[r][c].get())) {
+      if (!NullableBoundExprEqualsImpl(a.values_rows[r][c].get(),
+                                       b.values_rows[r][c].get(), env)) {
         return false;
       }
     }
   }
 
-  if (!BoundTableRefEquals(a.from_ref.get(), b.from_ref.get()) ||
-      !NullableBoundExprEquals(a.where_expr.get(), b.where_expr.get()) ||
-      !NullableBoundExprEquals(a.having_expr.get(), b.having_expr.get())) {
+  if (!NullableBoundExprEqualsImpl(a.where_expr.get(), b.where_expr.get(),
+                                   env) ||
+      !NullableBoundExprEqualsImpl(a.having_expr.get(), b.having_expr.get(),
+                                   env)) {
     return false;
   }
 
   for (size_t i = 0; i < a.select_list.size(); ++i) {
     if (a.select_list[i].name != b.select_list[i].name ||
-        !NullableBoundExprEquals(a.select_list[i].expr.get(),
-                                 b.select_list[i].expr.get())) {
+        !NullableBoundExprEqualsImpl(a.select_list[i].expr.get(),
+                                     b.select_list[i].expr.get(), env)) {
       return false;
     }
   }
 
   for (size_t i = 0; i < a.group_by.size(); ++i) {
-    if (!NullableBoundExprEquals(a.group_by[i].get(), b.group_by[i].get())) {
+    if (!NullableBoundExprEqualsImpl(a.group_by[i].get(), b.group_by[i].get(),
+                                     env)) {
       return false;
     }
   }
 
   for (size_t i = 0; i < a.aggregates.size(); ++i) {
-    if (!NullableBoundExprEquals(a.aggregates[i].get(),
-                                 b.aggregates[i].get())) {
+    if (!NullableBoundExprEqualsImpl(a.aggregates[i].get(),
+                                     b.aggregates[i].get(), env)) {
       return false;
     }
   }
@@ -325,8 +416,8 @@ bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
   for (size_t i = 0; i < a.order_by.size(); ++i) {
     if (a.order_by[i].is_desc != b.order_by[i].is_desc ||
         a.order_by[i].nulls_first != b.order_by[i].nulls_first ||
-        !NullableBoundExprEquals(a.order_by[i].expr.get(),
-                                 b.order_by[i].expr.get())) {
+        !NullableBoundExprEqualsImpl(a.order_by[i].expr.get(),
+                                     b.order_by[i].expr.get(), env)) {
       return false;
     }
   }
@@ -334,7 +425,8 @@ bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
   return true;
 }
 
-bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
+bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
+                         const TableIndexEnv& env) {
   if (a.kind != b.kind || a.return_type != b.return_type) {
     return false;
   }
@@ -359,15 +451,31 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       return va == vb;
     }
 
-    case BoundExprKind::COLUMN_REF:
-      return static_cast<const BoundColumnRefExpr&>(a).col_idx ==
-             static_cast<const BoundColumnRefExpr&>(b).col_idx;
+    case BoundExprKind::COLUMN_REF: {
+      const auto& ca = static_cast<const BoundColumnRefExpr&>(a);
+      const auto& cb = static_cast<const BoundColumnRefExpr&>(b);
+      if (ca.binding.IsValid() && cb.binding.IsValid()) {
+        return env.BindingsMatch(ca.binding, cb.binding);
+      }
+      if (!ca.binding.IsValid() && !cb.binding.IsValid()) {
+        return ca.col_idx == cb.col_idx;
+      }
+      return false;
+    }
 
     case BoundExprKind::OUTER_COLUMN_REF: {
       const auto& oa = static_cast<const BoundOuterColRefExpr&>(a);
       const auto& ob = static_cast<const BoundOuterColRefExpr&>(b);
-      return oa.outer_depth == ob.outer_depth &&
-             oa.outer_col_idx == ob.outer_col_idx;
+      if (oa.outer_depth != ob.outer_depth) {
+        return false;
+      }
+      if (oa.binding.IsValid() && ob.binding.IsValid()) {
+        return env.BindingsMatch(oa.binding, ob.binding);
+      }
+      if (!oa.binding.IsValid() && !ob.binding.IsValid()) {
+        return oa.outer_col_idx == ob.outer_col_idx;
+      }
+      return false;
     }
 
     case BoundExprKind::PARAM:
@@ -378,15 +486,15 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       const auto& ua = static_cast<const BoundUnaryExpr&>(a);
       const auto& ub = static_cast<const BoundUnaryExpr&>(b);
       return ua.op == ub.op &&
-             NullableBoundExprEquals(ua.arg.get(), ub.arg.get());
+             NullableBoundExprEqualsImpl(ua.arg.get(), ub.arg.get(), env);
     }
 
     case BoundExprKind::BINARY: {
       const auto& ba = static_cast<const BoundBinaryExpr&>(a);
       const auto& bb = static_cast<const BoundBinaryExpr&>(b);
       return ba.op == bb.op &&
-             NullableBoundExprEquals(ba.left.get(), bb.left.get()) &&
-             NullableBoundExprEquals(ba.right.get(), bb.right.get());
+             NullableBoundExprEqualsImpl(ba.left.get(), bb.left.get(), env) &&
+             NullableBoundExprEqualsImpl(ba.right.get(), bb.right.get(), env);
     }
 
     case BoundExprKind::BOOL: {
@@ -396,7 +504,8 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
         return false;
       }
       for (size_t i = 0; i < ba.args.size(); ++i) {
-        if (!NullableBoundExprEquals(ba.args[i].get(), bb.args[i].get())) {
+        if (!NullableBoundExprEqualsImpl(ba.args[i].get(), bb.args[i].get(),
+                                         env)) {
           return false;
         }
       }
@@ -407,26 +516,27 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       const auto& na = static_cast<const BoundNullTestExpr&>(a);
       const auto& nb = static_cast<const BoundNullTestExpr&>(b);
       return na.op == nb.op &&
-             NullableBoundExprEquals(na.arg.get(), nb.arg.get());
+             NullableBoundExprEqualsImpl(na.arg.get(), nb.arg.get(), env);
     }
 
     case BoundExprKind::CAST:
-      return NullableBoundExprEquals(
+      return NullableBoundExprEqualsImpl(
           static_cast<const BoundCastExpr&>(a).arg.get(),
-          static_cast<const BoundCastExpr&>(b).arg.get());
+          static_cast<const BoundCastExpr&>(b).arg.get(), env);
 
     case BoundExprKind::CASE: {
       const auto& ca = static_cast<const BoundCaseExpr&>(a);
       const auto& cb = static_cast<const BoundCaseExpr&>(b);
       if (ca.whens.size() != cb.whens.size() ||
-          !NullableBoundExprEquals(ca.else_expr.get(), cb.else_expr.get())) {
+          !NullableBoundExprEqualsImpl(ca.else_expr.get(), cb.else_expr.get(),
+                                       env)) {
         return false;
       }
       for (size_t i = 0; i < ca.whens.size(); ++i) {
-        if (!NullableBoundExprEquals(ca.whens[i].cond.get(),
-                                     cb.whens[i].cond.get()) ||
-            !NullableBoundExprEquals(ca.whens[i].result.get(),
-                                     cb.whens[i].result.get())) {
+        if (!NullableBoundExprEqualsImpl(ca.whens[i].cond.get(),
+                                         cb.whens[i].cond.get(), env) ||
+            !NullableBoundExprEqualsImpl(ca.whens[i].result.get(),
+                                         cb.whens[i].result.get(), env)) {
           return false;
         }
       }
@@ -440,7 +550,8 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
         return false;
       }
       for (size_t i = 0; i < ca.args.size(); ++i) {
-        if (!NullableBoundExprEquals(ca.args[i].get(), cb.args[i].get())) {
+        if (!NullableBoundExprEqualsImpl(ca.args[i].get(), cb.args[i].get(),
+                                         env)) {
           return false;
         }
       }
@@ -458,7 +569,8 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
         return false;
       }
       for (size_t i = 0; i < sa.args.size(); ++i) {
-        if (!NullableBoundExprEquals(sa.args[i].get(), sb.args[i].get())) {
+        if (!NullableBoundExprEqualsImpl(sa.args[i].get(), sb.args[i].get(),
+                                         env)) {
           return false;
         }
       }
@@ -469,29 +581,48 @@ bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
       const auto& aa = static_cast<const BoundAggExpr&>(a);
       const auto& ab = static_cast<const BoundAggExpr&>(b);
       return aa.func == ab.func &&
-             NullableBoundExprEquals(aa.arg.get(), ab.arg.get()) &&
-             NullableBoundExprEquals(aa.delim.get(), ab.delim.get());
+             NullableBoundExprEqualsImpl(aa.arg.get(), ab.arg.get(), env) &&
+             NullableBoundExprEqualsImpl(aa.delim.get(), ab.delim.get(), env);
     }
 
     case BoundExprKind::SUBQUERY: {
       const auto& sa = static_cast<const BoundSubqueryExpr&>(a);
       const auto& sb = static_cast<const BoundSubqueryExpr&>(b);
       if (sa.sub_kind != sb.sub_kind ||
-          !NullableBoundExprEquals(sa.test_expr.get(), sb.test_expr.get())) {
+          !NullableBoundExprEqualsImpl(sa.test_expr.get(), sb.test_expr.get(),
+                                       env)) {
         return false;
       }
       if (sa.subquery == nullptr || sb.subquery == nullptr) {
         return sa.subquery == sb.subquery;
       }
-      return BoundSelectEquals(*sa.subquery, *sb.subquery);
+      return BoundSelectEqualsImpl(*sa.subquery, *sb.subquery, env);
     }
   }
 
   return false;
 }
 
+}  // namespace
+
+bool BoundTableRefEquals(const BoundTableRef* a,
+                         const BoundTableRef* b) noexcept {
+  TableIndexEnv env;
+  return BoundTableRefEqualsImpl(a, b, &env);
+}
+
+bool BoundSelectEquals(const BoundSelect& a, const BoundSelect& b) noexcept {
+  TableIndexEnv env;
+  return BoundSelectEqualsImpl(a, b, env);
+}
+
+bool BoundExprEquals(const BoundExpr& a, const BoundExpr& b) noexcept {
+  TableIndexEnv env;
+  return BoundExprEqualsImpl(a, b, env);
+}
+
 // -----------------------------------------------------------------------------
-// Shared Outer-Column Reference Collector
+// Shared Outer-Column Reference Collectors
 // -----------------------------------------------------------------------------
 
 void CollectSelectOuterRefs(const BoundSelect& sel, uint32_t target_depth,
@@ -516,6 +647,36 @@ void CollectSelectOuterRefs(const BoundSelect& sel, uint32_t target_depth,
         if (sub.subquery != nullptr) {
           CollectSelectOuterRefs(*sub.subquery, target_depth + 1, out_cols,
                                  out_any_outer_ref);
+        }
+      }
+    });
+  });
+}
+
+void CollectSelectOuterBindings(const BoundSelect& sel, uint32_t target_depth,
+                                std::set<ColumnBinding>* out_bindings,
+                                bool* out_any_outer_ref) {
+  if (out_bindings == nullptr || out_any_outer_ref == nullptr) {
+    return;
+  }
+
+  VisitBoundSelectExprs(sel, [&](const BoundExpr& expr) {
+    VisitBoundExpr(expr, [&](const BoundExpr& node) {
+      if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+        const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+        if (oref.outer_depth == target_depth) {
+          if (oref.binding.IsValid()) {
+            out_bindings->insert(oref.binding);
+          }
+          *out_any_outer_ref = true;
+        } else if (oref.outer_depth > target_depth) {
+          *out_any_outer_ref = true;
+        }
+      } else if (node.kind == BoundExprKind::SUBQUERY) {
+        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+        if (sub.subquery != nullptr) {
+          CollectSelectOuterBindings(*sub.subquery, target_depth + 1,
+                                     out_bindings, out_any_outer_ref);
         }
       }
     });
