@@ -1,0 +1,1198 @@
+// =============================================================================
+// txn/spill_store.cpp — POSIX Spill-to-Disk Primitives
+// =============================================================================
+
+#include "txn/spill_store.hpp"
+
+#include <fcntl.h>
+#include <fmt/format.h>
+#include <spdlog/spdlog.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <iterator>
+#include <limits>
+#include <queue>
+#include <system_error>
+#include <utility>
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+// Process-wide monotonic sequence guaranteeing unique `<prefix>_<seq>.spill`
+// filenames across concurrent transactions and compaction cycles without locks.
+std::atomic<uint64_t> g_spill_file_seq{1};
+
+void EncodeU32Le(uint32_t value, uint8_t* dst) noexcept {
+  dst[0] = static_cast<uint8_t>(value & 0xFFU);
+  dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFU);
+  dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFU);
+  dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFU);
+}
+
+uint32_t DecodeU32Le(const uint8_t* src) noexcept {
+  return static_cast<uint32_t>(src[0]) |
+         (static_cast<uint32_t>(src[1]) << 8) |
+         (static_cast<uint32_t>(src[2]) << 16) |
+         (static_cast<uint32_t>(src[3]) << 24);
+}
+
+// Closes `fd` (never retrying close() on EINTR per POSIX fd lifecycle rules)
+// and immediately unlinks `file_path` so OS page cache / disk space is freed.
+void CloseAndUnlink(int* fd, std::string* file_path) noexcept {
+  if (*fd >= 0) {
+    ::close(*fd);
+    *fd = -1;
+  }
+  if (!file_path->empty()) {
+    ::unlink(file_path->c_str());
+    file_path->clear();
+  }
+}
+
+Status OpenUniqueSpillFile(const std::string& spill_dir,
+                           std::string_view prefix, int* out_fd,
+                           std::string* out_path) {
+  if (spill_dir.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "spill directory is empty; cannot create spill file");
+  }
+
+  std::error_code ec;
+  fs::create_directories(spill_dir, ec);
+  if (ec) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to create spill directory '{}': {}",
+                          spill_dir, ec.message());
+  }
+
+  const uint64_t seq = g_spill_file_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::string_view effective_prefix = prefix.empty() ? "spill" : prefix;
+  const fs::path path =
+      fs::path(spill_dir) / fmt::format("{}_{}.spill", effective_prefix, seq);
+
+  int fd = -1;
+  do {
+    fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  } while (fd < 0 && errno == EINTR);
+
+  if (fd < 0) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to open spill file '{}': {}", path.string(),
+                          std::strerror(errno));
+  }
+
+  *out_fd = fd;
+  *out_path = path.string();
+  return Status::Ok();
+}
+
+Status WriteAll(int fd, const void* data, size_t len) {
+  const auto* ptr = static_cast<const uint8_t*>(data);
+  size_t remaining = len;
+
+  while (remaining > 0) {
+    const ssize_t written = ::write(fd, ptr, remaining);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "spill write failed: {}", std::strerror(errno));
+    }
+    if (written == 0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "spill write returned 0 bytes");
+    }
+    ptr += written;
+    remaining -= static_cast<size_t>(written);
+  }
+  return Status::Ok();
+}
+
+Status PwriteAll(int fd, const void* data, size_t len, uint64_t offset) {
+  const auto* ptr = static_cast<const uint8_t*>(data);
+  size_t remaining = len;
+  uint64_t cur_offset = offset;
+
+  while (remaining > 0) {
+    const ssize_t written =
+        ::pwrite(fd, ptr, remaining, static_cast<off_t>(cur_offset));
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "spill pwrite failed: {}", std::strerror(errno));
+    }
+    if (written == 0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "spill pwrite returned 0 bytes");
+    }
+    ptr += written;
+    remaining -= static_cast<size_t>(written);
+    cur_offset += static_cast<uint64_t>(written);
+  }
+  return Status::Ok();
+}
+
+Status PreadAll(int fd, void* data, size_t len, uint64_t offset) {
+  auto* ptr = static_cast<uint8_t*>(data);
+  size_t remaining = len;
+  uint64_t cur_offset = offset;
+
+  while (remaining > 0) {
+    const ssize_t nread =
+        ::pread(fd, ptr, remaining, static_cast<off_t>(cur_offset));
+    if (nread < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "spill pread failed: {}", std::strerror(errno));
+    }
+    if (nread == 0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "unexpected EOF during spill pread");
+    }
+    ptr += nread;
+    remaining -= static_cast<size_t>(nread);
+    cur_offset += static_cast<uint64_t>(nread);
+  }
+  return Status::Ok();
+}
+
+Status FtruncateAll(int fd, uint64_t length) {
+  int rc = 0;
+  do {
+    rc = ::ftruncate(fd, static_cast<off_t>(length));
+  } while (rc < 0 && errno == EINTR);
+
+  if (rc < 0) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "spill ftruncate failed: {}", std::strerror(errno));
+  }
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// Buffered Positional Reader Helpers (`detail::PreadBuffer`)
+// -----------------------------------------------------------------------------
+
+void PreadBufInit(detail::PreadBuffer* pb, int fd, uint64_t start_offset,
+                  uint64_t end_offset) noexcept {
+  pb->fd = fd;
+  pb->next_file_offset = start_offset;
+  pb->end_offset = end_offset;
+  pb->buf_pos = 0;
+  pb->buf_len = 0;
+}
+
+uint64_t PreadBufRemaining(const detail::PreadBuffer& pb) noexcept {
+  return (pb.end_offset - pb.next_file_offset) + (pb.buf_len - pb.buf_pos);
+}
+
+bool PreadBufAtEof(const detail::PreadBuffer& pb) noexcept {
+  return PreadBufRemaining(pb) == 0;
+}
+
+Status PreadBufReadExact(detail::PreadBuffer* pb, void* dst, size_t n,
+                         size_t io_buf_bytes) {
+  if (n == 0) {
+    return Status::Ok();
+  }
+  if (n > PreadBufRemaining(*pb)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "truncated spill record: read past run/file boundary");
+  }
+
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t remaining = n;
+
+  // Drain any bytes already staged in the caller-local read-ahead buffer.
+  const size_t buffered = pb->buf_len - pb->buf_pos;
+  if (buffered > 0) {
+    const size_t take = std::min(remaining, buffered);
+    std::memcpy(out, pb->buf.data() + pb->buf_pos, take);
+    pb->buf_pos += take;
+    out += take;
+    remaining -= take;
+  }
+
+  if (remaining == 0) {
+    return Status::Ok();
+  }
+
+  // Bypass the 64 KiB read-ahead buffer for oversized keys/values so large
+  // payloads transfer directly into `dst` in one `PreadAll` without extra
+  // copies or buffer-size truncation.
+  if (remaining >= io_buf_bytes) {
+    const Status st =
+        PreadAll(pb->fd, out, remaining, pb->next_file_offset);
+    if (!st.ok()) {
+      return st;
+    }
+    pb->next_file_offset += remaining;
+    return Status::Ok();
+  }
+
+  // Refill the caller-local read-ahead buffer up to `io_buf_bytes` bounded by
+  // `pb->end_offset`.
+  if (pb->buf.size() < io_buf_bytes) {
+    pb->buf.resize(io_buf_bytes);
+  }
+  const size_t to_fetch = static_cast<size_t>(
+      std::min<uint64_t>(io_buf_bytes, pb->end_offset - pb->next_file_offset));
+  const Status st =
+      PreadAll(pb->fd, pb->buf.data(), to_fetch, pb->next_file_offset);
+  if (!st.ok()) {
+    return st;
+  }
+
+  pb->next_file_offset += to_fetch;
+  pb->buf_pos = remaining;
+  pb->buf_len = to_fetch;
+  std::memcpy(out, pb->buf.data(), remaining);
+  return Status::Ok();
+}
+
+Status PreadBufSkip(detail::PreadBuffer* pb, size_t n) {
+  if (n == 0) {
+    return Status::Ok();
+  }
+  if (n > PreadBufRemaining(*pb)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "truncated spill record: skip past run/file boundary");
+  }
+
+  const size_t buffered = pb->buf_len - pb->buf_pos;
+  if (n <= buffered) {
+    pb->buf_pos += n;
+    return Status::Ok();
+  }
+
+  // Exhaust the local buffer and advance the file offset directly so skipping
+  // oversized values during point lookups or range seeks incurs zero disk I/O.
+  const size_t rem = n - buffered;
+  pb->buf_pos = 0;
+  pb->buf_len = 0;
+  pb->next_file_offset += rem;
+  return Status::Ok();
+}
+
+}  // namespace
+
+// =============================================================================
+// CleanupStaleSpillFiles
+// =============================================================================
+
+Result<size_t> CleanupStaleSpillFiles(const std::string& spill_dir) {
+  if (spill_dir.empty()) {
+    return size_t{0};
+  }
+
+  std::error_code ec;
+  const bool exists = fs::exists(spill_dir, ec);
+  if (ec) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to inspect spill directory '{}': {}",
+                          spill_dir, ec.message());
+  }
+  if (!exists) {
+    return size_t{0};
+  }
+
+  const bool is_dir = fs::is_directory(spill_dir, ec);
+  if (ec) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to stat spill directory '{}': {}", spill_dir,
+                          ec.message());
+  }
+  if (!is_dir) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "spill path '{}' exists but is not a directory",
+                          spill_dir);
+  }
+
+  size_t removed_count = 0;
+  fs::directory_iterator it(spill_dir, ec);
+  if (ec) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to iterate spill directory '{}': {}",
+                          spill_dir, ec.message());
+  }
+
+  const fs::directory_iterator end;
+  while (it != end) {
+    std::error_code entry_ec;
+    const bool is_reg = it->is_regular_file(entry_ec);
+    if (entry_ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to stat spill candidate '{}': {}",
+                            it->path().string(), entry_ec.message());
+    }
+
+    if (is_reg && it->path().filename().string().ends_with(".spill")) {
+      std::error_code rm_ec;
+      if (fs::remove(it->path(), rm_ec)) {
+        ++removed_count;
+      } else if (rm_ec) {
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "failed to remove stale spill file '{}': {}",
+                              it->path().string(), rm_ec.message());
+      }
+    }
+
+    it.increment(ec);
+    if (ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed while advancing spill directory '{}': {}",
+                            spill_dir, ec.message());
+    }
+  }
+
+  if (removed_count > 0) {
+    spdlog::info("spill_cleanup_complete dir=\"{}\" removed_files={}",
+                 spill_dir, removed_count);
+  }
+
+  return removed_count;
+}
+
+// =============================================================================
+// SortedSpillStore
+// =============================================================================
+
+SortedSpillStore::SortedSpillStore(std::string spill_dir,
+                                   std::string file_prefix)
+    : spill_dir_(std::move(spill_dir)),
+      file_prefix_(std::move(file_prefix)) {}
+
+SortedSpillStore::~SortedSpillStore() noexcept { Reset(); }
+
+SortedSpillStore::SortedSpillStore(SortedSpillStore&& other) noexcept
+    : spill_dir_(std::move(other.spill_dir_)),
+      file_prefix_(std::move(other.file_prefix_)),
+      file_path_(std::move(other.file_path_)),
+      fd_(std::exchange(other.fd_, -1)),
+      total_disk_bytes_(std::exchange(other.total_disk_bytes_, 0)),
+      runs_(std::move(other.runs_)) {}
+
+SortedSpillStore& SortedSpillStore::operator=(
+    SortedSpillStore&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  Reset();
+  spill_dir_ = std::move(other.spill_dir_);
+  file_prefix_ = std::move(other.file_prefix_);
+  file_path_ = std::move(other.file_path_);
+  fd_ = std::exchange(other.fd_, -1);
+  total_disk_bytes_ = std::exchange(other.total_disk_bytes_, 0);
+  runs_ = std::move(other.runs_);
+  return *this;
+}
+
+void SortedSpillStore::Configure(std::string spill_dir,
+                                 std::string file_prefix) noexcept {
+  Reset();
+  spill_dir_ = std::move(spill_dir);
+  file_prefix_ = std::move(file_prefix);
+}
+
+Status SortedSpillStore::AppendSortedRun(
+    const std::function<bool(std::string_view* key, std::string_view* val)>&
+        next_fn) {
+  std::string_view key;
+  std::string_view val;
+  if (!next_fn(&key, &val)) {
+    // Skip empty runs completely so zero-spill paths never touch the filesystem.
+    return Status::Ok();
+  }
+
+  const bool opened_here = (fd_ < 0);
+  if (opened_here) {
+    const Status open_st =
+        OpenUniqueSpillFile(spill_dir_, file_prefix_, &fd_, &file_path_);
+    if (!open_st.ok()) {
+      return open_st;
+    }
+  }
+
+  RunMeta run;
+  run.start_offset = total_disk_bytes_;
+  uint64_t cur_offset = run.start_offset;
+  // Initialize stride counter at the threshold so the very first record in
+  // the run always establishes sparse anchor 0 at `run.start_offset`.
+  uint64_t bytes_since_anchor = kSparseIndexStrideBytes;
+  std::string prev_key;
+
+  std::vector<uint8_t> write_buf;
+  write_buf.reserve(kIoBufferBytes);
+
+  auto rollback_partial_run = [&]() noexcept {
+    if (opened_here) {
+      Reset();
+    } else {
+      (void)FtruncateAll(fd_, run.start_offset);
+      (void)::lseek(fd_, static_cast<off_t>(run.start_offset), SEEK_SET);
+    }
+  };
+
+  auto flush_write_buf = [&]() -> Status {
+    if (write_buf.empty()) {
+      return Status::Ok();
+    }
+    const Status st = WriteAll(fd_, write_buf.data(), write_buf.size());
+    write_buf.clear();
+    return st;
+  };
+
+  do {
+    if (key.size() > std::numeric_limits<uint32_t>::max() ||
+        val.size() > std::numeric_limits<uint32_t>::max()) {
+      rollback_partial_run();
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "SortedSpillStore record exceeds uint32 length limit");
+    }
+
+    if (run.entry_count > 0 && key < prev_key) {
+      rollback_partial_run();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "SortedSpillStore::AppendSortedRun received out-of-order key");
+    }
+
+    if (run.entry_count == 0) {
+      run.min_key.assign(key);
+    }
+    prev_key.assign(key);
+
+    if (bytes_since_anchor >= kSparseIndexStrideBytes) {
+      run.index.push_back(SparseIndexEntry{std::string(key), cur_offset});
+      bytes_since_anchor = 0;
+    }
+
+    uint8_t header[8];
+    EncodeU32Le(static_cast<uint32_t>(key.size()), header);
+    EncodeU32Le(static_cast<uint32_t>(val.size()), header + 4);
+
+    const size_t rec_size = 8 + key.size() + val.size();
+    if (rec_size > kIoBufferBytes) {
+      // Flush small buffered records first, then stream oversized records
+      // directly so we avoid copying large payloads into `write_buf`.
+      if (const Status st = flush_write_buf(); !st.ok()) {
+        rollback_partial_run();
+        return st;
+      }
+      if (const Status st = WriteAll(fd_, header, sizeof(header)); !st.ok()) {
+        rollback_partial_run();
+        return st;
+      }
+      if (!key.empty()) {
+        if (const Status st = WriteAll(fd_, key.data(), key.size()); !st.ok()) {
+          rollback_partial_run();
+          return st;
+        }
+      }
+      if (!val.empty()) {
+        if (const Status st = WriteAll(fd_, val.data(), val.size()); !st.ok()) {
+          rollback_partial_run();
+          return st;
+        }
+      }
+    } else {
+      if (write_buf.size() + rec_size > kIoBufferBytes) {
+        if (const Status st = flush_write_buf(); !st.ok()) {
+          rollback_partial_run();
+          return st;
+        }
+      }
+      write_buf.insert(write_buf.end(), header, header + sizeof(header));
+      if (!key.empty()) {
+        const auto* kbytes = reinterpret_cast<const uint8_t*>(key.data());
+        write_buf.insert(write_buf.end(), kbytes, kbytes + key.size());
+      }
+      if (!val.empty()) {
+        const auto* vbytes = reinterpret_cast<const uint8_t*>(val.data());
+        write_buf.insert(write_buf.end(), vbytes, vbytes + val.size());
+      }
+    }
+
+    bytes_since_anchor += rec_size;
+    cur_offset += rec_size;
+    ++run.entry_count;
+  } while (next_fn(&key, &val));
+
+  if (const Status st = flush_write_buf(); !st.ok()) {
+    rollback_partial_run();
+    return st;
+  }
+
+  run.max_key = std::move(prev_key);
+  run.end_offset = cur_offset;
+  total_disk_bytes_ = cur_offset;
+  runs_.push_back(std::move(run));
+  return Status::Ok();
+}
+
+Result<bool> SortedSpillStore::LookupNewest(std::string_view key,
+                                            std::string* out_val) const {
+  if (runs_.empty()) {
+    return false;
+  }
+
+  detail::PreadBuffer pb;
+  std::string rec_key;
+
+  // Scan runs from newest to oldest so the first exact match is guaranteed to
+  // be the latest version.
+  for (size_t i = runs_.size(); i > 0; --i) {
+    const RunMeta& run = runs_[i - 1];
+    if (key < run.min_key || key > run.max_key) {
+      continue;
+    }
+
+    // Binary search `run.index` for the last anchor with `first_key <= key`.
+    // Because `run.index[0].first_key == run.min_key <= key`, `it` is
+    // strictly past `run.index.begin()`.
+    const auto it = std::upper_bound(
+        run.index.begin(), run.index.end(), key,
+        [](std::string_view target, const SparseIndexEntry& anchor) {
+          return target < anchor.first_key;
+        });
+    const size_t anchor_idx =
+        static_cast<size_t>(std::distance(run.index.begin(), it)) - 1;
+    const uint64_t block_start = run.index[anchor_idx].file_offset;
+    const uint64_t block_end = (anchor_idx + 1 < run.index.size())
+                                   ? run.index[anchor_idx + 1].file_offset
+                                   : run.end_offset;
+
+    PreadBufInit(&pb, fd_, block_start, block_end);
+    while (!PreadBufAtEof(pb)) {
+      uint8_t header[8];
+      if (const Status st = PreadBufReadExact(&pb, header, sizeof(header),
+                                              kIoBufferBytes);
+          !st.ok()) {
+        return st;
+      }
+
+      const uint32_t key_len = DecodeU32Le(header);
+      const uint32_t val_len = DecodeU32Le(header + 4);
+
+      rec_key.resize(key_len);
+      if (const Status st = PreadBufReadExact(&pb, rec_key.data(), key_len,
+                                              kIoBufferBytes);
+          !st.ok()) {
+        return st;
+      }
+
+      if (rec_key < key) {
+        if (const Status st = PreadBufSkip(&pb, val_len); !st.ok()) {
+          return st;
+        }
+        continue;
+      }
+
+      if (rec_key == key) {
+        if (out_val != nullptr) {
+          out_val->resize(val_len);
+          if (const Status st = PreadBufReadExact(&pb, out_val->data(), val_len,
+                                                  kIoBufferBytes);
+              !st.ok()) {
+            return st;
+          }
+        }
+        return true;
+      }
+
+      // Run records are ascending, so once `rec_key > key` this run cannot
+      // contain `key`.
+      break;
+    }
+  }
+
+  return false;
+}
+
+Result<std::optional<std::string>> SortedSpillStore::FindNewest(
+    std::string_view key) const {
+  std::string value;
+  const Result<bool> found = LookupNewest(key, &value);
+  if (!found.ok()) {
+    return found.status();
+  }
+  if (!found.value()) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  return std::optional<std::string>{std::move(value)};
+}
+
+Result<bool> SortedSpillStore::Contains(std::string_view key) const {
+  return LookupNewest(key, nullptr);
+}
+
+Status SortedSpillStore::CompactRuns(
+    const std::function<std::string(std::string_view existing_val,
+                                    std::string_view newer_val)>& merge_fn,
+    const std::function<bool(std::string_view val)>& drop_fn) {
+  if (runs_.empty() || (runs_.size() == 1 && !drop_fn)) {
+    return Status::Ok();
+  }
+
+  std::vector<RunCursor> cursors;
+  cursors.reserve(runs_.size());
+  for (size_t r = 0; r < runs_.size(); ++r) {
+    RunCursor cur = NewRunCursor(r, {}, {});
+    if (!cur.status().ok()) {
+      return cur.status();
+    }
+    cursors.push_back(std::move(cur));
+  }
+
+  struct HeapItem {
+    size_t run_idx;
+  };
+  auto heap_cmp = [&cursors](const HeapItem& lhs, const HeapItem& rhs) {
+    const std::string_view lk = cursors[lhs.run_idx].Key();
+    const std::string_view rk = cursors[rhs.run_idx].Key();
+    if (lk != rk) {
+      return lk > rk;  // Min-heap by ascending key.
+    }
+    return lhs.run_idx > rhs.run_idx;  // Oldest run (smaller index) first.
+  };
+
+  std::priority_queue<HeapItem, std::vector<HeapItem>, decltype(heap_cmp)> heap(
+      heap_cmp);
+  for (size_t r = 0; r < cursors.size(); ++r) {
+    if (cursors[r].Valid()) {
+      heap.push(HeapItem{r});
+    }
+  }
+
+  SortedSpillStore compacted(spill_dir_, file_prefix_);
+  Status merge_status = Status::Ok();
+  std::string merged_key;
+  std::string merged_val;
+
+  const Status append_st = compacted.AppendSortedRun(
+      [&](std::string_view* out_key, std::string_view* out_val) -> bool {
+        while (!heap.empty()) {
+          const size_t first_idx = heap.top().run_idx;
+          heap.pop();
+          RunCursor& first = cursors[first_idx];
+
+          merged_key.assign(first.Key());
+          merged_val.assign(first.Value());
+
+          first.Next();
+          if (!first.status().ok()) {
+            merge_status = first.status();
+            return false;
+          }
+          if (first.Valid()) {
+            heap.push(HeapItem{first_idx});
+          }
+
+          // Fold duplicate keys across newer runs in strictly oldest-to-newest
+          // order so `merge_fn` sees exact MVCC intent/state progression.
+          while (!heap.empty() &&
+                 cursors[heap.top().run_idx].Key() == merged_key) {
+            const size_t next_idx = heap.top().run_idx;
+            heap.pop();
+            RunCursor& cur = cursors[next_idx];
+
+            if (merge_fn) {
+              merged_val = merge_fn(merged_val, cur.Value());
+            } else {
+              merged_val.assign(cur.Value());
+            }
+
+            cur.Next();
+            if (!cur.status().ok()) {
+              merge_status = cur.status();
+              return false;
+            }
+            if (cur.Valid()) {
+              heap.push(HeapItem{next_idx});
+            }
+          }
+
+          if (drop_fn && drop_fn(merged_val)) {
+            continue;
+          }
+
+          *out_key = merged_key;
+          *out_val = merged_val;
+          return true;
+        }
+        return false;
+      });
+
+  if (!merge_status.ok()) {
+    compacted.Reset();
+    return merge_status;
+  }
+  if (!append_st.ok()) {
+    compacted.Reset();
+    return append_st;
+  }
+
+  // Atomically replace `*this` with `compacted`; move assignment closes and
+  // unlinks the old temp file cleanly after the new file is complete.
+  *this = std::move(compacted);
+  return Status::Ok();
+}
+
+SortedSpillStore::RunCursor SortedSpillStore::NewRunCursor(
+    size_t run_idx, std::string_view start_key,
+    std::string_view end_key) const {
+  RunCursor cur;
+  if (run_idx >= runs_.size()) {
+    cur.status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SortedSpillStore::NewRunCursor run_idx={} out of range (runs={})",
+        run_idx, runs_.size());
+    return cur;
+  }
+
+  const RunMeta& run = runs_[run_idx];
+  if (!end_key.empty() && start_key >= end_key) {
+    return cur;
+  }
+  if (start_key > run.max_key) {
+    return cur;
+  }
+  if (!end_key.empty() && end_key <= run.min_key) {
+    return cur;
+  }
+
+  uint64_t seek_offset = run.start_offset;
+  if (start_key > run.min_key) {
+    const auto it = std::upper_bound(
+        run.index.begin(), run.index.end(), start_key,
+        [](std::string_view target, const SparseIndexEntry& anchor) {
+          return target < anchor.first_key;
+        });
+    const size_t anchor_idx =
+        static_cast<size_t>(std::distance(run.index.begin(), it)) - 1;
+    seek_offset = run.index[anchor_idx].file_offset;
+  }
+
+  PreadBufInit(&cur.reader_, fd_, seek_offset, run.end_offset);
+  cur.end_key_ = std::string(end_key);
+
+  // Seek forward inside the initial sparse block skipping records `< start_key`
+  // without reading/copying discarded values.
+  while (!PreadBufAtEof(cur.reader_)) {
+    uint8_t header[8];
+    const Status hdr_st = PreadBufReadExact(&cur.reader_, header,
+                                            sizeof(header), kIoBufferBytes);
+    if (!hdr_st.ok()) {
+      cur.status_ = hdr_st;
+      return cur;
+    }
+
+    const uint32_t key_len = DecodeU32Le(header);
+    const uint32_t val_len = DecodeU32Le(header + 4);
+
+    cur.cur_key_.resize(key_len);
+    const Status key_st = PreadBufReadExact(
+        &cur.reader_, cur.cur_key_.data(), key_len, kIoBufferBytes);
+    if (!key_st.ok()) {
+      cur.status_ = key_st;
+      return cur;
+    }
+
+    if (cur.cur_key_ < start_key) {
+      const Status skip_st = PreadBufSkip(&cur.reader_, val_len);
+      if (!skip_st.ok()) {
+        cur.status_ = skip_st;
+        return cur;
+      }
+      continue;
+    }
+
+    if (!cur.end_key_.empty() && cur.cur_key_ >= cur.end_key_) {
+      cur.valid_ = false;
+      return cur;
+    }
+
+    cur.cur_val_.resize(val_len);
+    const Status val_st = PreadBufReadExact(
+        &cur.reader_, cur.cur_val_.data(), val_len, kIoBufferBytes);
+    if (!val_st.ok()) {
+      cur.status_ = val_st;
+      return cur;
+    }
+    cur.valid_ = true;
+    return cur;
+  }
+
+  return cur;
+}
+
+void SortedSpillStore::RunCursor::Next() {
+  if (!Valid()) {
+    return;
+  }
+  Advance();
+}
+
+void SortedSpillStore::RunCursor::Advance() {
+  if (PreadBufAtEof(reader_)) {
+    valid_ = false;
+    return;
+  }
+
+  uint8_t header[8];
+  const Status hdr_st =
+      PreadBufReadExact(&reader_, header, sizeof(header), kIoBufferBytes);
+  if (!hdr_st.ok()) {
+    status_ = hdr_st;
+    valid_ = false;
+    return;
+  }
+
+  const uint32_t key_len = DecodeU32Le(header);
+  const uint32_t val_len = DecodeU32Le(header + 4);
+
+  cur_key_.resize(key_len);
+  const Status key_st =
+      PreadBufReadExact(&reader_, cur_key_.data(), key_len, kIoBufferBytes);
+  if (!key_st.ok()) {
+    status_ = key_st;
+    valid_ = false;
+    return;
+  }
+
+  if (!end_key_.empty() && cur_key_ >= end_key_) {
+    valid_ = false;
+    return;
+  }
+
+  cur_val_.resize(val_len);
+  const Status val_st =
+      PreadBufReadExact(&reader_, cur_val_.data(), val_len, kIoBufferBytes);
+  if (!val_st.ok()) {
+    status_ = val_st;
+    valid_ = false;
+    return;
+  }
+
+  valid_ = true;
+}
+
+void SortedSpillStore::Reset() noexcept {
+  CloseAndUnlink(&fd_, &file_path_);
+  total_disk_bytes_ = 0;
+  runs_.clear();
+}
+
+// =============================================================================
+// UndoSpillLog
+// =============================================================================
+
+UndoSpillLog::UndoSpillLog(std::string spill_dir, std::string file_prefix)
+    : spill_dir_(std::move(spill_dir)),
+      file_prefix_(std::move(file_prefix)) {}
+
+UndoSpillLog::~UndoSpillLog() noexcept { Reset(); }
+
+UndoSpillLog::UndoSpillLog(UndoSpillLog&& other) noexcept
+    : spill_dir_(std::move(other.spill_dir_)),
+      file_prefix_(std::move(other.file_prefix_)),
+      file_path_(std::move(other.file_path_)),
+      fd_(std::exchange(other.fd_, -1)),
+      total_disk_bytes_(std::exchange(other.total_disk_bytes_, 0)),
+      total_record_count_(std::exchange(other.total_record_count_, 0)),
+      chunks_(std::move(other.chunks_)) {}
+
+UndoSpillLog& UndoSpillLog::operator=(UndoSpillLog&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  Reset();
+  spill_dir_ = std::move(other.spill_dir_);
+  file_prefix_ = std::move(other.file_prefix_);
+  file_path_ = std::move(other.file_path_);
+  fd_ = std::exchange(other.fd_, -1);
+  total_disk_bytes_ = std::exchange(other.total_disk_bytes_, 0);
+  total_record_count_ = std::exchange(other.total_record_count_, 0);
+  chunks_ = std::move(other.chunks_);
+  return *this;
+}
+
+void UndoSpillLog::Configure(std::string spill_dir,
+                             std::string file_prefix) noexcept {
+  Reset();
+  spill_dir_ = std::move(spill_dir);
+  file_prefix_ = std::move(file_prefix);
+}
+
+Status UndoSpillLog::PushChunk(std::string_view serialized_chunk,
+                               size_t record_count) {
+  if (serialized_chunk.empty() && record_count == 0) {
+    return Status::Ok();
+  }
+
+  const bool opened_here = (fd_ < 0);
+  if (opened_here) {
+    const Status open_st =
+        OpenUniqueSpillFile(spill_dir_, file_prefix_, &fd_, &file_path_);
+    if (!open_st.ok()) {
+      return open_st;
+    }
+  }
+
+  // Always write via positional `pwrite()` at `total_disk_bytes_` because
+  // `PopChunk()` shrinks the file via `ftruncate()`, which on POSIX leaves the
+  // kernel file-descriptor offset unchanged.
+  if (!serialized_chunk.empty()) {
+    const Status write_st = PwriteAll(fd_, serialized_chunk.data(),
+                                      serialized_chunk.size(), total_disk_bytes_);
+    if (!write_st.ok()) {
+      if (opened_here) {
+        Reset();
+      } else {
+        (void)FtruncateAll(fd_, total_disk_bytes_);
+      }
+      return write_st;
+    }
+  }
+
+  chunks_.push_back(ChunkMeta{
+      .offset = total_disk_bytes_,
+      .byte_len = serialized_chunk.size(),
+      .record_count = record_count,
+  });
+  total_disk_bytes_ += serialized_chunk.size();
+  total_record_count_ += record_count;
+  return Status::Ok();
+}
+
+Status UndoSpillLog::PopChunk(std::string* out_chunk,
+                              size_t* out_record_count) {
+  if (out_chunk == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "UndoSpillLog::PopChunk called with null out_chunk");
+  }
+  if (chunks_.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "UndoSpillLog::PopChunk called on empty log");
+  }
+
+  const ChunkMeta meta = chunks_.back();
+  out_chunk->resize(meta.byte_len);
+  if (meta.byte_len > 0) {
+    const Status read_st =
+        PreadAll(fd_, out_chunk->data(), meta.byte_len, meta.offset);
+    if (!read_st.ok()) {
+      return read_st;
+    }
+  }
+
+  const Status trunc_st = FtruncateAll(fd_, meta.offset);
+  if (!trunc_st.ok()) {
+    return trunc_st;
+  }
+
+  chunks_.pop_back();
+  total_disk_bytes_ = meta.offset;
+  total_record_count_ -= meta.record_count;
+  if (out_record_count != nullptr) {
+    *out_record_count = meta.record_count;
+  }
+  return Status::Ok();
+}
+
+void UndoSpillLog::Reset() noexcept {
+  CloseAndUnlink(&fd_, &file_path_);
+  total_disk_bytes_ = 0;
+  total_record_count_ = 0;
+  chunks_.clear();
+}
+
+// =============================================================================
+// SequentialSpillFile
+// =============================================================================
+
+SequentialSpillFile::SequentialSpillFile(std::string spill_dir,
+                                         std::string file_prefix)
+    : spill_dir_(std::move(spill_dir)),
+      file_prefix_(std::move(file_prefix)) {}
+
+SequentialSpillFile::~SequentialSpillFile() noexcept { Reset(); }
+
+SequentialSpillFile::SequentialSpillFile(SequentialSpillFile&& other) noexcept
+    : spill_dir_(std::move(other.spill_dir_)),
+      file_prefix_(std::move(other.file_prefix_)),
+      file_path_(std::move(other.file_path_)),
+      fd_(std::exchange(other.fd_, -1)),
+      flushed_disk_bytes_(std::exchange(other.flushed_disk_bytes_, 0)),
+      record_count_(std::exchange(other.record_count_, 0)),
+      write_buf_(std::move(other.write_buf_)) {}
+
+SequentialSpillFile& SequentialSpillFile::operator=(
+    SequentialSpillFile&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  Reset();
+  spill_dir_ = std::move(other.spill_dir_);
+  file_prefix_ = std::move(other.file_prefix_);
+  file_path_ = std::move(other.file_path_);
+  fd_ = std::exchange(other.fd_, -1);
+  flushed_disk_bytes_ = std::exchange(other.flushed_disk_bytes_, 0);
+  record_count_ = std::exchange(other.record_count_, 0);
+  write_buf_ = std::move(other.write_buf_);
+  return *this;
+}
+
+void SequentialSpillFile::Configure(std::string spill_dir,
+                                    std::string file_prefix) noexcept {
+  Reset();
+  spill_dir_ = std::move(spill_dir);
+  file_prefix_ = std::move(file_prefix);
+}
+
+Status SequentialSpillFile::AppendRecord(std::string_view payload) {
+  if (payload.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequentialSpillFile record exceeds uint32 length limit");
+  }
+
+  if (fd_ < 0) {
+    const Status open_st =
+        OpenUniqueSpillFile(spill_dir_, file_prefix_, &fd_, &file_path_);
+    if (!open_st.ok()) {
+      return open_st;
+    }
+    write_buf_.reserve(kIoBufferBytes);
+  }
+
+  uint8_t header[4];
+  EncodeU32Le(static_cast<uint32_t>(payload.size()), header);
+
+  const size_t rec_size = sizeof(header) + payload.size();
+  if (rec_size > kIoBufferBytes) {
+    if (const Status st = Flush(); !st.ok()) {
+      return st;
+    }
+    if (const Status st =
+            PwriteAll(fd_, header, sizeof(header), flushed_disk_bytes_);
+        !st.ok()) {
+      return st;
+    }
+    flushed_disk_bytes_ += sizeof(header);
+    if (!payload.empty()) {
+      if (const Status st = PwriteAll(fd_, payload.data(), payload.size(),
+                                      flushed_disk_bytes_);
+          !st.ok()) {
+        return st;
+      }
+      flushed_disk_bytes_ += payload.size();
+    }
+    ++record_count_;
+    return Status::Ok();
+  }
+
+  if (write_buf_.size() + rec_size > kIoBufferBytes) {
+    if (const Status st = Flush(); !st.ok()) {
+      return st;
+    }
+  }
+
+  write_buf_.insert(write_buf_.end(), header, header + sizeof(header));
+  if (!payload.empty()) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(payload.data());
+    write_buf_.insert(write_buf_.end(), bytes, bytes + payload.size());
+  }
+  ++record_count_;
+  return Status::Ok();
+}
+
+Status SequentialSpillFile::Flush() {
+  if (write_buf_.empty()) {
+    return Status::Ok();
+  }
+  if (fd_ < 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SequentialSpillFile::Flush called without open fd");
+  }
+
+  const Status st =
+      PwriteAll(fd_, write_buf_.data(), write_buf_.size(), flushed_disk_bytes_);
+  if (!st.ok()) {
+    return st;
+  }
+  flushed_disk_bytes_ += write_buf_.size();
+  write_buf_.clear();
+  return Status::Ok();
+}
+
+SequentialSpillFile::Reader SequentialSpillFile::NewReader() {
+  Reader reader;
+  if (const Status flush_st = Flush(); !flush_st.ok()) {
+    reader.status_ = flush_st;
+    return reader;
+  }
+  if (flushed_disk_bytes_ == 0 || fd_ < 0) {
+    return reader;
+  }
+
+  PreadBufInit(&reader.reader_, fd_, 0, flushed_disk_bytes_);
+  reader.Advance();
+  return reader;
+}
+
+void SequentialSpillFile::Reader::Next() {
+  if (!Valid()) {
+    return;
+  }
+  Advance();
+}
+
+void SequentialSpillFile::Reader::Advance() {
+  if (PreadBufAtEof(reader_)) {
+    valid_ = false;
+    return;
+  }
+
+  uint8_t header[4];
+  const Status hdr_st =
+      PreadBufReadExact(&reader_, header, sizeof(header), kIoBufferBytes);
+  if (!hdr_st.ok()) {
+    status_ = hdr_st;
+    valid_ = false;
+    return;
+  }
+
+  const uint32_t payload_len = DecodeU32Le(header);
+  cur_payload_.resize(payload_len);
+  const Status body_st = PreadBufReadExact(&reader_, cur_payload_.data(),
+                                           payload_len, kIoBufferBytes);
+  if (!body_st.ok()) {
+    status_ = body_st;
+    valid_ = false;
+    return;
+  }
+
+  valid_ = true;
+}
+
+void SequentialSpillFile::Reset() noexcept {
+  CloseAndUnlink(&fd_, &file_path_);
+  flushed_disk_bytes_ = 0;
+  record_count_ = 0;
+  write_buf_.clear();
+}
+
+}  // namespace rocksql

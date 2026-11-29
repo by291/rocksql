@@ -188,6 +188,32 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{1}, kMaxGroupCommitBatchBytes))
           ->capture_default_str();
 
+  // Per-transaction memory governance bounds:
+  //   - txn_buffer_spill_bytes in [0, 1 GiB]: 0 disables automatic spill;
+  //     default 16 MiB bounds resident heap while avoiding temp-file syscalls
+  //     on small transactions.
+  //   - txn_max_write_bytes in [0, 64 GiB]: 0 disables hard write cap;
+  //     default 256 MiB protects disk and commit-time WriteBatch assembly.
+  constexpr uint64_t kMaxTxnBufferSpillBytes = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMaxTxnMaxWriteBytes =
+      64ULL * 1024ULL * 1024ULL * 1024ULL;
+
+  CLI::Option* opt_txn_spill_bytes =
+      app.add_option("--txn-buffer-spill-bytes", cfg.txn_buffer_spill_bytes,
+                     "Per-txn resident buffer threshold before spilling to "
+                     "disk (0 disables)")
+          ->envname("ROCKSQL_TXN_BUFFER_SPILL_BYTES")
+          ->check(CLI::Range(uint64_t{0}, kMaxTxnBufferSpillBytes))
+          ->capture_default_str();
+
+  CLI::Option* opt_txn_max_write_bytes =
+      app.add_option("--txn-max-write-bytes", cfg.txn_max_write_bytes,
+                     "Hard per-txn active write payload limit in bytes "
+                     "(0 disables)")
+          ->envname("ROCKSQL_TXN_MAX_WRITE_BYTES")
+          ->check(CLI::Range(uint64_t{0}, kMaxTxnMaxWriteBytes))
+          ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
@@ -209,7 +235,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
       {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
-       opt_gc_batch_bytes});
+       opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
   }

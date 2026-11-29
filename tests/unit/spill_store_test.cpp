@@ -1,0 +1,633 @@
+// =============================================================================
+// tests/unit/spill_store_test.cpp — Unit Tests for SpillStore Primitives
+// =============================================================================
+
+#include "txn/spill_store.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "storage/rocks_engine.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+class ScopedTempDir {
+ public:
+  explicit ScopedTempDir(const std::string& name) {
+    path_ = fs::temp_directory_path() / ("rocksql_spill_test_" + name);
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+    fs::create_directories(path_, ec);
+  }
+
+  ~ScopedTempDir() {
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+
+  const fs::path& path() const { return path_; }
+
+ private:
+  fs::path path_;
+};
+
+Status AppendMapRun(SortedSpillStore* store,
+                    const std::map<std::string, std::string>& entries) {
+  auto it = entries.begin();
+  return store->AppendSortedRun(
+      [&](std::string_view* key, std::string_view* val) -> bool {
+        if (it == entries.end()) {
+          return false;
+        }
+        *key = it->first;
+        *val = it->second;
+        ++it;
+        return true;
+      });
+}
+
+std::string MakeKey(int idx) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "key_%06d", idx);
+  return std::string(buf);
+}
+
+TEST(SpillStoreTest, SortedStoreMultiRunLookupRangeAndFencePruning) {
+  ScopedTempDir tmp("multi_run");
+  SortedSpillStore store(tmp.path().string(), "txn_1_committed");
+
+  // Run 0 (oldest): keys k10..k30
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"k10", "r0_10"},
+                               {"k20", "r0_20"},
+                               {"k30", "r0_30"},
+                           })
+                  .ok());
+
+  // Run 1 (middle): overlapping k20, new k40
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"k20", "r1_20"},
+                               {"k40", "r1_40"},
+                           })
+                  .ok());
+
+  // Run 2 (newest): keys k25..k50, overriding k40
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"k25", "r2_25"},
+                               {"k40", "r2_40"},
+                               {"k50", "r2_50"},
+                           })
+                  .ok());
+
+  ASSERT_TRUE(store.HasRuns());
+  EXPECT_EQ(store.RunCount(), 3u);
+  EXPECT_GT(store.TotalDiskBytes(), 0u);
+  EXPECT_TRUE(fs::exists(store.file_path()));
+
+  // Point lookups must return the newest generation across runs.
+  auto v10 = store.FindNewest("k10");
+  ASSERT_TRUE(v10.ok()) << v10.status().message();
+  EXPECT_EQ(v10.value(), std::optional<std::string>("r0_10"));
+
+  auto v20 = store.FindNewest("k20");
+  ASSERT_TRUE(v20.ok());
+  EXPECT_EQ(v20.value(), std::optional<std::string>("r1_20"));
+
+  auto v25 = store.FindNewest("k25");
+  ASSERT_TRUE(v25.ok());
+  EXPECT_EQ(v25.value(), std::optional<std::string>("r2_25"));
+
+  auto v40 = store.FindNewest("k40");
+  ASSERT_TRUE(v40.ok());
+  EXPECT_EQ(v40.value(), std::optional<std::string>("r2_40"));
+
+  // Missing keys before min, between gaps, and after max return nullopt.
+  for (const std::string_view missing : {"k00", "k15", "k35", "k99"}) {
+    auto res = store.FindNewest(missing);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_FALSE(res.value().has_value()) << "unexpected hit for " << missing;
+
+    auto contains = store.Contains(missing);
+    ASSERT_TRUE(contains.ok());
+    EXPECT_FALSE(contains.value());
+  }
+
+  for (const std::string_view present :
+       {"k10", "k20", "k25", "k30", "k40", "k50"}) {
+    auto contains = store.Contains(present);
+    ASSERT_TRUE(contains.ok());
+    EXPECT_TRUE(contains.value()) << "missing " << present;
+  }
+
+  // RunCursor must respect [start_key, end_key) half-open bounds.
+  {
+    auto cur = store.NewRunCursor(0, "k15", "k30");
+    ASSERT_TRUE(cur.status().ok()) << cur.status().message();
+    ASSERT_TRUE(cur.Valid());
+    EXPECT_EQ(cur.Key(), "k20");
+    EXPECT_EQ(cur.Value(), "r0_20");
+    cur.Next();
+    EXPECT_FALSE(cur.Valid());
+    EXPECT_TRUE(cur.status().ok());
+  }
+
+  // Empty end_key denotes unbounded upper limit.
+  {
+    auto cur = store.NewRunCursor(2, "k30", "");
+    ASSERT_TRUE(cur.status().ok());
+    std::vector<std::pair<std::string, std::string>> seen;
+    while (cur.Valid()) {
+      seen.emplace_back(std::string(cur.Key()), std::string(cur.Value()));
+      cur.Next();
+    }
+    ASSERT_TRUE(cur.status().ok());
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen[0], (std::pair<std::string, std::string>{"k40", "r2_40"}));
+    EXPECT_EQ(seen[1], (std::pair<std::string, std::string>{"k50", "r2_50"}));
+  }
+
+  // Fence-pruned cursor out of range yields immediately invalid cursor.
+  {
+    auto cur = store.NewRunCursor(0, "k40", "k50");
+    EXPECT_FALSE(cur.Valid());
+    EXPECT_TRUE(cur.status().ok());
+  }
+
+  const std::string path = store.file_path();
+  store.Reset();
+  EXPECT_FALSE(store.HasRuns());
+  EXPECT_EQ(store.RunCount(), 0u);
+  EXPECT_EQ(store.TotalDiskBytes(), 0u);
+  EXPECT_FALSE(fs::exists(path));
+}
+
+TEST(SpillStoreTest, OversizedRecordExceedingIoBufferAndSparseStride) {
+  ScopedTempDir tmp("oversized");
+  SortedSpillStore store(tmp.path().string(), "txn_2_stmt");
+
+  const std::string big_val(160 * 1024, 'X');
+  ASSERT_GT(big_val.size(), SortedSpillStore::kIoBufferBytes);
+  ASSERT_GT(big_val.size(), SortedSpillStore::kSparseIndexStrideBytes);
+
+  std::string big_val_distinct = big_val;
+  big_val_distinct[0] = 'A';
+  big_val_distinct[big_val_distinct.size() / 2] = 'M';
+  big_val_distinct.back() = 'Z';
+
+  ASSERT_TRUE(AppendMapRun(&store,
+                           {
+                               {"a_tiny", "small_head"},
+                               {"b_huge", big_val_distinct},
+                               {"c_tiny", "small_tail"},
+                           })
+                  .ok());
+
+  auto head = store.FindNewest("a_tiny");
+  ASSERT_TRUE(head.ok());
+  EXPECT_EQ(head.value(), std::optional<std::string>("small_head"));
+
+  auto huge = store.FindNewest("b_huge");
+  ASSERT_TRUE(huge.ok()) << huge.status().message();
+  ASSERT_TRUE(huge.value().has_value());
+  EXPECT_EQ(huge.value()->size(), big_val_distinct.size());
+  EXPECT_EQ(*huge.value(), big_val_distinct);
+
+  auto tail = store.FindNewest("c_tiny");
+  ASSERT_TRUE(tail.ok());
+  EXPECT_EQ(tail.value(), std::optional<std::string>("small_tail"));
+
+  // Also test a run where an oversized key + oversized value is the sole record.
+  const std::string big_key(80 * 1024, 'K');
+  ASSERT_TRUE(AppendMapRun(&store, {{big_key, big_val_distinct}}).ok());
+
+  auto big_key_res = store.FindNewest(big_key);
+  ASSERT_TRUE(big_key_res.ok());
+  ASSERT_TRUE(big_key_res.value().has_value());
+  EXPECT_EQ(*big_key_res.value(), big_val_distinct);
+
+  // Verify RunCursor returns exact oversized bytes across blocks.
+  auto cur = store.NewRunCursor(0, "", "");
+  ASSERT_TRUE(cur.status().ok());
+  ASSERT_TRUE(cur.Valid());
+  EXPECT_EQ(cur.Key(), "a_tiny");
+  EXPECT_EQ(cur.Value(), "small_head");
+  cur.Next();
+  ASSERT_TRUE(cur.Valid());
+  EXPECT_EQ(cur.Key(), "b_huge");
+  EXPECT_EQ(cur.Value(), big_val_distinct);
+  cur.Next();
+  ASSERT_TRUE(cur.Valid());
+  EXPECT_EQ(cur.Key(), "c_tiny");
+  EXPECT_EQ(cur.Value(), "small_tail");
+  cur.Next();
+  EXPECT_FALSE(cur.Valid());
+  EXPECT_TRUE(cur.status().ok());
+}
+
+TEST(SpillStoreTest, ConcurrentRunCursorsUseIndependentPreadOffsets) {
+  ScopedTempDir tmp("concurrent_cursors");
+  SortedSpillStore store(tmp.path().string(), "txn_3_committed");
+
+  // Populate enough records (~256 KiB) to span multiple 64 KiB sparse blocks
+  // and 64 KiB read-ahead refills.
+  std::map<std::string, std::string> run_data;
+  for (int i = 0; i < 600; ++i) {
+    run_data.emplace(MakeKey(i), std::string(400, static_cast<char>('a' + (i % 26))));
+  }
+  ASSERT_TRUE(AppendMapRun(&store, run_data).ok());
+
+  auto c1 = store.NewRunCursor(0, "", "");
+  auto c2 = store.NewRunCursor(0, MakeKey(250), MakeKey(500));
+  ASSERT_TRUE(c1.status().ok());
+  ASSERT_TRUE(c2.status().ok());
+
+  std::vector<std::pair<std::string, std::string>> seq1;
+  std::vector<std::pair<std::string, std::string>> seq2;
+
+  // Interleave reads from both cursors on the same fd_.
+  while (c1.Valid() || c2.Valid()) {
+    if (c1.Valid()) {
+      seq1.emplace_back(std::string(c1.Key()), std::string(c1.Value()));
+      c1.Next();
+    }
+    if (c2.Valid()) {
+      seq2.emplace_back(std::string(c2.Key()), std::string(c2.Value()));
+      c2.Next();
+    }
+    if (c1.Valid()) {
+      seq1.emplace_back(std::string(c1.Key()), std::string(c1.Value()));
+      c1.Next();
+    }
+  }
+
+  ASSERT_TRUE(c1.status().ok());
+  ASSERT_TRUE(c2.status().ok());
+
+  ASSERT_EQ(seq1.size(), 600u);
+  for (int i = 0; i < 600; ++i) {
+    EXPECT_EQ(seq1[i].first, MakeKey(i));
+    EXPECT_EQ(seq1[i].second, run_data.at(MakeKey(i)));
+  }
+
+  ASSERT_EQ(seq2.size(), 250u);
+  for (int i = 0; i < 250; ++i) {
+    EXPECT_EQ(seq2[i].first, MakeKey(250 + i));
+    EXPECT_EQ(seq2[i].second, run_data.at(MakeKey(250 + i)));
+  }
+}
+
+TEST(SpillStoreTest, AutoCompactionBoundsRunCountAndDropsMatchingEntries) {
+  ScopedTempDir tmp("compact");
+  SortedSpillStore store(tmp.path().string(), "txn_4_committed");
+
+  constexpr int kRunCount = 20;
+  ASSERT_GE(static_cast<size_t>(kRunCount),
+            SortedSpillStore::kMaxRunsBeforeCompaction);
+
+  for (int r = 0; r < kRunCount; ++r) {
+    std::map<std::string, std::string> entries;
+    // Key "shared" is updated across every run; newest r == 19 must win.
+    entries.emplace("shared", "v_" + std::to_string(r));
+    // Key "erased_later" starts live in run 0..9, then becomes ERASED in 10..19.
+    entries.emplace("erased_later",
+                    r < 10 ? ("live_" + std::to_string(r)) : "ERASED");
+    // Key "resurrected" is ERASED in run 0..9, then live in 10..19.
+    entries.emplace("resurrected",
+                    r < 10 ? "ERASED" : ("alive_" + std::to_string(r)));
+    // Per-run unique key.
+    entries.emplace("uniq_" + MakeKey(r), "u_" + std::to_string(r));
+
+    ASSERT_TRUE(AppendMapRun(&store, entries).ok());
+  }
+
+  ASSERT_EQ(store.RunCount(), static_cast<size_t>(kRunCount));
+  const std::string old_path = store.file_path();
+  ASSERT_TRUE(fs::exists(old_path));
+
+  const Status compact_st = store.CompactRuns(
+      [](std::string_view existing_val, std::string_view newer_val) {
+        // Verify oldest-to-newest order by concatenating history for "shared"
+        // or returning newer_val for ERASED/resurrected tests.
+        if (existing_val.starts_with("v_") && newer_val.starts_with("v_")) {
+          return std::string(existing_val) + "->" + std::string(newer_val);
+        }
+        return std::string(newer_val);
+      },
+      [](std::string_view val) { return val == "ERASED"; });
+
+  ASSERT_TRUE(compact_st.ok()) << compact_st.message();
+  EXPECT_EQ(store.RunCount(), 1u);
+  EXPECT_FALSE(fs::exists(old_path));
+  EXPECT_TRUE(fs::exists(store.file_path()));
+  EXPECT_NE(store.file_path(), old_path);
+
+  // "erased_later" must be completely dropped.
+  auto erased = store.FindNewest("erased_later");
+  ASSERT_TRUE(erased.ok());
+  EXPECT_FALSE(erased.value().has_value());
+  EXPECT_FALSE(store.Contains("erased_later").value());
+
+  // "resurrected" must survive with newest value.
+  auto res = store.FindNewest("resurrected");
+  ASSERT_TRUE(res.ok());
+  EXPECT_EQ(res.value(), std::optional<std::string>("alive_19"));
+
+  // "shared" proves oldest-to-newest merge order across all 20 runs.
+  auto shared = store.FindNewest("shared");
+  ASSERT_TRUE(shared.ok());
+  ASSERT_TRUE(shared.value().has_value());
+  EXPECT_TRUE(shared.value()->starts_with("v_0->v_1->"));
+  EXPECT_TRUE(shared.value()->ends_with("->v_18->v_19"));
+
+  for (int r = 0; r < kRunCount; ++r) {
+    auto u = store.FindNewest("uniq_" + MakeKey(r));
+    ASSERT_TRUE(u.ok());
+    EXPECT_EQ(u.value(), std::optional<std::string>("u_" + std::to_string(r)));
+  }
+
+  // If ALL entries match drop_fn, compaction leaves 0 runs and unlinks file.
+  const std::string mid_path = store.file_path();
+  ASSERT_TRUE(
+      store
+          .CompactRuns(
+              [](std::string_view, std::string_view newer) {
+                return std::string(newer);
+              },
+              [](std::string_view) { return true; })
+          .ok());
+  EXPECT_FALSE(store.HasRuns());
+  EXPECT_EQ(store.RunCount(), 0u);
+  EXPECT_EQ(store.TotalDiskBytes(), 0u);
+  EXPECT_FALSE(fs::exists(mid_path));
+}
+
+TEST(SpillStoreTest, UndoSpillLogChunkLifoAndFtruncate) {
+  ScopedTempDir tmp("undo_log");
+  UndoSpillLog log(tmp.path().string(), "txn_5_undo");
+
+  EXPECT_TRUE(log.Empty());
+  EXPECT_EQ(log.ChunkCount(), 0u);
+  EXPECT_EQ(log.TotalRecordCount(), 0u);
+  EXPECT_EQ(log.TotalDiskBytes(), 0u);
+  EXPECT_TRUE(log.file_path().empty());
+
+  const std::string chunk1 = std::string(4096, '1');
+  const std::string chunk2 = std::string(8192, '2');
+  const std::string chunk3 = std::string(12000, '3');
+
+  ASSERT_TRUE(log.PushChunk(chunk1, 10).ok());
+  ASSERT_TRUE(log.PushChunk(chunk2, 25).ok());
+  ASSERT_TRUE(log.PushChunk(chunk3, 40).ok());
+
+  EXPECT_FALSE(log.Empty());
+  EXPECT_EQ(log.ChunkCount(), 3u);
+  EXPECT_EQ(log.TotalRecordCount(), 75u);
+  EXPECT_EQ(log.TotalDiskBytes(),
+            chunk1.size() + chunk2.size() + chunk3.size());
+  const std::string path = log.file_path();
+  ASSERT_TRUE(fs::exists(path));
+  EXPECT_EQ(fs::file_size(path), log.TotalDiskBytes());
+
+  std::string out;
+  size_t count = 0;
+
+  ASSERT_TRUE(log.PopChunk(&out, &count).ok());
+  EXPECT_EQ(out, chunk3);
+  EXPECT_EQ(count, 40u);
+  EXPECT_EQ(log.ChunkCount(), 2u);
+  EXPECT_EQ(log.TotalRecordCount(), 35u);
+  EXPECT_EQ(log.TotalDiskBytes(), chunk1.size() + chunk2.size());
+  EXPECT_EQ(fs::file_size(path), log.TotalDiskBytes());
+
+  // Push another chunk after partial ftruncate to verify positional pwrite
+  // writes seamlessly at the truncated tail without sparse holes.
+  const std::string chunk4 = std::string(3000, '4');
+  ASSERT_TRUE(log.PushChunk(chunk4, 7).ok());
+  EXPECT_EQ(log.TotalDiskBytes(),
+            chunk1.size() + chunk2.size() + chunk4.size());
+  EXPECT_EQ(fs::file_size(path), log.TotalDiskBytes());
+
+  ASSERT_TRUE(log.PopChunk(&out, &count).ok());
+  EXPECT_EQ(out, chunk4);
+  EXPECT_EQ(count, 7u);
+
+  ASSERT_TRUE(log.PopChunk(&out, &count).ok());
+  EXPECT_EQ(out, chunk2);
+  EXPECT_EQ(count, 25u);
+
+  ASSERT_TRUE(log.PopChunk(&out, &count).ok());
+  EXPECT_EQ(out, chunk1);
+  EXPECT_EQ(count, 10u);
+
+  EXPECT_TRUE(log.Empty());
+  EXPECT_EQ(log.TotalRecordCount(), 0u);
+  EXPECT_EQ(log.TotalDiskBytes(), 0u);
+  EXPECT_EQ(fs::file_size(path), 0u);
+
+  log.Reset();
+  EXPECT_FALSE(fs::exists(path));
+}
+
+TEST(SpillStoreTest, SequentialSpillFileAppendAndMultiPassRead) {
+  ScopedTempDir tmp("seq_file");
+  std::string saved_path;
+
+  {
+    SequentialSpillFile seq(tmp.path().string(), "upd_7_plans");
+    EXPECT_EQ(seq.RecordCount(), 0u);
+    EXPECT_EQ(seq.TotalDiskBytes(), 0u);
+
+    std::vector<std::string> expected;
+    expected.push_back("");
+    expected.push_back("short_record");
+    expected.push_back(std::string(5000, 'a'));
+    expected.push_back(std::string(150 * 1024, 'b'));  // > 64 KiB IO buffer
+    expected.push_back("trailing_tiny");
+    for (int i = 0; i < 40; ++i) {
+      expected.push_back("batch_" + std::to_string(i) + "_" +
+                         std::string(2048, static_cast<char>('A' + (i % 26))));
+    }
+
+    for (const std::string& rec : expected) {
+      ASSERT_TRUE(seq.AppendRecord(rec).ok());
+    }
+    ASSERT_TRUE(seq.Flush().ok());
+
+    EXPECT_EQ(seq.RecordCount(), expected.size());
+    EXPECT_GT(seq.TotalDiskBytes(), 0u);
+    saved_path = seq.file_path();
+    ASSERT_TRUE(fs::exists(saved_path));
+
+    // Read sequentially twice via NewReader() (plus overlapping concurrent pass).
+    for (int pass = 0; pass < 2; ++pass) {
+      auto reader = seq.NewReader();
+      ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+      size_t idx = 0;
+      while (reader.Valid()) {
+        ASSERT_LT(idx, expected.size());
+        EXPECT_EQ(reader.Payload(), expected[idx]);
+        ++idx;
+        reader.Next();
+      }
+      ASSERT_TRUE(reader.status().ok());
+      EXPECT_EQ(idx, expected.size());
+    }
+  }
+
+  // Destructor must immediately unlink the backing spill file.
+  EXPECT_FALSE(fs::exists(saved_path));
+}
+
+TEST(SpillStoreTest, CleanupStaleSpillFilesRemovesOnlySpillSuffix) {
+  ScopedTempDir tmp("cleanup");
+  const fs::path missing_dir = tmp.path() / "does_not_exist";
+  auto missing_res = CleanupStaleSpillFiles(missing_dir.string());
+  ASSERT_TRUE(missing_res.ok()) << missing_res.status().message();
+  EXPECT_EQ(missing_res.value(), 0u);
+
+  const fs::path spill_a = tmp.path() / "txn_1_committed_1.spill";
+  const fs::path spill_b = tmp.path() / "upd_2_plans_3.spill";
+  const fs::path keep_file = tmp.path() / "preserve.keep";
+  const fs::path nested_dir = tmp.path() / "subdir.spill";
+  fs::create_directories(nested_dir);
+
+  {
+    std::ofstream(spill_a) << "stale1";
+    std::ofstream(spill_b) << "stale2";
+    std::ofstream(keep_file) << "keep";
+  }
+
+  auto res = CleanupStaleSpillFiles(tmp.path().string());
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  EXPECT_EQ(res.value(), 2u);
+
+  EXPECT_FALSE(fs::exists(spill_a));
+  EXPECT_FALSE(fs::exists(spill_b));
+  EXPECT_TRUE(fs::exists(keep_file));
+  EXPECT_TRUE(fs::exists(nested_dir));
+}
+
+TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
+  ScopedTempDir tmp("move_and_engine");
+
+  // 1. Move construction and move assignment must transfer fd & path ownership
+  //    without premature unlink or double-close.
+  std::string sorted_path;
+  {
+    SortedSpillStore src(tmp.path().string(), "move_sorted");
+    ASSERT_TRUE(AppendMapRun(&src, {{"k1", "v1"}, {"k2", "v2"}}).ok());
+    sorted_path = src.file_path();
+    ASSERT_TRUE(fs::exists(sorted_path));
+
+    SortedSpillStore moved_ctor(std::move(src));
+    EXPECT_TRUE(src.file_path().empty());
+    EXPECT_FALSE(src.HasRuns());
+    EXPECT_TRUE(fs::exists(sorted_path));
+
+    SortedSpillStore moved_assign(tmp.path().string(), "dummy");
+    ASSERT_TRUE(AppendMapRun(&moved_assign, {{"old", "drop"}}).ok());
+    const std::string replaced_path = moved_assign.file_path();
+    ASSERT_TRUE(fs::exists(replaced_path));
+
+    moved_assign = std::move(moved_ctor);
+    EXPECT_FALSE(fs::exists(replaced_path));
+    EXPECT_TRUE(moved_ctor.file_path().empty());
+    EXPECT_TRUE(fs::exists(sorted_path));
+    EXPECT_EQ(moved_assign.FindNewest("k2").value(),
+              std::optional<std::string>("v2"));
+  }
+  EXPECT_FALSE(fs::exists(sorted_path));
+
+  // 2. UndoSpillLog and SequentialSpillFile move construction/assignment also
+  //    transfer fd & path ownership cleanly without premature unlink.
+  std::string undo_path;
+  {
+    UndoSpillLog u1(tmp.path().string(), "move_undo");
+    ASSERT_TRUE(u1.PushChunk("chunk_a", 2).ok());
+    undo_path = u1.file_path();
+    ASSERT_TRUE(fs::exists(undo_path));
+
+    UndoSpillLog u2(std::move(u1));
+    EXPECT_TRUE(u1.file_path().empty());
+    EXPECT_TRUE(fs::exists(undo_path));
+
+    UndoSpillLog u3;
+    u3 = std::move(u2);
+    EXPECT_TRUE(u2.file_path().empty());
+    std::string popped;
+    size_t popped_count = 0;
+    ASSERT_TRUE(u3.PopChunk(&popped, &popped_count).ok());
+    EXPECT_EQ(popped, "chunk_a");
+    EXPECT_EQ(popped_count, 2u);
+  }
+  EXPECT_FALSE(fs::exists(undo_path));
+
+  std::string seq_path;
+  {
+    SequentialSpillFile s1(tmp.path().string(), "move_seq");
+    ASSERT_TRUE(s1.AppendRecord("rec_1").ok());
+    seq_path = s1.file_path();
+    ASSERT_TRUE(fs::exists(seq_path));
+
+    SequentialSpillFile s2(std::move(s1));
+    EXPECT_TRUE(s1.file_path().empty());
+    SequentialSpillFile s3;
+    s3 = std::move(s2);
+    EXPECT_TRUE(s2.file_path().empty());
+    auto reader = s3.NewReader();
+    ASSERT_TRUE(reader.Valid());
+    EXPECT_EQ(reader.Payload(), "rec_1");
+    reader.Next();
+    EXPECT_FALSE(reader.Valid());
+    EXPECT_TRUE(reader.status().ok());
+  }
+  EXPECT_FALSE(fs::exists(seq_path));
+
+  // 3. Empty sorted run must not open any file on disk; invalid spill_dir
+  //    must return INTERNAL_ERROR cleanly.
+  {
+    SortedSpillStore empty_store(tmp.path().string(), "lazy_empty");
+    ASSERT_TRUE(
+        empty_store
+            .AppendSortedRun([](std::string_view*, std::string_view*) {
+              return false;
+            })
+            .ok());
+    EXPECT_FALSE(empty_store.HasRuns());
+    EXPECT_TRUE(empty_store.file_path().empty());
+
+    const fs::path blocker = tmp.path() / "not_a_dir";
+    {
+      std::ofstream(blocker) << "block";
+    }
+    SortedSpillStore bad_store(blocker.string(), "blocked");
+    const Status bad_st = AppendMapRun(&bad_store, {{"k", "v"}});
+    EXPECT_FALSE(bad_st.ok());
+    EXPECT_EQ(bad_st.sql_state(), SqlState::INTERNAL_ERROR);
+    EXPECT_FALSE(bad_store.HasRuns());
+  }
+
+  // 4. RocksEngine::Open exposes exact data_dir().
+  const fs::path db_dir = tmp.path() / "rocks_db";
+  auto engine_res = RocksEngine::Open(db_dir.string());
+  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+  EXPECT_EQ(engine_res.value()->data_dir(), db_dir.string());
+}
+
+}  // namespace
+}  // namespace rocksql

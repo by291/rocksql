@@ -28,6 +28,7 @@ add_library(rocksql_core STATIC
   src/txn/commit_watermark_tracker.cpp
   src/txn/lock_manager.cpp
   src/txn/ssi_manager.cpp
+  src/txn/spill_store.cpp
   src/txn/txn_write_buffer.cpp
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
@@ -152,6 +153,7 @@ if(BUILD_TESTING)
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
     tests/unit/commit_watermark_tracker_test.cpp
+    tests/unit/spill_store_test.cpp
     tests/unit/txn_write_buffer_test.cpp
     tests/unit/txn_m1_test.cpp
     tests/unit/lock_manager_test.cpp

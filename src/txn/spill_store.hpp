@@ -1,0 +1,355 @@
+#pragma once
+
+// =============================================================================
+// txn/spill_store.hpp — POSIX Spill-to-Disk Primitives
+// =============================================================================
+//
+// Self-contained, lock-free temporary-file storage primitives backing Phase 3.4
+// large-transaction memory governance and spillable `PhysicalUpdate` slow paths:
+//
+//   1. `CleanupStaleSpillFiles`: startup sweep removing orphaned `.spill` files
+//      from `<data_dir>/tmp` after an unclean server crash.
+//   2. `SortedSpillStore`: appends immutable ascending-key sorted runs into a
+//      single transaction-private `.spill` file, maintains a 64 KiB sparse
+//      anchor index + min/max fence keys per run, supports zero-seek positional
+//      `pread()` point lookups (`FindNewest` / `Contains`) and concurrent
+//      `RunCursor` range scans, and supports K-Way `CompactRuns` to a fresh
+//      replacement file with atomic fd swap and old-file `unlink()`.
+//   3. `UndoSpillLog`: chunked LIFO spill log for savepoint undo records using
+//      positional `pwrite()`/`pread()` + `ftruncate()` on `PopChunk()` so
+//      partial rollbacks reclaim disk space immediately.
+//   4. `SequentialSpillFile`: buffered append-only record stream with
+//      multi-pass positional `pread()` `Reader` used by `PhysicalUpdate`'s
+//      PK/UNIQUE-shifting slow path.
+//
+// Concurrency & Lifecycle Invariants:
+//   - Zero mutexes: `SortedSpillStore` and `SequentialSpillFile` are owned by a
+//     single transaction or operator. All read paths (`FindNewest`, `Contains`,
+//     `RunCursor`, `SequentialSpillFile::Reader`) use positional `pread()` with
+//     caller-local read-ahead buffers and never mutate the shared kernel fd
+//     seek offset, making concurrent readers on immutable runs race-free.
+//   - Lazy file creation: no `.spill` file or parent directory is created until
+//     the first actual spill write (`AppendSortedRun`, `PushChunk`, or
+//     `AppendRecord`).
+//   - Move-only RAII ownership: move construction/assignment cleanly transfers
+//     `fd_` and `file_path_` and clears the moved-from object so neither
+//     double-close nor premature `unlink()` can occur. `Reset()` and
+//     destructors immediately close `fd_` and `unlink()` the backing file.
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "common/status.hpp"
+
+namespace rocksql {
+
+namespace detail {
+
+// Caller-local buffered positional reader state backed by POSIX `pread()`.
+// Holding buffer state per reader/lookup avoids sharing or mutating the
+// kernel file descriptor's seek offset across concurrent cursors.
+struct PreadBuffer {
+  int fd = -1;
+  uint64_t next_file_offset = 0;
+  uint64_t end_offset = 0;
+  std::vector<uint8_t> buf;
+  size_t buf_pos = 0;
+  size_t buf_len = 0;
+};
+
+}  // namespace detail
+
+// Removes any stale regular files ending in `.spill` inside `spill_dir`
+// (typically `<data_dir>/tmp` after `RocksEngine::Open()` acquires its exclusive
+// directory lock). Missing directories are a silent no-op returning 0.
+[[nodiscard]] Result<size_t> CleanupStaleSpillFiles(
+    const std::string& spill_dir);
+
+// =============================================================================
+// SortedSpillStore — Immutable Sorted Runs + Sparse Index + K-Way Merge
+// =============================================================================
+//
+// On-disk record encoding per run:
+//   [key_len: uint32 LE][val_len: uint32 LE][key_bytes][val_bytes]
+//
+// Each run stores in-memory `min_key` / `max_key` fence bounds and one
+// `SparseIndexEntry` per ~64 KiB of run bytes so point lookups and range scans
+// skip non-overlapping runs with zero disk I/O and seek directly to the target
+// 64 KiB block via `pread()`.
+class SortedSpillStore {
+ public:
+  static constexpr size_t kSparseIndexStrideBytes = 64 * 1024;
+  static constexpr size_t kIoBufferBytes = 64 * 1024;
+  static constexpr size_t kMaxRunsBeforeCompaction = 16;
+
+  // Forward-only buffered `pread()` cursor over a single immutable run
+  // restricted to `[start_key, end_key)` (empty `end_key` = unbounded).
+  class RunCursor {
+   public:
+    RunCursor() = default;
+    ~RunCursor() = default;
+
+    RunCursor(const RunCursor&) = delete;
+    RunCursor& operator=(const RunCursor&) = delete;
+    RunCursor(RunCursor&&) noexcept = default;
+    RunCursor& operator=(RunCursor&&) noexcept = default;
+
+    [[nodiscard]] bool Valid() const noexcept {
+      return valid_ && status_.ok();
+    }
+
+    void Next();
+
+    // Returns the current record's key. Precondition: `Valid()` is true.
+    [[nodiscard]] std::string_view Key() const noexcept { return cur_key_; }
+
+    // Returns the current record's value. Precondition: `Valid()` is true.
+    [[nodiscard]] std::string_view Value() const noexcept { return cur_val_; }
+
+    [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+   private:
+    friend class SortedSpillStore;
+
+    void Advance();
+
+    detail::PreadBuffer reader_;
+    std::string end_key_;
+    std::string cur_key_;
+    std::string cur_val_;
+    Status status_;
+    bool valid_ = false;
+  };
+
+  SortedSpillStore() = default;
+  SortedSpillStore(std::string spill_dir, std::string file_prefix);
+  ~SortedSpillStore() noexcept;
+
+  SortedSpillStore(const SortedSpillStore&) = delete;
+  SortedSpillStore& operator=(const SortedSpillStore&) = delete;
+  SortedSpillStore(SortedSpillStore&& other) noexcept;
+  SortedSpillStore& operator=(SortedSpillStore&& other) noexcept;
+
+  // Resets any existing spill file and configures future lazy opens to use
+  // `<spill_dir>/<file_prefix>_<seq>.spill`.
+  void Configure(std::string spill_dir, std::string file_prefix) noexcept;
+
+  // Writes a new ascending-key sorted run produced by `next_fn`.
+  // Empty runs (0 records produced) are a no-op and never open a temp file.
+  [[nodiscard]] Status AppendSortedRun(
+      const std::function<bool(std::string_view* key, std::string_view* val)>&
+          next_fn);
+
+  // Searches runs newest-to-oldest for `key`. Returns `std::nullopt` if absent.
+  [[nodiscard]] Result<std::optional<std::string>> FindNewest(
+      std::string_view key) const;
+
+  // Returns true iff any run contains `key`, skipping payload reads/copies.
+  [[nodiscard]] Result<bool> Contains(std::string_view key) const;
+
+  [[nodiscard]] bool HasRuns() const noexcept { return !runs_.empty(); }
+  [[nodiscard]] size_t RunCount() const noexcept { return runs_.size(); }
+  [[nodiscard]] uint64_t TotalDiskBytes() const noexcept {
+    return total_disk_bytes_;
+  }
+  [[nodiscard]] const std::string& file_path() const noexcept {
+    return file_path_;
+  }
+
+  // K-Way merges all runs oldest-to-newest into a single run inside a fresh
+  // temp file, folding duplicate keys via `merge_fn(existing_val, newer_val)`
+  // (or keeping `newer_val` if `merge_fn` is null) and dropping entries where
+  // `drop_fn(final_val)` returns true. Atomically swaps the backing file
+  // descriptor and unlinks the old file on success; leaves existing state
+  // intact and unlinks the failed temp file on error.
+  [[nodiscard]] Status CompactRuns(
+      const std::function<std::string(std::string_view existing_val,
+                                      std::string_view newer_val)>& merge_fn,
+      const std::function<bool(std::string_view val)>& drop_fn = nullptr);
+
+  // Opens an independent positional-`pread()` cursor over `runs_[run_idx]`
+  // restricted to `[start_key, end_key)` (empty `end_key` = unbounded).
+  // Precondition: no mutating operation (`AppendSortedRun`, `CompactRuns`,
+  // `Reset`, move) occurs on this store while the cursor is active.
+  [[nodiscard]] RunCursor NewRunCursor(size_t run_idx,
+                                       std::string_view start_key = {},
+                                       std::string_view end_key = {}) const;
+
+  // Closes `fd_`, unlinks `file_path_`, and clears run metadata. Idempotent.
+  void Reset() noexcept;
+
+ private:
+  struct SparseIndexEntry {
+    std::string first_key;
+    uint64_t file_offset = 0;
+  };
+
+  struct RunMeta {
+    uint64_t start_offset = 0;
+    uint64_t end_offset = 0;
+    size_t entry_count = 0;
+    std::string min_key;
+    std::string max_key;
+    std::vector<SparseIndexEntry> index;
+  };
+
+  [[nodiscard]] Result<bool> LookupNewest(std::string_view key,
+                                          std::string* out_val) const;
+
+  std::string spill_dir_;
+  std::string file_prefix_;
+  std::string file_path_;
+  int fd_ = -1;
+  uint64_t total_disk_bytes_ = 0;
+  std::vector<RunMeta> runs_;
+};
+
+// =============================================================================
+// UndoSpillLog — Chunked LIFO Spill Log for Savepoint Unwinding
+// =============================================================================
+//
+// Stores serialized undo chunks via positional `pwrite()` and pops them in
+// strict LIFO order via `pread()` + `ftruncate()`, reclaiming disk space
+// immediately during nested `ROLLBACK TO SAVEPOINT`.
+class UndoSpillLog {
+ public:
+  UndoSpillLog() = default;
+  UndoSpillLog(std::string spill_dir, std::string file_prefix);
+  ~UndoSpillLog() noexcept;
+
+  UndoSpillLog(const UndoSpillLog&) = delete;
+  UndoSpillLog& operator=(const UndoSpillLog&) = delete;
+  UndoSpillLog(UndoSpillLog&& other) noexcept;
+  UndoSpillLog& operator=(UndoSpillLog&& other) noexcept;
+
+  void Configure(std::string spill_dir, std::string file_prefix) noexcept;
+
+  // Appends a serialized chunk to the spill file via positional `pwrite()`.
+  [[nodiscard]] Status PushChunk(std::string_view serialized_chunk,
+                                 size_t record_count);
+
+  // Pops the most recently pushed chunk via `pread()`, truncates the file tail
+  // via `ftruncate()`, and outputs the chunk payload and record count.
+  [[nodiscard]] Status PopChunk(std::string* out_chunk,
+                                size_t* out_record_count);
+
+  [[nodiscard]] bool Empty() const noexcept { return chunks_.empty(); }
+  [[nodiscard]] size_t ChunkCount() const noexcept { return chunks_.size(); }
+  [[nodiscard]] size_t TotalRecordCount() const noexcept {
+    return total_record_count_;
+  }
+  [[nodiscard]] uint64_t TotalDiskBytes() const noexcept {
+    return total_disk_bytes_;
+  }
+  [[nodiscard]] const std::string& file_path() const noexcept {
+    return file_path_;
+  }
+
+  void Reset() noexcept;
+
+ private:
+  struct ChunkMeta {
+    uint64_t offset = 0;
+    uint64_t byte_len = 0;
+    size_t record_count = 0;
+  };
+
+  std::string spill_dir_;
+  std::string file_prefix_;
+  std::string file_path_;
+  int fd_ = -1;
+  uint64_t total_disk_bytes_ = 0;
+  size_t total_record_count_ = 0;
+  std::vector<ChunkMeta> chunks_;
+};
+
+// =============================================================================
+// SequentialSpillFile — Buffered Append-Only Record Stream + Multi-Pass Reader
+// =============================================================================
+//
+// On-disk record encoding:
+//   [payload_len: uint32 LE][payload_bytes]
+class SequentialSpillFile {
+ public:
+  static constexpr size_t kIoBufferBytes = 64 * 1024;
+
+  // Forward-only buffered `pread()` reader iterating over all flushed records
+  // from offset 0 to `flushed_disk_bytes_`.
+  class Reader {
+   public:
+    Reader() = default;
+    ~Reader() = default;
+
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+    Reader(Reader&&) noexcept = default;
+    Reader& operator=(Reader&&) noexcept = default;
+
+    [[nodiscard]] bool Valid() const noexcept {
+      return valid_ && status_.ok();
+    }
+
+    void Next();
+
+    [[nodiscard]] std::string_view Payload() const noexcept {
+      return cur_payload_;
+    }
+
+    [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+   private:
+    friend class SequentialSpillFile;
+
+    void Advance();
+
+    detail::PreadBuffer reader_;
+    std::string cur_payload_;
+    Status status_;
+    bool valid_ = false;
+  };
+
+  SequentialSpillFile() = default;
+  SequentialSpillFile(std::string spill_dir, std::string file_prefix);
+  ~SequentialSpillFile() noexcept;
+
+  SequentialSpillFile(const SequentialSpillFile&) = delete;
+  SequentialSpillFile& operator=(const SequentialSpillFile&) = delete;
+  SequentialSpillFile(SequentialSpillFile&& other) noexcept;
+  SequentialSpillFile& operator=(SequentialSpillFile&& other) noexcept;
+
+  void Configure(std::string spill_dir, std::string file_prefix) noexcept;
+
+  [[nodiscard]] Status AppendRecord(std::string_view payload);
+  [[nodiscard]] Status Flush();
+
+  [[nodiscard]] size_t RecordCount() const noexcept { return record_count_; }
+  [[nodiscard]] uint64_t TotalDiskBytes() const noexcept {
+    return flushed_disk_bytes_;
+  }
+  [[nodiscard]] const std::string& file_path() const noexcept {
+    return file_path_;
+  }
+
+  // Flushes any buffered tail bytes and returns a positional-`pread()` reader
+  // starting at the first record. Multiple readers may coexist safely.
+  [[nodiscard]] Reader NewReader();
+
+  void Reset() noexcept;
+
+ private:
+  std::string spill_dir_;
+  std::string file_prefix_;
+  std::string file_path_;
+  int fd_ = -1;
+  uint64_t flushed_disk_bytes_ = 0;
+  size_t record_count_ = 0;
+  std::vector<uint8_t> write_buf_;
+};
+
+}  // namespace rocksql

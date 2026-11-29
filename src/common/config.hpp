@@ -32,6 +32,24 @@ struct GroupCommitConfig {
   uint64_t max_batch_bytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB
 };
 
+// Configuration knobs controlling per-transaction write-buffer memory
+// governance, automatic spill-to-disk, and hard write-payload limits.
+struct TxnBufferConfig {
+  // Soft in-memory resident-byte threshold per transaction before spilling
+  // write-buffer tiers, savepoint undo logs, or PhysicalUpdate slow-path
+  // staging to temporary `.spill` files. Set to 0 to disable spilling.
+  uint64_t spill_bytes = 16ULL * 1024ULL * 1024ULL;  // 16 MiB
+
+  // Hard ceiling on total active write payload (memory + spilled) per
+  // transaction. Exceeding this limit fails only the offending statement with
+  // SQLSTATE 53400 (`configuration_limit_exceeded`). Set to 0 to disable.
+  uint64_t max_write_bytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB
+
+  // Directory for transaction-private temporary `.spill` files. When empty,
+  // `TxnManager` defaults to `<engine->data_dir()>/tmp`.
+  std::string spill_dir;
+};
+
 struct DbConfig {
   // Filesystem directory holding the single RocksDB instance (`cf_meta` +
   // `cf_data`).
@@ -103,6 +121,14 @@ struct DbConfig {
   uint64_t group_commit_delay_us = 0;
   uint32_t group_commit_max_batch_size = 64;
   uint64_t group_commit_max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+
+  // Per-transaction write-buffer spill & hard-ceiling parameters forwarded to
+  // `TxnManager` and `PhysicalUpdate`.
+  // `txn_buffer_spill_bytes` in [0, 1 GiB] (0 disables spilling; default
+  // 16 MiB) and `txn_max_write_bytes` in [0, 64 GiB] (0 disables hard cap;
+  // default 256 MiB, raising SQLSTATE 53400 when exceeded).
+  uint64_t txn_buffer_spill_bytes = 16ULL * 1024ULL * 1024ULL;
+  uint64_t txn_max_write_bytes = 256ULL * 1024ULL * 1024ULL;
 };
 
 }  // namespace rocksql

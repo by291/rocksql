@@ -58,6 +58,7 @@ enum class SqlState {
   INVALID_SAVEPOINT_SPECIFICATION,      // 3B001: invalid_savepoint_specification
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
   DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
+  CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
   LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
   QUERY_CANCELED,                       // 57014: query_canceled
   ADMIN_SHUTDOWN,                       // 57P01: admin_shutdown
@@ -133,6 +134,8 @@ enum class SqlState {
       return "40001";
     case SqlState::DEADLOCK_DETECTED:
       return "40P01";
+    case SqlState::CONFIGURATION_LIMIT_EXCEEDED:
+      return "53400";
     case SqlState::LOCK_NOT_AVAILABLE:
       return "55P03";
     case SqlState::QUERY_CANCELED:

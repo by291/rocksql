@@ -15,12 +15,14 @@
 
 namespace rocksql {
 
-RocksEngine::RocksEngine(std::shared_ptr<GcState> gc_state,
+RocksEngine::RocksEngine(std::string data_dir,
+                         std::shared_ptr<GcState> gc_state,
                          std::unique_ptr<rocksdb::DB> db,
                          rocksdb::ColumnFamilyHandle* cf_default,
                          rocksdb::ColumnFamilyHandle* cf_meta,
                          rocksdb::ColumnFamilyHandle* cf_data) noexcept
-    : gc_state_(std::move(gc_state)),
+    : data_dir_(std::move(data_dir)),
+      gc_state_(std::move(gc_state)),
       db_(std::move(db)),
       cf_default_(cf_default),
       cf_meta_(cf_meta),
@@ -110,7 +112,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   }
 
   return std::unique_ptr<RocksEngine>(
-      new RocksEngine(std::move(gc_state), std::move(db), handles[0],
+      new RocksEngine(data_dir, std::move(gc_state), std::move(db), handles[0],
                       handles[1], handles[2]));
 }
 

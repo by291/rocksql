@@ -56,6 +56,13 @@ class RocksEngine {
 
   [[nodiscard]] rocksdb::DB* db() const noexcept { return db_.get(); }
 
+  // Returns the filesystem directory passed to `RocksEngine::Open()`.
+  // Used by `Database::Open()` and `TxnManager` to place transaction-private
+  // temporary spill files under `<data_dir>/tmp` on the same filesystem.
+  [[nodiscard]] const std::string& data_dir() const noexcept {
+    return data_dir_;
+  }
+
   [[nodiscard]] rocksdb::ColumnFamilyHandle* cf_meta() const noexcept {
     return cf_meta_;
   }
@@ -103,11 +110,14 @@ class RocksEngine {
       const rocksdb::ReadOptions& opts = {}) const;
 
  private:
-  RocksEngine(std::shared_ptr<GcState> gc_state,
+  RocksEngine(std::string data_dir,
+              std::shared_ptr<GcState> gc_state,
               std::unique_ptr<rocksdb::DB> db,
               rocksdb::ColumnFamilyHandle* cf_default,
               rocksdb::ColumnFamilyHandle* cf_meta,
               rocksdb::ColumnFamilyHandle* cf_data) noexcept;
+
+  std::string data_dir_;
 
   // Declared BEFORE `db_` so C++ reverse member destruction destroys `db_`
   // before `gc_state_` as an extra lifetime safety net alongside the filter

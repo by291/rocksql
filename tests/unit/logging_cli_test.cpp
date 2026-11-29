@@ -104,7 +104,9 @@ class ScopedClearRocksqlEnv {
         lock_timeout_("ROCKSQL_LOCK_TIMEOUT_MS", nullptr),
         gc_delay_us_("ROCKSQL_GROUP_COMMIT_DELAY_US", nullptr),
         gc_max_batch_size_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE", nullptr),
-        gc_max_batch_bytes_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", nullptr) {}
+        gc_max_batch_bytes_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", nullptr),
+        txn_spill_bytes_("ROCKSQL_TXN_BUFFER_SPILL_BYTES", nullptr),
+        txn_max_write_bytes_("ROCKSQL_TXN_MAX_WRITE_BYTES", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -124,6 +126,8 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar gc_delay_us_;
   ScopedEnvVar gc_max_batch_size_;
   ScopedEnvVar gc_max_batch_bytes_;
+  ScopedEnvVar txn_spill_bytes_;
+  ScopedEnvVar txn_max_write_bytes_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.
@@ -195,6 +199,8 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_EQ(cfg.group_commit_delay_us, 0u);
   EXPECT_EQ(cfg.group_commit_max_batch_size, 64u);
   EXPECT_EQ(cfg.group_commit_max_batch_bytes, 4ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(cfg.txn_buffer_spill_bytes, 16ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(cfg.txn_max_write_bytes, 256ULL * 1024ULL * 1024ULL);
 }
 
 TEST(CliConfigTest, ParsesAllFlagsInSpaceAndEqualsForms) {
@@ -761,6 +767,109 @@ TEST(LoggingCliTest, MaxWorkerThreadsDefaultsCliEnvAndBounds) {
     ScopedEnvVar bad_env("ROCKSQL_MAX_WORKER_THREADS", "-1");
     EXPECT_EQ(RunCli({"rocksql-server"}, &bad_cfg).status,
               CliParseStatus::ERROR);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// TxnBuffer Spill Config, CLI Options & SQLSTATE 53400
+// -----------------------------------------------------------------------------
+
+TEST(LoggingCliTest, TxnBufferConfigDefaultsHelpAndBounds) {
+  ScopedClearRocksqlEnv clear_env;
+
+  EXPECT_EQ(SqlStateCode(SqlState::CONFIGURATION_LIMIT_EXCEEDED), "53400");
+
+  const TxnBufferConfig tb_defaults;
+  EXPECT_EQ(tb_defaults.spill_bytes, 16ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(tb_defaults.max_write_bytes, 256ULL * 1024ULL * 1024ULL);
+  EXPECT_TRUE(tb_defaults.spill_dir.empty());
+
+  DbConfig cfg;
+  const CliParseResult default_res = RunCli({"rocksql-server"}, &cfg);
+  ASSERT_EQ(default_res.status, CliParseStatus::OK) << default_res.message;
+  EXPECT_EQ(cfg.txn_buffer_spill_bytes, 16ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(cfg.txn_max_write_bytes, 256ULL * 1024ULL * 1024ULL);
+
+  DbConfig help_cfg;
+  const CliParseResult help_res = RunCli({"rocksql-server", "--help"}, &help_cfg);
+  EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
+  EXPECT_NE(help_res.message.find("--txn-buffer-spill-bytes"),
+            std::string::npos);
+  EXPECT_NE(help_res.message.find("--txn-max-write-bytes"), std::string::npos);
+
+  // Lower bounds (0 disables spilling / hard cap).
+  DbConfig lower_bounds;
+  ASSERT_EQ(RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "0",
+                    "--txn-max-write-bytes=0"},
+                   &lower_bounds)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(lower_bounds.txn_buffer_spill_bytes, 0u);
+  EXPECT_EQ(lower_bounds.txn_max_write_bytes, 0u);
+
+  // Upper bounds (1 GiB spill threshold, 64 GiB hard ceiling).
+  constexpr uint64_t kOneGiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kSixtyFourGiB = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+  DbConfig upper_bounds;
+  ASSERT_EQ(RunCli({"rocksql-server", "--txn-buffer-spill-bytes=1073741824",
+                    "--txn-max-write-bytes", "68719476736"},
+                   &upper_bounds)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(upper_bounds.txn_buffer_spill_bytes, kOneGiB);
+  EXPECT_EQ(upper_bounds.txn_max_write_bytes, kSixtyFourGiB);
+}
+
+TEST(LoggingCliTest, TxnBufferConfigEnvFallbackAndCliPrecedence) {
+  ScopedClearRocksqlEnv clear_env;
+  ScopedEnvVar env_spill("ROCKSQL_TXN_BUFFER_SPILL_BYTES", "65536");
+  ScopedEnvVar env_max("ROCKSQL_TXN_MAX_WRITE_BYTES", "1048576");
+
+  DbConfig from_env;
+  ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+  EXPECT_EQ(from_env.txn_buffer_spill_bytes, 65536u);
+  EXPECT_EQ(from_env.txn_max_write_bytes, 1048576u);
+
+  // Explicit CLI arguments override environment variables.
+  DbConfig overridden;
+  ASSERT_EQ(RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "32768"},
+                   &overridden)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(overridden.txn_buffer_spill_bytes, 32768u);
+  EXPECT_EQ(overridden.txn_max_write_bytes, 1048576u);
+}
+
+TEST(LoggingCliTest, TxnBufferConfigRejectsOutOfRangeValues) {
+  ScopedClearRocksqlEnv clear_env;
+  DbConfig cfg;
+
+  // spill_bytes must be in [0, 1 GiB].
+  EXPECT_EQ(RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "1073741825"},
+                   &cfg)
+                .status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--txn-buffer-spill-bytes", "-1"}, &cfg).status,
+      CliParseStatus::ERROR);
+
+  // max_write_bytes must be in [0, 64 GiB].
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--txn-max-write-bytes", "68719476737"}, &cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--txn-max-write-bytes", "-1"}, &cfg).status,
+      CliParseStatus::ERROR);
+
+  // Out-of-range environment variables must also be rejected cleanly.
+  {
+    ScopedEnvVar bad_env("ROCKSQL_TXN_BUFFER_SPILL_BYTES", "1073741825");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_env("ROCKSQL_TXN_MAX_WRITE_BYTES", "68719476737");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
   }
 }
 
