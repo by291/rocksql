@@ -368,19 +368,25 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool covering_slots_valid_ = true;
 };
 
-// Halloween-safe two-phase MVCC update sink with pessimistic row locking
-// and single-table `READ COMMITTED` EvalPlanQual (EPQ):
-//   1. `Consume()` acquires `EXCLUSIVE` locks on each candidate `old_pk_key`,
-//      verifies post-lock MVCC versions (`40001` under `REPEATABLE READ`;
-//      tombstone/`WHERE` skip + fresh-row re-read under `READ COMMITTED`),
-//      evaluates `SET` expressions (vectorized on uncontended chunks, per-row on
-//      EPQ-refreshed rows), checks `NOT NULL` (`23502`), and buffers
-//      `(old_row, new_row)` pairs without mutating `txn_`.
-//   2. `Finalize()` locks any changed destination PKs (`new_pk_key != old_pk_key`)
-//      to serialize concurrent target-PK writers, validates intra-statement and
-//      snapshot PK / unique-index constraints (`23505`) while allowing vacated
-//      keys from the same statement (e.g., `UPDATE items SET id = id + 1`),
-//      then deletes vacated keys before inserting updated table/index entries.
+// Halloween-safe two-phase MVCC update sink with pessimistic row locking,
+// single-table `READ COMMITTED` EvalPlanQual (EPQ), and two-path execution:
+//   - Streaming Fast Path (`!modifies_pk_ && !modifies_unique_index_`):
+//     1. `Consume()` acquires `EXCLUSIVE` locks on each candidate `old_pk_key`,
+//        runs post-lock MVCC / EPQ verification, evaluates `SET` expressions,
+//        enforces `NOT NULL` (`23502`), and streams mutations directly into
+//        `txn_->BufferPut` / `txn_->BufferDelete` (`O(1)` operator memory,
+//        skipping untouched secondary indexes).
+//     2. `Finalize()` is an immediate no-op returning `Status::Ok()`.
+//   - Spillable Slow Path (`modifies_pk_ || modifies_unique_index_`):
+//     1. `Consume()` locks candidate rows, runs EPQ and `SET` evaluation, and
+//        immediately encodes compact `RowMutationPlan`s into `UpdatePlanBuffer`
+//        (enforcing `txn_max_write_bytes` fail-fast `53400` and spilling plans,
+//        vacated keys, and target keys to `<data_dir>/tmp/upd_<txn_id>_*.spill`
+//        once resident memory reaches `txn_buffer_spill_bytes`).
+//     2. `Finalize()` validates intra-statement uniqueness via linear K-Way
+//        merge before locking destination PKs, checks external uniqueness for
+//        non-vacated targets, emits vacated tombstones (C1) then updated puts
+//        (C2), and unlinks all temporary spill files.
 class PhysicalUpdate final : public PhysicalSink {
  public:
   PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
@@ -388,6 +394,7 @@ class PhysicalUpdate final : public PhysicalSink {
                  Transaction* txn,
                  std::unique_ptr<BoundExpr> where_predicate = nullptr,
                  const ExecContext* exec_ctx = nullptr);
+  ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -397,10 +404,16 @@ class PhysicalUpdate final : public PhysicalSink {
   }
 
  private:
-  struct PendingUpdateRow {
-    std::vector<Value> old_row;
-    std::vector<Value> new_row;
-  };
+  struct UpdatePlanBuffer;
+
+  [[nodiscard]] Status ApplyStreamingUpdateRow(
+      std::span<const Value> old_row, std::span<const Value> new_row,
+      std::vector<Value>* pk_vals);
+  [[nodiscard]] Status EmitOrBufferRow(std::span<const Value> old_row,
+                                       std::span<const Value> new_row,
+                                       std::vector<Value>* old_pk_vals,
+                                       std::vector<Value>* new_pk_vals);
+  [[nodiscard]] Status FinalizeSlowPath();
 
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<BoundUpdateAssignment> assignments_;
@@ -409,7 +422,10 @@ class PhysicalUpdate final : public PhysicalSink {
   const ExecContext* exec_ctx_ = nullptr;
   std::vector<LogicalType> full_schema_types_;
   std::vector<uint32_t> all_col_indices_;
-  std::vector<PendingUpdateRow> pending_updates_;
+  bool modifies_pk_ = false;
+  bool modifies_unique_index_ = false;
+  std::vector<size_t> affected_index_indices_;
+  std::unique_ptr<UpdatePlanBuffer> slow_path_buffer_;
   uint64_t rows_updated_ = 0;
 };
 

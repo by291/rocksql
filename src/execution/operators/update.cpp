@@ -1,14 +1,21 @@
 // =============================================================================
-// execution/operators/update.cpp — Pessimistic Row-Locking MVCC Update Sink
+// execution/operators/update.cpp — Two-Path MVCC Update Sink
 // =============================================================================
 
 #include "execution/operator.hpp"
 
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <queue>
+#include <set>
 #include <span>
 #include <string>
-#include <unordered_set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -16,10 +23,81 @@
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/spill_store.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
 namespace {
+
+// `RowCodec::EncodeTombstone()` emits a single `0x00` byte; matching
+// `TxnWriteBuffer::EntryEstimatedBytes` (`key.size() + val.size() +
+// sizeof(uint64_t)`) keeps projected write-cap accounting exact.
+constexpr size_t kTombstoneValBytes = 1;
+constexpr size_t kSetNodeOverheadBytes = 64;
+constexpr size_t kPlanOverheadBytes = 128;
+constexpr size_t kIndexRecPairOverheadBytes = 64;
+constexpr uint32_t kPkConstraintTag = std::numeric_limits<uint32_t>::max();
+
+void AppendU32Le(uint32_t value, std::string* dst) {
+  const uint8_t bytes[4] = {
+      static_cast<uint8_t>(value & 0xFFU),
+      static_cast<uint8_t>((value >> 8) & 0xFFU),
+      static_cast<uint8_t>((value >> 16) & 0xFFU),
+      static_cast<uint8_t>((value >> 24) & 0xFFU),
+  };
+  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+}
+
+std::string EncodeU32Le(uint32_t value) {
+  std::string out;
+  out.reserve(sizeof(uint32_t));
+  AppendU32Le(value, &out);
+  return out;
+}
+
+uint32_t DecodeU32Le(const char* src) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(src);
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t ReadU32Be(const char* src) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(src);
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+Status AppendLengthPrefixed(std::string_view bytes, std::string* dst) {
+  if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalUpdate spill record field exceeds uint32 length limit");
+  }
+  AppendU32Le(static_cast<uint32_t>(bytes.size()), dst);
+  dst->append(bytes);
+  return Status::Ok();
+}
+
+Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
+                          std::string* out) {
+  if (*pos + sizeof(uint32_t) > payload.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "corrupted PhysicalUpdate plan spill record: truncated length");
+  }
+  const uint32_t len = DecodeU32Le(payload.data() + *pos);
+  *pos += sizeof(uint32_t);
+  if (*pos + len > payload.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "corrupted PhysicalUpdate plan spill record: truncated payload");
+  }
+  out->assign(payload.data() + *pos, len);
+  *pos += len;
+  return Status::Ok();
+}
 
 Status EvaluateAssignmentsOverChunk(
     const TableCatalogEntry& table,
@@ -80,6 +158,655 @@ Status ApplyAssignedValuesAndCheckNotNull(
 
 }  // namespace
 
+// =============================================================================
+// PhysicalUpdate::UpdatePlanBuffer (PK / UNIQUE Slow-Path Spill Staging)
+// =============================================================================
+
+struct PhysicalUpdate::UpdatePlanBuffer {
+  struct RowMutationPlan {
+    std::string old_pk_key;
+    std::string new_pk_key;
+    std::string new_encoded_row;
+    std::vector<detail::EncodedIndexRecord> old_idx;
+    std::vector<detail::EncodedIndexRecord> new_idx;
+  };
+
+  UpdatePlanBuffer(const TableCatalogEntry* table, Transaction* txn,
+                   bool modifies_pk,
+                   std::span<const size_t> affected_index_indices)
+      : table_(table),
+        txn_(txn),
+        modifies_pk_(modifies_pk),
+        affected_index_indices_(affected_index_indices.begin(),
+                                affected_index_indices.end()) {
+    for (size_t j = 0; j < affected_index_indices_.size(); ++j) {
+      if (table_->indexes[affected_index_indices_[j]].is_unique) {
+        unique_affected_positions_.push_back(j);
+      }
+    }
+
+    const TxnBufferConfig& cfg = txn_->spill_config();
+    spill_bytes_ = cfg.spill_bytes;
+    max_write_bytes_ = cfg.max_write_bytes;
+
+    const uint64_t tid = txn_->txn_id();
+    plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid));
+    vacated_spill_.Configure(cfg.spill_dir,
+                             fmt::format("upd_{}_vacated", tid));
+    target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid));
+  }
+
+  ~UpdatePlanBuffer() noexcept { Reset(); }
+
+  UpdatePlanBuffer(const UpdatePlanBuffer&) = delete;
+  UpdatePlanBuffer& operator=(const UpdatePlanBuffer&) = delete;
+
+  [[nodiscard]] Status Append(std::span<const Value> old_row,
+                              std::span<const Value> new_row,
+                              std::vector<Value>* old_pk_vals,
+                              std::vector<Value>* new_pk_vals) {
+    RowMutationPlan plan;
+    plan.old_pk_key =
+        detail::EncodePkFromRowValues(*table_, old_row, old_pk_vals);
+    plan.new_pk_key =
+        detail::EncodePkFromRowValues(*table_, new_row, new_pk_vals);
+    plan.new_encoded_row =
+        RowCodec::EncodeLiveRow(table_->schema_version, new_row);
+
+    uint64_t delta_projected_bytes = 0;
+    if (plan.old_pk_key != plan.new_pk_key) {
+      delta_projected_bytes +=
+          plan.old_pk_key.size() + kTombstoneValBytes + sizeof(uint64_t);
+    }
+    delta_projected_bytes +=
+        plan.new_pk_key.size() + plan.new_encoded_row.size() + sizeof(uint64_t);
+
+    const size_t k = affected_index_indices_.size();
+    plan.old_idx.reserve(k);
+    plan.new_idx.reserve(k);
+    for (size_t j = 0; j < k; ++j) {
+      const IndexCatalogEntry& idx =
+          table_->indexes[affected_index_indices_[j]];
+      detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
+          table_->table_id, idx, old_row, *old_pk_vals);
+      detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
+          table_->table_id, idx, new_row, *new_pk_vals);
+
+      if (old_rec.key != new_rec.key) {
+        delta_projected_bytes +=
+            old_rec.key.size() + kTombstoneValBytes + sizeof(uint64_t);
+        delta_projected_bytes +=
+            new_rec.key.size() + new_rec.val.size() + sizeof(uint64_t);
+      } else if (old_rec.val != new_rec.val) {
+        delta_projected_bytes +=
+            new_rec.key.size() + new_rec.val.size() + sizeof(uint64_t);
+      }
+
+      plan.old_idx.push_back(std::move(old_rec));
+      plan.new_idx.push_back(std::move(new_rec));
+    }
+
+    // Fail fast in Consume() before spilling unbounded upd_*.spill files or
+    // locking further rows if projected Phase C1+C2 writes exceed
+    // `txn_max_write_bytes`.
+    if (max_write_bytes_ > 0) {
+      const uint64_t base_bytes = txn_->write_buffer_estimated_bytes();
+      if (base_bytes > max_write_bytes_ ||
+          projected_write_bytes_ > max_write_bytes_ - base_bytes ||
+          delta_projected_bytes >
+              max_write_bytes_ - base_bytes - projected_write_bytes_) {
+        return Status::Errorf(
+            SqlState::CONFIGURATION_LIMIT_EXCEEDED,
+            "transaction write buffer exceeded txn_max_write_bytes limit ({} bytes)",
+            max_write_bytes_);
+      }
+    }
+
+    // Catch intra-run duplicate target PKs / non-NULL unique index keys
+    // immediately via `std::set::insert` (`23505`). Cross-run duplicates across
+    // spilled runs are caught in `FlushTargets()` compaction (if >= 16 runs)
+    // and in `Finalize()` Step B0 before locking destination PKs.
+    if (modifies_pk_) {
+      if (!target_mem_.insert(plan.new_pk_key).second) {
+        return Status::Error(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"" +
+                table_->table_name + "_pkey\"");
+      }
+      target_mem_bytes_ += kSetNodeOverheadBytes + plan.new_pk_key.size();
+    }
+
+    for (size_t j : unique_affected_positions_) {
+      const detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
+      if (!new_rec.is_unique_non_null) {
+        continue;
+      }
+      if (!target_mem_.insert(new_rec.key).second) {
+        const IndexCatalogEntry& idx =
+            table_->indexes[affected_index_indices_[j]];
+        return Status::Error(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"" +
+                idx.index_name + "\"");
+      }
+      target_mem_bytes_ += kSetNodeOverheadBytes + new_rec.key.size();
+    }
+
+    if (plan.old_pk_key != plan.new_pk_key) {
+      if (vacated_mem_.insert(plan.old_pk_key).second) {
+        vacated_mem_bytes_ += kSetNodeOverheadBytes + plan.old_pk_key.size();
+      }
+    }
+    for (size_t j = 0; j < k; ++j) {
+      if (plan.old_idx[j].key != plan.new_idx[j].key) {
+        if (vacated_mem_.insert(plan.old_idx[j].key).second) {
+          vacated_mem_bytes_ +=
+              kSetNodeOverheadBytes + plan.old_idx[j].key.size();
+        }
+      }
+    }
+
+    plans_mem_bytes_ += ComputePlanMemBytes(plan);
+    plans_mem_.push_back(std::move(plan));
+    projected_write_bytes_ += delta_projected_bytes;
+    ++row_count_;
+
+    return MaybeSpill();
+  }
+
+  // Step B0: Detect cross-run duplicate target PKs / non-NULL unique index
+  // keys via a single linear K-Way merge before Step B1 acquires destination
+  // PK locks.
+  [[nodiscard]] Status CheckIntraStatementDuplicates() const {
+    if (!target_spill_.HasRuns()) {
+      return Status::Ok();
+    }
+
+    const size_t run_count = target_spill_.RunCount();
+    const size_t mem_idx = run_count;
+
+    struct HeapItem {
+      size_t src_idx = 0;
+      std::string_view key;
+    };
+    struct HeapCompare {
+      bool operator()(const HeapItem& lhs, const HeapItem& rhs) const noexcept {
+        return lhs.key > rhs.key;
+      }
+    };
+
+    std::vector<SortedSpillStore::RunCursor> cursors;
+    cursors.reserve(run_count);
+    for (size_t r = 0; r < run_count; ++r) {
+      SortedSpillStore::RunCursor rc = target_spill_.NewRunCursor(r, {}, {});
+      if (!rc.status().ok()) {
+        return rc.status();
+      }
+      cursors.push_back(std::move(rc));
+    }
+
+    std::priority_queue<HeapItem, std::vector<HeapItem>, HeapCompare> heap;
+    for (size_t r = 0; r < run_count; ++r) {
+      if (cursors[r].Valid()) {
+        heap.push(HeapItem{r, cursors[r].Key()});
+      }
+    }
+
+    auto mem_it = target_mem_.begin();
+    if (mem_it != target_mem_.end()) {
+      heap.push(HeapItem{mem_idx, *mem_it});
+    }
+
+    bool has_prev = false;
+    std::string prev_key;
+
+    while (!heap.empty()) {
+      const HeapItem top = heap.top();
+      heap.pop();
+
+      if (has_prev && top.key == prev_key) {
+        return BuildUniqueViolationFromTag(ConstraintTagForKey(top.key));
+      }
+
+      // Materialize `top.key` BEFORE advancing `cursors[top.src_idx]`, since
+      // `RunCursor::Next()` overwrites `cur_key_` in place.
+      prev_key.assign(top.key.data(), top.key.size());
+      has_prev = true;
+
+      if (top.src_idx == mem_idx) {
+        ++mem_it;
+        if (mem_it != target_mem_.end()) {
+          heap.push(HeapItem{mem_idx, *mem_it});
+        }
+      } else {
+        SortedSpillStore::RunCursor& rc = cursors[top.src_idx];
+        rc.Next();
+        if (!rc.status().ok()) {
+          return rc.status();
+        }
+        if (rc.Valid()) {
+          heap.push(HeapItem{top.src_idx, rc.Key()});
+        }
+      }
+    }
+
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Result<bool> VacatedContains(std::string_view key) const {
+    if (vacated_mem_.contains(key)) {
+      return true;
+    }
+    if (!vacated_spill_.HasRuns()) {
+      return false;
+    }
+    return vacated_spill_.Contains(key);
+  }
+
+  // Streams every staged `RowMutationPlan` sequentially (spilled plans first,
+  // then any remaining in-memory tail) with O(1) memory overhead.
+  template <typename Fn>
+  [[nodiscard]] Status ForEachPlan(Fn&& fn) {
+    if (plans_spill_.RecordCount() > 0) {
+      SequentialSpillFile::Reader reader = plans_spill_.NewReader();
+      RowMutationPlan decoded;
+      while (reader.Valid()) {
+        if (Status dec_st = DecodePlan(reader.Payload(), &decoded);
+            !dec_st.ok()) {
+          return dec_st;
+        }
+        if (Status st = fn(decoded); !st.ok()) {
+          return st;
+        }
+        reader.Next();
+      }
+      if (!reader.status().ok()) {
+        return reader.status();
+      }
+    }
+
+    for (RowMutationPlan& plan : plans_mem_) {
+      if (Status st = fn(plan); !st.ok()) {
+        return st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  void Reset() noexcept {
+    plans_mem_.clear();
+    plans_mem_bytes_ = 0;
+    vacated_mem_.clear();
+    vacated_mem_bytes_ = 0;
+    target_mem_.clear();
+    target_mem_bytes_ = 0;
+    projected_write_bytes_ = 0;
+    row_count_ = 0;
+    plans_spill_.Reset();
+    vacated_spill_.Reset();
+    target_spill_.Reset();
+  }
+
+  [[nodiscard]] uint64_t row_count() const noexcept { return row_count_; }
+  [[nodiscard]] bool modifies_pk() const noexcept { return modifies_pk_; }
+  [[nodiscard]] const std::vector<size_t>& affected_index_indices()
+      const noexcept {
+    return affected_index_indices_;
+  }
+  [[nodiscard]] const std::vector<size_t>& unique_affected_positions()
+      const noexcept {
+    return unique_affected_positions_;
+  }
+
+ private:
+  [[nodiscard]] size_t ResidentMemBytes() const noexcept {
+    return plans_mem_bytes_ + vacated_mem_bytes_ + target_mem_bytes_;
+  }
+
+  [[nodiscard]] static size_t ComputePlanMemBytes(
+      const RowMutationPlan& plan) noexcept {
+    size_t bytes = kPlanOverheadBytes + plan.old_pk_key.size() +
+                   plan.new_pk_key.size() + plan.new_encoded_row.size();
+    for (size_t j = 0; j < plan.old_idx.size(); ++j) {
+      bytes += kIndexRecPairOverheadBytes + plan.old_idx[j].key.size() +
+               plan.old_idx[j].val.size() + plan.new_idx[j].key.size() +
+               plan.new_idx[j].val.size();
+    }
+    return bytes;
+  }
+
+  // Table PK keys (`0x01...`) and each index's keys (`0x02 + tid + iid...`)
+  // occupy disjoint keyspace prefixes, letting one `SortedSpillStore` hold all
+  // target keys while still reporting the exact violated constraint name.
+  [[nodiscard]] uint32_t ConstraintTagForKey(
+      std::string_view key) const noexcept {
+    if (!key.empty() &&
+        static_cast<uint8_t>(key[0]) == KeyCodec::kTablePrefix) {
+      return kPkConstraintTag;
+    }
+    if (key.size() >= 9 &&
+        static_cast<uint8_t>(key[0]) == KeyCodec::kIndexPrefix) {
+      const uint32_t index_id = ReadU32Be(key.data() + 5);
+      for (size_t idx_i = 0; idx_i < table_->indexes.size(); ++idx_i) {
+        if (table_->indexes[idx_i].index_id == index_id) {
+          return static_cast<uint32_t>(idx_i);
+        }
+      }
+    }
+    return kPkConstraintTag;
+  }
+
+  [[nodiscard]] Status BuildUniqueViolationFromTag(uint32_t tag) const {
+    if (tag == kPkConstraintTag) {
+      return Status::Error(
+          SqlState::UNIQUE_VIOLATION,
+          "duplicate key value violates unique constraint \"" +
+              table_->table_name + "_pkey\"");
+    }
+    if (tag < table_->indexes.size()) {
+      return Status::Error(
+          SqlState::UNIQUE_VIOLATION,
+          "duplicate key value violates unique constraint \"" +
+              table_->indexes[tag].index_name + "\"");
+    }
+    return Status::Error(SqlState::UNIQUE_VIOLATION,
+                         "duplicate key value violates unique constraint");
+  }
+
+  [[nodiscard]] Status BuildUniqueViolationFromEncodedTag(
+      std::string_view encoded_tag) const {
+    if (encoded_tag.size() != sizeof(uint32_t)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate target spill constraint tag");
+    }
+    return BuildUniqueViolationFromTag(DecodeU32Le(encoded_tag.data()));
+  }
+
+  [[nodiscard]] Status EncodePlan(const RowMutationPlan& plan,
+                                  std::string* out) const {
+    out->clear();
+    if (Status st = AppendLengthPrefixed(plan.old_pk_key, out); !st.ok()) {
+      return st;
+    }
+    if (Status st = AppendLengthPrefixed(plan.new_pk_key, out); !st.ok()) {
+      return st;
+    }
+    if (Status st = AppendLengthPrefixed(plan.new_encoded_row, out); !st.ok()) {
+      return st;
+    }
+    if (plan.old_idx.size() > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "PhysicalUpdate plan index count overflow");
+    }
+    AppendU32Le(static_cast<uint32_t>(plan.old_idx.size()), out);
+
+    for (size_t j = 0; j < plan.old_idx.size(); ++j) {
+      if (Status st = AppendLengthPrefixed(plan.old_idx[j].key, out);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = AppendLengthPrefixed(plan.old_idx[j].val, out);
+          !st.ok()) {
+        return st;
+      }
+      out->push_back(plan.old_idx[j].is_unique_non_null ? '\x01' : '\x00');
+
+      if (Status st = AppendLengthPrefixed(plan.new_idx[j].key, out);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = AppendLengthPrefixed(plan.new_idx[j].val, out);
+          !st.ok()) {
+        return st;
+      }
+      out->push_back(plan.new_idx[j].is_unique_non_null ? '\x01' : '\x00');
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status DecodePlan(std::string_view payload,
+                                  RowMutationPlan* out) const {
+    size_t pos = 0;
+    if (Status st = ReadLengthPrefixed(payload, &pos, &out->old_pk_key);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_pk_key);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_encoded_row);
+        !st.ok()) {
+      return st;
+    }
+    if (pos + sizeof(uint32_t) > payload.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: missing index count");
+    }
+    const uint32_t count = DecodeU32Le(payload.data() + pos);
+    pos += sizeof(uint32_t);
+    if (count != affected_index_indices_.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: index count mismatch");
+    }
+
+    out->old_idx.resize(count);
+    out->new_idx.resize(count);
+    for (uint32_t j = 0; j < count; ++j) {
+      if (Status st = ReadLengthPrefixed(payload, &pos, &out->old_idx[j].key);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = ReadLengthPrefixed(payload, &pos, &out->old_idx[j].val);
+          !st.ok()) {
+        return st;
+      }
+      if (pos >= payload.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "corrupted PhysicalUpdate plan spill record: missing old flag");
+      }
+      const uint8_t old_flag = static_cast<uint8_t>(payload[pos++]);
+      if (old_flag > 1) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "corrupted PhysicalUpdate plan spill record: invalid old flag");
+      }
+      out->old_idx[j].is_unique_non_null = (old_flag == 1);
+
+      if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_idx[j].key);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = ReadLengthPrefixed(payload, &pos, &out->new_idx[j].val);
+          !st.ok()) {
+        return st;
+      }
+      if (pos >= payload.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "corrupted PhysicalUpdate plan spill record: missing new flag");
+      }
+      const uint8_t new_flag = static_cast<uint8_t>(payload[pos++]);
+      if (new_flag > 1) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "corrupted PhysicalUpdate plan spill record: invalid new flag");
+      }
+      out->new_idx[j].is_unique_non_null = (new_flag == 1);
+    }
+
+    if (pos != payload.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "corrupted PhysicalUpdate plan spill record: trailing bytes");
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status MaybeSpill() {
+    if (spill_bytes_ == 0) {
+      return Status::Ok();
+    }
+
+    while (ResidentMemBytes() >= spill_bytes_) {
+      if (!plans_mem_.empty() && plans_mem_bytes_ >= vacated_mem_bytes_ &&
+          plans_mem_bytes_ >= target_mem_bytes_) {
+        if (Status st = FlushPlans(); !st.ok()) {
+          return st;
+        }
+      } else if (!vacated_mem_.empty() &&
+                 vacated_mem_bytes_ >= target_mem_bytes_) {
+        if (Status st = FlushVacated(); !st.ok()) {
+          return st;
+        }
+      } else if (!target_mem_.empty()) {
+        if (Status st = FlushTargets(); !st.ok()) {
+          return st;
+        }
+      } else {
+        break;
+      }
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status FlushPlans() {
+    if (plans_mem_.empty()) {
+      return Status::Ok();
+    }
+
+    std::string encoded;
+    for (const RowMutationPlan& plan : plans_mem_) {
+      if (Status st = EncodePlan(plan, &encoded); !st.ok()) {
+        return st;
+      }
+      if (Status st = plans_spill_.AppendRecord(encoded); !st.ok()) {
+        return st;
+      }
+    }
+    if (Status st = plans_spill_.Flush(); !st.ok()) {
+      return st;
+    }
+
+    plans_mem_.clear();
+    plans_mem_bytes_ = 0;
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status FlushVacated() {
+    if (vacated_mem_.empty()) {
+      return Status::Ok();
+    }
+
+    auto it = vacated_mem_.begin();
+    const Status append_st = vacated_spill_.AppendSortedRun(
+        [&](std::string_view* out_key, std::string_view* out_val) -> bool {
+          if (it == vacated_mem_.end()) {
+            return false;
+          }
+          *out_key = *it;
+          *out_val = std::string_view{};
+          ++it;
+          return true;
+        });
+    if (!append_st.ok()) {
+      return append_st;
+    }
+
+    vacated_mem_.clear();
+    vacated_mem_bytes_ = 0;
+
+    if (vacated_spill_.RunCount() >=
+        SortedSpillStore::kMaxRunsBeforeCompaction) {
+      if (Status st = vacated_spill_.CompactRuns(/*merge_fn=*/nullptr);
+          !st.ok()) {
+        return st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  [[nodiscard]] Status FlushTargets() {
+    if (target_mem_.empty()) {
+      return Status::Ok();
+    }
+
+    auto it = target_mem_.begin();
+    std::string tag_val;
+    const Status append_st = target_spill_.AppendSortedRun(
+        [&](std::string_view* out_key, std::string_view* out_val) -> bool {
+          if (it == target_mem_.end()) {
+            return false;
+          }
+          tag_val = EncodeU32Le(ConstraintTagForKey(*it));
+          *out_key = *it;
+          *out_val = tag_val;
+          ++it;
+          return true;
+        });
+    if (!append_st.ok()) {
+      return append_st;
+    }
+
+    target_mem_.clear();
+    target_mem_bytes_ = 0;
+
+    if (target_spill_.RunCount() >=
+        SortedSpillStore::kMaxRunsBeforeCompaction) {
+      // Every run came from a `std::set`, so any collision encountered during
+      // compaction proves two distinct rows in this statement targeted the same
+      // PK or non-NULL unique index key. Never silently deduplicate!
+      Status dup_err = Status::Ok();
+      const Status compact_st = target_spill_.CompactRuns(
+          [&](std::string_view existing_val,
+              std::string_view /*newer_val*/) -> std::string {
+            if (dup_err.ok()) {
+              dup_err = BuildUniqueViolationFromEncodedTag(existing_val);
+            }
+            return std::string(existing_val);
+          });
+      if (!dup_err.ok()) {
+        return dup_err;
+      }
+      if (!compact_st.ok()) {
+        return compact_st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  const TableCatalogEntry* table_ = nullptr;
+  Transaction* txn_ = nullptr;
+  bool modifies_pk_ = false;
+  std::vector<size_t> affected_index_indices_;
+  std::vector<size_t> unique_affected_positions_;
+  uint64_t spill_bytes_ = 0;
+  uint64_t max_write_bytes_ = 0;
+
+  std::vector<RowMutationPlan> plans_mem_;
+  size_t plans_mem_bytes_ = 0;
+  SequentialSpillFile plans_spill_;
+
+  std::set<std::string, std::less<>> vacated_mem_;
+  size_t vacated_mem_bytes_ = 0;
+  SortedSpillStore vacated_spill_;
+
+  std::set<std::string, std::less<>> target_mem_;
+  size_t target_mem_bytes_ = 0;
+  SortedSpillStore target_spill_;
+
+  uint64_t projected_write_bytes_ = 0;
+  uint64_t row_count_ = 0;
+};
+
+// =============================================================================
+// PhysicalUpdate
+// =============================================================================
+
 PhysicalUpdate::PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
                                std::vector<BoundUpdateAssignment> assignments,
                                Transaction* txn,
@@ -93,7 +820,116 @@ PhysicalUpdate::PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
+
+    std::vector<bool> assigned_col_mask(table_->columns.size(), false);
+    for (const BoundUpdateAssignment& assign : assignments_) {
+      if (assign.col_idx < assigned_col_mask.size()) {
+        assigned_col_mask[assign.col_idx] = true;
+      }
+    }
+
+    for (uint32_t pk_idx : table_->pk_col_indices) {
+      if (pk_idx < assigned_col_mask.size() && assigned_col_mask[pk_idx]) {
+        modifies_pk_ = true;
+        break;
+      }
+    }
+
+    for (size_t idx_i = 0; idx_i < table_->indexes.size(); ++idx_i) {
+      const IndexCatalogEntry& idx = table_->indexes[idx_i];
+      bool idx_col_modified = false;
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        if (kc.col_idx < assigned_col_mask.size() &&
+            assigned_col_mask[kc.col_idx]) {
+          idx_col_modified = true;
+          break;
+        }
+      }
+      if (idx.is_unique && idx_col_modified) {
+        modifies_unique_index_ = true;
+      }
+      // Modifying the primary key changes every index's embedded `pk_vals`
+      // (both key suffix on non-unique / NULL-unique entries and value payload
+      // on non-NULL unique entries), so untouched indexes can be skipped ONLY
+      // when neither PK nor that index's columns are updated.
+      if (modifies_pk_ || idx_col_modified) {
+        affected_index_indices_.push_back(idx_i);
+      }
+    }
+
+    if (txn_ != nullptr && (modifies_pk_ || modifies_unique_index_)) {
+      slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
+          table_.get(), txn_, modifies_pk_, affected_index_indices_);
+    }
   }
+}
+
+PhysicalUpdate::~PhysicalUpdate() {
+  if (slow_path_buffer_ != nullptr) {
+    slow_path_buffer_->Reset();
+  }
+}
+
+Status PhysicalUpdate::ApplyStreamingUpdateRow(std::span<const Value> old_row,
+                                               std::span<const Value> new_row,
+                                               std::vector<Value>* pk_vals) {
+  // Fast-path invariant: `!modifies_pk_ && !modifies_unique_index_`, so
+  // `old_pk_key == new_pk_key`, no unique index keys change, and every
+  // affected non-unique index key includes immutable `pk_vals`, preventing
+  // intra-statement collisions. `TxnIterator` reads only `(RocksDB @ read_ts_)
+  // MERGE committed_` and never observes `stmt_write_set_`, so streaming
+  // directly into `txn_` preserves Halloween immunity with O(1) memory.
+  const std::string old_pk_key =
+      detail::EncodePkFromRowValues(*table_, old_row, pk_vals);
+  std::string new_encoded_row =
+      RowCodec::EncodeLiveRow(table_->schema_version, new_row);
+
+  if (Status st = txn_->BufferPut(old_pk_key, std::move(new_encoded_row),
+                                  WriteIntent::UPDATE_OR_DELETE);
+      !st.ok()) {
+    return st;
+  }
+
+  for (size_t idx_i : affected_index_indices_) {
+    const IndexCatalogEntry& idx = table_->indexes[idx_i];
+    detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
+        table_->table_id, idx, old_row, *pk_vals);
+    detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
+        table_->table_id, idx, new_row, *pk_vals);
+
+    if (old_rec.key != new_rec.key) {
+      if (Status st = txn_->BufferDelete(std::move(old_rec.key)); !st.ok()) {
+        return st;
+      }
+      if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                      std::move(new_rec.val),
+                                      WriteIntent::INSERT);
+          !st.ok()) {
+        return st;
+      }
+    } else if (old_rec.val != new_rec.val) {
+      if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                      std::move(new_rec.val),
+                                      WriteIntent::UPDATE_OR_DELETE);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  ++rows_updated_;
+  return Status::Ok();
+}
+
+Status PhysicalUpdate::EmitOrBufferRow(std::span<const Value> old_row,
+                                       std::span<const Value> new_row,
+                                       std::vector<Value>* old_pk_vals,
+                                       std::vector<Value>* new_pk_vals) {
+  if (!modifies_pk_ && !modifies_unique_index_) {
+    return ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals);
+  }
+  assert(slow_path_buffer_ != nullptr);
+  return slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals);
 }
 
 Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
@@ -114,6 +950,16 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   if (row_count == 0) {
     return SinkResult::NEED_MORE_INPUT;
   }
+
+  struct ConsumeErrorResetGuard {
+    UpdatePlanBuffer* buf = nullptr;
+    bool succeeded = false;
+    ~ConsumeErrorResetGuard() {
+      if (!succeeded && buf != nullptr) {
+        buf->Reset();
+      }
+    }
+  } err_guard{slow_path_buffer_.get()};
 
   SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
@@ -200,9 +1046,15 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     }
   }
 
-  // Phase 2: Evaluate `SET` assignments and enforce `NOT NULL` (`23502`),
-  // buffering `(old_row, new_row)` into `pending_updates_` without mutating
-  // `txn_` yet (preserving Halloween safety and atomic PK shifts).
+  // Phase 2: Evaluate `SET` assignments and enforce `NOT NULL` (`23502`), then
+  // immediately stream (fast path) or compactly stage/spill (slow path).
+  std::vector<Value> old_row_buf;
+  std::vector<Value> new_row_buf;
+  std::vector<Value> new_pk_vals;
+  old_row_buf.reserve(total_cols);
+  new_row_buf.reserve(total_cols);
+  new_pk_vals.reserve(table_->pk_col_indices.size());
+
   if (!any_skipped && !any_epq_refreshed) {
     // Uncontended vectorized fast path over the full incoming chunk.
     std::vector<Vector> assigned_vecs;
@@ -212,22 +1064,27 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       return st;
     }
 
-    pending_updates_.reserve(pending_updates_.size() + row_count);
     for (size_t r = 0; r < row_count; ++r) {
-      PendingUpdateRow pending;
-      pending.old_row.reserve(total_cols);
+      old_row_buf.clear();
       for (size_t c = 0; c < total_cols; ++c) {
-        pending.old_row.push_back(chunk.data(c).GetValue(r));
+        old_row_buf.push_back(chunk.data(c).GetValue(r));
       }
 
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
-              *table_, assignments_, assigned_vecs, r, pending.old_row,
-              &pending.new_row);
+              *table_, assignments_, assigned_vecs, r, old_row_buf,
+              &new_row_buf);
           !st.ok()) {
         return st;
       }
-      pending_updates_.push_back(std::move(pending));
+
+      if (Status st =
+              EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals);
+          !st.ok()) {
+        return st;
+      }
     }
+
+    err_guard.succeeded = true;
     return SinkResult::NEED_MORE_INPUT;
   }
 
@@ -253,29 +1110,26 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
   DataChunk epq_chunk;
   std::vector<Vector> epq_assigned_vecs;
-  pending_updates_.reserve(pending_updates_.size() + row_count);
 
   for (size_t r = 0, fast_idx = 0; r < row_count; ++r) {
     if (prep[r].skipped) {
       continue;
     }
 
-    PendingUpdateRow pending;
     if (!prep[r].epq_refreshed) {
-      pending.old_row.reserve(total_cols);
+      old_row_buf.clear();
       for (size_t c = 0; c < total_cols; ++c) {
-        pending.old_row.push_back(chunk.data(c).GetValue(r));
+        old_row_buf.push_back(chunk.data(c).GetValue(r));
       }
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, fast_assigned_vecs, fast_idx++,
-              pending.old_row, &pending.new_row);
+              old_row_buf, &new_row_buf);
           !st.ok()) {
         return st;
       }
     } else {
-      pending.old_row = std::move(prep[r].fresh_row);
-      detail::PopulateOneRowChunk(full_schema_types_, pending.old_row,
-                                  &epq_chunk);
+      old_row_buf = std::move(prep[r].fresh_row);
+      detail::PopulateOneRowChunk(full_schema_types_, old_row_buf, &epq_chunk);
       if (Status st = EvaluateAssignmentsOverChunk(
               *table_, assignments_, epq_chunk, exec_ctx_, &epq_assigned_vecs);
           !st.ok()) {
@@ -283,15 +1137,20 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       }
       if (Status st = ApplyAssignedValuesAndCheckNotNull(
               *table_, assignments_, epq_assigned_vecs, /*vec_row=*/0,
-              pending.old_row, &pending.new_row);
+              old_row_buf, &new_row_buf);
           !st.ok()) {
         return st;
       }
     }
 
-    pending_updates_.push_back(std::move(pending));
+    if (Status st =
+            EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals, &new_pk_vals);
+        !st.ok()) {
+      return st;
+    }
   }
 
+  err_guard.succeeded = true;
   return SinkResult::NEED_MORE_INPUT;
 }
 
@@ -302,67 +1161,35 @@ Status PhysicalUpdate::Finalize() {
         "PhysicalUpdate::Finalize called with null table or txn");
   }
 
-  if (pending_updates_.empty()) {
+  if (!modifies_pk_ && !modifies_unique_index_) {
     return Status::Ok();
   }
 
-  const size_t num_rows = pending_updates_.size();
-  const size_t num_indexes = table_->indexes.size();
+  return FinalizeSlowPath();
+}
 
-  struct RowMutationPlan {
-    std::string old_pk_key;
-    std::string new_pk_key;
-    std::string new_encoded_row;
-    std::vector<detail::EncodedIndexRecord> old_idx;
-    std::vector<detail::EncodedIndexRecord> new_idx;
-  };
+Status PhysicalUpdate::FinalizeSlowPath() {
+  assert(slow_path_buffer_ != nullptr);
 
-  std::vector<RowMutationPlan> plans;
-  plans.reserve(num_rows);
-
-  std::unordered_set<std::string> vacated_pk_keys;
-  std::vector<std::unordered_set<std::string>> vacated_unique_keys(num_indexes);
-  std::vector<std::unordered_set<std::string>> vacated_idx_keys(num_indexes);
-
-  std::vector<Value> old_pk_vals;
-  std::vector<Value> new_pk_vals;
-
-  // Phase A: Precompute old/new PKs, index keys/values, and the sets of old
-  // keys vacated by rows in this statement (`old_key != new_key`).
-  for (const PendingUpdateRow& row : pending_updates_) {
-    RowMutationPlan plan;
-    plan.old_pk_key =
-        detail::EncodePkFromRowValues(*table_, row.old_row, &old_pk_vals);
-    plan.new_pk_key =
-        detail::EncodePkFromRowValues(*table_, row.new_row, &new_pk_vals);
-    plan.new_encoded_row =
-        RowCodec::EncodeLiveRow(table_->schema_version, row.new_row);
-
-    if (plan.old_pk_key != plan.new_pk_key) {
-      vacated_pk_keys.insert(plan.old_pk_key);
-    }
-
-    plan.old_idx.reserve(num_indexes);
-    plan.new_idx.reserve(num_indexes);
-    for (size_t idx_i = 0; idx_i < num_indexes; ++idx_i) {
-      const IndexCatalogEntry& idx = table_->indexes[idx_i];
-      detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-          table_->table_id, idx, row.old_row, old_pk_vals);
-      detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-          table_->table_id, idx, row.new_row, new_pk_vals);
-
-      if (old_rec.key != new_rec.key) {
-        vacated_idx_keys[idx_i].insert(old_rec.key);
-        if (old_rec.is_unique_non_null) {
-          vacated_unique_keys[idx_i].insert(old_rec.key);
-        }
+  struct SpillResetGuard {
+    UpdatePlanBuffer* buf = nullptr;
+    ~SpillResetGuard() {
+      if (buf != nullptr) {
+        buf->Reset();
       }
-
-      plan.old_idx.push_back(std::move(old_rec));
-      plan.new_idx.push_back(std::move(new_rec));
     }
+  } reset_guard{slow_path_buffer_.get()};
 
-    plans.push_back(std::move(plan));
+  if (slow_path_buffer_->row_count() == 0) {
+    return Status::Ok();
+  }
+
+  // Step B0: Check intra-statement uniqueness across spilled + in-memory
+  // targets BEFORE acquiring destination PK locks in Step B1 so invalid
+  // multi-row collisions fail fast without blocking on destination row locks.
+  if (Status st = slow_path_buffer_->CheckIntraStatementDuplicates();
+      !st.ok()) {
+    return st;
   }
 
   SessionActivity* activity =
@@ -370,21 +1197,6 @@ Status PhysicalUpdate::Finalize() {
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
 
-  // Phase B: Lock destination PKs and validate PK / unique-index constraints
-  // BEFORE buffering any mutation into `txn_`.
-  //   - When a row changes PK (`new_pk_key != old_pk_key`), acquire an
-  //     EXCLUSIVE lock on `new_pk_key` first so concurrent writers targeting
-  //     the same destination PK serialize orderly (with deadlock/timeout
-  //     support), leaving `txn_->Get(new_pk_key)` + `Commit()`'s
-  //     `WriteIntent::INSERT` `23505` validation intact.
-  //   - Two updated rows targeting the same PK (or non-NULL unique key) always
-  //     fail with `23505`, even if one of the rows started at that key.
-  //   - A target key differing from the row's own old key collides with
-  //     `txn_->Get(target)` ONLY if that key was NOT vacated by another updated
-  //     row in the same statement.
-  // Phase B: Validate destination PK and UNIQUE index constraints across the
-  // entire statement before writing anything.
-  //
   // Check whether a non-vacated destination PK or unique-index key currently
   // exists:
   //   - If the current transaction already wrote `key` in an earlier statement,
@@ -419,148 +1231,177 @@ Status PhysicalUpdate::Finalize() {
     return latest.value().exists && !latest.value().is_tombstone;
   };
 
-  {
-    std::unordered_set<std::string> seen_target_pks;
-    seen_target_pks.reserve(num_rows);
+  // Step B1: Stream plans to lock changed destination PKs and verify external
+  // uniqueness for all non-vacated destination PK and UNIQUE index keys
+  // before buffering any mutation into `txn_`.
+  if (slow_path_buffer_->modifies_pk()) {
+    const Status pk_st = slow_path_buffer_->ForEachPlan(
+        [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
+          if (plan.old_pk_key == plan.new_pk_key) {
+            return Status::Ok();
+          }
 
-    for (const RowMutationPlan& plan : plans) {
-      if (!seen_target_pks.insert(plan.new_pk_key).second) {
-        return Status::Error(
-            SqlState::UNIQUE_VIOLATION,
-            "duplicate key value violates unique constraint \"" +
-                table_->table_name + "_pkey\"");
-      }
+          if (exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
 
-      if (plan.old_pk_key != plan.new_pk_key) {
-        if (exec_ctx_ != nullptr) {
-          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          auto dst_lock = txn_->AcquireRowLock(
+              plan.new_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
+              LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+          if (!dst_lock.ok()) {
+            return dst_lock.status();
+          }
+
+          auto vac_res = slow_path_buffer_->VacatedContains(plan.new_pk_key);
+          if (!vac_res.ok()) {
+            return vac_res.status();
+          }
+          if (!vac_res.value()) {
+            auto exists = key_exists_for_unique_check(plan.new_pk_key);
+            if (!exists.ok()) {
+              return exists.status();
+            }
+            if (exists.value()) {
+              return Status::Error(
+                  SqlState::UNIQUE_VIOLATION,
+                  "duplicate key value violates unique constraint \"" +
+                      table_->table_name + "_pkey\"");
+            }
+          }
+          return Status::Ok();
+        });
+    if (!pk_st.ok()) {
+      return pk_st;
+    }
+  }
+
+  const auto& affected_idx = slow_path_buffer_->affected_index_indices();
+  const auto& unique_pos = slow_path_buffer_->unique_affected_positions();
+  if (!unique_pos.empty()) {
+    const Status uq_st = slow_path_buffer_->ForEachPlan(
+        [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
+          if (exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          for (size_t j : unique_pos) {
+            const detail::EncodedIndexRecord& old_rec = plan.old_idx[j];
+            const detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
+            if (!new_rec.is_unique_non_null || old_rec.key == new_rec.key) {
+              continue;
+            }
+
+            auto vac_res = slow_path_buffer_->VacatedContains(new_rec.key);
+            if (!vac_res.ok()) {
+              return vac_res.status();
+            }
+            if (!vac_res.value()) {
+              auto exists = key_exists_for_unique_check(new_rec.key);
+              if (!exists.ok()) {
+                return exists.status();
+              }
+              if (exists.value()) {
+                const IndexCatalogEntry& idx =
+                    table_->indexes[affected_idx[j]];
+                return Status::Error(
+                    SqlState::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"" +
+                        idx.index_name + "\"");
+              }
+            }
+          }
+          return Status::Ok();
+        });
+    if (!uq_st.ok()) {
+      return uq_st;
+    }
+  }
+
+  // Step C1: Buffer tombstones for all vacated old PK and affected index keys
+  // FIRST so any subsequent `BufferPut` overwriting a vacated key in Step C2
+  // cleanly transitions to `WriteIntent::UPDATE_OR_DELETE`.
+  // Note: copy keys instead of moving out of `plan` so in-memory `plans_mem_`
+  // retains intact `old_pk_key` / `old_idx` comparisons during Step C2.
+  const Status c1_st = slow_path_buffer_->ForEachPlan(
+      [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
+        if (plan.old_pk_key != plan.new_pk_key) {
+          if (Status st = txn_->BufferDelete(plan.old_pk_key); !st.ok()) {
             return st;
           }
         }
-        auto dst_lock = txn_->AcquireRowLock(
-            plan.new_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
-            LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
-        if (!dst_lock.ok()) {
-          return dst_lock.status();
+        for (size_t j = 0; j < plan.old_idx.size(); ++j) {
+          if (plan.old_idx[j].key != plan.new_idx[j].key) {
+            if (Status st = txn_->BufferDelete(plan.old_idx[j].key); !st.ok()) {
+              return st;
+            }
+          }
         }
-      }
-
-      if (plan.old_pk_key != plan.new_pk_key &&
-          !vacated_pk_keys.contains(plan.new_pk_key)) {
-        auto exists = key_exists_for_unique_check(plan.new_pk_key);
-        if (!exists.ok()) {
-          return exists.status();
-        }
-        if (exists.value()) {
-          return Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint \"" +
-                  table_->table_name + "_pkey\"");
-        }
-      }
-    }
+        return Status::Ok();
+      });
+  if (!c1_st.ok()) {
+    return c1_st;
   }
 
-  for (size_t idx_i = 0; idx_i < num_indexes; ++idx_i) {
-    const IndexCatalogEntry& idx = table_->indexes[idx_i];
-    if (!idx.is_unique) {
-      continue;
-    }
-
-    std::unordered_set<std::string> seen_target_unique;
-    seen_target_unique.reserve(num_rows);
-
-    for (const RowMutationPlan& plan : plans) {
-      const detail::EncodedIndexRecord& old_rec = plan.old_idx[idx_i];
-      const detail::EncodedIndexRecord& new_rec = plan.new_idx[idx_i];
-      if (!new_rec.is_unique_non_null) {
-        continue;
-      }
-
-      if (!seen_target_unique.insert(new_rec.key).second) {
-        return Status::Error(
-            SqlState::UNIQUE_VIOLATION,
-            "duplicate key value violates unique constraint \"" +
-                idx.index_name + "\"");
-      }
-
-      if (old_rec.key != new_rec.key &&
-          !vacated_unique_keys[idx_i].contains(new_rec.key)) {
-        auto exists = key_exists_for_unique_check(new_rec.key);
-        if (!exists.ok()) {
-          return exists.status();
+  // Step C2: Buffer puts for all updated rows and changed affected index
+  // entries with exact `WriteIntent`.
+  const Status c2_st = slow_path_buffer_->ForEachPlan(
+      [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
+        WriteIntent pk_intent = WriteIntent::UPDATE_OR_DELETE;
+        if (plan.old_pk_key != plan.new_pk_key) {
+          auto vac_res = slow_path_buffer_->VacatedContains(plan.new_pk_key);
+          if (!vac_res.ok()) {
+            return vac_res.status();
+          }
+          pk_intent = vac_res.value() ? WriteIntent::UPDATE_OR_DELETE
+                                      : WriteIntent::INSERT;
         }
-        if (exists.value()) {
-          return Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint \"" +
-                  idx.index_name + "\"");
-        }
-      }
-    }
-  }
-
-  // Phase C1: Buffer tombstones for all vacated old PK and index keys FIRST so
-  // any subsequent `BufferPut` overwriting a vacated key in Phase C2 cleanly
-  // transitions to `WriteIntent::UPDATE_OR_DELETE`.
-  for (const RowMutationPlan& plan : plans) {
-    if (plan.old_pk_key != plan.new_pk_key) {
-      if (Status st = txn_->BufferDelete(plan.old_pk_key); !st.ok()) {
-        return st;
-      }
-    }
-    for (size_t idx_i = 0; idx_i < num_indexes; ++idx_i) {
-      if (plan.old_idx[idx_i].key != plan.new_idx[idx_i].key) {
-        if (Status st = txn_->BufferDelete(plan.old_idx[idx_i].key); !st.ok()) {
-          return st;
-        }
-      }
-    }
-  }
-
-  // Phase C2: Buffer puts for all updated rows and changed index entries.
-  for (RowMutationPlan& plan : plans) {
-    const WriteIntent pk_intent =
-        (plan.old_pk_key == plan.new_pk_key ||
-         vacated_pk_keys.contains(plan.new_pk_key))
-            ? WriteIntent::UPDATE_OR_DELETE
-            : WriteIntent::INSERT;
-    if (Status st = txn_->BufferPut(std::move(plan.new_pk_key),
-                                    std::move(plan.new_encoded_row), pk_intent);
-        !st.ok()) {
-      return st;
-    }
-
-    for (size_t idx_i = 0; idx_i < num_indexes; ++idx_i) {
-      detail::EncodedIndexRecord& old_rec = plan.old_idx[idx_i];
-      detail::EncodedIndexRecord& new_rec = plan.new_idx[idx_i];
-
-      if (old_rec.key == new_rec.key) {
-        if (old_rec.val == new_rec.val) {
-          continue;
-        }
-        if (Status st = txn_->BufferPut(std::move(new_rec.key),
-                                        std::move(new_rec.val),
-                                        WriteIntent::UPDATE_OR_DELETE);
+        if (Status st = txn_->BufferPut(std::move(plan.new_pk_key),
+                                        std::move(plan.new_encoded_row),
+                                        pk_intent);
             !st.ok()) {
           return st;
         }
-      } else {
-        const WriteIntent idx_intent =
-            vacated_idx_keys[idx_i].contains(new_rec.key)
-                ? WriteIntent::UPDATE_OR_DELETE
-                : WriteIntent::INSERT;
-        if (Status st = txn_->BufferPut(std::move(new_rec.key),
-                                        std::move(new_rec.val), idx_intent);
-            !st.ok()) {
-          return st;
+
+        for (size_t j = 0; j < plan.old_idx.size(); ++j) {
+          const detail::EncodedIndexRecord& old_rec = plan.old_idx[j];
+          detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
+
+          if (old_rec.key == new_rec.key) {
+            if (old_rec.val == new_rec.val) {
+              continue;
+            }
+            if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                            std::move(new_rec.val),
+                                            WriteIntent::UPDATE_OR_DELETE);
+                !st.ok()) {
+              return st;
+            }
+          } else {
+            auto vac_res = slow_path_buffer_->VacatedContains(new_rec.key);
+            if (!vac_res.ok()) {
+              return vac_res.status();
+            }
+            const WriteIntent idx_intent = vac_res.value()
+                                               ? WriteIntent::UPDATE_OR_DELETE
+                                               : WriteIntent::INSERT;
+            if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                            std::move(new_rec.val), idx_intent);
+                !st.ok()) {
+              return st;
+            }
+          }
         }
-      }
-    }
+        return Status::Ok();
+      });
+  if (!c2_st.ok()) {
+    return c2_st;
   }
 
-  rows_updated_ = num_rows;
-  pending_updates_.clear();
+  rows_updated_ = slow_path_buffer_->row_count();
   return Status::Ok();
 }
 
