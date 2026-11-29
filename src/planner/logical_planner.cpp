@@ -216,30 +216,16 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
 
 std::string InferAggLabel(const BoundAggExpr& agg,
                           const LogicalPlanNode& child) {
-  auto prefix = [&]() -> const char* {
-    switch (agg.func) {
-      case AggFuncKind::COUNT_STAR:
-      case AggFuncKind::COUNT:
-        return "COUNT";
-      case AggFuncKind::SUM:
-        return "SUM";
-      case AggFuncKind::AVG:
-        return "AVG";
-      case AggFuncKind::MIN:
-        return "MIN";
-      case AggFuncKind::MAX:
-        return "MAX";
-      case AggFuncKind::STRING_AGG:
-        return "STRING_AGG";
-    }
-    return "AGG";
-  };
+  const std::string_view label =
+      (agg.func != nullptr) ? agg.func->explain_name : std::string_view{"AGG"};
 
-  if (agg.func == AggFuncKind::COUNT_STAR) {
-    return "COUNT(*)";
+  if (agg.is_star) {
+    return std::string(label) + "(*)";
   }
-  if (agg.arg != nullptr && agg.arg->kind == BoundExprKind::COLUMN_REF) {
-    const auto& ref = static_cast<const BoundColumnRefExpr&>(*agg.arg);
+
+  if (agg.args.size() == 1 && agg.args[0] != nullptr &&
+      agg.args[0]->kind == BoundExprKind::COLUMN_REF) {
+    const auto& ref = static_cast<const BoundColumnRefExpr&>(*agg.args[0]);
     std::string col = ref.col_name;
     if (col.empty() && ref.binding.IsValid()) {
       for (size_t i = 0; i < child.bindings.size() && i < child.schema.size();
@@ -250,9 +236,10 @@ std::string InferAggLabel(const BoundAggExpr& agg,
         }
       }
     }
-    return std::string(prefix()) + "(" + col + ")";
+    return std::string(label) + "(" + col + ")";
   }
-  return std::string(prefix()) + "(expr)";
+
+  return std::string(label) + "(expr)";
 }
 
 void RewriteAggSubquerySelect(

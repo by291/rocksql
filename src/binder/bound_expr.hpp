@@ -25,6 +25,7 @@
 
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "function/aggregate_function.hpp"
 #include "function/scalar_function.hpp"
 
 namespace rocksql {
@@ -126,17 +127,6 @@ enum class BinaryOp {
   REGEX_NOT_IMATCH,
   IS_DISTINCT_FROM,
   IS_NOT_DISTINCT_FROM
-};
-
-// Supported aggregate functions resolved by Binder.
-enum class AggFuncKind {
-  COUNT_STAR,
-  COUNT,
-  SUM,
-  AVG,
-  MIN,
-  MAX,
-  STRING_AGG
 };
 
 // Bound SQL three-valued boolean connectives.
@@ -490,26 +480,31 @@ struct BoundScalarFuncExpr : BoundExpr {
   }
 };
 
-// Bound aggregate invocation (`COUNT(*)`, `COUNT(x)`, `SUM(x)`, `AVG(x)`,
-// `MIN(x)`, `MAX(x)`, `STRING_AGG(x, delim)`). `arg` is `nullptr` only when
-// `func == COUNT_STAR`; `delim` is non-null only when `func == STRING_AGG`.
+// Bound aggregate invocation referencing an immutable descriptor owned by
+// `FunctionRegistry::Instance()` (e.g., `COUNT(*)`, `COUNT(x)`, `SUM(x)`,
+// `AVG(x)`, `MIN(x)`, `MAX(x)`, `STRING_AGG(x, delim)`, `BOOL_AND(x)`,
+// `BOOL_OR(x)`). When `is_star == true` (`COUNT(*)`), `args` is empty.
 struct BoundAggExpr : BoundExpr {
-  AggFuncKind func;
-  std::unique_ptr<BoundExpr> arg;
-  std::unique_ptr<BoundExpr> delim;
+  const AggregateFunction* func = nullptr;
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  bool is_star = false;
 
-  BoundAggExpr(AggFuncKind fn, LogicalType ret_type,
-               std::unique_ptr<BoundExpr> operand,
-               std::unique_ptr<BoundExpr> separator = nullptr)
+  BoundAggExpr(const AggregateFunction* fn, LogicalType ret_type,
+               std::vector<std::unique_ptr<BoundExpr>> operands,
+               bool star = false)
       : BoundExpr(BoundExprKind::AGGREGATE, ret_type),
         func(fn),
-        arg(std::move(operand)),
-        delim(std::move(separator)) {}
+        args(std::move(operands)),
+        is_star(star) {}
 
   [[nodiscard]] std::unique_ptr<BoundAggExpr> CloneAgg() const {
-    return std::make_unique<BoundAggExpr>(
-        func, return_type, arg ? arg->Clone() : nullptr,
-        delim ? delim->Clone() : nullptr);
+    std::vector<std::unique_ptr<BoundExpr>> cloned;
+    cloned.reserve(args.size());
+    for (const auto& a : args) {
+      cloned.push_back(a ? a->Clone() : nullptr);
+    }
+    return std::make_unique<BoundAggExpr>(func, return_type, std::move(cloned),
+                                          is_star);
   }
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {

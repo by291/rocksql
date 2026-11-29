@@ -2,14 +2,1127 @@
 // function/aggregate_functions.cpp — Built-In SQL Aggregate Functions
 // =============================================================================
 //
-// Populated in Task 2 with `count`, `sum`, `avg`, `min`, `max`, `string_agg`,
-// `bool_and` (alias `every`), and `bool_or`.
+// Implements and registers all built-in SQL aggregates inside
+// `FunctionRegistry`:
+//   - `count` (`COUNT(*)` and `COUNT(x)`)
+//   - `sum` (`INT4` / `INT8` -> `INT8`, `FLOAT8` -> `FLOAT8`, `NUMERIC` ->
+//     `NUMERIC(38, s)`)
+//   - `avg` (`INT4` / `INT8` / `FLOAT8` -> `FLOAT8`, `NUMERIC` ->
+//     `NUMERIC(38, max(6, s))` with 256-bit exact accumulation & rounding)
+//   - `min` / `max` (all SQL scalar types using PostgreSQL total ordering)
+//   - `string_agg(val, delim)` (associative `Combine` preserving per-row delims)
+//   - `bool_and` (alias `every`) & `bool_or` (PostgreSQL boolean aggregates)
+//
+// Each aggregate owns its compact, self-contained state struct together with
+// `Bind`, `Init`, `Update`, `Combine`, `Finalize`, and optional `Destroy`
+// callbacks. `HashAgg` packs these states into strictly over-aligned per-group
+// buffers with RAII teardown.
 // =============================================================================
 
 #include "function/function_registry.hpp"
 
-namespace rocksql::function_detail {
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
-void RegisterAggregateFunctions(FunctionRegistry& /*registry*/) {}
+#include "binder/binder_internal.hpp"
+#include "binder/bound_expr.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/tuple_utils.hpp"
+#include "execution/vector.hpp"
+#include "function/aggregate_function.hpp"
+
+namespace rocksql::function_detail {
+namespace {
+
+using binder_detail::BindContext;
+using binder_detail::BindExpr;
+using binder_detail::EnsureCast;
+
+// -----------------------------------------------------------------------------
+// Shared Bind & 256-Bit Fixed-Point Numeric Helpers
+// -----------------------------------------------------------------------------
+
+// Builds a child `BindContext` for aggregate arguments that preserves active
+// FROM/outer bindings while blocking nested aggregates (`SUM(COUNT(*))`).
+BindContext MakeAggArgContext(const BindContext& ctx) noexcept {
+  BindContext arg_ctx = ctx;
+  arg_ctx.inside_aggregate = true;
+  arg_ctx.collected_aggs = nullptr;
+  return arg_ctx;
+}
+
+// Validates single-argument arity (rejecting `func(*)`) and binds `fc.args[0]`
+// inside `MakeAggArgContext(ctx)`.
+Result<std::unique_ptr<BoundExpr>> BindUnaryAggArg(
+    const ast::FuncCallExpr& fc, const BindContext& ctx,
+    LogicalType expected_type = LogicalType{TypeId::INVALID}) {
+  if (fc.agg_star) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + "(*) does not exist");
+  }
+
+  if (fc.args.size() != 1) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + " expects 1 argument, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  BindContext arg_ctx = MakeAggArgContext(ctx);
+  return BindExpr(*fc.args[0], arg_ctx, expected_type);
+}
+
+std::unique_ptr<BoundExpr> MakeBoundAgg(
+    const AggregateFunction& self, LogicalType ret_type,
+    std::vector<std::unique_ptr<BoundExpr>> args, bool is_star = false) {
+  return std::make_unique<BoundAggExpr>(&self, ret_type, std::move(args),
+                                        is_star);
+}
+
+constexpr std::array<UInt128, 39> BuildPow10Table() noexcept {
+  std::array<UInt128, 39> table{};
+  table[0] = UInt128{1};
+  for (size_t i = 1; i < table.size(); ++i) {
+    table[i] = table[i - 1] * UInt128{10};
+  }
+  return table;
+}
+
+inline constexpr std::array<UInt128, 39> kPow10 = BuildPow10Table();
+
+constexpr LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
+  if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
+    return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                LogicalType::kDefaultNumericScale);
+  }
+  return t;
+}
+
+constexpr void SplitSignedNumeric(Int128 val, bool* out_neg,
+                                  UInt128* out_mag) noexcept {
+  *out_neg = (val < 0);
+  // Compute two's-complement magnitude in UInt128 to avoid UB on MIN_INT128.
+  *out_mag = *out_neg ? (UInt128{0} - static_cast<UInt128>(val))
+                      : static_cast<UInt128>(val);
+}
+
+constexpr Int128 JoinSignedNumeric(bool neg, UInt128 mag) noexcept {
+  if (mag == 0) {
+    return 0;
+  }
+  return neg ? -static_cast<Int128>(mag) : static_cast<Int128>(mag);
+}
+
+// Signed 256-bit magnitude addition (`acc += signed(val_hi, val_lo)`).
+// Used by both `AVG(NUMERIC)::Update` (`val_hi == 0`) and `AVG(NUMERIC)::Combine`
+// (arbitrary 256-bit partial sums) so large groups never overflow 128 bits
+// before final division by `count`.
+void AccumulateSigned256(bool val_neg, UInt128 val_hi, UInt128 val_lo,
+                         bool* acc_neg, UInt128* acc_hi,
+                         UInt128* acc_lo) noexcept {
+  if (val_hi == 0 && val_lo == 0) {
+    return;
+  }
+
+  if (*acc_hi == 0 && *acc_lo == 0) {
+    *acc_neg = val_neg;
+    *acc_hi = val_hi;
+    *acc_lo = val_lo;
+    return;
+  }
+
+  if (*acc_neg == val_neg) {
+    const UInt128 new_lo = *acc_lo + val_lo;
+    const UInt128 carry = (new_lo < *acc_lo) ? UInt128{1} : UInt128{0};
+    *acc_lo = new_lo;
+    *acc_hi = *acc_hi + val_hi + carry;
+    return;
+  }
+
+  // Opposite signs: subtract the smaller 256-bit magnitude from the larger one.
+  const bool acc_ge_val =
+      (*acc_hi > val_hi) || (*acc_hi == val_hi && *acc_lo >= val_lo);
+  if (acc_ge_val) {
+    const UInt128 borrow = (*acc_lo < val_lo) ? UInt128{1} : UInt128{0};
+    *acc_lo -= val_lo;
+    *acc_hi = *acc_hi - val_hi - borrow;
+  } else {
+    const UInt128 borrow = (val_lo < *acc_lo) ? UInt128{1} : UInt128{0};
+    *acc_lo = val_lo - *acc_lo;
+    *acc_hi = val_hi - *acc_hi - borrow;
+    *acc_neg = val_neg;
+  }
+
+  if (*acc_hi == 0 && *acc_lo == 0) {
+    *acc_neg = false;
+  }
+}
+
+Status CheckedAddFloat8(double cur, double delta, double* out) {
+  const double next = cur + delta;
+  if (std::isfinite(cur) && std::isfinite(delta) && !std::isfinite(next)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "value out of range: overflow");
+  }
+  *out = next;
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// 1. COUNT (`COUNT(*)` and `COUNT(expr)`)
+// -----------------------------------------------------------------------------
+
+struct CountState {
+  int64_t count = 0;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindCountAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.agg_star) {
+    if (!fc.args.empty()) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "function " + fc.func_name + "(*) does not exist");
+    }
+    return MakeBoundAgg(self, LogicalType{TypeId::INT8}, {}, /*is_star=*/true);
+  }
+
+  auto arg_res = BindUnaryAggArg(fc, ctx);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg_res.value()));
+  return MakeBoundAgg(self, LogicalType{TypeId::INT8}, std::move(args),
+                      /*is_star=*/false);
+}
+
+void InitCountState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) CountState{};
+}
+
+Status UpdateCountState(const AggregateExecSpec& spec,
+                        const std::vector<const Vector*>& arg_vecs,
+                        size_t row_idx, uint8_t* state) {
+  auto* st = reinterpret_cast<CountState*>(state);
+  if (spec.is_star) {
+    ++st->count;
+    return Status::Ok();
+  }
+
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "COUNT aggregate missing argument vector");
+  }
+  if (!arg_vecs[0]->IsNull(row_idx)) {
+    ++st->count;
+  }
+  return Status::Ok();
+}
+
+Status CombineCountState(const AggregateExecSpec& /*spec*/,
+                         const uint8_t* src_state, uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const CountState*>(src_state);
+  auto* dst = reinterpret_cast<CountState*>(dst_state);
+  if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bigint out of range");
+  }
+  return Status::Ok();
+}
+
+Result<Value> FinalizeCountState(const AggregateExecSpec& /*spec*/,
+                                 const uint8_t* state) {
+  return Value::MakeInt8(reinterpret_cast<const CountState*>(state)->count);
+}
+
+// -----------------------------------------------------------------------------
+// 2. SUM (`INT4`/`INT8` -> `INT8`, `FLOAT8` -> `FLOAT8`, `NUMERIC` -> `NUMERIC`)
+// -----------------------------------------------------------------------------
+
+struct SumState {
+  bool has_value = false;
+  bool num_neg = false;
+  int64_t int_sum = 0;
+  double float_sum = 0.0;
+  UInt128 num_mag = 0;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindSumAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType /*expected_type*/) {
+  auto arg_res = BindUnaryAggArg(fc, ctx);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  const LogicalType arg_type = arg->return_type;
+
+  // Defer final return-type validation when `$n` is still unresolved so the
+  // Binder's fixed-point parameter inference loop can converge cleanly.
+  if (arg->kind == BoundExprKind::PARAM && arg_type.id == TypeId::SQL_NULL) {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::move(arg));
+    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
+  }
+
+  LogicalType ret_type{TypeId::INVALID};
+  if (arg_type.id == TypeId::INT4 || arg_type.id == TypeId::INT8) {
+    ret_type = LogicalType{TypeId::INT8};
+  } else if (arg_type.id == TypeId::FLOAT8) {
+    ret_type = LogicalType{TypeId::FLOAT8};
+  } else if (arg_type.id == TypeId::NUMERIC) {
+    const uint8_t s = (arg_type.precision == 0)
+                          ? LogicalType::kDefaultNumericScale
+                          : arg_type.scale;
+    ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, s);
+  } else {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function sum(" + arg_type.Name() + ") does not exist");
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg));
+  return MakeBoundAgg(self, ret_type, std::move(args));
+}
+
+void InitSumState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) SumState{};
+}
+
+Status AddNumericToSumState(bool val_neg, UInt128 val_mag, SumState* st) {
+  if (!st->has_value) {
+    st->num_neg = (val_mag != 0) && val_neg;
+    st->num_mag = val_mag;
+    st->has_value = true;
+    return Status::Ok();
+  }
+
+  // Both magnitudes are < 10^38 < 2^127, so unsigned addition stays < 2^128
+  // before checking the 38-digit precision ceiling.
+  UInt128 dummy_hi = 0;
+  AccumulateSigned256(val_neg, /*val_hi=*/0, val_mag, &st->num_neg, &dummy_hi,
+                      &st->num_mag);
+  if (dummy_hi != 0 ||
+      st->num_mag >= kPow10[LogicalType::kMaxNumericPrecision]) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "numeric field overflow");
+  }
+  return Status::Ok();
+}
+
+Status UpdateSumState(const AggregateExecSpec& spec,
+                      const std::vector<const Vector*>& arg_vecs,
+                      size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr || spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SUM aggregate missing argument vector");
+  }
+  if (arg_vecs[0]->IsNull(row_idx)) {
+    return Status::Ok();
+  }
+
+  auto* st = reinterpret_cast<SumState*>(state);
+  const LogicalType arg_type = spec.arg_types[0];
+
+  switch (arg_type.id) {
+    case TypeId::INT4:
+    case TypeId::INT8: {
+      const int64_t v =
+          (arg_type.id == TypeId::INT4)
+              ? static_cast<int64_t>(arg_vecs[0]->GetInt4(row_idx))
+              : arg_vecs[0]->GetInt8(row_idx);
+      if (!st->has_value) {
+        st->int_sum = v;
+        st->has_value = true;
+      } else if (__builtin_add_overflow(st->int_sum, v, &st->int_sum)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::FLOAT8: {
+      const double v = arg_vecs[0]->GetFloat8(row_idx);
+      if (!st->has_value) {
+        st->float_sum = v;
+        st->has_value = true;
+        return Status::Ok();
+      }
+      return CheckedAddFloat8(st->float_sum, v, &st->float_sum);
+    }
+
+    case TypeId::NUMERIC: {
+      bool val_neg = false;
+      UInt128 val_mag = 0;
+      SplitSignedNumeric(arg_vecs[0]->GetNumeric(row_idx), &val_neg, &val_mag);
+      return AddNumericToSumState(val_neg, val_mag, st);
+    }
+
+    default:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "SUM unsupported for type " + arg_type.Name());
+  }
+}
+
+Status CombineSumState(const AggregateExecSpec& spec, const uint8_t* src_state,
+                       uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const SumState*>(src_state);
+  auto* dst = reinterpret_cast<SumState*>(dst_state);
+  if (!src->has_value) {
+    return Status::Ok();
+  }
+  if (!dst->has_value) {
+    *dst = *src;
+    return Status::Ok();
+  }
+
+  switch (spec.return_type.id) {
+    case TypeId::INT8:
+      if (__builtin_add_overflow(dst->int_sum, src->int_sum, &dst->int_sum)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+      return Status::Ok();
+
+    case TypeId::FLOAT8:
+      return CheckedAddFloat8(dst->float_sum, src->float_sum, &dst->float_sum);
+
+    case TypeId::NUMERIC:
+      return AddNumericToSumState(src->num_neg, src->num_mag, dst);
+
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "SUM::Combine unexpected return type");
+  }
+}
+
+Result<Value> FinalizeSumState(const AggregateExecSpec& spec,
+                               const uint8_t* state) {
+  const auto* st = reinterpret_cast<const SumState*>(state);
+  if (!st->has_value) {
+    return Value::Null(spec.return_type);
+  }
+
+  if (spec.return_type.id == TypeId::INT8) {
+    return Value::MakeInt8(st->int_sum);
+  }
+  if (spec.return_type.id == TypeId::FLOAT8) {
+    return Value::MakeFloat8(st->float_sum);
+  }
+  if (spec.return_type.id == TypeId::NUMERIC) {
+    const LogicalType out_type = NormalizeNumericSpec(spec.return_type);
+    return Value::MakeNumeric(JoinSignedNumeric(st->num_neg, st->num_mag),
+                              out_type.precision, out_type.scale);
+  }
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "SUM::Finalize unexpected return type");
+}
+
+// -----------------------------------------------------------------------------
+// 3. AVG (`INT4`/`INT8`/`FLOAT8` -> `FLOAT8`, `NUMERIC` -> 256-bit exact)
+// -----------------------------------------------------------------------------
+
+struct AvgState {
+  int64_t count = 0;
+  bool has_value = false;
+  bool num_neg = false;
+  Int128 int128_sum = 0;
+  double float_sum = 0.0;
+  UInt128 num_mag_hi = 0;
+  UInt128 num_mag_lo = 0;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindAvgAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType /*expected_type*/) {
+  auto arg_res = BindUnaryAggArg(fc, ctx);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  const LogicalType arg_type = arg->return_type;
+
+  if (arg->kind == BoundExprKind::PARAM && arg_type.id == TypeId::SQL_NULL) {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::move(arg));
+    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
+  }
+
+  LogicalType ret_type{TypeId::INVALID};
+  if (arg_type.id == TypeId::INT4 || arg_type.id == TypeId::INT8 ||
+      arg_type.id == TypeId::FLOAT8) {
+    ret_type = LogicalType{TypeId::FLOAT8};
+  } else if (arg_type.id == TypeId::NUMERIC) {
+    const uint8_t in_s = (arg_type.precision == 0)
+                             ? LogicalType::kDefaultNumericScale
+                             : arg_type.scale;
+    const uint8_t out_s =
+        std::max<uint8_t>(LogicalType::kDefaultNumericScale, in_s);
+    ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, out_s);
+  } else {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function avg(" + arg_type.Name() + ") does not exist");
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg));
+  return MakeBoundAgg(self, ret_type, std::move(args));
+}
+
+void InitAvgState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) AvgState{};
+}
+
+Status UpdateAvgState(const AggregateExecSpec& spec,
+                      const std::vector<const Vector*>& arg_vecs,
+                      size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr || spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AVG aggregate missing argument vector");
+  }
+  if (arg_vecs[0]->IsNull(row_idx)) {
+    return Status::Ok();
+  }
+
+  auto* st = reinterpret_cast<AvgState*>(state);
+  const LogicalType arg_type = spec.arg_types[0];
+
+  switch (arg_type.id) {
+    case TypeId::INT4:
+    case TypeId::INT8: {
+      ++st->count;
+      const int64_t v =
+          (arg_type.id == TypeId::INT4)
+              ? static_cast<int64_t>(arg_vecs[0]->GetInt4(row_idx))
+              : arg_vecs[0]->GetInt8(row_idx);
+      st->int128_sum += static_cast<Int128>(v);
+      return Status::Ok();
+    }
+
+    case TypeId::FLOAT8: {
+      ++st->count;
+      const double v = arg_vecs[0]->GetFloat8(row_idx);
+      if (!st->has_value) {
+        st->float_sum = v;
+        st->has_value = true;
+        return Status::Ok();
+      }
+      return CheckedAddFloat8(st->float_sum, v, &st->float_sum);
+    }
+
+    case TypeId::NUMERIC: {
+      ++st->count;
+      bool val_neg = false;
+      UInt128 val_mag = 0;
+      SplitSignedNumeric(arg_vecs[0]->GetNumeric(row_idx), &val_neg, &val_mag);
+      AccumulateSigned256(val_neg, /*val_hi=*/0, val_mag, &st->num_neg,
+                          &st->num_mag_hi, &st->num_mag_lo);
+      return Status::Ok();
+    }
+
+    default:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "AVG unsupported for type " + arg_type.Name());
+  }
+}
+
+Status CombineAvgState(const AggregateExecSpec& spec, const uint8_t* src_state,
+                       uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const AvgState*>(src_state);
+  auto* dst = reinterpret_cast<AvgState*>(dst_state);
+  if (src->count == 0) {
+    return Status::Ok();
+  }
+  if (dst->count == 0) {
+    *dst = *src;
+    return Status::Ok();
+  }
+
+  if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bigint out of range");
+  }
+
+  const LogicalType arg_type = spec.arg_types[0];
+  switch (arg_type.id) {
+    case TypeId::INT4:
+    case TypeId::INT8:
+      dst->int128_sum += src->int128_sum;
+      return Status::Ok();
+
+    case TypeId::FLOAT8:
+      return CheckedAddFloat8(dst->float_sum, src->float_sum, &dst->float_sum);
+
+    case TypeId::NUMERIC:
+      AccumulateSigned256(src->num_neg, src->num_mag_hi, src->num_mag_lo,
+                          &dst->num_neg, &dst->num_mag_hi, &dst->num_mag_lo);
+      return Status::Ok();
+
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "AVG::Combine unexpected argument type");
+  }
+}
+
+// Finalizes exact fixed-point `AVG(NUMERIC(p, in_s))` into `NUMERIC(38, out_s)`
+// (`out_s = max(6, in_s)`) using 256-bit division by `count` and half-away-
+// from-zero rounding.
+Result<Value> FinalizeNumericAvg(const AvgState& acc,
+                                 const AggregateExecSpec& spec) {
+  const LogicalType in_type = NormalizeNumericSpec(spec.arg_types[0]);
+  const LogicalType out_type = NormalizeNumericSpec(spec.return_type);
+  if (out_type.scale < in_type.scale) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AVG: invalid NUMERIC target scale");
+  }
+
+  const uint64_t divisor = static_cast<uint64_t>(acc.count);
+  const UInt128 div128 = static_cast<UInt128>(divisor);
+  const UInt128 limit = kPow10[out_type.precision];
+  const UInt128 pre_mul_limit = kPow10[out_type.precision - 1];
+
+  const UInt128 q_hi = acc.num_mag_hi / div128;
+  if (q_hi != 0) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "numeric field overflow");
+  }
+  uint64_t rem = static_cast<uint64_t>(acc.num_mag_hi % div128);
+
+  const UInt128 mid_num =
+      (static_cast<UInt128>(rem) << 64) | (acc.num_mag_lo >> 64);
+  const UInt128 q1 = mid_num / div128;
+  rem = static_cast<uint64_t>(mid_num % div128);
+
+  const UInt128 low_num =
+      (static_cast<UInt128>(rem) << 64) | static_cast<uint64_t>(acc.num_mag_lo);
+  const UInt128 q0 = low_num / div128;
+  rem = static_cast<uint64_t>(low_num % div128);
+
+  if ((q1 >> 64) != 0) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "numeric field overflow");
+  }
+
+  UInt128 q = (q1 << 64) | q0;
+  if (q >= limit) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "numeric field overflow");
+  }
+
+  const uint32_t shift =
+      static_cast<uint32_t>(out_type.scale - in_type.scale);
+  for (uint32_t step = 0; step < shift; ++step) {
+    if (q >= pre_mul_limit) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "numeric field overflow");
+    }
+    const UInt128 ten_rem = static_cast<UInt128>(rem) * UInt128{10};
+    const UInt128 digit = ten_rem / div128;
+    rem = static_cast<uint64_t>(ten_rem % div128);
+    q = q * UInt128{10} + digit;
+  }
+
+  if (q >= limit) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "numeric field overflow");
+  }
+
+  if (static_cast<UInt128>(rem) * UInt128{2} >= div128) {
+    q += UInt128{1};
+    if (q >= limit) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "numeric field overflow");
+    }
+  }
+
+  return Value::MakeNumeric(JoinSignedNumeric(acc.num_neg, q),
+                            out_type.precision, out_type.scale);
+}
+
+Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
+                               const uint8_t* state) {
+  const auto* st = reinterpret_cast<const AvgState*>(state);
+  if (st->count == 0) {
+    return Value::Null(spec.return_type);
+  }
+
+  const LogicalType arg_type = spec.arg_types[0];
+  if (arg_type.id == TypeId::INT4 || arg_type.id == TypeId::INT8) {
+    return Value::MakeFloat8(static_cast<double>(st->int128_sum) /
+                             static_cast<double>(st->count));
+  }
+  if (arg_type.id == TypeId::FLOAT8) {
+    return Value::MakeFloat8(st->float_sum / static_cast<double>(st->count));
+  }
+  if (arg_type.id == TypeId::NUMERIC) {
+    return FinalizeNumericAvg(*st, spec);
+  }
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "AVG::Finalize unexpected argument type");
+}
+
+// -----------------------------------------------------------------------------
+// 4. MIN & MAX (All Ordered SQL Scalar Types, Non-Trivial State with Destroy)
+// -----------------------------------------------------------------------------
+
+struct MinMaxState {
+  std::optional<Value> val;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindMinMaxAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType /*expected_type*/) {
+  auto arg_res = BindUnaryAggArg(fc, ctx);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  const LogicalType arg_type = arg->return_type;
+  if (arg_type.id == TypeId::INVALID) {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function " + fc.func_name + "(" + arg_type.Name() +
+                             ") does not exist");
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg));
+  return MakeBoundAgg(self, arg_type, std::move(args));
+}
+
+void InitMinMaxState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) MinMaxState{};
+}
+
+void DestroyMinMaxState(const AggregateExecSpec& /*spec*/,
+                        uint8_t* state) noexcept {
+  reinterpret_cast<MinMaxState*>(state)->~MinMaxState();
+}
+
+template <bool IsMin>
+Status UpdateMinMaxState(const AggregateExecSpec& /*spec*/,
+                         const std::vector<const Vector*>& arg_vecs,
+                         size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "MIN/MAX aggregate missing argument vector");
+  }
+  if (arg_vecs[0]->IsNull(row_idx)) {
+    return Status::Ok();
+  }
+
+  auto* st = reinterpret_cast<MinMaxState*>(state);
+  Value v = arg_vecs[0]->GetValue(row_idx);
+  if (!st->val.has_value()) {
+    st->val = std::move(v);
+    return Status::Ok();
+  }
+
+  const int cmp = CompareNonNullPgValues(v, *st->val);
+  if ((IsMin && cmp < 0) || (!IsMin && cmp > 0)) {
+    st->val = std::move(v);
+  }
+  return Status::Ok();
+}
+
+template <bool IsMin>
+Status CombineMinMaxState(const AggregateExecSpec& /*spec*/,
+                          const uint8_t* src_state, uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const MinMaxState*>(src_state);
+  auto* dst = reinterpret_cast<MinMaxState*>(dst_state);
+  if (!src->val.has_value()) {
+    return Status::Ok();
+  }
+  if (!dst->val.has_value()) {
+    dst->val = src->val;
+    return Status::Ok();
+  }
+
+  const int cmp = CompareNonNullPgValues(*src->val, *dst->val);
+  if ((IsMin && cmp < 0) || (!IsMin && cmp > 0)) {
+    dst->val = src->val;
+  }
+  return Status::Ok();
+}
+
+Result<Value> FinalizeMinMaxState(const AggregateExecSpec& spec,
+                                  const uint8_t* state) {
+  const auto* st = reinterpret_cast<const MinMaxState*>(state);
+  if (!st->val.has_value()) {
+    return Value::Null(spec.return_type);
+  }
+  return *st->val;
+}
+
+// -----------------------------------------------------------------------------
+// 5. STRING_AGG(value, delimiter) (Non-Trivial State with Associative Combine)
+// -----------------------------------------------------------------------------
+
+struct StringAggState {
+  bool has_value = false;
+  bool has_first_delim = false;
+  std::string first_delim;
+  std::string acc;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindStringAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.agg_star) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + "(*) does not exist");
+  }
+
+  if (fc.args.size() != 2) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function string_agg expects 2 arguments, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  BindContext arg_ctx = MakeAggArgContext(ctx);
+  auto val_res = BindExpr(*fc.args[0], arg_ctx, LogicalType{TypeId::TEXT});
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  auto sep_res = BindExpr(*fc.args[1], arg_ctx, LogicalType{TypeId::TEXT});
+  if (!sep_res.ok()) {
+    return sep_res.status();
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.reserve(2);
+  args.push_back(
+      EnsureCast(std::move(val_res.value()), LogicalType{TypeId::TEXT}));
+  args.push_back(
+      EnsureCast(std::move(sep_res.value()), LogicalType{TypeId::TEXT}));
+  return MakeBoundAgg(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
+void InitStringAggState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) StringAggState{};
+}
+
+void DestroyStringAggState(const AggregateExecSpec& /*spec*/,
+                           uint8_t* state) noexcept {
+  reinterpret_cast<StringAggState*>(state)->~StringAggState();
+}
+
+Status UpdateStringAggState(const AggregateExecSpec& /*spec*/,
+                            const std::vector<const Vector*>& arg_vecs,
+                            size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "STRING_AGG aggregate missing value vector");
+  }
+  if (arg_vecs[0]->IsNull(row_idx)) {
+    return Status::Ok();
+  }
+
+  auto* st = reinterpret_cast<StringAggState*>(state);
+  const std::string_view val = arg_vecs[0]->GetText(row_idx);
+  const Vector* delim_vec = (arg_vecs.size() > 1) ? arg_vecs[1] : nullptr;
+  const bool has_delim = (delim_vec != nullptr && !delim_vec->IsNull(row_idx));
+
+  if (!st->has_value) {
+    st->acc.assign(val.data(), val.size());
+    st->has_value = true;
+    // Capture the delimiter from the first non-NULL row of this partial state
+    // so `Combine(src, dst)` joins partition boundaries with exact fidelity.
+    if (has_delim) {
+      const std::string_view d = delim_vec->GetText(row_idx);
+      st->first_delim.assign(d.data(), d.size());
+      st->has_first_delim = true;
+    }
+  } else {
+    if (has_delim) {
+      const std::string_view d = delim_vec->GetText(row_idx);
+      st->acc.append(d.data(), d.size());
+    }
+    st->acc.append(val.data(), val.size());
+  }
+
+  return Status::Ok();
+}
+
+Status CombineStringAggState(const AggregateExecSpec& /*spec*/,
+                             const uint8_t* src_state, uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const StringAggState*>(src_state);
+  auto* dst = reinterpret_cast<StringAggState*>(dst_state);
+  if (!src->has_value) {
+    return Status::Ok();
+  }
+  if (!dst->has_value) {
+    *dst = *src;
+    return Status::Ok();
+  }
+
+  if (src->has_first_delim) {
+    dst->acc.append(src->first_delim);
+  }
+  dst->acc.append(src->acc);
+  return Status::Ok();
+}
+
+Result<Value> FinalizeStringAggState(const AggregateExecSpec& spec,
+                                     const uint8_t* state) {
+  const auto* st = reinterpret_cast<const StringAggState*>(state);
+  if (!st->has_value) {
+    return Value::Null(spec.return_type);
+  }
+  return Value::MakeText(st->acc);
+}
+
+// -----------------------------------------------------------------------------
+// 6. BOOL_AND (alias EVERY) & BOOL_OR
+// -----------------------------------------------------------------------------
+
+struct BoolAggState {
+  bool has_value = false;
+  bool acc = false;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindBoolAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType /*expected_type*/) {
+  auto arg_res = BindUnaryAggArg(fc, ctx, LogicalType{TypeId::BOOLEAN});
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  const LogicalType arg_type = arg->return_type;
+
+  if (arg->kind == BoundExprKind::PARAM && arg_type.id == TypeId::SQL_NULL) {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::move(arg));
+    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
+  }
+
+  if (arg_type.id != TypeId::BOOLEAN && arg_type.id != TypeId::SQL_NULL) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + "(" + arg_type.Name() + ") does not exist");
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(EnsureCast(std::move(arg), LogicalType{TypeId::BOOLEAN}));
+  return MakeBoundAgg(self, LogicalType{TypeId::BOOLEAN}, std::move(args));
+}
+
+void InitBoolAggState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) BoolAggState{};
+}
+
+template <bool IsAnd>
+Status UpdateBoolAggState(const AggregateExecSpec& /*spec*/,
+                          const std::vector<const Vector*>& arg_vecs,
+                          size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "BOOL_AND/BOOL_OR aggregate missing argument vector");
+  }
+  if (arg_vecs[0]->IsNull(row_idx)) {
+    return Status::Ok();
+  }
+
+  auto* st = reinterpret_cast<BoolAggState*>(state);
+  const bool v = arg_vecs[0]->GetBool(row_idx);
+  if (!st->has_value) {
+    st->acc = v;
+    st->has_value = true;
+  } else {
+    st->acc = IsAnd ? (st->acc && v) : (st->acc || v);
+  }
+  return Status::Ok();
+}
+
+template <bool IsAnd>
+Status CombineBoolAggState(const AggregateExecSpec& /*spec*/,
+                           const uint8_t* src_state, uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const BoolAggState*>(src_state);
+  auto* dst = reinterpret_cast<BoolAggState*>(dst_state);
+  if (!src->has_value) {
+    return Status::Ok();
+  }
+  if (!dst->has_value) {
+    *dst = *src;
+    return Status::Ok();
+  }
+
+  dst->acc = IsAnd ? (dst->acc && src->acc) : (dst->acc || src->acc);
+  return Status::Ok();
+}
+
+Result<Value> FinalizeBoolAggState(const AggregateExecSpec& spec,
+                                   const uint8_t* state) {
+  const auto* st = reinterpret_cast<const BoolAggState*>(state);
+  if (!st->has_value) {
+    return Value::Null(spec.return_type);
+  }
+  return Value::MakeBool(st->acc);
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Aggregate Function Registrar Entry Point
+// -----------------------------------------------------------------------------
+
+void RegisterAggregateFunctions(FunctionRegistry& registry) {
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "count",
+      .explain_name = "COUNT",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 1,
+      .allow_star = true,
+      .state_size = sizeof(CountState),
+      .state_align = alignof(CountState),
+      .bind = &BindCountAgg,
+      .init = &InitCountState,
+      .update = &UpdateCountState,
+      .combine = &CombineCountState,
+      .finalize = &FinalizeCountState,
+      .destroy = nullptr,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "sum",
+      .explain_name = "SUM",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(SumState),
+      .state_align = alignof(SumState),
+      .bind = &BindSumAgg,
+      .init = &InitSumState,
+      .update = &UpdateSumState,
+      .combine = &CombineSumState,
+      .finalize = &FinalizeSumState,
+      .destroy = nullptr,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "avg",
+      .explain_name = "AVG",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(AvgState),
+      .state_align = alignof(AvgState),
+      .bind = &BindAvgAgg,
+      .init = &InitAvgState,
+      .update = &UpdateAvgState,
+      .combine = &CombineAvgState,
+      .finalize = &FinalizeAvgState,
+      .destroy = nullptr,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "min",
+      .explain_name = "MIN",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(MinMaxState),
+      .state_align = alignof(MinMaxState),
+      .bind = &BindMinMaxAgg,
+      .init = &InitMinMaxState,
+      .update = &UpdateMinMaxState</*IsMin=*/true>,
+      .combine = &CombineMinMaxState</*IsMin=*/true>,
+      .finalize = &FinalizeMinMaxState,
+      .destroy = &DestroyMinMaxState,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "max",
+      .explain_name = "MAX",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(MinMaxState),
+      .state_align = alignof(MinMaxState),
+      .bind = &BindMinMaxAgg,
+      .init = &InitMinMaxState,
+      .update = &UpdateMinMaxState</*IsMin=*/false>,
+      .combine = &CombineMinMaxState</*IsMin=*/false>,
+      .finalize = &FinalizeMinMaxState,
+      .destroy = &DestroyMinMaxState,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "string_agg",
+      .explain_name = "STRING_AGG",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .allow_star = false,
+      .state_size = sizeof(StringAggState),
+      .state_align = alignof(StringAggState),
+      .bind = &BindStringAgg,
+      .init = &InitStringAggState,
+      .update = &UpdateStringAggState,
+      .combine = &CombineStringAggState,
+      .finalize = &FinalizeStringAggState,
+      .destroy = &DestroyStringAggState,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "bool_and",
+      .explain_name = "BOOL_AND",
+      .aliases = {"every"},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(BoolAggState),
+      .state_align = alignof(BoolAggState),
+      .bind = &BindBoolAgg,
+      .init = &InitBoolAggState,
+      .update = &UpdateBoolAggState</*IsAnd=*/true>,
+      .combine = &CombineBoolAggState</*IsAnd=*/true>,
+      .finalize = &FinalizeBoolAggState,
+      .destroy = nullptr,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "bool_or",
+      .explain_name = "BOOL_OR",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(BoolAggState),
+      .state_align = alignof(BoolAggState),
+      .bind = &BindBoolAgg,
+      .init = &InitBoolAggState,
+      .update = &UpdateBoolAggState</*IsAnd=*/false>,
+      .combine = &CombineBoolAggState</*IsAnd=*/false>,
+      .finalize = &FinalizeBoolAggState,
+      .destroy = nullptr,
+  });
+}
 
 }  // namespace rocksql::function_detail

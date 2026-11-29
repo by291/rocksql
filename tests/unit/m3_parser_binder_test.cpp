@@ -127,10 +127,14 @@ TEST(M3ParserBinderTest,
   EXPECT_NE(dept_tbl_idx, emp_tbl_idx);
 
   // Deduplicated aggregates: COUNT(*) and SUM(e.sal).
-  EXPECT_EQ(sel->aggregates.size(), 2u);
-  EXPECT_EQ(sel->aggregates[0]->func, AggFuncKind::COUNT_STAR);
+  ASSERT_EQ(sel->aggregates.size(), 2u);
+  ASSERT_NE(sel->aggregates[0]->func, nullptr);
+  EXPECT_EQ(sel->aggregates[0]->func->name, "count");
+  EXPECT_TRUE(sel->aggregates[0]->is_star);
   EXPECT_EQ(sel->aggregates[0]->return_type, LogicalType{TypeId::INT8});
-  EXPECT_EQ(sel->aggregates[1]->func, AggFuncKind::SUM);
+  ASSERT_NE(sel->aggregates[1]->func, nullptr);
+  EXPECT_EQ(sel->aggregates[1]->func->name, "sum");
+  EXPECT_FALSE(sel->aggregates[1]->is_star);
   EXPECT_EQ(sel->aggregates[1]->return_type, LogicalType{TypeId::INT8});
 
   // ORDER BY item 0: total DESC NULLS LAST -> SUM(e.sal), is_desc=true, nulls_first=false

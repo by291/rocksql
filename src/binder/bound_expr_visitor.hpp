@@ -161,10 +161,13 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
       }
       return true;
 
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(expr);
-      return visit(agg.arg) && visit(agg.delim);
-    }
+    case BoundExprKind::AGGREGATE:
+      for (const auto& arg : static_cast<const BoundAggExpr&>(expr).args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      return true;
 
     case BoundExprKind::SUBQUERY:
       // Intentionally stop at `subquery` so callers control nested-scope
@@ -244,10 +247,13 @@ bool ForEachChildExprMut(BoundExpr& expr, Fn&& fn) {
       }
       return true;
 
-    case BoundExprKind::AGGREGATE: {
-      auto& agg = static_cast<BoundAggExpr&>(expr);
-      return visit(agg.arg) && visit(agg.delim);
-    }
+    case BoundExprKind::AGGREGATE:
+      for (auto& arg : static_cast<BoundAggExpr&>(expr).args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      return true;
 
     case BoundExprKind::SUBQUERY:
       return visit(static_cast<BoundSubqueryExpr&>(expr).test_expr);
@@ -627,8 +633,10 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
   }
   for (auto& agg : sel.aggregates) {
     if (agg != nullptr) {
-      if (!visit(agg->arg) || !visit(agg->delim)) {
-        return false;
+      for (auto& arg : agg->args) {
+        if (!visit(arg)) {
+          return false;
+        }
       }
     }
   }

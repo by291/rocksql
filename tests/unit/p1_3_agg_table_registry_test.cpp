@@ -14,14 +14,20 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -33,6 +39,9 @@
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "function/table_function.hpp"
+#include "parser/parser.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
 
 namespace rocksql {
 namespace {
@@ -252,6 +261,385 @@ TEST(P13AggTableRegistryTest, CustomMockAggregateAndTableRegistration) {
   ASSERT_NE(tvf, nullptr);
   EXPECT_EQ(reg.LookupTable("c_tvf_1"), tvf);
   EXPECT_EQ(reg.LookupTable("nonexistent"), nullptr);
+}
+
+struct P13TestDb {
+  std::filesystem::path dir;
+  std::unique_ptr<Database> db;
+  std::unique_ptr<Session> session;
+
+  explicit P13TestDb(const std::string& name)
+      : dir(std::filesystem::temp_directory_path() /
+            ("rocksql_p1_3_test_" + name)) {
+    std::filesystem::remove_all(dir);
+    DbConfig cfg;
+    cfg.data_dir = dir.string();
+    cfg.gc_interval_ms = 0;
+    db = Database::Open(cfg).value();
+    session = db->CreateSession();
+  }
+
+  ~P13TestDb() {
+    session.reset();
+    db.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+};
+
+// RAII over-aligned single-aggregate state wrapper for driving `Init ->
+// Update -> Combine -> Finalize -> Destroy` directly in unit tests.
+struct ScopedAggState {
+  AggregateExecSpec spec;
+  uint8_t* mem = nullptr;
+  size_t align = 1;
+
+  ScopedAggState(const AggregateFunction* fn, bool is_star,
+                 std::vector<LogicalType> arg_types, LogicalType ret_type)
+      : spec{fn, is_star, std::move(arg_types), ret_type, 0},
+        align(fn ? fn->state_align : 1) {
+    mem = static_cast<uint8_t*>(
+        ::operator new(fn->state_size, std::align_val_t{align}));
+    fn->init(spec, mem);
+  }
+
+  ~ScopedAggState() {
+    if (mem != nullptr) {
+      if (spec.func != nullptr && spec.func->destroy != nullptr) {
+        spec.func->destroy(spec, mem);
+      }
+      ::operator delete(mem, std::align_val_t{align});
+    }
+  }
+
+  ScopedAggState(const ScopedAggState&) = delete;
+  ScopedAggState& operator=(const ScopedAggState&) = delete;
+};
+
+Vector MakeVectorFromValues(LogicalType type, const std::vector<Value>& vals) {
+  Vector v(type, vals.size());
+  for (size_t i = 0; i < vals.size(); ++i) {
+    v.SetValue(i, vals[i]);
+  }
+  return v;
+}
+
+TEST(P13AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
+  const FunctionRegistry& reg = FunctionRegistry::Instance();
+  const auto& all = reg.AllAggregates();
+
+  // All 8 built-in aggregates: count, sum, avg, min, max, string_agg,
+  // bool_and (alias every), bool_or.
+  ASSERT_EQ(all.size(), 8u);
+
+  std::unordered_set<std::string_view> seen;
+  for (const auto& fn : all) {
+    ASSERT_NE(fn, nullptr);
+    EXPECT_FALSE(fn->name.empty());
+    EXPECT_FALSE(fn->explain_name.empty());
+    EXPECT_LE(fn->min_args, fn->max_args);
+    EXPECT_GT(fn->state_size, 0u);
+    EXPECT_EQ(fn->state_align & (fn->state_align - 1), 0u) << fn->name;
+    EXPECT_NE(fn->bind, nullptr) << fn->name;
+    EXPECT_NE(fn->init, nullptr) << fn->name;
+    EXPECT_NE(fn->update, nullptr) << fn->name;
+    EXPECT_NE(fn->combine, nullptr) << fn->name;
+    EXPECT_NE(fn->finalize, nullptr) << fn->name;
+
+    EXPECT_TRUE(seen.insert(fn->name).second) << fn->name;
+    EXPECT_EQ(reg.LookupAggregate(fn->name), fn.get()) << fn->name;
+    for (std::string_view alias : fn->aliases) {
+      EXPECT_TRUE(seen.insert(alias).second) << alias;
+      EXPECT_EQ(reg.LookupAggregate(alias), fn.get()) << alias;
+    }
+  }
+
+  // `every` is a PostgreSQL standard alias for `bool_and` (same descriptor).
+  const AggregateFunction* bool_and = reg.LookupAggregate("bool_and");
+  const AggregateFunction* every = reg.LookupAggregate("every");
+  ASSERT_NE(bool_and, nullptr);
+  EXPECT_EQ(every, bool_and);
+  EXPECT_EQ(bool_and->explain_name, "BOOL_AND");
+
+  const AggregateFunction* count_fn = reg.LookupAggregate("count");
+  ASSERT_NE(count_fn, nullptr);
+  EXPECT_TRUE(count_fn->allow_star);
+}
+
+TEST(P13AggTableRegistryTest, BuiltinAggregateCombineAssociativity) {
+  const FunctionRegistry& reg = FunctionRegistry::Instance();
+
+  auto check_split_combine =
+      [&](std::string_view name, bool is_star,
+          const std::vector<LogicalType>& arg_types, LogicalType ret_type,
+          const std::vector<std::vector<Value>>& left_cols,
+          const std::vector<std::vector<Value>>& right_cols,
+          const Value& expected) {
+        const AggregateFunction* fn = reg.LookupAggregate(name);
+        ASSERT_NE(fn, nullptr) << name;
+
+        ScopedAggState left(fn, is_star, arg_types, ret_type);
+        ScopedAggState right(fn, is_star, arg_types, ret_type);
+        ScopedAggState empty(fn, is_star, arg_types, ret_type);
+
+        auto feed = [&](ScopedAggState& target,
+                        const std::vector<std::vector<Value>>& cols) {
+          std::vector<Vector> vecs;
+          std::vector<const Vector*> ptrs;
+          size_t nrows = 0;
+          if (!cols.empty()) {
+            nrows = cols[0].size();
+            vecs.reserve(cols.size());
+            ptrs.reserve(cols.size());
+            for (size_t c = 0; c < cols.size(); ++c) {
+              vecs.push_back(MakeVectorFromValues(arg_types[c], cols[c]));
+            }
+            for (const Vector& v : vecs) {
+              ptrs.push_back(&v);
+            }
+          }
+          for (size_t r = 0; r < nrows; ++r) {
+            Status st = fn->update(target.spec, ptrs, r, target.mem);
+            ASSERT_TRUE(st.ok()) << name << ": " << st.message();
+          }
+        };
+
+        feed(left, left_cols);
+        feed(right, right_cols);
+
+        // Combining empty into left and right into left must match `expected`.
+        ASSERT_TRUE(fn->combine(left.spec, empty.mem, left.mem).ok()) << name;
+        ASSERT_TRUE(fn->combine(left.spec, right.mem, left.mem).ok()) << name;
+
+        auto res = fn->finalize(left.spec, left.mem);
+        ASSERT_TRUE(res.ok()) << name << ": " << res.status().message();
+        if (expected.IsNull()) {
+          EXPECT_TRUE(res.value().IsNull()) << name;
+        } else if (expected.Type().id == TypeId::FLOAT8 &&
+                   std::isnan(expected.GetFloat8())) {
+          EXPECT_TRUE(std::isnan(res.value().GetFloat8())) << name;
+        } else {
+          EXPECT_EQ(res.value(), expected) << name;
+        }
+      };
+
+  // 1. COUNT(*)
+  {
+    const AggregateFunction* count_fn = reg.LookupAggregate("count");
+    ASSERT_NE(count_fn, nullptr);
+    ScopedAggState a(count_fn, /*is_star=*/true, {}, LogicalType{TypeId::INT8});
+    ScopedAggState b(count_fn, /*is_star=*/true, {}, LogicalType{TypeId::INT8});
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(count_fn->update(a.spec, {}, 0, a.mem).ok());
+    }
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_TRUE(count_fn->update(b.spec, {}, 0, b.mem).ok());
+    }
+    ASSERT_TRUE(count_fn->combine(a.spec, b.mem, a.mem).ok());
+    EXPECT_EQ(count_fn->finalize(a.spec, a.mem).value(), Value::MakeInt8(7));
+  }
+
+  // 2. COUNT(x)
+  check_split_combine(
+      "count", false, {LogicalType{TypeId::INT4}}, LogicalType{TypeId::INT8},
+      {{Value::MakeInt4(1), Value::Null(TypeId::INT4), Value::MakeInt4(2)}},
+      {{Value::Null(TypeId::INT4), Value::MakeInt4(3)}}, Value::MakeInt8(3));
+
+  // 3. SUM(INT4 / FLOAT8 / NUMERIC)
+  check_split_combine(
+      "sum", false, {LogicalType{TypeId::INT4}}, LogicalType{TypeId::INT8},
+      {{Value::MakeInt4(10), Value::Null(TypeId::INT4)}},
+      {{Value::MakeInt4(25), Value::MakeInt4(-5)}}, Value::MakeInt8(30));
+
+  check_split_combine(
+      "sum", false, {LogicalType::Numeric(10, 2)},
+      LogicalType::Numeric(LogicalType::kMaxNumericPrecision, 2),
+      {{Value::MakeNumeric(125, 10, 2)}}, {{Value::MakeNumeric(275, 10, 2)}},
+      Value::MakeNumeric(400, LogicalType::kMaxNumericPrecision, 2));
+
+  // SUM INT8 overflow during Combine must return 22003.
+  {
+    const AggregateFunction* sum_fn = reg.LookupAggregate("sum");
+    ASSERT_NE(sum_fn, nullptr);
+    ScopedAggState a(sum_fn, false, {LogicalType{TypeId::INT8}},
+                     LogicalType{TypeId::INT8});
+    ScopedAggState b(sum_fn, false, {LogicalType{TypeId::INT8}},
+                     LogicalType{TypeId::INT8});
+    Vector va = MakeVectorFromValues(
+        LogicalType{TypeId::INT8},
+        {Value::MakeInt8(std::numeric_limits<int64_t>::max())});
+    Vector vb = MakeVectorFromValues(LogicalType{TypeId::INT8},
+                                     {Value::MakeInt8(1)});
+    ASSERT_TRUE(sum_fn->update(a.spec, {&va}, 0, a.mem).ok());
+    ASSERT_TRUE(sum_fn->update(b.spec, {&vb}, 0, b.mem).ok());
+    Status ovf = sum_fn->combine(a.spec, b.mem, a.mem);
+    EXPECT_FALSE(ovf.ok());
+    EXPECT_EQ(ovf.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+
+  // 4. AVG(INT8 / NUMERIC)
+  check_split_combine(
+      "avg", false, {LogicalType{TypeId::INT8}}, LogicalType{TypeId::FLOAT8},
+      {{Value::MakeInt8(10), Value::MakeInt8(20)}},
+      {{Value::MakeInt8(30), Value::Null(TypeId::INT8)}},
+      Value::MakeFloat8(20.0));
+
+  check_split_combine(
+      "avg", false, {LogicalType::Numeric(10, 2)},
+      LogicalType::Numeric(LogicalType::kMaxNumericPrecision, 6),
+      {{Value::MakeNumeric(100, 10, 2)}}, {{Value::MakeNumeric(200, 10, 2)}},
+      Value::MakeNumeric(1500000, LogicalType::kMaxNumericPrecision, 6));
+
+  // 5. MIN / MAX (including FLOAT8 NaN PG ordering: finite < +Inf < NaN)
+  check_split_combine(
+      "min", false, {LogicalType{TypeId::FLOAT8}}, LogicalType{TypeId::FLOAT8},
+      {{Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()),
+        Value::MakeFloat8(5.0)}},
+      {{Value::MakeFloat8(-2.5), Value::Null(TypeId::FLOAT8)}},
+      Value::MakeFloat8(-2.5));
+
+  check_split_combine(
+      "max", false, {LogicalType{TypeId::FLOAT8}}, LogicalType{TypeId::FLOAT8},
+      {{Value::MakeFloat8(5.0)}},
+      {{Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN())}},
+      Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()));
+
+  // 6. STRING_AGG associative join preserving per-row delimiter
+  check_split_combine(
+      "string_agg", false,
+      {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+      LogicalType{TypeId::TEXT},
+      {{Value::MakeText("a"), Value::MakeText("b")},
+       {Value::MakeText(","), Value::MakeText("-")}},
+      {{Value::MakeText("c"), Value::Null(TypeId::TEXT)},
+       {Value::MakeText(";"), Value::MakeText(":")}},
+      Value::MakeText("a-b;c"));
+
+  // 7. BOOL_AND / BOOL_OR (including empty/all-NULL -> NULL)
+  check_split_combine(
+      "bool_and", false, {LogicalType{TypeId::BOOLEAN}},
+      LogicalType{TypeId::BOOLEAN},
+      {{Value::MakeBool(true), Value::Null(TypeId::BOOLEAN)}},
+      {{Value::MakeBool(true)}}, Value::MakeBool(true));
+
+  check_split_combine(
+      "bool_and", false, {LogicalType{TypeId::BOOLEAN}},
+      LogicalType{TypeId::BOOLEAN}, {{Value::MakeBool(true)}},
+      {{Value::MakeBool(false)}}, Value::MakeBool(false));
+
+  check_split_combine(
+      "bool_or", false, {LogicalType{TypeId::BOOLEAN}},
+      LogicalType{TypeId::BOOLEAN},
+      {{Value::MakeBool(false), Value::Null(TypeId::BOOLEAN)}},
+      {{Value::MakeBool(true)}}, Value::MakeBool(true));
+
+  check_split_combine(
+      "bool_or", false, {LogicalType{TypeId::BOOLEAN}},
+      LogicalType{TypeId::BOOLEAN}, {{Value::Null(TypeId::BOOLEAN)}},
+      {{Value::Null(TypeId::BOOLEAN)}}, Value::Null(TypeId::BOOLEAN));
+}
+
+TEST(P13AggTableRegistryTest, BoolAndEveryBoolOrEndToEndSql) {
+  P13TestDb env("bool_agg_sql");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE flags (id INT PRIMARY KEY, grp INT, b BOOLEAN)")
+          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("INSERT INTO flags VALUES "
+                            "(1, 1, true), (2, 1, true), (3, 1, NULL), "
+                            "(4, 2, true), (5, 2, false), "
+                            "(6, 3, false), (7, 3, NULL), "
+                            "(8, 4, NULL)")
+                  .ok());
+
+  // Grouped BOOL_AND, EVERY (alias), and BOOL_OR.
+  auto res = env.session->Execute(
+      "SELECT grp, bool_and(b), every(b), bool_or(b) "
+      "FROM flags GROUP BY grp ORDER BY grp");
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  const auto& rows = res.value()[0].rows;
+  ASSERT_EQ(rows.size(), 4u);
+
+  // grp 1: true, true, NULL -> (true, true, true)
+  EXPECT_EQ(rows[0][0].GetInt4(), 1);
+  EXPECT_TRUE(rows[0][1].GetBool());
+  EXPECT_TRUE(rows[0][2].GetBool());
+  EXPECT_TRUE(rows[0][3].GetBool());
+
+  // grp 2: true, false -> (false, false, true)
+  EXPECT_EQ(rows[1][0].GetInt4(), 2);
+  EXPECT_FALSE(rows[1][1].GetBool());
+  EXPECT_FALSE(rows[1][2].GetBool());
+  EXPECT_TRUE(rows[1][3].GetBool());
+
+  // grp 3: false, NULL -> (false, false, false)
+  EXPECT_EQ(rows[2][0].GetInt4(), 3);
+  EXPECT_FALSE(rows[2][1].GetBool());
+  EXPECT_FALSE(rows[2][2].GetBool());
+  EXPECT_FALSE(rows[2][3].GetBool());
+
+  // grp 4: NULL -> (NULL, NULL, NULL)
+  EXPECT_EQ(rows[3][0].GetInt4(), 4);
+  EXPECT_TRUE(rows[3][1].IsNull());
+  EXPECT_TRUE(rows[3][2].IsNull());
+  EXPECT_TRUE(rows[3][3].IsNull());
+
+  // Empty table global ungrouped aggregate returns 1 row of NULLs.
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE empty_flags (b BOOLEAN)").ok());
+  auto empty_res = env.session->Execute(
+      "SELECT bool_and(b), every(b), bool_or(b) FROM empty_flags");
+  ASSERT_TRUE(empty_res.ok()) << empty_res.status().message();
+  ASSERT_EQ(empty_res.value()[0].rows.size(), 1u);
+  EXPECT_TRUE(empty_res.value()[0].rows[0][0].IsNull());
+  EXPECT_TRUE(empty_res.value()[0].rows[0][1].IsNull());
+  EXPECT_TRUE(empty_res.value()[0].rows[0][2].IsNull());
+
+  // EXPLAIN renders canonical `BOOL_AND(b)` (even for `every`) & `BOOL_OR(b)`.
+  auto exp_res =
+      env.session->Execute("EXPLAIN SELECT every(b), bool_or(b) FROM flags");
+  ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
+  std::string exp_text;
+  for (const auto& r : exp_res.value()[0].rows) {
+    exp_text += r[0].GetText() + "\n";
+  }
+  EXPECT_NE(exp_text.find("BOOL_AND(b)"), std::string::npos) << exp_text;
+  EXPECT_NE(exp_text.find("BOOL_OR(b)"), std::string::npos) << exp_text;
+
+  // Non-boolean argument fails with 42883 (`UNDEFINED_FUNCTION`).
+  auto bad_type = env.session->Execute("SELECT bool_and(id) FROM flags");
+  EXPECT_FALSE(bad_type.ok());
+  EXPECT_EQ(bad_type.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+}
+
+TEST(P13AggTableRegistryTest, HashAggOverflowDestroysNonTrivialStatesCleanly) {
+  P13TestDb env("agg_overflow_raii");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE big_nums (id INT PRIMARY KEY, grp INT, "
+              "n BIGINT, s TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO big_nums VALUES "
+              "(1, 1, 9223372036854775807, 'first_heap_allocated_string_value'), "
+              "(2, 1, 1, 'second_heap_allocated_string_value')")
+          .ok());
+
+  // Mixing non-trivial states (`STRING_AGG`, `MIN(TEXT)`) with an overflowing
+  // `SUM(BIGINT)` must propagate `22003` while RAII-destroying every
+  // initialized aggregate state cleanly without leaking memory.
+  auto res = env.session->Execute(
+      "SELECT grp, string_agg(s, ','), min(s), sum(n) "
+      "FROM big_nums GROUP BY grp");
+  EXPECT_FALSE(res.ok());
+  EXPECT_EQ(res.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 }
 
 }  // namespace

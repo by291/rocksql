@@ -131,33 +131,43 @@ class DistinctSource final : public PhysicalSource {
   size_t cursor_ = 0;
 };
 
-// Descriptor for a single aggregate function inside `PhysicalHashAgg`.
-struct HashAggSpec {
-  AggFuncKind func = AggFuncKind::COUNT_STAR;
-  LogicalType arg_type{TypeId::INVALID};
-  LogicalType return_type{TypeId::INVALID};
-};
-
-// Per-aggregate accumulator supporting `COUNT(*)`, `COUNT(x)`, `SUM(x)`,
-// `AVG(x)`, `MIN(x)`, `MAX(x)`, and `STRING_AGG(x, delim)` across all RockSQL
-// scalar types.
-struct HashAggAccumulator {
-  int64_t count = 0;
-  bool has_value = false;
-  int64_t int_sum = 0;
-  Int128 int128_sum = 0;
-  double float_sum = 0.0;
-  bool num_neg = false;
-  UInt128 num_mag_hi = 0;
-  UInt128 num_mag_lo = 0;
-  std::optional<Value> min_max_val;
-  std::string str_acc;
-};
-
-// Per-group state tracking the group's output key columns and aggregate states.
+// Per-group state tracking the group's output key columns and a single
+// over-aligned byte buffer packing all initialized aggregate states for the
+// group (`state_buf + agg_specs[j].state_offset`).
+//
+// Ownership: `HashAggState` owns the lifetime of every `state_buf` and invokes
+// each aggregate's optional `destroy` callback via `DestroyAllGroups()` on
+// finalization or destructor teardown (guaranteeing zero leaks on early error).
 struct HashAggGroupState {
   std::vector<Value> group_values;
-  std::vector<HashAggAccumulator> aggs;
+  uint8_t* state_buf = nullptr;
+  size_t state_align = alignof(std::max_align_t);
+  size_t initialized_count = 0;
+
+  HashAggGroupState() = default;
+  HashAggGroupState(const HashAggGroupState&) = delete;
+  HashAggGroupState& operator=(const HashAggGroupState&) = delete;
+
+  HashAggGroupState(HashAggGroupState&& other) noexcept
+      : group_values(std::move(other.group_values)),
+        state_buf(other.state_buf),
+        state_align(other.state_align),
+        initialized_count(other.initialized_count) {
+    other.state_buf = nullptr;
+    other.initialized_count = 0;
+  }
+
+  HashAggGroupState& operator=(HashAggGroupState&& other) noexcept {
+    if (this != &other) {
+      group_values = std::move(other.group_values);
+      state_buf = other.state_buf;
+      state_align = other.state_align;
+      initialized_count = other.initialized_count;
+      other.state_buf = nullptr;
+      other.initialized_count = 0;
+    }
+    return *this;
+  }
 };
 
 // Shared aggregation hash table and finalized output rows passed from
@@ -165,11 +175,23 @@ struct HashAggGroupState {
 struct HashAggState {
   std::vector<LogicalType> output_types;
   size_t num_group_cols = 0;
-  std::vector<HashAggSpec> agg_specs;
+  std::vector<AggregateExecSpec> agg_specs;
+  size_t group_state_bytes = 0;
+  size_t group_state_align = alignof(std::max_align_t);
   std::unordered_map<std::string, size_t> group_index;
   std::vector<HashAggGroupState> groups;
   std::vector<std::vector<Value>> result_rows;
   bool finalized = false;
+
+  HashAggState() = default;
+  ~HashAggState();
+
+  HashAggState(const HashAggState&) = delete;
+  HashAggState& operator=(const HashAggState&) = delete;
+
+  // Destroys every initialized aggregate state across all groups and releases
+  // every over-aligned group buffer and hash index cleanly.
+  void DestroyAllGroups() noexcept;
 };
 
 // Blocking hash-aggregation sink grouping rows via canonicalized PG keys and

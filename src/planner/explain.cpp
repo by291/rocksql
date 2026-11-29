@@ -109,25 +109,6 @@ const char* BinaryOpSymbol(BinaryOp op) noexcept {
   return "?";
 }
 
-const char* AggFuncName(AggFuncKind fn) noexcept {
-  switch (fn) {
-    case AggFuncKind::COUNT_STAR:
-    case AggFuncKind::COUNT:
-      return "COUNT";
-    case AggFuncKind::SUM:
-      return "SUM";
-    case AggFuncKind::AVG:
-      return "AVG";
-    case AggFuncKind::MIN:
-      return "MIN";
-    case AggFuncKind::MAX:
-      return "MAX";
-    case AggFuncKind::STRING_AGG:
-      return "STRING_AGG";
-  }
-  return "UNKNOWN";
-}
-
 const char* JoinTypeLabel(JoinType jt) noexcept {
   switch (jt) {
     case JoinType::INNER:
@@ -371,17 +352,19 @@ std::string FormatBoundExpr(const BoundExpr* expr,
 
     case BoundExprKind::AGGREGATE: {
       const auto& agg = static_cast<const BoundAggExpr&>(*expr);
-      if (agg.func == AggFuncKind::COUNT_STAR) {
-        return "COUNT(*)";
+      const std::string_view label =
+          (agg.func != nullptr) ? agg.func->explain_name
+                                : std::string_view{"UNKNOWN"};
+      if (agg.is_star) {
+        return fmt::format("{}(*)", label);
       }
-      if (agg.func == AggFuncKind::STRING_AGG && agg.delim != nullptr) {
-        return fmt::format(
-            "{}({}, {})", AggFuncName(agg.func),
-            FormatBoundExpr(agg.arg.get(), input_schema, false),
-            FormatBoundExpr(agg.delim.get(), input_schema, false));
+
+      std::vector<std::string> args;
+      args.reserve(agg.args.size());
+      for (const auto& arg : agg.args) {
+        args.push_back(FormatBoundExpr(arg.get(), input_schema, false));
       }
-      return fmt::format("{}({})", AggFuncName(agg.func),
-                         FormatBoundExpr(agg.arg.get(), input_schema, false));
+      return fmt::format("{}({})", label, fmt::join(args, ", "));
     }
 
     case BoundExprKind::SUBQUERY: {

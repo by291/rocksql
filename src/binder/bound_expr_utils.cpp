@@ -595,9 +595,21 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
     case BoundExprKind::AGGREGATE: {
       const auto& aa = static_cast<const BoundAggExpr&>(a);
       const auto& ab = static_cast<const BoundAggExpr&>(b);
-      return aa.func == ab.func &&
-             NullableBoundExprEqualsImpl(aa.arg.get(), ab.arg.get(), env) &&
-             NullableBoundExprEqualsImpl(aa.delim.get(), ab.delim.get(), env);
+      const bool same_func =
+          (aa.func == ab.func) ||
+          (aa.func != nullptr && ab.func != nullptr &&
+           aa.func->name == ab.func->name);
+      if (!same_func || aa.is_star != ab.is_star ||
+          aa.args.size() != ab.args.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < aa.args.size(); ++i) {
+        if (!NullableBoundExprEqualsImpl(aa.args[i].get(), ab.args[i].get(),
+                                         env)) {
+          return false;
+        }
+      }
+      return true;
     }
 
     case BoundExprKind::SUBQUERY: {

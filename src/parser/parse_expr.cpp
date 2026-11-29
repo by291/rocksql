@@ -887,27 +887,20 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(
   return std::make_unique<ast::FuncCallExpr>("nullif", std::move(args));
 }
 
-// Returns true iff `func_name` is a supported SQL aggregate, special syntactic
-// form (`nullif`), or non-internal scalar built-in registered in
-// `FunctionRegistry` (eliminating any duplicated scalar allowlist here).
+// Returns true iff `func_name` is the special syntactic form (`nullif`), a
+// registered aggregate function, or a non-internal built-in scalar function in
+// `FunctionRegistry` (zero duplicated allowlists in Parser).
 bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
-  static const std::unordered_set<std::string_view> kNonScalarFuncs = {
-      // Special syntactic form desugared by Binder
-      "nullif",
-      // Aggregate built-ins
-      "count",
-      "sum",
-      "avg",
-      "min",
-      "max",
-      "string_agg",
-  };
-  if (kNonScalarFuncs.find(func_name) != kNonScalarFuncs.end()) {
+  if (func_name == "nullif") {
     return true;
   }
 
-  const ScalarFunction* fn =
-      FunctionRegistry::Instance().LookupScalar(func_name);
+  const FunctionRegistry& registry = FunctionRegistry::Instance();
+  if (registry.LookupAggregate(func_name) != nullptr) {
+    return true;
+  }
+
+  const ScalarFunction* fn = registry.LookupScalar(func_name);
   return fn != nullptr && !fn->is_internal;
 }
 

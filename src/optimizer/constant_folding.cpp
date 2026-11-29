@@ -919,11 +919,10 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       }
       for (auto& a : agg.aggregates) {
         if (a != nullptr) {
-          if (a->arg != nullptr) {
-            a->arg = FoldConstantExpr(std::move(a->arg));
-          }
-          if (a->delim != nullptr) {
-            a->delim = FoldConstantExpr(std::move(a->delim));
+          for (auto& arg : a->args) {
+            if (arg != nullptr) {
+              arg = FoldConstantExpr(std::move(arg));
+            }
           }
         }
       }
