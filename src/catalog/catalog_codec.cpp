@@ -143,6 +143,18 @@ Result<IndexCatalogEntry> DeserializeIndexJson(const nlohmann::json& idx_json,
     idx.created_commit_ts = created_ts.value();
   }
 
+  // Backward-compatible optional `is_constraint` (defaults to `false` for
+  // pre-Phase-2.2a standalone indexes).
+  if (const auto ic_it = idx_json.find("is_constraint");
+      ic_it != idx_json.end()) {
+    if (!ic_it->is_boolean()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed 'is_constraint' field in persisted index JSON");
+    }
+    idx.is_constraint = ic_it->get<bool>();
+  }
+
   return idx;
 }
 
@@ -294,6 +306,14 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
         col_obj["precision"] = col.type.precision;
         col_obj["scale"] = col.type.scale;
       }
+      if (col.default_expr_sql.has_value()) {
+        col_obj["default_expr_sql"] = *col.default_expr_sql;
+      }
+      if (col.identity != IdentityKind::NONE) {
+        col_obj["identity"] =
+            (col.identity == IdentityKind::ALWAYS) ? "a" : "d";
+        col_obj["identity_seq_id"] = col.identity_seq_id;
+      }
       cols.push_back(std::move(col_obj));
     }
 
@@ -306,7 +326,7 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
             {"is_desc", kc.is_desc},
         });
       }
-      indexes.push_back({
+      nlohmann::json idx_obj = {
           {"index_id", idx.index_id},
           {"table_id", idx.table_id},
           {"schema_name", idx.schema_name},
@@ -314,6 +334,18 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
           {"is_unique", idx.is_unique},
           {"key_columns", std::move(key_cols)},
           {"created_commit_ts", idx.created_commit_ts},
+      };
+      if (idx.is_constraint) {
+        idx_obj["is_constraint"] = true;
+      }
+      indexes.push_back(std::move(idx_obj));
+    }
+
+    nlohmann::json checks = nlohmann::json::array();
+    for (const CheckConstraintDef& chk : entry.check_constraints) {
+      checks.push_back({
+          {"name", chk.name},
+          {"expr_sql", chk.expr_sql},
       });
     }
 
@@ -327,6 +359,9 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
         {"columns", std::move(cols)},
         {"indexes", std::move(indexes)},
     };
+    if (!checks.empty()) {
+      doc["check_constraints"] = std::move(checks);
+    }
     return doc.dump();
   } catch (const nlohmann::json::exception& e) {
     return Status::Error(
@@ -462,6 +497,46 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "Catalog: persisted column has empty name");
       }
+
+      // Backward-compatible optional `default_expr_sql`, `identity`, and
+      // `identity_seq_id` fields (absent in pre-Phase-2.2a table metadata).
+      if (const auto def_it = col_json.find("default_expr_sql");
+          def_it != col_json.end() && !def_it->is_null()) {
+        if (!def_it->is_string()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed 'default_expr_sql' in JSON column metadata");
+        }
+        col.default_expr_sql = def_it->get<std::string>();
+      }
+      if (const auto id_it = col_json.find("identity");
+          id_it != col_json.end() && !id_it->is_null()) {
+        if (!id_it->is_string()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed 'identity' field in JSON column metadata");
+        }
+        const std::string id_str = id_it->get<std::string>();
+        if (id_str == "a") {
+          col.identity = IdentityKind::ALWAYS;
+        } else if (id_str == "d") {
+          col.identity = IdentityKind::BY_DEFAULT;
+        } else if (!id_str.empty()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid 'identity' marker '" + id_str + "'");
+        }
+      }
+      if (col.identity != IdentityKind::NONE) {
+        auto iseq = ReadJsonUintField<uint32_t>(
+            col_json, "identity_seq_id", 1u,
+            std::numeric_limits<uint32_t>::max());
+        if (!iseq.ok()) {
+          return iseq.status();
+        }
+        col.identity_seq_id = iseq.value();
+      }
+
       entry.columns.push_back(std::move(col));
       if (!seen_cols.insert(entry.columns.back().name).second) {
         return Status::Error(
@@ -517,6 +592,41 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
           return parsed_idx.status();
         }
         entry.indexes.push_back(std::move(parsed_idx).value());
+      }
+    }
+
+    // Backward-compatible optional `"check_constraints"` array (absent in
+    // pre-Phase-2.2a metadata).
+    if (const auto checks_it = doc.find("check_constraints");
+        checks_it != doc.end()) {
+      if (!checks_it->is_array()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed 'check_constraints' field in JSON table "
+            "metadata");
+      }
+
+      entry.check_constraints.reserve(checks_it->size());
+      for (const auto& chk_json : *checks_it) {
+        if (!chk_json.is_object() ||
+            !chk_json.contains("name") || !chk_json["name"].is_string() ||
+            !chk_json.contains("expr_sql") ||
+            !chk_json["expr_sql"].is_string()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed check constraint entry in JSON table "
+              "metadata");
+        }
+        CheckConstraintDef chk{
+            chk_json["name"].get<std::string>(),
+            chk_json["expr_sql"].get<std::string>(),
+        };
+        if (chk.name.empty() || chk.expr_sql.empty()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: persisted check constraint has empty name or expr_sql");
+        }
+        entry.check_constraints.push_back(std::move(chk));
       }
     }
 
@@ -897,6 +1007,169 @@ Result<DeferredDropEntry> DeserializeDeferredDropJson(
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         std::string("Catalog: unexpected error parsing deferred drop JSON: ") +
+            e.what());
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Sequence Definition & Runtime Value JSON Serialization
+// -----------------------------------------------------------------------------
+
+Result<std::string> SerializeSequenceJson(const SequenceCatalogEntry& entry) {
+  try {
+    nlohmann::json doc = {
+        {"seq_id", entry.seq_id},
+        {"schema_name", entry.schema_name},
+        {"seq_name", entry.seq_name},
+        {"data_type", TypeToCatalogString(entry.data_type.id)},
+        {"increment", entry.increment},
+        {"min_value", entry.min_value},
+        {"max_value", entry.max_value},
+        {"start_value", entry.start_value},
+        {"cache_size", entry.cache_size},
+        {"cycle", entry.cycle},
+        {"owned_by_table_id", entry.owned_by_table_id},
+        {"owned_by_col_id", entry.owned_by_col_id},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: sequence JSON serialization failed: ") +
+            e.what());
+  }
+}
+
+Result<SequenceCatalogEntry> DeserializeSequenceJson(std::string_view raw_json,
+                                                     uint32_t expected_seq_id) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: corrupt JSON sequence metadata for seq_id " +
+              std::to_string(expected_seq_id));
+    }
+
+    auto sid = ReadJsonUintField<uint32_t>(
+        doc, "seq_id", 1u, std::numeric_limits<uint32_t>::max());
+    if (!sid.ok()) {
+      return sid.status();
+    }
+    if (sid.value() != expected_seq_id) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: seq_id mismatch between cf_meta key and JSON payload");
+    }
+
+    if (!doc.contains("schema_name") || !doc["schema_name"].is_string() ||
+        !doc.contains("seq_name") || !doc["seq_name"].is_string() ||
+        !doc.contains("data_type") || !doc["data_type"].is_string() ||
+        !doc.contains("increment") || !doc["increment"].is_number_integer() ||
+        !doc.contains("min_value") || !doc["min_value"].is_number_integer() ||
+        !doc.contains("max_value") || !doc["max_value"].is_number_integer() ||
+        !doc.contains("start_value") ||
+        !doc["start_value"].is_number_integer() ||
+        !doc.contains("cache_size") ||
+        !doc["cache_size"].is_number_integer() ||
+        !doc.contains("cycle") || !doc["cycle"].is_boolean()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: missing or malformed fields in JSON sequence metadata");
+    }
+
+    auto dt = TypeFromCatalogString(doc["data_type"].get<std::string>());
+    if (!dt.ok() ||
+        (dt.value().id != TypeId::INT4 && dt.value().id != TypeId::INT8)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: persisted sequence has unsupported data_type");
+    }
+
+    auto owned_tid = ReadJsonUintField<uint32_t>(
+        doc, "owned_by_table_id", 0u, std::numeric_limits<uint32_t>::max());
+    if (!owned_tid.ok()) {
+      return owned_tid.status();
+    }
+    auto owned_cid = ReadJsonUintField<uint32_t>(
+        doc, "owned_by_col_id", 0u, std::numeric_limits<uint32_t>::max());
+    if (!owned_cid.ok()) {
+      return owned_cid.status();
+    }
+
+    SequenceCatalogEntry entry;
+    entry.seq_id = sid.value();
+    entry.schema_name = doc["schema_name"].get<std::string>();
+    entry.seq_name = doc["seq_name"].get<std::string>();
+    entry.data_type = dt.value();
+    entry.increment = doc["increment"].get<int64_t>();
+    entry.min_value = doc["min_value"].get<int64_t>();
+    entry.max_value = doc["max_value"].get<int64_t>();
+    entry.start_value = doc["start_value"].get<int64_t>();
+    entry.cache_size = doc["cache_size"].get<int64_t>();
+    entry.cycle = doc["cycle"].get<bool>();
+    entry.owned_by_table_id = owned_tid.value();
+    entry.owned_by_col_id = owned_cid.value();
+
+    if (entry.schema_name.empty() || entry.seq_name.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: persisted sequence has empty schema or seq_name");
+    }
+    return entry;
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: sequence JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing sequence JSON: ") +
+            e.what());
+  }
+}
+
+Result<std::string> SerializeSequenceValueJson(int64_t last_val,
+                                               bool is_called) {
+  try {
+    nlohmann::json doc = {
+        {"last_val", last_val},
+        {"is_called", is_called},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: sequence value JSON serialization failed: ") +
+            e.what());
+  }
+}
+
+Result<std::pair<int64_t, bool>> DeserializeSequenceValueJson(
+    std::string_view raw_json) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object() ||
+        !doc.contains("last_val") || !doc["last_val"].is_number_integer() ||
+        !doc.contains("is_called") || !doc["is_called"].is_boolean()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: corrupt JSON sequence value metadata");
+    }
+    return std::make_pair(doc["last_val"].get<int64_t>(),
+                          doc["is_called"].get<bool>());
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: sequence value JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing sequence value JSON: ") +
             e.what());
   }
 }

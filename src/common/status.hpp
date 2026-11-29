@@ -38,17 +38,22 @@ enum class SqlState {
   DUPLICATE_OBJECT,             // 42710: duplicate_object (e.g. existing index)
   DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
   GROUPING_ERROR,               // 42803: grouping_error
+  DATATYPE_MISMATCH,            // 42804: datatype_mismatch
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
+  GENERATED_ALWAYS,             // 428C9: generated_always (IDENTITY ALWAYS write)
   INDETERMINATE_DATATYPE,       // 42P18: indeterminate_datatype (unbound/unresolved $n)
   CARDINALITY_VIOLATION,        // 21000: cardinality_violation (scalar subquery > 1 row)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
   UNIQUE_VIOLATION,             // 23505: unique_violation
+  CHECK_VIOLATION,              // 23514: check_violation
   NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
   INVALID_DATETIME_FORMAT,      // 22007: invalid_datetime_format
+  SEQUENCE_GENERATOR_LIMIT_EXCEEDED,  // 2200H: sequence_generator_limit_exceeded
   DIVISION_BY_ZERO,             // 22012: division_by_zero
   INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
   INVALID_PARAMETER_VALUE,      // 22023: invalid_parameter_value
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
+  DEPENDENT_OBJECTS_STILL_EXIST,        // 2BP01: dependent_objects_still_exist
   ACTIVE_SQL_TRANSACTION,               // 25001: active_sql_transaction
   READ_ONLY_SQL_TRANSACTION,            // 25006: read_only_sql_transaction
   NO_ACTIVE_SQL_TRANSACTION,            // 25P01: no_active_sql_transaction
@@ -60,6 +65,7 @@ enum class SqlState {
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
   DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
   CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
+  OBJECT_NOT_IN_PREREQUISITE_STATE,     // 55000: object_not_in_prerequisite_state
   LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
   QUERY_CANCELED,                       // 57014: query_canceled
   ADMIN_SHUTDOWN,                       // 57P01: admin_shutdown
@@ -95,8 +101,12 @@ enum class SqlState {
       return "42712";
     case SqlState::GROUPING_ERROR:
       return "42803";
+    case SqlState::DATATYPE_MISMATCH:
+      return "42804";
     case SqlState::UNDEFINED_FUNCTION:
       return "42883";
+    case SqlState::GENERATED_ALWAYS:
+      return "428C9";
     case SqlState::INDETERMINATE_DATATYPE:
       return "42P18";
     case SqlState::CARDINALITY_VIOLATION:
@@ -105,10 +115,14 @@ enum class SqlState {
       return "23502";
     case SqlState::UNIQUE_VIOLATION:
       return "23505";
+    case SqlState::CHECK_VIOLATION:
+      return "23514";
     case SqlState::NUMERIC_OUT_OF_RANGE:
       return "22003";
     case SqlState::INVALID_DATETIME_FORMAT:
       return "22007";
+    case SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED:
+      return "2200H";
     case SqlState::DIVISION_BY_ZERO:
       return "22012";
     case SqlState::INVALID_REGULAR_EXPRESSION:
@@ -117,6 +131,8 @@ enum class SqlState {
       return "22023";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
+    case SqlState::DEPENDENT_OBJECTS_STILL_EXIST:
+      return "2BP01";
     case SqlState::ACTIVE_SQL_TRANSACTION:
       return "25001";
     case SqlState::READ_ONLY_SQL_TRANSACTION:
@@ -139,6 +155,8 @@ enum class SqlState {
       return "40P01";
     case SqlState::CONFIGURATION_LIMIT_EXCEEDED:
       return "53400";
+    case SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE:
+      return "55000";
     case SqlState::LOCK_NOT_AVAILABLE:
       return "55P03";
     case SqlState::QUERY_CANCELED:

@@ -55,6 +55,33 @@ namespace rocksql::catalog_detail {
   return std::string(Catalog::kStatsKeyPrefix) + std::to_string(table_id);
 }
 
+[[nodiscard]] inline std::string SeqDefMetaKey(uint32_t seq_id) {
+  return std::string(Catalog::kSeqDefKeyPrefix) + std::to_string(seq_id);
+}
+
+[[nodiscard]] inline std::string SeqValMetaKey(uint32_t seq_id) {
+  return std::string(Catalog::kSeqValKeyPrefix) + std::to_string(seq_id);
+}
+
+// Validates and normalizes `req` into a `SequenceCatalogEntry` (with `seq_id =
+// 0` and ownership fields `0` until resolved under `cache_mu_`). Enforces
+// PostgreSQL `INT4`/`INT8` default bounds, `increment != 0`, `min < max`,
+// `min <= start <= max`, and `cache_size >= 1` (`22023` on violation).
+[[nodiscard]] Status BuildValidatedSequenceEntry(
+    const CreateSequenceRequest& req, SequenceCatalogEntry* out_entry);
+
+// Validates an existing or altered `SequenceCatalogEntry` invariants (`22023`).
+[[nodiscard]] Status ValidateSequenceEntry(const SequenceCatalogEntry& entry);
+
+// Applies `req` onto a copy of `base` (updating bounds/type/defaults/cycle/
+// cache), validates invariants, and validates the resulting `(cur_val,
+// is_called)` against `[min_value, max_value]` (returning `22023` if tightening
+// bounds leaves `cur_val` out of range without a valid `RESTART`).
+[[nodiscard]] Status ApplyAlterSequenceOptions(
+    const SequenceCatalogEntry& base, const AlterSequenceRequest& req,
+    int64_t cur_val, bool is_called, SequenceCatalogEntry* out_entry,
+    int64_t* out_new_val, bool* out_new_is_called);
+
 // -----------------------------------------------------------------------------
 // DDL Validation, Range Computation & Index Backfill Helpers
 // -----------------------------------------------------------------------------

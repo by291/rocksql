@@ -1146,7 +1146,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
   if (write_status.ok()) {
     if (has_overlay && catalog != nullptr &&
-        (plan.min_next_table_id > 0 || plan.min_next_index_id > 0)) {
+        (plan.min_next_table_id > 0 || plan.min_next_index_id > 0 ||
+         plan.min_next_seq_id > 0)) {
       auto persist_lock = catalog->AcquireMetaSeqPersistLock();
       if (plan.min_next_table_id > 0) {
         const uint32_t next_tid =
@@ -1161,6 +1162,12 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
                 plan.min_next_index_id);
         batch.Put(engine_->cf_meta(), Catalog::kNextIndexIdKey,
                   std::to_string(next_iid));
+      }
+      if (plan.min_next_seq_id > 0) {
+        const uint32_t next_sid =
+            catalog->ComputeMonotonicNextSeqIdToPersist(plan.min_next_seq_id);
+        batch.Put(engine_->cf_meta(), Catalog::kNextSeqIdKey,
+                  std::to_string(next_sid));
       }
       write_status = engine_->WriteBatch(&batch, sync_wal_);
     } else {

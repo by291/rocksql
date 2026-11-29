@@ -77,4 +77,23 @@ namespace rocksql::catalog_detail {
     std::string_view raw_json,
     std::optional<uint64_t> expected_drop_id = std::nullopt);
 
+// Serializes `entry` to compact JSON for `cf_meta["seq_def:<seq_id>"]`.
+[[nodiscard]] Result<std::string> SerializeSequenceJson(
+    const SequenceCatalogEntry& entry);
+
+// Parses and validates a `SequenceCatalogEntry` JSON document loaded from
+// `cf_meta`, verifying `seq_id == expected_seq_id`.
+[[nodiscard]] Result<SequenceCatalogEntry> DeserializeSequenceJson(
+    std::string_view raw_json, uint32_t expected_seq_id);
+
+// Serializes persisted runtime sequence state (`last_val`, `is_called`) to
+// compact JSON for `cf_meta["seq_val:<seq_id>"]`.
+[[nodiscard]] Result<std::string> SerializeSequenceValueJson(int64_t last_val,
+                                                             bool is_called);
+
+// Parses a persisted runtime sequence state JSON document from
+// `cf_meta["seq_val:<seq_id>"]`.
+[[nodiscard]] Result<std::pair<int64_t, bool>> DeserializeSequenceValueJson(
+    std::string_view raw_json);
+
 }  // namespace rocksql::catalog_detail

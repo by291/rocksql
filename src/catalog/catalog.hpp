@@ -155,13 +155,16 @@ struct CatalogCommitPlan {
   // issuing synchronous `WriteBatch::DeleteRange` during DDL commit.
   std::vector<std::pair<std::string, std::string>> deferred_drop_ranges;
 
-  // Minimum monotonic `seq:next_table_id` / `seq:next_index_id` required on
-  // disk if this transaction created surviving tables or indexes (`0` if none).
+  // Minimum monotonic `seq:next_table_id` / `seq:next_index_id` /
+  // `seq:next_seq_id` required on disk if this transaction created surviving
+  // tables, indexes, or sequences (`0` if none).
   uint32_t min_next_table_id = 0;
   uint32_t min_next_index_id = 0;
+  uint32_t min_next_seq_id = 0;
 
-  // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`) and deletes (`table:<id>`,
-  // `stats:<id>`, `seq:rowid:<id>`). Monotonic `seq:next_*_id`, stamped
+  // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`, `seq_def:<id>`,
+  // `seq_val:<id>`) and deletes (`table:<id>`, `stats:<id>`, `seq:rowid:<id>`,
+  // `seq_def:<id>`, `seq_val:<id>`). Monotonic `seq:next_*_id`, stamped
   // `table:<id>` records in `tables_with_created_indexes`, and `gc_drop:<id>`
   // are appended atomically inside `TxnManager::ExecuteBarrierDdlCommit`.
   std::vector<std::pair<std::string, std::string>> meta_puts;
@@ -175,10 +178,17 @@ class Catalog {
   // or restarts strictly resume past the last persisted high-water mark.
   static constexpr int64_t kRowIdChunkSize = 64;
 
+  // Minimum chunk span persisted ahead of in-memory `NextVal` calls for user
+  // `SEQUENCE` objects (effective chunk = `max(cache_size, 32)`).
+  static constexpr int64_t kMinSeqChunkSteps = 32;
+
   static constexpr const char* kTableKeyPrefix = "table:";
   static constexpr const char* kStatsKeyPrefix = "stats:";
+  static constexpr const char* kSeqDefKeyPrefix = "seq_def:";
+  static constexpr const char* kSeqValKeyPrefix = "seq_val:";
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
   static constexpr const char* kNextIndexIdKey = "seq:next_index_id";
+  static constexpr const char* kNextSeqIdKey = "seq:next_seq_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
   static constexpr const char* kDefaultSchema = "public";
@@ -267,9 +277,30 @@ class Catalog {
   // Preserves `seq:next_index_id` so dropped index IDs are never reused.
   //
   // Returns `42704` (`UNDEFINED_OBJECT`) if missing and `!if_exists`.
+  // Returns `2BP01` (`DEPENDENT_OBJECTS_STILL_EXIST`) if the index backs a
+  // `CREATE TABLE ... UNIQUE` constraint (`is_constraint == true`).
   [[nodiscard]] Status DropIndex(std::string_view schema,
                                  std::string_view index_name, bool if_exists,
                                  TxnManager* txn_mgr = nullptr);
+
+  // --- Sequence DDL & Non-Transactional Runtime Operations ------------------
+
+  // Validates `req`, assigns a fresh `seq_id`, verifies relation-namespace
+  // uniqueness (`42P07` unless `if_not_exists`) and optional `OWNED BY` target,
+  // and persists `seq_def:<id>`, `seq_val:<id>`, and monotonic `seq:next_seq_id`
+  // atomically in `cf_meta`.
+  [[nodiscard]] Result<SequenceCatalogEntry> CreateSequence(
+      const CreateSequenceRequest& req);
+
+  // Applies `req` to an existing committed sequence, validating bounds/type/
+  // ownership (`22023`, `2BP01` on identity sequence ownership reassignment)
+  // and persisting updated `seq_def:<id>` and (if restarted) `seq_val:<id>`.
+  [[nodiscard]] Status AlterSequence(const AlterSequenceRequest& req);
+
+  // Removes a standalone sequence from `cf_meta` (`seq_def:<id>`, `seq_val:<id>`)
+  // and in-memory maps. Rejects sequences owned by a table column with `2BP01`.
+  [[nodiscard]] Status DropSequence(std::string_view schema,
+                                    std::string_view seq_name, bool if_exists);
 
   // --- Deferred Physical Drop Queue & Monotonic ID Helpers ------------------
 
@@ -288,11 +319,13 @@ class Catalog {
   [[nodiscard]] uint64_t AllocateDeferredDropId() noexcept;
 
   // Lock-free CAS high-water-mark helpers ensuring out-of-order concurrent DDL
-  // commits never regress `cf_meta["seq:next_table_id"]` or
-  // `cf_meta["seq:next_index_id"]` on disk.
+  // commits never regress `cf_meta["seq:next_table_id"]`,
+  // `cf_meta["seq:next_index_id"]`, or `cf_meta["seq:next_seq_id"]` on disk.
   [[nodiscard]] uint32_t ComputeMonotonicNextTableIdToPersist(
       uint32_t min_val) noexcept;
   [[nodiscard]] uint32_t ComputeMonotonicNextIndexIdToPersist(
+      uint32_t min_val) noexcept;
+  [[nodiscard]] uint32_t ComputeMonotonicNextSeqIdToPersist(
       uint32_t min_val) noexcept;
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
@@ -347,10 +380,26 @@ class Catalog {
 
   // Stages removal of `(schema, index_name)` from its owning table in
   // `txn_overlays_[txn_id]` without touching RocksDB until `COMMIT`.
+  // Rejects `is_constraint == true` unique constraint indexes with `2BP01`.
   [[nodiscard]] Status DropIndexInTxn(std::string_view schema,
                                       std::string_view index_name,
                                       bool if_exists, uint64_t txn_id,
                                       size_t savepoint_depth);
+
+  // Transactional sequence DDL staging: stages sequence creation, metadata +
+  // `RESTART` modification, or deletion in `txn_overlays_[txn_id]` so `ROLLBACK`
+  // and `ROLLBACK TO SAVEPOINT` unwind both schema metadata and staged counter
+  // resets cleanly.
+  [[nodiscard]] Result<SequenceCatalogEntry> CreateSequenceInTxn(
+      const CreateSequenceRequest& req, uint64_t txn_id,
+      size_t savepoint_depth);
+  [[nodiscard]] Status AlterSequenceInTxn(const AlterSequenceRequest& req,
+                                          uint64_t txn_id,
+                                          size_t savepoint_depth);
+  [[nodiscard]] Status DropSequenceInTxn(std::string_view schema,
+                                         std::string_view seq_name,
+                                         bool if_exists, uint64_t txn_id,
+                                         size_t savepoint_depth);
 
   // Synchronizes `txn_overlays_[txn_id]` savepoint snapshots 1:1 with
   // `Transaction`'s savepoint stack (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`).
@@ -412,6 +461,41 @@ class Catalog {
   [[nodiscard]] Result<IndexCatalogEntry> GetIndex(
       std::string_view schema, std::string_view index_name) const;
 
+  // Looks up a sequence by `(schema, seq_name)` (empty `schema` defaults to
+  // `"public"`). Returns `42P01` (`UNDEFINED_TABLE`) if not found.
+  [[nodiscard]] Result<SequenceCatalogEntry> GetSequence(
+      std::string_view schema, std::string_view seq_name) const;
+
+  // Looks up a sequence by its numeric `seq_id`. Returns `42P01` if not found.
+  [[nodiscard]] Result<SequenceCatalogEntry> GetSequenceById(
+      uint32_t seq_id) const;
+
+  // Returns all visible sequences sorted deterministically by `seq_id`.
+  [[nodiscard]] std::vector<SequenceCatalogEntry> ListSequences() const;
+
+  // Returns all visible sequences currently owned by `table_id` (sorted by
+  // `seq_id`), used by `DROP TABLE` MDL peeking and `pg_get_serial_sequence`.
+  [[nodiscard]] std::vector<SequenceCatalogEntry> ListOwnedSequences(
+      uint32_t table_id) const;
+
+  // Advances sequence `seq_id` atomically and returns the next value:
+  //   - For committed sequences not created/altered in the active transaction's
+  //     overlay, advances committed `SequenceRuntimeState` non-transactionally
+  //     (chunked high-water persistence to `cf_meta["seq_val:<seq_id>"]`).
+  //   - For uncommitted created/altered sequences inside the calling
+  //     transaction's overlay (`ScopedCatalogTxnView`), advances the overlay's
+  //     staged runtime state (flushed to `cf_meta` on commit).
+  //   - Returns `2200H` (`SEQUENCE_GENERATOR_LIMIT_EXCEEDED`) if exhausted and
+  //     `!cycle`, or `42P01` if the sequence does not exist.
+  [[nodiscard]] Result<int64_t> NextVal(uint32_t seq_id);
+
+  // Sets sequence `seq_id`'s runtime value to `val` with `is_called` flag
+  // (`22003` if `val` falls outside `[min_value, max_value]`). Flushes
+  // `cf_meta["seq_val:<seq_id>"]` immediately for committed sequences so
+  // explicit resets survive crashes cleanly.
+  [[nodiscard]] Status SetVal(uint32_t seq_id, int64_t val,
+                              bool is_called = true);
+
   // Allocates the next strictly monotonic `_rowid` for `table_id`, persisting a
   // new 64-ID high-water mark chunk to `cf_meta["seq:rowid:<table_id>"]`
   // whenever the in-memory chunk is exhausted.
@@ -461,12 +545,25 @@ class Catalog {
     int64_t persisted_hwm = 0;
   };
 
+  // Runtime state for one `SequenceCatalogEntry`, protected by `seq_mu_`.
+  // Invariant: `min_value <= cur_val <= max_value`. When `!is_called`, the
+  // next `NextVal()` returns `cur_val` directly and flips `is_called = true`;
+  // when `is_called`, `NextVal()` steps by `increment` (wrapping if `cycle` or
+  // failing `2200H`), persisting chunked `persisted_hwm` ahead in `cf_meta`.
+  struct SequenceRuntimeState {
+    int64_t cur_val = 1;
+    bool is_called = false;
+    int64_t persisted_hwm = 1;
+    bool persisted_is_called = false;
+  };
+
   // Delta-based transactional DDL overlay owned by a single transaction
   // (`txn_overlays_[txn_id]`). Separating rollbackable `OverlayState` from
   // non-rollbackable ever-created trackers ensures `ROLLBACK TO SAVEPOINT`
-  // cleanly unwinds visible schema changes while global monotonic ID
-  // allocation (`Catalog::next_table_id_` / `next_index_id_`) guarantees
-  // concurrent DDL transactions never collide on `table_id` or `index_id`.
+  // cleanly unwinds visible schema changes (including transactional
+  // `CREATE/ALTER/DROP SEQUENCE` and staged `RESTART` runtime values) while
+  // global monotonic ID allocation guarantees concurrent DDL transactions never
+  // collide on `table_id`, `index_id`, or `seq_id`.
   struct TxnCatalogOverlay {
     struct OverlayState {
       std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
@@ -479,17 +576,27 @@ class Catalog {
       std::unordered_set<uint32_t> created_table_ids;
       std::unordered_set<uint64_t> created_index_keys;
       std::unordered_set<uint64_t> dropped_index_keys;
+
+      // Rollbackable sequence metadata & staged runtime state (covers both
+      // `CREATE SEQUENCE` and `ALTER SEQUENCE [RESTART]` inside `IN_TXN`).
+      std::unordered_map<uint32_t, SequenceCatalogEntry> upserted_sequences;
+      std::unordered_set<uint32_t> deleted_seq_ids;
+      std::map<SchemaObjectKey, std::optional<uint32_t>, SchemaObjectLess>
+          seq_name_overrides;
+      std::unordered_set<uint32_t> created_seq_ids;
+      std::unordered_map<uint32_t, SequenceRuntimeState> staged_seq_runtime;
     };
 
     uint64_t txn_id = 0;
     OverlayState state;
 
-    // Minimum monotonic ID watermarks (`next_table_id_`, `next_index_id_`)
-    // observed when this transaction allocated table/index IDs, plus
+    // Minimum monotonic ID watermarks (`next_table_id_`, `next_index_id_`,
+    // `next_seq_id_`) observed when this transaction allocated object IDs, plus
     // non-rollbackable `_rowid` and ever-created trackers surviving
     // `ROLLBACK TO SAVEPOINT`.
     uint32_t min_next_table_id = 0;
     uint32_t min_next_index_id = 0;
+    uint32_t min_next_seq_id = 0;
     std::unordered_map<uint32_t, int64_t> staged_rowid_next;
     std::unordered_set<uint32_t> all_ever_created_table_ids;
     std::unordered_set<uint64_t> all_ever_created_index_keys;
@@ -520,6 +627,41 @@ class Catalog {
       std::string_view norm_schema, std::string_view index_name,
       const TxnCatalogOverlay* overlay) const;
 
+  [[nodiscard]] std::optional<SequenceCatalogEntry> ResolveSequenceByIdLocked(
+      uint32_t seq_id, const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::optional<SequenceCatalogEntry> ResolveSequenceByNameLocked(
+      std::string_view norm_schema, std::string_view seq_name,
+      const TxnCatalogOverlay* overlay) const;
+
+  // Returns true iff `(norm_schema, name)` is currently occupied by ANY
+  // relation-namespace object (table, index, or sequence) in `overlay` / global
+  // catalog.
+  [[nodiscard]] bool RelationNameExistsLocked(
+      std::string_view norm_schema, std::string_view name,
+      const TxnCatalogOverlay* overlay) const;
+
+  // Returns true iff `seq` backs a `GENERATED ... AS IDENTITY` column on its
+  // owning table (used to block `ALTER SEQUENCE ... OWNED BY` with `2BP01`).
+  [[nodiscard]] bool IsIdentitySequenceLocked(
+      const SequenceCatalogEntry& seq, const TxnCatalogOverlay* overlay) const;
+
+  // Generates a collision-free auto-generated object name (`base`, `base1`,
+  // `base2`, ...) across existing catalog objects AND `extra_reserved`.
+  [[nodiscard]] std::string AllocateUniqueRelationNameLocked(
+      std::string_view norm_schema, std::string_view base,
+      const TxnCatalogOverlay* overlay,
+      const std::unordered_set<std::string>& extra_reserved) const;
+
+  // Attaches `CREATE TABLE` `unique_constraints` (as `is_constraint = true`
+  // unique indexes) and `auto_sequences` (`SERIAL` / `IDENTITY`) onto
+  // `new_entry`, populating `out_sequences` without mutating global caches.
+  [[nodiscard]] Status PrepareCreateTableExtrasLocked(
+      const CreateTableRequest& req, TableCatalogEntry* new_entry,
+      const TxnCatalogOverlay* overlay, uint32_t* next_idx_cursor,
+      uint32_t* next_seq_cursor,
+      std::vector<SequenceCatalogEntry>* out_sequences) const;
+
   [[nodiscard]] Result<TxnCatalogOverlay*> EnsureTxnOverlayLocked(
       uint64_t txn_id, size_t savepoint_depth);
 
@@ -541,8 +683,9 @@ class Catalog {
   SsiManager* ssi_manager_ = nullptr;
 
   // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
-  // `stats_by_table_id_`, `next_table_id_`, `next_index_id_`, `txn_overlays_`,
-  // and `pending_drops_`.
+  // `sequences_by_name_`, `sequences_by_id_`, `stats_by_table_id_`,
+  // `next_table_id_`, `next_index_id_`, `next_seq_id_`, `txn_overlays_`, and
+  // `pending_drops_`.
   mutable std::shared_mutex cache_mu_;
   std::map<SchemaObjectKey, std::shared_ptr<const TableCatalogEntry>,
            SchemaObjectLess>
@@ -550,28 +693,35 @@ class Catalog {
   std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
       tables_by_id_;
   std::map<SchemaObjectKey, IndexLocation, SchemaObjectLess> indexes_by_name_;
+  std::map<SchemaObjectKey, uint32_t, SchemaObjectLess> sequences_by_name_;
+  std::unordered_map<uint32_t, SequenceCatalogEntry> sequences_by_id_;
   std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
   uint32_t next_table_id_ = 1;
   uint32_t next_index_id_ = 1;
+  uint32_t next_seq_id_ = 1;
   std::unordered_map<uint64_t, std::unique_ptr<TxnCatalogOverlay>>
       txn_overlays_;
   std::map<uint64_t, DeferredDropEntry> pending_drops_;
 
-  // Atomic high-water marks tracking the maximum `seq:next_table_id` /
-  // `seq:next_index_id` committed or queued for disk persistence so concurrent
-  // out-of-order DDL commits never regress persisted ID counters.
+  // Atomic high-water marks tracking the maximum `seq:next_*_id` committed or
+  // queued for disk persistence so concurrent out-of-order DDL commits never
+  // regress persisted ID counters.
   std::atomic<uint32_t> persisted_next_table_id_{1};
   std::atomic<uint32_t> persisted_next_index_id_{1};
+  std::atomic<uint32_t> persisted_next_seq_id_{1};
   std::atomic<uint64_t> next_gc_drop_id_{1};
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
-  // engine_->WriteBatch)` across `CreateTable` and `ExecuteBarrierDdlCommit`.
+  // engine_->WriteBatch)` across `CreateTable`, `CreateSequence`, and
+  // `ExecuteBarrierDdlCommit`.
   mutable std::mutex meta_seq_persist_mu_;
 
-  // Protects `rowid_seqs_` and `ov->staged_rowid_next` under `cache_mu_` so
-  // concurrent DML transactions allocate `_rowid`s safely.
+  // Protects `rowid_seqs_`, `seq_runtime_`, and overlay staged runtime states
+  // under `cache_mu_` so concurrent DML transactions allocate `_rowid`s and
+  // advance user sequences safely.
   mutable std::mutex seq_mu_;
   std::unordered_map<uint32_t, RowIdSequence> rowid_seqs_;
+  std::unordered_map<uint32_t, SequenceRuntimeState> seq_runtime_;
 };
 
 }  // namespace rocksql

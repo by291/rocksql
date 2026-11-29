@@ -372,11 +372,43 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTableInTxn(
         SqlState::DUPLICATE_TABLE,
         "relation \"" + new_entry.table_name + "\" already exists");
   }
+  if (RelationNameExistsLocked(new_entry.schema_name, new_entry.table_name,
+                               existing_ov)) {
+    return Status::Error(
+        SqlState::DUPLICATE_TABLE,
+        "relation \"" + new_entry.table_name + "\" already exists");
+  }
 
   if (next_table_id_ == std::numeric_limits<uint32_t>::max()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog::CreateTableInTxn exhausted uint32_t table IDs");
+  }
+
+  const uint32_t assigned_id = next_table_id_;
+  new_entry.table_id = assigned_id;
+
+  uint32_t next_idx_cursor = next_index_id_;
+  uint32_t next_seq_cursor = next_seq_id_;
+  std::vector<SequenceCatalogEntry> extra_sequences;
+  if (Status st = PrepareCreateTableExtrasLocked(
+          req, &new_entry, existing_ov, &next_idx_cursor, &next_seq_cursor,
+          &extra_sequences);
+      !st.ok()) {
+    return st;
+  }
+
+  // Validate JSON serialization eagerly before advancing global monotonic IDs
+  // or publishing into `ov->state`.
+  auto serialized = catalog_detail::SerializeTableJson(new_entry);
+  if (!serialized.ok()) {
+    return serialized.status();
+  }
+  for (const SequenceCatalogEntry& seq : extra_sequences) {
+    if (auto seq_json = catalog_detail::SerializeSequenceJson(seq);
+        !seq_json.ok()) {
+      return seq_json.status();
+    }
   }
 
   auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
@@ -385,20 +417,18 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTableInTxn(
   }
   TxnCatalogOverlay* ov = ov_res.value();
 
-  const uint32_t assigned_id = next_table_id_;
-  new_entry.table_id = assigned_id;
-
-  // Validate JSON serialization eagerly before advancing global monotonic IDs
-  // or publishing into `ov->state`.
-  auto serialized = catalog_detail::SerializeTableJson(new_entry);
-  if (!serialized.ok()) {
-    return serialized.status();
-  }
-
-  // Allocate directly from global `Catalog::next_table_id_` under unique
-  // `cache_mu_` so concurrent transactional DDL overlays never collide on IDs.
+  // Allocate directly from global `Catalog::next_*_id_` under unique `cache_mu_`
+  // so concurrent transactional DDL overlays never collide on IDs.
   next_table_id_ = assigned_id + 1;
+  next_index_id_ = next_idx_cursor;
+  next_seq_id_ = next_seq_cursor;
   ov->min_next_table_id = std::max(ov->min_next_table_id, next_table_id_);
+  if (!new_entry.indexes.empty()) {
+    ov->min_next_index_id = std::max(ov->min_next_index_id, next_index_id_);
+  }
+  if (!extra_sequences.empty()) {
+    ov->min_next_seq_id = std::max(ov->min_next_seq_id, next_seq_id_);
+  }
   ov->all_ever_created_table_ids.insert(assigned_id);
 
   auto entry_ptr =
@@ -408,6 +438,27 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTableInTxn(
   st.name_overrides[SchemaObjectKey{entry_ptr->schema_name,
                                     entry_ptr->table_name}] = assigned_id;
   st.created_table_ids.insert(assigned_id);
+
+  for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
+    const uint64_t idx_key = EncodeIndexKeyId(assigned_id, idx.index_id);
+    st.index_name_overrides[SchemaObjectKey{idx.schema_name, idx.index_name}] =
+        IndexLocation{assigned_id, idx.index_id};
+    st.created_index_keys.insert(idx_key);
+    ov->all_ever_created_index_keys.insert(idx_key);
+  }
+
+  if (!extra_sequences.empty()) {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    for (const SequenceCatalogEntry& seq : extra_sequences) {
+      st.upserted_sequences[seq.seq_id] = seq;
+      st.seq_name_overrides[SchemaObjectKey{seq.schema_name, seq.seq_name}] =
+          seq.seq_id;
+      st.created_seq_ids.insert(seq.seq_id);
+      st.staged_seq_runtime[seq.seq_id] = SequenceRuntimeState{
+          seq.start_value, /*is_called=*/false, seq.start_value,
+          /*persisted_is_called=*/false};
+    }
+  }
 
   return entry_ptr;
 }
@@ -452,6 +503,38 @@ Status Catalog::DropTableInTxn(std::string_view schema, std::string_view name,
         std::nullopt;
     st.dropped_index_keys.insert(
         EncodeIndexKeyId(entry->table_id, idx.index_id));
+  }
+
+  // Cascade-drop all visible sequences owned by this table (`SERIAL`,
+  // `IDENTITY`, or explicit `OWNED BY`).
+  std::vector<SequenceCatalogEntry> owned_seqs;
+  for (const auto& [sid, seq] : sequences_by_id_) {
+    if (st.deleted_seq_ids.contains(sid)) {
+      continue;
+    }
+    const auto resolved = ResolveSequenceByIdLocked(sid, ov);
+    if (resolved.has_value() && resolved->owned_by_table_id == entry->table_id) {
+      owned_seqs.push_back(*resolved);
+    }
+  }
+  for (const auto& [sid, seq] : st.upserted_sequences) {
+    if (st.deleted_seq_ids.contains(sid) ||
+        sequences_by_id_.find(sid) != sequences_by_id_.end()) {
+      continue;
+    }
+    if (seq.owned_by_table_id == entry->table_id) {
+      owned_seqs.push_back(seq);
+    }
+  }
+  if (!owned_seqs.empty()) {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    for (const SequenceCatalogEntry& seq : owned_seqs) {
+      st.deleted_seq_ids.insert(seq.seq_id);
+      st.upserted_sequences.erase(seq.seq_id);
+      st.seq_name_overrides[SchemaObjectKey{seq.schema_name, seq.seq_name}] =
+          std::nullopt;
+      st.staged_seq_runtime.erase(seq.seq_id);
+    }
   }
 
   return Status::Ok();
@@ -706,6 +789,13 @@ Status Catalog::DropIndexInTxn(std::string_view schema,
   }
 
   const IndexCatalogEntry& target_idx = *resolved.value();
+  if (target_idx.is_constraint) {
+    return Status::Error(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot drop index \"" + target_idx.index_name +
+            "\" because constraint \"" + target_idx.index_name +
+            "\" requires it");
+  }
   const std::shared_ptr<const TableCatalogEntry> tbl =
       ResolveTableByIdLocked(target_idx.table_id, existing_ov);
   if (!tbl) {
@@ -943,14 +1033,67 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     }
   }
 
-  // 4. Record minimum monotonic sequence watermarks to enforce inside
+  // 4. Sequences: emit `cf_meta` deletes for dropped pre-existing sequences,
+  //    and `seq_def:<sid>` + `seq_val:<sid>` puts for surviving created/altered
+  //    sequences.
+  for (uint32_t sid : st.deleted_seq_ids) {
+    if (sequences_by_id_.find(sid) != sequences_by_id_.end()) {
+      plan.meta_deletes.push_back(catalog_detail::SeqDefMetaKey(sid));
+      plan.meta_deletes.push_back(catalog_detail::SeqValMetaKey(sid));
+    }
+  }
+
+  std::vector<uint32_t> surviving_sids;
+  surviving_sids.reserve(st.upserted_sequences.size());
+  for (const auto& [sid, seq_entry] : st.upserted_sequences) {
+    (void)seq_entry;
+    if (!st.deleted_seq_ids.contains(sid)) {
+      surviving_sids.push_back(sid);
+    }
+  }
+  std::sort(surviving_sids.begin(), surviving_sids.end());
+
+  bool has_surviving_created_seq = false;
+  {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    for (uint32_t sid : surviving_sids) {
+      const SequenceCatalogEntry& seq_entry = st.upserted_sequences.at(sid);
+      auto def_json = catalog_detail::SerializeSequenceJson(seq_entry);
+      if (!def_json.ok()) {
+        return def_json.status();
+      }
+      plan.meta_puts.emplace_back(catalog_detail::SeqDefMetaKey(sid),
+                                  std::move(def_json).value());
+
+      if (const auto rt_it = st.staged_seq_runtime.find(sid);
+          rt_it != st.staged_seq_runtime.end()) {
+        auto val_json = catalog_detail::SerializeSequenceValueJson(
+            rt_it->second.cur_val, rt_it->second.is_called);
+        if (!val_json.ok()) {
+          return val_json.status();
+        }
+        plan.meta_puts.emplace_back(catalog_detail::SeqValMetaKey(sid),
+                                    std::move(val_json).value());
+      }
+
+      if (st.created_seq_ids.contains(sid)) {
+        has_surviving_created_seq = true;
+      }
+    }
+  }
+
+  // 5. Record minimum monotonic sequence watermarks to enforce inside
   //    `ExecuteBarrierDdlCommit` so concurrent out-of-order commits never
-  //    regress `seq:next_table_id` or `seq:next_index_id` on disk.
+  //    regress `seq:next_table_id`, `seq:next_index_id`, or `seq:next_seq_id`
+  //    on disk.
   if (has_surviving_created_table) {
     plan.min_next_table_id = ov.min_next_table_id;
   }
   if (!plan.created_index_keys.empty()) {
     plan.min_next_index_id = ov.min_next_index_id;
+  }
+  if (has_surviving_created_seq) {
+    plan.min_next_seq_id = ov.min_next_seq_id;
   }
 
   plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
@@ -1001,6 +1144,24 @@ void Catalog::ApplyTxnOverlayCommit(
       {
         std::lock_guard<std::mutex> seq_lock(seq_mu_);
         rowid_seqs_.erase(tid);
+      }
+    }
+
+    // 1b. Remove dropped pre-existing sequences before promoting recreated
+    //     same-name sequences.
+    for (uint32_t sid : st.deleted_seq_ids) {
+      if (const auto sit = sequences_by_id_.find(sid);
+          sit != sequences_by_id_.end()) {
+        const auto name_it = sequences_by_name_.find(
+            SchemaObjectView{sit->second.schema_name, sit->second.seq_name});
+        if (name_it != sequences_by_name_.end() && name_it->second == sid) {
+          sequences_by_name_.erase(name_it);
+        }
+        sequences_by_id_.erase(sit);
+      }
+      {
+        std::lock_guard<std::mutex> seq_lock(seq_mu_);
+        seq_runtime_.erase(sid);
       }
     }
 
@@ -1076,6 +1237,24 @@ void Catalog::ApplyTxnOverlayCommit(
       }
     }
 
+    // 3b. Promote surviving created/altered sequences and their staged runtime
+    //     states into global maps.
+    if (!st.upserted_sequences.empty()) {
+      std::lock_guard<std::mutex> seq_lock(seq_mu_);
+      for (const auto& [sid, seq_entry] : st.upserted_sequences) {
+        if (st.deleted_seq_ids.contains(sid)) {
+          continue;
+        }
+        sequences_by_id_[sid] = seq_entry;
+        sequences_by_name_[SchemaObjectKey{seq_entry.schema_name,
+                                           seq_entry.seq_name}] = sid;
+        if (const auto rt_it = st.staged_seq_runtime.find(sid);
+            rt_it != st.staged_seq_runtime.end()) {
+          seq_runtime_[sid] = rt_it->second;
+        }
+      }
+    }
+
     // 4. Register any committed deferred physical drop entry so `VACUUM` /
     //    background GC reclaims its ranges once `safe_gc_ts >= drop_ts`.
     if (committed_drop.has_value()) {
@@ -1086,6 +1265,7 @@ void Catalog::ApplyTxnOverlayCommit(
 
     next_table_id_ = std::max(next_table_id_, ov->min_next_table_id);
     next_index_id_ = std::max(next_index_id_, ov->min_next_index_id);
+    next_seq_id_ = std::max(next_seq_id_, ov->min_next_seq_id);
   }
 
   if (has_deferred_drop && engine_ != nullptr) {

@@ -295,6 +295,9 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
         src.name,
         src.type,
         src.nullable,
+        src.default_expr_sql,
+        src.identity,
+        src.identity_seq_id,
     });
 
     const auto [it, inserted] =
@@ -343,6 +346,26 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
       // PostgreSQL semantics: every PRIMARY KEY column is implicitly NOT NULL.
       entry.columns[pk_idx].nullable = false;
       entry.pk_col_indices.push_back(pk_idx);
+    }
+  }
+
+  // Validate and attach table/column `CHECK` constraints.
+  if (!req.check_constraints.empty()) {
+    std::unordered_set<std::string_view> seen_check_names;
+    entry.check_constraints.reserve(req.check_constraints.size());
+    for (const CheckConstraintDef& chk : req.check_constraints) {
+      if (chk.name.empty() || chk.expr_sql.empty()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "CHECK constraint must specify non-empty name and expression");
+      }
+      entry.check_constraints.push_back(chk);
+      if (!seen_check_names.insert(entry.check_constraints.back().name).second) {
+        return Status::Error(
+            SqlState::DUPLICATE_OBJECT,
+            "constraint \"" + chk.name + "\" for relation \"" +
+                entry.table_name + "\" already exists");
+      }
     }
   }
 
@@ -660,6 +683,138 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     engine->NotifyDataRangeDeleted();
   }
 
+  // 7. Load persisted `SEQUENCE` definitions under `"seq_def:"`, recover
+  //    monotonic `seq:next_seq_id`, and load runtime values under `"seq_val:"`.
+  uint64_t max_seq_id = 0;
+  const std::string_view seq_def_prefix(kSeqDefKeyPrefix);
+  for (meta_iter->Seek(
+           rocksdb::Slice(seq_def_prefix.data(), seq_def_prefix.size()));
+       meta_iter->Valid(); meta_iter->Next()) {
+    const rocksdb::Slice key_slice = meta_iter->key();
+    const std::string_view key(key_slice.data(), key_slice.size());
+    if (!key.starts_with(seq_def_prefix)) {
+      break;
+    }
+
+    uint64_t parsed_sid = 0;
+    if (!ParseExactUint64(key.substr(seq_def_prefix.size()), &parsed_sid) ||
+        parsed_sid == 0 ||
+        parsed_sid > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered invalid sequence key '" +
+              std::string(key) + "'");
+    }
+
+    const uint32_t sid = static_cast<uint32_t>(parsed_sid);
+    const rocksdb::Slice val_slice = meta_iter->value();
+    auto parsed_seq = catalog_detail::DeserializeSequenceJson(
+        std::string_view(val_slice.data(), val_slice.size()), sid);
+    if (!parsed_seq.ok()) {
+      return parsed_seq.status();
+    }
+    if (Status v_st = catalog_detail::ValidateSequenceEntry(parsed_seq.value());
+        !v_st.ok()) {
+      return v_st;
+    }
+
+    const SchemaObjectKey name_key{parsed_seq.value().schema_name,
+                                   parsed_seq.value().seq_name};
+    if (!catalog->sequences_by_name_.emplace(name_key, sid).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load detected duplicate sequence name '" +
+              parsed_seq.value().schema_name + "." +
+              parsed_seq.value().seq_name + "'");
+    }
+    const int64_t start_val = parsed_seq.value().start_value;
+    catalog->sequences_by_id_.emplace(sid, std::move(parsed_seq).value());
+    catalog->seq_runtime_.emplace(
+        sid, SequenceRuntimeState{start_val, /*is_called=*/false, start_val,
+                                  /*persisted_is_called=*/false});
+    max_seq_id = std::max<uint64_t>(max_seq_id, sid);
+  }
+  if (!meta_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::Load failed scanning sequence definitions: " +
+            meta_iter->status().ToString());
+  }
+
+  uint64_t next_sid = max_seq_id + 1;
+  auto next_sid_meta = engine->GetMeta(kNextSeqIdKey);
+  if (!next_sid_meta.ok()) {
+    return next_sid_meta.status();
+  }
+  if (next_sid_meta.value().has_value()) {
+    uint64_t persisted_next_sid = 0;
+    if (!ParseExactUint64(*next_sid_meta.value(), &persisted_next_sid) ||
+        persisted_next_sid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered corrupt seq:next_seq_id value");
+    }
+    next_sid = std::max(next_sid, persisted_next_sid);
+  }
+  if (next_sid > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::Load: next_seq_id exceeds uint32_t");
+  }
+  catalog->next_seq_id_ = static_cast<uint32_t>(next_sid);
+  catalog->persisted_next_seq_id_.store(catalog->next_seq_id_,
+                                        std::memory_order_relaxed);
+
+  const std::string_view seq_val_prefix(kSeqValKeyPrefix);
+  for (meta_iter->Seek(
+           rocksdb::Slice(seq_val_prefix.data(), seq_val_prefix.size()));
+       meta_iter->Valid(); meta_iter->Next()) {
+    const rocksdb::Slice key_slice = meta_iter->key();
+    const std::string_view key(key_slice.data(), key_slice.size());
+    if (!key.starts_with(seq_val_prefix)) {
+      break;
+    }
+
+    uint64_t parsed_sid = 0;
+    if (!ParseExactUint64(key.substr(seq_val_prefix.size()), &parsed_sid) ||
+        parsed_sid == 0 ||
+        parsed_sid > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered invalid sequence value key '" +
+              std::string(key) + "'");
+    }
+
+    const uint32_t sid = static_cast<uint32_t>(parsed_sid);
+    const auto def_it = catalog->sequences_by_id_.find(sid);
+    if (def_it == catalog->sequences_by_id_.end()) {
+      continue;
+    }
+
+    const rocksdb::Slice val_slice = meta_iter->value();
+    auto parsed_val = catalog_detail::DeserializeSequenceValueJson(
+        std::string_view(val_slice.data(), val_slice.size()));
+    if (!parsed_val.ok()) {
+      return parsed_val.status();
+    }
+    const int64_t last_val = parsed_val.value().first;
+    const bool is_called = parsed_val.value().second;
+    if (last_val < def_it->second.min_value ||
+        last_val > def_it->second.max_value) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered out-of-bounds sequence value for seq_id " +
+              std::to_string(sid));
+    }
+    catalog->seq_runtime_[sid] =
+        SequenceRuntimeState{last_val, is_called, last_val, is_called};
+  }
+  if (!meta_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::Load failed scanning sequence values: " +
+            meta_iter->status().ToString());
+  }
+
   return catalog;
 }
 
@@ -690,6 +845,12 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
         SqlState::DUPLICATE_TABLE,
         "relation \"" + new_entry.table_name + "\" already exists");
   }
+  if (RelationNameExistsLocked(new_entry.schema_name, new_entry.table_name,
+                               /*overlay=*/nullptr)) {
+    return Status::Error(
+        SqlState::DUPLICATE_TABLE,
+        "relation \"" + new_entry.table_name + "\" already exists");
+  }
 
   if (next_table_id_ == std::numeric_limits<uint32_t>::max()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -699,16 +860,42 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   const uint32_t assigned_id = next_table_id_;
   new_entry.table_id = assigned_id;
 
+  uint32_t next_idx_cursor = next_index_id_;
+  uint32_t next_seq_cursor = next_seq_id_;
+  std::vector<SequenceCatalogEntry> extra_sequences;
+  if (Status st = PrepareCreateTableExtrasLocked(
+          req, &new_entry, /*overlay=*/nullptr, &next_idx_cursor,
+          &next_seq_cursor, &extra_sequences);
+      !st.ok()) {
+    return st;
+  }
+
   auto serialized = catalog_detail::SerializeTableJson(new_entry);
   if (!serialized.ok()) {
     return serialized.status();
   }
 
-  // Persist both the new table definition and the monotonic `next_table_id`
-  // high-water mark atomically in `cf_meta` BEFORE publishing to the in-memory
-  // cache. Holding `meta_seq_persist_mu_` serializes disk writes to
-  // `seq:next_table_id` against concurrent `ExecuteBarrierDdlCommit` barriers
-  // so out-of-order commits never regress `seq:next_table_id` on disk.
+  std::vector<std::pair<std::string, std::string>> seq_meta_puts;
+  seq_meta_puts.reserve(extra_sequences.size() * 2);
+  for (const SequenceCatalogEntry& seq : extra_sequences) {
+    auto def_json = catalog_detail::SerializeSequenceJson(seq);
+    if (!def_json.ok()) {
+      return def_json.status();
+    }
+    auto val_json = catalog_detail::SerializeSequenceValueJson(
+        seq.start_value, /*is_called=*/false);
+    if (!val_json.ok()) {
+      return val_json.status();
+    }
+    seq_meta_puts.emplace_back(catalog_detail::SeqDefMetaKey(seq.seq_id),
+                               std::move(def_json).value());
+    seq_meta_puts.emplace_back(catalog_detail::SeqValMetaKey(seq.seq_id),
+                               std::move(val_json).value());
+  }
+
+  // Persist the table, any owned `SERIAL`/`IDENTITY` sequences, and all
+  // monotonic `seq:next_*_id` watermarks atomically in `cf_meta` BEFORE
+  // publishing to in-memory maps.
   {
     std::lock_guard<std::mutex> persist_lock(meta_seq_persist_mu_);
     const uint32_t next_tid_to_persist =
@@ -719,6 +906,21 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
               serialized.value());
     batch.Put(engine_->cf_meta(), kNextTableIdKey,
               std::to_string(next_tid_to_persist));
+    if (!new_entry.indexes.empty()) {
+      const uint32_t next_iid_to_persist =
+          ComputeMonotonicNextIndexIdToPersist(next_idx_cursor);
+      batch.Put(engine_->cf_meta(), kNextIndexIdKey,
+                std::to_string(next_iid_to_persist));
+    }
+    if (!extra_sequences.empty()) {
+      const uint32_t next_sid_to_persist =
+          ComputeMonotonicNextSeqIdToPersist(next_seq_cursor);
+      batch.Put(engine_->cf_meta(), kNextSeqIdKey,
+                std::to_string(next_sid_to_persist));
+      for (const auto& [k, v] : seq_meta_puts) {
+        batch.Put(engine_->cf_meta(), k, v);
+      }
+    }
 
     if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
       return st;
@@ -726,11 +928,29 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   }
 
   next_table_id_ = assigned_id + 1;
+  next_index_id_ = next_idx_cursor;
+  next_seq_id_ = next_seq_cursor;
   auto entry_ptr =
       std::make_shared<const TableCatalogEntry>(std::move(new_entry));
   const SchemaObjectKey map_key{entry_ptr->schema_name, entry_ptr->table_name};
   tables_by_name_.emplace(map_key, entry_ptr);
   tables_by_id_.emplace(assigned_id, entry_ptr);
+  for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
+    indexes_by_name_.emplace(SchemaObjectKey{idx.schema_name, idx.index_name},
+                             IndexLocation{assigned_id, idx.index_id});
+  }
+  if (!extra_sequences.empty()) {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    for (const SequenceCatalogEntry& seq : extra_sequences) {
+      sequences_by_id_.emplace(seq.seq_id, seq);
+      sequences_by_name_.emplace(SchemaObjectKey{seq.schema_name, seq.seq_name},
+                                 seq.seq_id);
+      seq_runtime_.emplace(
+          seq.seq_id,
+          SequenceRuntimeState{seq.start_value, /*is_called=*/false,
+                               seq.start_value, /*persisted_is_called=*/false});
+    }
+  }
 
   return entry_ptr;
 }
@@ -801,6 +1021,16 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
       return st;
     }
 
+    // Collect all committed sequences owned by this table (`SERIAL`,
+    // `IDENTITY`, or `OWNED BY`) for atomic cascade cleanup.
+    std::vector<SequenceCatalogEntry> owned_seqs;
+    for (const auto& [sid, seq] : sequences_by_id_) {
+      (void)sid;
+      if (seq.owned_by_table_id == entry->table_id) {
+        owned_seqs.push_back(seq);
+      }
+    }
+
     // Never write `cf_data` `DeleteRange` tombstones synchronously during
     // `DropTable`: older active snapshots may still read this table's key
     // ranges until they finish. Instead, atomically remove `cf_meta` schema
@@ -819,6 +1049,12 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
                             catalog_detail::RowIdSeqMetaKey(entry->table_id));
               batch->Delete(engine_->cf_meta(),
                             catalog_detail::StatsMetaKey(entry->table_id));
+              for (const SequenceCatalogEntry& seq : owned_seqs) {
+                batch->Delete(engine_->cf_meta(),
+                              catalog_detail::SeqDefMetaKey(seq.seq_id));
+                batch->Delete(engine_->cf_meta(),
+                              catalog_detail::SeqValMetaKey(seq.seq_id));
+              }
             },
             &committed_drop);
         !st.ok()) {
@@ -835,12 +1071,19 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
         indexes_by_name_.erase(idx_it);
       }
     }
+    for (const SequenceCatalogEntry& seq : owned_seqs) {
+      sequences_by_name_.erase(SchemaObjectKey{seq.schema_name, seq.seq_name});
+      sequences_by_id_.erase(seq.seq_id);
+    }
     tables_by_name_.erase(it);
     tables_by_id_.erase(entry->table_id);
     stats_by_table_id_.erase(entry->table_id);
     {
       std::lock_guard<std::mutex> seq_lock(seq_mu_);
       rowid_seqs_.erase(entry->table_id);
+      for (const SequenceCatalogEntry& seq : owned_seqs) {
+        seq_runtime_.erase(seq.seq_id);
+      }
     }
   }
 
@@ -1073,6 +1316,15 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
     }
 
     TableCatalogEntry updated_table = *tbl_it->second;
+    for (const IndexCatalogEntry& entry : updated_table.indexes) {
+      if (entry.index_id == loc.index_id && entry.is_constraint) {
+        return Status::Error(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop index \"" + entry.index_name +
+                "\" because constraint \"" + entry.index_name +
+                "\" requires it");
+      }
+    }
     const size_t removed = std::erase_if(
         updated_table.indexes, [&](const IndexCatalogEntry& entry) {
           return entry.index_id == loc.index_id;
