@@ -39,9 +39,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import psycopg
@@ -146,6 +147,83 @@ def _wait_for_session_absent(
     )
 
 
+def _cleanup_blocked_workers(
+    srv: RockSqlServer,
+    threads: Sequence[threading.Thread],
+    *,
+    waiter_conns: Sequence[psycopg.Connection[Any]] = (),
+    holder_conn: psycopg.Connection[Any] | None = None,
+    barrier: threading.Barrier | None = None,
+) -> None:
+    """Unwind blocked worker threads and connections before `with` blocks exit.
+
+    Why this is required on failure paths:
+        In `psycopg` 3, `Connection.__exit__` invokes `self.rollback()` when an
+        exception unwinds a `with` block, and `rollback()` acquires
+        `Connection.lock` — the exact mutex held by `Cursor.execute()` inside
+        blocked worker threads. Because Python exits `with (...)` connections in
+        reverse order (waiters before `holder`/`c1`), unwinding while waiters
+        are still blocked would deadlock pytest indefinitely on `waiter.lock`.
+        Cancelling waiters out-of-band via `conn.cancel()` (which does not
+        acquire `Connection.lock`), rolling back an open holder transaction on
+        a bounded helper thread if needed, joining all threads, and falling back
+        to `srv.stop()` guarantees fast, deadlock-free teardown on any failure.
+    """
+    if not any(t.is_alive() for t in threads):
+        return
+
+    if barrier is not None:
+        barrier.abort()
+
+    # 1. Send out-of-band PG v3 `CancelRequest` frames (`conn.cancel()` never
+    #    acquires `Connection.lock`) so blocked waiters unwind with `57014`.
+    for conn in waiter_conns:
+        with contextlib.suppress(Exception):
+            conn.cancel()
+
+    for t in threads:
+        if t.ident is not None:
+            t.join(timeout=1.5)
+
+    # 2. If any waiter missed `CancelRequest` before entering its engine wait,
+    #    roll back an open `holder_conn` transaction from a bounded helper
+    #    thread so the main thread never hangs if `HIGH` lane itself stalled.
+    rb_thread: threading.Thread | None = None
+    if (
+        any(t.is_alive() for t in threads)
+        and holder_conn is not None
+        and not holder_conn.closed
+        and holder_conn.info.transaction_status
+        in (TransactionStatus.INTRANS, TransactionStatus.INERROR)
+    ):
+
+        def _rollback_holder(conn: psycopg.Connection[Any]) -> None:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+
+        rb_thread = threading.Thread(
+            target=_rollback_holder, args=(holder_conn,), daemon=True
+        )
+        rb_thread.start()
+        rb_thread.join(timeout=1.5)
+        for t in threads:
+            if t.ident is not None:
+                t.join(timeout=1.5)
+
+    # 3. Last-resort fallback: stop the server (`SIGTERM` -> `SIGKILL`) to sever
+    #    all client TCP sockets so stuck worker threads and `Connection.__exit__`
+    #    unwind immediately instead of hanging pytest.
+    if any(t.is_alive() for t in threads) or (
+        rb_thread is not None and rb_thread.is_alive()
+    ):
+        srv.stop(timeout=5.0)
+        for t in threads:
+            if t.ident is not None:
+                t.join(timeout=2.0)
+        if rb_thread is not None:
+            rb_thread.join(timeout=2.0)
+
+
 def test_row_lock_starvation_holder_update_and_commit_succeed(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
@@ -244,41 +322,50 @@ def test_row_lock_starvation_holder_update_and_commit_succeed(
                 )
                 for w in waiters
             ]
-            for t in threads:
-                t.start()
+            try:
+                for t in threads:
+                    t.start()
 
-            # Deterministically wait on a separate `IDLE` observer (`obs`)
-            # until all 4 waiters hold ungranted lock requests in `pg_locks`.
-            # Reaching `4` here already proves elastic compensation threads
-            # expanded the general pool past `worker_threads = 2` so `obs`
-            # still had an unblocked compute thread to serve this query.
-            _wait_for_ungranted_lock_count(
-                obs, expected_count=4, use_extended=use_extended, timeout=5.0
-            )
-
-            # `holder` must complete its mid-transaction `UPDATE` (+ 100) and
-            # `COMMIT` promptly while all 4 waiter threads remain blocked.
-            t0 = time.monotonic()
-            if use_extended:
-                holder.execute(
-                    "UPDATE items SET v = v + %t WHERE id = %t",
-                    (100, 1),
-                    prepare=True,
+                # Deterministically wait on a separate `IDLE` observer (`obs`)
+                # until all 4 waiters hold ungranted lock requests in `pg_locks`.
+                # Reaching `4` here already proves elastic compensation threads
+                # expanded the general pool past `worker_threads = 2` so `obs`
+                # still had an unblocked compute thread to serve this query.
+                _wait_for_ungranted_lock_count(
+                    obs, expected_count=4, use_extended=use_extended, timeout=5.0
                 )
-                holder.execute("COMMIT", prepare=True)
-            else:
-                holder.execute("UPDATE items SET v = v + 100 WHERE id = 1")
-                holder.execute("COMMIT")
-            elapsed = time.monotonic() - t0
-            assert elapsed < 2.0, (
-                f"{mode} holder UPDATE+COMMIT stalled ({elapsed:.2f}s)"
-            )
-            assert holder.info.transaction_status == TransactionStatus.IDLE
 
-            for t in threads:
-                t.join(timeout=10.0)
-                assert not t.is_alive(), f"{mode} waiter thread timed out"
-            assert not errors, errors
+                # `holder` must complete its mid-transaction `UPDATE` (+ 100) and
+                # `COMMIT` promptly while all 4 waiter threads remain blocked.
+                t0 = time.monotonic()
+                if use_extended:
+                    holder.execute(
+                        "UPDATE items SET v = v + %t WHERE id = %t",
+                        (100, 1),
+                        prepare=True,
+                    )
+                    holder.execute("COMMIT", prepare=True)
+                else:
+                    holder.execute("UPDATE items SET v = v + 100 WHERE id = 1")
+                    holder.execute("COMMIT")
+                elapsed = time.monotonic() - t0
+                assert elapsed < 2.0, (
+                    f"{mode} holder UPDATE+COMMIT stalled ({elapsed:.2f}s)"
+                )
+                assert holder.info.transaction_status == TransactionStatus.IDLE
+
+                for t in threads:
+                    t.join(timeout=10.0)
+                    assert not t.is_alive(), f"{mode} waiter thread timed out"
+                assert not errors, errors
+            finally:
+                _cleanup_blocked_workers(
+                    srv,
+                    threads,
+                    waiter_conns=waiters,
+                    holder_conn=holder,
+                    barrier=start_barrier,
+                )
 
             # Exact `0 + 100 + 4 * 1 == 104` proves zero lost updates across all
             # 4 serialized EPQ wakeups, and zero lingering row locks.
@@ -357,33 +444,42 @@ def test_max_worker_threads_saturated_holder_progresses_via_reserved_lane(
             threading.Thread(target=run_idle_waiter, args=(w,), daemon=True)
             for w in waiters
         ]
-        for t in threads:
-            t.start()
+        try:
+            for t in threads:
+                t.start()
 
-        # Poll `pg_locks` from `holder` itself (`IN_TXN` -> `Priority::HIGH`
-        # reserved lane!). An `IDLE` observer connection would queue behind the
-        # saturated general threads, whereas `holder` proves both that all
-        # `max_worker_threads = 2` general slots are blocked (`granted = false`
-        # count == 2) AND that `Priority::HIGH` executes immediately anyway.
-        _wait_for_ungranted_lock_count(
-            holder, expected_count=2, use_extended=False, timeout=5.0
-        )
+            # Poll `pg_locks` from `holder` itself (`IN_TXN` -> `Priority::HIGH`
+            # reserved lane!). An `IDLE` observer connection would queue behind the
+            # saturated general threads, whereas `holder` proves both that all
+            # `max_worker_threads = 2` general slots are blocked (`granted = false`
+            # count == 2) AND that `Priority::HIGH` executes immediately anyway.
+            _wait_for_ungranted_lock_count(
+                holder, expected_count=2, use_extended=False, timeout=5.0
+            )
 
-        # Execute `holder`'s mid-transaction `UPDATE` (+ 50) and `COMMIT` via the
-        # reserved `HIGH` lane, releasing the lock and draining all 4 waiters.
-        t0 = time.monotonic()
-        holder.execute("UPDATE items SET v = v + 50 WHERE id = 1")
-        holder.execute("COMMIT")
-        elapsed = time.monotonic() - t0
-        assert elapsed < 2.0, (
-            f"Reserved-lane holder UPDATE+COMMIT stalled ({elapsed:.2f}s)"
-        )
-        assert holder.info.transaction_status == TransactionStatus.IDLE
+            # Execute `holder`'s mid-transaction `UPDATE` (+ 50) and `COMMIT` via
+            # the reserved `HIGH` lane, releasing the lock and draining all waiters.
+            t0 = time.monotonic()
+            holder.execute("UPDATE items SET v = v + 50 WHERE id = 1")
+            holder.execute("COMMIT")
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.0, (
+                f"Reserved-lane holder UPDATE+COMMIT stalled ({elapsed:.2f}s)"
+            )
+            assert holder.info.transaction_status == TransactionStatus.IDLE
 
-        for t in threads:
-            t.join(timeout=10.0)
-            assert not t.is_alive(), "IDLE waiter thread timed out after COMMIT"
-        assert not errors, errors
+            for t in threads:
+                t.join(timeout=10.0)
+                assert not t.is_alive(), "IDLE waiter thread timed out after COMMIT"
+            assert not errors, errors
+        finally:
+            _cleanup_blocked_workers(
+                srv,
+                threads,
+                waiter_conns=waiters,
+                holder_conn=holder,
+                barrier=start_barrier,
+            )
 
         assert holder.execute("SELECT v FROM items WHERE id = 1").fetchone() == (54,)
         assert holder.execute(
@@ -435,33 +531,40 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
         t_sleep_start = time.monotonic()
         t_s1 = threading.Thread(target=run_sleep, args=(1, sleep_1), daemon=True)
         t_s2 = threading.Thread(target=run_sleep, args=(2, sleep_2), daemon=True)
-        t_s1.start()
-        t_s2.start()
+        try:
+            t_s1.start()
+            t_s2.start()
 
-        # Without `ScopedBlockingWait` around `SleepUntilInterruptible`, these
-        # two `pg_sleep(10)` calls would consume all `worker_threads = 2` and
-        # wedge `admin` for the full 10 seconds before `pg_stat_activity` or
-        # `pg_terminate_backend` could ever run.
-        _wait_for_active_queries(
-            admin,
-            {pid1: "pg_sleep", pid2: "pg_sleep"},
-            timeout=5.0,
-        )
+            # Without `ScopedBlockingWait` around `SleepUntilInterruptible`, these
+            # two `pg_sleep(10)` calls would consume all `worker_threads = 2` and
+            # wedge `admin` for the full 10 seconds before `pg_stat_activity` or
+            # `pg_terminate_backend` could ever run.
+            _wait_for_active_queries(
+                admin,
+                {pid1: "pg_sleep", pid2: "pg_sleep"},
+                timeout=5.0,
+            )
 
-        assert admin.execute("SELECT pg_terminate_backend(%t)", (pid1,)).fetchone() == (
-            True,
-        )
-        assert admin.execute("SELECT pg_terminate_backend(%t)", (pid2,)).fetchone() == (
-            True,
-        )
+            assert admin.execute(
+                "SELECT pg_terminate_backend(%t)", (pid1,)
+            ).fetchone() == (True,)
+            assert admin.execute(
+                "SELECT pg_terminate_backend(%t)", (pid2,)
+            ).fetchone() == (True,)
 
-        t_s1.join(timeout=5.0)
-        t_s2.join(timeout=5.0)
-        sleep_elapsed = time.monotonic() - t_sleep_start
-        assert not t_s1.is_alive() and not t_s2.is_alive()
-        assert sleep_elapsed < 3.0, (
-            f"Terminated pg_sleep took too long to unwind ({sleep_elapsed:.2f}s)"
-        )
+            t_s1.join(timeout=5.0)
+            t_s2.join(timeout=5.0)
+            sleep_elapsed = time.monotonic() - t_sleep_start
+            assert not t_s1.is_alive() and not t_s2.is_alive()
+            assert sleep_elapsed < 3.0, (
+                f"Terminated pg_sleep took too long to unwind ({sleep_elapsed:.2f}s)"
+            )
+        finally:
+            _cleanup_blocked_workers(
+                srv,
+                (t_s1, t_s2),
+                waiter_conns=(sleep_1, sleep_2),
+            )
 
         assert set(sleep_errors.keys()) == {1, 2}, sleep_errors
         for idx in (1, 2):
@@ -508,36 +611,44 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
             args=(c3, "CREATE TABLE ddl_waiter_2 (id INT PRIMARY KEY)"),
             daemon=True,
         )
-        t_d1.start()
-        t_d2.start()
+        try:
+            t_d1.start()
+            t_d2.start()
 
-        # `pg_catalog.pg_stat_activity` is lock-free (`IsLockFreeAdminSelect`)
-        # so `obs` skips `SharedGate`'s `waiting_writers` queue and runs on a
-        # compensation thread while `c2` & `c3` hold both core worker threads.
-        _wait_for_active_queries(
-            obs,
-            {
-                c2.info.backend_pid: "ddl_waiter_1",
-                c3.info.backend_pid: "ddl_waiter_2",
-            },
-            timeout=5.0,
-        )
-        # Allow both worker threads to step from `ScopedStatementActivity`
-        # into `SharedGate::LockExclusiveInterruptible` before `c1` commits.
-        time.sleep(0.05)
+            # `pg_catalog.pg_stat_activity` is lock-free (`IsLockFreeAdminSelect`)
+            # so `obs` skips `SharedGate`'s `waiting_writers` queue and runs on a
+            # compensation thread while `c2` & `c3` hold both core worker threads.
+            _wait_for_active_queries(
+                obs,
+                {
+                    c2.info.backend_pid: "ddl_waiter_1",
+                    c3.info.backend_pid: "ddl_waiter_2",
+                },
+                timeout=5.0,
+            )
+            # Allow both worker threads to step from `ScopedStatementActivity`
+            # into `SharedGate::LockExclusiveInterruptible` before `c1` commits.
+            time.sleep(0.05)
 
-        t_ddl_unblock = time.monotonic()
-        assert c1.execute("SELECT v FROM items WHERE id = 1").fetchone() == (10,)
-        c1.execute("COMMIT")
-        ddl_elapsed = time.monotonic() - t_ddl_unblock
-        assert ddl_elapsed < 2.0, (
-            f"Holder SELECT+COMMIT stalled behind blocked DDLs ({ddl_elapsed:.2f}s)"
-        )
+            t_ddl_unblock = time.monotonic()
+            assert c1.execute("SELECT v FROM items WHERE id = 1").fetchone() == (10,)
+            c1.execute("COMMIT")
+            ddl_elapsed = time.monotonic() - t_ddl_unblock
+            assert ddl_elapsed < 2.0, (
+                f"Holder SELECT+COMMIT stalled behind blocked DDLs ({ddl_elapsed:.2f}s)"
+            )
 
-        t_d1.join(timeout=5.0)
-        t_d2.join(timeout=5.0)
-        assert not t_d1.is_alive() and not t_d2.is_alive()
-        assert not ddl_errors, ddl_errors
+            t_d1.join(timeout=5.0)
+            t_d2.join(timeout=5.0)
+            assert not t_d1.is_alive() and not t_d2.is_alive()
+            assert not ddl_errors, ddl_errors
+        finally:
+            _cleanup_blocked_workers(
+                srv,
+                (t_d1, t_d2),
+                waiter_conns=(c2, c3),
+                holder_conn=c1,
+            )
 
         obs.execute("INSERT INTO ddl_waiter_1 VALUES (1)")
         obs.execute("INSERT INTO ddl_waiter_2 VALUES (2)")
@@ -580,32 +691,41 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
 
         t_r1 = threading.Thread(target=run_deferrable_reader, args=(1, c2), daemon=True)
         t_r2 = threading.Thread(target=run_deferrable_reader, args=(2, c3), daemon=True)
-        t_r1.start()
-        t_r2.start()
+        try:
+            t_r1.start()
+            t_r2.start()
 
-        _wait_for_active_queries(
-            obs,
-            {
-                c2.info.backend_pid: "SELECT v FROM items WHERE id = 1",
-                c3.info.backend_pid: "SELECT v FROM items WHERE id = 1",
-            },
-            timeout=5.0,
-        )
-        # Allow both reader worker threads to enter `SsiManager::AcquireSafeSnapshot`.
-        time.sleep(0.05)
+            _wait_for_active_queries(
+                obs,
+                {
+                    c2.info.backend_pid: "SELECT v FROM items WHERE id = 1",
+                    c3.info.backend_pid: "SELECT v FROM items WHERE id = 1",
+                },
+                timeout=5.0,
+            )
+            # Allow both reader worker threads to enter
+            # `SsiManager::AcquireSafeSnapshot`.
+            time.sleep(0.05)
 
-        t_def_unblock = time.monotonic()
-        c1.execute("COMMIT")
-        def_elapsed = time.monotonic() - t_def_unblock
-        assert def_elapsed < 2.0, (
-            f"SERIALIZABLE RW COMMIT stalled behind DEFERRABLE readers "
-            f"({def_elapsed:.2f}s)"
-        )
+            t_def_unblock = time.monotonic()
+            c1.execute("COMMIT")
+            def_elapsed = time.monotonic() - t_def_unblock
+            assert def_elapsed < 2.0, (
+                f"SERIALIZABLE RW COMMIT stalled behind DEFERRABLE readers "
+                f"({def_elapsed:.2f}s)"
+            )
 
-        t_r1.join(timeout=5.0)
-        t_r2.join(timeout=5.0)
-        assert not t_r1.is_alive() and not t_r2.is_alive()
-        assert not def_errors, def_errors
+            t_r1.join(timeout=5.0)
+            t_r2.join(timeout=5.0)
+            assert not t_r1.is_alive() and not t_r2.is_alive()
+            assert not def_errors, def_errors
+        finally:
+            _cleanup_blocked_workers(
+                srv,
+                (t_r1, t_r2),
+                waiter_conns=(c2, c3),
+                holder_conn=c1,
+            )
 
         # `c1` committed with zero outgoing `rw-conflicts`, so both `DEFERRABLE`
         # readers keep their pre-commit safe snapshot (`v == 10`) while new
