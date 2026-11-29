@@ -188,6 +188,55 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
   return std::nullopt;
 }
 
+std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
+                                                 int64_t con_oid) {
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    // 1. Primary key constraint (`'p'`).
+    if (HasExplicitPrimaryKey(*tbl) &&
+        con_oid == PgPkConstraintOid(tbl->table_id)) {
+      std::vector<std::string_view> pk_cols;
+      pk_cols.reserve(tbl->pk_col_indices.size());
+      for (uint32_t col_idx : tbl->pk_col_indices) {
+        pk_cols.push_back((col_idx < tbl->columns.size())
+                              ? std::string_view(tbl->columns[col_idx].name)
+                              : std::string_view("?"));
+      }
+      return fmt::format("PRIMARY KEY ({})", fmt::join(pk_cols, ", "));
+    }
+
+    // 2. Constraint-backed UNIQUE indexes (`'u'`, `is_constraint == true`).
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (!idx.is_unique || !idx.is_constraint) {
+        continue;
+      }
+      if (con_oid == PgUniqueConstraintOid(idx.index_id)) {
+        std::vector<std::string_view> uq_cols;
+        uq_cols.reserve(idx.key_columns.size());
+        for (const IndexColumnDef& kc : idx.key_columns) {
+          uq_cols.push_back((kc.col_idx < tbl->columns.size())
+                                ? std::string_view(tbl->columns[kc.col_idx].name)
+                                : std::string_view("?"));
+        }
+        return fmt::format("UNIQUE ({})", fmt::join(uq_cols, ", "));
+      }
+    }
+
+    // 3. Table / column CHECK constraints (`'c'`).
+    for (size_t ci = 0; ci < tbl->check_constraints.size(); ++ci) {
+      if (con_oid ==
+          PgCheckConstraintOid(tbl->table_id, static_cast<uint32_t>(ci))) {
+        return fmt::format("CHECK ({})", tbl->check_constraints[ci].expr_sql);
+      }
+    }
+  }
+
+  return std::nullopt;
+}
+
 bool IsPgRelationPublishable(const Catalog& catalog, int64_t rel_oid) {
   for (const auto& tbl : catalog.ListTables()) {
     if (tbl != nullptr && PgTableOid(tbl->table_id) == rel_oid) {

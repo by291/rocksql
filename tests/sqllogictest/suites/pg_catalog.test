@@ -90,7 +90,7 @@ SELECT
   (SELECT COUNT(*) FROM pg_catalog.pg_inherits),
   (SELECT COUNT(*) FROM pg_catalog.pg_tablespace)
 ----
-0	0	0	0
+0	2	0	0
 
 # -----------------------------------------------------------------------------
 # 2. Live pg_class, pg_attribute (_rowid excluded, NUMERIC typmod), pg_index
@@ -172,7 +172,7 @@ SELECT
   pg_relation_is_publishable(16385),
   pg_get_statisticsobjdef_columns(1)
 ----
-t	NULL	NULL		16385	t	NULL
+t	NULL	NULL	x	16385	t	NULL
 
 query TTTTTTTTTT nosort
 SELECT

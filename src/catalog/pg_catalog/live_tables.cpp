@@ -86,8 +86,8 @@ constexpr VirtualColumnDef kPgClassCols[] = {
 std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
                                   int64_t relnamespace, int64_t relam,
                                   bool relhasindex, std::string relkind,
-                                  int32_t relnatts, double reltuples,
-                                  std::string relreplident) {
+                                  int32_t relnatts, int32_t relchecks,
+                                  double reltuples, std::string relreplident) {
   return {
       Value::MakeInt8(oid),
       Value::MakeText(relname),
@@ -107,7 +107,7 @@ std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
       Value::MakeText("p"),                    // relpersistence
       Value::MakeText(std::move(relkind)),
       Value::MakeInt4(relnatts),
-      Value::MakeInt4(0),                      // relchecks
+      Value::MakeInt4(relchecks),
       Value::MakeBool(false),                  // relhasrules
       Value::MakeBool(false),                  // relhastriggers
       Value::MakeBool(false),                  // relhassubclass
@@ -142,6 +142,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
     const bool has_pk = HasExplicitPrimaryKey(*tbl);
     const bool has_index = has_pk || !tbl->indexes.empty();
     const int32_t natts = static_cast<int32_t>(VirtualUserColumnCount(*tbl));
+    const int32_t nchecks = static_cast<int32_t>(tbl->check_constraints.size());
 
     double reltuples = 0.0;
     if (const auto stats = catalog->GetTableStats(tbl->table_id);
@@ -152,7 +153,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
     // Emit the table relation itself (`relkind = 'r'`).
     const std::vector<Value> tbl_row = MakePgClassRow(
         PgTableOid(tbl->table_id), tbl->table_name, ns_oid, kHeapAmOid,
-        has_index, "r", natts, reltuples, "d");
+        has_index, "r", natts, nchecks, reltuples, "d");
     rows.push_back(ProjectVirtualRow(tbl_row, projected_col_indices));
 
     // Emit the explicit primary-key index (`relkind = 'i'`) when present.
@@ -160,7 +161,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
       const std::vector<Value> pk_row = MakePgClassRow(
           PgPkIndexOid(tbl->table_id), tbl->table_name + "_pkey", ns_oid,
           kBtreeAmOid, false, "i",
-          static_cast<int32_t>(tbl->pk_col_indices.size()), reltuples, "n");
+          static_cast<int32_t>(tbl->pk_col_indices.size()), 0, reltuples, "n");
       rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
     }
 
@@ -168,9 +169,21 @@ std::vector<std::vector<Value>> MaterializePgClass(
     for (const IndexCatalogEntry& idx : tbl->indexes) {
       const std::vector<Value> idx_row = MakePgClassRow(
           PgIndexOid(idx.index_id), idx.index_name, ns_oid, kBtreeAmOid, false,
-          "i", static_cast<int32_t>(idx.key_columns.size()), reltuples, "n");
+          "i", static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n");
       rows.push_back(ProjectVirtualRow(idx_row, projected_col_indices));
     }
+  }
+
+  // Emit every sequence (`relkind = 'S'`) with its deterministic
+  // `PgSequenceOid(seq_id)`.
+  for (const SequenceCatalogEntry& seq : catalog->ListSequences()) {
+    const int64_t ns_oid = (seq.schema_name == "pg_catalog")
+                               ? kPgCatalogNsOid
+                               : kPublicNsOid;
+    const std::vector<Value> seq_row = MakePgClassRow(
+        PgSequenceOid(seq.seq_id), seq.seq_name, ns_oid, 0, false, "S", 3, 0,
+        1.0, "n");
+    rows.push_back(ProjectVirtualRow(seq_row, projected_col_indices));
   }
 
   return rows;
@@ -282,6 +295,14 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
       const ColumnDef& col = tbl->columns[i];
       const PgAttributeMeta meta = BuildPgAttributeMeta(col.type);
 
+      const bool has_def = col.default_expr_sql.has_value();
+      const char* attidentity_str = "";
+      if (col.identity == IdentityKind::ALWAYS) {
+        attidentity_str = "a";
+      } else if (col.identity == IdentityKind::BY_DEFAULT) {
+        attidentity_str = "d";
+      }
+
       const std::vector<Value> full_row = {
           Value::MakeInt8(rel_oid),
           Value::MakeText(col.name),
@@ -297,9 +318,9 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeText(meta.attstorage),
           Value::MakeText(""),                            // attcompression
           Value::MakeBool(!col.nullable),
-          Value::MakeBool(false),                         // atthasdef
+          Value::MakeBool(has_def),                       // atthasdef
           Value::MakeBool(false),                         // atthasmissing
-          Value::MakeText(""),                            // attidentity
+          Value::MakeText(attidentity_str),               // attidentity
           Value::MakeText(""),                            // attgenerated
           Value::MakeBool(false),                         // attisdropped
           Value::MakeBool(true),                          // attislocal
@@ -625,6 +646,179 @@ std::vector<std::vector<Value>> MaterializePgLocks(
   return rows;
 }
 
+// =============================================================================
+// 6. pg_attrdef
+// =============================================================================
+
+constexpr VirtualColumnDef kPgAttrdefCols[] = {
+    {"oid", LogicalType{TypeId::INT8}},
+    {"adrelid", LogicalType{TypeId::INT8}},
+    {"adnum", LogicalType{TypeId::INT4}},
+    {"adbin", LogicalType{TypeId::TEXT}},
+};
+
+std::vector<std::vector<Value>> MaterializePgAttrdef(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    const int64_t rel_oid = PgTableOid(tbl->table_id);
+    const uint32_t user_cols = VirtualUserColumnCount(*tbl);
+
+    for (uint32_t i = 0; i < user_cols; ++i) {
+      const ColumnDef& col = tbl->columns[i];
+      if (!col.default_expr_sql.has_value()) {
+        continue;
+      }
+
+      const uint32_t attnum = i + 1;
+      const std::vector<Value> full_row = {
+          Value::MakeInt8(PgAttrdefOid(tbl->table_id, attnum)),
+          Value::MakeInt8(rel_oid),
+          Value::MakeInt4(static_cast<int32_t>(attnum)),
+          Value::MakeText(*col.default_expr_sql),
+      };
+      rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
+// =============================================================================
+// 7. pg_constraint
+// =============================================================================
+
+constexpr VirtualColumnDef kPgConstraintCols[] = {
+    {"oid", LogicalType{TypeId::INT8}},
+    {"conname", LogicalType{TypeId::TEXT}},
+    {"connamespace", LogicalType{TypeId::INT8}},
+    {"contype", LogicalType{TypeId::TEXT}},
+    {"condeferrable", LogicalType{TypeId::BOOLEAN}},
+    {"condeferred", LogicalType{TypeId::BOOLEAN}},
+    {"convalidated", LogicalType{TypeId::BOOLEAN}},
+    {"conrelid", LogicalType{TypeId::INT8}},
+    {"contypid", LogicalType{TypeId::INT8}},
+    {"conindid", LogicalType{TypeId::INT8}},
+    {"conparentid", LogicalType{TypeId::INT8}},
+    {"confrelid", LogicalType{TypeId::INT8}},
+    {"confupdtype", LogicalType{TypeId::TEXT}},
+    {"confdeltype", LogicalType{TypeId::TEXT}},
+    {"confmatchtype", LogicalType{TypeId::TEXT}},
+    {"conislocal", LogicalType{TypeId::BOOLEAN}},
+    {"coninhcount", LogicalType{TypeId::INT4}},
+    {"connoinherit", LogicalType{TypeId::BOOLEAN}},
+    {"conperiod", LogicalType{TypeId::BOOLEAN}},
+    {"conkey", LogicalType{TypeId::TEXT}},
+    {"confkey", LogicalType{TypeId::TEXT}},
+};
+
+std::string FormatConKeyArray(std::span<const uint32_t> col_indices) {
+  std::string out = "{";
+  for (size_t i = 0; i < col_indices.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out += std::to_string(col_indices[i] + 1);
+  }
+  out.push_back('}');
+  return out;
+}
+
+std::vector<Value> MakePgConstraintRow(int64_t oid, std::string conname,
+                                       int64_t ns_oid, std::string contype,
+                                       int64_t conrelid, int64_t conindid,
+                                       std::optional<std::string> conkey) {
+  return {
+      Value::MakeInt8(oid),
+      Value::MakeText(std::move(conname)),
+      Value::MakeInt8(ns_oid),
+      Value::MakeText(std::move(contype)),
+      Value::MakeBool(false),  // condeferrable
+      Value::MakeBool(false),  // condeferred
+      Value::MakeBool(true),   // convalidated
+      Value::MakeInt8(conrelid),
+      Value::MakeInt8(0),      // contypid
+      Value::MakeInt8(conindid),
+      Value::MakeInt8(0),      // conparentid
+      Value::MakeInt8(0),      // confrelid
+      Value::MakeText(" "),    // confupdtype
+      Value::MakeText(" "),    // confdeltype
+      Value::MakeText(" "),    // confmatchtype
+      Value::MakeBool(true),   // conislocal
+      Value::MakeInt4(0),      // coninhcount
+      Value::MakeBool(false),  // connoinherit
+      Value::MakeBool(false),  // conperiod
+      conkey.has_value() ? Value::MakeText(std::move(*conkey))
+                         : Value::Null(LogicalType{TypeId::TEXT}),
+      Value::Null(LogicalType{TypeId::TEXT}),  // confkey
+  };
+}
+
+std::vector<std::vector<Value>> MaterializePgConstraint(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    const int64_t rel_oid = PgTableOid(tbl->table_id);
+    const int64_t ns_oid = (tbl->schema_name == "pg_catalog")
+                               ? kPgCatalogNsOid
+                               : kPublicNsOid;
+
+    // 1. Primary key constraint (`contype = 'p'`).
+    if (HasExplicitPrimaryKey(*tbl)) {
+      const std::vector<Value> pk_row = MakePgConstraintRow(
+          PgPkConstraintOid(tbl->table_id), tbl->table_name + "_pkey", ns_oid,
+          "p", rel_oid, PgPkIndexOid(tbl->table_id),
+          FormatConKeyArray(tbl->pk_col_indices));
+      rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
+    }
+
+    // 2. Constraint-backed UNIQUE indexes (`contype = 'u'`, `is_constraint ==
+    //    true`). Standalone `CREATE UNIQUE INDEX` rows are intentionally
+    //    excluded here, matching PostgreSQL.
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (!idx.is_unique || !idx.is_constraint) {
+        continue;
+      }
+      std::vector<uint32_t> cols;
+      cols.reserve(idx.key_columns.size());
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        cols.push_back(kc.col_idx);
+      }
+      const std::vector<Value> uq_row = MakePgConstraintRow(
+          PgUniqueConstraintOid(idx.index_id), idx.index_name, ns_oid, "u",
+          rel_oid, PgIndexOid(idx.index_id), FormatConKeyArray(cols));
+      rows.push_back(ProjectVirtualRow(uq_row, projected_col_indices));
+    }
+
+    // 3. Table & column CHECK constraints (`contype = 'c'`).
+    for (size_t ci = 0; ci < tbl->check_constraints.size(); ++ci) {
+      const std::vector<Value> chk_row = MakePgConstraintRow(
+          PgCheckConstraintOid(tbl->table_id, static_cast<uint32_t>(ci)),
+          tbl->check_constraints[ci].name, ns_oid, "c", rel_oid, 0,
+          std::nullopt);
+      rows.push_back(ProjectVirtualRow(chk_row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -651,6 +845,20 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgIndexCols,
       .estimate_rows = &EstimateLiveCatalogRows,
       .materialize = &MaterializePgIndex,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_attrdef",
+      .columns = kPgAttrdefCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgAttrdef,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_constraint",
+      .columns = kPgConstraintCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgConstraint,
   });
 
   registry.RegisterTable(VirtualTable{

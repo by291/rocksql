@@ -84,8 +84,9 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
 
   // Catalog-dependent pg_catalog helpers must NOT be folded in stateless RBO.
-  for (std::string_view name : {"pg_get_indexdef", "pg_relation_is_publishable",
-                                "pg_get_serial_sequence"}) {
+  for (std::string_view name :
+       {"pg_get_indexdef", "pg_relation_is_publishable",
+        "pg_get_constraintdef", "pg_get_serial_sequence"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::CATALOG_DEPENDENT) << name;
@@ -98,8 +99,7 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
         "__array_subscript", "__array_op_any", "__array_op_all",
         "current_schema", "current_database", "version", "pg_get_userbyid",
         "pg_table_is_visible", "format_type", "pg_get_expr",
-        "pg_get_constraintdef", "pg_partition_ancestors",
-        "pg_get_statisticsobjdef_columns"}) {
+        "pg_partition_ancestors", "pg_get_statisticsobjdef_columns"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::IMMUTABLE) << name;

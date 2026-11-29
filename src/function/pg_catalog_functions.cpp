@@ -172,12 +172,16 @@ Status EvalPgGetExprRow(const BoundScalarFuncExpr& /*sf*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
-  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
+      (arg_vecs.size() >= 3 && arg_vecs[2].IsNull(in_idx))) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
 
-  dst->SetText(out_idx, "");
+  // `pg_attrdef.adbin` persists canonical SQL expression text produced by
+  // `ast::FormatExpr`, so `pg_get_expr(adbin, adrelid [, pretty])` returns the
+  // non-NULL expression text verbatim.
+  dst->SetText(out_idx, arg_vecs[0].GetText(in_idx));
   return Status::Ok();
 }
 
@@ -252,7 +256,7 @@ Status EvalPgGetIndexDefRow(const BoundScalarFuncExpr& /*sf*/,
 }
 
 // -----------------------------------------------------------------------------
-// pg_get_constraintdef(con_oid [, pretty]) -> TEXT (NULL stub)
+// pg_get_constraintdef(con_oid [, pretty]) -> TEXT (CATALOG_DEPENDENT)
 // -----------------------------------------------------------------------------
 
 Result<std::unique_ptr<BoundExpr>> BindPgGetConstraintDef(
@@ -282,6 +286,33 @@ Result<std::unique_ptr<BoundExpr>> BindPgGetConstraintDef(
   }
 
   return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
+Status EvalPgGetConstraintDefRow(const BoundScalarFuncExpr& /*sf*/,
+                                 const std::vector<Vector>& arg_vecs,
+                                 size_t in_idx, Vector* dst, size_t out_idx,
+                                 const ExecContext* ctx) {
+  for (const Vector& v : arg_vecs) {
+    if (v.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "pg_get_constraintdef requires ExecContext::catalog");
+  }
+
+  const int64_t con_oid = arg_vecs[0].GetInt8(in_idx);
+  const std::optional<std::string> def =
+      FormatPgConstraintDef(*ctx->catalog, con_oid);
+  if (!def.has_value()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetText(out_idx, *def);
+  }
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -614,9 +645,9 @@ void RegisterPgCatalogFunctions(FunctionRegistry& registry) {
       .aliases = {},
       .min_args = 1,
       .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .bind = &BindPgGetConstraintDef,
-      .eval = &RunScalarRowLoop<&EvalAlwaysNullRow>,
+      .eval = &RunScalarRowLoop<&EvalPgGetConstraintDefRow>,
   });
 
   registry.RegisterScalar(ScalarFunction{

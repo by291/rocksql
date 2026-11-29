@@ -256,7 +256,8 @@ TEST(M4PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexe
   EXPECT_FALSE(idx.rows[2][4].GetBool());
   EXPECT_EQ(idx.rows[2][5].GetText(), "1");
 
-  // 8. Empty compatibility virtual tables execute cleanly with 0 rows.
+  // 8. Live `pg_attrdef` / `pg_constraint` and empty compatibility virtual
+  //    tables execute cleanly (`users` has 1 PK constraint; 0 column defaults).
   EXPECT_EQ(MustExecOne(s.get(), "SELECT COUNT(*) FROM pg_catalog.pg_attrdef")
                 .rows[0][0]
                 .GetInt8(),
@@ -265,7 +266,7 @@ TEST(M4PgCatalogTest, VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexe
       MustExecOne(s.get(), "SELECT COUNT(*) FROM pg_catalog.pg_constraint")
           .rows[0][0]
           .GetInt8(),
-      0);
+      1);
   EXPECT_EQ(MustExecOne(s.get(), "SELECT COUNT(*) FROM pg_catalog.pg_inherits")
                 .rows[0][0]
                 .GetInt8(),
@@ -520,7 +521,7 @@ TEST(M4PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
   EXPECT_EQ(funcs.rows[0][18].GetText(), "numeric(10,2)");
   EXPECT_TRUE(funcs.rows[0][19].IsNull());
   EXPECT_TRUE(funcs.rows[0][20].IsNull());
-  EXPECT_EQ(funcs.rows[0][21].GetText(), "");
+  EXPECT_EQ(funcs.rows[0][21].GetText(), "x");
   EXPECT_EQ(funcs.rows[0][22].GetText(), "1 2");
   EXPECT_TRUE(funcs.rows[0][23].IsNull());
 }

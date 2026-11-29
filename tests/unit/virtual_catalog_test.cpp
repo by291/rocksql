@@ -149,6 +149,14 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_attrdef"),
                                nullptr),
+      16.0);
+  EXPECT_DOUBLE_EQ(
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_constraint"),
+                               nullptr),
+      16.0);
+  EXPECT_DOUBLE_EQ(
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_inherits"),
+                               nullptr),
       0.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_class"), nullptr),

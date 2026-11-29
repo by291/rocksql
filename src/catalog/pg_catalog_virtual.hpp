@@ -86,6 +86,27 @@ inline constexpr int64_t kDefaultCollationOid = 100;
   return 1'000'000'000LL + static_cast<int64_t>(index_id);
 }
 
+[[nodiscard]] constexpr int64_t PgAttrdefOid(uint32_t table_id,
+                                             uint32_t attnum) noexcept {
+  return 1'200'000'000LL + static_cast<int64_t>(table_id) * 10'000LL +
+         static_cast<int64_t>(attnum);
+}
+
+[[nodiscard]] constexpr int64_t PgPkConstraintOid(uint32_t table_id) noexcept {
+  return 1'500'000'000LL + static_cast<int64_t>(table_id);
+}
+
+[[nodiscard]] constexpr int64_t PgUniqueConstraintOid(
+    uint32_t index_id) noexcept {
+  return 1'600'000'000LL + static_cast<int64_t>(index_id);
+}
+
+[[nodiscard]] constexpr int64_t PgCheckConstraintOid(
+    uint32_t table_id, uint32_t check_idx) noexcept {
+  return 1'800'000'000LL + static_cast<int64_t>(table_id) * 10'000LL +
+         static_cast<int64_t>(check_idx) + 1LL;
+}
+
 // Encodes `NUMERIC(precision, scale)` into PostgreSQL's `pg_attribute.atttypmod`
 // packing formula: `((precision << 16) | scale) + VARHDRSZ (4)`.
 [[nodiscard]] constexpr int32_t EncodeNumericTypmod(uint8_t precision,
@@ -222,6 +243,11 @@ class VirtualCatalogRegistry {
 // key column expression (when `colno > 0`) for `pg_get_indexdef(oid, col, ...)`.
 [[nodiscard]] std::optional<std::string> FormatPgIndexDef(
     const Catalog& catalog, int64_t indexrelid, int32_t colno);
+
+// Reconstructs a PostgreSQL constraint definition (`PRIMARY KEY (...)`,
+// `UNIQUE (...)`, or `CHECK (...)`) for `pg_get_constraintdef(con_oid [, ...])`.
+[[nodiscard]] std::optional<std::string> FormatPgConstraintDef(
+    const Catalog& catalog, int64_t con_oid);
 
 // Returns true when `rel_oid` corresponds to a publishable user table.
 [[nodiscard]] bool IsPgRelationPublishable(const Catalog& catalog,

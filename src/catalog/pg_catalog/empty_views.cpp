@@ -17,37 +17,6 @@
 namespace rocksql::pg_catalog_detail {
 namespace {
 
-constexpr VirtualColumnDef kPgAttrdefCols[] = {
-    {"oid", LogicalType{TypeId::INT8}},
-    {"adrelid", LogicalType{TypeId::INT8}},
-    {"adnum", LogicalType{TypeId::INT4}},
-    {"adbin", LogicalType{TypeId::TEXT}},
-};
-
-constexpr VirtualColumnDef kPgConstraintCols[] = {
-    {"oid", LogicalType{TypeId::INT8}},
-    {"conname", LogicalType{TypeId::TEXT}},
-    {"connamespace", LogicalType{TypeId::INT8}},
-    {"contype", LogicalType{TypeId::TEXT}},
-    {"condeferrable", LogicalType{TypeId::BOOLEAN}},
-    {"condeferred", LogicalType{TypeId::BOOLEAN}},
-    {"convalidated", LogicalType{TypeId::BOOLEAN}},
-    {"conrelid", LogicalType{TypeId::INT8}},
-    {"contypid", LogicalType{TypeId::INT8}},
-    {"conindid", LogicalType{TypeId::INT8}},
-    {"conparentid", LogicalType{TypeId::INT8}},
-    {"confrelid", LogicalType{TypeId::INT8}},
-    {"confupdtype", LogicalType{TypeId::TEXT}},
-    {"confdeltype", LogicalType{TypeId::TEXT}},
-    {"confmatchtype", LogicalType{TypeId::TEXT}},
-    {"conislocal", LogicalType{TypeId::BOOLEAN}},
-    {"coninhcount", LogicalType{TypeId::INT4}},
-    {"connoinherit", LogicalType{TypeId::BOOLEAN}},
-    {"conperiod", LogicalType{TypeId::BOOLEAN}},
-    {"conkey", LogicalType{TypeId::TEXT}},
-    {"confkey", LogicalType{TypeId::TEXT}},
-};
-
 constexpr VirtualColumnDef kPgInheritsCols[] = {
     {"inhrelid", LogicalType{TypeId::INT8}},
     {"inhparent", LogicalType{TypeId::INT8}},
@@ -145,8 +114,6 @@ constexpr VirtualColumnDef kPgRulesCols[] = {
 // -----------------------------------------------------------------------------
 
 void RegisterEmptyPgCatalogViews(VirtualCatalogRegistry& registry) {
-  registry.RegisterTable(VirtualTable{"pg_attrdef", kPgAttrdefCols});
-  registry.RegisterTable(VirtualTable{"pg_constraint", kPgConstraintCols});
   registry.RegisterTable(VirtualTable{"pg_inherits", kPgInheritsCols});
   registry.RegisterTable(VirtualTable{"pg_tablespace", kPgTablespaceCols});
   registry.RegisterTable(VirtualTable{"pg_statistic_ext", kPgStatisticExtCols});
