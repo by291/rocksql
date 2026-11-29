@@ -817,6 +817,15 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
 
       fold_limit_slot(lim.limit);
       fold_limit_slot(lim.offset);
+
+      // Eliminate vacuous `LogicalLimit(nullptr, nullptr)` when compound
+      // constant expressions (e.g. `LIMIT COALESCE(NULL::INT8, NULL::INT8)`)
+      // fold away both clauses, avoiding empty `Limit ()` nodes in `EXPLAIN`.
+      if (lim.limit == nullptr && lim.offset == nullptr &&
+          !lim.children.empty() && lim.children[0] != nullptr) {
+        return std::move(lim.children[0]);
+      }
+
       return node;
     }
 

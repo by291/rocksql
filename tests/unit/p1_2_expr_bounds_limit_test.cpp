@@ -198,6 +198,17 @@ TEST(P12ExprBoundsLimitTest, ScalarExprAndSubqueryInLimitOffset) {
   }
   EXPECT_NE(plan_text.find("limit=$1"), std::string::npos) << plan_text;
   EXPECT_NE(plan_text.find("offset=$2"), std::string::npos) << plan_text;
+
+  // Compound constant NULL `LIMIT COALESCE(NULL::INT8, NULL::INT8)` folds away
+  // the vacuous `LogicalLimit` completely so `EXPLAIN` never emits `Limit ()`.
+  auto null_coal_exp = env.session->Execute(
+      "EXPLAIN SELECT id FROM t LIMIT COALESCE(NULL::INT8, NULL::INT8)");
+  ASSERT_TRUE(null_coal_exp.ok()) << null_coal_exp.status().message();
+  std::string null_coal_plan;
+  for (const auto& row : null_coal_exp.value()[0].rows) {
+    null_coal_plan += row[0].GetText() + "\n";
+  }
+  EXPECT_EQ(null_coal_plan.find("Limit"), std::string::npos) << null_coal_plan;
 }
 
 TEST(P12ExprBoundsLimitTest, PhysicalIndexScanEvaluatesParamAndNullShortCircuit) {
