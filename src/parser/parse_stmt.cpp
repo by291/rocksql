@@ -1159,17 +1159,11 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
   return out;
 }
 
-// Parses `UpdateStmt`: `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]
-// [RETURNING ...]`. Rejects `FROM`, `WITH`, and array/field `indirection`.
+// Parses `UpdateStmt`: `[WITH ctes...] UPDATE [schema.]table [AS alias] SET
+// ... [FROM ...] [WHERE ...] [RETURNING ...]`. Rejects array/field
+// `indirection` targets.
 Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
     const PgQuery__UpdateStmt& stmt) {
-  if (!PbNodes(stmt.from_clause, stmt.n_from_clause).empty()) {
-    return Unsupported("UPDATE ... FROM");
-  }
-  if (stmt.with_clause != nullptr) {
-    return Unsupported("WITH (CTE) in UPDATE");
-  }
-
   if (stmt.relation == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: UpdateStmt missing relation");
@@ -1185,6 +1179,28 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
 
   auto out = std::make_unique<ast::UpdateStmt>();
   out->target = std::move(rel.value());
+
+  if (stmt.with_clause != nullptr) {
+    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+        !w_st.ok()) {
+      return w_st;
+    }
+  }
+
+  const auto from_nodes = PbNodes(stmt.from_clause, stmt.n_from_clause);
+  if (!from_nodes.empty()) {
+    auto root_from = ParseTableExpr(from_nodes[0]);
+    if (!root_from.ok()) return root_from.status();
+    std::unique_ptr<ast::TableExpr> cur = std::move(root_from.value());
+    for (size_t i = 1; i < from_nodes.size(); ++i) {
+      auto next = ParseTableExpr(from_nodes[i]);
+      if (!next.ok()) return next.status();
+      cur = std::make_unique<ast::JoinTableExpr>(
+          ast::JoinType::CROSS, std::move(cur), std::move(next.value()));
+    }
+    out->from_expr = std::move(cur);
+  }
+
   out->assignments.reserve(targets.size());
 
   for (const PgQuery__Node* t_node : targets) {
@@ -1230,17 +1246,10 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
   return out;
 }
 
-// Parses `DeleteStmt`: `DELETE FROM [schema.]table [AS alias] [WHERE ...]
-// [RETURNING ...]`. Rejects `USING` and `WITH`.
+// Parses `DeleteStmt`: `[WITH ctes...] DELETE FROM [schema.]table [AS alias]
+// [USING ...] [WHERE ...] [RETURNING ...]`.
 Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
     const PgQuery__DeleteStmt& stmt) {
-  if (!PbNodes(stmt.using_clause, stmt.n_using_clause).empty()) {
-    return Unsupported("DELETE ... USING");
-  }
-  if (stmt.with_clause != nullptr) {
-    return Unsupported("WITH (CTE) in DELETE");
-  }
-
   if (stmt.relation == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: DeleteStmt missing relation");
@@ -1250,6 +1259,27 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
 
   auto out = std::make_unique<ast::DeleteStmt>();
   out->target = std::move(rel.value());
+
+  if (stmt.with_clause != nullptr) {
+    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+        !w_st.ok()) {
+      return w_st;
+    }
+  }
+
+  const auto using_nodes = PbNodes(stmt.using_clause, stmt.n_using_clause);
+  if (!using_nodes.empty()) {
+    auto root_using = ParseTableExpr(using_nodes[0]);
+    if (!root_using.ok()) return root_using.status();
+    std::unique_ptr<ast::TableExpr> cur = std::move(root_using.value());
+    for (size_t i = 1; i < using_nodes.size(); ++i) {
+      auto next = ParseTableExpr(using_nodes[i]);
+      if (!next.ok()) return next.status();
+      cur = std::make_unique<ast::JoinTableExpr>(
+          ast::JoinType::CROSS, std::move(cur), std::move(next.value()));
+    }
+    out->using_expr = std::move(cur);
+  }
 
   if (stmt.where_clause != nullptr) {
     auto where_expr = ParseExpr(stmt.where_clause);

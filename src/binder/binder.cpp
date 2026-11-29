@@ -986,8 +986,22 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
 
   const uint64_t target_table_index = AllocateTableIndex();
 
+  // Build optional top-level `WITH` CTE scope visible across `FROM`, `SET`,
+  // `WHERE`, and `RETURNING` subqueries.
+  binder_detail::CteScope update_cte_scope;
+  const binder_detail::CteScope* cte_scope_ptr = nullptr;
+  if (!stmt.ctes.empty()) {
+    if (Status cte_st = BuildLocalCteScope(stmt.ctes, catalog, params, nullptr,
+                                           nullptr, &update_cte_scope);
+        !cte_st.ok()) {
+      return cte_st;
+    }
+    cte_scope_ptr = &update_cte_scope;
+  }
+
   BindContext ctx;
   ctx.params = params;
+  ctx.cte_scope = cte_scope_ptr;
   ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
@@ -1000,6 +1014,31 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   auto bound = std::make_unique<BoundUpdate>();
   bound->table = table;
   bound->table_index = target_table_index;
+
+  // Bind optional `FROM` table expression and merge its relation bindings and
+  // output columns (preserving `JOIN ... USING` coalesced expressions) into
+  // `ctx`, rejecting duplicate effective table/alias names with `42712`.
+  if (stmt.from_expr != nullptr) {
+    BindContext from_ctx;
+    auto from_res =
+        BindTableExpr(*stmt.from_expr, catalog, params, cte_scope_ptr,
+                      /*parent_ctx=*/nullptr, &from_ctx);
+    if (!from_res.ok()) {
+      return from_res.status();
+    }
+    bound->from_ref = std::move(from_res.value());
+
+    for (const TableBinding& b : from_ctx.tables) {
+      if (Status dup_st = AddTableBinding(&ctx, b); !dup_st.ok()) {
+        return dup_st;
+      }
+    }
+    for (const binder_detail::OutputColumnBinding& col : from_ctx.columns) {
+      ctx.columns.push_back(binder_detail::OutputColumnBinding{
+          col.name, col.expr->Clone()});
+    }
+  }
+
   bound->assignments.reserve(stmt.assignments.size());
 
   std::unordered_set<uint32_t> seen_cols;
@@ -1070,8 +1109,22 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
 
   const uint64_t target_table_index = AllocateTableIndex();
 
+  // Build optional top-level `WITH` CTE scope visible across `USING`, `WHERE`,
+  // and `RETURNING` subqueries.
+  binder_detail::CteScope delete_cte_scope;
+  const binder_detail::CteScope* cte_scope_ptr = nullptr;
+  if (!stmt.ctes.empty()) {
+    if (Status cte_st = BuildLocalCteScope(stmt.ctes, catalog, params, nullptr,
+                                           nullptr, &delete_cte_scope);
+        !cte_st.ok()) {
+      return cte_st;
+    }
+    cte_scope_ptr = &delete_cte_scope;
+  }
+
   BindContext ctx;
   ctx.params = params;
+  ctx.cte_scope = cte_scope_ptr;
   ctx.catalog = &catalog;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
@@ -1084,6 +1137,29 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   auto bound = std::make_unique<BoundDelete>();
   bound->table = table;
   bound->table_index = target_table_index;
+
+  // Bind optional `USING` table expression and merge its relation bindings and
+  // output columns into `ctx` (rejecting duplicate effective names with `42712`).
+  if (stmt.using_expr != nullptr) {
+    BindContext using_ctx;
+    auto using_res =
+        BindTableExpr(*stmt.using_expr, catalog, params, cte_scope_ptr,
+                      /*parent_ctx=*/nullptr, &using_ctx);
+    if (!using_res.ok()) {
+      return using_res.status();
+    }
+    bound->using_ref = std::move(using_res.value());
+
+    for (const TableBinding& b : using_ctx.tables) {
+      if (Status dup_st = AddTableBinding(&ctx, b); !dup_st.ok()) {
+        return dup_st;
+      }
+    }
+    for (const binder_detail::OutputColumnBinding& col : using_ctx.columns) {
+      ctx.columns.push_back(binder_detail::OutputColumnBinding{
+          col.name, col.expr->Clone()});
+    }
+  }
 
   auto where_res = BindBooleanPredicate(stmt.where_clause.get(), ctx, "WHERE");
   if (!where_res.ok()) {

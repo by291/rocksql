@@ -365,49 +365,69 @@ struct PhysicalInsertNode : PhysicalPlanNode {
   }
 };
 
-// Table update sink evaluating `assignments` over full-width child rows and
-// atomically maintaining PK + secondary/unique index entries.
+// Table update sink evaluating `assignments` over target (and optional `FROM`)
+// child rows and atomically maintaining PK + secondary/unique index entries.
 // When `has_returning == true`, acts as a pipeline breaker emitting updated
-// user-visible columns to an enclosing `PhysicalProjectionNode`.
+// target user-visible columns (plus any joined `FROM` columns listed in
+// `extra_returning_col_slots`) to an enclosing `PhysicalProjectionNode`.
 struct PhysicalUpdateNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_predicate;
   bool has_returning = false;
+  bool has_from_clause = false;
+  std::vector<uint32_t> target_col_slots;
+  std::vector<uint32_t> extra_returning_col_slots;
 
   PhysicalUpdateNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::vector<BoundUpdateAssignment> assigns,
                      std::unique_ptr<PhysicalPlanNode> child,
                      std::unique_ptr<BoundExpr> where_pred = nullptr,
                      bool returning_flag = false,
-                     std::vector<ColumnSchema> out_schema = {})
+                     std::vector<ColumnSchema> out_schema = {},
+                     bool from_clause_flag = false,
+                     std::vector<uint32_t> target_slots = {},
+                     std::vector<uint32_t> extra_ret_slots = {})
       : PhysicalPlanNode(PhysicalPlanKind::UPDATE, std::move(out_schema)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
         where_predicate(std::move(where_pred)),
-        has_returning(returning_flag) {
+        has_returning(returning_flag),
+        has_from_clause(from_clause_flag),
+        target_col_slots(std::move(target_slots)),
+        extra_returning_col_slots(std::move(extra_ret_slots)) {
     children.push_back(std::move(child));
   }
 };
 
 // Table deletion sink removing PK + all secondary/unique index entries for
-// every full-width child row emitted upstream.
+// every target row emitted upstream (with optional `USING` join).
 // When `has_returning == true`, acts as a pipeline breaker emitting deleted
-// user-visible columns to an enclosing `PhysicalProjectionNode`.
+// target user-visible columns (plus any joined `USING` columns listed in
+// `extra_returning_col_slots`) to an enclosing `PhysicalProjectionNode`.
 struct PhysicalDeleteNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::unique_ptr<BoundExpr> where_predicate;
   bool has_returning = false;
+  bool has_from_clause = false;
+  std::vector<uint32_t> target_col_slots;
+  std::vector<uint32_t> extra_returning_col_slots;
 
   PhysicalDeleteNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::unique_ptr<PhysicalPlanNode> child,
                      std::unique_ptr<BoundExpr> where_pred = nullptr,
                      bool returning_flag = false,
-                     std::vector<ColumnSchema> out_schema = {})
+                     std::vector<ColumnSchema> out_schema = {},
+                     bool from_clause_flag = false,
+                     std::vector<uint32_t> target_slots = {},
+                     std::vector<uint32_t> extra_ret_slots = {})
       : PhysicalPlanNode(PhysicalPlanKind::DELETE, std::move(out_schema)),
         table(std::move(tbl)),
         where_predicate(std::move(where_pred)),
-        has_returning(returning_flag) {
+        has_returning(returning_flag),
+        has_from_clause(from_clause_flag),
+        target_col_slots(std::move(target_slots)),
+        extra_returning_col_slots(std::move(extra_ret_slots)) {
     children.push_back(std::move(child));
   }
 };

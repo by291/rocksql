@@ -138,13 +138,26 @@ class MdlCollector {
                   s.target.table_name, RowLockMode::SHARE,
                   /*check_virtual_unqualified=*/true);
 
-        const CteNameSet empty_ctes;
-        for (const ast::UpdateAssignment& assign : s.assignments) {
-          WalkExpr(assign.value.get(), empty_ctes);
+        // Mirror `Binder::BuildLocalCteScope`'s sequential lexical CTE scope.
+        CteNameSet update_ctes;
+        for (const ast::CteDef& cte : s.ctes) {
+          if (cte.query != nullptr) {
+            WalkSelect(*cte.query, update_ctes);
+          }
+          if (!cte.name.empty()) {
+            update_ctes.insert(cte.name);
+          }
         }
-        WalkExpr(s.where_clause.get(), empty_ctes);
+
+        if (s.from_expr != nullptr) {
+          WalkTableExpr(*s.from_expr, update_ctes);
+        }
+        for (const ast::UpdateAssignment& assign : s.assignments) {
+          WalkExpr(assign.value.get(), update_ctes);
+        }
+        WalkExpr(s.where_clause.get(), update_ctes);
         for (const ast::TargetEntry& ret : s.returning) {
-          WalkExpr(ret.expr.get(), empty_ctes);
+          WalkExpr(ret.expr.get(), update_ctes);
         }
         return;
       }
@@ -155,10 +168,22 @@ class MdlCollector {
                   s.target.table_name, RowLockMode::SHARE,
                   /*check_virtual_unqualified=*/true);
 
-        const CteNameSet empty_ctes;
-        WalkExpr(s.where_clause.get(), empty_ctes);
+        CteNameSet delete_ctes;
+        for (const ast::CteDef& cte : s.ctes) {
+          if (cte.query != nullptr) {
+            WalkSelect(*cte.query, delete_ctes);
+          }
+          if (!cte.name.empty()) {
+            delete_ctes.insert(cte.name);
+          }
+        }
+
+        if (s.using_expr != nullptr) {
+          WalkTableExpr(*s.using_expr, delete_ctes);
+        }
+        WalkExpr(s.where_clause.get(), delete_ctes);
         for (const ast::TargetEntry& ret : s.returning) {
-          WalkExpr(ret.expr.get(), empty_ctes);
+          WalkExpr(ret.expr.get(), delete_ctes);
         }
         return;
       }

@@ -450,5 +450,96 @@ TEST(P21bUpsertAndJoinDmlTest,
   MustExec(*s2, "ROLLBACK");
 }
 
+// Verifies Task 3: `UPDATE ... FROM`, `DELETE ... USING`, and `WITH ... UPDATE
+// / DELETE` parsing, binding (`42712` duplicate alias check), standard
+// `LogicalJoin` planning, Optimizer (`HashJoin`, `IndexScan`, `ColumnPruning`
+// preserving target columns while pruning unused `FROM`/`USING` columns), and
+// canonical MDL extraction.
+TEST(P21bUpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) {
+  P21bTestDb env("update_from_plan");
+
+  MustExec(*env.session,
+           "CREATE TABLE big_t (id INT PRIMARY KEY, v INT, note TEXT)");
+  MustExec(*env.session,
+           "CREATE TABLE small_s (id INT PRIMARY KEY, v INT, tag TEXT, "
+           "unused_a INT, unused_b TEXT)");
+
+  // 1. `EXPLAIN UPDATE big_t SET v = small_s.v FROM small_s WHERE big_t.id =
+  //    small_s.id` uses `HashJoin` and prunes `unused_a` / `unused_b` / `tag`
+  //    from `small_s` while keeping ALL `big_t` columns intact.
+  const std::string upd_exp = MustExplain(
+      *env.session,
+      "EXPLAIN UPDATE big_t SET v = small_s.v "
+      "FROM small_s WHERE big_t.id = small_s.id");
+  EXPECT_NE(upd_exp.find("Update big_t"), std::string::npos) << upd_exp;
+  EXPECT_NE(upd_exp.find("HashJoin"), std::string::npos) << upd_exp;
+  EXPECT_NE(upd_exp.find("cols=[id, v]"), std::string::npos) << upd_exp;
+  EXPECT_EQ(upd_exp.find("unused_a"), std::string::npos) << upd_exp;
+  EXPECT_EQ(upd_exp.find("unused_b"), std::string::npos) << upd_exp;
+
+  // 2. Selective PK predicate on `small_s` picks `IndexScan on small_s`.
+  const std::string upd_idx_exp = MustExplain(
+      *env.session,
+      "EXPLAIN UPDATE big_t SET v = small_s.v "
+      "FROM small_s WHERE big_t.id = small_s.id AND small_s.id = 42");
+  EXPECT_NE(upd_idx_exp.find("IndexScan on small_s using PRIMARY"),
+            std::string::npos)
+      << upd_idx_exp;
+
+  // 3. `DELETE ... USING ... RETURNING` exposes both target and `USING` cols.
+  const std::string del_exp = MustExplain(
+      *env.session,
+      "EXPLAIN DELETE FROM big_t AS t USING small_s AS s "
+      "WHERE t.id = s.id RETURNING t.id, s.tag");
+  EXPECT_NE(del_exp.find("Projection (id, tag)"), std::string::npos) << del_exp;
+  EXPECT_NE(del_exp.find("Delete from big_t (returning=true)"),
+            std::string::npos)
+      << del_exp;
+  EXPECT_NE(del_exp.find("HashJoin"), std::string::npos) << del_exp;
+  EXPECT_EQ(del_exp.find("unused_a"), std::string::npos) << del_exp;
+
+  // 4. `WITH` CTE on `UPDATE` and `DELETE`.
+  const std::string with_upd_exp = MustExplain(
+      *env.session,
+      "EXPLAIN WITH src AS (SELECT id, v FROM small_s WHERE id > 0) "
+      "UPDATE big_t SET v = src.v FROM src WHERE big_t.id = src.id");
+  EXPECT_NE(with_upd_exp.find("Update big_t"), std::string::npos)
+      << with_upd_exp;
+  EXPECT_NE(with_upd_exp.find("HashJoin"), std::string::npos) << with_upd_exp;
+
+  const std::string with_del_exp = MustExplain(
+      *env.session,
+      "EXPLAIN WITH src AS (SELECT id FROM small_s) "
+      "DELETE FROM big_t USING src WHERE big_t.id = src.id RETURNING big_t.id");
+  EXPECT_NE(with_del_exp.find("Delete from big_t (returning=true)"),
+            std::string::npos)
+      << with_del_exp;
+
+  // 5. Duplicate table/alias between target and `FROM`/`USING` fails (`42712`).
+  ExpectError(*env.session,
+              "EXPLAIN UPDATE big_t SET v = 1 FROM big_t WHERE big_t.id = 1",
+              SqlState::DUPLICATE_ALIAS);
+  ExpectError(*env.session,
+              "EXPLAIN DELETE FROM big_t AS x USING small_s AS x "
+              "WHERE x.id = 1",
+              SqlState::DUPLICATE_ALIAS);
+
+  // 6. `ExtractMdlTargets` locks target + `FROM`/`USING` + `WITH` CTE tables.
+  auto parsed = Parser::Parse(
+      "WITH c AS (SELECT id, v FROM small_s) "
+      "UPDATE big_t SET v = c.v FROM c WHERE big_t.id = c.id");
+  ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+  const std::vector<MdlLockTarget> targets =
+      ExtractMdlTargets(*parsed.value()[0], env.db->catalog());
+  std::unordered_set<std::string> locked_tables;
+  for (const MdlLockTarget& t : targets) {
+    if (t.kind == LockResourceKind::RELATION) {
+      locked_tables.insert(t.name);
+    }
+  }
+  EXPECT_TRUE(locked_tables.contains("big_t"));
+  EXPECT_TRUE(locked_tables.contains("small_s"));
+}
+
 }  // namespace
 }  // namespace rocksql

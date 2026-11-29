@@ -1007,43 +1007,91 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
   return WrapDmlReturning(std::move(dml_node), ins.returning_list);
 }
 
-std::unique_ptr<LogicalPlanNode> BuildUpdatePlan(const BoundUpdate& upd) {
+Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
+    const BoundUpdate& upd) {
   const bool has_returning = !upd.returning_list.empty();
+  const bool has_from = (upd.from_ref != nullptr);
   const uint64_t tbl_idx =
       (upd.table_index != ColumnBinding::kInvalidTableIndex)
           ? upd.table_index
           : AllocateTableIndex();
+
   std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(upd.table, tbl_idx);
+  std::vector<ColumnSchema> extra_returning_schema;
+  std::vector<ColumnBinding> extra_returning_bindings;
+
+  if (has_from) {
+    auto from_res = BuildFromPlan(*upd.from_ref);
+    if (!from_res.ok()) {
+      return from_res.status();
+    }
+    std::unique_ptr<LogicalPlanNode> from_plan = std::move(from_res.value());
+    if (has_returning) {
+      extra_returning_schema = from_plan->schema;
+      extra_returning_bindings = from_plan->bindings;
+    }
+    cur = std::make_unique<LogicalJoin>(ast::JoinType::CROSS, nullptr,
+                                        std::move(cur), std::move(from_plan));
+  }
 
   if (upd.where_expr != nullptr) {
     cur = std::make_unique<LogicalFilter>(upd.where_expr->Clone(),
                                           std::move(cur));
   }
 
+  // Multi-table `UPDATE ... FROM` does not perform single-table EPQ; only
+  // single-table updates retain the shadow `where_predicate`.
+  std::unique_ptr<BoundExpr> epq_where =
+      (!has_from && upd.where_expr != nullptr) ? upd.where_expr->Clone()
+                                               : nullptr;
+
   auto dml_node = std::make_unique<LogicalUpdate>(
       upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur),
-      upd.where_expr ? upd.where_expr->Clone() : nullptr, has_returning,
-      tbl_idx);
+      std::move(epq_where), has_returning, tbl_idx, has_from,
+      std::move(extra_returning_schema), std::move(extra_returning_bindings));
   return WrapDmlReturning(std::move(dml_node), upd.returning_list);
 }
 
-std::unique_ptr<LogicalPlanNode> BuildDeletePlan(const BoundDelete& del) {
+Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
+    const BoundDelete& del) {
   const bool has_returning = !del.returning_list.empty();
+  const bool has_using = (del.using_ref != nullptr);
   const uint64_t tbl_idx =
       (del.table_index != ColumnBinding::kInvalidTableIndex)
           ? del.table_index
           : AllocateTableIndex();
+
   std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(del.table, tbl_idx);
+  std::vector<ColumnSchema> extra_returning_schema;
+  std::vector<ColumnBinding> extra_returning_bindings;
+
+  if (has_using) {
+    auto using_res = BuildFromPlan(*del.using_ref);
+    if (!using_res.ok()) {
+      return using_res.status();
+    }
+    std::unique_ptr<LogicalPlanNode> using_plan = std::move(using_res.value());
+    if (has_returning) {
+      extra_returning_schema = using_plan->schema;
+      extra_returning_bindings = using_plan->bindings;
+    }
+    cur = std::make_unique<LogicalJoin>(ast::JoinType::CROSS, nullptr,
+                                        std::move(cur), std::move(using_plan));
+  }
 
   if (del.where_expr != nullptr) {
     cur = std::make_unique<LogicalFilter>(del.where_expr->Clone(),
                                           std::move(cur));
   }
 
+  std::unique_ptr<BoundExpr> epq_where =
+      (!has_using && del.where_expr != nullptr) ? del.where_expr->Clone()
+                                                : nullptr;
+
   auto dml_node = std::make_unique<LogicalDelete>(
-      del.table, std::move(cur),
-      del.where_expr ? del.where_expr->Clone() : nullptr, has_returning,
-      tbl_idx);
+      del.table, std::move(cur), std::move(epq_where), has_returning, tbl_idx,
+      has_using, std::move(extra_returning_schema),
+      std::move(extra_returning_bindings));
   return WrapDmlReturning(std::move(dml_node), del.returning_list);
 }
 

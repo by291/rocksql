@@ -908,11 +908,45 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!slots_res.ok()) {
         return slots_res.status();
       }
+      const SlotMap& slots = slots_res.value();
+
+      // Resolve every target table column's physical slot in `child` so
+      // `JoinOrder` may reorder `target` to either side of a `FROM` join.
+      std::vector<uint32_t> target_col_slots;
+      std::vector<uint32_t> extra_returning_col_slots;
+      if (upd.has_from_clause && upd.table != nullptr) {
+        const size_t total = upd.table->columns.size();
+        target_col_slots.reserve(total);
+        for (uint32_t c = 0; c < static_cast<uint32_t>(total); ++c) {
+          const auto it = slots.find(ColumnBinding{upd.table_index, c});
+          if (it == slots.end()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Planner: LogicalUpdate missing target column binding in "
+                "FROM child");
+          }
+          target_col_slots.push_back(it->second);
+        }
+
+        if (upd.has_returning) {
+          const size_t user_cols =
+              (upd.table->has_hidden_rowid && total > 0) ? (total - 1) : total;
+          for (size_t i = user_cols; i < upd.bindings.size(); ++i) {
+            const auto it = slots.find(upd.bindings[i]);
+            if (it == slots.end()) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "Planner: LogicalUpdate missing FROM RETURNING binding in "
+                  "child");
+            }
+            extra_returning_col_slots.push_back(it->second);
+          }
+        }
+      }
 
       auto assigns = CloneUpdateAssignments(upd.assignments);
       for (BoundUpdateAssignment& assign : assigns) {
-        if (Status st = ResolvePhysicalExpr(assign.value.get(),
-                                            slots_res.value(), lctx);
+        if (Status st = ResolvePhysicalExpr(assign.value.get(), slots, lctx);
             !st.ok()) {
           return st;
         }
@@ -920,15 +954,16 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
       auto where_pred =
           upd.where_predicate ? upd.where_predicate->Clone() : nullptr;
-      if (Status st =
-              ResolvePhysicalExpr(where_pred.get(), slots_res.value(), lctx);
+      if (Status st = ResolvePhysicalExpr(where_pred.get(), slots, lctx);
           !st.ok()) {
         return st;
       }
 
       phys = std::make_unique<PhysicalUpdateNode>(
           upd.table, std::move(assigns), std::move(child.value()),
-          std::move(where_pred), upd.has_returning, upd.schema);
+          std::move(where_pred), upd.has_returning, upd.schema,
+          upd.has_from_clause, std::move(target_col_slots),
+          std::move(extra_returning_col_slots));
       break;
     }
 
@@ -943,18 +978,51 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!slots_res.ok()) {
         return slots_res.status();
       }
+      const SlotMap& slots = slots_res.value();
+
+      std::vector<uint32_t> target_col_slots;
+      std::vector<uint32_t> extra_returning_col_slots;
+      if (del.has_from_clause && del.table != nullptr) {
+        const size_t total = del.table->columns.size();
+        target_col_slots.reserve(total);
+        for (uint32_t c = 0; c < static_cast<uint32_t>(total); ++c) {
+          const auto it = slots.find(ColumnBinding{del.table_index, c});
+          if (it == slots.end()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Planner: LogicalDelete missing target column binding in "
+                "USING child");
+          }
+          target_col_slots.push_back(it->second);
+        }
+
+        if (del.has_returning) {
+          const size_t user_cols =
+              (del.table->has_hidden_rowid && total > 0) ? (total - 1) : total;
+          for (size_t i = user_cols; i < del.bindings.size(); ++i) {
+            const auto it = slots.find(del.bindings[i]);
+            if (it == slots.end()) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "Planner: LogicalDelete missing USING RETURNING binding in "
+                  "child");
+            }
+            extra_returning_col_slots.push_back(it->second);
+          }
+        }
+      }
 
       auto where_pred =
           del.where_predicate ? del.where_predicate->Clone() : nullptr;
-      if (Status st =
-              ResolvePhysicalExpr(where_pred.get(), slots_res.value(), lctx);
+      if (Status st = ResolvePhysicalExpr(where_pred.get(), slots, lctx);
           !st.ok()) {
         return st;
       }
 
       phys = std::make_unique<PhysicalDeleteNode>(
           del.table, std::move(child.value()), std::move(where_pred),
-          del.has_returning, del.schema);
+          del.has_returning, del.schema, del.has_from_clause,
+          std::move(target_col_slots), std::move(extra_returning_col_slots));
       break;
     }
   }

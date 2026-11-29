@@ -363,8 +363,84 @@ void PruneSubtree(LogicalPlanNode* node,
 
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {
-      if (!node->children.empty() && node->children[0] != nullptr) {
+      if (node->children.empty() || node->children[0] == nullptr) {
+        return;
+      }
+
+      const bool has_from =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).has_from_clause
+              : static_cast<const LogicalDelete&>(*node).has_from_clause;
+      if (!has_from) {
         PruneSubtree(node->children[0].get(), {}, /*preserve_all=*/true);
+        return;
+      }
+
+      // Multi-table `UPDATE ... FROM` / `DELETE ... USING`: preserve ALL
+      // target table columns (including hidden `_rowid`) plus every binding
+      // referenced in `SET` assignments or enclosing `RETURNING` projections,
+      // while allowing unused `FROM`/`USING` columns to be pruned cleanly.
+      const TableCatalogEntry* tbl =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).table.get()
+              : static_cast<const LogicalDelete&>(*node).table.get();
+      const uint64_t target_tbl_idx =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).table_index
+              : static_cast<const LogicalDelete&>(*node).table_index;
+      const bool has_returning =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).has_returning
+              : static_cast<const LogicalDelete&>(*node).has_returning;
+
+      std::unordered_set<ColumnBinding> child_needed;
+      if (tbl != nullptr) {
+        for (uint32_t c = 0; c < static_cast<uint32_t>(tbl->columns.size());
+             ++c) {
+          child_needed.insert(ColumnBinding{target_tbl_idx, c});
+        }
+      }
+
+      if (node->kind == LogicalPlanKind::UPDATE) {
+        const auto& upd = static_cast<const LogicalUpdate&>(*node);
+        for (const BoundUpdateAssignment& assign : upd.assignments) {
+          CollectReferencedBindings(assign.value.get(), &child_needed);
+        }
+      }
+
+      for (const ColumnBinding& b : needed_bindings) {
+        child_needed.insert(b);
+      }
+
+      PruneSubtree(node->children[0].get(), child_needed,
+                   /*preserve_all=*/false);
+
+      // Tighten `RETURNING`'s `from`-column suffix to retain ONLY bindings
+      // present in BOTH `needed_bindings` AND `child->bindings` so join-only
+      // or `SET`-only `FROM` columns are never copied into `DmlReturningState`.
+      if (has_returning && tbl != nullptr) {
+        const size_t total = tbl->columns.size();
+        const size_t user_cols =
+            (tbl->has_hidden_rowid && total > 0) ? (total - 1) : total;
+        std::unordered_set<ColumnBinding> surviving_child(
+            node->children[0]->bindings.begin(),
+            node->children[0]->bindings.end());
+
+        std::vector<ColumnSchema> new_schema;
+        std::vector<ColumnBinding> new_bindings;
+        new_schema.reserve(node->schema.size());
+        new_bindings.reserve(node->bindings.size());
+
+        for (size_t i = 0; i < node->bindings.size(); ++i) {
+          if (i < user_cols ||
+              (needed_bindings.contains(node->bindings[i]) &&
+               surviving_child.contains(node->bindings[i]))) {
+            new_schema.push_back(node->schema[i]);
+            new_bindings.push_back(node->bindings[i]);
+          }
+        }
+        node->schema = std::move(new_schema);
+        node->bindings = std::move(new_bindings);
       }
       return;
     }

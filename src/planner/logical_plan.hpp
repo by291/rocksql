@@ -585,67 +585,97 @@ struct LogicalInsert : LogicalPlanNode {
 };
 
 // Sink updating matched rows in `table`. Its child pipeline MUST preserve all
-// `table->columns.size()` columns (including hidden `_rowid`) so execution can
-// evaluate `assignments`, delete old PK/index entries, and write updated keys.
+// `table->columns.size()` columns of the target table (including hidden
+// `_rowid`) so execution can evaluate `assignments`, delete old PK/index
+// entries, and write updated keys.
 // Optional `where_predicate` preserves the full-table `WHERE` predicate for
-// `READ COMMITTED` EPQ re-evaluation after acquiring row locks.
+// single-table `READ COMMITTED` EPQ re-evaluation (`nullptr` when
+// `has_from_clause == true`).
 //
-// When `has_returning == true`, exposes every updated user-visible column
-// bound under `table_index` for an enclosing `LogicalProjection`.
+// When `has_returning == true`, exposes every updated target user-visible
+// column under `table_index`, followed by any joined `FROM` columns when
+// `has_from_clause == true`.
 struct LogicalUpdate : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_predicate;
   bool has_returning = false;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  bool has_from_clause = false;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<BoundUpdateAssignment> assigns,
                 std::unique_ptr<LogicalPlanNode> child,
                 std::unique_ptr<BoundExpr> where_pred = nullptr,
                 bool returning_flag = false,
-                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                bool from_clause_flag = false,
+                std::vector<ColumnSchema> extra_returning_schema = {},
+                std::vector<ColumnBinding> extra_returning_bindings = {})
       : LogicalPlanNode(LogicalPlanKind::UPDATE,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
         where_predicate(std::move(where_pred)),
         has_returning(returning_flag),
-        table_index(tbl_idx) {
+        table_index(tbl_idx),
+        has_from_clause(from_clause_flag) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
+      if (has_from_clause &&
+          extra_returning_schema.size() == extra_returning_bindings.size()) {
+        schema.insert(schema.end(), extra_returning_schema.begin(),
+                      extra_returning_schema.end());
+        bindings.insert(bindings.end(), extra_returning_bindings.begin(),
+                        extra_returning_bindings.end());
+      }
     }
     children.push_back(std::move(child));
   }
 };
 
 // Sink deleting matched rows from `table`. Its child pipeline MUST preserve all
-// `table->columns.size()` columns (including hidden `_rowid`) so execution can
-// construct and delete old PK and every secondary/unique index key.
+// `table->columns.size()` columns of the target table (including hidden
+// `_rowid`) so execution can construct and delete old PK and every
+// secondary/unique index key.
 // Optional `where_predicate` preserves the full-table `WHERE` predicate for
-// `READ COMMITTED` EPQ re-evaluation after acquiring row locks.
+// single-table `READ COMMITTED` EPQ re-evaluation (`nullptr` when
+// `has_from_clause == true`).
 //
-// When `has_returning == true`, exposes every deleted user-visible column
-// bound under `table_index` for an enclosing `LogicalProjection`.
+// When `has_returning == true`, exposes every deleted target user-visible
+// column under `table_index`, followed by any joined `USING` columns when
+// `has_from_clause == true`.
 struct LogicalDelete : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::unique_ptr<BoundExpr> where_predicate;
   bool has_returning = false;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  bool has_from_clause = false;
 
   LogicalDelete(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::unique_ptr<LogicalPlanNode> child,
                 std::unique_ptr<BoundExpr> where_pred = nullptr,
                 bool returning_flag = false,
-                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                bool from_clause_flag = false,
+                std::vector<ColumnSchema> extra_returning_schema = {},
+                std::vector<ColumnBinding> extra_returning_bindings = {})
       : LogicalPlanNode(LogicalPlanKind::DELETE,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
         where_predicate(std::move(where_pred)),
         has_returning(returning_flag),
-        table_index(tbl_idx) {
+        table_index(tbl_idx),
+        has_from_clause(from_clause_flag) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
+      if (has_from_clause &&
+          extra_returning_schema.size() == extra_returning_bindings.size()) {
+        schema.insert(schema.end(), extra_returning_schema.begin(),
+                      extra_returning_schema.end());
+        bindings.insert(bindings.end(), extra_returning_bindings.begin(),
+                        extra_returning_bindings.end());
+      }
     }
     children.push_back(std::move(child));
   }

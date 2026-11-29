@@ -792,21 +792,25 @@ struct InsertStmt : Statement {
   InsertStmt() noexcept : Statement(StmtKind::INSERT) {}
 };
 
-// `UPDATE [schema.]table [AS alias] SET assignments... [WHERE where_clause]
-//  [RETURNING returning...]`.
+// `[WITH ctes...] UPDATE [schema.]table [AS alias] SET assignments...
+//  [FROM from_expr] [WHERE where_clause] [RETURNING returning...]`.
 struct UpdateStmt : Statement {
+  std::vector<CteDef> ctes;
   TableRef target;
   std::vector<UpdateAssignment> assignments;
+  std::unique_ptr<TableExpr> from_expr;
   std::unique_ptr<Expr> where_clause;
   std::vector<TargetEntry> returning;
 
   UpdateStmt() noexcept : Statement(StmtKind::UPDATE) {}
 };
 
-// `DELETE FROM [schema.]table [AS alias] [WHERE where_clause]
-//  [RETURNING returning...]`.
+// `[WITH ctes...] DELETE FROM [schema.]table [AS alias]
+//  [USING using_expr] [WHERE where_clause] [RETURNING returning...]`.
 struct DeleteStmt : Statement {
+  std::vector<CteDef> ctes;
   TableRef target;
+  std::unique_ptr<TableExpr> using_expr;
   std::unique_ptr<Expr> where_clause;
   std::vector<TargetEntry> returning;
 

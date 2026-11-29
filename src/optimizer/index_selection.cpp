@@ -797,11 +797,56 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {
-      if (!node->children.empty()) {
+      if (node->children.empty() || node->children[0] == nullptr) {
+        return node;
+      }
+
+      const bool has_from =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).has_from_clause
+              : static_cast<const LogicalDelete&>(*node).has_from_clause;
+      if (!has_from) {
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), nullptr, /*preserve_all=*/true,
             catalog, snapshot_read_ts);
+        return node;
       }
+
+      // Multi-table `UPDATE ... FROM` / `DELETE ... USING`: allow `IndexScan`
+      // on both `FROM`/`USING` and target tables while guaranteeing all target
+      // table columns (including `_rowid`) remain projected.
+      const TableCatalogEntry* tbl =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).table.get()
+              : static_cast<const LogicalDelete&>(*node).table.get();
+      const uint64_t target_tbl_idx =
+          (node->kind == LogicalPlanKind::UPDATE)
+              ? static_cast<const LogicalUpdate&>(*node).table_index
+              : static_cast<const LogicalDelete&>(*node).table_index;
+
+      std::unordered_set<ColumnBinding> child_needed;
+      if (tbl != nullptr) {
+        for (uint32_t c = 0; c < static_cast<uint32_t>(tbl->columns.size());
+             ++c) {
+          child_needed.insert(ColumnBinding{target_tbl_idx, c});
+        }
+      }
+      if (node->kind == LogicalPlanKind::UPDATE) {
+        const auto& upd = static_cast<const LogicalUpdate&>(*node);
+        for (const BoundUpdateAssignment& assign : upd.assignments) {
+          CollectReferencedBindings(assign.value.get(), &child_needed);
+        }
+      }
+      if (parent_needed_bindings != nullptr) {
+        child_needed.insert(parent_needed_bindings->begin(),
+                            parent_needed_bindings->end());
+      } else {
+        child_needed.insert(node->bindings.begin(), node->bindings.end());
+      }
+
+      node->children[0] = SelectIndexesInSubtree(
+          std::move(node->children[0]), &child_needed, /*preserve_all=*/false,
+          catalog, snapshot_read_ts);
       return node;
     }
 
