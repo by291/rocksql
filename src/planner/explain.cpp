@@ -815,6 +815,9 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
       const std::string_view tbl =
           ins.table ? std::string_view(ins.table->table_name)
                     : std::string_view("<unknown>");
+      if (ins.has_returning) {
+        return fmt::format("Insert into {} (returning=true)", tbl);
+      }
       return fmt::format("Insert into {}", tbl);
     }
 
@@ -835,6 +838,10 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
             FormatBoundExpr(a.value.get(), child_schema, false,
                             subplan_labels)));
       }
+      if (upd.has_returning) {
+        return fmt::format("Update {} (set=[{}], returning=true)", tbl,
+                           fmt::join(sets, ", "));
+      }
       return fmt::format("Update {} (set=[{}])", tbl, fmt::join(sets, ", "));
     }
 
@@ -843,6 +850,9 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
       const std::string_view tbl =
           del.table ? std::string_view(del.table->table_name)
                     : std::string_view("<unknown>");
+      if (del.has_returning) {
+        return fmt::format("Delete from {} (returning=true)", tbl);
+      }
       return fmt::format("Delete from {}", tbl);
     }
   }

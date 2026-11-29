@@ -50,38 +50,6 @@ std::vector<BoundRelationColumn> MakeVirtualTableColumns(
   return cols;
 }
 
-// Infers PostgreSQL's default output column name when no explicit `AS alias`
-// was provided on a `SELECT` target expression.
-std::string InferOutputColumnName(const ast::TargetEntry& target) {
-  if (!target.alias.empty()) {
-    return target.alias;
-  }
-
-  const ast::Expr* cur = target.expr.get();
-  while (cur != nullptr && cur->kind == ast::ExprKind::TYPE_CAST) {
-    cur = static_cast<const ast::TypeCastExpr*>(cur)->arg.get();
-  }
-  if (cur != nullptr && cur->kind == ast::ExprKind::COLUMN_REF) {
-    return static_cast<const ast::ColumnRefExpr*>(cur)->column_name;
-  }
-  if (cur != nullptr && cur->kind == ast::ExprKind::CASE) {
-    return "case";
-  }
-  if (cur != nullptr && cur->kind == ast::ExprKind::COALESCE) {
-    return "coalesce";
-  }
-  if (cur != nullptr && cur->kind == ast::ExprKind::FUNC_CALL) {
-    return static_cast<const ast::FuncCallExpr*>(cur)->func_name;
-  }
-  if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
-    return (static_cast<const ast::SubqueryExpr*>(cur)->sub_kind ==
-            ast::SubqueryKind::EXISTS)
-               ? "exists"
-               : "?column?";
-  }
-  return "?column?";
-}
-
 bool ContainsAggregate(const BoundExpr* expr) noexcept {
   return expr != nullptr &&
          AnyBoundExpr(*expr, [](const BoundExpr& node) {
@@ -1852,6 +1820,36 @@ Result<std::unique_ptr<BoundStatement>> BindSelect(const ast::SelectStmt& stmt,
     return res.status();
   }
   return std::move(res.value());
+}
+
+std::string InferOutputColumnName(const ast::TargetEntry& target) {
+  if (!target.alias.empty()) {
+    return target.alias;
+  }
+
+  const ast::Expr* cur = target.expr.get();
+  while (cur != nullptr && cur->kind == ast::ExprKind::TYPE_CAST) {
+    cur = static_cast<const ast::TypeCastExpr*>(cur)->arg.get();
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::COLUMN_REF) {
+    return static_cast<const ast::ColumnRefExpr*>(cur)->column_name;
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::CASE) {
+    return "case";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::COALESCE) {
+    return "coalesce";
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::FUNC_CALL) {
+    return static_cast<const ast::FuncCallExpr*>(cur)->func_name;
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
+    return (static_cast<const ast::SubqueryExpr*>(cur)->sub_kind ==
+            ast::SubqueryKind::EXISTS)
+               ? "exists"
+               : "?column?";
+  }
+  return "?column?";
 }
 
 }  // namespace rocksql::binder_detail

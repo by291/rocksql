@@ -772,19 +772,23 @@ struct UpdateAssignment {
   std::unique_ptr<Expr> value;
 };
 
-// `UPDATE [schema.]table [AS alias] SET assignments... [WHERE where_clause]`.
+// `UPDATE [schema.]table [AS alias] SET assignments... [WHERE where_clause]
+//  [RETURNING returning...]`.
 struct UpdateStmt : Statement {
   TableRef target;
   std::vector<UpdateAssignment> assignments;
   std::unique_ptr<Expr> where_clause;
+  std::vector<TargetEntry> returning;
 
   UpdateStmt() noexcept : Statement(StmtKind::UPDATE) {}
 };
 
-// `DELETE FROM [schema.]table [AS alias] [WHERE where_clause]`.
+// `DELETE FROM [schema.]table [AS alias] [WHERE where_clause]
+//  [RETURNING returning...]`.
 struct DeleteStmt : Statement {
   TableRef target;
   std::unique_ptr<Expr> where_clause;
+  std::vector<TargetEntry> returning;
 
   DeleteStmt() noexcept : Statement(StmtKind::DELETE) {}
 };

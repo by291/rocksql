@@ -631,7 +631,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       if (!node->children.empty() && node->children[0] != nullptr) {
         node->children[0] = PushDownRecursive(std::move(node->children[0]), {});
       }
-      return node;
+      return WrapWithFilterIfNonEmpty(std::move(node),
+                                       std::move(incoming_preds));
   }
 
   return node;

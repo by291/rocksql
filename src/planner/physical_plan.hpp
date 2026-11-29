@@ -347,47 +347,64 @@ struct PhysicalInsertNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> column_indices;
 
+  bool has_returning = false;
+
   PhysicalInsertNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::vector<uint32_t> col_indices,
-                     std::unique_ptr<PhysicalPlanNode> child)
-      : PhysicalPlanNode(PhysicalPlanKind::INSERT, {}),
+                     std::unique_ptr<PhysicalPlanNode> child,
+                     bool returning_flag = false,
+                     std::vector<ColumnSchema> out_schema = {})
+      : PhysicalPlanNode(PhysicalPlanKind::INSERT, std::move(out_schema)),
         table(std::move(tbl)),
-        column_indices(std::move(col_indices)) {
+        column_indices(std::move(col_indices)),
+        has_returning(returning_flag) {
     children.push_back(std::move(child));
   }
 };
 
 // Table update sink evaluating `assignments` over full-width child rows and
 // atomically maintaining PK + secondary/unique index entries.
+// When `has_returning == true`, acts as a pipeline breaker emitting updated
+// user-visible columns to an enclosing `PhysicalProjectionNode`.
 struct PhysicalUpdateNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_predicate;
+  bool has_returning = false;
 
   PhysicalUpdateNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::vector<BoundUpdateAssignment> assigns,
                      std::unique_ptr<PhysicalPlanNode> child,
-                     std::unique_ptr<BoundExpr> where_pred = nullptr)
-      : PhysicalPlanNode(PhysicalPlanKind::UPDATE, {}),
+                     std::unique_ptr<BoundExpr> where_pred = nullptr,
+                     bool returning_flag = false,
+                     std::vector<ColumnSchema> out_schema = {})
+      : PhysicalPlanNode(PhysicalPlanKind::UPDATE, std::move(out_schema)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
-        where_predicate(std::move(where_pred)) {
+        where_predicate(std::move(where_pred)),
+        has_returning(returning_flag) {
     children.push_back(std::move(child));
   }
 };
 
 // Table deletion sink removing PK + all secondary/unique index entries for
 // every full-width child row emitted upstream.
+// When `has_returning == true`, acts as a pipeline breaker emitting deleted
+// user-visible columns to an enclosing `PhysicalProjectionNode`.
 struct PhysicalDeleteNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::unique_ptr<BoundExpr> where_predicate;
+  bool has_returning = false;
 
   PhysicalDeleteNode(std::shared_ptr<const TableCatalogEntry> tbl,
                      std::unique_ptr<PhysicalPlanNode> child,
-                     std::unique_ptr<BoundExpr> where_pred = nullptr)
-      : PhysicalPlanNode(PhysicalPlanKind::DELETE, {}),
+                     std::unique_ptr<BoundExpr> where_pred = nullptr,
+                     bool returning_flag = false,
+                     std::vector<ColumnSchema> out_schema = {})
+      : PhysicalPlanNode(PhysicalPlanKind::DELETE, std::move(out_schema)),
         table(std::move(tbl)),
-        where_predicate(std::move(where_pred)) {
+        where_predicate(std::move(where_pred)),
+        has_returning(returning_flag) {
     children.push_back(std::move(child));
   }
 };

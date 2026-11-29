@@ -362,6 +362,72 @@ Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
           " but expression is of type " + src_type.Name());
 }
 
+// Binds a DML `RETURNING` target list (`*`, `alias.*`, arbitrary expressions,
+// and scalar/correlated subqueries) against the target table's binding context.
+//
+// Aggregates are unconditionally forbidden in `RETURNING` (`42803` /
+// `GROUPING_ERROR`), matching PostgreSQL semantics. Keyless tables' hidden
+// `_rowid` column is already excluded by `MakeBaseTableColumns(*table)`.
+Status BindReturningClause(const std::vector<ast::TargetEntry>& returning_ast,
+                           const BindContext& base_ctx,
+                           std::vector<BoundSelectItem>* out) {
+  if (returning_ast.empty()) {
+    return Status::Ok();
+  }
+
+  BindContext ret_ctx = base_ctx;
+  ret_ctx.allow_aggregates = false;
+  ret_ctx.inside_aggregate = false;
+  ret_ctx.collected_aggs = nullptr;
+
+  out->reserve(returning_ast.size());
+
+  for (const ast::TargetEntry& target : returning_ast) {
+    if (target.expr == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Binder: RETURNING target missing expression");
+    }
+
+    if (target.expr->kind == ast::ExprKind::STAR) {
+      const auto& star = static_cast<const ast::StarExpr&>(*target.expr);
+      if (!star.schema_name.empty() || !star.table_name.empty()) {
+        auto b_res =
+            ResolveTableBinding(star.schema_name, star.table_name, ret_ctx);
+        if (!b_res.ok()) {
+          return b_res.status();
+        }
+
+        const TableBinding& b = *b_res.value();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
+          const binder_detail::BoundRelationColumn& col = b.columns[i];
+          out->push_back(BoundSelectItem{
+              col.name,
+              std::make_unique<BoundColumnRefExpr>(
+                  ColumnBinding{b.table_index, i}, col.type, col.name),
+          });
+        }
+      } else {
+        for (const binder_detail::OutputColumnBinding& col : ret_ctx.columns) {
+          out->push_back(BoundSelectItem{col.name, col.expr->Clone()});
+        }
+      }
+      continue;
+    }
+
+    auto bound_expr = BindExpr(*target.expr, ret_ctx);
+    if (!bound_expr.ok()) {
+      return bound_expr.status();
+    }
+
+    out->push_back(BoundSelectItem{
+        binder_detail::InferOutputColumnName(target),
+        std::move(bound_expr.value()),
+    });
+  }
+
+  return Status::Ok();
+}
+
 Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
                                                    const Catalog& catalog,
                                                    ParamBindState* params) {
@@ -466,59 +532,81 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
     }
 
     bound->source_query = std::move(src_bound);
-    return bound;
+  } else {
+    // Branch B: plain `INSERT INTO t [(cols...)] VALUES (...), ...`.
+    if (stmt.values_rows.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "INSERT VALUES must contain at least one row");
+    }
+
+    bound->rows.reserve(stmt.values_rows.size());
+
+    // VALUES rows have no FROM table in scope; any ColumnRef fails with 42703.
+    BindContext empty_ctx{};
+    empty_ctx.params = params;
+    empty_ctx.cte_scope = cte_scope_ptr;
+    empty_ctx.catalog = &catalog;
+
+    for (const auto& ast_row : stmt.values_rows) {
+      if (ast_row.size() != target_col_indices.size()) {
+        const std::string msg =
+            ast_row.size() > target_col_indices.size()
+                ? "INSERT has more expressions than target columns"
+                : "INSERT has more target columns than expressions";
+        return Status::Error(SqlState::SYNTAX_ERROR, msg);
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> aligned_row(user_col_count);
+      for (size_t i = 0; i < target_col_indices.size(); ++i) {
+        const uint32_t col_idx = target_col_indices[i];
+        auto expr_res =
+            BindExpr(*ast_row[i], empty_ctx, table->columns[col_idx].type);
+        if (!expr_res.ok()) {
+          return expr_res.status();
+        }
+
+        auto coerced_res = CoerceForAssignment(std::move(expr_res.value()),
+                                               *ast_row[i],
+                                               table->columns[col_idx].type);
+        if (!coerced_res.ok()) {
+          return coerced_res.status();
+        }
+        aligned_row[col_idx] = std::move(coerced_res.value());
+      }
+
+      // Fill any omitted columns with typed NULLs so PhysicalInsert validates
+      // NOT NULL constraints uniformly with SQLSTATE 23502.
+      for (uint32_t c = 0; c < user_col_count; ++c) {
+        if (aligned_row[c] == nullptr) {
+          aligned_row[c] = std::make_unique<BoundConstantExpr>(
+              Value::Null(table->columns[c].type));
+        }
+      }
+
+      bound->rows.push_back(std::move(aligned_row));
+    }
   }
 
-  // Branch B: plain `INSERT INTO t [(cols...)] VALUES (...), ...`.
-  if (stmt.values_rows.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "INSERT VALUES must contain at least one row");
-  }
-
-  bound->rows.reserve(stmt.values_rows.size());
-
-  // VALUES rows have no FROM table in scope; any ColumnRef fails with 42703.
-  BindContext empty_ctx{};
-  empty_ctx.params = params;
-  empty_ctx.cte_scope = cte_scope_ptr;
-  empty_ctx.catalog = &catalog;
-
-  for (const auto& ast_row : stmt.values_rows) {
-    if (ast_row.size() != target_col_indices.size()) {
-      const std::string msg =
-          ast_row.size() > target_col_indices.size()
-              ? "INSERT has more expressions than target columns"
-              : "INSERT has more target columns than expressions";
-      return Status::Error(SqlState::SYNTAX_ERROR, msg);
+  // Bind optional `RETURNING` clause against the target relation (including
+  // optional `AS alias` and any top-level `WITH` CTEs).
+  if (!stmt.returning.empty()) {
+    BindContext ret_ctx;
+    ret_ctx.params = params;
+    ret_ctx.cte_scope = cte_scope_ptr;
+    ret_ctx.catalog = &catalog;
+    Status ret_ctx_st = AddRelationBinding(
+        &ret_ctx, TableBinding{table->schema_name, table->table_name,
+                               stmt.alias, MakeBaseTableColumns(*table),
+                               bound->table_index});
+    if (!ret_ctx_st.ok()) {
+      return ret_ctx_st;
     }
 
-    std::vector<std::unique_ptr<BoundExpr>> aligned_row(user_col_count);
-    for (size_t i = 0; i < target_col_indices.size(); ++i) {
-      const uint32_t col_idx = target_col_indices[i];
-      auto expr_res =
-          BindExpr(*ast_row[i], empty_ctx, table->columns[col_idx].type);
-      if (!expr_res.ok()) {
-        return expr_res.status();
-      }
-
-      auto coerced_res = CoerceForAssignment(
-          std::move(expr_res.value()), *ast_row[i], table->columns[col_idx].type);
-      if (!coerced_res.ok()) {
-        return coerced_res.status();
-      }
-      aligned_row[col_idx] = std::move(coerced_res.value());
+    if (Status ret_st = BindReturningClause(stmt.returning, ret_ctx,
+                                            &bound->returning_list);
+        !ret_st.ok()) {
+      return ret_st;
     }
-
-    // Fill any omitted columns with typed NULLs so PhysicalInsert validates
-    // NOT NULL constraints uniformly with SQLSTATE 23502.
-    for (uint32_t c = 0; c < user_col_count; ++c) {
-      if (aligned_row[c] == nullptr) {
-        aligned_row[c] = std::make_unique<BoundConstantExpr>(
-            Value::Null(table->columns[c].type));
-      }
-    }
-
-    bound->rows.push_back(std::move(aligned_row));
   }
 
   return bound;
@@ -689,10 +777,16 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   }
   bound->where_expr = std::move(where_res.value());
 
+  if (Status ret_st =
+          BindReturningClause(stmt.returning, ctx, &bound->returning_list);
+      !ret_st.ok()) {
+    return ret_st;
+  }
+
   return bound;
 }
 
-// Binds `DELETE FROM [schema.]table [AS alias] [WHERE ...]`.
+// Binds `DELETE FROM [schema.]table [AS alias] [WHERE ...] [RETURNING ...]`.
 Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
                                                    const Catalog& catalog,
                                                    ParamBindState* params) {
@@ -731,6 +825,12 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
     return where_res.status();
   }
   bound->where_expr = std::move(where_res.value());
+
+  if (Status ret_st =
+          BindReturningClause(stmt.returning, ctx, &bound->returning_list);
+      !ret_st.ok()) {
+    return ret_st;
+  }
 
   return bound;
 }

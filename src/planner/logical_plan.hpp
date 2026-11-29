@@ -532,17 +532,51 @@ struct LogicalLockRows : LogicalPlanNode {
   }
 };
 
-// Sink inserting child rows into `table`. Produces 0 output columns.
+// Helper building the user-visible output schema of a DML operator when
+// `has_returning == true` (excluding keyless tables' hidden `_rowid` column),
+// or an empty schema when `has_returning == false`.
+[[nodiscard]] inline std::vector<ColumnSchema> MakeDmlReturningSchema(
+    const TableCatalogEntry* tbl, bool has_returning) {
+  if (!has_returning || tbl == nullptr) {
+    return {};
+  }
+
+  const size_t total = tbl->columns.size();
+  const size_t user_cols =
+      (tbl->has_hidden_rowid && total > 0) ? (total - 1) : total;
+
+  std::vector<ColumnSchema> out;
+  out.reserve(user_cols);
+  for (size_t i = 0; i < user_cols; ++i) {
+    out.push_back(ColumnSchema{tbl->columns[i].name, tbl->columns[i].type});
+  }
+  return out;
+}
+
+// Sink inserting child rows into `table`.
+// When `has_returning == false`, produces 0 output columns. When
+// `has_returning == true`, exposes every inserted user-visible column bound
+// under `table_index` for an enclosing `LogicalProjection(returning_exprs)`.
 struct LogicalInsert : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> column_indices;
+  bool has_returning = false;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   LogicalInsert(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<uint32_t> col_indices,
-                std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::INSERT, {}),
+                std::unique_ptr<LogicalPlanNode> child,
+                bool returning_flag = false,
+                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+      : LogicalPlanNode(LogicalPlanKind::INSERT,
+                        MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
-        column_indices(std::move(col_indices)) {
+        column_indices(std::move(col_indices)),
+        has_returning(returning_flag),
+        table_index(tbl_idx) {
+    if (has_returning) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
     children.push_back(std::move(child));
   }
 };
@@ -552,19 +586,32 @@ struct LogicalInsert : LogicalPlanNode {
 // evaluate `assignments`, delete old PK/index entries, and write updated keys.
 // Optional `where_predicate` preserves the full-table `WHERE` predicate for
 // `READ COMMITTED` EPQ re-evaluation after acquiring row locks.
+//
+// When `has_returning == true`, exposes every updated user-visible column
+// bound under `table_index` for an enclosing `LogicalProjection`.
 struct LogicalUpdate : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_predicate;
+  bool has_returning = false;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<BoundUpdateAssignment> assigns,
                 std::unique_ptr<LogicalPlanNode> child,
-                std::unique_ptr<BoundExpr> where_pred = nullptr)
-      : LogicalPlanNode(LogicalPlanKind::UPDATE, {}),
+                std::unique_ptr<BoundExpr> where_pred = nullptr,
+                bool returning_flag = false,
+                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+      : LogicalPlanNode(LogicalPlanKind::UPDATE,
+                        MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
-        where_predicate(std::move(where_pred)) {
+        where_predicate(std::move(where_pred)),
+        has_returning(returning_flag),
+        table_index(tbl_idx) {
+    if (has_returning) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
     children.push_back(std::move(child));
   }
 };
@@ -574,16 +621,29 @@ struct LogicalUpdate : LogicalPlanNode {
 // construct and delete old PK and every secondary/unique index key.
 // Optional `where_predicate` preserves the full-table `WHERE` predicate for
 // `READ COMMITTED` EPQ re-evaluation after acquiring row locks.
+//
+// When `has_returning == true`, exposes every deleted user-visible column
+// bound under `table_index` for an enclosing `LogicalProjection`.
 struct LogicalDelete : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::unique_ptr<BoundExpr> where_predicate;
+  bool has_returning = false;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 
   LogicalDelete(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::unique_ptr<LogicalPlanNode> child,
-                std::unique_ptr<BoundExpr> where_pred = nullptr)
-      : LogicalPlanNode(LogicalPlanKind::DELETE, {}),
+                std::unique_ptr<BoundExpr> where_pred = nullptr,
+                bool returning_flag = false,
+                uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+      : LogicalPlanNode(LogicalPlanKind::DELETE,
+                        MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
-        where_predicate(std::move(where_pred)) {
+        where_predicate(std::move(where_pred)),
+        has_returning(returning_flag),
+        table_index(tbl_idx) {
+    if (has_returning) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
     children.push_back(std::move(child));
   }
 };

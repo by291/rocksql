@@ -897,13 +897,55 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
 // DML (`INSERT`, `UPDATE`, `DELETE`) Statement Converters
 // -----------------------------------------------------------------------------
 
+// Converts a PostgreSQL 18 `ReturningClause` (`RETURNING expr [AS alias], ...`)
+// into `ast::TargetEntry` items. Rejects PG18 `RETURNING WITH (OLD/NEW ...)`
+// transition options with `0A000`.
+Result<std::vector<ast::TargetEntry>> ParseReturningClause(
+    const PgQuery__ReturningClause& clause) {
+  if (!PbNodes(clause.options, clause.n_options).empty()) {
+    return Unsupported("RETURNING WITH (...) options");
+  }
+
+  const auto expr_nodes = PbNodes(clause.exprs, clause.n_exprs);
+  if (expr_nodes.empty()) {
+    return Unsupported("empty RETURNING clause");
+  }
+
+  std::vector<ast::TargetEntry> out;
+  out.reserve(expr_nodes.size());
+
+  for (const PgQuery__Node* t_node : expr_nodes) {
+    if (t_node == nullptr ||
+        t_node->node_case != PG_QUERY__NODE__NODE_RES_TARGET ||
+        t_node->res_target == nullptr) {
+      return Unsupported("unexpected RETURNING target node");
+    }
+
+    const PgQuery__ResTarget& rt = *t_node->res_target;
+    if (!PbNodes(rt.indirection, rt.n_indirection).empty()) {
+      return Unsupported("indirection in RETURNING target");
+    }
+    if (rt.val == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: RETURNING ResTarget missing val");
+    }
+
+    auto expr = ParseExpr(rt.val);
+    if (!expr.ok()) {
+      return expr.status();
+    }
+
+    out.push_back(
+        ast::TargetEntry{std::move(expr.value()), std::string(PbStr(rt.name))});
+  }
+
+  return out;
+}
+
 Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
     const PgQuery__InsertStmt& stmt) {
   if (stmt.on_conflict_clause != nullptr) {
     return Unsupported("ON CONFLICT in INSERT");
-  }
-  if (stmt.returning_clause != nullptr) {
-    return Unsupported("RETURNING in INSERT");
   }
   if (stmt.override != PG_QUERY__OVERRIDING_KIND__OVERRIDING_KIND_UNDEFINED &&
       stmt.override != PG_QUERY__OVERRIDING_KIND__OVERRIDING_NOT_SET) {
@@ -986,18 +1028,21 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
     out->query = std::move(query_res.value());
   }
 
+  if (stmt.returning_clause != nullptr) {
+    auto ret_res = ParseReturningClause(*stmt.returning_clause);
+    if (!ret_res.ok()) return ret_res.status();
+    out->returning = std::move(ret_res.value());
+  }
+
   return out;
 }
 
-// Parses `UpdateStmt`: `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]`.
-// Rejects `FROM`, `RETURNING`, `WITH`, and array/field `indirection` targets.
+// Parses `UpdateStmt`: `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]
+// [RETURNING ...]`. Rejects `FROM`, `WITH`, and array/field `indirection`.
 Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
     const PgQuery__UpdateStmt& stmt) {
   if (!PbNodes(stmt.from_clause, stmt.n_from_clause).empty()) {
     return Unsupported("UPDATE ... FROM");
-  }
-  if (stmt.returning_clause != nullptr) {
-    return Unsupported("UPDATE ... RETURNING");
   }
   if (stmt.with_clause != nullptr) {
     return Unsupported("WITH (CTE) in UPDATE");
@@ -1054,18 +1099,21 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
     out->where_clause = std::move(where_expr.value());
   }
 
+  if (stmt.returning_clause != nullptr) {
+    auto ret_res = ParseReturningClause(*stmt.returning_clause);
+    if (!ret_res.ok()) return ret_res.status();
+    out->returning = std::move(ret_res.value());
+  }
+
   return out;
 }
 
-// Parses `DeleteStmt`: `DELETE FROM [schema.]table [AS alias] [WHERE ...]`.
-// Rejects `USING`, `RETURNING`, and `WITH`.
+// Parses `DeleteStmt`: `DELETE FROM [schema.]table [AS alias] [WHERE ...]
+// [RETURNING ...]`. Rejects `USING` and `WITH`.
 Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
     const PgQuery__DeleteStmt& stmt) {
   if (!PbNodes(stmt.using_clause, stmt.n_using_clause).empty()) {
     return Unsupported("DELETE ... USING");
-  }
-  if (stmt.returning_clause != nullptr) {
-    return Unsupported("DELETE ... RETURNING");
   }
   if (stmt.with_clause != nullptr) {
     return Unsupported("WITH (CTE) in DELETE");
@@ -1085,6 +1133,12 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
     auto where_expr = ParseExpr(stmt.where_clause);
     if (!where_expr.ok()) return where_expr.status();
     out->where_clause = std::move(where_expr.value());
+  }
+
+  if (stmt.returning_clause != nullptr) {
+    auto ret_res = ParseReturningClause(*stmt.returning_clause);
+    if (!ret_res.ok()) return ret_res.status();
+    out->returning = std::move(ret_res.value());
   }
 
   return out;

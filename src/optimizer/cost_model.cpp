@@ -561,7 +561,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
     case PhysicalPlanKind::DELETE:
-      return {};
+      return std::vector<ColumnStatSource>(node.schema.size());
   }
 
   return {};

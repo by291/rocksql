@@ -324,4 +324,8 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const ast::SelectStmt& stmt, const Catalog& catalog,
     ParamBindState* params);
 
+// Infers PostgreSQL's default output column name for a `SELECT` or `RETURNING`
+// target expression when no explicit `AS alias` is specified.
+[[nodiscard]] std::string InferOutputColumnName(const ast::TargetEntry& target);
+
 }  // namespace rocksql::binder_detail

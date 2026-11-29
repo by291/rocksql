@@ -893,9 +893,44 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
   return cur;
 }
 
+// Wraps a DML node (`LogicalInsert`, `LogicalUpdate`, or `LogicalDelete`) in a
+// standard `LogicalProjection` when a `RETURNING` clause is present.
+//
+// Because the DML node exposes its affected user-visible columns under the
+// target `table_index`, every `RETURNING` expression (including `*`, `alias.*`,
+// arithmetic, casts, and scalar/correlated subqueries) lowers through the
+// standard `LogicalProjection -> PhysicalProjection` and P1.4 subquery
+// pre-planning pipeline with zero bespoke DML expression code.
+std::unique_ptr<LogicalPlanNode> WrapDmlReturning(
+    std::unique_ptr<LogicalPlanNode> dml,
+    const std::vector<BoundSelectItem>& returning_list) {
+  if (returning_list.empty()) {
+    return dml;
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+  std::vector<ColumnSchema> proj_schema;
+  proj_exprs.reserve(returning_list.size());
+  proj_schema.reserve(returning_list.size());
+
+  for (const BoundSelectItem& item : returning_list) {
+    proj_schema.push_back(ColumnSchema{item.name, item.expr->return_type});
+    proj_exprs.push_back(item.expr->Clone());
+  }
+
+  return std::make_unique<LogicalProjection>(
+      std::move(proj_exprs), std::move(proj_schema), std::move(dml),
+      AllocateTableIndex());
+}
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     const BoundInsert& ins) {
   const uint32_t user_col_count = UserColumnCount(*ins.table);
+  const bool has_returning = !ins.returning_list.empty();
+  const uint64_t tbl_idx =
+      (ins.table_index != ColumnBinding::kInvalidTableIndex)
+          ? ins.table_index
+          : AllocateTableIndex();
 
   std::vector<ColumnSchema> target_schema;
   target_schema.reserve(user_col_count);
@@ -904,6 +939,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     target_schema.push_back(ColumnSchema{col.name, col.type});
   }
 
+  std::unique_ptr<LogicalPlanNode> dml_node;
   if (ins.source_query != nullptr) {
     auto src_res = BuildSelectPlan(*ins.source_query);
     if (!src_res.ok()) {
@@ -946,23 +982,28 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     auto aligned_proj = std::make_unique<LogicalProjection>(
         std::move(aligned_exprs), std::move(target_schema), std::move(child),
         AllocateTableIndex());
-    return std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
-                                           std::move(aligned_proj));
+    dml_node = std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
+                                               std::move(aligned_proj),
+                                               has_returning, tbl_idx);
+  } else {
+    std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
+    values_rows.reserve(ins.rows.size());
+    for (const auto& row : ins.rows) {
+      values_rows.push_back(CloneExprList(row));
+    }
+
+    auto values_node = std::make_unique<LogicalValues>(
+        std::move(target_schema), std::move(values_rows), AllocateTableIndex());
+    dml_node = std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
+                                               std::move(values_node),
+                                               has_returning, tbl_idx);
   }
 
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
-  values_rows.reserve(ins.rows.size());
-  for (const auto& row : ins.rows) {
-    values_rows.push_back(CloneExprList(row));
-  }
-
-  auto values_node = std::make_unique<LogicalValues>(
-      std::move(target_schema), std::move(values_rows), AllocateTableIndex());
-  return std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
-                                         std::move(values_node));
+  return WrapDmlReturning(std::move(dml_node), ins.returning_list);
 }
 
 std::unique_ptr<LogicalPlanNode> BuildUpdatePlan(const BoundUpdate& upd) {
+  const bool has_returning = !upd.returning_list.empty();
   const uint64_t tbl_idx =
       (upd.table_index != ColumnBinding::kInvalidTableIndex)
           ? upd.table_index
@@ -974,12 +1015,15 @@ std::unique_ptr<LogicalPlanNode> BuildUpdatePlan(const BoundUpdate& upd) {
                                           std::move(cur));
   }
 
-  return std::make_unique<LogicalUpdate>(
+  auto dml_node = std::make_unique<LogicalUpdate>(
       upd.table, CloneUpdateAssignments(upd.assignments), std::move(cur),
-      upd.where_expr ? upd.where_expr->Clone() : nullptr);
+      upd.where_expr ? upd.where_expr->Clone() : nullptr, has_returning,
+      tbl_idx);
+  return WrapDmlReturning(std::move(dml_node), upd.returning_list);
 }
 
 std::unique_ptr<LogicalPlanNode> BuildDeletePlan(const BoundDelete& del) {
+  const bool has_returning = !del.returning_list.empty();
   const uint64_t tbl_idx =
       (del.table_index != ColumnBinding::kInvalidTableIndex)
           ? del.table_index
@@ -991,9 +1035,11 @@ std::unique_ptr<LogicalPlanNode> BuildDeletePlan(const BoundDelete& del) {
                                           std::move(cur));
   }
 
-  return std::make_unique<LogicalDelete>(
+  auto dml_node = std::make_unique<LogicalDelete>(
       del.table, std::move(cur),
-      del.where_expr ? del.where_expr->Clone() : nullptr);
+      del.where_expr ? del.where_expr->Clone() : nullptr, has_returning,
+      tbl_idx);
+  return WrapDmlReturning(std::move(dml_node), del.returning_list);
 }
 
 }  // namespace

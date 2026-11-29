@@ -851,8 +851,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       if (!child.ok()) {
         return child.status();
       }
-      phys = std::make_unique<PhysicalInsertNode>(ins.table, ins.column_indices,
-                                                  std::move(child.value()));
+      phys = std::make_unique<PhysicalInsertNode>(
+          ins.table, ins.column_indices, std::move(child.value()),
+          ins.has_returning, ins.schema);
       break;
     }
 
@@ -887,7 +888,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
       phys = std::make_unique<PhysicalUpdateNode>(
           upd.table, std::move(assigns), std::move(child.value()),
-          std::move(where_pred));
+          std::move(where_pred), upd.has_returning, upd.schema);
       break;
     }
 
@@ -912,7 +913,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       phys = std::make_unique<PhysicalDeleteNode>(
-          del.table, std::move(child.value()), std::move(where_pred));
+          del.table, std::move(child.value()), std::move(where_pred),
+          del.has_returning, del.schema);
       break;
     }
   }

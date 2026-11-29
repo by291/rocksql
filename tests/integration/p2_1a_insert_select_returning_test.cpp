@@ -83,6 +83,15 @@ std::string MustExplain(Session& s, std::string_view sql) {
   return out;
 }
 
+void ExpectError(Session& s, std::string_view sql, SqlState expected_state) {
+  auto res = s.Execute(sql);
+  EXPECT_FALSE(res.ok()) << "Expected SQL error for: " << sql;
+  if (!res.ok()) {
+    EXPECT_EQ(res.status().sql_state(), expected_state)
+        << "SQL: " << sql << " -> " << res.status().message();
+  }
+}
+
 TEST(P21aInsertSelectReturningTest,
      InsertSelectBasicReorderedOmittedCastsAndErrors) {
   P21aTestDb env("insert_select_basic");
@@ -253,6 +262,93 @@ TEST(P21aInsertSelectReturningTest,
   }
   EXPECT_TRUE(locked_tables.contains("items"));
   EXPECT_TRUE(locked_tables.contains("wide_src"));
+}
+
+// Verifies Task 2: `RETURNING` parsing, target alias scoping, keyless `_rowid`
+// exclusion from `RETURNING *`, aggregate rejection (`42803`), MDL extraction
+// for subqueries inside `RETURNING`, and `EXPLAIN` rendering of stacked
+// `Projection -> Insert/Update/Delete (returning=true)` with `InitPlan`.
+TEST(P21aInsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
+  P21aTestDb env("returning_plan");
+
+  MustExec(*env.session,
+           "CREATE TABLE items (id INT PRIMARY KEY, v INT, name TEXT)");
+  MustExec(*env.session, "CREATE TABLE other (k INT PRIMARY KEY, cnt INT)");
+  MustExec(*env.session, "CREATE TABLE keyless (a INT, b TEXT)");
+
+  // 1. `EXPLAIN INSERT ... RETURNING *` stacks `Projection` over
+  //    `Insert into items (returning=true)`.
+  const std::string ins_exp = MustExplain(
+      *env.session, "EXPLAIN INSERT INTO items VALUES (1, 10, 'a') RETURNING *");
+  EXPECT_NE(ins_exp.find("Projection (id, v, name)"), std::string::npos)
+      << ins_exp;
+  EXPECT_NE(ins_exp.find("Insert into items (returning=true)"),
+            std::string::npos)
+      << ins_exp;
+
+  // 2. `EXPLAIN UPDATE ... RETURNING id, v + 1 AS next_v` renders `Projection`
+  //    over `Update on items (..., returning=true)`.
+  const std::string upd_exp = MustExplain(
+      *env.session,
+      "EXPLAIN UPDATE items SET v = v + 1 WHERE id = 1 "
+      "RETURNING id, v + 1 AS next_v");
+  EXPECT_NE(upd_exp.find("Projection (id, v + 1 AS next_v)"), std::string::npos)
+      << upd_exp;
+  EXPECT_NE(upd_exp.find("Update items"), std::string::npos) << upd_exp;
+  EXPECT_NE(upd_exp.find("returning=true"), std::string::npos) << upd_exp;
+
+  // 3. `EXPLAIN DELETE ... RETURNING id` renders `Projection (id)` over
+  //    `Delete from items (returning=true)`.
+  const std::string del_exp = MustExplain(
+      *env.session, "EXPLAIN DELETE FROM items WHERE id = 1 RETURNING id");
+  EXPECT_NE(del_exp.find("Projection (id)"), std::string::npos) << del_exp;
+  EXPECT_NE(del_exp.find("Delete from items (returning=true)"),
+            std::string::npos)
+      << del_exp;
+
+  // 4. Target table alias (`AS x`) and scalar subquery inside `RETURNING`
+  //    reuse P1.4 subquery pre-planning (`InitPlan`).
+  const std::string alias_sub_exp = MustExplain(
+      *env.session,
+      "EXPLAIN INSERT INTO items AS x VALUES (2, 20, 'b') "
+      "RETURNING x.id, (SELECT COUNT(*) FROM other) AS other_cnt");
+  EXPECT_NE(alias_sub_exp.find("Insert into items (returning=true)"),
+            std::string::npos)
+      << alias_sub_exp;
+  EXPECT_NE(alias_sub_exp.find("InitPlan"), std::string::npos) << alias_sub_exp;
+
+  // 5. Keyless table `RETURNING *` excludes the internal hidden `_rowid` col.
+  const std::string keyless_exp = MustExplain(
+      *env.session, "EXPLAIN INSERT INTO keyless VALUES (1, 'k') RETURNING *");
+  EXPECT_NE(keyless_exp.find("Projection (a, b)"), std::string::npos)
+      << keyless_exp;
+  EXPECT_EQ(keyless_exp.find("_rowid"), std::string::npos) << keyless_exp;
+
+  // 6. Aggregates are forbidden in `RETURNING` (`42803` / `GROUPING_ERROR`).
+  ExpectError(*env.session,
+              "EXPLAIN INSERT INTO items VALUES (3, 30, 'c') RETURNING COUNT(*)",
+              SqlState::GROUPING_ERROR);
+  ExpectError(*env.session,
+              "EXPLAIN UPDATE items SET v = 1 RETURNING SUM(v)",
+              SqlState::GROUPING_ERROR);
+  ExpectError(*env.session,
+              "EXPLAIN DELETE FROM items RETURNING MAX(id)",
+              SqlState::GROUPING_ERROR);
+
+  // 7. `ExtractMdlTargets` locks tables read inside `RETURNING` subqueries.
+  auto parsed = Parser::Parse(
+      "UPDATE items SET v = 2 RETURNING id, (SELECT COUNT(*) FROM other)");
+  ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+  const std::vector<MdlLockTarget> targets =
+      ExtractMdlTargets(*parsed.value()[0], env.db->catalog());
+  std::unordered_set<std::string> locked_tables;
+  for (const MdlLockTarget& t : targets) {
+    if (t.kind == LockResourceKind::RELATION) {
+      locked_tables.insert(t.name);
+    }
+  }
+  EXPECT_TRUE(locked_tables.contains("items"));
+  EXPECT_TRUE(locked_tables.contains("other"));
 }
 
 }  // namespace

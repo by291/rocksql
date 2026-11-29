@@ -113,6 +113,10 @@ class MdlCollector {
             WalkExpr(cell.get(), insert_ctes);
           }
         }
+
+        for (const ast::TargetEntry& ret : s.returning) {
+          WalkExpr(ret.expr.get(), insert_ctes);
+        }
         return;
       }
 
@@ -131,6 +135,9 @@ class MdlCollector {
           WalkExpr(assign.value.get(), empty_ctes);
         }
         WalkExpr(s.where_clause.get(), empty_ctes);
+        for (const ast::TargetEntry& ret : s.returning) {
+          WalkExpr(ret.expr.get(), empty_ctes);
+        }
         return;
       }
 
@@ -139,7 +146,12 @@ class MdlCollector {
         AddTarget(LockResourceKind::RELATION, s.target.schema_name,
                   s.target.table_name, RowLockMode::SHARE,
                   /*check_virtual_unqualified=*/true);
-        WalkExpr(s.where_clause.get(), CteNameSet{});
+
+        const CteNameSet empty_ctes;
+        WalkExpr(s.where_clause.get(), empty_ctes);
+        for (const ast::TargetEntry& ret : s.returning) {
+          WalkExpr(ret.expr.get(), empty_ctes);
+        }
         return;
       }
 

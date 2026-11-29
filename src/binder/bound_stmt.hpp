@@ -417,6 +417,7 @@ struct BoundInsert : BoundStatement {
   std::vector<uint32_t> column_indices;
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
   std::unique_ptr<BoundSelect> source_query;
+  std::vector<BoundSelectItem> returning_list;
 
   BoundInsert() noexcept : BoundStatement(BoundStmtKind::INSERT) {}
 };
@@ -427,7 +428,7 @@ struct BoundUpdateAssignment {
   std::unique_ptr<BoundExpr> value;
 };
 
-// Bound `UPDATE table SET ... [WHERE predicate]`.
+// Bound `UPDATE table SET ... [WHERE predicate] [RETURNING ...]`.
 // Every assignment's RHS expression is bound in the target table's scope
 // (`table_index`) and coerced to the target column's declared `LogicalType`.
 struct BoundUpdate : BoundStatement {
@@ -435,15 +436,17 @@ struct BoundUpdate : BoundStatement {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_expr;
+  std::vector<BoundSelectItem> returning_list;
 
   BoundUpdate() noexcept : BoundStatement(BoundStmtKind::UPDATE) {}
 };
 
-// Bound `DELETE FROM table [WHERE predicate]`.
+// Bound `DELETE FROM table [WHERE predicate] [RETURNING ...]`.
 struct BoundDelete : BoundStatement {
   std::shared_ptr<const TableCatalogEntry> table;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::unique_ptr<BoundExpr> where_expr;
+  std::vector<BoundSelectItem> returning_list;
 
   BoundDelete() noexcept : BoundStatement(BoundStmtKind::DELETE) {}
 };
