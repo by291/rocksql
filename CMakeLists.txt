@@ -96,7 +96,9 @@ add_library(rocksql_core STATIC
   src/server/database.cpp
   src/server/mdl_extractor.cpp
   src/server/session.cpp
+  src/server/session_ddl.cpp
   src/server/session_extended.cpp
+  src/server/session_guc.cpp
   src/server/wire_codec.cpp
   src/server/pg_wire.cpp
   src/server/pg_connection.cpp

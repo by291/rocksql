@@ -3,8 +3,9 @@
 // =============================================================================
 //
 // Implements `Session`'s stateful PostgreSQL v3 Extended Query operations
-// (keeping Simple Query execution, transaction state machine transitions, DDL,
-// `ANALYZE`, and `EXPLAIN` in `src/server/session.cpp`):
+// (keeping Simple Query execution and txn state transitions in `session.cpp`,
+// GUCs in `session_guc.cpp`, and MDL/DDL/`ANALYZE`/`EXPLAIN` in
+// `session_ddl.cpp`):
 //   - `Parse`: parses SQL, rejects multi-command strings (`42601`), installs
 //     `ScopedCatalogTxnView` when `IN_TXN`, acquires transient `SHARE` MDL
 //     (never `EXCLUSIVE` at prepare time, and never leaking locks across
