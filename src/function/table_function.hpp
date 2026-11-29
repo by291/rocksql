@@ -88,6 +88,9 @@ using TableFuncBindFn = Result<TableFuncBindResult> (*)(
     const binder_detail::BindContext& ctx);
 
 // Initializes a streaming `TableFuncState` from once-evaluated argument values.
+// Must return a non-null `TableFuncState` whenever `Status::Ok()` is returned;
+// returning an error status latches failure inside `PhysicalTableFuncSource` so
+// `scan` is never invoked.
 using TableFuncInitFn = Result<std::unique_ptr<TableFuncState>> (*)(
     const TableFunction& self, const std::vector<Value>& evaluated_args,
     const TableFuncBindData* bind_data,
@@ -105,6 +108,10 @@ using TableFuncScanFn = Result<SourceResult> (*)(TableFuncState* state,
 
 // Immutable descriptor pairing a built-in table-valued function's identity,
 // aliases, arity bounds, binder callback, and streaming execution callbacks.
+//
+// Lifetime requirement: `name` and every entry in `aliases` are non-owning
+// `std::string_view`s and must refer to static / process-lifetime lowercase
+// ASCII strings.
 struct TableFunction {
   // Canonical lowercase SQL name registered in `FunctionRegistry`
   // (e.g. "generate_series").

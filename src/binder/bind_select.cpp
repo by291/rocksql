@@ -5,8 +5,8 @@
 // Implements relational binding for `SelectStmt` and `TableExpr`:
 //   - Lexical `WITH` CTE scope construction (chained & shadowed CTEs)
 //   - `FROM` relations: persistent `Catalog` tables, virtual `pg_catalog`
-//     metadata tables, derived subqueries, `generate_series`, and `JOIN` trees
-//     with `ON` scoping and `USING` column coalescing
+//     metadata tables, derived subqueries, registered table-valued functions,
+//     and `JOIN` trees with `ON` scoping and `USING` column coalescing
 //   - `UNION` / `UNION ALL` set operations and standalone `VALUES` queries
 //   - PostgreSQL clause pipeline: `WHERE` -> `SELECT` (`*`/`t.*` expansion) ->
 //     `GROUP BY` (ordinals/aliases) -> `HAVING` -> `ORDER BY` (ordinals/aliases)
@@ -263,6 +263,21 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
                              "' missing bind handler");
   }
 
+  // Enforce declared argument count bounds centrally before invoking the
+  // function-specific binder so custom TVFs cannot accidentally accept invalid
+  // arities.
+  if (tf.args.size() < fn->min_args || tf.args.size() > fn->max_args) {
+    std::string expected =
+        (fn->min_args == fn->max_args)
+            ? std::to_string(fn->min_args)
+            : (std::to_string(fn->min_args) + " to " +
+               std::to_string(fn->max_args));
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + std::string(fn->name) + " expects " + expected +
+            " argument(s), got " + std::to_string(tf.args.size()));
+  }
+
   BindContext arg_ctx;
   arg_ctx.params = params;
   arg_ctx.parent = parent_ctx;
@@ -274,6 +289,12 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     return bind_res.status();
   }
   TableFuncBindResult bound = std::move(bind_res.value());
+  if (bound.columns.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TableFunction '" + std::string(fn->name) +
+            "' returned an empty output column schema");
+  }
 
   const std::string eff_alias =
       !tf.alias.empty() ? tf.alias : std::string(fn->name);

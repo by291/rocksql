@@ -330,6 +330,7 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   const ExecContext* exec_ctx_ = nullptr;
   DataChunk one_row_dummy_;
   bool initialized_ = false;
+  std::optional<Status> init_error_;
   std::unique_ptr<TableFuncState> state_;
 };
 

@@ -30,6 +30,10 @@
 namespace rocksql {
 namespace {
 
+constexpr bool IsPowerOfTwo(size_t value) noexcept {
+  return value != 0 && (value & (value - 1)) == 0;
+}
+
 constexpr size_t AlignUp(size_t offset, size_t align) noexcept {
   return (offset + align - 1) & ~(align - 1);
 }
@@ -129,13 +133,25 @@ HashAggSink::HashAggSink(std::shared_ptr<HashAggState> state,
                                      : LogicalType{TypeId::INVALID});
       }
 
-      if (spec.func != nullptr && spec.func->state_size > 0 &&
-          spec.func->state_align > 0) {
+      if (spec.func == nullptr) {
+        layout_status_ = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "HashAggSink: aggregate expression missing AggregateFunction");
+      } else if (spec.func->state_size == 0 ||
+                 !IsPowerOfTwo(spec.func->state_align)) {
+        layout_status_ = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "HashAggSink: aggregate descriptor has invalid state layout");
+      } else {
         cur_offset = AlignUp(cur_offset, spec.func->state_align);
         spec.state_offset = cur_offset;
         cur_offset += spec.func->state_size;
         max_align = std::max(max_align, spec.func->state_align);
       }
+    } else {
+      layout_status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "HashAggSink: encountered null BoundAggExpr");
     }
     state_->agg_specs.push_back(std::move(spec));
   }
@@ -149,6 +165,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HashAggSink::Consume called with null state");
+  }
+  if (!layout_status_.ok()) {
+    return layout_status_;
   }
 
   if (state_->output_types.size() != group_by_.size() + aggregates_.size()) {
@@ -262,6 +281,9 @@ Status HashAggSink::Finalize() {
   if (state_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HashAggSink::Finalize called with null state");
+  }
+  if (!layout_status_.ok()) {
+    return layout_status_;
   }
 
   if (state_->finalized) {

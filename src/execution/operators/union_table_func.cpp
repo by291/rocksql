@@ -54,9 +54,14 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 
   chunk->Reset();
 
-  if (!initialized_) {
-    initialized_ = true;
+  // If a prior `GetData()` call already failed during argument evaluation or
+  // `TableFunction::init`, re-return the latched error immediately and NEVER
+  // invoke `func_->scan` with an uninitialized/null `TableFuncState`.
+  if (init_error_.has_value()) {
+    return *init_error_;
+  }
 
+  if (!initialized_) {
     // Evaluate each bound argument expression once against the 1-row dummy
     // chunk and materialize its scalar `Value` for `TableFunction::init`.
     std::vector<Value> evaluated_args;
@@ -64,16 +69,18 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 
     for (const auto& arg : args_) {
       if (arg == nullptr) {
-        return Status::Error(
+        init_error_ = Status::Error(
             SqlState::INTERNAL_ERROR,
             "PhysicalTableFuncSource::GetData: null argument expression");
+        return *init_error_;
       }
 
       Vector vec(arg->return_type, 1);
       if (Status st = ExpressionExecutor::Evaluate(*arg, one_row_dummy_, &vec,
                                                    exec_ctx_);
           !st.ok()) {
-        return st;
+        init_error_ = std::move(st);
+        return *init_error_;
       }
       evaluated_args.push_back(vec.GetValue(0));
     }
@@ -81,9 +88,19 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
     auto state_res = func_->init(*func_, evaluated_args, bind_data_.get(),
                                  output_types_, exec_ctx_);
     if (!state_res.ok()) {
-      return state_res.status();
+      init_error_ = state_res.status();
+      return *init_error_;
     }
+    if (state_res.value() == nullptr) {
+      init_error_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalTableFuncSource::GetData: TableFunction::init returned "
+          "null state");
+      return *init_error_;
+    }
+
     state_ = std::move(state_res.value());
+    initialized_ = true;
   }
 
   return func_->scan(state_.get(), chunk);

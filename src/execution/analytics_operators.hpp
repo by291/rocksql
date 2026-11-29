@@ -7,9 +7,9 @@
 // Declares analytical pipeline breakers and join operators:
 //   - Sort:             `SortState`, `SortSink`, `SortSource`
 //   - Distinct:         `DistinctState`, `DistinctSink`, `DistinctSource`
-//   - Hash Aggregate:   `HashAggSpec`, `HashAggAccumulator`,
-//                       `HashAggGroupState`, `HashAggState`, `HashAggSink`,
-//                       `HashAggSource`
+//   - Hash Aggregate:   `HashAggGroupState`, `HashAggState`, `HashAggSink`,
+//                       `HashAggSource` (over-aligned RAII `AggregateFunction`
+//                       state engine)
 //   - Hash Join:        `HashJoinState`, `HashJoinBuildSink`,
 //                       `HashJoinProbeOp`, `HashJoinProbeSink`,
 //                       `HashJoinUnmatchedSource`
@@ -157,17 +157,11 @@ struct HashAggGroupState {
     other.initialized_count = 0;
   }
 
-  HashAggGroupState& operator=(HashAggGroupState&& other) noexcept {
-    if (this != &other) {
-      group_values = std::move(other.group_values);
-      state_buf = other.state_buf;
-      state_align = other.state_align;
-      initialized_count = other.initialized_count;
-      other.state_buf = nullptr;
-      other.initialized_count = 0;
-    }
-    return *this;
-  }
+  // Move assignment is deliberately deleted: overwriting an already-populated
+  // `state_buf` without access to `HashAggState::agg_specs` would skip
+  // non-trivial aggregate `destroy` hooks and leak the over-aligned buffer.
+  // `std::vector<HashAggGroupState>` growth only requires move construction.
+  HashAggGroupState& operator=(HashAggGroupState&&) = delete;
 };
 
 // Shared aggregation hash table and finalized output rows passed from
@@ -212,6 +206,7 @@ class HashAggSink final : public PhysicalSink {
   std::vector<std::unique_ptr<BoundExpr>> group_by_;
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
   const ExecContext* exec_ctx_ = nullptr;
+  Status layout_status_ = Status::Ok();
 };
 
 // Streaming source emitting finalized `[group_by..., aggregates...]` tuples from

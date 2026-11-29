@@ -164,7 +164,11 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     args.push_back(std::move(a_res.value()));
   }
 
-  std::string alias_name = func_name;
+  // Leave `alias_name` empty when no explicit `AS alias` clause was written so
+  // `Binder::BindTableFuncExpr` can distinguish unaliased 1-column table
+  // functions (which keep their bind-defined column name) from aliased ones
+  // (`FROM fn(...) AS g`, which renames the single output column to `g`).
+  std::string alias_name;
   std::vector<std::string> col_aliases;
   if (rf.alias != nullptr) {
     const std::string_view an = PbStr(rf.alias->aliasname);

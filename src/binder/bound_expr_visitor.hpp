@@ -12,10 +12,9 @@
 // Scope-Boundary Invariant (Preflight Ruling R-1):
 //   - `ForEachChildExpr`, `ForEachChildExprMut`, `VisitBoundExpr`,
 //     `VisitBoundExprMut`, `AnyBoundExpr`, and `TransformBoundExpr` visit
-//     EVERY immediate child `BoundExpr` of a node (including `BoundAggExpr::arg`,
-//     `BoundAggExpr::delim`, `BoundCaseExpr::{whens, else_expr}`, and
-//     `BoundSubqueryExpr::test_expr`), while INTENTIONALLY STOPPING at
-//     `BoundSubqueryExpr::subquery`.
+//     EVERY immediate child `BoundExpr` of a node (including `BoundAggExpr::args`,
+//     `BoundCaseExpr::{whens, else_expr}`, and `BoundSubqueryExpr::test_expr`),
+//     while INTENTIONALLY STOPPING at `BoundSubqueryExpr::subquery`.
 //   - Callers that cross nested query boundaries (such as outer-reference
 //     collection, depth shifting, or grouped-column validation) explicitly
 //     recurse into `BoundSubqueryExpr::subquery` via `VisitBoundSelectExprs` /
@@ -586,7 +585,7 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
 //
 // Note: Because `sel.aggregates` stores `std::unique_ptr<BoundAggExpr>`
 // (whose slots cannot be replaced by arbitrary `BoundExpr` kinds), this helper
-// invokes `fn` on each aggregate's `arg` and `delim` expression slots directly.
+// invokes `fn` on each aggregate's `args` expression slots directly.
 template <typename ExprFn>
 bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
   auto visit = [&](std::unique_ptr<BoundExpr>& expr) -> bool {
@@ -690,5 +689,17 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
 void CollectSelectOuterBindings(const BoundSelect& sel, uint32_t target_depth,
                                 std::set<ColumnBinding>* out_bindings,
                                 bool* out_any_outer_ref);
+
+// Returns true if `expr` or any same-scope descendant is an unresolved
+// `BoundParamExpr` (`return_type.id == TypeId::SQL_NULL`). Used by aggregate
+// binders and `BindFuncCall` to defer type rejection / `collected_aggs`
+// recording during pass 1 of `Binder::BindWithParams` even when `$n` is wrapped
+// in a scalar operator such as `SUM(-$1)` or `BOOL_AND(NOT $1)`.
+[[nodiscard]] inline bool ContainsUnresolvedParam(const BoundExpr& expr) {
+  return AnyBoundExpr(expr, [](const BoundExpr& node) {
+    return node.kind == BoundExprKind::PARAM &&
+           node.return_type.id == TypeId::SQL_NULL;
+  });
+}
 
 }  // namespace rocksql

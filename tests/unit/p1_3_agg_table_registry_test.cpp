@@ -32,15 +32,19 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/analytics_operators.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/operator.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/scan_operators.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "function/table_function.hpp"
+#include "optimizer/optimizer.hpp"
 #include "parser/parser.hpp"
+#include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -675,8 +679,9 @@ TEST(P13AggTableRegistryTest,
   EXPECT_FALSE(bound_excess.ok());
   EXPECT_EQ(bound_excess.status().sql_state(), SqlState::SYNTAX_ERROR);
 
-  // 3. Standard `generate_series` with table alias & column alias still works
-  //    and formats `FunctionScan on generate_series` in EXPLAIN.
+  // 3. Standard `generate_series` with table alias & column alias still works,
+  //    formats `FunctionScan on generate_series` in EXPLAIN, and handles
+  //    arities, NULL args, `step == 0`, and INT4/INT8 extreme bounds cleanly.
   auto ok_res = env.session->Execute(
       "SELECT x FROM generate_series(2, 6, 2) AS g(x) ORDER BY x");
   ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
@@ -684,6 +689,65 @@ TEST(P13AggTableRegistryTest,
   EXPECT_EQ(ok_res.value()[0].rows[0][0].GetInt4(), 2);
   EXPECT_EQ(ok_res.value()[0].rows[1][0].GetInt4(), 4);
   EXPECT_EQ(ok_res.value()[0].rows[2][0].GetInt4(), 6);
+
+  auto explain_res =
+      env.session->Execute("EXPLAIN SELECT x FROM generate_series(1, 5) AS g(x)");
+  ASSERT_TRUE(explain_res.ok()) << explain_res.status().message();
+  std::string explain_text;
+  for (const auto& row : explain_res.value()[0].rows) {
+    explain_text += row[0].GetText();
+    explain_text.push_back('\n');
+  }
+  EXPECT_NE(explain_text.find("FunctionScan on generate_series"),
+            std::string::npos)
+      << explain_text;
+
+  // Wrong arity rejected centrally by `BindTableFuncExpr` (`42883`).
+  auto bad_arity = env.session->Execute("SELECT * FROM generate_series(1)");
+  EXPECT_FALSE(bad_arity.ok());
+  EXPECT_EQ(bad_arity.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+  // `step == 0` fails with `22003`; NULL arg returns 0 rows.
+  auto zero_step =
+      env.session->Execute("SELECT * FROM generate_series(1, 5, 0)");
+  EXPECT_FALSE(zero_step.ok());
+  EXPECT_EQ(zero_step.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+  auto null_arg =
+      env.session->Execute("SELECT * FROM generate_series(1, NULL)");
+  ASSERT_TRUE(null_arg.ok()) << null_arg.status().message();
+  EXPECT_TRUE(null_arg.value()[0].rows.empty());
+
+  // Extreme INT4 & INT8 bounds terminate cleanly without signed overflow UB.
+  auto int4_max_res = env.session->Execute(
+      "SELECT * FROM generate_series(2147483646, 2147483647)");
+  ASSERT_TRUE(int4_max_res.ok()) << int4_max_res.status().message();
+  ASSERT_EQ(int4_max_res.value()[0].rows.size(), 2u);
+  EXPECT_EQ(int4_max_res.value()[0].rows[0][0].GetInt4(), 2147483646);
+  EXPECT_EQ(int4_max_res.value()[0].rows[1][0].GetInt4(), 2147483647);
+
+  auto int8_max_res = env.session->Execute(
+      "SELECT * FROM generate_series(9223372036854775806, "
+      "9223372036854775807)");
+  ASSERT_TRUE(int8_max_res.ok()) << int8_max_res.status().message();
+  ASSERT_EQ(int8_max_res.value()[0].rows.size(), 2u);
+  EXPECT_EQ(int8_max_res.value()[0].rows[0][0].GetInt8(),
+            std::numeric_limits<int64_t>::max() - 1);
+  EXPECT_EQ(int8_max_res.value()[0].rows[1][0].GetInt8(),
+            std::numeric_limits<int64_t>::max());
+
+  // Parser leaves `alias` empty for unaliased TVFs so 1-column TVFs keep their
+  // bind-defined column name unless an explicit `AS alias` is written.
+  auto parsed_unaliased = Parser::Parse("SELECT * FROM custom_tvf(1)");
+  ASSERT_TRUE(parsed_unaliased.ok()) << parsed_unaliased.status().message();
+  const auto& sel_unaliased =
+      static_cast<const ast::SelectStmt&>(*parsed_unaliased.value()[0]);
+  ASSERT_NE(sel_unaliased.from_expr, nullptr);
+  ASSERT_EQ(sel_unaliased.from_expr->kind, ast::TableExprKind::TABLE_FUNC);
+  const auto& tf_unaliased =
+      static_cast<const ast::TableFuncExpr&>(*sel_unaliased.from_expr);
+  EXPECT_TRUE(tf_unaliased.alias.empty());
+  EXPECT_TRUE(tf_unaliased.col_aliases.empty());
 }
 
 TEST(P13AggTableRegistryTest,
@@ -775,6 +839,330 @@ TEST(P13AggTableRegistryTest,
   EXPECT_EQ(total, 1500);
   EXPECT_EQ(first_label, "v1");
   EXPECT_EQ(last_label, "v1500");
+
+  // Also exercise the full Planner -> Optimizer (ConstantFolding +
+  // ColumnPruning) -> PhysicalPlanner -> Explain -> PipelineBuilder path on
+  // this 2-column TableFunction when selecting only column 1 (`label`).
+  P13TestDb env("tvf_multi_col_plan");
+  const uint64_t tbl_idx = AllocateTableIndex();
+  auto bound_sel = std::make_unique<BoundSelect>();
+
+  std::vector<std::unique_ptr<BoundExpr>> tf_args;
+  tf_args.push_back(std::make_unique<BoundBinaryExpr>(
+      BinaryOp::ADD, LogicalType{TypeId::INT4},
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(2))));
+  std::vector<TableFuncColumn> tf_cols{
+      TableFuncColumn{"idx", LogicalType{TypeId::INT4}},
+      TableFuncColumn{"label", LogicalType{TypeId::TEXT}},
+  };
+  bound_sel->from_ref = std::make_unique<BoundTableFuncRef>(
+      &custom_tvf, std::move(tf_args), nullptr, "ps", std::move(tf_cols),
+      tbl_idx);
+  bound_sel->select_list.push_back(BoundSelectItem{
+      "label",
+      std::make_unique<BoundColumnRefExpr>(
+          ColumnBinding{tbl_idx, 1}, LogicalType{TypeId::TEXT}, "label"),
+  });
+
+  auto log_res = Planner::CreateLogicalPlan(*bound_sel);
+  ASSERT_TRUE(log_res.ok()) << log_res.status().message();
+  auto opt_plan = Planner::OptimizeLogicalPlan(std::move(log_res.value()),
+                                               env.db->catalog());
+  ASSERT_NE(opt_plan, nullptr);
+  auto phys_res =
+      Planner::CreatePhysicalPlan(*opt_plan, env.db->catalog());
+  ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
+
+  const std::string plan_text = Planner::FormatExplain(*phys_res.value());
+  EXPECT_NE(plan_text.find("FunctionScan on pair_series"), std::string::npos)
+      << plan_text;
+
+  auto exec_res = PipelineBuilder::BuildExecutor(*phys_res.value(), nullptr,
+                                                 env.db->catalog());
+  ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+  ASSERT_TRUE(exec_res.value()->Execute().ok());
+  const auto& rows = exec_res.value()->result_rows();
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0][0].GetText(), "v1");
+  EXPECT_EQ(rows[1][0].GetText(), "v2");
+  EXPECT_EQ(rows[2][0].GetText(), "v3");
+}
+
+TEST(P13AggTableRegistryTest,
+     PhysicalTableFuncSourceLatchesInitAndEvalErrorsWithoutCallingScan) {
+  static int scan_calls = 0;
+  scan_calls = 0;
+
+  auto fail_init = [](const TableFunction& /*self*/,
+                      const std::vector<Value>& /*evaluated_args*/,
+                      const TableFuncBindData* /*bind_data*/,
+                      const std::vector<LogicalType>& /*output_types*/,
+                      const ExecContext* /*ctx*/)
+      -> Result<std::unique_ptr<TableFuncState>> {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bad init");
+  };
+  auto null_init = [](const TableFunction& /*self*/,
+                      const std::vector<Value>& /*evaluated_args*/,
+                      const TableFuncBindData* /*bind_data*/,
+                      const std::vector<LogicalType>& /*output_types*/,
+                      const ExecContext* /*ctx*/)
+      -> Result<std::unique_ptr<TableFuncState>> {
+    return std::unique_ptr<TableFuncState>{nullptr};
+  };
+  auto counting_scan = [](TableFuncState* /*state*/,
+                          DataChunk* /*chunk*/) -> Result<SourceResult> {
+    ++scan_calls;
+    return SourceResult::FINISHED;
+  };
+
+  const std::vector<LogicalType> out_types{LogicalType{TypeId::INT4}};
+  DataChunk chunk;
+  chunk.Initialize(out_types);
+
+  // 1. Failing `init` latches error across repeated `GetData` calls and never
+  //    invokes `scan`.
+  TableFunction fail_tvf{
+      .name = "fail_tvf",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 0,
+      .bind = &DummyTableBind,
+      .init = fail_init,
+      .scan = counting_scan,
+  };
+  PhysicalTableFuncSource fail_src(&fail_tvf, {}, nullptr, out_types, nullptr);
+  auto r1 = fail_src.GetData(&chunk);
+  auto r2 = fail_src.GetData(&chunk);
+  EXPECT_FALSE(r1.ok());
+  EXPECT_EQ(r1.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_FALSE(r2.ok());
+  EXPECT_EQ(r2.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(scan_calls, 0);
+
+  // 2. `init` returning `Ok(nullptr)` is rejected as `INTERNAL_ERROR` and
+  //    never invokes `scan`.
+  TableFunction null_tvf{
+      .name = "null_tvf",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 0,
+      .bind = &DummyTableBind,
+      .init = null_init,
+      .scan = counting_scan,
+  };
+  PhysicalTableFuncSource null_src(&null_tvf, {}, nullptr, out_types, nullptr);
+  auto n1 = null_src.GetData(&chunk);
+  auto n2 = null_src.GetData(&chunk);
+  EXPECT_FALSE(n1.ok());
+  EXPECT_EQ(n1.status().sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_FALSE(n2.ok());
+  EXPECT_EQ(n2.status().sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_EQ(scan_calls, 0);
+
+  // 3. Argument evaluation failure (`1 / 0`) latches `DIVISION_BY_ZERO` across
+  //    repeated `GetData` calls without ever calling `scan`.
+  std::vector<std::unique_ptr<BoundExpr>> div0_args;
+  div0_args.push_back(std::make_unique<BoundBinaryExpr>(
+      BinaryOp::DIV, LogicalType{TypeId::INT4},
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+  PhysicalTableFuncSource eval_src(&fail_tvf, std::move(div0_args), nullptr,
+                                   out_types, nullptr);
+  auto e1 = eval_src.GetData(&chunk);
+  auto e2 = eval_src.GetData(&chunk);
+  EXPECT_FALSE(e1.ok());
+  EXPECT_EQ(e1.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  EXPECT_FALSE(e2.ok());
+  EXPECT_EQ(e2.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  EXPECT_EQ(scan_calls, 0);
+}
+
+TEST(P13AggTableRegistryTest,
+     UnresolvedParamNestedAggregatesAndNullAggregateEdgeCases) {
+  P13TestDb env("nested_param_aggs");
+  ASSERT_TRUE(env.session->Execute("CREATE TABLE t (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(env.session->Execute("INSERT INTO t VALUES (1), (2)").ok());
+
+  // 1. Nested unary `$1` inside `SUM(-$1)`, `AVG(-$1)`, `MIN(-$1)` defers pass
+  //    1 and converges cleanly once `$1 + 1` infers `$1` as `INT4`.
+  auto parsed_num = Parser::Parse(
+      "SELECT SUM($1), AVG($1), SUM(-$1), AVG(-$1), MIN(-$1), MAX($1 + 1) "
+      "FROM t");
+  ASSERT_TRUE(parsed_num.ok()) << parsed_num.status().message();
+  std::vector<LogicalType> num_param_types;
+  auto bound_num = Binder::BindWithParams(
+      *parsed_num.value()[0], *env.db->catalog(), {}, &num_param_types);
+  ASSERT_TRUE(bound_num.ok()) << bound_num.status().message();
+  ASSERT_EQ(num_param_types.size(), 1u);
+  EXPECT_EQ(num_param_types[0].id, TypeId::INT4);
+
+  // 2. Nested `BOOL_AND(NOT $1)` converges cleanly once `$1 AND true` infers
+  //    `$1` as `BOOLEAN`.
+  auto parsed_bool =
+      Parser::Parse("SELECT BOOL_AND(NOT $1), BOOL_OR($1 AND true) FROM t");
+  ASSERT_TRUE(parsed_bool.ok()) << parsed_bool.status().message();
+  std::vector<LogicalType> bool_param_types;
+  auto bound_bool = Binder::BindWithParams(
+      *parsed_bool.value()[0], *env.db->catalog(), {}, &bool_param_types);
+  ASSERT_TRUE(bound_bool.ok()) << bound_bool.status().message();
+  ASSERT_EQ(bool_param_types.size(), 1u);
+  EXPECT_EQ(bool_param_types[0].id, TypeId::BOOLEAN);
+
+  // 3. Concrete `MIN(NULL)` and `MAX(NULL)` execute cleanly (never dropped from
+  //    `collected_aggs`), while literal `SUM(NULL)` still raises `42883`.
+  auto min_max_null =
+      env.session->Execute("SELECT MIN(NULL), MAX(NULL) FROM t");
+  ASSERT_TRUE(min_max_null.ok()) << min_max_null.status().message();
+  ASSERT_EQ(min_max_null.value()[0].rows.size(), 1u);
+  EXPECT_TRUE(min_max_null.value()[0].rows[0][0].IsNull());
+  EXPECT_TRUE(min_max_null.value()[0].rows[0][1].IsNull());
+
+  auto sum_null = env.session->Execute("SELECT SUM(NULL) FROM t");
+  EXPECT_FALSE(sum_null.ok());
+  EXPECT_EQ(sum_null.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+}
+
+TEST(P13AggTableRegistryTest,
+     AggregateCombineEdgeCasesAndInvalidHashAggLayoutRejected) {
+  const FunctionRegistry& reg = FunctionRegistry::Instance();
+
+  // 1. `CombineCountState` overflow (`INT64_MAX + 1` -> `22003`).
+  {
+    const AggregateFunction* fn = reg.LookupAggregate("count");
+    ASSERT_NE(fn, nullptr);
+
+    ScopedAggState a(fn, true, {}, LogicalType{TypeId::INT8});
+    ScopedAggState b(fn, true, {}, LogicalType{TypeId::INT8});
+    *reinterpret_cast<int64_t*>(a.mem) = std::numeric_limits<int64_t>::max();
+    *reinterpret_cast<int64_t*>(b.mem) = 1;
+    Status st = fn->combine(a.spec, b.mem, a.mem);
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+
+  // 2. `CombineSumState` FLOAT8 overflow (`DBL_MAX + DBL_MAX` -> `22003`).
+  {
+    const AggregateFunction* fn = reg.LookupAggregate("sum");
+    ASSERT_NE(fn, nullptr);
+
+    ScopedAggState a(fn, false, {LogicalType{TypeId::FLOAT8}},
+                     LogicalType{TypeId::FLOAT8});
+    ScopedAggState b(fn, false, {LogicalType{TypeId::FLOAT8}},
+                     LogicalType{TypeId::FLOAT8});
+    Vector va(LogicalType{TypeId::FLOAT8}, 1);
+    va.SetFloat8(0, std::numeric_limits<double>::max());
+    ASSERT_TRUE(fn->update(a.spec, {&va}, 0, a.mem).ok());
+    ASSERT_TRUE(fn->update(b.spec, {&va}, 0, b.mem).ok());
+    Status st = fn->combine(a.spec, b.mem, a.mem);
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+
+  // 3. `CombineAvgState` & `FinalizeAvgState` reject missing `arg_types` cleanly.
+  {
+    const AggregateFunction* fn = reg.LookupAggregate("avg");
+    ASSERT_NE(fn, nullptr);
+
+    ScopedAggState a(fn, false, {LogicalType{TypeId::INT4}},
+                     LogicalType{TypeId::FLOAT8});
+    ScopedAggState b(fn, false, {LogicalType{TypeId::INT4}},
+                     LogicalType{TypeId::FLOAT8});
+    Vector vi(LogicalType{TypeId::INT4}, 1);
+    vi.SetInt4(0, 7);
+    ASSERT_TRUE(fn->update(a.spec, {&vi}, 0, a.mem).ok());
+    ASSERT_TRUE(fn->update(b.spec, {&vi}, 0, b.mem).ok());
+
+    AggregateExecSpec missing_arg_spec = a.spec;
+    missing_arg_spec.arg_types.clear();
+    EXPECT_EQ(fn->combine(missing_arg_spec, b.mem, a.mem).sql_state(),
+              SqlState::INTERNAL_ERROR);
+    auto fin = fn->finalize(missing_arg_spec, a.mem);
+    EXPECT_FALSE(fin.ok());
+    EXPECT_EQ(fin.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 4. `STRING_AGG` empty-string (`""`) vs NULL vs empty-delimiter (`""`)
+  //    associative combine matches serial update identically.
+  {
+    const AggregateFunction* fn = reg.LookupAggregate("string_agg");
+    ASSERT_NE(fn, nullptr);
+
+    Vector vals(LogicalType{TypeId::TEXT}, 5);
+    Vector delims(LogicalType{TypeId::TEXT}, 5);
+    vals.SetValue(0, Value::MakeText(""));
+    delims.SetValue(0, Value::MakeText(","));
+    vals.SetNull(1);
+    delims.SetValue(1, Value::MakeText(":"));
+    vals.SetValue(2, Value::MakeText("b"));
+    delims.SetValue(2, Value::MakeText(""));
+    vals.SetValue(3, Value::MakeText(""));
+    delims.SetNull(3);
+    vals.SetValue(4, Value::MakeText("c"));
+    delims.SetValue(4, Value::MakeText("-"));
+
+    ScopedAggState serial(
+        fn, false, {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+        LogicalType{TypeId::TEXT});
+    ScopedAggState left(
+        fn, false, {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+        LogicalType{TypeId::TEXT});
+    ScopedAggState right(
+        fn, false, {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}},
+        LogicalType{TypeId::TEXT});
+    for (size_t r = 0; r < 5; ++r) {
+      ASSERT_TRUE(
+          fn->update(serial.spec, {&vals, &delims}, r, serial.mem).ok());
+      ScopedAggState& target = (r < 2) ? left : right;
+      ASSERT_TRUE(
+          fn->update(target.spec, {&vals, &delims}, r, target.mem).ok());
+    }
+    ASSERT_TRUE(fn->combine(left.spec, right.mem, left.mem).ok());
+    auto s_res = fn->finalize(serial.spec, serial.mem);
+    auto c_res = fn->finalize(left.spec, left.mem);
+    ASSERT_TRUE(s_res.ok());
+    ASSERT_TRUE(c_res.ok());
+    EXPECT_EQ(s_res.value().GetText(), "b-c");
+    EXPECT_EQ(c_res.value().GetText(), s_res.value().GetText());
+  }
+
+  // 5. `HashAggSink` rejects invalid non-power-of-two `state_align` cleanly.
+  {
+    AggregateFunction bad_agg{
+        .name = "bad_align",
+        .explain_name = "BAD_ALIGN",
+        .aliases = {},
+        .min_args = 0,
+        .max_args = 0,
+        .allow_star = true,
+        .state_size = 8,
+        .state_align = 3,
+        .bind = &DummyAggBind,
+        .init = &DummyAggInit,
+        .update = &DummyAggUpdate,
+        .combine = &DummyAggCombine,
+        .finalize = &DummyAggFinalize,
+        .destroy = nullptr,
+    };
+
+    auto hash_state = std::make_shared<HashAggState>();
+    hash_state->output_types = {LogicalType{TypeId::INT8}};
+    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    aggs.push_back(std::make_unique<BoundAggExpr>(
+        &bad_agg, LogicalType{TypeId::INT8},
+        std::vector<std::unique_ptr<BoundExpr>>{}, true));
+    HashAggSink sink(hash_state, {}, std::move(aggs));
+
+    DataChunk empty_chunk;
+    empty_chunk.Initialize(std::vector<LogicalType>{}, 1);
+    empty_chunk.SetCardinality(1);
+    auto consume_res = sink.Consume(empty_chunk);
+    EXPECT_FALSE(consume_res.ok());
+    EXPECT_EQ(consume_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    Status fin_st = sink.Finalize();
+    EXPECT_FALSE(fin_st.ok());
+    EXPECT_EQ(fin_st.sql_state(), SqlState::INTERNAL_ERROR);
+  }
 }
 
 }  // namespace

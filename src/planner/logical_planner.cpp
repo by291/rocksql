@@ -236,7 +236,7 @@ std::string InferAggLabel(const BoundAggExpr& agg,
     return std::string(label) + "(*)";
   }
 
-  if (agg.args.size() == 1 && agg.args[0] != nullptr &&
+  if (!agg.args.empty() && agg.args[0] != nullptr &&
       agg.args[0]->kind == BoundExprKind::COLUMN_REF) {
     const auto& ref = static_cast<const BoundColumnRefExpr&>(*agg.args[0]);
     std::string col = ref.col_name;

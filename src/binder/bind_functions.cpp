@@ -50,18 +50,19 @@ void RecordUniqueAggregate(const BoundAggExpr& agg,
 }
 
 // Returns true when an aggregate returned `SQL_NULL` solely because one of its
-// arguments is a still-unresolved `BoundParamExpr` (e.g. `SUM($1)` during pass
-// 1 of `Binder::BindWithParams`). Recording is deferred so the fixed-point
-// rebind loop populates `collected_aggs` once `$1` converges, while concrete
-// `MIN(NULL)` / `MAX(NULL)` calls are still recorded immediately.
-bool IsUnresolvedParamAggregate(const BoundAggExpr& agg) noexcept {
+// arguments contains a still-unresolved `BoundParamExpr` (e.g. `SUM($1)` or
+// `SUM(-$1)` during pass 1 of `Binder::BindWithParams`). Recording is deferred
+// so the fixed-point rebind loop populates `collected_aggs` once `$1`
+// converges, while concrete `MIN(NULL)` / `MAX(NULL)` calls are still recorded
+// immediately.
+bool IsUnresolvedParamAggregate(const BoundAggExpr& agg) {
   if (agg.return_type.id != TypeId::SQL_NULL) {
     return false;
   }
 
   for (const auto& arg : agg.args) {
-    if (arg != nullptr && arg->kind == BoundExprKind::PARAM &&
-        arg->return_type.id == TypeId::SQL_NULL) {
+    if (arg != nullptr && arg->return_type.id == TypeId::SQL_NULL &&
+        ContainsUnresolvedParam(*arg)) {
       return true;
     }
   }

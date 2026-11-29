@@ -37,6 +37,7 @@
 
 #include "binder/binder_internal.hpp"
 #include "binder/bound_expr.hpp"
+#include "binder/bound_expr_visitor.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -274,9 +275,10 @@ Result<std::unique_ptr<BoundExpr>> BindSumAgg(
   std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
   const LogicalType arg_type = arg->return_type;
 
-  // Defer final return-type validation when `$n` is still unresolved so the
-  // Binder's fixed-point parameter inference loop can converge cleanly.
-  if (arg->kind == BoundExprKind::PARAM && arg_type.id == TypeId::SQL_NULL) {
+  // Defer final return-type validation when `$n` (or an expression wrapping
+  // `$n`, e.g. `SUM(-$1)`) is still unresolved so the Binder's fixed-point
+  // parameter inference loop can converge cleanly.
+  if (arg_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
     std::vector<std::unique_ptr<BoundExpr>> args;
     args.push_back(std::move(arg));
     return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
@@ -460,7 +462,7 @@ Result<std::unique_ptr<BoundExpr>> BindAvgAgg(
   std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
   const LogicalType arg_type = arg->return_type;
 
-  if (arg->kind == BoundExprKind::PARAM && arg_type.id == TypeId::SQL_NULL) {
+  if (arg_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
     std::vector<std::unique_ptr<BoundExpr>> args;
     args.push_back(std::move(arg));
     return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
@@ -558,6 +560,10 @@ Status CombineAvgState(const AggregateExecSpec& spec, const uint8_t* src_state,
 
   if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bigint out of range");
+  }
+  if (spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AVG::Combine missing argument type");
   }
 
   const LogicalType arg_type = spec.arg_types[0];
@@ -661,6 +667,10 @@ Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
   const auto* st = reinterpret_cast<const AvgState*>(state);
   if (st->count == 0) {
     return Value::Null(spec.return_type);
+  }
+  if (spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AVG::Finalize missing argument type");
   }
 
   const LogicalType arg_type = spec.arg_types[0];
@@ -911,7 +921,7 @@ Result<std::unique_ptr<BoundExpr>> BindBoolAgg(
   std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
   const LogicalType arg_type = arg->return_type;
 
-  if (arg->kind == BoundExprKind::PARAM && arg_type.id == TypeId::SQL_NULL) {
+  if (arg_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
     std::vector<std::unique_ptr<BoundExpr>> args;
     args.push_back(std::move(arg));
     return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));

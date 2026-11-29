@@ -106,6 +106,10 @@ using AggStateFinalizeFn = Result<Value> (*)(const AggregateExecSpec& spec,
 // Immutable descriptor pairing a built-in aggregate function's identity,
 // EXPLAIN label, aliases, arity/star rules, state layout, binder callback, and
 // execution lifecycle callbacks in one self-contained record.
+//
+// Lifetime requirement: `name`, `explain_name`, and every entry in `aliases`
+// are non-owning `std::string_view`s and must refer to static / process-
+// lifetime lowercase ASCII strings (uppercase for `explain_name`).
 struct AggregateFunction {
   // Canonical lowercase SQL name registered in `FunctionRegistry` (e.g. "sum").
   std::string_view name;
