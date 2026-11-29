@@ -95,6 +95,7 @@ add_library(rocksql_core STATIC
   src/server/pg_wire.cpp
   src/server/pg_connection.cpp
   src/server/pg_server.cpp
+  src/server/worker_pool.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
@@ -170,6 +171,7 @@ if(BUILD_TESTING)
     tests/unit/pg_wire_test.cpp
     tests/unit/m4_extended_wire_test.cpp
     tests/unit/asio_server_test.cpp
+    tests/unit/worker_pool_test.cpp
   )
   target_link_libraries(rocksql_unit_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_unit_tests PRIVATE -Wall -Wextra -Wpedantic)

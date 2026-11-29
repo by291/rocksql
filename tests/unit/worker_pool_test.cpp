@@ -1,0 +1,407 @@
+// =============================================================================
+// tests/unit/worker_pool_test.cpp — Adaptive Blocking-Aware WorkerPool Tests
+// =============================================================================
+//
+// Verifies the core concurrency, starvation-protection, lifecycle, and
+// exception-safety guarantees of `rocksql::WorkerPool`:
+//   1. Elastic compensation threads spawn when core threads enter
+//      `ScopedBlockingWait`, unblocking lock holders cleanly.
+//   2. `ScopedBlockingWait` is re-entrant per thread and a no-op outside pool
+//      worker threads.
+//   3. Reserved `Priority::HIGH` lane survives complete `Priority::NORMAL`
+//      saturation up to `max_threads` without starvation.
+//   4. Idle compensation and reserved threads shrink back to `core_threads`
+//      after `idle_shrink_timeout_ms` and are reaped cleanly.
+//   5. `Stop()` drains all queued `NORMAL` and `HIGH` work, joins every worker
+//      thread, rejects subsequent submissions, and is idempotent.
+//   6. Uncaught exceptions inside tasks never leak worker slots or crash
+//      pool threads on either lane.
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+#include "common/blocking_wait_scope.hpp"
+#include "server/worker_pool.hpp"
+
+namespace rocksql {
+namespace {
+
+// Reusable one-shot latch that enters `ScopedBlockingWait` strictly around its
+// sleeping `condition_variable::wait`, mirroring RockSQL engine wait sites.
+class BlockingLatch {
+ public:
+  void Wait() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (released_) {
+      return;
+    }
+    ScopedBlockingWait blocking_wait;
+    cv_.wait(lk, [this]() { return released_; });
+  }
+
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool released_ = false;
+};
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred,
+               std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST(WorkerPoolTest, CompensationThreadUnblocksHolderWhenAllCoreThreadsBlocked) {
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 6,
+      .reserved_high_threads = 2,
+      .idle_shrink_timeout_ms = 30000,
+  });
+
+  BlockingLatch latch;
+  std::atomic<int> completed{0};
+  std::atomic<bool> task3_saw_compensation{false};
+  std::atomic<bool> task3_saw_peak{false};
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      latch.Wait();
+      completed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return pool.GetStats().blocked_threads == 2;
+  }));
+  EXPECT_EQ(pool.GetStats().active_running_threads, 0u);
+
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    const WorkerPoolStats stats = pool.GetStats();
+    task3_saw_compensation.store(stats.compensation_spawns >= 1,
+                                 std::memory_order_release);
+    task3_saw_peak.store(stats.peak_threads >= 3, std::memory_order_release);
+    latch.Release();
+    completed.fetch_add(1, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return completed.load(std::memory_order_acquire) == 3;
+  }));
+
+  EXPECT_TRUE(task3_saw_compensation.load(std::memory_order_acquire));
+  EXPECT_TRUE(task3_saw_peak.load(std::memory_order_acquire));
+
+  const WorkerPoolStats stats = pool.GetStats();
+  EXPECT_GE(stats.compensation_spawns, 1u);
+  EXPECT_GE(stats.peak_threads, 3u);
+  EXPECT_EQ(stats.normal_dispatches, 3u);
+  EXPECT_EQ(stats.blocked_threads, 0u);
+  EXPECT_EQ(stats.active_running_threads, 0u);
+}
+
+TEST(WorkerPoolTest, NestedScopedBlockingWaitIsReentrantAndNoOpOutsidePool) {
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 4,
+  });
+
+  // Outside any WorkerPool thread, ScopedBlockingWait must be a clean no-op.
+  {
+    ScopedBlockingWait outer_non_pool;
+    ScopedBlockingWait inner_non_pool;
+    EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
+  }
+  EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
+
+  std::atomic<bool> done{false};
+  uint32_t observed_outer = 99;
+  uint32_t observed_inner = 99;
+  uint32_t observed_after_inner = 99;
+  uint32_t observed_after_outer = 99;
+
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    {
+      ScopedBlockingWait outer;
+      observed_outer = pool.GetStats().blocked_threads;
+      {
+        ScopedBlockingWait inner;
+        observed_inner = pool.GetStats().blocked_threads;
+      }
+      observed_after_inner = pool.GetStats().blocked_threads;
+    }
+    observed_after_outer = pool.GetStats().blocked_threads;
+    done.store(true, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return done.load(std::memory_order_acquire);
+  }));
+
+  EXPECT_EQ(observed_outer, 1u);
+  EXPECT_EQ(observed_inner, 1u);
+  EXPECT_EQ(observed_after_inner, 1u);
+  EXPECT_EQ(observed_after_outer, 0u);
+  EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
+}
+
+TEST(WorkerPoolTest, HighPriorityReservedLaneSurvivesFullNormalSaturation) {
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 2,
+      .reserved_high_threads = 2,
+      .idle_shrink_timeout_ms = 30000,
+  });
+
+  BlockingLatch latch;
+  std::atomic<int> normal_completed{0};
+  std::atomic<bool> high_executed{false};
+  std::atomic<bool> high_ran_while_normals_blocked{false};
+
+  // Saturate both general threads with blocked NORMAL tasks.
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      latch.Wait();
+      normal_completed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return pool.GetStats().blocked_threads == 2;
+  }));
+
+  // Queue 4 more NORMAL tasks behind the blocked general threads.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      normal_completed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  // Give the pool a brief window to confirm no extra general or reserved threads
+  // spawn while only NORMAL tasks exist at max_threads = 2.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  {
+    const WorkerPoolStats saturated_stats = pool.GetStats();
+    EXPECT_EQ(saturated_stats.current_threads, 2u);
+    EXPECT_EQ(saturated_stats.peak_threads, 2u);
+    EXPECT_EQ(saturated_stats.compensation_spawns, 0u);
+    EXPECT_EQ(saturated_stats.reserved_spawns, 0u);
+    EXPECT_EQ(normal_completed.load(std::memory_order_acquire), 0);
+  }
+
+  // Submit HIGH priority task that unblocks the NORMAL tasks via reserved lane.
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::HIGH, [&]() {
+    high_ran_while_normals_blocked.store(
+        pool.GetStats().blocked_threads == 2 &&
+            normal_completed.load(std::memory_order_acquire) == 0,
+        std::memory_order_release);
+    high_executed.store(true, std::memory_order_release);
+    latch.Release();
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return high_executed.load(std::memory_order_acquire) &&
+           normal_completed.load(std::memory_order_acquire) == 6;
+  }));
+
+  EXPECT_TRUE(high_ran_while_normals_blocked.load(std::memory_order_acquire));
+
+  const WorkerPoolStats final_stats = pool.GetStats();
+  EXPECT_GE(final_stats.reserved_spawns, 1u);
+  EXPECT_GE(final_stats.high_dispatches, 1u);
+  EXPECT_EQ(final_stats.normal_dispatches, 6u);
+  EXPECT_LE(final_stats.peak_threads, 4u);
+  EXPECT_EQ(final_stats.blocked_threads, 0u);
+  EXPECT_EQ(final_stats.active_running_threads, 0u);
+}
+
+TEST(WorkerPoolTest, IdleCompensationAndReservedThreadsShrinkBackToCore) {
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 6,
+      .reserved_high_threads = 2,
+      .idle_shrink_timeout_ms = 50,
+  });
+
+  BlockingLatch latch;
+  std::atomic<int> completed{0};
+
+  // Spike general pool all the way to max_threads = 6 with blocked NORMAL tasks.
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      latch.Wait();
+      completed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.blocked_threads == 6 && s.current_threads == 6 &&
+           s.compensation_spawns >= 4;
+  }));
+
+  // Now spike the reserved HIGH lane as well while general threads are capped.
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::HIGH, [&]() {
+    latch.Wait();
+    completed.fetch_add(1, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.blocked_threads == 7 && s.current_threads == 7 &&
+           s.reserved_spawns >= 1;
+  }));
+
+  latch.Release();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return completed.load(std::memory_order_acquire) == 7;
+  }));
+
+  // Both compensation and reserved threads must retire after idle timeout.
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.current_threads == 2 && s.idle_retirements >= 2;
+  }));
+
+  const WorkerPoolStats shrunk_stats = pool.GetStats();
+  EXPECT_EQ(shrunk_stats.current_threads, 2u);
+  EXPECT_GE(shrunk_stats.idle_retirements, 5u);
+
+  // Verify the shrunk pool still executes fresh NORMAL and HIGH tasks cleanly.
+  std::atomic<int> post_shrink_done{0};
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    post_shrink_done.fetch_add(1, std::memory_order_release);
+  }));
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::HIGH, [&]() {
+    post_shrink_done.fetch_add(1, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return post_shrink_done.load(std::memory_order_acquire) == 2;
+  }));
+}
+
+TEST(WorkerPoolTest, StopDrainsQueuedWorkAndJoinsAllThreads) {
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 4,
+  });
+
+  std::atomic<int> executed{0};
+  for (int i = 0; i < 32; ++i) {
+    const auto prio = (i % 2 == 0) ? WorkerPool::Priority::NORMAL
+                                   : WorkerPool::Priority::HIGH;
+    ASSERT_TRUE(pool.Submit(prio, [&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      executed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  pool.Stop();
+
+  EXPECT_EQ(executed.load(std::memory_order_acquire), 32);
+  EXPECT_EQ(pool.GetStats().current_threads, 0u);
+  EXPECT_FALSE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    executed.fetch_add(1, std::memory_order_release);
+  }));
+  EXPECT_FALSE(pool.Submit(WorkerPool::Priority::HIGH, [&]() {
+    executed.fetch_add(1, std::memory_order_release);
+  }));
+
+  // Second Stop() must be an idempotent no-op.
+  pool.Stop();
+  EXPECT_EQ(executed.load(std::memory_order_acquire), 32);
+}
+
+TEST(WorkerPoolTest, ExceptionInsideTaskDoesNotLeakWorkerOrSlot) {
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 2,
+      .reserved_high_threads = 2,
+      .idle_shrink_timeout_ms = 30000,
+  });
+
+  // 1. Throw inside a NORMAL task on a general thread.
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, []() {
+    throw std::runtime_error("intentional normal task failure");
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.normal_dispatches == 1 && s.active_running_threads == 0;
+  }));
+
+  // 2. Saturate both general threads and throw inside a HIGH task on the
+  //    reserved lane, verifying reserved running slots also remain balanced.
+  BlockingLatch latch;
+  std::atomic<int> blocked_completed{0};
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      latch.Wait();
+      blocked_completed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return pool.GetStats().blocked_threads == 2;
+  }));
+
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::HIGH, []() {
+    throw std::runtime_error("intentional high reserved task failure");
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.reserved_spawns >= 1 && s.high_dispatches == 1 &&
+           s.active_running_threads == 0;
+  }));
+
+  latch.Release();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return blocked_completed.load(std::memory_order_acquire) == 2 &&
+           pool.GetStats().blocked_threads == 0 &&
+           pool.GetStats().active_running_threads == 0;
+  }));
+
+  // 3. Verify subsequent NORMAL and HIGH tasks still execute cleanly.
+  std::atomic<int> followup_done{0};
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    followup_done.fetch_add(1, std::memory_order_release);
+  }));
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::HIGH, [&]() {
+    followup_done.fetch_add(1, std::memory_order_release);
+  }));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return followup_done.load(std::memory_order_acquire) == 2;
+  }));
+  EXPECT_EQ(pool.GetStats().active_running_threads, 0u);
+  EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
+}
+
+}  // namespace rocksql
