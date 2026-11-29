@@ -224,5 +224,231 @@ TEST(P21bUpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
   EXPECT_TRUE(locked_tables.contains("bonus"));
 }
 
+// Verifies Task 2 end-to-end execution of `INSERT ... ON CONFLICT DO NOTHING`
+// and `DO UPDATE`, covering PK & unique secondary index arbiters, `ON
+// CONSTRAINT`, NULL distinctness, `WHERE` skip, keyless `_rowid` preservation,
+// PK-change rewriting unchanged non-NULL unique index values, `21000`
+// double-affect, `23505` non-arbiter conflict, intra-statement vacated-key
+// reuse, and `RETURNING`.
+TEST(P21bUpsertAndJoinDmlTest,
+     OnConflictDoNothingAndDoUpdateExecutionAndReturning) {
+  P21bTestDb env("on_conflict_exec");
+
+  MustExec(*env.session,
+           "CREATE TABLE users ("
+           "  id INT PRIMARY KEY,"
+           "  email TEXT,"
+           "  v INT NOT NULL"
+           ")");
+  MustExec(*env.session, "CREATE UNIQUE INDEX uq_users_email ON users (email)");
+  MustExec(*env.session, "CREATE TABLE keyless_u (code TEXT, v INT)");
+  MustExec(*env.session,
+           "CREATE UNIQUE INDEX uq_keyless_code ON keyless_u (code)");
+
+  // 1. Seed initial rows.
+  MustExec(*env.session,
+           "INSERT INTO users VALUES (1, 'a@x', 10), (2, 'b@x', 20)");
+
+  // 2. Omitted-arbiter `DO NOTHING` skips PK conflict, unique index conflict,
+  //    and intra-statement duplicate, returning only newly inserted rows.
+  QueryResult dn1 = MustExec(
+      *env.session,
+      "INSERT INTO users VALUES "
+      "  (1, 'new1@x', 1), "
+      "  (3, 'b@x', 2), "
+      "  (4, 'd@x', 40), "
+      "  (4, 'd2@x', 41), "
+      "  (5, NULL, 50), "
+      "  (6, NULL, 60) "
+      "ON CONFLICT DO NOTHING RETURNING id, email, v");
+  EXPECT_EQ(dn1.command_tag, "INSERT 0 3");
+  EXPECT_EQ(dn1.rows_affected, 3u);
+  ASSERT_EQ(dn1.rows.size(), 3u);
+  EXPECT_EQ(dn1.rows[0][0].GetInt4(), 4);
+  EXPECT_EQ(dn1.rows[1][0].GetInt4(), 5);
+  EXPECT_TRUE(dn1.rows[1][1].IsNull());
+  EXPECT_EQ(dn1.rows[2][0].GetInt4(), 6);
+  EXPECT_TRUE(dn1.rows[2][1].IsNull());
+
+  // 3. Explicit `(email)` arbiter `DO NOTHING` still raises `23505` on a
+  //    non-arbiter PK violation.
+  ExpectError(*env.session,
+              "INSERT INTO users VALUES (1, 'brand_new@x', 99) "
+              "ON CONFLICT (email) DO NOTHING",
+              SqlState::UNIQUE_VIOLATION);
+
+  // 4. `ON CONFLICT (id) DO UPDATE SET ... WHERE ... RETURNING *`:
+  //    - id=1 (`v=10 < 15`): updates to `v = 10 + 5 = 15`, returned!
+  //    - id=2 (`v=20 >= 15`): skipped by `WHERE`, NOT mutated, NOT returned!
+  //    - id=7: inserted freshly (`v = 70`), returned!
+  QueryResult du1 = MustExec(
+      *env.session,
+      "INSERT INTO users AS u VALUES "
+      "  (1, 'a@x', 5), "
+      "  (2, 'b@x', 5), "
+      "  (7, 'g@x', 70) "
+      "ON CONFLICT (id) DO UPDATE "
+      "  SET v = u.v + EXCLUDED.v "
+      "  WHERE u.v < 15 "
+      "RETURNING u.id, u.v");
+  EXPECT_EQ(du1.command_tag, "INSERT 0 2");
+  ASSERT_EQ(du1.rows.size(), 2u);
+  EXPECT_EQ(du1.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(du1.rows[0][1].GetInt4(), 15);
+  EXPECT_EQ(du1.rows[1][0].GetInt4(), 7);
+  EXPECT_EQ(du1.rows[1][1].GetInt4(), 70);
+
+  // Verify id=2 stayed unchanged at `v = 20`.
+  QueryResult check2 =
+      MustExec(*env.session, "SELECT v FROM users WHERE id = 2");
+  ASSERT_EQ(check2.rows.size(), 1u);
+  EXPECT_EQ(check2.rows[0][0].GetInt4(), 20);
+
+  // 5. Unique secondary index arbiter `ON CONFLICT (email) DO UPDATE` updating
+  //    the row AND changing its PK (`id: 1 -> 101`) while keeping `email='a@x'`
+  //    unchanged: verifies the unchanged non-NULL unique index value rewrites
+  //    its embedded PK (`101`) so an index lookup on `email = 'a@x'` succeeds!
+  QueryResult du_pk = MustExec(
+      *env.session,
+      "INSERT INTO users VALUES (999, 'a@x', 500) "
+      "ON CONFLICT (email) DO UPDATE SET id = 101, v = EXCLUDED.v "
+      "RETURNING id, email, v");
+  EXPECT_EQ(du_pk.command_tag, "INSERT 0 1");
+  ASSERT_EQ(du_pk.rows.size(), 1u);
+  EXPECT_EQ(du_pk.rows[0][0].GetInt4(), 101);
+  EXPECT_EQ(du_pk.rows[0][1].GetText(), "a@x");
+  EXPECT_EQ(du_pk.rows[0][2].GetInt4(), 500);
+
+  QueryResult by_email = MustExec(
+      *env.session, "SELECT id, v FROM users WHERE email = 'a@x'");
+  ASSERT_EQ(by_email.rows.size(), 1u);
+  EXPECT_EQ(by_email.rows[0][0].GetInt4(), 101);
+  EXPECT_EQ(by_email.rows[0][1].GetInt4(), 500);
+
+  // 6. Intra-statement vacated-key reuse:
+  //    Row 1 conflicts on `id=2`, shifts its PK `2 -> 202` (vacating `id=2`);
+  //    Row 2 in the SAME statement inserts fresh `id=2` cleanly!
+  QueryResult reuse = MustExec(
+      *env.session,
+      "INSERT INTO users VALUES (2, 'b@x', 222), (2, 'b_new@x', 2) "
+      "ON CONFLICT (id) DO UPDATE SET id = 202, v = EXCLUDED.v "
+      "RETURNING id, email, v");
+  EXPECT_EQ(reuse.command_tag, "INSERT 0 2");
+  ASSERT_EQ(reuse.rows.size(), 2u);
+  EXPECT_EQ(reuse.rows[0][0].GetInt4(), 202);
+  EXPECT_EQ(reuse.rows[1][0].GetInt4(), 2);
+  EXPECT_EQ(reuse.rows[1][1].GetText(), "b_new@x");
+
+  // 7. Same-statement double-affect in `DO UPDATE` raises `21000`.
+  ExpectError(*env.session,
+              "INSERT INTO users VALUES (4, 'd@x', 1), (4, 'd@x', 2) "
+              "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+              SqlState::CARDINALITY_VIOLATION);
+
+  // 8. Keyless table with unique secondary index `ON CONFLICT ON CONSTRAINT`
+  //    preserves hidden `_rowid` and excludes it from `RETURNING *`.
+  MustExec(*env.session, "INSERT INTO keyless_u VALUES ('k1', 10)");
+  QueryResult kl_up = MustExec(
+      *env.session,
+      "INSERT INTO keyless_u VALUES ('k1', 99), ('k2', 20) "
+      "ON CONFLICT ON CONSTRAINT uq_keyless_code "
+      "  DO UPDATE SET v = keyless_u.v + EXCLUDED.v "
+      "RETURNING *");
+  EXPECT_EQ(kl_up.command_tag, "INSERT 0 2");
+  ASSERT_EQ(kl_up.columns.size(), 2u);
+  ASSERT_EQ(kl_up.rows.size(), 2u);
+  EXPECT_EQ(kl_up.rows[0][0].GetText(), "k1");
+  EXPECT_EQ(kl_up.rows[0][1].GetInt4(), 109);
+  EXPECT_EQ(kl_up.rows[1][0].GetText(), "k2");
+  EXPECT_EQ(kl_up.rows[1][1].GetInt4(), 20);
+}
+
+// Verifies Task 2 concurrent `ON CONFLICT` behavior:
+//   1. Two concurrent `READ COMMITTED` sessions running `INSERT ... ON CONFLICT
+//      (id) DO UPDATE` serialize on the PK row lock so the second session sees
+//      the first session's committed row and runs `DO UPDATE` (no `23505`).
+//   2. Concurrent `READ COMMITTED` `DELETE` + `INSERT ... ON CONFLICT DO
+//      NOTHING` inserts the new row cleanly instead of dropping it on stale
+//      snapshot visibility.
+//   3. Concurrent `REPEATABLE READ` conflicting commit raises `40001`.
+TEST(P21bUpsertAndJoinDmlTest,
+     OnConflictConcurrentReadCommittedAndRepeatableRead) {
+  P21bTestDb env("on_conflict_conc");
+
+  MustExec(*env.session, "CREATE TABLE counters (id INT PRIMARY KEY, v INT)");
+
+  std::unique_ptr<Session> s2 = env.db->CreateSession();
+  MustExec(*env.session,
+           "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+           "READ COMMITTED");
+  MustExec(*s2,
+           "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+           "READ COMMITTED");
+
+  // 1. Concurrent `READ COMMITTED` `ON CONFLICT (id) DO UPDATE` race on new key.
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session,
+           "INSERT INTO counters VALUES (1, 10) "
+           "ON CONFLICT (id) DO UPDATE SET v = counters.v + EXCLUDED.v");
+
+  std::promise<QueryResult> upsert_promise;
+  auto upsert_future = upsert_promise.get_future();
+  std::thread t_upsert([&]() {
+    QueryResult qr = MustExec(
+        *s2,
+        "INSERT INTO counters VALUES (1, 5) "
+        "ON CONFLICT (id) DO UPDATE SET v = counters.v + EXCLUDED.v "
+        "RETURNING id, v");
+    upsert_promise.set_value(std::move(qr));
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t_upsert.join();
+
+  QueryResult upsert_res = upsert_future.get();
+  EXPECT_EQ(upsert_res.command_tag, "INSERT 0 1");
+  ASSERT_EQ(upsert_res.rows.size(), 1u);
+  EXPECT_EQ(upsert_res.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(upsert_res.rows[0][1].GetInt4(), 15);
+
+  // 2. Concurrent `READ COMMITTED` `DELETE` followed by `INSERT ... ON CONFLICT
+  //    DO NOTHING`: once `s1` commits the delete, `s2` must observe the
+  //    tombstone via `GetLatestCommittedRow` and insert `(1, 99)` cleanly.
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session, "DELETE FROM counters WHERE id = 1");
+
+  std::promise<QueryResult> del_ins_promise;
+  auto del_ins_future = del_ins_promise.get_future();
+  std::thread t_del_ins([&]() {
+    QueryResult qr = MustExec(
+        *s2,
+        "INSERT INTO counters VALUES (1, 99) ON CONFLICT DO NOTHING "
+        "RETURNING id, v");
+    del_ins_promise.set_value(std::move(qr));
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t_del_ins.join();
+
+  QueryResult del_ins_res = del_ins_future.get();
+  EXPECT_EQ(del_ins_res.command_tag, "INSERT 0 1");
+  ASSERT_EQ(del_ins_res.rows.size(), 1u);
+  EXPECT_EQ(del_ins_res.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(del_ins_res.rows[0][1].GetInt4(), 99);
+
+  // 3. `REPEATABLE READ` concurrent conflicting commit raises `40001`.
+  MustExec(*s2, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  MustExec(*s2, "SELECT COUNT(*) FROM counters");  // Pin snapshot read_ts.
+  MustExec(*env.session, "UPDATE counters SET v = 200 WHERE id = 1");
+
+  ExpectError(*s2,
+              "INSERT INTO counters VALUES (1, 1) "
+              "ON CONFLICT (id) DO UPDATE SET v = counters.v + EXCLUDED.v",
+              SqlState::SERIALIZATION_FAILURE);
+  MustExec(*s2, "ROLLBACK");
+}
+
 }  // namespace
 }  // namespace rocksql

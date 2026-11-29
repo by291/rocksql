@@ -783,8 +783,12 @@ Status BuildPipelineChain(
       if (node.kind == PhysicalPlanKind::INSERT) {
         const auto& ins = static_cast<const PhysicalInsertNode&>(node);
         Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
-        dml_sink = std::make_unique<PhysicalInsert>(ins.table, txn, catalog,
-                                                    ret_state);
+        std::optional<BoundOnConflict> oc;
+        if (ins.on_conflict.has_value()) {
+          oc = ins.on_conflict->Clone();
+        }
+        dml_sink = std::make_unique<PhysicalInsert>(
+            ins.table, txn, catalog, ret_state, std::move(oc), exec_ctx);
       } else if (node.kind == PhysicalPlanKind::UPDATE) {
         const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
         std::vector<BoundUpdateAssignment> assigns;
@@ -855,7 +859,13 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           !st.ok()) {
         return st;
       }
-      auto s = std::make_unique<PhysicalInsert>(ins.table, txn, catalog);
+      std::optional<BoundOnConflict> oc;
+      if (ins.on_conflict.has_value()) {
+        oc = ins.on_conflict->Clone();
+      }
+      auto s = std::make_unique<PhysicalInsert>(
+          ins.table, txn, catalog, /*returning_state=*/nullptr, std::move(oc),
+          exec_ctx);
       out->insert_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;

@@ -17,7 +17,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
@@ -80,15 +83,24 @@ class DmlReturningSource final : public PhysicalSource {
   size_t chunk_cursor_ = 0;
 };
 
-// Pipeline sink validating `NOT NULL` (`23502`) and primary key uniqueness
-// (`23505` against both `stmt_write_set_` and committed MVCC state), allocating
-// hidden `_rowid`s when needed, and buffering `WriteIntent::INSERT` puts into
-// the active `Transaction`.
+// Pipeline sink validating `NOT NULL` (`23502`) and primary/unique key
+// uniqueness (`23505` against both `stmt_write_set_` and MVCC state),
+// allocating hidden `_rowid`s when needed, and buffering `WriteIntent::INSERT`
+// puts into the active `Transaction`.
+//
+// When `on_conflict` is present (`DO NOTHING` or `DO UPDATE`), acquires
+// canonical `EXCLUSIVE` arbiter row locks (`unique index keys sorted by
+// index_id` -> `pk_key`), handles concurrent `READ COMMITTED` / `REPEATABLE
+// READ` conflicts via `Get` + `GetLatestCommittedRow` + `CheckPostLockRow`,
+// enforces PostgreSQL's `21000` same-statement double-affect guard, and emits
+// only inserted/updated rows to `returning_state_` (if requested).
 class PhysicalInsert final : public PhysicalSink {
  public:
   PhysicalInsert(std::shared_ptr<const TableCatalogEntry> table,
                  Transaction* txn, Catalog* catalog,
-                 std::shared_ptr<DmlReturningState> returning_state = nullptr);
+                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
+                 std::optional<BoundOnConflict> on_conflict = std::nullopt,
+                 const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -98,10 +110,29 @@ class PhysicalInsert final : public PhysicalSink {
   }
 
  private:
+  [[nodiscard]] Result<bool> KeyExistsForInsertCheck(
+      const std::string& logical_key);
+  [[nodiscard]] Status ConsumeRowWithOnConflict(
+      const std::vector<Value>& excluded_user_row, size_t user_col_count);
+
   std::shared_ptr<const TableCatalogEntry> table_;
   Transaction* txn_ = nullptr;
   Catalog* catalog_ = nullptr;
   std::shared_ptr<DmlReturningState> returning_state_;
+  std::optional<BoundOnConflict> on_conflict_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  // Lazily populated only when `on_conflict_.has_value()` (zero overhead for
+  // plain `INSERT`).
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<uint32_t> all_col_indices_;
+  std::vector<LogicalType> pk_types_;
+  std::vector<LogicalType> conflict_schema_types_;
+  DataChunk conflict_chunk_;
+  bool conflict_chunk_initialized_ = false;
+  std::unordered_set<std::string> stmt_touched_pks_;
+  std::unordered_set<std::string> stmt_vacated_keys_;
+
   uint64_t rows_inserted_ = 0;
 };
 
