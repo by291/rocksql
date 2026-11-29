@@ -824,3 +824,123 @@ def test_p2_1b_upsert_and_update_from_delete_using(
         assert card_exc.value.sqlstate == "21000"
 
         assert conn.execute("SELECT id FROM p2_1b_users").fetchall() == [(1,)]
+
+
+def test_p2_2a_sequences_defaults_check_unique(server: RockSqlServer) -> None:
+    """Verify P2.2a sequences, SERIAL/IDENTITY, DEFAULT, CHECK, UNIQUE, and
+    live pg_catalog metadata over live PostgreSQL v3 Simple & Extended Query."""
+    with server.connect(autocommit=True) as conn:
+        # 1. `CREATE TABLE` with SERIAL, GENERATED ALWAYS AS IDENTITY, DEFAULT
+        #    expressions, named CHECK, and inline + table-level UNIQUE.
+        conn.execute(
+            "CREATE TABLE p2_2a_items ("
+            "  id SERIAL PRIMARY KEY,"
+            "  seq_code INT GENERATED ALWAYS AS IDENTITY (START WITH 100 INCREMENT BY 10),"
+            "  sku TEXT UNIQUE,"
+            "  qty INT DEFAULT 5 CHECK (qty > 0),"
+            "  tag TEXT DEFAULT 'std',"
+            "  CONSTRAINT chk_qty_cap CHECK (qty <= 1000)"
+            ")"
+        )
+
+        # 2. `INSERT ... DEFAULT VALUES RETURNING *` and `VALUES (..., DEFAULT)`.
+        r1 = conn.execute(
+            "INSERT INTO p2_2a_items DEFAULT VALUES "
+            "RETURNING id, seq_code, sku, qty, tag"
+        ).fetchall()
+        assert r1 == [(1, 100, None, 5, "std")]
+
+        r2 = conn.execute(
+            "INSERT INTO p2_2a_items (sku, qty, tag) "
+            "VALUES (%t, DEFAULT, %t) RETURNING id, seq_code, sku, qty, tag",
+            ("sku-1", "vip"),
+        ).fetchall()
+        assert r2 == [(2, 110, "sku-1", 5, "vip")]
+
+        # `OVERRIDING SYSTEM VALUE` via Extended Query.
+        r3 = conn.execute(
+            "INSERT INTO p2_2a_items (seq_code, sku, qty) "
+            "OVERRIDING SYSTEM VALUE VALUES (%t, %t, %t) "
+            "RETURNING id, seq_code, sku, qty, tag",
+            (999, "sku-2", 25),
+        ).fetchall()
+        assert r3 == [(3, 999, "sku-2", 25, "std")]
+
+        # `UPDATE ... SET col = DEFAULT RETURNING *`.
+        r_upd = conn.execute(
+            "UPDATE p2_2a_items SET qty = DEFAULT, tag = DEFAULT "
+            "WHERE id = %t RETURNING qty, tag",
+            (3,),
+        ).fetchall()
+        assert r_upd == [(5, "std")]
+
+        # 3. `CHECK` violation (`23514`) on plain `INSERT` AND BEFORE
+        #    `ON CONFLICT DO NOTHING` probing, plus `428C9` (`GeneratedAlways`).
+        with pytest.raises(psycopg.errors.CheckViolation) as chk_exc:
+            conn.execute(
+                "INSERT INTO p2_2a_items (sku, qty) VALUES (%t, %t)",
+                ("sku-bad", -1),
+            )
+        assert chk_exc.value.sqlstate == "23514"
+
+        with pytest.raises(psycopg.errors.CheckViolation) as oc_chk_exc:
+            conn.execute(
+                "INSERT INTO p2_2a_items (id, sku, qty) VALUES (%t, %t, %t) "
+                "ON CONFLICT (id) DO NOTHING",
+                (1, "sku-1", 5000),
+            )
+        assert oc_chk_exc.value.sqlstate == "23514"
+
+        with pytest.raises(psycopg.errors.GeneratedAlways) as gen_exc:
+            conn.execute(
+                "INSERT INTO p2_2a_items (seq_code, sku) VALUES (%t, %t)",
+                (555, "sku-3"),
+            )
+        assert gen_exc.value.sqlstate == "428C9"
+
+        # 4. Standalone `CREATE/ALTER/DROP SEQUENCE` + `nextval`/`currval`/
+        #    `setval`/`lastval` + `pg_get_serial_sequence` + live `pg_attrdef`
+        #    & `pg_constraint` + `pg_get_constraintdef`.
+        conn.execute("CREATE SEQUENCE p2_2a_seq START WITH 50 INCREMENT BY 5")
+        assert conn.execute("SELECT nextval('p2_2a_seq')").fetchone() == (50,)
+        assert conn.execute("SELECT currval('p2_2a_seq')").fetchone() == (50,)
+        assert conn.execute("SELECT lastval()").fetchone() == (50,)
+        assert conn.execute("SELECT setval('p2_2a_seq', 80, false)").fetchone() == (80,)
+        assert conn.execute("SELECT nextval('p2_2a_seq'::regclass)").fetchone() == (80,)
+        conn.execute("ALTER SEQUENCE p2_2a_seq RESTART WITH 1")
+        assert conn.execute("SELECT nextval('p2_2a_seq')").fetchone() == (1,)
+        conn.execute("DROP SEQUENCE p2_2a_seq")
+
+        assert conn.execute(
+            "SELECT pg_get_serial_sequence('p2_2a_items', 'id')"
+        ).fetchone() == ("public.p2_2a_items_id_seq",)
+
+        cons = conn.execute(
+            "SELECT c.conname, c.contype, pg_catalog.pg_get_constraintdef(c.oid) "
+            "FROM pg_catalog.pg_constraint c "
+            "JOIN pg_catalog.pg_class r ON r.oid = c.conrelid "
+            "WHERE r.relname = 'p2_2a_items' "
+            "ORDER BY c.contype, c.conname"
+        ).fetchall()
+        con_types = [row[1] for row in cons]
+        assert con_types == ["c", "c", "p", "u"]
+        assert cons[2][2] == "PRIMARY KEY (id)"
+        assert cons[3][2] == "UNIQUE (sku)"
+
+        defs = conn.execute(
+            "SELECT a.attname, pg_catalog.pg_get_expr(d.adbin, d.adrelid) "
+            "FROM pg_catalog.pg_attribute a "
+            "JOIN pg_catalog.pg_class r ON r.oid = a.attrelid "
+            "JOIN pg_catalog.pg_attrdef d "
+            "  ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+            "WHERE r.relname = 'p2_2a_items' "
+            "ORDER BY a.attnum"
+        ).fetchall()
+        assert [row[0] for row in defs] == ["id", "qty", "tag"]
+        assert "nextval" in defs[0][1]
+        assert defs[1][1] == "5"
+        assert defs[2][1] == "'std'"
+
+        # Connection stays completely healthy after error checks.
+        assert conn.execute("SELECT COUNT(*) FROM p2_2a_items").fetchone() == (3,)
+
