@@ -305,5 +305,198 @@ TEST(P14PlannerSubqueryPlanTest,
   EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
 }
 
+TEST(P14PlannerSubqueryPlanTest,
+     ExplainDisplaysInitPlanSubPlanInnerIndexScanAndDeduplicatesEpq) {
+  P14TestDb env("explain_nested_subplans");
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE t (id INT PRIMARY KEY, ref_id INT, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v TEXT)").ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, NULL, 3), "
+                    "(4, 99, 4)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("INSERT INTO u VALUES (10, 'ten'), (20, 'twenty')")
+          .ok());
+
+  auto run_explain = [&](std::string_view sql) -> std::string {
+    auto res = env.session->Execute(sql);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    std::string out;
+    if (res.ok() && !res.value().empty()) {
+      for (const auto& row : res.value()[0].rows) {
+        out += row[0].GetText();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+
+  // 1. Correlated scalar subquery directly exposes `SCALAR(SubPlan 1)` and its
+  //    inner PK `IndexScan on u using PRIMARY (cols=[v], cond=[id = outer#ref_id])`
+  //    in `EXPLAIN` (no manual inner-plan inspection required).
+  const std::string corr_plan = run_explain(
+      "EXPLAIN SELECT t.id, (SELECT u.v FROM u WHERE u.id = t.ref_id) "
+      "FROM t ORDER BY t.id");
+  EXPECT_NE(corr_plan.find("SCALAR(SubPlan 1)"), std::string::npos)
+      << corr_plan;
+  EXPECT_NE(corr_plan.find("SubPlan 1"), std::string::npos) << corr_plan;
+  EXPECT_NE(corr_plan.find("IndexScan on u using PRIMARY"), std::string::npos)
+      << corr_plan;
+  EXPECT_NE(corr_plan.find("cond=[id = outer#ref_id]"), std::string::npos)
+      << corr_plan;
+
+  // 2. Uncorrelated `InitPlan` inside `LIMIT (SELECT ...)` and `WHERE id =
+  //    (SELECT ...)` shows `InitPlan 1` with its inner `HashAggregate` / scan.
+  const std::string lim_plan = run_explain(
+      "EXPLAIN SELECT id FROM t ORDER BY id LIMIT (SELECT COUNT(*) FROM u)");
+  EXPECT_NE(lim_plan.find("SCALAR(InitPlan 1)"), std::string::npos) << lim_plan;
+  EXPECT_NE(lim_plan.find("InitPlan 1"), std::string::npos) << lim_plan;
+  EXPECT_NE(lim_plan.find("HashAgg"), std::string::npos) << lim_plan;
+
+  const std::string idx_bound_plan = run_explain(
+      "EXPLAIN SELECT v FROM u WHERE id = (SELECT MIN(id) FROM u)");
+  EXPECT_NE(idx_bound_plan.find("cond=[id = SCALAR(InitPlan 1)]"),
+            std::string::npos)
+      << idx_bound_plan;
+  EXPECT_NE(idx_bound_plan.find("InitPlan 1"), std::string::npos)
+      << idx_bound_plan;
+
+  // 3. `EXPLAIN UPDATE ... WHERE` and `EXPLAIN SELECT ... FOR UPDATE` with a
+  //    non-decorrelated subquery must NOT emit duplicate subplan blocks for
+  //    hidden EPQ re-check predicates.
+  auto count_occurrences = [](const std::string& haystack,
+                              std::string_view needle) -> size_t {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+
+  const std::string upd_plan = run_explain(
+      "EXPLAIN UPDATE t SET v = v + 1 "
+      "WHERE t.ref_id NOT IN (SELECT u.id FROM u)");
+  EXPECT_NE(upd_plan.find("IN(InitPlan 1)"), std::string::npos) << upd_plan;
+  EXPECT_EQ(count_occurrences(upd_plan, "InitPlan 1\n"), 1u) << upd_plan;
+  EXPECT_EQ(upd_plan.find("InitPlan 2"), std::string::npos) << upd_plan;
+
+  const std::string lock_plan = run_explain(
+      "EXPLAIN SELECT id FROM t "
+      "WHERE t.ref_id NOT IN (SELECT u.id FROM u) FOR UPDATE");
+  EXPECT_NE(lock_plan.find("IN(InitPlan 1)"), std::string::npos) << lock_plan;
+  EXPECT_EQ(count_occurrences(lock_plan, "InitPlan 1\n"), 1u) << lock_plan;
+  EXPECT_EQ(lock_plan.find("InitPlan 2"), std::string::npos) << lock_plan;
+
+  // 4. 2-level nested correlated subquery shows `SubPlan 1` containing
+  //    `SubPlan 2` with both inner physical trees expanded.
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE w (id INT PRIMARY KEY, u_id INT)")
+          .ok());
+  const std::string nested_plan = run_explain(
+      "EXPLAIN SELECT t.id, "
+      "  (SELECT COUNT(*) FROM u "
+      "   WHERE u.id = t.ref_id "
+      "     AND (EXISTS (SELECT 1 FROM w WHERE w.u_id = u.id) OR t.v > 0)) "
+      "FROM t");
+  EXPECT_NE(nested_plan.find("SCALAR(SubPlan 1)"), std::string::npos)
+      << nested_plan;
+  EXPECT_NE(nested_plan.find("EXISTS(SubPlan 2)"), std::string::npos)
+      << nested_plan;
+  EXPECT_NE(nested_plan.find("SubPlan 1\n"), std::string::npos) << nested_plan;
+  EXPECT_NE(nested_plan.find("SubPlan 2\n"), std::string::npos) << nested_plan;
+}
+
+TEST(P14PlannerSubqueryPlanTest,
+     ExplainAnalyzeAccumulatesSubplanLoopsAndReportsNeverExecuted) {
+  P14TestDb env("explain_analyze_subplans");
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE t (id INT PRIMARY KEY, ref_id INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE u (id INT PRIMARY KEY, v TEXT)").ok());
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, ref_id INT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (4, 99)")
+          .ok());
+  ASSERT_TRUE(
+      env.session->Execute("INSERT INTO u VALUES (10, 'ten'), (20, 'twenty')")
+          .ok());
+
+  auto run_explain = [&](std::string_view sql) -> std::string {
+    auto res = env.session->Execute(sql);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    std::string out;
+    if (res.ok() && !res.value().empty()) {
+      for (const auto& row : res.value()[0].rows) {
+        out += row[0].GetText();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+
+  // 1. Correlated `SubPlan 1` over 4 outer rows reports `loops=4` and
+  //    accumulated `actual rows=2` on inner `IndexScan on u using PRIMARY`.
+  const std::string corr_an = run_explain(
+      "EXPLAIN ANALYZE SELECT t.id, (SELECT u.v FROM u WHERE u.id = t.ref_id) "
+      "FROM t ORDER BY t.id");
+  EXPECT_NE(corr_an.find("SubPlan 1\n"), std::string::npos) << corr_an;
+  EXPECT_NE(corr_an.find("loops=4)"), std::string::npos) << corr_an;
+  EXPECT_NE(corr_an.find("actual rows=2 "), std::string::npos) << corr_an;
+
+  // 2. Uncorrelated `InitPlan 1` over 4 outer rows caches its result after 1
+  //    execution and reports `loops=1`.
+  const std::string uncorr_an = run_explain(
+      "EXPLAIN ANALYZE SELECT id FROM t WHERE ref_id NOT IN (SELECT id FROM u)");
+  EXPECT_NE(uncorr_an.find("InitPlan 1\n"), std::string::npos) << uncorr_an;
+  EXPECT_NE(uncorr_an.find("loops=1)"), std::string::npos) << uncorr_an;
+
+  // 3. Correlated `SubPlan 1` on an empty outer table is never invoked and
+  //    reports `(never executed)`.
+  const std::string empty_an = run_explain(
+      "EXPLAIN ANALYZE SELECT e.id, (SELECT u.v FROM u WHERE u.id = e.ref_id) "
+      "FROM empty_t e");
+  EXPECT_NE(empty_an.find("SubPlan 1\n"), std::string::npos) << empty_an;
+  EXPECT_NE(empty_an.find("(never executed)"), std::string::npos) << empty_an;
+
+  // 4. Short-circuited `FALSE AND ...` inside a non-folded CASE expression
+  //    never invokes its `InitPlan` and reports `(never executed)`.
+  const std::string sc_an = run_explain(
+      "EXPLAIN ANALYZE SELECT CASE WHEN id < 0 "
+      "  THEN (SELECT COUNT(*) FROM u) ELSE 0 END FROM t");
+  EXPECT_NE(sc_an.find("InitPlan 1\n"), std::string::npos) << sc_an;
+  EXPECT_NE(sc_an.find("(never executed)"), std::string::npos) << sc_an;
+
+  // 5. 2-level nested correlated subquery accumulates independent loop counts:
+  //    outer `SubPlan 1` runs 4 times (once per row in `t`), inner `SubPlan 2`
+  //    runs 2 times (only for `t` rows whose `ref_id` matches a row in `u`).
+  ASSERT_TRUE(
+      env.session->Execute("CREATE TABLE w (id INT PRIMARY KEY, u_id INT)")
+          .ok());
+  ASSERT_TRUE(env.session->Execute("INSERT INTO w VALUES (1, 10)").ok());
+
+  const std::string two_lvl_an = run_explain(
+      "EXPLAIN ANALYZE SELECT t.id, "
+      "  (SELECT COUNT(*) FROM u "
+      "   WHERE u.id = t.ref_id "
+      "     AND (EXISTS (SELECT 1 FROM w WHERE w.u_id = u.id) OR t.id < 0)) "
+      "FROM t ORDER BY t.id");
+  EXPECT_NE(two_lvl_an.find("SubPlan 1\n"), std::string::npos) << two_lvl_an;
+  EXPECT_NE(two_lvl_an.find("SubPlan 2\n"), std::string::npos) << two_lvl_an;
+  EXPECT_NE(two_lvl_an.find("loops=4)"), std::string::npos) << two_lvl_an;
+  EXPECT_NE(two_lvl_an.find("loops=2)"), std::string::npos) << two_lvl_an;
+}
+
 }  // namespace
 }  // namespace rocksql

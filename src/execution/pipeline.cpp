@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr_visitor.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/tuple_utils.hpp"
 
@@ -53,6 +54,7 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->activity = caller_ctx->activity;
     effective->session_registry = caller_ctx->session_registry;
     effective->lock_timeout_ms = caller_ctx->lock_timeout_ms;
+    effective->telemetry = caller_ctx->telemetry;
   }
 
   effective->txn =
@@ -172,18 +174,63 @@ std::vector<BoundOrderByItem> CloneOrderBy(
   return cloned;
 }
 
-// Pre-registers every node in `plan` in top-down pre-order when telemetry is
-// enabled so even zero-row short-circuited stages (`empty table`, `LIMIT 0`)
-// receive an explicit `(actual rows=0 time=0.00ms)` entry in `EXPLAIN ANALYZE`.
+// Pre-registers every node in `plan` (and recursively every precompiled nested
+// `InitPlan` / `SubPlan` tree attached to any expression in `plan`) in top-down
+// pre-order when telemetry is enabled:
+//   - Top-level root plan nodes start with `loops = 1` so zero-row stages
+//     (`empty table`, `LIMIT 0`) still report `(actual rows=0 time=0.00ms)`.
+//   - Nested subplan nodes start with `loops = 0` and increment by 1 each time
+//     `SubqueryExecutor` executes their enclosing subplan, so unexecuted or
+//     short-circuited subplans report `(never executed)`.
 void RegisterPlanTelemetry(const PhysicalPlanNode& node,
-                           detail::PipelineTelemetryTable* telemetry) {
+                           detail::PipelineTelemetryTable* telemetry,
+                           bool increment_loops) {
   if (telemetry == nullptr) {
     return;
   }
+
   telemetry->Register(&node);
+  if (increment_loops) {
+    telemetry->IncrementLoops(&node);
+  }
+
+  // Register every precompiled nested subplan reachable from this operator's
+  // expressions with `loops = 0` (including hidden EPQ shadow predicates).
+  ForEachPhysicalNodeExpr(
+      node,
+      [telemetry](const BoundExpr& expr) {
+        VisitBoundExpr(expr, [telemetry](const BoundExpr& e) {
+          if (e.kind == BoundExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const BoundSubqueryExpr&>(e);
+            if (sub.compiled_plan != nullptr) {
+              RegisterPlanTelemetry(*sub.compiled_plan, telemetry,
+                                    /*increment_loops=*/false);
+            }
+          }
+        });
+      },
+      /*include_epq_predicates=*/true);
+
   for (const auto& child : node.children) {
     if (child != nullptr) {
-      RegisterPlanTelemetry(*child, telemetry);
+      RegisterPlanTelemetry(*child, telemetry, increment_loops);
+    }
+  }
+}
+
+// Increments `loops` by 1 for every operator in `node`'s direct plan tree
+// (stopping before nested subplans, which increment only when they themselves
+// are invoked).
+void IncrementPlanLoops(const PhysicalPlanNode& node,
+                        detail::PipelineTelemetryTable* telemetry) {
+  if (telemetry == nullptr) {
+    return;
+  }
+
+  telemetry->IncrementLoops(&node);
+  for (const auto& child : node.children) {
+    if (child != nullptr) {
+      IncrementPlanLoops(*child, telemetry);
     }
   }
 }
@@ -831,9 +878,17 @@ size_t PipelineTelemetryTable::Register(const PhysicalPlanNode* node) {
   assert(node != nullptr);
   auto [it, inserted] = index_by_node.emplace(node, records.size());
   if (inserted) {
-    records.push_back(OperatorTelemetry{node, 0, 0.0});
+    records.push_back(OperatorTelemetry{node, 0, 0.0, 0});
   }
   return it->second;
+}
+
+void PipelineTelemetryTable::IncrementLoops(const PhysicalPlanNode* node) {
+  if (node == nullptr) {
+    return;
+  }
+  const size_t idx = Register(node);
+  ++records[idx].loops;
 }
 
 void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node, uint64_t rows,
@@ -1114,14 +1169,16 @@ Status Pipeline::Execute() {
 
 PipelineExecutor::PipelineExecutor(
     std::vector<std::unique_ptr<Pipeline>> pipelines,
-    std::unique_ptr<detail::PipelineTelemetryTable> telemetry,
+    std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry,
+    detail::PipelineTelemetryTable* active_telemetry,
     std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
     const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
     PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
     PhysicalDelete* delete_sink)
-    : exec_ctx_(std::move(exec_ctx)),
+    : telemetry_(std::move(owned_telemetry)),
+      active_telemetry_(active_telemetry),
+      exec_ctx_(std::move(exec_ctx)),
       pipelines_(std::move(pipelines)),
-      telemetry_(std::move(telemetry)),
       root_kind_(root_kind),
       root_plan_node_(root_plan_node),
       result_sink_(result_sink),
@@ -1153,11 +1210,11 @@ Status PipelineExecutor::Execute() {
     }
   }
 
-  if (telemetry_ != nullptr && root_plan_node_ != nullptr &&
+  if (active_telemetry_ != nullptr && root_plan_node_ != nullptr &&
       (root_kind_ == PhysicalPlanKind::INSERT ||
        root_kind_ == PhysicalPlanKind::UPDATE ||
        root_kind_ == PhysicalPlanKind::DELETE)) {
-    telemetry_->AddStats(root_plan_node_, rows_affected(), 0.0);
+    active_telemetry_->AddStats(root_plan_node_, rows_affected(), 0.0);
   }
 
   return Status::Ok();
@@ -1195,10 +1252,10 @@ uint64_t PipelineExecutor::rows_affected() const noexcept {
 const std::vector<OperatorTelemetry>& PipelineExecutor::telemetry()
     const noexcept {
   static const std::vector<OperatorTelemetry> kEmptyTelemetry;
-  if (telemetry_ == nullptr) {
+  if (active_telemetry_ == nullptr) {
     return kEmptyTelemetry;
   }
-  return telemetry_->records;
+  return active_telemetry_->records;
 }
 
 // =============================================================================
@@ -1231,16 +1288,29 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   std::shared_ptr<ExecContext> effective_ctx =
       MakeEffectiveExecContext(txn, catalog, exec_ctx);
 
-  std::unique_ptr<detail::PipelineTelemetryTable> telemetry;
-  if (collect_telemetry) {
-    telemetry = std::make_unique<detail::PipelineTelemetryTable>();
-    RegisterPlanTelemetry(plan, telemetry.get());
+  // Two telemetry modes:
+  //   1. Borrowed (`exec_ctx->telemetry != nullptr`): nested `InitPlan` or
+  //      `SubPlan` execution under an enclosing `EXPLAIN ANALYZE`; accumulate
+  //      rows, timing, and `loops += 1` directly into the root telemetry table.
+  //   2. Owned (`collect_telemetry == true` at top level): allocate a fresh
+  //      `PipelineTelemetryTable`, pre-register root nodes (`loops = 1`) and
+  //      nested subplan nodes (`loops = 0`), and publish it on `effective_ctx`.
+  std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry;
+  detail::PipelineTelemetryTable* active_telemetry = nullptr;
+  if (exec_ctx != nullptr && exec_ctx->telemetry != nullptr) {
+    active_telemetry = exec_ctx->telemetry;
+    IncrementPlanLoops(plan, active_telemetry);
+  } else if (collect_telemetry) {
+    owned_telemetry = std::make_unique<detail::PipelineTelemetryTable>();
+    active_telemetry = owned_telemetry.get();
+    effective_ctx->telemetry = active_telemetry;
+    RegisterPlanTelemetry(plan, active_telemetry, /*increment_loops=*/true);
   }
 
   std::vector<std::unique_ptr<Pipeline>> pipelines;
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/true,
-                                      effective_ctx.get(), telemetry.get(),
+                                      effective_ctx.get(), active_telemetry,
                                       &pipelines, &root);
       !st.ok()) {
     return st;
@@ -1249,12 +1319,12 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   pipelines.push_back(std::make_unique<Pipeline>(
       std::move(root.source), std::move(root.ops), std::move(root.sink),
       root.source_plan, std::move(root.op_plans), root.sink_plan,
-      telemetry.get(), effective_ctx.get()));
+      active_telemetry, effective_ctx.get()));
 
   return std::make_unique<PipelineExecutor>(
-      std::move(pipelines), std::move(telemetry), std::move(effective_ctx),
-      plan.kind, &plan, root.result_sink, root.insert_sink, root.update_sink,
-      root.delete_sink);
+      std::move(pipelines), std::move(owned_telemetry), active_telemetry,
+      std::move(effective_ctx), plan.kind, &plan, root.result_sink,
+      root.insert_sink, root.update_sink, root.delete_sink);
 }
 
 }  // namespace rocksql

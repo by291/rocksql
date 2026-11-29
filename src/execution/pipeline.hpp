@@ -54,6 +54,7 @@ struct PipelineTelemetryTable {
   std::unordered_map<const PhysicalPlanNode*, size_t> index_by_node;
 
   size_t Register(const PhysicalPlanNode* node);
+  void IncrementLoops(const PhysicalPlanNode* node);
   void AddStats(const PhysicalPlanNode* node, uint64_t rows, double elapsed_ms);
 };
 
@@ -132,7 +133,8 @@ class Pipeline {
 class PipelineExecutor {
  public:
   PipelineExecutor(std::vector<std::unique_ptr<Pipeline>> pipelines,
-                   std::unique_ptr<detail::PipelineTelemetryTable> telemetry,
+                   std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry,
+                   detail::PipelineTelemetryTable* active_telemetry,
                    std::shared_ptr<ExecContext> exec_ctx,
                    PhysicalPlanKind root_kind,
                    const PhysicalPlanNode* root_plan_node,
@@ -173,12 +175,14 @@ class PipelineExecutor {
   }
 
  private:
-  // Declared BEFORE `pipelines_` so the effective `ExecContext` (referenced by
-  // raw pointers inside every stage's operators) is destroyed strictly LAST.
+  // Strict destruction ordering: `pipelines_` is destroyed FIRST, then
+  // `exec_ctx_`, then `telemetry_` LAST so raw pointers to `telemetry_` and
+  // `exec_ctx_` held by every stage's operators never dangle during teardown.
+  std::unique_ptr<detail::PipelineTelemetryTable> telemetry_;
+  detail::PipelineTelemetryTable* active_telemetry_ = nullptr;
   std::shared_ptr<ExecContext> exec_ctx_;
 
   std::vector<std::unique_ptr<Pipeline>> pipelines_;
-  std::unique_ptr<detail::PipelineTelemetryTable> telemetry_;
   PhysicalPlanKind root_kind_;
   const PhysicalPlanNode* root_plan_node_ = nullptr;
   QueryResultSink* result_sink_ = nullptr;

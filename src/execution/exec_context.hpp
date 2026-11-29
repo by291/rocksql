@@ -33,6 +33,10 @@ class Catalog;
 struct PhysicalPlanNode;
 class Transaction;
 
+namespace detail {
+struct PipelineTelemetryTable;
+}  // namespace detail
+
 // Materialized outcome of a globally uncorrelated expression subquery cached
 // once per query execution in `SubqueryExecCache::uncorrelated_results`.
 struct CachedSubqueryResult {
@@ -100,6 +104,12 @@ struct ExecContext {
   // disables `lock_timeout`), propagated from `Session`'s `lock_timeout` GUC
   // and enforced by `LockManager::Acquire` with SQLSTATE `55P03`.
   uint64_t lock_timeout_ms = 0;
+
+  // Non-owning pointer to the active statement's `PipelineTelemetryTable`
+  // during `EXPLAIN ANALYZE` (`nullptr` for normal execution). Propagated into
+  // nested `InitPlan` / `SubPlan` executions so their `actual_rows`,
+  // `elapsed_ms`, and `loops` accumulate directly into the root report.
+  detail::PipelineTelemetryTable* telemetry = nullptr;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).

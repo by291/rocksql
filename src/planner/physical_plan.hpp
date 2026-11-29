@@ -28,10 +28,15 @@ struct PhysicalPlanNode;
 // Per-operator runtime execution telemetry collected by `PipelineExecutor`
 // when `collect_telemetry == true` (`EXPLAIN ANALYZE`) and formatted by
 // `Planner::FormatExplain`.
+//
+// `loops` counts how many times the operator's owning plan tree was invoked
+// (`1` for top-level operators, `0` for unexecuted/short-circuited subplans,
+// `N` for correlated subplans executed across `N` outer rows).
 struct OperatorTelemetry {
   const PhysicalPlanNode* plan_node = nullptr;
   uint64_t actual_rows = 0;
   double elapsed_ms = 0.0;
+  uint64_t loops = 0;
 };
 
 // Discriminator for physical plan nodes across M1–M4.
@@ -385,5 +390,151 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
     children.push_back(std::move(child));
   }
 };
+
+// Exhaustively visits every top-level `BoundExpr` attached to `node` (all 18
+// `PhysicalPlanKind` variants, with no `default:` so `-Wswitch` catches new
+// operator kinds at compile time).
+//
+// When `include_epq_predicates == false` (used by `Planner::FormatExplain`),
+// hidden READ COMMITTED EPQ re-evaluation copies (`LockRows::epq_filter_predicate`,
+// `Update::where_predicate`, `Delete::where_predicate`) are skipped because
+// their visible counterparts already live on the child `PhysicalFilterNode`.
+// When `include_epq_predicates == true` (used by `PipelineTelemetryTable`),
+// EPQ shadow subplans are registered as well.
+template <typename Fn>
+void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
+                             bool include_epq_predicates = false) {
+  auto visit = [&](const BoundExpr* expr) {
+    if (expr != nullptr) {
+      fn(*expr);
+    }
+  };
+
+  switch (node.kind) {
+    case PhysicalPlanKind::SEQ_SCAN:
+    case PhysicalPlanKind::VIRTUAL_SCAN:
+    case PhysicalPlanKind::UNION:
+    case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::INSERT:
+      return;
+
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
+      for (const auto& e : scan.spec.eq_prefix_exprs) {
+        visit(e.get());
+      }
+      if (scan.spec.range_low.has_value()) {
+        visit(scan.spec.range_low->expr.get());
+      }
+      if (scan.spec.range_high.has_value()) {
+        visit(scan.spec.range_high->expr.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      for (const auto& arg : tf.args) {
+        visit(arg.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::VALUES: {
+      const auto& vals = static_cast<const PhysicalValuesNode&>(node);
+      for (const auto& row : vals.rows) {
+        for (const auto& cell : row) {
+          visit(cell.get());
+        }
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::FILTER: {
+      const auto& f = static_cast<const PhysicalFilterNode&>(node);
+      visit(f.predicate.get());
+      return;
+    }
+
+    case PhysicalPlanKind::PROJECTION: {
+      const auto& p = static_cast<const PhysicalProjectionNode&>(node);
+      for (const auto& e : p.expressions) {
+        visit(e.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::HASH_JOIN: {
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
+      for (const auto& k : hj.build_keys) {
+        visit(k.get());
+      }
+      for (const auto& k : hj.probe_keys) {
+        visit(k.get());
+      }
+      visit(hj.residual_condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
+      const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
+      visit(nlj.condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::HASH_AGG: {
+      const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
+      for (const auto& g : agg.group_by) {
+        visit(g.get());
+      }
+      for (const auto& a : agg.aggregates) {
+        visit(a.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::SORT: {
+      const auto& s = static_cast<const PhysicalSortNode&>(node);
+      for (const auto& ob : s.order_by) {
+        visit(ob.expr.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::LIMIT: {
+      const auto& lim = static_cast<const PhysicalLimitNode&>(node);
+      visit(lim.limit.get());
+      visit(lim.offset.get());
+      return;
+    }
+
+    case PhysicalPlanKind::LOCK_ROWS: {
+      if (include_epq_predicates) {
+        const auto& lr = static_cast<const PhysicalLockRowsNode&>(node);
+        visit(lr.epq_filter_predicate.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::UPDATE: {
+      const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
+      for (const BoundUpdateAssignment& a : upd.assignments) {
+        visit(a.value.get());
+      }
+      if (include_epq_predicates) {
+        visit(upd.where_predicate.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::DELETE: {
+      if (include_epq_predicates) {
+        const auto& del = static_cast<const PhysicalDeleteNode&>(node);
+        visit(del.where_predicate.get());
+      }
+      return;
+    }
+  }
+}
 
 }  // namespace rocksql

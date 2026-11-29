@@ -37,11 +37,14 @@ namespace {
 // -----------------------------------------------------------------------------
 
 // Executes a precompiled subquery physical plan under `ctx` and collects its
-// materialized result rows.
+// materialized result rows. When `ctx->telemetry != nullptr` (`EXPLAIN
+// ANALYZE`), `PipelineBuilder::BuildExecutor` borrows `ctx->telemetry` to
+// accumulate this subplan's `actual_rows`, `elapsed_ms`, and `loops`.
 Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
     const PhysicalPlanNode& plan, const ExecContext* ctx) {
-  auto exec_res = PipelineBuilder::BuildExecutor(
-      plan, ctx->txn, ctx->catalog, /*collect_telemetry=*/false, ctx);
+  const bool collect_telemetry = (ctx != nullptr && ctx->telemetry != nullptr);
+  auto exec_res = PipelineBuilder::BuildExecutor(plan, ctx->txn, ctx->catalog,
+                                                 collect_telemetry, ctx);
   if (!exec_res.ok()) {
     return exec_res.status();
   }
@@ -300,6 +303,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.activity = ctx->activity;
       uncorr_ctx.session_registry = ctx->session_registry;
       uncorr_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
+      uncorr_ctx.telemetry = ctx->telemetry;
 
       auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -374,6 +378,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   row_ctx.activity = ctx->activity;
   row_ctx.session_registry = ctx->session_registry;
   row_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
+  row_ctx.telemetry = ctx->telemetry;
 
   out->Reset(count);
   std::string scratch_key;
