@@ -444,3 +444,84 @@ def test_p1_2_parameterized_index_scans_and_limit_offset(
             (3, None),
             (4, None),
         ]
+
+
+def test_p1_3_aggregate_and_table_function_registries(
+    server: RockSqlServer,
+) -> None:
+    """Verify P1.3 unified AggregateFunction & TableFunction registries over PG wire."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE p1_3_flags ("
+            "  id INT PRIMARY KEY,"
+            "  grp TEXT,"
+            "  flag BOOLEAN"
+            ")"
+        )
+        conn.execute("CREATE TABLE p1_3_empty (flag BOOLEAN)")
+
+        conn.execute(
+            "INSERT INTO p1_3_flags VALUES "
+            "(1, 'all_true', true), (2, 'all_true', true), (3, 'all_true', NULL), "
+            "(4, 'mixed', true), (5, 'mixed', false), (6, 'mixed', NULL), "
+            "(7, 'all_false', false), (8, 'all_false', NULL), "
+            "(9, 'all_null', NULL), (10, 'all_null', NULL)"
+        )
+
+        # 1. Grouped `bool_and`, `every` alias, and `bool_or` over all edge cases
+        #    plus 0-row ungrouped NULL return semantics.
+        grouped = conn.execute(
+            "SELECT grp, bool_and(flag), every(flag), bool_or(flag) "
+            "FROM p1_3_flags GROUP BY grp ORDER BY grp"
+        ).fetchall()
+        assert grouped == [
+            ("all_false", False, False, False),
+            ("all_null", None, None, None),
+            ("all_true", True, True, True),
+            ("mixed", False, False, True),
+        ]
+
+        empty_agg = conn.execute(
+            "SELECT bool_and(flag), every(flag), bool_or(flag) FROM p1_3_empty"
+        ).fetchall()
+        assert empty_agg == [(None, None, None)]
+
+        # 2. EXPLAIN formatting shows canonical aggregate names (`BOOL_AND`,
+        #    `BOOL_OR`) and `FunctionScan on generate_series`.
+        agg_plan = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN SELECT grp, bool_and(flag), bool_or(flag) "
+                "FROM p1_3_flags GROUP BY grp"
+            ).fetchall()
+        )
+        assert "BOOL_AND(flag)" in agg_plan, agg_plan
+        assert "BOOL_OR(flag)" in agg_plan, agg_plan
+
+        tvf_plan = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN SELECT v FROM generate_series(1, 5) AS g(v)"
+            ).fetchall()
+        )
+        assert "FunctionScan on generate_series" in tvf_plan, tvf_plan
+
+        # 3. Parameterized `generate_series` over extended query protocol.
+        series = conn.execute(
+            "SELECT v FROM generate_series(%t, %t, %t) AS g(v)",
+            (1, 9, 2),
+        ).fetchall()
+        assert series == [(1,), (3,), (5,), (7,), (9,)]
+
+        # 4. Unknown table function fails with 0A000 (FeatureNotSupported) and
+        #    excess column aliases fail with 42601 (SyntaxError), leaving the
+        #    session healthy for subsequent queries.
+        with pytest.raises(psycopg.errors.FeatureNotSupported) as unknown_tvf_exc:
+            conn.execute("SELECT * FROM unknown_tvf(1)")
+        assert unknown_tvf_exc.value.sqlstate == "0A000"
+
+        with pytest.raises(psycopg.errors.SyntaxError) as alias_exc:
+            conn.execute("SELECT * FROM generate_series(1, 3) AS g(a, b)")
+        assert alias_exc.value.sqlstate == "42601"
+
+        assert conn.execute("SELECT 42").fetchall() == [(42,)]
