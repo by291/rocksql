@@ -22,7 +22,7 @@ namespace {
 // CLI11's `_process_env()` skips `add_result()` silently when an environment
 // variable fails an attached validator (e.g. `CLI::Range`), leaving
 // `opt->count() == 0` and falling back to the default without diagnostics.
-// Check that any non-empty group-commit env var was either consumed or
+// Check that any non-empty range-checked env var was either consumed or
 // overridden by CLI/`--config`, failing loudly on out-of-range values.
 CliParseResult ValidateUnconsumedEnvVars(
     std::initializer_list<const CLI::Option*> opts) {
@@ -117,6 +117,18 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       ->envname("ROCKSQL_WORKER_THREADS")
       ->capture_default_str();
 
+  // Cap `--max-worker-threads` to [0, 4096] so misconfigured deployments fail
+  // fast instead of spawning runaway OS thread counts under lock contention
+  // (`0` auto-selects `max(worker_threads * 8, 64)`).
+  constexpr uint32_t kMaxWorkerThreadsCeiling = 4096U;
+  CLI::Option* opt_max_worker_threads =
+      app.add_option("--max-worker-threads", cfg.max_worker_threads,
+                     "Max general worker pool threads including compensation "
+                     "(0 = auto)")
+          ->envname("ROCKSQL_MAX_WORKER_THREADS")
+          ->check(CLI::Range(uint32_t{0}, kMaxWorkerThreadsCeiling))
+          ->capture_default_str();
+
   app.add_option("--max-connections", cfg.max_connections,
                  "Maximum concurrent client connections (0 = unlimited)")
       ->envname("ROCKSQL_MAX_CONNECTIONS")
@@ -196,7 +208,8 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   }
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
-      {opt_gc_delay, opt_gc_batch_size, opt_gc_batch_bytes});
+      {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
+       opt_gc_batch_bytes});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
   }

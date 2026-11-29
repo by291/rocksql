@@ -70,6 +70,11 @@ struct DbConfig {
   // `max(4, hardware_concurrency)`.
   uint32_t worker_threads = 0;
 
+  // Hard ceiling on general worker pool threads (core + compensation threads
+  // spawned when workers enter blocking engine waits). Set to 0 to auto-select
+  // `max(worker_threads * 8, 64)`. Valid CLI/env range: [0, 4096].
+  uint32_t max_worker_threads = 0;
+
   // Maximum number of concurrent TCP client connections accepted by `PgServer`.
   // Set to 0 to disable the connection cap.
   uint32_t max_connections = 1024;

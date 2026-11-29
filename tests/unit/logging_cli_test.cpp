@@ -97,6 +97,7 @@ class ScopedClearRocksqlEnv {
         file_("ROCKSQL_LOG_FILE", nullptr),
         slow_("ROCKSQL_SLOW_QUERY_MS", nullptr),
         workers_("ROCKSQL_WORKER_THREADS", nullptr),
+        max_workers_("ROCKSQL_MAX_WORKER_THREADS", nullptr),
         max_conns_("ROCKSQL_MAX_CONNECTIONS", nullptr),
         stmt_timeout_("ROCKSQL_STATEMENT_TIMEOUT_MS", nullptr),
         idle_in_txn_timeout_("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS", nullptr),
@@ -115,6 +116,7 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar file_;
   ScopedEnvVar slow_;
   ScopedEnvVar workers_;
+  ScopedEnvVar max_workers_;
   ScopedEnvVar max_conns_;
   ScopedEnvVar stmt_timeout_;
   ScopedEnvVar idle_in_txn_timeout_;
@@ -185,6 +187,7 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_TRUE(cfg.log_file.empty());
   EXPECT_EQ(cfg.slow_query_ms, 200u);
   EXPECT_EQ(cfg.worker_threads, 0u);
+  EXPECT_EQ(cfg.max_worker_threads, 0u);
   EXPECT_EQ(cfg.max_connections, 1024u);
   EXPECT_EQ(cfg.statement_timeout_ms, 0u);
   EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0u);
@@ -678,6 +681,78 @@ TEST(LoggingCliTest, GroupCommitRejectsOutOfRangeValues) {
   {
     ScopedEnvVar bad_env("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", "1073741825");
     EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Max Worker Threads Config & CLI Options
+// -----------------------------------------------------------------------------
+
+TEST(LoggingCliTest, MaxWorkerThreadsDefaultsCliEnvAndBounds) {
+  ScopedClearRocksqlEnv clear_env;
+
+  // 1. Default struct and CLI parse values.
+  DbConfig default_cfg;
+  EXPECT_EQ(default_cfg.max_worker_threads, 0u);
+  const CliParseResult default_res = RunCli({"rocksql-server"}, &default_cfg);
+  ASSERT_EQ(default_res.status, CliParseStatus::OK) << default_res.message;
+  EXPECT_EQ(default_cfg.max_worker_threads, 0u);
+
+  // 2. `--help` advertises `--max-worker-threads`.
+  DbConfig help_cfg;
+  const CliParseResult help_res = RunCli({"rocksql-server", "--help"}, &help_cfg);
+  EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
+  EXPECT_NE(help_res.message.find("--max-worker-threads"), std::string::npos);
+
+  // 3. Valid CLI bounds (`0`, `128`, `4096`) in space and equals forms.
+  DbConfig cli_cfg;
+  ASSERT_EQ(
+      RunCli({"rocksql-server", "--max-worker-threads", "128"}, &cli_cfg)
+          .status,
+      CliParseStatus::OK);
+  EXPECT_EQ(cli_cfg.max_worker_threads, 128u);
+
+  DbConfig max_cfg;
+  ASSERT_EQ(
+      RunCli({"rocksql-server", "--max-worker-threads=4096"}, &max_cfg).status,
+      CliParseStatus::OK);
+  EXPECT_EQ(max_cfg.max_worker_threads, 4096u);
+
+  // 4. `ROCKSQL_MAX_WORKER_THREADS` env fallback + CLI override precedence.
+  {
+    ScopedEnvVar env_max("ROCKSQL_MAX_WORKER_THREADS", "64");
+
+    DbConfig from_env;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+    EXPECT_EQ(from_env.max_worker_threads, 64u);
+
+    DbConfig overridden;
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--max-worker-threads", "128"}, &overridden)
+            .status,
+        CliParseStatus::OK);
+    EXPECT_EQ(overridden.max_worker_threads, 128u);
+  }
+
+  // 5. Out-of-range rejection (`4097`, `-1`) via both CLI and environment var.
+  DbConfig bad_cfg;
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--max-worker-threads", "4097"}, &bad_cfg)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--max-worker-threads", "-1"}, &bad_cfg).status,
+      CliParseStatus::ERROR);
+
+  {
+    ScopedEnvVar bad_env("ROCKSQL_MAX_WORKER_THREADS", "4097");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &bad_cfg).status,
+              CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_env("ROCKSQL_MAX_WORKER_THREADS", "-1");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &bad_cfg).status,
+              CliParseStatus::ERROR);
   }
 }
 

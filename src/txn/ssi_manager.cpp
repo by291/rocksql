@@ -9,6 +9,7 @@
 #include <tuple>
 #include <utility>
 
+#include "common/blocking_wait_scope.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -1040,6 +1041,9 @@ Status SsiManager::AcquireSafeSnapshot(
       };
 
       while (!wake_pred()) {
+        // Only construct `ScopedBlockingWait` after `wait_set` is non-empty
+        // and `wake_pred()` confirms at least one RW peer is still active.
+        ScopedBlockingWait blocking_wait;
         const int64_t stmt_deadline_ns =
             activity != nullptr ? activity->StatementDeadlineNs() : 0;
         if (stmt_deadline_ns == 0) {

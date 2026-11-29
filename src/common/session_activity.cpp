@@ -15,6 +15,7 @@
 #include <system_error>
 #include <utility>
 
+#include "common/blocking_wait_scope.hpp"
 #include "common/text_utils.hpp"
 
 namespace rocksql {
@@ -352,11 +353,16 @@ Status SessionActivity::SleepUntilInterruptible(
     // Zero-polling OS sleep: wakes immediately when `RequestCancel()` or
     // `RequestTerminate()` sets `cancel_reason_`/`terminated_` and notifies
     // `cancel_cv_`, or when `min(wake_at, statement_deadline)` elapses.
-    cancel_cv_.wait_until(lk, target, [this]() {
-      return cancel_reason_.load(std::memory_order_acquire) !=
-                 static_cast<uint8_t>(CancelReason::NONE) ||
-             terminated_.load(std::memory_order_acquire);
-    });
+    // `ScopedBlockingWait` sits strictly past the zero-duration and
+    // pre-cancel fast paths above.
+    {
+      ScopedBlockingWait blocking_wait;
+      cancel_cv_.wait_until(lk, target, [this]() {
+        return cancel_reason_.load(std::memory_order_acquire) !=
+                   static_cast<uint8_t>(CancelReason::NONE) ||
+               terminated_.load(std::memory_order_acquire);
+      });
+    }
   }
 }
 

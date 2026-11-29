@@ -9,6 +9,8 @@
 #include <limits>
 #include <utility>
 
+#include "common/blocking_wait_scope.hpp"
+
 namespace rocksql {
 namespace {
 
@@ -604,13 +606,19 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       return false;
     };
 
-    if (wait_deadline_ns == 0) {
-      state_->cv.wait(lk, wake_pred);
-    } else {
-      const auto deadline_tp = std::chrono::steady_clock::time_point(
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-              std::chrono::nanoseconds(wait_deadline_ns)));
-      state_->cv.wait_until(lk, deadline_tp, wake_pred);
+    // Notify `WorkerPool` strictly around the condition-variable sleep so
+    // uncontended acquires, NOWAIT/SKIP_LOCKED, and WFG deadlocks incur zero
+    // blocking-hook overhead.
+    {
+      ScopedBlockingWait blocking_wait;
+      if (wait_deadline_ns == 0) {
+        state_->cv.wait(lk, wake_pred);
+      } else {
+        const auto deadline_tp = std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(wait_deadline_ns)));
+        state_->cv.wait_until(lk, deadline_tp, wake_pred);
+      }
     }
   }
 }

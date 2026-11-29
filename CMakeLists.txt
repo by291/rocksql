@@ -17,6 +17,7 @@ find_package(asio CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 
 add_library(rocksql_core STATIC
+  src/common/blocking_wait_scope.cpp
   src/common/logging.cpp
   src/common/session_activity.cpp
   src/common/text_utils.cpp

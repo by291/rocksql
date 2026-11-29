@@ -23,13 +23,17 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/blocking_wait_scope.hpp"
 #include "common/session_activity.hpp"
 #include "common/shared_gate.hpp"
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/physical_plan.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/lock_manager.hpp"
+#include "txn/ssi_manager.hpp"
 
 namespace {
 
@@ -859,6 +863,370 @@ TEST(PipelineCancellationTest,
 
     EXPECT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// BlockingWaitScope & Engine Wait-Site Instrumentation Tests
+// -----------------------------------------------------------------------------
+
+namespace {
+
+struct BlockingHookCounter {
+  std::atomic<int> enters{0};
+  std::atomic<int> exits{0};
+
+  static void OnEnter(void* ctx) noexcept {
+    static_cast<BlockingHookCounter*>(ctx)->enters.fetch_add(
+        1, std::memory_order_release);
+  }
+
+  static void OnExit(void* ctx) noexcept {
+    static_cast<BlockingHookCounter*>(ctx)->exits.fetch_add(
+        1, std::memory_order_release);
+  }
+
+  [[nodiscard]] BlockingWaitHooks Hooks() noexcept {
+    return BlockingWaitHooks{&OnEnter, &OnExit, this};
+  }
+
+  void Reset() noexcept {
+    enters.store(0, std::memory_order_relaxed);
+    exits.store(0, std::memory_order_relaxed);
+  }
+
+  // Waits until `enters > 0` (instant on instrumented waits) or falls back
+  // after `max_wait` so an uninstrumented wait site fails an assertion
+  // promptly instead of hanging the test runner.
+  void WaitForEnterOrTimeout(
+      std::chrono::milliseconds max_wait = std::chrono::milliseconds(500))
+      const {
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    while (enters.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+  }
+};
+
+}  // namespace
+
+TEST(SessionActivityTest, BlockingWaitScopeReentrantNestingAndNoOpWithoutHooks) {
+  // 1. No-op when executed on a thread with no installed hooks.
+  {
+    ScopedBlockingWait outer;
+    ScopedBlockingWait inner;
+  }
+
+  // 2. Re-entrant nesting fires `on_enter` strictly on `0 -> 1` and `on_exit`
+  //    strictly on `1 -> 0`.
+  BlockingHookCounter outer_counter;
+  BlockingHookCounter inner_counter;
+  {
+    ScopedBlockingWaitHooks outer_hooks(outer_counter.Hooks());
+    EXPECT_EQ(outer_counter.enters.load(), 0);
+    EXPECT_EQ(outer_counter.exits.load(), 0);
+
+    {
+      ScopedBlockingWait level1;
+      EXPECT_EQ(outer_counter.enters.load(), 1);
+      EXPECT_EQ(outer_counter.exits.load(), 0);
+
+      {
+        ScopedBlockingWait level2;
+        ScopedBlockingWait level3;
+        EXPECT_EQ(outer_counter.enters.load(), 1);
+        EXPECT_EQ(outer_counter.exits.load(), 0);
+      }
+
+      EXPECT_EQ(outer_counter.enters.load(), 1);
+      EXPECT_EQ(outer_counter.exits.load(), 0);
+    }
+
+    EXPECT_EQ(outer_counter.enters.load(), 1);
+    EXPECT_EQ(outer_counter.exits.load(), 1);
+
+    // 3. Hooks are strictly thread-local: another thread runs as a no-op.
+    std::thread child([]() {
+      ScopedBlockingWait w1;
+      ScopedBlockingWait w2;
+    });
+    child.join();
+    EXPECT_EQ(outer_counter.enters.load(), 1);
+    EXPECT_EQ(outer_counter.exits.load(), 1);
+
+    // 4. Nested `ScopedBlockingWaitHooks` swaps and restores prior hooks cleanly.
+    {
+      ScopedBlockingWaitHooks inner_hooks(inner_counter.Hooks());
+      {
+        ScopedBlockingWait w;
+        EXPECT_EQ(inner_counter.enters.load(), 1);
+        EXPECT_EQ(inner_counter.exits.load(), 0);
+      }
+      EXPECT_EQ(inner_counter.enters.load(), 1);
+      EXPECT_EQ(inner_counter.exits.load(), 1);
+      EXPECT_EQ(outer_counter.enters.load(), 1);
+      EXPECT_EQ(outer_counter.exits.load(), 1);
+    }
+
+    // Prior `outer_hooks` restored.
+    {
+      ScopedBlockingWait w;
+    }
+    EXPECT_EQ(outer_counter.enters.load(), 2);
+    EXPECT_EQ(outer_counter.exits.load(), 2);
+
+    // Nested empty hooks temporarily disable callbacks, then restore `outer_hooks`.
+    {
+      ScopedBlockingWaitHooks disabled_hooks(BlockingWaitHooks{});
+      ScopedBlockingWait w;
+      EXPECT_EQ(outer_counter.enters.load(), 2);
+      EXPECT_EQ(outer_counter.exits.load(), 2);
+    }
+
+    {
+      ScopedBlockingWait w;
+    }
+    EXPECT_EQ(outer_counter.enters.load(), 3);
+    EXPECT_EQ(outer_counter.exits.load(), 3);
+  }
+
+  // Exiting `outer_hooks` restores default null hooks -> back to no-op.
+  {
+    ScopedBlockingWait w;
+  }
+  EXPECT_EQ(outer_counter.enters.load(), 3);
+  EXPECT_EQ(outer_counter.exits.load(), 3);
+  EXPECT_EQ(inner_counter.enters.load(), 1);
+  EXPECT_EQ(inner_counter.exits.load(), 1);
+}
+
+TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
+  BlockingHookCounter counter;
+  ScopedBlockingWaitHooks hooks(counter.Hooks());
+
+  SharedGate gate;
+  LockManager lm;
+  SsiManager ssi;
+  const std::string k1 = KeyCodec::EncodeTableLogicalKey(
+      10, std::vector<Value>{Value::MakeInt4(1)});
+  const std::string k2 = KeyCodec::EncodeTableLogicalKey(
+      10, std::vector<Value>{Value::MakeInt4(2)});
+
+  // ---------------------------------------------------------------------------
+  // Part 1: Uncontended fast paths & zero-duration sleeps fire ZERO hooks.
+  // ---------------------------------------------------------------------------
+  {
+    SessionActivity act(701);
+    act.BeginStatementExecution(0);
+
+    gate.lock_shared();
+    gate.unlock_shared();
+    gate.lock();
+    gate.unlock();
+
+    ASSERT_TRUE(gate.LockSharedInterruptible(&act).ok());
+    ASSERT_TRUE(gate.UpgradeSharedToExclusiveInterruptible(&act).ok());
+    gate.unlock();
+    ASSERT_TRUE(gate.LockExclusiveInterruptible(&act).ok());
+    gate.unlock();
+
+    ASSERT_TRUE(
+        lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
+            .ok());
+    ASSERT_TRUE(
+        lm.Acquire(1, 101, 10, k1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+            .ok());
+    lm.ReleaseAll(1);
+
+    // NOWAIT and SKIP_LOCKED on a held row never enter blocking waits.
+    ASSERT_TRUE(lm.Acquire(2, 102, 10, k2, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK)
+                    .ok());
+    EXPECT_FALSE(lm.Acquire(3, 103, 10, k2, RowLockMode::EXCLUSIVE,
+                            LockWaitPolicy::NOWAIT)
+                     .ok());
+    auto skip_res = lm.Acquire(3, 103, 10, k2, RowLockMode::EXCLUSIVE,
+                               LockWaitPolicy::SKIP_LOCKED);
+    ASSERT_TRUE(skip_res.ok());
+    EXPECT_EQ(skip_res.value(), LockAcquireOutcome::SKIPPED);
+    lm.ReleaseAll(2);
+
+    ssi.RegisterTxn(1, 101, 1, /*declared_read_only=*/true,
+                    /*deferrable=*/true);
+    ASSERT_TRUE(
+        ssi.AcquireSafeSnapshot(1, &act, []() { return uint64_t{1}; }).ok());
+
+    const auto now = std::chrono::steady_clock::now();
+    ASSERT_TRUE(act.SleepUntilInterruptible(now).ok());
+    ASSERT_TRUE(
+        act.SleepUntilInterruptible(now - std::chrono::milliseconds(10)).ok());
+    act.EndStatementExecution();
+
+    EXPECT_EQ(counter.enters.load(), 0);
+    EXPECT_EQ(counter.exits.load(), 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Part 2: Contended waits fire balanced `enter >= 1` and `exit == enter`.
+  // ---------------------------------------------------------------------------
+
+  // 2a. SharedGate::lock_shared (contended).
+  {
+    counter.Reset();
+    gate.lock();
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      gate.unlock();
+    });
+    gate.lock_shared();
+    gate.unlock_shared();
+    unlocker.join();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2b. SharedGate::LockSharedInterruptible (contended).
+  {
+    counter.Reset();
+    gate.lock();
+    SessionActivity act(702);
+    act.BeginStatementExecution(0);
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      gate.unlock();
+    });
+    ASSERT_TRUE(gate.LockSharedInterruptible(&act).ok());
+    gate.unlock_shared();
+    unlocker.join();
+    act.EndStatementExecution();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2c. SharedGate::lock (contended).
+  {
+    counter.Reset();
+    gate.lock_shared();
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      gate.unlock_shared();
+    });
+    gate.lock();
+    gate.unlock();
+    unlocker.join();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2d. SharedGate::LockExclusiveInterruptible (contended).
+  {
+    counter.Reset();
+    gate.lock_shared();
+    SessionActivity act(703);
+    act.BeginStatementExecution(0);
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      gate.unlock_shared();
+    });
+    ASSERT_TRUE(gate.LockExclusiveInterruptible(&act).ok());
+    gate.unlock();
+    unlocker.join();
+    act.EndStatementExecution();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2e. SharedGate::UpgradeSharedToExclusiveInterruptible (contended).
+  {
+    counter.Reset();
+    std::shared_lock<SharedGate> r1(gate);
+    gate.lock_shared();
+    SessionActivity act(704);
+    act.BeginStatementExecution(0);
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      gate.unlock_shared();
+    });
+    ASSERT_TRUE(gate.UpgradeSharedToExclusiveInterruptible(&act).ok());
+    r1.release();
+    gate.unlock();
+    unlocker.join();
+    act.EndStatementExecution();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2f. LockManager::Acquire (contended).
+  {
+    counter.Reset();
+    ASSERT_TRUE(lm.Acquire(10, 201, 10, k1, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK)
+                    .ok());
+    SessionActivity act(705);
+    act.BeginStatementExecution(0);
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      lm.ReleaseAll(10);
+    });
+    auto res = lm.Acquire(11, 202, 10, k1, RowLockMode::EXCLUSIVE,
+                          LockWaitPolicy::BLOCK, &act);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value(), LockAcquireOutcome::ACQUIRED);
+    unlocker.join();
+    lm.ReleaseAll(11);
+    act.EndStatementExecution();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2g. SsiManager::AcquireSafeSnapshot (contended).
+  {
+    counter.Reset();
+    SsiManager ssi_wait;
+    ssi_wait.RegisterTxn(10, 301, 1, /*declared_read_only=*/false, false);
+    ssi_wait.RegisterTxn(20, 302, 1, /*declared_read_only=*/true, true);
+    SessionActivity act(706);
+    act.BeginStatementExecution(0);
+    std::thread unlocker([&]() {
+      counter.WaitForEnterOrTimeout();
+      ssi_wait.OnAbort(10);
+    });
+    ASSERT_TRUE(
+        ssi_wait
+            .AcquireSafeSnapshot(20, &act, []() { return uint64_t{1}; })
+            .ok());
+    unlocker.join();
+    act.EndStatementExecution();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+  }
+
+  // 2h. SessionActivity::SleepUntilInterruptible (cancelled & timed sleep).
+  {
+    counter.Reset();
+    SessionActivity act(707);
+    act.BeginStatementExecution(0);
+    std::thread canceller([&]() {
+      counter.WaitForEnterOrTimeout();
+      act.RequestCancel();
+    });
+    Status cancel_st = act.SleepUntilInterruptible(
+        std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    canceller.join();
+    act.EndStatementExecution();
+    EXPECT_EQ(cancel_st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
+
+    counter.Reset();
+    act.BeginStatementExecution(0);
+    ASSERT_TRUE(act.SleepUntilInterruptible(std::chrono::steady_clock::now() +
+                                            std::chrono::milliseconds(10))
+                    .ok());
+    act.EndStatementExecution();
+    EXPECT_GE(counter.enters.load(), 1);
+    EXPECT_EQ(counter.exits.load(), counter.enters.load());
   }
 }
 

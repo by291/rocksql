@@ -47,6 +47,7 @@
 #include <memory>
 #include <mutex>
 
+#include "common/blocking_wait_scope.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 
@@ -66,9 +67,16 @@ class SharedGate {
   // is waiting (preventing DDL writer starvation under continuous reads).
   void lock_shared() {
     std::unique_lock<std::mutex> lk(state_->mu);
-    state_->cv.wait(lk, [this]() {
-      return !state_->writer_active && state_->waiting_writers == 0;
-    });
+
+    // Guard with the exact negation of the wait predicate so uncontended
+    // shared acquisitions never construct `ScopedBlockingWait` or invoke hooks.
+    if (state_->writer_active || state_->waiting_writers > 0) {
+      ScopedBlockingWait blocking_wait;
+      state_->cv.wait(lk, [this]() {
+        return !state_->writer_active && state_->waiting_writers == 0;
+      });
+    }
+
     ++state_->active_readers;
   }
 
@@ -141,13 +149,16 @@ class SharedGate {
         return false;
       };
 
-      if (wait_deadline_ns == 0) {
-        state_->cv.wait(lk, wake_pred);
-      } else {
-        const auto deadline_tp = std::chrono::steady_clock::time_point(
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::nanoseconds(wait_deadline_ns)));
-        state_->cv.wait_until(lk, deadline_tp, wake_pred);
+      {
+        ScopedBlockingWait blocking_wait;
+        if (wait_deadline_ns == 0) {
+          state_->cv.wait(lk, wake_pred);
+        } else {
+          const auto deadline_tp = std::chrono::steady_clock::time_point(
+              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::nanoseconds(wait_deadline_ns)));
+          state_->cv.wait_until(lk, deadline_tp, wake_pred);
+        }
       }
     }
   }
@@ -173,12 +184,22 @@ class SharedGate {
   // upgrader, and any active writer have exited.
   void lock() {
     std::unique_lock<std::mutex> lk(state_->mu);
-    ++state_->waiting_writers;
-    state_->cv.wait(lk, [this]() {
-      return !state_->writer_active && !state_->upgrader_active &&
-             state_->active_readers == 0;
-    });
-    --state_->waiting_writers;
+
+    // Pre-check contention under `state_->mu` so uncontended exclusive locks
+    // bypass both `waiting_writers` bookkeeping and `ScopedBlockingWait`.
+    if (state_->writer_active || state_->upgrader_active ||
+        state_->active_readers != 0) {
+      ++state_->waiting_writers;
+      {
+        ScopedBlockingWait blocking_wait;
+        state_->cv.wait(lk, [this]() {
+          return !state_->writer_active && !state_->upgrader_active &&
+                 state_->active_readers == 0;
+        });
+      }
+      --state_->waiting_writers;
+    }
+
     state_->writer_active = true;
   }
 
@@ -264,13 +285,16 @@ class SharedGate {
         return false;
       };
 
-      if (wait_deadline_ns == 0) {
-        state_->cv.wait(lk, wake_pred);
-      } else {
-        const auto deadline_tp = std::chrono::steady_clock::time_point(
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::nanoseconds(wait_deadline_ns)));
-        state_->cv.wait_until(lk, deadline_tp, wake_pred);
+      {
+        ScopedBlockingWait blocking_wait;
+        if (wait_deadline_ns == 0) {
+          state_->cv.wait(lk, wake_pred);
+        } else {
+          const auto deadline_tp = std::chrono::steady_clock::time_point(
+              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::nanoseconds(wait_deadline_ns)));
+          state_->cv.wait_until(lk, deadline_tp, wake_pred);
+        }
       }
     }
   }
@@ -434,13 +458,16 @@ class SharedGate {
         return false;
       };
 
-      if (wait_deadline_ns == 0) {
-        state_->cv.wait(lk, wake_pred);
-      } else {
-        const auto deadline_tp = std::chrono::steady_clock::time_point(
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::nanoseconds(wait_deadline_ns)));
-        state_->cv.wait_until(lk, deadline_tp, wake_pred);
+      {
+        ScopedBlockingWait blocking_wait;
+        if (wait_deadline_ns == 0) {
+          state_->cv.wait(lk, wake_pred);
+        } else {
+          const auto deadline_tp = std::chrono::steady_clock::time_point(
+              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::nanoseconds(wait_deadline_ns)));
+          state_->cv.wait_until(lk, deadline_tp, wake_pred);
+        }
       }
     }
   }
