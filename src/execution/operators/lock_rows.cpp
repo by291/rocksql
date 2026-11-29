@@ -81,18 +81,22 @@ EncodedIndexRecord EncodeIndexRecordFromRow(uint32_t table_id,
   return rec;
 }
 
-void RecordRowIndexConflictTs(const TableCatalogEntry& table,
-                              std::span<const Value> row,
-                              std::span<const Value> pk_vals,
-                              uint64_t conflict_ts, Transaction* txn) {
+Status RecordRowIndexConflictTs(const TableCatalogEntry& table,
+                                std::span<const Value> row,
+                                std::span<const Value> pk_vals,
+                                uint64_t conflict_ts, Transaction* txn) {
   if (txn == nullptr) {
-    return;
+    return Status::Ok();
   }
   for (const IndexCatalogEntry& idx : table.indexes) {
     const EncodedIndexRecord rec =
         EncodeIndexRecordFromRow(table.table_id, idx, row, pk_vals);
-    txn->RecordReadCommittedConflictTs(rec.key, conflict_ts);
+    if (Status st = txn->RecordReadCommittedConflictTs(rec.key, conflict_ts);
+        !st.ok()) {
+      return st;
+    }
   }
+  return Status::Ok();
 }
 
 void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
@@ -120,7 +124,11 @@ Result<PostLockCheckResult> CheckPostLockRow(
   // Rows already modified earlier inside this same transaction hold an
   // EXCLUSIVE lock from that earlier statement, so no concurrent transaction
   // could have committed a newer version in RocksDB since.
-  if (txn->HasLocalWrite(logical_key)) {
+  auto has_local = txn->HasLocalWrite(logical_key);
+  if (!has_local.ok()) {
+    return has_local.status();
+  }
+  if (has_local.value()) {
     return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
   }
 
@@ -305,8 +313,11 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
       }
 
       if (epq_res.value().action == detail::PostLockCheckAction::REFRESHED) {
-        txn_->RecordReadCommittedConflictTs(logical_key,
-                                            epq_res.value().commit_ts);
+        if (Status st = txn_->RecordReadCommittedConflictTs(
+                logical_key, epq_res.value().commit_ts);
+            !st.ok()) {
+          return st;
+        }
         refreshed_single_row = std::move(epq_res.value().fresh_row);
       }
     }

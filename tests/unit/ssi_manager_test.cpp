@@ -1216,12 +1216,12 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     EXPECT_TRUE(t_ddl->Get(k_t11).ok());
     EXPECT_TRUE(t2->Get(k_t12).ok());
 
-    t2->BufferPut(k_t11, "v2", WriteIntent::INSERT);
-    t2->CommitStatement();
+    ASSERT_TRUE(t2->BufferPut(k_t11, "v2", WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t2.get()).ok());
 
-    t3->BufferPut(k_t12, "v3", WriteIntent::INSERT);
-    t3->CommitStatement();
+    ASSERT_TRUE(t3->BufferPut(k_t12, "v3", WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t3->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t3.get()).ok());
 
     uint32_t doomed_tid = 0;
@@ -1264,8 +1264,9 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     EXPECT_TRUE(t_drop->Get(k_t11).ok());
     EXPECT_TRUE(t_r->Get(k_target).ok());
 
-    t_w->BufferPut(k_t11, "v_w", WriteIntent::UPDATE_OR_DELETE);
-    t_w->CommitStatement();
+    ASSERT_TRUE(
+        t_w->BufferPut(k_t11, "v_w", WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t_w->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t_w.get()).ok());
 
     {

@@ -327,6 +327,8 @@ PhysicalIndexScan::PhysicalIndexScan(
 
 PhysicalIndexScan::~PhysicalIndexScan() = default;
 
+void PhysicalIndexScan::Close() noexcept { iter_.reset(); }
+
 Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   if (chunk == nullptr || table_ == nullptr || txn_ == nullptr) {
     return Status::Error(

@@ -97,7 +97,11 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     std::string pk_key =
         KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_values);
 
-    if (txn_->HasPendingStatementWrite(pk_key)) {
+    auto pending_pk = txn_->HasPendingStatementWrite(pk_key);
+    if (!pending_pk.ok()) {
+      return pending_pk.status();
+    }
+    if (pending_pk.value()) {
       return Status::Error(
           SqlState::UNIQUE_VIOLATION,
           "duplicate key value violates unique constraint \"" +
@@ -142,7 +146,11 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
             &has_null);
 
         if (!has_null) {
-          if (txn_->HasPendingStatementWrite(idx_key)) {
+          auto pending_idx = txn_->HasPendingStatementWrite(idx_key);
+          if (!pending_idx.ok()) {
+            return pending_idx.status();
+          }
+          if (pending_idx.value()) {
             return Status::Error(
                 SqlState::UNIQUE_VIOLATION,
                 "duplicate key value violates unique constraint \"" +
@@ -180,11 +188,18 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     // detection enforces concurrent `23505` on both PK and unique indexes.
     std::string encoded_row =
         RowCodec::EncodeLiveRow(table_->schema_version, full_row_values);
-    txn_->BufferPut(std::move(pk_key), std::move(encoded_row),
-                    WriteIntent::INSERT);
+    if (Status st = txn_->BufferPut(std::move(pk_key), std::move(encoded_row),
+                                    WriteIntent::INSERT);
+        !st.ok()) {
+      return st;
+    }
     for (StagedIndexPut& idx_put : staged_index_puts) {
-      txn_->BufferPut(std::move(idx_put.key), std::move(idx_put.value),
-                      WriteIntent::INSERT);
+      if (Status st = txn_->BufferPut(std::move(idx_put.key),
+                                      std::move(idx_put.value),
+                                      WriteIntent::INSERT);
+          !st.ok()) {
+        return st;
+      }
     }
 
     ++rows_inserted_;

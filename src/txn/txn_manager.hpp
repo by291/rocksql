@@ -81,7 +81,8 @@ class TxnManager {
   // Initializes the manager against `engine`, recovering the monotonic commit
   // watermark from `cf_meta["meta:last_commit_ts"]` (or 0 if absent).
   explicit TxnManager(RocksEngine* engine, bool sync_wal = true,
-                      GroupCommitConfig group_commit_config = {});
+                      GroupCommitConfig group_commit_config = {},
+                      TxnBufferConfig txn_buffer_config = {});
 
   ~TxnManager() = default;
 
@@ -214,6 +215,17 @@ class TxnManager {
   struct CommitRequest;
   struct InBatchKeyState;
 
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+
+  using InBatchWriteMap =
+      std::unordered_map<std::string, InBatchKeyState, TransparentStringHash,
+                         std::equal_to<>>;
+
   [[nodiscard]] bool AcquireLeadershipOrWait(CommitRequest* req);
   void ReleaseOrHandoffLeader();
   void NotifyFollowerLocked(CommitRequest* req, Status status,
@@ -228,8 +240,7 @@ class TxnManager {
 
   [[nodiscard]] static Status ValidateTxnMvccWrites(
       const Transaction& txn, rocksdb::Iterator* iter,
-      const std::unordered_map<std::string_view, InBatchKeyState>*
-          in_batch_writes,
+      const InBatchWriteMap* in_batch_writes,
       const std::function<bool(std::string_view)>& skip_key_fn,
       bool* has_surviving_data_writes);
 
@@ -241,6 +252,7 @@ class TxnManager {
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
   GroupCommitConfig group_commit_config_{};
+  TxnBufferConfig txn_buffer_config_{};
   Status init_status_ = Status::Ok();
 
   std::shared_ptr<CommitWatermarkTracker> watermark_;
@@ -256,6 +268,7 @@ class TxnManager {
   size_t queued_dml_count_ = 0;
   uint64_t queued_dml_bytes_ = 0;
   size_t queued_barrier_count_ = 0;
+  size_t queued_force_solo_count_ = 0;
   uint64_t leader_dml_bytes_ = 0;
 
   std::atomic<uint64_t> stat_total_batches_{0};

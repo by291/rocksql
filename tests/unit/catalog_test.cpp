@@ -590,8 +590,8 @@ TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
         committed_tid, std::vector<Value>{Value::MakeInt4(7)});
     const std::string row_val = RowCodec::EncodeLiveRow(
         1, std::vector<Value>{Value::MakeInt4(7), Value::MakeText("alice")});
-    txn2->BufferPut(pk, row_val, WriteIntent::INSERT);
-    txn2->CommitStatement();
+    ASSERT_TRUE(txn2->BufferPut(pk, row_val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn2->CommitStatement().ok());
 
     CreateIndexRequest ireq;
     ireq.index_name = "idx_accounts_val";
@@ -674,13 +674,16 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
 
     {
       auto setup = mgr.Begin();
-      setup->BufferPut(KeyCodec::EncodeTableLogicalKey(
-                           old_tbl_id, std::vector<Value>{Value::MakeInt4(1)}),
-                       RowCodec::EncodeLiveRow(
-                           1, std::vector<Value>{Value::MakeInt4(1),
-                                                 Value::MakeText("old")}),
-                       WriteIntent::INSERT);
-      setup->CommitStatement();
+      ASSERT_TRUE(setup
+                      ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                                      old_tbl_id,
+                                      std::vector<Value>{Value::MakeInt4(1)}),
+                                  RowCodec::EncodeLiveRow(
+                                      1, std::vector<Value>{Value::MakeInt4(1),
+                                                            Value::MakeText("old")}),
+                                  WriteIntent::INSERT)
+                      .ok());
+      ASSERT_TRUE(setup->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(setup.get()).ok());
     }
     CreateIndexRequest seed_idx;
@@ -847,13 +850,15 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
   // Initial committed row (id=1, code=10).
   {
     auto setup = mgr.Begin();
-    setup->BufferPut(KeyCodec::EncodeTableLogicalKey(
-                         tid, std::vector<Value>{Value::MakeInt4(1)}),
-                     RowCodec::EncodeLiveRow(
-                         1, std::vector<Value>{Value::MakeInt4(1),
-                                               Value::MakeInt4(10)}),
-                     WriteIntent::INSERT);
-    setup->CommitStatement();
+    ASSERT_TRUE(setup
+                    ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                                    tid, std::vector<Value>{Value::MakeInt4(1)}),
+                                RowCodec::EncodeLiveRow(
+                                    1, std::vector<Value>{Value::MakeInt4(1),
+                                                          Value::MakeInt4(10)}),
+                                WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
   }
 
@@ -864,13 +869,15 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
   // Concurrent writer commits (id=2, code=10) at commit_ts > read_ts.
   {
     auto writer = mgr.Begin();
-    writer->BufferPut(KeyCodec::EncodeTableLogicalKey(
-                          tid, std::vector<Value>{Value::MakeInt4(2)}),
-                      RowCodec::EncodeLiveRow(
-                          1, std::vector<Value>{Value::MakeInt4(2),
-                                                Value::MakeInt4(10)}),
-                      WriteIntent::INSERT);
-    writer->CommitStatement();
+    ASSERT_TRUE(writer
+                    ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                                    tid, std::vector<Value>{Value::MakeInt4(2)}),
+                                RowCodec::EncodeLiveRow(
+                                    1, std::vector<Value>{Value::MakeInt4(2),
+                                                          Value::MakeInt4(10)}),
+                                WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(writer->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(writer.get()).ok());
   }
 
@@ -961,19 +968,26 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
   auto txn = mgr.Begin();
 
   // 1. Buffer write on `t_drop` + its index.
-  txn->BufferPut(KeyCodec::EncodeTableLogicalKey(
-                     drop_tid, std::vector<Value>{Value::MakeInt4(10)}),
-                 RowCodec::EncodeLiveRow(
-                     1, std::vector<Value>{Value::MakeInt4(10),
-                                           Value::MakeInt4(100)}),
-                 WriteIntent::INSERT);
-  txn->BufferPut(
-      KeyCodec::EncodeNonUniqueIndexKey(
-          drop_tid, drop_tbl_iid, std::vector<Value>{Value::MakeInt4(100)},
-          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(10)}),
-      KeyCodec::EncodeIndexValue(false,
-                                 std::vector<Value>{Value::MakeInt4(10)}),
-      WriteIntent::INSERT);
+  ASSERT_TRUE(txn
+                  ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                                  drop_tid, std::vector<Value>{Value::MakeInt4(10)}),
+                              RowCodec::EncodeLiveRow(
+                                  1, std::vector<Value>{Value::MakeInt4(10),
+                                                        Value::MakeInt4(100)}),
+                              WriteIntent::INSERT)
+                  .ok());
+  ASSERT_TRUE(
+      txn
+          ->BufferPut(
+              KeyCodec::EncodeNonUniqueIndexKey(
+                  drop_tid, drop_tbl_iid,
+                  std::vector<Value>{Value::MakeInt4(100)},
+                  std::vector<bool>{false},
+                  std::vector<Value>{Value::MakeInt4(10)}),
+              KeyCodec::EncodeIndexValue(
+                  false, std::vector<Value>{Value::MakeInt4(10)}),
+              WriteIntent::INSERT)
+          .ok());
 
   // 2. Create `t_ephem`, buffer write, then drop `t_ephem`.
   CreateTableRequest r_ephem;
@@ -982,34 +996,48 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
   r_ephem.pk_column_names = {"id"};
   const uint32_t ephem_tid =
       cat->CreateTableInTxn(r_ephem, txn->txn_id(), 0).value()->table_id;
-  txn->BufferPut(
-      KeyCodec::EncodeTableLogicalKey(ephem_tid,
-                                      std::vector<Value>{Value::MakeInt4(1)}),
-      RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(1)}),
-      WriteIntent::INSERT);
+  ASSERT_TRUE(
+      txn
+          ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                          ephem_tid, std::vector<Value>{Value::MakeInt4(1)}),
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(1)}),
+                      WriteIntent::INSERT)
+          .ok());
 
   // 3. Buffer row + BOTH index entries on `t_keep`.
-  txn->BufferPut(
-      KeyCodec::EncodeTableLogicalKey(keep_tid,
-                                      std::vector<Value>{Value::MakeInt4(5)}),
-      RowCodec::EncodeLiveRow(
-          1, std::vector<Value>{Value::MakeInt4(5), Value::MakeInt4(50)}),
-      WriteIntent::INSERT);
-  txn->BufferPut(
-      KeyCodec::EncodeNonUniqueIndexKey(
-          keep_tid, drop_iid, std::vector<Value>{Value::MakeInt4(50)},
-          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(5)}),
-      KeyCodec::EncodeIndexValue(false,
-                                 std::vector<Value>{Value::MakeInt4(5)}),
-      WriteIntent::INSERT);
-  txn->BufferPut(
-      KeyCodec::EncodeNonUniqueIndexKey(
-          keep_tid, keep_iid, std::vector<Value>{Value::MakeInt4(50)},
-          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(5)}),
-      KeyCodec::EncodeIndexValue(false,
-                                 std::vector<Value>{Value::MakeInt4(5)}),
-      WriteIntent::INSERT);
-  txn->CommitStatement();
+  ASSERT_TRUE(
+      txn
+          ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                          keep_tid, std::vector<Value>{Value::MakeInt4(5)}),
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(5),
+                                                Value::MakeInt4(50)}),
+                      WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(
+      txn
+          ->BufferPut(
+              KeyCodec::EncodeNonUniqueIndexKey(
+                  keep_tid, drop_iid, std::vector<Value>{Value::MakeInt4(50)},
+                  std::vector<bool>{false},
+                  std::vector<Value>{Value::MakeInt4(5)}),
+              KeyCodec::EncodeIndexValue(
+                  false, std::vector<Value>{Value::MakeInt4(5)}),
+              WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(
+      txn
+          ->BufferPut(
+              KeyCodec::EncodeNonUniqueIndexKey(
+                  keep_tid, keep_iid, std::vector<Value>{Value::MakeInt4(50)},
+                  std::vector<bool>{false},
+                  std::vector<Value>{Value::MakeInt4(5)}),
+              KeyCodec::EncodeIndexValue(
+                  false, std::vector<Value>{Value::MakeInt4(5)}),
+              WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(txn->CommitStatement().ok());
 
   // Drop `t_drop`, `t_ephem`, and `idx_drop`, then commit.
   ASSERT_TRUE(cat->DropTableInTxn("public", "t_drop", false, txn->txn_id(), 0)
@@ -1219,13 +1247,15 @@ TEST(CatalogTest, IndexCreatedCommitTsJsonRoundTripAndOptimizerVisibility) {
     // Seed one committed row so ts advances to 1 before CREATE INDEX.
     {
       auto setup = mgr.Begin();
-      setup->BufferPut(KeyCodec::EncodeTableLogicalKey(
-                           tid, std::vector<Value>{Value::MakeInt4(1)}),
-                       RowCodec::EncodeLiveRow(
-                           1, std::vector<Value>{Value::MakeInt4(1),
-                                                 Value::MakeInt4(42)}),
-                       WriteIntent::INSERT);
-      setup->CommitStatement();
+      ASSERT_TRUE(setup
+                      ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                                      tid, std::vector<Value>{Value::MakeInt4(1)}),
+                                  RowCodec::EncodeLiveRow(
+                                      1, std::vector<Value>{Value::MakeInt4(1),
+                                                            Value::MakeInt4(42)}),
+                                  WriteIntent::INSERT)
+                      .ok());
+      ASSERT_TRUE(setup->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(setup.get()).ok());
     }
     const uint64_t older_read_ts = mgr.CurrentTimestamp();
@@ -1296,13 +1326,16 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
 
     {
       auto setup = mgr.Begin();
-      setup->BufferPut(KeyCodec::EncodeTableLogicalKey(
-                           drop_tid, std::vector<Value>{Value::MakeInt4(1)}),
-                       RowCodec::EncodeLiveRow(
-                           1, std::vector<Value>{Value::MakeInt4(1),
-                                                 Value::MakeInt4(99)}),
-                       WriteIntent::INSERT);
-      setup->CommitStatement();
+      ASSERT_TRUE(setup
+                      ->BufferPut(KeyCodec::EncodeTableLogicalKey(
+                                      drop_tid,
+                                      std::vector<Value>{Value::MakeInt4(1)}),
+                                  RowCodec::EncodeLiveRow(
+                                      1, std::vector<Value>{Value::MakeInt4(1),
+                                                            Value::MakeInt4(99)}),
+                                  WriteIntent::INSERT)
+                      .ok());
+      ASSERT_TRUE(setup->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(setup.get()).ok());
     }
 

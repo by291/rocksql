@@ -95,22 +95,24 @@ class Transaction {
 
   // --- Statement-Level Write Buffering -------------------------------------
 
-  // Buffers an encoded row or index mutation in `stmt_write_set_`.
-  // Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
-  // `CommitStatement()`. Defense-in-depth asserts `!is_read_only()`.
-  void BufferPut(std::string logical_key, std::string encoded_value,
-                 WriteIntent intent);
+  // Buffers an encoded row or index mutation in `write_buffer_`'s statement
+  // tier. Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
+  // `CommitStatement()`. Defense-in-depth rejects `READ_ONLY` mode (25006)
+  // and enforces `txn_max_write_bytes` (53400).
+  [[nodiscard]] Status BufferPut(std::string logical_key,
+                                 std::string encoded_value, WriteIntent intent);
 
-  // Buffers a tombstone deletion marker in `stmt_write_set_`.
-  // Invisible to `Get()`, `ScanPrefix()`, and `ScanRange()` until
-  // `CommitStatement()`. Defense-in-depth asserts `!is_read_only()`.
-  void BufferDelete(std::string logical_key);
+  // Buffers a tombstone deletion marker in `write_buffer_`'s statement tier.
+  // Invisible to committed reads until `CommitStatement()`. Defense-in-depth
+  // rejects `READ_ONLY` mode (25006) and enforces `txn_max_write_bytes`
+  // (53400).
+  [[nodiscard]] Status BufferDelete(std::string logical_key);
 
-  // Promotes all writes in `stmt_write_set_` into `write_buffer_`'s committed
-  // state and clears `stmt_write_set_`. Preserves write-intent conflict
+  // Promotes all writes in the statement tier into `write_buffer_`'s committed
+  // state and clears the statement tier. Preserves write-intent conflict
   // semantics across sequential statements (e.g., DELETE followed by INSERT on
   // the same key) and snapshots undo records when savepoints are active.
-  void CommitStatement();
+  [[nodiscard]] Status CommitStatement();
 
   // Discards all buffered mutations from the current statement without
   // modifying committed-statement writes or active savepoints.
@@ -119,13 +121,25 @@ class Transaction {
   // Returns true iff `logical_key` has already been buffered in the active
   // statement write set (used by PhysicalInsert to detect duplicate PKs within
   // a single multi-row INSERT statement).
-  [[nodiscard]] bool HasPendingStatementWrite(
+  [[nodiscard]] Result<bool> HasPendingStatementWrite(
       std::string_view logical_key) const;
 
   // Returns the number of distinct logical keys currently buffered across
   // completed statements in this transaction (excluding rolled-back savepoints).
   [[nodiscard]] size_t write_count() const noexcept {
     return write_buffer_.CommittedCount();
+  }
+
+  [[nodiscard]] const TxnBufferConfig& spill_config() const noexcept {
+    return write_buffer_.config();
+  }
+
+  [[nodiscard]] size_t write_buffer_estimated_bytes() const noexcept {
+    return write_buffer_.EstimatedWriteBytes();
+  }
+
+  [[nodiscard]] TxnBufferStats write_buffer_stats() const noexcept {
+    return write_buffer_.GetStats();
   }
 
   // --- Savepoint Lifecycle -------------------------------------------------
@@ -195,13 +209,14 @@ class Transaction {
   // Returns true iff `logical_key` already has a committed-statement mutation
   // in `write_buffer_` (meaning this transaction already holds its EXCLUSIVE
   // lock and no concurrent writer could have modified it since).
-  [[nodiscard]] bool HasLocalWrite(std::string_view logical_key) const;
+  [[nodiscard]] Result<bool> HasLocalWrite(std::string_view logical_key) const;
 
   // Records a per-key `READ COMMITTED` conflict-timestamp floor observed during
   // EPQ re-read of a concurrently committed row so `CommitStatement()` advances
-  // `write_conflict_ts_` and `Commit()` passes First-Committer-Wins cleanly.
-  void RecordReadCommittedConflictTs(std::string_view logical_key,
-                                     uint64_t conflict_ts);
+  // the committed entry's `conflict_ts` and `Commit()` passes
+  // First-Committer-Wins cleanly.
+  [[nodiscard]] Status RecordReadCommittedConflictTs(
+      std::string_view logical_key, uint64_t conflict_ts);
 
   // --- Snapshot Reads ------------------------------------------------------
 
@@ -235,7 +250,8 @@ class Transaction {
               std::shared_ptr<CommitWatermarkTracker> watermark,
               std::shared_ptr<detail::ActiveTxnRegistry> registry,
               std::shared_ptr<LockManager> lock_manager,
-              std::shared_ptr<SsiManager> ssi_manager);
+              std::shared_ptr<SsiManager> ssi_manager,
+              TxnBufferConfig txn_buffer_config = {});
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;

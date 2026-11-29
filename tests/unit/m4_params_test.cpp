@@ -133,7 +133,10 @@ Result<std::vector<std::vector<Value>>> RunParameterizedSql(
     return st;
   }
 
-  txn->CommitStatement();
+  if (Status commit_stmt_st = txn->CommitStatement(); !commit_stmt_st.ok()) {
+    txn->RollbackStatement();
+    return commit_stmt_st;
+  }
   Status commit_st = env.txn_mgr->Commit(txn.get());
   if (!commit_st.ok()) {
     return commit_st;

@@ -576,10 +576,13 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
         std::chrono::duration<double, std::milli>(t1 - t0).count();
   }
 
-  // Promote buffered `stmt_write_set_` writes into `txn_write_set_` so
-  // subsequent statements in an explicit transaction observe their own writes
-  // while leaving `txn` open until `COMMIT` / `ROLLBACK`.
-  txn->CommitStatement();
+  // Promote buffered statement writes into committed state so subsequent
+  // statements in an explicit transaction observe their own writes while
+  // leaving `txn` open until `COMMIT` / `ROLLBACK`.
+  if (Status st = txn->CommitStatement(); !st.ok()) {
+    txn->RollbackStatement();
+    return st;
+  }
   return exec;
 }
 
@@ -2141,7 +2144,16 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     // even for pure-metadata DDL (`CREATE/DROP TABLE`, `DROP INDEX`) so a
     // later statement failure cannot unwind an earlier succeeded DDL's MDL,
     // while `ROLLBACK TO SAVEPOINT` still unwinds it cleanly.
-    active_txn_->CommitStatement();
+    if (Status commit_stmt_st = active_txn_->CommitStatement();
+        !commit_stmt_st.ok()) {
+      active_txn_->RollbackStatement();
+      if (commit_stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        AbortForTermination();
+      } else {
+        txn_state_ = TxnState::FAILED_TXN;
+      }
+      return commit_stmt_st;
+    }
     return ddl_res;
   }
 
@@ -2714,7 +2726,11 @@ Result<QueryResult> Session::ExecuteExplain(
       if (transient_explain_undo_mark.has_value()) {
         rollback_transient_explain_mdl();
       } else {
-        active_txn->CommitStatement();
+        if (Status commit_stmt_st = active_txn->CommitStatement();
+            !commit_stmt_st.ok()) {
+          active_txn->RollbackStatement();
+          return commit_stmt_st;
+        }
       }
     }
     return FormatExplainQueryResult(Planner::FormatExplain(physical_plan));

@@ -38,6 +38,8 @@ PhysicalSeqScan::PhysicalSeqScan(
 
 PhysicalSeqScan::~PhysicalSeqScan() = default;
 
+void PhysicalSeqScan::Close() noexcept { iter_.reset(); }
+
 Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
   if (chunk == nullptr || table_ == nullptr || txn_ == nullptr) {
     return Status::Error(
@@ -102,6 +104,7 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
   }
 
   if (row_count == 0) {
+    iter_.reset();
     return SourceResult::FINISHED;
   }
 

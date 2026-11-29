@@ -99,7 +99,12 @@ TEST(M2DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
       mgr.Abort(txn.get());
       return st;
     }
-    txn->CommitStatement();
+    Status cst = txn->CommitStatement();
+    if (!cst.ok()) {
+      txn->RollbackStatement();
+      mgr.Abort(txn.get());
+      return cst;
+    }
     return mgr.Commit(txn.get());
   };
 
@@ -205,7 +210,12 @@ TEST(M2DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering)
       mgr.Abort(txn.get());
       return st;
     }
-    txn->CommitStatement();
+    Status cst = txn->CommitStatement();
+    if (!cst.ok()) {
+      txn->RollbackStatement();
+      mgr.Abort(txn.get());
+      return cst;
+    }
     return mgr.Commit(txn.get());
   };
 
@@ -358,7 +368,12 @@ TEST(M2DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
       mgr.Abort(txn.get());
       return st;
     }
-    txn->CommitStatement();
+    Status cst = txn->CommitStatement();
+    if (!cst.ok()) {
+      txn->RollbackStatement();
+      mgr.Abort(txn.get());
+      return cst;
+    }
     return mgr.Commit(txn.get());
   };
 
@@ -537,7 +552,7 @@ TEST(M2DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
                     "INSERT INTO cov_items VALUES "
                     "(1, 'alpha', 'p1'), (2, 'beta', 'p2'), (3, 'gamma', 'p3')")
             .ok());
-    t0->CommitStatement();
+    ASSERT_TRUE(t0->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t0.get()).ok());
   }
 
@@ -547,10 +562,13 @@ TEST(M2DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
   {
     auto t_cov = mgr.Begin();
     for (int32_t pk : {1, 2, 3}) {
-      t_cov->BufferDelete(
-          KeyCodec::EncodeTableLogicalKey(tbl->table_id, std::vector<Value>{Value::MakeInt4(pk)}));
+      ASSERT_TRUE(
+          t_cov
+              ->BufferDelete(KeyCodec::EncodeTableLogicalKey(
+                  tbl->table_id, std::vector<Value>{Value::MakeInt4(pk)}))
+              .ok());
     }
-    t_cov->CommitStatement();
+    ASSERT_TRUE(t_cov->CommitStatement().ok());
 
     auto cov_pt = exec_in_txn(
         t_cov.get(), "SELECT id, tag FROM cov_items WHERE tag = 'beta'");
@@ -580,13 +598,13 @@ TEST(M2DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
     ASSERT_TRUE(
         exec_in_txn(t1.get(), "INSERT INTO cov_items VALUES (10, 'dup', 'a')")
             .ok());
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
     ASSERT_TRUE(
         exec_in_txn(t2.get(), "INSERT INTO cov_items VALUES (11, 'dup', 'b')")
             .ok());
-    t2->CommitStatement();
+    ASSERT_TRUE(t2->CommitStatement().ok());
     Status st = mgr.Commit(t2.get());
     EXPECT_EQ(st.sql_state(), SqlState::UNIQUE_VIOLATION);
     mgr.Abort(t2.get());
@@ -600,13 +618,13 @@ TEST(M2DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
     ASSERT_TRUE(
         exec_in_txn(t1.get(), "INSERT INTO cov_items VALUES (20, 'k20', 'x')")
             .ok());
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
     ASSERT_TRUE(
         exec_in_txn(t2.get(), "UPDATE cov_items SET id = 20 WHERE id = 1")
             .ok());
-    t2->CommitStatement();
+    ASSERT_TRUE(t2->CommitStatement().ok());
     Status st = mgr.Commit(t2.get());
     EXPECT_EQ(st.sql_state(), SqlState::UNIQUE_VIOLATION);
     mgr.Abort(t2.get());
@@ -618,7 +636,7 @@ TEST(M2DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
     ASSERT_TRUE(
         exec_in_txn(t1.get(), "UPDATE cov_items SET payload = 't1' WHERE id = 1")
             .ok());
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
     auto upd2 =

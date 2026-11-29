@@ -37,10 +37,19 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
     return;
   }
 
+  if (!mem_iter_.status().ok()) {
+    status_ = mem_iter_.status();
+    return;
+  }
+
   // Guard against callers passing a broader `mem_iter` than `[start_key_,
   // end_key_)` by advancing past any entries strictly before `start_key_`.
   while (mem_iter_.Valid() && mem_iter_.Key() < start_key_) {
     mem_iter_.Next();
+    if (!mem_iter_.status().ok()) {
+      status_ = mem_iter_.status();
+      return;
+    }
   }
 
   // Bound the RocksDB iterator to `[start_key_, end_key_)` when a finite
@@ -91,6 +100,11 @@ void TxnIterator::Next() {
   if (active_source_ == Source::WRITE_SET ||
       active_source_ == Source::WRITE_SET_OVERRIDING_DB) {
     mem_iter_.Next();
+    if (!mem_iter_.status().ok()) {
+      status_ = mem_iter_.status();
+      active_source_ = Source::NONE;
+      return;
+    }
   }
 
   // If the previously emitted entry came from RocksDB or shadowed a matching
@@ -223,6 +237,11 @@ void TxnIterator::PositionToNextLiveEntry() {
   active_source_ = Source::NONE;
 
   while (status_.ok()) {
+    if (!mem_iter_.status().ok()) {
+      status_ = mem_iter_.status();
+      return;
+    }
+
     const bool has_mem =
         mem_iter_.Valid() && (end_key_.empty() || mem_iter_.Key() < end_key_);
     const bool has_db = db_has_entry_;
@@ -238,6 +257,10 @@ void TxnIterator::PositionToNextLiveEntry() {
         // Tombstone for a key with no visible RocksDB version: suppress and
         // advance past it immediately since nothing is yielded to the caller.
         mem_iter_.Next();
+        if (!mem_iter_.status().ok()) {
+          status_ = mem_iter_.status();
+          return;
+        }
         continue;
       }
 
@@ -254,6 +277,10 @@ void TxnIterator::PositionToNextLiveEntry() {
         // An in-transaction delete masks the live RocksDB version(s) below it;
         // consume both streams before scanning further.
         mem_iter_.Next();
+        if (!mem_iter_.status().ok()) {
+          status_ = mem_iter_.status();
+          return;
+        }
         AdvancePastCurrentDbKey();
         continue;
       }

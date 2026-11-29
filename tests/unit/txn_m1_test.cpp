@@ -60,14 +60,14 @@ TEST(TxnM1Test, SnapshotVisibilityAndTimestampRecovery) {
     EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
 
     auto t1 = mgr.Begin();
-    t1->BufferPut(k1, v1, WriteIntent::INSERT);
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->BufferPut(k1, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
     auto reader_old = mgr.Begin();  // pinned before v2
     auto t2 = mgr.Begin();
-    t2->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE);
-    t2->CommitStatement();
+    ASSERT_TRUE(t2->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t2.get()).ok());
 
     // Old snapshot still sees v1; new snapshot sees v2
@@ -87,13 +87,15 @@ TEST(TxnM1Test, SnapshotVisibilityAndTimestampRecovery) {
     EXPECT_GE(mgr.CurrentTimestamp(), ts_before_close);
     auto t3 = mgr.Begin();
     EXPECT_EQ(t3->Get(k1).value().value(), v2);
-    auto it = t3->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
-    ASSERT_TRUE(it->Valid());
-    EXPECT_EQ(it->LogicalKey(), k1);
-    EXPECT_EQ(it->Value(), v2);
-    it->Next();
-    EXPECT_FALSE(it->Valid());
-    EXPECT_TRUE(it->status().ok());
+    {
+      auto it = t3->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+      ASSERT_TRUE(it->Valid());
+      EXPECT_EQ(it->LogicalKey(), k1);
+      EXPECT_EQ(it->Value(), v2);
+      it->Next();
+      EXPECT_FALSE(it->Valid());
+      EXPECT_TRUE(it->status().ok());
+    }
     mgr.Abort(t3.get());
   }
   std::filesystem::remove_all(tmp);
@@ -110,25 +112,27 @@ TEST(TxnM1Test, StatementRollbackPreservesEarlierWritesAndHidesInFlightWrites) {
   std::string v = MakeRowValue(10);
 
   auto t = mgr.Begin();
-  t->BufferPut(k1, v, WriteIntent::INSERT);
-  EXPECT_TRUE(t->HasPendingStatementWrite(k1));
+  ASSERT_TRUE(t->BufferPut(k1, v, WriteIntent::INSERT).ok());
+  EXPECT_TRUE(t->HasPendingStatementWrite(k1).value());
   // In-flight stmt write is invisible to Get() before CommitStatement()
   EXPECT_FALSE(t->Get(k1).value().has_value());
-  t->CommitStatement();
-  EXPECT_FALSE(t->HasPendingStatementWrite(k1));
+  ASSERT_TRUE(t->CommitStatement().ok());
+  EXPECT_FALSE(t->HasPendingStatementWrite(k1).value());
 
   // In-flight stmt write to k2 is invisible to ScanPrefix and discarded on RollbackStatement
-  t->BufferPut(k2, v, WriteIntent::INSERT);
-  EXPECT_TRUE(t->HasPendingStatementWrite(k2));
-  auto it = t->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
-  ASSERT_TRUE(it->Valid());
-  EXPECT_EQ(it->LogicalKey(), k1);
-  it->Next();
-  EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().ok());
+  ASSERT_TRUE(t->BufferPut(k2, v, WriteIntent::INSERT).ok());
+  EXPECT_TRUE(t->HasPendingStatementWrite(k2).value());
+  {
+    auto it = t->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->LogicalKey(), k1);
+    it->Next();
+    EXPECT_FALSE(it->Valid());
+    EXPECT_TRUE(it->status().ok());
+  }
 
   t->RollbackStatement();
-  EXPECT_FALSE(t->HasPendingStatementWrite(k2));
+  EXPECT_FALSE(t->HasPendingStatementWrite(k2).value());
   EXPECT_TRUE(t->Get(k1).value().has_value());
   EXPECT_FALSE(t->Get(k2).value().has_value());
   mgr.Abort(t.get());
@@ -151,25 +155,27 @@ TEST(TxnM1Test, TwoWayMergeReadYourOwnWritesDeletesAndTableIsolation) {
 
   {
     auto setup = mgr.Begin();
-    setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
-    setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT);
-    setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT);
-    setup->BufferPut(k5, MakeRowValue(50), WriteIntent::INSERT);
-    setup->BufferPut(t2_k1, MakeRowValue(999), WriteIntent::INSERT);
-    setup->CommitStatement();
+    ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k5, MakeRowValue(50), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        setup->BufferPut(t2_k1, MakeRowValue(999), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
   }
 
   auto t = mgr.Begin();
-  t->BufferPut(k2, MakeRowValue(200), WriteIntent::UPDATE_OR_DELETE);
-  t->BufferDelete(k3);
-  t->BufferPut(k4, MakeRowValue(400), WriteIntent::INSERT);
-  t->BufferPut(k6, MakeRowValue(600), WriteIntent::INSERT);
-  t->CommitStatement();
+  ASSERT_TRUE(
+      t->BufferPut(k2, MakeRowValue(200), WriteIntent::UPDATE_OR_DELETE).ok());
+  ASSERT_TRUE(t->BufferDelete(k3).ok());
+  ASSERT_TRUE(t->BufferPut(k4, MakeRowValue(400), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t->BufferPut(k6, MakeRowValue(600), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t->CommitStatement().ok());
 
   // Delete k6 in a subsequent statement inside the same transaction
-  t->BufferDelete(k6);
-  t->CommitStatement();
+  ASSERT_TRUE(t->BufferDelete(k6).ok());
+  ASSERT_TRUE(t->CommitStatement().ok());
 
   // Point lookups reflect Read-Your-Own-Writes and delete suppression
   EXPECT_EQ(t->Get(k1).value().value(), MakeRowValue(10));
@@ -181,12 +187,15 @@ TEST(TxnM1Test, TwoWayMergeReadYourOwnWritesDeletesAndTableIsolation) {
 
   // ScanPrefix over table 1 merges RocksDB + txn_write_set_ in order, excluding deletes & table 2
   std::vector<std::pair<std::string, std::string>> scanned;
-  auto it = t->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
-  while (it->Valid()) {
-    scanned.emplace_back(std::string(it->LogicalKey()), std::string(it->Value()));
-    it->Next();
+  {
+    auto it = t->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+    while (it->Valid()) {
+      scanned.emplace_back(std::string(it->LogicalKey()),
+                           std::string(it->Value()));
+      it->Next();
+    }
+    ASSERT_TRUE(it->status().ok());
   }
-  ASSERT_TRUE(it->status().ok());
   ASSERT_EQ(scanned.size(), 4u);
   EXPECT_EQ(scanned[0], (std::pair{k1, MakeRowValue(10)}));
   EXPECT_EQ(scanned[1], (std::pair{k2, MakeRowValue(200)}));
@@ -218,9 +227,9 @@ TEST(TxnM1Test, RocksDbTombstoneBlocksFallthroughAndPreservesOlderSnapshot) {
 
   {
     auto t1 = mgr.Begin();
-    t1->BufferPut(k1, v1, WriteIntent::INSERT);
-    t1->BufferPut(k2, v2, WriteIntent::INSERT);
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->BufferPut(k1, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->BufferPut(k2, v2, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
   }
 
@@ -228,8 +237,8 @@ TEST(TxnM1Test, RocksDbTombstoneBlocksFallthroughAndPreservesOlderSnapshot) {
 
   {
     auto t_del = mgr.Begin();
-    t_del->BufferDelete(k1);
-    t_del->CommitStatement();
+    ASSERT_TRUE(t_del->BufferDelete(k1).ok());
+    ASSERT_TRUE(t_del->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t_del.get()).ok());
   }
 
@@ -276,10 +285,10 @@ TEST(TxnM1Test, DeleteThenReinsertAndConflictDetection) {
   {
     auto t1 = mgr.Begin();
     auto t2 = mgr.Begin();
-    t1->BufferPut(k2, MakeRowValue(1), WriteIntent::INSERT);
-    t1->CommitStatement();
-    t2->BufferPut(k2, MakeRowValue(2), WriteIntent::INSERT);
-    t2->CommitStatement();
+    ASSERT_TRUE(t1->BufferPut(k2, MakeRowValue(1), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+    ASSERT_TRUE(t2->BufferPut(k2, MakeRowValue(2), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
 
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
     Status st2 = mgr.Commit(t2.get());
@@ -291,10 +300,10 @@ TEST(TxnM1Test, DeleteThenReinsertAndConflictDetection) {
   // Delete then re-insert k2 inside the same transaction succeeds
   {
     auto t = mgr.Begin();
-    t->BufferDelete(k2);
-    t->CommitStatement();
-    t->BufferPut(k2, MakeRowValue(3), WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k2).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
+    ASSERT_TRUE(t->BufferPut(k2, MakeRowValue(3), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t.get()).ok());
 
     auto r = mgr.Begin();
@@ -306,10 +315,14 @@ TEST(TxnM1Test, DeleteThenReinsertAndConflictDetection) {
   {
     auto t1 = mgr.Begin();
     auto t2 = mgr.Begin();
-    t1->BufferPut(k2, MakeRowValue(10), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
-    t2->BufferPut(k2, MakeRowValue(20), WriteIntent::UPDATE_OR_DELETE);
-    t2->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k2, MakeRowValue(10), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+    ASSERT_TRUE(
+        t2->BufferPut(k2, MakeRowValue(20), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
 
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
     Status st2 = mgr.Commit(t2.get());
@@ -345,17 +358,19 @@ TEST(TxnM1Test, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
   // ts = 1: insert k1=10, k2=20
   {
     auto t = mgr.Begin();
-    t->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
-    t->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t.get()).ok());
   }
   // ts = 2: update k1=11, k2=21 -> pin snapshot here!
   {
     auto t = mgr.Begin();
-    t->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE);
-    t->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE);
-    t->CommitStatement();
+    ASSERT_TRUE(
+        t->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(
+        t->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t.get()).ok());
   }
   auto snap_ts2 = mgr.Begin();
@@ -365,18 +380,22 @@ TEST(TxnM1Test, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
   // ts = 3: update k1=12, insert future-only k3=30
   {
     auto t = mgr.Begin();
-    t->BufferPut(k1, MakeRowValue(12), WriteIntent::UPDATE_OR_DELETE);
-    t->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(
+        t->BufferPut(k1, MakeRowValue(12), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t.get()).ok());
   }
 
   // snap_ts2 overrides k2 with k2=299 and inserts k4=400 locally; must see
   // k1@ts2=11 (skipping ts3=12 and ts1=10), k2=299 (write_set override),
   // skip future-only k3@ts3, and emit k4=400.
-  snap_ts2->BufferPut(k2, MakeRowValue(299), WriteIntent::UPDATE_OR_DELETE);
-  snap_ts2->BufferPut(k4, MakeRowValue(400), WriteIntent::INSERT);
-  snap_ts2->CommitStatement();
+  ASSERT_TRUE(
+      snap_ts2->BufferPut(k2, MakeRowValue(299), WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(
+      snap_ts2->BufferPut(k4, MakeRowValue(400), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(snap_ts2->CommitStatement().ok());
 
   {
     std::vector<std::pair<std::string, std::string>> rows;
@@ -393,7 +412,8 @@ TEST(TxnM1Test, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
   }
 
   // Uncommitted stmt_write_set_ prevents accidental Commit(); RollbackStatement() clears it
-  snap_ts2->BufferPut(k3, MakeRowValue(333), WriteIntent::INSERT);
+  ASSERT_TRUE(
+      snap_ts2->BufferPut(k3, MakeRowValue(333), WriteIntent::INSERT).ok());
   Status bad_commit = mgr.Commit(snap_ts2.get());
   EXPECT_FALSE(bad_commit.ok());
   EXPECT_EQ(bad_commit.sql_state(), SqlState::INTERNAL_ERROR);
@@ -409,17 +429,21 @@ TEST(TxnM1Test, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
     // Concurrent commit ts=4 updates k1=14 and k4=44
     {
       auto other = mgr.Begin();
-      other->BufferPut(k1, MakeRowValue(14), WriteIntent::UPDATE_OR_DELETE);
-      other->BufferPut(k4, MakeRowValue(44), WriteIntent::INSERT);
-      other->CommitStatement();
+      ASSERT_TRUE(
+          other->BufferPut(k1, MakeRowValue(14), WriteIntent::UPDATE_OR_DELETE)
+              .ok());
+      ASSERT_TRUE(
+          other->BufferPut(k4, MakeRowValue(44), WriteIntent::INSERT).ok());
+      ASSERT_TRUE(other->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(other.get()).ok());
     }
 
     // Before BeginStatement(), rc still sees ts=3
     EXPECT_EQ(rc->Get(k1).value().value(), MakeRowValue(12));
     // Buffer an update to k1 using ts=3 snapshot, then advance statement
-    rc->BufferPut(k1, MakeRowValue(15), WriteIntent::UPDATE_OR_DELETE);
-    rc->CommitStatement();
+    ASSERT_TRUE(
+        rc->BufferPut(k1, MakeRowValue(15), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(rc->CommitStatement().ok());
     mgr.BeginStatement(rc.get());
     // Now rc sees k4=44 committed at ts=4, while keeping own write k1=15
     EXPECT_EQ(rc->Get(k4).value().value(), MakeRowValue(44));
@@ -455,8 +479,8 @@ TEST(TxnM1Test, ReadOnlyTxnFastPathAndWriteGuard) {
   // Seed k1 = v1 at ts = 1.
   {
     auto init = mgr.Begin();
-    init->BufferPut(k1, v1, WriteIntent::INSERT);
-    init->CommitStatement();
+    ASSERT_TRUE(init->BufferPut(k1, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(init->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(init.get()).ok());
   }
   const uint64_t ts_after_seed = mgr.CurrentTimestamp();
@@ -474,13 +498,15 @@ TEST(TxnM1Test, ReadOnlyTxnFastPathAndWriteGuard) {
     EXPECT_FALSE(ro->query_executed());
 
     EXPECT_EQ(ro->Get(k1).value().value(), v1);
-    auto it = ro->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
-    ASSERT_TRUE(it->Valid());
-    EXPECT_EQ(it->LogicalKey(), k1);
-    EXPECT_EQ(it->Value(), v1);
-    it->Next();
-    EXPECT_FALSE(it->Valid());
-    EXPECT_TRUE(it->status().ok());
+    {
+      auto it = ro->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+      ASSERT_TRUE(it->Valid());
+      EXPECT_EQ(it->LogicalKey(), k1);
+      EXPECT_EQ(it->Value(), v1);
+      it->Next();
+      EXPECT_FALSE(it->Valid());
+      EXPECT_TRUE(it->status().ok());
+    }
 
     ASSERT_TRUE(mgr.Commit(ro.get()).ok());
     EXPECT_EQ(ro->state(), Transaction::State::COMMITTED);
@@ -499,8 +525,9 @@ TEST(TxnM1Test, ReadOnlyTxnFastPathAndWriteGuard) {
     // Concurrent commit advances global_ts_ to 2 while `txn` sits idle.
     {
       auto writer = mgr.Begin();
-      writer->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE);
-      writer->CommitStatement();
+      ASSERT_TRUE(
+          writer->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(writer->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(writer.get()).ok());
     }
     const uint64_t ts_after_concurrent = mgr.CurrentTimestamp();
@@ -568,8 +595,10 @@ TEST(TxnM1Test, ReadOnlyTxnFastPathAndWriteGuard) {
   {
     auto txn =
         mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
-    txn->BufferPut(MakeRowKey(1, 2), MakeRowValue(99), WriteIntent::INSERT);
-    txn->CommitStatement();
+    ASSERT_TRUE(
+        txn->BufferPut(MakeRowKey(1, 2), MakeRowValue(99), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
     EXPECT_EQ(txn->write_count(), 1u);
 
     ASSERT_TRUE(
@@ -604,9 +633,9 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
   // Seed k0 and k1 so initial_ts == 1.
   {
     auto setup = mgr.Begin();
-    setup->BufferPut(k0, v0_init, WriteIntent::INSERT);
-    setup->BufferPut(k1, v1_init, WriteIntent::INSERT);
-    setup->CommitStatement();
+    ASSERT_TRUE(setup->BufferPut(k0, v0_init, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k1, v1_init, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
   }
   const uint64_t initial_ts = mgr.CurrentTimestamp();
@@ -627,8 +656,9 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
     EXPECT_EQ(t1->savepoint_depth(), 1u);
     EXPECT_EQ(t1->FindSavepointIndex("s1"), 0u);
 
-    t1->BufferPut(k1, v1_t1, WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k1, v1_t1, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     EXPECT_EQ(t1->write_count(), 1u);
 
     mgr.BeginStatement(t1.get());
@@ -637,8 +667,9 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
     // Concurrent t2 commits k1 advancing global_ts_.
     {
       auto t2 = mgr.Begin();
-      t2->BufferPut(k1, v1_t2, WriteIntent::UPDATE_OR_DELETE);
-      t2->CommitStatement();
+      ASSERT_TRUE(
+          t2->BufferPut(k1, v1_t2, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(t2->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(t2.get()).ok());
     }
     EXPECT_GT(mgr.CurrentTimestamp(), initial_ts);
@@ -671,8 +702,10 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
     auto t1 = mgr.Begin(IsolationLevel::READ_COMMITTED);
     const uint64_t k0_conflict_ts = t1->read_ts();
 
-    t1->BufferPut(k0, MakeRowValue(101), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k0, MakeRowValue(101), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     EXPECT_EQ(t1->write_count(), 1u);
 
     t1->Savepoint("s1");
@@ -680,8 +713,10 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
     // Concurrent t2 overwrites k0 and advances global_ts_.
     {
       auto t2 = mgr.Begin();
-      t2->BufferPut(k0, MakeRowValue(102), WriteIntent::UPDATE_OR_DELETE);
-      t2->CommitStatement();
+      ASSERT_TRUE(
+          t2->BufferPut(k0, MakeRowValue(102), WriteIntent::UPDATE_OR_DELETE)
+              .ok());
+      ASSERT_TRUE(t2->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(t2.get()).ok());
     }
 
@@ -689,8 +724,10 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
     EXPECT_EQ(mgr.OldestActiveReadTs(), k0_conflict_ts);
 
     // Post-savepoint write to k1 at the newer statement timestamp.
-    t1->BufferPut(k1, MakeRowValue(201), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k1, MakeRowValue(201), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     EXPECT_EQ(t1->write_count(), 2u);
 
     // Roll back k1 while keeping pre-savepoint k0.
@@ -703,12 +740,15 @@ TEST(TxnM1Test, SavepointCommitAndReadCommittedGcWatermark) {
 
     // Two-way merge iterator must reflect k0=101 and NOT rolled-back k1=201.
     std::vector<std::pair<std::string, std::string>> rows;
-    auto it = t1->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
-    while (it->Valid()) {
-      rows.emplace_back(std::string(it->LogicalKey()), std::string(it->Value()));
-      it->Next();
+    {
+      auto it = t1->ScanPrefix(KeyCodec::EncodeTablePrefix(1));
+      while (it->Valid()) {
+        rows.emplace_back(std::string(it->LogicalKey()),
+                          std::string(it->Value()));
+        it->Next();
+      }
+      ASSERT_TRUE(it->status().ok());
     }
-    ASSERT_TRUE(it->status().ok());
     ASSERT_EQ(rows.size(), 2u);
     EXPECT_EQ(rows[0], (std::pair{k0, MakeRowValue(101)}));
     EXPECT_EQ(rows[1], (std::pair{k1, v1_t2}));
@@ -750,10 +790,10 @@ TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
   {
     auto setup = mgr.Begin();
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
-    setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
-    setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT);
-    setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT);
-    setup->CommitStatement();
+    ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k3, MakeRowValue(30), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
   }
@@ -766,10 +806,12 @@ TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
 
     EXPECT_EQ(t1->Get(k1).value().value(), MakeRowValue(10));
     EXPECT_EQ(t2->Get(k2).value().value(), MakeRowValue(20));
-    t1->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
-    t2->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE);
-    t2->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+    ASSERT_TRUE(
+        t2->BufferPut(k2, MakeRowValue(21), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
 
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
     ASSERT_TRUE(mgr.Commit(t2.get()).ok());
@@ -784,10 +826,14 @@ TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
     EXPECT_EQ(t1->Get(k1).value().value(), MakeRowValue(11));
     EXPECT_EQ(t2->Get(k2).value().value(), MakeRowValue(21));
 
-    t1->BufferPut(k2, MakeRowValue(100), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
-    t2->BufferPut(k1, MakeRowValue(200), WriteIntent::UPDATE_OR_DELETE);
-    t2->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k2, MakeRowValue(100), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+    ASSERT_TRUE(
+        t2->BufferPut(k1, MakeRowValue(200), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
 
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
     // Committed t1 remains tracked while concurrent active t2 exists.
@@ -825,12 +871,14 @@ TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
     }
     EXPECT_FALSE(t2->Get(k_other).value().has_value());
 
-    t2->BufferPut(k_phantom, MakeRowValue(150), WriteIntent::INSERT);
-    t2->CommitStatement();
+    ASSERT_TRUE(
+        t2->BufferPut(k_phantom, MakeRowValue(150), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t2.get()).ok());
 
-    t1->BufferPut(k_other, MakeRowValue(300), WriteIntent::INSERT);
-    t1->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k_other, MakeRowValue(300), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     Status st1 = mgr.Commit(t1.get());
     EXPECT_EQ(st1.sql_state(), SqlState::SERIALIZATION_FAILURE);
     mgr.Abort(t1.get());
@@ -849,13 +897,17 @@ TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
     EXPECT_TRUE(t3->Get(k3).value().has_value());
 
     // T3 writes k2 -> T2 --rw--> T3 (T3 commits first).
-    t3->BufferPut(k2, MakeRowValue(222), WriteIntent::UPDATE_OR_DELETE);
-    t3->CommitStatement();
+    ASSERT_TRUE(
+        t3->BufferPut(k2, MakeRowValue(222), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t3->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t3.get()).ok());
 
     // T2 writes k1 and commits -> T2 now has min_committed_out_ts = T3.commit_ts.
-    t2->BufferPut(k1, MakeRowValue(111), WriteIntent::UPDATE_OR_DELETE);
-    t2->CommitStatement();
+    ASSERT_TRUE(
+        t2->BufferPut(k1, MakeRowValue(111), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t2.get()).ok());
 
     // T1 reads k1 -> triggers T1 --rw--> T2 --rw--> T3 immediately in Get().
@@ -864,11 +916,13 @@ TEST(TxnM1Test, SerializableWriteSkewRangePhantomDisjointAndPruning) {
     EXPECT_EQ(r1.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
 
     // T4 scans k1's range -> ScanRange propagates 40001 via TxnIterator.
-    auto it4 = t4->ScanRange(k1, KeyCodec::PrefixUpperBound(k1));
-    EXPECT_FALSE(it4->Valid());
-    EXPECT_EQ(it4->status().sql_state(), SqlState::SERIALIZATION_FAILURE);
-    it4->Next();
-    EXPECT_FALSE(it4->Valid());
+    {
+      auto it4 = t4->ScanRange(k1, KeyCodec::PrefixUpperBound(k1));
+      EXPECT_FALSE(it4->Valid());
+      EXPECT_EQ(it4->status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+      it4->Next();
+      EXPECT_FALSE(it4->Valid());
+    }
 
     mgr.Abort(t1.get());
     mgr.Abort(t4.get());
@@ -893,8 +947,8 @@ TEST(TxnM1Test, SetTransactionCharacteristicsSerializableTransitions) {
   // Seed k1 = v1 at ts = 1.
   {
     auto init = mgr.Begin();
-    init->BufferPut(k1, v1, WriteIntent::INSERT);
-    init->CommitStatement();
+    ASSERT_TRUE(init->BufferPut(k1, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(init->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(init.get()).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
@@ -911,8 +965,9 @@ TEST(TxnM1Test, SetTransactionCharacteristicsSerializableTransitions) {
     // Advance global_ts_ to 2.
     {
       auto w = mgr.Begin();
-      w->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE);
-      w->CommitStatement();
+      ASSERT_TRUE(
+          w->BufferPut(k1, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(w->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(w.get()).ok());
     }
     EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
@@ -936,8 +991,9 @@ TEST(TxnM1Test, SetTransactionCharacteristicsSerializableTransitions) {
 
     {
       auto w = mgr.Begin();
-      w->BufferPut(k1, v3, WriteIntent::UPDATE_OR_DELETE);
-      w->CommitStatement();
+      ASSERT_TRUE(
+          w->BufferPut(k1, v3, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(w->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(w.get()).ok());
     }
     EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
@@ -966,8 +1022,10 @@ TEST(TxnM1Test, SetTransactionCharacteristicsSerializableTransitions) {
 
     {
       auto w = mgr.Begin();
-      w->BufferPut(k1, MakeRowValue(40), WriteIntent::UPDATE_OR_DELETE);
-      w->CommitStatement();
+      ASSERT_TRUE(
+          w->BufferPut(k1, MakeRowValue(40), WriteIntent::UPDATE_OR_DELETE)
+              .ok());
+      ASSERT_TRUE(w->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(w.get()).ok());
     }
     EXPECT_EQ(mgr.CurrentTimestamp(), 4u);
@@ -989,8 +1047,10 @@ TEST(TxnM1Test, SetTransactionCharacteristicsSerializableTransitions) {
     EXPECT_EQ(txn->Get(k1).value().value(), MakeRowValue(40));
 
     // Writes at updated snapshot commit cleanly without false FCW conflict.
-    txn->BufferPut(k1, MakeRowValue(41), WriteIntent::UPDATE_OR_DELETE);
-    txn->CommitStatement();
+    ASSERT_TRUE(
+        txn->BufferPut(k1, MakeRowValue(41), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
   }
@@ -1009,9 +1069,9 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
   const std::string k2 = MakeRowKey(1, 2);
   {
     auto setup = mgr.Begin();
-    setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
-    setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT);
-    setup->CommitStatement();
+    ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->BufferPut(k2, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
   }
 
@@ -1066,8 +1126,9 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
     ASSERT_TRUE(wait_for_deferrable_waiters(1));
     EXPECT_FALSE(acquired.load(std::memory_order_acquire));
 
-    rw->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE);
-    rw->CommitStatement();
+    ASSERT_TRUE(
+        rw->BufferPut(k1, MakeRowValue(11), WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(rw->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(rw.get()).ok());
 
     waiter.join();
@@ -1094,8 +1155,10 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
     EXPECT_EQ(t_rw->Get(k1).value().value(), MakeRowValue(11));
 
     // t_older writes k1 at ts=3 -> t_rw --rw--> t_older (min_committed_out_ts=3).
-    t_older->BufferPut(k1, MakeRowValue(12), WriteIntent::UPDATE_OR_DELETE);
-    t_older->CommitStatement();
+    ASSERT_TRUE(
+        t_older->BufferPut(k1, MakeRowValue(12), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t_older->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t_older.get()).ok());
     const uint64_t unsafe_out_ts = mgr.CurrentTimestamp();
     EXPECT_EQ(unsafe_out_ts, 3u);
@@ -1117,8 +1180,10 @@ TEST(TxnM1Test, AcquireSafeSnapshotWaitExemptAndCancel) {
 
     // t_rw commits at ts=4 with min_committed_out_ts = 3 <= S (3), forcing
     // AcquireSafeSnapshot to reject S=3 and retry at S=4.
-    t_rw->BufferPut(k2, MakeRowValue(22), WriteIntent::UPDATE_OR_DELETE);
-    t_rw->CommitStatement();
+    ASSERT_TRUE(
+        t_rw->BufferPut(k2, MakeRowValue(22), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t_rw->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t_rw.get()).ok());
 
     waiter.join();
@@ -1192,7 +1257,7 @@ TEST(TxnM1Test, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
   ASSERT_TRUE(t1->AcquireRowLock(k_t1_r1, /*table_id=*/1, RowLockMode::EXCLUSIVE,
                                  LockWaitPolicy::BLOCK, &t1_activity)
                   .ok());
-  t1->CommitStatement();
+  ASSERT_TRUE(t1->CommitStatement().ok());
   EXPECT_FALSE(t1->Get(k_t1_r2).value().has_value());
   {
     auto it = t1->ScanPrefix(KeyCodec::EncodeTablePrefix(2));
@@ -1238,8 +1303,9 @@ TEST(TxnM1Test, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
 
   // Commit t1 while t2 remains active: ExclusiveLock is released, while t1's
   // SIReadLocks stay retained post-commit with pid = NULL.
-  t1->BufferPut(k_t3_r1, MakeRowValue(77), WriteIntent::INSERT);
-  t1->CommitStatement();
+  ASSERT_TRUE(
+      t1->BufferPut(k_t3_r1, MakeRowValue(77), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 2.0);
@@ -1270,7 +1336,6 @@ TEST(TxnM1Test, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
 
   std::filesystem::remove_all(tmp);
 }
-
 namespace {
 
 bool WaitUntilQueueSize(const TxnManager& mgr, size_t expected_size) {
@@ -1312,14 +1377,18 @@ TEST(TxnM1Test, GroupCommitCoalescesConcurrentWritesDeterministically) {
   });
 
   auto t0 = mgr.Begin();
-  t0->BufferPut(MakeRowKey(1, 0), MakeRowValue(1000), WriteIntent::INSERT);
-  t0->CommitStatement();
+  ASSERT_TRUE(
+      t0->BufferPut(MakeRowKey(1, 0), MakeRowValue(1000), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t0->CommitStatement().ok());
 
   std::vector<std::unique_ptr<Transaction>> followers;
   for (int i = 1; i <= 4; ++i) {
     auto t = mgr.Begin();
-    t->BufferPut(MakeRowKey(1, i), MakeRowValue(1000 + i), WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(
+        t->BufferPut(MakeRowKey(1, i), MakeRowValue(1000 + i), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     followers.push_back(std::move(t));
   }
 
@@ -1408,26 +1477,28 @@ TEST(TxnM1Test, GroupCommitIsolatesSameBatchConflicts23505And40001) {
   });
 
   auto t_hold = mgr.Begin();
-  t_hold->BufferPut(k_hold, MakeRowValue(0), WriteIntent::INSERT);
-  t_hold->CommitStatement();
+  ASSERT_TRUE(
+      t_hold->BufferPut(k_hold, MakeRowValue(0), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t_hold->CommitStatement().ok());
 
   // T1 inserts k1; T2 inserts duplicate k1 (23505); T3 updates k1 conflicting
   // with T1 in the same batch (40001); T4 inserts disjoint k4.
   auto t1 = mgr.Begin();
-  t1->BufferPut(k1, MakeRowValue(11), WriteIntent::INSERT);
-  t1->CommitStatement();
+  ASSERT_TRUE(t1->BufferPut(k1, MakeRowValue(11), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
 
   auto t2 = mgr.Begin();
-  t2->BufferPut(k1, MakeRowValue(22), WriteIntent::INSERT);
-  t2->CommitStatement();
+  ASSERT_TRUE(t2->BufferPut(k1, MakeRowValue(22), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
 
   auto t3 = mgr.Begin();
-  t3->BufferPut(k1, MakeRowValue(33), WriteIntent::UPDATE_OR_DELETE);
-  t3->CommitStatement();
+  ASSERT_TRUE(
+      t3->BufferPut(k1, MakeRowValue(33), WriteIntent::UPDATE_OR_DELETE).ok());
+  ASSERT_TRUE(t3->CommitStatement().ok());
 
   auto t4 = mgr.Begin();
-  t4->BufferPut(k4, MakeRowValue(44), WriteIntent::INSERT);
-  t4->CommitStatement();
+  ASSERT_TRUE(t4->BufferPut(k4, MakeRowValue(44), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t4->CommitStatement().ok());
 
   Status st_hold = Status::Ok();
   std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
@@ -1500,8 +1571,9 @@ TEST(TxnM1Test, GroupCommitSameBatchDeleteThenInsertSucceeds) {
 
   {
     auto setup = mgr.Begin();
-    setup->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT);
-    setup->CommitStatement();
+    ASSERT_TRUE(
+        setup->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(setup->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(setup.get()).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
@@ -1524,16 +1596,17 @@ TEST(TxnM1Test, GroupCommitSameBatchDeleteThenInsertSucceeds) {
   });
 
   auto t_hold = mgr.Begin();
-  t_hold->BufferPut(k_hold, MakeRowValue(999), WriteIntent::INSERT);
-  t_hold->CommitStatement();
+  ASSERT_TRUE(
+      t_hold->BufferPut(k_hold, MakeRowValue(999), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t_hold->CommitStatement().ok());
 
   auto t1 = mgr.Begin();
-  t1->BufferDelete(k1);
-  t1->CommitStatement();
+  ASSERT_TRUE(t1->BufferDelete(k1).ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
 
   auto t2 = mgr.Begin();
-  t2->BufferPut(k1, MakeRowValue(200), WriteIntent::INSERT);
-  t2->CommitStatement();
+  ASSERT_TRUE(t2->BufferPut(k1, MakeRowValue(200), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
 
   Status st_hold = Status::Ok();
   std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
@@ -1608,16 +1681,17 @@ TEST(TxnM1Test, GroupCommitAllRejectedBatchSkipsWriteBatchAndHandsOffLeader) {
   // Prepare T1 (INSERT k1) and T2 (UPDATE k1) before setup commits k1, then
   // hold setup in Batch 1 so T1 & T2 coalesce into Batch 2 and both fail.
   auto setup = mgr.Begin();
-  setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
-  setup->CommitStatement();
+  ASSERT_TRUE(setup->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(setup->CommitStatement().ok());
 
   auto t1 = mgr.Begin();
-  t1->BufferPut(k1, MakeRowValue(20), WriteIntent::INSERT);
-  t1->CommitStatement();
+  ASSERT_TRUE(t1->BufferPut(k1, MakeRowValue(20), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
 
   auto t2 = mgr.Begin();
-  t2->BufferPut(k1, MakeRowValue(30), WriteIntent::UPDATE_OR_DELETE);
-  t2->CommitStatement();
+  ASSERT_TRUE(
+      t2->BufferPut(k1, MakeRowValue(30), WriteIntent::UPDATE_OR_DELETE).ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
 
   Status st_setup = Status::Ok();
   std::thread th_setup([&]() { st_setup = mgr.Commit(setup.get()); });
@@ -1658,8 +1732,8 @@ TEST(TxnM1Test, GroupCommitAllRejectedBatchSkipsWriteBatchAndHandsOffLeader) {
 
   // Leadership was cleanly released/handed off so a subsequent commit succeeds.
   auto t3 = mgr.Begin();
-  t3->BufferPut(k2, MakeRowValue(40), WriteIntent::INSERT);
-  t3->CommitStatement();
+  ASSERT_TRUE(t3->BufferPut(k2, MakeRowValue(40), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t3->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t3.get()).ok());
   EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1, 1}));
   EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
@@ -1681,8 +1755,9 @@ TEST(TxnM1Test, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
 
   {
     auto seed = mgr.Begin();
-    seed->BufferPut(k_seed, MakeRowValue(10), WriteIntent::INSERT);
-    seed->CommitStatement();
+    ASSERT_TRUE(
+        seed->BufferPut(k_seed, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(seed.get()).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
@@ -1712,22 +1787,24 @@ TEST(TxnM1Test, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
   });
 
   auto t_hold = mgr.Begin();
-  t_hold->BufferPut(k_hold, MakeRowValue(20), WriteIntent::INSERT);
-  t_hold->CommitStatement();
+  ASSERT_TRUE(
+      t_hold->BufferPut(k_hold, MakeRowValue(20), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t_hold->CommitStatement().ok());
 
   auto s1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
   EXPECT_EQ(s1->Get(k_seed).value().value(), MakeRowValue(10));
-  s1->BufferPut(k_s1, MakeRowValue(30), WriteIntent::INSERT);
-  s1->CommitStatement();
+  ASSERT_TRUE(s1->BufferPut(k_s1, MakeRowValue(30), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(s1->CommitStatement().ok());
 
   auto s_rej = mgr.Begin(IsolationLevel::SERIALIZABLE);
-  s_rej->BufferPut(k_seed, MakeRowValue(99), WriteIntent::INSERT);
-  s_rej->CommitStatement();
+  ASSERT_TRUE(
+      s_rej->BufferPut(k_seed, MakeRowValue(99), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(s_rej->CommitStatement().ok());
 
   auto s2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
   EXPECT_FALSE(s2->Get(k_s2).value().has_value());
-  s2->BufferPut(k_s2, MakeRowValue(40), WriteIntent::INSERT);
-  s2->CommitStatement();
+  ASSERT_TRUE(s2->BufferPut(k_s2, MakeRowValue(40), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(s2->CommitStatement().ok());
 
   Status st_hold = Status::Ok();
   std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
@@ -1775,8 +1852,9 @@ TEST(TxnM1Test, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
 
   // Reclaimed timestamp (3) is assigned to the next successful commit.
   auto t_next = mgr.Begin(IsolationLevel::SERIALIZABLE);
-  t_next->BufferPut(k_next, MakeRowValue(50), WriteIntent::INSERT);
-  t_next->CommitStatement();
+  ASSERT_TRUE(
+      t_next->BufferPut(k_next, MakeRowValue(50), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t_next->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t_next.get()).ok());
   EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
   EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
@@ -1820,14 +1898,18 @@ TEST(TxnM1Test, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn)
     });
 
     auto t_hold = mgr.Begin();
-    t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT);
-    t_hold->CommitStatement();
+    ASSERT_TRUE(
+        t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t_hold->CommitStatement().ok());
 
     std::vector<std::unique_ptr<Transaction>> txns;
     for (int i = 1; i <= 5; ++i) {
       auto t = mgr.Begin();
-      t->BufferPut(MakeRowKey(1, i), MakeRowValue(i), WriteIntent::INSERT);
-      t->CommitStatement();
+      ASSERT_TRUE(
+          t->BufferPut(MakeRowKey(1, i), MakeRowValue(i), WriteIntent::INSERT)
+              .ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       txns.push_back(std::move(t));
     }
 
@@ -1880,9 +1962,11 @@ TEST(TxnM1Test, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn)
     size_t normal_bytes = 0;
     {
       TxnWriteBuffer probe_buf;
-      probe_buf.BufferPut(MakeRowKey(1, 1), MakeRowValue(1),
-                          WriteIntent::INSERT);
-      probe_buf.CommitStatement(0, IsolationLevel::REPEATABLE_READ);
+      ASSERT_TRUE(probe_buf.BufferPut(MakeRowKey(1, 1), MakeRowValue(1),
+                                      WriteIntent::INSERT)
+                      .ok());
+      ASSERT_TRUE(
+          probe_buf.CommitStatement(0, IsolationLevel::REPEATABLE_READ).ok());
       normal_bytes = probe_buf.EstimatedWriteBytes();
     }
     ASSERT_GT(normal_bytes, 0u);
@@ -1911,8 +1995,10 @@ TEST(TxnM1Test, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn)
     });
 
     auto t_hold = mgr.Begin();
-    t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT);
-    t_hold->CommitStatement();
+    ASSERT_TRUE(
+        t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t_hold->CommitStatement().ok());
 
     // Queue [N1, N2, N3, Oversized, N4, N5]:
     //   - N1 + N2 fit within 2*normal_bytes + 1 (batch of 2).
@@ -1921,8 +2007,10 @@ TEST(TxnM1Test, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn)
     //   - N4 + N5 coalesce cleanly after Oversized (batch of 2).
     auto make_normal = [&](int pk) {
       auto t = mgr.Begin();
-      t->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk), WriteIntent::INSERT);
-      t->CommitStatement();
+      EXPECT_TRUE(
+          t->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk), WriteIntent::INSERT)
+              .ok());
+      EXPECT_TRUE(t->CommitStatement().ok());
       return t;
     };
     auto n1 = make_normal(1);
@@ -1931,11 +2019,14 @@ TEST(TxnM1Test, GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn)
 
     auto oversized = mgr.Begin();
     const std::string big_text(cfg.max_batch_bytes + 64, 'X');
-    oversized->BufferPut(
-        MakeRowKey(1, 100),
-        RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeText(big_text)}),
-        WriteIntent::INSERT);
-    oversized->CommitStatement();
+    ASSERT_TRUE(
+        oversized
+            ->BufferPut(MakeRowKey(1, 100),
+                        RowCodec::EncodeLiveRow(
+                            1, std::vector<Value>{Value::MakeText(big_text)}),
+                        WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(oversized->CommitStatement().ok());
     ASSERT_GT(oversized->write_count(), 0u);
 
     auto n4 = make_normal(4);
@@ -1993,12 +2084,16 @@ TEST(TxnM1Test, GroupCommitDelayUsAccumulatesConcurrentWriters) {
   TxnManager mgr(eng.get(), /*sync_wal=*/false, cfg);
 
   auto t1 = mgr.Begin();
-  t1->BufferPut(MakeRowKey(1, 1), MakeRowValue(11), WriteIntent::INSERT);
-  t1->CommitStatement();
+  ASSERT_TRUE(
+      t1->BufferPut(MakeRowKey(1, 1), MakeRowValue(11), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
 
   auto t2 = mgr.Begin();
-  t2->BufferPut(MakeRowKey(1, 2), MakeRowValue(22), WriteIntent::INSERT);
-  t2->CommitStatement();
+  ASSERT_TRUE(
+      t2->BufferPut(MakeRowKey(1, 2), MakeRowValue(22), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
 
   std::atomic<bool> t1_started{false};
   Status st1 = Status::Ok();
@@ -2060,16 +2155,17 @@ TEST(TxnM1Test, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
   });
 
   auto t_hold = mgr.Begin();
-  t_hold->BufferPut(k_hold, MakeRowValue(0), WriteIntent::INSERT);
-  t_hold->CommitStatement();
+  ASSERT_TRUE(
+      t_hold->BufferPut(k_hold, MakeRowValue(0), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t_hold->CommitStatement().ok());
 
   auto dml1 = mgr.Begin();
-  dml1->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT);
-  dml1->CommitStatement();
+  ASSERT_TRUE(dml1->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(dml1->CommitStatement().ok());
 
   auto dml2 = mgr.Begin();
-  dml2->BufferPut(k2, MakeRowValue(30), WriteIntent::INSERT);
-  dml2->CommitStatement();
+  ASSERT_TRUE(dml2->BufferPut(k2, MakeRowValue(30), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(dml2->CommitStatement().ok());
 
   Status st_hold = Status::Ok();
   std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
@@ -2170,8 +2266,8 @@ TEST(TxnM1Test, GetLatestCommittedRowBoundedByVisibleTs) {
   // versions for k2 (live) and k3 (tombstone) without advancing watermark_.
   {
     auto t1 = mgr.Begin();
-    t1->BufferPut(k2, MakeRowValue(10), WriteIntent::INSERT);
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->BufferPut(k2, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
@@ -2199,6 +2295,159 @@ TEST(TxnM1Test, GetLatestCommittedRowBoundedByVisibleTs) {
     EXPECT_FALSE(res3.value().exists);
     mgr.Abort(probe.get());
   }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnM1Test, SpilledTxnCommitsSoloWithoutCoalescingAndUnlinksTempFiles) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_txn_spilled_solo_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  GroupCommitConfig gc_cfg;
+  gc_cfg.delay_us = 0;
+  gc_cfg.max_batch_size = 64;
+  gc_cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 2048;
+  buf_cfg.max_write_bytes = 10ULL * 1024ULL * 1024ULL;
+  buf_cfg.spill_dir = (tmp / "tmp").string();
+
+  TxnManager mgr(eng.get(), /*sync_wal=*/false, gc_cfg, buf_cfg);
+
+  auto count_spill_files = [&]() -> size_t {
+    const auto spill_path = tmp / "tmp";
+    if (!std::filesystem::exists(spill_path)) {
+      return 0;
+    }
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(spill_path)) {
+      if (entry.is_regular_file() &&
+          entry.path().filename().string().ends_with(".spill")) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  std::vector<size_t> batch_sizes;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t batch_txn_count) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    batch_sizes.push_back(batch_txn_count);
+    if (batch_sizes.size() == 1) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+    }
+    return Status::Ok();
+  });
+
+  // Hold the commit pipeline on `t_hold` while queuing:
+  //   [t_spilled, t_small1, t_small2]
+  // Verify `t_spilled` runs solo (batch_size == 1) and does NOT coalesce with
+  // `t_small1`/`t_small2`, while `t_small1` & `t_small2` still coalesce (2).
+  auto t_hold = mgr.Begin();
+  ASSERT_TRUE(
+      t_hold->BufferPut(MakeRowKey(1, 0), MakeRowValue(0), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t_hold->CommitStatement().ok());
+
+  auto t_spilled = mgr.Begin();
+  const std::string big_row = RowCodec::EncodeLiveRow(
+      1, std::vector<Value>{Value::MakeText(std::string(256, 'S'))});
+  for (int i = 1; i <= 60; ++i) {
+    ASSERT_TRUE(
+        t_spilled->BufferPut(MakeRowKey(1, i), big_row, WriteIntent::INSERT)
+            .ok());
+  }
+  ASSERT_TRUE(t_spilled->CommitStatement().ok());
+  EXPECT_TRUE(t_spilled->write_buffer_stats().has_spilled);
+  EXPECT_GT(t_spilled->write_buffer_stats().spilled_disk_bytes, 0u);
+  EXPECT_GT(count_spill_files(), 0u);
+
+  auto t_small1 = mgr.Begin();
+  ASSERT_TRUE(
+      t_small1->BufferPut(MakeRowKey(1, 1001), MakeRowValue(1001),
+                          WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t_small1->CommitStatement().ok());
+
+  auto t_small2 = mgr.Begin();
+  ASSERT_TRUE(
+      t_small2->BufferPut(MakeRowKey(1, 1002), MakeRowValue(1002),
+                          WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t_small2->CommitStatement().ok());
+
+  Status st_hold = Status::Ok();
+  std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return hold_entered; }));
+  }
+
+  Status st_spilled = Status::Ok();
+  Status st_small1 = Status::Ok();
+  Status st_small2 = Status::Ok();
+
+  std::thread th_spilled([&]() { st_spilled = mgr.Commit(t_spilled.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+  std::thread th_s1([&]() { st_small1 = mgr.Commit(t_small1.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+  std::thread th_s2([&]() { st_small2 = mgr.Commit(t_small2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 3));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_hold.join();
+  th_spilled.join();
+  th_s1.join();
+  th_s2.join();
+
+  ASSERT_TRUE(st_hold.ok()) << st_hold.message();
+  ASSERT_TRUE(st_spilled.ok()) << st_spilled.message();
+  ASSERT_TRUE(st_small1.ok()) << st_small1.message();
+  ASSERT_TRUE(st_small2.ok()) << st_small2.message();
+
+  // Immediately after Commit() (BEFORE t_spilled.reset()), temp spill files
+  // must already be closed and unlinked.
+  EXPECT_EQ(count_spill_files(), 0u);
+  EXPECT_EQ(t_spilled->write_buffer_stats().spilled_disk_bytes, 0u);
+  EXPECT_FALSE(t_spilled->write_buffer_stats().has_spilled);
+  t_spilled.reset();
+
+  // Batches: [1 (t_hold), 1 (t_spilled solo), 2 (t_small1 + t_small2)].
+  EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 1, 2}));
+  const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+  EXPECT_EQ(stats.total_batches, 3u);
+  EXPECT_EQ(stats.coalesced_batches, 1u);
+  EXPECT_EQ(stats.committed_txns, 4u);
+  EXPECT_EQ(stats.max_batch_size, 2u);
+
+  auto reader = mgr.Begin();
+  for (int i = 1; i <= 60; ++i) {
+    auto got = reader->Get(MakeRowKey(1, i));
+    ASSERT_TRUE(got.ok());
+    ASSERT_TRUE(got.value().has_value());
+    EXPECT_EQ(got.value().value(), big_row);
+  }
+  EXPECT_EQ(reader->Get(MakeRowKey(1, 1001)).value().value(),
+            MakeRowValue(1001));
+  EXPECT_EQ(reader->Get(MakeRowKey(1, 1002)).value().value(),
+            MakeRowValue(1002));
+  mgr.Abort(reader.get());
 
   std::filesystem::remove_all(tmp);
 }

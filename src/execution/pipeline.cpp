@@ -940,6 +940,14 @@ Status Pipeline::Execute() {
                          "Pipeline::Execute called with null source or sink");
   }
 
+  // Always release any active source `TxnIterator` before returning (whether
+  // on exhaustion, early LIMIT termination, or runtime error) so no iterator
+  // outlives the pipeline into `Transaction::CommitStatement()`.
+  struct SourceCloseGuard {
+    PhysicalSource* src;
+    ~SourceCloseGuard() noexcept { src->Close(); }
+  } source_close_guard{source_.get()};
+
   // Allocate one reusable DataChunk for the source and one per streaming
   // operator, matching each stage's exact OutputTypes() schema so downstream
   // type changes (e.g., Filter -> Projection) never corrupt `source_chunk`.

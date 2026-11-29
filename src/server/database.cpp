@@ -9,11 +9,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <utility>
 
 #include "catalog/catalog.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/spill_store.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -52,13 +54,27 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   }
   std::unique_ptr<RocksEngine> engine = std::move(engine_res).value();
 
+  // Sweep any leftover `.spill` files left in `<data_dir>/tmp` after an
+  // unclean server crash strictly AFTER `RocksEngine::Open` acquires RocksDB's
+  // exclusive directory LOCK.
+  const std::string spill_dir =
+      (std::filesystem::path(config.data_dir) / "tmp").string();
+  if (auto cleanup_res = CleanupStaleSpillFiles(spill_dir); !cleanup_res.ok()) {
+    return cleanup_res.status();
+  }
+
   const GroupCommitConfig group_commit_config{
       .delay_us = config.group_commit_delay_us,
       .max_batch_size = config.group_commit_max_batch_size,
       .max_batch_bytes = config.group_commit_max_batch_bytes,
   };
-  auto txn_manager = std::make_unique<TxnManager>(engine.get(), config.sync_wal,
-                                                  group_commit_config);
+  const TxnBufferConfig txn_buffer_config{
+      .spill_bytes = config.txn_buffer_spill_bytes,
+      .max_write_bytes = config.txn_max_write_bytes,
+      .spill_dir = spill_dir,
+  };
+  auto txn_manager = std::make_unique<TxnManager>(
+      engine.get(), config.sync_wal, group_commit_config, txn_buffer_config);
   if (!txn_manager->init_status().ok()) {
     return txn_manager->init_status();
   }

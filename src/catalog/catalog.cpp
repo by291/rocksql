@@ -201,7 +201,7 @@ Status AppendTableAndIndexDeleteRanges(
 Status CollectIndexBackfillEntries(
     const TableCatalogEntry& table, uint32_t index_id,
     const CreateIndexRequest& req, TxnIterator* iter,
-    const std::function<void(std::string, std::string)>& emit) {
+    const std::function<Status(std::string, std::string)>& emit) {
   std::vector<LogicalType> full_schema;
   full_schema.reserve(table.columns.size());
   for (const ColumnDef& col : table.columns) {
@@ -253,13 +253,17 @@ Status CollectIndexBackfillEntries(
 
       std::string idx_val =
           KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/!has_null, pk_vals);
-      emit(std::move(idx_key), std::move(idx_val));
+      if (Status st = emit(std::move(idx_key), std::move(idx_val)); !st.ok()) {
+        return st;
+      }
     } else {
       std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
           table.table_id, index_id, idx_vals, is_desc, pk_vals);
       std::string idx_val =
           KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
-      emit(std::move(idx_key), std::move(idx_val));
+      if (Status st = emit(std::move(idx_key), std::move(idx_val)); !st.ok()) {
+        return st;
+      }
     }
   }
   if (!iter->status().ok()) {
@@ -1009,9 +1013,10 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
 
   if (Status backfill_st = CollectIndexBackfillEntries(
           old_table, assigned_index_id, req, &iter,
-          [&](std::string idx_key, std::string idx_val) {
+          [&](std::string idx_key, std::string idx_val) -> Status {
             backfill_entries.push_back(
                 BackfillEntry{std::move(idx_key), std::move(idx_val)});
+            return Status::Ok();
           });
       !backfill_st.ok()) {
     return backfill_st;
@@ -1717,18 +1722,24 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
         "Catalog::CreateIndexInTxn failed to open TxnIterator");
   }
 
-  if (Status backfill_st = CollectIndexBackfillEntries(
-          *old_table_ptr, assigned_index_id, req, iter.get(),
-          [&](std::string idx_key, std::string idx_val) {
-            txn->BufferPut(std::move(idx_key), std::move(idx_val),
-                           WriteIntent::INSERT);
-          });
-      !backfill_st.ok()) {
+  Status backfill_st = CollectIndexBackfillEntries(
+      *old_table_ptr, assigned_index_id, req, iter.get(),
+      [&](std::string idx_key, std::string idx_val) -> Status {
+        return txn->BufferPut(std::move(idx_key), std::move(idx_val),
+                              WriteIntent::INSERT);
+      });
+  // Close `iter` strictly BEFORE `CommitStatement()` / `RollbackStatement()`
+  // so no live `TxnIterator` remains active across statement boundaries.
+  iter.reset();
+  if (!backfill_st.ok()) {
     txn->RollbackStatement();
     return backfill_st;
   }
 
-  txn->CommitStatement();
+  if (Status commit_stmt_st = txn->CommitStatement(); !commit_stmt_st.ok()) {
+    txn->RollbackStatement();
+    return commit_stmt_st;
+  }
 
   // Phase 5: Publish the new index into `txn_overlays_[txn_id]->state`.
   {

@@ -130,21 +130,21 @@ TEST(MvccGcTest, PreservesPinnedSnapshotAndReclaimsObsoleteVersionsAndTombstones
   // Commit v1, pin an old snapshot, commit v2, then delete (tombstone)
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v1, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   auto pinned = mgr->Begin();
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   EXPECT_EQ(CountRawVersions(eng, k), 3u);
@@ -188,14 +188,14 @@ TEST(MvccGcTest, RetainsVersionsAboveSafeTsAndSingleLiveBaseline) {
 
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v1, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
 
@@ -205,14 +205,14 @@ TEST(MvccGcTest, RetainsVersionsAboveSafeTsAndSingleLiveBaseline) {
 
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v3, WriteIntent::UPDATE_OR_DELETE);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v3, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v4, WriteIntent::UPDATE_OR_DELETE);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v4, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   EXPECT_EQ(CountRawVersions(eng, k), 4u);
@@ -261,32 +261,32 @@ TEST(MvccGcTest, CountsAndReclaimsMultipleTombstonesInVersionHistory) {
   // ts=1: v1, ts=2: tombstone, ts=3: v2, ts=4: tombstone, ts=5: v3
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v1, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v2, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v2, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v3, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v3, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
 
@@ -310,15 +310,15 @@ TEST(MvccGcTest, CountsAndReclaimsMultipleTombstonesInVersionHistory) {
   const std::string k2 = MakeRowKey(2, 99);
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k);
-    t->BufferPut(k2, v1, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k).ok());
+    ASSERT_TRUE(t->BufferPut(k2, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k2);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k2).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   // Manually inject an older tombstone at ts=1 for k2 to verify tombstones_deleted
@@ -364,14 +364,14 @@ TEST(MvccGcTest, SafeGcTsZeroAndEmptyDbPreserveAllCommittedVersions) {
   const std::string k = MakeRowKey(1, 1);
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, MakeRowVal(100), WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, MakeRowVal(100), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
 
@@ -400,18 +400,21 @@ TEST(MvccGcTest, BatchesDeletesBeyond1024AndResetsStateAcrossTableAndIndexKeys) 
   {
     auto t1 = mgr->Begin();
     for (int i = 0; i < kKeyCount; ++i) {
-      t1->BufferPut(MakeRowKey(1, i), MakeRowVal(i), WriteIntent::INSERT);
+      ASSERT_TRUE(
+          t1->BufferPut(MakeRowKey(1, i), MakeRowVal(i), WriteIntent::INSERT)
+              .ok());
     }
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t1.get()).ok());
   }
   {
     auto t2 = mgr->Begin();
     for (int i = 0; i < kKeyCount; ++i) {
-      t2->BufferPut(MakeRowKey(1, i), MakeRowVal(i + 10000),
-                    WriteIntent::UPDATE_OR_DELETE);
+      ASSERT_TRUE(t2->BufferPut(MakeRowKey(1, i), MakeRowVal(i + 10000),
+                                WriteIntent::UPDATE_OR_DELETE)
+                      .ok());
     }
-    t2->CommitStatement();
+    ASSERT_TRUE(t2->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t2.get()).ok());
   }
 
@@ -427,15 +430,17 @@ TEST(MvccGcTest, BatchesDeletesBeyond1024AndResetsStateAcrossTableAndIndexKeys) 
 
   {
     auto t3 = mgr->Begin();
-    t3->BufferPut(live_idx_key, idx_val, WriteIntent::INSERT);
-    t3->BufferPut(dead_idx_key, idx_val, WriteIntent::INSERT);
-    t3->CommitStatement();
+    ASSERT_TRUE(
+        t3->BufferPut(live_idx_key, idx_val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        t3->BufferPut(dead_idx_key, idx_val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t3->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t3.get()).ok());
   }
   {
     auto t4 = mgr->Begin();
-    t4->BufferDelete(dead_idx_key);
-    t4->CommitStatement();
+    ASSERT_TRUE(t4->BufferDelete(dead_idx_key).ok());
+    ASSERT_TRUE(t4->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t4.get()).ok());
   }
 
@@ -480,20 +485,21 @@ TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
     const std::string k = MakeRowKey(1, 5);
     {
       auto t = mgr->Begin();
-      t->BufferPut(k, MakeRowVal(1), WriteIntent::INSERT);
-      t->CommitStatement();
+      ASSERT_TRUE(t->BufferPut(k, MakeRowVal(1), WriteIntent::INSERT).ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
     {
       auto t = mgr->Begin();
-      t->BufferPut(k, MakeRowVal(2), WriteIntent::UPDATE_OR_DELETE);
-      t->CommitStatement();
+      ASSERT_TRUE(
+          t->BufferPut(k, MakeRowVal(2), WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
     {
       auto t = mgr->Begin();
-      t->BufferDelete(k);
-      t->CommitStatement();
+      ASSERT_TRUE(t->BufferDelete(k).ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
 
@@ -797,8 +803,8 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
   // immediately to `commit_ts == 1`.
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v1, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
@@ -812,16 +818,16 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
 
     {
       auto t = mgr->Begin();
-      t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE);
-      t->CommitStatement();
+      ASSERT_TRUE(t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
     EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
 
     {
       auto t = mgr->Begin();
-      t->BufferPut(k, v3, WriteIntent::UPDATE_OR_DELETE);
-      t->CommitStatement();
+      ASSERT_TRUE(t->BufferPut(k, v3, WriteIntent::UPDATE_OR_DELETE).ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
     EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
@@ -839,8 +845,9 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
 
     {
       auto t = mgr->Begin();
-      t->BufferPut(k2, MakeRowVal(100), WriteIntent::INSERT);
-      t->CommitStatement();
+      ASSERT_TRUE(
+          t->BufferPut(k2, MakeRowVal(100), WriteIntent::INSERT).ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
     EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 3u);
@@ -861,8 +868,10 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
 
     {
       auto t = mgr->Begin();
-      t->BufferPut(k2, MakeRowVal(200), WriteIntent::UPDATE_OR_DELETE);
-      t->CommitStatement();
+      ASSERT_TRUE(
+          t->BufferPut(k2, MakeRowVal(200), WriteIntent::UPDATE_OR_DELETE)
+              .ok());
+      ASSERT_TRUE(t->CommitStatement().ok());
       ASSERT_TRUE(mgr->Commit(t.get()).ok());
     }
     EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 4u);
@@ -939,8 +948,8 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
   // compactions leave this older SST completely untouched.
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v1, WriteIntent::INSERT);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v1, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
 
@@ -982,14 +991,14 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
   // SST.
   {
     auto t = mgr->Begin();
-    t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferPut(k, v2, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   {
     auto t = mgr->Begin();
-    t->BufferDelete(k);
-    t->CommitStatement();
+    ASSERT_TRUE(t->BufferDelete(k).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
   ASSERT_EQ(CountRawVersions(eng, k), 3u);

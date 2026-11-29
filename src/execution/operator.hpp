@@ -104,6 +104,11 @@ class PhysicalSource {
   // reset `chunk` before filling it so callers can reuse a single `DataChunk`
   // across iterations.
   [[nodiscard]] virtual Result<SourceResult> GetData(DataChunk* chunk) = 0;
+
+  // Releases any open MVCC/RocksDB scan iterators when a pipeline finishes or
+  // stops early (e.g., LIMIT), ensuring no `TxnIterator` stays alive across
+  // `Transaction::CommitStatement()`.
+  virtual void Close() noexcept {}
 };
 
 // Streaming row-batch transformer positioned between a source and a sink.
@@ -153,6 +158,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
  private:
   std::shared_ptr<const TableCatalogEntry> table_;
@@ -325,6 +331,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
  private:
   struct CoveringSlot {

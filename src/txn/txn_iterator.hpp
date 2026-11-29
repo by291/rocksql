@@ -93,7 +93,8 @@ class TxnIterator {
   // Precondition: `Valid()` is true. View remains valid until `Next()`.
   [[nodiscard]] std::string_view Value() const;
 
-  // Returns any RocksDB or key-decoding error encountered during iteration.
+  // Returns any RocksDB, spill-read, or key-decoding error encountered during
+  // iteration.
   [[nodiscard]] const Status& status() const noexcept { return status_; }
 
  private:

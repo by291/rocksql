@@ -100,7 +100,12 @@ Result<ExecutedQuery> RunSqlViaExecutor(Database* db, const char* sql,
   if (exec.value()->root_kind() == PhysicalPlanKind::INSERT ||
       exec.value()->root_kind() == PhysicalPlanKind::UPDATE ||
       exec.value()->root_kind() == PhysicalPlanKind::DELETE) {
-    txn->CommitStatement();
+    Status stmt_st = txn->CommitStatement();
+    if (!stmt_st.ok()) {
+      txn->RollbackStatement();
+      db->txn_manager()->Abort(txn.get());
+      return stmt_st;
+    }
     Status cst = db->txn_manager()->Commit(txn.get());
     if (!cst.ok()) {
       db->txn_manager()->Abort(txn.get());
@@ -587,7 +592,7 @@ TEST(M3AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
     std::string ex = Planner::FormatExplain(*phys, &exec->telemetry());
     EXPECT_NE(ex.find("Insert into a"), std::string::npos);
     EXPECT_NE(ex.find("actual rows=3 "), std::string::npos);
-    txn->CommitStatement();
+    ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
   }
 }

@@ -758,8 +758,8 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
   // Seed k1 = 100 at ts = 1.
   {
     auto init = mgr.Begin();
-    init->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT);
-    init->CommitStatement();
+    ASSERT_TRUE(init->BufferPut(k1, MakeRowValue(100), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(init->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(init.get()).ok());
   }
 
@@ -775,10 +775,12 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     ASSERT_TRUE(t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE,
                                    LockWaitPolicy::BLOCK)
                     .ok());
-    EXPECT_FALSE(t1->HasLocalWrite(k1));
-    t1->BufferPut(k1, MakeRowValue(110), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
-    EXPECT_TRUE(t1->HasLocalWrite(k1));
+    EXPECT_FALSE(t1->HasLocalWrite(k1).value());
+    ASSERT_TRUE(
+        t1->BufferPut(k1, MakeRowValue(110), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+    EXPECT_TRUE(t1->HasLocalWrite(k1).value());
 
     Transaction::LatestCommittedRow t2_seen{};
     Status t2_commit_st = Status::Ok();
@@ -794,9 +796,12 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
       ASSERT_TRUE(latest_res.ok());
       t2_seen = std::move(latest_res).value();
 
-      t2->RecordReadCommittedConflictTs(k1, t2_seen.commit_ts);
-      t2->BufferPut(k1, MakeRowValue(120), WriteIntent::UPDATE_OR_DELETE);
-      t2->CommitStatement();
+      ASSERT_TRUE(
+          t2->RecordReadCommittedConflictTs(k1, t2_seen.commit_ts).ok());
+      ASSERT_TRUE(
+          t2->BufferPut(k1, MakeRowValue(120), WriteIntent::UPDATE_OR_DELETE)
+              .ok());
+      ASSERT_TRUE(t2->CommitStatement().ok());
       t2_commit_st = mgr.Commit(t2.get());
     });
 
@@ -822,8 +827,8 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
   // 2. GetLatestCommittedRow detects tombstones and missing keys accurately.
   {
     auto del = mgr.Begin();
-    del->BufferDelete(k1);
-    del->CommitStatement();
+    ASSERT_TRUE(del->BufferDelete(k1).ok());
+    ASSERT_TRUE(del->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(del.get()).ok());
 
     auto probe = mgr.Begin();
@@ -848,7 +853,7 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     ASSERT_TRUE(
         t->AcquireRowLock(k1, 1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
             .ok());
-    t->CommitStatement();
+    ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_EQ(mgr.lock_manager()->Snapshot().size(), 1u);
 
     ASSERT_TRUE(t->RollbackToSavepoint("sp0").ok());
@@ -857,7 +862,7 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     ASSERT_TRUE(
         t->AcquireRowLock(k2, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
             .ok());
-    t->CommitStatement();
+    ASSERT_TRUE(t->CommitStatement().ok());
     EXPECT_EQ(mgr.lock_manager()->Snapshot().size(), 1u);
 
     // Read-only commit fast path (empty write_buffer_) still releases row locks!
@@ -869,20 +874,24 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
   //    overrides into subsequent statements, and RAII ~Transaction releases locks.
   {
     auto t1 = mgr.Begin(IsolationLevel::READ_COMMITTED);
-    t1->RecordReadCommittedConflictTs(k1, 999);
-    t1->CommitStatement();  // write_set empty -> clears override.
+    ASSERT_TRUE(t1->RecordReadCommittedConflictTs(k1, 999).ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());  // write_set empty -> clears override.
 
     // Concurrent writer commits k1 = 500 at commit_ts = 5.
     {
       auto w = mgr.Begin();
-      w->BufferPut(k1, MakeRowValue(500), WriteIntent::UPDATE_OR_DELETE);
-      w->CommitStatement();
+      ASSERT_TRUE(
+          w->BufferPut(k1, MakeRowValue(500), WriteIntent::UPDATE_OR_DELETE)
+              .ok());
+      ASSERT_TRUE(w->CommitStatement().ok());
       ASSERT_TRUE(mgr.Commit(w.get()).ok());
     }
 
     // Stmt 2 writes k1 without EPQ override -> uses t1's read_ts (4 < 5) -> 40001.
-    t1->BufferPut(k1, MakeRowValue(600), WriteIntent::UPDATE_OR_DELETE);
-    t1->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k1, MakeRowValue(600), WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     Status st = mgr.Commit(t1.get());
     EXPECT_EQ(st.sql_state(), SqlState::SERIALIZATION_FAILURE);
 
@@ -901,7 +910,7 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     ASSERT_TRUE(
         t1->AcquireRowLock(k1, 1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
             .ok());
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
 
     // Uncommitted lock released via ReleaseLastRowLockIfNew.
     ASSERT_TRUE(
@@ -928,7 +937,7 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     ASSERT_TRUE(
         t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
             .ok());
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(t1->ReleaseSavepoint("s1").ok());
     snap = mgr.lock_manager()->Snapshot();
     ASSERT_EQ(snap.size(), 1u);
@@ -1000,7 +1009,7 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     ASSERT_TRUE(
         t1->AcquireRowLock(k1, 1, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
             .ok());
-    t1->CommitStatement();
+    ASSERT_TRUE(t1->CommitStatement().ok());
 
     // Row 1 inside stmt 2 locks k2(X).
     ASSERT_TRUE(

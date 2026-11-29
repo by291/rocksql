@@ -68,10 +68,11 @@ void BuildFullTableSchemaTypes(const TableCatalogEntry& table,
 // Records `conflict_ts` via `Transaction::RecordReadCommittedConflictTs` for
 // every secondary/unique index key derived from `row` so deleting or updating a
 // concurrently modified index entry passes `TxnManager::Commit()` validation.
-void RecordRowIndexConflictTs(const TableCatalogEntry& table,
-                              std::span<const Value> row,
-                              std::span<const Value> pk_vals,
-                              uint64_t conflict_ts, Transaction* txn);
+[[nodiscard]] Status RecordRowIndexConflictTs(const TableCatalogEntry& table,
+                                              std::span<const Value> row,
+                                              std::span<const Value> pk_vals,
+                                              uint64_t conflict_ts,
+                                              Transaction* txn);
 
 // Initializes/resets `chunk` to a 1-row `DataChunk` holding `row`.
 void PopulateOneRowChunk(std::span<const LogicalType> schema_types,

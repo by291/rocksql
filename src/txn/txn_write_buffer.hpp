@@ -1,39 +1,56 @@
 #pragma once
 
 // =============================================================================
-// txn/txn_write_buffer.hpp — Two-Tier Write Buffer & Undo-Log Savepoint Stack
+// txn/txn_write_buffer.hpp — Two-Tier Spillable Write Buffer & Savepoint Stack
 // =============================================================================
 //
-// Encapsulates RockSQL's per-transaction in-memory write state:
-//   1. `stmt_write_set_`: mutations staged by the currently executing DML
-//      statement (`BufferPut` / `BufferDelete`). Reads never inspect this map so
-//      DML scans observe a stable pre-statement snapshot (Halloween Problem
-//      immunity) and failed statements discard partial writes cleanly via
+// Encapsulates RockSQL's per-transaction write state with bounded resident
+// memory via phase-restricted spill-to-disk:
+//   1. `stmt_mem_` + `stmt_spill_`: mutations staged by the currently executing
+//      DML statement (`BufferPut` / `BufferDelete`), plus `READ COMMITTED`
+//      EPQ conflict-timestamp overrides (`stmt_conflict_ts_overrides_` +
+//      `stmt_override_spill_`). Reads never inspect statement tiers so DML
+//      scans observe a stable pre-statement snapshot (Halloween immunity) and
+//      failed statements discard partial writes cleanly via
 //      `RollbackStatement()`.
-//   2. `committed_`: mutations promoted by succeeded statements within the
-//      transaction (`CommitStatement()`). Visible to subsequent reads inside
-//      the same transaction (Read-Your-Own-Writes) and flushed atomically at
-//      transaction commit.
-//   3. `savepoints_` + `undo_log_`: an append-only undo stack enabling nested
-//      and shadowed PostgreSQL savepoints (`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`,
-//      `RELEASE SAVEPOINT`) with:
-//        - Zero overhead when no savepoints are active (`undo_log_` stays empty).
-//        - Exact restoration of MVCC `WriteIntent` transition invariants.
-//        - Exact restoration of `READ COMMITTED` per-key conflict timestamps
-//          and the transaction's GC watermark (`min_write_conflict_ts_`).
+//   2. `committed_mem_` + `committed_spill_`: mutations promoted by succeeded
+//      statements within the transaction (`CommitStatement()`), embedding
+//      per-key `READ COMMITTED` conflict timestamps directly inside each entry.
+//      Visible to subsequent reads inside the same transaction (Read-Your-Own-
+//      Writes) and flushed atomically at transaction commit.
+//   3. `savepoints_` + `undo_mem_` + `undo_spill_`: an append-only LIFO undo
+//      stack enabling nested and shadowed PostgreSQL savepoints (`SAVEPOINT`,
+//      `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`) with zero overhead when
+//      no savepoints are active and exact restoration of `WriteIntent`,
+//      `READ COMMITTED` conflict timestamps, `EstimatedWriteBytes()`, and the
+//      GC watermark (`min_write_conflict_ts_`).
+//
+// Phase-Restricted Spilling Invariant (Iterator Safety):
+//   During statement execution (`BufferPut` / `BufferDelete` /
+//   `RecordReadCommittedConflictTs`), live `TxnIterator` cursors may be
+//   actively reading `committed_mem_` and `committed_spill_`. Therefore,
+//   statement calls ONLY spill statement tiers (`stmt_mem_` /
+//   `stmt_conflict_ts_overrides_`) and NEVER flush `committed_mem_` or compact
+//   `committed_spill_`. Committed/undo spilling occurs strictly at statement
+//   boundaries (`CommitStatement` / `RollbackToSavepoint`), where
+//   `active_iterators_ == 0` is enforced.
 // =============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "common/config.hpp"
 #include "common/status.hpp"
+#include "txn/spill_store.hpp"
 
 namespace rocksql {
 
@@ -78,29 +95,71 @@ enum class WriteIntent {
   UPDATE_OR_DELETE,
 };
 
-// Buffered mutation entry in `stmt_write_set_` or `committed_`, keyed by
-// logical key (without the trailing 8-byte MVCC `~commit_ts` suffix).
+// Buffered mutation entry exposed by `TxnWriteBuffer` lookups and iterators,
+// keyed by logical key (without the trailing 8-byte MVCC `~commit_ts` suffix).
 struct WriteEntry {
   bool is_delete = false;
   WriteIntent intent = WriteIntent::UPDATE_OR_DELETE;
   std::string value;
 };
 
+// Point-in-time memory & spill observability snapshot for a `TxnWriteBuffer`.
+struct TxnBufferStats {
+  size_t resident_mem_bytes = 0;
+  size_t spilled_disk_bytes = 0;
+  size_t spill_count = 0;
+  size_t committed_count = 0;
+  size_t estimated_write_bytes = 0;
+  bool has_spilled = false;
+};
+
 // Per-transaction write buffer managing statement staging, committed-statement
-// mutations, MVCC write-intent merging, READ COMMITTED conflict timestamps, and
-// undo-log-backed savepoints.
+// mutations, MVCC write-intent merging, embedded READ COMMITTED conflict
+// timestamps, spill-to-disk tiers, and undo-log-backed savepoints.
 class TxnWriteBuffer {
  public:
-  using WriteMap = std::map<std::string, WriteEntry, std::less<>>;
+  // Conservative per-node heap overhead estimate (`std::map` RB-tree node +
+  // allocator metadata) so many small keys still trigger spilling before RSS
+  // grows unboundedly.
+  static constexpr size_t kMapNodeOverheadBytes = 64;
+
+ private:
+  friend struct TxnWriteBufferCodec;
+
+  enum class CommittedEntryKind : uint8_t {
+    PUT = 0,     // Live row/index mutation (`is_delete = false`)
+    DELETE = 1,  // MVCC deletion tombstone (`is_delete = true`)
+    ERASED = 2,  // Shadows an older spilled run after `ROLLBACK TO SAVEPOINT`
+                 // unwound a key with no pre-savepoint entry; hidden from all
+                 // reads, iterators, and `Commit()`.
+  };
+
+  struct InternalCommittedEntry {
+    CommittedEntryKind kind = CommittedEntryKind::PUT;
+    std::optional<uint64_t> conflict_ts;  // Populated under READ_COMMITTED
+    WriteEntry write_entry;
+  };
+
+  using StmtMap = std::map<std::string, WriteEntry, std::less<>>;
+  using CommittedMap =
+      std::map<std::string, InternalCommittedEntry, std::less<>>;
   using ConflictTsMap = std::map<std::string, uint64_t, std::less<>>;
 
-  // Forward-only read cursor over `committed_` restricted to `[start_key, end_key)`
-  // (where an empty `end_key` denotes an unbounded upper limit). Hides the
-  // underlying ordered container so `TxnIterator` stays decoupled from storage
-  // layout choices inside `TxnWriteBuffer`.
+ public:
+  // Forward-only read cursor over committed entries restricted to
+  // `[start_key, end_key)` (empty `end_key` denotes an unbounded upper limit).
+  // Uses a zero-allocation `CommittedMap::const_iterator` fast path when
+  // `committed_spill_` has no runs, and a positional-`pread()` K-Way merge
+  // across `committed_mem_` + `committed_spill_` runs when spilled.
   class Iterator {
    public:
-    Iterator() = default;
+    Iterator() noexcept;
+    ~Iterator() noexcept;
+
+    Iterator(const Iterator&) = delete;
+    Iterator& operator=(const Iterator&) = delete;
+    Iterator(Iterator&& other) noexcept;
+    Iterator& operator=(Iterator&& other) noexcept;
 
     [[nodiscard]] bool Valid() const noexcept;
     void Next();
@@ -112,64 +171,88 @@ class TxnWriteBuffer {
     // `is_delete == true`). Precondition: `Valid()` is true.
     [[nodiscard]] const WriteEntry& Entry() const;
 
+    // Returns any spill read/decode error latched during construction or
+    // `Next()`.
+    [[nodiscard]] const Status& status() const noexcept { return status_; }
+
    private:
     friend class TxnWriteBuffer;
 
-    Iterator(WriteMap::const_iterator cur, WriteMap::const_iterator end,
-             std::string end_key);
+    struct MergeState;
 
-    WriteMap::const_iterator cur_{};
-    WriteMap::const_iterator end_{};
+    explicit Iterator(const TxnWriteBuffer* owner) noexcept;
+    Iterator(const TxnWriteBuffer* owner, CommittedMap::const_iterator cur,
+             CommittedMap::const_iterator end, std::string end_key);
+    Iterator(const TxnWriteBuffer* owner, std::string_view start_key,
+             std::string_view end_key);
+
+    void AdvanceMemoryPastErased();
+    void AdvanceMerge();
+    [[nodiscard]] std::optional<uint64_t> ConflictTs() const noexcept;
+
+    const TxnWriteBuffer* owner_ = nullptr;
+    CommittedMap::const_iterator cur_{};
+    CommittedMap::const_iterator end_{};
     std::string end_key_;
+    std::unique_ptr<MergeState> merge_;
+    bool valid_ = false;
+    Status status_{};
   };
 
-  TxnWriteBuffer() = default;
-  ~TxnWriteBuffer() = default;
+  explicit TxnWriteBuffer(uint64_t txn_id = 0, TxnBufferConfig config = {});
+  ~TxnWriteBuffer() noexcept;
 
   TxnWriteBuffer(const TxnWriteBuffer&) = delete;
   TxnWriteBuffer& operator=(const TxnWriteBuffer&) = delete;
-  TxnWriteBuffer(TxnWriteBuffer&&) = default;
-  TxnWriteBuffer& operator=(TxnWriteBuffer&&) = default;
+  TxnWriteBuffer(TxnWriteBuffer&& other) noexcept;
+  TxnWriteBuffer& operator=(TxnWriteBuffer&& other) noexcept;
 
   // --- Statement-Level Staging ---------------------------------------------
 
-  // Buffers an encoded row or index mutation in `stmt_write_set_`.
+  // Buffers an encoded row or index mutation in the statement tier, enforcing
+  // `max_write_bytes` (53400) and phase-restricted statement spilling.
   // Invisible to `FindCommitted()` and `NewCommittedIterator()` until
   // `CommitStatement()`.
-  void BufferPut(std::string logical_key, std::string encoded_value,
-                 WriteIntent intent);
+  [[nodiscard]] Status BufferPut(std::string logical_key,
+                                 std::string encoded_value,
+                                 WriteIntent intent);
 
-  // Buffers a deletion tombstone in `stmt_write_set_`.
+  // Buffers a deletion tombstone in the statement tier, enforcing
+  // `max_write_bytes` (53400) and phase-restricted statement spilling.
   // Invisible to committed reads until `CommitStatement()`.
-  void BufferDelete(std::string logical_key);
+  [[nodiscard]] Status BufferDelete(std::string logical_key);
 
   // Returns true iff `logical_key` has already been buffered in the active
-  // `stmt_write_set_` (used to catch duplicate PKs within a single INSERT).
-  [[nodiscard]] bool HasPendingStatementWrite(
+  // statement tier (`stmt_mem_` or `stmt_spill_`).
+  [[nodiscard]] Result<bool> HasPendingStatementWrite(
       std::string_view logical_key) const;
 
-  // Returns true iff any mutation is staged in `stmt_write_set_`.
+  // Returns true iff any mutation is staged in `stmt_mem_` or `stmt_spill_`.
   [[nodiscard]] bool HasUncommittedStatementWrites() const noexcept {
-    return !stmt_write_set_.empty();
+    return !stmt_mem_.empty() || stmt_spill_.HasRuns();
   }
 
   // Records a per-key conflict-timestamp floor (`std::max`) observed after
   // `READ COMMITTED` EPQ re-reads of a concurrently committed row so
   // `CommitStatement()` promotes `std::max(stmt_read_ts, conflict_ts)` into
-  // `write_conflict_ts_` and subsequent `Commit()` validation succeeds cleanly.
-  void RecordReadCommittedConflictTs(std::string_view logical_key,
-                                     uint64_t conflict_ts);
+  // the committed entry's `conflict_ts`.
+  [[nodiscard]] Status RecordReadCommittedConflictTs(
+      std::string_view logical_key, uint64_t conflict_ts);
 
-  // Promotes all staged writes in `stmt_write_set_` into `committed_`, merges
-  // MVCC `WriteIntent` state, updates `READ_COMMITTED` conflict timestamps and
-  // the GC watermark (`min_write_conflict_ts_`), and clears `stmt_write_set_`.
-  // When `savepoints_` is empty, takes the zero-overhead fast path without
-  // writing to `undo_log_`.
-  void CommitStatement(uint64_t stmt_read_ts, IsolationLevel iso);
+  // Atomically promotes all staged writes from `stmt_mem_` / `stmt_spill_`
+  // into `committed_`, merges MVCC `WriteIntent` state, updates embedded
+  // `READ_COMMITTED` conflict timestamps and `min_write_conflict_ts_`, spills
+  // `{committed_mem_, undo_mem_}` if over `spill_bytes`, and clears the
+  // statement tier. When savepoints are active, any spill I/O error or undo
+  // cap (`2 * max_write_bytes`) unwinds committed state atomically back to its
+  // exact pre-statement state.
+  [[nodiscard]] Status CommitStatement(uint64_t stmt_read_ts,
+                                       IsolationLevel iso);
 
-  // Discards all staged writes from the current statement without modifying
-  // `committed_`, savepoints, or undo state.
-  void RollbackStatement();
+  // Discards all staged writes and EPQ overrides from the current statement
+  // (including unlinking any statement spill files) without modifying
+  // committed state, savepoints, or undo state.
+  void RollbackStatement() noexcept;
 
   // --- Savepoint Stack & Undo Log ------------------------------------------
 
@@ -179,15 +262,15 @@ class TxnWriteBuffer {
   void Savepoint(std::string name);
 
   // Rolls back committed-statement mutations to the topmost savepoint matching
-  // `name`, discarding any inner savepoints created after it while keeping the
-  // target savepoint itself active for future rollbacks. Also clears any
-  // staged `stmt_write_set_` writes. Returns SQLSTATE 3B001 if not found.
+  // `name`, discarding inner savepoints while keeping the target savepoint
+  // active. Also discards any staged statement writes. Returns SQLSTATE 3B001
+  // if not found.
   [[nodiscard]] Status RollbackToSavepoint(std::string_view name);
 
   // Destroys the topmost savepoint matching `name` and all savepoints created
-  // after it WITHOUT rolling back any mutations. Reclaims `undo_log_` memory
-  // immediately once no savepoints remain active. Returns SQLSTATE 3B001 if not
-  // found.
+  // after it WITHOUT rolling back any mutations. Reclaims `undo_mem_` and
+  // unlinks `undo_spill_` immediately once no savepoints remain active. Returns
+  // SQLSTATE 3B001 if not found.
   [[nodiscard]] Status ReleaseSavepoint(std::string_view name);
 
   [[nodiscard]] size_t SavepointDepth() const noexcept {
@@ -201,27 +284,35 @@ class TxnWriteBuffer {
 
   // --- Committed-State Inspection & Iteration ------------------------------
 
-  // Looks up `logical_key` in `committed_` (returns nullptr if absent; returns
-  // the tombstone `WriteEntry` when `is_delete == true`).
-  [[nodiscard]] const WriteEntry* FindCommitted(
+  // Looks up `logical_key` in `committed_` (`committed_mem_` +
+  // `committed_spill_`), returning `std::nullopt` if absent or `ERASED`, or
+  // the `WriteEntry` (including `is_delete == true` tombstones).
+  [[nodiscard]] Result<std::optional<WriteEntry>> FindCommitted(
       std::string_view logical_key) const;
 
-  // Returns a sorted iterator over `committed_` keys in `[start_key, end_key)`.
-  // An empty `end_key` denotes an unbounded upper limit. Entries include
-  // tombstones so two-way MVCC merges can suppress older RocksDB versions.
+  // Returns true iff `logical_key` has a live (`PUT` or `DELETE`, non-`ERASED`)
+  // committed entry without copying its value payload.
+  [[nodiscard]] Result<bool> HasCommitted(std::string_view logical_key) const;
+
+  // Returns a sorted iterator over live committed keys in `[start_key,
+  // end_key)` (empty `end_key` = unbounded). Includes tombstones so two-way
+  // MVCC merges suppress older RocksDB versions; excludes `ERASED` markers.
   [[nodiscard]] Iterator NewCommittedIterator(std::string_view start_key,
                                               std::string_view end_key) const;
 
-  // True iff no committed-statement writes are buffered (read-only fast path).
-  [[nodiscard]] bool Empty() const noexcept { return committed_.empty(); }
-
-  [[nodiscard]] size_t CommittedCount() const noexcept {
-    return committed_.size();
+  // True iff no live committed-statement writes are buffered (read-only fast
+  // path).
+  [[nodiscard]] bool Empty() const noexcept {
+    return live_committed_count_ == 0;
   }
 
-  // O(1) estimated RocksDB key+value payload bytes for all entries currently
-  // buffered in `committed_` (`sum of logical_key.size() + value.size() +
-  // sizeof(uint64_t)`), used by Group Commit batch-byte sizing.
+  [[nodiscard]] size_t CommittedCount() const noexcept {
+    return live_committed_count_;
+  }
+
+  // O(1) estimated RocksDB key+value payload bytes for all live entries
+  // currently in `committed_` (`sum of logical_key.size() + value.size() +
+  // sizeof(uint64_t)`), used for `max_write_bytes` and Group Commit sizing.
   [[nodiscard]] size_t EstimatedWriteBytes() const noexcept {
     return committed_bytes_;
   }
@@ -234,27 +325,45 @@ class TxnWriteBuffer {
 
   // Returns the earliest conflict-check `read_ts` recorded for `logical_key`
   // under `READ_COMMITTED`, or `std::nullopt` if none is recorded.
-  [[nodiscard]] std::optional<uint64_t> LookupWriteConflictTs(
+  [[nodiscard]] Result<std::optional<uint64_t>> LookupWriteConflictTs(
       std::string_view logical_key) const;
 
-  // Visits every entry in `committed_` in ascending logical-key order until
-  // `fn` returns `false` or all entries are visited.
-  void ForEachCommittedWrite(
+  // Visits every live committed entry in ascending logical-key order, passing
+  // `(logical_key, write_entry, conflict_ts)` until `fn` returns `false` or all
+  // entries are visited.
+  [[nodiscard]] Status ForEachCommittedWrite(
+      const std::function<bool(std::string_view, const WriteEntry&,
+                               std::optional<uint64_t>)>& fn) const;
+
+  // Convenience 2-arg overload omitting `conflict_ts`.
+  [[nodiscard]] Status ForEachCommittedWrite(
       const std::function<bool(std::string_view, const WriteEntry&)>& fn) const;
 
-  // Returns the number of undo records currently retained in `undo_log_`
-  // (primarily for verifying zero-overhead fast path and memory reclamation).
-  [[nodiscard]] size_t UndoLogSize() const noexcept { return undo_log_.size(); }
+  // Returns total undo records currently retained across `undo_mem_` and
+  // `undo_spill_`.
+  [[nodiscard]] size_t UndoLogSize() const noexcept {
+    return undo_mem_.size() + undo_spill_.TotalRecordCount();
+  }
+
+  [[nodiscard]] bool HasSpilledData() const noexcept {
+    return stmt_spill_.HasRuns() || stmt_override_spill_.HasRuns() ||
+           committed_spill_.HasRuns() || !undo_spill_.Empty();
+  }
+
+  [[nodiscard]] TxnBufferStats GetStats() const noexcept;
+
+  [[nodiscard]] const TxnBufferConfig& config() const noexcept {
+    return config_;
+  }
 
   // Resets all staged writes, committed writes, conflict timestamps, savepoints,
-  // and undo records back to an empty initial state.
-  void Clear();
+  // undo records, and spill files back to an empty initial state.
+  void Clear() noexcept;
 
  private:
   struct UndoRecord {
     std::string key;
-    std::optional<WriteEntry> prev_entry;
-    std::optional<uint64_t> prev_conflict_ts;
+    std::optional<InternalCommittedEntry> prev_entry;
     uint64_t prev_min_write_conflict_ts =
         std::numeric_limits<uint64_t>::max();
   };
@@ -266,15 +375,60 @@ class TxnWriteBuffer {
         std::numeric_limits<uint64_t>::max();
   };
 
-  WriteMap stmt_write_set_;
+  void ConfigureSpillStores() noexcept;
+
+  [[nodiscard]] Status CheckMaxWriteCap(size_t base_stmt_bytes,
+                                        size_t new_entry_bytes) const;
+
+  [[nodiscard]] Status MaybeSpillStatement();
+  [[nodiscard]] Status MaybeSpillBoundary();
+  [[nodiscard]] Status FlushStmt();
+  [[nodiscard]] Status FlushStmtOverrides();
+  [[nodiscard]] Status FlushCommitted();
+  [[nodiscard]] Status FlushUndo();
+  [[nodiscard]] Status PopUndoChunk();
+
+  [[nodiscard]] Result<std::optional<InternalCommittedEntry>>
+  FindCommittedInternal(std::string_view logical_key) const;
+
+  [[nodiscard]] Status PromoteStatementEntry(
+      const std::string& key, WriteEntry entry,
+      std::optional<uint64_t> override_ts, uint64_t stmt_read_ts,
+      IsolationLevel iso, uint64_t pre_stmt_min_ts);
+
+  [[nodiscard]] Status UnwindUndoTo(size_t target_undo_pos);
+
+  uint64_t txn_id_ = 0;
+  TxnBufferConfig config_{};
+
+  StmtMap stmt_mem_;
+  size_t stmt_mem_bytes_ = 0;
+  SortedSpillStore stmt_spill_;
+  size_t stmt_payload_bytes_ = 0;
+
   ConflictTsMap stmt_conflict_ts_overrides_;
-  WriteMap committed_;
+  size_t stmt_override_mem_bytes_ = 0;
+  SortedSpillStore stmt_override_spill_;
+
+  CommittedMap committed_mem_;
+  size_t committed_mem_bytes_ = 0;
+  SortedSpillStore committed_spill_;
+  size_t live_committed_count_ = 0;
   size_t committed_bytes_ = 0;
-  ConflictTsMap write_conflict_ts_;
   uint64_t min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();
 
-  std::vector<UndoRecord> undo_log_;
+  std::vector<UndoRecord> undo_mem_;
+  size_t undo_mem_bytes_ = 0;
+  size_t undo_total_bytes_ = 0;
+  UndoSpillLog undo_spill_;
   std::vector<SavepointEntry> savepoints_;
+
+  size_t spill_count_ = 0;
+
+  // Tracks active `TxnWriteBuffer::Iterator` instances so statement-boundary
+  // mutations/spills (`CommitStatement`, `RollbackToSavepoint`, `Clear`,
+  // `FlushCommitted`) assert `== 0` in debug builds.
+  mutable std::atomic<size_t> active_iterators_{0};
 };
 
 }  // namespace rocksql

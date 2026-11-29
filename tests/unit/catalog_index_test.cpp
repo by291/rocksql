@@ -80,12 +80,12 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
           table_id, std::vector<Value>{Value::MakeInt4(id)});
       auto val = RowCodec::EncodeLiveRow(
           1, std::vector<Value>{Value::MakeInt4(id), email});
-      txn->BufferPut(pk, val, WriteIntent::INSERT);
+      ASSERT_TRUE(txn->BufferPut(pk, val, WriteIntent::INSERT).ok());
     };
     put_row(1, Value::Null(TypeId::TEXT));
     put_row(2, Value::Null(TypeId::TEXT));
     put_row(3, Value::MakeText("alice@x.com"));
-    txn->CommitStatement();
+    ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
 
     CreateIndexRequest ireq;
@@ -99,12 +99,14 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
 
     // Verify backfilled index has 3 live entries visible to a new snapshot.
     auto reader = mgr.Begin();
-    auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
-    int count = 0;
-    for (; it->Valid(); it->Next()) {
-      ++count;
+    {
+      auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
+      int count = 0;
+      for (; it->Valid(); it->Next()) {
+        ++count;
+      }
+      EXPECT_EQ(count, 3);
     }
-    EXPECT_EQ(count, 3);
     mgr.Abort(reader.get());
   }
 
@@ -132,8 +134,10 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     ASSERT_TRUE(eng->CompactData().ok());
 
     auto reader = mgr.Begin();
-    auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
-    EXPECT_FALSE(it->Valid());
+    {
+      auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, idx_id));
+      EXPECT_FALSE(it->Valid());
+    }
     mgr.Abort(reader.get());
   }
 
@@ -162,9 +166,9 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
           table_id, std::vector<Value>{Value::MakeInt4(id)});
       auto val = RowCodec::EncodeLiveRow(
           1, std::vector<Value>{Value::MakeInt4(id), Value::MakeText(code)});
-      txn->BufferPut(pk, val, WriteIntent::INSERT);
+      ASSERT_TRUE(txn->BufferPut(pk, val, WriteIntent::INSERT).ok());
     }
-    txn->CommitStatement();
+    ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
   }
 
@@ -199,12 +203,14 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
   EXPECT_GT(mgr.CurrentTimestamp(), ts_before);
 
   auto reader = mgr.Begin();
-  auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, 1));
-  int count = 0;
-  for (; it->Valid(); it->Next()) {
-    ++count;
+  {
+    auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, 1));
+    int count = 0;
+    for (; it->Valid(); it->Next()) {
+      ++count;
+    }
+    EXPECT_EQ(count, 3);
   }
-  EXPECT_EQ(count, 3);
   mgr.Abort(reader.get());
 
   std::filesystem::remove_all(tmp);
@@ -236,19 +242,19 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
       auto val = RowCodec::EncodeLiveRow(
           1, std::vector<Value>{Value::MakeText(player), score,
                                 Value::MakeInt8(rid)});
-      txn->BufferPut(pk, val, WriteIntent::INSERT);
+      EXPECT_TRUE(txn->BufferPut(pk, val, WriteIntent::INSERT).ok());
       return pk;
     };
     insert_row("bob", Value::MakeInt4(10));
     insert_row("alice", Value::MakeInt4(10));
     insert_row("zoe", Value::Null(TypeId::INT4));
     std::string doomed_pk = insert_row("ghost", Value::MakeInt4(999));
-    txn->CommitStatement();
+    ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
 
     auto del_txn = mgr.Begin();
-    del_txn->BufferDelete(doomed_pk);
-    del_txn->CommitStatement();
+    ASSERT_TRUE(del_txn->BufferDelete(doomed_pk).ok());
+    ASSERT_TRUE(del_txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(del_txn.get()).ok());
   }
 
@@ -273,20 +279,21 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
   const uint32_t iid = idx.value().index_id;
 
   auto reader = mgr.Begin();
-  auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(tid, iid));
   std::vector<std::string> ordered_players;
   const std::vector<TypeId> idx_types{TypeId::INT4, TypeId::TEXT};
   const std::vector<bool> is_desc{true, false};
   const std::vector<TypeId> pk_types{TypeId::INT8};
-
-  for (; it->Valid(); it->Next()) {
-    auto decoded = KeyCodec::DecodeIndexEntry(
-        it->LogicalKey(), it->Value(), /*is_unique=*/false, idx_types, is_desc,
-        pk_types);
-    ASSERT_TRUE(decoded.ok()) << decoded.status().message();
-    ordered_players.push_back(decoded.value().idx_vals[1].GetText());
+  {
+    auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(tid, iid));
+    for (; it->Valid(); it->Next()) {
+      auto decoded = KeyCodec::DecodeIndexEntry(
+          it->LogicalKey(), it->Value(), /*is_unique=*/false, idx_types, is_desc,
+          pk_types);
+      ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+      ordered_players.push_back(decoded.value().idx_vals[1].GetText());
+    }
+    ASSERT_TRUE(it->status().ok());
   }
-  ASSERT_TRUE(it->status().ok());
   mgr.Abort(reader.get());
 
   // PostgreSQL DESC defaults to NULLS FIRST, so NULL ('zoe') precedes 10,
@@ -459,20 +466,26 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     t2_id = cat->CreateTable(r2).value()->table_id;
 
     auto txn = mgr.Begin();
-    txn->BufferPut(
-        KeyCodec::EncodeTableLogicalKey(
-            t1_id, std::vector<Value>{Value::MakeInt4(1)}),
-        RowCodec::EncodeLiveRow(
-            1, std::vector<Value>{Value::MakeInt4(1), Value::MakeInt4(10),
-                                  Value::MakeText("x")}),
-        WriteIntent::INSERT);
-    txn->BufferPut(
-        KeyCodec::EncodeTableLogicalKey(
-            t2_id, std::vector<Value>{Value::MakeInt4(1)}),
-        RowCodec::EncodeLiveRow(
-            1, std::vector<Value>{Value::MakeInt4(1), Value::MakeInt4(20)}),
-        WriteIntent::INSERT);
-    txn->CommitStatement();
+    ASSERT_TRUE(txn
+                    ->BufferPut(
+                        KeyCodec::EncodeTableLogicalKey(
+                            t1_id, std::vector<Value>{Value::MakeInt4(1)}),
+                        RowCodec::EncodeLiveRow(
+                            1, std::vector<Value>{Value::MakeInt4(1),
+                                                  Value::MakeInt4(10),
+                                                  Value::MakeText("x")}),
+                        WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(txn
+                    ->BufferPut(
+                        KeyCodec::EncodeTableLogicalKey(
+                            t2_id, std::vector<Value>{Value::MakeInt4(1)}),
+                        RowCodec::EncodeLiveRow(
+                            1, std::vector<Value>{Value::MakeInt4(1),
+                                                  Value::MakeInt4(20)}),
+                        WriteIntent::INSERT)
+                    .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
 
     t1_idx1 = cat->CreateIndex({"public", "idx_t1_a", "t1", false, false, {{1, false}}},

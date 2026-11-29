@@ -178,11 +178,17 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
         break;
 
       case detail::PostLockCheckAction::REFRESHED:
-        txn_->RecordReadCommittedConflictTs(old_pk_key,
-                                            epq_res.value().commit_ts);
-        detail::RecordRowIndexConflictTs(*table_, epq_res.value().fresh_row,
-                                         pk_vals, epq_res.value().commit_ts,
-                                         txn_);
+        if (Status st = txn_->RecordReadCommittedConflictTs(
+                old_pk_key, epq_res.value().commit_ts);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = detail::RecordRowIndexConflictTs(
+                *table_, epq_res.value().fresh_row, pk_vals,
+                epq_res.value().commit_ts, txn_);
+            !st.ok()) {
+          return st;
+        }
         prep[r].epq_refreshed = true;
         prep[r].fresh_row = std::move(epq_res.value().fresh_row);
         any_epq_refreshed = true;
@@ -393,7 +399,11 @@ Status PhysicalUpdate::Finalize() {
   //     and deferred `23505` on a concurrently inserted key.
   auto key_exists_for_unique_check =
       [&](const std::string& key) -> Result<bool> {
-    if (txn_->HasLocalWrite(key) ||
+    auto has_local = txn_->HasLocalWrite(key);
+    if (!has_local.ok()) {
+      return has_local.status();
+    }
+    if (has_local.value() ||
         txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
       auto existing = txn_->Get(key);
       if (!existing.ok()) {
@@ -495,11 +505,15 @@ Status PhysicalUpdate::Finalize() {
   // transitions to `WriteIntent::UPDATE_OR_DELETE`.
   for (const RowMutationPlan& plan : plans) {
     if (plan.old_pk_key != plan.new_pk_key) {
-      txn_->BufferDelete(plan.old_pk_key);
+      if (Status st = txn_->BufferDelete(plan.old_pk_key); !st.ok()) {
+        return st;
+      }
     }
     for (size_t idx_i = 0; idx_i < num_indexes; ++idx_i) {
       if (plan.old_idx[idx_i].key != plan.new_idx[idx_i].key) {
-        txn_->BufferDelete(plan.old_idx[idx_i].key);
+        if (Status st = txn_->BufferDelete(plan.old_idx[idx_i].key); !st.ok()) {
+          return st;
+        }
       }
     }
   }
@@ -511,8 +525,11 @@ Status PhysicalUpdate::Finalize() {
          vacated_pk_keys.contains(plan.new_pk_key))
             ? WriteIntent::UPDATE_OR_DELETE
             : WriteIntent::INSERT;
-    txn_->BufferPut(std::move(plan.new_pk_key),
-                    std::move(plan.new_encoded_row), pk_intent);
+    if (Status st = txn_->BufferPut(std::move(plan.new_pk_key),
+                                    std::move(plan.new_encoded_row), pk_intent);
+        !st.ok()) {
+      return st;
+    }
 
     for (size_t idx_i = 0; idx_i < num_indexes; ++idx_i) {
       detail::EncodedIndexRecord& old_rec = plan.old_idx[idx_i];
@@ -522,15 +539,22 @@ Status PhysicalUpdate::Finalize() {
         if (old_rec.val == new_rec.val) {
           continue;
         }
-        txn_->BufferPut(std::move(new_rec.key), std::move(new_rec.val),
-                        WriteIntent::UPDATE_OR_DELETE);
+        if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                        std::move(new_rec.val),
+                                        WriteIntent::UPDATE_OR_DELETE);
+            !st.ok()) {
+          return st;
+        }
       } else {
         const WriteIntent idx_intent =
             vacated_idx_keys[idx_i].contains(new_rec.key)
                 ? WriteIntent::UPDATE_OR_DELETE
                 : WriteIntent::INSERT;
-        txn_->BufferPut(std::move(new_rec.key), std::move(new_rec.val),
-                        idx_intent);
+        if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                        std::move(new_rec.val), idx_intent);
+            !st.ok()) {
+          return st;
+        }
       }
     }
   }

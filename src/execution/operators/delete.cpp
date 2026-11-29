@@ -105,9 +105,15 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     // scans `(RocksDB @ read_ts_) MERGE txn_write_set_` and ignores
     // `stmt_write_set_`, buffering deletes in `Consume()` never perturbs the
     // upstream scan.
-    txn_->BufferDelete(old_pk_key);
+    if (Status st = txn_->BufferDelete(old_pk_key); !st.ok()) {
+      return st;
+    }
     if (epq_conflict_ts.has_value()) {
-      txn_->RecordReadCommittedConflictTs(old_pk_key, *epq_conflict_ts);
+      if (Status st = txn_->RecordReadCommittedConflictTs(old_pk_key,
+                                                         *epq_conflict_ts);
+          !st.ok()) {
+        return st;
+      }
     }
 
     // Buffer tombstones for every attached secondary and unique index entry
@@ -116,9 +122,15 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       const detail::EncodedIndexRecord idx_rec =
           detail::EncodeIndexRecordFromRow(table_->table_id, idx, row_vals,
                                            pk_vals);
-      txn_->BufferDelete(idx_rec.key);
+      if (Status st = txn_->BufferDelete(idx_rec.key); !st.ok()) {
+        return st;
+      }
       if (epq_conflict_ts.has_value()) {
-        txn_->RecordReadCommittedConflictTs(idx_rec.key, *epq_conflict_ts);
+        if (Status st = txn_->RecordReadCommittedConflictTs(idx_rec.key,
+                                                           *epq_conflict_ts);
+            !st.ok()) {
+          return st;
+        }
       }
     }
 

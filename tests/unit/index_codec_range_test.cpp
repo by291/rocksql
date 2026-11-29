@@ -355,10 +355,14 @@ TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
   auto t1 = mgr.Begin();
   for (int i = 1; i <= 5; ++i) {
     auto k = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(i)});
-    t1->BufferPut(k, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(i)}),
-                  WriteIntent::INSERT);
+    ASSERT_TRUE(
+        t1->BufferPut(k,
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(i)}),
+                      WriteIntent::INSERT)
+            .ok());
   }
-  t1->CommitStatement();
+  ASSERT_TRUE(t1->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
   auto t2 = mgr.Begin();
@@ -366,19 +370,22 @@ TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
   auto k2 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(2)});
   auto k3 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(3)});
   auto k5 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(5)});
-  t2->BufferDelete(k3);
-  t2->CommitStatement();
+  ASSERT_TRUE(t2->BufferDelete(k3).ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
 
   // Half-open [k2, k5) should return k2 and k4 only (k3 deleted, k5 excluded)
-  auto it = t2->ScanRange(k2, k5);
   std::vector<int32_t> seen;
-  while (it->Valid()) {
-    auto pk = KeyCodec::DecodeTablePkValues(it->LogicalKey(), std::vector<TypeId>{TypeId::INT4});
-    ASSERT_TRUE(pk.ok());
-    seen.push_back(pk.value()[0].GetInt4());
-    it->Next();
+  {
+    auto it = t2->ScanRange(k2, k5);
+    while (it->Valid()) {
+      auto pk = KeyCodec::DecodeTablePkValues(it->LogicalKey(),
+                                              std::vector<TypeId>{TypeId::INT4});
+      ASSERT_TRUE(pk.ok());
+      seen.push_back(pk.value()[0].GetInt4());
+      it->Next();
+    }
+    ASSERT_TRUE(it->status().ok());
   }
-  ASSERT_TRUE(it->status().ok());
   EXPECT_EQ(seen, (std::vector<int32_t>{2, 4}));
   mgr.Abort(t2.get());
   std::filesystem::remove_all(tmp);
@@ -400,28 +407,56 @@ TEST(IndexCodecRangeTest, ScanRangeEdgeCasesUnboundedEmptyAndWriteSetBounds) {
 
   {
     auto t1 = mgr.Begin();
-    t1->BufferPut(k1, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(10)}),
-                  WriteIntent::INSERT);
-    t1->BufferPut(k3, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(30)}),
-                  WriteIntent::INSERT);
-    t1->BufferPut(k_t2, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(99)}),
-                  WriteIntent::INSERT);
-    t1->CommitStatement();
+    ASSERT_TRUE(
+        t1->BufferPut(k1,
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(10)}),
+                      WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(
+        t1->BufferPut(k3,
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(30)}),
+                      WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(
+        t1->BufferPut(k_t2,
+                      RowCodec::EncodeLiveRow(
+                          1, std::vector<Value>{Value::MakeInt4(99)}),
+                      WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
   }
 
   auto t2 = mgr.Begin();
   // Write-set adds k2 (inside range), updates k3, adds k4 (at upper bound!), and keeps k5 in-flight
-  t2->BufferPut(k2, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(200)}),
-                WriteIntent::INSERT);
-  t2->BufferPut(k3, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(300)}),
-                WriteIntent::UPDATE_OR_DELETE);
-  t2->BufferPut(k4, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(400)}),
-                WriteIntent::INSERT);
-  t2->CommitStatement();
+  ASSERT_TRUE(
+      t2->BufferPut(k2,
+                    RowCodec::EncodeLiveRow(
+                        1, std::vector<Value>{Value::MakeInt4(200)}),
+                    WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(
+      t2->BufferPut(k3,
+                    RowCodec::EncodeLiveRow(
+                        1, std::vector<Value>{Value::MakeInt4(300)}),
+                    WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(
+      t2->BufferPut(k4,
+                    RowCodec::EncodeLiveRow(
+                        1, std::vector<Value>{Value::MakeInt4(400)}),
+                    WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
   // In-flight stmt_write_set_ write must remain invisible to ScanRange
-  t2->BufferPut(k2, RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(999)}),
-                WriteIntent::UPDATE_OR_DELETE);
+  ASSERT_TRUE(
+      t2->BufferPut(k2,
+                    RowCodec::EncodeLiveRow(
+                        1, std::vector<Value>{Value::MakeInt4(999)}),
+                    WriteIntent::UPDATE_OR_DELETE)
+          .ok());
 
   // 1. Half-open [k2, k4) returns k2=200 and k3=300, excluding k1 and write-set k4
   {
@@ -536,12 +571,14 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto txn = mgr.Begin();
-    auto it = txn->ScanRange("a\x00"s, "b");
     std::vector<std::string> seen;
-    for (; it->Valid(); it->Next()) {
-      seen.emplace_back(it->LogicalKey());
+    {
+      auto it = txn->ScanRange("a\x00"s, "b");
+      for (; it->Valid(); it->Next()) {
+        seen.emplace_back(it->LogicalKey());
+      }
+      ASSERT_TRUE(it->status().ok());
     }
-    ASSERT_TRUE(it->status().ok());
     EXPECT_EQ(seen, (std::vector<std::string>{"a\x00"s, "ab"}));
     mgr.Abort(txn.get());
     std::filesystem::remove_all(tmp);
