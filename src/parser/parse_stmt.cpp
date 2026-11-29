@@ -989,6 +989,14 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
           !PbNodes(elem.opclassopts, elem.n_opclassopts).empty()) {
         return Unsupported("collation or opclass in ON CONFLICT arbiter");
       }
+      if ((elem.ordering != PG_QUERY__SORT_BY_DIR__SORT_BY_DIR_UNDEFINED &&
+           elem.ordering != PG_QUERY__SORT_BY_DIR__SORTBY_DEFAULT) ||
+          (elem.nulls_ordering !=
+               PG_QUERY__SORT_BY_NULLS__SORT_BY_NULLS_UNDEFINED &&
+           elem.nulls_ordering !=
+               PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_DEFAULT)) {
+        return Unsupported("explicit ordering in ON CONFLICT arbiter");
+      }
 
       const std::string_view col_name = PbStr(elem.name);
       if (col_name.empty()) {

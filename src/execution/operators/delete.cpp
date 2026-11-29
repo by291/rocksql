@@ -85,6 +85,13 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       }
     }
   }
+  if (returning_state_ != nullptr &&
+      returning_state_->output_types.size() !=
+          user_col_count_ + extra_returning_col_slots_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalDelete::Consume: RETURNING output type count mismatch");
+  }
 
   SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;

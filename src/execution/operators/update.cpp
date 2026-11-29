@@ -5,6 +5,7 @@
 #include "execution/dml_operators.hpp"
 #include "execution/operators/update_plan_buffer.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -637,9 +638,69 @@ Status PhysicalUpdate::FinalizeSlowPath() {
     return latest.value().exists && !latest.value().is_tombstone;
   };
 
-  // Step B1: Stream plans to lock changed destination PKs and verify external
-  // uniqueness for all non-vacated destination PK and UNIQUE index keys
-  // before buffering any mutation into `txn_`.
+  // Step B1: Stream plans to lock and verify external uniqueness for all
+  // non-vacated destination UNIQUE secondary index keys FIRST (in ascending
+  // `index_id` order), then lock and verify changed destination PKs SECOND,
+  // preserving canonical `unique idx -> pk` lock ordering with concurrent
+  // `INSERT ... ON CONFLICT` sessions before buffering any writes into `txn_`.
+  const auto& affected_idx = slow_path_buffer_->affected_index_indices();
+  const auto& unique_pos = slow_path_buffer_->unique_affected_positions();
+  if (!unique_pos.empty()) {
+    std::vector<size_t> sorted_unique_pos(unique_pos.begin(), unique_pos.end());
+    std::sort(sorted_unique_pos.begin(), sorted_unique_pos.end(),
+              [&](size_t a, size_t b) {
+                return table_->indexes[affected_idx[a]].index_id <
+                       table_->indexes[affected_idx[b]].index_id;
+              });
+
+    const Status uq_st = slow_path_buffer_->ForEachPlan(
+        [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
+          if (exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          for (size_t j : sorted_unique_pos) {
+            const detail::EncodedIndexRecord& old_rec = plan.old_idx[j];
+            const detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
+            if (!new_rec.is_unique_non_null || old_rec.key == new_rec.key) {
+              continue;
+            }
+
+            auto dst_idx_lock = txn_->AcquireRowLock(
+                new_rec.key, table_->table_id, RowLockMode::EXCLUSIVE,
+                LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+            if (!dst_idx_lock.ok()) {
+              return dst_idx_lock.status();
+            }
+
+            auto vac_res = slow_path_buffer_->VacatedContains(new_rec.key);
+            if (!vac_res.ok()) {
+              return vac_res.status();
+            }
+            if (!vac_res.value()) {
+              auto exists = key_exists_for_unique_check(new_rec.key);
+              if (!exists.ok()) {
+                return exists.status();
+              }
+              if (exists.value()) {
+                const IndexCatalogEntry& idx =
+                    table_->indexes[affected_idx[j]];
+                return Status::Error(
+                    SqlState::UNIQUE_VIOLATION,
+                    "duplicate key value violates unique constraint \"" +
+                        idx.index_name + "\"");
+              }
+            }
+          }
+          return Status::Ok();
+        });
+    if (!uq_st.ok()) {
+      return uq_st;
+    }
+  }
+
   if (slow_path_buffer_->modifies_pk()) {
     const Status pk_st = slow_path_buffer_->ForEachPlan(
         [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
@@ -680,50 +741,6 @@ Status PhysicalUpdate::FinalizeSlowPath() {
         });
     if (!pk_st.ok()) {
       return pk_st;
-    }
-  }
-
-  const auto& affected_idx = slow_path_buffer_->affected_index_indices();
-  const auto& unique_pos = slow_path_buffer_->unique_affected_positions();
-  if (!unique_pos.empty()) {
-    const Status uq_st = slow_path_buffer_->ForEachPlan(
-        [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
-          if (exec_ctx_ != nullptr) {
-            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-              return st;
-            }
-          }
-
-          for (size_t j : unique_pos) {
-            const detail::EncodedIndexRecord& old_rec = plan.old_idx[j];
-            const detail::EncodedIndexRecord& new_rec = plan.new_idx[j];
-            if (!new_rec.is_unique_non_null || old_rec.key == new_rec.key) {
-              continue;
-            }
-
-            auto vac_res = slow_path_buffer_->VacatedContains(new_rec.key);
-            if (!vac_res.ok()) {
-              return vac_res.status();
-            }
-            if (!vac_res.value()) {
-              auto exists = key_exists_for_unique_check(new_rec.key);
-              if (!exists.ok()) {
-                return exists.status();
-              }
-              if (exists.value()) {
-                const IndexCatalogEntry& idx =
-                    table_->indexes[affected_idx[j]];
-                return Status::Error(
-                    SqlState::UNIQUE_VIOLATION,
-                    "duplicate key value violates unique constraint \"" +
-                        idx.index_name + "\"");
-              }
-            }
-          }
-          return Status::Ok();
-        });
-    if (!uq_st.ok()) {
-      return uq_st;
     }
   }
 

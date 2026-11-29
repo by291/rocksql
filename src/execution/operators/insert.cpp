@@ -137,18 +137,18 @@ Result<bool> PhysicalInsert::KeyExistsForInsertCheck(
     return get_res.value().has_value();
   }
 
-  // 3. Under `READ COMMITTED`, inspect the latest committed version so
-  //    concurrently inserted rows fail immediately with `23505` and
-  //    concurrently deleted rows (tombstones) do not trigger false conflicts.
-  if (txn_->isolation_level() == IsolationLevel::READ_COMMITTED) {
-    auto latest_res = txn_->GetLatestCommittedRow(logical_key);
-    if (!latest_res.ok()) {
-      return latest_res.status();
-    }
-    if (latest_res.value().exists &&
-        latest_res.value().commit_ts > txn_->read_ts()) {
-      return !latest_res.value().is_tombstone;
-    }
+  // 3. Inspect the latest committed version across ALL isolation levels
+  //    (matching `TxnManager::ValidateTxnMvccWrites`'s `WriteIntent::INSERT`
+  //    rule: live committed rows raise `23505`, while committed tombstones
+  //    allow a fresh insert at a newer `commit_ts`), while step 2 above
+  //    already recorded `SsiManager::OnReadPoint` under `SERIALIZABLE`.
+  auto latest_res = txn_->GetLatestCommittedRow(logical_key);
+  if (!latest_res.ok()) {
+    return latest_res.status();
+  }
+  if (latest_res.value().exists &&
+      latest_res.value().commit_ts > txn_->read_ts()) {
+    return !latest_res.value().is_tombstone;
   }
 
   return get_res.value().has_value();
@@ -163,17 +163,26 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
 
-  // Build canonical arbiter probe descriptors for this row:
-  // non-NULL unique secondary index keys sorted by ascending `index_id` FIRST,
-  // followed by `pk_key` LAST (matching `ON CONFLICT (unique_col) DO UPDATE`'s
-  // `idx_key -> conflict_pk_key` order to prevent AB-BA lock deadlocks).
-  struct ArbiterCandidate {
+  // Build the canonical list of ALL non-NULL unique keys this proposed row
+  // could insert: non-NULL unique secondary index keys sorted by ascending
+  // `index_id` FIRST, followed by `proposed_pk_key` LAST (for keyed tables).
+  //
+  // Each entry is tagged with `is_arbiter`:
+  //   - During normal probing, we lock & probe ONLY `is_arbiter` entries so
+  //     a `DO UPDATE` that conflicts on its arbiter does not take unnecessary
+  //     locks on unrelated `EXCLUDED` unique index values.
+  //   - Before entering Branch B (insert), we ensure EVERY entry in
+  //     `all_unique_keys` is locked in canonical order (`unique idx -> pk`) so
+  //     concurrent `ON CONFLICT` sessions targeting different arbiters
+  //     serialize cleanly instead of racing into commit-time `23505`.
+  struct UniqueKeyCandidate {
     bool is_pk = false;
+    bool is_arbiter = false;
     std::string key;
     const IndexCatalogEntry* idx = nullptr;
   };
 
-  std::vector<ArbiterCandidate> arbiters;
+  std::vector<UniqueKeyCandidate> all_unique_keys;
   std::vector<Value> proposed_pk_vals;
   std::string proposed_pk_key;
 
@@ -186,12 +195,23 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         KeyCodec::EncodeTableLogicalKey(table_->table_id, proposed_pk_vals);
   }
 
-  auto try_add_unique_index_arbiter = [&](const IndexCatalogEntry& idx) {
+  std::vector<const IndexCatalogEntry*> sorted_unique_indexes;
+  for (const IndexCatalogEntry& idx : table_->indexes) {
+    if (idx.is_unique) {
+      sorted_unique_indexes.push_back(&idx);
+    }
+  }
+  std::sort(sorted_unique_indexes.begin(), sorted_unique_indexes.end(),
+            [](const IndexCatalogEntry* a, const IndexCatalogEntry* b) {
+              return a->index_id < b->index_id;
+            });
+
+  for (const IndexCatalogEntry* idx : sorted_unique_indexes) {
     std::vector<Value> idx_vals;
     std::vector<bool> idx_desc;
-    idx_vals.reserve(idx.key_columns.size());
-    idx_desc.reserve(idx.key_columns.size());
-    for (const IndexColumnDef& kc : idx.key_columns) {
+    idx_vals.reserve(idx->key_columns.size());
+    idx_desc.reserve(idx->key_columns.size());
+    for (const IndexColumnDef& kc : idx->key_columns) {
       idx_vals.push_back(excluded_user_row[kc.col_idx]);
       idx_desc.push_back(kc.is_desc);
     }
@@ -202,42 +222,31 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     // and no conflict can occur on this unique index.
     bool has_null = false;
     std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-        table_->table_id, idx.index_id, idx_vals, idx_desc,
+        table_->table_id, idx->index_id, idx_vals, idx_desc,
         std::span<const Value>{}, &has_null);
     if (!has_null) {
-      arbiters.push_back(ArbiterCandidate{false, std::move(idx_key), &idx});
-    }
-  };
-
-  if (on_conflict_->arbiter_kind == OnConflictArbiterKind::PRIMARY_KEY) {
-    arbiters.push_back(ArbiterCandidate{true, proposed_pk_key, nullptr});
-  } else if (on_conflict_->arbiter_kind ==
-             OnConflictArbiterKind::UNIQUE_INDEX) {
-    for (const IndexCatalogEntry& idx : table_->indexes) {
-      if (idx.is_unique && idx.index_id == on_conflict_->arbiter_index_id) {
-        try_add_unique_index_arbiter(idx);
-        break;
-      }
-    }
-  } else {
-    // `ANY_UNIQUE` (`ON CONFLICT DO NOTHING` with no explicit arbiter).
-    std::vector<const IndexCatalogEntry*> unique_indexes;
-    for (const IndexCatalogEntry& idx : table_->indexes) {
-      if (idx.is_unique) {
-        unique_indexes.push_back(&idx);
-      }
-    }
-    std::sort(unique_indexes.begin(), unique_indexes.end(),
-              [](const IndexCatalogEntry* a, const IndexCatalogEntry* b) {
-                return a->index_id < b->index_id;
-              });
-    for (const IndexCatalogEntry* idx : unique_indexes) {
-      try_add_unique_index_arbiter(*idx);
-    }
-    if (!table_->has_hidden_rowid) {
-      arbiters.push_back(ArbiterCandidate{true, proposed_pk_key, nullptr});
+      const bool is_arbiter =
+          (on_conflict_->arbiter_kind == OnConflictArbiterKind::ANY_UNIQUE) ||
+          (on_conflict_->arbiter_kind == OnConflictArbiterKind::UNIQUE_INDEX &&
+           idx->index_id == on_conflict_->arbiter_index_id);
+      all_unique_keys.push_back(
+          UniqueKeyCandidate{false, is_arbiter, std::move(idx_key), idx});
     }
   }
+
+  if (!table_->has_hidden_rowid) {
+    const bool is_arbiter =
+        (on_conflict_->arbiter_kind == OnConflictArbiterKind::ANY_UNIQUE) ||
+        (on_conflict_->arbiter_kind == OnConflictArbiterKind::PRIMARY_KEY);
+    all_unique_keys.push_back(
+        UniqueKeyCandidate{true, is_arbiter, proposed_pk_key, nullptr});
+  }
+
+  // Starts false so `DO UPDATE` / `DO NOTHING` conflicts lock only arbiters.
+  // Flips to true if Branch B needs an unprobed non-NULL unique index key that
+  // precedes an already-held lock in canonical order, triggering a clean
+  // rollback-to-mark and canonical lock pass.
+  bool lock_all_unique_keys = false;
 
   for (int attempt = 0; attempt < kMaxConflictRetries; ++attempt) {
     if (exec_ctx_ != nullptr) {
@@ -248,28 +257,40 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
     // Capture a single lock undo mark BEFORE probing any arbiter key so
     // `DO NOTHING`, `WHERE`-skipped `DO UPDATE`, or a retry after concurrent
-    // delete releases every lock acquired during this attempt cleanly.
+    // delete / lock-order escalation releases every lock cleanly.
     const size_t row_lock_mark = txn_->CaptureLockUndoMark();
 
     bool conflict_found = false;
     bool intra_stmt_conflict = false;
-    const ArbiterCandidate* hit_arbiter = nullptr;
+    const UniqueKeyCandidate* hit_arbiter = nullptr;
     std::string conflict_val;
+    std::vector<bool> locked_mask(all_unique_keys.size(), false);
 
-    for (const ArbiterCandidate& cand : arbiters) {
-      auto pending_res = txn_->HasPendingStatementWrite(cand.key);
-      if (!pending_res.ok()) {
-        return pending_res.status();
-      }
-      if (pending_res.value()) {
-        if (!stmt_vacated_keys_.contains(cand.key)) {
-          conflict_found = true;
-          intra_stmt_conflict = true;
-          hit_arbiter = &cand;
-          break;
-        }
-        // Key was vacated by an earlier row's `DO UPDATE` in this statement.
+    for (size_t i = 0; i < all_unique_keys.size(); ++i) {
+      const UniqueKeyCandidate& cand = all_unique_keys[i];
+      if (!lock_all_unique_keys && !cand.is_arbiter) {
         continue;
+      }
+
+      if (cand.is_arbiter) {
+        auto pending_res = txn_->HasPendingStatementWrite(cand.key);
+        if (!pending_res.ok()) {
+          return pending_res.status();
+        }
+        if (pending_res.value()) {
+          if (!stmt_vacated_keys_.contains(cand.key)) {
+            conflict_found = true;
+            intra_stmt_conflict = true;
+            hit_arbiter = &cand;
+            break;
+          }
+          // Key was vacated by an earlier row's `DO UPDATE` in this statement;
+          // still lock it if `lock_all_unique_keys` is active so Branch B holds
+          // its canonical lock.
+          if (!lock_all_unique_keys) {
+            continue;
+          }
+        }
       }
 
       auto lock_res = txn_->AcquireRowLock(
@@ -277,6 +298,23 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
       if (!lock_res.ok()) {
         return lock_res.status();
+      }
+      locked_mask[i] = true;
+
+      if (!cand.is_arbiter) {
+        continue;
+      }
+
+      // Skip MVCC probe if this key was already vacated in `stmt_write_set_`
+      // during this statement (the lock above is only held for Branch B).
+      if (stmt_vacated_keys_.contains(cand.key)) {
+        auto pending_res = txn_->HasPendingStatementWrite(cand.key);
+        if (!pending_res.ok()) {
+          return pending_res.status();
+        }
+        if (pending_res.value()) {
+          continue;
+        }
       }
 
       // Always call `txn_->Get` first to record SSI point reads under
@@ -297,6 +335,21 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
         const Transaction::LatestCommittedRow& latest = latest_res.value();
         if (latest.exists && latest.commit_ts > txn_->read_ts()) {
+          if (on_conflict_->action == ast::OnConflictAction::DO_NOTHING) {
+            // PostgreSQL `REPEATABLE READ` / `SERIALIZABLE` semantics:
+            // `ON CONFLICT DO NOTHING` skips any live conflicting tuple
+            // (including one concurrently inserted or updated after our
+            // snapshot) without raising `40001`, and treats a committed
+            // tombstone as non-conflicting.
+            if (!latest.is_tombstone) {
+              conflict_found = true;
+              hit_arbiter = &cand;
+              conflict_val = latest.value;
+              break;
+            }
+            continue;
+          }
+
           if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
             return Status::Error(
                 SqlState::SERIALIZATION_FAILURE,
@@ -326,6 +379,81 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     // -------------------------------------------------------------------------
     if (conflict_found) {
       if (on_conflict_->action == ast::OnConflictAction::DO_NOTHING) {
+        if (!intra_stmt_conflict && !hit_arbiter->is_pk) {
+          // A unique secondary index conflict may point to a row currently
+          // locked by an uncommitted `DELETE` or `UPDATE` (which holds `PK`
+          // without locking secondary index keys to avoid AB-BA deadlocks).
+          // Lock `conflict_pk_key` in canonical `idx -> pk` order and confirm
+          // the row is still live and still maps to `hit_arbiter->key`; if a
+          // concurrent `DELETE`/`UPDATE` vacated it, release locks and retry.
+          const IndexCatalogEntry& idx = *hit_arbiter->idx;
+          std::vector<LogicalType> idx_types;
+          std::vector<bool> idx_desc;
+          idx_types.reserve(idx.key_columns.size());
+          idx_desc.reserve(idx.key_columns.size());
+          for (const IndexColumnDef& kc : idx.key_columns) {
+            idx_types.push_back(table_->columns[kc.col_idx].type);
+            idx_desc.push_back(kc.is_desc);
+          }
+
+          auto dec_idx = KeyCodec::DecodeIndexEntry(
+              hit_arbiter->key, conflict_val, /*is_unique=*/true, idx_types,
+              idx_desc, pk_types_);
+          if (!dec_idx.ok()) {
+            return dec_idx.status();
+          }
+
+          const std::string conflict_pk_key = KeyCodec::EncodeTableLogicalKey(
+              table_->table_id, dec_idx.value().pk_vals);
+          auto pk_lock = txn_->AcquireRowLock(
+              conflict_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
+              LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+          if (!pk_lock.ok()) {
+            return pk_lock.status();
+          }
+
+          std::optional<std::string> live_row_bytes;
+          auto pk_local = txn_->HasLocalWrite(conflict_pk_key);
+          if (!pk_local.ok()) {
+            return pk_local.status();
+          }
+          if (pk_local.value()) {
+            auto pk_get = txn_->Get(conflict_pk_key);
+            if (!pk_get.ok()) {
+              return pk_get.status();
+            }
+            live_row_bytes = std::move(pk_get.value());
+          } else {
+            auto pk_latest = txn_->GetLatestCommittedRow(conflict_pk_key);
+            if (!pk_latest.ok()) {
+              return pk_latest.status();
+            }
+            if (pk_latest.value().exists && !pk_latest.value().is_tombstone) {
+              live_row_bytes = pk_latest.value().value;
+            }
+          }
+
+          if (!live_row_bytes.has_value()) {
+            txn_->RollbackLocksToMark(row_lock_mark);
+            continue;
+          }
+
+          auto dec_row = RowCodec::DecodeRow(
+              *live_row_bytes, full_schema_types_, all_col_indices_);
+          if (!dec_row.ok()) {
+            return dec_row.status();
+          }
+          const detail::EncodedIndexRecord verify_rec =
+              detail::EncodeIndexRecordFromRow(table_->table_id, idx,
+                                               dec_row.value(),
+                                               dec_idx.value().pk_vals);
+          if (!verify_rec.is_unique_non_null ||
+              verify_rec.key != hit_arbiter->key) {
+            txn_->RollbackLocksToMark(row_lock_mark);
+            continue;
+          }
+        }
+
         txn_->RollbackLocksToMark(row_lock_mark);
         return Status::Ok();
       }
@@ -503,27 +631,11 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       const std::string new_pk_key = detail::EncodePkFromRowValues(
           *table_, updated_full_row, &new_pk_vals);
 
-      // Validate and stage PK + all secondary/unique index updates atomically.
-      if (new_pk_key != conflict_pk_key) {
-        auto dst_pk_lock = txn_->AcquireRowLock(
-            new_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
-            LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
-        if (!dst_pk_lock.ok()) {
-          return dst_pk_lock.status();
-        }
-
-        auto exists = KeyExistsForInsertCheck(new_pk_key);
-        if (!exists.ok()) {
-          return exists.status();
-        }
-        if (exists.value()) {
-          return Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint \"" +
-                  table_->table_name + "_pkey\"");
-        }
-      }
-
+      // Stage and validate all secondary/unique index mutations FIRST (in
+      // ascending `index_id` order), acquiring `EXCLUSIVE` locks on newly
+      // produced non-NULL unique index keys BEFORE locking a changed
+      // `new_pk_key`, preserving canonical `unique idx -> pk` lock ordering
+      // across concurrent `ON CONFLICT` sessions.
       struct StagedIndexMutation {
         bool delete_old = false;
         bool put_new = false;
@@ -535,7 +647,18 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       std::vector<StagedIndexMutation> idx_muts;
       idx_muts.reserve(table_->indexes.size());
 
+      std::vector<const IndexCatalogEntry*> sorted_all_indexes;
+      sorted_all_indexes.reserve(table_->indexes.size());
       for (const IndexCatalogEntry& idx : table_->indexes) {
+        sorted_all_indexes.push_back(&idx);
+      }
+      std::sort(sorted_all_indexes.begin(), sorted_all_indexes.end(),
+                [](const IndexCatalogEntry* a, const IndexCatalogEntry* b) {
+                  return a->index_id < b->index_id;
+                });
+
+      for (const IndexCatalogEntry* idx_ptr : sorted_all_indexes) {
+        const IndexCatalogEntry& idx = *idx_ptr;
         detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
             table_->table_id, idx, existing_full_row, old_pk_vals);
         detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
@@ -543,6 +666,13 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
         if (old_rec.key != new_rec.key) {
           if (new_rec.is_unique_non_null) {
+            auto dst_idx_lock = txn_->AcquireRowLock(
+                new_rec.key, table_->table_id, RowLockMode::EXCLUSIVE,
+                LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+            if (!dst_idx_lock.ok()) {
+              return dst_idx_lock.status();
+            }
+
             auto exists = KeyExistsForInsertCheck(new_rec.key);
             if (!exists.ok()) {
               return exists.status();
@@ -574,6 +704,28 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
               std::move(new_rec.key),
               std::move(new_rec.val),
           });
+        }
+      }
+
+      // Lock and validate changed destination PK AFTER destination unique index
+      // keys (canonical `unique idx -> pk` order).
+      if (new_pk_key != conflict_pk_key) {
+        auto dst_pk_lock = txn_->AcquireRowLock(
+            new_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
+            LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+        if (!dst_pk_lock.ok()) {
+          return dst_pk_lock.status();
+        }
+
+        auto exists = KeyExistsForInsertCheck(new_pk_key);
+        if (!exists.ok()) {
+          return exists.status();
+        }
+        if (exists.value()) {
+          return Status::Error(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint \"" +
+                  table_->table_name + "_pkey\"");
         }
       }
 
@@ -663,6 +815,56 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     // -------------------------------------------------------------------------
     // Branch B: No Arbiter Conflict — Normal Insert
     // -------------------------------------------------------------------------
+    // Before allocating `_rowid` or buffering `WriteIntent::INSERT`, ensure
+    // EVERY non-NULL unique key of the proposed row (`all_unique_keys`) holds
+    // an `EXCLUSIVE` lock in canonical `unique idx (asc index_id) -> pk` order:
+    //   - If an unlocked key precedes an already-locked key (e.g., we probed
+    //     `PK` first and now need a non-arbiter unique secondary index key),
+    //     roll back to `row_lock_mark`, enable `lock_all_unique_keys`, and
+    //     retry so all locks are acquired in strict canonical order without
+    //     AB-BA deadlocks.
+    //   - If every unlocked key follows all already-locked keys (e.g., we
+    //     probed `idx` and only `proposed_pk_key` at the tail is unlocked),
+    //     acquire the remaining keys directly in canonical order.
+    if (!lock_all_unique_keys) {
+      size_t highest_locked = 0;
+      bool any_locked = false;
+      bool needs_canonical_restart = false;
+
+      for (size_t i = 0; i < all_unique_keys.size(); ++i) {
+        if (locked_mask[i]) {
+          highest_locked = i;
+          any_locked = true;
+        }
+      }
+      if (any_locked) {
+        for (size_t i = 0; i < highest_locked; ++i) {
+          if (!locked_mask[i]) {
+            needs_canonical_restart = true;
+            break;
+          }
+        }
+      }
+
+      if (needs_canonical_restart) {
+        txn_->RollbackLocksToMark(row_lock_mark);
+        lock_all_unique_keys = true;
+        continue;
+      }
+
+      for (size_t i = 0; i < all_unique_keys.size(); ++i) {
+        if (!locked_mask[i]) {
+          auto lock_res = txn_->AcquireRowLock(
+              all_unique_keys[i].key, table_->table_id, RowLockMode::EXCLUSIVE,
+              LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+          if (!lock_res.ok()) {
+            return lock_res.status();
+          }
+          locked_mask[i] = true;
+        }
+      }
+    }
+
     std::vector<Value> full_row_values = excluded_user_row;
     if (table_->has_hidden_rowid) {
       auto rowid_res = catalog_->AllocateRowId(table_->table_id);

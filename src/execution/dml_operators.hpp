@@ -204,7 +204,9 @@ class PhysicalUpdate final : public PhysicalSink {
   //     columns appended after target user columns in `RETURNING` output.
   //   - `seen_target_pks_` enforces PostgreSQL's "update each target row at
   //     most once" rule when multiple `FROM` rows match the same target PK
-  //     (only populated when `has_from_clause_ == true`).
+  //     (only populated when `has_from_clause_ == true`). Kept in memory per
+  //     statement (bounded by distinct matched target rows; spill-backed dedup
+  //     is deferred to future large-batch hardening).
   bool has_from_clause_ = false;
   std::vector<uint32_t> target_col_slots_;
   std::vector<uint32_t> extra_returning_col_slots_;

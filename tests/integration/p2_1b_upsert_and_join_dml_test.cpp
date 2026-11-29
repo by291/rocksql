@@ -49,7 +49,7 @@ struct P21bTestDb {
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit P21bTestDb(std::string_view suffix) {
+  explicit P21bTestDb(std::string_view suffix, uint64_t spill_bytes = 0) {
     dir = std::filesystem::temp_directory_path() /
           ("rocksql_p2_1b_test_" + std::string(suffix));
     std::error_code ec;
@@ -58,6 +58,9 @@ struct P21bTestDb {
     DbConfig cfg;
     cfg.data_dir = dir.string();
     cfg.gc_interval_ms = 0;
+    if (spill_bytes > 0) {
+      cfg.txn_buffer_spill_bytes = spill_bytes;
+    }
     db = Database::Open(cfg).value();
     session = db->CreateSession();
   }
@@ -701,6 +704,234 @@ TEST(P21bUpsertAndJoinDmlTest,
   const Status conc_st = conc_future.get();
   EXPECT_FALSE(conc_st.ok());
   EXPECT_EQ(conc_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+}
+
+TEST(P21bUpsertAndJoinDmlTest, ReviewFindingsConcurrencySpillAndEdgeCases) {
+  P21bTestDb env("review_fixes", /*spill_bytes=*/128);
+
+  MustExec(*env.session,
+           "CREATE TABLE users (id INT PRIMARY KEY, email TEXT, v INT)");
+  MustExec(*env.session, "CREATE UNIQUE INDEX uq_users_email ON users (email)");
+
+  // Finding 2: Non-default column ordering (`DESC`, `NULLS FIRST`, `ASC`) in
+  // `ON CONFLICT` arbiter must be rejected with `0A000`.
+  ExpectError(*env.session,
+            "INSERT INTO users VALUES (1, 'a@x', 10) "
+            "ON CONFLICT (email DESC) DO NOTHING",
+            SqlState::FEATURE_NOT_SUPPORTED);
+  ExpectError(*env.session,
+            "INSERT INTO users VALUES (1, 'a@x', 10) "
+            "ON CONFLICT (email NULLS FIRST) DO NOTHING",
+            SqlState::FEATURE_NOT_SUPPORTED);
+  ExpectError(*env.session,
+            "INSERT INTO users VALUES (1, 'a@x', 10) "
+            "ON CONFLICT (email ASC) DO NOTHING",
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // Finding 1a: Concurrent `ON CONFLICT (id)` inserting `(1, 'a@x', 10)` vs
+  // `READ COMMITTED` `ON CONFLICT (email) DO UPDATE` inserting `(2, 'a@x', 20)`
+  // must serialize via canonical unique-index locking instead of racing into
+  // commit-time `23505`.
+  std::unique_ptr<Session> s_rc = env.db->CreateSession();
+  MustExec(*s_rc,
+           "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+           "READ COMMITTED");
+
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session,
+           "INSERT INTO users VALUES (1, 'a@x', 10) "
+           "ON CONFLICT (id) DO NOTHING");
+
+  std::promise<Status> p1;
+  auto f1 = p1.get_future();
+  std::thread t1([&]() {
+    auto res = s_rc->Execute(
+        "INSERT INTO users VALUES (2, 'a@x', 20) "
+        "ON CONFLICT (email) DO UPDATE SET v = users.v + EXCLUDED.v");
+    p1.set_value(res.ok() ? Status::Ok() : res.status());
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t1.join();
+  EXPECT_TRUE(f1.get().ok());
+
+  QueryResult after_f1a =
+      MustExec(*env.session, "SELECT id, email, v FROM users ORDER BY id");
+  ASSERT_EQ(after_f1a.rows.size(), 1u);
+  EXPECT_EQ(after_f1a.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(after_f1a.rows[0][1].GetText(), "a@x");
+  EXPECT_EQ(after_f1a.rows[0][2].GetInt4(), 30);
+
+  // Finding 1b: Symmetric case — `ON CONFLICT (email)` inserts `(10, 'b@x', 5)`
+  // while concurrent `ON CONFLICT (id) DO UPDATE` inserts `(10, 'other@x', 7)`.
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session,
+           "INSERT INTO users VALUES (10, 'b@x', 5) "
+           "ON CONFLICT (email) DO NOTHING");
+
+  std::promise<Status> p2;
+  auto f2 = p2.get_future();
+  std::thread t2([&]() {
+    auto res = s_rc->Execute(
+        "INSERT INTO users VALUES (10, 'other@x', 7) "
+        "ON CONFLICT (id) DO UPDATE SET v = users.v + EXCLUDED.v");
+    p2.set_value(res.ok() ? Status::Ok() : res.status());
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t2.join();
+  EXPECT_TRUE(f2.get().ok());
+
+  QueryResult after_f1b =
+      MustExec(*env.session, "SELECT v FROM users WHERE id = 10");
+  ASSERT_EQ(after_f1b.rows.size(), 1u);
+  EXPECT_EQ(after_f1b.rows[0][0].GetInt4(), 12);
+
+  // Finding 1c: Concurrent `DELETE WHERE id = 10` + `ON CONFLICT (email)
+  // DO NOTHING` waits for `DELETE` commit via `idx -> pk` locking and inserts
+  // cleanly once `'b@x'` is tombstoned.
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session, "DELETE FROM users WHERE id = 10");
+
+  std::promise<Result<std::vector<QueryResult>>> p3;
+  auto f3 = p3.get_future();
+  std::thread t3([&]() {
+    p3.set_value(s_rc->Execute(
+        "INSERT INTO users VALUES (11, 'b@x', 77) "
+        "ON CONFLICT (email) DO NOTHING RETURNING id"));
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t3.join();
+  auto r3 = f3.get();
+  ASSERT_TRUE(r3.ok()) << r3.status().message();
+  ASSERT_EQ(r3.value()[0].rows.size(), 1u);
+  EXPECT_EQ(r3.value()[0].rows[0][0].GetInt4(), 11);
+
+  // Finding 3: Under `REPEATABLE READ`, `ON CONFLICT DO NOTHING` skips
+  // concurrently updated or concurrently inserted rows cleanly (`INSERT 0 0`)
+  // instead of raising `40001`.
+  std::unique_ptr<Session> s_rr = env.db->CreateSession();
+  MustExec(*s_rr, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  MustExec(*s_rr, "SELECT COUNT(*) FROM users");  // Pin RR snapshot.
+
+  // Concurrent update of existing row `id = 1` + insert of new row `id = 20`.
+  MustExec(*env.session, "UPDATE users SET v = 999 WHERE id = 1");
+  MustExec(*env.session, "INSERT INTO users VALUES (20, 'c@x', 42)");
+
+  QueryResult rr_dn1 = MustExec(
+      *s_rr,
+      "INSERT INTO users VALUES (1, 'x@x', 1) ON CONFLICT (id) DO NOTHING");
+  EXPECT_EQ(rr_dn1.command_tag, "INSERT 0 0");
+  EXPECT_EQ(rr_dn1.rows_affected, 0u);
+
+  QueryResult rr_dn2 = MustExec(
+      *s_rr,
+      "INSERT INTO users VALUES (20, 'y@x', 1) ON CONFLICT (id) DO NOTHING");
+  EXPECT_EQ(rr_dn2.command_tag, "INSERT 0 0");
+  EXPECT_EQ(rr_dn2.rows_affected, 0u);
+  MustExec(*s_rr, "COMMIT");
+
+  // Finding 4: Composite order-insensitive arbiter `ON CONFLICT (b, a)`,
+  // duplicate column / assignment / `_rowid` errors, correlated `SubPlan`
+  // inside `DO UPDATE`, `INSERT ... SELECT ... ON CONFLICT`, `WITH ... INSERT
+  // ... ON CONFLICT`, and actual spilled `UpdatePlanBuffer::returning_extra_encoded`.
+  MustExec(*env.session,
+           "CREATE TABLE comp (a INT, b INT, v INT, PRIMARY KEY (a, b))");
+  MustExec(*env.session, "INSERT INTO comp VALUES (1, 2, 10)");
+  QueryResult comp_up = MustExec(
+      *env.session,
+      "INSERT INTO comp VALUES (1, 2, 5) "
+      "ON CONFLICT (b, a) DO UPDATE SET v = comp.v + EXCLUDED.v "
+      "RETURNING a, b, v");
+  ASSERT_EQ(comp_up.rows.size(), 1u);
+  EXPECT_EQ(comp_up.rows[0][2].GetInt4(), 15);
+
+  ExpectError(*env.session,
+            "INSERT INTO comp VALUES (1, 2, 5) "
+            "ON CONFLICT (a, a) DO NOTHING",
+            SqlState::SYNTAX_ERROR);
+  ExpectError(*env.session,
+            "INSERT INTO comp VALUES (1, 2, 5) "
+            "ON CONFLICT (a, b) DO UPDATE SET v = 1, v = 2",
+            SqlState::SYNTAX_ERROR);
+  MustExec(*env.session, "CREATE TABLE keyless_err (a INT)");
+  ExpectError(*env.session,
+            "INSERT INTO keyless_err VALUES (1) "
+            "ON CONFLICT (_rowid) DO NOTHING",
+            SqlState::UNDEFINED_COLUMN);
+
+  // Correlated subquery inside `DO UPDATE SET` and `INSERT ... SELECT` + `WITH`.
+  MustExec(*env.session,
+           "CREATE TABLE weights (k INT PRIMARY KEY, w INT)");
+  MustExec(*env.session, "INSERT INTO weights VALUES (1, 7), (2, 11)");
+  QueryResult corr_up = MustExec(
+      *env.session,
+      "WITH src(id, email, v) AS (VALUES (1, 'a@x', 3), (30, 'd@x', 4)) "
+      "INSERT INTO users SELECT id, email, v FROM src "
+      "ON CONFLICT (id) DO UPDATE "
+      "SET v = EXCLUDED.v + (SELECT w FROM weights WHERE k = EXCLUDED.id) "
+      "WHERE EXISTS (SELECT 1 FROM weights WHERE k = users.id) "
+      "RETURNING id, v");
+  EXPECT_EQ(corr_up.command_tag, "INSERT 0 2");
+  ASSERT_EQ(corr_up.rows.size(), 2u);
+  for (const auto& r : corr_up.rows) {
+    if (r[0].GetInt4() == 1) {
+      EXPECT_EQ(r[1].GetInt4(), 10);  // 3 + weights(1)=7
+    } else {
+      EXPECT_EQ(r[0].GetInt4(), 30);
+      EXPECT_EQ(r[1].GetInt4(), 4);
+    }
+  }
+
+  // Actual spilled slow-path `UPDATE ... FROM ... RETURNING` (`spill_bytes=128`
+  // with 60 PK-shifting rows forces `plans_spill_` encode/decode round-trip of
+  // `returning_extra_encoded`).
+  MustExec(*env.session,
+           "CREATE TABLE sp_t (id INT PRIMARY KEY, payload TEXT)");
+  MustExec(*env.session,
+           "CREATE TABLE sp_s (old_id INT PRIMARY KEY, new_id INT, tag TEXT)");
+  for (int i = 1; i <= 60; ++i) {
+    MustExec(*env.session,
+             "INSERT INTO sp_t VALUES (" + std::to_string(i) + ", 'row_" +
+                 std::to_string(i) + "_padding_for_spill')");
+    MustExec(*env.session,
+             "INSERT INTO sp_s VALUES (" + std::to_string(i) + ", " +
+                 std::to_string(i + 1000) + ", 'tag_" + std::to_string(i) +
+                 "')");
+  }
+
+  QueryResult sp_upd = MustExec(
+      *env.session,
+      "UPDATE sp_t AS t SET id = s.new_id FROM sp_s AS s "
+      "WHERE t.id = s.old_id RETURNING t.id, t.payload, s.tag");
+  EXPECT_EQ(sp_upd.command_tag, "UPDATE 60");
+  ASSERT_EQ(sp_upd.rows.size(), 60u);
+  std::unordered_set<int32_t> sp_ids;
+  for (const auto& r : sp_upd.rows) {
+    const int32_t new_id = r[0].GetInt4();
+    const int32_t old_id = new_id - 1000;
+    sp_ids.insert(new_id);
+    EXPECT_EQ(r[1].GetText(),
+              "row_" + std::to_string(old_id) + "_padding_for_spill");
+    EXPECT_EQ(r[2].GetText(), "tag_" + std::to_string(old_id));
+  }
+  EXPECT_EQ(sp_ids.size(), 60u);
+
+  // Target-side `IndexScan` in `UPDATE ... FROM` (selective PK predicate on
+  // target table).
+  QueryResult exp_tgt_idx = MustExec(
+      *env.session,
+      "EXPLAIN UPDATE sp_t SET payload = sp_s.tag FROM sp_s "
+      "WHERE sp_t.id = 1001 AND sp_s.old_id = 1");
+  std::string exp_text;
+  for (const auto& r : exp_tgt_idx.rows) {
+    exp_text += r[0].GetText() + "\n";
+  }
+  EXPECT_NE(exp_text.find("IndexScan on sp_t"), std::string::npos) << exp_text;
 }
 
 }  // namespace

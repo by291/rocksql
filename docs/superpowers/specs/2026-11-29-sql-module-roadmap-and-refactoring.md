@@ -23,10 +23,10 @@
   - [ ] **聚合增强**：`COUNT(DISTINCT x)` / `SUM(DISTINCT x)`、聚合 `FILTER (WHERE ...)`、有序聚合（`STRING_AGG(... ORDER BY ...)`、`ARRAY_AGG`）、`GROUPING SETS / ROLLUP / CUBE`、`DISTINCT ON (...)`
   - [ ] **CTE 与子查询补齐**：`WITH RECURSIVE`（递归 CTE）、CTE 物化控制（`MATERIALIZED` / `NOT MATERIALIZED`，解决 `src/binder/bind_select.cpp` 当前直接内联导致的重复计算）、`LATERAL` 子查询与表函数、`op ANY/ALL (subquery)`
 - **生产级 DML**
-  - [ ] `INSERT INTO ... SELECT ...`（扩展 `ast::InsertStmt`，突破当前仅支持 `VALUES`）
-  - [ ] `INSERT ... ON CONFLICT DO UPDATE / DO NOTHING`（UPSERT）
-  - [ ] `INSERT / UPDATE / DELETE ... RETURNING`
-  - [ ] 多表 `UPDATE ... FROM ...`、`DELETE ... USING ...`、`MERGE INTO`
+  - [x] `INSERT INTO ... SELECT ...`（扩展 `ast::InsertStmt`，突破当前仅支持 `VALUES`）
+  - [x] `INSERT ... ON CONFLICT DO UPDATE / DO NOTHING`（UPSERT）
+  - [x] `INSERT / UPDATE / DELETE ... RETURNING`
+  - [ ] 多表 `UPDATE ... FROM ...`（已完成）、`DELETE ... USING ...`（已完成）、`MERGE INTO`（待办）
 - **DDL、约束与数据库对象**
   - [ ] `ALTER TABLE`（`ADD/DROP/RENAME COLUMN`、`ALTER TYPE`、`ADD/DROP CONSTRAINT`）、`TRUNCATE`、`CREATE TABLE AS`（复用 `RowCodec` 已预留的 `schema_version`）
   - [ ] 约束与默认值体系：列 `DEFAULT` 表达式、`CHECK` 约束、`FOREIGN KEY`（含 `ON DELETE/UPDATE` 级联动作）、`SEQUENCE` / `SERIAL` / `IDENTITY` / 生成列
@@ -97,7 +97,7 @@
 ### Phase 2：OLTP 生产完备性（补齐核心业务 SQL、DDL 与并发吞吐）
 - **目标**：满足真实 OLTP 应用与主流 PG 驱动/ORM 的日常生产需求。
 - **关键交付**：
-  1. [ ] **DML 生产能力**：`INSERT ... SELECT`、`INSERT/UPDATE/DELETE ... RETURNING`（含 **R4** DML 输出流化）、`INSERT ... ON CONFLICT (UPSERT)`、`UPDATE ... FROM` / `DELETE ... USING`。
+  1. [x] **DML 生产能力**：`INSERT ... SELECT`、`INSERT/UPDATE/DELETE ... RETURNING`（含 **R4** DML 输出流化）、`INSERT ... ON CONFLICT (UPSERT)`、`UPDATE ... FROM` / `DELETE ... USING`。
   2. [ ] **DDL 与约束体系**：`ALTER TABLE`、`DEFAULT`、`CHECK`、`FOREIGN KEY`、`SEQUENCE / SERIAL / IDENTITY`、`VIEW`、多 Schema 与 `search_path`。
   3. [ ] **OLTP 查询性能**：`Index Nested Loop Join`、`IN`/`OR` 多区间索引扫描、前缀 `LIKE` 范围索引、`PreparedStatement` Plan Cache（Generic/Custom Plan）。
   4. [ ] **流式结果与类型函数补齐**：流式 `Portal` / Wire 输出（消除全量物化）、`TIMESTAMPTZ` / `INTERVAL` / `UUID` / `BYTEA` / `JSONB` 及高频日期/字符串/数学函数。
