@@ -1752,7 +1752,18 @@ Result<QueryResult> Session::ExecutePlanInTxn(
 
   result.columns = physical_plan.schema;
   result.rows = exec->TakeResultRows();
-  result.command_tag = fmt::format("SELECT {}", result.rows.size());
+  if (bound.kind == BoundStmtKind::INSERT) {
+    result.rows_affected = static_cast<uint64_t>(result.rows.size());
+    result.command_tag = fmt::format("INSERT 0 {}", result.rows_affected);
+  } else if (bound.kind == BoundStmtKind::UPDATE) {
+    result.rows_affected = static_cast<uint64_t>(result.rows.size());
+    result.command_tag = fmt::format("UPDATE {}", result.rows_affected);
+  } else if (bound.kind == BoundStmtKind::DELETE) {
+    result.rows_affected = static_cast<uint64_t>(result.rows.size());
+    result.command_tag = fmt::format("DELETE {}", result.rows_affected);
+  } else {
+    result.command_tag = fmt::format("SELECT {}", result.rows.size());
+  }
   return result;
 }
 

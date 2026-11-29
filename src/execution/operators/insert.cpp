@@ -4,21 +4,83 @@
 
 #include "execution/dml_operators.hpp"
 
+#include <cassert>
 #include <cstddef>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
 
-PhysicalInsert::PhysicalInsert(std::shared_ptr<const TableCatalogEntry> table,
-                               Transaction* txn, Catalog* catalog)
-    : table_(std::move(table)), txn_(txn), catalog_(catalog) {}
+// =============================================================================
+// DmlReturningState & DmlReturningSource (`R4` Columnar DML Output Streaming)
+// =============================================================================
+
+void DmlReturningState::AppendRow(std::span<const Value> user_row) {
+  assert(user_row.size() == output_types.size());
+
+  if (chunks.empty() || chunks.back().size() >= kStandardVectorSize) {
+    DataChunk next;
+    next.Initialize(output_types, kStandardVectorSize);
+    chunks.push_back(std::move(next));
+  }
+
+  DataChunk& cur = chunks.back();
+  const size_t row_idx = cur.size();
+  for (size_t c = 0; c < output_types.size(); ++c) {
+    cur.data(c).SetValue(row_idx, user_row[c]);
+  }
+  cur.SetCardinality(row_idx + 1);
+  ++rows_affected;
+}
+
+DmlReturningSource::DmlReturningSource(std::shared_ptr<DmlReturningState> state)
+    : state_(std::move(state)),
+      output_types_(state_ != nullptr ? state_->output_types
+                                      : std::vector<LogicalType>{}) {}
+
+Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
+  if (chunk == nullptr || state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DmlReturningSource::GetData called with null chunk or state");
+  }
+  if (!state_->finalized) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DmlReturningSource::GetData called before DML sink finalized");
+  }
+  if (chunk->column_count() != output_types_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DmlReturningSource::GetData: chunk column count mismatch");
+  }
+
+  chunk->Reset();
+  if (DrainBufferedDataChunk(&state_->chunks, &chunk_cursor_, chunk)) {
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+  return SourceResult::FINISHED;
+}
+
+// =============================================================================
+// PhysicalInsert
+// =============================================================================
+
+PhysicalInsert::PhysicalInsert(
+    std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
+    Catalog* catalog, std::shared_ptr<DmlReturningState> returning_state)
+    : table_(std::move(table)),
+      txn_(txn),
+      catalog_(catalog),
+      returning_state_(std::move(returning_state)) {}
 
 Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
   if (table_ == nullptr || txn_ == nullptr || catalog_ == nullptr) {
@@ -202,12 +264,22 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       }
     }
 
+    if (returning_state_ != nullptr) {
+      returning_state_->AppendRow(
+          std::span<const Value>(full_row_values.data(), user_col_count));
+    }
+
     ++rows_inserted_;
   }
 
   return SinkResult::NEED_MORE_INPUT;
 }
 
-Status PhysicalInsert::Finalize() { return Status::Ok(); }
+Status PhysicalInsert::Finalize() {
+  if (returning_state_ != nullptr) {
+    returning_state_->MarkFinalized(rows_inserted_);
+  }
+  return Status::Ok();
+}
 
 }  // namespace rocksql

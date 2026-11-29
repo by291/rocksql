@@ -17,17 +17,21 @@
 
 namespace rocksql {
 
-PhysicalDelete::PhysicalDelete(std::shared_ptr<const TableCatalogEntry> table,
-                               Transaction* txn,
-                               std::unique_ptr<BoundExpr> where_predicate,
-                               const ExecContext* exec_ctx)
+PhysicalDelete::PhysicalDelete(
+    std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
+    std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
+    std::shared_ptr<DmlReturningState> returning_state)
     : table_(std::move(table)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      returning_state_(std::move(returning_state)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
+    const size_t total = table_->columns.size();
+    user_col_count_ =
+        (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
   }
 }
 
@@ -134,12 +138,22 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       }
     }
 
+    if (returning_state_ != nullptr) {
+      returning_state_->AppendRow(
+          std::span<const Value>(row_vals.data(), user_col_count_));
+    }
+
     ++rows_deleted_;
   }
 
   return SinkResult::NEED_MORE_INPUT;
 }
 
-Status PhysicalDelete::Finalize() { return Status::Ok(); }
+Status PhysicalDelete::Finalize() {
+  if (returning_state_ != nullptr) {
+    returning_state_->MarkFinalized(rows_deleted_);
+  }
+  return Status::Ok();
+}
 
 }  // namespace rocksql

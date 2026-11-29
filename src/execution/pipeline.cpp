@@ -731,10 +731,84 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
-    case PhysicalPlanKind::DELETE:
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PipelineBuilder: DML sink cannot appear inside upstream chain");
+    case PhysicalPlanKind::DELETE: {
+      // DML operators appear inside an upstream pipeline chain ONLY when
+      // `has_returning == true` (`Projection(returning) -> Insert/Update/Delete`).
+      // Lower them as a standard multi-pipeline breaker: the child producer
+      // pipeline terminates in the DML sink writing into a shared columnar
+      // `DmlReturningState`, and the downstream pipeline begins at
+      // `DmlReturningSource` feeding `PhysicalProjection -> QueryResultSink`.
+      const bool has_returning =
+          (node.kind == PhysicalPlanKind::INSERT &&
+           static_cast<const PhysicalInsertNode&>(node).has_returning) ||
+          (node.kind == PhysicalPlanKind::UPDATE &&
+           static_cast<const PhysicalUpdateNode&>(node).has_returning) ||
+          (node.kind == PhysicalPlanKind::DELETE &&
+           static_cast<const PhysicalDeleteNode&>(node).has_returning);
+      if (!has_returning) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: non-RETURNING DML sink cannot appear inside "
+            "upstream chain");
+      }
+      if (!allow_m3 || pipelines == nullptr) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: DML RETURNING requires multi-pipeline "
+            "executor");
+      }
+      if (node.children.size() != 1 || node.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: RETURNING DML node expected 1 child");
+      }
+
+      std::unique_ptr<PhysicalSource> child_src;
+      const PhysicalPlanNode* child_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> child_ops;
+      std::vector<const PhysicalPlanNode*> child_op_plans;
+      if (Status st = BuildPipelineChain(
+              *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              &child_src, &child_src_plan, &child_ops, &child_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      auto ret_state = std::make_shared<DmlReturningState>();
+      ret_state->output_types = ExtractSchemaTypes(node.schema);
+
+      std::unique_ptr<PhysicalSink> dml_sink;
+      if (node.kind == PhysicalPlanKind::INSERT) {
+        const auto& ins = static_cast<const PhysicalInsertNode&>(node);
+        Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
+        dml_sink = std::make_unique<PhysicalInsert>(ins.table, txn, catalog,
+                                                    ret_state);
+      } else if (node.kind == PhysicalPlanKind::UPDATE) {
+        const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
+        std::vector<BoundUpdateAssignment> assigns;
+        assigns.reserve(upd.assignments.size());
+        for (const BoundUpdateAssignment& a : upd.assignments) {
+          assigns.push_back(BoundUpdateAssignment{
+              a.col_idx, a.value ? a.value->Clone() : nullptr});
+        }
+        dml_sink = std::make_unique<PhysicalUpdate>(
+            upd.table, std::move(assigns), txn,
+            upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
+            exec_ctx, ret_state);
+      } else {
+        const auto& del = static_cast<const PhysicalDeleteNode&>(node);
+        dml_sink = std::make_unique<PhysicalDelete>(
+            del.table, txn,
+            del.where_predicate ? del.where_predicate->Clone() : nullptr,
+            exec_ctx, ret_state);
+      }
+
+      emit_breaker(std::move(dml_sink),
+                   std::make_unique<DmlReturningSource>(std::move(ret_state)),
+                   std::move(child_src), child_src_plan, std::move(child_ops),
+                   std::move(child_op_plans));
+      return Status::Ok();
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

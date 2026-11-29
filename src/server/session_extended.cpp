@@ -284,7 +284,15 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   entry.is_rollback_to_savepoint =
       IsRollbackToSavepointStatement(*stmts[0]);
 
-  if (bound.kind == BoundStmtKind::SELECT) {
+  const bool dml_has_returning =
+      (bound.kind == BoundStmtKind::INSERT &&
+       !static_cast<const BoundInsert&>(bound).returning_list.empty()) ||
+      (bound.kind == BoundStmtKind::UPDATE &&
+       !static_cast<const BoundUpdate&>(bound).returning_list.empty()) ||
+      (bound.kind == BoundStmtKind::DELETE &&
+       !static_cast<const BoundDelete&>(bound).returning_list.empty());
+
+  if (bound.kind == BoundStmtKind::SELECT || dml_has_returning) {
     auto logical_res = Planner::CreateLogicalPlan(bound);
     if (!logical_res.ok()) {
       return fail(FailInTxn(logical_res.status()));

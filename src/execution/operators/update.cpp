@@ -85,19 +85,28 @@ Status ApplyAssignedValuesAndCheckNotNull(
 // PhysicalUpdate
 // =============================================================================
 
-PhysicalUpdate::PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
-                               std::vector<BoundUpdateAssignment> assignments,
-                               Transaction* txn,
-                               std::unique_ptr<BoundExpr> where_predicate,
-                               const ExecContext* exec_ctx)
+PhysicalUpdate::PhysicalUpdate(
+    std::shared_ptr<const TableCatalogEntry> table,
+    std::vector<BoundUpdateAssignment> assignments, Transaction* txn,
+    std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
+    std::shared_ptr<DmlReturningState> returning_state)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      returning_state_(std::move(returning_state)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
+
+    const size_t total = table_->columns.size();
+    user_col_count_ =
+        (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
+    user_col_indices_.reserve(user_col_count_);
+    for (size_t c = 0; c < user_col_count_; ++c) {
+      user_col_indices_.push_back(static_cast<uint32_t>(c));
+    }
 
     std::vector<bool> assigned_col_mask(table_->columns.size(), false);
     for (const BoundUpdateAssignment& assign : assignments_) {
@@ -193,6 +202,10 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(std::span<const Value> old_row,
         return st;
       }
     }
+  }
+
+  if (returning_state_ != nullptr) {
+    returning_state_->AppendRow(new_row.subspan(0, user_col_count_));
   }
 
   ++rows_updated_;
@@ -440,10 +453,20 @@ Status PhysicalUpdate::Finalize() {
   }
 
   if (!modifies_pk_ && !modifies_unique_index_) {
+    if (returning_state_ != nullptr) {
+      returning_state_->MarkFinalized(rows_updated_);
+    }
     return Status::Ok();
   }
 
-  return FinalizeSlowPath();
+  if (Status st = FinalizeSlowPath(); !st.ok()) {
+    return st;
+  }
+
+  if (returning_state_ != nullptr) {
+    returning_state_->MarkFinalized(rows_updated_);
+  }
+  return Status::Ok();
 }
 
 Status PhysicalUpdate::FinalizeSlowPath() {
@@ -625,9 +648,23 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   }
 
   // Step C2: Buffer puts for all updated rows and changed affected index
-  // entries with exact `WriteIntent`.
+  // entries with exact `WriteIntent`. When `RETURNING` is requested, decode
+  // the user-visible columns from `plan.new_encoded_row` BEFORE moving it into
+  // `txn_->BufferPut` and append them only after all puts for this row succeed.
+  // Because Step C2 runs strictly after all intra-statement and external
+  // uniqueness checks (Steps B0–B2) pass, a `23505` abort never leaks rows.
   const Status c2_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
+        std::vector<Value> decoded_user_row;
+        if (returning_state_ != nullptr) {
+          auto dec_res = RowCodec::DecodeRow(
+              plan.new_encoded_row, full_schema_types_, user_col_indices_);
+          if (!dec_res.ok()) {
+            return dec_res.status();
+          }
+          decoded_user_row = std::move(dec_res.value());
+        }
+
         WriteIntent pk_intent = WriteIntent::UPDATE_OR_DELETE;
         if (plan.old_pk_key != plan.new_pk_key) {
           auto vac_res = slow_path_buffer_->VacatedContains(plan.new_pk_key);
@@ -673,6 +710,11 @@ Status PhysicalUpdate::FinalizeSlowPath() {
             }
           }
         }
+
+        if (returning_state_ != nullptr) {
+          returning_state_->AppendRow(decoded_user_row);
+        }
+
         return Status::Ok();
       });
   if (!c2_st.ok()) {

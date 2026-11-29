@@ -19,9 +19,12 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -349,6 +352,280 @@ TEST(P21aInsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
   }
   EXPECT_TRUE(locked_tables.contains("items"));
   EXPECT_TRUE(locked_tables.contains("other"));
+}
+
+// Verifies Task 3 end-to-end execution of `INSERT / UPDATE / DELETE ...
+// RETURNING` over Simple Query, including:
+//   - `INSERT VALUES` and `INSERT ... SELECT` with `RETURNING *` and aliased
+//     expressions + scalar subqueries
+//   - Keyless tables excluding hidden `_rowid` across INSERT/UPDATE/DELETE
+//   - `UPDATE` fast path (non-indexed column) and slow path (PK shift
+//     `id = id + 1` plus `23505` duplicate-key abort with zero row leakage)
+//   - `DELETE ... RETURNING` (matched and 0-row delete returning `DELETE 0`)
+//   - `EXPLAIN ANALYZE` reporting accurate `actual rows` on both DML and
+//     enclosing `Projection`
+TEST(P21aInsertSelectReturningTest,
+     InsertUpdateDeleteReturningEndToEndAndSlowPathPkShift) {
+  P21aTestDb env("returning_e2e");
+
+  MustExec(*env.session,
+           "CREATE TABLE items (id INT PRIMARY KEY, v INT, name TEXT)");
+  MustExec(*env.session, "CREATE TABLE other (k INT PRIMARY KEY)");
+  MustExec(*env.session, "INSERT INTO other VALUES (1), (2), (3)");
+  MustExec(*env.session, "CREATE TABLE keyless (a INT, b TEXT)");
+
+  // 1. `INSERT ... VALUES ... RETURNING *` returns authentic `INSERT 0 2`.
+  QueryResult ins1 = MustExec(
+      *env.session,
+      "INSERT INTO items VALUES (1, 10, 'one'), (2, 20, 'two') RETURNING *");
+  ASSERT_EQ(ins1.columns.size(), 3u);
+  EXPECT_EQ(ins1.columns[0].name, "id");
+  EXPECT_EQ(ins1.columns[1].name, "v");
+  EXPECT_EQ(ins1.columns[2].name, "name");
+  EXPECT_EQ(ins1.command_tag, "INSERT 0 2");
+  EXPECT_EQ(ins1.rows_affected, 2u);
+  ASSERT_EQ(ins1.rows.size(), 2u);
+  EXPECT_EQ(ins1.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(ins1.rows[0][1].GetInt4(), 10);
+  EXPECT_EQ(ins1.rows[0][2].GetText(), "one");
+  EXPECT_EQ(ins1.rows[1][0].GetInt4(), 2);
+  EXPECT_EQ(ins1.rows[1][1].GetInt4(), 20);
+
+  // 2. `INSERT ... SELECT ... RETURNING alias.id, v * 2 AS doubled, (SELECT ...)`.
+  QueryResult ins2 = MustExec(
+      *env.session,
+      "INSERT INTO items AS x (id, v, name) "
+      "SELECT id + 10, v + 5, name FROM items WHERE id = 1 "
+      "RETURNING x.id, x.v * 2 AS doubled, (SELECT COUNT(*) FROM other) AS oc");
+  EXPECT_EQ(ins2.command_tag, "INSERT 0 1");
+  ASSERT_EQ(ins2.columns.size(), 3u);
+  EXPECT_EQ(ins2.columns[0].name, "id");
+  EXPECT_EQ(ins2.columns[1].name, "doubled");
+  EXPECT_EQ(ins2.columns[2].name, "oc");
+  ASSERT_EQ(ins2.rows.size(), 1u);
+  EXPECT_EQ(ins2.rows[0][0].GetInt4(), 11);
+  EXPECT_EQ(ins2.rows[0][1].GetInt4(), 30);
+  EXPECT_EQ(ins2.rows[0][2].GetInt8(), 3);
+
+  // 3. Keyless table `INSERT / UPDATE / DELETE ... RETURNING *` never leaks `_rowid`.
+  QueryResult kl_ins = MustExec(
+      *env.session, "INSERT INTO keyless VALUES (7, 'k7') RETURNING *");
+  ASSERT_EQ(kl_ins.columns.size(), 2u);
+  EXPECT_EQ(kl_ins.columns[0].name, "a");
+  EXPECT_EQ(kl_ins.columns[1].name, "b");
+  ASSERT_EQ(kl_ins.rows.size(), 1u);
+  EXPECT_EQ(kl_ins.rows[0][0].GetInt4(), 7);
+  EXPECT_EQ(kl_ins.rows[0][1].GetText(), "k7");
+
+  QueryResult kl_upd = MustExec(
+      *env.session, "UPDATE keyless SET a = a + 1 WHERE b = 'k7' RETURNING *");
+  ASSERT_EQ(kl_upd.columns.size(), 2u);
+  EXPECT_EQ(kl_upd.command_tag, "UPDATE 1");
+  ASSERT_EQ(kl_upd.rows.size(), 1u);
+  EXPECT_EQ(kl_upd.rows[0][0].GetInt4(), 8);
+
+  QueryResult kl_del =
+      MustExec(*env.session, "DELETE FROM keyless WHERE a = 8 RETURNING *");
+  ASSERT_EQ(kl_del.columns.size(), 2u);
+  EXPECT_EQ(kl_del.command_tag, "DELETE 1");
+  ASSERT_EQ(kl_del.rows.size(), 1u);
+  EXPECT_EQ(kl_del.rows[0][0].GetInt4(), 8);
+  EXPECT_EQ(kl_del.rows[0][1].GetText(), "k7");
+
+  // 4. `UPDATE` fast path (non-PK/non-indexed column `v`) returns new values.
+  QueryResult upd_fast = MustExec(
+      *env.session,
+      "UPDATE items SET v = v + 100 WHERE id = 2 RETURNING id, v");
+  EXPECT_EQ(upd_fast.command_tag, "UPDATE 1");
+  ASSERT_EQ(upd_fast.rows.size(), 1u);
+  EXPECT_EQ(upd_fast.rows[0][0].GetInt4(), 2);
+  EXPECT_EQ(upd_fast.rows[0][1].GetInt4(), 120);
+
+  // 5. `UPDATE` slow path (PK shift `id = id + 1`) updates rows 1->2, 2->3
+  //    without intra-statement collision and returns post-update PK values.
+  QueryResult upd_slow = MustExec(
+      *env.session,
+      "UPDATE items SET id = id + 1 WHERE id <= 2 RETURNING id, v");
+  EXPECT_EQ(upd_slow.command_tag, "UPDATE 2");
+  ASSERT_EQ(upd_slow.rows.size(), 2u);
+  std::unordered_set<int32_t> shifted_ids;
+  for (const auto& r : upd_slow.rows) {
+    shifted_ids.insert(r[0].GetInt4());
+  }
+  EXPECT_TRUE(shifted_ids.contains(2));
+  EXPECT_TRUE(shifted_ids.contains(3));
+
+  // 6. Slow-path PK collision fails cleanly with `23505` (no partial mutation).
+  ExpectError(*env.session,
+              "UPDATE items SET id = 11 WHERE id = 2 RETURNING id",
+              SqlState::UNIQUE_VIOLATION);
+
+  // 7. `DELETE ... RETURNING` returns deleted rows, and 0-row delete returns
+  //    empty result set with column schema and `DELETE 0`.
+  QueryResult del_hit = MustExec(
+      *env.session,
+      "DELETE FROM items WHERE id = 3 RETURNING id, v, name");
+  EXPECT_EQ(del_hit.command_tag, "DELETE 1");
+  ASSERT_EQ(del_hit.rows.size(), 1u);
+  EXPECT_EQ(del_hit.rows[0][0].GetInt4(), 3);
+  EXPECT_EQ(del_hit.rows[0][1].GetInt4(), 120);
+  EXPECT_EQ(del_hit.rows[0][2].GetText(), "two");
+
+  QueryResult del_miss = MustExec(
+      *env.session, "DELETE FROM items WHERE id = 999 RETURNING id, v");
+  EXPECT_EQ(del_miss.command_tag, "DELETE 0");
+  EXPECT_EQ(del_miss.columns.size(), 2u);
+  EXPECT_TRUE(del_miss.rows.empty());
+
+  // 8. `EXPLAIN ANALYZE` executes the DML and reports `actual rows=1` on both
+  //    `Projection` and `Insert into items (returning=true)`.
+  const std::string ea = MustExplain(
+      *env.session,
+      "EXPLAIN ANALYZE INSERT INTO items VALUES (99, 990, 'ea') "
+      "RETURNING id, v");
+  EXPECT_NE(ea.find("Projection (id, v)"), std::string::npos) << ea;
+  EXPECT_NE(ea.find("Insert into items (returning=true)"), std::string::npos)
+      << ea;
+  EXPECT_NE(ea.find("actual rows=1"), std::string::npos) << ea;
+}
+
+// Verifies Task 3 Extended Query `Parse` / `DescribeStatement` / `Bind` /
+// `ExecutePortal(max_rows)` cursor pagination for `INSERT`/`UPDATE`/`DELETE`
+// `RETURNING`, plus concurrent `READ COMMITTED` EPQ visibility for `UPDATE`
+// and `DELETE` `RETURNING`.
+TEST(P21aInsertSelectReturningTest,
+     ReturningExtendedQueryDescribePortalPaginationAndConcurrentEpq) {
+  P21aTestDb env("returning_ext_epq");
+
+  MustExec(*env.session, "CREATE TABLE items (id INT PRIMARY KEY, v INT)");
+
+  // 1. Extended Query `INSERT ... VALUES ... RETURNING` with `Describe` and
+  //    2-row + remainder portal pagination.
+  ASSERT_TRUE(env.session
+                  ->Parse("s_ins",
+                          "INSERT INTO items VALUES ($1, 10), ($2, 20), "
+                          "($3, 30) RETURNING id, v + 1 AS v1",
+                          {})
+                  .ok());
+
+  auto ins_desc_res = env.session->DescribeStatement("s_ins");
+  ASSERT_TRUE(ins_desc_res.ok()) << ins_desc_res.status().message();
+  const StatementDescription& ins_desc = ins_desc_res.value();
+  EXPECT_TRUE(ins_desc.returns_rows);
+  ASSERT_EQ(ins_desc.param_types.size(), 3u);
+  EXPECT_EQ(ins_desc.param_types[0].id, TypeId::INT4);
+  ASSERT_EQ(ins_desc.columns.size(), 2u);
+  EXPECT_EQ(ins_desc.columns[0].name, "id");
+  EXPECT_EQ(ins_desc.columns[1].name, "v1");
+
+  ASSERT_TRUE(env.session
+                  ->Bind("p_ins", "s_ins", {},
+                         {std::string("1"), std::string("2"), std::string("3")},
+                         {})
+                  .ok());
+
+  auto page1_res = env.session->ExecutePortal("p_ins", /*max_rows=*/2);
+  ASSERT_TRUE(page1_res.ok()) << page1_res.status().message();
+  EXPECT_TRUE(page1_res.value().suspended);
+  ASSERT_EQ(page1_res.value().rows.size(), 2u);
+  EXPECT_EQ(page1_res.value().rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(page1_res.value().rows[0][1].GetInt4(), 11);
+
+  auto page2_res = env.session->ExecutePortal("p_ins", /*max_rows=*/10);
+  ASSERT_TRUE(page2_res.ok()) << page2_res.status().message();
+  EXPECT_FALSE(page2_res.value().suspended);
+  ASSERT_EQ(page2_res.value().rows.size(), 1u);
+  EXPECT_EQ(page2_res.value().rows[0][0].GetInt4(), 3);
+  EXPECT_EQ(page2_res.value().rows[0][1].GetInt4(), 31);
+  EXPECT_EQ(page2_res.value().command_tag, "INSERT 0 3");
+
+  // 2. Extended Query `UPDATE ... RETURNING` and `DELETE ... RETURNING`
+  //    authentic command tags and `DescribeStatement`.
+  ASSERT_TRUE(env.session
+                  ->Parse("s_upd",
+                          "UPDATE items SET v = v + $1 RETURNING id, v", {})
+                  .ok());
+  auto upd_desc = env.session->DescribeStatement("s_upd");
+  ASSERT_TRUE(upd_desc.ok());
+  EXPECT_TRUE(upd_desc.value().returns_rows);
+  ASSERT_EQ(upd_desc.value().columns.size(), 2u);
+  ASSERT_TRUE(
+      env.session->Bind("p_upd", "s_upd", {}, {std::string("5")}, {}).ok());
+  auto upd_exec = env.session->ExecutePortal("p_upd", /*max_rows=*/0);
+  ASSERT_TRUE(upd_exec.ok()) << upd_exec.status().message();
+  EXPECT_EQ(upd_exec.value().command_tag, "UPDATE 3");
+  EXPECT_EQ(upd_exec.value().rows.size(), 3u);
+
+  ASSERT_TRUE(
+      env.session->Parse("s_del", "DELETE FROM items WHERE id = $1 RETURNING id", {})
+          .ok());
+  auto del_desc = env.session->DescribeStatement("s_del");
+  ASSERT_TRUE(del_desc.ok());
+  EXPECT_TRUE(del_desc.value().returns_rows);
+  ASSERT_TRUE(
+      env.session->Bind("p_del", "s_del", {}, {std::string("3")}, {}).ok());
+  auto del_exec = env.session->ExecutePortal("p_del", /*max_rows=*/0);
+  ASSERT_TRUE(del_exec.ok()) << del_exec.status().message();
+  EXPECT_EQ(del_exec.value().command_tag, "DELETE 1");
+  ASSERT_EQ(del_exec.value().rows.size(), 1u);
+  EXPECT_EQ(del_exec.value().rows[0][0].GetInt4(), 3);
+
+  // 3. Concurrent `READ COMMITTED` EPQ:
+  //    - Session 1 locks row `id=1` and updates `v = 100` (uncommitted).
+  //    - Session 2 runs `UPDATE items SET v = v + 7 WHERE id = 1 RETURNING id, v`
+  //      (blocks on row lock).
+  //    - Session 1 commits -> Session 2 EPQ-refreshes row `id=1` (`v=100`),
+  //      computes `v = 107`, and returns `(1, 107)`.
+  std::unique_ptr<Session> s2 = env.db->CreateSession();
+  MustExec(*s2,
+           "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+           "READ COMMITTED");
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session, "UPDATE items SET v = 100 WHERE id = 1");
+
+  std::promise<QueryResult> upd_epq_promise;
+  auto upd_epq_future = upd_epq_promise.get_future();
+  std::thread t_upd([&]() {
+    QueryResult qr = MustExec(
+        *s2, "UPDATE items SET v = v + 7 WHERE id = 1 RETURNING id, v");
+    upd_epq_promise.set_value(std::move(qr));
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t_upd.join();
+
+  QueryResult epq_upd_res = upd_epq_future.get();
+  EXPECT_EQ(epq_upd_res.command_tag, "UPDATE 1");
+  ASSERT_EQ(epq_upd_res.rows.size(), 1u);
+  EXPECT_EQ(epq_upd_res.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(epq_upd_res.rows[0][1].GetInt4(), 107);
+
+  // 4. Concurrent `READ COMMITTED` EPQ `DELETE ... RETURNING`:
+  //    - Session 1 deletes `id=2` (uncommitted).
+  //    - Session 2 runs `DELETE FROM items WHERE id IN (1, 2) RETURNING id`
+  //      (blocks on `id=2`).
+  //    - Session 1 commits -> Session 2 skips concurrently deleted `id=2` and
+  //      returns ONLY `id=1` with `DELETE 1`.
+  MustExec(*env.session, "BEGIN");
+  MustExec(*env.session, "DELETE FROM items WHERE id = 2");
+
+  std::promise<QueryResult> del_epq_promise;
+  auto del_epq_future = del_epq_promise.get_future();
+  std::thread t_del([&]() {
+    QueryResult qr = MustExec(
+        *s2, "DELETE FROM items WHERE id IN (1, 2) RETURNING id");
+    del_epq_promise.set_value(std::move(qr));
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  MustExec(*env.session, "COMMIT");
+  t_del.join();
+
+  QueryResult epq_del_res = del_epq_future.get();
+  EXPECT_EQ(epq_del_res.command_tag, "DELETE 1");
+  ASSERT_EQ(epq_del_res.rows.size(), 1u);
+  EXPECT_EQ(epq_del_res.rows[0][0].GetInt4(), 1);
 }
 
 }  // namespace
