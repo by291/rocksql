@@ -695,3 +695,132 @@ def test_p2_1a_insert_select_and_dml_returning(server: RockSqlServer) -> None:
             )
         assert grp_exc.value.sqlstate == "42803"
         assert conn.execute("SELECT 1").fetchall() == [(1,)]
+
+
+def test_p2_1b_upsert_and_update_from_delete_using(
+    server: RockSqlServer,
+) -> None:
+    """Verify P2.1b UPSERT (ON CONFLICT), UPDATE FROM, DELETE USING, and WITH DML over PG wire."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE p2_1b_users ("
+            "id INT PRIMARY KEY, email TEXT, score INT)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX uq_p2_1b_email ON p2_1b_users (email)"
+        )
+
+        # 1. `ON CONFLICT DO NOTHING` (omitted arbiter) catches both PK and
+        #    unique secondary index conflicts and emits authentic `INSERT 0 N`.
+        cur_dn = conn.execute(
+            "INSERT INTO p2_1b_users VALUES "
+            "(1, 'a@x', 10), (2, 'b@x', 20), (1, 'dup@x', 99), (3, 'a@x', 88) "
+            "ON CONFLICT DO NOTHING RETURNING id, email, score"
+        )
+        assert [col.name for col in cur_dn.description] == [
+            "id",
+            "email",
+            "score",
+        ]
+        assert cur_dn.fetchall() == [(1, "a@x", 10), (2, "b@x", 20)]
+        assert cur_dn.statusmessage == "INSERT 0 2"
+
+        # 2. Parameterized `ON CONFLICT (id) DO UPDATE ... WHERE ... RETURNING`
+        #    over Extended Query (`%t`): inserts id=3, updates id=1, skips id=2.
+        cur_up = conn.execute(
+            "INSERT INTO p2_1b_users VALUES (1, 'a@x', %t), (2, 'b@x', 1), "
+            "(3, 'c@x', 30) "
+            "ON CONFLICT (id) DO UPDATE "
+            "SET score = p2_1b_users.score + EXCLUDED.score "
+            "WHERE p2_1b_users.score < %t "
+            "RETURNING id, score",
+            (5, 15),
+        )
+        assert sorted(cur_up.fetchall()) == [(1, 15), (3, 30)]
+        assert cur_up.statusmessage == "INSERT 0 2"
+
+        # 3. `ON CONFLICT ON CONSTRAINT <unique_idx> DO UPDATE ... RETURNING`.
+        cur_uq = conn.execute(
+            "INSERT INTO p2_1b_users VALUES (99, 'b@x', 25) "
+            "ON CONFLICT ON CONSTRAINT uq_p2_1b_email DO UPDATE "
+            "SET score = EXCLUDED.score "
+            "RETURNING id, email, score"
+        )
+        assert cur_uq.fetchall() == [(2, "b@x", 25)]
+        assert cur_uq.statusmessage == "INSERT 0 1"
+
+        # 4. `UPDATE ... FROM ... RETURNING` (with duplicate FROM row dedup and
+        #    parameterized predicate) + `WITH ... UPDATE ... FROM`.
+        conn.execute(
+            "CREATE TABLE p2_1b_deltas (uid INT, delta INT, tag TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO p2_1b_deltas VALUES "
+            "(1, 100, 'first'), (1, 999, 'dup'), (3, 50, 'boost')"
+        )
+        cur_uf = conn.execute(
+            "UPDATE p2_1b_users AS u "
+            "SET score = u.score + d.delta "
+            "FROM p2_1b_deltas AS d "
+            "WHERE u.id = d.uid AND d.delta >= %t "
+            "RETURNING u.id, u.score, d.tag",
+            (50,),
+        )
+        uf_rows = sorted(cur_uf.fetchall())
+        assert len(uf_rows) == 2
+        assert uf_rows[0][0] == 1 and uf_rows[0][1] in (115, 1014)
+        assert uf_rows[1] == (3, 80, "boost")
+        assert cur_uf.statusmessage == "UPDATE 2"
+
+        # 5. Slow-path PK-shifting `UPDATE ... FROM ... RETURNING` with `WITH`
+        #    CTE feeding the FROM relation.
+        cur_cte_upd = conn.execute(
+            "WITH shifts(old_id, new_id, note) AS ("
+            "  VALUES (2, 20, 'moved')"
+            ") "
+            "UPDATE p2_1b_users AS u "
+            "SET id = s.new_id "
+            "FROM shifts AS s "
+            "WHERE u.id = s.old_id "
+            "RETURNING u.id, u.email, s.note"
+        )
+        assert cur_cte_upd.fetchall() == [(20, "b@x", "moved")]
+        assert cur_cte_upd.statusmessage == "UPDATE 1"
+
+        # 6. `DELETE ... USING ... RETURNING` with duplicate USING rows.
+        conn.execute(
+            "CREATE TABLE p2_1b_rm (uid INT, reason TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO p2_1b_rm VALUES (3, 'obsolete'), (3, 'dup_rm'), "
+            "(20, 'archived')"
+        )
+        cur_du = conn.execute(
+            "DELETE FROM p2_1b_users AS u "
+            "USING p2_1b_rm AS r "
+            "WHERE u.id = r.uid "
+            "RETURNING u.id, r.reason"
+        )
+        du_rows = sorted(cur_du.fetchall())
+        assert len(du_rows) == 2
+        assert du_rows[0][0] == 3
+        assert du_rows[1] == (20, "archived")
+        assert cur_du.statusmessage == "DELETE 2"
+
+        # 7. Error SQLSTATEs (`42P10` unmatched arbiter, `21000` double-affect)
+        #    surface cleanly and leave the connection healthy.
+        with pytest.raises(psycopg.errors.InvalidColumnReference) as arb_exc:
+            conn.execute(
+                "INSERT INTO p2_1b_users VALUES (10, 'z@x', 1) "
+                "ON CONFLICT (score) DO NOTHING"
+            )
+        assert arb_exc.value.sqlstate == "42P10"
+
+        with pytest.raises(psycopg.errors.CardinalityViolation) as card_exc:
+            conn.execute(
+                "INSERT INTO p2_1b_users VALUES (1, 'a@x', 1), (1, 'a@x', 2) "
+                "ON CONFLICT (id) DO UPDATE SET score = EXCLUDED.score"
+            )
+        assert card_exc.value.sqlstate == "21000"
+
+        assert conn.execute("SELECT id FROM p2_1b_users").fetchall() == [(1,)]
