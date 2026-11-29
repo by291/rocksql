@@ -72,7 +72,16 @@ Result<SlotMap> BuildSlotMap(const std::vector<ColumnBinding>& bindings,
           "Planner::CreatePhysicalPlan: invalid ColumnBinding in " +
               std::string(context_label));
     }
-    slots[bindings[i]] = static_cast<uint32_t>(i);
+    const auto [it, inserted] =
+        slots.try_emplace(bindings[i], static_cast<uint32_t>(i));
+    if (!inserted) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Planner::CreatePhysicalPlan: duplicate ColumnBinding (" +
+              std::to_string(bindings[i].table_index) + ", " +
+              std::to_string(bindings[i].column_index) + ") in " +
+              std::string(context_label));
+    }
   }
   return slots;
 }

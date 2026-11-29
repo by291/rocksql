@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -362,6 +363,17 @@ TEST(ColumnBindingTest, BinderRepeatedSubqueryAlphaEquivalence) {
       "ORDER BY (SELECT MAX(v) FROM u)");
   EXPECT_TRUE(distinct_res.ok()) << distinct_res.status().message();
 
+  // Identical correlated scalar subquery inside an aggregate repeated across
+  // SELECT, HAVING, and ORDER BY must deduplicate into a single BoundAggExpr.
+  auto agg_sub_res = env.BindSql(
+      "SELECT SUM((SELECT u.v FROM u WHERE u.id = t.id)) "
+      "FROM t "
+      "HAVING SUM((SELECT u.v FROM u WHERE u.id = t.id)) > 0 "
+      "ORDER BY SUM((SELECT u.v FROM u WHERE u.id = t.id))");
+  ASSERT_TRUE(agg_sub_res.ok()) << agg_sub_res.status().message();
+  const auto& agg_sel = static_cast<const BoundSelect&>(*agg_sub_res.value());
+  EXPECT_EQ(agg_sel.aggregates.size(), 1u);
+
   // Subqueries referencing DIFFERENT outer tables (`t1.id` vs `t2.id`) have
   // distinct free outer `ColumnBinding`s and MUST NOT match (`42803`).
   auto mismatch_res = env.BindSql(
@@ -568,6 +580,29 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnUnresolvedBinding) {
   EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
 
+TEST(ColumnBindingTest, PhysicalPlanFailsFastOnDuplicateOutputBinding) {
+  ColumnBindingTestEnv env("phys_dup_binding");
+
+  // Hand-build a logical producer emitting duplicate `ColumnBinding{42, 0}` in
+  // two different output slots. `BuildSlotMap` MUST fail fast with
+  // `SqlState::INTERNAL_ERROR` rather than silently overwriting the first slot.
+  const ColumnBinding dup{42, 0};
+  auto vals = std::make_unique<LogicalValues>(
+      std::vector<ColumnSchema>{
+          {"a", LogicalType{TypeId::INT4}},
+          {"b", LogicalType{TypeId::INT4}},
+      },
+      std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+      AllocateTableIndex(), std::vector<ColumnBinding>{dup, dup});
+  auto pred = std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
+  auto filter =
+      std::make_unique<LogicalFilter>(std::move(pred), std::move(vals));
+
+  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog.get());
+  EXPECT_FALSE(phys_res.ok());
+  EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+}
+
 TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
   auto tmp = std::filesystem::temp_directory_path() /
              "rocksql_cb_test_where_false";
@@ -582,12 +617,14 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
   ASSERT_TRUE(s->Execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)").ok());
   ASSERT_TRUE(s->Execute("INSERT INTO t VALUES (1, 10), (2, 20)").ok());
 
-  const std::vector<std::string_view> queries = {
-      "SELECT a + 1 FROM t WHERE FALSE",
-      "SELECT t1.a FROM t t1 JOIN t t2 ON t1.id = t2.id WHERE FALSE",
+  const std::vector<std::pair<std::string_view, size_t>> queries = {
+      {"SELECT a + 1 FROM t WHERE FALSE", 0u},
+      {"SELECT t1.a FROM t t1 JOIN t t2 ON t1.id = t2.id WHERE FALSE", 0u},
+      {"SELECT a, COUNT(*) FROM t WHERE FALSE GROUP BY a", 0u},
+      {"SELECT COUNT(*) FROM t WHERE FALSE", 1u},
   };
 
-  for (std::string_view sql : queries) {
+  for (const auto& [sql, expected_rows] : queries) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
@@ -596,13 +633,37 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
 
     AssertLogicalPlanBindingsInvariant(*optimized);
 
+    // Confirm constant folding actually short-circuited `WHERE FALSE` into an
+    // empty 0-row `LogicalValues` node (never leaving a full table scan).
+    bool found_empty_values = false;
+    bool found_get = false;
+    std::function<void(const LogicalPlanNode*)> inspect =
+        [&](const LogicalPlanNode* node) {
+          if (node == nullptr) return;
+          if (node->kind == LogicalPlanKind::VALUES &&
+              static_cast<const LogicalValues*>(node)->rows.empty()) {
+            found_empty_values = true;
+          } else if (node->kind == LogicalPlanKind::GET) {
+            found_get = true;
+          }
+          for (const auto& ch : node->children) {
+            inspect(ch.get());
+          }
+        };
+    inspect(optimized.get());
+    EXPECT_TRUE(found_empty_values) << sql;
+    EXPECT_FALSE(found_get) << sql;
+
     auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog());
     ASSERT_TRUE(phys.ok()) << sql << ": " << phys.status().message();
 
     auto exec_res = s->Execute(sql);
     ASSERT_TRUE(exec_res.ok()) << sql << ": " << exec_res.status().message();
     ASSERT_EQ(exec_res.value().size(), 1u) << sql;
-    EXPECT_TRUE(exec_res.value()[0].rows.empty()) << sql;
+    EXPECT_EQ(exec_res.value()[0].rows.size(), expected_rows) << sql;
+    if (expected_rows == 1u) {
+      EXPECT_EQ(exec_res.value()[0].rows[0][0].GetInt8(), 0) << sql;
+    }
   }
 
   db.reset();
@@ -725,6 +786,58 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog());
   ASSERT_TRUE(phys.ok()) << phys.status().message();
 
+  // Verify join reordering actually placed `big` above `(small JOIN med)` and
+  // column pruning actually dropped `pad1`/`pad2`/`pad3` (col index 1 on each
+  // table) from every outer scan.
+  bool saw_pruned_big = false;
+  bool saw_pruned_med = false;
+  bool saw_pruned_small = false;
+  bool saw_reordered_hash_join = false;
+  std::function<void(const PhysicalPlanNode*)> inspect_phys =
+      [&](const PhysicalPlanNode* node) {
+        if (node == nullptr) return;
+        if (node->kind == PhysicalPlanKind::SEQ_SCAN) {
+          const auto& sc = static_cast<const PhysicalSeqScanNode&>(*node);
+          const auto& cols = sc.projected_col_indices;
+          const bool has_pad =
+              std::find(cols.begin(), cols.end(), 1u) != cols.end();
+          if (sc.table->table_name == "big") {
+            EXPECT_FALSE(has_pad);
+            saw_pruned_big = true;
+          } else if (sc.table->table_name == "med") {
+            EXPECT_FALSE(has_pad);
+            saw_pruned_med = true;
+          } else if (sc.table->table_name == "small") {
+            EXPECT_FALSE(has_pad);
+            saw_pruned_small = true;
+          }
+        } else if (node->kind == PhysicalPlanKind::HASH_JOIN &&
+                   node->children.size() == 2) {
+          // `PredicatePushdown` pushes `EXISTS(... big.tag ...)` directly onto
+          // `big`, so the reordered probe input is `Filter(SeqScan(big))` (or
+          // `SeqScan(big)`), while the build input is `HashJoin(small, med)`.
+          const PhysicalPlanNode* probe = node->children[1].get();
+          while (probe != nullptr && probe->kind == PhysicalPlanKind::FILTER &&
+                 !probe->children.empty()) {
+            probe = probe->children[0].get();
+          }
+          if (node->children[0]->kind == PhysicalPlanKind::HASH_JOIN &&
+              probe != nullptr && probe->kind == PhysicalPlanKind::SEQ_SCAN &&
+              static_cast<const PhysicalSeqScanNode*>(probe)
+                      ->table->table_name == "big") {
+            saw_reordered_hash_join = true;
+          }
+        }
+        for (const auto& ch : node->children) {
+          inspect_phys(ch.get());
+        }
+      };
+  inspect_phys(phys.value().get());
+  EXPECT_TRUE(saw_pruned_big);
+  EXPECT_TRUE(saw_pruned_med);
+  EXPECT_TRUE(saw_pruned_small);
+  EXPECT_TRUE(saw_reordered_hash_join);
+
   auto exec_res = s->Execute(kSql);
   ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
   ASSERT_EQ(exec_res.value().size(), 1u);
@@ -817,6 +930,14 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
             (std::vector<uint32_t>{1}));
   EXPECT_EQ(phys_lock->epq_base_col_map,
             (std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {1, 2}}));
+  // `epq_filter_predicate` (`val > 1`) must be lowered against the full base
+  // table schema `(pad=0, val=1, _rowid=2)`, giving `col_idx == 1`.
+  ASSERT_NE(phys_lock->epq_filter_predicate, nullptr);
+  ASSERT_EQ(phys_lock->epq_filter_predicate->kind, BoundExprKind::BINARY);
+  const auto& epq_cmp =
+      static_cast<const BoundBinaryExpr&>(*phys_lock->epq_filter_predicate);
+  ASSERT_EQ(epq_cmp.left->kind, BoundExprKind::COLUMN_REF);
+  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*epq_cmp.left).col_idx, 1u);
 
   auto exec_res = s->Execute(kSql);
   ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
