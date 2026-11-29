@@ -9,13 +9,13 @@
 // (`asio::awaitable<void>`):
 //   - Network reads and writes suspend non-blockingly on the Asio I/O reactor.
 //   - Blocking SQL / RocksDB / catalog `Session` calls are offloaded to the
-//     shared `asio::thread_pool` worker pool via `co_await`, keeping the I/O
-//     reactor responsive while guaranteeing strictly sequential per-connection
-//     access to `Session`.
+//     shared adaptive `WorkerPool` via `co_await`, keeping the I/O reactor
+//     responsive while routing active explicit transactions (`IN_TXN` /
+//     `FAILED_TXN`) to `Priority::HIGH` so lock holders never starve behind
+//     blocked `IDLE` peers.
 // =============================================================================
 
 #include <asio/awaitable.hpp>
-#include <asio/thread_pool.hpp>
 
 #include <atomic>
 #include <cstdint>
@@ -25,6 +25,7 @@
 
 #include "server/pg_wire.hpp"
 #include "server/pg_wire_async.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 
@@ -41,13 +42,18 @@ class PgConnection {
   static asio::awaitable<void> Serve(
       std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
       uint32_t secret_key, std::string peer_addr, Database* db,
-      asio::thread_pool& worker_pool, const std::atomic<bool>& stop_requested);
+      WorkerPool& worker_pool, const std::atomic<bool>& stop_requested);
 
  private:
   PgConnection(std::shared_ptr<wire_async::AsyncStream> stream,
                uint32_t conn_id, std::string peer_addr,
                std::unique_ptr<Session> session,
-               asio::thread_pool& worker_pool) noexcept;
+               WorkerPool& worker_pool) noexcept;
+
+  // Classifies the connection's next `Session` call for `WorkerPool`:
+  // active/aborted explicit transactions (`IN_TXN` / `FAILED_TXN`) may hold
+  // row, schema, or SSI locks and therefore dispatch at `Priority::HIGH`.
+  [[nodiscard]] WorkerPool::Priority CurrentTaskPriority() const noexcept;
 
   // Emits one `ErrorResponse` ('E') and enters Extended Query skip-until-Sync
   // mode; returns false iff writing to the client socket fails.
@@ -82,7 +88,7 @@ class PgConnection {
   uint32_t conn_id_ = 0;
   std::string peer_addr_;
   std::unique_ptr<Session> session_;
-  asio::thread_pool& worker_pool_;
+  WorkerPool& worker_pool_;
   bool in_extended_error_ = false;
   std::string_view disconnect_reason_ = "io_error";
 };

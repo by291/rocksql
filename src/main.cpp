@@ -84,7 +84,8 @@ int main(int argc, char* argv[]) {
 
   // 4. Start PostgreSQL v3 wire TCP listener.
   rocksql::PgServer server(db.get(), config.host, config.port,
-                           config.worker_threads, config.max_connections);
+                           config.worker_threads, config.max_connections,
+                           config.max_worker_threads);
   if (rocksql::Status st = server.Start(); !st.ok()) {
     spdlog::error("server_start_failed host={} port={} sqlstate={} msg=\"{}\"",
                   config.host, config.port,
@@ -95,10 +96,11 @@ int main(int argc, char* argv[]) {
   spdlog::info(
       "server_started host={} port={} data_dir=\"{}\" sync_wal={} "
       "gc_interval_ms={} log_level={} slow_query_ms={} worker_threads={} "
-      "max_connections={}",
+      "max_worker_threads={} max_connections={}",
       config.host, server.bound_port(), config.data_dir, config.sync_wal,
       config.gc_interval_ms, config.log_level, config.slow_query_ms,
-      server.worker_threads(), config.max_connections);
+      server.worker_threads(), server.max_worker_threads(),
+      config.max_connections);
 
   // 5. Wait for SIGINT / SIGTERM and tear down connections before storage.
   while (!g_shutdown_requested) {

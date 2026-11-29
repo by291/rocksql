@@ -7,18 +7,20 @@
 // Listens on a configured `(host, port)` TCP endpoint (supporting `port = 0` for
 // OS-assigned ephemeral test ports via `bound_port()`) using standalone Asio
 // with C++20 coroutines (`asio::awaitable`) on a dedicated I/O reactor thread
-// paired with an `asio::thread_pool` for blocking SQL/RocksDB execution.
+// paired with a blocking-aware adaptive `WorkerPool` for SQL/RocksDB execution.
 //
 // Header Isolation:
 //   All Asio types live behind the PIMPL `Impl` struct so callers (including
 //   `main.cpp` and integration tests) never pay `<asio.hpp>` compile overhead.
+//   `server/worker_pool.hpp` has zero Asio dependencies, allowing `PgServer`
+//   to expose `WorkerPoolStats` without leaking Asio into callers.
 //
 // Shutdown Lifecycle:
-//   `Stop()` posts shutdown to the I/O reactor, closes the acceptor and every
-//   active client socket, joins the I/O reactor thread (waiting for all active
-//   connection coroutines and their in-flight worker tasks to unwind), and
-//   joins the worker pool before returning so `db_` is never accessed after
-//   `Stop()`.
+//   `Stop()` cancels all active sessions, posts shutdown to the I/O reactor to
+//   close the acceptor and every active client socket, joins the I/O reactor
+//   thread (waiting for all active connection coroutines and their in-flight
+//   worker posts to unwind), and then calls `WorkerPool::Stop()` before
+//   returning so `db_` and `io_ctx_` are never accessed after `Stop()`.
 // =============================================================================
 
 #include <cstdint>
@@ -26,6 +28,7 @@
 #include <string>
 
 #include "common/status.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 
@@ -35,8 +38,11 @@ class PgServer {
  public:
   // `worker_threads == 0` auto-selects `max(4, hardware_concurrency)`.
   // `max_connections == 0` disables the concurrent connection cap.
+  // `max_worker_threads == 0` auto-selects `max(worker_threads * 8, 64)`
+  // (clamped to `>= worker_threads`).
   PgServer(Database* db, std::string host, uint16_t port,
-           uint32_t worker_threads = 0, uint32_t max_connections = 1024);
+           uint32_t worker_threads = 0, uint32_t max_connections = 1024,
+           uint32_t max_worker_threads = 0);
   ~PgServer();
 
   PgServer(const PgServer&) = delete;
@@ -60,8 +66,10 @@ class PgServer {
 
   [[nodiscard]] uint16_t bound_port() const noexcept;
   [[nodiscard]] uint32_t worker_threads() const noexcept;
+  [[nodiscard]] uint32_t max_worker_threads() const noexcept;
   [[nodiscard]] uint32_t max_connections() const noexcept;
   [[nodiscard]] bool is_running() const noexcept;
+  [[nodiscard]] WorkerPoolStats GetWorkerPoolStats() const noexcept;
 
  private:
   struct Impl;

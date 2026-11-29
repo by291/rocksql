@@ -5,8 +5,10 @@
 // Implements `PgServer` using standalone Asio + C++20 coroutines:
 //   - Single `asio::io_context` reactor thread running `AcceptLoop()` and all
 //     per-connection `PgConnection::Serve` coroutines.
-//   - Dedicated `asio::thread_pool` executing offloaded `Session` work so
-//     compute/storage queries never block socket I/O.
+//   - Blocking-aware adaptive `WorkerPool` executing offloaded `Session` work
+//     with `Priority::HIGH` reserved-lane protection for active transactions
+//     so compute/storage queries and lock waits never stall socket I/O or
+//     starve lock-holding connections.
 //   - Zero-lock active socket tracking strictly on the `io_context` thread with
 //     `asio::executor_work_guard` ensuring `io_context::run()` never returns
 //     while any coroutine is suspended on `worker_pool_`.
@@ -23,7 +25,6 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
-#include <asio/thread_pool.hpp>
 #include <asio/use_awaitable.hpp>
 #include <fcntl.h>
 #include <fmt/format.h>
@@ -48,6 +49,7 @@
 #include "server/pg_connection.hpp"
 #include "server/pg_wire.hpp"
 #include "server/pg_wire_async.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 namespace {
@@ -72,6 +74,17 @@ uint32_t ResolveWorkerThreadCount(uint32_t requested) noexcept {
   }
   const unsigned hw = std::thread::hardware_concurrency();
   return std::max<uint32_t>(4u, hw);
+}
+
+// Mirrors `WorkerPool`'s `ResolveMaxThreads` formula so `max_worker_threads()`
+// reports the true effective cap immediately upon construction, even before
+// `Start()` instantiates `worker_pool_`.
+uint32_t ResolveMaxWorkerThreadCount(uint32_t requested,
+                                     uint32_t core_threads) noexcept {
+  if (requested > 0) {
+    return std::max(requested, core_threads);
+  }
+  return std::max<uint32_t>(core_threads * 8u, 64u);
 }
 
 std::string FormatTcpEndpoint(const asio::ip::tcp::endpoint& ep) {
@@ -108,11 +121,13 @@ struct PgServer::Impl {
       asio::executor_work_guard<asio::io_context::executor_type>;
 
   Impl(Database* db, std::string host, uint16_t port, uint32_t worker_threads,
-       uint32_t max_connections)
+       uint32_t max_connections, uint32_t max_worker_threads)
       : db_(db),
         host_(std::move(host)),
         port_(port),
         worker_threads_(ResolveWorkerThreadCount(worker_threads)),
+        max_worker_threads_(
+            ResolveMaxWorkerThreadCount(max_worker_threads, worker_threads_)),
         max_connections_(max_connections) {}
 
   // Resolves `(host_, port_)` preferring IPv4 candidates (so `"localhost"`
@@ -318,6 +333,7 @@ struct PgServer::Impl {
   uint16_t port_ = 0;
   uint16_t bound_port_ = 0;
   uint32_t worker_threads_ = 4;
+  uint32_t max_worker_threads_ = 64;
   uint32_t max_connections_ = 1024;
 
   std::atomic<bool> running_{false};
@@ -328,11 +344,15 @@ struct PgServer::Impl {
   // idempotent and never race joining `io_thread_` or tearing down `io_ctx_`.
   std::mutex lifecycle_mu_;
 
+  // Guards reads/swaps of `worker_pool_` so `GetWorkerPoolStats()` stays
+  // thread-safe even if called concurrently with `Start()` or `Stop()`.
+  mutable std::mutex pool_mu_;
+
   // Lifecycle-scoped Asio runtime recreated cleanly per `Start()`/`Stop()` cycle.
   std::unique_ptr<asio::io_context> io_ctx_;
   std::optional<WorkGuard> work_guard_;
   std::optional<asio::ip::tcp::acceptor> acceptor_;
-  std::unique_ptr<asio::thread_pool> worker_pool_;
+  std::shared_ptr<WorkerPool> worker_pool_;
   std::thread io_thread_;
 
   // Runs exclusively on `io_thread_`. Generates a non-zero 32-bit secret key
@@ -355,9 +375,10 @@ struct PgServer::Impl {
 };
 
 PgServer::PgServer(Database* db, std::string host, uint16_t port,
-                   uint32_t worker_threads, uint32_t max_connections)
+                   uint32_t worker_threads, uint32_t max_connections,
+                   uint32_t max_worker_threads)
     : impl_(std::make_unique<Impl>(db, std::move(host), port, worker_threads,
-                                   max_connections)) {}
+                                   max_connections, max_worker_threads)) {}
 
 PgServer::~PgServer() { Stop(); }
 
@@ -387,8 +408,14 @@ Status PgServer::Start() {
     return st;
   }
 
-  impl_->worker_pool_ =
-      std::make_unique<asio::thread_pool>(impl_->worker_threads_);
+  auto pool = std::make_shared<WorkerPool>(WorkerPoolConfig{
+      .core_threads = impl_->worker_threads_,
+      .max_threads = impl_->max_worker_threads_,
+  });
+  {
+    std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
+    impl_->worker_pool_ = std::move(pool);
+  }
 
   // Set `accept_running_ = true` BEFORE spawning `AcceptLoop` so an immediate
   // `Stop()` cannot release `work_guard_` before `AcceptLoop` runs its first
@@ -402,9 +429,9 @@ Status PgServer::Start() {
 
   spdlog::info(
       "pg_server_listening host={} port={} worker_threads={} "
-      "max_connections={}",
+      "max_worker_threads={} max_connections={}",
       impl_->host_, impl_->bound_port_, impl_->worker_threads_,
-      impl_->max_connections_);
+      impl_->max_worker_threads_, impl_->max_connections_);
   return Status::Ok();
 }
 
@@ -419,9 +446,19 @@ void PgServer::Stop() {
 
   impl_->stop_requested_.store(true, std::memory_order_release);
 
-  // Terminate all active sessions BEFORE joining `io_thread_` and
-  // `worker_pool_` so long-running SQL queries and blocked `SharedGate` lock
-  // waiters unwind in milliseconds instead of stalling shutdown.
+  // Teardown Ordering Invariant:
+  //   1. `CancelAllForShutdown()` interrupts active sessions so workers
+  //      blocked in `LockManager`, `SharedGate`, `SsiManager`, or `pg_sleep`
+  //      unwind immediately.
+  //   2. `InitiateShutdownOnIoThread()` closes the acceptor and active client
+  //      sockets on `io_ctx_`.
+  //   3. `io_thread_.join()` waits until `AcceptLoop` and every
+  //      `PgConnection::Serve` coroutine has completely exited — guaranteeing
+  //      zero active coroutines remain to call `WorkerPool::Submit()` and
+  //      every in-flight `asio::post(io_exec, ...)` has already run before we
+  //      tear down `worker_pool_` or `io_ctx_`.
+  //   4. `worker_pool_->Stop()` then drains/joins all core, compensation, and
+  //      reserved threads before `io_ctx_.reset()` and return.
   if (impl_->db_ != nullptr && impl_->db_->session_registry() != nullptr) {
     impl_->db_->session_registry()->CancelAllForShutdown();
   }
@@ -435,9 +472,14 @@ void PgServer::Stop() {
     impl_->io_thread_.join();
   }
 
-  if (impl_->worker_pool_) {
-    impl_->worker_pool_->join();
-    impl_->worker_pool_.reset();
+  std::shared_ptr<WorkerPool> pool_to_stop;
+  {
+    std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
+    pool_to_stop = std::move(impl_->worker_pool_);
+  }
+  if (pool_to_stop) {
+    pool_to_stop->Stop();
+    pool_to_stop.reset();
   }
 
   impl_->acceptor_.reset();
@@ -464,7 +506,11 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
   (void)PgWire::DisableSigpipe(dup_fd);
 
   asio::io_context test_io(/*concurrency_hint=*/1);
-  asio::thread_pool test_pool(1);
+  WorkerPool test_pool(WorkerPoolConfig{
+      .core_threads = 1,
+      .max_threads = 4,
+      .reserved_high_threads = 1,
+  });
   const std::atomic<bool> test_stop{false};
 
   auto stream = std::make_shared<wire_async::AsyncStream>(test_io);
@@ -473,6 +519,7 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
                  ec);
   if (ec) {
     ::close(dup_fd);
+    test_pool.Stop();
     return;
   }
 
@@ -504,7 +551,7 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
       asio::detached);
 
   test_io.run();
-  test_pool.join();
+  test_pool.Stop();
 }
 
 uint16_t PgServer::bound_port() const noexcept { return impl_->bound_port_; }
@@ -513,12 +560,28 @@ uint32_t PgServer::worker_threads() const noexcept {
   return impl_->worker_threads_;
 }
 
+uint32_t PgServer::max_worker_threads() const noexcept {
+  return impl_->max_worker_threads_;
+}
+
 uint32_t PgServer::max_connections() const noexcept {
   return impl_->max_connections_;
 }
 
 bool PgServer::is_running() const noexcept {
   return impl_->running_.load(std::memory_order_acquire);
+}
+
+WorkerPoolStats PgServer::GetWorkerPoolStats() const noexcept {
+  std::shared_ptr<WorkerPool> pool;
+  {
+    std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
+    pool = impl_->worker_pool_;
+  }
+  if (!pool) {
+    return WorkerPoolStats{};
+  }
+  return pool->GetStats();
 }
 
 }  // namespace rocksql

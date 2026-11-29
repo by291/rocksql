@@ -14,9 +14,15 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#include <asio/co_spawn.hpp>
+#include <asio/detached.hpp>
+#include <asio/executor_work_guard.hpp>
+#include <asio/generic/stream_protocol.hpp>
+#include <asio/io_context.hpp>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -24,20 +30,25 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/config.hpp"
 #include "common/session_activity.hpp"
 #include "common/shared_gate.hpp"
 #include "server/database.hpp"
+#include "server/pg_connection.hpp"
 #include "server/pg_server.hpp"
 #include "server/pg_wire.hpp"
+#include "server/pg_wire_async.hpp"
 #include "server/session.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 namespace {
@@ -247,6 +258,128 @@ bool WaitForSessionState(Database* db, uint32_t target_pid,
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   return false;
+}
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred,
+               std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return true;
+}
+
+void AppendBe16(std::string* out, int16_t v) {
+  const uint16_t be = htons(static_cast<uint16_t>(v));
+  out->append(reinterpret_cast<const char*>(&be), sizeof(be));
+}
+
+void AppendBe32(std::string* out, uint32_t v) {
+  const uint32_t be = htonl(v);
+  out->append(reinterpret_cast<const char*>(&be), sizeof(be));
+}
+
+void AppendBeI32(std::string* out, int32_t v) {
+  AppendBe32(out, static_cast<uint32_t>(v));
+}
+
+void AppendCString(std::string* out, std::string_view sv) {
+  out->append(sv.data(), sv.size());
+  out->push_back('\0');
+}
+
+void SendFrontendPacket(int fd, char type, std::string_view body) {
+  const uint32_t net_len = htonl(static_cast<uint32_t>(4 + body.size()));
+  WriteAll(fd, &type, 1);
+  WriteAll(fd, &net_len, 4);
+  if (!body.empty()) {
+    WriteAll(fd, body.data(), body.size());
+  }
+}
+
+void SendParseFrame(int fd, std::string_view stmt_name, std::string_view sql,
+                    const std::vector<uint32_t>& param_oids) {
+  std::string body;
+  AppendCString(&body, stmt_name);
+  AppendCString(&body, sql);
+  AppendBe16(&body, static_cast<int16_t>(param_oids.size()));
+  for (uint32_t oid : param_oids) {
+    AppendBe32(&body, oid);
+  }
+  SendFrontendPacket(fd, 'P', body);
+}
+
+void SendBindFrame(int fd, std::string_view portal_name,
+                   std::string_view stmt_name,
+                   const std::vector<int16_t>& param_formats,
+                   const std::vector<std::optional<std::string>>& param_values,
+                   const std::vector<int16_t>& result_formats) {
+  std::string body;
+  AppendCString(&body, portal_name);
+  AppendCString(&body, stmt_name);
+  AppendBe16(&body, static_cast<int16_t>(param_formats.size()));
+  for (int16_t fmt : param_formats) {
+    AppendBe16(&body, fmt);
+  }
+  AppendBe16(&body, static_cast<int16_t>(param_values.size()));
+  for (const auto& val : param_values) {
+    if (!val.has_value()) {
+      AppendBeI32(&body, -1);
+    } else {
+      AppendBeI32(&body, static_cast<int32_t>(val->size()));
+      body.append(*val);
+    }
+  }
+  AppendBe16(&body, static_cast<int16_t>(result_formats.size()));
+  for (int16_t fmt : result_formats) {
+    AppendBe16(&body, fmt);
+  }
+  SendFrontendPacket(fd, 'B', body);
+}
+
+void SendDescribeFrame(int fd, char target, std::string_view name) {
+  std::string body;
+  body.push_back(target);
+  AppendCString(&body, name);
+  SendFrontendPacket(fd, 'D', body);
+}
+
+void SendExecuteFrame(int fd, std::string_view portal_name, int32_t max_rows) {
+  std::string body;
+  AppendCString(&body, portal_name);
+  AppendBeI32(&body, max_rows);
+  SendFrontendPacket(fd, 'E', body);
+}
+
+void SendCloseFrame(int fd, char target, std::string_view name) {
+  std::string body;
+  body.push_back(target);
+  AppendCString(&body, name);
+  SendFrontendPacket(fd, 'C', body);
+}
+
+void SendSyncFrame(int fd) { SendFrontendPacket(fd, 'S', ""); }
+
+void DrainQueryCheckingNoError(int fd, char* out_txn_status = nullptr) {
+  while (true) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(fd, &pkt));
+    if (pkt.type == 'E') {
+      auto fields = DecodeErrorFields(pkt.body);
+      ADD_FAILURE() << "Unexpected ErrorResponse sqlstate=" << fields['C']
+                    << " msg=" << fields['M'];
+    } else if (pkt.type == 'Z') {
+      ASSERT_EQ(pkt.body.size(), 1u);
+      if (out_txn_status != nullptr) {
+        *out_txn_status = static_cast<char>(pkt.body[0]);
+      }
+      return;
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -627,6 +760,329 @@ TEST(AsioServerTest, WireCancelRequestIsSilentAndCancelsActiveQuery) {
 
   SendTerminate(sp1.fds[0]);
   srv1.join();
+}
+
+TEST(AsioServerTest, PgServerMaxWorkerThreadsAndStatsDefaults) {
+  ScopedTempDir tmp("max_worker_threads_defaults");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+
+  PgServer auto_server(db.get(), "127.0.0.1", 0);
+  EXPECT_GE(auto_server.worker_threads(), 4u);
+  EXPECT_EQ(auto_server.max_worker_threads(),
+            std::max<uint32_t>(auto_server.worker_threads() * 8u, 64u));
+
+  const WorkerPoolStats initial_stats = auto_server.GetWorkerPoolStats();
+  EXPECT_EQ(initial_stats.core_threads, 0u);
+  EXPECT_EQ(initial_stats.max_threads, 0u);
+  EXPECT_EQ(initial_stats.reserved_high_threads, 0u);
+  EXPECT_EQ(initial_stats.current_threads, 0u);
+  EXPECT_EQ(initial_stats.active_running_threads, 0u);
+  EXPECT_EQ(initial_stats.blocked_threads, 0u);
+  EXPECT_EQ(initial_stats.peak_threads, 0u);
+  EXPECT_EQ(initial_stats.normal_dispatches, 0u);
+  EXPECT_EQ(initial_stats.high_dispatches, 0u);
+  EXPECT_EQ(initial_stats.compensation_spawns, 0u);
+  EXPECT_EQ(initial_stats.reserved_spawns, 0u);
+  EXPECT_EQ(initial_stats.idle_retirements, 0u);
+
+  PgServer small_auto(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                      /*max_connections=*/16, /*max_worker_threads=*/0);
+  EXPECT_EQ(small_auto.worker_threads(), 2u);
+  EXPECT_EQ(small_auto.max_worker_threads(), 64u);
+  EXPECT_EQ(small_auto.GetWorkerPoolStats().current_threads, 0u);
+
+  PgServer large_auto(db.get(), "127.0.0.1", 0, /*worker_threads=*/10,
+                      /*max_connections=*/16, /*max_worker_threads=*/0);
+  EXPECT_EQ(large_auto.worker_threads(), 10u);
+  EXPECT_EQ(large_auto.max_worker_threads(), 80u);
+
+  PgServer custom_cap(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                      /*max_connections=*/16, /*max_worker_threads=*/6);
+  EXPECT_EQ(custom_cap.worker_threads(), 2u);
+  EXPECT_EQ(custom_cap.max_worker_threads(), 6u);
+
+  PgServer clamped_cap(db.get(), "127.0.0.1", 0, /*worker_threads=*/4,
+                       /*max_connections=*/16, /*max_worker_threads=*/2);
+  EXPECT_EQ(clamped_cap.worker_threads(), 4u);
+  EXPECT_EQ(clamped_cap.max_worker_threads(), 4u);
+}
+
+TEST(AsioServerTest,
+     SocketPairConcurrentConnectionsWithSmallPoolSurviveLockStarvation) {
+  ScopedTempDir tmp("small_pool_lock_starvation");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(setup->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(setup->Execute("INSERT INTO t VALUES (1, 1)").ok());
+  }
+
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 2,
+      .max_threads = 2,
+      .reserved_high_threads = 2,
+      .idle_shrink_timeout_ms = 30000,
+  });
+
+  asio::io_context io(/*concurrency_hint=*/1);
+  auto work_guard = asio::make_work_guard(io);
+  std::atomic<bool> stop_requested{false};
+  std::atomic<int> active_conns{3};
+  std::thread io_thread;
+
+  // Declared before `SocketPairGuard`s so any early assertion failure still
+  // closes client fds first, wakes `io_thread`, joins it, and stops `pool`.
+  struct TeardownGuard {
+    Database* db;
+    std::atomic<bool>& stop;
+    std::thread& io_thread;
+    WorkerPool& pool;
+    ~TeardownGuard() {
+      stop.store(true, std::memory_order_release);
+      if (db != nullptr && db->session_registry() != nullptr) {
+        db->session_registry()->CancelAllForShutdown();
+      }
+      if (io_thread.joinable()) {
+        io_thread.join();
+      }
+      pool.Stop();
+    }
+  } teardown_guard{db.get(), stop_requested, io_thread, pool};
+
+  SocketPairGuard sp1;
+  SocketPairGuard sp2;
+  SocketPairGuard sp3;
+
+  auto spawn_conn = [&](SocketPairGuard& sp, uint32_t backend_pid) -> bool {
+    const int srv_fd = sp.fds[1];
+    if (srv_fd < 0) {
+      return false;
+    }
+    auto stream = std::make_shared<wire_async::AsyncStream>(io);
+    asio::error_code ec;
+    stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), srv_fd,
+                   ec);
+    if (ec) {
+      ADD_FAILURE() << "AsyncStream assign failed: " << ec.message();
+      return false;
+    }
+    sp.fds[1] = -1;
+
+    asio::co_spawn(
+        io,
+        [&, stream, backend_pid]() -> asio::awaitable<void> {
+          struct ConnGuard {
+            std::shared_ptr<wire_async::AsyncStream> s;
+            std::atomic<int>& active;
+            asio::executor_work_guard<asio::io_context::executor_type>& guard;
+            ~ConnGuard() {
+              asio::error_code close_ec;
+              if (s && s->is_open()) {
+                s->shutdown(asio::socket_base::shutdown_both, close_ec);
+                s->close(close_ec);
+              }
+              if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                guard.reset();
+              }
+            }
+          } conn_guard{stream, active_conns, work_guard};
+
+          co_await PgConnection::Serve(
+              stream, backend_pid, /*secret_key=*/0x10000u + backend_pid,
+              "socketpair", db.get(), pool, stop_requested);
+        },
+        asio::detached);
+    return true;
+  };
+
+  ASSERT_TRUE(spawn_conn(sp1, 4001));
+  ASSERT_TRUE(spawn_conn(sp2, 4002));
+  ASSERT_TRUE(spawn_conn(sp3, 4003));
+  io_thread = std::thread([&]() { io.run(); });
+
+  for (int fd : {sp1.fds[0], sp2.fds[0], sp3.fds[0]}) {
+    SendStartupV3(fd, "starve_test");
+    char status = '\0';
+    DrainQueryCheckingNoError(fd, &status);
+    ASSERT_EQ(status, 'I');
+
+    // RockSQL defaults to REPEATABLE READ (which raises 40001 on concurrent
+    // write-write conflicts); use READ COMMITTED so Conns 2 & 3 serialize on
+    // LockManager and apply `v = v + 1` sequentially via EvalPlanQual (EPQ).
+    SendSimpleQuery(
+        fd, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;");
+    DrainQueryCheckingNoError(fd, &status);
+    ASSERT_EQ(status, 'I');
+  }
+
+  auto query_v = [&]() -> int32_t {
+    auto obs = db->CreateSession();
+    auto res = obs->Execute("SELECT v FROM t WHERE id = 1");
+    EXPECT_TRUE(res.ok());
+    return res.value()[0].rows[0][0].GetInt4();
+  };
+
+  auto count_waiting_locks = [&]() -> int64_t {
+    auto obs = db->CreateSession();
+    auto res = obs->Execute(
+        "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE NOT granted");
+    EXPECT_TRUE(res.ok());
+    return res.value()[0].rows[0][0].GetInt8();
+  };
+
+  // Round 1: Simple Query mid-transaction UPDATE + COMMIT under full
+  // max_threads = 2 saturation by IDLE peers.
+  char txn_status = '\0';
+  SendSimpleQuery(sp1.fds[0],
+                  "BEGIN; SELECT v FROM t WHERE id = 1 FOR UPDATE;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'T');
+
+  SendSimpleQuery(sp2.fds[0], "UPDATE t SET v = v + 1 WHERE id = 1;");
+  SendSimpleQuery(sp3.fds[0], "UPDATE t SET v = v + 1 WHERE id = 1;");
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.blocked_threads == 2 && s.active_running_threads == 0;
+  }));
+  EXPECT_EQ(pool.GetStats().current_threads, 2u);
+  EXPECT_EQ(count_waiting_locks(), 2);
+
+  SendSimpleQuery(sp1.fds[0], "UPDATE t SET v = 10 WHERE id = 1;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'T');
+
+  SendSimpleQuery(sp1.fds[0], "COMMIT;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  DrainQueryCheckingNoError(sp2.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+  DrainQueryCheckingNoError(sp3.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  EXPECT_EQ(query_v(), 12);
+  {
+    const WorkerPoolStats s = pool.GetStats();
+    EXPECT_GE(s.high_dispatches, 2u);
+    EXPECT_GE(s.reserved_spawns, 1u);
+  }
+
+  // Round 2: Extended Query (Parse / Describe / Bind / Execute / Close) under
+  // full max_threads = 2 saturation by Extended Query IDLE peers.
+  SendSimpleQuery(sp1.fds[0], "UPDATE t SET v = 1 WHERE id = 1;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  SendSimpleQuery(sp1.fds[0],
+                  "BEGIN; SELECT v FROM t WHERE id = 1 FOR UPDATE;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'T');
+
+  SendParseFrame(sp2.fds[0], "upd2", "UPDATE t SET v = v + 1 WHERE id = 1", {});
+  SendBindFrame(sp2.fds[0], "", "upd2", {}, {}, {});
+  SendExecuteFrame(sp2.fds[0], "", 0);
+  SendSyncFrame(sp2.fds[0]);
+
+  SendParseFrame(sp3.fds[0], "upd3", "UPDATE t SET v = v + 1 WHERE id = 1", {});
+  SendBindFrame(sp3.fds[0], "", "upd3", {}, {}, {});
+  SendExecuteFrame(sp3.fds[0], "", 0);
+  SendSyncFrame(sp3.fds[0]);
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.blocked_threads == 2 && s.active_running_threads == 0;
+  }));
+  EXPECT_EQ(count_waiting_locks(), 2);
+
+  const uint64_t high_before_ext = pool.GetStats().high_dispatches;
+
+  SendParseFrame(sp1.fds[0], "c1_upd", "UPDATE t SET v = 10 WHERE id = 1", {});
+  SendDescribeFrame(sp1.fds[0], 'S', "c1_upd");
+  SendBindFrame(sp1.fds[0], "", "c1_upd", {}, {}, {});
+  SendExecuteFrame(sp1.fds[0], "", 0);
+  SendCloseFrame(sp1.fds[0], 'S', "c1_upd");
+  SendSyncFrame(sp1.fds[0]);
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'T');
+
+  SendParseFrame(sp1.fds[0], "c1_commit", "COMMIT", {});
+  SendBindFrame(sp1.fds[0], "", "c1_commit", {}, {}, {});
+  SendExecuteFrame(sp1.fds[0], "", 0);
+  SendSyncFrame(sp1.fds[0]);
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  DrainQueryCheckingNoError(sp2.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+  DrainQueryCheckingNoError(sp3.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  EXPECT_GE(pool.GetStats().high_dispatches, high_before_ext + 8u);
+  EXPECT_EQ(query_v(), 12);
+
+  // Round 3: FAILED_TXN ('E') state also routes ROLLBACK through HIGH lane.
+  SendSimpleQuery(sp1.fds[0],
+                  "BEGIN; SELECT v FROM t WHERE id = 1 FOR UPDATE;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'T');
+
+  SendSimpleQuery(sp1.fds[0], "SELECT 1 / 0;");
+  {
+    bool saw_err = false;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp1.fds[0], &pkt));
+      if (pkt.type == 'E') {
+        EXPECT_EQ(DecodeErrorFields(pkt.body)['C'], "22012");
+        saw_err = true;
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_err);
+    ASSERT_EQ(txn_status, 'E');
+  }
+
+  SendSimpleQuery(sp2.fds[0], "UPDATE t SET v = v + 1 WHERE id = 1;");
+  SendSimpleQuery(sp3.fds[0], "UPDATE t SET v = v + 1 WHERE id = 1;");
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.blocked_threads == 2 && s.active_running_threads == 0;
+  }));
+
+  const uint64_t high_before_rb = pool.GetStats().high_dispatches;
+  SendSimpleQuery(sp1.fds[0], "ROLLBACK;");
+  DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  DrainQueryCheckingNoError(sp2.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+  DrainQueryCheckingNoError(sp3.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  EXPECT_GE(pool.GetStats().high_dispatches, high_before_rb + 1u);
+  EXPECT_EQ(query_v(), 14);
+
+  SendTerminate(sp1.fds[0]);
+  SendTerminate(sp2.fds[0]);
+  SendTerminate(sp3.fds[0]);
+  io_thread.join();
+  pool.Stop();
+  EXPECT_EQ(pool.GetStats().current_threads, 0u);
 }
 
 }  // namespace

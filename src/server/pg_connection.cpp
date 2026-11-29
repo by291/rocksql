@@ -6,17 +6,24 @@
 // declared in `server/pg_connection.hpp`.
 //
 // Reactor / Worker Pool Handoff:
-//   `RunOnWorkerPool(worker_pool_, fn)` hops execution onto `worker_pool_` via
-//   `asio::co_spawn(pool, ..., asio::use_awaitable)` so CPU- and RocksDB-heavy
-//   `Session` operations never stall the single-threaded network `io_context`.
-//   When `fn()` completes, Asio automatically resumes the connection coroutine
-//   back on the `io_context` executor for non-blocking `async_write`.
+//   `RunOnWorkerPool(worker_pool_, priority, fn)` bridges RockSQL's custom
+//   `WorkerPool` into Asio C++20 coroutines via `asio::async_initiate` +
+//   `asio::post(io_exec, ...)` so CPU- and RocksDB-heavy `Session` operations
+//   (plus synchronous `LockManager`/`SharedGate` waits) never stall the
+//   single-threaded network `io_context`. Active explicit transactions
+//   (`IN_TXN` / `FAILED_TXN`) dispatch at `Priority::HIGH` so lock holders can
+//   always progress even when `max_worker_threads` is saturated by `IDLE`
+//   waiters. When `fn()` completes, `asio::post(io_exec, ...)` resumes the
+//   connection coroutine back on the `io_context` executor for non-blocking
+//   `async_write`.
 // =============================================================================
 
 #include "server/pg_connection.hpp"
 
 #include <asio/as_tuple.hpp>
-#include <asio/co_spawn.hpp>
+#include <asio/async_result.hpp>
+#include <asio/disposition.hpp>
+#include <asio/executor_work_guard.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
@@ -29,6 +36,7 @@
 #include <chrono>
 #include <exception>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -72,24 +80,90 @@ std::string FormatWireMessageType(char msg_type) {
   return fmt::format("0x{:02x}", byte);
 }
 
-// Offloads synchronous compute/storage work `fn()` onto `pool` and resumes the
-// awaiting coroutine back on its own (`io_context`) executor with the result.
-// Takes `fn` by value (avoiding lazy-coroutine dangling-reference hazards) and
-// stores the return value in `std::optional<Ret>` on the suspended caller
-// frame so non-default-constructible types like `Result<T>` work seamlessly.
+// Offloads synchronous compute/storage work `fn()` onto `pool` at `priority`
+// and posts completion back onto the awaiting coroutine's single-threaded Asio
+// `io_context` reactor (`io_exec`):
+//   1. `asio::async_initiate` + `asio::post(io_exec, ...)`: `pool.Submit()` runs
+//      `fn()` on a `WorkerPool` OS thread; posting the completion handler back
+//      to `io_exec` guarantees `PgConnection`'s coroutine frame, `AsyncStream`
+//      socket writes, and `Session` access stay strictly serialized on the
+//      reactor thread.
+//   2. `io_work` + `shared_handler`: `asio::make_work_guard(io_exec)` keeps
+//      `io_context::run()` alive while `fn()` runs off-thread (even when callers
+//      do not hold an outer work guard). Wrapping Asio's move-only handler in
+//      `std::shared_ptr` satisfies `std::function<void()>` copyability, and
+//      moving it into `asio::post` ensures handler cleanup happens on `io_exec`.
+//   3. `std::exception_ptr` + `std::optional<Ret>`: `std::optional<Ret>` avoids
+//      requiring default constructibility for return types like `Result<T>`.
+//      Any thrown exception (or defensive post-`Stop()` rejection) is captured
+//      into `std::exception_ptr` and rethrown on `io_exec` via Asio's
+//      `disposition_traits<std::exception_ptr>`, preventing silent hangs or
+//      worker crashes.
 template <typename Fn>
-auto RunOnWorkerPool(asio::thread_pool& pool, Fn fn)
+auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
     -> asio::awaitable<std::invoke_result_t<Fn>> {
   using Ret = std::invoke_result_t<Fn>;
-  std::optional<Ret> result;
-  co_await asio::co_spawn(
-      pool,
-      [work = std::move(fn),
-       &result]() mutable -> asio::awaitable<void> {
-        result.emplace(work());
-        co_return;
+  static_assert(!std::is_void_v<Ret>,
+                "RunOnWorkerPool expects a non-void return type");
+  static_assert(asio::is_disposition_v<std::exception_ptr>,
+                "Asio disposition_traits<std::exception_ptr> required");
+
+  const auto io_exec = co_await asio::this_coro::executor;
+
+  std::optional<Ret> result = co_await asio::async_initiate<
+      decltype(asio::use_awaitable),
+      void(std::exception_ptr, std::optional<Ret>)>(
+      [&pool, priority, io_exec, work = std::move(fn)](auto handler) mutable {
+        auto io_work = asio::make_work_guard(io_exec);
+        auto shared_handler =
+            std::make_shared<decltype(handler)>(std::move(handler));
+        auto task_work = std::make_shared<Fn>(std::move(work));
+
+        const bool accepted = pool.Submit(
+            priority,
+            [io_exec, io_work, shared_handler, task_work]() mutable {
+              std::exception_ptr ex;
+              std::optional<Ret> value;
+              try {
+                value.emplace((*task_work)());
+              } catch (...) {
+                ex = std::current_exception();
+              }
+
+              // Drop captured references on the worker thread prior to hopping
+              // back to `io_exec`.
+              task_work.reset();
+
+              asio::post(
+                  io_exec,
+                  [io_work = std::move(io_work),
+                   shared_handler = std::move(shared_handler),
+                   ex = std::move(ex),
+                   value = std::move(value)]() mutable {
+                    auto h = std::move(shared_handler);
+                    (*h)(std::move(ex), std::move(value));
+                  });
+            });
+
+        if (!accepted) {
+          // Defensive fallback: if `WorkerPool::Stop()` has already begun, post
+          // an error back onto `io_exec` so the coroutine never hangs forever.
+          task_work.reset();
+          std::exception_ptr ex = std::make_exception_ptr(
+              std::runtime_error("WorkerPool is stopped"));
+
+          asio::post(
+              io_exec,
+              [io_work = std::move(io_work),
+               shared_handler = std::move(shared_handler),
+               ex = std::move(ex)]() mutable {
+                auto h = std::move(shared_handler);
+                (*h)(std::move(ex), std::optional<Ret>{});
+              });
+        }
       },
       asio::use_awaitable);
+
   co_return std::move(*result);
 }
 
@@ -98,17 +172,26 @@ auto RunOnWorkerPool(asio::thread_pool& pool, Fn fn)
 PgConnection::PgConnection(std::shared_ptr<wire_async::AsyncStream> stream,
                            uint32_t conn_id, std::string peer_addr,
                            std::unique_ptr<Session> session,
-                           asio::thread_pool& worker_pool) noexcept
+                           WorkerPool& worker_pool) noexcept
     : stream_(std::move(stream)),
       conn_id_(conn_id),
       peer_addr_(std::move(peer_addr)),
       session_(std::move(session)),
       worker_pool_(worker_pool) {}
 
+WorkerPool::Priority PgConnection::CurrentTaskPriority() const noexcept {
+  // Sessions in `IN_TXN` or `FAILED_TXN` may already hold row locks, shared/
+  // exclusive schema locks, or SSI RW-conflict state; dispatching them as
+  // `HIGH` keeps lock holders moving even if `IDLE` peers saturate `max_threads`.
+  return (session_ && session_->txn_state() != Session::TxnState::IDLE)
+             ? WorkerPool::Priority::HIGH
+             : WorkerPool::Priority::NORMAL;
+}
+
 asio::awaitable<void> PgConnection::Serve(
     std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
     uint32_t secret_key, std::string peer_addr, Database* db,
-    asio::thread_pool& worker_pool, const std::atomic<bool>& stop_requested) {
+    WorkerPool& worker_pool, const std::atomic<bool>& stop_requested) {
   if (db == nullptr || !stream) {
     co_return;
   }
@@ -436,9 +519,10 @@ asio::awaitable<bool> PgConnection::Handle(const ParseMsg& msg) {
                   FormatSqlForLog(msg.query));
   }
 
-  Status st = co_await RunOnWorkerPool(worker_pool_, [&]() {
-    return session_->Parse(msg.stmt_name, msg.query, msg.param_oids);
-  });
+  Status st = co_await RunOnWorkerPool(
+      worker_pool_, CurrentTaskPriority(), [&]() {
+        return session_->Parse(msg.stmt_name, msg.query, msg.param_oids);
+      });
   if (co_await TerminateIfFatal(st)) {
     co_return false;
   }
@@ -453,10 +537,12 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
                 conn_id_, msg.portal_name, msg.stmt_name,
                 msg.param_values.size());
 
-  Status st = co_await RunOnWorkerPool(worker_pool_, [&]() {
-    return session_->Bind(msg.portal_name, msg.stmt_name, msg.param_formats,
-                          msg.param_values, msg.result_formats);
-  });
+  Status st = co_await RunOnWorkerPool(
+      worker_pool_, CurrentTaskPriority(), [&]() {
+        return session_->Bind(msg.portal_name, msg.stmt_name,
+                              msg.param_formats, msg.param_values,
+                              msg.result_formats);
+      });
   if (co_await TerminateIfFatal(st)) {
     co_return false;
   }
@@ -470,10 +556,11 @@ asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
   spdlog::trace("wire_describe conn_id={} target={} name=\"{}\"", conn_id_,
                 msg.target, msg.name);
 
-  auto desc_res = co_await RunOnWorkerPool(worker_pool_, [&]() {
-    return (msg.target == 'S') ? session_->DescribeStatement(msg.name)
-                               : session_->DescribePortal(msg.name);
-  });
+  auto desc_res = co_await RunOnWorkerPool(
+      worker_pool_, CurrentTaskPriority(), [&]() {
+        return (msg.target == 'S') ? session_->DescribeStatement(msg.name)
+                                   : session_->DescribePortal(msg.name);
+      });
   if (co_await TerminateIfFatal(desc_res.status())) {
     co_return false;
   }
@@ -500,9 +587,10 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
   spdlog::trace("wire_execute conn_id={} portal=\"{}\" max_rows={}", conn_id_,
                 msg.portal_name, msg.max_rows);
 
-  auto exec_res = co_await RunOnWorkerPool(worker_pool_, [&]() {
-    return session_->ExecutePortal(msg.portal_name, msg.max_rows);
-  });
+  auto exec_res = co_await RunOnWorkerPool(
+      worker_pool_, CurrentTaskPriority(), [&]() {
+        return session_->ExecutePortal(msg.portal_name, msg.max_rows);
+      });
   if (co_await TerminateIfFatal(exec_res.status())) {
     co_return false;
   }
@@ -518,10 +606,11 @@ asio::awaitable<bool> PgConnection::Handle(const CloseMsg& msg) {
   spdlog::trace("wire_close conn_id={} target={} name=\"{}\"", conn_id_,
                 msg.target, msg.name);
 
-  Status st = co_await RunOnWorkerPool(worker_pool_, [&]() {
-    return (msg.target == 'S') ? session_->CloseStatement(msg.name)
-                               : session_->ClosePortal(msg.name);
-  });
+  Status st = co_await RunOnWorkerPool(
+      worker_pool_, CurrentTaskPriority(), [&]() {
+        return (msg.target == 'S') ? session_->CloseStatement(msg.name)
+                                   : session_->ClosePortal(msg.name);
+      });
   if (co_await TerminateIfFatal(st)) {
     co_return false;
   }
@@ -545,7 +634,8 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
   auto exec_res = co_await RunOnWorkerPool(
-      worker_pool_, [&]() { return session_->Execute(msg.query); });
+      worker_pool_, CurrentTaskPriority(),
+      [&]() { return session_->Execute(msg.query); });
   if (co_await TerminateIfFatal(exec_res.status())) {
     co_return false;
   }
