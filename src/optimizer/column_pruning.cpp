@@ -347,7 +347,20 @@ void PruneSubtree(LogicalPlanNode* node,
       return;
     }
 
-    case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::INSERT: {
+      // `INSERT` consumes every output column of its child (`LogicalValues` or
+      // the column-alignment `LogicalProjection` for `INSERT ... SELECT`), but
+      // unused columns inside deeper source scans can be pruned cleanly.
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        std::unordered_set<ColumnBinding> child_needed(
+            node->children[0]->bindings.begin(),
+            node->children[0]->bindings.end());
+        PruneSubtree(node->children[0].get(), child_needed,
+                     /*preserve_all=*/false);
+      }
+      return;
+    }
+
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {
       if (!node->children.empty() && node->children[0] != nullptr) {

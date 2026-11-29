@@ -87,23 +87,9 @@ struct BoundDropTable : BoundStatement {
 // Bound `INSERT INTO table [(cols...)] VALUES (...), ...`.
 //
 // Invariant:
-//   - `column_indices` records the explicitly targeted (or all) user column
-//     indices from the statement.
-//   - Every row in `rows` is already reordered and aligned to ALL user-visible
-//     columns `[0 .. user_col_count - 1]` of `table` (excluding hidden `_rowid`),
-//     coerced to each column's declared `LogicalType`, with omitted columns
-//     populated as `BoundConstantExpr(Value::Null(col.type))` so
-//     `PhysicalInsert` validates `NOT NULL` (`23502`) uniformly.
-struct BoundInsert : BoundStatement {
-  std::shared_ptr<const TableCatalogEntry> table;
-  std::vector<uint32_t> column_indices;
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
-
-  BoundInsert() noexcept : BoundStatement(BoundStmtKind::INSERT) {}
-};
-
-// Single output expression in a `BoundSelect` projection list along with its
-// resolved result column name (explicit `AS` alias, column name, or `?column?`).
+// Single output expression in a `BoundSelect` or DML `RETURNING` list along
+// with its resolved result column name (explicit `AS` alias, column name, or
+// `?column?`).
 struct BoundSelectItem {
   std::string name;
   std::unique_ptr<BoundExpr> expr;
@@ -412,6 +398,27 @@ struct BoundDropIndex : BoundStatement {
         schema_name(std::move(sch)),
         index_name(std::move(idx)),
         if_exists(missing_ok) {}
+};
+
+// Bound `INSERT INTO table [(cols...)] { VALUES ... | SELECT ... } [RETURNING ...]`.
+//   - `table_index` identifies the target relation scope for `RETURNING`.
+//   - `column_indices` records the explicitly targeted (or all) user column
+//     indices in statement order.
+//   - For plain `INSERT ... VALUES`, `source_query == nullptr` and every row in
+//     `rows` is already reordered and aligned to ALL user-visible columns
+//     `[0 .. user_col_count - 1]` (omitted columns filled with typed NULLs).
+//   - For `INSERT ... SELECT` (including `WITH`, `UNION`, and `VALUES ...
+//     ORDER BY / LIMIT`), `source_query != nullptr`, `rows` is empty, and
+//     `LogicalPlanner::BuildInsertPlan` aligns & casts `source_query`'s outputs
+//     into `[0 .. user_col_count - 1]`.
+struct BoundInsert : BoundStatement {
+  std::shared_ptr<const TableCatalogEntry> table;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  std::vector<uint32_t> column_indices;
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
+  std::unique_ptr<BoundSelect> source_query;
+
+  BoundInsert() noexcept : BoundStatement(BoundStmtKind::INSERT) {}
 };
 
 // Single validated `col_idx = coerced_value` assignment in `BoundUpdate`.

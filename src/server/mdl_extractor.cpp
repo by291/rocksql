@@ -91,10 +91,26 @@ class MdlCollector {
         AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
                   RowLockMode::SHARE, /*check_virtual_unqualified=*/true);
 
-        const CteNameSet empty_ctes;
+        // Walk top-level `WITH` CTEs in sequential lexical order before walking
+        // `query` / `values_rows` so CTE-shadowed names do not acquire bogus
+        // relation locks while underlying base tables do.
+        CteNameSet insert_ctes;
+        for (const ast::CteDef& cte : s.ctes) {
+          if (cte.query != nullptr) {
+            WalkSelect(*cte.query, insert_ctes);
+          }
+          if (!cte.name.empty()) {
+            insert_ctes.insert(cte.name);
+          }
+        }
+
+        if (s.query != nullptr) {
+          WalkSelect(*s.query, insert_ctes);
+        }
+
         for (const auto& row : s.values_rows) {
           for (const auto& cell : row) {
-            WalkExpr(cell.get(), empty_ctes);
+            WalkExpr(cell.get(), insert_ctes);
           }
         }
         return;

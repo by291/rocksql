@@ -300,6 +300,68 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
                                           stmt.if_exists);
 }
 
+// Propagates target column type `target_type` down into unresolved `$n`
+// parameters sitting at output position `col_idx` of an `INSERT ... SELECT`
+// source query (including across `UNION` branches and standalone `VALUES`),
+// enabling contextual parameter inference such as `INSERT INTO t (id) SELECT $1`.
+void PropagateInsertSelectParamType(BoundSelect* sel, size_t col_idx,
+                                    LogicalType target_type,
+                                    ParamBindState* params) {
+  if (sel == nullptr || params == nullptr) {
+    return;
+  }
+
+  if (sel->set_op != ast::SetOpKind::NONE) {
+    PropagateInsertSelectParamType(sel->set_left.get(), col_idx, target_type,
+                                   params);
+    PropagateInsertSelectParamType(sel->set_right.get(), col_idx, target_type,
+                                   params);
+  }
+
+  if (!sel->values_rows.empty()) {
+    for (auto& row : sel->values_rows) {
+      if (col_idx < row.size() && row[col_idx] != nullptr) {
+        PropagateParamType(row[col_idx].get(), target_type, params,
+                           /*allow_widen=*/false);
+      }
+    }
+  }
+
+  if (col_idx < sel->select_list.size() &&
+      sel->select_list[col_idx].expr != nullptr) {
+    PropagateParamType(sel->select_list[col_idx].expr.get(), target_type,
+                       params, /*allow_widen=*/false);
+    // When `UNION` or `VALUES` wrapped an untyped parameter in a synthetic
+    // output `BoundColumnRef` with `SQL_NULL`, synchronize its output type to
+    // the propagated target type so downstream validation and planning match.
+    if ((!sel->values_rows.empty() || sel->set_op != ast::SetOpKind::NONE) &&
+        sel->select_list[col_idx].expr->return_type.id == TypeId::SQL_NULL) {
+      sel->select_list[col_idx].expr->return_type = target_type;
+    }
+  }
+}
+
+// Validates that an `INSERT ... SELECT` source column type `src_type` can be
+// assigned to `target_col` following the same rules as `CoerceForAssignment`.
+Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
+                                          LogicalType src_type,
+                                          bool is_bare_string_literal) {
+  const LogicalType target_type = target_col.type;
+  if (src_type == target_type || src_type.id == TypeId::SQL_NULL ||
+      (src_type.IsNumeric() && target_type.IsNumeric()) ||
+      (src_type.id == TypeId::DATE && target_type.id == TypeId::TIMESTAMP) ||
+      (src_type.id == TypeId::TIMESTAMP && target_type.id == TypeId::DATE) ||
+      target_type.id == TypeId::TEXT ||
+      (src_type.id == TypeId::TEXT && is_bare_string_literal)) {
+    return Status::Ok();
+  }
+
+  return Status::Error(
+      SqlState::UNDEFINED_FUNCTION,
+      "column \"" + target_col.name + "\" is of type " + target_type.Name() +
+          " but expression is of type " + src_type.Name());
+}
+
 Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
                                                    const Catalog& catalog,
                                                    ParamBindState* params) {
@@ -343,19 +405,82 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
     }
   }
 
+  // Build top-level `WITH` CTE scope when `WITH ... INSERT INTO ...` is used.
+  binder_detail::CteScope insert_cte_scope;
+  const binder_detail::CteScope* cte_scope_ptr = nullptr;
+  if (!stmt.ctes.empty()) {
+    if (Status cte_st = BuildLocalCteScope(stmt.ctes, catalog, params, nullptr,
+                                           nullptr, &insert_cte_scope);
+        !cte_st.ok()) {
+      return cte_st;
+    }
+    cte_scope_ptr = &insert_cte_scope;
+  }
+
+  auto bound = std::make_unique<BoundInsert>();
+  bound->table = table;
+  bound->table_index = AllocateTableIndex();
+  bound->column_indices = target_col_indices;
+
+  // Branch A: `INSERT INTO t [(cols...)] <SelectStmt>` (including `WITH`,
+  // `UNION`, and `VALUES ... ORDER BY / LIMIT`).
+  if (stmt.query != nullptr) {
+    auto src_res = BindSelectNode(*stmt.query, catalog, params, cte_scope_ptr,
+                                  /*parent_ctx=*/nullptr);
+    if (!src_res.ok()) {
+      return src_res.status();
+    }
+    std::unique_ptr<BoundSelect> src_bound = std::move(src_res.value());
+
+    if (src_bound->select_list.size() != target_col_indices.size()) {
+      const std::string msg =
+          src_bound->select_list.size() > target_col_indices.size()
+              ? "INSERT has more expressions than target columns"
+              : "INSERT has more target columns than expressions";
+      return Status::Error(SqlState::SYNTAX_ERROR, msg);
+    }
+
+    const bool can_inspect_ast_targets =
+        (stmt.query->set_op == ast::SetOpKind::NONE &&
+         stmt.query->values_rows.empty() &&
+         stmt.query->targets.size() == src_bound->select_list.size());
+
+    for (size_t i = 0; i < target_col_indices.size(); ++i) {
+      const ColumnDef& target_col = table->columns[target_col_indices[i]];
+      PropagateInsertSelectParamType(src_bound.get(), i, target_col.type,
+                                     params);
+
+      const LogicalType src_type =
+          src_bound->select_list[i].expr != nullptr
+              ? src_bound->select_list[i].expr->return_type
+              : LogicalType{TypeId::SQL_NULL};
+      const bool is_str_lit =
+          can_inspect_ast_targets && stmt.query->targets[i].expr != nullptr &&
+          binder_detail::IsStringLiteral(*stmt.query->targets[i].expr);
+
+      if (Status type_st = ValidateInsertSelectAssignmentType(
+              target_col, src_type, is_str_lit);
+          !type_st.ok()) {
+        return type_st;
+      }
+    }
+
+    bound->source_query = std::move(src_bound);
+    return bound;
+  }
+
+  // Branch B: plain `INSERT INTO t [(cols...)] VALUES (...), ...`.
   if (stmt.values_rows.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "INSERT VALUES must contain at least one row");
   }
 
-  auto bound = std::make_unique<BoundInsert>();
-  bound->table = table;
-  bound->column_indices = target_col_indices;
   bound->rows.reserve(stmt.values_rows.size());
 
   // VALUES rows have no FROM table in scope; any ColumnRef fails with 42703.
   BindContext empty_ctx{};
   empty_ctx.params = params;
+  empty_ctx.cte_scope = cte_scope_ptr;
   empty_ctx.catalog = &catalog;
 
   for (const auto& ast_row : stmt.values_rows) {

@@ -303,6 +303,15 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx);
 
+// Builds lexical CTE scope in definition order (rejecting duplicates with
+// `42712` and validating each CTE body against preceding CTEs only).
+[[nodiscard]] Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
+                                        const Catalog& catalog,
+                                        ParamBindState* params,
+                                        const CteScope* outer_cte_scope,
+                                        const BindContext* parent_ctx,
+                                        CteScope* out_scope);
+
 // Binds a `SelectStmt` (CTE, `UNION`, `VALUES`, derived subquery, expression
 // subquery, or top-level query) against `catalog` and optional lexical parent.
 [[nodiscard]] Result<std::unique_ptr<BoundSelect>> BindSelectNode(

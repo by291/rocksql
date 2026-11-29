@@ -862,6 +862,8 @@ Result<const BoundExpr*> FindUniqueSelectAliasExpr(
 //   - Each CTE body is validated immediately against `cte_visible_scope`
 //     (outer CTEs + strictly earlier CTEs in this `WITH`, never itself or
 //     later CTEs) so unreferenced invalid CTEs and forward refs fail cleanly.
+}  // namespace
+
 Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
                           const Catalog& catalog, ParamBindState* params,
                           const CteScope* outer_cte_scope,
@@ -909,6 +911,8 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
   }
   return Status::Ok();
 }
+
+namespace {
 
 // Binds output-column `ORDER BY` items and `LIMIT` / `OFFSET` for `UNION` and
 // standalone `VALUES` queries (where arbitrary FROM expressions are disallowed).

@@ -899,7 +899,6 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
 
 Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
     const PgQuery__InsertStmt& stmt) {
-  if (stmt.with_clause != nullptr) return Unsupported("WITH (CTE) in INSERT");
   if (stmt.on_conflict_clause != nullptr) {
     return Unsupported("ON CONFLICT in INSERT");
   }
@@ -915,7 +914,7 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: InsertStmt missing relation");
   }
-  auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
+  auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/true);
   if (!rel.ok()) return rel.status();
 
   if (stmt.select_stmt == nullptr) {
@@ -928,24 +927,17 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
   }
   const PgQuery__SelectStmt& inner_sel = *stmt.select_stmt->select_stmt;
 
-  // RockSQL currently supports `INSERT INTO t [(cols)] VALUES (...), ...` only.
-  // `INSERT INTO t SELECT ...` leaves `values_lists` empty and populates
-  // `target_list` / `from_clause` instead.
-  const auto values_lists =
-      PbNodes(inner_sel.values_lists, inner_sel.n_values_lists);
-  if (values_lists.empty()) {
-    return Unsupported("INSERT ... SELECT");
-  }
-  if (!PbNodes(inner_sel.sort_clause, inner_sel.n_sort_clause).empty() ||
-      inner_sel.limit_count != nullptr || inner_sel.limit_offset != nullptr ||
-      inner_sel.with_clause != nullptr ||
-      !PbNodes(inner_sel.locking_clause, inner_sel.n_locking_clause).empty()) {
-    return Unsupported("ORDER BY / LIMIT / WITH / FOR UPDATE in INSERT VALUES");
-  }
-
   auto out = std::make_unique<ast::InsertStmt>();
   out->schema_name = std::move(rel.value().schema_name);
   out->table_name = std::move(rel.value().table_name);
+  out->alias = std::move(rel.value().alias);
+
+  if (stmt.with_clause != nullptr) {
+    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+        !w_st.ok()) {
+      return w_st;
+    }
+  }
 
   const auto cols = PbNodes(stmt.cols, stmt.n_cols);
   if (!cols.empty()) {
@@ -969,9 +961,30 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
     }
   }
 
-  auto rows_res = ParseValuesLists(values_lists);
-  if (!rows_res.ok()) return rows_res.status();
-  out->values_rows = std::move(rows_res.value());
+  // Keep the direct `values_rows` fast path for plain `INSERT INTO t VALUES
+  // (...), ...` without clauses; route `INSERT ... SELECT`, `UNION`, `WITH`,
+  // and `VALUES ... ORDER BY / LIMIT` through the full `SelectStmt` parser.
+  const auto values_lists =
+      PbNodes(inner_sel.values_lists, inner_sel.n_values_lists);
+  const bool is_plain_values =
+      !values_lists.empty() &&
+      (inner_sel.op == PG_QUERY__SET_OPERATION__SETOP_NONE ||
+       inner_sel.op == PG_QUERY__SET_OPERATION__SET_OPERATION_UNDEFINED) &&
+      PbNodes(inner_sel.sort_clause, inner_sel.n_sort_clause).empty() &&
+      inner_sel.limit_count == nullptr && inner_sel.limit_offset == nullptr &&
+      inner_sel.with_clause == nullptr &&
+      PbNodes(inner_sel.locking_clause, inner_sel.n_locking_clause).empty();
+
+  if (is_plain_values) {
+    auto rows_res = ParseValuesLists(values_lists);
+    if (!rows_res.ok()) return rows_res.status();
+    out->values_rows = std::move(rows_res.value());
+  } else {
+    auto query_res =
+        ParseSelectStmtNode(inner_sel, /*allow_locking_clause=*/false);
+    if (!query_res.ok()) return query_res.status();
+    out->query = std::move(query_res.value());
+  }
 
   return out;
 }

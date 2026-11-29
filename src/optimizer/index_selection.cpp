@@ -832,12 +832,25 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
                                          snapshot_read_ts);
     }
 
+    case LogicalPlanKind::INSERT: {
+      // Recurse into `INSERT ... SELECT`'s source plan so selective predicates
+      // on source tables use `IndexScan` without forcing full-width scans.
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        std::unordered_set<ColumnBinding> child_all(
+            node->children[0]->bindings.begin(),
+            node->children[0]->bindings.end());
+        node->children[0] = SelectIndexesInSubtree(
+            std::move(node->children[0]), &child_all, /*preserve_all=*/false,
+            catalog, snapshot_read_ts);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
-    case LogicalPlanKind::INSERT:
       return node;
 
     case LogicalPlanKind::UNION: {

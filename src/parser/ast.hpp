@@ -391,17 +391,8 @@ struct DropTableStmt : Statement {
   DropTableStmt() noexcept : Statement(StmtKind::DROP_TABLE) {}
 };
 
-// `INSERT INTO [schema.]table [(columns...)] VALUES (...), ...`.
-struct InsertStmt : Statement {
-  std::string schema_name;
-  std::string table_name;
-  std::vector<std::string> columns;
-  std::vector<std::vector<std::unique_ptr<Expr>>> values_rows;
-
-  InsertStmt() noexcept : Statement(StmtKind::INSERT) {}
-};
-
-// Single output expression in a `SELECT` projection list with optional `AS`.
+// Single output expression in a `SELECT` or DML `RETURNING` list with optional
+// `AS` alias.
 struct TargetEntry {
   std::unique_ptr<Expr> expr;
   std::string alias;
@@ -753,6 +744,26 @@ struct DropIndexStmt : Statement {
   bool if_exists = false;
 
   DropIndexStmt() noexcept : Statement(StmtKind::DROP_INDEX) {}
+};
+
+// `[WITH ctes...] INSERT INTO [schema.]table [AS alias] [(columns...)]
+//  { VALUES (...), ... | <SelectStmt> } [RETURNING ...]`.
+//
+// Plain `INSERT ... VALUES (...), ...` without `ORDER BY`/`LIMIT`/`WITH`/
+// set-ops populates `values_rows` (`query == nullptr`). `INSERT ... SELECT`,
+// `UNION`, and `VALUES ... ORDER BY / LIMIT` populate `query` (`values_rows`
+// empty).
+struct InsertStmt : Statement {
+  std::string schema_name;
+  std::string table_name;
+  std::string alias;
+  std::vector<CteDef> ctes;
+  std::vector<std::string> columns;
+  std::vector<std::vector<std::unique_ptr<Expr>>> values_rows;
+  std::unique_ptr<SelectStmt> query;
+  std::vector<TargetEntry> returning;
+
+  InsertStmt() noexcept : Statement(StmtKind::INSERT) {}
 };
 
 // Single `col = value` assignment inside `UPDATE ... SET`.

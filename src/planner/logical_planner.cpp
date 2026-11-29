@@ -893,14 +893,61 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
   return cur;
 }
 
-std::unique_ptr<LogicalPlanNode> BuildInsertPlan(const BoundInsert& ins) {
+Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
+    const BoundInsert& ins) {
   const uint32_t user_col_count = UserColumnCount(*ins.table);
 
-  std::vector<ColumnSchema> values_schema;
-  values_schema.reserve(user_col_count);
+  std::vector<ColumnSchema> target_schema;
+  target_schema.reserve(user_col_count);
   for (uint32_t i = 0; i < user_col_count; ++i) {
     const ColumnDef& col = ins.table->columns[i];
-    values_schema.push_back(ColumnSchema{col.name, col.type});
+    target_schema.push_back(ColumnSchema{col.name, col.type});
+  }
+
+  if (ins.source_query != nullptr) {
+    auto src_res = BuildSelectPlan(*ins.source_query);
+    if (!src_res.ok()) {
+      return src_res.status();
+    }
+    std::unique_ptr<LogicalPlanNode> child = std::move(src_res.value());
+    if (child->bindings.size() != ins.column_indices.size() ||
+        child->schema.size() != ins.column_indices.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Planner: INSERT ... SELECT source width does not match target "
+          "columns");
+    }
+
+    // Align source columns to all user-visible target positions
+    // `[0 .. user_col_count - 1]`, inserting assignment casts where types
+    // differ and filling omitted columns with typed NULL constants so
+    // `PhysicalInsert` receives uniform full-user-width chunks.
+    std::vector<std::unique_ptr<BoundExpr>> aligned_exprs(user_col_count);
+    for (size_t i = 0; i < ins.column_indices.size(); ++i) {
+      const uint32_t target_col_idx = ins.column_indices[i];
+      const LogicalType target_type = ins.table->columns[target_col_idx].type;
+      std::unique_ptr<BoundExpr> col_ref = std::make_unique<BoundColumnRefExpr>(
+          child->bindings[i], child->schema[i].type, child->schema[i].name);
+
+      if (col_ref->return_type != target_type) {
+        col_ref = std::make_unique<BoundCastExpr>(std::move(col_ref),
+                                                  target_type);
+      }
+      aligned_exprs[target_col_idx] = std::move(col_ref);
+    }
+
+    for (uint32_t c = 0; c < user_col_count; ++c) {
+      if (aligned_exprs[c] == nullptr) {
+        aligned_exprs[c] = std::make_unique<BoundConstantExpr>(
+            Value::Null(ins.table->columns[c].type));
+      }
+    }
+
+    auto aligned_proj = std::make_unique<LogicalProjection>(
+        std::move(aligned_exprs), std::move(target_schema), std::move(child),
+        AllocateTableIndex());
+    return std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
+                                           std::move(aligned_proj));
   }
 
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> values_rows;
@@ -910,7 +957,7 @@ std::unique_ptr<LogicalPlanNode> BuildInsertPlan(const BoundInsert& ins) {
   }
 
   auto values_node = std::make_unique<LogicalValues>(
-      std::move(values_schema), std::move(values_rows), AllocateTableIndex());
+      std::move(target_schema), std::move(values_rows), AllocateTableIndex());
   return std::make_unique<LogicalInsert>(ins.table, ins.column_indices,
                                          std::move(values_node));
 }
