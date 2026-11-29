@@ -1,0 +1,145 @@
+#pragma once
+
+// =============================================================================
+// function/aggregate_function.hpp — Self-Contained Aggregate Function Contract
+// =============================================================================
+//
+// Defines the metadata, execution specification, and state-lifecycle callbacks
+// (`AggregateFunction`) describing every built-in SQL aggregate in RockSQL.
+//
+// Architecture:
+//   - `BoundAggExpr` holds a non-owning `const AggregateFunction*` into the
+//     immutable process-wide `FunctionRegistry`, eliminating the old monolithic
+//     `AggFuncKind` enum and all downstream switch statements in Binder,
+//     Planner, Explain, and HashAgg.
+//   - Each aggregate declares its exact per-group state `state_size` and
+//     `state_align` together with `Init / Update / Combine / Finalize / Destroy`
+//     callbacks. `HashAgg` packs all aggregates for a group into a single
+//     strictly over-aligned byte buffer and invokes `Destroy` via RAII on
+//     teardown or error.
+//   - Forward-declares AST, Binder, and Execution types so core IR headers
+//     (`binder/bound_expr.hpp`) incur zero transitive include bloat.
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+#include "common/status.hpp"
+#include "common/type.hpp"
+
+namespace rocksql {
+
+namespace ast {
+struct FuncCallExpr;
+}  // namespace ast
+
+namespace binder_detail {
+struct BindContext;
+}  // namespace binder_detail
+
+struct AggregateFunction;
+struct BoundExpr;
+class Value;
+class Vector;
+
+// -----------------------------------------------------------------------------
+// Per-Aggregate Execution Specification
+// -----------------------------------------------------------------------------
+
+// Describes one bound aggregate slot inside an aggregation operator (`HashAgg`)
+// including its resolved argument/return types and byte offset inside a group's
+// aligned state buffer.
+struct AggregateExecSpec {
+  const AggregateFunction* func = nullptr;
+  bool is_star = false;
+  std::vector<LogicalType> arg_types;
+  LogicalType return_type{TypeId::INVALID};
+  size_t state_offset = 0;
+};
+
+// -----------------------------------------------------------------------------
+// Bind & Aggregate State Lifecycle Callback Signatures
+// -----------------------------------------------------------------------------
+
+// Validates arguments, inserts any implicit casts, resolves return type, and
+// constructs a `BoundAggExpr` referencing `self`.
+using AggFuncBindFn = Result<std::unique_ptr<BoundExpr>> (*)(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType expected_type);
+
+// Placement-initializes an aggregate's typed state inside `[state, state +
+// state_size)`. The caller guarantees `state` is aligned to `self.state_align`.
+using AggStateInitFn = void (*)(const AggregateExecSpec& spec, uint8_t* state);
+
+// Destroys non-trivial members inside an initialized aggregate state. May be
+// `nullptr` for trivially destructible state structs.
+using AggStateDestroyFn = void (*)(const AggregateExecSpec& spec,
+                                   uint8_t* state) noexcept;
+
+// Updates `state` with one row's evaluated argument vectors (`arg_vecs[i]`
+// corresponds to `BoundAggExpr::args[i]`). For `COUNT(*)` (`spec.is_star`),
+// `arg_vecs` is empty.
+using AggStateUpdateFn = Status (*)(const AggregateExecSpec& spec,
+                                    const std::vector<const Vector*>& arg_vecs,
+                                    size_t row_idx, uint8_t* state);
+
+// Merges a partial source aggregate state `src_state` into `dst_state`
+// (supporting future parallel / partitioned aggregation and verified by unit
+// tests for every built-in aggregate).
+using AggStateCombineFn = Status (*)(const AggregateExecSpec& spec,
+                                     const uint8_t* src_state,
+                                     uint8_t* dst_state);
+
+// Extracts the final SQL `Value` from `state` without mutating it (empty-group
+// state yields `0` for `COUNT` and `Value::Null(spec.return_type)` for all
+// other standard SQL aggregates).
+using AggStateFinalizeFn = Result<Value> (*)(const AggregateExecSpec& spec,
+                                             const uint8_t* state);
+
+// -----------------------------------------------------------------------------
+// Aggregate Function Descriptor
+// -----------------------------------------------------------------------------
+
+// Immutable descriptor pairing a built-in aggregate function's identity,
+// EXPLAIN label, aliases, arity/star rules, state layout, binder callback, and
+// execution lifecycle callbacks in one self-contained record.
+struct AggregateFunction {
+  // Canonical lowercase SQL name registered in `FunctionRegistry` (e.g. "sum").
+  std::string_view name;
+
+  // Display label rendered by `EXPLAIN` and `InferAggLabel` (e.g. "SUM").
+  std::string_view explain_name;
+
+  // Additional lowercase SQL aliases resolving to this exact descriptor
+  // (e.g. {"every"} for "bool_and").
+  std::vector<std::string_view> aliases;
+
+  // Inclusive allowed argument count bounds (excluding `func(*)` when
+  // `allow_star == true`).
+  size_t min_args = 0;
+  size_t max_args = 0;
+
+  // True iff SQL `func(*)` syntax is permitted (currently only `count`).
+  bool allow_star = false;
+
+  // Per-group state layout (`state_size > 0`; `state_align` must be a non-zero
+  // power of two).
+  size_t state_size = 0;
+  size_t state_align = 1;
+
+  // Non-null bind and execution lifecycle callbacks.
+  AggFuncBindFn bind = nullptr;
+  AggStateInitFn init = nullptr;
+  AggStateUpdateFn update = nullptr;
+  AggStateCombineFn combine = nullptr;
+  AggStateFinalizeFn finalize = nullptr;
+
+  // Optional destructor callback for non-trivially-destructible states
+  // (e.g. states holding `std::string` or `std::optional<Value>`).
+  AggStateDestroyFn destroy = nullptr;
+};
+
+}  // namespace rocksql

@@ -56,6 +56,8 @@ add_library(rocksql_core STATIC
   src/function/string_functions.cpp
   src/function/array_functions.cpp
   src/function/pg_catalog_functions.cpp
+  src/function/aggregate_functions.cpp
+  src/function/table_functions.cpp
   src/planner/logical_planner.cpp
   src/planner/physical_planner.cpp
   src/planner/explain.cpp
@@ -171,6 +173,7 @@ if(BUILD_TESTING)
     tests/unit/parser_test.cpp
     tests/unit/column_binding_test.cpp
     tests/unit/p1_2_expr_bounds_limit_test.cpp
+    tests/unit/p1_3_agg_table_registry_test.cpp
     tests/unit/binder_planner_test.cpp
     tests/unit/m2_parser_binder_test.cpp
     tests/unit/m3_parser_binder_test.cpp
