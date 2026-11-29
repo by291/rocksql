@@ -135,7 +135,8 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
     if (slot->kind == BoundExprKind::COLUMN_REF) {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
       slot = std::make_unique<BoundOuterColRefExpr>(
-          target_depth, ref.col_idx, ref.return_type, ref.col_name);
+          target_depth, ref.binding, ref.col_idx, ref.return_type,
+          ref.col_name);
       return VisitControl::SKIP_CHILDREN;
     }
 
@@ -209,9 +210,90 @@ std::unique_ptr<BoundExpr> SubstituteSubqueryOuterRefs(
   return expr;
 }
 
+std::unique_ptr<BoundExpr> SubstituteSubqueryOuterBindings(
+    std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
+    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping);
+
+void SubstituteSelectOuterBindings(
+    BoundSelect* sel, uint32_t target_depth,
+    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping) {
+  if (sel == nullptr) {
+    return;
+  }
+
+  VisitBoundSelectExprsMut(
+      *sel, [target_depth, &mapping](std::unique_ptr<BoundExpr>& expr) {
+        expr = SubstituteSubqueryOuterBindings(std::move(expr), target_depth,
+                                               mapping);
+      });
+}
+
+std::unique_ptr<BoundExpr> SubstituteSubqueryOuterBindings(
+    std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
+    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping) {
+  TransformBoundExpr(
+      expr, [target_depth, &mapping](std::unique_ptr<BoundExpr>& slot) {
+        if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
+          const auto& oref = static_cast<const BoundOuterColRefExpr&>(*slot);
+          if (oref.outer_depth == target_depth && oref.binding.IsValid()) {
+            const auto it = mapping.find(oref.binding);
+            if (it != mapping.end() && it->second != nullptr) {
+              slot = LiftExprForOuterDepth(*it->second, target_depth);
+            }
+          }
+          // Never descend into the freshly lifted substitution subtree.
+          return VisitControl::SKIP_CHILDREN;
+        }
+
+        if (slot->kind == BoundExprKind::SUBQUERY) {
+          auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
+          if (sub.is_correlated && sub.subquery != nullptr) {
+            SubstituteSelectOuterBindings(sub.subquery.get(), target_depth + 1,
+                                          mapping);
+            RefreshSubqueryOuterRefs(&sub);
+            sub.ReassignSubqueryId();
+          }
+        }
+
+        return VisitControl::CONTINUE;
+      });
+  return expr;
+}
+
 }  // namespace
 
 namespace optimizer_detail {
+
+std::unique_ptr<BoundExpr> SubstituteColumnBindings(
+    std::unique_ptr<BoundExpr> expr,
+    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping) {
+  TransformBoundExpr(expr, [&mapping](std::unique_ptr<BoundExpr>& slot) {
+    if (slot->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
+      if (ref.binding.IsValid()) {
+        const auto it = mapping.find(ref.binding);
+        if (it != mapping.end() && it->second != nullptr) {
+          slot = it->second->Clone();
+        }
+      }
+      // Never descend into the replacement subtree (prevents double remapping).
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    if (slot->kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(*slot);
+      if (sub.is_correlated && sub.subquery != nullptr) {
+        SubstituteSelectOuterBindings(sub.subquery.get(), /*target_depth=*/1,
+                                      mapping);
+        RefreshSubqueryOuterRefs(&sub);
+        sub.ReassignSubqueryId();
+      }
+    }
+
+    return VisitControl::CONTINUE;
+  });
+  return expr;
+}
 
 std::unique_ptr<BoundExpr> SubstituteColumnRefs(
     std::unique_ptr<BoundExpr> expr,

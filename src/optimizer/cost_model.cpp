@@ -1395,4 +1395,546 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
   return CostEstimate{1.0, 1.0};
 }
 
+// -----------------------------------------------------------------------------
+// Position-Independent Logical Column-Binding Cost Estimation (P1.1)
+// -----------------------------------------------------------------------------
+
+namespace {
+
+struct LogicalColComparison {
+  ColumnBinding binding;
+  BinaryOp op = BinaryOp::EQ;
+  Value constant;
+};
+
+std::optional<LogicalColComparison> ExtractLogicalColConstComparison(
+    const BoundBinaryExpr& bin) noexcept {
+  if (bin.left == nullptr || bin.right == nullptr) {
+    return std::nullopt;
+  }
+
+  const BoundColumnRefExpr* col_ref = nullptr;
+  const BoundConstantExpr* const_expr = nullptr;
+  BinaryOp op = bin.op;
+
+  if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
+      bin.right->kind == BoundExprKind::CONSTANT) {
+    const_expr = static_cast<const BoundConstantExpr*>(bin.right.get());
+  } else if (bin.left->kind == BoundExprKind::CONSTANT &&
+             (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
+    const_expr = static_cast<const BoundConstantExpr*>(bin.left.get());
+    op = FlipCmpOp(bin.op);
+  } else {
+    return std::nullopt;
+  }
+
+  if (!col_ref->binding.IsValid()) {
+    return std::nullopt;
+  }
+
+  return LogicalColComparison{col_ref->binding, op, const_expr->value};
+}
+
+const ColumnStats* FindLogicalStats(
+    ColumnBinding binding, const LogicalColumnStatMap& col_sources) noexcept {
+  if (!binding.IsValid()) {
+    return nullptr;
+  }
+  const auto it = col_sources.find(binding);
+  if (it == col_sources.end() || !it->second.col_stats.has_value()) {
+    return nullptr;
+  }
+  return &(*it->second.col_stats);
+}
+
+double EstimateLogicalEqualitySelectivity(
+    ColumnBinding binding, const Value& constant,
+    const LogicalColumnStatMap& col_sources) {
+  if (constant.IsNull()) {
+    return 0.0;
+  }
+  if (const ColumnStats* cs = FindLogicalStats(binding, col_sources);
+      cs != nullptr) {
+    const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+    const double ndv = static_cast<double>(std::max<uint64_t>(1, cs->ndv));
+    return std::clamp(non_null / ndv, 0.0, 1.0);
+  }
+  return CostModel::kDefaultEqSelectivity;
+}
+
+double EstimateLogicalSingleComparisonSelectivity(
+    const BoundBinaryExpr& bin, const LogicalColumnStatMap& col_sources) {
+  if (bin.op == BinaryOp::IS_DISTINCT_FROM ||
+      bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
+    return (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM)
+               ? CostModel::kDefaultEqSelectivity
+               : (1.0 - CostModel::kDefaultEqSelectivity);
+  }
+
+  auto cmp_opt = ExtractLogicalColConstComparison(bin);
+  if (!cmp_opt.has_value()) {
+    if (bin.op == BinaryOp::EQ) {
+      return CostModel::kDefaultEqSelectivity;
+    }
+    if (bin.op == BinaryOp::NEQ) {
+      return 1.0 - CostModel::kDefaultEqSelectivity;
+    }
+    return CostModel::kDefaultRangeSelectivity;
+  }
+
+  const LogicalColComparison& cmp = *cmp_opt;
+  if (cmp.constant.IsNull()) {
+    return 0.0;
+  }
+
+  const ColumnStats* cs = FindLogicalStats(cmp.binding, col_sources);
+
+  switch (cmp.op) {
+    case BinaryOp::EQ:
+      return EstimateLogicalEqualitySelectivity(cmp.binding, cmp.constant,
+                                                col_sources);
+
+    case BinaryOp::NEQ:
+      return std::clamp(
+          1.0 - EstimateLogicalEqualitySelectivity(cmp.binding, cmp.constant,
+                                                   col_sources),
+          0.0, 1.0);
+
+    case BinaryOp::LT:
+    case BinaryOp::LTE: {
+      if (cs == nullptr) {
+        return CostModel::kDefaultRangeSelectivity;
+      }
+      const auto d = NumericLikeToDouble(cmp.constant);
+      if (!d.has_value()) {
+        return std::clamp(1.0 - cs->null_frac, 0.0, 1.0) *
+               CostModel::kDefaultRangeSelectivity;
+      }
+      return EstimateRangeFraction(*cs, std::nullopt, true, d,
+                                   cmp.op == BinaryOp::LTE);
+    }
+
+    case BinaryOp::GT:
+    case BinaryOp::GTE: {
+      if (cs == nullptr) {
+        return CostModel::kDefaultRangeSelectivity;
+      }
+      const auto d = NumericLikeToDouble(cmp.constant);
+      if (!d.has_value()) {
+        return std::clamp(1.0 - cs->null_frac, 0.0, 1.0) *
+               CostModel::kDefaultRangeSelectivity;
+      }
+      return EstimateRangeFraction(*cs, d, cmp.op == BinaryOp::GTE,
+                                   std::nullopt, true);
+    }
+
+    case BinaryOp::LIKE:
+    case BinaryOp::ILIKE:
+    case BinaryOp::REGEX_MATCH:
+    case BinaryOp::REGEX_NOT_MATCH:
+    case BinaryOp::REGEX_IMATCH:
+    case BinaryOp::REGEX_NOT_IMATCH:
+      return CostModel::kDefaultRangeSelectivity;
+
+    default:
+      return CostModel::kDefaultOtherSelectivity;
+  }
+}
+
+LogicalColumnStatMap BuildLogicalScanStatMap(
+    uint64_t table_index, const TableCatalogEntry& table,
+    const std::vector<uint32_t>& projected_col_indices,
+    const Catalog* catalog) {
+  LogicalColumnStatMap out;
+  const auto sources =
+      BuildScanColumnSources(table, projected_col_indices, catalog);
+  out.reserve(projected_col_indices.size());
+  for (size_t i = 0; i < projected_col_indices.size() && i < sources.size();
+       ++i) {
+    out.emplace(ColumnBinding{table_index, projected_col_indices[i]},
+                sources[i]);
+  }
+  return out;
+}
+
+}  // namespace
+
+double CostModel::EstimateLogicalSelectivity(
+    const BoundExpr* predicate, const LogicalColumnStatMap& col_sources) {
+  if (predicate == nullptr) {
+    return 1.0;
+  }
+
+  switch (predicate->kind) {
+    case BoundExprKind::CONSTANT: {
+      const Value& v =
+          static_cast<const BoundConstantExpr&>(*predicate).value;
+      if (v.IsNull() || v.Type().id != TypeId::BOOLEAN) {
+        return 0.0;
+      }
+      return v.GetBool() ? 1.0 : 0.0;
+    }
+
+    case BoundExprKind::COLUMN_REF: {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*predicate);
+      if (const ColumnStats* cs = FindLogicalStats(ref.binding, col_sources);
+          cs != nullptr) {
+        const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+        return non_null * 0.5;
+      }
+      return kDefaultOtherSelectivity;
+    }
+
+    case BoundExprKind::BOOL: {
+      const auto& b = static_cast<const BoundBoolExpr&>(*predicate);
+      if (b.op == BoolOp::NOT) {
+        if (b.args.empty()) {
+          return kDefaultOtherSelectivity;
+        }
+        return std::clamp(
+            1.0 - EstimateLogicalSelectivity(b.args[0].get(), col_sources), 0.0,
+            1.0);
+      }
+      if (b.op == BoolOp::AND) {
+        std::vector<const BoundExpr*> conjuncts;
+        CollectAndConjunctViews(predicate, &conjuncts);
+        return EstimateLogicalAndConjunctsSelectivity(conjuncts, col_sources);
+      }
+      double fail_prob = 1.0;
+      for (const auto& arg : b.args) {
+        fail_prob *= (1.0 - EstimateLogicalSelectivity(arg.get(), col_sources));
+      }
+      return std::clamp(1.0 - fail_prob, 0.0, 1.0);
+    }
+
+    case BoundExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*predicate);
+      if (const auto* ref = UnwrapCastColumnRef(nt.arg.get())) {
+        if (const ColumnStats* cs = FindLogicalStats(ref->binding, col_sources);
+            cs != nullptr) {
+          const double nf = std::clamp(cs->null_frac, 0.0, 1.0);
+          return (nt.op == NullTestOp::IS_NULL) ? nf : (1.0 - nf);
+        }
+      }
+      return (nt.op == NullTestOp::IS_NULL)
+                 ? kDefaultNullTestSelectivity
+                 : (1.0 - kDefaultNullTestSelectivity);
+    }
+
+    case BoundExprKind::BINARY:
+      return EstimateLogicalSingleComparisonSelectivity(
+          static_cast<const BoundBinaryExpr&>(*predicate), col_sources);
+
+    case BoundExprKind::PARAM:
+    case BoundExprKind::OUTER_COLUMN_REF:
+    case BoundExprKind::SUBQUERY:
+    case BoundExprKind::CAST:
+    case BoundExprKind::CASE:
+    case BoundExprKind::COALESCE:
+    case BoundExprKind::SCALAR_FUNC:
+    case BoundExprKind::UNARY:
+    case BoundExprKind::AGGREGATE:
+      return kDefaultOtherSelectivity;
+  }
+
+  return kDefaultOtherSelectivity;
+}
+
+double CostModel::EstimateLogicalAndConjunctsSelectivity(
+    const std::vector<const BoundExpr*>& conjuncts,
+    const LogicalColumnStatMap& col_sources) {
+  if (conjuncts.empty()) {
+    return 1.0;
+  }
+
+  std::unordered_map<ColumnBinding, ColumnIntervalAccum> intervals;
+  double other_sel = 1.0;
+
+  for (const BoundExpr* c : conjuncts) {
+    if (c == nullptr) {
+      continue;
+    }
+
+    if (c->kind == BoundExprKind::BINARY) {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+      auto cmp_opt = ExtractLogicalColConstComparison(bin);
+      if (cmp_opt.has_value() && !cmp_opt->constant.IsNull() &&
+          (cmp_opt->op == BinaryOp::LT || cmp_opt->op == BinaryOp::LTE ||
+           cmp_opt->op == BinaryOp::GT || cmp_opt->op == BinaryOp::GTE)) {
+        const ColumnStats* cs = FindLogicalStats(cmp_opt->binding, col_sources);
+        const auto d = NumericLikeToDouble(cmp_opt->constant);
+        if (cs != nullptr && cs->min_val.has_value() &&
+            cs->max_val.has_value() && d.has_value()) {
+          auto& acc = intervals[cmp_opt->binding];
+          if (cmp_opt->op == BinaryOp::GT || cmp_opt->op == BinaryOp::GTE) {
+            const bool inc = (cmp_opt->op == BinaryOp::GTE);
+            if (!acc.has_low || *d > acc.low_val ||
+                (*d == acc.low_val && !inc && acc.low_inc)) {
+              acc.has_low = true;
+              acc.low_val = *d;
+              acc.low_inc = inc;
+            }
+          } else {
+            const bool inc = (cmp_opt->op == BinaryOp::LTE);
+            if (!acc.has_high || *d < acc.high_val ||
+                (*d == acc.high_val && !inc && acc.high_inc)) {
+              acc.has_high = true;
+              acc.high_val = *d;
+              acc.high_inc = inc;
+            }
+          }
+          continue;
+        }
+      }
+    }
+
+    other_sel *= EstimateLogicalSelectivity(c, col_sources);
+  }
+
+  double range_sel = 1.0;
+  for (const auto& [binding, acc] : intervals) {
+    const ColumnStats* cs = FindLogicalStats(binding, col_sources);
+    if (cs == nullptr) {
+      continue;
+    }
+    const std::optional<double> lo =
+        acc.has_low ? std::optional<double>{acc.low_val} : std::nullopt;
+    const std::optional<double> hi =
+        acc.has_high ? std::optional<double>{acc.high_val} : std::nullopt;
+    range_sel *= EstimateRangeFraction(*cs, lo, acc.low_inc, hi, acc.high_inc);
+  }
+
+  return std::clamp(other_sel * range_sel, 0.0, 1.0);
+}
+
+LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
+    const LogicalPlanNode& node, const Catalog* catalog) {
+  switch (node.kind) {
+    case LogicalPlanKind::GET: {
+      const auto& get = static_cast<const LogicalGet&>(node);
+      if (get.table == nullptr) {
+        return {};
+      }
+      return BuildLogicalScanStatMap(get.table_index, *get.table,
+                                     get.projected_col_indices, catalog);
+    }
+
+    case LogicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalIndexScan&>(node);
+      if (scan.table == nullptr) {
+        return {};
+      }
+      return BuildLogicalScanStatMap(scan.table_index, *scan.table,
+                                     scan.projected_col_indices, catalog);
+    }
+
+    case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::UNION:
+      return {};
+
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::LOCK_ROWS:
+      if (!node.children.empty() && node.children[0] != nullptr) {
+        return ResolveLogicalColumnStatMap(*node.children[0], catalog);
+      }
+      return {};
+
+    case LogicalPlanKind::SUBQUERY: {
+      if (node.children.empty() || node.children[0] == nullptr) {
+        return {};
+      }
+      const LogicalPlanNode& child = *node.children[0];
+      const auto child_map = ResolveLogicalColumnStatMap(child, catalog);
+      LogicalColumnStatMap out;
+      out.reserve(node.bindings.size());
+      for (size_t i = 0; i < node.bindings.size() && i < child.bindings.size();
+           ++i) {
+        if (const auto it = child_map.find(child.bindings[i]);
+            it != child_map.end()) {
+          out.emplace(node.bindings[i], it->second);
+        }
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const LogicalProjection&>(node);
+      LogicalColumnStatMap child_map;
+      if (!proj.children.empty() && proj.children[0] != nullptr) {
+        child_map = ResolveLogicalColumnStatMap(*proj.children[0], catalog);
+      }
+      LogicalColumnStatMap out;
+      out.reserve(proj.expressions.size());
+      for (size_t i = 0;
+           i < proj.expressions.size() && i < proj.bindings.size(); ++i) {
+        if (const auto* ref = UnwrapCastColumnRef(proj.expressions[i].get())) {
+          if (const auto it = child_map.find(ref->binding);
+              it != child_map.end()) {
+            out.emplace(proj.bindings[i], it->second);
+          }
+        }
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(node);
+      LogicalColumnStatMap child_map;
+      if (!agg.children.empty() && agg.children[0] != nullptr) {
+        child_map = ResolveLogicalColumnStatMap(*agg.children[0], catalog);
+      }
+      LogicalColumnStatMap out;
+      out.reserve(agg.group_by.size());
+      for (size_t i = 0; i < agg.group_by.size() && i < agg.bindings.size();
+           ++i) {
+        if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
+          if (const auto it = child_map.find(ref->binding);
+              it != child_map.end()) {
+            out.emplace(agg.bindings[i], it->second);
+          }
+        }
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::JOIN: {
+      const auto& join = static_cast<const LogicalJoin&>(node);
+      if (join.children.size() < 2 || join.children[0] == nullptr ||
+          join.children[1] == nullptr) {
+        return {};
+      }
+      auto out = ResolveLogicalColumnStatMap(*join.children[0], catalog);
+      if (join.join_type == JoinType::SEMI ||
+          join.join_type == JoinType::ANTI) {
+        return out;
+      }
+      auto r_map = ResolveLogicalColumnStatMap(*join.children[1], catalog);
+      for (auto& [k, v] : r_map) {
+        out.emplace(k, std::move(v));
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::DELETE:
+      return {};
+  }
+
+  return {};
+}
+
+CostEstimate CostModel::EstimateLogicalJoinStep(
+    JoinType join_type, const CostEstimate& left_est,
+    const CostEstimate& right_est, const BoundExpr* condition,
+    const LogicalColumnStatMap& combined_sources, bool is_hash_join) {
+  const double l_rows = std::max(0.0, left_est.rows);
+  const double r_rows = std::max(0.0, right_est.rows);
+
+  double out_rows = 0.0;
+  if (join_type == JoinType::CROSS || condition == nullptr) {
+    if (join_type == JoinType::SEMI) {
+      out_rows = (r_rows > 0.0) ? l_rows : 0.0;
+    } else if (join_type == JoinType::ANTI) {
+      out_rows = (r_rows > 0.0) ? 0.0 : l_rows;
+    } else {
+      out_rows = l_rows * r_rows;
+    }
+  } else {
+    std::vector<const BoundExpr*> conjuncts;
+    CollectAndConjunctViews(condition, &conjuncts);
+
+    double total_sel = 1.0;
+    for (const BoundExpr* c : conjuncts) {
+      if (c == nullptr) {
+        continue;
+      }
+      if (c->kind == BoundExprKind::BINARY) {
+        const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+        if (bin.op == BinaryOp::EQ) {
+          const auto* l_ref = UnwrapCastColumnRef(bin.left.get());
+          const auto* r_ref = UnwrapCastColumnRef(bin.right.get());
+          if (l_ref != nullptr && r_ref != nullptr &&
+              l_ref->binding.IsValid() && r_ref->binding.IsValid() &&
+              l_ref->binding != r_ref->binding) {
+            const ColumnStats* l_cs =
+                FindLogicalStats(l_ref->binding, combined_sources);
+            const ColumnStats* r_cs =
+                FindLogicalStats(r_ref->binding, combined_sources);
+
+            const double l_nf =
+                (l_cs != nullptr) ? std::clamp(l_cs->null_frac, 0.0, 1.0) : 0.0;
+            const double r_nf =
+                (r_cs != nullptr) ? std::clamp(r_cs->null_frac, 0.0, 1.0) : 0.0;
+
+            double ndv_max = 1.0;
+            if (l_cs != nullptr && r_cs != nullptr) {
+              ndv_max = static_cast<double>(
+                  std::max<uint64_t>({1, l_cs->ndv, r_cs->ndv}));
+            } else if (l_cs != nullptr) {
+              ndv_max = std::max(
+                  static_cast<double>(std::max<uint64_t>(1, l_cs->ndv)),
+                  std::min(l_rows, r_rows));
+            } else if (r_cs != nullptr) {
+              ndv_max = std::max(
+                  static_cast<double>(std::max<uint64_t>(1, r_cs->ndv)),
+                  std::min(l_rows, r_rows));
+            } else {
+              ndv_max = std::max(1.0, std::max(l_rows, r_rows));
+            }
+            const double eq_sel = ((1.0 - l_nf) * (1.0 - r_nf)) / ndv_max;
+            total_sel *= std::clamp(eq_sel, 0.0, 1.0);
+            continue;
+          }
+        }
+      }
+
+      total_sel *= EstimateLogicalSelectivity(c, combined_sources);
+    }
+
+    const double inner_rows = l_rows * r_rows * total_sel;
+    switch (join_type) {
+      case JoinType::INNER:
+      case JoinType::CROSS:
+        out_rows = inner_rows;
+        break;
+      case JoinType::LEFT:
+        out_rows = std::max(l_rows, inner_rows);
+        break;
+      case JoinType::RIGHT:
+        out_rows = std::max(r_rows, inner_rows);
+        break;
+      case JoinType::FULL:
+        out_rows = std::max(std::max(l_rows, r_rows), inner_rows);
+        break;
+      case JoinType::SEMI:
+        out_rows = std::min(l_rows, std::max(0.0, inner_rows));
+        break;
+      case JoinType::ANTI:
+        out_rows =
+            std::max(0.0, l_rows - std::min(l_rows, std::max(0.0, inner_rows)));
+        break;
+    }
+  }
+
+  double step_cost = 0.0;
+  if (is_hash_join) {
+    const bool is_semi_anti =
+        (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
+    const double build_rows = is_semi_anti ? r_rows : std::min(l_rows, r_rows);
+    const double probe_rows = is_semi_anti ? l_rows : std::max(l_rows, r_rows);
+    step_cost = left_est.cost + right_est.cost + build_rows * 1.5 +
+                probe_rows * 1.0 + out_rows * 0.2;
+  } else {
+    step_cost = left_est.cost + right_est.cost + l_rows * r_rows * 0.5;
+  }
+
+  return CostEstimate{out_rows, step_cost};
+}
+
 }  // namespace rocksql

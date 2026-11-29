@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "optimizer/optimizer.hpp"
@@ -41,6 +42,14 @@ namespace rocksql::optimizer_detail {
 [[nodiscard]] std::unique_ptr<BoundExpr> SubstituteColumnRefs(
     std::unique_ptr<BoundExpr> expr,
     const std::vector<std::unique_ptr<BoundExpr>>& mapping);
+
+// Position-independent `ColumnBinding` substitution replacing every local
+// `BoundColumnRefExpr` matching `mapping` (and depth-1 `BoundOuterColRefExpr`
+// inside correlated subqueries, lifting depth appropriately) with a clone of
+// the mapped expression.
+[[nodiscard]] std::unique_ptr<BoundExpr> SubstituteColumnBindings(
+    std::unique_ptr<BoundExpr> expr,
+    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping);
 
 // -----------------------------------------------------------------------------
 // Secondary Index Covering Helpers

@@ -127,7 +127,15 @@ void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
                            &any_outer_ref);
   }
   sub->outer_col_indices.assign(outer_cols.begin(), outer_cols.end());
-  sub->is_correlated = any_outer_ref;
+
+  std::set<ColumnBinding> outer_bindings;
+  bool any_outer_binding = false;
+  if (sub->subquery != nullptr) {
+    CollectSelectOuterBindings(*sub->subquery, /*target_depth=*/1,
+                               &outer_bindings, &any_outer_binding);
+  }
+  sub->outer_col_bindings.assign(outer_bindings.begin(), outer_bindings.end());
+  sub->is_correlated = any_outer_ref || any_outer_binding;
 }
 
 void RewriteSelectOuterColRefs(
@@ -174,6 +182,31 @@ void CollectReferencedColumns(const BoundExpr* expr,
       const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
       for (uint32_t c : sub.outer_col_indices) {
         out_cols->insert(c);
+      }
+    }
+  });
+}
+
+void CollectReferencedBindings(const BoundExpr* expr,
+                               std::unordered_set<ColumnBinding>* out_bindings) {
+  if (expr == nullptr || out_bindings == nullptr) {
+    return;
+  }
+
+  VisitBoundExpr(*expr, [out_bindings](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(node);
+      if (ref.binding.IsValid()) {
+        out_bindings->insert(ref.binding);
+      }
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      // `VisitBoundExpr` descends into `sub.test_expr` and stops at
+      // `sub.subquery`; incorporate cached immediate outer-scope bindings.
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      for (const ColumnBinding& b : sub.outer_col_bindings) {
+        if (b.IsValid()) {
+          out_bindings->insert(b);
+        }
       }
     }
   });

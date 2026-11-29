@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
@@ -34,12 +35,16 @@ struct CostEstimate {
 };
 
 // Describes one column slot in an operator's input schema back to its optional
-// base table statistics so predicates/joins over `BoundColumnRefExpr(col_idx)`
-// can look up `TableStats` and `ColumnStats` cleanly through filters and joins.
+// base table statistics so predicates/joins over `BoundColumnRefExpr` can look
+// up `TableStats` and `ColumnStats` cleanly through filters and joins.
 struct ColumnStatSource {
   std::optional<TableStats> table_stats;
   std::optional<ColumnStats> col_stats;
 };
+
+// Position-independent logical column statistics lookup keyed by
+// `ColumnBinding` (used by logical optimizer passes before physical lowering).
+using LogicalColumnStatMap = std::unordered_map<ColumnBinding, ColumnStatSource>;
 
 class CostModel {
  public:
@@ -88,6 +93,29 @@ class CostModel {
       const CostEstimate& right_est, const BoundExpr* condition,
       const std::vector<ColumnStatSource>& combined_sources,
       bool is_hash_join);
+
+  // Estimates selectivity in `[0.0, 1.0]` for a logical predicate evaluated
+  // against `LogicalColumnStatMap` (keyed by `ColumnBinding`).
+  [[nodiscard]] static double EstimateLogicalSelectivity(
+      const BoundExpr* predicate, const LogicalColumnStatMap& col_sources);
+
+  // Estimates selectivity for a list of logical AND-conjuncts keyed by
+  // `ColumnBinding`, merging same-column range intervals cleanly.
+  [[nodiscard]] static double EstimateLogicalAndConjunctsSelectivity(
+      const std::vector<const BoundExpr*>& conjuncts,
+      const LogicalColumnStatMap& col_sources);
+
+  // Resolves logical column statistics keyed by `ColumnBinding` for any
+  // `LogicalPlanNode` subtree.
+  [[nodiscard]] static LogicalColumnStatMap ResolveLogicalColumnStatMap(
+      const LogicalPlanNode& node, const Catalog* catalog);
+
+  // Estimates logical join output cardinality and step cost using
+  // `ColumnBinding`-keyed `LogicalColumnStatMap`.
+  [[nodiscard]] static CostEstimate EstimateLogicalJoinStep(
+      JoinType join_type, const CostEstimate& left_est,
+      const CostEstimate& right_est, const BoundExpr* condition,
+      const LogicalColumnStatMap& combined_sources, bool is_hash_join);
 
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(

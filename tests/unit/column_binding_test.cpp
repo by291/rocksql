@@ -30,7 +30,11 @@
 #include "execution/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/vector.hpp"
+#include "optimizer/cost_model.hpp"
+#include "optimizer/optimizer.hpp"
 #include "parser/parser.hpp"
+#include "planner/logical_plan.hpp"
+#include "planner/planner.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -362,6 +366,177 @@ TEST(ColumnBindingTest, BinderRepeatedSubqueryAlphaEquivalence) {
       "GROUP BY (SELECT u.v FROM u WHERE u.id = t2.id)");
   EXPECT_FALSE(mismatch_res.ok());
   EXPECT_EQ(mismatch_res.status().sql_state(), SqlState::GROUPING_ERROR);
+}
+
+// Recursively checks the global P1.1 LogicalPlanNode invariants:
+//   1. `node.bindings.size() == node.schema.size()`
+//   2. Every `ColumnBinding` in `node.bindings` is valid.
+//   3. Every local `BoundColumnRefExpr` referenced by an operator exists in its
+//      direct child's `bindings` (or `left->bindings U right->bindings` for
+//      `LogicalJoin`).
+void AssertLogicalPlanBindingsInvariant(const LogicalPlanNode& node) {
+  EXPECT_EQ(node.bindings.size(), node.schema.size());
+  for (const ColumnBinding& b : node.bindings) {
+    EXPECT_TRUE(b.IsValid());
+  }
+
+  for (const auto& child : node.children) {
+    ASSERT_NE(child, nullptr);
+    AssertLogicalPlanBindingsInvariant(*child);
+  }
+
+  auto make_set = [](const std::vector<ColumnBinding>& vec) {
+    return std::unordered_set<ColumnBinding>(vec.begin(), vec.end());
+  };
+
+  auto check_expr = [&](const BoundExpr* expr,
+                        const std::unordered_set<ColumnBinding>& available) {
+    if (expr == nullptr) {
+      return;
+    }
+    std::unordered_set<ColumnBinding> refs;
+    CollectReferencedBindings(expr, &refs);
+    for (const ColumnBinding& b : refs) {
+      EXPECT_TRUE(b.IsValid());
+      EXPECT_TRUE(available.contains(b))
+          << "missing binding (" << b.table_index << ", " << b.column_index
+          << ")";
+    }
+  };
+
+  switch (node.kind) {
+    case LogicalPlanKind::FILTER: {
+      const auto& f = static_cast<const LogicalFilter&>(node);
+      check_expr(f.predicate.get(), make_set(f.children[0]->bindings));
+      break;
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& p = static_cast<const LogicalProjection&>(node);
+      const auto avail = make_set(p.children[0]->bindings);
+      for (const auto& e : p.expressions) {
+        check_expr(e.get(), avail);
+      }
+      break;
+    }
+
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(node);
+      const auto avail = make_set(agg.children[0]->bindings);
+      for (const auto& gb : agg.group_by) {
+        check_expr(gb.get(), avail);
+      }
+      for (const auto& a : agg.aggregates) {
+        check_expr(a.get(), avail);
+      }
+      break;
+    }
+
+    case LogicalPlanKind::SORT: {
+      const auto& s = static_cast<const LogicalSort&>(node);
+      const auto avail = make_set(s.children[0]->bindings);
+      for (const auto& ob : s.order_by) {
+        check_expr(ob.expr.get(), avail);
+      }
+      break;
+    }
+
+    case LogicalPlanKind::JOIN: {
+      const auto& j = static_cast<const LogicalJoin&>(node);
+      auto avail = make_set(j.children[0]->bindings);
+      avail.insert(j.children[1]->bindings.begin(),
+                   j.children[1]->bindings.end());
+      check_expr(j.condition.get(), avail);
+      break;
+    }
+
+    case LogicalPlanKind::LOCK_ROWS: {
+      const auto& lr = static_cast<const LogicalLockRows&>(node);
+      const auto avail = make_set(lr.children[0]->bindings);
+      for (const LogicalRowLockTarget& lt : lr.logical_targets) {
+        for (const ColumnBinding& pk_b : lt.pk_col_bindings) {
+          EXPECT_TRUE(avail.contains(pk_b));
+        }
+      }
+      break;
+    }
+
+    case LogicalPlanKind::UPDATE: {
+      const auto& u = static_cast<const LogicalUpdate&>(node);
+      const auto avail = make_set(u.children[0]->bindings);
+      for (const auto& assign : u.assignments) {
+        check_expr(assign.value.get(), avail);
+      }
+      check_expr(u.where_predicate.get(), avail);
+      break;
+    }
+
+    case LogicalPlanKind::DELETE: {
+      const auto& d = static_cast<const LogicalDelete&>(node);
+      check_expr(d.where_predicate.get(), make_set(d.children[0]->bindings));
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+TEST(ColumnBindingTest, LogicalPlanBindingsInvariant) {
+  ColumnBindingTestEnv env("logical_plan_bindings");
+
+  const std::vector<std::string_view> queries = {
+      "SELECT id, val FROM t WHERE id > 1 ORDER BY val",
+      "SELECT a.id, b.v FROM t a JOIN u b ON a.id = b.id WHERE b.v > 10",
+      "SELECT t.id, COUNT(u.v) FROM t JOIN u ON t.id = u.id "
+      "GROUP BY t.id HAVING COUNT(u.v) > 1 ORDER BY t.id DESC",
+      "SELECT val FROM t ORDER BY id DESC",
+      "SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY 1",
+      "VALUES (1, 'a'), (2, 'b') ORDER BY 1",
+      "WITH c AS (SELECT id, val FROM t) SELECT c.val FROM c WHERE c.id = 1",
+      "SELECT val FROM keyless_t WHERE val > 1 ORDER BY val LIMIT 1 FOR UPDATE",
+      "UPDATE t SET val = 'ok' WHERE id = 1",
+      "DELETE FROM t WHERE id = 2",
+  };
+
+  for (std::string_view sql : queries) {
+    auto bound_res = env.BindSql(sql);
+    ASSERT_TRUE(bound_res.ok()) << sql << ": " << bound_res.status().message();
+
+    auto plan_res = Planner::CreateLogicalPlan(*bound_res.value());
+    ASSERT_TRUE(plan_res.ok()) << sql << ": " << plan_res.status().message();
+    AssertLogicalPlanBindingsInvariant(*plan_res.value());
+  }
+}
+
+TEST(ColumnBindingTest, CostModelLogicalBindingSelectivity) {
+  ColumnBindingTestEnv env("cost_model_bindings");
+
+  auto tbl = env.catalog->GetTable("public", "u").value();
+  TableStats stats;
+  stats.table_id = tbl->table_id;
+  stats.row_count = 1000;
+  stats.column_stats.push_back(ColumnStats{
+      0, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)});
+  stats.column_stats.push_back(ColumnStats{
+      1, 0.0, 10, Value::MakeInt4(0), Value::MakeInt4(100)});
+  ASSERT_TRUE(env.catalog->UpdateTableStats(stats).ok());
+
+  auto bound_res = env.BindSql("SELECT u.id FROM u WHERE u.v = 50");
+  ASSERT_TRUE(bound_res.ok()) << bound_res.status().message();
+  auto plan_res = Planner::CreateLogicalPlan(*bound_res.value());
+  ASSERT_TRUE(plan_res.ok()) << plan_res.status().message();
+
+  // Plan shape: Projection -> Filter(u.v = 50) -> Get(u).
+  const auto& filter =
+      static_cast<const LogicalFilter&>(*plan_res.value()->children[0]);
+  const auto stat_map = CostModel::ResolveLogicalColumnStatMap(
+      *filter.children[0], env.catalog.get());
+
+  // `u.v` has ndv = 10 -> equality selectivity should be 1 / 10 = 0.1.
+  const double sel =
+      CostModel::EstimateLogicalSelectivity(filter.predicate.get(), stat_map);
+  EXPECT_NEAR(sel, 0.1, 1e-6);
 }
 
 }  // namespace

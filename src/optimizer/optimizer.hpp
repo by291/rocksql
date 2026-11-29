@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <unordered_set>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
@@ -41,6 +42,12 @@ namespace rocksql {
 // Collects all 0-based `BoundColumnRefExpr::col_idx` values inside `expr`.
 void CollectReferencedColumns(const BoundExpr* expr,
                               std::set<uint32_t>* out_cols);
+
+// Collects all logical `ColumnBinding` values referenced inside `expr` (both
+// local `BoundColumnRefExpr::binding` and `BoundSubqueryExpr::outer_col_bindings`
+// for correlated subqueries).
+void CollectReferencedBindings(const BoundExpr* expr,
+                               std::unordered_set<ColumnBinding>* out_bindings);
 
 // Applies `map_fn(old_col) -> new_col` to every local
 // `BoundColumnRefExpr::col_idx` inside `expr` (and depth-1

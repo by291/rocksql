@@ -110,31 +110,69 @@ enum class LogicalPlanKind {
 };
 
 // Base class for all relational logical plan nodes.
+//
+// Global P1.1 Invariant:
+//   `bindings.size() == schema.size()` on every logical plan node, where
+//   `bindings[i]` is the globally unique `ColumnBinding { table_index,
+//   column_index }` of output column `i` (both empty for DML sinks and
+//   0-column table-less `LogicalValues`).
 struct LogicalPlanNode {
   LogicalPlanKind kind;
   std::vector<ColumnSchema> schema;
+  std::vector<ColumnBinding> bindings;
   std::vector<std::unique_ptr<LogicalPlanNode>> children;
 
-  LogicalPlanNode(LogicalPlanKind k, std::vector<ColumnSchema> out_schema)
-      : kind(k), schema(std::move(out_schema)) {}
+  LogicalPlanNode(LogicalPlanKind k, std::vector<ColumnSchema> out_schema,
+                  std::vector<ColumnBinding> out_bindings = {})
+      : kind(k),
+        schema(std::move(out_schema)),
+        bindings(std::move(out_bindings)) {}
   virtual ~LogicalPlanNode() = default;
 
   LogicalPlanNode(const LogicalPlanNode&) = delete;
   LogicalPlanNode& operator=(const LogicalPlanNode&) = delete;
   LogicalPlanNode(LogicalPlanNode&&) = delete;
   LogicalPlanNode& operator=(LogicalPlanNode&&) = delete;
+
+  // Helper building `[{table_index, 0}, ..., {table_index, count - 1}]`.
+  [[nodiscard]] static std::vector<ColumnBinding> MakeSequentialBindings(
+      uint64_t table_index, size_t count) {
+    std::vector<ColumnBinding> out;
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      out.push_back(ColumnBinding{table_index, static_cast<uint32_t>(i)});
+    }
+    return out;
+  }
+
+  // Helper building `[{table_index, projected_col_indices[i]}]` for leaf scans
+  // so `column_index` stays pinned to the base table/virtual schema column ID.
+  [[nodiscard]] static std::vector<ColumnBinding> MakeProjectedBindings(
+      uint64_t table_index, const std::vector<uint32_t>& projected_cols) {
+    std::vector<ColumnBinding> out;
+    out.reserve(projected_cols.size());
+    for (uint32_t col_idx : projected_cols) {
+      out.push_back(ColumnBinding{table_index, col_idx});
+    }
+    return out;
+  }
 };
 
 // Sequential table scan source. `projected_col_indices` holds sorted 0-based
-// column indices into `table->columns`; `schema` matches those columns in order.
+// column indices into `table->columns`; `schema` and `bindings` match those
+// columns in order (`bindings[i] = {table_index, projected_col_indices[i]}`).
 struct LogicalGet : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> projected_col_indices;
 
   LogicalGet(std::shared_ptr<const TableCatalogEntry> tbl,
              std::vector<uint32_t> col_indices,
-             std::vector<ColumnSchema> out_schema)
-      : LogicalPlanNode(LogicalPlanKind::GET, std::move(out_schema)),
+             std::vector<ColumnSchema> out_schema,
+             uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::GET, std::move(out_schema),
+                        MakeProjectedBindings(tbl_idx, col_indices)),
+        table_index(tbl_idx),
         table(std::move(tbl)),
         projected_col_indices(std::move(col_indices)) {}
 };
@@ -142,23 +180,28 @@ struct LogicalGet : LogicalPlanNode {
 // Non-persisted virtual `pg_catalog` table scan source with pruned column
 // indices into `virtual_table->columns`.
 struct LogicalVirtualScan : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   const VirtualTable* virtual_table = nullptr;
   std::string table_name;
   std::vector<uint32_t> projected_col_indices;
 
   LogicalVirtualScan(const VirtualTable* vt, std::string tbl_name,
                      std::vector<uint32_t> col_indices,
-                     std::vector<ColumnSchema> out_schema)
-      : LogicalPlanNode(LogicalPlanKind::VIRTUAL_SCAN, std::move(out_schema)),
+                     std::vector<ColumnSchema> out_schema,
+                     uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::VIRTUAL_SCAN, std::move(out_schema),
+                        MakeProjectedBindings(tbl_idx, col_indices)),
+        table_index(tbl_idx),
         virtual_table(vt),
         table_name(std::move(tbl_name)),
         projected_col_indices(std::move(col_indices)) {}
 };
 
 // Index-backed point or range scan source produced by index selection.
-// `projected_col_indices` holds sorted 0-based column indices into
-// `table->columns` (`[0 .. table->columns.size() - 1]` under UPDATE/DELETE).
+// Inherits `table_index` from the `LogicalGet` it replaces so all upstream
+// `ColumnBinding` references stay valid without remapping.
 struct LogicalIndexScan : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::shared_ptr<const TableCatalogEntry> table;
   IndexScanSpec spec;
   std::vector<uint32_t> projected_col_indices;
@@ -166,8 +209,11 @@ struct LogicalIndexScan : LogicalPlanNode {
   LogicalIndexScan(std::shared_ptr<const TableCatalogEntry> tbl,
                    IndexScanSpec scan_spec,
                    std::vector<uint32_t> col_indices,
-                   std::vector<ColumnSchema> out_schema)
-      : LogicalPlanNode(LogicalPlanKind::INDEX_SCAN, std::move(out_schema)),
+                   std::vector<ColumnSchema> out_schema,
+                   uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::INDEX_SCAN, std::move(out_schema),
+                        MakeProjectedBindings(tbl_idx, col_indices)),
+        table_index(tbl_idx),
         table(std::move(tbl)),
         spec(std::move(scan_spec)),
         projected_col_indices(std::move(col_indices)) {}
@@ -175,36 +221,62 @@ struct LogicalIndexScan : LogicalPlanNode {
 
 // Inline scalar tuple generator (used for `INSERT VALUES`, table-less
 // `SELECT`, standalone `VALUES`, and `WHERE FALSE` short-circuited empty
-// relations).
+// relations). When `explicit_bindings` is provided (e.g. `WHERE FALSE`
+// short-circuiting a pruned/joined subtree), those exact bindings are preserved
+// so parent column references continue to resolve during `CreatePhysicalPlan`.
 struct LogicalValues : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
 
   LogicalValues(std::vector<ColumnSchema> out_schema,
-                std::vector<std::vector<std::unique_ptr<BoundExpr>>> row_exprs)
-      : LogicalPlanNode(LogicalPlanKind::VALUES, std::move(out_schema)),
-        rows(std::move(row_exprs)) {}
+                std::vector<std::vector<std::unique_ptr<BoundExpr>>> row_exprs,
+                uint64_t tbl_idx = AllocateTableIndex(),
+                std::vector<ColumnBinding> explicit_bindings = {})
+      : LogicalPlanNode(
+            LogicalPlanKind::VALUES, std::move(out_schema),
+            explicit_bindings.empty()
+                ? MakeSequentialBindings(tbl_idx, 0)
+                : std::move(explicit_bindings)),
+        table_index(tbl_idx),
+        rows(std::move(row_exprs)) {
+    if (bindings.empty() && !schema.empty()) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
+  }
 };
 
 // Table-valued function row generator (e.g., `generate_series`).
 struct LogicalTableFunc : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::string func_name;
   std::vector<std::unique_ptr<BoundExpr>> args;
 
   LogicalTableFunc(std::string fn,
                    std::vector<std::unique_ptr<BoundExpr>> fn_args,
-                   std::vector<ColumnSchema> out_schema)
-      : LogicalPlanNode(LogicalPlanKind::TABLE_FUNC, std::move(out_schema)),
+                   std::vector<ColumnSchema> out_schema,
+                   uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::TABLE_FUNC, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx),
         func_name(std::move(fn)),
-        args(std::move(fn_args)) {}
+        args(std::move(fn_args)) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
+  }
 };
 
 // Bag-union operator (`UNION ALL`) concatenating rows from `children[0]` and
 // `children[1]`; set `UNION` wraps a `LogicalDistinct` above `LogicalUnion`.
 struct LogicalUnion : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
   LogicalUnion(std::vector<ColumnSchema> out_schema,
                std::unique_ptr<LogicalPlanNode> left,
-               std::unique_ptr<LogicalPlanNode> right)
-      : LogicalPlanNode(LogicalPlanKind::UNION, std::move(out_schema)) {
+               std::unique_ptr<LogicalPlanNode> right,
+               uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::UNION, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(left));
     children.push_back(std::move(right));
   }
@@ -216,46 +288,56 @@ struct LogicalFilter : LogicalPlanNode {
 
   LogicalFilter(std::unique_ptr<BoundExpr> pred,
                 std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::FILTER, child->schema),
+      : LogicalPlanNode(LogicalPlanKind::FILTER, child->schema,
+                        child->bindings),
         predicate(std::move(pred)) {
     children.push_back(std::move(child));
   }
 };
 
-// Column expression projection (`expressions` aligned 1:1 with `schema`).
+// Column expression projection (`expressions` aligned 1:1 with `schema` and
+// `bindings`).
 struct LogicalProjection : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<std::unique_ptr<BoundExpr>> expressions;
 
   LogicalProjection(std::vector<std::unique_ptr<BoundExpr>> exprs,
                     std::vector<ColumnSchema> out_schema,
-                    std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::PROJECTION, std::move(out_schema)),
+                    std::unique_ptr<LogicalPlanNode> child,
+                    uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::PROJECTION, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx),
         expressions(std::move(exprs)) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(child));
   }
 };
 
 // Derived-table or non-recursive CTE boundary wrapping an inner `SELECT`
-// logical plan (`children[0]`) with its outer `alias` and renamed `schema`.
-// Lowered transparently in `CreatePhysicalPlan` to `children[0]` with updated
-// column names so zero extra runtime materialization occurs.
+// logical plan (`children[0]`) with its outer `alias`, renamed `schema`, and
+// outer `table_index` (`bindings[i]` stays 1:1 aligned with `children[0]->bindings[i]`).
 struct LogicalSubquery : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::string alias;
 
   LogicalSubquery(std::string sub_alias, std::vector<ColumnSchema> out_schema,
-                  std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::SUBQUERY, std::move(out_schema)),
+                  std::unique_ptr<LogicalPlanNode> child,
+                  uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::SUBQUERY, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx),
         alias(std::move(sub_alias)) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(child));
   }
 };
 
 // Binary relational join node.
 // `children[0]` is left input, `children[1]` is right input. For `SEMI` and
-// `ANTI`, output `schema` is `left->schema` ONLY (while `condition` still
-// evaluates over `left || right` coordinates). For all other join types,
-// output `schema` is `left->schema || right->schema`. `condition` is `nullptr`
-// only for `JoinType::CROSS`.
+// `ANTI`, output `schema` and `bindings` are `left`'s ONLY (while `condition`
+// evaluates over `left || right`). For all other join types, output is
+// `left || right`. `condition` is `nullptr` only for `JoinType::CROSS`.
 struct LogicalJoin : LogicalPlanNode {
   JoinType join_type;
   std::unique_ptr<BoundExpr> condition;
@@ -264,7 +346,8 @@ struct LogicalJoin : LogicalPlanNode {
               std::unique_ptr<LogicalPlanNode> left,
               std::unique_ptr<LogicalPlanNode> right)
       : LogicalPlanNode(LogicalPlanKind::JOIN,
-                        JoinOutputSchema(jt, left->schema, right->schema)),
+                        JoinOutputSchema(jt, left->schema, right->schema),
+                        JoinOutputBindings(jt, left->bindings, right->bindings)),
         join_type(jt),
         condition(std::move(cond)) {
     children.push_back(std::move(left));
@@ -289,50 +372,67 @@ struct LogicalJoin : LogicalPlanNode {
     }
     return ConcatSchemas(lhs, rhs);
   }
+
+  [[nodiscard]] static std::vector<ColumnBinding> JoinOutputBindings(
+      JoinType jt, const std::vector<ColumnBinding>& lhs,
+      const std::vector<ColumnBinding>& rhs) {
+    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+      return lhs;
+    }
+    std::vector<ColumnBinding> out;
+    out.reserve(lhs.size() + rhs.size());
+    out.insert(out.end(), lhs.begin(), lhs.end());
+    out.insert(out.end(), rhs.begin(), rhs.end());
+    return out;
+  }
 };
 
 // Grouping & aggregation operator.
 // Evaluates `group_by[0..g-1]` and `aggregates[0..a-1]` over `children[0]`,
-// producing flat output columns `[group_by_0..g-1, agg_0..a-1]`.
-// All downstream `HAVING`, `Projection`, and `ORDER BY` expressions are
-// rewritten during `CreateLogicalPlan` to reference these output slots directly
-// via `BoundColumnRefExpr`, ensuring `BoundAggExpr` never enters scalar
-// `ExpressionExecutor`.
+// producing output columns `[group_by_0..g-1, agg_0..a-1]` bound under
+// `table_index`.
 struct LogicalAggregate : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<std::unique_ptr<BoundExpr>> group_by;
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
 
   LogicalAggregate(std::vector<std::unique_ptr<BoundExpr>> gb,
                    std::vector<std::unique_ptr<BoundAggExpr>> aggs,
                    std::vector<ColumnSchema> out_schema,
-                   std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::AGGREGATE, std::move(out_schema)),
+                   std::unique_ptr<LogicalPlanNode> child,
+                   uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::AGGREGATE, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx),
         group_by(std::move(gb)),
         aggregates(std::move(aggs)) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(child));
   }
 };
 
-// Relational order-by sorting operator preserving `child->schema`.
+// Relational order-by sorting operator preserving `child->schema` and
+// `child->bindings`.
 struct LogicalSort : LogicalPlanNode {
   std::vector<BoundOrderByItem> order_by;
 
   LogicalSort(std::vector<BoundOrderByItem> items,
               std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::SORT, child->schema),
+      : LogicalPlanNode(LogicalPlanKind::SORT, child->schema, child->bindings),
         order_by(std::move(items)) {
     children.push_back(std::move(child));
   }
 };
 
-// Row count limit and offset slicing operator preserving `child->schema`.
+// Row count limit and offset slicing operator preserving `child->schema` and
+// `child->bindings`.
 struct LogicalLimit : LogicalPlanNode {
   std::optional<int64_t> limit;
   std::optional<int64_t> offset;
 
   LogicalLimit(std::optional<int64_t> lim, std::optional<int64_t> off,
                std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::LIMIT, child->schema),
+      : LogicalPlanNode(LogicalPlanKind::LIMIT, child->schema, child->bindings),
         limit(lim),
         offset(off) {
     children.push_back(std::move(child));
@@ -342,14 +442,25 @@ struct LogicalLimit : LogicalPlanNode {
 // Duplicate-elimination operator across all columns of `child->schema`.
 struct LogicalDistinct : LogicalPlanNode {
   explicit LogicalDistinct(std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::DISTINCT, child->schema) {
+      : LogicalPlanNode(LogicalPlanKind::DISTINCT, child->schema,
+                        child->bindings) {
     children.push_back(std::move(child));
   }
 };
 
-// Target base relation descriptor carried by `LogicalLockRows` and
-// `PhysicalLockRowsNode`. `pk_col_positions` holds 0-based indices into the
-// operator's child `DataChunk` corresponding to `table->pk_col_indices`.
+// Logical base-table locking descriptor using stable `ColumnBinding`s for the
+// primary key columns (`{table_index, pk_col_idx}`). Lowered to physical
+// `RowLockPlanTarget::pk_col_positions` once during `CreatePhysicalPlan`.
+struct LogicalRowLockTarget {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::vector<ColumnBinding> pk_col_bindings;
+  RowLockMode mode = RowLockMode::EXCLUSIVE;
+  LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+};
+
+// Target base relation descriptor carried by `PhysicalLockRowsNode`.
+// `pk_col_positions` holds 0-based indices into the operator's child
+// `DataChunk` corresponding to `table->pk_col_indices`.
 struct RowLockPlanTarget {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> pk_col_positions;
@@ -359,24 +470,11 @@ struct RowLockPlanTarget {
 
 // Row-level locking operator (`SELECT ... FOR UPDATE / FOR SHARE`) placed
 // AFTER `Filter`/`Sort` and BEFORE `Top Projection`/`Limit`.
-//
-// Design Invariants:
-//   - Ordering (`Sort -> LockRows -> Top Projection -> Limit`):
-//     Sorting runs before locking so `ORDER BY ... LIMIT N FOR UPDATE` locks
-//     rows in deterministic order, while placing `Top Projection` above
-//     `LockRows` lets `READ COMMITTED` EPQ refresh base columns BEFORE computed
-//     projection expressions evaluate.
-//   - `single_base_table_epq` is true STRICTLY iff `FROM` is a single base
-//     table (never on joins, even with `OF <single_table>`). When true:
-//     `epq_base_col_map` maps `(child_col_pos, table_col_idx)` for surviving
-//     pruned columns, and `epq_filter_predicate` holds the cloned `WHERE`
-//     predicate in full-table `[0 .. ncols - 1]` coordinates.
-//   - `single_row_streaming` is true whenever `LIMIT` or `OFFSET` sits above
-//     `LockRows` so execution emits 1 row per `Execute()` call via
-//     `HAVE_MORE_OUTPUT` instead of locking a full 1024-row batch.
 struct LogicalLockRows : LogicalPlanNode {
   std::vector<RowLockPlanTarget> targets;
+  std::vector<LogicalRowLockTarget> logical_targets;
   bool single_base_table_epq = false;
+  uint64_t epq_base_table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
   std::unique_ptr<BoundExpr> epq_filter_predicate;
   bool single_row_streaming = false;
@@ -386,10 +484,15 @@ struct LogicalLockRows : LogicalPlanNode {
                   std::vector<std::pair<uint32_t, uint32_t>> epq_cols,
                   std::unique_ptr<BoundExpr> epq_pred,
                   bool streaming_for_limit,
-                  std::unique_ptr<LogicalPlanNode> child)
-      : LogicalPlanNode(LogicalPlanKind::LOCK_ROWS, child->schema),
+                  std::unique_ptr<LogicalPlanNode> child,
+                  std::vector<LogicalRowLockTarget> logical_lock_targets = {},
+                  uint64_t epq_tbl_idx = ColumnBinding::kInvalidTableIndex)
+      : LogicalPlanNode(LogicalPlanKind::LOCK_ROWS, child->schema,
+                        child->bindings),
         targets(std::move(lock_targets)),
+        logical_targets(std::move(logical_lock_targets)),
         single_base_table_epq(single_epq),
+        epq_base_table_index(epq_tbl_idx),
         epq_base_col_map(std::move(epq_cols)),
         epq_filter_predicate(std::move(epq_pred)),
         single_row_streaming(streaming_for_limit) {
