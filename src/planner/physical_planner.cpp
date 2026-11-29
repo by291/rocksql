@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -54,8 +55,40 @@ using planner_detail::CloneOrderByItems;
 using planner_detail::CloneUpdateAssignments;
 using SlotMap = std::unordered_map<ColumnBinding, uint32_t>;
 
+// Immutable lowering environment threaded recursively through
+// `LowerLogicalNode` and `ResolvePhysicalExpr` so nested `BoundSubqueryExpr`
+// pre-planning observes the exact same catalog and MVCC `snapshot_read_ts` as
+// the enclosing query.
+struct LowerContext {
+  const Catalog* catalog = nullptr;
+  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+};
+
 Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
-    const LogicalPlanNode& logical, const Catalog* catalog);
+    const LogicalPlanNode& logical, const LowerContext& lctx);
+
+// Eagerly lowers an expression subquery's `BoundSelect` through the full
+// `LogicalPlan -> OptimizeLogicalPlan -> PhysicalPlan` pipeline so
+// `SubqueryExecutor` never invokes `Planner` at runtime and `EXPLAIN [ANALYZE]`
+// can display and instrument the nested physical plan directly.
+Result<std::shared_ptr<const PhysicalPlanNode>> CompileSubqueryPhysicalPlan(
+    const BoundSelect& subquery, const LowerContext& lctx) {
+  auto logical_res = Planner::CreateLogicalPlan(subquery);
+  if (!logical_res.ok()) {
+    return logical_res.status();
+  }
+
+  std::unique_ptr<LogicalPlanNode> opt_logical = Planner::OptimizeLogicalPlan(
+      std::move(logical_res).value(), lctx.catalog, lctx.snapshot_read_ts);
+
+  auto phys_res = Planner::CreatePhysicalPlan(*opt_logical, lctx.catalog,
+                                              lctx.snapshot_read_ts);
+  if (!phys_res.ok()) {
+    return phys_res.status();
+  }
+
+  return std::shared_ptr<const PhysicalPlanNode>(std::move(phys_res).value());
+}
 
 // -----------------------------------------------------------------------------
 // Physical Slot Resolution (`ColumnBinding` -> Physical `DataChunk` Slot)
@@ -150,16 +183,18 @@ Status ResolveSubqueryOuterSlots(BoundSelect* sel, uint32_t target_depth,
   return err;
 }
 
-// Lowers every local `BoundColumnRefExpr::binding` -> `col_idx` and every
+// Lowers every local `BoundColumnRefExpr::binding` -> `col_idx`, resolves
 // correlated `BoundSubqueryExpr`'s `outer_depth == target_depth` outer column
-// bindings -> `outer_col_idx` against `input_slots`.
-Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots) {
+// bindings -> `outer_col_idx` against `input_slots`, and eagerly compiles each
+// `BoundSubqueryExpr::subquery` into its immutable `compiled_plan`.
+Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots,
+                           const LowerContext& lctx) {
   if (expr == nullptr) {
     return Status::Ok();
   }
 
   Status err = Status::Ok();
-  VisitBoundExprMut(*expr, [&input_slots, &err](BoundExpr& node) -> bool {
+  VisitBoundExprMut(*expr, [&input_slots, &lctx, &err](BoundExpr& node) -> bool {
     if (!err.ok()) {
       return false;
     }
@@ -188,7 +223,18 @@ Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots) {
       ref.col_idx = it->second;
     } else if (node.kind == BoundExprKind::SUBQUERY) {
       auto& sub = static_cast<BoundSubqueryExpr&>(node);
-      if (sub.is_correlated && sub.subquery != nullptr) {
+      if (sub.subquery == nullptr) {
+        err = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner::CreatePhysicalPlan: BoundSubqueryExpr missing subquery");
+        return false;
+      }
+
+      // 1. Resolve all outer references targeting this scope (`depth == 1` in
+      //    `sub.subquery`, `depth == 2` in nested subqueries, etc.) strictly
+      //    BEFORE compiling `sub.subquery`, so inner plans inherit finalized
+      //    `outer_col_idx` values across arbitrary nesting depths.
+      if (sub.is_correlated) {
         Status sub_st = ResolveSubqueryOuterSlots(
             sub.subquery.get(), /*target_depth=*/1, input_slots);
         if (!sub_st.ok()) {
@@ -196,10 +242,19 @@ Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots) {
           return false;
         }
         // Assign a fresh `subquery_id` whenever correlated outer slots are
-        // materialized so two operators sharing a cloned subquery AST with
-        // different input layouts never collide in `compiled_plans`.
+        // materialized so cloned subqueries with distinct outer layouts stay
+        // uniquely identified.
         sub.ReassignSubqueryId();
       }
+
+      // 2. Eagerly compile the subquery into an immutable `PhysicalPlanNode`
+      //    (recursively lowering any deeper nested subqueries inside it).
+      auto compiled_res = CompileSubqueryPhysicalPlan(*sub.subquery, lctx);
+      if (!compiled_res.ok()) {
+        err = compiled_res.status();
+        return false;
+      }
+      sub.compiled_plan = std::move(compiled_res).value();
     }
     return true;
   });
@@ -208,9 +263,9 @@ Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots) {
 
 Status ResolvePhysicalExprList(
     std::vector<std::unique_ptr<BoundExpr>>& exprs,
-    const SlotMap& input_slots) {
+    const SlotMap& input_slots, const LowerContext& lctx) {
   for (auto& e : exprs) {
-    if (Status st = ResolvePhysicalExpr(e.get(), input_slots); !st.ok()) {
+    if (Status st = ResolvePhysicalExpr(e.get(), input_slots, lctx); !st.ok()) {
       return st;
     }
   }
@@ -257,31 +312,31 @@ bool ExprUsesOnlyBindings(const BoundExpr* expr, const SlotMap& allowed_slots) {
 // recursively lowers that child into a physical node.
 Result<std::unique_ptr<PhysicalPlanNode>> LowerSingleChild(
     const LogicalPlanNode& logical, std::string_view node_label,
-    const Catalog* catalog) {
+    const LowerContext& lctx) {
   if (logical.children.size() != 1 || logical.children[0] == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Planner: " + std::string(node_label) + " expected 1 child");
   }
-  return LowerLogicalNode(*logical.children[0], catalog);
+  return LowerLogicalNode(*logical.children[0], lctx);
 }
 
 // Lowers a `LogicalJoin` into either `PhysicalHashJoinNode` (when at least one
 // typed single-side equality conjunct can be extracted) or
 // `PhysicalNestedLoopJoinNode` (for `CROSS` and pure non-equi joins).
 Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
-    const LogicalJoin& join, const Catalog* catalog) {
+    const LogicalJoin& join, const LowerContext& lctx) {
   if (join.children.size() < 2 || join.children[0] == nullptr ||
       join.children[1] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Planner: LogicalJoin expected 2 children");
   }
 
-  auto left_res = LowerLogicalNode(*join.children[0], catalog);
+  auto left_res = LowerLogicalNode(*join.children[0], lctx);
   if (!left_res.ok()) {
     return left_res.status();
   }
-  auto right_res = LowerLogicalNode(*join.children[1], catalog);
+  auto right_res = LowerLogicalNode(*join.children[1], lctx);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -356,7 +411,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
 
   if (left_keys.empty()) {
     auto nlj_cond = join.condition ? join.condition->Clone() : nullptr;
-    if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots);
+    if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots, lctx);
         !st.ok()) {
       return st;
     }
@@ -367,13 +422,16 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
 
   // Resolve each side's hash keys against its own child's `SlotMap`, and
   // resolve residual predicates against `logical_left || logical_right`.
-  if (Status st = ResolvePhysicalExprList(left_keys, left_slots); !st.ok()) {
+  if (Status st = ResolvePhysicalExprList(left_keys, left_slots, lctx);
+      !st.ok()) {
     return st;
   }
-  if (Status st = ResolvePhysicalExprList(right_keys, right_slots); !st.ok()) {
+  if (Status st = ResolvePhysicalExprList(right_keys, right_slots, lctx);
+      !st.ok()) {
     return st;
   }
-  if (Status st = ResolvePhysicalExprList(residual, combined_slots); !st.ok()) {
+  if (Status st = ResolvePhysicalExprList(residual, combined_slots, lctx);
+      !st.ok()) {
     return st;
   }
 
@@ -421,7 +479,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
 // -----------------------------------------------------------------------------
 
 Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
-    const LogicalPlanNode& logical, const Catalog* catalog) {
+    const LogicalPlanNode& logical, const LowerContext& lctx) {
   std::unique_ptr<PhysicalPlanNode> phys;
 
   switch (logical.kind) {
@@ -444,25 +502,25 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
       // Deep-clone `IndexScanSpec` and validate every bound expression against
       // an empty `SlotMap{}` so parameters, outer column refs, and uncorrelated
-      // subqueries survive while any illegal local `BoundColumnRefExpr` fails
-      // fast during physical lowering.
+      // subqueries survive (and get eagerly pre-planned) while any illegal
+      // local `BoundColumnRefExpr` fails fast during physical lowering.
       IndexScanSpec phys_spec = scan.spec.Clone();
       const SlotMap empty_slots;
-      if (Status st =
-              ResolvePhysicalExprList(phys_spec.eq_prefix_exprs, empty_slots);
+      if (Status st = ResolvePhysicalExprList(phys_spec.eq_prefix_exprs,
+                                              empty_slots, lctx);
           !st.ok()) {
         return st;
       }
       if (phys_spec.range_low.has_value()) {
         if (Status st = ResolvePhysicalExpr(phys_spec.range_low->expr.get(),
-                                            empty_slots);
+                                            empty_slots, lctx);
             !st.ok()) {
           return st;
         }
       }
       if (phys_spec.range_high.has_value()) {
         if (Status st = ResolvePhysicalExpr(phys_spec.range_high->expr.get(),
-                                            empty_slots);
+                                            empty_slots, lctx);
             !st.ok()) {
           return st;
         }
@@ -481,7 +539,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       cloned_rows.reserve(vals.rows.size());
       for (const auto& row : vals.rows) {
         auto cloned = CloneExprList(row);
-        if (Status st = ResolvePhysicalExprList(cloned, empty_slots);
+        if (Status st = ResolvePhysicalExprList(cloned, empty_slots, lctx);
             !st.ok()) {
           return st;
         }
@@ -496,7 +554,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       const auto& tf = static_cast<const LogicalTableFunc&>(logical);
       const SlotMap empty_slots;
       auto args = CloneExprList(tf.args);
-      if (Status st = ResolvePhysicalExprList(args, empty_slots); !st.ok()) {
+      if (Status st = ResolvePhysicalExprList(args, empty_slots, lctx);
+          !st.ok()) {
         return st;
       }
 
@@ -512,11 +571,11 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "Planner: LogicalUnion expected 2 children");
       }
-      auto left_res = LowerLogicalNode(*u.children[0], catalog);
+      auto left_res = LowerLogicalNode(*u.children[0], lctx);
       if (!left_res.ok()) {
         return left_res.status();
       }
-      auto right_res = LowerLogicalNode(*u.children[1], catalog);
+      auto right_res = LowerLogicalNode(*u.children[1], lctx);
       if (!right_res.ok()) {
         return right_res.status();
       }
@@ -527,7 +586,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(logical);
-      auto child = LowerSingleChild(filter, "LogicalFilter", catalog);
+      auto child = LowerSingleChild(filter, "LogicalFilter", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -539,7 +598,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       auto pred = filter.predicate ? filter.predicate->Clone() : nullptr;
-      if (Status st = ResolvePhysicalExpr(pred.get(), slots_res.value());
+      if (Status st = ResolvePhysicalExpr(pred.get(), slots_res.value(), lctx);
           !st.ok()) {
         return st;
       }
@@ -551,7 +610,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::PROJECTION: {
       const auto& proj = static_cast<const LogicalProjection&>(logical);
-      auto child = LowerSingleChild(proj, "LogicalProjection", catalog);
+      auto child = LowerSingleChild(proj, "LogicalProjection", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -563,7 +622,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       auto exprs = CloneExprList(proj.expressions);
-      if (Status st = ResolvePhysicalExprList(exprs, slots_res.value());
+      if (Status st =
+              ResolvePhysicalExprList(exprs, slots_res.value(), lctx);
           !st.ok()) {
         return st;
       }
@@ -575,7 +635,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::SUBQUERY: {
       const auto& sub = static_cast<const LogicalSubquery&>(logical);
-      auto child = LowerSingleChild(sub, "LogicalSubquery", catalog);
+      auto child = LowerSingleChild(sub, "LogicalSubquery", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -592,7 +652,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::JOIN: {
       auto join_res =
-          LowerJoinNode(static_cast<const LogicalJoin&>(logical), catalog);
+          LowerJoinNode(static_cast<const LogicalJoin&>(logical), lctx);
       if (!join_res.ok()) {
         return join_res.status();
       }
@@ -602,7 +662,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(logical);
-      auto child = LowerSingleChild(agg, "LogicalAggregate", catalog);
+      auto child = LowerSingleChild(agg, "LogicalAggregate", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -614,14 +674,15 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       auto group_by = CloneExprList(agg.group_by);
-      if (Status st = ResolvePhysicalExprList(group_by, slots_res.value());
+      if (Status st =
+              ResolvePhysicalExprList(group_by, slots_res.value(), lctx);
           !st.ok()) {
         return st;
       }
 
       auto aggs = CloneAggList(agg.aggregates);
       for (auto& a : aggs) {
-        if (Status st = ResolvePhysicalExpr(a.get(), slots_res.value());
+        if (Status st = ResolvePhysicalExpr(a.get(), slots_res.value(), lctx);
             !st.ok()) {
           return st;
         }
@@ -635,7 +696,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::SORT: {
       const auto& sort = static_cast<const LogicalSort&>(logical);
-      auto child = LowerSingleChild(sort, "LogicalSort", catalog);
+      auto child = LowerSingleChild(sort, "LogicalSort", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -647,7 +708,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
       auto order_by = CloneOrderByItems(sort.order_by);
       for (auto& ob : order_by) {
-        if (Status st = ResolvePhysicalExpr(ob.expr.get(), slots_res.value());
+        if (Status st =
+                ResolvePhysicalExpr(ob.expr.get(), slots_res.value(), lctx);
             !st.ok()) {
           return st;
         }
@@ -660,22 +722,23 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const LogicalLimit&>(logical);
-      auto child = LowerSingleChild(lim, "LogicalLimit", catalog);
+      auto child = LowerSingleChild(lim, "LogicalLimit", lctx);
       if (!child.ok()) {
         return child.status();
       }
 
       // Resolve `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:
-      // parameters and uncorrelated scalar subqueries pass cleanly while any
-      // illegal local `BoundColumnRefExpr` fails fast at physical planning.
+      // parameters and uncorrelated scalar subqueries pass cleanly (and get
+      // eagerly pre-planned) while any illegal local `BoundColumnRefExpr`
+      // fails fast at physical planning.
       auto limit_expr = lim.limit ? lim.limit->Clone() : nullptr;
       auto offset_expr = lim.offset ? lim.offset->Clone() : nullptr;
       const SlotMap empty_slots;
-      if (Status st = ResolvePhysicalExpr(limit_expr.get(), empty_slots);
+      if (Status st = ResolvePhysicalExpr(limit_expr.get(), empty_slots, lctx);
           !st.ok()) {
         return st;
       }
-      if (Status st = ResolvePhysicalExpr(offset_expr.get(), empty_slots);
+      if (Status st = ResolvePhysicalExpr(offset_expr.get(), empty_slots, lctx);
           !st.ok()) {
         return st;
       }
@@ -688,7 +751,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::DISTINCT: {
       const auto& dist = static_cast<const LogicalDistinct&>(logical);
-      auto child = LowerSingleChild(dist, "LogicalDistinct", catalog);
+      auto child = LowerSingleChild(dist, "LogicalDistinct", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -698,7 +761,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::LOCK_ROWS: {
       const auto& lr = static_cast<const LogicalLockRows&>(logical);
-      auto child = LowerSingleChild(lr, "LogicalLockRows", catalog);
+      auto child = LowerSingleChild(lr, "LogicalLockRows", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -766,7 +829,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
                 ColumnBinding{lr.epq_base_table_index, c}, c);
           }
         }
-        if (Status st = ResolvePhysicalExpr(epq_pred.get(), full_table_slots);
+        if (Status st =
+                ResolvePhysicalExpr(epq_pred.get(), full_table_slots, lctx);
             !st.ok()) {
           return st;
         }
@@ -781,7 +845,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::INSERT: {
       const auto& ins = static_cast<const LogicalInsert&>(logical);
-      auto child = LowerSingleChild(ins, "LogicalInsert", catalog);
+      auto child = LowerSingleChild(ins, "LogicalInsert", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -792,7 +856,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::UPDATE: {
       const auto& upd = static_cast<const LogicalUpdate&>(logical);
-      auto child = LowerSingleChild(upd, "LogicalUpdate", catalog);
+      auto child = LowerSingleChild(upd, "LogicalUpdate", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -804,8 +868,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
       auto assigns = CloneUpdateAssignments(upd.assignments);
       for (BoundUpdateAssignment& assign : assigns) {
-        if (Status st =
-                ResolvePhysicalExpr(assign.value.get(), slots_res.value());
+        if (Status st = ResolvePhysicalExpr(assign.value.get(),
+                                            slots_res.value(), lctx);
             !st.ok()) {
           return st;
         }
@@ -814,7 +878,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       auto where_pred =
           upd.where_predicate ? upd.where_predicate->Clone() : nullptr;
       if (Status st =
-              ResolvePhysicalExpr(where_pred.get(), slots_res.value());
+              ResolvePhysicalExpr(where_pred.get(), slots_res.value(), lctx);
           !st.ok()) {
         return st;
       }
@@ -827,7 +891,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::DELETE: {
       const auto& del = static_cast<const LogicalDelete&>(logical);
-      auto child = LowerSingleChild(del, "LogicalDelete", catalog);
+      auto child = LowerSingleChild(del, "LogicalDelete", lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -840,7 +904,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       auto where_pred =
           del.where_predicate ? del.where_predicate->Clone() : nullptr;
       if (Status st =
-              ResolvePhysicalExpr(where_pred.get(), slots_res.value());
+              ResolvePhysicalExpr(where_pred.get(), slots_res.value(), lctx);
           !st.ok()) {
         return st;
       }
@@ -857,7 +921,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         "Planner::CreatePhysicalPlan: unknown LogicalPlanKind");
   }
 
-  const CostEstimate est = CostModel::EstimatePhysicalNode(*phys, catalog);
+  const CostEstimate est = CostModel::EstimatePhysicalNode(*phys, lctx.catalog);
   phys->estimated_rows = est.rows;
   phys->estimated_cost = est.cost;
   return phys;
@@ -876,8 +940,9 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 }
 
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
-    const LogicalPlanNode& logical, const Catalog* catalog) {
-  return LowerLogicalNode(logical, catalog);
+    const LogicalPlanNode& logical, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
+  return LowerLogicalNode(logical, LowerContext{catalog, snapshot_read_ts});
 }
 
 }  // namespace rocksql

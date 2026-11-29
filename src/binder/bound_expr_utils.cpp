@@ -118,18 +118,19 @@ bool NullableBoundExprEqualsImpl(const BoundExpr* a, const BoundExpr* b,
 // BoundSubqueryExpr Out-of-Line Lifecycle & Cloning
 // -----------------------------------------------------------------------------
 
-BoundSubqueryExpr::BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
-                                     std::unique_ptr<BoundExpr> test,
-                                     std::unique_ptr<BoundSelect> sub,
-                                     std::vector<ColumnBinding> outer_bindings,
-                                     bool correlated, uint64_t id)
+BoundSubqueryExpr::BoundSubqueryExpr(
+    SubqueryKind kind_in, LogicalType ret_type, std::unique_ptr<BoundExpr> test,
+    std::unique_ptr<BoundSelect> sub,
+    std::vector<ColumnBinding> outer_bindings, bool correlated, uint64_t id,
+    std::shared_ptr<const PhysicalPlanNode> plan)
     : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
       sub_kind(kind_in),
       test_expr(std::move(test)),
       subquery(std::move(sub)),
       outer_col_bindings(std::move(outer_bindings)),
       is_correlated(correlated),
-      subquery_id(id != 0 ? id : NextBoundSubqueryId()) {}
+      subquery_id(id != 0 ? id : NextBoundSubqueryId()),
+      compiled_plan(std::move(plan)) {}
 
 BoundSubqueryExpr::~BoundSubqueryExpr() = default;
 
@@ -141,7 +142,7 @@ std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
   return std::make_unique<BoundSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_bindings,
-      is_correlated, subquery_id);
+      is_correlated, subquery_id, compiled_plan);
 }
 
 // -----------------------------------------------------------------------------

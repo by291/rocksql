@@ -5,14 +5,14 @@
 // Executes correlated outer-scope column references (`BoundOuterColRefExpr`)
 // and expression subqueries (`BoundSubqueryExpr` for `EXISTS`, `IN_SUBQUERY`,
 // `SCALAR`, and `ARRAY`):
-//   - Compiles each distinct `subquery_id` at most once per statement into
-//     `ctx->subquery_cache->compiled_plans`.
+//   - Consumes immutable `BoundSubqueryExpr::compiled_plan` pre-planned eagerly
+//     by `Planner::CreatePhysicalPlan` (never invoking `Planner` at runtime).
 //   - Evaluates globally uncorrelated subqueries (`!sub.is_correlated`) once
 //     per query and caches their reduced `CachedSubqueryResult` in
 //     `ctx->subquery_cache->uncorrelated_results`.
 //   - Evaluates correlated subqueries row-by-row over `chunk`, pushing the
 //     current outer row onto `ExecContext::outer_rows` while preserving
-//     statement-wide `compiled_plans` and `uncorrelated_results` caches.
+//     statement-wide `uncorrelated_results` caches and cooperative cancellation.
 // =============================================================================
 
 #include "execution/expr/expr_internal.hpp"
@@ -27,59 +27,16 @@
 #include "common/text_utils.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
-#include "planner/planner.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql::expr_detail {
 namespace {
 
 // -----------------------------------------------------------------------------
-// Subquery Plan Compilation, Execution & Result Materialization
+// Precompiled Subquery Plan Execution & Result Materialization
 // -----------------------------------------------------------------------------
 
-// Looks up or compiles the optimized immutable `PhysicalPlanNode` for `sub` in
-// `ctx->subquery_cache` so correlated outer loops plan the subquery once.
-Result<std::shared_ptr<const PhysicalPlanNode>> GetOrCompileSubqueryPlan(
-    const BoundSubqueryExpr& sub, const ExecContext* ctx) {
-  if (sub.subquery == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ExpressionExecutor: BoundSubqueryExpr missing query");
-  }
-  if (ctx == nullptr || ctx->txn == nullptr || ctx->catalog == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "ExpressionExecutor: ExecContext missing txn/catalog for subquery");
-  }
-
-  if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
-    auto it = ctx->subquery_cache->compiled_plans.find(sub.subquery_id);
-    if (it != ctx->subquery_cache->compiled_plans.end()) {
-      return it->second;
-    }
-  }
-
-  auto logical_res = Planner::CreateLogicalPlan(*sub.subquery);
-  if (!logical_res.ok()) {
-    return logical_res.status();
-  }
-
-  auto opt_logical = Planner::OptimizeLogicalPlan(
-      std::move(logical_res).value(), ctx->catalog, ctx->txn->read_ts());
-
-  auto phys_res = Planner::CreatePhysicalPlan(*opt_logical, ctx->catalog);
-  if (!phys_res.ok()) {
-    return phys_res.status();
-  }
-
-  std::shared_ptr<const PhysicalPlanNode> shared_plan(
-      std::move(phys_res).value());
-  if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
-    ctx->subquery_cache->compiled_plans.emplace(sub.subquery_id, shared_plan);
-  }
-  return shared_plan;
-}
-
-// Executes a compiled subquery physical plan under `ctx` and collects its
+// Executes a precompiled subquery physical plan under `ctx` and collects its
 // materialized result rows.
 Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
     const PhysicalPlanNode& plan, const ExecContext* ctx) {
@@ -287,11 +244,18 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  auto plan_res = GetOrCompileSubqueryPlan(sub, ctx);
-  if (!plan_res.ok()) {
-    return plan_res.status();
+  if (sub.compiled_plan == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExpressionExecutor: BoundSubqueryExpr missing precompiled "
+        "PhysicalPlanNode (must be lowered by Planner::CreatePhysicalPlan)");
   }
-  const std::shared_ptr<const PhysicalPlanNode>& sub_plan = plan_res.value();
+  if (ctx == nullptr || ctx->txn == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExpressionExecutor: ExecContext missing txn/catalog for subquery");
+  }
+  const PhysicalPlanNode& sub_plan = *sub.compiled_plan;
 
   Vector test_vec(
       sub.test_expr ? sub.test_expr->return_type : LogicalType{TypeId::BOOLEAN},
@@ -337,7 +301,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.session_registry = ctx->session_registry;
       uncorr_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
 
-      auto rows_res = RunSubqueryPlan(*sub_plan, &uncorr_ctx);
+      auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
         return rows_res.status();
       }
@@ -423,7 +387,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
 
     outer_stack.back() = ExtractChunkRow(chunk, r, chunk_types);
 
-    auto rows_res = RunSubqueryPlan(*sub_plan, &row_ctx);
+    auto rows_res = RunSubqueryPlan(sub_plan, &row_ctx);
     if (!rows_res.ok()) {
       return rows_res.status();
     }

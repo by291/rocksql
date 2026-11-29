@@ -49,11 +49,14 @@ class Planner {
 
   // Lowers an optimized `LogicalPlanNode` tree 1:1 into `PhysicalPlanNode`,
   // splitting hash join equi-keys vs residual conditions, choosing the smaller
-  // input as HashJoin Build side (`children[0]`), and annotating every node
-  // with `estimated_rows` and `estimated_cost`.
+  // input as HashJoin Build side (`children[0]`), eagerly pre-planning every
+  // remaining `BoundSubqueryExpr` into `compiled_plan` (using `catalog` and
+  // `snapshot_read_ts` for consistent inner MVCC statistics visibility), and
+  // annotating every node with `estimated_rows` and `estimated_cost`.
   [[nodiscard]] static Result<std::unique_ptr<PhysicalPlanNode>>
-  CreatePhysicalPlan(const LogicalPlanNode& logical,
-                     const Catalog* catalog = nullptr);
+  CreatePhysicalPlan(
+      const LogicalPlanNode& logical, const Catalog* catalog = nullptr,
+      uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
   // Formats an optimized `PhysicalPlanNode` tree as a human-readable indented
   // multi-line execution plan for `EXPLAIN` (and `EXPLAIN ANALYZE` when

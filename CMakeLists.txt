@@ -174,6 +174,7 @@ if(BUILD_TESTING)
     tests/unit/column_binding_test.cpp
     tests/unit/p1_2_expr_bounds_limit_test.cpp
     tests/unit/p1_3_agg_table_registry_test.cpp
+    tests/unit/p1_4_planner_subquery_plan_test.cpp
     tests/unit/binder_planner_test.cpp
     tests/unit/m2_parser_binder_test.cpp
     tests/unit/m3_parser_binder_test.cpp

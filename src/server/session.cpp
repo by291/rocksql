@@ -344,7 +344,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
   std::unique_ptr<LogicalPlanNode> optimized = Planner::OptimizeLogicalPlan(
       std::move(logical_res).value(), catalog, snapshot_read_ts);
 
-  return Planner::CreatePhysicalPlan(*optimized, catalog);
+  return Planner::CreatePhysicalPlan(*optimized, catalog, snapshot_read_ts);
 }
 
 Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(

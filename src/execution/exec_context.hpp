@@ -9,7 +9,7 @@
 //   - Positional query parameters `$1..$n` (`params`)
 //   - Active statement `Transaction*` and `Catalog*` snapshot for subqueries
 //   - Correlated enclosing-query row stack (`outer_rows`)
-//   - Shared per-statement compiled plan and uncorrelated subquery cache
+//   - Shared per-statement uncorrelated subquery result cache
 //     (`subquery_cache`)
 //
 // `ExecContext` intentionally remains an aggregate with `params` first so
@@ -44,14 +44,14 @@ struct CachedSubqueryResult {
 };
 
 // Statement-scoped cache shared across root operators and nested subqueries:
-//   - `compiled_plans`: caches lowered immutable physical plan trees keyed by
-//     `BoundSubqueryExpr::subquery_id` so correlated outer loops never repeat
-//     logical planning, optimization, or physical lowering per row.
 //   - `uncorrelated_results`: caches materialized outcomes of globally
-//     uncorrelated subqueries (`!sub.is_correlated`) once per statement.
+//     uncorrelated subqueries (`!sub.is_correlated`) once per statement keyed
+//     by `BoundSubqueryExpr::subquery_id`.
 //
-// Defined out-of-line in `pipeline.cpp` where `PhysicalPlanNode` is complete
-// so callers including `exec_context.hpp` do not drag in planner headers.
+// Precompiled subquery physical plans live directly on
+// `BoundSubqueryExpr::compiled_plan` (lowered eagerly by
+// `Planner::CreatePhysicalPlan`), keeping `execution` completely decoupled from
+// `Planner`.
 struct SubqueryExecCache {
   SubqueryExecCache();
   ~SubqueryExecCache();
@@ -59,8 +59,6 @@ struct SubqueryExecCache {
   SubqueryExecCache(const SubqueryExecCache&) = delete;
   SubqueryExecCache& operator=(const SubqueryExecCache&) = delete;
 
-  std::unordered_map<uint64_t, std::shared_ptr<const PhysicalPlanNode>>
-      compiled_plans;
   std::unordered_map<uint64_t, CachedSubqueryResult> uncorrelated_results;
 };
 
