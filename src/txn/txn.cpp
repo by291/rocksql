@@ -1,0 +1,384 @@
+// =============================================================================
+// txn/txn.cpp — MVCC Transaction Handle & Write-Buffer / Savepoint Facade
+// =============================================================================
+
+#include "txn/txn.hpp"
+
+#include <cassert>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <rocksdb/iterator.h>
+#include <rocksdb/options.h>
+#include <rocksdb/slice.h>
+
+#include "common/session_activity.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
+#include "storage/row_codec.hpp"
+#include "txn/active_txn_registry.hpp"
+#include "txn/txn_iterator.hpp"
+
+namespace rocksql {
+
+Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
+                         IsolationLevel isolation_level, AccessMode access_mode,
+                         bool deferrable, uint32_t session_pid,
+                         RocksEngine* engine,
+                         std::shared_ptr<CommitWatermarkTracker> watermark,
+                         std::shared_ptr<detail::ActiveTxnRegistry> registry,
+                         std::shared_ptr<LockManager> lock_manager,
+                         std::shared_ptr<SsiManager> ssi_manager,
+                         TxnBufferConfig txn_buffer_config)
+    : txn_id_(txn_id),
+      read_ts_(read_ts),
+      isolation_level_(isolation_level),
+      access_mode_(access_mode),
+      deferrable_(deferrable),
+      session_pid_(session_pid),
+      engine_(engine),
+      watermark_(std::move(watermark)),
+      registry_(std::move(registry)),
+      lock_manager_(std::move(lock_manager)),
+      ssi_manager_(std::move(ssi_manager)),
+      write_buffer_(txn_id, std::move(txn_buffer_config)) {}
+
+Transaction::~Transaction() {
+  if (state_ == State::ACTIVE) {
+    // Clear SSI tracking BEFORE releasing row locks (mirroring Commit()'s
+    // FinalizeCommit -> ReleaseAll ordering) so woken row-lock waiters and
+    // DEFERRABLE readers never observe a stale aborting transaction, then
+    // unregister from the active-txn registry.
+    if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
+        !safe_snapshot_exempt_ && ssi_manager_) {
+      ssi_manager_->OnAbort(txn_id_);
+    }
+    if (lock_manager_) {
+      lock_manager_->ReleaseAll(txn_id_);
+    }
+    if (registry_) {
+      registry_->Unregister(txn_id_);
+    }
+  }
+}
+
+Status Transaction::BufferPut(std::string logical_key,
+                              std::string encoded_value, WriteIntent intent) {
+  // Defense-in-depth: Session enforces SQLSTATE 25006 before planning/executing
+  // writes, so reaching BufferPut in READ_ONLY mode indicates a missed guard.
+  assert(!is_read_only() && "Transaction::BufferPut called on READ_ONLY txn");
+  if (is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute BufferPut in a read-only transaction");
+  }
+
+  return write_buffer_.BufferPut(std::move(logical_key),
+                                 std::move(encoded_value), intent);
+}
+
+Status Transaction::BufferDelete(std::string logical_key) {
+  // Defense-in-depth: mirror BufferPut's READ_ONLY invariant check.
+  assert(!is_read_only() &&
+         "Transaction::BufferDelete called on READ_ONLY txn");
+  if (is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute BufferDelete in a read-only transaction");
+  }
+
+  return write_buffer_.BufferDelete(std::move(logical_key));
+}
+
+Status Transaction::CommitStatement() {
+  if (Status st = write_buffer_.CommitStatement(read_ts_, isolation_level_);
+      !st.ok()) {
+    return st;
+  }
+  if (lock_manager_) {
+    lock_manager_->CommitStatement(txn_id_);
+  }
+  return Status::Ok();
+}
+
+void Transaction::RollbackStatement() {
+  write_buffer_.RollbackStatement();
+  if (lock_manager_) {
+    lock_manager_->RollbackStatement(txn_id_);
+  }
+  // SIRead predicate locks in `ssi_manager_` are intentionally NOT released on
+  // statement rollback per PostgreSQL SSI semantics.
+}
+
+Result<bool> Transaction::HasPendingStatementWrite(
+    std::string_view logical_key) const {
+  return write_buffer_.HasPendingStatementWrite(logical_key);
+}
+
+void Transaction::Savepoint(std::string name) {
+  write_buffer_.Savepoint(std::move(name));
+  if (lock_manager_) {
+    lock_manager_->Savepoint(txn_id_);
+  }
+}
+
+Status Transaction::RollbackToSavepoint(std::string_view name) {
+  const std::optional<size_t> sp_idx = write_buffer_.FindSavepointIndex(name);
+  Status st = write_buffer_.RollbackToSavepoint(name);
+  if (!st.ok()) {
+    return st;
+  }
+  if (lock_manager_ && sp_idx.has_value()) {
+    lock_manager_->RollbackToSavepoint(txn_id_, *sp_idx);
+  }
+  // SIRead predicate locks in `ssi_manager_` are intentionally retained across
+  // `ROLLBACK TO SAVEPOINT` because the outer transaction already observed the
+  // read values.
+  return Status::Ok();
+}
+
+Status Transaction::ReleaseSavepoint(std::string_view name) {
+  const std::optional<size_t> sp_idx = write_buffer_.FindSavepointIndex(name);
+  Status st = write_buffer_.ReleaseSavepoint(name);
+  if (!st.ok()) {
+    return st;
+  }
+  if (lock_manager_ && sp_idx.has_value()) {
+    lock_manager_->ReleaseSavepoint(txn_id_, *sp_idx);
+  }
+  return Status::Ok();
+}
+
+std::optional<size_t> Transaction::FindSavepointIndex(
+    std::string_view name) const {
+  return write_buffer_.FindSavepointIndex(name);
+}
+
+Result<LockAcquireOutcome> Transaction::AcquireRowLock(
+    std::string_view logical_key, uint32_t table_id, RowLockMode mode,
+    LockWaitPolicy wait_policy, SessionActivity* activity,
+    uint64_t lock_timeout_ms) {
+  if (state_ != State::ACTIVE) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::AcquireRowLock called on non-active transaction");
+  }
+  if (!lock_manager_) {
+    return LockAcquireOutcome::ACQUIRED;
+  }
+  const uint32_t session_pid =
+      activity != nullptr ? activity->pid() : session_pid_;
+  return lock_manager_->Acquire(txn_id_, session_pid, table_id, logical_key,
+                                mode, wait_policy, activity, lock_timeout_ms);
+}
+
+void Transaction::ReleaseLastRowLockIfNew(std::string_view logical_key) {
+  if (lock_manager_) {
+    lock_manager_->RollbackUncommittedLock(txn_id_, logical_key);
+  }
+}
+
+size_t Transaction::CaptureLockUndoMark() const {
+  return lock_manager_ ? lock_manager_->CaptureUndoMark(txn_id_) : 0;
+}
+
+void Transaction::RollbackLocksToMark(size_t mark) {
+  if (lock_manager_) {
+    lock_manager_->RollbackToUndoMark(txn_id_, mark);
+  }
+}
+
+Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
+    std::string_view logical_key) const {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow called with null RocksEngine");
+  }
+
+  // Bound the lookup strictly to the contiguous published commit watermark
+  // (`watermark_->VisibleTs()`) so EPQ / conflict re-checks observe all
+  // durably published versions (whose holders already released row locks after
+  // `watermark_->Complete()`), while never peeking at unpublished in-flight
+  // writes above `VisibleTs()`.
+  const uint64_t visible_ts =
+      watermark_ ? watermark_->VisibleTs()
+                 : std::numeric_limits<uint64_t>::max();
+  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, visible_ts);
+  const std::string upper_bound = KeyCodec::PrefixUpperBound(logical_key);
+
+  rocksdb::ReadOptions read_opts;
+  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
+  if (!upper_bound.empty()) {
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+
+  auto db_iter = engine_->NewDataIterator(read_opts);
+  if (!db_iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow failed to allocate RocksDB "
+        "iterator");
+  }
+
+  db_iter->Seek(seek_key);
+  if (!db_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow RocksDB seek failed: " +
+            db_iter->status().ToString());
+  }
+
+  if (!db_iter->Valid()) {
+    return LatestCommittedRow{};
+  }
+
+  const rocksdb::Slice raw_key_slice = db_iter->key();
+  const std::string_view raw_key(raw_key_slice.data(), raw_key_slice.size());
+  std::string_view decoded_lk;
+  uint64_t commit_ts = 0;
+  if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetLatestCommittedRow encountered malformed MVCC key");
+  }
+
+  if (decoded_lk != logical_key || commit_ts > visible_ts) {
+    return LatestCommittedRow{};
+  }
+
+  const rocksdb::Slice val_slice = db_iter->value();
+  const std::string_view val_view(val_slice.data(), val_slice.size());
+
+  LatestCommittedRow result;
+  result.exists = true;
+  result.commit_ts = commit_ts;
+  result.is_tombstone = RowCodec::IsTombstone(val_view);
+  if (!result.is_tombstone) {
+    result.value.assign(val_view.data(), val_view.size());
+  }
+  return result;
+}
+
+Result<bool> Transaction::HasLocalWrite(std::string_view logical_key) const {
+  return write_buffer_.HasCommitted(logical_key);
+}
+
+Status Transaction::RecordReadCommittedConflictTs(
+    std::string_view logical_key, uint64_t conflict_ts) {
+  return write_buffer_.RecordReadCommittedConflictTs(logical_key, conflict_ts);
+}
+
+Result<std::optional<std::string>> Transaction::Get(
+    std::string_view logical_key) const {
+  if (engine_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Transaction::Get called with null RocksEngine");
+  }
+
+  // Record point SIRead predicate lock BEFORE consulting `write_buffer_` or
+  // RocksDB so empty lookups are tracked (phantom skew detection) and doomed /
+  // Pattern B conflicts raise SQLSTATE 40001 immediately.
+  if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status st = ssi_manager_->OnReadPoint(txn_id_, logical_key); !st.ok()) {
+      return st;
+    }
+  }
+
+  // 1. Check `write_buffer_`'s committed-statement tier first (Read-Your-Own-
+  // Writes). The statement tier is intentionally excluded so a running DML
+  // statement observes a stable pre-statement snapshot.
+  auto local_res = write_buffer_.FindCommitted(logical_key);
+  if (!local_res.ok()) {
+    return local_res.status();
+  }
+  if (local_res.value().has_value()) {
+    if (local_res.value()->is_delete) {
+      return std::optional<std::string>{std::nullopt};
+    }
+    return std::optional<std::string>{std::move(local_res.value()->value)};
+  }
+
+  // 2. Query RocksDB `cf_data` at `(logical_key || ~read_ts_)`. Because MVCC
+  // versions for the same logical key are ordered newest-first via `~commit_ts`,
+  // seeking to `~read_ts_` lands directly on the newest committed version with
+  // `commit_ts <= read_ts_`.
+  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, read_ts_);
+  const std::string upper_bound = KeyCodec::PrefixUpperBound(logical_key);
+
+  rocksdb::ReadOptions read_opts;
+  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
+  if (!upper_bound.empty()) {
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+
+  auto db_iter = engine_->NewDataIterator(read_opts);
+  if (!db_iter) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Transaction::Get failed to allocate RocksDB iterator");
+  }
+
+  db_iter->Seek(seek_key);
+  if (!db_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::Get RocksDB seek failed: " + db_iter->status().ToString());
+  }
+
+  if (!db_iter->Valid()) {
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  const rocksdb::Slice raw_key_slice = db_iter->key();
+  const std::string_view raw_key(raw_key_slice.data(), raw_key_slice.size());
+  std::string_view decoded_lk;
+  uint64_t commit_ts = 0;
+  if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::Get encountered malformed MVCC key shorter than 8 bytes");
+  }
+
+  if (decoded_lk != logical_key || commit_ts > read_ts_) {
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  const rocksdb::Slice val_slice = db_iter->value();
+  const std::string_view val_view(val_slice.data(), val_slice.size());
+  if (RowCodec::IsTombstone(val_view)) {
+    // Newest visible version is a tombstone: suppress without falling through
+    // to any older live version underneath.
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  return std::optional<std::string>{
+      std::string(val_view.data(), val_view.size())};
+}
+
+std::unique_ptr<TxnIterator> Transaction::ScanRange(
+    std::string_view start_key, std::string_view end_key) const {
+  if (engine_ != nullptr &&
+      isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status st = ssi_manager_->OnReadRange(txn_id_, start_key, end_key);
+        !st.ok()) {
+      return TxnIterator::FromError(std::move(st));
+    }
+  }
+
+  return std::make_unique<TxnIterator>(
+      engine_, write_buffer_.NewCommittedIterator(start_key, end_key), read_ts_,
+      start_key, end_key);
+}
+
+std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
+    std::string_view prefix) const {
+  return ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix));
+}
+
+}  // namespace rocksql
