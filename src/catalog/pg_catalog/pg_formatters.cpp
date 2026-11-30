@@ -341,6 +341,95 @@ std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
   return std::nullopt;
 }
 
+std::optional<std::string> FormatPgViewDef(const Catalog& catalog,
+                                           int64_t view_oid) {
+  const auto vid_opt = DecodePgViewOid(view_oid);
+  if (!vid_opt.has_value()) {
+    return std::nullopt;
+  }
+  auto view_res = catalog.GetViewById(*vid_opt);
+  if (!view_res.ok() || view_res.value() == nullptr) {
+    return std::nullopt;
+  }
+  std::string sql = view_res.value()->query_sql;
+  if (!sql.empty() && sql.back() != ';') {
+    sql.push_back(';');
+  }
+  return sql;
+}
+
+bool IsPgRelationVisible(const Catalog& catalog, int64_t rel_oid) {
+  std::string target_schema;
+  std::string target_name;
+
+  // 1. Locate `rel_oid` across views, sequences, tables, PK indexes, and
+  //    secondary indexes.
+  if (const auto vid = DecodePgViewOid(rel_oid); vid.has_value()) {
+    if (auto v_res = catalog.GetViewById(*vid);
+        v_res.ok() && v_res.value() != nullptr) {
+      target_schema = v_res.value()->schema_name;
+      target_name = v_res.value()->view_name;
+    }
+  } else if (const auto sid = DecodePgSequenceOid(rel_oid); sid.has_value()) {
+    if (auto s_res = catalog.GetSequenceById(*sid); s_res.ok()) {
+      target_schema = s_res.value().schema_name;
+      target_name = s_res.value().seq_name;
+    }
+  } else {
+    for (const auto& tbl : catalog.ListTables()) {
+      if (tbl == nullptr) {
+        continue;
+      }
+      if (PgTableOid(tbl->table_id) == rel_oid) {
+        target_schema = tbl->schema_name;
+        target_name = tbl->table_name;
+        break;
+      }
+      if (HasExplicitPrimaryKey(*tbl) &&
+          PgPkIndexOid(tbl->table_id) == rel_oid) {
+        target_schema = tbl->schema_name;
+        target_name = tbl->EffectivePkName();
+        break;
+      }
+      for (const IndexCatalogEntry& idx : tbl->indexes) {
+        if (PgIndexOid(idx.index_id) == rel_oid) {
+          target_schema = idx.schema_name;
+          target_name = idx.index_name;
+          break;
+        }
+      }
+      if (!target_name.empty()) {
+        break;
+      }
+    }
+  }
+
+  if (target_name.empty()) {
+    return false;
+  }
+
+  // 2. Walk effective search path (including implicit `pg_catalog` first):
+  //    visible iff we reach `target_schema` before any earlier schema shadows
+  //    `target_name` with another relation/index/sequence.
+  const std::vector<std::string> path =
+      catalog.ResolveEffectiveSearchPath(/*include_implicit_pg_catalog=*/true);
+  for (const std::string& sch : path) {
+    if (sch == target_schema) {
+      return true;
+    }
+    if (sch == Catalog::kPgCatalogSchema) {
+      if (LookupVirtualCatalogTable(target_name) != nullptr) {
+        return false;
+      }
+      continue;
+    }
+    if (catalog.RelationNameExists(sch, target_name)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 bool IsPgRelationPublishable(const Catalog& catalog, int64_t rel_oid) {
   for (const auto& tbl : catalog.ListTables()) {
     if (tbl != nullptr && PgTableOid(tbl->table_id) == rel_oid) {

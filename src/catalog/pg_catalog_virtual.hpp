@@ -279,6 +279,18 @@ class VirtualCatalogRegistry {
 [[nodiscard]] std::optional<std::string> FormatPgConstraintDef(
     const Catalog& catalog, int64_t con_oid);
 
+// Returns the persisted canonical SELECT query definition for a view OID
+// (`PgViewOid(view_id)`), or `std::nullopt` if `view_oid` does not name a view.
+[[nodiscard]] std::optional<std::string> FormatPgViewDef(
+    const Catalog& catalog, int64_t view_oid);
+
+// Evaluates PostgreSQL `pg_table_is_visible(oid)` against the active
+// `ScopedSearchPath`: returns true iff `rel_oid` names an existing table, view,
+// sequence, or index whose schema appears in the effective search path without
+// being shadowed by a same-named relation in an earlier search-path schema.
+[[nodiscard]] bool IsPgRelationVisible(const Catalog& catalog,
+                                       int64_t rel_oid);
+
 // Returns true when `rel_oid` corresponds to a publishable user table.
 [[nodiscard]] bool IsPgRelationPublishable(const Catalog& catalog,
                                            int64_t rel_oid);

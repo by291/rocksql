@@ -2,15 +2,16 @@
 // catalog/pg_catalog/static_tables.cpp — Static Built-In Virtual Relations
 // =============================================================================
 //
-// Defines the five fixed-content `pg_catalog` relations that expose RockSQL's
-// namespaces, scalar types, access methods, default collation, and built-in
-// superuser role:
+// Defines the four fixed-content `pg_catalog` relations that expose RockSQL's
+// scalar types, access methods, default collation, and built-in superuser role:
 //
-//   1. `pg_namespace` — `pg_catalog` (11), `public` (2200)
-//   2. `pg_type`      — 11 built-in PostgreSQL scalar type OIDs
-//   3. `pg_am`        — `heap` (2), `btree` (403)
-//   4. `pg_collation` — `default` (100)
-//   5. `pg_roles`     — `rocksql` (10)
+//   1. `pg_type`      — 11 built-in PostgreSQL scalar type OIDs
+//   2. `pg_am`        — `heap` (2), `btree` (403)
+//   3. `pg_collation` — `default` (100)
+//   4. `pg_roles`     — `rocksql` (10)
+//
+// (`pg_namespace` is live-materialized in `live_tables.cpp` to reflect dynamic
+// `CREATE/DROP/ALTER SCHEMA` mutations.)
 //
 // Each relation keeps its schema, row estimate, and static row synthesizer
 // immediately adjacent for effortless reading and verification.
@@ -32,32 +33,7 @@ double EstimateFixedRows(const Catalog* /*catalog*/) noexcept {
 }
 
 // =============================================================================
-// 1. pg_namespace
-// =============================================================================
-
-constexpr VirtualColumnDef kPgNamespaceCols[] = {
-    {"oid", LogicalType{TypeId::INT8}},
-    {"nspname", LogicalType{TypeId::TEXT}},
-    {"nspowner", LogicalType{TypeId::INT8}},
-};
-
-std::vector<std::vector<Value>> MaterializePgNamespace(
-    const Catalog* /*catalog*/,
-    std::span<const uint32_t> projected_col_indices) {
-  std::vector<std::vector<Value>> rows;
-  const std::vector<Value> r0 = {Value::MakeInt8(kPgCatalogNsOid),
-                                 Value::MakeText("pg_catalog"),
-                                 Value::MakeInt8(kDefaultOwnerOid)};
-  const std::vector<Value> r1 = {Value::MakeInt8(kPublicNsOid),
-                                 Value::MakeText("public"),
-                                 Value::MakeInt8(kDefaultOwnerOid)};
-  rows.push_back(ProjectVirtualRow(r0, projected_col_indices));
-  rows.push_back(ProjectVirtualRow(r1, projected_col_indices));
-  return rows;
-}
-
-// =============================================================================
-// 2. pg_type
+// 1. pg_type
 // =============================================================================
 
 constexpr VirtualColumnDef kPgTypeCols[] = {
@@ -237,13 +213,6 @@ std::vector<std::vector<Value>> MaterializePgRoles(
 // -----------------------------------------------------------------------------
 
 void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry) {
-  registry.RegisterTable(VirtualTable{
-      .name = "pg_namespace",
-      .columns = kPgNamespaceCols,
-      .estimate_rows = &EstimateFixedRows<2>,
-      .materialize = &MaterializePgNamespace,
-  });
-
   registry.RegisterTable(VirtualTable{
       .name = "pg_type",
       .columns = kPgTypeCols,

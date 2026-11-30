@@ -57,8 +57,9 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 22 PostgreSQL compatibility virtual relations must be registered.
-  EXPECT_EQ(all.size(), 22u);
+  // All 23 PostgreSQL compatibility virtual relations must be registered
+  // (including live `pg_namespace` and `pg_views`).
+  EXPECT_EQ(all.size(), 23u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {

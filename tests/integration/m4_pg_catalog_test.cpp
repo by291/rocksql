@@ -745,4 +745,137 @@ TEST(M4PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
             "ON UPDATE SET NULL ON DELETE SET DEFAULT");
 }
 
+TEST(M4PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
+  ScopedTempDir dir("rocksql_p22c_live_pg_catalog_test");
+  auto db = OpenTestDb(dir);
+  auto s = db->CreateSession();
+
+  ASSERT_TRUE(s->Execute(
+                   "CREATE SCHEMA s1;"
+                   "CREATE SCHEMA s2;"
+                   "CREATE TABLE public.t (id INT PRIMARY KEY, val TEXT);"
+                   "CREATE TABLE s1.t (id INT PRIMARY KEY, val TEXT);"
+                   "CREATE VIEW s1.v_t (vid, vval) AS SELECT id, val FROM s1.t;"
+                   "CREATE VIEW s2.v_only AS SELECT 42 AS answer;")
+                  .ok());
+
+  // 1. Live `pg_namespace` reflects pg_catalog (11), public (2200), s1, s2.
+  QueryResult ns = MustExecOne(
+      s.get(),
+      "SELECT nspname, oid FROM pg_catalog.pg_namespace ORDER BY oid");
+  ASSERT_EQ(ns.rows.size(), 4u);
+  EXPECT_EQ(ns.rows[0][0].GetText(), "pg_catalog");
+  EXPECT_EQ(ns.rows[0][1].GetInt8(), 11);
+  EXPECT_EQ(ns.rows[1][0].GetText(), "public");
+  EXPECT_EQ(ns.rows[1][1].GetInt8(), 2200);
+  EXPECT_EQ(ns.rows[2][0].GetText(), "s1");
+  EXPECT_GT(ns.rows[2][1].GetInt8(), 300'000'000LL);
+  EXPECT_EQ(ns.rows[3][0].GetText(), "s2");
+  EXPECT_GT(ns.rows[3][1].GetInt8(), ns.rows[2][1].GetInt8());
+
+  // 2. `pg_class` exposes views (`relkind = 'v'`) with accurate `relnamespace`
+  //    joining cleanly with `pg_namespace`, and `pg_attribute` lists view cols.
+  QueryResult vcls = MustExecOne(
+      s.get(),
+      "SELECT n.nspname, c.relname, c.relkind, c.relnatts, c.oid "
+      "FROM pg_catalog.pg_class c "
+      "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE c.relkind = 'v' ORDER BY n.nspname, c.relname");
+  ASSERT_EQ(vcls.rows.size(), 2u);
+  EXPECT_EQ(vcls.rows[0][0].GetText(), "s1");
+  EXPECT_EQ(vcls.rows[0][1].GetText(), "v_t");
+  EXPECT_EQ(vcls.rows[0][2].GetText(), "v");
+  EXPECT_EQ(vcls.rows[0][3].GetInt4(), 2);
+  EXPECT_EQ(vcls.rows[1][0].GetText(), "s2");
+  EXPECT_EQ(vcls.rows[1][1].GetText(), "v_only");
+  EXPECT_EQ(vcls.rows[1][3].GetInt4(), 1);
+
+  QueryResult vattrs = MustExecOne(
+      s.get(),
+      "SELECT a.attnum, a.attname, format_type(a.atttypid, a.atttypmod) "
+      "FROM pg_catalog.pg_attribute a "
+      "WHERE a.attrelid = 's1.v_t'::regclass ORDER BY a.attnum");
+  ASSERT_EQ(vattrs.rows.size(), 2u);
+  EXPECT_EQ(vattrs.rows[0][1].GetText(), "vid");
+  EXPECT_EQ(vattrs.rows[0][2].GetText(), "integer");
+  EXPECT_EQ(vattrs.rows[1][1].GetText(), "vval");
+  EXPECT_EQ(vattrs.rows[1][2].GetText(), "text");
+
+  // 3. `pg_views` and `pg_get_viewdef(oid)` / `pg_get_viewdef(text)` reflect
+  //    persisted canonical SQL definitions.
+  QueryResult pvs = MustExecOne(
+      s.get(),
+      "SELECT schemaname, viewname, viewowner, definition "
+      "FROM pg_catalog.pg_views ORDER BY schemaname, viewname");
+  ASSERT_EQ(pvs.rows.size(), 2u);
+  EXPECT_EQ(pvs.rows[0][0].GetText(), "s1");
+  EXPECT_EQ(pvs.rows[0][1].GetText(), "v_t");
+  EXPECT_EQ(pvs.rows[0][2].GetText(), "rocksql");
+  EXPECT_NE(pvs.rows[0][3].GetText().find("SELECT"), std::string::npos);
+
+  QueryResult vdef_oid = MustExecOne(
+      s.get(), "SELECT pg_get_viewdef('s1.v_t'::regclass)");
+  EXPECT_EQ(vdef_oid.rows[0][0].GetText(), pvs.rows[0][3].GetText());
+
+  QueryResult vdef_txt =
+      MustExecOne(s.get(), "SELECT pg_get_viewdef('s1.v_t', true)");
+  EXPECT_EQ(vdef_txt.rows[0][0].GetText(), pvs.rows[0][3].GetText());
+
+  // 4. `current_schema()`, `current_schemas(bool)`, and `pg_table_is_visible`
+  //    dynamically track `SET search_path` (never stale constant-folded!) and
+  //    enforce schema shadowing.
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
+            "public");
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
+                .rows[0][0]
+                .GetText(),
+            "{public}");
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(true)")
+                .rows[0][0]
+                .GetText(),
+            "{pg_catalog,public}");
+
+  // Under default `search_path`: `public.t` is visible; `s1.t` & `s1.v_t` are not.
+  EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
+                  .rows[0][0]
+                  .GetBool());
+  EXPECT_FALSE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
+                   .rows[0][0]
+                   .GetBool());
+  EXPECT_FALSE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.v_t'::regclass)")
+                   .rows[0][0]
+                   .GetBool());
+
+  // Switch `search_path = s1, public`: `s1.t` shadows `public.t`!
+  ASSERT_TRUE(s->Execute("SET search_path = s1, public").ok());
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
+            "s1");
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
+                .rows[0][0]
+                .GetText(),
+            "{s1,public}");
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(true)")
+                .rows[0][0]
+                .GetText(),
+            "{pg_catalog,s1,public}");
+  EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
+                  .rows[0][0]
+                  .GetBool());
+  EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.v_t'::regclass)")
+                  .rows[0][0]
+                  .GetBool());
+  EXPECT_FALSE(MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
+                   .rows[0][0]
+                   .GetBool());
+
+  // Empty effective search path (non-existent schema) -> `current_schema()` is NULL.
+  ASSERT_TRUE(s->Execute("SET search_path = ghost_schema").ok());
+  EXPECT_TRUE(
+      MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].IsNull());
+  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
+                .rows[0][0]
+                .GetText(),
+            "{}");
+}
+
 }  // namespace

@@ -39,9 +39,70 @@ namespace {
 // Shared cardinality estimate for live catalog-proportional relations
 // (`pg_class`, `pg_attribute`, `pg_index`).
 double EstimateLiveCatalogRows(const Catalog* catalog) noexcept {
-  const size_t table_count =
-      (catalog != nullptr) ? catalog->ListTables().size() : 4u;
-  return std::max(1.0, static_cast<double>(table_count * 4u));
+  const size_t rel_count =
+      (catalog != nullptr)
+          ? (catalog->ListTables().size() + catalog->ListViews().size())
+          : 4u;
+  return std::max(1.0, static_cast<double>(rel_count * 4u));
+}
+
+// Resolves a schema name to its live PostgreSQL `pg_namespace.oid` (`11` for
+// `pg_catalog`, `2200` for `public`, `300'000'000 + schema_id` for user
+// schemas, falling back to `kPublicNsOid` if absent).
+int64_t ResolveNamespaceOid(const Catalog& catalog,
+                            std::string_view schema_name) {
+  if (const auto oid = catalog.GetSchemaOid(schema_name); oid.has_value()) {
+    return *oid;
+  }
+  return (schema_name == Catalog::kPgCatalogSchema) ? kPgCatalogNsOid
+                                                    : kPublicNsOid;
+}
+
+// =============================================================================
+// 0. pg_namespace (live catalog-backed schemas)
+// =============================================================================
+
+constexpr VirtualColumnDef kPgNamespaceCols[] = {
+    {"oid", LogicalType{TypeId::INT8}},
+    {"nspname", LogicalType{TypeId::TEXT}},
+    {"nspowner", LogicalType{TypeId::INT8}},
+};
+
+double EstimatePgNamespaceRows(const Catalog* catalog) noexcept {
+  if (catalog == nullptr) {
+    return 2.0;
+  }
+  return 1.0 + static_cast<double>(catalog->ListSchemas().size());
+}
+
+std::vector<std::vector<Value>> MaterializePgNamespace(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+
+  // Always emit built-in `pg_catalog` (OID 11).
+  const std::vector<Value> pg_cat = {Value::MakeInt8(kPgCatalogNsOid),
+                                     Value::MakeText("pg_catalog"),
+                                     Value::MakeInt8(kDefaultOwnerOid)};
+  rows.push_back(ProjectVirtualRow(pg_cat, projected_col_indices));
+
+  if (catalog == nullptr) {
+    const std::vector<Value> pub = {Value::MakeInt8(kPublicNsOid),
+                                    Value::MakeText("public"),
+                                    Value::MakeInt8(kDefaultOwnerOid)};
+    rows.push_back(ProjectVirtualRow(pub, projected_col_indices));
+    return rows;
+  }
+
+  for (const SchemaCatalogEntry& sch : catalog->ListSchemas()) {
+    const std::vector<Value> row = {
+        Value::MakeInt8(PgSchemaOid(sch.schema_id)),
+        Value::MakeText(sch.schema_name),
+        Value::MakeInt8(kDefaultOwnerOid),
+    };
+    rows.push_back(ProjectVirtualRow(row, projected_col_indices));
+  }
+
+  return rows;
 }
 
 // =============================================================================
@@ -136,9 +197,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
       continue;
     }
 
-    const int64_t ns_oid = (tbl->schema_name == "pg_catalog")
-                               ? kPgCatalogNsOid
-                               : kPublicNsOid;
+    const int64_t ns_oid = ResolveNamespaceOid(*catalog, tbl->schema_name);
     const bool has_pk = HasExplicitPrimaryKey(*tbl);
     const bool has_index = has_pk || !tbl->indexes.empty();
     const int32_t natts = static_cast<int32_t>(VirtualUserColumnCount(*tbl));
@@ -178,13 +237,24 @@ std::vector<std::vector<Value>> MaterializePgClass(
   // Emit every sequence (`relkind = 'S'`) with its deterministic
   // `PgSequenceOid(seq_id)`.
   for (const SequenceCatalogEntry& seq : catalog->ListSequences()) {
-    const int64_t ns_oid = (seq.schema_name == "pg_catalog")
-                               ? kPgCatalogNsOid
-                               : kPublicNsOid;
+    const int64_t ns_oid = ResolveNamespaceOid(*catalog, seq.schema_name);
     const std::vector<Value> seq_row = MakePgClassRow(
         PgSequenceOid(seq.seq_id), seq.seq_name, ns_oid, 0, false, "S", 3, 0,
         1.0, "n");
     rows.push_back(ProjectVirtualRow(seq_row, projected_col_indices));
+  }
+
+  // Emit every read-only view (`relkind = 'v'`) with `PgViewOid(view_id)`.
+  for (const auto& view : catalog->ListViews()) {
+    if (view == nullptr) {
+      continue;
+    }
+    const int64_t ns_oid = ResolveNamespaceOid(*catalog, view->schema_name);
+    const std::vector<Value> view_row = MakePgClassRow(
+        PgViewOid(view->view_id), view->view_name, ns_oid, /*relam=*/0,
+        /*relhasindex=*/false, "v", static_cast<int32_t>(view->columns.size()),
+        /*relchecks=*/0, /*reltuples=*/0.0, "n");
+    rows.push_back(ProjectVirtualRow(view_row, projected_col_indices));
   }
 
   return rows;
@@ -322,6 +392,44 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeBool(has_def),                       // atthasdef
           Value::MakeBool(false),                         // atthasmissing
           Value::MakeText(attidentity_str),               // attidentity
+          Value::MakeText(""),                            // attgenerated
+          Value::MakeBool(false),                         // attisdropped
+          Value::MakeBool(true),                          // attislocal
+          Value::MakeInt4(0),                             // attinhcount
+          Value::MakeInt8(meta.attcollation),
+      };
+      rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+    }
+  }
+
+  // Emit output columns for every view (`attrelid = PgViewOid(view_id)`).
+  for (const auto& view : catalog->ListViews()) {
+    if (view == nullptr) {
+      continue;
+    }
+    const int64_t rel_oid = PgViewOid(view->view_id);
+    for (size_t i = 0; i < view->columns.size(); ++i) {
+      const ViewColumnDef& col = view->columns[i];
+      const PgAttributeMeta meta = BuildPgAttributeMeta(col.type);
+
+      const std::vector<Value> full_row = {
+          Value::MakeInt8(rel_oid),
+          Value::MakeText(col.name),
+          Value::MakeInt8(static_cast<int64_t>(col.type.PgOid())),
+          Value::MakeInt4(-1),                            // attstattarget
+          Value::MakeInt4(meta.attlen),
+          Value::MakeInt4(static_cast<int32_t>(i + 1)),   // 1-based attnum
+          Value::MakeInt4(0),                             // attndims
+          Value::MakeInt4(-1),                            // attcacheoff
+          Value::MakeInt4(meta.atttypmod),
+          Value::MakeBool(meta.attbyval),
+          Value::MakeText(meta.attalign),
+          Value::MakeText(meta.attstorage),
+          Value::MakeText(""),                            // attcompression
+          Value::MakeBool(false),                         // attnotnull
+          Value::MakeBool(false),                         // atthasdef
+          Value::MakeBool(false),                         // atthasmissing
+          Value::MakeText(""),                            // attidentity
           Value::MakeText(""),                            // attgenerated
           Value::MakeBool(false),                         // attisdropped
           Value::MakeBool(true),                          // attislocal
@@ -837,9 +945,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
     }
 
     const int64_t rel_oid = PgTableOid(tbl->table_id);
-    const int64_t ns_oid = (tbl->schema_name == "pg_catalog")
-                               ? kPgCatalogNsOid
-                               : kPublicNsOid;
+    const int64_t ns_oid = ResolveNamespaceOid(*catalog, tbl->schema_name);
 
     // 1. Primary key constraint (`contype = 'p'`).
     if (HasExplicitPrimaryKey(*tbl)) {
@@ -916,6 +1022,51 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
   return rows;
 }
 
+// =============================================================================
+// 8. pg_views
+// =============================================================================
+
+constexpr VirtualColumnDef kPgViewsCols[] = {
+    {"schemaname", LogicalType{TypeId::TEXT}},
+    {"viewname", LogicalType{TypeId::TEXT}},
+    {"viewowner", LogicalType{TypeId::TEXT}},
+    {"definition", LogicalType{TypeId::TEXT}},
+};
+
+double EstimatePgViewsRows(const Catalog* catalog) noexcept {
+  if (catalog == nullptr) {
+    return 1.0;
+  }
+  return std::max(1.0, static_cast<double>(catalog->ListViews().size()));
+}
+
+std::vector<std::vector<Value>> MaterializePgViews(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& view : catalog->ListViews()) {
+    if (view == nullptr) {
+      continue;
+    }
+    std::string def = view->query_sql;
+    if (!def.empty() && def.back() != ';') {
+      def.push_back(';');
+    }
+    const std::vector<Value> full_row = {
+        Value::MakeText(view->schema_name),
+        Value::MakeText(view->view_name),
+        Value::MakeText("rocksql"),
+        Value::MakeText(std::move(def)),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -923,6 +1074,13 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
 // -----------------------------------------------------------------------------
 
 void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_namespace",
+      .columns = kPgNamespaceCols,
+      .estimate_rows = &EstimatePgNamespaceRows,
+      .materialize = &MaterializePgNamespace,
+  });
+
   registry.RegisterTable(VirtualTable{
       .name = "pg_class",
       .columns = kPgClassCols,
@@ -970,6 +1128,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgLocksCols,
       .estimate_rows = &EstimatePgLocksRows,
       .materialize = &MaterializePgLocks,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_views",
+      .columns = kPgViewsCols,
+      .estimate_rows = &EstimatePgViewsRows,
+      .materialize = &MaterializePgViews,
   });
 }
 

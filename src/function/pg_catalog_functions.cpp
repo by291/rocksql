@@ -35,19 +35,93 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/session_activity.hpp"
+#include "common/text_utils.hpp"
 
 namespace rocksql::function_detail {
 namespace {
 
 // -----------------------------------------------------------------------------
-// Session Metadata Constants (`current_schema`, `current_database`, `version`)
+// Session Metadata Constants & Live `search_path` Inspection
 // -----------------------------------------------------------------------------
 
-constexpr std::string_view kSchemaPublic = "public";
 constexpr std::string_view kDbRockSql = "rocksql";
 constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL)";
+
+// `current_schema()` -> TEXT (CATALOG_DEPENDENT): returns the first existing
+// schema on the active `search_path` (excluding implicit `pg_catalog`), or SQL
+// `NULL` when no schema on `search_path` exists.
+Status EvalCurrentSchemaRow(const BoundScalarFuncExpr& /*sf*/,
+                            const std::vector<Vector>& /*arg_vecs*/,
+                            size_t /*in_idx*/, Vector* dst, size_t out_idx,
+                            const ExecContext* ctx) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "current_schema requires ExecContext::catalog");
+  }
+
+  const std::vector<std::string> path =
+      ctx->catalog->ResolveEffectiveSearchPath(
+          /*include_implicit_pg_catalog=*/false);
+  if (path.empty()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetText(out_idx, path.front());
+  }
+  return Status::Ok();
+}
+
+// `current_schemas(include_implicit boolean)` -> TEXT (PostgreSQL array text,
+// CATALOG_DEPENDENT): returns the active effective search path formatted as a
+// `{...}` PostgreSQL text array.
+Result<std::unique_ptr<BoundExpr>> BindCurrentSchemas(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.args.size() != 1) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function current_schemas expects 1 argument, got " +
+            std::to_string(fc.args.size()));
+  }
+  auto arg_res = BindBoolArg(fc.func_name, *fc.args[0], ctx);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg_res.value()));
+  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
+Status EvalCurrentSchemasRow(const BoundScalarFuncExpr& /*sf*/,
+                             const std::vector<Vector>& arg_vecs, size_t in_idx,
+                             Vector* dst, size_t out_idx,
+                             const ExecContext* ctx) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "current_schemas requires ExecContext::catalog");
+  }
+
+  const bool include_implicit = arg_vecs[0].GetBool(in_idx);
+  const std::vector<std::string> path =
+      ctx->catalog->ResolveEffectiveSearchPath(include_implicit);
+
+  std::string out = "{";
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    text_utils::FormatPgArrayElement(path[i], &out);
+  }
+  out.push_back('}');
+  dst->SetText(out_idx, std::move(out));
+  return Status::Ok();
+}
 
 // -----------------------------------------------------------------------------
 // pg_get_userbyid(oid) -> TEXT
@@ -67,19 +141,24 @@ Status EvalPgGetUserByIdRow(const BoundScalarFuncExpr& /*sf*/,
 }
 
 // -----------------------------------------------------------------------------
-// pg_table_is_visible(oid) -> BOOLEAN
+// pg_table_is_visible(oid) -> BOOLEAN (CATALOG_DEPENDENT)
 // -----------------------------------------------------------------------------
 
 Status EvalPgTableIsVisibleRow(const BoundScalarFuncExpr& /*sf*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
-                               const ExecContext* /*ctx*/) {
+                               const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "pg_table_is_visible requires ExecContext::catalog");
+  }
 
-  dst->SetBool(out_idx, true);
+  dst->SetBool(out_idx,
+               IsPgRelationVisible(*ctx->catalog, arg_vecs[0].GetInt8(in_idx)));
   return Status::Ok();
 }
 
@@ -307,6 +386,101 @@ Status EvalPgGetConstraintDefRow(const BoundScalarFuncExpr& /*sf*/,
   const int64_t con_oid = arg_vecs[0].GetInt8(in_idx);
   const std::optional<std::string> def =
       FormatPgConstraintDef(*ctx->catalog, con_oid);
+  if (!def.has_value()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetText(out_idx, *def);
+  }
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// pg_get_viewdef(view_oid | view_name [, pretty]) -> TEXT (CATALOG_DEPENDENT)
+// -----------------------------------------------------------------------------
+
+Result<std::unique_ptr<BoundExpr>> BindPgGetViewDef(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.args.empty() || fc.args.size() > 2) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_get_viewdef expects 1 or 2 arguments, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  auto target_res = binder_detail::BindExpr(*fc.args[0], ctx);
+  if (!target_res.ok()) {
+    return target_res.status();
+  }
+  std::unique_ptr<BoundExpr> target = std::move(target_res.value());
+  const TypeId tid = target->return_type.id;
+  if (tid == TypeId::INT4 || tid == TypeId::INT8 || tid == TypeId::SQL_NULL) {
+    target = binder_detail::EnsureCast(std::move(target),
+                                       LogicalType{TypeId::INT8});
+  } else if (tid != TypeId::TEXT) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_get_viewdef argument 1 must be oid/regclass or text, not "
+        "type " +
+            target->return_type.Name());
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(target));
+  if (fc.args.size() == 2) {
+    auto pretty_res = BindBoolArg(fc.func_name, *fc.args[1], ctx);
+    if (!pretty_res.ok()) {
+      return pretty_res.status();
+    }
+    args.push_back(std::move(pretty_res.value()));
+  }
+
+  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
+Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
+                           const std::vector<Vector>& arg_vecs, size_t in_idx,
+                           Vector* dst, size_t out_idx,
+                           const ExecContext* ctx) {
+  for (const Vector& v : arg_vecs) {
+    if (v.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "pg_get_viewdef requires ExecContext::catalog");
+  }
+
+  std::optional<std::string> def;
+  if (arg_vecs[0].type().id == TypeId::TEXT) {
+    // Support PostgreSQL's `pg_get_viewdef('schema.view')` text overload by
+    // resolving an optional `schema.name` pair via `Catalog::ResolveRelation`.
+    const std::string_view raw = arg_vecs[0].GetText(in_idx);
+    std::string schema;
+    std::string name;
+    if (const size_t dot = raw.find('.'); dot != std::string_view::npos) {
+      schema = std::string(raw.substr(0, dot));
+      name = std::string(raw.substr(dot + 1));
+    } else {
+      name = std::string(raw);
+    }
+    auto rel_res = ctx->catalog->ResolveRelation(schema, name);
+    if (!rel_res.ok()) {
+      return rel_res.status();
+    }
+    if (rel_res.value().kind != ResolvedRelationKind::VIEW ||
+        rel_res.value().view == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_TABLE,
+                            "relation \"{}\" is not a view or does not exist",
+                            raw);
+    }
+    def = FormatPgViewDef(*ctx->catalog, PgViewOid(rel_res.value().view->view_id));
+  } else {
+    def = FormatPgViewDef(*ctx->catalog, arg_vecs[0].GetInt8(in_idx));
+  }
+
   if (!def.has_value()) {
     dst->SetNull(out_idx);
   } else {
@@ -560,18 +734,30 @@ Status EvalPgSleepRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 
 void RegisterPgCatalogFunctions(FunctionRegistry& registry) {
-  // --- Session Metadata Constants ---
+  // --- Live Session `search_path` Metadata (CATALOG_DEPENDENT) ---
   registry.RegisterScalar(ScalarFunction{
       .name = "current_schema",
       .explain_name = "current_schema",
       .aliases = {},
       .min_args = 0,
       .max_args = 0,
-      .volatility = FunctionVolatility::IMMUTABLE,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .bind = &BindZeroArgTextFunc,
-      .eval = &RunScalarRowLoop<&EvalConstMetadataRow<kSchemaPublic>>,
+      .eval = &RunScalarRowLoop<&EvalCurrentSchemaRow>,
   });
 
+  registry.RegisterScalar(ScalarFunction{
+      .name = "current_schemas",
+      .explain_name = "current_schemas",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .bind = &BindCurrentSchemas,
+      .eval = &RunScalarRowLoop<&EvalCurrentSchemasRow>,
+  });
+
+  // --- Session Metadata Constants ---
   registry.RegisterScalar(ScalarFunction{
       .name = "current_database",
       .explain_name = "current_database",
@@ -612,7 +798,7 @@ void RegisterPgCatalogFunctions(FunctionRegistry& registry) {
       .aliases = {},
       .min_args = 1,
       .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .bind = &BindUnaryOidFunc<TypeId::BOOLEAN>,
       .eval = &RunScalarRowLoop<&EvalPgTableIsVisibleRow>,
   });
@@ -648,6 +834,17 @@ void RegisterPgCatalogFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .bind = &BindPgGetConstraintDef,
       .eval = &RunScalarRowLoop<&EvalPgGetConstraintDefRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_get_viewdef",
+      .explain_name = "pg_get_viewdef",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 2,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .bind = &BindPgGetViewDef,
+      .eval = &RunScalarRowLoop<&EvalPgGetViewDefRow>,
   });
 
   registry.RegisterScalar(ScalarFunction{
