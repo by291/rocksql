@@ -54,6 +54,15 @@ class Binder {
       const ast::Statement& stmt, const Catalog& catalog,
       const std::vector<LogicalType>& param_type_hints,
       std::vector<LogicalType>* out_param_types);
+
+  // Validates an unbound `ast::ForeignKeySpec` against an existing child table
+  // `child_table` (used by `ALTER TABLE ADD FOREIGN KEY`) and returns a ready-
+  // to-persist `ForeignKeyConstraintDef` with resolved `col_ids`,
+  // `ref_table_id`, `ref_col_ids`, and collision-free constraint name.
+  [[nodiscard]] static Result<ForeignKeyConstraintDef>
+  ValidateAndBuildAlterForeignKey(const TableCatalogEntry& child_table,
+                                  const ast::ForeignKeySpec& spec,
+                                  const Catalog& catalog);
 };
 
 }  // namespace rocksql

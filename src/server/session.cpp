@@ -1210,7 +1210,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
         !ro_st.ok()) {
       return ro_st;
     }
-    return ExecuteDdl(stmt);
+    return ExecuteDdl(stmt, exec_ctx);
   }
 
   // ---------------------------------------------------------------------------
@@ -1608,7 +1608,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     active_txn_->MarkQueryExecuted();
     txn_mgr->BeginStatement(active_txn_.get());
 
-    auto ddl_res = ExecuteDdlInTxn(stmt);
+    auto ddl_res = ExecuteDdlInTxn(stmt, exec_ctx);
     if (!ddl_res.ok()) {
       active_txn_->RollbackStatement();
       if (ddl_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {

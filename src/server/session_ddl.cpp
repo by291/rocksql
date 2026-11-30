@@ -881,7 +881,475 @@ Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
   return AcquireMdlTargets(owner_id, seq_targets);
 }
 
-Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
+namespace {
+
+bool UsesUnifiedTransactionalDdl(ast::StmtKind kind) noexcept {
+  return kind == ast::StmtKind::DROP_TABLE ||
+         kind == ast::StmtKind::DROP_INDEX ||
+         kind == ast::StmtKind::TRUNCATE ||
+         kind == ast::StmtKind::CREATE_TABLE_AS ||
+         kind == ast::StmtKind::ALTER_TABLE;
+}
+
+}  // namespace
+
+Result<QueryResult> Session::ExecuteAlterTableTxn(
+    const ast::AlterTableStmt& stmt, Transaction* txn,
+    const ExecContext* exec_ctx) {
+  (void)stmt;
+  (void)txn;
+  (void)exec_ctx;
+  return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                       "ALTER TABLE execution will be wired in Task 4");
+}
+
+Result<QueryResult> Session::ExecuteUnifiedDdlBody(
+    const ast::Statement& stmt, Transaction* txn, const ExecContext* exec_ctx) {
+  Catalog* catalog = db_->catalog();
+  const uint64_t txn_id = txn->txn_id();
+
+  // ---------------------------------------------------------------------------
+  // `ALTER TABLE` (delegated to `session_alter_table.cpp` in Task 4)
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::ALTER_TABLE) {
+    return ExecuteAlterTableTxn(static_cast<const ast::AlterTableStmt&>(stmt),
+                                txn, exec_ctx);
+  }
+
+  // ---------------------------------------------------------------------------
+  // `CREATE TABLE [IF NOT EXISTS] t [(cols)] AS <query> [WITH [NO] DATA]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_TABLE_AS) {
+    const auto& ctas = static_cast<const ast::CreateTableAsStmt&>(stmt);
+    if (ctas.table_name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+    }
+    const std::string schema = ctas.schema_name.empty()
+                                   ? std::string(Catalog::kDefaultSchema)
+                                   : ctas.schema_name;
+    if (schema == "pg_catalog") {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot create table in system catalog schema \"pg_catalog\"");
+    }
+
+    // PostgreSQL semantics: `CREATE TABLE IF NOT EXISTS` skips BOTH table
+    // creation AND query execution when the relation already exists.
+    if (catalog->GetTable(schema, ctas.table_name).ok()) {
+      if (ctas.if_not_exists) {
+        return QueryResult{.command_tag = "SELECT 0"};
+      }
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + ctas.table_name + "\" already exists");
+    }
+
+    if (ctas.query == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "CREATE TABLE AS missing query");
+    }
+    auto bound_query_res = Binder::Bind(*ctas.query, *catalog);
+    if (!bound_query_res.ok()) {
+      return bound_query_res.status();
+    }
+    std::unique_ptr<BoundSelect> bound_sel(
+        static_cast<BoundSelect*>(bound_query_res.value().release()));
+
+    if (bound_sel->select_list.empty()) {
+      return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
+                           "CREATE TABLE AS query returned zero columns");
+    }
+    if (ctas.col_names.size() > bound_sel->select_list.size()) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "CREATE TABLE specifies more column names than columns");
+    }
+
+    CreateTableRequest create_req;
+    create_req.schema_name = schema;
+    create_req.table_name = ctas.table_name;
+    create_req.if_not_exists = ctas.if_not_exists;
+    create_req.columns.reserve(bound_sel->select_list.size());
+
+    std::unordered_set<std::string> seen_cols;
+    for (size_t i = 0; i < bound_sel->select_list.size(); ++i) {
+      std::string col_name = (i < ctas.col_names.size())
+                                 ? ctas.col_names[i]
+                                 : bound_sel->select_list[i].name;
+      if (col_name.empty()) {
+        col_name = "?column?";
+      }
+      if (!seen_cols.insert(col_name).second) {
+        return Status::Error(SqlState::DUPLICATE_COLUMN,
+                             "column \"" + col_name +
+                                 "\" specified more than once");
+      }
+
+      LogicalType col_type = bound_sel->select_list[i].expr->return_type;
+      if (col_type.id == TypeId::SQL_NULL || col_type.id == TypeId::INVALID) {
+        // PostgreSQL resolves untyped `NULL` columns in CTAS to `TEXT`.
+        col_type = LogicalType{TypeId::TEXT};
+      }
+      create_req.columns.push_back(ColumnDef{static_cast<uint32_t>(i),
+                                             std::move(col_name), col_type,
+                                             /*nullable=*/true});
+    }
+
+    auto new_tbl_res =
+        catalog->CreateTableInTxn(create_req, txn_id, txn->savepoint_depth());
+    if (!new_tbl_res.ok()) {
+      return new_tbl_res.status();
+    }
+
+    if (ctas.skip_data) {
+      return QueryResult{.command_tag = "SELECT 0"};
+    }
+
+    // Pipe the bound `SELECT` directly through `Planner -> Optimizer ->
+    // PhysicalInsert` into the newly staged table.
+    BoundInsert ins;
+    ins.table = new_tbl_res.value();
+    ins.column_indices.reserve(bound_sel->select_list.size());
+    for (size_t i = 0; i < bound_sel->select_list.size(); ++i) {
+      ins.column_indices.push_back(static_cast<uint32_t>(i));
+    }
+    ins.source_query = std::move(bound_sel);
+
+    auto physical_res =
+        session_detail::BuildPhysicalPlan(ins, catalog, txn->read_ts());
+    if (!physical_res.ok()) {
+      return physical_res.status();
+    }
+    ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
+        exec_ctx, activity_.get(),
+        (db_ != nullptr) ? db_->session_registry() : nullptr,
+        gucs_.effective.lock_timeout_ms, &seq_state_);
+
+    auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
+        *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
+        &effective_ctx, nullptr);
+    if (!exec_res.ok()) {
+      return exec_res.status();
+    }
+
+    const uint64_t rows = exec_res.value()->rows_affected();
+    QueryResult res;
+    res.command_tag = fmt::format("SELECT {}", rows);
+    res.rows_affected = rows;
+    return res;
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_TABLE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop = static_cast<const BoundDropTable&>(*bound_res.value());
+
+    std::vector<std::shared_ptr<const TableCatalogEntry>> drop_tables;
+    std::unordered_set<uint32_t> drop_tids;
+    for (const auto& [sch, tbl_name] : drop.targets) {
+      auto t_res = catalog->GetTable(sch, tbl_name);
+      if (!t_res.ok()) {
+        if (drop.if_exists &&
+            t_res.status().sql_state() == SqlState::UNDEFINED_TABLE) {
+          continue;
+        }
+        return t_res.status();
+      }
+      if (drop_tids.insert(t_res.value()->table_id).second) {
+        drop_tables.push_back(t_res.value());
+      }
+    }
+
+    // Collect referencing FKs from tables outside `drop_tids` (and strip FKs
+    // between tables inside `drop_tids` so multi-table `DROP TABLE p, c` works
+    // in any order).
+    std::unordered_set<uint32_t> surviving_children_to_strip;
+    for (const auto& tbl : drop_tables) {
+      for (const auto& [child_tbl, fk] :
+           catalog->ListReferencingForeignKeys(tbl->table_id)) {
+        if (drop_tids.contains(child_tbl->table_id)) {
+          continue;
+        }
+        if (!drop.cascade) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop table \"{}\" because constraint \"{}\" on table "
+              "\"{}\" depends on it",
+              tbl->table_name, fk.name, child_tbl->table_name);
+        }
+        surviving_children_to_strip.insert(child_tbl->table_id);
+      }
+    }
+
+    // Under `CASCADE`, remove referencing FKs from surviving child tables first
+    // (PostgreSQL drops the FK constraint on child, NOT the child table itself).
+    for (uint32_t child_tid : surviving_children_to_strip) {
+      auto c_res = catalog->GetTableById(child_tid);
+      if (!c_res.ok()) {
+        continue;
+      }
+      TableCatalogEntry updated = *c_res.value();
+      std::erase_if(updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
+        return drop_tids.contains(f.ref_table_id);
+      });
+      if (Status st = catalog->StageTableMutationInTxn(
+              txn_id, txn->savepoint_depth(),
+              std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    // Strip internal FKs between co-dropped tables before calling `DropTableInTxn`
+    // so `DROP TABLE parent, child` succeeds regardless of listed order.
+    if (drop_tables.size() > 1) {
+      for (const auto& tbl : drop_tables) {
+        bool has_cross_drop_fk = false;
+        for (const ForeignKeyConstraintDef& fk : tbl->foreign_keys) {
+          if (fk.ref_table_id != tbl->table_id &&
+              drop_tids.contains(fk.ref_table_id)) {
+            has_cross_drop_fk = true;
+            break;
+          }
+        }
+        if (has_cross_drop_fk) {
+          TableCatalogEntry updated = *tbl;
+          std::erase_if(updated.foreign_keys,
+                        [&](const ForeignKeyConstraintDef& f) {
+                          return drop_tids.contains(f.ref_table_id);
+                        });
+          if (Status st = catalog->StageTableMutationInTxn(
+                  txn_id, txn->savepoint_depth(),
+                  std::make_shared<const TableCatalogEntry>(std::move(updated)),
+                  {});
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    for (const auto& tbl : drop_tables) {
+      if (Status st = catalog->DropTableInTxn(tbl->schema_name, tbl->table_name,
+                                              /*if_exists=*/false, txn_id,
+                                              txn->savepoint_depth());
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    return QueryResult{.command_tag = "DROP TABLE"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP INDEX [IF EXISTS] idx [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_INDEX) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop_idx =
+        static_cast<const BoundDropIndex&>(*bound_res.value());
+
+    if (drop_idx.cascade) {
+      if (auto idx_res =
+              catalog->GetIndex(drop_idx.schema_name, drop_idx.index_name);
+          idx_res.ok() && !idx_res.value().is_constraint &&
+          idx_res.value().is_unique) {
+        const IndexCatalogEntry& idx = idx_res.value();
+        auto owner_res = catalog->GetTableById(idx.table_id);
+        if (owner_res.ok()) {
+          const TableCatalogEntry& owner = *owner_res.value();
+          std::unordered_map<uint32_t, std::unordered_set<uint32_t>>
+              fks_to_drop_by_child;
+          for (const auto& [child_tbl, fk] :
+               catalog->ListReferencingForeignKeys(owner.table_id)) {
+            if (!Catalog::HasCoveringUniqueKey(owner, fk.ref_col_ids,
+                                               /*excluded_index_id=*/idx.index_id)) {
+              fks_to_drop_by_child[child_tbl->table_id].insert(fk.fk_id);
+            }
+          }
+          for (const auto& [child_tid, fk_ids] : fks_to_drop_by_child) {
+            auto c_res = catalog->GetTableById(child_tid);
+            if (!c_res.ok()) continue;
+            TableCatalogEntry updated = *c_res.value();
+            std::erase_if(updated.foreign_keys,
+                          [&](const ForeignKeyConstraintDef& f) {
+                            return fk_ids.contains(f.fk_id);
+                          });
+            if (Status st = catalog->StageTableMutationInTxn(
+                    txn_id, txn->savepoint_depth(),
+                    std::make_shared<const TableCatalogEntry>(
+                        std::move(updated)),
+                    {});
+                !st.ok()) {
+              return st;
+            }
+          }
+        }
+      }
+    }
+
+    if (Status st = catalog->DropIndexInTxn(
+            drop_idx.schema_name, drop_idx.index_name, drop_idx.if_exists,
+            txn_id, txn->savepoint_depth());
+        !st.ok()) {
+      return st;
+    }
+    return QueryResult{.command_tag = "DROP INDEX"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `TRUNCATE [TABLE] t1 [, t2 ...] [RESTART|CONTINUE IDENTITY] [RESTRICT|CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::TRUNCATE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& trunc = static_cast<const BoundTruncate&>(*bound_res.value());
+
+    std::vector<uint32_t> target_order;
+    std::unordered_set<uint32_t> target_set;
+    for (const auto& [sch, tbl_name] : trunc.targets) {
+      auto t_res = catalog->GetTable(sch, tbl_name);
+      if (!t_res.ok()) {
+        return t_res.status();
+      }
+      if (target_set.insert(t_res.value()->table_id).second) {
+        target_order.push_back(t_res.value()->table_id);
+      }
+    }
+
+    // Enforce FK `RESTRICT` or BFS-expand transitive children under `CASCADE`.
+    for (size_t qi = 0; qi < target_order.size(); ++qi) {
+      const uint32_t parent_tid = target_order[qi];
+      for (const auto& [child_tbl, fk] :
+           catalog->ListReferencingForeignKeys(parent_tid)) {
+        (void)fk;
+        if (target_set.contains(child_tbl->table_id)) {
+          continue;
+        }
+        if (!trunc.cascade) {
+          auto p_res = catalog->GetTableById(parent_tid);
+          const std::string pname =
+              p_res.ok() ? p_res.value()->table_name : std::string{};
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot truncate a table referenced in a foreign key constraint "
+              "(table \"{}\" references \"{}\")",
+              child_tbl->table_name, pname);
+        }
+        target_set.insert(child_tbl->table_id);
+        target_order.push_back(child_tbl->table_id);
+      }
+    }
+
+    // Under `REPEATABLE READ` / `SERIALIZABLE`, reject if any target table has
+    // committed writes newer than `txn->read_ts()` (`40001`).
+    for (uint32_t tid : target_order) {
+      auto post_res = catalog->HasPostSnapshotCommittedWrites(tid, *txn);
+      if (!post_res.ok()) {
+        return post_res.status();
+      }
+      if (post_res.value()) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent update on table "
+            "during TRUNCATE");
+      }
+    }
+
+    // Buffer MVCC tombstones for all live rows and secondary/unique index keys,
+    // invalidate optimizer stats, and transactionally restart owned sequences.
+    for (uint32_t tid : target_order) {
+      auto tbl_res = catalog->GetTableById(tid);
+      if (!tbl_res.ok()) {
+        return tbl_res.status();
+      }
+      const TableCatalogEntry& tbl = *tbl_res.value();
+
+      // Snapshot compatibility guard (row-rewritten table check).
+      if (tbl.min_compatible_read_ts > 0 &&
+          txn->read_ts() < tbl.min_compatible_read_ts) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent schema alteration on "
+            "table \"" +
+                tbl.table_name + "\"");
+      }
+
+      const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(tid);
+      auto iter = txn->ScanPrefix(tbl_prefix);
+      if (!iter) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "TRUNCATE failed to open table scan iterator");
+      }
+      for (; iter->Valid(); iter->Next()) {
+        if (Status st = txn->BufferDelete(std::string(iter->LogicalKey()));
+            !st.ok()) {
+          return st;
+        }
+      }
+      if (!iter->status().ok()) {
+        return iter->status();
+      }
+
+      for (const IndexCatalogEntry& idx : tbl.indexes) {
+        const std::string idx_prefix =
+            KeyCodec::EncodeIndexPrefix(tid, idx.index_id);
+        auto idx_iter = txn->ScanPrefix(idx_prefix);
+        if (!idx_iter) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "TRUNCATE failed to open index scan iterator");
+        }
+        for (; idx_iter->Valid(); idx_iter->Next()) {
+          if (Status st =
+                  txn->BufferDelete(std::string(idx_iter->LogicalKey()));
+              !st.ok()) {
+            return st;
+          }
+        }
+        if (!idx_iter->status().ok()) {
+          return idx_iter->status();
+        }
+      }
+
+      if (Status st =
+              catalog->ClearTableStatsInTxn(tid, txn_id, txn->savepoint_depth());
+          !st.ok()) {
+        return st;
+      }
+
+      if (trunc.restart_identity) {
+        for (const SequenceCatalogEntry& seq : catalog->ListOwnedSequences(tid)) {
+          AlterSequenceRequest sreq;
+          sreq.schema_name = seq.schema_name;
+          sreq.seq_name = seq.seq_name;
+          sreq.has_restart = true;
+          if (Status st = catalog->AlterSequenceInTxn(
+                  sreq, txn_id, txn->savepoint_depth());
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    return QueryResult{.command_tag = "TRUNCATE TABLE"};
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "Session::ExecuteUnifiedDdlBody unexpected statement");
+}
+
+Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
+                                        const ExecContext* exec_ctx) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
   const auto t0 = std::chrono::steady_clock::now();
@@ -900,6 +1368,47 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
   ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
   if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
     return mdl_st;
+  }
+
+  // Unified transactional DDL path: `DROP TABLE` (multi-table + CASCADE),
+  // `DROP INDEX` (CASCADE), `TRUNCATE`, `CREATE TABLE AS`, and `ALTER TABLE`
+  // wrap themselves in one implicit `Transaction` adopting `owner_id` so
+  // standalone and explicit-transaction execution share identical atomic logic.
+  if (UsesUnifiedTransactionalDdl(stmt.kind)) {
+    std::unique_ptr<Transaction> txn = txn_mgr->Begin(
+        IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+        /*deferrable=*/false, conn_id_, owner_id);
+    if (!txn) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Session::ExecuteDdl failed to begin implicit txn");
+    }
+    owner_guard.Disarm();
+    last_txn_id_ = txn->txn_id();
+
+    Result<QueryResult> body_res = Status::Error(SqlState::INTERNAL_ERROR, "");
+    {
+      ScopedCatalogTxnView view(txn->txn_id());
+      body_res = ExecuteUnifiedDdlBody(stmt, txn.get(), exec_ctx);
+    }
+    if (!body_res.ok()) {
+      catalog->AbortTxnOverlay(txn->txn_id());
+      txn_mgr->Abort(txn.get());
+      return body_res.status();
+    }
+
+    if (Status stmt_st = txn->CommitStatement(); !stmt_st.ok()) {
+      catalog->AbortTxnOverlay(txn->txn_id());
+      txn_mgr->Abort(txn.get());
+      return stmt_st;
+    }
+    if (Status commit_st = txn_mgr->Commit(txn.get(), catalog);
+        !commit_st.ok()) {
+      catalog->AbortTxnOverlay(txn->txn_id());
+      txn_mgr->Abort(txn.get());
+      return commit_st;
+    }
+
+    return body_res;
   }
 
   auto bound_res = Binder::Bind(stmt, *catalog);
@@ -1016,7 +1525,8 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt) {
   }
 }
 
-Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt) {
+Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
+                                             const ExecContext* exec_ctx) {
   if (db_ == nullptr || db_->catalog() == nullptr || !active_txn_) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1033,6 +1543,41 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt) {
                std::chrono::steady_clock::now() - t0)
         .count();
   };
+
+  if (UsesUnifiedTransactionalDdl(stmt.kind)) {
+    // Capture an internal statement savepoint so any mid-statement failure
+    // (e.g., CTAS `1/0` after `CreateTableInTxn`, or multi-action `ALTER TABLE`
+    // failing on action 2) rolls back BOTH `TxnCatalogOverlay` and
+    // `TxnWriteBuffer` to the exact pre-statement state while keeping user
+    // savepoints intact.
+    constexpr std::string_view kInternalSp = "__rocksql_internal_ddl_stmt";
+    const size_t internal_sp_idx = active_txn_->savepoint_depth();
+    active_txn_->Savepoint(std::string(kInternalSp));
+    catalog->OnTxnSavepoint(txn_id);
+
+    auto body_res = ExecuteUnifiedDdlBody(stmt, active_txn_.get(), exec_ctx);
+    if (!body_res.ok()) {
+      active_txn_->RollbackStatement();
+      (void)active_txn_->RollbackToSavepoint(kInternalSp);
+      catalog->OnTxnRollbackToSavepoint(txn_id, internal_sp_idx);
+      (void)active_txn_->ReleaseSavepoint(kInternalSp);
+      catalog->OnTxnReleaseSavepoint(txn_id, internal_sp_idx);
+      return body_res.status();
+    }
+
+    if (Status stmt_st = active_txn_->CommitStatement(); !stmt_st.ok()) {
+      active_txn_->RollbackStatement();
+      (void)active_txn_->RollbackToSavepoint(kInternalSp);
+      catalog->OnTxnRollbackToSavepoint(txn_id, internal_sp_idx);
+      (void)active_txn_->ReleaseSavepoint(kInternalSp);
+      catalog->OnTxnReleaseSavepoint(txn_id, internal_sp_idx);
+      return stmt_st;
+    }
+
+    (void)active_txn_->ReleaseSavepoint(kInternalSp);
+    catalog->OnTxnReleaseSavepoint(txn_id, internal_sp_idx);
+    return body_res;
+  }
 
   // Per-object `AccessExclusiveLock` MDL is already held under `txn_id`, and
   // `Binder::Bind` observes `Catalog`'s per-transaction `txn_overlays_[txn_id]`

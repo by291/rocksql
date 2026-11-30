@@ -432,6 +432,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     if (spec.is_primary_key) {
       req.columns.back().nullable = false;
       req.pk_column_names.push_back(spec.name);
+      if (!spec.pk_constraint_name.empty()) {
+        req.pk_constraint_name = spec.pk_constraint_name;
+      }
     }
 
     if (spec.is_serial) {
@@ -458,6 +461,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   // 2. Validate PRIMARY KEY columns.
   if (!stmt.table_pk_cols.empty()) {
+    if (!stmt.pk_constraint_name.empty()) {
+      req.pk_constraint_name = stmt.pk_constraint_name;
+    }
     std::unordered_set<uint32_t> seen_pk;
     for (const std::string& pk_name : stmt.table_pk_cols) {
       const auto it = col_indices.find(pk_name);
@@ -486,10 +492,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   // 3. Validate column-level and table-level `UNIQUE` constraints and enforce
   //    one shared per-table constraint-name namespace across PRIMARY KEY
-  //    (`<table>_pkey`), UNIQUE, and CHECK constraints (`42710` on duplicates).
+  //    (`pk_constraint_name` or `<table>_pkey`), UNIQUE, CHECK, and FOREIGN KEY
+  //    constraints (`42710` on duplicates).
   std::unordered_set<std::string> used_constraint_names;
   if (!req.pk_column_names.empty()) {
-    used_constraint_names.insert(req.table_name + "_pkey");
+    used_constraint_names.insert(req.pk_constraint_name.empty()
+                                     ? (req.table_name + "_pkey")
+                                     : req.pk_constraint_name);
   }
 
   for (const ast::ColumnSpec& spec : stmt.columns) {
@@ -618,23 +627,291 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     }
   }
 
+  // 5. Validate column-level and table-level `FOREIGN KEY` constraints
+  //    (supporting both external parents and self-referencing FKs against the
+  //    table currently being created).
+  auto add_foreign_key = [&](const ast::ForeignKeySpec& fk) -> Status {
+    if (fk.columns.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "FOREIGN KEY constraint must specify columns");
+    }
+
+    // Validate local child columns.
+    std::vector<LogicalType> child_types;
+    child_types.reserve(fk.columns.size());
+    std::unordered_set<std::string_view> seen_child_cols;
+    for (const std::string& cname : fk.columns) {
+      const auto cit = col_indices.find(cname);
+      if (cit == col_indices.end()) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + cname +
+                "\" referenced in foreign key constraint does not exist");
+      }
+      if (!seen_child_cols.insert(cname).second) {
+        return Status::Error(
+            SqlState::INVALID_FOREIGN_KEY,
+            "column \"" + cname +
+                "\" appears twice in foreign key constraint");
+      }
+      child_types.push_back(req.columns[cit->second].type);
+    }
+
+    const std::string ref_schema = NormalizeSchemaName(fk.ref_schema);
+    if (ref_schema == "pg_catalog") {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot create foreign key referencing system catalog relation "
+          "\"pg_catalog." +
+              fk.ref_table + "\"");
+    }
+
+    const bool is_self_ref =
+        (ref_schema == req.schema_name && fk.ref_table == req.table_name);
+    std::vector<std::string> resolved_ref_cols = fk.ref_columns;
+    std::vector<LogicalType> parent_types;
+
+    if (is_self_ref) {
+      if (resolved_ref_cols.empty()) {
+        if (req.pk_column_names.empty()) {
+          return Status::Error(
+              SqlState::INVALID_FOREIGN_KEY,
+              "there is no primary key for referenced table \"" +
+                  req.table_name + "\"");
+        }
+        resolved_ref_cols = req.pk_column_names;
+      }
+
+      if (resolved_ref_cols.size() != fk.columns.size()) {
+        return Status::Error(
+            SqlState::INVALID_FOREIGN_KEY,
+            "number of referencing and referenced columns for foreign key "
+            "disagree");
+      }
+
+      std::vector<std::string> sorted_ref = resolved_ref_cols;
+      std::sort(sorted_ref.begin(), sorted_ref.end());
+      if (std::adjacent_find(sorted_ref.begin(), sorted_ref.end()) !=
+          sorted_ref.end()) {
+        return Status::Error(
+            SqlState::INVALID_FOREIGN_KEY,
+            "referenced column list in foreign key contains duplicates");
+      }
+
+      parent_types.reserve(resolved_ref_cols.size());
+      for (const std::string& rcol : resolved_ref_cols) {
+        const auto rit = col_indices.find(rcol);
+        if (rit == col_indices.end()) {
+          return Status::Error(
+              SqlState::UNDEFINED_COLUMN,
+              "column \"" + rcol + "\" referenced in foreign key constraint "
+                                   "does not exist");
+        }
+        parent_types.push_back(req.columns[rit->second].type);
+      }
+
+      // Verify `sorted_ref` matches either the table's PK or one of its
+      // declared `UNIQUE` constraints.
+      bool has_unique_match = false;
+      if (!req.pk_column_names.empty()) {
+        std::vector<std::string> sorted_pk = req.pk_column_names;
+        std::sort(sorted_pk.begin(), sorted_pk.end());
+        if (sorted_pk == sorted_ref) {
+          has_unique_match = true;
+        }
+      }
+      for (const CreateTableUniqueSpec& uq : req.unique_constraints) {
+        if (has_unique_match) break;
+        std::vector<std::string> sorted_uq = uq.col_names;
+        std::sort(sorted_uq.begin(), sorted_uq.end());
+        if (sorted_uq == sorted_ref) {
+          has_unique_match = true;
+        }
+      }
+      if (!has_unique_match) {
+        return Status::Error(
+            SqlState::INVALID_FOREIGN_KEY,
+            "there is no unique constraint matching given keys for referenced "
+            "table \"" +
+                req.table_name + "\"");
+      }
+    } else {
+      auto parent_res = catalog.GetTable(ref_schema, fk.ref_table);
+      if (!parent_res.ok()) {
+        return parent_res.status();
+      }
+      const TableCatalogEntry& parent = *parent_res.value();
+
+      if (resolved_ref_cols.empty()) {
+        if (parent.has_hidden_rowid || parent.pk_col_indices.empty()) {
+          return Status::Error(
+              SqlState::INVALID_FOREIGN_KEY,
+              "there is no primary key for referenced table \"" +
+                  parent.table_name + "\"");
+        }
+        resolved_ref_cols.reserve(parent.pk_col_indices.size());
+        for (uint32_t pk_idx : parent.pk_col_indices) {
+          resolved_ref_cols.push_back(parent.columns[pk_idx].name);
+        }
+      }
+
+      if (resolved_ref_cols.size() != fk.columns.size()) {
+        return Status::Error(
+            SqlState::INVALID_FOREIGN_KEY,
+            "number of referencing and referenced columns for foreign key "
+            "disagree");
+      }
+
+      std::vector<uint32_t> ref_col_ids;
+      ref_col_ids.reserve(resolved_ref_cols.size());
+      parent_types.reserve(resolved_ref_cols.size());
+      std::unordered_set<uint32_t> seen_ref_ids;
+      for (const std::string& rcol : resolved_ref_cols) {
+        const auto ridx = parent.FindColumnIndex(rcol);
+        if (!ridx.has_value() ||
+            (parent.has_hidden_rowid && *ridx + 1 == parent.columns.size())) {
+          return Status::Error(
+              SqlState::UNDEFINED_COLUMN,
+              "column \"" + rcol + "\" referenced in foreign key constraint "
+                                   "does not exist");
+        }
+        const uint32_t rcid = parent.columns[*ridx].col_id;
+        if (!seen_ref_ids.insert(rcid).second) {
+          return Status::Error(
+              SqlState::INVALID_FOREIGN_KEY,
+              "referenced column list in foreign key contains duplicates");
+        }
+        ref_col_ids.push_back(rcid);
+        parent_types.push_back(parent.columns[*ridx].type);
+      }
+
+      if (!Catalog::HasCoveringUniqueKey(parent, ref_col_ids)) {
+        return Status::Error(
+            SqlState::INVALID_FOREIGN_KEY,
+            "there is no unique constraint matching given keys for referenced "
+            "table \"" +
+                parent.table_name + "\"");
+      }
+    }
+
+    // Verify every `(child_type, parent_type)` pair shares a valid
+    // `CommonSuperType` (matching PostgreSQL's equality-comparable FK rule).
+    for (size_t i = 0; i < child_types.size(); ++i) {
+      if (CommonSuperType(child_types[i], parent_types[i]).id ==
+          TypeId::INVALID) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "foreign key constraint cannot be implemented: key columns \"{}\" "
+            "and \"{}\" are of incompatible types: {} and {}",
+            fk.columns[i], resolved_ref_cols[i], child_types[i].Name(),
+            parent_types[i].Name());
+      }
+    }
+
+    std::string final_name = fk.name;
+    if (!final_name.empty()) {
+      if (!used_constraint_names.insert(final_name).second) {
+        return Status::Errorf(
+            SqlState::DUPLICATE_OBJECT,
+            "duplicate constraint name \"{}\" on table \"{}\"", final_name,
+            req.table_name);
+      }
+    } else {
+      std::string base = req.table_name;
+      for (const std::string& cn : fk.columns) {
+        base += "_" + cn;
+      }
+      base += "_fkey";
+      final_name = base;
+      for (uint32_t suffix = 1;
+           !used_constraint_names.insert(final_name).second; ++suffix) {
+        final_name = base + std::to_string(suffix);
+      }
+    }
+
+    req.foreign_keys.push_back(CreateTableForeignKeySpec{
+        std::move(final_name),
+        fk.columns,
+        ref_schema,
+        fk.ref_table,
+        std::move(resolved_ref_cols),
+        fk.on_delete,
+        fk.on_update,
+    });
+    return Status::Ok();
+  };
+
+  for (const ast::ColumnSpec& spec : stmt.columns) {
+    for (const ast::ForeignKeySpec& fk : spec.foreign_keys) {
+      if (Status st = add_foreign_key(fk); !st.ok()) {
+        return st;
+      }
+    }
+  }
+  for (const ast::ForeignKeySpec& fk : stmt.foreign_keys) {
+    if (Status st = add_foreign_key(fk); !st.ok()) {
+      return st;
+    }
+  }
+
   return std::make_unique<BoundCreateTable>(std::move(req));
 }
 
 Result<std::unique_ptr<BoundStatement>> BindDropTable(
     const ast::DropTableStmt& stmt) {
-  if (stmt.table_name.empty()) {
+  std::vector<ast::TableRef> refs = stmt.targets;
+  if (refs.empty() && !stmt.table_name.empty()) {
+    refs.push_back(ast::TableRef{stmt.schema_name, stmt.table_name, {}});
+  }
+  if (refs.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }
-  std::string schema = NormalizeSchemaName(stmt.schema_name);
-  if (schema == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot drop system catalog relation \"pg_catalog." + stmt.table_name +
-            "\"");
+
+  std::vector<std::pair<std::string, std::string>> targets;
+  targets.reserve(refs.size());
+  for (const ast::TableRef& ref : refs) {
+    if (ref.table_name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+    }
+    std::string schema = NormalizeSchemaName(ref.schema_name);
+    if (schema == "pg_catalog") {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot drop system catalog relation \"pg_catalog." + ref.table_name +
+              "\"");
+    }
+    targets.emplace_back(std::move(schema), ref.table_name);
   }
-  return std::make_unique<BoundDropTable>(std::move(schema), stmt.table_name,
-                                          stmt.if_exists);
+
+  return std::make_unique<BoundDropTable>(std::move(targets), stmt.if_exists,
+                                          stmt.cascade);
+}
+
+Result<std::unique_ptr<BoundStatement>> BindTruncate(
+    const ast::TruncateStmt& stmt) {
+  if (stmt.targets.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "TRUNCATE requires at least one table");
+  }
+
+  std::vector<std::pair<std::string, std::string>> targets;
+  targets.reserve(stmt.targets.size());
+  for (const ast::TableRef& ref : stmt.targets) {
+    if (ref.table_name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
+    }
+    std::string schema = NormalizeSchemaName(ref.schema_name);
+    if (schema == "pg_catalog") {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot truncate system catalog relation \"pg_catalog." +
+              ref.table_name + "\"");
+    }
+    targets.emplace_back(std::move(schema), ref.table_name);
+  }
+
+  return std::make_unique<BoundTruncate>(
+      std::move(targets), stmt.restart_identity, stmt.cascade);
 }
 
 // Translates parsed `ast::SequenceOptions` into a `CreateSequenceRequest` (also
@@ -995,8 +1272,8 @@ Result<BoundOnConflict> BindOnConflictClause(
   if (!has_conname && !has_cols) {
     out.arbiter_kind = OnConflictArbiterKind::ANY_UNIQUE;
   } else if (has_conname) {
-    const std::string pkey_name = table.table_name + "_pkey";
-    if (!table.has_hidden_rowid && oc.constraint_name == pkey_name) {
+    const std::string pkey_name = table.EffectivePkName();
+    if (!pkey_name.empty() && oc.constraint_name == pkey_name) {
       out.arbiter_kind = OnConflictArbiterKind::PRIMARY_KEY;
     } else {
       bool matched = false;
@@ -1548,7 +1825,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropIndex(
             "\"");
   }
   return std::make_unique<BoundDropIndex>(std::move(schema), stmt.index_name,
-                                          stmt.if_exists);
+                                          stmt.if_exists, stmt.cascade);
 }
 
 // Binds `UPDATE [schema.]table [AS alias] SET ... [WHERE ...]`:
@@ -1849,11 +2126,13 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
       return BindCreateTable(static_cast<const ast::CreateTableStmt&>(stmt),
                              catalog);
 
+    case ast::StmtKind::TRUNCATE:
+      return BindTruncate(static_cast<const ast::TruncateStmt&>(stmt));
+
     case ast::StmtKind::CREATE_TABLE_AS:
     case ast::StmtKind::ALTER_TABLE:
-    case ast::StmtKind::TRUNCATE:
       return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                           "statement execution not yet wired");
+                           "statement executes directly in Session");
 
     case ast::StmtKind::DROP_TABLE:
       return BindDropTable(static_cast<const ast::DropTableStmt&>(stmt));
@@ -2043,6 +2322,184 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
   }
 
   return bound;
+}
+
+Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
+    const TableCatalogEntry& child_table, const ast::ForeignKeySpec& spec,
+    const Catalog& catalog) {
+  if (spec.columns.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "FOREIGN KEY constraint must specify columns");
+  }
+
+  const uint32_t child_user_cols =
+      (child_table.has_hidden_rowid && !child_table.columns.empty())
+          ? static_cast<uint32_t>(child_table.columns.size() - 1)
+          : static_cast<uint32_t>(child_table.columns.size());
+
+  std::vector<uint32_t> child_col_ids;
+  std::vector<LogicalType> child_types;
+  child_col_ids.reserve(spec.columns.size());
+  child_types.reserve(spec.columns.size());
+  std::unordered_set<uint32_t> seen_child_ids;
+  for (const std::string& cname : spec.columns) {
+    const auto idx = child_table.FindColumnIndex(cname);
+    if (!idx.has_value() || *idx >= child_user_cols) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "column \"" + cname +
+              "\" referenced in foreign key constraint does not exist");
+    }
+    const uint32_t cid = child_table.columns[*idx].col_id;
+    if (!seen_child_ids.insert(cid).second) {
+      return Status::Error(
+          SqlState::INVALID_FOREIGN_KEY,
+          "column \"" + cname + "\" appears twice in foreign key constraint");
+    }
+    child_col_ids.push_back(cid);
+    child_types.push_back(child_table.columns[*idx].type);
+  }
+
+  const std::string ref_schema = NormalizeSchemaName(spec.ref_schema);
+  if (ref_schema == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot create foreign key referencing system catalog relation "
+        "\"pg_catalog." +
+            spec.ref_table + "\"");
+  }
+
+  const TableCatalogEntry* parent_ptr = nullptr;
+  std::shared_ptr<const TableCatalogEntry> parent_holder;
+  if (ref_schema == child_table.schema_name &&
+      spec.ref_table == child_table.table_name) {
+    parent_ptr = &child_table;
+  } else {
+    auto parent_res = catalog.GetTable(ref_schema, spec.ref_table);
+    if (!parent_res.ok()) {
+      return parent_res.status();
+    }
+    parent_holder = std::move(parent_res).value();
+    parent_ptr = parent_holder.get();
+  }
+  const TableCatalogEntry& parent = *parent_ptr;
+
+  const uint32_t parent_user_cols =
+      (parent.has_hidden_rowid && !parent.columns.empty())
+          ? static_cast<uint32_t>(parent.columns.size() - 1)
+          : static_cast<uint32_t>(parent.columns.size());
+
+  std::vector<std::string> resolved_ref_cols = spec.ref_columns;
+  if (resolved_ref_cols.empty()) {
+    if (parent.has_hidden_rowid || parent.pk_col_indices.empty()) {
+      return Status::Error(
+          SqlState::INVALID_FOREIGN_KEY,
+          "there is no primary key for referenced table \"" +
+              parent.table_name + "\"");
+    }
+    resolved_ref_cols.reserve(parent.pk_col_indices.size());
+    for (uint32_t pk_idx : parent.pk_col_indices) {
+      resolved_ref_cols.push_back(parent.columns[pk_idx].name);
+    }
+  }
+
+  if (resolved_ref_cols.size() != spec.columns.size()) {
+    return Status::Error(
+        SqlState::INVALID_FOREIGN_KEY,
+        "number of referencing and referenced columns for foreign key "
+        "disagree");
+  }
+
+  std::vector<uint32_t> ref_col_ids;
+  std::vector<LogicalType> parent_types;
+  ref_col_ids.reserve(resolved_ref_cols.size());
+  parent_types.reserve(resolved_ref_cols.size());
+  std::unordered_set<uint32_t> seen_ref_ids;
+  for (const std::string& rcol : resolved_ref_cols) {
+    const auto ridx = parent.FindColumnIndex(rcol);
+    if (!ridx.has_value() || *ridx >= parent_user_cols) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "column \"" + rcol +
+              "\" referenced in foreign key constraint does not exist");
+    }
+    const uint32_t rcid = parent.columns[*ridx].col_id;
+    if (!seen_ref_ids.insert(rcid).second) {
+      return Status::Error(
+          SqlState::INVALID_FOREIGN_KEY,
+          "referenced column list in foreign key contains duplicates");
+    }
+    ref_col_ids.push_back(rcid);
+    parent_types.push_back(parent.columns[*ridx].type);
+  }
+
+  if (!Catalog::HasCoveringUniqueKey(parent, ref_col_ids)) {
+    return Status::Error(
+        SqlState::INVALID_FOREIGN_KEY,
+        "there is no unique constraint matching given keys for referenced "
+        "table \"" +
+            parent.table_name + "\"");
+  }
+
+  for (size_t i = 0; i < child_types.size(); ++i) {
+    if (CommonSuperType(child_types[i], parent_types[i]).id ==
+        TypeId::INVALID) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "foreign key constraint cannot be implemented: key columns \"{}\" "
+          "and \"{}\" are of incompatible types: {} and {}",
+          spec.columns[i], resolved_ref_cols[i], child_types[i].Name(),
+          parent_types[i].Name());
+    }
+  }
+
+  // Collect the table's unified constraint namespace (PK, UNIQUE, CHECK, FK).
+  std::unordered_set<std::string> used_names;
+  const std::string pk_name = child_table.EffectivePkName();
+  if (!pk_name.empty()) {
+    used_names.insert(pk_name);
+  }
+  for (const IndexCatalogEntry& idx : child_table.indexes) {
+    if (idx.is_constraint) {
+      used_names.insert(idx.index_name);
+    }
+  }
+  for (const CheckConstraintDef& chk : child_table.check_constraints) {
+    used_names.insert(chk.name);
+  }
+  for (const ForeignKeyConstraintDef& existing_fk : child_table.foreign_keys) {
+    used_names.insert(existing_fk.name);
+  }
+
+  std::string final_name = spec.name;
+  if (!final_name.empty()) {
+    if (!used_names.insert(final_name).second) {
+      return Status::Errorf(
+          SqlState::DUPLICATE_OBJECT,
+          "constraint \"{}\" for relation \"{}\" already exists", final_name,
+          child_table.table_name);
+    }
+  } else {
+    std::string base = child_table.table_name;
+    for (const std::string& cn : spec.columns) {
+      base += "_" + cn;
+    }
+    base += "_fkey";
+    final_name = base;
+    for (uint32_t suffix = 1; !used_names.insert(final_name).second; ++suffix) {
+      final_name = base + std::to_string(suffix);
+    }
+  }
+
+  ForeignKeyConstraintDef out;
+  out.fk_id = child_table.next_fk_id;
+  out.name = std::move(final_name);
+  out.col_ids = std::move(child_col_ids);
+  out.ref_table_id = parent.table_id;
+  out.ref_col_ids = std::move(ref_col_ids);
+  out.on_delete = spec.on_delete;
+  out.on_update = spec.on_update;
+  return out;
 }
 
 }  // namespace rocksql

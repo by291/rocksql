@@ -1019,6 +1019,24 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
     }
 
     const std::shared_ptr<const TableCatalogEntry> entry = it->second;
+
+    // Enforce `RESTRICT` referential integrity: reject dropping a table while
+    // any other surviving table holds a `FOREIGN KEY` referencing it.
+    for (const auto& [other_tid, other_tbl] : tables_by_id_) {
+      if (other_tid == entry->table_id || other_tbl == nullptr) {
+        continue;
+      }
+      for (const ForeignKeyConstraintDef& fk : other_tbl->foreign_keys) {
+        if (fk.ref_table_id == entry->table_id) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop table \"{}\" because constraint \"{}\" on table "
+              "\"{}\" depends on it",
+              entry->table_name, fk.name, other_tbl->table_name);
+        }
+      }
+    }
+
     std::vector<std::pair<std::string, std::string>> delete_ranges;
     if (Status st = catalog_detail::AppendTableAndIndexDeleteRanges(
             entry->table_id, *entry, "Catalog::DropTable", &delete_ranges);
@@ -1329,13 +1347,37 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
     }
 
     TableCatalogEntry updated_table = *tbl_it->second;
+    bool target_is_unique = false;
+    std::string target_idx_name;
     for (const IndexCatalogEntry& entry : updated_table.indexes) {
-      if (entry.index_id == loc.index_id && entry.is_constraint) {
-        return Status::Error(
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-            "cannot drop index \"" + entry.index_name +
-                "\" because constraint \"" + entry.index_name +
-                "\" requires it");
+      if (entry.index_id == loc.index_id) {
+        if (entry.is_constraint) {
+          return Status::Error(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop index \"" + entry.index_name +
+                  "\" because constraint \"" + entry.index_name +
+                  "\" requires it");
+        }
+        target_is_unique = entry.is_unique;
+        target_idx_name = entry.index_name;
+        break;
+      }
+    }
+    if (target_is_unique) {
+      for (const auto& [other_tid, other_tbl] : tables_by_id_) {
+        (void)other_tid;
+        if (other_tbl == nullptr) continue;
+        for (const ForeignKeyConstraintDef& fk : other_tbl->foreign_keys) {
+          if (fk.ref_table_id == loc.table_id &&
+              !HasCoveringUniqueKey(*tbl_it->second, fk.ref_col_ids,
+                                    /*excluded_index_id=*/loc.index_id)) {
+            return Status::Errorf(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop index \"{}\" because constraint \"{}\" on table "
+                "\"{}\" depends on it",
+                target_idx_name, fk.name, other_tbl->table_name);
+          }
+        }
       }
     }
     const size_t removed = std::erase_if(

@@ -634,6 +634,92 @@ Status Catalog::PrepareCreateTableExtrasLocked(
     out_sequences->push_back(std::move(seq_entry));
   }
 
+  // 3. Materialize `CREATE TABLE ... FOREIGN KEY` constraints onto `new_entry`,
+  //    resolving both external parent tables and self-references (`table_id`).
+  for (const CreateTableForeignKeySpec& fk_spec : req.foreign_keys) {
+    std::vector<uint32_t> child_col_ids;
+    child_col_ids.reserve(fk_spec.col_names.size());
+    for (const std::string& cn : fk_spec.col_names) {
+      const auto cidx = new_entry->FindColumnIndex(cn);
+      if (!cidx.has_value() ||
+          catalog_detail::IsHiddenRowIdColumn(*new_entry, *cidx)) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + cn + "\" referenced in foreign key does not exist");
+      }
+      child_col_ids.push_back(new_entry->columns[*cidx].col_id);
+    }
+
+    const std::string_view ref_schema =
+        catalog_detail::NormalizeSchema(fk_spec.ref_schema);
+    const bool is_self = (ref_schema == new_entry->schema_name &&
+                          fk_spec.ref_table == new_entry->table_name);
+    const TableCatalogEntry* parent_ptr = nullptr;
+    std::shared_ptr<const TableCatalogEntry> parent_holder;
+    if (is_self) {
+      parent_ptr = new_entry;
+    } else {
+      parent_holder =
+          ResolveTableByNameLocked(ref_schema, fk_spec.ref_table, overlay);
+      if (parent_holder == nullptr) {
+        return Status::Error(
+            SqlState::UNDEFINED_TABLE,
+            "relation \"" + fk_spec.ref_table + "\" does not exist");
+      }
+      parent_ptr = parent_holder.get();
+    }
+
+    std::vector<uint32_t> ref_col_ids;
+    ref_col_ids.reserve(fk_spec.ref_col_names.size());
+    for (const std::string& rcn : fk_spec.ref_col_names) {
+      const auto ridx = parent_ptr->FindColumnIndex(rcn);
+      if (!ridx.has_value() ||
+          catalog_detail::IsHiddenRowIdColumn(*parent_ptr, *ridx)) {
+        return Status::Error(
+            SqlState::UNDEFINED_COLUMN,
+            "column \"" + rcn + "\" referenced in foreign key does not exist");
+      }
+      ref_col_ids.push_back(parent_ptr->columns[*ridx].col_id);
+    }
+
+    if (!HasCoveringUniqueKey(*parent_ptr, ref_col_ids)) {
+      return Status::Error(
+          SqlState::INVALID_FOREIGN_KEY,
+          "there is no unique constraint matching given keys for referenced "
+          "table \"" +
+              parent_ptr->table_name + "\"");
+    }
+
+    std::string fk_name = fk_spec.constraint_name;
+    if (fk_name.empty()) {
+      std::string base = new_entry->table_name;
+      for (const std::string& cn : fk_spec.col_names) {
+        base += "_" + cn;
+      }
+      base += "_fkey";
+      fk_name = base;
+      for (uint32_t suffix = 1; reserved_names.contains(fk_name); ++suffix) {
+        fk_name = base + std::to_string(suffix);
+      }
+    } else if (reserved_names.contains(fk_name)) {
+      return Status::Errorf(
+          SqlState::DUPLICATE_OBJECT,
+          "constraint \"{}\" for relation \"{}\" already exists", fk_name,
+          new_entry->table_name);
+    }
+    reserved_names.insert(fk_name);
+
+    ForeignKeyConstraintDef fk_def;
+    fk_def.fk_id = new_entry->next_fk_id++;
+    fk_def.name = std::move(fk_name);
+    fk_def.col_ids = std::move(child_col_ids);
+    fk_def.ref_table_id = parent_ptr->table_id;
+    fk_def.ref_col_ids = std::move(ref_col_ids);
+    fk_def.on_delete = fk_spec.on_delete;
+    fk_def.on_update = fk_spec.on_update;
+    new_entry->foreign_keys.push_back(std::move(fk_def));
+  }
+
   return Status::Ok();
 }
 

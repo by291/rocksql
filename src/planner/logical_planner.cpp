@@ -1131,7 +1131,9 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     const BoundStatement& stmt) {
   switch (stmt.kind) {
     case BoundStmtKind::CREATE_TABLE:
+    case BoundStmtKind::CREATE_TABLE_AS:
     case BoundStmtKind::DROP_TABLE:
+    case BoundStmtKind::TRUNCATE:
     case BoundStmtKind::CREATE_INDEX:
     case BoundStmtKind::DROP_INDEX:
     case BoundStmtKind::CREATE_SEQUENCE:

@@ -497,6 +497,40 @@ Status Catalog::DropTableInTxn(std::string_view schema, std::string_view name,
   }
   TxnCatalogOverlay* ov = ov_res.value();
 
+  // Enforce `RESTRICT` referential integrity against all visible surviving
+  // tables (ignoring self-FKs on `entry` itself).
+  auto check_fk_dep = [&](const TableCatalogEntry* other_tbl) -> Status {
+    if (other_tbl == nullptr || other_tbl->table_id == entry->table_id) {
+      return Status::Ok();
+    }
+    for (const ForeignKeyConstraintDef& fk : other_tbl->foreign_keys) {
+      if (fk.ref_table_id == entry->table_id) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop table \"{}\" because constraint \"{}\" on table "
+            "\"{}\" depends on it",
+            entry->table_name, fk.name, other_tbl->table_name);
+      }
+    }
+    return Status::Ok();
+  };
+  for (const auto& [ctid, ctbl] : tables_by_id_) {
+    (void)ctbl;
+    const auto resolved_tbl = ResolveTableByIdLocked(ctid, ov);
+    if (Status st = check_fk_dep(resolved_tbl.get()); !st.ok()) {
+      return st;
+    }
+  }
+  for (const auto& [utid, utbl] : ov->state.upserted_tables) {
+    if (ov->state.deleted_table_ids.contains(utid) ||
+        tables_by_id_.find(utid) != tables_by_id_.end()) {
+      continue;
+    }
+    if (Status st = check_fk_dep(utbl.get()); !st.ok()) {
+      return st;
+    }
+  }
+
   auto& st = ov->state;
   st.deleted_table_ids.insert(entry->table_id);
   st.upserted_tables.erase(entry->table_id);
@@ -815,6 +849,44 @@ Status Catalog::DropIndexInTxn(std::string_view schema,
         SqlState::INTERNAL_ERROR,
         "Catalog::DropIndexInTxn missing owning table for index \"" +
             std::string(index_name) + "\"");
+  }
+
+  // Reject dropping a standalone UNIQUE index when any visible FK relies on
+  // it as its sole covering unique key.
+  if (target_idx.is_unique) {
+    auto check_idx_fk_dep = [&](const TableCatalogEntry* other_tbl) -> Status {
+      if (other_tbl == nullptr) return Status::Ok();
+      for (const ForeignKeyConstraintDef& fk : other_tbl->foreign_keys) {
+        if (fk.ref_table_id == tbl->table_id &&
+            !HasCoveringUniqueKey(*tbl, fk.ref_col_ids,
+                                  /*excluded_index_id=*/target_idx.index_id)) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop index \"{}\" because constraint \"{}\" on table "
+              "\"{}\" depends on it",
+              target_idx.index_name, fk.name, other_tbl->table_name);
+        }
+      }
+      return Status::Ok();
+    };
+    for (const auto& [ctid, ctbl] : tables_by_id_) {
+      (void)ctbl;
+      const auto resolved_tbl = ResolveTableByIdLocked(ctid, existing_ov);
+      if (Status st = check_idx_fk_dep(resolved_tbl.get()); !st.ok()) {
+        return st;
+      }
+    }
+    if (existing_ov != nullptr) {
+      for (const auto& [utid, utbl] : existing_ov->state.upserted_tables) {
+        if (existing_ov->state.deleted_table_ids.contains(utid) ||
+            tables_by_id_.find(utid) != tables_by_id_.end()) {
+          continue;
+        }
+        if (Status st = check_idx_fk_dep(utbl.get()); !st.ok()) {
+          return st;
+        }
+      }
+    }
   }
 
   TableCatalogEntry updated_table = *tbl;

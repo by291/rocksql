@@ -28,7 +28,9 @@ namespace rocksql {
 // Discriminator for bound SQL statements across M1, M2, M3, and Phase 1.1.
 enum class BoundStmtKind {
   CREATE_TABLE,
+  CREATE_TABLE_AS,
   DROP_TABLE,
+  TRUNCATE,
   INSERT,
   SELECT,
   BEGIN,
@@ -74,17 +76,38 @@ struct BoundCreateTable : BoundStatement {
         request(std::move(req)) {}
 };
 
-// Bound `DROP TABLE`: carries normalized `(schema_name, table_name, if_exists)`.
+// Bound `DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`.
+// `schema_name` and `table_name` mirror `targets[0]` for single-table callers.
 struct BoundDropTable : BoundStatement {
   std::string schema_name;
   std::string table_name;
+  std::vector<std::pair<std::string, std::string>> targets;
   bool if_exists = false;
+  bool cascade = false;
 
-  BoundDropTable(std::string sch, std::string tbl, bool missing_ok)
+  BoundDropTable(std::vector<std::pair<std::string, std::string>> target_list,
+                 bool missing_ok, bool is_cascade = false)
       : BoundStatement(BoundStmtKind::DROP_TABLE),
-        schema_name(std::move(sch)),
-        table_name(std::move(tbl)),
-        if_exists(missing_ok) {}
+        schema_name(target_list.empty() ? std::string{} : target_list[0].first),
+        table_name(target_list.empty() ? std::string{} : target_list[0].second),
+        targets(std::move(target_list)),
+        if_exists(missing_ok),
+        cascade(is_cascade) {}
+};
+
+// Bound `TRUNCATE [TABLE] t1 [, t2 ...] [RESTART|CONTINUE IDENTITY]
+// [RESTRICT|CASCADE]`.
+struct BoundTruncate : BoundStatement {
+  std::vector<std::pair<std::string, std::string>> targets;
+  bool restart_identity = false;
+  bool cascade = false;
+
+  BoundTruncate(std::vector<std::pair<std::string, std::string>> target_list,
+                bool restart_id, bool is_cascade)
+      : BoundStatement(BoundStmtKind::TRUNCATE),
+        targets(std::move(target_list)),
+        restart_identity(restart_id),
+        cascade(is_cascade) {}
 };
 
 // Bound `CREATE SEQUENCE`: carries a validated `CreateSequenceRequest`.
@@ -426,12 +449,15 @@ struct BoundDropIndex : BoundStatement {
   std::string schema_name;
   std::string index_name;
   bool if_exists = false;
+  bool cascade = false;
 
-  BoundDropIndex(std::string sch, std::string idx, bool missing_ok)
+  BoundDropIndex(std::string sch, std::string idx, bool missing_ok,
+                 bool is_cascade = false)
       : BoundStatement(BoundStmtKind::DROP_INDEX),
         schema_name(std::move(sch)),
         index_name(std::move(idx)),
-        if_exists(missing_ok) {}
+        if_exists(missing_ok),
+        cascade(is_cascade) {}
 };
 
 // Single validated `col_idx = coerced_value` assignment shared by `BoundUpdate`

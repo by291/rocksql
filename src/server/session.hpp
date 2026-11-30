@@ -380,8 +380,16 @@ class Session {
   [[nodiscard]] Result<QueryResult> ExecuteInFailedTxnState(
       const ast::Statement& stmt);
 
-  [[nodiscard]] Result<QueryResult> ExecuteDdl(const ast::Statement& stmt);
-  [[nodiscard]] Result<QueryResult> ExecuteDdlInTxn(const ast::Statement& stmt);
+  [[nodiscard]] Result<QueryResult> ExecuteDdl(
+      const ast::Statement& stmt, const ExecContext* exec_ctx = nullptr);
+  [[nodiscard]] Result<QueryResult> ExecuteDdlInTxn(
+      const ast::Statement& stmt, const ExecContext* exec_ctx = nullptr);
+  [[nodiscard]] Result<QueryResult> ExecuteUnifiedDdlBody(
+      const ast::Statement& stmt, Transaction* txn,
+      const ExecContext* exec_ctx);
+  [[nodiscard]] Result<QueryResult> ExecuteAlterTableTxn(
+      const ast::AlterTableStmt& stmt, Transaction* txn,
+      const ExecContext* exec_ctx);
   [[nodiscard]] Result<QueryResult> ExecuteAnalyze(
       const ast::Statement& stmt,
       const std::vector<MdlLockTarget>* locked_targets = nullptr);
