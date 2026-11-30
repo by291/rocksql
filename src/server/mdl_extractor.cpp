@@ -252,6 +252,12 @@ class MdlCollector {
                 WalkExpr(act.default_expr.get(), empty_ctes);
               }
               break;
+            case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
+              if (act.using_expr != nullptr) {
+                CteNameSet empty_ctes;
+                WalkExpr(act.using_expr.get(), empty_ctes);
+              }
+              break;
             case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
               if (!act.constraint_name.empty()) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,

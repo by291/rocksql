@@ -515,6 +515,7 @@ TEST(P22bAlterTruncateCtasFkTest,
   EXPECT_EQ(P22bTestDb::ExecStatusOn(old_rr.get(), "SELECT * FROM kl").sql_state(),
             SqlState::SERIALIZATION_FAILURE);
   P22bTestDb::MustExecOn(old_rr.get(), "ROLLBACK");
+  old_rr.reset();
 
   // 8. Survives RocksDB restart cleanly.
   env.Open();
@@ -840,6 +841,107 @@ TEST(P22bAlterTruncateCtasFkTest, ForeignKeyConcurrentWriteSkewZeroOrphans) {
   EXPECT_EQ(
       env.MustExec("SELECT COUNT(*) FROM c WHERE pid = 3").rows[0][0].GetInt8(),
       0);
+}
+
+// =============================================================================
+// Whole-Branch Code Review Regression Suite (Findings #1–#13)
+// =============================================================================
+
+TEST(P22bAlterTruncateCtasFkTest, ReviewFindingsRegressionSuite) {
+  P22bTestDb env("p2_2b_review_findings");
+
+  // Finding #1: Same-transaction swap-rename & rename-then-create name reuse.
+  env.MustExec("CREATE TABLE swap_a (v INT PRIMARY KEY)");
+  env.MustExec("CREATE TABLE swap_b (v INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO swap_a VALUES (1)");
+  env.MustExec("INSERT INTO swap_b VALUES (2)");
+  env.MustExec("BEGIN");
+  env.MustExec("ALTER TABLE swap_a RENAME TO swap_tmp");
+  env.MustExec("ALTER TABLE swap_b RENAME TO swap_a");
+  env.MustExec("ALTER TABLE swap_tmp RENAME TO swap_b");
+  env.MustExec("COMMIT");
+  EXPECT_EQ(env.MustExec("SELECT v FROM swap_a").rows[0][0].GetInt4(), 2);
+  EXPECT_EQ(env.MustExec("SELECT v FROM swap_b").rows[0][0].GetInt4(), 1);
+
+  env.MustExec("BEGIN");
+  env.MustExec("ALTER TABLE swap_a RENAME TO swap_a_old");
+  env.MustExec(
+      "CREATE TABLE swap_a (k INT CONSTRAINT swap_a_new_pk PRIMARY KEY)");
+  env.MustExec("INSERT INTO swap_a VALUES (99)");
+  env.MustExec("COMMIT");
+  EXPECT_EQ(env.MustExec("SELECT k FROM swap_a").rows[0][0].GetInt4(), 99);
+
+  // Finding #2: Cross-namespace PK vs UNIQUE collision rejected immediately
+  // (including across tables created inside the same explicit transaction).
+  env.MustExec("BEGIN");
+  env.MustExec("CREATE TABLE ns_t1 (id INT PRIMARY KEY)");
+  env.MustExec("CREATE TABLE ns_t2 (x INT)");
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE ns_t2 ADD CONSTRAINT ns_t1_pkey UNIQUE (x)")
+                .sql_state(),
+            SqlState::DUPLICATE_TABLE);
+  env.MustExec("ROLLBACK");
+
+  // Finding #3: Keyless `ADD COLUMN ... PRIMARY KEY` gets `<tbl>_pkey` (not
+  // `_pkey1`), and explicit `CONSTRAINT <tbl>_pkey PRIMARY KEY` succeeds.
+  env.MustExec("CREATE TABLE kl_pk1 (a INT)");
+  env.MustExec("INSERT INTO kl_pk1 VALUES (10)");
+  env.MustExec("ALTER TABLE kl_pk1 ADD COLUMN id INT DEFAULT 1 PRIMARY KEY");
+  EXPECT_EQ(env.db->catalog()->GetTable("public", "kl_pk1").value()->EffectivePkName(),
+            "kl_pk1_pkey");
+
+  env.MustExec("CREATE TABLE kl_pk2 (a INT)");
+  env.MustExec(
+      "ALTER TABLE kl_pk2 ADD COLUMN id INT CONSTRAINT kl_pk2_pkey PRIMARY KEY");
+  EXPECT_EQ(env.db->catalog()->GetTable("public", "kl_pk2").value()->EffectivePkName(),
+            "kl_pk2_pkey");
+
+  // Finding #4: `RENAME TABLE` rewrites qualified `old_tbl.col` in CHECK.
+  env.MustExec("CREATE TABLE chk_old (x INT CHECK (chk_old.x > 0))");
+  env.MustExec("ALTER TABLE chk_old RENAME TO chk_new");
+  env.MustExec("INSERT INTO chk_new VALUES (5)");
+  EXPECT_EQ(env.ExecStatus("INSERT INTO chk_new VALUES (-1)").sql_state(),
+            SqlState::CHECK_VIOLATION);
+  env.MustExec("ALTER TABLE chk_new RENAME COLUMN x TO y");
+  EXPECT_EQ(env.ExecStatus("INSERT INTO chk_new VALUES (0)").sql_state(),
+            SqlState::CHECK_VIOLATION);
+  // `DROP COLUMN y` (RESTRICT) detects CHECK dependency on renamed table.
+  env.MustExec("ALTER TABLE chk_new ADD COLUMN z INT");
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE chk_new DROP COLUMN y").sql_state(),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+
+  // Finding #5: Same-wave `RESTRICT` runs BEFORE sibling `CASCADE` even when
+  // the `CASCADE` FK was declared first!
+  env.MustExec("CREATE TABLE w_parent (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO w_parent VALUES (1)");
+  env.MustExec(
+      "CREATE TABLE w_child ("
+      "  id INT PRIMARY KEY, "
+      "  p1 INT REFERENCES w_parent(id) ON DELETE CASCADE, "
+      "  p2 INT REFERENCES w_parent(id) ON DELETE RESTRICT"
+      ")");
+  env.MustExec("INSERT INTO w_child VALUES (10, 1, 1)");
+  EXPECT_EQ(env.ExecStatus("DELETE FROM w_parent WHERE id = 1").sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM w_child").rows[0][0].GetInt8(), 1);
+
+  // Finding #10: Extended Query (`Parse` / `Bind` / `ExecutePortal`) works for
+  // `ALTER TABLE` and `CREATE TABLE AS`.
+  ASSERT_TRUE(
+      env.session->Parse("st_alt", "ALTER TABLE w_parent ADD COLUMN tag TEXT", {})
+          .ok());
+  ASSERT_TRUE(env.session->Bind("p_alt", "st_alt", {}, {}, {}).ok());
+  auto alt_exec = env.session->ExecutePortal("p_alt", 0);
+  ASSERT_TRUE(alt_exec.ok()) << alt_exec.status().message();
+  EXPECT_EQ(alt_exec.value().command_tag, "ALTER TABLE");
+
+  ASSERT_TRUE(
+      env.session
+          ->Parse("st_ctas", "CREATE TABLE ext_ctas AS SELECT id FROM w_parent", {})
+          .ok());
+  ASSERT_TRUE(env.session->Bind("p_ctas", "st_ctas", {}, {}, {}).ok());
+  auto ctas_exec = env.session->ExecutePortal("p_ctas", 0);
+  ASSERT_TRUE(ctas_exec.ok()) << ctas_exec.status().message();
+  EXPECT_EQ(ctas_exec.value().command_tag, "SELECT 1");
 }
 
 }  // namespace

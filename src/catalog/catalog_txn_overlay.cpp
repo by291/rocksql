@@ -1083,36 +1083,57 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         tit != tables_by_name_.end() &&
         tit->second->table_id != self_tid &&
         !st.deleted_table_ids.contains(tit->second->table_id)) {
-      return true;
+      // Resolve through `st.upserted_tables` so a table renamed AWAY from
+      // `(schema, name)` earlier in the same transaction does not block reuse
+      // or swap-rename (`RENAME a -> tmp; RENAME b -> a`).
+      const uint32_t hit_tid = tit->second->table_id;
+      const std::shared_ptr<const TableCatalogEntry> eff_tbl =
+          st.upserted_tables.contains(hit_tid) ? st.upserted_tables.at(hit_tid)
+                                               : tit->second;
+      if (eff_tbl != nullptr && eff_tbl->schema_name == schema &&
+          eff_tbl->table_name == name) {
+        return true;
+      }
     }
     if (const auto sit = sequences_by_name_.find(SchemaObjectView{schema, name});
         sit != sequences_by_name_.end() &&
         sit->second != self_sid &&
         !st.deleted_seq_ids.contains(sit->second)) {
-      return true;
+      const uint32_t hit_sid = sit->second;
+      if (const auto us_it = st.upserted_sequences.find(hit_sid);
+          us_it != st.upserted_sequences.end()) {
+        if (us_it->second.schema_name == schema &&
+            us_it->second.seq_name == name) {
+          return true;
+        }
+      } else {
+        return true;
+      }
     }
     if (const auto iit = indexes_by_name_.find(SchemaObjectView{schema, name});
         iit != indexes_by_name_.end() &&
         iit->second.index_id != self_iid &&
         !st.deleted_table_ids.contains(iit->second.table_id)) {
-      // Check whether this committed index was dropped in `st.upserted_tables`.
-      bool idx_dropped_in_txn = false;
+      // Check whether this committed index was dropped/renamed in
+      // `st.upserted_tables`.
+      bool still_holds_name = true;
       if (const auto ut_it = st.upserted_tables.find(iit->second.table_id);
           ut_it != st.upserted_tables.end()) {
-        idx_dropped_in_txn = true;
+        still_holds_name = false;
         for (const IndexCatalogEntry& u_idx : ut_it->second->indexes) {
-          if (u_idx.index_id == iit->second.index_id) {
-            idx_dropped_in_txn = false;
+          if (u_idx.index_id == iit->second.index_id &&
+              u_idx.schema_name == schema && u_idx.index_name == name) {
+            still_holds_name = true;
             break;
           }
         }
       }
-      if (!idx_dropped_in_txn) {
+      if (still_holds_name) {
         return true;
       }
     }
     // Check explicit PK constraint/index names (`EffectivePkName()`) across
-    // all committed tables whose PK has not been dropped or replaced in `st`.
+    // BOTH committed tables AND newly created tables in `st.upserted_tables`.
     for (const auto& [ctid, ctbl] : tables_by_id_) {
       if (ctid == self_tid || st.deleted_table_ids.contains(ctid)) {
         continue;
@@ -1122,6 +1143,16 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
                                             : ctbl;
       if (effective_tbl != nullptr && effective_tbl->schema_name == schema &&
           effective_tbl->EffectivePkName() == name) {
+        return true;
+      }
+    }
+    for (const auto& [utid, utbl] : st.upserted_tables) {
+      if (utid == self_tid || st.deleted_table_ids.contains(utid) ||
+          tables_by_id_.contains(utid)) {
+        continue;
+      }
+      if (utbl != nullptr && utbl->schema_name == schema &&
+          utbl->EffectivePkName() == name) {
         return true;
       }
     }
@@ -1653,6 +1684,34 @@ Status Catalog::StageTableMutationInTxn(
         RelationNameExistsLocked(updated->schema_name, new_pk_name, ov)) {
       return Status::Error(SqlState::DUPLICATE_TABLE,
                            "relation \"" + new_pk_name + "\" already exists");
+    }
+  }
+
+  // 2b. Validate any newly added or renamed index names on `updated->indexes`
+  //     against the schema relation namespace (excluding index names already
+  //     owned by `cur` so index rebuilds keeping the same name pass cleanly).
+  std::unordered_set<std::string> existing_self_index_names;
+  for (const IndexCatalogEntry& old_idx : cur->indexes) {
+    existing_self_index_names.insert(old_idx.schema_name + "\x1f" +
+                                     old_idx.index_name);
+  }
+  std::unordered_set<std::string> seen_new_index_names;
+  for (const IndexCatalogEntry& idx : updated->indexes) {
+    const std::string key = idx.schema_name + "\x1f" + idx.index_name;
+    if (!seen_new_index_names.insert(key).second) {
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + idx.index_name +
+                               "\" already exists");
+    }
+    if (existing_self_index_names.contains(key)) {
+      continue;
+    }
+    if (idx.index_name == updated->table_name ||
+        (!new_pk_name.empty() && idx.index_name == new_pk_name) ||
+        RelationNameExistsLocked(idx.schema_name, idx.index_name, ov)) {
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + idx.index_name +
+                               "\" already exists");
     }
   }
 

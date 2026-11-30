@@ -145,12 +145,10 @@ Status GuardPostSnapshotWrites(const Catalog& catalog, uint32_t table_id,
 }
 
 // Returns true iff `(schema, name)` is already taken by any visible table,
-// index, or sequence in `catalog`.
+// index, sequence, or explicit PK (`EffectivePkName()`) in `catalog`.
 bool RelationNameExists(const Catalog& catalog, std::string_view schema,
                         std::string_view name) {
-  return catalog.GetTable(schema, name).ok() ||
-         catalog.GetIndex(schema, name).ok() ||
-         catalog.GetSequence(schema, name).ok();
+  return catalog.RelationNameExists(schema, name);
 }
 
 // Collects every constraint name currently in use on `tbl` across the unified
@@ -412,6 +410,91 @@ void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
   }
 }
 
+// Rewrites table-qualified column references (`old_tbl.col` or
+// `schema.old_tbl.col`) inside `expr` to `new_tbl.col` when a table is renamed
+// via `ALTER TABLE old_tbl RENAME TO new_tbl`.
+void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
+                       std::string_view old_tbl, std::string_view new_tbl) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  switch (expr->kind) {
+    case ast::ExprKind::COLUMN_REF: {
+      auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
+      if (ref.table_name == old_tbl &&
+          (ref.schema_name.empty() || ref.schema_name == schema_name)) {
+        ref.table_name = std::string(new_tbl);
+      }
+      return;
+    }
+
+    case ast::ExprKind::UNARY_OP:
+      RenameTableInExpr(static_cast<ast::UnaryOpExpr&>(*expr).arg.get(),
+                        schema_name, old_tbl, new_tbl);
+      return;
+
+    case ast::ExprKind::BINARY_OP: {
+      auto& b = static_cast<ast::BinaryOpExpr&>(*expr);
+      RenameTableInExpr(b.left.get(), schema_name, old_tbl, new_tbl);
+      RenameTableInExpr(b.right.get(), schema_name, old_tbl, new_tbl);
+      return;
+    }
+
+    case ast::ExprKind::BOOL_OP: {
+      auto& b = static_cast<ast::BoolOpExpr&>(*expr);
+      for (auto& a : b.args) {
+        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
+      }
+      return;
+    }
+
+    case ast::ExprKind::NULL_TEST:
+      RenameTableInExpr(static_cast<ast::NullTestExpr&>(*expr).arg.get(),
+                        schema_name, old_tbl, new_tbl);
+      return;
+
+    case ast::ExprKind::TYPE_CAST:
+      RenameTableInExpr(static_cast<ast::TypeCastExpr&>(*expr).arg.get(),
+                        schema_name, old_tbl, new_tbl);
+      return;
+
+    case ast::ExprKind::CASE: {
+      auto& c = static_cast<ast::CaseExpr&>(*expr);
+      RenameTableInExpr(c.arg.get(), schema_name, old_tbl, new_tbl);
+      for (ast::CaseWhen& w : c.whens) {
+        RenameTableInExpr(w.cond.get(), schema_name, old_tbl, new_tbl);
+        RenameTableInExpr(w.result.get(), schema_name, old_tbl, new_tbl);
+      }
+      RenameTableInExpr(c.else_expr.get(), schema_name, old_tbl, new_tbl);
+      return;
+    }
+
+    case ast::ExprKind::COALESCE: {
+      auto& c = static_cast<ast::CoalesceExpr&>(*expr);
+      for (auto& a : c.args) {
+        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
+      }
+      return;
+    }
+
+    case ast::ExprKind::FUNC_CALL: {
+      auto& f = static_cast<ast::FuncCallExpr&>(*expr);
+      for (auto& a : f.args) {
+        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
+      }
+      return;
+    }
+
+    case ast::ExprKind::LITERAL:
+    case ast::ExprKind::PARAM:
+    case ast::ExprKind::STAR:
+    case ast::ExprKind::SUBQUERY:
+    case ast::ExprKind::DEFAULT_VALUE:
+      return;
+  }
+}
+
 // =============================================================================
 // 1-Row Expression Evaluation, CHECK Validation & Lossless FK Probing
 // =============================================================================
@@ -620,8 +703,13 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
 
   // Fast path 2: parent UNIQUE index matches `ref_col_ids` set (all probe
   // values are non-NULL here, so exact unique index key lookup suffices).
+  // Skip any index created after `txn.read_ts()` so older snapshots fall back
+  // to the base table scan instead of missing un-backfilled index keys.
   for (const IndexCatalogEntry& idx : parent.indexes) {
     if (!idx.is_unique || idx.key_columns.size() != n) {
+      continue;
+    }
+    if (idx.created_commit_ts > 0 && idx.created_commit_ts > txn.read_ts()) {
       continue;
     }
     bool idx_matches = true;
@@ -883,6 +971,19 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
     updated.pk_constraint_name = cur.EffectivePkName();
   }
   updated.table_name = act.new_name;
+
+  // Rewrite any table-qualified column references (`old_tbl.col`) inside
+  // persisted `CHECK` constraints so future DML, `RENAME COLUMN`, and
+  // `DROP COLUMN` dependency audits continue matching `updated.table_name`.
+  for (CheckConstraintDef& chk : updated.check_constraints) {
+    auto expr_res = Parser::ParseExpr(chk.expr_sql);
+    if (!expr_res.ok()) {
+      return expr_res.status();
+    }
+    RenameTableInExpr(expr_res.value().get(), cur.schema_name, cur.table_name,
+                      act.new_name);
+    chk.expr_sql = ast::FormatExpr(*expr_res.value());
+  }
 
   if (Status st = catalog->StageTableMutationInTxn(
           txn->txn_id(), sp_depth,
@@ -1744,8 +1845,10 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     updated.columns.push_back(std::move(new_col));
   }
 
-  // Resolve inline `PRIMARY KEY` constraint name if specified.
-  auto used_names = CollectTableConstraintNames(updated);
+  // Resolve inline `PRIMARY KEY` constraint name if specified. Collect existing
+  // constraint names from `cur` (strictly BEFORE the newly promoted PK) so the
+  // default `<table>_pkey` name does not collide with itself!
+  auto used_names = CollectTableConstraintNames(cur);
   if (spec.is_primary_key) {
     std::string pk_name = spec.pk_constraint_name;
     if (!pk_name.empty()) {
@@ -1919,7 +2022,6 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
 
   // Rewrite rows + rebuild indexes + stage `updated` + `CommitStatement()`.
   const std::string final_col_name = spec.name;
-  TableCatalogEntry updated_copy_for_fk = updated;
   if (Status st = CommitRewrittenTableAndIndexes(
           cur, std::move(updated), old_rows_res.value(), new_rows, catalog, txn,
           sp_depth);
@@ -2357,6 +2459,19 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     if (child_tbl->table_id != cur.table_id) {
       if (Status st = GuardPostSnapshotWrites(*catalog, child_tbl->table_id,
                                               *txn, "ALTER COLUMN TYPE");
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+  for (const ForeignKeyConstraintDef& fk : cur.foreign_keys) {
+    if (fk.ref_table_id == cur.table_id) {
+      continue;
+    }
+    if (std::find(fk.col_ids.begin(), fk.col_ids.end(), col_id) !=
+        fk.col_ids.end()) {
+      if (Status st = GuardPostSnapshotWrites(*catalog, fk.ref_table_id, *txn,
+                                              "ALTER COLUMN TYPE");
           !st.ok()) {
         return st;
       }

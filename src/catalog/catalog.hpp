@@ -539,6 +539,13 @@ class Catalog {
   [[nodiscard]] std::vector<SequenceCatalogEntry> ListOwnedSequences(
       uint32_t table_id) const;
 
+  // Returns true iff `(schema, name)` is already taken in the shared schema
+  // relation namespace (tables, sequences, secondary/unique indexes, or any
+  // table's explicit PK `EffectivePkName()`), respecting the calling thread's
+  // active `ScopedCatalogTxnView`.
+  [[nodiscard]] bool RelationNameExists(std::string_view schema,
+                                        std::string_view name) const;
+
   // Advances sequence `seq_id` atomically and returns the next value:
   //   - For committed sequences not created/altered in the active transaction's
   //     overlay, advances committed `SequenceRuntimeState` non-transactionally

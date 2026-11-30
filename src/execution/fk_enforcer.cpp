@@ -324,6 +324,33 @@ FkEnforcer::FindParentRowPkIncludingStatement(
     val_by_col_id.emplace(ref_col_ids[i], probe_vals[i]);
   }
 
+  // Helper reading a key with statement writes first, and under `READ COMMITTED`
+  // consulting `GetLatestCommittedRow` when no local write exists so retries
+  // after concurrent parent UNIQUE-key updates observe freshly committed rows.
+  auto read_for_parent_lookup =
+      [&](const std::string& key) -> Result<std::optional<std::string>> {
+    auto has_stmt = txn_->HasPendingStatementWrite(key);
+    if (!has_stmt.ok()) {
+      return has_stmt.status();
+    }
+    auto has_local = txn_->HasLocalWrite(key);
+    if (!has_local.ok()) {
+      return has_local.status();
+    }
+    if (has_stmt.value() || has_local.value() ||
+        txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+      return txn_->GetIncludingStatement(key);
+    }
+    auto latest = txn_->GetLatestCommittedRow(key);
+    if (!latest.ok()) {
+      return latest.status();
+    }
+    if (!latest.value().exists || latest.value().is_tombstone) {
+      return std::optional<std::string>(std::nullopt);
+    }
+    return std::optional<std::string>(std::move(latest.value().value));
+  };
+
   // Fast path 1: parent explicit PRIMARY KEY matches `ref_col_ids` set.
   if (!parent_table.has_hidden_rowid && parent_table.pk_col_indices.size() == n) {
     bool matches_pk = true;
@@ -340,7 +367,7 @@ FkEnforcer::FindParentRowPkIncludingStatement(
     if (matches_pk) {
       std::string pk_key =
           KeyCodec::EncodeTableLogicalKey(parent_table.table_id, pk_probe);
-      auto get_res = txn_->GetIncludingStatement(pk_key);
+      auto get_res = read_for_parent_lookup(pk_key);
       if (!get_res.ok()) {
         return get_res.status();
       }
@@ -385,7 +412,7 @@ FkEnforcer::FindParentRowPkIncludingStatement(
     bool has_null = false;
     const std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
         parent_table.table_id, idx.index_id, idx_vals, is_desc, {}, &has_null);
-    auto get_res = txn_->GetIncludingStatement(idx_key);
+    auto get_res = read_for_parent_lookup(idx_key);
     if (!get_res.ok()) {
       return get_res.status();
     }
@@ -606,7 +633,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
                                         expected_child_vals)) {
           matches.push_back(MatchedChildRow{std::move(child_pk_key),
                                             std::move(dec_row).value(),
-                                            post_snap, row_cts});
+                                            expected_child_vals, post_snap,
+                                            row_cts});
         }
       }
     }
@@ -631,7 +659,7 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
     if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
                                     expected_child_vals)) {
       matches.push_back(MatchedChildRow{
-          entry.logical_key, std::move(dec_row).value(),
+          entry.logical_key, std::move(dec_row).value(), expected_child_vals,
           entry.from_post_snapshot_commit, entry.commit_ts});
     }
   }
@@ -647,7 +675,6 @@ Status FkEnforcer::ApplyChildWaveDelete(
     const ForeignKeyConstraintDef& fk,
     const std::vector<MatchedChildRow>& matches,
     std::vector<ParentEvent>* next_wave) {
-  (void)fk;
   if (matches.empty()) {
     return Status::Ok();
   }
@@ -728,6 +755,14 @@ Status FkEnforcer::ApplyChildWaveDelete(
             RowCodec::DecodeRow(latest.value().value, full_types, all_indices);
         if (!fresh.ok()) {
           return fresh.status();
+        }
+        // Re-verify FK match after `READ COMMITTED` EPQ refresh: if a
+        // concurrent transaction repointed this child row away from the deleted
+        // parent key (or set it to NULL), skip deleting it!
+        if (!ChildRowMatchesConvertedKey(*child_table, fk, fresh.value(),
+                                         m.expected_child_vals)) {
+          txn_->RollbackLocksToMark(lock_mark);
+          continue;
         }
         eff_row = std::move(fresh).value();
         if (Status st = txn_->RecordReadCommittedConflictTs(
@@ -895,6 +930,14 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         if (!fresh.ok()) {
           return fresh.status();
         }
+        // Re-verify FK match after `READ COMMITTED` EPQ refresh: if a
+        // concurrent transaction repointed this child row away from the target
+        // parent key (or set it to NULL), skip updating it!
+        if (!ChildRowMatchesConvertedKey(*child_table, fk, fresh.value(),
+                                         m.expected_child_vals)) {
+          txn_->RollbackLocksToMark(lock_mark);
+          continue;
+        }
         old_row = std::move(fresh).value();
         if (Status st = txn_->RecordReadCommittedConflictTs(
                 m.pk_key, latest.value().commit_ts);
@@ -1010,11 +1053,122 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     }
   }
 
-  // Phase C: Validate PK & UNIQUE index uniqueness (`23505`) via
-  // `GetIncludingStatement` (which sees Phase B's tombstones AND Phase C's
-  // earlier writes!), acquire destination PK lock if PK changed, and buffer
+  // Phase C: Enforce canonical `unique idx (asc index_id) -> pk` EXCLUSIVE
+  // destination row locking, check uniqueness against both local mutations and
+  // `GetLatestCommittedRow` (recording `RecordReadCommittedConflictTs` when
+  // overwriting a post-snapshot tombstone under `READ COMMITTED`), and buffer
   // updated rows & index entries.
+  auto check_and_prepare_dst_unique =
+      [&](const std::string& key, const std::string& constraint_name) -> Status {
+    auto has_stmt = txn_->HasPendingStatementWrite(key);
+    if (!has_stmt.ok()) {
+      return has_stmt.status();
+    }
+    auto has_local = txn_->HasLocalWrite(key);
+    if (!has_local.ok()) {
+      return has_local.status();
+    }
+    if (has_stmt.value() || has_local.value()) {
+      auto cur = txn_->GetIncludingStatement(key);
+      if (!cur.ok()) {
+        return cur.status();
+      }
+      if (cur.value().has_value()) {
+        return Status::Errorf(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"{}\"",
+            constraint_name);
+      }
+      return Status::Ok();
+    }
+
+    auto latest = txn_->GetLatestCommittedRow(key);
+    if (!latest.ok()) {
+      return latest.status();
+    }
+    if (latest.value().exists && !latest.value().is_tombstone) {
+      if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+          latest.value().commit_ts > txn_->read_ts()) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent insert on child "
+            "unique key during foreign key cascade");
+      }
+      return Status::Errorf(
+          SqlState::UNIQUE_VIOLATION,
+          "duplicate key value violates unique constraint \"{}\"",
+          constraint_name);
+    }
+    if (latest.value().exists && latest.value().is_tombstone &&
+        latest.value().commit_ts > txn_->read_ts()) {
+      if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+        auto snap = txn_->GetIncludingStatement(key);
+        if (!snap.ok()) {
+          return snap.status();
+        }
+        if (snap.value().has_value()) {
+          return Status::Errorf(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint \"{}\"",
+              constraint_name);
+        }
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent delete on child "
+            "unique key during foreign key cascade");
+      }
+      if (Status st = txn_->RecordReadCommittedConflictTs(
+              key, latest.value().commit_ts);
+          !st.ok()) {
+        return st;
+      }
+    }
+    return Status::Ok();
+  };
+
   for (const PlannedChildMutation& pm : plan) {
+    // 1. Pre-compute new index entries and lock non-NULL UNIQUE index keys in
+    //    ascending `index_id` order STRICTLY BEFORE locking `pm.new_pk_key`.
+    std::vector<detail::EncodedIndexRecord> new_idx_recs;
+    new_idx_recs.reserve(child_table->indexes.size());
+    struct UniqueDstCheck {
+      uint32_t index_id = 0;
+      std::string key;
+      std::string name;
+    };
+    std::vector<UniqueDstCheck> unique_dsts;
+    for (const IndexCatalogEntry& idx : child_table->indexes) {
+      detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
+          child_table->table_id, idx, pm.new_row, pm.new_pk_vals);
+      if (new_rec.is_unique_non_null) {
+        unique_dsts.push_back(
+            UniqueDstCheck{idx.index_id, new_rec.key, idx.index_name});
+      }
+      new_idx_recs.push_back(std::move(new_rec));
+    }
+
+    std::sort(unique_dsts.begin(), unique_dsts.end(),
+              [](const UniqueDstCheck& a, const UniqueDstCheck& b) {
+                if (a.index_id != b.index_id) {
+                  return a.index_id < b.index_id;
+                }
+                return a.key < b.key;
+              });
+
+    for (const UniqueDstCheck& u : unique_dsts) {
+      auto u_lock = txn_->AcquireRowLock(u.key, child_table->table_id,
+                                         RowLockMode::EXCLUSIVE,
+                                         LockWaitPolicy::BLOCK, activity,
+                                         lock_timeout_ms);
+      if (!u_lock.ok()) {
+        return u_lock.status();
+      }
+      if (Status st = check_and_prepare_dst_unique(u.key, u.name); !st.ok()) {
+        return st;
+      }
+    }
+
+    // 2. Lock and validate destination PK key (if PK changed).
     if (pm.new_pk_key != pm.old_pk_key) {
       auto dst_lock = txn_->AcquireRowLock(
           pm.new_pk_key, child_table->table_id, RowLockMode::EXCLUSIVE,
@@ -1022,37 +1176,13 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       if (!dst_lock.ok()) {
         return dst_lock.status();
       }
-      auto pk_exists = txn_->GetIncludingStatement(pm.new_pk_key);
-      if (!pk_exists.ok()) {
-        return pk_exists.status();
+      const std::string pk_name = child_table->EffectivePkName();
+      if (Status st = check_and_prepare_dst_unique(
+              pm.new_pk_key,
+              pk_name.empty() ? (child_table->table_name + "_pkey") : pk_name);
+          !st.ok()) {
+        return st;
       }
-      if (pk_exists.value().has_value()) {
-        const std::string pk_name = child_table->EffectivePkName();
-        return Status::Errorf(
-            SqlState::UNIQUE_VIOLATION,
-            "duplicate key value violates unique constraint \"{}\"",
-            pk_name.empty() ? (child_table->table_name + "_pkey") : pk_name);
-      }
-    }
-
-    std::vector<detail::EncodedIndexRecord> new_idx_recs;
-    new_idx_recs.reserve(child_table->indexes.size());
-    for (const IndexCatalogEntry& idx : child_table->indexes) {
-      detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-          child_table->table_id, idx, pm.new_row, pm.new_pk_vals);
-      if (new_rec.is_unique_non_null) {
-        auto idx_exists = txn_->GetIncludingStatement(new_rec.key);
-        if (!idx_exists.ok()) {
-          return idx_exists.status();
-        }
-        if (idx_exists.value().has_value()) {
-          return Status::Errorf(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint \"{}\"",
-              idx.index_name);
-        }
-      }
-      new_idx_recs.push_back(std::move(new_rec));
     }
 
     const WriteIntent intent = (pm.new_pk_key == pm.old_pk_key)
@@ -1328,6 +1458,26 @@ Status FkEnforcer::FinalizeAndVerify() {
       events_by_parent[ev.parent_table->table_id].push_back(&ev);
     }
 
+    // Precompute per-FK wave work items across all parent tables in this wave,
+    // then run strictly in two passes:
+    //   Pass 1: Evaluate ALL `RESTRICT` checks BEFORE any wave mutations run
+    //           (so an earlier `CASCADE` in the same wave can never mask a
+    //           sibling `RESTRICT` constraint).
+    //   Pass 2: Execute `CASCADE` / `SET NULL` / `SET DEFAULT` mutations and
+    //           enqueue deferred `NO ACTION` checks.
+    struct UpdKeyPair {
+      std::vector<Value> old_key;
+      std::vector<Value> new_key;
+    };
+    struct FkWaveItem {
+      std::shared_ptr<const TableCatalogEntry> parent_tbl;
+      std::shared_ptr<const TableCatalogEntry> child_tbl;
+      ForeignKeyConstraintDef fk;
+      std::vector<std::vector<Value>> del_old_keys;
+      std::vector<UpdKeyPair> upd_keys;
+    };
+    std::vector<FkWaveItem> wave_items;
+
     for (const auto& [parent_tid, evs] : events_by_parent) {
       const auto referencing = catalog_->ListReferencingForeignKeys(parent_tid);
       if (referencing.empty()) {
@@ -1342,15 +1492,7 @@ Status FkEnforcer::FinalizeAndVerify() {
           return st;
         }
 
-        // Partition wave events into DELETE events and key-modifying UPDATE
-        // events for this specific FK.
-        std::vector<std::vector<Value>> del_old_keys;
-        struct UpdKeyPair {
-          std::vector<Value> old_key;
-          std::vector<Value> new_key;
-        };
-        std::vector<UpdKeyPair> upd_keys;
-
+        FkWaveItem item{parent_tbl, child_tbl, fk, {}, {}};
         for (const ParentEvent* ev : evs) {
           auto old_vals_res =
               ExtractColsById(*parent_tbl, fk.ref_col_ids, ev->old_row);
@@ -1362,7 +1504,7 @@ Status FkEnforcer::FinalizeAndVerify() {
           }
 
           if (ev->is_delete) {
-            del_old_keys.push_back(std::move(old_vals_res).value());
+            item.del_old_keys.push_back(std::move(old_vals_res).value());
           } else {
             auto new_vals_res =
                 ExtractColsById(*parent_tbl, fk.ref_col_ids, ev->new_row);
@@ -1378,134 +1520,159 @@ Status FkEnforcer::FinalizeAndVerify() {
               }
             }
             if (key_changed) {
-              upd_keys.push_back(UpdKeyPair{std::move(old_vals_res).value(),
-                                            std::move(new_vals_res).value()});
+              item.upd_keys.push_back(
+                  UpdKeyPair{std::move(old_vals_res).value(),
+                             std::move(new_vals_res).value()});
             }
           }
         }
 
-        // Handle DELETE events for `(child_tbl, fk)`.
-        if (!del_old_keys.empty()) {
-          if (fk.on_delete == ForeignKeyAction::RESTRICT) {
-            for (const auto& old_key : del_old_keys) {
-              auto m_res = FindMatchingChildRows(*child_tbl, fk, old_key);
-              if (!m_res.ok()) {
-                return m_res.status();
-              }
-              if (!m_res.value().empty()) {
-                if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-                  for (const auto& m : m_res.value()) {
-                    if (m.from_post_snapshot_commit) {
-                      return Status::Error(
-                          SqlState::SERIALIZATION_FAILURE,
-                          "could not serialize access due to concurrent child "
-                          "insert referencing deleted parent");
-                    }
-                  }
-                }
-                return Status::Errorf(
-                    SqlState::FOREIGN_KEY_VIOLATION,
-                    "update or delete on table \"{}\" violates foreign key "
-                    "constraint \"{}\" on table \"{}\"",
-                    parent_tbl->table_name, fk.name, child_tbl->table_name);
-              }
-            }
-          } else if (fk.on_delete == ForeignKeyAction::NO_ACTION) {
-            for (auto& old_key : del_old_keys) {
-              deferred_no_action_.push_back(NoActionCheckItem{
-                  parent_tbl, child_tbl, fk, std::move(old_key)});
-            }
-          } else {
-            // Snapshot all matched child rows across the wave BEFORE mutating.
-            std::unordered_set<std::string> seen_child_pks;
-            std::vector<MatchedChildRow> wave_matches;
-            for (const auto& old_key : del_old_keys) {
-              auto m_res = FindMatchingChildRows(*child_tbl, fk, old_key);
-              if (!m_res.ok()) {
-                return m_res.status();
-              }
-              for (MatchedChildRow& m : m_res.value()) {
-                if (seen_child_pks.insert(m.pk_key).second) {
-                  wave_matches.push_back(std::move(m));
-                }
-              }
-            }
+        if (!item.del_old_keys.empty() || !item.upd_keys.empty()) {
+          wave_items.push_back(std::move(item));
+        }
+      }
+    }
 
-            if (fk.on_delete == ForeignKeyAction::CASCADE) {
-              if (Status st = ApplyChildWaveDelete(child_tbl, fk, wave_matches,
-                                                   &next_wave);
-                  !st.ok()) {
-                return st;
+    // Pass 1: Evaluate all `RESTRICT` checks on un-mutated wave state.
+    for (const FkWaveItem& item : wave_items) {
+      if (!item.del_old_keys.empty() &&
+          item.fk.on_delete == ForeignKeyAction::RESTRICT) {
+        for (const auto& old_key : item.del_old_keys) {
+          auto m_res = FindMatchingChildRows(*item.child_tbl, item.fk, old_key);
+          if (!m_res.ok()) {
+            return m_res.status();
+          }
+          if (!m_res.value().empty()) {
+            if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+              for (const auto& m : m_res.value()) {
+                if (m.from_post_snapshot_commit) {
+                  return Status::Error(
+                      SqlState::SERIALIZATION_FAILURE,
+                      "could not serialize access due to concurrent child "
+                      "insert referencing deleted parent");
+                }
               }
-            } else {
-              std::vector<ChildWaveUpdateSpec> specs;
-              specs.reserve(wave_matches.size());
-              for (MatchedChildRow& m : wave_matches) {
-                specs.push_back(ChildWaveUpdateSpec{std::move(m), {}});
+            }
+            return Status::Errorf(
+                SqlState::FOREIGN_KEY_VIOLATION,
+                "update or delete on table \"{}\" violates foreign key "
+                "constraint \"{}\" on table \"{}\"",
+                item.parent_tbl->table_name, item.fk.name,
+                item.child_tbl->table_name);
+          }
+        }
+      }
+
+      if (!item.upd_keys.empty() &&
+          item.fk.on_update == ForeignKeyAction::RESTRICT) {
+        for (const UpdKeyPair& kp : item.upd_keys) {
+          auto m_res =
+              FindMatchingChildRows(*item.child_tbl, item.fk, kp.old_key);
+          if (!m_res.ok()) {
+            return m_res.status();
+          }
+          if (!m_res.value().empty()) {
+            if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+              for (const auto& m : m_res.value()) {
+                if (m.from_post_snapshot_commit) {
+                  return Status::Error(
+                      SqlState::SERIALIZATION_FAILURE,
+                      "could not serialize access due to concurrent child "
+                      "insert referencing updated parent");
+                }
               }
-              if (Status st = ApplyChildWaveUpdate(child_tbl, fk, fk.on_delete,
-                                                   specs, &next_wave);
-                  !st.ok()) {
-                return st;
+            }
+            return Status::Errorf(
+                SqlState::FOREIGN_KEY_VIOLATION,
+                "update or delete on table \"{}\" violates foreign key "
+                "constraint \"{}\" on table \"{}\"",
+                item.parent_tbl->table_name, item.fk.name,
+                item.child_tbl->table_name);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Execute `CASCADE` / `SET NULL` / `SET DEFAULT` mutations and
+    // enqueue deferred `NO ACTION` checks.
+    for (FkWaveItem& item : wave_items) {
+      if (!item.del_old_keys.empty() &&
+          item.fk.on_delete != ForeignKeyAction::RESTRICT) {
+        if (item.fk.on_delete == ForeignKeyAction::NO_ACTION) {
+          for (auto& old_key : item.del_old_keys) {
+            deferred_no_action_.push_back(NoActionCheckItem{
+                item.parent_tbl, item.child_tbl, item.fk, std::move(old_key)});
+          }
+        } else {
+          // Snapshot all matched child rows across the wave BEFORE mutating.
+          std::unordered_set<std::string> seen_child_pks;
+          std::vector<MatchedChildRow> wave_matches;
+          for (const auto& old_key : item.del_old_keys) {
+            auto m_res =
+                FindMatchingChildRows(*item.child_tbl, item.fk, old_key);
+            if (!m_res.ok()) {
+              return m_res.status();
+            }
+            for (MatchedChildRow& m : m_res.value()) {
+              if (seen_child_pks.insert(m.pk_key).second) {
+                wave_matches.push_back(std::move(m));
               }
             }
           }
-        }
 
-        // Handle UPDATE events for `(child_tbl, fk)`.
-        if (!upd_keys.empty()) {
-          if (fk.on_update == ForeignKeyAction::RESTRICT) {
-            for (const UpdKeyPair& kp : upd_keys) {
-              auto m_res = FindMatchingChildRows(*child_tbl, fk, kp.old_key);
-              if (!m_res.ok()) {
-                return m_res.status();
-              }
-              if (!m_res.value().empty()) {
-                if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-                  for (const auto& m : m_res.value()) {
-                    if (m.from_post_snapshot_commit) {
-                      return Status::Error(
-                          SqlState::SERIALIZATION_FAILURE,
-                          "could not serialize access due to concurrent child "
-                          "insert referencing updated parent");
-                    }
-                  }
-                }
-                return Status::Errorf(
-                    SqlState::FOREIGN_KEY_VIOLATION,
-                    "update or delete on table \"{}\" violates foreign key "
-                    "constraint \"{}\" on table \"{}\"",
-                    parent_tbl->table_name, fk.name, child_tbl->table_name);
-              }
-            }
-          } else if (fk.on_update == ForeignKeyAction::NO_ACTION) {
-            for (UpdKeyPair& kp : upd_keys) {
-              deferred_no_action_.push_back(NoActionCheckItem{
-                  parent_tbl, child_tbl, fk, std::move(kp.old_key)});
-            }
-          } else {
-            // Snapshot all matched child rows for ALL parent update events in
-            // this wave BEFORE applying any child mutation so multi-row PK
-            // shifts (`1->2, 2->3`) shift every child row strictly ONCE.
-            std::unordered_set<std::string> seen_child_pks;
-            std::vector<ChildWaveUpdateSpec> specs;
-            for (const UpdKeyPair& kp : upd_keys) {
-              auto m_res = FindMatchingChildRows(*child_tbl, fk, kp.old_key);
-              if (!m_res.ok()) {
-                return m_res.status();
-              }
-              for (MatchedChildRow& m : m_res.value()) {
-                if (seen_child_pks.insert(m.pk_key).second) {
-                  specs.push_back(
-                      ChildWaveUpdateSpec{std::move(m), kp.new_key});
-                }
-              }
-            }
-            if (Status st = ApplyChildWaveUpdate(child_tbl, fk, fk.on_update,
-                                                 specs, &next_wave);
+          if (item.fk.on_delete == ForeignKeyAction::CASCADE) {
+            if (Status st = ApplyChildWaveDelete(item.child_tbl, item.fk,
+                                                 wave_matches, &next_wave);
                 !st.ok()) {
               return st;
             }
+          } else {
+            std::vector<ChildWaveUpdateSpec> specs;
+            specs.reserve(wave_matches.size());
+            for (MatchedChildRow& m : wave_matches) {
+              specs.push_back(ChildWaveUpdateSpec{std::move(m), {}});
+            }
+            if (Status st = ApplyChildWaveUpdate(
+                    item.child_tbl, item.fk, item.fk.on_delete, specs,
+                    &next_wave);
+                !st.ok()) {
+              return st;
+            }
+          }
+        }
+      }
+
+      if (!item.upd_keys.empty() &&
+          item.fk.on_update != ForeignKeyAction::RESTRICT) {
+        if (item.fk.on_update == ForeignKeyAction::NO_ACTION) {
+          for (UpdKeyPair& kp : item.upd_keys) {
+            deferred_no_action_.push_back(NoActionCheckItem{
+                item.parent_tbl, item.child_tbl, item.fk,
+                std::move(kp.old_key)});
+          }
+        } else {
+          // Snapshot all matched child rows for ALL parent update events in
+          // this wave BEFORE applying any child mutation so multi-row PK shifts
+          // (`1->2, 2->3`) shift every child row strictly ONCE.
+          std::unordered_set<std::string> seen_child_pks;
+          std::vector<ChildWaveUpdateSpec> specs;
+          for (const UpdKeyPair& kp : item.upd_keys) {
+            auto m_res =
+                FindMatchingChildRows(*item.child_tbl, item.fk, kp.old_key);
+            if (!m_res.ok()) {
+              return m_res.status();
+            }
+            for (MatchedChildRow& m : m_res.value()) {
+              if (seen_child_pks.insert(m.pk_key).second) {
+                specs.push_back(ChildWaveUpdateSpec{std::move(m), kp.new_key});
+              }
+            }
+          }
+          if (Status st = ApplyChildWaveUpdate(
+                  item.child_tbl, item.fk, item.fk.on_update, specs,
+                  &next_wave);
+              !st.ok()) {
+            return st;
           }
         }
       }

@@ -120,6 +120,7 @@ class FkEnforcer {
   struct MatchedChildRow {
     std::string pk_key;
     std::vector<Value> row_values;
+    std::vector<Value> expected_child_vals;
     bool from_post_snapshot_commit = false;
     uint64_t commit_ts = 0;
   };

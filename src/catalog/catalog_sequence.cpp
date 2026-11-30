@@ -433,6 +433,16 @@ bool Catalog::RelationNameExistsLocked(
   return false;
 }
 
+bool Catalog::RelationNameExists(std::string_view schema,
+                                 std::string_view name) const {
+  const std::string norm_schema =
+      schema.empty() ? std::string(kDefaultSchema) : std::string(schema);
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* overlay =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  return RelationNameExistsLocked(norm_schema, name, overlay);
+}
+
 bool Catalog::IsIdentitySequenceLocked(const SequenceCatalogEntry& seq,
                                        const TxnCatalogOverlay* overlay) const {
   if (seq.owned_by_table_id == 0) {

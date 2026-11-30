@@ -210,7 +210,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   if (stmts[0]->kind == ast::StmtKind::SET_GUC ||
-      stmts[0]->kind == ast::StmtKind::SHOW_GUC) {
+      stmts[0]->kind == ast::StmtKind::SHOW_GUC ||
+      stmts[0]->kind == ast::StmtKind::ALTER_TABLE ||
+      stmts[0]->kind == ast::StmtKind::CREATE_TABLE_AS) {
     for (size_t i = 0; i < param_hints.size(); ++i) {
       if (param_hints[i].id == TypeId::SQL_NULL) {
         return fail(FailInTxn(Status::Errorf(

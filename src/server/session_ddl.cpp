@@ -834,10 +834,19 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
 Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
                                               const BoundStatement& bound) {
   const TableCatalogEntry* target_table = nullptr;
+  bool is_delete = false;
+  bool is_update_like = false;
   if (bound.kind == BoundStmtKind::INSERT) {
-    target_table = static_cast<const BoundInsert&>(bound).table.get();
+    const auto& ins = static_cast<const BoundInsert&>(bound);
+    target_table = ins.table.get();
+    is_update_like = ins.on_conflict.has_value() &&
+                     ins.on_conflict->action == ast::OnConflictAction::DO_UPDATE;
   } else if (bound.kind == BoundStmtKind::UPDATE) {
     target_table = static_cast<const BoundUpdate&>(bound).table.get();
+    is_update_like = true;
+  } else if (bound.kind == BoundStmtKind::DELETE) {
+    target_table = static_cast<const BoundDelete&>(bound).table.get();
+    is_delete = true;
   }
   if (target_table == nullptr || db_ == nullptr || db_->catalog() == nullptr) {
     return Status::Ok();
@@ -846,11 +855,7 @@ Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
   Catalog* catalog = db_->catalog();
   std::vector<MdlLockTarget> seq_targets;
 
-  // Inspect the target table's `IDENTITY` columns and static `DEFAULT`
-  // expressions (`nextval('...')`) to acquire `SHARE` sequence MDL strictly
-  // AFTER table MDL (`TABLE < SEQUENCE`), keeping concurrent `ALTER/DROP
-  // SEQUENCE` serialized cleanly behind active DML with zero AB-BA cycles.
-  for (const ColumnDef& col : target_table->columns) {
+  auto collect_col_sequences = [&](const ColumnDef& col) {
     if (col.identity != IdentityKind::NONE && col.identity_seq_id != 0) {
       if (auto seq_res = catalog->GetSequenceById(col.identity_seq_id);
           seq_res.ok()) {
@@ -872,6 +877,53 @@ Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
             t.mode = RowLockMode::SHARE;
             seq_targets.push_back(std::move(t));
           }
+        }
+      }
+    }
+  };
+
+  // 1. Inspect the direct target table's `IDENTITY` columns and `DEFAULT`
+  //    expressions (`INSERT` / `UPDATE ... SET col = DEFAULT`).
+  if (!is_delete) {
+    for (const ColumnDef& col : target_table->columns) {
+      collect_col_sequences(col);
+    }
+  }
+
+  // 2. Walk transitive incoming FK child tables reachable by `DELETE` or
+  //    `UPDATE` / `ON CONFLICT DO UPDATE` cascades so any `SET DEFAULT` child
+  //    column referencing an `IDENTITY` or `nextval(...)` sequence holds
+  //    `SHARE` sequence MDL strictly AFTER table MDL (`TABLE < SEQUENCE`).
+  if (is_delete || is_update_like) {
+    // Queue stores `(table_id, triggered_by_delete)` pairs.
+    std::vector<std::pair<uint32_t, bool>> queue;
+    std::unordered_set<uint64_t> visited;
+    auto push_state = [&](uint32_t tid, bool by_del) {
+      const uint64_t key = (static_cast<uint64_t>(tid) << 1) | (by_del ? 1u : 0u);
+      if (visited.insert(key).second) {
+        queue.emplace_back(tid, by_del);
+      }
+    };
+    push_state(target_table->table_id, is_delete);
+
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+      const auto [parent_tid, by_del] = queue[qi];
+      for (const auto& [child_tbl, fk] :
+           catalog->ListReferencingForeignKeys(parent_tid)) {
+        const ForeignKeyAction act = by_del ? fk.on_delete : fk.on_update;
+        if (act == ForeignKeyAction::SET_DEFAULT) {
+          for (uint32_t cid : fk.col_ids) {
+            if (const auto cidx = child_tbl->FindColumnIndexById(cid);
+                cidx.has_value()) {
+              collect_col_sequences(child_tbl->columns[*cidx]);
+            }
+          }
+          // Updating child columns may trigger downstream `ON UPDATE` cascades.
+          push_state(child_tbl->table_id, /*by_del=*/false);
+        } else if (act == ForeignKeyAction::CASCADE) {
+          push_state(child_tbl->table_id, by_del);
+        } else if (act == ForeignKeyAction::SET_NULL) {
+          push_state(child_tbl->table_id, /*by_del=*/false);
         }
       }
     }
