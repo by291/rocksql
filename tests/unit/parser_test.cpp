@@ -273,13 +273,10 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT 1 < ALL (SELECT 1)",
       "SELECT COUNT(DISTINCT id) FROM t",
       "SELECT 1 INTERSECT SELECT 2",
-      "ALTER TABLE t ADD COLUMN x INT",
       "GRANT SELECT ON t TO PUBLIC",
-      "CREATE TABLE t (id INT REFERENCES other(id))",
       "CREATE TABLE t (x TIMESTAMPTZ)",
       "CREATE TABLE t (x INT[])",
       "DROP VIEW v",
-      "DROP TABLE t CASCADE",
   };
 
   for (const char* sql : unsupported_queries) {
@@ -428,7 +425,7 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
       "SELECT db.s.t.col FROM t",
       "SELECT 1 IS DOCUMENT",
       "CREATE TEMP TABLE tmp (id INT)",
-      "DROP TABLE t1, t2",
+      "DROP INDEX idx1, idx2",
   };
   for (const char* sql : extra_unsup) {
     auto res = Parser::Parse(sql);
@@ -558,6 +555,139 @@ TEST(ParserTest, P22aSequencesDefaultsCheckUniqueAndFormatRoundTrip) {
       "DROP SEQUENCE my_seq CASCADE",
   };
   for (const char* sql : unsup_22a) {
+    auto r_unsup = Parser::Parse(sql);
+    EXPECT_FALSE(r_unsup.ok()) << sql;
+    EXPECT_EQ(r_unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql;
+  }
+}
+
+TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
+  // 1. CREATE TABLE with inline & table-level FOREIGN KEY + named PRIMARY KEY.
+  {
+    auto r = Parser::Parse(
+        "CREATE TABLE child ("
+        "  id INT CONSTRAINT child_pk PRIMARY KEY,"
+        "  pid INT REFERENCES parent(id) ON DELETE CASCADE ON UPDATE SET NULL,"
+        "  a INT, b INT,"
+        "  CONSTRAINT fk_ab FOREIGN KEY (a, b) REFERENCES p2(x, y) "
+        "    MATCH SIMPLE ON DELETE SET DEFAULT ON UPDATE RESTRICT"
+        ")");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 1u);
+    const auto& ct = static_cast<const ast::CreateTableStmt&>(*r.value()[0]);
+    EXPECT_EQ(ct.columns[0].pk_constraint_name, "child_pk");
+    ASSERT_EQ(ct.columns[1].foreign_keys.size(), 1u);
+    EXPECT_EQ(ct.columns[1].foreign_keys[0].ref_table, "parent");
+    EXPECT_EQ(ct.columns[1].foreign_keys[0].on_delete,
+              ForeignKeyAction::CASCADE);
+    EXPECT_EQ(ct.columns[1].foreign_keys[0].on_update,
+              ForeignKeyAction::SET_NULL);
+    ASSERT_EQ(ct.foreign_keys.size(), 1u);
+    EXPECT_EQ(ct.foreign_keys[0].name, "fk_ab");
+    EXPECT_EQ(ct.foreign_keys[0].columns, (std::vector<std::string>{"a", "b"}));
+    EXPECT_EQ(ct.foreign_keys[0].ref_columns,
+              (std::vector<std::string>{"x", "y"}));
+    EXPECT_EQ(ct.foreign_keys[0].on_delete, ForeignKeyAction::SET_DEFAULT);
+    EXPECT_EQ(ct.foreign_keys[0].on_update, ForeignKeyAction::RESTRICT);
+  }
+
+  // 2. ALTER TABLE all 9 action categories + RENAME TABLE / RENAME COLUMN.
+  {
+    auto r = Parser::Parse(
+        "ALTER TABLE IF EXISTS t RENAME TO t2;"
+        "ALTER TABLE t2 RENAME COLUMN old_c TO new_c;"
+        "ALTER TABLE t2 "
+        "  ADD COLUMN IF NOT EXISTS x INT DEFAULT 1 NOT NULL CHECK (x > 0), "
+        "  DROP COLUMN IF EXISTS y CASCADE, "
+        "  ALTER COLUMN x SET DEFAULT 2, "
+        "  ALTER COLUMN x DROP DEFAULT, "
+        "  ALTER COLUMN x SET NOT NULL, "
+        "  ALTER COLUMN x DROP NOT NULL, "
+        "  ALTER COLUMN x TYPE BIGINT USING x + 1, "
+        "  ADD CONSTRAINT pk2 PRIMARY KEY (id), "
+        "  ADD CONSTRAINT uq2 UNIQUE (x), "
+        "  ADD CONSTRAINT chk2 CHECK (x >= 0), "
+        "  ADD CONSTRAINT fk2 FOREIGN KEY (x) REFERENCES parent(id) "
+        "    ON DELETE CASCADE, "
+        "  DROP CONSTRAINT IF EXISTS old_con CASCADE;");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 3u);
+
+    const auto& a0 = static_cast<const ast::AlterTableStmt&>(*r.value()[0]);
+    EXPECT_TRUE(a0.if_exists);
+    ASSERT_EQ(a0.actions.size(), 1u);
+    EXPECT_EQ(a0.actions[0].kind, ast::AlterTableActionKind::RENAME_TABLE);
+    EXPECT_EQ(a0.actions[0].new_name, "t2");
+
+    const auto& a1 = static_cast<const ast::AlterTableStmt&>(*r.value()[1]);
+    ASSERT_EQ(a1.actions.size(), 1u);
+    EXPECT_EQ(a1.actions[0].kind, ast::AlterTableActionKind::RENAME_COLUMN);
+    EXPECT_EQ(a1.actions[0].col_name, "old_c");
+    EXPECT_EQ(a1.actions[0].new_name, "new_c");
+
+    const auto& a2 = static_cast<const ast::AlterTableStmt&>(*r.value()[2]);
+    ASSERT_EQ(a2.actions.size(), 12u);
+    EXPECT_EQ(a2.actions[0].kind, ast::AlterTableActionKind::ADD_COLUMN);
+    EXPECT_TRUE(a2.actions[0].if_not_exists);
+    EXPECT_EQ(a2.actions[1].kind, ast::AlterTableActionKind::DROP_COLUMN);
+    EXPECT_TRUE(a2.actions[1].if_exists);
+    EXPECT_TRUE(a2.actions[1].cascade);
+    EXPECT_EQ(a2.actions[2].kind, ast::AlterTableActionKind::SET_DEFAULT);
+    EXPECT_EQ(a2.actions[3].kind, ast::AlterTableActionKind::DROP_DEFAULT);
+    EXPECT_EQ(a2.actions[4].kind, ast::AlterTableActionKind::SET_NOT_NULL);
+    EXPECT_EQ(a2.actions[5].kind, ast::AlterTableActionKind::DROP_NOT_NULL);
+    EXPECT_EQ(a2.actions[6].kind, ast::AlterTableActionKind::ALTER_COLUMN_TYPE);
+    EXPECT_EQ(a2.actions[6].new_type.id, TypeId::INT8);
+    EXPECT_NE(a2.actions[6].using_expr, nullptr);
+    EXPECT_EQ(a2.actions[7].kind, ast::AlterTableActionKind::ADD_PRIMARY_KEY);
+    EXPECT_EQ(a2.actions[8].kind, ast::AlterTableActionKind::ADD_UNIQUE);
+    EXPECT_EQ(a2.actions[9].kind, ast::AlterTableActionKind::ADD_CHECK);
+    EXPECT_EQ(a2.actions[10].kind, ast::AlterTableActionKind::ADD_FOREIGN_KEY);
+    EXPECT_EQ(a2.actions[11].kind, ast::AlterTableActionKind::DROP_CONSTRAINT);
+    EXPECT_TRUE(a2.actions[11].cascade);
+  }
+
+  // 3. TRUNCATE, CREATE TABLE AS, multi-table DROP TABLE & DROP INDEX CASCADE.
+  {
+    auto r = Parser::Parse(
+        "TRUNCATE TABLE a, public.b RESTART IDENTITY CASCADE;"
+        "CREATE TABLE IF NOT EXISTS snap (c1, c2) AS SELECT 1, 'hi' WITH NO DATA;"
+        "DROP TABLE IF EXISTS t1, t2 CASCADE;"
+        "DROP INDEX IF EXISTS idx1 CASCADE;");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 4u);
+
+    const auto& tr = static_cast<const ast::TruncateStmt&>(*r.value()[0]);
+    ASSERT_EQ(tr.targets.size(), 2u);
+    EXPECT_TRUE(tr.restart_identity);
+    EXPECT_TRUE(tr.cascade);
+
+    const auto& ctas = static_cast<const ast::CreateTableAsStmt&>(*r.value()[1]);
+    EXPECT_TRUE(ctas.if_not_exists);
+    EXPECT_TRUE(ctas.skip_data);
+    EXPECT_EQ(ctas.col_names, (std::vector<std::string>{"c1", "c2"}));
+
+    const auto& dt = static_cast<const ast::DropTableStmt&>(*r.value()[2]);
+    ASSERT_EQ(dt.targets.size(), 2u);
+    EXPECT_TRUE(dt.if_exists);
+    EXPECT_TRUE(dt.cascade);
+
+    const auto& di = static_cast<const ast::DropIndexStmt&>(*r.value()[3]);
+    EXPECT_TRUE(di.if_exists);
+    EXPECT_TRUE(di.cascade);
+  }
+
+  // 4. Unsupported P2.2b modifiers -> `0A000`.
+  const char* unsup_22b[] = {
+      "CREATE TABLE c (id INT REFERENCES p(id) MATCH FULL)",
+      "CREATE TABLE c (id INT REFERENCES p(id) DEFERRABLE)",
+      "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id) NOT VALID",
+      "CREATE MATERIALIZED VIEW mv AS SELECT 1",
+      "SELECT 1 INTO new_t",
+      "ALTER TABLE t SET LOGGED",
+  };
+  for (const char* sql : unsup_22b) {
     auto r_unsup = Parser::Parse(sql);
     EXPECT_FALSE(r_unsup.ok()) << sql;
     EXPECT_EQ(r_unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)

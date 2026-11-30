@@ -148,13 +148,33 @@ class MdlCollector {
                   s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
 
-        // Explicitly named `UNIQUE` constraints reserve an index name in the
-        // same schema; lock them in `INDEX` domain (`TABLE < INDEX`).
+        // Explicitly named `PRIMARY KEY` and `UNIQUE` constraints reserve an
+        // index name in the same schema; lock them in `INDEX` domain
+        // (`TABLE < INDEX`).
+        if (!s.pk_constraint_name.empty()) {
+          AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                    s.schema_name, s.pk_constraint_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
         for (const ast::ColumnSpec& col : s.columns) {
+          if (col.is_primary_key && !col.pk_constraint_name.empty()) {
+            AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                      s.schema_name, col.pk_constraint_name,
+                      RowLockMode::EXCLUSIVE,
+                      /*check_virtual_unqualified=*/false);
+          }
           if (col.is_unique && !col.unique_constraint_name.empty()) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
                       s.schema_name, col.unique_constraint_name,
                       RowLockMode::EXCLUSIVE,
+                      /*check_virtual_unqualified=*/false);
+          }
+          // Inline `REFERENCES parent`: lock parent `EXCLUSIVE` under our
+          // 2-mode `LockManager` so concurrent parent `DELETE`/`UPDATE` cannot
+          // slip past the newly created FK without MDL.
+          for (const ast::ForeignKeySpec& fk : col.foreign_keys) {
+            AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                      fk.ref_schema, fk.ref_table, RowLockMode::EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
         }
@@ -165,6 +185,109 @@ class MdlCollector {
                       /*check_virtual_unqualified=*/false);
           }
         }
+        for (const ast::ForeignKeySpec& fk : s.foreign_keys) {
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    fk.ref_schema, fk.ref_table, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
+      case ast::StmtKind::CREATE_TABLE_AS: {
+        const auto& s = static_cast<const ast::CreateTableAsStmt&>(stmt);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        if (s.query != nullptr) {
+          CteNameSet empty_ctes;
+          WalkSelect(*s.query, empty_ctes);
+        }
+        return;
+      }
+
+      case ast::StmtKind::ALTER_TABLE: {
+        const auto& s = static_cast<const ast::AlterTableStmt&>(stmt);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        for (const ast::AlterTableAction& act : s.actions) {
+          switch (act.kind) {
+            case ast::AlterTableActionKind::RENAME_TABLE:
+              if (!act.new_name.empty()) {
+                AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                          s.schema_name, act.new_name, RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+              break;
+            case ast::AlterTableActionKind::ADD_COLUMN:
+              if (act.column_spec.is_primary_key &&
+                  !act.column_spec.pk_constraint_name.empty()) {
+                AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                          s.schema_name, act.column_spec.pk_constraint_name,
+                          RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+              if (act.column_spec.is_unique &&
+                  !act.column_spec.unique_constraint_name.empty()) {
+                AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                          s.schema_name, act.column_spec.unique_constraint_name,
+                          RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+              for (const ast::ForeignKeySpec& fk :
+                   act.column_spec.foreign_keys) {
+                AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                          fk.ref_schema, fk.ref_table, RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+              if (act.column_spec.default_expr != nullptr) {
+                CteNameSet empty_ctes;
+                WalkExpr(act.column_spec.default_expr.get(), empty_ctes);
+              }
+              break;
+            case ast::AlterTableActionKind::SET_DEFAULT:
+              if (act.default_expr != nullptr) {
+                CteNameSet empty_ctes;
+                WalkExpr(act.default_expr.get(), empty_ctes);
+              }
+              break;
+            case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
+              if (!act.constraint_name.empty()) {
+                AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                          s.schema_name, act.constraint_name,
+                          RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+              break;
+            case ast::AlterTableActionKind::ADD_UNIQUE:
+              if (!act.unique_spec.name.empty()) {
+                AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                          s.schema_name, act.unique_spec.name,
+                          RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+              break;
+            case ast::AlterTableActionKind::ADD_FOREIGN_KEY:
+              AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                        act.fk_spec.ref_schema, act.fk_spec.ref_table,
+                        RowLockMode::EXCLUSIVE,
+                        /*check_virtual_unqualified=*/false);
+              break;
+            default:
+              break;
+          }
+        }
+        return;
+      }
+
+      case ast::StmtKind::TRUNCATE: {
+        const auto& s = static_cast<const ast::TruncateStmt&>(stmt);
+        for (const ast::TableRef& ref : s.targets) {
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    ref.schema_name, ref.table_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
         return;
       }
 
@@ -173,28 +296,34 @@ class MdlCollector {
         // Same as `CREATE TABLE`: `Binder::BindDropTable` allows dropping a
         // `"public"` table even if its name matches a virtual `pg_catalog`
         // table, so only explicit `pg_catalog` schema is bypassed.
-        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
-                  /*check_virtual_unqualified=*/false);
+        auto add_drop_target = [&](const std::string& sch,
+                                   const std::string& tbl) {
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE, sch,
+                    tbl, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
 
-        // When `catalog_` is provided and the table currently exists, also emit
-        // `EXCLUSIVE` MDL on every sequence owned by this table so
-        // `CanonicalizeMdlTargets` orders `TABLE < SEQUENCE` identically to
-        // `CREATE/ALTER/DROP SEQUENCE` and DML default locking.
-        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
-            !s.table_name.empty()) {
-          const std::string_view norm_schema =
-              s.schema_name.empty() ? std::string_view{Catalog::kDefaultSchema}
-                                    : std::string_view{s.schema_name};
-          if (auto tbl_res = catalog_->GetTable(norm_schema, s.table_name);
-              tbl_res.ok()) {
-            for (const SequenceCatalogEntry& seq :
-                 catalog_->ListOwnedSequences(tbl_res.value()->table_id)) {
-              AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
-                        seq.schema_name, seq.seq_name, RowLockMode::EXCLUSIVE,
-                        /*check_virtual_unqualified=*/false);
+          if (catalog_ != nullptr && sch != "pg_catalog" && !tbl.empty()) {
+            const std::string_view norm_schema =
+                sch.empty() ? std::string_view{Catalog::kDefaultSchema}
+                            : std::string_view{sch};
+            if (auto tbl_res = catalog_->GetTable(norm_schema, tbl);
+                tbl_res.ok()) {
+              for (const SequenceCatalogEntry& seq :
+                   catalog_->ListOwnedSequences(tbl_res.value()->table_id)) {
+                AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
+                          seq.schema_name, seq.seq_name, RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
             }
           }
+        };
+
+        if (!s.targets.empty()) {
+          for (const ast::TableRef& ref : s.targets) {
+            add_drop_target(ref.schema_name, ref.table_name);
+          }
+        } else {
+          add_drop_target(s.schema_name, s.table_name);
         }
         return;
       }

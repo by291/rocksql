@@ -54,8 +54,14 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
   switch (kind) {
     case ast::StmtKind::CREATE_TABLE:
       return "CREATE TABLE";
+    case ast::StmtKind::CREATE_TABLE_AS:
+      return "CREATE TABLE AS";
+    case ast::StmtKind::ALTER_TABLE:
+      return "ALTER TABLE";
     case ast::StmtKind::DROP_TABLE:
       return "DROP TABLE";
+    case ast::StmtKind::TRUNCATE:
+      return "TRUNCATE";
     case ast::StmtKind::CREATE_INDEX:
       return "CREATE INDEX";
     case ast::StmtKind::DROP_INDEX:
@@ -77,7 +83,10 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
 
 bool IsDdlStmt(ast::StmtKind kind) noexcept {
   return kind == ast::StmtKind::CREATE_TABLE ||
+         kind == ast::StmtKind::CREATE_TABLE_AS ||
+         kind == ast::StmtKind::ALTER_TABLE ||
          kind == ast::StmtKind::DROP_TABLE ||
+         kind == ast::StmtKind::TRUNCATE ||
          kind == ast::StmtKind::CREATE_INDEX ||
          kind == ast::StmtKind::DROP_INDEX ||
          kind == ast::StmtKind::CREATE_SEQUENCE ||
@@ -600,7 +609,10 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
           SqlState::READ_ONLY_SQL_TRANSACTION,
           "cannot execute DELETE in a read-only transaction");
     case ast::StmtKind::CREATE_TABLE:
+    case ast::StmtKind::CREATE_TABLE_AS:
+    case ast::StmtKind::ALTER_TABLE:
     case ast::StmtKind::DROP_TABLE:
+    case ast::StmtKind::TRUNCATE:
     case ast::StmtKind::CREATE_INDEX:
     case ast::StmtKind::DROP_INDEX:
     case ast::StmtKind::CREATE_SEQUENCE:

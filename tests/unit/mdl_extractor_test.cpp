@@ -462,4 +462,72 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
   std::filesystem::remove_all(tmp);
 }
 
+TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
+  // 1. CREATE TABLE ... REFERENCES parent locks BOTH child & parent EXCLUSIVE
+  //    in canonical sorted order (`child` before `parent`).
+  {
+    auto stmt = ParseOne(
+        "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))");
+    auto targets = ExtractMdlTargets(*stmt);
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "child", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "parent", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // 2. ALTER TABLE ... RENAME TO locks BOTH old and new table names EXCLUSIVE,
+  //    and ALTER TABLE ADD FOREIGN KEY locks BOTH child and parent EXCLUSIVE.
+  {
+    auto r1 = ParseOne("ALTER TABLE zebra RENAME TO alpha");
+    auto t1 = ExtractMdlTargets(*r1);
+    std::vector<MdlLockTarget> e1 = {
+        {LockResourceKind::RELATION, "public", "alpha", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "zebra", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(t1, e1);
+
+    auto r2 = ParseOne(
+        "ALTER TABLE orders ADD CONSTRAINT fk1 FOREIGN KEY (uid) REFERENCES users(id)");
+    auto t2 = ExtractMdlTargets(*r2);
+    std::vector<MdlLockTarget> e2 = {
+        {LockResourceKind::RELATION, "public", "orders", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "users", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(t2, e2);
+  }
+
+  // 3. CREATE TABLE AS locks target EXCLUSIVE and source tables SHARE.
+  {
+    auto stmt =
+        ParseOne("CREATE TABLE summary AS SELECT * FROM b JOIN a ON a.id = b.id");
+    auto targets = ExtractMdlTargets(*stmt);
+    std::vector<MdlLockTarget> expected = {
+        {LockResourceKind::RELATION, "public", "a", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "b", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "summary", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(targets, expected);
+  }
+
+  // 4. Multi-table TRUNCATE & DROP TABLE lock all target tables EXCLUSIVE sorted.
+  {
+    auto tr = ParseOne("TRUNCATE b, a CASCADE");
+    auto t_tr = ExtractMdlTargets(*tr);
+    std::vector<MdlLockTarget> e_tr = {
+        {LockResourceKind::RELATION, "public", "a", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "b", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(t_tr, e_tr);
+
+    auto dt = ParseOne("DROP TABLE z, m CASCADE");
+    auto t_dt = ExtractMdlTargets(*dt);
+    std::vector<MdlLockTarget> e_dt = {
+        {LockResourceKind::RELATION, "public", "m", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "z", RowLockMode::EXCLUSIVE},
+    };
+    EXPECT_EQ(t_dt, e_dt);
+  }
+}
+
 }  // namespace

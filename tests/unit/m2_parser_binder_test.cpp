@@ -518,7 +518,6 @@ TEST(M2ParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring) {
       "CREATE INDEX idx_inc ON items (a) INCLUDE (b)",
       "CREATE UNIQUE INDEX idx_nnd ON items (a) NULLS NOT DISTINCT",
       "DROP INDEX idx_a, idx_b",
-      "DROP INDEX idx_a CASCADE",
       "DROP INDEX CONCURRENTLY idx_a",
       "UPDATE items SET a[1] = 2",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",

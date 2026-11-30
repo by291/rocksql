@@ -337,7 +337,10 @@ struct DefaultExpr : Expr {
 // Discriminator for top-level SQL statement AST nodes.
 enum class StmtKind {
   CREATE_TABLE,
+  CREATE_TABLE_AS,
+  ALTER_TABLE,
   DROP_TABLE,
+  TRUNCATE,
   CREATE_SEQUENCE,
   ALTER_SEQUENCE,
   DROP_SEQUENCE,
@@ -438,13 +441,27 @@ struct UniqueConstraintSpec {
   std::vector<std::string> columns;
 };
 
-// Unbound column definition inside `CREATE TABLE`.
+// Unbound column- or table-level `[CONSTRAINT name] FOREIGN KEY (c1, ...)
+// REFERENCES [schema.]parent [(p1, ...)] [MATCH SIMPLE] [ON DELETE ...]
+// [ON UPDATE ...]`.
+struct ForeignKeySpec {
+  std::string name;
+  std::vector<std::string> columns;
+  std::string ref_schema;
+  std::string ref_table;
+  std::vector<std::string> ref_columns;
+  ForeignKeyAction on_delete = ForeignKeyAction::NO_ACTION;
+  ForeignKeyAction on_update = ForeignKeyAction::NO_ACTION;
+};
+
+// Unbound column definition inside `CREATE TABLE` or `ALTER TABLE ADD COLUMN`.
 // Inline `PRIMARY KEY` sets `is_primary_key = true` and `nullable = false`.
 struct ColumnSpec {
   std::string name;
   LogicalType type;
   bool nullable = true;
   bool is_primary_key = false;
+  std::string pk_constraint_name;
   bool is_serial = false;
   IdentityKind identity = IdentityKind::NONE;
   std::optional<SequenceOptions> identity_options;
@@ -453,6 +470,7 @@ struct ColumnSpec {
   bool is_unique = false;
   std::string unique_constraint_name;
   std::vector<CheckConstraintSpec> checks;
+  std::vector<ForeignKeySpec> foreign_keys;
 };
 
 // `CREATE TABLE [IF NOT EXISTS] [schema.]table (...)`.
@@ -463,20 +481,13 @@ struct CreateTableStmt : Statement {
   std::string table_name;
   std::vector<ColumnSpec> columns;
   std::vector<std::string> table_pk_cols;
+  std::string pk_constraint_name;
   std::vector<UniqueConstraintSpec> unique_constraints;
   std::vector<CheckConstraintSpec> check_constraints;
+  std::vector<ForeignKeySpec> foreign_keys;
   bool if_not_exists = false;
 
   CreateTableStmt() noexcept : Statement(StmtKind::CREATE_TABLE) {}
-};
-
-// `DROP TABLE [IF EXISTS] [schema.]table`.
-struct DropTableStmt : Statement {
-  std::string schema_name;
-  std::string table_name;
-  bool if_exists = false;
-
-  DropTableStmt() noexcept : Statement(StmtKind::DROP_TABLE) {}
 };
 
 // Single output expression in a `SELECT` or DML `RETURNING` list with optional
@@ -486,12 +497,93 @@ struct TargetEntry {
   std::string alias;
 };
 
-// Table reference in a `SELECT`/`UPDATE`/`DELETE` clause with optional schema
-// and alias.
+// Table reference in a `SELECT`/`UPDATE`/`DELETE`/`DROP`/`TRUNCATE` clause
+// with optional schema and alias.
 struct TableRef {
   std::string schema_name;
   std::string table_name;
   std::string alias;
+};
+
+// `DROP TABLE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`.
+// `schema_name` and `table_name` mirror `targets[0]` for single-table callers.
+struct DropTableStmt : Statement {
+  std::string schema_name;
+  std::string table_name;
+  std::vector<TableRef> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  DropTableStmt() noexcept : Statement(StmtKind::DROP_TABLE) {}
+};
+
+// `TRUNCATE [TABLE] t1 [, t2 ...] [RESTART|CONTINUE IDENTITY] [RESTRICT|CASCADE]`.
+struct TruncateStmt : Statement {
+  std::vector<TableRef> targets;
+  bool restart_identity = false;
+  bool cascade = false;
+
+  TruncateStmt() noexcept : Statement(StmtKind::TRUNCATE) {}
+};
+
+// Discriminator for individual subcommands inside `ALTER TABLE`.
+enum class AlterTableActionKind : uint8_t {
+  RENAME_TABLE,
+  RENAME_COLUMN,
+  ADD_COLUMN,
+  DROP_COLUMN,
+  SET_DEFAULT,
+  DROP_DEFAULT,
+  SET_NOT_NULL,
+  DROP_NOT_NULL,
+  ALTER_COLUMN_TYPE,
+  ADD_PRIMARY_KEY,
+  ADD_UNIQUE,
+  ADD_CHECK,
+  ADD_FOREIGN_KEY,
+  DROP_CONSTRAINT,
+};
+
+// Single unbound action inside an `ALTER TABLE` statement (either from
+// `AlterTableStmt.cmds` or from `RenameStmt` for table/column rename).
+struct AlterTableAction {
+  AlterTableActionKind kind = AlterTableActionKind::RENAME_TABLE;
+  bool if_exists = false;
+  bool if_not_exists = false;
+  bool cascade = false;
+
+  std::string col_name;
+  std::string new_name;
+  std::string constraint_name;
+
+  // `ADD_COLUMN`
+  ColumnSpec column_spec;
+
+  // `SET_DEFAULT`
+  std::unique_ptr<Expr> default_expr;
+  std::string default_expr_sql;
+
+  // `ALTER_COLUMN_TYPE`
+  LogicalType new_type;
+  std::unique_ptr<Expr> using_expr;
+
+  // `ADD_PRIMARY_KEY`
+  std::vector<std::string> pk_columns;
+
+  // `ADD_UNIQUE`, `ADD_CHECK`, `ADD_FOREIGN_KEY`
+  UniqueConstraintSpec unique_spec;
+  CheckConstraintSpec check_spec;
+  ForeignKeySpec fk_spec;
+};
+
+// `ALTER TABLE [IF EXISTS] [schema.]table <action> [, <action> ...]`.
+struct AlterTableStmt : Statement {
+  std::string schema_name;
+  std::string table_name;
+  bool if_exists = false;
+  std::vector<AlterTableAction> actions;
+
+  AlterTableStmt() noexcept : Statement(StmtKind::ALTER_TABLE) {}
 };
 
 struct SelectStmt;
@@ -825,13 +917,27 @@ struct CreateIndexStmt : Statement {
   CreateIndexStmt() noexcept : Statement(StmtKind::CREATE_INDEX) {}
 };
 
-// `DROP INDEX [IF EXISTS] [schema.]index_name`.
+// `DROP INDEX [IF EXISTS] [schema.]index_name [RESTRICT | CASCADE]`.
 struct DropIndexStmt : Statement {
   std::string schema_name;
   std::string index_name;
   bool if_exists = false;
+  bool cascade = false;
 
   DropIndexStmt() noexcept : Statement(StmtKind::DROP_INDEX) {}
+};
+
+// `CREATE TABLE [IF NOT EXISTS] [schema.]table [(col_names...)] AS <SelectStmt>
+//  [WITH [NO] DATA]`.
+struct CreateTableAsStmt : Statement {
+  std::string schema_name;
+  std::string table_name;
+  bool if_not_exists = false;
+  bool skip_data = false;
+  std::vector<std::string> col_names;
+  std::unique_ptr<SelectStmt> query;
+
+  CreateTableAsStmt() noexcept : Statement(StmtKind::CREATE_TABLE_AS) {}
 };
 
 // Single `col = value` assignment inside `UPDATE ... SET` or

@@ -744,8 +744,89 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterSeqStmt(
   return out;
 }
 
+// Translates PostgreSQL's 1-character `fk_del_action` / `fk_upd_action` code
+// (`""` or `"a"`, `"r"`, `"c"`, `"n"`, `"d"`) into `ForeignKeyAction`.
+Result<ForeignKeyAction> ParseFkActionCode(std::string_view code) {
+  if (code.empty() || code == "a") return ForeignKeyAction::NO_ACTION;
+  if (code == "r") return ForeignKeyAction::RESTRICT;
+  if (code == "c") return ForeignKeyAction::CASCADE;
+  if (code == "n") return ForeignKeyAction::SET_NULL;
+  if (code == "d") return ForeignKeyAction::SET_DEFAULT;
+  return Unsupported(fmt::format("FOREIGN KEY action '{}'", code));
+}
+
+// Parses a `CONSTR_FOREIGN` node into `ast::ForeignKeySpec`. When
+// `inline_col_name` is non-empty, populates `spec.columns = {inline_col_name}`
+// (column-level `REFERENCES`); otherwise reads `constraint.fk_attrs`.
+Result<ast::ForeignKeySpec> ParseForeignKeyConstraint(
+    const PgQuery__Constraint& constraint, std::string_view inline_col_name) {
+  if (constraint.deferrable || constraint.initdeferred) {
+    return Unsupported("DEFERRABLE foreign key constraint");
+  }
+  if (constraint.skip_validation) {
+    return Unsupported("NOT VALID foreign key constraint");
+  }
+  if (!PbNodes(constraint.fk_del_set_cols, constraint.n_fk_del_set_cols)
+           .empty()) {
+    return Unsupported("ON DELETE SET NULL/DEFAULT (column_list)");
+  }
+  if (constraint.fk_with_period || constraint.pk_with_period) {
+    return Unsupported("PERIOD foreign key constraint");
+  }
+
+  const std::string_view match_type = PbStr(constraint.fk_matchtype);
+  if (!match_type.empty() && match_type != "s") {
+    return Unsupported("FOREIGN KEY MATCH FULL / MATCH PARTIAL");
+  }
+
+  if (constraint.pktable == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CONSTR_FOREIGN missing pktable");
+  }
+  auto ref_rel = ParseRangeVar(*constraint.pktable, /*allow_alias=*/false);
+  if (!ref_rel.ok()) return ref_rel.status();
+
+  auto on_del = ParseFkActionCode(PbStr(constraint.fk_del_action));
+  if (!on_del.ok()) return on_del.status();
+  auto on_upd = ParseFkActionCode(PbStr(constraint.fk_upd_action));
+  if (!on_upd.ok()) return on_upd.status();
+
+  ast::ForeignKeySpec spec;
+  spec.name = std::string(PbStr(constraint.conname));
+  spec.ref_schema = std::move(ref_rel.value().schema_name);
+  spec.ref_table = std::move(ref_rel.value().table_name);
+  spec.on_delete = on_del.value();
+  spec.on_update = on_upd.value();
+
+  if (!inline_col_name.empty()) {
+    spec.columns.emplace_back(inline_col_name);
+  } else {
+    const auto fk_nodes = PbNodes(constraint.fk_attrs, constraint.n_fk_attrs);
+    if (fk_nodes.empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: table FOREIGN KEY missing fk_attrs");
+    }
+    spec.columns.reserve(fk_nodes.size());
+    for (const PgQuery__Node* n : fk_nodes) {
+      auto col_name = ExtractPgStringNode(n);
+      if (!col_name.ok()) return col_name.status();
+      spec.columns.push_back(std::move(col_name.value()));
+    }
+  }
+
+  const auto pk_nodes = PbNodes(constraint.pk_attrs, constraint.n_pk_attrs);
+  spec.ref_columns.reserve(pk_nodes.size());
+  for (const PgQuery__Node* n : pk_nodes) {
+    auto col_name = ExtractPgStringNode(n);
+    if (!col_name.ok()) return col_name.status();
+    spec.ref_columns.push_back(std::move(col_name.value()));
+  }
+
+  return spec;
+}
+
 // Applies a single column-level `Constraint` (`PRIMARY KEY`, `NOT NULL`,
-// `NULL`, `DEFAULT`, `IDENTITY`, `CHECK`, `UNIQUE`) onto `col`.
+// `NULL`, `DEFAULT`, `IDENTITY`, `CHECK`, `UNIQUE`, `REFERENCES`) onto `col`.
 Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
                              ast::ColumnSpec* col, bool* saw_null,
                              bool* saw_not_null) {
@@ -762,6 +843,9 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
       }
       col->is_primary_key = true;
       col->nullable = false;
+      if (!PbStr(constraint.conname).empty()) {
+        col->pk_constraint_name = std::string(PbStr(constraint.conname));
+      }
       return Status::Ok();
 
     case PG_QUERY__CONSTR_TYPE__CONSTR_NOTNULL:
@@ -894,6 +978,13 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
       return Status::Ok();
     }
 
+    case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
+      auto fk_res = ParseForeignKeyConstraint(constraint, col->name);
+      if (!fk_res.ok()) return fk_res.status();
+      col->foreign_keys.push_back(std::move(fk_res.value()));
+      return Status::Ok();
+    }
+
     case PG_QUERY__CONSTR_TYPE__CONSTR_GENERATED:
       return Unsupported("GENERATED ALWAYS AS (expr) STORED columns");
 
@@ -904,8 +995,8 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
   }
 }
 
-// Applies a table-level `PRIMARY KEY`, `UNIQUE`, or `CHECK` constraint onto
-// `out`.
+// Applies a table-level `PRIMARY KEY`, `UNIQUE`, `CHECK`, or `FOREIGN KEY`
+// constraint onto `out`.
 Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
                             ast::CreateTableStmt* out) {
   if (constraint.deferrable || constraint.initdeferred) {
@@ -929,6 +1020,9 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
                              "Parser: PRIMARY KEY constraint missing keys");
       }
 
+      if (!PbStr(constraint.conname).empty()) {
+        out->pk_constraint_name = std::string(PbStr(constraint.conname));
+      }
       for (const PgQuery__Node* key_node : key_nodes) {
         auto col_name = ExtractPgStringNode(key_node);
         if (!col_name.ok()) return col_name.status();
@@ -984,6 +1078,13 @@ Status ApplyTableConstraint(const PgQuery__Constraint& constraint,
           std::move(expr.value()),
           std::move(expr_sql),
       });
+      return Status::Ok();
+    }
+
+    case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
+      auto fk_res = ParseForeignKeyConstraint(constraint, /*inline_col=*/"");
+      if (!fk_res.ok()) return fk_res.status();
+      out->foreign_keys.push_back(std::move(fk_res.value()));
       return Status::Ok();
     }
 
@@ -1191,9 +1292,16 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
         PbEnumName(pg_query__object_type__descriptor, stmt.remove_type)));
   }
 
+  const bool is_cascade =
+      (stmt.behavior == PG_QUERY__DROP_BEHAVIOR__DROP_CASCADE);
   if (stmt.behavior != PG_QUERY__DROP_BEHAVIOR__DROP_BEHAVIOR_UNDEFINED &&
-      stmt.behavior != PG_QUERY__DROP_BEHAVIOR__DROP_RESTRICT) {
-    return Unsupported("DROP ... CASCADE");
+      stmt.behavior != PG_QUERY__DROP_BEHAVIOR__DROP_RESTRICT &&
+      stmt.behavior != PG_QUERY__DROP_BEHAVIOR__DROP_CASCADE) {
+    return Unsupported("DROP behavior");
+  }
+  if (is_cascade &&
+      stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE) {
+    return Unsupported("DROP SEQUENCE ... CASCADE");
   }
   if (stmt.concurrent) {
     return Unsupported("DROP CONCURRENTLY");
@@ -1204,12 +1312,46 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: DropStmt missing objects");
   }
-  if (objects.size() != 1) {
+  if (objects.size() != 1 &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
     return Unsupported("dropping multiple objects in one DROP statement");
   }
 
-  // Each target in `DropStmt.objects` for TABLE / INDEX / SEQUENCE is a `List`
-  // of `String` nodes representing `[name]` or `[schema, name]`.
+  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
+    auto out = std::make_unique<ast::DropTableStmt>();
+    out->if_exists = (stmt.missing_ok != 0);
+    out->cascade = is_cascade;
+    out->targets.reserve(objects.size());
+
+    for (const PgQuery__Node* target : objects) {
+      if (target == nullptr || target->node_case != PG_QUERY__NODE__NODE_LIST ||
+          target->list == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: expected List in DropStmt.objects");
+      }
+      const auto items = PbNodes(target->list->items, target->list->n_items);
+      if (items.empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: empty object name list in DropStmt");
+      }
+      auto qname = ExtractPgQualifiedName(
+          items, "cross-database catalog qualification in DROP");
+      if (!qname.ok()) return qname.status();
+
+      out->targets.push_back(ast::TableRef{
+          std::move(qname.value().schema),
+          std::move(qname.value().name),
+          {},
+      });
+    }
+
+    // Mirror the first target into legacy single-table fields for callers.
+    out->schema_name = out->targets[0].schema_name;
+    out->table_name = out->targets[0].table_name;
+    return out;
+  }
+
+  // Single-object `DROP INDEX` / `DROP SEQUENCE`.
   const PgQuery__Node* target = objects[0];
   if (target == nullptr || target->node_case != PG_QUERY__NODE__NODE_LIST ||
       target->list == nullptr) {
@@ -1235,21 +1377,399 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     out->schema_name = std::move(schema_name);
     out->index_name = std::move(obj_name);
     out->if_exists = (stmt.missing_ok != 0);
+    out->cascade = is_cascade;
     return out;
   }
 
-  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE) {
-    auto out = std::make_unique<ast::DropSequenceStmt>();
-    out->schema_name = std::move(schema_name);
-    out->seq_name = std::move(obj_name);
-    out->if_exists = (stmt.missing_ok != 0);
-    return out;
-  }
-
-  auto out = std::make_unique<ast::DropTableStmt>();
+  auto out = std::make_unique<ast::DropSequenceStmt>();
   out->schema_name = std::move(schema_name);
-  out->table_name = std::move(obj_name);
+  out->seq_name = std::move(obj_name);
   out->if_exists = (stmt.missing_ok != 0);
+  return out;
+}
+
+// Parses `ALTER TABLE [IF EXISTS] [schema.]table <cmd> [, <cmd> ...]`.
+Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
+    const PgQuery__AlterTableStmt& stmt) {
+  if (stmt.objtype != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
+    return Unsupported(fmt::format(
+        "ALTER {}",
+        PbEnumName(pg_query__object_type__descriptor, stmt.objtype)));
+  }
+  if (stmt.relation == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: AlterTableStmt missing relation");
+  }
+
+  auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
+  if (!rel.ok()) return rel.status();
+
+  auto out = std::make_unique<ast::AlterTableStmt>();
+  out->schema_name = std::move(rel.value().schema_name);
+  out->table_name = std::move(rel.value().table_name);
+  out->if_exists = (stmt.missing_ok != 0);
+
+  const auto cmds = PbNodes(stmt.cmds, stmt.n_cmds);
+  if (cmds.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "ALTER TABLE requires at least one action");
+  }
+  out->actions.reserve(cmds.size());
+
+  for (const PgQuery__Node* cmd_node : cmds) {
+    if (cmd_node == nullptr ||
+        cmd_node->node_case != PG_QUERY__NODE__NODE_ALTER_TABLE_CMD ||
+        cmd_node->alter_table_cmd == nullptr) {
+      return Unsupported("unexpected node in AlterTableStmt.cmds");
+    }
+    const PgQuery__AlterTableCmd& cmd = *cmd_node->alter_table_cmd;
+    ast::AlterTableAction action;
+    action.if_exists = (cmd.missing_ok != 0);
+    action.if_not_exists = (cmd.missing_ok != 0);
+    action.cascade = (cmd.behavior == PG_QUERY__DROP_BEHAVIOR__DROP_CASCADE);
+
+    switch (cmd.subtype) {
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_AddColumn: {
+        if (cmd.def == nullptr ||
+            cmd.def->node_case != PG_QUERY__NODE__NODE_COLUMN_DEF ||
+            cmd.def->column_def == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_AddColumn missing ColumnDef");
+        }
+        auto col_res = ParseColumnDef(*cmd.def->column_def);
+        if (!col_res.ok()) return col_res.status();
+        action.kind = ast::AlterTableActionKind::ADD_COLUMN;
+        action.column_spec = std::move(col_res.value());
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_DropColumn: {
+        action.kind = ast::AlterTableActionKind::DROP_COLUMN;
+        action.col_name = std::string(PbStr(cmd.name));
+        if (action.col_name.empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_DropColumn missing column name");
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_ColumnDefault: {
+        action.col_name = std::string(PbStr(cmd.name));
+        if (action.col_name.empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_ColumnDefault missing column name");
+        }
+        if (cmd.def == nullptr) {
+          action.kind = ast::AlterTableActionKind::DROP_DEFAULT;
+        } else {
+          auto expr = ParseExpr(cmd.def);
+          if (!expr.ok()) return expr.status();
+          action.kind = ast::AlterTableActionKind::SET_DEFAULT;
+          action.default_expr_sql = ast::FormatExpr(*expr.value());
+          action.default_expr = std::move(expr.value());
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_SetNotNull: {
+        action.kind = ast::AlterTableActionKind::SET_NOT_NULL;
+        action.col_name = std::string(PbStr(cmd.name));
+        if (action.col_name.empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_SetNotNull missing column name");
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_DropNotNull: {
+        action.kind = ast::AlterTableActionKind::DROP_NOT_NULL;
+        action.col_name = std::string(PbStr(cmd.name));
+        if (action.col_name.empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_DropNotNull missing column name");
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_AlterColumnType: {
+        if (cmd.def == nullptr ||
+            cmd.def->node_case != PG_QUERY__NODE__NODE_COLUMN_DEF ||
+            cmd.def->column_def == nullptr ||
+            cmd.def->column_def->type_name == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_AlterColumnType missing type_name");
+        }
+        const PgQuery__ColumnDef& cdef = *cmd.def->column_def;
+        if (cdef.coll_clause != nullptr) {
+          return Unsupported("COLLATE in ALTER COLUMN TYPE");
+        }
+        auto new_type = ParseTypeName(*cdef.type_name);
+        if (!new_type.ok()) return new_type.status();
+
+        action.kind = ast::AlterTableActionKind::ALTER_COLUMN_TYPE;
+        action.col_name = std::string(PbStr(cmd.name));
+        action.new_type = new_type.value();
+        if (cdef.raw_default != nullptr) {
+          auto using_res = ParseExpr(cdef.raw_default);
+          if (!using_res.ok()) return using_res.status();
+          action.using_expr = std::move(using_res.value());
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_AddConstraint: {
+        if (cmd.def == nullptr ||
+            cmd.def->node_case != PG_QUERY__NODE__NODE_CONSTRAINT ||
+            cmd.def->constraint == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_AddConstraint missing Constraint");
+        }
+        const PgQuery__Constraint& con = *cmd.def->constraint;
+        if (con.deferrable || con.initdeferred) {
+          return Unsupported("DEFERRABLE constraint in ALTER TABLE");
+        }
+        if (con.skip_validation) {
+          return Unsupported("NOT VALID constraint in ALTER TABLE");
+        }
+
+        switch (con.contype) {
+          case PG_QUERY__CONSTR_TYPE__CONSTR_PRIMARY: {
+            if (!PbNodes(con.including, con.n_including).empty() ||
+                con.where_clause != nullptr) {
+              return Unsupported("PRIMARY KEY INCLUDE/WHERE in ALTER TABLE");
+            }
+            const auto keys = PbNodes(con.keys, con.n_keys);
+            if (keys.empty()) {
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "Parser: ADD PRIMARY KEY missing keys");
+            }
+            action.kind = ast::AlterTableActionKind::ADD_PRIMARY_KEY;
+            action.constraint_name = std::string(PbStr(con.conname));
+            action.pk_columns.reserve(keys.size());
+            for (const PgQuery__Node* k : keys) {
+              auto cn = ExtractPgStringNode(k);
+              if (!cn.ok()) return cn.status();
+              action.pk_columns.push_back(std::move(cn.value()));
+            }
+            break;
+          }
+
+          case PG_QUERY__CONSTR_TYPE__CONSTR_UNIQUE: {
+            if (con.nulls_not_distinct) {
+              return Unsupported("UNIQUE NULLS NOT DISTINCT in ALTER TABLE");
+            }
+            if (!PbNodes(con.including, con.n_including).empty() ||
+                con.where_clause != nullptr ||
+                !PbStr(con.indexspace).empty()) {
+              return Unsupported(
+                  "UNIQUE INCLUDE/WHERE/TABLESPACE in ALTER TABLE");
+            }
+            const auto keys = PbNodes(con.keys, con.n_keys);
+            if (keys.empty()) {
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "Parser: ADD UNIQUE missing keys");
+            }
+            action.kind = ast::AlterTableActionKind::ADD_UNIQUE;
+            action.unique_spec.name = std::string(PbStr(con.conname));
+            action.unique_spec.columns.reserve(keys.size());
+            for (const PgQuery__Node* k : keys) {
+              auto cn = ExtractPgStringNode(k);
+              if (!cn.ok()) return cn.status();
+              action.unique_spec.columns.push_back(std::move(cn.value()));
+            }
+            break;
+          }
+
+          case PG_QUERY__CONSTR_TYPE__CONSTR_CHECK: {
+            if (con.is_no_inherit) {
+              return Unsupported("NO INHERIT CHECK constraint in ALTER TABLE");
+            }
+            if (con.raw_expr == nullptr) {
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "Parser: ADD CHECK missing raw_expr");
+            }
+            auto expr = ParseExpr(con.raw_expr);
+            if (!expr.ok()) return expr.status();
+            action.kind = ast::AlterTableActionKind::ADD_CHECK;
+            action.check_spec.name = std::string(PbStr(con.conname));
+            action.check_spec.expr_sql = ast::FormatExpr(*expr.value());
+            action.check_spec.expr = std::move(expr.value());
+            break;
+          }
+
+          case PG_QUERY__CONSTR_TYPE__CONSTR_FOREIGN: {
+            auto fk_res = ParseForeignKeyConstraint(con, /*inline_col=*/"");
+            if (!fk_res.ok()) return fk_res.status();
+            action.kind = ast::AlterTableActionKind::ADD_FOREIGN_KEY;
+            action.fk_spec = std::move(fk_res.value());
+            break;
+          }
+
+          default:
+            return Unsupported(fmt::format(
+                "ALTER TABLE ADD constraint '{}'",
+                PbEnumName(pg_query__constr_type__descriptor, con.contype)));
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_DropConstraint: {
+        action.kind = ast::AlterTableActionKind::DROP_CONSTRAINT;
+        action.constraint_name = std::string(PbStr(cmd.name));
+        if (action.constraint_name.empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_DropConstraint missing name");
+        }
+        break;
+      }
+
+      default:
+        return Unsupported(fmt::format(
+            "ALTER TABLE action '{}'",
+            PbEnumName(pg_query__alter_table_type__descriptor, cmd.subtype)));
+    }
+
+    out->actions.push_back(std::move(action));
+  }
+
+  return out;
+}
+
+// Parses `ALTER TABLE [IF EXISTS] t RENAME TO t2` and
+// `ALTER TABLE [IF EXISTS] t RENAME [COLUMN] c1 TO c2` into `AlterTableStmt`.
+Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
+    const PgQuery__RenameStmt& stmt) {
+  if (stmt.relation == nullptr) {
+    return Unsupported("RENAME statement without table relation");
+  }
+
+  if (stmt.rename_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
+      !(stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_COLUMN &&
+        stmt.relation_type == PG_QUERY__OBJECT_TYPE__OBJECT_TABLE)) {
+    return Unsupported(fmt::format(
+        "RENAME {}",
+        PbEnumName(pg_query__object_type__descriptor, stmt.rename_type)));
+  }
+
+  auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
+  if (!rel.ok()) return rel.status();
+
+  const std::string_view new_name = PbStr(stmt.newname);
+  if (new_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "RENAME missing new name");
+  }
+
+  auto out = std::make_unique<ast::AlterTableStmt>();
+  out->schema_name = std::move(rel.value().schema_name);
+  out->table_name = std::move(rel.value().table_name);
+  out->if_exists = (stmt.missing_ok != 0);
+
+  ast::AlterTableAction action;
+  if (stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
+    action.kind = ast::AlterTableActionKind::RENAME_TABLE;
+    action.new_name = std::string(new_name);
+  } else {
+    const std::string_view old_col = PbStr(stmt.subname);
+    if (old_col.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "RENAME COLUMN missing source column name");
+    }
+    action.kind = ast::AlterTableActionKind::RENAME_COLUMN;
+    action.col_name = std::string(old_col);
+    action.new_name = std::string(new_name);
+  }
+  out->actions.push_back(std::move(action));
+  return out;
+}
+
+// Parses `TRUNCATE [TABLE] t1 [, t2 ...] [RESTART|CONTINUE IDENTITY]
+// [RESTRICT|CASCADE]`.
+Result<std::unique_ptr<ast::Statement>> ParseTruncateStmt(
+    const PgQuery__TruncateStmt& stmt) {
+  const auto rels = PbNodes(stmt.relations, stmt.n_relations);
+  if (rels.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "TRUNCATE requires at least one table");
+  }
+
+  auto out = std::make_unique<ast::TruncateStmt>();
+  out->restart_identity = (stmt.restart_seqs != 0);
+  out->cascade = (stmt.behavior == PG_QUERY__DROP_BEHAVIOR__DROP_CASCADE);
+  out->targets.reserve(rels.size());
+
+  for (const PgQuery__Node* r_node : rels) {
+    if (r_node == nullptr ||
+        r_node->node_case != PG_QUERY__NODE__NODE_RANGE_VAR ||
+        r_node->range_var == nullptr) {
+      return Unsupported("unexpected node in TruncateStmt.relations");
+    }
+    auto ref = ParseRangeVar(*r_node->range_var, /*allow_alias=*/false);
+    if (!ref.ok()) return ref.status();
+    out->targets.push_back(std::move(ref.value()));
+  }
+  return out;
+}
+
+// Parses `CREATE TABLE [IF NOT EXISTS] t [(c1, ...)] AS <SelectStmt>
+// [WITH [NO] DATA]`. Rejects `CREATE MATERIALIZED VIEW` and `SELECT ... INTO`.
+Result<std::unique_ptr<ast::Statement>> ParseCreateTableAsStmt(
+    const PgQuery__CreateTableAsStmt& stmt) {
+  if (stmt.is_select_into) {
+    return Unsupported("SELECT ... INTO");
+  }
+  if (stmt.objtype != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
+    return Unsupported(fmt::format(
+        "CREATE {} AS",
+        PbEnumName(pg_query__object_type__descriptor, stmt.objtype)));
+  }
+  if (stmt.into == nullptr || stmt.into->rel == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CreateTableAsStmt missing into clause");
+  }
+  const PgQuery__IntoClause& into = *stmt.into;
+  if (!PbStr(into.access_method).empty()) {
+    return Unsupported("USING access method in CREATE TABLE AS");
+  }
+  if (!PbNodes(into.options, into.n_options).empty()) {
+    return Unsupported("WITH storage options in CREATE TABLE AS");
+  }
+  if (into.on_commit !=
+          PG_QUERY__ON_COMMIT_ACTION__ON_COMMIT_ACTION_UNDEFINED &&
+      into.on_commit != PG_QUERY__ON_COMMIT_ACTION__ONCOMMIT_NOOP) {
+    return Unsupported("ON COMMIT actions in CREATE TABLE AS");
+  }
+  if (!PbStr(into.table_space_name).empty()) {
+    return Unsupported("TABLESPACE in CREATE TABLE AS");
+  }
+
+  auto rel = ParseRangeVar(*into.rel, /*allow_alias=*/false);
+  if (!rel.ok()) return rel.status();
+
+  if (stmt.query == nullptr ||
+      stmt.query->node_case != PG_QUERY__NODE__NODE_SELECT_STMT ||
+      stmt.query->select_stmt == nullptr) {
+    return Unsupported("non-SELECT query in CREATE TABLE AS");
+  }
+  auto bound_query =
+      ParseSelectStmtNode(*stmt.query->select_stmt,
+                          /*allow_locking_clause=*/false);
+  if (!bound_query.ok()) return bound_query.status();
+
+  auto out = std::make_unique<ast::CreateTableAsStmt>();
+  out->schema_name = std::move(rel.value().schema_name);
+  out->table_name = std::move(rel.value().table_name);
+  out->if_not_exists = (stmt.if_not_exists != 0);
+  out->skip_data = (into.skip_data != 0);
+  out->query = std::move(bound_query.value());
+
+  const auto cnames = PbNodes(into.col_names, into.n_col_names);
+  out->col_names.reserve(cnames.size());
+  for (const PgQuery__Node* cn : cnames) {
+    auto s = ExtractPgStringNode(cn);
+    if (!s.ok()) return s.status();
+    out->col_names.push_back(std::move(s.value()));
+  }
+
   return out;
 }
 
@@ -2523,6 +3043,22 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
     case PG_QUERY__NODE__NODE_ALTER_SEQ_STMT:
       if (node->alter_seq_stmt == nullptr) break;
       return ParseAlterSeqStmt(*node->alter_seq_stmt);
+
+    case PG_QUERY__NODE__NODE_ALTER_TABLE_STMT:
+      if (node->alter_table_stmt == nullptr) break;
+      return ParseAlterTableStmt(*node->alter_table_stmt);
+
+    case PG_QUERY__NODE__NODE_RENAME_STMT:
+      if (node->rename_stmt == nullptr) break;
+      return ParseRenameStmt(*node->rename_stmt);
+
+    case PG_QUERY__NODE__NODE_TRUNCATE_STMT:
+      if (node->truncate_stmt == nullptr) break;
+      return ParseTruncateStmt(*node->truncate_stmt);
+
+    case PG_QUERY__NODE__NODE_CREATE_TABLE_AS_STMT:
+      if (node->create_table_as_stmt == nullptr) break;
+      return ParseCreateTableAsStmt(*node->create_table_as_stmt);
 
     default:
       return Unsupported(fmt::format("statement '{}'", PbNodeTypeName(node)));

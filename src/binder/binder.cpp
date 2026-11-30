@@ -1849,6 +1849,12 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
       return BindCreateTable(static_cast<const ast::CreateTableStmt&>(stmt),
                              catalog);
 
+    case ast::StmtKind::CREATE_TABLE_AS:
+    case ast::StmtKind::ALTER_TABLE:
+    case ast::StmtKind::TRUNCATE:
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "statement execution not yet wired");
+
     case ast::StmtKind::DROP_TABLE:
       return BindDropTable(static_cast<const ast::DropTableStmt&>(stmt));
 

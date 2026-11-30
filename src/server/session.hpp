@@ -331,6 +331,11 @@ class Session {
   [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
   [[nodiscard]] Status AcquireMdlTargets(
       uint64_t owner_id, const std::vector<MdlLockTarget>& targets);
+  [[nodiscard]] Status AcquireClosureMdl(
+      uint64_t owner_id,
+      const std::function<std::vector<MdlLockTarget>(const Catalog&)>&
+          compute_targets,
+      std::string_view op_name);
   [[nodiscard]] Status AcquireDropIndexMdl(uint64_t owner_id,
                                            const ast::DropIndexStmt& stmt);
   [[nodiscard]] Status AcquireDropTableMdl(uint64_t owner_id,
