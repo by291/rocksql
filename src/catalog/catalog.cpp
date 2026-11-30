@@ -324,6 +324,7 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
     entry.pk_col_indices.push_back(rowid_idx);
   } else {
     entry.has_hidden_rowid = false;
+    entry.pk_constraint_name = req.pk_constraint_name;
     entry.pk_col_indices.reserve(req.pk_column_names.size());
     std::unordered_set<uint32_t> seen_pk_cols;
 
@@ -348,6 +349,10 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
       entry.pk_col_indices.push_back(pk_idx);
     }
   }
+
+  // Initialize monotonic per-table column & FK ID allocators.
+  entry.next_col_id = static_cast<uint32_t>(entry.columns.size());
+  entry.next_fk_id = 1;
 
   // Validate and attach table/column `CHECK` constraints.
   if (!req.check_constraints.empty()) {
@@ -1638,6 +1643,88 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
   const int64_t allocated = seq.next_id;
   ++seq.next_id;
   return allocated;
+}
+
+std::vector<
+    std::pair<std::shared_ptr<const TableCatalogEntry>, ForeignKeyConstraintDef>>
+Catalog::ListReferencingForeignKeys(uint32_t parent_table_id) const {
+  std::vector<
+      std::pair<std::shared_ptr<const TableCatalogEntry>, ForeignKeyConstraintDef>>
+      result;
+  // `ListTables()` is already viewer-aware (`ScopedCatalogTxnView`) and
+  // sorted deterministically by `table_id`.
+  for (const auto& tbl : ListTables()) {
+    if (tbl == nullptr || tbl->foreign_keys.empty()) {
+      continue;
+    }
+    for (const ForeignKeyConstraintDef& fk : tbl->foreign_keys) {
+      if (fk.ref_table_id == parent_table_id) {
+        result.emplace_back(tbl, fk);
+      }
+    }
+  }
+  std::sort(result.begin(), result.end(),
+            [](const auto& a, const auto& b) {
+              if (a.first->table_id != b.first->table_id) {
+                return a.first->table_id < b.first->table_id;
+              }
+              return a.second.fk_id < b.second.fk_id;
+            });
+  return result;
+}
+
+bool Catalog::HasCoveringUniqueKey(const TableCatalogEntry& table,
+                                   const std::vector<uint32_t>& ref_col_ids,
+                                   uint32_t excluded_index_id,
+                                   bool exclude_pk) noexcept {
+  if (ref_col_ids.empty()) {
+    return false;
+  }
+
+  // Sort a copy of `ref_col_ids` for exact order-insensitive set comparison
+  // (PostgreSQL allows `REFERENCES parent(b, a)` when `UNIQUE(a, b)` exists).
+  std::vector<uint32_t> target = ref_col_ids;
+  std::sort(target.begin(), target.end());
+  if (std::adjacent_find(target.begin(), target.end()) != target.end()) {
+    return false;
+  }
+
+  auto matches_col_indices = [&](const std::vector<uint32_t>& col_indices) {
+    if (col_indices.size() != target.size()) {
+      return false;
+    }
+    std::vector<uint32_t> candidate;
+    candidate.reserve(col_indices.size());
+    for (uint32_t ci : col_indices) {
+      if (ci >= table.columns.size()) {
+        return false;
+      }
+      candidate.push_back(table.columns[ci].col_id);
+    }
+    std::sort(candidate.begin(), candidate.end());
+    return candidate == target;
+  };
+
+  if (!exclude_pk && !table.has_hidden_rowid && !table.pk_col_indices.empty() &&
+      matches_col_indices(table.pk_col_indices)) {
+    return true;
+  }
+
+  for (const IndexCatalogEntry& idx : table.indexes) {
+    if (!idx.is_unique || idx.index_id == excluded_index_id) {
+      continue;
+    }
+    std::vector<uint32_t> idx_cols;
+    idx_cols.reserve(idx.key_columns.size());
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      idx_cols.push_back(kc.col_idx);
+    }
+    if (matches_col_indices(idx_cols)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 }  // namespace rocksql

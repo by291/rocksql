@@ -144,13 +144,16 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
   if (auto seq = catalog->GetSequence(schema, rel); seq.ok()) {
     return PgSequenceOid(seq.value().seq_id);
   }
-  constexpr std::string_view kPkeySuffix = "_pkey";
-  if (rel.size() > kPkeySuffix.size() &&
-      std::string_view(rel).ends_with(kPkeySuffix)) {
-    std::string_view stem(rel.data(), rel.size() - kPkeySuffix.size());
-    if (auto tbl = catalog->GetTable(schema, stem);
-        tbl.ok() && HasExplicitPrimaryKey(*tbl.value())) {
-      return PgPkIndexOid(tbl.value()->table_id);
+
+  // Match explicit primary-key constraint/index names (including custom
+  // `CONSTRAINT my_pk PRIMARY KEY` and PK names preserved across `RENAME TO`).
+  const std::string_view norm_schema =
+      schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                     : std::string_view{schema};
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl != nullptr && tbl->schema_name == norm_schema &&
+        HasExplicitPrimaryKey(*tbl) && tbl->EffectivePkName() == rel) {
+      return PgPkIndexOid(tbl->table_id);
     }
   }
 

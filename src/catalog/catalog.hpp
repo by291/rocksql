@@ -143,11 +143,17 @@ struct CatalogCommitPlan {
   // `TxnManager::ExecuteBarrierDdlCommit`.
   std::unordered_set<uint64_t> created_index_keys;
 
-  // Surviving table snapshots containing one or more newly created indexes in
-  // `created_index_keys`. Serialized into `table:<tid>` inside
-  // `ExecuteBarrierDdlCommit` once `effective_commit_ts` is known.
-  std::vector<std::shared_ptr<const TableCatalogEntry>>
-      tables_with_created_indexes;
+  // Surviving `table_id`s that underwent a destructive row-layout rewrite
+  // (`ADD/DROP COLUMN`, `ALTER COLUMN TYPE`, `ADD/DROP PRIMARY KEY`) inside
+  // this transaction whose `min_compatible_read_ts` must be stamped with
+  // `effective_commit_ts` inside `TxnManager::ExecuteBarrierDdlCommit`.
+  std::unordered_set<uint32_t> rewritten_table_ids;
+
+  // Surviving table snapshots requiring commit-timestamp stamping (either one
+  // or more newly created indexes in `created_index_keys`, or membership in
+  // `rewritten_table_ids`). Serialized into `table:<tid>` inside
+  // `ExecuteBarrierDdlCommit` once `effective_commit_ts` is allocated.
+  std::vector<std::shared_ptr<const TableCatalogEntry>> tables_to_stamp;
 
   // Half-open `cf_data` `[start, end)` ranges for pre-existing committed tables
   // or indexes dropped in this transaction. Persisted atomically into
@@ -308,11 +314,13 @@ class Catalog {
   [[nodiscard]] static std::string GcDropMetaKey(uint64_t drop_id);
 
   // Serializes `table` into `table:<tid>` JSON while stamping `created_commit_ts
-  // = commit_ts` on every index whose `(table_id, index_id)` belongs to
-  // `created_index_keys`. Pure-memory helper requiring zero locks.
-  [[nodiscard]] static Result<std::string> BuildTableMetaJsonWithStampedIndexes(
+  // = commit_ts` on every index in `created_index_keys` and stamping
+  // `min_compatible_read_ts = commit_ts` when `table.table_id` is in
+  // `rewritten_table_ids`. Pure-memory helper requiring zero locks.
+  [[nodiscard]] static Result<std::string> BuildTableMetaJsonForCommit(
       const TableCatalogEntry& table,
       const std::unordered_set<uint64_t>& created_index_keys,
+      const std::unordered_set<uint32_t>& rewritten_table_ids,
       uint64_t commit_ts);
 
   // Allocates the next strictly monotonic deferred-drop record ID.
@@ -400,6 +408,52 @@ class Catalog {
                                          std::string_view seq_name,
                                          bool if_exists, uint64_t txn_id,
                                          size_t savepoint_depth);
+
+  // Stages an updated `TableCatalogEntry` snapshot (e.g., `ALTER TABLE`, FK
+  // `CASCADE` stripping on child tables) inside `txn_overlays_[txn_id]`,
+  // updating table-name overrides, index-name overrides, dropped/created index
+  // tracking, `rewritten_table_ids`, and `cleared_stats_table_ids` atomically.
+  [[nodiscard]] Status StageTableMutationInTxn(
+      uint64_t txn_id, size_t savepoint_depth,
+      std::shared_ptr<const TableCatalogEntry> updated,
+      const TableOverlayMutationFlags& flags);
+
+  // Allocates a fresh global monotonic `index_id` for a transactional DDL
+  // index creation or rebuild (`ALTER TABLE`), updating `min_next_index_id`.
+  [[nodiscard]] Result<uint32_t> AllocateIndexIdInTxn(uint64_t txn_id,
+                                                      size_t savepoint_depth);
+
+  // Removes a column-owned sequence inside `txn_overlays_[txn_id]` (bypassing
+  // standalone `2BP01` checks for `ALTER TABLE DROP COLUMN` cascade drops).
+  [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id, uint64_t txn_id,
+                                              size_t savepoint_depth);
+
+  // Marks `stats:<table_id>` for deletion on commit (used by `TRUNCATE` and
+  // row-rewriting `ALTER TABLE`).
+  [[nodiscard]] Status ClearTableStatsInTxn(uint32_t table_id, uint64_t txn_id,
+                                            size_t savepoint_depth);
+
+  // Checks RocksDB `cf_data` for any committed MVCC entry in `table_id`'s key
+  // range with `commit_ts > txn.read_ts()` (mirroring `CreateIndexInTxn`'s
+  // `REPEATABLE READ` / `SERIALIZABLE` concurrent-write guard). Returns `false`
+  // immediately for tables created within `txn` itself or under `READ COMMITTED`.
+  [[nodiscard]] Result<bool> HasPostSnapshotCommittedWrites(
+      uint32_t table_id, const Transaction& txn) const;
+
+  // Returns all visible `(child_table, fk_def)` pairs whose `ref_table_id ==
+  // parent_table_id` (including self-referencing FKs), sorted deterministically
+  // by `(child.table_id, fk.fk_id)`.
+  [[nodiscard]] std::vector<
+      std::pair<std::shared_ptr<const TableCatalogEntry>, ForeignKeyConstraintDef>>
+  ListReferencingForeignKeys(uint32_t parent_table_id) const;
+
+  // Returns true iff `table` has an explicit PRIMARY KEY or a UNIQUE index
+  // (excluding optional `excluded_index_id` and `exclude_pk`) whose column set
+  // equals `ref_col_ids` (order-insensitive, matching PostgreSQL FK rules).
+  [[nodiscard]] static bool HasCoveringUniqueKey(
+      const TableCatalogEntry& table,
+      const std::vector<uint32_t>& ref_col_ids,
+      uint32_t excluded_index_id = 0, bool exclude_pk = false) noexcept;
 
   // Synchronizes `txn_overlays_[txn_id]` savepoint snapshots 1:1 with
   // `Transaction`'s savepoint stack (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`).
@@ -576,6 +630,8 @@ class Catalog {
       std::unordered_set<uint32_t> created_table_ids;
       std::unordered_set<uint64_t> created_index_keys;
       std::unordered_set<uint64_t> dropped_index_keys;
+      std::unordered_set<uint32_t> rewritten_table_ids;
+      std::unordered_set<uint32_t> cleared_stats_table_ids;
 
       // Rollbackable sequence metadata & staged runtime state (covers both
       // `CREATE SEQUENCE` and `ALTER SEQUENCE [RESTART]` inside `IN_TXN`).

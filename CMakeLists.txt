@@ -173,6 +173,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_test.cpp
     tests/unit/catalog_index_test.cpp
     tests/unit/p2_2a_catalog_sequence_test.cpp
+    tests/unit/p2_2b_catalog_fk_overlay_test.cpp
     tests/unit/virtual_catalog_test.cpp
     tests/unit/parser_test.cpp
     tests/unit/column_binding_test.cpp

@@ -96,9 +96,10 @@ std::string Catalog::GcDropMetaKey(uint64_t drop_id) {
   return fmt::format("{}{:020}", kGcDropKeyPrefix, drop_id);
 }
 
-Result<std::string> Catalog::BuildTableMetaJsonWithStampedIndexes(
+Result<std::string> Catalog::BuildTableMetaJsonForCommit(
     const TableCatalogEntry& table,
     const std::unordered_set<uint64_t>& created_index_keys,
+    const std::unordered_set<uint32_t>& rewritten_table_ids,
     uint64_t commit_ts) {
   TableCatalogEntry stamped = table;
   for (IndexCatalogEntry& idx : stamped.indexes) {
@@ -106,6 +107,9 @@ Result<std::string> Catalog::BuildTableMetaJsonWithStampedIndexes(
             EncodeIndexKeyId(stamped.table_id, idx.index_id))) {
       idx.created_commit_ts = commit_ts;
     }
+  }
+  if (rewritten_table_ids.contains(stamped.table_id)) {
+    stamped.min_compatible_read_ts = commit_ts;
   }
   return catalog_detail::SerializeTableJson(stamped);
 }
@@ -1035,17 +1039,17 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         return true;
       }
     }
-    constexpr std::string_view kPkeySuffix = "_pkey";
-    if (name.size() > kPkeySuffix.size() &&
-        std::string_view(name).ends_with(kPkeySuffix)) {
-      const std::string_view stem(name.data(),
-                                  name.size() - kPkeySuffix.size());
-      if (const auto ptit = tables_by_name_.find(SchemaObjectView{schema, stem});
-          ptit != tables_by_name_.end() &&
-          ptit->second->table_id != self_tid &&
-          !st.deleted_table_ids.contains(ptit->second->table_id) &&
-          !ptit->second->has_hidden_rowid &&
-          !ptit->second->pk_col_indices.empty()) {
+    // Check explicit PK constraint/index names (`EffectivePkName()`) across
+    // all committed tables whose PK has not been dropped or replaced in `st`.
+    for (const auto& [ctid, ctbl] : tables_by_id_) {
+      if (ctid == self_tid || st.deleted_table_ids.contains(ctid)) {
+        continue;
+      }
+      const std::shared_ptr<const TableCatalogEntry> effective_tbl =
+          st.upserted_tables.contains(ctid) ? st.upserted_tables.at(ctid)
+                                            : ctbl;
+      if (effective_tbl != nullptr && effective_tbl->schema_name == schema &&
+          effective_tbl->EffectivePkName() == name) {
         return true;
       }
     }
@@ -1065,27 +1069,39 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   for (uint32_t tid : surviving_tids) {
     const std::shared_ptr<const TableCatalogEntry>& entry_ptr =
         st.upserted_tables.at(tid);
-    if (st.created_table_ids.contains(tid)) {
+    const auto global_it = tables_by_id_.find(tid);
+    const bool is_created = st.created_table_ids.contains(tid);
+    const bool is_renamed =
+        !is_created && global_it != tables_by_id_.end() &&
+        (global_it->second->schema_name != entry_ptr->schema_name ||
+         global_it->second->table_name != entry_ptr->table_name);
+
+    if (is_created || is_renamed) {
       if (committed_name_conflicts(entry_ptr->schema_name,
                                    entry_ptr->table_name, tid, 0, 0)) {
         return Status::Error(
             SqlState::DUPLICATE_TABLE,
             "relation \"" + entry_ptr->table_name + "\" already exists");
       }
-      if (!entry_ptr->has_hidden_rowid && !entry_ptr->pk_col_indices.empty()) {
-        const std::string pkey_name = entry_ptr->table_name + "_pkey";
-        if (committed_name_conflicts(entry_ptr->schema_name, pkey_name, tid, 0,
-                                     0)) {
-          return Status::Error(
-              SqlState::DUPLICATE_TABLE,
-              "relation \"" + pkey_name + "\" already exists");
-        }
+    }
+
+    const std::string new_pk_name = entry_ptr->EffectivePkName();
+    const std::string old_pk_name =
+        (global_it != tables_by_id_.end())
+            ? global_it->second->EffectivePkName()
+            : std::string{};
+    if (!new_pk_name.empty() && (is_created || new_pk_name != old_pk_name)) {
+      if (committed_name_conflicts(entry_ptr->schema_name, new_pk_name, tid, 0,
+                                   0)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + new_pk_name + "\" already exists");
       }
     }
+
     for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
       const uint64_t key_id = EncodeIndexKeyId(tid, idx.index_id);
-      if (st.created_index_keys.contains(key_id) ||
-          st.created_table_ids.contains(tid)) {
+      if (st.created_index_keys.contains(key_id) || is_created) {
         if (committed_name_conflicts(idx.schema_name, idx.index_name, 0,
                                      idx.index_id, 0)) {
           return Status::Error(
@@ -1093,6 +1109,13 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
               "relation \"" + idx.index_name + "\" already exists");
         }
       }
+    }
+  }
+
+  for (uint32_t tid : st.cleared_stats_table_ids) {
+    if (!st.deleted_table_ids.contains(tid) &&
+        tables_by_id_.find(tid) != tables_by_id_.end()) {
+      plan.meta_deletes.push_back(catalog_detail::StatsMetaKey(tid));
     }
   }
 
@@ -1112,8 +1135,13 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         }
       }
 
-      if (has_created_index) {
-        plan.tables_with_created_indexes.push_back(entry_ptr);
+      const bool is_rewritten = st.rewritten_table_ids.contains(tid);
+      if (is_rewritten) {
+        plan.rewritten_table_ids.insert(tid);
+      }
+
+      if (has_created_index || is_rewritten) {
+        plan.tables_to_stamp.push_back(entry_ptr);
       } else {
         auto serialized = catalog_detail::SerializeTableJson(*entry_ptr);
         if (!serialized.ok()) {
@@ -1242,7 +1270,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
 
   plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
                          !plan.meta_puts.empty() || !plan.meta_deletes.empty() ||
-                         !plan.tables_with_created_indexes.empty();
+                         !plan.tables_to_stamp.empty();
   return plan;
 }
 
@@ -1332,8 +1360,35 @@ void Catalog::ApplyTxnOverlayCommit(
       }
     }
 
+    // 2b. Remove old `tables_by_name_` entries for renamed surviving tables
+    //     BEFORE promoting any new table names (so swap renames like
+    //     `a -> tmp; b -> a; tmp -> b` never overwrite each other).
+    for (const auto& [tid, entry_ptr] : st.upserted_tables) {
+      if (st.deleted_table_ids.contains(tid)) {
+        continue;
+      }
+      if (const auto git = tables_by_id_.find(tid);
+          git != tables_by_id_.end() &&
+          (git->second->schema_name != entry_ptr->schema_name ||
+           git->second->table_name != entry_ptr->table_name)) {
+        const auto old_name_it = tables_by_name_.find(SchemaObjectView{
+            git->second->schema_name, git->second->table_name});
+        if (old_name_it != tables_by_name_.end() &&
+            old_name_it->second->table_id == tid) {
+          tables_by_name_.erase(old_name_it);
+        }
+      }
+    }
+
+    // 2c. Invalidate in-memory optimizer stats cleared by `TRUNCATE` or
+    //     row-rewriting `ALTER TABLE`.
+    for (uint32_t tid : st.cleared_stats_table_ids) {
+      stats_by_table_id_.erase(tid);
+    }
+
     // 3. Promote all surviving upserted tables (stamping `created_commit_ts =
-    //    commit_ts` on newly created indexes), their index-name entries, and
+    //    commit_ts` on newly created indexes and `min_compatible_read_ts =
+    //    commit_ts` on row-rewritten tables), their index-name entries, and
     //    staged `_rowid` high-water marks into global maps.
     for (const auto& [tid, entry_ptr] : st.upserted_tables) {
       if (st.deleted_table_ids.contains(tid)) {
@@ -1341,22 +1396,30 @@ void Catalog::ApplyTxnOverlayCommit(
       }
 
       std::shared_ptr<const TableCatalogEntry> promoted = entry_ptr;
-      if (commit_ts != 0 && !st.created_index_keys.empty()) {
+      if (commit_ts != 0) {
         bool has_created_idx = false;
-        for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
-          if (st.created_index_keys.contains(
-                  EncodeIndexKeyId(tid, idx.index_id))) {
-            has_created_idx = true;
-            break;
-          }
-        }
-        if (has_created_idx) {
-          TableCatalogEntry stamped = *entry_ptr;
-          for (IndexCatalogEntry& idx : stamped.indexes) {
+        if (!st.created_index_keys.empty()) {
+          for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
             if (st.created_index_keys.contains(
                     EncodeIndexKeyId(tid, idx.index_id))) {
-              idx.created_commit_ts = commit_ts;
+              has_created_idx = true;
+              break;
             }
+          }
+        }
+        const bool is_rewritten = st.rewritten_table_ids.contains(tid);
+        if (has_created_idx || is_rewritten) {
+          TableCatalogEntry stamped = *entry_ptr;
+          if (has_created_idx) {
+            for (IndexCatalogEntry& idx : stamped.indexes) {
+              if (st.created_index_keys.contains(
+                      EncodeIndexKeyId(tid, idx.index_id))) {
+                idx.created_commit_ts = commit_ts;
+              }
+            }
+          }
+          if (is_rewritten) {
+            stamped.min_compatible_read_ts = commit_ts;
           }
           promoted =
               std::make_shared<const TableCatalogEntry>(std::move(stamped));
@@ -1436,6 +1499,240 @@ void Catalog::AbortTxnOverlay(uint64_t txn_id) {
   // `next_table_id_` / `next_index_id_` monotonic so aborted IDs never reuse
   // in-process (and writes zero `cf_meta` bytes).
   txn_overlays_.erase(txn_id);
+}
+
+// =============================================================================
+// Phase 2.2b Transactional Alter / Cascade Overlay Primitives
+// =============================================================================
+
+Result<uint32_t> Catalog::AllocateIndexIdInTxn(uint64_t txn_id,
+                                               size_t savepoint_depth) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  if (next_index_id_ == std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::AllocateIndexIdInTxn exhausted uint32_t index IDs");
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  const uint32_t assigned_id = next_index_id_;
+  ++next_index_id_;
+  ov->min_next_index_id = std::max(ov->min_next_index_id, next_index_id_);
+  return assigned_id;
+}
+
+Status Catalog::StageTableMutationInTxn(
+    uint64_t txn_id, size_t savepoint_depth,
+    std::shared_ptr<const TableCatalogEntry> updated,
+    const TableOverlayMutationFlags& flags) {
+  if (updated == nullptr || updated->table_id == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::StageTableMutationInTxn called with invalid table entry");
+  }
+
+  // Validate JSON serialization eagerly before mutating overlay maps so
+  // malformed entries never leave partial overlay state.
+  if (auto json_res = catalog_detail::SerializeTableJson(*updated);
+      !json_res.ok()) {
+    return json_res.status();
+  }
+
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+  auto& st = ov->state;
+
+  const uint32_t tid = updated->table_id;
+  const std::shared_ptr<const TableCatalogEntry> cur =
+      ResolveTableByIdLocked(tid, ov);
+  if (cur == nullptr) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "relation \"" + updated->table_name +
+                             "\" does not exist");
+  }
+
+  // 1. Validate & stage table rename if `(schema_name, table_name)` changed.
+  const bool renamed = (cur->schema_name != updated->schema_name ||
+                        cur->table_name != updated->table_name);
+  if (renamed) {
+    if (RelationNameExistsLocked(updated->schema_name, updated->table_name,
+                                 ov)) {
+      return Status::Error(
+          SqlState::DUPLICATE_TABLE,
+          "relation \"" + updated->table_name + "\" already exists");
+    }
+  }
+
+  // 2. Validate any newly added or changed PK constraint/index name against
+  //    the schema relation namespace (excluding the table's own prior PK name).
+  const std::string cur_pk_name = cur->EffectivePkName();
+  const std::string new_pk_name = updated->EffectivePkName();
+  if (!new_pk_name.empty() && new_pk_name != cur_pk_name) {
+    if (new_pk_name == updated->table_name ||
+        RelationNameExistsLocked(updated->schema_name, new_pk_name, ov)) {
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + new_pk_name + "\" already exists");
+    }
+  }
+
+  // 3. Apply table-name overrides for rename.
+  if (renamed) {
+    st.name_overrides[SchemaObjectKey{cur->schema_name, cur->table_name}] =
+        std::nullopt;
+    st.name_overrides[SchemaObjectKey{updated->schema_name,
+                                      updated->table_name}] = tid;
+  }
+
+  // 4. Clear index-name overrides and record `dropped_index_keys` for removed
+  //    or replaced indexes first so same-name replacements (e.g., index rebuild
+  //    with fresh `index_id` during `ALTER COLUMN TYPE`) cleanly re-bind below.
+  for (uint32_t old_iid : flags.replaced_or_dropped_index_ids) {
+    for (const IndexCatalogEntry& old_idx : cur->indexes) {
+      if (old_idx.index_id == old_iid) {
+        st.index_name_overrides[SchemaObjectKey{old_idx.schema_name,
+                                                old_idx.index_name}] =
+            std::nullopt;
+        break;
+      }
+    }
+    const uint64_t old_key = EncodeIndexKeyId(tid, old_iid);
+    st.created_index_keys.erase(old_key);
+    st.dropped_index_keys.insert(old_key);
+  }
+
+  // 5. Register newly allocated index IDs and bind every surviving index name.
+  for (uint32_t new_iid : flags.newly_created_index_ids) {
+    const uint64_t new_key = EncodeIndexKeyId(tid, new_iid);
+    st.created_index_keys.insert(new_key);
+    ov->all_ever_created_index_keys.insert(new_key);
+  }
+  for (const IndexCatalogEntry& idx : updated->indexes) {
+    st.index_name_overrides[SchemaObjectKey{idx.schema_name, idx.index_name}] =
+        IndexLocation{tid, idx.index_id};
+  }
+
+  if (flags.row_layout_rewritten) {
+    st.rewritten_table_ids.insert(tid);
+  }
+  if (flags.clear_stats) {
+    st.cleared_stats_table_ids.insert(tid);
+  }
+
+  st.upserted_tables[tid] = std::move(updated);
+  return Status::Ok();
+}
+
+Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, uint64_t txn_id,
+                                       size_t savepoint_depth) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+  auto& st = ov->state;
+
+  const auto seq_opt = ResolveSequenceByIdLocked(seq_id, ov);
+  if (!seq_opt.has_value()) {
+    return Status::Ok();
+  }
+
+  st.deleted_seq_ids.insert(seq_id);
+  st.upserted_sequences.erase(seq_id);
+  st.created_seq_ids.erase(seq_id);
+  st.staged_seq_runtime.erase(seq_id);
+  st.seq_name_overrides[SchemaObjectKey{seq_opt->schema_name,
+                                        seq_opt->seq_name}] = std::nullopt;
+  return Status::Ok();
+}
+
+Status Catalog::ClearTableStatsInTxn(uint32_t table_id, uint64_t txn_id,
+                                     size_t savepoint_depth) {
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  ov_res.value()->state.cleared_stats_table_ids.insert(table_id);
+  return Status::Ok();
+}
+
+Result<bool> Catalog::HasPostSnapshotCommittedWrites(
+    uint32_t table_id, const Transaction& txn) const {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::HasPostSnapshotCommittedWrites called with null RocksEngine");
+  }
+
+  // `READ COMMITTED` refreshes `read_ts_` at statement start under `EXCLUSIVE`
+  // MDL, so there can be no concurrent post-snapshot writes on the locked table.
+  if (txn.isolation_level() == IsolationLevel::READ_COMMITTED) {
+    return false;
+  }
+
+  // Tables created inside `txn` itself have zero committed rows in RocksDB.
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (const TxnCatalogOverlay* ov = FindOverlayLocked(txn.txn_id());
+        ov != nullptr && ov->state.created_table_ids.contains(table_id)) {
+      return false;
+    }
+  }
+
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(table_id);
+  auto table_upper_res = catalog_detail::ComputePrefixUpper(
+      table_prefix, "Catalog::HasPostSnapshotCommittedWrites");
+  if (!table_upper_res.ok()) {
+    return table_upper_res.status();
+  }
+  const std::string& table_upper = table_upper_res.value();
+
+  rocksdb::ReadOptions ro;
+  rocksdb::Slice upper_slice(table_upper.data(), table_upper.size());
+  ro.iterate_upper_bound = &upper_slice;
+  auto db_iter = engine_->NewDataIterator(ro);
+  if (!db_iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::HasPostSnapshotCommittedWrites failed to allocate iterator");
+  }
+
+  for (db_iter->Seek(rocksdb::Slice(table_prefix.data(), table_prefix.size()));
+       db_iter->Valid(); db_iter->Next()) {
+    const rocksdb::Slice raw_key_slice = db_iter->key();
+    std::string_view lk;
+    uint64_t commit_ts = 0;
+    if (!KeyCodec::DecodeMvccKey(
+            std::string_view(raw_key_slice.data(), raw_key_slice.size()), &lk,
+            &commit_ts)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::HasPostSnapshotCommittedWrites encountered malformed MVCC "
+          "key");
+    }
+    if (commit_ts > txn.read_ts()) {
+      return true;
+    }
+  }
+
+  if (!db_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::HasPostSnapshotCommittedWrites failed scanning table "
+        "versions: " +
+            db_iter->status().ToString());
+  }
+  return false;
 }
 
 }  // namespace rocksql

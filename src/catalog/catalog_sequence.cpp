@@ -408,15 +408,25 @@ bool Catalog::RelationNameExistsLocked(
     return true;
   }
 
-  // Also check implicit primary-key index names (`<table>_pkey`) across live
-  // tables in `norm_schema` so no index, sequence, or table can shadow a PK.
-  constexpr std::string_view kPkeySuffix = "_pkey";
-  if (name.size() > kPkeySuffix.size() && name.ends_with(kPkeySuffix)) {
-    const std::string_view stem(name.data(), name.size() - kPkeySuffix.size());
-    const auto tbl = ResolveTableByNameLocked(norm_schema, stem, overlay);
-    if (tbl != nullptr && !tbl->has_hidden_rowid &&
-        !tbl->pk_col_indices.empty()) {
+  // Also check explicit primary-key index names (`EffectivePkName()`, covering
+  // default `<table>_pkey`, custom `CONSTRAINT my_pk PRIMARY KEY`, and PK names
+  // preserved across `RENAME TO`) across all visible tables in `norm_schema`.
+  for (const auto& [tid, global_tbl] : tables_by_id_) {
+    const auto resolved = ResolveTableByIdLocked(tid, overlay);
+    if (resolved != nullptr && resolved->schema_name == norm_schema &&
+        resolved->EffectivePkName() == name) {
       return true;
+    }
+  }
+  if (overlay != nullptr) {
+    for (const auto& [tid, ov_tbl] : overlay->state.upserted_tables) {
+      if (overlay->state.deleted_table_ids.contains(tid)) {
+        continue;
+      }
+      if (ov_tbl != nullptr && ov_tbl->schema_name == norm_schema &&
+          ov_tbl->EffectivePkName() == name) {
+        return true;
+      }
     }
   }
 
@@ -468,12 +478,23 @@ Status Catalog::PrepareCreateTableExtrasLocked(
   out_sequences->clear();
   std::unordered_set<std::string> reserved_names;
   reserved_names.insert(new_entry->table_name);
-  if (!new_entry->has_hidden_rowid && !new_entry->pk_col_indices.empty()) {
-    reserved_names.insert(new_entry->table_name + "_pkey");
+  const std::string pk_name = new_entry->EffectivePkName();
+  if (!pk_name.empty()) {
+    if (pk_name == new_entry->table_name ||
+        RelationNameExistsLocked(new_entry->schema_name, pk_name, overlay)) {
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + pk_name + "\" already exists");
+    }
+    reserved_names.insert(pk_name);
   }
   for (const CheckConstraintDef& chk : req.check_constraints) {
     if (!chk.name.empty()) {
-      reserved_names.insert(chk.name);
+      if (!reserved_names.insert(chk.name).second) {
+        return Status::Error(
+            SqlState::DUPLICATE_OBJECT,
+            "constraint \"" + chk.name + "\" for relation \"" +
+                new_entry->table_name + "\" already exists");
+      }
     }
   }
 

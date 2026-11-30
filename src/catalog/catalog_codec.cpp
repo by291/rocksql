@@ -349,6 +349,19 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
       });
     }
 
+    nlohmann::json fks = nlohmann::json::array();
+    for (const ForeignKeyConstraintDef& fk : entry.foreign_keys) {
+      fks.push_back({
+          {"fk_id", fk.fk_id},
+          {"name", fk.name},
+          {"col_ids", fk.col_ids},
+          {"ref_table_id", fk.ref_table_id},
+          {"ref_col_ids", fk.ref_col_ids},
+          {"on_delete", ForeignKeyActionCode(fk.on_delete)},
+          {"on_update", ForeignKeyActionCode(fk.on_update)},
+      });
+    }
+
     nlohmann::json doc = {
         {"table_id", entry.table_id},
         {"schema_name", entry.schema_name},
@@ -359,8 +372,23 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
         {"columns", std::move(cols)},
         {"indexes", std::move(indexes)},
     };
+    if (entry.next_col_id > 0) {
+      doc["next_col_id"] = entry.next_col_id;
+    }
+    if (entry.next_fk_id > 1) {
+      doc["next_fk_id"] = entry.next_fk_id;
+    }
+    if (entry.min_compatible_read_ts > 0) {
+      doc["min_compatible_read_ts"] = entry.min_compatible_read_ts;
+    }
+    if (!entry.pk_constraint_name.empty()) {
+      doc["pk_constraint_name"] = entry.pk_constraint_name;
+    }
     if (!checks.empty()) {
       doc["check_constraints"] = std::move(checks);
+    }
+    if (!fks.empty()) {
+      doc["foreign_keys"] = std::move(fks);
     }
     return doc.dump();
   } catch (const nlohmann::json::exception& e) {
@@ -629,6 +657,172 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
         }
         entry.check_constraints.push_back(std::move(chk));
       }
+    }
+
+    // Compute default monotonic `next_col_id` past every existing column ID
+    // (handling legacy JSONs without `"next_col_id"` cleanly).
+    uint32_t min_next_col_id = 0;
+    for (const ColumnDef& col : entry.columns) {
+      if (col.col_id < std::numeric_limits<uint32_t>::max()) {
+        min_next_col_id = std::max(min_next_col_id, col.col_id + 1);
+      }
+    }
+    entry.next_col_id = min_next_col_id;
+    if (const auto ncid_it = doc.find("next_col_id"); ncid_it != doc.end()) {
+      auto parsed = ReadJsonUintField<uint32_t>(
+          doc, "next_col_id", 0u, std::numeric_limits<uint32_t>::max());
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      entry.next_col_id = std::max(entry.next_col_id, parsed.value());
+    }
+
+    // Backward-compatible optional `"min_compatible_read_ts"` (defaults to 0).
+    if (const auto mrs_it = doc.find("min_compatible_read_ts");
+        mrs_it != doc.end()) {
+      auto parsed = ReadJsonUintField<uint64_t>(
+          doc, "min_compatible_read_ts", 0u,
+          std::numeric_limits<uint64_t>::max());
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      entry.min_compatible_read_ts = parsed.value();
+    }
+
+    // Backward-compatible optional `"pk_constraint_name"` (empty = default
+    // `table_name + "_pkey"`).
+    if (const auto pkn_it = doc.find("pk_constraint_name");
+        pkn_it != doc.end() && !pkn_it->is_null()) {
+      if (!pkn_it->is_string()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed 'pk_constraint_name' in JSON table metadata");
+      }
+      entry.pk_constraint_name = pkn_it->get<std::string>();
+    }
+
+    // Backward-compatible optional `"foreign_keys"` array (absent in pre-2.2b
+    // table metadata).
+    uint32_t min_next_fk_id = 1;
+    if (const auto fks_it = doc.find("foreign_keys"); fks_it != doc.end()) {
+      if (!fks_it->is_array()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed 'foreign_keys' field in JSON table metadata");
+      }
+
+      const uint32_t user_col_count =
+          (entry.has_hidden_rowid && !entry.columns.empty())
+              ? static_cast<uint32_t>(entry.columns.size() - 1)
+              : static_cast<uint32_t>(entry.columns.size());
+
+      entry.foreign_keys.reserve(fks_it->size());
+      std::unordered_set<uint32_t> seen_fk_ids;
+      for (const auto& fk_json : *fks_it) {
+        if (!fk_json.is_object() ||
+            !fk_json.contains("name") || !fk_json["name"].is_string() ||
+            !fk_json.contains("col_ids") || !fk_json["col_ids"].is_array() ||
+            !fk_json.contains("ref_col_ids") ||
+            !fk_json["ref_col_ids"].is_array() ||
+            !fk_json.contains("on_delete") ||
+            !fk_json["on_delete"].is_string() ||
+            !fk_json.contains("on_update") ||
+            !fk_json["on_update"].is_string()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed foreign key entry in JSON table metadata");
+        }
+
+        auto fk_id_res = ReadJsonUintField<uint32_t>(
+            fk_json, "fk_id", 1u, std::numeric_limits<uint32_t>::max());
+        if (!fk_id_res.ok()) {
+          return fk_id_res.status();
+        }
+        auto ref_tid_res = ReadJsonUintField<uint32_t>(
+            fk_json, "ref_table_id", 1u, std::numeric_limits<uint32_t>::max());
+        if (!ref_tid_res.ok()) {
+          return ref_tid_res.status();
+        }
+
+        const auto on_del =
+            ForeignKeyActionFromCode(fk_json["on_delete"].get<std::string>());
+        const auto on_upd =
+            ForeignKeyActionFromCode(fk_json["on_update"].get<std::string>());
+        if (!on_del.has_value() || !on_upd.has_value()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid foreign key action code in JSON metadata");
+        }
+
+        ForeignKeyConstraintDef fk;
+        fk.fk_id = fk_id_res.value();
+        fk.name = fk_json["name"].get<std::string>();
+        fk.ref_table_id = ref_tid_res.value();
+        fk.on_delete = *on_del;
+        fk.on_update = *on_upd;
+        if (fk.name.empty() || !seen_fk_ids.insert(fk.fk_id).second) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: empty or duplicate foreign key metadata in JSON");
+        }
+
+        const auto& col_ids_json = fk_json["col_ids"];
+        const auto& ref_col_ids_json = fk_json["ref_col_ids"];
+        if (col_ids_json.empty() ||
+            col_ids_json.size() != ref_col_ids_json.size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: foreign key column list empty or arity mismatch");
+        }
+
+        fk.col_ids.reserve(col_ids_json.size());
+        fk.ref_col_ids.reserve(ref_col_ids_json.size());
+        for (size_t i = 0; i < col_ids_json.size(); ++i) {
+          const auto& c_el = col_ids_json[i];
+          const auto& r_el = ref_col_ids_json[i];
+          if ((!c_el.is_number_unsigned() &&
+               !(c_el.is_number_integer() && c_el.get<int64_t>() >= 0)) ||
+              (!r_el.is_number_unsigned() &&
+               !(r_el.is_number_integer() && r_el.get<int64_t>() >= 0))) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: malformed foreign key col_id element in JSON");
+          }
+          const uint64_t cid64 = c_el.get<uint64_t>();
+          const uint64_t rcid64 = r_el.get<uint64_t>();
+          if (cid64 > std::numeric_limits<uint32_t>::max() ||
+              rcid64 > std::numeric_limits<uint32_t>::max()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: foreign key col_id out of range in JSON");
+          }
+          const uint32_t cid = static_cast<uint32_t>(cid64);
+          const auto local_idx = entry.FindColumnIndexById(cid);
+          if (!local_idx.has_value() || *local_idx >= user_col_count) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: foreign key references missing or hidden col_id " +
+                    std::to_string(cid));
+          }
+          fk.col_ids.push_back(cid);
+          fk.ref_col_ids.push_back(static_cast<uint32_t>(rcid64));
+        }
+
+        if (fk.fk_id < std::numeric_limits<uint32_t>::max()) {
+          min_next_fk_id = std::max(min_next_fk_id, fk.fk_id + 1);
+        }
+        entry.foreign_keys.push_back(std::move(fk));
+      }
+    }
+
+    entry.next_fk_id = min_next_fk_id;
+    if (const auto nfk_it = doc.find("next_fk_id"); nfk_it != doc.end()) {
+      auto parsed = ReadJsonUintField<uint32_t>(
+          doc, "next_fk_id", 1u, std::numeric_limits<uint32_t>::max());
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      entry.next_fk_id = std::max(entry.next_fk_id, parsed.value());
     }
 
     return entry;

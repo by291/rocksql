@@ -32,6 +32,8 @@ enum class SqlState {
   DUPLICATE_PREPARED_STATEMENT, // 42P05: duplicate_prepared_statement
   DUPLICATE_TABLE,              // 42P07: duplicate_table
   INVALID_COLUMN_REFERENCE,     // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
+  INVALID_TABLE_DEFINITION,     // 42P16: invalid_table_definition
+  DUPLICATE_COLUMN,             // 42701: duplicate_column
   AMBIGUOUS_COLUMN,             // 42702: ambiguous_column
   UNDEFINED_COLUMN,             // 42703: undefined_column
   UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
@@ -39,11 +41,13 @@ enum class SqlState {
   DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
   GROUPING_ERROR,               // 42803: grouping_error
   DATATYPE_MISMATCH,            // 42804: datatype_mismatch
+  INVALID_FOREIGN_KEY,          // 42830: invalid_foreign_key
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
   GENERATED_ALWAYS,             // 428C9: generated_always (IDENTITY ALWAYS write)
   INDETERMINATE_DATATYPE,       // 42P18: indeterminate_datatype (unbound/unresolved $n)
   CARDINALITY_VIOLATION,        // 21000: cardinality_violation (scalar subquery > 1 row)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
+  FOREIGN_KEY_VIOLATION,        // 23503: foreign_key_violation
   UNIQUE_VIOLATION,             // 23505: unique_violation
   CHECK_VIOLATION,              // 23514: check_violation
   NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
@@ -65,6 +69,7 @@ enum class SqlState {
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
   DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
   CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
+  STATEMENT_TOO_COMPLEX,                // 54001: statement_too_complex (FK cascade depth)
   OBJECT_NOT_IN_PREREQUISITE_STATE,     // 55000: object_not_in_prerequisite_state
   LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
   QUERY_CANCELED,                       // 57014: query_canceled
@@ -89,6 +94,10 @@ enum class SqlState {
       return "42P07";
     case SqlState::INVALID_COLUMN_REFERENCE:
       return "42P10";
+    case SqlState::INVALID_TABLE_DEFINITION:
+      return "42P16";
+    case SqlState::DUPLICATE_COLUMN:
+      return "42701";
     case SqlState::AMBIGUOUS_COLUMN:
       return "42702";
     case SqlState::UNDEFINED_COLUMN:
@@ -103,6 +112,8 @@ enum class SqlState {
       return "42803";
     case SqlState::DATATYPE_MISMATCH:
       return "42804";
+    case SqlState::INVALID_FOREIGN_KEY:
+      return "42830";
     case SqlState::UNDEFINED_FUNCTION:
       return "42883";
     case SqlState::GENERATED_ALWAYS:
@@ -113,6 +124,8 @@ enum class SqlState {
       return "21000";
     case SqlState::NOT_NULL_VIOLATION:
       return "23502";
+    case SqlState::FOREIGN_KEY_VIOLATION:
+      return "23503";
     case SqlState::UNIQUE_VIOLATION:
       return "23505";
     case SqlState::CHECK_VIOLATION:
@@ -155,6 +168,8 @@ enum class SqlState {
       return "40P01";
     case SqlState::CONFIGURATION_LIMIT_EXCEEDED:
       return "53400";
+    case SqlState::STATEMENT_TOO_COMPLEX:
+      return "54001";
     case SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE:
       return "55000";
     case SqlState::LOCK_NOT_AVAILABLE:

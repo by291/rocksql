@@ -85,6 +85,98 @@ struct CheckConstraintDef {
   bool operator==(const CheckConstraintDef&) const = default;
 };
 
+// Referential action executed on parent `DELETE` or key-column `UPDATE`,
+// matching PostgreSQL's single-character `pg_constraint.confupdtype` /
+// `confdeltype` codes (`'a'`, `'r'`, `'c'`, `'n'`, `'d'`).
+enum class ForeignKeyAction : uint8_t {
+  NO_ACTION = 0,    // 'a' (default)
+  RESTRICT = 1,     // 'r'
+  CASCADE = 2,      // 'c'
+  SET_NULL = 3,     // 'n'
+  SET_DEFAULT = 4,  // 'd'
+};
+
+// Maps `ForeignKeyAction` to its 1-character PostgreSQL catalog code.
+[[nodiscard]] constexpr const char* ForeignKeyActionCode(
+    ForeignKeyAction action) noexcept {
+  switch (action) {
+    case ForeignKeyAction::NO_ACTION:
+      return "a";
+    case ForeignKeyAction::RESTRICT:
+      return "r";
+    case ForeignKeyAction::CASCADE:
+      return "c";
+    case ForeignKeyAction::SET_NULL:
+      return "n";
+    case ForeignKeyAction::SET_DEFAULT:
+      return "d";
+  }
+  return "a";
+}
+
+// Parses a 1-character PostgreSQL catalog code into `ForeignKeyAction`.
+[[nodiscard]] constexpr std::optional<ForeignKeyAction>
+ForeignKeyActionFromCode(std::string_view code) noexcept {
+  if (code == "a") return ForeignKeyAction::NO_ACTION;
+  if (code == "r") return ForeignKeyAction::RESTRICT;
+  if (code == "c") return ForeignKeyAction::CASCADE;
+  if (code == "n") return ForeignKeyAction::SET_NULL;
+  if (code == "d") return ForeignKeyAction::SET_DEFAULT;
+  return std::nullopt;
+}
+
+// Describes one `FOREIGN KEY (...) REFERENCES parent(...)` constraint persisted
+// on the referencing (child) `TableCatalogEntry`.
+//
+// Storing persistent `col_ids`, `ref_table_id`, and `ref_col_ids` (rather than
+// positional column indices or relation names) guarantees that renaming a
+// parent table/column or dropping an unrelated parent column never requires
+// rewriting referencing child table metadata.
+struct ForeignKeyConstraintDef {
+  uint32_t fk_id = 0;                 // Monotonic per-table ID (>= 1)
+  std::string name;                   // Unified per-table constraint name
+  std::vector<uint32_t> col_ids;      // Child `ColumnDef::col_id`s
+  uint32_t ref_table_id = 0;          // Parent `table_id` (self-FK allowed)
+  std::vector<uint32_t> ref_col_ids;  // Parent `ColumnDef::col_id`s (same arity)
+  ForeignKeyAction on_delete = ForeignKeyAction::NO_ACTION;
+  ForeignKeyAction on_update = ForeignKeyAction::NO_ACTION;
+
+  bool operator==(const ForeignKeyConstraintDef&) const = default;
+};
+
+// Unresolved `FOREIGN KEY` specification passed via `CreateTableRequest` and
+// resolved to `ForeignKeyConstraintDef` during `Catalog::CreateTable[InTxn]`.
+struct CreateTableForeignKeySpec {
+  std::string constraint_name;
+  std::vector<std::string> col_names;
+  std::string ref_schema;
+  std::string ref_table;
+  std::vector<std::string> ref_col_names;
+  ForeignKeyAction on_delete = ForeignKeyAction::NO_ACTION;
+  ForeignKeyAction on_update = ForeignKeyAction::NO_ACTION;
+};
+
+// Flags describing catalog side effects staged alongside a transactional table
+// mutation (`Catalog::StageTableMutationInTxn`), such as `ALTER TABLE`.
+struct TableOverlayMutationFlags {
+  // True when base table rows were rewritten into a new positional column or
+  // PK layout (`ADD/DROP COLUMN`, `ALTER COLUMN TYPE`, `ADD/DROP PRIMARY KEY`),
+  // instructing commit to stamp `min_compatible_read_ts = effective_commit_ts`.
+  bool row_layout_rewritten = false;
+
+  // True when optimizer statistics (`stats:<table_id>`) should be invalidated.
+  bool clear_stats = false;
+
+  // Newly allocated `index_id`s attached to the mutated table that require
+  // `created_commit_ts` stamping on commit and rollback tracking.
+  std::vector<uint32_t> newly_created_index_ids;
+
+  // Pre-existing or same-txn `index_id`s removed or replaced during the
+  // mutation (pre-existing ones enqueue deferred drop ranges; same-txn ones
+  // are filtered from `TxnWriteBuffer` on commit).
+  std::vector<uint32_t> replaced_or_dropped_index_ids;
+};
+
 // Describes one key column inside an index's ordered key definition.
 struct IndexColumnDef {
   uint32_t col_idx = 0;
@@ -220,6 +312,23 @@ struct TableCatalogEntry {
   std::string schema_name;
   std::string table_name;
   uint16_t schema_version = 1;
+
+  // Monotonic per-table allocators for `ColumnDef::col_id` (0-based for
+  // legacy compatibility) and `ForeignKeyConstraintDef::fk_id` (1-based).
+  uint32_t next_col_id = 0;
+  uint32_t next_fk_id = 1;
+
+  // Highest `commit_ts` at which this table underwent a destructive row-layout
+  // rewrite (`ADD/DROP COLUMN`, `ALTER COLUMN TYPE`, `ADD/DROP PRIMARY KEY`).
+  // Any older snapshot (`txn.read_ts() < min_compatible_read_ts`) fails cleanly
+  // with `40001 SERIALIZATION_FAILURE` instead of decoding mismatched row bytes.
+  uint64_t min_compatible_read_ts = 0;
+
+  // Explicit or frozen primary key constraint/index name. Empty means legacy
+  // default `table_name + "_pkey"` (frozen on `ALTER TABLE ... RENAME TO` so
+  // renaming a table preserves its existing PK name, matching PostgreSQL).
+  std::string pk_constraint_name;
+
   std::vector<ColumnDef> columns;
   // Ordered 0-based indices into `columns` forming the table's primary key.
   // When the table has no user-declared PRIMARY KEY, `has_hidden_rowid` is true
@@ -229,6 +338,7 @@ struct TableCatalogEntry {
   bool has_hidden_rowid = false;
   std::vector<IndexCatalogEntry> indexes;
   std::vector<CheckConstraintDef> check_constraints;
+  std::vector<ForeignKeyConstraintDef> foreign_keys;
 
   bool operator==(const TableCatalogEntry&) const = default;
 
@@ -243,6 +353,28 @@ struct TableCatalogEntry {
     }
     return std::nullopt;
   }
+
+  // Looks up the 0-based column index for persistent `col_id`, or
+  // `std::nullopt` if the column does not exist.
+  [[nodiscard]] std::optional<uint32_t> FindColumnIndexById(
+      uint32_t col_id) const noexcept {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(columns.size()); ++i) {
+      if (columns[i].col_id == col_id) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Returns the authoritative primary-key constraint/index name for tables
+  // with an explicit PRIMARY KEY, or empty string for keyless `_rowid` tables.
+  [[nodiscard]] std::string EffectivePkName() const {
+    if (has_hidden_rowid || pk_col_indices.empty()) {
+      return {};
+    }
+    return pk_constraint_name.empty() ? (table_name + "_pkey")
+                                      : pk_constraint_name;
+  }
 };
 
 // Input parameters for `Catalog::CreateTable`.
@@ -255,6 +387,8 @@ struct CreateTableRequest {
   std::vector<CheckConstraintDef> check_constraints;
   std::vector<CreateTableUniqueSpec> unique_constraints;
   std::vector<CreateTableAutoSeqSpec> auto_sequences;
+  std::string pk_constraint_name;
+  std::vector<CreateTableForeignKeySpec> foreign_keys;
 
   CreateTableRequest() = default;
   CreateTableRequest(std::string schema, std::string tbl,
@@ -263,7 +397,9 @@ struct CreateTableRequest {
                      bool if_not_exists_flag = false,
                      std::vector<CheckConstraintDef> checks = {},
                      std::vector<CreateTableUniqueSpec> uniques = {},
-                     std::vector<CreateTableAutoSeqSpec> auto_seqs = {})
+                     std::vector<CreateTableAutoSeqSpec> auto_seqs = {},
+                     std::string pk_name = {},
+                     std::vector<CreateTableForeignKeySpec> fks = {})
       : schema_name(std::move(schema)),
         table_name(std::move(tbl)),
         columns(std::move(cols)),
@@ -271,7 +407,9 @@ struct CreateTableRequest {
         if_not_exists(if_not_exists_flag),
         check_constraints(std::move(checks)),
         unique_constraints(std::move(uniques)),
-        auto_sequences(std::move(auto_seqs)) {}
+        auto_sequences(std::move(auto_seqs)),
+        pk_constraint_name(std::move(pk_name)),
+        foreign_keys(std::move(fks)) {}
 };
 
 // Input parameters for `Catalog::CreateIndex`.

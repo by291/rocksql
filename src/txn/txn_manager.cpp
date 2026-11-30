@@ -1004,8 +1004,10 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   //   `>= drop_ts` and unlocks physical reclamation immediately.
   const bool has_deferred_drops =
       has_overlay && !plan.deferred_drop_ranges.empty();
+  const bool has_rewritten_tables =
+      has_overlay && !plan.rewritten_table_ids.empty();
   const bool bump_global_ts =
-      has_surviving_data_writes || has_deferred_drops ||
+      has_surviving_data_writes || has_deferred_drops || has_rewritten_tables ||
       (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
        has_ddl_changes);
   const uint64_t current_ts = watermark_->AllocatedTs();
@@ -1089,9 +1091,10 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
     }
 
     for (const std::shared_ptr<const TableCatalogEntry>& tbl_ptr :
-         plan.tables_with_created_indexes) {
-      auto stamped_json = Catalog::BuildTableMetaJsonWithStampedIndexes(
-          *tbl_ptr, plan.created_index_keys, effective_commit_ts);
+         plan.tables_to_stamp) {
+      auto stamped_json = Catalog::BuildTableMetaJsonForCommit(
+          *tbl_ptr, plan.created_index_keys, plan.rewritten_table_ids,
+          effective_commit_ts);
       if (!stamped_json.ok()) {
         if (track_ssi) {
           ssi_manager_->OnAbort(txn->txn_id_);
