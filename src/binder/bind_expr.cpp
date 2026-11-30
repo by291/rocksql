@@ -135,25 +135,49 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
     rel = parse_ident(trimmed);
   }
 
-  if (auto tbl = catalog->GetTable(schema, rel); tbl.ok()) {
-    return PgTableOid(tbl.value()->table_id);
-  }
-  if (auto idx = catalog->GetIndex(schema, rel); idx.ok()) {
-    return PgIndexOid(idx.value().index_id);
-  }
-  if (auto seq = catalog->GetSequence(schema, rel); seq.ok()) {
-    return PgSequenceOid(seq.value().seq_id);
+  // Resolve tables, views, sequences, secondary indexes, and explicit PK
+  // names honoring `ScopedSearchPath` when `schema` is empty.
+  if (auto rel_res = catalog->ResolveRelation(schema, rel); rel_res.ok()) {
+    const ResolvedRelation& resolved = rel_res.value();
+    if (resolved.kind == ResolvedRelationKind::TABLE &&
+        resolved.table != nullptr) {
+      return PgTableOid(resolved.table->table_id);
+    }
+    if (resolved.kind == ResolvedRelationKind::VIEW &&
+        resolved.view != nullptr) {
+      return PgViewOid(resolved.view->view_id);
+    }
+    if (resolved.kind == ResolvedRelationKind::SEQUENCE &&
+        resolved.sequence.has_value()) {
+      return PgSequenceOid(resolved.sequence->seq_id);
+    }
+  } else if (rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
+    return rel_res.status();
   }
 
-  // Match explicit primary-key constraint/index names (including custom
-  // `CONSTRAINT my_pk PRIMARY KEY` and PK names preserved across `RENAME TO`).
-  const std::string_view norm_schema =
-      schema.empty() ? std::string_view{Catalog::kDefaultSchema}
-                     : std::string_view{schema};
-  for (const auto& tbl : catalog->ListTables()) {
-    if (tbl != nullptr && tbl->schema_name == norm_schema &&
-        HasExplicitPrimaryKey(*tbl) && tbl->EffectivePkName() == rel) {
-      return PgPkIndexOid(tbl->table_id);
+  if (auto idx = catalog->ResolveIndex(schema, rel); idx.ok()) {
+    return PgIndexOid(idx.value().index_id);
+  }
+
+  // Match explicit primary-key constraint/index names across `schema` (or in
+  // `search_path` priority order when `schema` is empty).
+  std::vector<std::string> pk_schemas;
+  if (!schema.empty()) {
+    pk_schemas.push_back(schema);
+  } else {
+    pk_schemas = catalog->ResolveEffectiveSearchPath(
+        /*prepend_implicit_pg_catalog=*/false);
+  }
+  const auto all_tables = catalog->ListTables();
+  for (const std::string& sch : pk_schemas) {
+    if (sch == Catalog::kPgCatalogSchema) {
+      continue;
+    }
+    for (const auto& tbl : all_tables) {
+      if (tbl != nullptr && tbl->schema_name == sch &&
+          HasExplicitPrimaryKey(*tbl) && tbl->EffectivePkName() == rel) {
+        return PgPkIndexOid(tbl->table_id);
+      }
     }
   }
 

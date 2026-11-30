@@ -1130,6 +1130,12 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
 Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     const BoundStatement& stmt) {
   switch (stmt.kind) {
+    case BoundStmtKind::CREATE_SCHEMA:
+    case BoundStmtKind::DROP_SCHEMA:
+    case BoundStmtKind::ALTER_SCHEMA:
+    case BoundStmtKind::CREATE_VIEW:
+    case BoundStmtKind::DROP_VIEW:
+    case BoundStmtKind::ALTER_VIEW:
     case BoundStmtKind::CREATE_TABLE:
     case BoundStmtKind::CREATE_TABLE_AS:
     case BoundStmtKind::DROP_TABLE:

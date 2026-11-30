@@ -27,6 +27,12 @@ namespace rocksql {
 
 // Discriminator for bound SQL statements across M1, M2, M3, and Phase 1.1.
 enum class BoundStmtKind {
+  CREATE_SCHEMA,
+  DROP_SCHEMA,
+  ALTER_SCHEMA,
+  CREATE_VIEW,
+  DROP_VIEW,
+  ALTER_VIEW,
   CREATE_TABLE,
   CREATE_TABLE_AS,
   DROP_TABLE,
@@ -74,6 +80,80 @@ struct BoundCreateTable : BoundStatement {
   explicit BoundCreateTable(CreateTableRequest req)
       : BoundStatement(BoundStmtKind::CREATE_TABLE),
         request(std::move(req)) {}
+};
+
+// Bound `CREATE SCHEMA [IF NOT EXISTS] schema_name`.
+struct BoundCreateSchema : BoundStatement {
+  std::string schema_name;
+  bool if_not_exists = false;
+
+  BoundCreateSchema(std::string name, bool ine)
+      : BoundStatement(BoundStmtKind::CREATE_SCHEMA),
+        schema_name(std::move(name)),
+        if_not_exists(ine) {}
+};
+
+// Bound `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`.
+struct BoundDropSchema : BoundStatement {
+  std::vector<std::string> schema_names;
+  bool if_exists = false;
+  bool cascade = false;
+
+  BoundDropSchema(std::vector<std::string> names, bool ie, bool casc)
+      : BoundStatement(BoundStmtKind::DROP_SCHEMA),
+        schema_names(std::move(names)),
+        if_exists(ie),
+        cascade(casc) {}
+};
+
+// Bound `ALTER SCHEMA old_name RENAME TO new_name`.
+struct BoundAlterSchema : BoundStatement {
+  std::string old_name;
+  std::string new_name;
+
+  BoundAlterSchema(std::string old_n, std::string new_n)
+      : BoundStatement(BoundStmtKind::ALTER_SCHEMA),
+        old_name(std::move(old_n)),
+        new_name(std::move(new_n)) {}
+};
+
+// Bound `CREATE [OR REPLACE] VIEW`: carries a fully bound and dependency-audited
+// `CreateViewRequest` ready for `Catalog::CreateViewInTxn`.
+struct BoundCreateView : BoundStatement {
+  CreateViewRequest request;
+
+  explicit BoundCreateView(CreateViewRequest req)
+      : BoundStatement(BoundStmtKind::CREATE_VIEW),
+        request(std::move(req)) {}
+};
+
+// Bound `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`.
+struct BoundDropView : BoundStatement {
+  std::vector<std::pair<std::string, std::string>> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  BoundDropView(std::vector<std::pair<std::string, std::string>> target_list,
+                bool ie, bool casc)
+      : BoundStatement(BoundStmtKind::DROP_VIEW),
+        targets(std::move(target_list)),
+        if_exists(ie),
+        cascade(casc) {}
+};
+
+// Bound `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`.
+struct BoundAlterView : BoundStatement {
+  std::string schema_name;
+  std::string view_name;
+  bool if_exists = false;
+  std::string new_name;
+
+  BoundAlterView(std::string sch, std::string vname, bool ie, std::string new_n)
+      : BoundStatement(BoundStmtKind::ALTER_VIEW),
+        schema_name(std::move(sch)),
+        view_name(std::move(vname)),
+        if_exists(ie),
+        new_name(std::move(new_n)) {}
 };
 
 // Bound `DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`.

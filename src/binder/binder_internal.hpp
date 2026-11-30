@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "binder/binder.hpp"
@@ -183,6 +184,40 @@ struct BindContext {
   const BindContext* parent = nullptr;
   const CteScope* cte_scope = nullptr;
   const Catalog* catalog = nullptr;
+};
+
+// Tracks inline `VIEW` expansion depth, active cycle-detection set, and
+// (during `CREATE [OR REPLACE] VIEW`) direct depth-0 dependencies so
+// `BindCreateView` extracts exact `dep_table_ids`, `dep_view_ids`, and
+// `dep_table_cols` without duplicating transitive nested-view base columns.
+struct ViewExpandState {
+  static constexpr int kMaxDepth = 32;
+
+  int depth = 0;
+  std::unordered_set<uint32_t> active_view_ids;
+
+  bool collect_deps = false;
+  std::unordered_map<uint64_t, std::shared_ptr<const TableCatalogEntry>>
+      direct_base_tables;
+  std::vector<uint32_t> direct_dep_table_ids;
+  std::vector<uint32_t> direct_dep_view_ids;
+  std::unordered_set<uint64_t> nested_view_table_indices;
+};
+
+// Thread-local RAII scope installing `ViewExpandState*` across nested
+// `BindSelectNode` / `BindExpr` / `BindTableExpr` calls within one bind pass.
+class ScopedViewExpandState {
+ public:
+  explicit ScopedViewExpandState(ViewExpandState* state) noexcept;
+  ~ScopedViewExpandState();
+
+  ScopedViewExpandState(const ScopedViewExpandState&) = delete;
+  ScopedViewExpandState& operator=(const ScopedViewExpandState&) = delete;
+
+  [[nodiscard]] static ViewExpandState* Current() noexcept;
+
+ private:
+  ViewExpandState* prev_ = nullptr;
 };
 
 // -----------------------------------------------------------------------------

@@ -120,13 +120,13 @@ bool ParseQualifiedIdentifier(std::string_view raw, std::string* schema_out,
   }
 
   if (dot_pos == std::string_view::npos) {
-    *schema_out = std::string(Catalog::kDefaultSchema);
+    // Leave `schema_out` empty so callers resolve unqualified identifiers
+    // through `Catalog::ResolveSequence` / `Catalog::ResolveTable` using the
+    // active `ScopedSearchPath`.
+    schema_out->clear();
     *name_out = parse_segment(raw);
   } else {
     *schema_out = parse_segment(trim(raw.substr(0, dot_pos)));
-    if (schema_out->empty()) {
-      *schema_out = std::string(Catalog::kDefaultSchema);
-    }
     *name_out = parse_segment(trim(raw.substr(dot_pos + 1)));
   }
 
@@ -189,7 +189,7 @@ Result<SequenceCatalogEntry> ResolveSequenceArg(const Vector& arg_vec,
     return Status::Errorf(SqlState::UNDEFINED_TABLE,
                           "relation \"{}\" does not exist", raw_name);
   }
-  return catalog.GetSequence(schema, seq_name);
+  return catalog.ResolveSequence(schema, seq_name);
 }
 
 // Evaluates `RowFn` unconditionally once per row into a `FLAT` output vector
@@ -492,7 +492,7 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
                           arg_vecs[0].GetText(in_idx));
   }
 
-  auto tbl_res = ctx->catalog->GetTable(schema, table_name);
+  auto tbl_res = ctx->catalog->ResolveTable(schema, table_name);
   if (!tbl_res.ok()) {
     return tbl_res.status();
   }

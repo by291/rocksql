@@ -243,8 +243,7 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
   }
 
   for (const char* unk_sql :
-       {"SET search_path = 'public'", "SHOW search_path",
-        "RESET search_path"}) {
+       {"SET work_mem = '64MB'", "SHOW work_mem", "RESET work_mem"}) {
     auto res = sess->Execute(unk_sql);
     EXPECT_FALSE(res.ok()) << unk_sql;
     EXPECT_EQ(res.status().sql_state(), SqlState::UNDEFINED_OBJECT) << unk_sql;

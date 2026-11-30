@@ -127,6 +127,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // Arm statement timeout & `pg_stat_activity` state around `Parse` so
   // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
   ScopedStatementActivity stmt_guard(this, sql);
+  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {

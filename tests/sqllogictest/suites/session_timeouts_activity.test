@@ -195,13 +195,13 @@ statement error 0A000
 SHOW ALL
 
 statement error 42704
-SET search_path = 'public'
+SET work_mem = '64MB'
 
 statement error 42704
-SHOW search_path
+SHOW work_mem
 
 statement error 42704
-RESET search_path
+RESET work_mem
 
 statement error 22023
 SET statement_timeout = -1

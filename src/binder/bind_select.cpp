@@ -29,8 +29,49 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/function_registry.hpp"
+#include "parser/parser.hpp"
 
 namespace rocksql::binder_detail {
+namespace {
+
+thread_local ViewExpandState* tls_view_expand_state = nullptr;
+
+// RAII guard tracking recursive view expansion depth and active `view_id` set
+// so errors or nested expansions always unwind cleanly.
+struct ScopedViewRecursionGuard {
+  ViewExpandState* state = nullptr;
+  uint32_t view_id = 0;
+
+  ScopedViewRecursionGuard(ViewExpandState* s, uint32_t vid)
+      : state(s), view_id(vid) {
+    if (state != nullptr) {
+      ++state->depth;
+      state->active_view_ids.insert(view_id);
+    }
+  }
+  ~ScopedViewRecursionGuard() {
+    if (state != nullptr) {
+      state->active_view_ids.erase(view_id);
+      --state->depth;
+    }
+  }
+};
+
+}  // namespace
+
+ScopedViewExpandState::ScopedViewExpandState(ViewExpandState* state) noexcept
+    : prev_(tls_view_expand_state) {
+  tls_view_expand_state = state;
+}
+
+ScopedViewExpandState::~ScopedViewExpandState() {
+  tls_view_expand_state = prev_;
+}
+
+ViewExpandState* ScopedViewExpandState::Current() noexcept {
+  return tls_view_expand_state;
+}
+
 namespace {
 
 // -----------------------------------------------------------------------------
@@ -153,9 +194,16 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
       std::move(sub), std::move(alias), std::move(col_names), table_index);
 }
 
-// Resolves a FROM relation reference to either a persistent `Catalog` user table
-// or a virtual `pg_catalog` metadata relation (with `public` tables shadowing
-// unqualified virtual names).
+// Resolves a FROM relation reference via `Catalog::ResolveRelation` (honoring
+// `ScopedSearchPath` and explicit `pg_catalog` ordering):
+//   - Base table -> `BoundBaseTableRef`
+//   - Read-only `VIEW` -> inline expansion into `BoundSubqueryTableRef` under
+//     `ScopedSearchPath(view->created_search_path)` with isolated CTE, parent,
+//     and parameter scopes (`cte_scope = nullptr`, `parent_ctx = nullptr`,
+//     `params = nullptr`), registering `TableBinding{schema, view_name, alias}`
+//     so unaliased `SELECT s.v.*` and `SELECT s.v.col` work cleanly.
+//   - Virtual `pg_catalog` relation -> `BoundVirtualTableRef`
+//   - Sequence -> rejected with `42809 WRONG_OBJECT_TYPE`
 Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     const ast::TableRef& tr, const Catalog& catalog, BindContext* out_ctx,
     std::shared_ptr<const TableCatalogEntry>* out_base_tbl) {
@@ -177,7 +225,13 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
         vtable, std::string(vtable->name), tr.alias, table_index);
   };
 
-  if (tr.schema_name == "pg_catalog") {
+  auto rel_res = catalog.ResolveRelation(tr.schema_name, tr.table_name);
+  if (!rel_res.ok()) {
+    return rel_res.status();
+  }
+  const ResolvedRelation& rel = rel_res.value();
+
+  if (rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
     const VirtualTable* vtable = LookupVirtualCatalogTable(tr.table_name);
     if (vtable == nullptr) {
       return Status::Error(
@@ -187,16 +241,24 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     return bind_virtual(vtable);
   }
 
-  auto table_res = catalog.GetTable(tr.schema_name, tr.table_name);
-  if (table_res.ok()) {
-    std::shared_ptr<const TableCatalogEntry> table =
-        std::move(table_res.value());
+  if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
+    std::shared_ptr<const TableCatalogEntry> table = rel.table;
     Status st = AddRelationBinding(
         out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
                               MakeBaseTableColumns(*table), table_index});
     if (!st.ok()) {
       return st;
     }
+
+    // Record direct depth-0 base tables during `CREATE [OR REPLACE] VIEW`
+    // binding so `BindCreateView` can map bound column refs to `(table_id,
+    // col_id)`.
+    if (ViewExpandState* vs = ScopedViewExpandState::Current();
+        vs != nullptr && vs->collect_deps && vs->depth == 0) {
+      vs->direct_base_tables.emplace(table_index, table);
+      vs->direct_dep_table_ids.push_back(table->table_id);
+    }
+
     if (out_base_tbl != nullptr) {
       *out_base_tbl = table;
     }
@@ -204,14 +266,127 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
                                                table_index);
   }
 
-  if (tr.schema_name.empty()) {
-    if (const VirtualTable* vtable = LookupVirtualCatalogTable(tr.table_name);
-        vtable != nullptr) {
-      return bind_virtual(vtable);
+  if (rel.kind == ResolvedRelationKind::VIEW && rel.view != nullptr) {
+    const std::shared_ptr<const ViewCatalogEntry>& view = rel.view;
+
+    // Ensure a local `ViewExpandState` exists even when `BindSelect` was
+    // invoked directly in a unit test without going through `Binder::Bind`.
+    ViewExpandState fallback_state;
+    ViewExpandState* vs = ScopedViewExpandState::Current();
+    std::optional<ScopedViewExpandState> fallback_guard;
+    if (vs == nullptr) {
+      vs = &fallback_state;
+      fallback_guard.emplace(vs);
     }
+
+    if (vs->active_view_ids.contains(view->view_id)) {
+      return Status::Error(
+          SqlState::INVALID_TABLE_DEFINITION,
+          "infinite recursion detected in rules for relation \"" +
+              view->view_name + "\"");
+    }
+    if (vs->depth >= ViewExpandState::kMaxDepth) {
+      return Status::Error(
+          SqlState::STATEMENT_TOO_COMPLEX,
+          "view expansion depth limit (" +
+              std::to_string(ViewExpandState::kMaxDepth) +
+              ") exceeded for view \"" + view->view_name + "\"");
+    }
+
+    if (vs->collect_deps && vs->depth == 0) {
+      vs->direct_dep_view_ids.push_back(view->view_id);
+      vs->nested_view_table_indices.insert(table_index);
+    }
+
+    // Expand the stored view query under its creation-time `search_path` and
+    // completely isolated from outer CTEs, correlated parent columns, and
+    // query parameters (`$n`).
+    auto parsed_res = Parser::Parse(view->query_sql);
+    if (!parsed_res.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "failed to parse stored view \"" + view->view_name +
+              "\": " + parsed_res.status().message());
+    }
+    if (parsed_res.value().size() != 1 ||
+        parsed_res.value()[0]->kind != ast::StmtKind::SELECT) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "stored view \"" + view->view_name + "\" is not a SELECT query");
+    }
+
+    const auto& inner_sel =
+        static_cast<const ast::SelectStmt&>(*parsed_res.value()[0]);
+
+    std::unique_ptr<BoundSelect> bound_sub;
+    {
+      ScopedSearchPath view_sp(view->created_search_path);
+      ScopedViewRecursionGuard rec_guard(vs, view->view_id);
+      auto sub_res = BindSelectNode(inner_sel, catalog, /*params=*/nullptr,
+                                    /*cte_scope=*/nullptr,
+                                    /*parent_ctx=*/nullptr);
+      if (!sub_res.ok()) {
+        return sub_res.status();
+      }
+      bound_sub = std::move(sub_res.value());
+    }
+
+    if (bound_sub->select_list.size() != view->columns.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "expanded view \"" + view->view_name +
+              "\" column count diverged from catalog definition");
+    }
+
+    std::vector<BoundRelationColumn> rel_cols;
+    std::vector<std::string> col_names;
+    rel_cols.reserve(view->columns.size());
+    col_names.reserve(view->columns.size());
+    for (size_t i = 0; i < view->columns.size(); ++i) {
+      // Align untyped `SQL_NULL` projections with the persisted view column
+      // type (e.g., `CREATE VIEW v AS SELECT NULL AS x` persisted as `TEXT`).
+      if (bound_sub->select_list[i].expr->return_type != view->columns[i].type) {
+        bound_sub->select_list[i].expr = EnsureCast(
+            std::move(bound_sub->select_list[i].expr), view->columns[i].type);
+      }
+      rel_cols.push_back(
+          BoundRelationColumn{view->columns[i].name, view->columns[i].type});
+      col_names.push_back(view->columns[i].name);
+    }
+
+    // Preserve `schema_name`, `view_name`, and raw `tr.alias` (empty when
+    // unaliased) on `TableBinding` so `SELECT s.v.*` and `SELECT s.v.col`
+    // match via `MatchesTableQualifier`.
+    Status st = AddRelationBinding(
+        out_ctx, TableBinding{view->schema_name, view->view_name, tr.alias,
+                              std::move(rel_cols), table_index});
+    if (!st.ok()) {
+      return st;
+    }
+
+    if (out_base_tbl != nullptr) {
+      *out_base_tbl = nullptr;
+    }
+
+    const std::string sub_alias =
+        tr.alias.empty() ? view->view_name : tr.alias;
+    return std::make_unique<BoundSubqueryTableRef>(
+        std::move(bound_sub), sub_alias, std::move(col_names), table_index);
   }
 
-  return table_res.status();
+  if (rel.kind == ResolvedRelationKind::SEQUENCE) {
+    return Status::Error(
+        SqlState::WRONG_OBJECT_TYPE,
+        "cannot select from sequence \"" + tr.table_name + "\"");
+  }
+
+  return Status::Error(
+      SqlState::UNDEFINED_TABLE,
+      "relation \"" +
+          (tr.schema_name.empty()
+               ? tr.table_name
+               : (tr.schema_name + "." + tr.table_name)) +
+          "\" does not exist");
 }
 
 Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(

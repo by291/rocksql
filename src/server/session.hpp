@@ -216,6 +216,7 @@ class Session {
     uint64_t idle_in_txn_timeout_ms = 0;
     uint64_t lock_timeout_ms = 0;
     std::string application_name;
+    std::vector<std::string> search_path = {"$user", "public"};
 
     bool operator==(const SessionGucs&) const = default;
   };

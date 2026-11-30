@@ -108,12 +108,15 @@ Status RejectVirtualCatalogWrite(const Catalog& catalog,
             " system catalog relation \"pg_catalog." + std::string(table_name) +
             "\"");
   }
-  if (schema.empty() && !catalog.GetTable("public", table_name).ok() &&
-      LookupVirtualCatalogTable(table_name) != nullptr) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot " + std::string(action) + " system catalog relation \"" +
-            std::string(table_name) + "\"");
+  if (schema.empty()) {
+    auto rel_res = catalog.ResolveRelation("", table_name);
+    if (rel_res.ok() &&
+        rel_res.value().kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot " + std::string(action) + " system catalog relation \"" +
+              std::string(table_name) + "\"");
+    }
   }
   return Status::Ok();
 }
@@ -342,13 +345,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
   }
 
   CreateTableRequest req;
-  req.schema_name = NormalizeSchemaName(stmt.schema_name);
-  if (req.schema_name == "pg_catalog") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "permission denied to create system catalog table \"pg_catalog." +
-            stmt.table_name + "\"");
+  // Resolve target creation schema via `ScopedSearchPath` (validating explicit
+  // schema existence `3F000` and rejecting `pg_catalog` with `0A000`).
+  auto sch_res = catalog.ResolveCreationSchema(stmt.schema_name);
+  if (!sch_res.ok()) {
+    return sch_res.status();
   }
+  req.schema_name = std::move(sch_res).value();
   req.table_name = stmt.table_name;
   req.if_not_exists = stmt.if_not_exists;
   req.columns.reserve(stmt.columns.size());
@@ -657,8 +660,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       child_types.push_back(req.columns[cit->second].type);
     }
 
-    const std::string ref_schema = NormalizeSchemaName(fk.ref_schema);
-    if (ref_schema == "pg_catalog") {
+    if (fk.ref_schema == "pg_catalog") {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
           "cannot create foreign key referencing system catalog relation "
@@ -667,7 +669,11 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     }
 
     const bool is_self_ref =
-        (ref_schema == req.schema_name && fk.ref_table == req.table_name);
+        (fk.ref_table == req.table_name) &&
+        (fk.ref_schema.empty() ? stmt.schema_name.empty()
+                               : (fk.ref_schema == req.schema_name));
+    std::string ref_schema =
+        is_self_ref ? req.schema_name : fk.ref_schema;
     std::vector<std::string> resolved_ref_cols = fk.ref_columns;
     std::vector<LogicalType> parent_types;
 
@@ -736,11 +742,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
                 req.table_name + "\"");
       }
     } else {
-      auto parent_res = catalog.GetTable(ref_schema, fk.ref_table);
+      auto parent_res = catalog.ResolveTable(fk.ref_schema, fk.ref_table);
       if (!parent_res.ok()) {
         return parent_res.status();
       }
       const TableCatalogEntry& parent = *parent_res.value();
+      ref_schema = parent.schema_name;
 
       if (resolved_ref_cols.empty()) {
         if (parent.has_hidden_rowid || parent.pk_col_indices.empty()) {
@@ -857,8 +864,56 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
   return std::make_unique<BoundCreateTable>(std::move(req));
 }
 
+// Resolves a DML or `ANALYZE` target relation through `Catalog::ResolveRelation`:
+//   - Base table -> returns `TableCatalogEntry`
+//   - View -> `0A000 FEATURE_NOT_SUPPORTED` ("cannot <action> view")
+//   - Virtual `pg_catalog` -> `0A000 FEATURE_NOT_SUPPORTED`
+//   - Sequence -> `42809 WRONG_OBJECT_TYPE`
+//   - Missing -> `42P01 UNDEFINED_TABLE` (or `3F000` if explicit schema absent)
+Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
+    const Catalog& catalog, std::string_view schema,
+    std::string_view table_name, std::string_view action) {
+  if (Status st = RejectVirtualCatalogWrite(catalog, schema, table_name, action);
+      !st.ok()) {
+    return st;
+  }
+
+  auto rel_res = catalog.ResolveRelation(schema, table_name);
+  if (!rel_res.ok()) {
+    return rel_res.status();
+  }
+  const ResolvedRelation& rel = rel_res.value();
+
+  if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
+    return rel.table;
+  }
+  if (rel.kind == ResolvedRelationKind::VIEW) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot " + std::string(action) + " view \"" + std::string(table_name) +
+            "\"");
+  }
+  if (rel.kind == ResolvedRelationKind::SEQUENCE) {
+    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                         "\"" + std::string(table_name) + "\" is not a table");
+  }
+  if (rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot " + std::string(action) + " system catalog relation \"" +
+            std::string(table_name) + "\"");
+  }
+
+  return Status::Error(
+      SqlState::UNDEFINED_TABLE,
+      "relation \"" +
+          (schema.empty() ? std::string(table_name)
+                          : (std::string(schema) + "." + std::string(table_name))) +
+          "\" does not exist");
+}
+
 Result<std::unique_ptr<BoundStatement>> BindDropTable(
-    const ast::DropTableStmt& stmt) {
+    const ast::DropTableStmt& stmt, const Catalog& catalog) {
   std::vector<ast::TableRef> refs = stmt.targets;
   if (refs.empty() && !stmt.table_name.empty()) {
     refs.push_back(ast::TableRef{stmt.schema_name, stmt.table_name, {}});
@@ -873,14 +928,35 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
     if (ref.table_name.empty()) {
       return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
     }
-    std::string schema = NormalizeSchemaName(ref.schema_name);
-    if (schema == "pg_catalog") {
+    if (ref.schema_name == "pg_catalog") {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
           "cannot drop system catalog relation \"pg_catalog." + ref.table_name +
               "\"");
     }
-    targets.emplace_back(std::move(schema), ref.table_name);
+
+    auto rel_res = catalog.ResolveRelation(ref.schema_name, ref.table_name);
+    if (!rel_res.ok()) {
+      if (stmt.if_exists &&
+          rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
+        targets.emplace_back(ref.schema_name, ref.table_name);
+        continue;
+      }
+      return rel_res.status();
+    }
+    const ResolvedRelation& rel = rel_res.value();
+    if (rel.kind == ResolvedRelationKind::VIEW ||
+        rel.kind == ResolvedRelationKind::SEQUENCE) {
+      return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                           "\"" + ref.table_name + "\" is not a table");
+    }
+
+    std::string resolved_schema =
+        (rel.kind == ResolvedRelationKind::TABLE)
+            ? rel.schema_name
+            : (ref.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                                       : ref.schema_name);
+    targets.emplace_back(std::move(resolved_schema), ref.table_name);
   }
 
   return std::make_unique<BoundDropTable>(std::move(targets), stmt.if_exists,
@@ -888,7 +964,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindTruncate(
-    const ast::TruncateStmt& stmt) {
+    const ast::TruncateStmt& stmt, const Catalog& catalog) {
   if (stmt.targets.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "TRUNCATE requires at least one table");
@@ -900,14 +976,14 @@ Result<std::unique_ptr<BoundStatement>> BindTruncate(
     if (ref.table_name.empty()) {
       return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
     }
-    std::string schema = NormalizeSchemaName(ref.schema_name);
-    if (schema == "pg_catalog") {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot truncate system catalog relation \"pg_catalog." +
-              ref.table_name + "\"");
+    auto tbl_res =
+        ResolveDmlTargetTable(catalog, ref.schema_name, ref.table_name,
+                              "truncate");
+    if (!tbl_res.ok()) {
+      return tbl_res.status();
     }
-    targets.emplace_back(std::move(schema), ref.table_name);
+    targets.emplace_back(tbl_res.value()->schema_name,
+                         tbl_res.value()->table_name);
   }
 
   return std::make_unique<BoundTruncate>(
@@ -962,19 +1038,17 @@ Result<CreateSequenceRequest> BuildCreateSequenceRequest(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
-    const ast::CreateSequenceStmt& stmt) {
+    const ast::CreateSequenceStmt& stmt, const Catalog& catalog) {
   if (stmt.seq_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "sequence name cannot be empty");
   }
 
-  std::string schema = NormalizeSchemaName(stmt.schema_name);
-  if (schema == "pg_catalog") {
-    return Status::Errorf(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "cannot create sequence \"pg_catalog.{}\" in system catalog",
-        stmt.seq_name);
+  auto sch_res = catalog.ResolveCreationSchema(stmt.schema_name);
+  if (!sch_res.ok()) {
+    return sch_res.status();
   }
+  std::string schema = std::move(sch_res).value();
 
   auto req_res = BuildCreateSequenceRequest(
       schema, stmt.seq_name, stmt.if_not_exists, stmt.options,
@@ -987,18 +1061,38 @@ Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
-    const ast::AlterSequenceStmt& stmt) {
+    const ast::AlterSequenceStmt& stmt, const Catalog& catalog) {
   if (stmt.seq_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "sequence name cannot be empty");
   }
 
-  std::string schema = NormalizeSchemaName(stmt.schema_name);
-  if (schema == "pg_catalog") {
+  if (stmt.schema_name == "pg_catalog") {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot alter system catalog sequence \"pg_catalog.{}\"",
         stmt.seq_name);
+  }
+
+  std::string schema = stmt.schema_name;
+  auto rel_res = catalog.ResolveRelation(stmt.schema_name, stmt.seq_name);
+  if (!rel_res.ok()) {
+    if (!stmt.if_exists ||
+        rel_res.status().sql_state() != SqlState::INVALID_SCHEMA_NAME) {
+      return rel_res.status();
+    }
+  } else {
+    const ResolvedRelation& rel = rel_res.value();
+    if (rel.kind == ResolvedRelationKind::TABLE ||
+        rel.kind == ResolvedRelationKind::VIEW) {
+      return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                           "\"" + stmt.seq_name + "\" is not a sequence");
+    }
+    if (rel.kind == ResolvedRelationKind::SEQUENCE) {
+      schema = rel.schema_name;
+    } else if (schema.empty()) {
+      schema = std::string(Catalog::kDefaultSchema);
+    }
   }
 
   AlterSequenceRequest req;
@@ -1037,18 +1131,38 @@ Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindDropSequence(
-    const ast::DropSequenceStmt& stmt) {
+    const ast::DropSequenceStmt& stmt, const Catalog& catalog) {
   if (stmt.seq_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "sequence name cannot be empty");
   }
 
-  std::string schema = NormalizeSchemaName(stmt.schema_name);
-  if (schema == "pg_catalog") {
+  if (stmt.schema_name == "pg_catalog") {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot drop system catalog sequence \"pg_catalog.{}\"",
         stmt.seq_name);
+  }
+
+  std::string schema = stmt.schema_name;
+  auto rel_res = catalog.ResolveRelation(stmt.schema_name, stmt.seq_name);
+  if (!rel_res.ok()) {
+    if (!stmt.if_exists ||
+        rel_res.status().sql_state() != SqlState::INVALID_SCHEMA_NAME) {
+      return rel_res.status();
+    }
+  } else {
+    const ResolvedRelation& rel = rel_res.value();
+    if (rel.kind == ResolvedRelationKind::TABLE ||
+        rel.kind == ResolvedRelationKind::VIEW) {
+      return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                           "\"" + stmt.seq_name + "\" is not a sequence");
+    }
+    if (rel.kind == ResolvedRelationKind::SEQUENCE) {
+      schema = rel.schema_name;
+    } else if (schema.empty()) {
+      schema = std::string(Catalog::kDefaultSchema);
+    }
   }
 
   return std::make_unique<BoundDropSequence>(std::move(schema), stmt.seq_name,
@@ -1453,13 +1567,8 @@ Result<BoundOnConflict> BindOnConflictClause(
 Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
                                                    const Catalog& catalog,
                                                    ParamBindState* params) {
-  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.schema_name,
-                                            stmt.table_name, "insert into");
-      !st.ok()) {
-    return st;
-  }
-
-  auto table_res = catalog.GetTable(stmt.schema_name, stmt.table_name);
+  auto table_res = ResolveDmlTargetTable(catalog, stmt.schema_name,
+                                         stmt.table_name, "insert into");
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1774,7 +1883,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     return st;
   }
 
-  auto table_res = catalog.GetTable(stmt.schema_name, stmt.table_name);
+  auto table_res = catalog.ResolveTable(stmt.schema_name, stmt.table_name);
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1813,16 +1922,24 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindDropIndex(
-    const ast::DropIndexStmt& stmt) {
+    const ast::DropIndexStmt& stmt, const Catalog& catalog) {
   if (stmt.index_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
   }
-  std::string schema = NormalizeSchemaName(stmt.schema_name);
-  if (schema == "pg_catalog") {
+  if (stmt.schema_name == "pg_catalog") {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot drop system catalog index \"pg_catalog." + stmt.index_name +
             "\"");
+  }
+
+  std::string schema = stmt.schema_name;
+  if (schema.empty()) {
+    if (auto idx_res = catalog.ResolveIndex("", stmt.index_name); idx_res.ok()) {
+      schema = idx_res.value().schema_name;
+    } else {
+      schema = std::string(Catalog::kDefaultSchema);
+    }
   }
   return std::make_unique<BoundDropIndex>(std::move(schema), stmt.index_name,
                                           stmt.if_exists, stmt.cascade);
@@ -1842,14 +1959,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "UPDATE must specify at least one assignment");
   }
-  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.target.schema_name,
-                                            stmt.target.table_name, "update");
-      !st.ok()) {
-    return st;
-  }
 
-  auto table_res =
-      catalog.GetTable(stmt.target.schema_name, stmt.target.table_name);
+  auto table_res = ResolveDmlTargetTable(
+      catalog, stmt.target.schema_name, stmt.target.table_name, "update");
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1987,14 +2099,8 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
 Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
                                                    const Catalog& catalog,
                                                    ParamBindState* params) {
-  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.target.schema_name,
-                                            stmt.target.table_name,
-                                            "delete from");
-      !st.ok()) {
-    return st;
-  }
-  auto table_res =
-      catalog.GetTable(stmt.target.schema_name, stmt.target.table_name);
+  auto table_res = ResolveDmlTargetTable(
+      catalog, stmt.target.schema_name, stmt.target.table_name, "delete from");
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -2075,17 +2181,477 @@ Result<std::unique_ptr<BoundStatement>> BindAnalyze(
   if (!stmt.table.has_value()) {
     return std::make_unique<BoundAnalyze>();
   }
-  if (Status st = RejectVirtualCatalogWrite(catalog, stmt.table->schema_name,
-                                            stmt.table->table_name, "analyze");
-      !st.ok()) {
-    return st;
-  }
-  auto table_res =
-      catalog.GetTable(stmt.table->schema_name, stmt.table->table_name);
+
+  auto table_res = ResolveDmlTargetTable(
+      catalog, stmt.table->schema_name, stmt.table->table_name, "analyze");
   if (!table_res.ok()) {
     return table_res.status();
   }
   return std::make_unique<BoundAnalyze>(std::move(table_res.value()));
+}
+
+// -----------------------------------------------------------------------------
+// Schema & View DDL Binders + Exact Direct Column Dependency Extraction
+// -----------------------------------------------------------------------------
+
+void CollectViewSelectDeps(
+    const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols);
+
+// Recursively walks a bound scalar expression tree inside a `CREATE VIEW`
+// query, recording `(table_id, col_id)` for every `BoundColumnRefExpr` or
+// `BoundOuterColRefExpr` whose `table_index` belongs to a depth-0 base table
+// referenced directly by the view definition.
+void CollectViewExprDeps(
+    const BoundExpr* expr, const binder_detail::ViewExpandState& view_state,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  auto record_binding = [&](const ColumnBinding& binding) {
+    const auto it = view_state.direct_base_tables.find(binding.table_index);
+    if (it == view_state.direct_base_tables.end() || it->second == nullptr) {
+      return;
+    }
+    const TableCatalogEntry& tbl = *it->second;
+    if (binding.column_index < tbl.columns.size()) {
+      out_cols->emplace_back(tbl.table_id,
+                             tbl.columns[binding.column_index].col_id);
+    }
+  };
+
+  switch (expr->kind) {
+    case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
+      return;
+
+    case BoundExprKind::COLUMN_REF:
+      record_binding(static_cast<const BoundColumnRefExpr&>(*expr).binding);
+      return;
+
+    case BoundExprKind::OUTER_COLUMN_REF:
+      record_binding(static_cast<const BoundOuterColRefExpr&>(*expr).binding);
+      return;
+
+    case BoundExprKind::UNARY:
+      CollectViewExprDeps(static_cast<const BoundUnaryExpr&>(*expr).arg.get(),
+                          view_state, out_cols);
+      return;
+
+    case BoundExprKind::BINARY: {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
+      CollectViewExprDeps(bin.left.get(), view_state, out_cols);
+      CollectViewExprDeps(bin.right.get(), view_state, out_cols);
+      return;
+    }
+
+    case BoundExprKind::BOOL: {
+      const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+      for (const auto& a : b.args) {
+        CollectViewExprDeps(a.get(), view_state, out_cols);
+      }
+      return;
+    }
+
+    case BoundExprKind::NULL_TEST:
+      CollectViewExprDeps(
+          static_cast<const BoundNullTestExpr&>(*expr).arg.get(), view_state,
+          out_cols);
+      return;
+
+    case BoundExprKind::CAST:
+      CollectViewExprDeps(static_cast<const BoundCastExpr&>(*expr).arg.get(),
+                          view_state, out_cols);
+      return;
+
+    case BoundExprKind::CASE: {
+      const auto& c = static_cast<const BoundCaseExpr&>(*expr);
+      for (const BoundCaseWhen& w : c.whens) {
+        CollectViewExprDeps(w.cond.get(), view_state, out_cols);
+        CollectViewExprDeps(w.result.get(), view_state, out_cols);
+      }
+      CollectViewExprDeps(c.else_expr.get(), view_state, out_cols);
+      return;
+    }
+
+    case BoundExprKind::COALESCE: {
+      const auto& c = static_cast<const BoundCoalesceExpr&>(*expr);
+      for (const auto& a : c.args) {
+        CollectViewExprDeps(a.get(), view_state, out_cols);
+      }
+      return;
+    }
+
+    case BoundExprKind::SCALAR_FUNC: {
+      const auto& fn = static_cast<const BoundScalarFuncExpr&>(*expr);
+      for (const auto& a : fn.args) {
+        CollectViewExprDeps(a.get(), view_state, out_cols);
+      }
+      return;
+    }
+
+    case BoundExprKind::AGGREGATE: {
+      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
+      for (const auto& a : agg.args) {
+        CollectViewExprDeps(a.get(), view_state, out_cols);
+      }
+      return;
+    }
+
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+      CollectViewExprDeps(sub.test_expr.get(), view_state, out_cols);
+      if (sub.subquery != nullptr) {
+        CollectViewSelectDeps(*sub.subquery, view_state, out_cols);
+      }
+      return;
+    }
+  }
+}
+
+// Walks a `BoundTableRef` tree while stopping at `BoundSubqueryTableRef` nodes
+// representing expanded child views (`nested_view_table_indices`) so an outer
+// view records dependencies on the child view rather than duplicating the
+// child view's transitive base-table columns.
+void CollectViewTableRefDeps(
+    const BoundTableRef* ref, const binder_detail::ViewExpandState& view_state,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+  if (ref == nullptr) {
+    return;
+  }
+
+  switch (ref->kind) {
+    case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
+      return;
+
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(*ref);
+      CollectViewTableRefDeps(j.left.get(), view_state, out_cols);
+      CollectViewTableRefDeps(j.right.get(), view_state, out_cols);
+      CollectViewExprDeps(j.condition.get(), view_state, out_cols);
+      return;
+    }
+
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryTableRef&>(*ref);
+      if (view_state.nested_view_table_indices.contains(sub.table_index)) {
+        return;
+      }
+      if (sub.subquery != nullptr) {
+        CollectViewSelectDeps(*sub.subquery, view_state, out_cols);
+      }
+      return;
+    }
+
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+      for (const auto& arg : tf.args) {
+        CollectViewExprDeps(arg.get(), view_state, out_cols);
+      }
+      return;
+    }
+  }
+}
+
+void CollectViewSelectDeps(
+    const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+  if (sel.set_left != nullptr) {
+    CollectViewSelectDeps(*sel.set_left, view_state, out_cols);
+  }
+  if (sel.set_right != nullptr) {
+    CollectViewSelectDeps(*sel.set_right, view_state, out_cols);
+  }
+
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      CollectViewExprDeps(cell.get(), view_state, out_cols);
+    }
+  }
+
+  CollectViewTableRefDeps(sel.from_ref.get(), view_state, out_cols);
+
+  for (const BoundSelectItem& item : sel.select_list) {
+    CollectViewExprDeps(item.expr.get(), view_state, out_cols);
+  }
+  CollectViewExprDeps(sel.where_expr.get(), view_state, out_cols);
+  for (const auto& gb : sel.group_by) {
+    CollectViewExprDeps(gb.get(), view_state, out_cols);
+  }
+  for (const auto& agg : sel.aggregates) {
+    CollectViewExprDeps(agg.get(), view_state, out_cols);
+  }
+  CollectViewExprDeps(sel.having_expr.get(), view_state, out_cols);
+  for (const BoundOrderByItem& ob : sel.order_by) {
+    CollectViewExprDeps(ob.expr.get(), view_state, out_cols);
+  }
+  CollectViewExprDeps(sel.limit.get(), view_state, out_cols);
+  CollectViewExprDeps(sel.offset.get(), view_state, out_cols);
+}
+
+// Binds `CREATE SCHEMA [IF NOT EXISTS] schema_name`.
+Result<std::unique_ptr<BoundStatement>> BindCreateSchema(
+    const ast::CreateSchemaStmt& stmt) {
+  if (stmt.schema_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "schema name cannot be empty");
+  }
+  if (stmt.schema_name.starts_with("pg_")) {
+    return Status::Errorf(
+        SqlState::RESERVED_NAME,
+        "unacceptable schema name \"{}\": the prefix \"pg_\" is reserved for "
+        "system schemas",
+        stmt.schema_name);
+  }
+
+  return std::make_unique<BoundCreateSchema>(stmt.schema_name,
+                                             stmt.if_not_exists);
+}
+
+// Binds `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`.
+Result<std::unique_ptr<BoundStatement>> BindDropSchema(
+    const ast::DropSchemaStmt& stmt) {
+  if (stmt.schema_names.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "DROP SCHEMA requires at least one schema name");
+  }
+  for (const std::string& name : stmt.schema_names) {
+    if (name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "schema name cannot be empty");
+    }
+    if (name == "pg_catalog" || name.starts_with("pg_")) {
+      return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                            "cannot drop system schema \"{}\"", name);
+    }
+  }
+
+  return std::make_unique<BoundDropSchema>(stmt.schema_names, stmt.if_exists,
+                                           stmt.cascade);
+}
+
+// Binds `ALTER SCHEMA old_name RENAME TO new_name`.
+Result<std::unique_ptr<BoundStatement>> BindAlterSchema(
+    const ast::AlterSchemaStmt& stmt) {
+  if (stmt.old_name.empty() || stmt.new_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "schema name cannot be empty");
+  }
+  if (stmt.old_name == "pg_catalog" || stmt.old_name.starts_with("pg_")) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "cannot alter system schema \"{}\"", stmt.old_name);
+  }
+  if (stmt.new_name.starts_with("pg_")) {
+    return Status::Errorf(
+        SqlState::RESERVED_NAME,
+        "unacceptable schema name \"{}\": the prefix \"pg_\" is reserved for "
+        "system schemas",
+        stmt.new_name);
+  }
+
+  return std::make_unique<BoundAlterSchema>(stmt.old_name, stmt.new_name);
+}
+
+// Binds `CREATE [OR REPLACE] VIEW [schema.]view_name [(cols...)] AS <query>`:
+//   - Resolves target schema via `Catalog::ResolveCreationSchema`.
+//   - Binds `stmt.query` under a dedicated `ViewExpandState{collect_deps=true}`
+//     with `params = nullptr` (rejecting `$n` parameters).
+//   - Pre-seeds `active_view_ids` with the existing `view_id` on `OR REPLACE`
+//     so direct and indirect self-referential redefinitions fail immediately
+//     with `42P16` (matching PostgreSQL).
+//   - Resolves output column names/types (coercing untyped `SQL_NULL` to `TEXT`
+//     and rejecting excess aliases `42601` or duplicate names `42701`).
+//   - Extracts sorted, deduplicated direct `dep_table_ids`, `dep_view_ids`, and
+//     exact column-level `dep_table_cols`.
+Result<std::unique_ptr<BoundStatement>> BindCreateView(
+    const ast::CreateViewStmt& stmt, const Catalog& catalog) {
+  if (stmt.view_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
+  }
+  if (stmt.query == nullptr) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "CREATE VIEW missing defining SELECT query");
+  }
+  if (stmt.schema_name == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot create view in system schema \"pg_catalog\"");
+  }
+
+  auto schema_res = catalog.ResolveCreationSchema(stmt.schema_name);
+  if (!schema_res.ok()) {
+    return schema_res.status();
+  }
+  const std::string resolved_schema = std::move(schema_res).value();
+
+  // Set up an isolated dependency-collection `ViewExpandState`. On
+  // `CREATE OR REPLACE VIEW`, pre-seed the existing view's ID so self-recursion
+  // (`v -> v` or `v -> v2 -> v`) is rejected deterministically before commit.
+  binder_detail::ViewExpandState view_state;
+  view_state.collect_deps = true;
+  if (stmt.or_replace) {
+    if (auto existing_v = catalog.GetView(resolved_schema, stmt.view_name);
+        existing_v.ok() && existing_v.value() != nullptr) {
+      view_state.active_view_ids.insert(existing_v.value()->view_id);
+    }
+  }
+  binder_detail::ScopedViewExpandState view_guard(&view_state);
+
+  auto query_res = BindSelect(*stmt.query, catalog, /*params=*/nullptr);
+  if (!query_res.ok()) {
+    return query_res.status();
+  }
+  const auto& bound_select =
+      static_cast<const BoundSelect&>(*query_res.value());
+
+  if (stmt.col_names.size() > bound_select.select_list.size()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "CREATE VIEW specifies more column names than columns");
+  }
+
+  std::vector<ViewColumnDef> columns;
+  columns.reserve(bound_select.select_list.size());
+  std::unordered_set<std::string_view> seen_cols;
+  seen_cols.reserve(bound_select.select_list.size());
+
+  for (size_t i = 0; i < bound_select.select_list.size(); ++i) {
+    std::string col_name =
+        (i < stmt.col_names.size() && !stmt.col_names[i].empty())
+            ? stmt.col_names[i]
+            : bound_select.select_list[i].name;
+    if (col_name.empty()) {
+      col_name = "?column?";
+    }
+
+    LogicalType col_type = bound_select.select_list[i].expr->return_type;
+    if (col_type.id == TypeId::SQL_NULL) {
+      // PostgreSQL resolves untyped `NULL` / `unknown` view output columns to
+      // `text` so the persisted view schema always carries concrete types.
+      col_type = LogicalType{TypeId::TEXT};
+    }
+
+    columns.push_back(ViewColumnDef{std::move(col_name), col_type});
+    if (!seen_cols.insert(columns.back().name).second) {
+      return Status::Errorf(SqlState::DUPLICATE_COLUMN,
+                            "column \"{}\" specified more than once",
+                            columns.back().name);
+    }
+  }
+
+  std::vector<std::pair<uint32_t, uint32_t>> dep_cols;
+  CollectViewSelectDeps(bound_select, view_state, &dep_cols);
+
+  auto dedup_sort = [](auto& vec) {
+    std::sort(vec.begin(), vec.end());
+    vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+  };
+  dedup_sort(view_state.direct_dep_table_ids);
+  dedup_sort(view_state.direct_dep_view_ids);
+  dedup_sort(dep_cols);
+
+  CreateViewRequest req;
+  req.schema_name = resolved_schema;
+  req.view_name = stmt.view_name;
+  req.or_replace = stmt.or_replace;
+  req.query_sql = stmt.query_sql;
+  req.columns = std::move(columns);
+  req.created_search_path = ScopedSearchPath::Current();
+  req.dep_table_ids = std::move(view_state.direct_dep_table_ids);
+  req.dep_view_ids = std::move(view_state.direct_dep_view_ids);
+  req.dep_table_cols = std::move(dep_cols);
+
+  return std::make_unique<BoundCreateView>(std::move(req));
+}
+
+// Binds `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`.
+Result<std::unique_ptr<BoundStatement>> BindDropView(
+    const ast::DropViewStmt& stmt, const Catalog& catalog) {
+  if (stmt.targets.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
+  }
+
+  std::vector<std::pair<std::string, std::string>> targets;
+  targets.reserve(stmt.targets.size());
+  for (const ast::TableRef& ref : stmt.targets) {
+    if (ref.table_name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
+    }
+    if (ref.schema_name == "pg_catalog") {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot drop system catalog relation \"pg_catalog." + ref.table_name +
+              "\"");
+    }
+
+    auto rel_res = catalog.ResolveRelation(ref.schema_name, ref.table_name);
+    if (!rel_res.ok()) {
+      if (stmt.if_exists &&
+          rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
+        targets.emplace_back(ref.schema_name, ref.table_name);
+        continue;
+      }
+      return rel_res.status();
+    }
+
+    const ResolvedRelation& rel = rel_res.value();
+    if (rel.kind == ResolvedRelationKind::TABLE ||
+        rel.kind == ResolvedRelationKind::SEQUENCE ||
+        rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+      return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                           "\"" + ref.table_name + "\" is not a view");
+    }
+
+    std::string resolved_schema =
+        (rel.kind == ResolvedRelationKind::VIEW)
+            ? rel.schema_name
+            : (ref.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                                       : ref.schema_name);
+    targets.emplace_back(std::move(resolved_schema), ref.table_name);
+  }
+
+  return std::make_unique<BoundDropView>(std::move(targets), stmt.if_exists,
+                                         stmt.cascade);
+}
+
+// Binds `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`.
+Result<std::unique_ptr<BoundStatement>> BindAlterView(
+    const ast::AlterViewStmt& stmt, const Catalog& catalog) {
+  if (stmt.view_name.empty() || stmt.new_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
+  }
+  if (stmt.schema_name == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot alter system catalog relation \"pg_catalog." + stmt.view_name +
+            "\"");
+  }
+
+  auto rel_res = catalog.ResolveRelation(stmt.schema_name, stmt.view_name);
+  if (!rel_res.ok()) {
+    if (stmt.if_exists &&
+        rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
+      return std::make_unique<BoundAlterView>(stmt.schema_name, stmt.view_name,
+                                              stmt.if_exists, stmt.new_name);
+    }
+    return rel_res.status();
+  }
+
+  const ResolvedRelation& rel = rel_res.value();
+  if (rel.kind == ResolvedRelationKind::TABLE ||
+      rel.kind == ResolvedRelationKind::SEQUENCE ||
+      rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                         "\"" + stmt.view_name + "\" is not a view");
+  }
+
+  std::string resolved_schema =
+      (rel.kind == ResolvedRelationKind::VIEW)
+          ? rel.schema_name
+          : (stmt.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                                      : stmt.schema_name);
+  return std::make_unique<BoundAlterView>(std::move(resolved_schema),
+                                          stmt.view_name, stmt.if_exists,
+                                          stmt.new_name);
 }
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(
@@ -2127,7 +2693,7 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
                              catalog);
 
     case ast::StmtKind::TRUNCATE:
-      return BindTruncate(static_cast<const ast::TruncateStmt&>(stmt));
+      return BindTruncate(static_cast<const ast::TruncateStmt&>(stmt), catalog);
 
     case ast::StmtKind::CREATE_TABLE_AS:
     case ast::StmtKind::ALTER_TABLE:
@@ -2135,7 +2701,8 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
                            "statement executes directly in Session");
 
     case ast::StmtKind::DROP_TABLE:
-      return BindDropTable(static_cast<const ast::DropTableStmt&>(stmt));
+      return BindDropTable(static_cast<const ast::DropTableStmt&>(stmt),
+                           catalog);
 
     case ast::StmtKind::INSERT:
       return BindInsert(static_cast<const ast::InsertStmt&>(stmt), catalog,
@@ -2198,28 +2765,40 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
                              catalog);
 
     case ast::StmtKind::DROP_INDEX:
-      return BindDropIndex(static_cast<const ast::DropIndexStmt&>(stmt));
+      return BindDropIndex(static_cast<const ast::DropIndexStmt&>(stmt),
+                           catalog);
 
     case ast::StmtKind::CREATE_SEQUENCE:
       return BindCreateSequence(
-          static_cast<const ast::CreateSequenceStmt&>(stmt));
+          static_cast<const ast::CreateSequenceStmt&>(stmt), catalog);
 
     case ast::StmtKind::ALTER_SEQUENCE:
       return BindAlterSequence(
-          static_cast<const ast::AlterSequenceStmt&>(stmt));
+          static_cast<const ast::AlterSequenceStmt&>(stmt), catalog);
 
     case ast::StmtKind::DROP_SEQUENCE:
-      return BindDropSequence(static_cast<const ast::DropSequenceStmt&>(stmt));
+      return BindDropSequence(static_cast<const ast::DropSequenceStmt&>(stmt),
+                              catalog);
 
     case ast::StmtKind::CREATE_SCHEMA:
+      return BindCreateSchema(static_cast<const ast::CreateSchemaStmt&>(stmt));
+
     case ast::StmtKind::DROP_SCHEMA:
+      return BindDropSchema(static_cast<const ast::DropSchemaStmt&>(stmt));
+
     case ast::StmtKind::ALTER_SCHEMA:
+      return BindAlterSchema(static_cast<const ast::AlterSchemaStmt&>(stmt));
+
     case ast::StmtKind::CREATE_VIEW:
+      return BindCreateView(static_cast<const ast::CreateViewStmt&>(stmt),
+                            catalog);
+
     case ast::StmtKind::DROP_VIEW:
+      return BindDropView(static_cast<const ast::DropViewStmt&>(stmt), catalog);
+
     case ast::StmtKind::ALTER_VIEW:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "SCHEMA/VIEW statement binding not yet wired");
+      return BindAlterView(static_cast<const ast::AlterViewStmt&>(stmt),
+                           catalog);
 
     case ast::StmtKind::UPDATE:
       return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog,
@@ -2293,6 +2872,9 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
   for (int pass = 0; pass < kMaxBindPasses; ++pass) {
     state.needs_rebind = false;
     state.referenced.assign(state.param_types.size(), false);
+
+    binder_detail::ViewExpandState view_state;
+    binder_detail::ScopedViewExpandState view_guard(&view_state);
 
     auto bound_res = BindStatement(stmt, catalog, &state);
     if (!bound_res.ok()) {
@@ -2370,8 +2952,7 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
     child_types.push_back(child_table.columns[*idx].type);
   }
 
-  const std::string ref_schema = NormalizeSchemaName(spec.ref_schema);
-  if (ref_schema == "pg_catalog") {
+  if (spec.ref_schema == "pg_catalog") {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot create foreign key referencing system catalog relation "
@@ -2381,16 +2962,21 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
 
   const TableCatalogEntry* parent_ptr = nullptr;
   std::shared_ptr<const TableCatalogEntry> parent_holder;
-  if (ref_schema == child_table.schema_name &&
+  if (!spec.ref_schema.empty() &&
+      spec.ref_schema == child_table.schema_name &&
       spec.ref_table == child_table.table_name) {
     parent_ptr = &child_table;
   } else {
-    auto parent_res = catalog.GetTable(ref_schema, spec.ref_table);
+    auto parent_res = catalog.ResolveTable(spec.ref_schema, spec.ref_table);
     if (!parent_res.ok()) {
       return parent_res.status();
     }
-    parent_holder = std::move(parent_res).value();
-    parent_ptr = parent_holder.get();
+    if (parent_res.value()->table_id == child_table.table_id) {
+      parent_ptr = &child_table;
+    } else {
+      parent_holder = std::move(parent_res).value();
+      parent_ptr = parent_holder.get();
+    }
   }
   const TableCatalogEntry& parent = *parent_ptr;
 

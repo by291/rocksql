@@ -80,6 +80,142 @@ bool IsReadOnlyGuc(std::string_view name) noexcept {
          name == "default_transaction_deferrable";
 }
 
+// Parses a PostgreSQL comma-separated `search_path` string (e.g.
+// `'"$user", app, public'` or `''`) into normalized schema tokens, honoring
+// double-quoted identifiers (`""` -> `"`) and folding unquoted ASCII
+// identifiers to lowercase.
+Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
+  auto trim_ws = [](std::string_view sv) {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
+            sv.front() == '\r')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' ||
+            sv.back() == '\r')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  raw = trim_ws(raw);
+  if (raw.empty()) {
+    return std::vector<std::string>{};
+  }
+
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    // Advance to the next unquoted comma separator.
+    bool in_quotes = false;
+    size_t start = pos;
+    while (pos < raw.size()) {
+      if (raw[pos] == '"') {
+        if (in_quotes && pos + 1 < raw.size() && raw[pos + 1] == '"') {
+          pos += 2;
+          continue;
+        }
+        in_quotes = !in_quotes;
+      } else if (raw[pos] == ',' && !in_quotes) {
+        break;
+      }
+      ++pos;
+    }
+    if (in_quotes) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid list syntax in parameter \"search_path\"");
+    }
+
+    std::string_view seg = trim_ws(raw.substr(start, pos - start));
+    if (seg.empty()) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid list syntax in parameter \"search_path\"");
+    }
+
+    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
+      seg.remove_prefix(1);
+      seg.remove_suffix(1);
+      std::string unquoted;
+      unquoted.reserve(seg.size());
+      for (size_t i = 0; i < seg.size(); ++i) {
+        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
+          unquoted.push_back('"');
+          ++i;
+        } else {
+          unquoted.push_back(seg[i]);
+        }
+      }
+      if (!unquoted.empty()) {
+        out.push_back(std::move(unquoted));
+      }
+    } else {
+      std::string lowered;
+      lowered.reserve(seg.size());
+      for (char ch : seg) {
+        lowered.push_back((ch >= 'A' && ch <= 'Z')
+                              ? static_cast<char>(ch - 'A' + 'a')
+                              : ch);
+      }
+      out.push_back(std::move(lowered));
+    }
+
+    if (pos == raw.size()) {
+      break;
+    }
+    ++pos;  // Consume ','
+  }
+
+  return out;
+}
+
+// Formats a `search_path` vector for `SHOW search_path`, quoting entries that
+// contain `$`, uppercase letters, or non-simple identifier characters (so the
+// default `{"$user", "public"}` renders as `"\"$user\", public"`).
+std::string FormatSearchPathDisplay(const std::vector<std::string>& path) {
+  auto format_ident = [](std::string_view id) -> std::string {
+    bool simple = !id.empty();
+    if (simple) {
+      const unsigned char c0 = static_cast<unsigned char>(id[0]);
+      if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+        simple = false;
+      }
+    }
+    for (size_t i = 1; simple && i < id.size(); ++i) {
+      const unsigned char ch = static_cast<unsigned char>(id[i]);
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+            ch == '_')) {
+        simple = false;
+      }
+    }
+    if (simple) {
+      return std::string(id);
+    }
+    std::string quoted;
+    quoted.reserve(id.size() + 2);
+    quoted.push_back('"');
+    for (char ch : id) {
+      if (ch == '"') {
+        quoted.push_back('"');
+      }
+      quoted.push_back(ch);
+    }
+    quoted.push_back('"');
+    return quoted;
+  };
+
+  std::string out;
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += format_ident(path[i]);
+  }
+  return out;
+}
+
 }  // namespace
 
 void Session::SyncApplicationName() noexcept {
@@ -167,6 +303,39 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     return QueryResult{.command_tag = tag};
   }
 
+  if (stmt.name == "search_path") {
+    std::vector<std::string> new_path = reset_gucs_.search_path;
+    if (!stmt.is_default && !stmt.is_reset) {
+      if (stmt.value_list.size() > 1) {
+        // Multi-argument `SET search_path = "$user", s1, public`: each AST arg
+        // is already an individual identifier/string token from `libpg-query`.
+        new_path.clear();
+        new_path.reserve(stmt.value_list.size());
+        for (const std::string& elem : stmt.value_list) {
+          if (!elem.empty()) {
+            new_path.push_back(elem);
+          }
+        }
+      } else {
+        const std::string_view raw =
+            stmt.value_list.empty() ? std::string_view(stmt.value_text)
+                                    : std::string_view(stmt.value_list[0]);
+        auto parsed_res = ParseSearchPathString(raw);
+        if (!parsed_res.ok()) {
+          return parsed_res.status();
+        }
+        new_path = std::move(parsed_res).value();
+      }
+    }
+    if (persist_session) {
+      gucs_.session.search_path = new_path;
+    }
+    if (apply_effective) {
+      gucs_.effective.search_path = std::move(new_path);
+    }
+    return QueryResult{.command_tag = tag};
+  }
+
   return Status::Errorf(SqlState::UNDEFINED_OBJECT,
                         "unrecognized configuration parameter \"{}\"",
                         stmt.name);
@@ -183,6 +352,8 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = FormatPgTimeoutMs(gucs_.effective.lock_timeout_ms);
   } else if (stmt.name == "application_name") {
     val = gucs_.effective.application_name;
+  } else if (stmt.name == "search_path") {
+    val = FormatSearchPathDisplay(gucs_.effective.search_path);
   } else if (stmt.name == "server_version") {
     val = "16.0 (RockSQL)";
   } else if (stmt.name == "transaction_isolation") {

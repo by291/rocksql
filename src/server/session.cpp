@@ -1061,6 +1061,10 @@ Result<QueryResult> Session::ExecuteStatement(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx) {
+  // Activate this session's effective `search_path` for MDL extraction,
+  // binding, planning, execution, and `pg_catalog` introspection functions.
+  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+
   auto dispatch = [&]() -> Result<QueryResult> {
     switch (txn_state_) {
       case TxnState::FAILED_TXN:
