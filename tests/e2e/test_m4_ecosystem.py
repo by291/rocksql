@@ -1102,3 +1102,156 @@ def test_p2_2b_alter_truncate_ctas_and_foreign_keys(
         assert conn.execute("SELECT id FROM p2_2b_parent").fetchone() == (1,)
 
 
+def test_p2_2c_views_multi_schema_search_path_and_pg_catalog(
+    server: RockSqlServer,
+) -> None:
+    """Verify P2.2c multi-schema DDL, session search_path, read-only VIEWs,
+    dependency enforcement, and live pg_catalog views/functions over live PG wire."""
+    with server.connect(autocommit=True) as conn:
+        # 1. Multi-schema lifecycle & `search_path` GUC (`SET`, `SET LOCAL`, `SHOW`, `RESET`).
+        assert conn.execute("SHOW search_path").fetchone() == ('"$user", public',)
+        assert conn.execute("SELECT current_schema()").fetchone() == ("public",)
+        assert conn.execute("SELECT current_schemas(true)").fetchone() == (
+            "{pg_catalog,public}",
+        )
+
+        assert conn.execute("CREATE SCHEMA app").statusmessage == "CREATE SCHEMA"
+        assert conn.execute("CREATE SCHEMA analytics").statusmessage == "CREATE SCHEMA"
+
+        conn.execute("CREATE TABLE public.accounts (id INT PRIMARY KEY, name TEXT)")
+        conn.execute("INSERT INTO public.accounts VALUES (1, 'public_acc')")
+
+        conn.execute("SET search_path = app, public")
+        assert conn.execute("SHOW search_path").fetchone() == ("app, public",)
+        assert conn.execute("SELECT current_schema()").fetchone() == ("app",)
+        assert conn.execute("SELECT current_schemas(false)").fetchone() == (
+            "{app,public}",
+        )
+
+        # Unqualified CREATE TABLE / VIEW land in `app`, shadowing `public.accounts`.
+        conn.execute(
+            "CREATE TABLE accounts ("
+            "  id INT PRIMARY KEY, "
+            "  name TEXT NOT NULL, "
+            "  balance INT NOT NULL, "
+            "  note TEXT"
+            ")"
+        )
+        conn.execute(
+            "INSERT INTO accounts VALUES "
+            "(10, 'Alice', 500, 'vip'), (20, 'Bob', 50, 'std')"
+        )
+        assert conn.execute(
+            "CREATE VIEW vip_accounts (aid, aname, abal) AS "
+            "SELECT id, name, balance FROM accounts WHERE balance >= 100"
+        ).statusmessage == "CREATE VIEW"
+
+        # Parameterized query (`%t`) through inline-expanded view + CBO PK IndexScan!
+        assert conn.execute(
+            "SELECT aid, aname, abal FROM vip_accounts WHERE aid = %t",
+            (10,),
+        ).fetchall() == [(10, "Alice", 500)]
+        exp = "\n".join(
+            r[0]
+            for r in conn.execute(
+                "EXPLAIN SELECT aname FROM vip_accounts WHERE aid = 10"
+            ).fetchall()
+        )
+        assert "IndexScan" in exp, exp
+
+        # `search_path` isolation: switching to `public` still binds `app.vip_accounts`
+        # to `app.accounts`, while `pg_table_is_visible` tracks live shadowing.
+        assert conn.execute(
+            "SELECT pg_table_is_visible('app.accounts'::regclass), "
+            "       pg_table_is_visible('public.accounts'::regclass)"
+        ).fetchone() == (True, False)
+
+        conn.execute("SET search_path = analytics, public")
+        assert conn.execute(
+            "SELECT aid, aname FROM app.vip_accounts ORDER BY aid"
+        ).fetchall() == [(10, "Alice")]
+        assert conn.execute(
+            "SELECT pg_table_is_visible('app.accounts'::regclass), "
+            "       pg_table_is_visible('public.accounts'::regclass)"
+        ).fetchone() == (False, True)
+
+        # Nested view & `CREATE OR REPLACE VIEW` appending a column.
+        conn.execute(
+            "CREATE VIEW analytics.vip_names AS SELECT aname FROM app.vip_accounts"
+        )
+        assert conn.execute(
+            "CREATE OR REPLACE VIEW app.vip_accounts (aid, aname, abal, anote) AS "
+            "SELECT id, name, balance, note FROM app.accounts WHERE balance >= 100"
+        ).statusmessage == "CREATE VIEW"
+        assert conn.execute(
+            "SELECT aid, anote FROM app.vip_accounts"
+        ).fetchall() == [(10, "vip")]
+
+        # Live `pg_catalog`: `pg_namespace`, `pg_class` (`relkind='v'`), `pg_views`,
+        # and `pg_get_viewdef`.
+        ns_names = [
+            r[0]
+            for r in conn.execute(
+                "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname"
+            ).fetchall()
+        ]
+        assert ns_names == ["analytics", "app", "pg_catalog", "public"]
+
+        view_rows = conn.execute(
+            "SELECT v.schemaname, v.viewname, "
+            "       pg_get_viewdef(c.oid), "
+            "       pg_get_viewdef(v.schemaname || '.' || v.viewname) "
+            "FROM pg_catalog.pg_views v "
+            "JOIN pg_catalog.pg_namespace n ON n.nspname = v.schemaname "
+            "JOIN pg_catalog.pg_class c "
+            "  ON c.relnamespace = n.oid AND c.relname = v.viewname AND c.relkind = 'v' "
+            "ORDER BY v.schemaname, v.viewname"
+        ).fetchall()
+        assert [r[:2] for r in view_rows] == [
+            ("analytics", "vip_names"),
+            ("app", "vip_accounts"),
+        ]
+        assert all("SELECT" in r[2] and r[2] == r[3] for r in view_rows)
+
+        # Read-only view DML (`0A000`), wrong object type (`42809`), and dependency
+        # enforcement (`2BP01` RESTRICT vs transactional CASCADE rollback).
+        with pytest.raises(psycopg.errors.FeatureNotSupported) as dml_exc:
+            conn.execute("DELETE FROM app.vip_accounts WHERE aid = 10")
+        assert dml_exc.value.sqlstate == "0A000"
+
+        with pytest.raises(psycopg.errors.WrongObjectType) as wot_exc:
+            conn.execute("DROP TABLE app.vip_accounts")
+        assert wot_exc.value.sqlstate == "42809"
+
+        with pytest.raises(psycopg.errors.DependentObjectsStillExist) as dep_exc:
+            conn.execute("ALTER TABLE app.accounts DROP COLUMN balance")
+        assert dep_exc.value.sqlstate == "2BP01"
+
+        conn.execute("BEGIN")
+        conn.execute("SET LOCAL search_path = app")
+        assert conn.execute("SELECT current_schema()").fetchone() == ("app",)
+        conn.execute("DROP SCHEMA app CASCADE")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pg_catalog.pg_views"
+        ).fetchone() == (0,)
+        conn.execute("ROLLBACK")
+        # Both schemas & views restored cleanly on ROLLBACK; search_path restored too.
+        assert conn.execute("SELECT current_schema()").fetchone() == ("analytics",)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pg_catalog.pg_views"
+        ).fetchone() == (2,)
+
+        # `ALTER VIEW RENAME TO` & `DROP SCHEMA CASCADE` final cleanup.
+        assert conn.execute(
+            "ALTER VIEW analytics.vip_names RENAME TO vip_labels"
+        ).statusmessage == "ALTER VIEW"
+        assert conn.execute("SELECT aname FROM analytics.vip_labels").fetchall() == [
+            ("Alice",)
+        ]
+        assert conn.execute("DROP SCHEMA app CASCADE").statusmessage == "DROP SCHEMA"
+        assert conn.execute("DROP SCHEMA analytics").statusmessage == "DROP SCHEMA"
+        conn.execute("RESET search_path")
+        assert conn.execute("SHOW search_path").fetchone() == ('"$user", public',)
+
+
+

@@ -187,6 +187,7 @@ TEST_F(P22cViewSchemaSearchPathTest, MultiSchemaAndSearchPathLifecycle) {
   ExpectError(*sess, "CREATE TABLE orphan_tbl (id INT)",
               SqlState::INVALID_SCHEMA_NAME);
 
+  sess.reset();
   OpenDb();
   auto sess2 = MakeSession();
   ExpectError(*sess2, "CREATE TABLE orphan_tbl (id INT)",
@@ -422,6 +423,7 @@ TEST_F(P22cViewSchemaSearchPathTest, ViewDependenciesDropAlterAndPersistence) {
   ExecOk(*sess, "COMMIT");
 
   // Reopen RocksDB and verify views, dependencies, and query execution survive!
+  sess.reset();
   OpenDb();
   auto sess2 = MakeSession();
   EXPECT_EQ(
