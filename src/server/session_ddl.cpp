@@ -86,6 +86,10 @@ struct ColumnStatsAccumulator {
 //     `min_val`/`max_val` 100% consistent with `KeyCodec` & index ordering.
 Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
                                       const TableCatalogEntry& table) {
+  if (Status st = Catalog::CheckTableSnapshotCompatible(table, txn); !st.ok()) {
+    return st;
+  }
+
   const size_t total_cols = table.columns.size();
   const size_t user_col_count =
       (table.has_hidden_rowid && total_cols > 0) ? (total_cols - 1)
@@ -893,16 +897,6 @@ bool UsesUnifiedTransactionalDdl(ast::StmtKind kind) noexcept {
 
 }  // namespace
 
-Result<QueryResult> Session::ExecuteAlterTableTxn(
-    const ast::AlterTableStmt& stmt, Transaction* txn,
-    const ExecContext* exec_ctx) {
-  (void)stmt;
-  (void)txn;
-  (void)exec_ctx;
-  return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                       "ALTER TABLE execution will be wired in Task 4");
-}
-
 Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const ast::Statement& stmt, Transaction* txn, const ExecContext* exec_ctx) {
   Catalog* catalog = db_->catalog();
@@ -1275,13 +1269,9 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       const TableCatalogEntry& tbl = *tbl_res.value();
 
       // Snapshot compatibility guard (row-rewritten table check).
-      if (tbl.min_compatible_read_ts > 0 &&
-          txn->read_ts() < tbl.min_compatible_read_ts) {
-        return Status::Error(
-            SqlState::SERIALIZATION_FAILURE,
-            "could not serialize access due to concurrent schema alteration on "
-            "table \"" +
-                tbl.table_name + "\"");
+      if (Status st = Catalog::CheckTableSnapshotCompatible(tbl, *txn);
+          !st.ok()) {
+        return st;
       }
 
       const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(tid);

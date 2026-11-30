@@ -183,57 +183,6 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
 // Operator Metadata & Cast Compatibility Tables
 // -----------------------------------------------------------------------------
 
-// Checks whether an explicit `CAST(src AS dst)` / `src::dst` conversion is
-// implemented by `Value::CastTo`.
-bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
-  if (src.id == TypeId::INVALID || dst.id == TypeId::INVALID ||
-      dst.id == TypeId::SQL_NULL) {
-    return false;
-  }
-
-  if (src.id == TypeId::SQL_NULL || src.id == dst.id) {
-    return true;
-  }
-
-  // Every concrete type formats to TEXT via PG text output, and TEXT parses
-  // into any concrete M1 type via `Value::ParseFromText`.
-  if (dst.id == TypeId::TEXT || src.id == TypeId::TEXT) {
-    return true;
-  }
-
-  switch (src.id) {
-    case TypeId::BOOLEAN:
-      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8;
-
-    case TypeId::INT4:
-    case TypeId::INT8:
-      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
-             dst.id == TypeId::FLOAT8 || dst.id == TypeId::BOOLEAN ||
-             dst.id == TypeId::NUMERIC;
-
-    case TypeId::FLOAT8:
-      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
-             dst.id == TypeId::NUMERIC;
-
-    case TypeId::NUMERIC:
-      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
-             dst.id == TypeId::FLOAT8 || dst.id == TypeId::NUMERIC;
-
-    case TypeId::DATE:
-      return dst.id == TypeId::TIMESTAMP;
-
-    case TypeId::TIMESTAMP:
-      return dst.id == TypeId::DATE;
-
-    case TypeId::TEXT:
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      return false;
-  }
-
-  return false;
-}
-
 BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
   switch (op) {
     case ast::BinaryOp::ADD:
@@ -1035,6 +984,55 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
 }
 
 }  // namespace
+
+bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
+  if (src.id == TypeId::INVALID || dst.id == TypeId::INVALID ||
+      dst.id == TypeId::SQL_NULL) {
+    return false;
+  }
+
+  if (src.id == TypeId::SQL_NULL || src.id == dst.id) {
+    return true;
+  }
+
+  // Every concrete type formats to TEXT via PG text output, and TEXT parses
+  // into any concrete M1 type via `Value::ParseFromText`.
+  if (dst.id == TypeId::TEXT || src.id == TypeId::TEXT) {
+    return true;
+  }
+
+  switch (src.id) {
+    case TypeId::BOOLEAN:
+      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8;
+
+    case TypeId::INT4:
+    case TypeId::INT8:
+      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
+             dst.id == TypeId::FLOAT8 || dst.id == TypeId::BOOLEAN ||
+             dst.id == TypeId::NUMERIC;
+
+    case TypeId::FLOAT8:
+      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
+             dst.id == TypeId::NUMERIC;
+
+    case TypeId::NUMERIC:
+      return dst.id == TypeId::INT4 || dst.id == TypeId::INT8 ||
+             dst.id == TypeId::FLOAT8 || dst.id == TypeId::NUMERIC;
+
+    case TypeId::DATE:
+      return dst.id == TypeId::TIMESTAMP;
+
+    case TypeId::TIMESTAMP:
+      return dst.id == TypeId::DATE;
+
+    case TypeId::TEXT:
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return false;
+  }
+
+  return false;
+}
 
 // -----------------------------------------------------------------------------
 // Cross-Module Coercion & Column Resolution Helpers

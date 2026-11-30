@@ -63,6 +63,28 @@ class Binder {
   ValidateAndBuildAlterForeignKey(const TableCatalogEntry& child_table,
                                   const ast::ForeignKeySpec& spec,
                                   const Catalog& catalog);
+
+  // Binds a column `DEFAULT <expr>` for `ALTER TABLE ADD COLUMN` / `SET
+  // DEFAULT` / `ALTER COLUMN TYPE`, rejecting column refs, aggregates,
+  // subqueries, and parameters, and coercing to `target_type`.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExpr(
+      const ast::Expr& expr, LogicalType target_type, const Catalog& catalog);
+
+  // Binds a `CHECK (<expr>)` against `table`'s user columns with physical
+  // `slot_idx = 0..user_cols-1` already resolved for direct `ExpressionExecutor`
+  // evaluation on 1-row `DataChunk`s.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindTableCheckExpr(
+      const TableCatalogEntry& table, const ast::Expr& expr,
+      const Catalog& catalog);
+
+  // Binds the per-row conversion expression for `ALTER TABLE ALTER COLUMN TYPE
+  // <new_type> [USING <expr>]` against `table`'s old user columns with
+  // physical `slot_idx = 0..user_cols-1` resolved.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>>
+  BindAlterColumnUsingExpr(const TableCatalogEntry& table,
+                           uint32_t target_col_idx, LogicalType new_type,
+                           const ast::Expr* using_expr,
+                           const Catalog& catalog);
 };
 
 }  // namespace rocksql

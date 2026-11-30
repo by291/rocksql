@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -420,6 +421,11 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalIndexScan::GetData called with null chunk, table, or txn");
+  }
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
   }
 
   for (uint32_t col_idx : projected_col_indices_) {

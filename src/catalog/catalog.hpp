@@ -455,6 +455,13 @@ class Catalog {
       const std::vector<uint32_t>& ref_col_ids,
       uint32_t excluded_index_id = 0, bool exclude_pk = false) noexcept;
 
+  // Rejects reads/writes from snapshots strictly older than `table`'s last
+  // destructive row-layout rewrite (`txn.read_ts() < table.min_compatible_read_ts`)
+  // with `40001 SERIALIZATION_FAILURE` so older `REPEATABLE READ` snapshots
+  // never attempt to decode old row bytes against a newer column schema.
+  [[nodiscard]] static Status CheckTableSnapshotCompatible(
+      const TableCatalogEntry& table, const Transaction& txn);
+
   // Synchronizes `txn_overlays_[txn_id]` savepoint snapshots 1:1 with
   // `Transaction`'s savepoint stack (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE`).
   void OnTxnSavepoint(uint64_t txn_id);

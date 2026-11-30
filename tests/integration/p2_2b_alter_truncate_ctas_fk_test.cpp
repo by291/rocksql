@@ -332,5 +332,194 @@ TEST(P22bAlterTruncateCtasFkTest, CreateTableAsSelectInferenceAndRollback) {
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM ok_ctas").rows[0][0].GetInt8(), 3);
 }
 
+TEST(P22bAlterTruncateCtasFkTest,
+     AlterTableMetadataActionsAddDropColumnTypeRewriteAndPkRoundTrip) {
+  P22bTestDb env("alter_table_full");
+
+  // 1. Keyed table: RENAME TABLE (preserves PK name), RENAME COLUMN (rewrites
+  //    CHECK constraint), SET/DROP DEFAULT, SET/DROP NOT NULL.
+  env.MustExec(
+      "CREATE TABLE items ("
+      "  id INT PRIMARY KEY,"
+      "  price INT DEFAULT 10 CHECK (price > 0),"
+      "  label TEXT"
+      ")");
+  env.MustExec("INSERT INTO items VALUES (1, 20, 'a'), (2, 30, NULL)");
+
+  // RENAME TABLE preserves `items_pkey` (matching PostgreSQL).
+  EXPECT_EQ(env.MustExec("ALTER TABLE items RENAME TO products").command_tag,
+            "ALTER TABLE");
+  EXPECT_FALSE(env.db->catalog()->GetTable("public", "items").ok());
+  auto prod_tbl = env.db->catalog()->GetTable("public", "products").value();
+  EXPECT_EQ(prod_tbl->EffectivePkName(), "items_pkey");
+
+  // RENAME COLUMN rewrites CHECK constraint (`price > 0` -> `cost > 0`).
+  env.MustExec("ALTER TABLE products RENAME COLUMN price TO cost");
+  EXPECT_EQ(env.ExecStatus("INSERT INTO products VALUES (3, -5, 'bad')")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
+  env.MustExec("INSERT INTO products VALUES (3, 40, 'c')");
+
+  // SET NOT NULL rejects when NULL exists (`label` has NULL on row 2), then
+  // succeeds after backfilling.
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE products ALTER COLUMN label SET NOT NULL")
+                .sql_state(),
+            SqlState::NOT_NULL_VIOLATION);
+  env.MustExec("UPDATE products SET label = 'b' WHERE id = 2");
+  env.MustExec("ALTER TABLE products ALTER COLUMN label SET NOT NULL");
+  EXPECT_EQ(env.ExecStatus("INSERT INTO products VALUES (4, 50, NULL)")
+                .sql_state(),
+            SqlState::NOT_NULL_VIOLATION);
+
+  // DROP NOT NULL fails on PK column (`42P16`) and succeeds on regular column.
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE products ALTER COLUMN id DROP NOT NULL")
+                .sql_state(),
+            SqlState::INVALID_TABLE_DEFINITION);
+  env.MustExec("ALTER TABLE products ALTER COLUMN label DROP NOT NULL");
+
+  // SET DEFAULT / DROP DEFAULT.
+  env.MustExec("ALTER TABLE products ALTER COLUMN cost SET DEFAULT 99");
+  env.MustExec("INSERT INTO products (id) VALUES (4)");
+  EXPECT_EQ(
+      env.MustExec("SELECT cost FROM products WHERE id = 4").rows[0][0].GetInt4(),
+      99);
+  env.MustExec("ALTER TABLE products ALTER COLUMN cost DROP DEFAULT");
+  env.MustExec("INSERT INTO products (id) VALUES (5)");
+  EXPECT_TRUE(
+      env.MustExec("SELECT cost FROM products WHERE id = 5").rows[0][0].IsNull());
+
+  // 2. ADD COLUMN (with DEFAULT, SERIAL, CHECK, UNIQUE, IF NOT EXISTS) +
+  //    DROP COLUMN (RESTRICT vs CASCADE, last column rejection).
+  env.MustExec(
+      "ALTER TABLE products "
+      "  ADD COLUMN IF NOT EXISTS qty INT DEFAULT 7 NOT NULL CHECK (qty >= 0), "
+      "  ADD COLUMN seq_no SERIAL UNIQUE");
+  auto qty_res = env.MustExec("SELECT qty, seq_no FROM products ORDER BY id");
+  ASSERT_EQ(qty_res.rows.size(), 5u);
+  EXPECT_EQ(qty_res.rows[0][0].GetInt4(), 7);
+  EXPECT_EQ(qty_res.rows[0][1].GetInt4(), 1);
+  EXPECT_EQ(qty_res.rows[4][1].GetInt4(), 5);
+
+  // IF NOT EXISTS on existing column is a clean no-op.
+  env.MustExec("ALTER TABLE products ADD COLUMN IF NOT EXISTS qty INT");
+
+  // DROP COLUMN RESTRICT fails when referenced by CHECK/UNIQUE, CASCADE drops
+  // dependent constraint + index + owned sequence cleanly!
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE products DROP COLUMN seq_no").sql_state(),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  env.MustExec("ALTER TABLE products DROP COLUMN seq_no CASCADE");
+  EXPECT_FALSE(
+      env.db->catalog()->GetSequence("public", "products_seq_no_seq").ok());
+
+  // 3. ALTER COLUMN TYPE [USING <expr>] including CHECK re-validation, index
+  //    rebuild & PK rebuild!
+  env.MustExec("CREATE INDEX idx_prod_cost ON products (cost)");
+  // Row 5 has `cost IS NULL`; `COALESCE(cost, 0) * 10` produces 0 which
+  // violates the renamed `CHECK (cost > 0)` constraint (`23514`).
+  EXPECT_EQ(
+      env.ExecStatus(
+             "ALTER TABLE products ALTER COLUMN cost TYPE BIGINT "
+             "USING COALESCE(cost, 0) * 10")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
+  env.MustExec(
+      "ALTER TABLE products ALTER COLUMN cost TYPE BIGINT USING COALESCE(cost, 1) * 10");
+  auto cost_res =
+      env.MustExec("SELECT cost FROM products WHERE id = 1");
+  EXPECT_EQ(cost_res.rows[0][0].GetInt8(), 200);
+  // Index query works after rebuild with fresh index_id.
+  EXPECT_EQ(
+      env.MustExec("SELECT id FROM products WHERE cost = 300").rows[0][0].GetInt4(),
+      2);
+
+  // PK column type change (INT4 -> BIGINT).
+  env.MustExec("ALTER TABLE products ALTER COLUMN id TYPE BIGINT");
+  EXPECT_EQ(
+      env.MustExec("SELECT id FROM products WHERE id = 3").rows[0][0].GetInt8(),
+      3);
+
+  // 4. Keyless (`_rowid`) table evolution: ADD COLUMN / DROP COLUMN keep hidden
+  //    `_rowid` trailing, plus ADD PRIMARY KEY -> DROP CONSTRAINT -> ADD PRIMARY KEY!
+  env.MustExec("CREATE TABLE kl (a INT, b TEXT)");
+  env.MustExec("INSERT INTO kl VALUES (10, 'x'), (20, 'y')");
+  env.MustExec("ALTER TABLE kl ADD COLUMN c INT DEFAULT 1");
+  env.MustExec("ALTER TABLE kl DROP COLUMN b");
+  auto kl_rows = env.MustExec("SELECT a, c FROM kl ORDER BY a");
+  ASSERT_EQ(kl_rows.rows.size(), 2u);
+  EXPECT_EQ(kl_rows.rows[0][0].GetInt4(), 10);
+  EXPECT_EQ(kl_rows.rows[0][1].GetInt4(), 1);
+  EXPECT_TRUE(env.db->catalog()->GetTable("public", "kl").value()->has_hidden_rowid);
+
+  // Reject dropping the last remaining user column (`42P16`).
+  env.MustExec("ALTER TABLE kl DROP COLUMN c");
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE kl DROP COLUMN a").sql_state(),
+            SqlState::INVALID_TABLE_DEFINITION);
+
+  // ADD PRIMARY KEY migrates `_rowid` -> explicit PK (and rebuilds indexes),
+  // DROP CONSTRAINT migrates explicit PK -> `_rowid` (keeping NOT NULL!),
+  // and re-ADD PRIMARY KEY migrates back cleanly!
+  env.MustExec("CREATE INDEX idx_kl_a ON kl (a)");
+  env.MustExec("ALTER TABLE kl ADD CONSTRAINT kl_pk PRIMARY KEY (a)");
+  EXPECT_FALSE(env.db->catalog()->GetTable("public", "kl").value()->has_hidden_rowid);
+  EXPECT_EQ(env.MustExec("SELECT a FROM kl WHERE a = 20").rows[0][0].GetInt4(), 20);
+
+  env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_pk");
+  auto kl_after_drop = env.db->catalog()->GetTable("public", "kl").value();
+  EXPECT_TRUE(kl_after_drop->has_hidden_rowid);
+  EXPECT_FALSE(kl_after_drop->columns[0].nullable);  // PG keeps NOT NULL!
+
+  env.MustExec("ALTER TABLE kl ADD PRIMARY KEY (a)");
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM kl").rows[0][0].GetInt8(), 2);
+
+  // 5. ADD CONSTRAINT CHECK / UNIQUE / FOREIGN KEY + DROP CONSTRAINT.
+  env.MustExec("ALTER TABLE kl ADD CONSTRAINT kl_chk CHECK (a >= 10)");
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE kl ADD CONSTRAINT kl_bad CHECK (a > 15)")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
+  env.MustExec("ALTER TABLE kl ADD CONSTRAINT kl_uq UNIQUE (a)");
+  env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_uq");
+  env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_chk");
+
+  env.MustExec("CREATE TABLE p_fk (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_fk VALUES (10), (20)");
+  env.MustExec(
+      "ALTER TABLE kl ADD CONSTRAINT kl_fk FOREIGN KEY (a) REFERENCES p_fk(id)");
+  env.MustExec("ALTER TABLE kl DROP CONSTRAINT kl_fk");
+
+  // 6. Multi-action ALTER TABLE mid-statement rollback inside BEGIN + SAVEPOINT.
+  env.MustExec("BEGIN");
+  env.MustExec("SAVEPOINT sp_alt");
+  EXPECT_EQ(
+      env.ExecStatus(
+             "ALTER TABLE kl ADD COLUMN bad_col INT DEFAULT 5, "
+             "ADD CONSTRAINT bad_chk CHECK (bad_col > 10)")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
+  env.MustExec("ROLLBACK TO SAVEPOINT sp_alt");
+  EXPECT_FALSE(
+      env.db->catalog()->GetTable("public", "kl").value()->FindColumnIndex("bad_col").has_value());
+  env.MustExec("COMMIT");
+
+  // 7. Concurrent older REPEATABLE READ snapshot hitting `min_compatible_read_ts`
+  //    after row-rewriting ALTER TABLE returns clean `40001` (never RowCodec error).
+  env.MustExec("CREATE TABLE anchor (id INT PRIMARY KEY)");
+  auto old_rr = env.db->CreateSession();
+  P22bTestDb::MustExecOn(old_rr.get(),
+                         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  P22bTestDb::MustExecOn(old_rr.get(), "SELECT COUNT(*) FROM anchor");
+
+  env.MustExec("ALTER TABLE kl ADD COLUMN extra TEXT DEFAULT 'ok'");
+  EXPECT_EQ(P22bTestDb::ExecStatusOn(old_rr.get(), "SELECT * FROM kl").sql_state(),
+            SqlState::SERIALIZATION_FAILURE);
+  P22bTestDb::MustExecOn(old_rr.get(), "ROLLBACK");
+
+  // 8. Survives RocksDB restart cleanly.
+  env.Open();
+  auto kl_reopened = env.MustExec("SELECT a, extra FROM kl ORDER BY a");
+  ASSERT_EQ(kl_reopened.rows.size(), 2u);
+  EXPECT_EQ(kl_reopened.rows[0][0].GetInt4(), 10);
+  EXPECT_EQ(kl_reopened.rows[0][1].GetText(), "ok");
+}
+
 }  // namespace
 }  // namespace rocksql

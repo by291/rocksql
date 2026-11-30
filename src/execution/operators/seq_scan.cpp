@@ -6,6 +6,7 @@
 
 #include <utility>
 
+#include "catalog/catalog.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
@@ -45,6 +46,11 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalSeqScan::GetData called with null chunk, table, or txn");
+  }
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
   }
 
   for (uint32_t col_idx : projected_col_indices_) {

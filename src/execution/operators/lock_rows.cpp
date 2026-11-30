@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
@@ -267,6 +268,16 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalLockRows::Execute: input/output column count mismatch");
+  }
+
+  for (const RowLockPlanTarget& target : targets_) {
+    if (target.table != nullptr) {
+      if (Status st =
+              Catalog::CheckTableSnapshotCompatible(*target.table, *txn_);
+          !st.ok()) {
+        return st;
+      }
+    }
   }
 
   output->Reset();

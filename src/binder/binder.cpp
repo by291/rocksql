@@ -2502,4 +2502,177 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
   return out;
 }
 
+Result<std::unique_ptr<BoundExpr>> Binder::BindColumnDefaultExpr(
+    const ast::Expr& expr, LogicalType target_type, const Catalog& catalog) {
+  BindContext empty_ctx;
+  empty_ctx.allow_aggregates = false;
+  empty_ctx.catalog = &catalog;
+
+  auto bound_res = BindExpr(expr, empty_ctx, target_type);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  if (ExprContainsSubquery(*bound_res.value())) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot use subquery in DEFAULT expression");
+  }
+  if (ExprContainsParam(*bound_res.value())) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "cannot use parameter in DEFAULT expression");
+  }
+
+  return CoerceForAssignment(std::move(bound_res.value()), expr, target_type);
+}
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
+    const TableCatalogEntry& table, const ast::Expr& expr,
+    const Catalog& catalog) {
+  const uint32_t user_cols =
+      (table.has_hidden_rowid && !table.columns.empty())
+          ? static_cast<uint32_t>(table.columns.size() - 1)
+          : static_cast<uint32_t>(table.columns.size());
+
+  std::vector<binder_detail::BoundRelationColumn> cols;
+  cols.reserve(user_cols);
+  for (uint32_t c = 0; c < user_cols; ++c) {
+    cols.push_back(binder_detail::BoundRelationColumn{table.columns[c].name,
+                                                      table.columns[c].type});
+  }
+
+  BindContext ctx;
+  ctx.allow_aggregates = false;
+  ctx.catalog = &catalog;
+  if (Status st = AddRelationBinding(
+          &ctx, TableBinding{table.schema_name, table.table_name, "",
+                             std::move(cols), AllocateTableIndex()});
+      !st.ok()) {
+    return st;
+  }
+
+  auto bound_res = BindExpr(expr, ctx, LogicalType{TypeId::BOOLEAN});
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  if (ExprContainsSubquery(*bound_res.value())) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "cannot use subquery in check constraint");
+  }
+  if (ExprContainsParam(*bound_res.value())) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "cannot use parameter in check constraint");
+  }
+
+  const TypeId ret_id = bound_res.value()->return_type.id;
+  if (ret_id != TypeId::BOOLEAN && ret_id != TypeId::SQL_NULL) {
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "argument of CHECK must be type boolean, not type {}",
+        bound_res.value()->return_type.Name());
+  }
+
+  std::unique_ptr<BoundExpr> result = std::move(bound_res.value());
+  if (ret_id == TypeId::SQL_NULL) {
+    result = binder_detail::EnsureCast(std::move(result),
+                                       LogicalType{TypeId::BOOLEAN});
+  }
+
+  // Resolve physical `col_idx = binding.column_index` so callers can pass a
+  // 1-row `DataChunk` matching `table`'s user columns directly to
+  // `ExpressionExecutor::Evaluate`.
+  TransformBoundExpr(result, [](std::unique_ptr<BoundExpr>& slot) {
+    if (slot != nullptr && slot->kind == BoundExprKind::COLUMN_REF) {
+      auto& ref = static_cast<BoundColumnRefExpr&>(*slot);
+      ref.col_idx = ref.binding.column_index;
+    }
+    return VisitControl::CONTINUE;
+  });
+
+  return result;
+}
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
+    const TableCatalogEntry& table, uint32_t target_col_idx,
+    LogicalType new_type, const ast::Expr* using_expr,
+    const Catalog& catalog) {
+  const uint32_t user_cols =
+      (table.has_hidden_rowid && !table.columns.empty())
+          ? static_cast<uint32_t>(table.columns.size() - 1)
+          : static_cast<uint32_t>(table.columns.size());
+  if (target_col_idx >= user_cols) {
+    return Status::Error(SqlState::UNDEFINED_COLUMN,
+                         "column index out of range in ALTER COLUMN TYPE");
+  }
+
+  std::unique_ptr<BoundExpr> result;
+  if (using_expr != nullptr) {
+    std::vector<binder_detail::BoundRelationColumn> cols;
+    cols.reserve(user_cols);
+    for (uint32_t c = 0; c < user_cols; ++c) {
+      cols.push_back(binder_detail::BoundRelationColumn{table.columns[c].name,
+                                                        table.columns[c].type});
+    }
+    BindContext ctx;
+    ctx.allow_aggregates = false;
+    ctx.catalog = &catalog;
+    if (Status st = AddRelationBinding(
+            &ctx, TableBinding{table.schema_name, table.table_name, "",
+                               std::move(cols), AllocateTableIndex()});
+        !st.ok()) {
+      return st;
+    }
+
+    auto bound_res = BindExpr(*using_expr, ctx, new_type);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    if (ExprContainsSubquery(*bound_res.value())) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "cannot use subquery in USING expression");
+    }
+    if (ExprContainsParam(*bound_res.value())) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "cannot use parameter in USING expression");
+    }
+
+    const LogicalType src_type = bound_res.value()->return_type;
+    if (src_type != new_type) {
+      if (!binder_detail::IsExplicitCastSupported(src_type, new_type)) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "result of USING expression of type {} cannot be cast to type {}",
+            src_type.Name(), new_type.Name());
+      }
+      result = std::make_unique<BoundCastExpr>(std::move(bound_res.value()),
+                                               new_type);
+    } else {
+      result = std::move(bound_res.value());
+    }
+  } else {
+    const ColumnDef& col = table.columns[target_col_idx];
+    auto col_ref = std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{0, target_col_idx}, target_col_idx, col.type, col.name);
+    if (col.type != new_type) {
+      if (!binder_detail::IsExplicitCastSupported(col.type, new_type)) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "column \"{}\" cannot be cast automatically to type {}", col.name,
+            new_type.Name());
+      }
+      result = std::make_unique<BoundCastExpr>(std::move(col_ref), new_type);
+    } else {
+      result = std::move(col_ref);
+    }
+  }
+
+  TransformBoundExpr(result, [](std::unique_ptr<BoundExpr>& slot) {
+    if (slot != nullptr && slot->kind == BoundExprKind::COLUMN_REF) {
+      auto& ref = static_cast<BoundColumnRefExpr&>(*slot);
+      ref.col_idx = ref.binding.column_index;
+    }
+    return VisitControl::CONTINUE;
+  });
+
+  return result;
+}
+
 }  // namespace rocksql

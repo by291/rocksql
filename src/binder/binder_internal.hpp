@@ -235,6 +235,11 @@ struct BindContext {
 // like PostgreSQL `unknown` in implicit comparison and assignment coercion.
 [[nodiscard]] bool IsStringLiteral(const ast::Expr& ast_expr) noexcept;
 
+// Checks whether an explicit `CAST(src AS dst)` / `src::dst` conversion is
+// implemented by `Value::CastTo`.
+[[nodiscard]] bool IsExplicitCastSupported(LogicalType src,
+                                           LogicalType dst) noexcept;
+
 // Wraps `expr` in a `BoundCastExpr` if its `return_type` differs from
 // `target_type` (and `target_type` is not `SQL_NULL`).
 [[nodiscard]] std::unique_ptr<BoundExpr> EnsureCast(

@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
@@ -55,6 +56,11 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalDelete::Consume called with null table or txn");
+  }
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
   }
 
   const size_t total_cols = table_->columns.size();

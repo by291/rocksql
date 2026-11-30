@@ -981,6 +981,11 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
         "PhysicalInsert::Consume called with null table, txn, or catalog");
   }
 
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
+  }
+
   const size_t total_cols = table_->columns.size();
   const size_t user_col_count =
       (table_->has_hidden_rowid && total_cols > 0) ? (total_cols - 1)

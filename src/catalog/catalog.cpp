@@ -1769,4 +1769,17 @@ bool Catalog::HasCoveringUniqueKey(const TableCatalogEntry& table,
   return false;
 }
 
+Status Catalog::CheckTableSnapshotCompatible(const TableCatalogEntry& table,
+                                             const Transaction& txn) {
+  if (table.min_compatible_read_ts > 0 &&
+      txn.read_ts() < table.min_compatible_read_ts) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent schema alteration on "
+        "table \"" +
+            table.table_name + "\"");
+  }
+  return Status::Ok();
+}
+
 }  // namespace rocksql
