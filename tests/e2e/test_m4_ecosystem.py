@@ -944,3 +944,161 @@ def test_p2_2a_sequences_defaults_check_unique(server: RockSqlServer) -> None:
         # Connection stays completely healthy after error checks.
         assert conn.execute("SELECT COUNT(*) FROM p2_2a_items").fetchone() == (3,)
 
+
+def test_p2_2b_alter_truncate_ctas_and_foreign_keys(
+    server: RockSqlServer,
+) -> None:
+    """Verify P2.2b ALTER TABLE, TRUNCATE, CREATE TABLE AS, FOREIGN KEY, and
+    pg_constraint FK introspection over live PostgreSQL v3 wire protocol."""
+    with server.connect(autocommit=True) as conn:
+        # 1. `ALTER TABLE` full lifecycle + transactional rollback.
+        conn.execute(
+            "CREATE TABLE p2_2b_raw ("
+            "  id INT PRIMARY KEY, "
+            "  price INT CHECK (price > 0), "
+            "  note TEXT"
+            ")"
+        )
+        conn.execute(
+            "INSERT INTO p2_2b_raw VALUES (1, 10, 'a'), (2, 20, 'b')"
+        )
+        conn.execute("ALTER TABLE p2_2b_raw RENAME TO p2_2b_prod")
+        conn.execute("ALTER TABLE p2_2b_prod RENAME COLUMN price TO cost")
+        conn.execute(
+            "ALTER TABLE p2_2b_prod "
+            "  ADD COLUMN qty INT DEFAULT 5 NOT NULL CHECK (qty >= 0), "
+            "  ALTER COLUMN cost TYPE BIGINT USING cost * 100"
+        )
+        assert conn.execute(
+            "SELECT id, cost, qty FROM p2_2b_prod ORDER BY id"
+        ).fetchall() == [(1, 1000, 5), (2, 2000, 5)]
+
+        conn.execute("ALTER TABLE p2_2b_prod DROP COLUMN note")
+        conn.execute(
+            "ALTER TABLE p2_2b_prod ADD CONSTRAINT uq_prod_cost UNIQUE (cost)"
+        )
+        conn.execute("ALTER TABLE p2_2b_prod DROP CONSTRAINT uq_prod_cost")
+
+        # Transactional ALTER TABLE rollback leaves schema untouched.
+        conn.execute("BEGIN")
+        conn.execute("ALTER TABLE p2_2b_prod ADD COLUMN temp_col TEXT DEFAULT 'tmp'")
+        assert conn.execute(
+            "SELECT temp_col FROM p2_2b_prod WHERE id = 1"
+        ).fetchone() == ("tmp",)
+        conn.execute("ROLLBACK")
+        with pytest.raises(psycopg.errors.UndefinedColumn):
+            conn.execute("SELECT temp_col FROM p2_2b_prod")
+
+        # 2. `CREATE TABLE AS` (normal, `WITH NO DATA`, `IF NOT EXISTS`) + wire
+        #    `SELECT <n>` command tags.
+        cur_ctas = conn.execute(
+            "CREATE TABLE p2_2b_snap (pid, total) AS "
+            "SELECT id, cost * qty FROM p2_2b_prod ORDER BY id"
+        )
+        assert cur_ctas.statusmessage == "SELECT 2"
+        assert conn.execute(
+            "SELECT pid, total FROM p2_2b_snap ORDER BY pid"
+        ).fetchall() == [(1, 5000), (2, 10000)]
+
+        cur_nodata = conn.execute(
+            "CREATE TABLE p2_2b_empty AS SELECT * FROM p2_2b_snap WITH NO DATA"
+        )
+        assert cur_nodata.statusmessage == "SELECT 0"
+        assert conn.execute("SELECT COUNT(*) FROM p2_2b_empty").fetchone() == (0,)
+
+        cur_ine = conn.execute(
+            "CREATE TABLE IF NOT EXISTS p2_2b_snap AS SELECT 999 AS x"
+        )
+        assert cur_ine.statusmessage == "SELECT 0"
+        assert conn.execute("SELECT COUNT(*) FROM p2_2b_snap").fetchone() == (2,)
+
+        # 3. `FOREIGN KEY` runtime actions (`ON DELETE CASCADE`, `SET NULL`,
+        #    `SET DEFAULT`, `ON UPDATE CASCADE`, `23503`) + `TRUNCATE ...
+        #    RESTART IDENTITY CASCADE` + rollback.
+        conn.execute(
+            "CREATE TABLE p2_2b_parent ("
+            "  id SERIAL PRIMARY KEY, "
+            "  label TEXT"
+            ")"
+        )
+        conn.execute(
+            "INSERT INTO p2_2b_parent (label) VALUES ('zero'), ('one'), ('two')"
+        )
+        conn.execute(
+            "CREATE TABLE p2_2b_child_cas ("
+            "  id INT PRIMARY KEY, "
+            "  pid INT REFERENCES p2_2b_parent(id) ON DELETE CASCADE ON UPDATE CASCADE"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE p2_2b_child_sn ("
+            "  id INT PRIMARY KEY, "
+            "  pid INT REFERENCES p2_2b_parent(id) ON DELETE SET NULL"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE p2_2b_child_sd ("
+            "  id INT PRIMARY KEY, "
+            "  pid INT DEFAULT 1 REFERENCES p2_2b_parent(id) ON DELETE SET DEFAULT"
+            ")"
+        )
+
+        conn.execute("INSERT INTO p2_2b_child_cas VALUES (10, 2), (20, 3)")
+        conn.execute("INSERT INTO p2_2b_child_sn VALUES (10, 2)")
+        conn.execute("INSERT INTO p2_2b_child_sd VALUES (10, 2)")
+
+        # Invalid FK insert fails with `23503` (`ForeignKeyViolation`).
+        with pytest.raises(psycopg.errors.ForeignKeyViolation) as fk_exc:
+            conn.execute("INSERT INTO p2_2b_child_cas VALUES (99, 999)")
+        assert fk_exc.value.sqlstate == "23503"
+
+        # `ON UPDATE CASCADE` propagates parent PK change to child.
+        conn.execute("UPDATE p2_2b_parent SET id = 30 WHERE id = 3")
+        assert conn.execute(
+            "SELECT pid FROM p2_2b_child_cas WHERE id = 20"
+        ).fetchone() == (30,)
+
+        # `DELETE` triggers `CASCADE`, `SET NULL`, and `SET DEFAULT` simultaneously!
+        cur_del = conn.execute("DELETE FROM p2_2b_parent WHERE id = 2")
+        assert cur_del.statusmessage == "DELETE 1"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM p2_2b_child_cas WHERE id = 10"
+        ).fetchone() == (0,)
+        assert conn.execute(
+            "SELECT pid FROM p2_2b_child_sn WHERE id = 10"
+        ).fetchone() == (None,)
+        assert conn.execute(
+            "SELECT pid FROM p2_2b_child_sd WHERE id = 10"
+        ).fetchone() == (1,)
+
+        # 4. Live `pg_constraint` (`contype = 'f'`) + `pg_get_constraintdef`.
+        fk_meta = conn.execute(
+            "SELECT c.contype, c.confupdtype, c.confdeltype, c.confmatchtype, "
+            "       pg_catalog.pg_get_constraintdef(c.oid) "
+            "FROM pg_catalog.pg_constraint c "
+            "JOIN pg_catalog.pg_class r ON r.oid = c.conrelid "
+            "WHERE r.relname = 'p2_2b_child_cas' AND c.contype = 'f'"
+        ).fetchall()
+        assert len(fk_meta) == 1
+        assert fk_meta[0][:4] == ("f", "c", "c", "s")
+        assert fk_meta[0][4] == (
+            "FOREIGN KEY (pid) REFERENCES public.p2_2b_parent(id) "
+            "ON UPDATE CASCADE ON DELETE CASCADE"
+        )
+
+        # 5. `TRUNCATE ... RESTART IDENTITY CASCADE` + transactional rollback.
+        with pytest.raises(psycopg.errors.FeatureNotSupported):
+            conn.execute("TRUNCATE TABLE p2_2b_parent")
+
+        conn.execute("BEGIN")
+        conn.execute("TRUNCATE TABLE p2_2b_parent RESTART IDENTITY CASCADE")
+        assert conn.execute("SELECT COUNT(*) FROM p2_2b_parent").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM p2_2b_child_cas").fetchone() == (0,)
+        conn.execute("ROLLBACK")
+        assert conn.execute("SELECT COUNT(*) FROM p2_2b_parent").fetchone() == (2,)
+
+        conn.execute("TRUNCATE TABLE p2_2b_parent RESTART IDENTITY CASCADE")
+        conn.execute("INSERT INTO p2_2b_parent (label) VALUES ('fresh')")
+        assert conn.execute("SELECT id FROM p2_2b_parent").fetchone() == (1,)
+
+
