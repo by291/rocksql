@@ -96,4 +96,22 @@ namespace rocksql::catalog_detail {
 [[nodiscard]] Result<std::pair<int64_t, bool>> DeserializeSequenceValueJson(
     std::string_view raw_json);
 
+// Serializes `entry` to compact JSON for `cf_meta["schema:<schema_id>"]`.
+[[nodiscard]] Result<std::string> SerializeSchemaJson(
+    const SchemaCatalogEntry& entry);
+
+// Parses and validates a `SchemaCatalogEntry` JSON document loaded from
+// `cf_meta`, verifying `schema_id == expected_schema_id`.
+[[nodiscard]] Result<SchemaCatalogEntry> DeserializeSchemaJson(
+    std::string_view raw_json, uint32_t expected_schema_id);
+
+// Serializes `entry` to compact JSON for `cf_meta["view:<view_id>"]`.
+[[nodiscard]] Result<std::string> SerializeViewJson(
+    const ViewCatalogEntry& entry);
+
+// Parses and validates a `ViewCatalogEntry` JSON document loaded from
+// `cf_meta`, verifying `view_id == expected_view_id`.
+[[nodiscard]] Result<ViewCatalogEntry> DeserializeViewJson(
+    std::string_view raw_json, uint32_t expected_view_id);
+
 }  // namespace rocksql::catalog_detail

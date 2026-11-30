@@ -63,6 +63,21 @@ namespace rocksql::catalog_detail {
   return std::string(Catalog::kSeqValKeyPrefix) + std::to_string(seq_id);
 }
 
+[[nodiscard]] inline std::string SchemaMetaKey(uint32_t schema_id) {
+  return std::string(Catalog::kSchemaKeyPrefix) + std::to_string(schema_id);
+}
+
+[[nodiscard]] inline std::string ViewMetaKey(uint32_t view_id) {
+  return std::string(Catalog::kViewKeyPrefix) + std::to_string(view_id);
+}
+
+// Formats a PostgreSQL SQL identifier with double-quoting when needed (`"` ->
+// `""`), and escapes single quotes (`'` -> `''`) for SQL string literals.
+// Shared between `catalog_sequence.cpp` (`SERIAL` default synthesis) and
+// `catalog_schema_view.cpp` (`ALTER SCHEMA RENAME` `SERIAL` default rewriting).
+[[nodiscard]] std::string QuoteSqlIdent(std::string_view ident);
+[[nodiscard]] std::string EscapeSqlSingleQuotes(std::string_view text);
+
 // Validates and normalizes `req` into a `SequenceCatalogEntry` (with `seq_id =
 // 0` and ownership fields `0` until resolved under `cache_mu_`). Enforces
 // PostgreSQL `INT4`/`INT8` default bounds, `increment != 0`, `min < max`,

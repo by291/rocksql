@@ -116,6 +116,35 @@ class ScopedCatalogTxnView {
   uint64_t prev_txn_id_ = 0;
 };
 
+// RAII thread-local session `search_path` selector.
+//
+// Mirrors `ScopedCatalogTxnView`: `Session` installs the active session's
+// `search_path` around MDL extraction, binding, planning, and execution, while
+// `Binder` temporarily pushes `view.created_search_path` while expanding a
+// view's stored query so callers changing `search_path` never silently re-bind
+// views onto different tables.
+class ScopedSearchPath {
+ public:
+  explicit ScopedSearchPath(std::vector<std::string> path);
+  ~ScopedSearchPath();
+
+  ScopedSearchPath(const ScopedSearchPath&) = delete;
+  ScopedSearchPath& operator=(const ScopedSearchPath&) = delete;
+  ScopedSearchPath(ScopedSearchPath&&) = delete;
+  ScopedSearchPath& operator=(ScopedSearchPath&&) = delete;
+
+  // Returns the calling thread's active `search_path` entries (defaults to
+  // `{"$user", "public"}` when no `ScopedSearchPath` is installed).
+  [[nodiscard]] static const std::vector<std::string>& Current() noexcept;
+
+  // Returns the canonical PostgreSQL default `search_path` (`"$user", public`).
+  [[nodiscard]] static const std::vector<std::string>& DefaultPath() noexcept;
+
+ private:
+  std::vector<std::string> prev_path_;
+  bool had_prev_ = false;
+};
+
 // Prepared RocksDB mutations, deferred drop ranges, and drop-filter sets
 // extracted from `Catalog`'s per-transaction overlay for atomic inclusion in
 // `TxnManager::Commit()`'s single WAL `WriteBatch`.
@@ -162,11 +191,13 @@ struct CatalogCommitPlan {
   std::vector<std::pair<std::string, std::string>> deferred_drop_ranges;
 
   // Minimum monotonic `seq:next_table_id` / `seq:next_index_id` /
-  // `seq:next_seq_id` required on disk if this transaction created surviving
-  // tables, indexes, or sequences (`0` if none).
+  // `seq:next_seq_id` / `seq:next_schema_id` / `seq:next_view_id` required on
+  // disk if this transaction created surviving objects (`0` if none).
   uint32_t min_next_table_id = 0;
   uint32_t min_next_index_id = 0;
   uint32_t min_next_seq_id = 0;
+  uint32_t min_next_schema_id = 0;
+  uint32_t min_next_view_id = 0;
 
   // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`, `seq_def:<id>`,
   // `seq_val:<id>`) and deletes (`table:<id>`, `stats:<id>`, `seq:rowid:<id>`,
@@ -192,13 +223,22 @@ class Catalog {
   static constexpr const char* kStatsKeyPrefix = "stats:";
   static constexpr const char* kSeqDefKeyPrefix = "seq_def:";
   static constexpr const char* kSeqValKeyPrefix = "seq_val:";
+  static constexpr const char* kSchemaKeyPrefix = "schema:";
+  static constexpr const char* kViewKeyPrefix = "view:";
+  static constexpr const char* kSchemasInitializedKey =
+      "meta:schemas_initialized";
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
   static constexpr const char* kNextIndexIdKey = "seq:next_index_id";
   static constexpr const char* kNextSeqIdKey = "seq:next_seq_id";
+  static constexpr const char* kNextSchemaIdKey = "seq:next_schema_id";
+  static constexpr const char* kNextViewIdKey = "seq:next_view_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
   static constexpr const char* kDefaultSchema = "public";
+  static constexpr const char* kPgCatalogSchema = "pg_catalog";
+  static constexpr const char* kCurrentUserSchema = "rocksql";
   static constexpr const char* kHiddenRowIdColumnName = "_rowid";
+  static constexpr uint32_t kPublicSchemaId = 1;
 
   ~Catalog();
 
@@ -327,13 +367,16 @@ class Catalog {
   [[nodiscard]] uint64_t AllocateDeferredDropId() noexcept;
 
   // Lock-free CAS high-water-mark helpers ensuring out-of-order concurrent DDL
-  // commits never regress `cf_meta["seq:next_table_id"]`,
-  // `cf_meta["seq:next_index_id"]`, or `cf_meta["seq:next_seq_id"]` on disk.
+  // commits never regress persisted `seq:next_*_id` counters on disk.
   [[nodiscard]] uint32_t ComputeMonotonicNextTableIdToPersist(
       uint32_t min_val) noexcept;
   [[nodiscard]] uint32_t ComputeMonotonicNextIndexIdToPersist(
       uint32_t min_val) noexcept;
   [[nodiscard]] uint32_t ComputeMonotonicNextSeqIdToPersist(
+      uint32_t min_val) noexcept;
+  [[nodiscard]] uint32_t ComputeMonotonicNextSchemaIdToPersist(
+      uint32_t min_val) noexcept;
+  [[nodiscard]] uint32_t ComputeMonotonicNextViewIdToPersist(
       uint32_t min_val) noexcept;
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
@@ -432,6 +475,57 @@ class Catalog {
   // row-rewriting `ALTER TABLE`).
   [[nodiscard]] Status ClearTableStatsInTxn(uint32_t table_id, uint64_t txn_id,
                                             size_t savepoint_depth);
+
+  // --- Transactional Schema & View DDL Staging (`TxnCatalogOverlay`) --------
+
+  // Creates a user schema inside `txn_overlays_[txn_id]`. Rejects reserved
+  // `pg_*` names (`42939`) and duplicates (`42P06` unless `if_not_exists`).
+  [[nodiscard]] Result<SchemaCatalogEntry> CreateSchemaInTxn(
+      std::string_view schema_name, bool if_not_exists, uint64_t txn_id,
+      size_t savepoint_depth);
+
+  // Drops an empty user schema inside `txn_overlays_[txn_id]`. Rejects
+  // `pg_catalog`/`pg_*` (`0A000`), missing schemas (`3F000` unless `if_exists`),
+  // and non-empty schemas (`2BP01` — callers handling `CASCADE` drop contained
+  // objects first).
+  [[nodiscard]] Status DropSchemaInTxn(std::string_view schema_name,
+                                       bool if_exists, uint64_t txn_id,
+                                       size_t savepoint_depth);
+
+  // Atomically renames user schema `old_name` to `new_name` inside
+  // `txn_overlays_[txn_id]`, updating `schema_name` across all tables, indexes,
+  // sequences, and views in `old_name` AND rewriting `SERIAL` `default_expr_sql`
+  // on moved tables. Rejects `pg_catalog`/`pg_*` (`0A000`/`42939`), missing
+  // source (`3F000`), duplicate destination (`42P06`), or any view depending on
+  // objects in `old_name` (`2BP01`).
+  [[nodiscard]] Status RenameSchemaInTxn(std::string_view old_name,
+                                         std::string_view new_name,
+                                         uint64_t txn_id,
+                                         size_t savepoint_depth);
+
+  // Creates or replaces a read-only `VIEW` inside `txn_overlays_[txn_id]`.
+  // Enforces target schema existence (`3F000`), shared relation-namespace
+  // uniqueness (`42P07` / `42809` when `OR REPLACE` targets a non-view),
+  // PostgreSQL `OR REPLACE` column-compatibility rules (`42P16`), and acyclic
+  // view dependency graphs (`42P16`).
+  [[nodiscard]] Result<std::shared_ptr<const ViewCatalogEntry>> CreateViewInTxn(
+      const CreateViewRequest& req, uint64_t txn_id, size_t savepoint_depth);
+
+  // Drops `(schema, name)` view inside `txn_overlays_[txn_id]`. Returns `42809`
+  // if a table/sequence occupies `(schema, name)`, `42P01` if absent and
+  // `!if_exists`, and `2BP01` if another surviving view still depends on it.
+  [[nodiscard]] Status DropViewInTxn(std::string_view schema,
+                                     std::string_view name, bool if_exists,
+                                     uint64_t txn_id, size_t savepoint_depth);
+
+  // Renames view `(schema, old_name)` to `new_name` inside
+  // `txn_overlays_[txn_id]`. Rejects wrong object type (`42809`), missing view
+  // (`42P01`), dependent views (`2BP01`), and namespace collisions (`42P07`).
+  [[nodiscard]] Status RenameViewInTxn(std::string_view schema,
+                                       std::string_view old_name,
+                                       std::string_view new_name,
+                                       uint64_t txn_id,
+                                       size_t savepoint_depth);
 
   // Checks RocksDB `cf_data` for any committed MVCC entry in `table_id`'s key
   // range with `commit_ts > txn.read_ts()` (mirroring `CreateIndexInTxn`'s
@@ -540,11 +634,91 @@ class Catalog {
       uint32_t table_id) const;
 
   // Returns true iff `(schema, name)` is already taken in the shared schema
-  // relation namespace (tables, sequences, secondary/unique indexes, or any
-  // table's explicit PK `EffectivePkName()`), respecting the calling thread's
-  // active `ScopedCatalogTxnView`.
+  // relation namespace (tables, views, sequences, secondary/unique indexes, or
+  // any table's explicit PK `EffectivePkName()`), respecting the calling
+  // thread's active `ScopedCatalogTxnView`.
   [[nodiscard]] bool RelationNameExists(std::string_view schema,
                                         std::string_view name) const;
+
+  // --- Schema, View & `search_path` Resolution Lookups ----------------------
+
+  // Expands the calling thread's `ScopedSearchPath::Current()` (`"$user"` ->
+  // `"rocksql"`), filters out non-existent schemas (preserving `"pg_catalog"`
+  // if listed), and deduplicates preserving first occurrence. When
+  // `prepend_implicit_pg_catalog` is true and `"pg_catalog"` is not already
+  // listed, prepends `"pg_catalog"` (matching PostgreSQL `current_schemas(true)`).
+  [[nodiscard]] std::vector<std::string> ResolveEffectiveSearchPath(
+      bool prepend_implicit_pg_catalog = false) const;
+
+  // Resolves the target schema for creating a new object (`CREATE TABLE`,
+  // `CREATE VIEW`, `CREATE SEQUENCE`, `CTAS`). Validates explicit schema
+  // existence (`3F000`, rejecting `pg_catalog` with `0A000`), or selects the
+  // first existing user schema on `ScopedSearchPath::Current()` (`3F000` if
+  // none exists).
+  [[nodiscard]] Result<std::string> ResolveCreationSchema(
+      std::string_view explicit_schema) const;
+
+  // Resolves `(explicit_schema, name)` across tables, views, sequences, and
+  // virtual `pg_catalog` tables using `ScopedSearchPath::Current()` when
+  // `explicit_schema` is empty. When `explicit_schema` is non-empty and does
+  // not exist (other than `"pg_catalog"`), returns `3F000`.
+  [[nodiscard]] Result<ResolvedRelation> ResolveRelation(
+      std::string_view explicit_schema, std::string_view name) const;
+
+  // `search_path`-aware typed lookups (respecting `ScopedCatalogTxnView`).
+  [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>> ResolveTable(
+      std::string_view explicit_schema, std::string_view name) const;
+  [[nodiscard]] Result<std::shared_ptr<const ViewCatalogEntry>> ResolveView(
+      std::string_view explicit_schema, std::string_view name) const;
+  [[nodiscard]] Result<SequenceCatalogEntry> ResolveSequence(
+      std::string_view explicit_schema, std::string_view name) const;
+  [[nodiscard]] Result<IndexCatalogEntry> ResolveIndex(
+      std::string_view explicit_schema, std::string_view index_name) const;
+
+  // Direct schema & view metadata lookups (viewer-aware).
+  [[nodiscard]] Result<SchemaCatalogEntry> GetSchema(
+      std::string_view schema_name) const;
+  [[nodiscard]] bool SchemaExists(std::string_view schema_name) const;
+
+  // Returns the PostgreSQL OID for `schema_name` (`"pg_catalog" -> 11`,
+  // `"public" -> 2200`, user schemas -> `300'000'000 + schema_id`), or
+  // `std::nullopt` if `schema_name` does not exist.
+  [[nodiscard]] std::optional<int64_t> GetSchemaOid(
+      std::string_view schema_name) const;
+
+  // Returns all visible user schemas sorted deterministically by `schema_id`.
+  [[nodiscard]] std::vector<SchemaCatalogEntry> ListSchemas() const;
+
+  // Looks up a view by exact `(schema, name)` (empty `schema` defaults to
+  // `"public"`). Returns `42P01` (`UNDEFINED_TABLE`) if not found.
+  [[nodiscard]] Result<std::shared_ptr<const ViewCatalogEntry>> GetView(
+      std::string_view schema, std::string_view name) const;
+
+  // Looks up a view by its numeric `view_id`. Returns `42P01` if not found.
+  [[nodiscard]] Result<std::shared_ptr<const ViewCatalogEntry>> GetViewById(
+      uint32_t view_id) const;
+
+  // Returns all visible views sorted deterministically by `view_id`.
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListViews() const;
+
+  // Per-schema object listings sorted deterministically by object ID.
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListViewsInSchema(std::string_view schema) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
+  ListTablesInSchema(std::string_view schema) const;
+  [[nodiscard]] std::vector<SequenceCatalogEntry> ListSequencesInSchema(
+      std::string_view schema) const;
+
+  // View dependency lookup helpers (direct dependents, sorted by `view_id`).
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListDependentViewsOfTable(uint32_t table_id) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListDependentViewsOfTableColumn(uint32_t table_id, uint32_t col_id) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListDependentViewsOfView(uint32_t view_id) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListViewsDependingOnSchema(std::string_view schema) const;
 
   // Advances sequence `seq_id` atomically and returns the next value:
   //   - For committed sequences not created/altered in the active transaction's
@@ -655,18 +829,35 @@ class Catalog {
           seq_name_overrides;
       std::unordered_set<uint32_t> created_seq_ids;
       std::unordered_map<uint32_t, SequenceRuntimeState> staged_seq_runtime;
+
+      // Rollbackable schema metadata mutations (`CREATE/DROP/ALTER SCHEMA`).
+      std::unordered_map<uint32_t, SchemaCatalogEntry> upserted_schemas;
+      std::unordered_set<uint32_t> deleted_schema_ids;
+      std::map<std::string, std::optional<uint32_t>, std::less<>>
+          schema_name_overrides;
+      std::unordered_set<uint32_t> created_schema_ids;
+
+      // Rollbackable view metadata mutations (`CREATE [OR REPLACE]/DROP/ALTER VIEW`).
+      std::unordered_map<uint32_t, std::shared_ptr<const ViewCatalogEntry>>
+          upserted_views;
+      std::unordered_set<uint32_t> deleted_view_ids;
+      std::map<SchemaObjectKey, std::optional<uint32_t>, SchemaObjectLess>
+          view_name_overrides;
+      std::unordered_set<uint32_t> created_view_ids;
     };
 
     uint64_t txn_id = 0;
     OverlayState state;
 
     // Minimum monotonic ID watermarks (`next_table_id_`, `next_index_id_`,
-    // `next_seq_id_`) observed when this transaction allocated object IDs, plus
-    // non-rollbackable `_rowid` and ever-created trackers surviving
-    // `ROLLBACK TO SAVEPOINT`.
+    // `next_seq_id_`, `next_schema_id_`, `next_view_id_`) observed when this
+    // transaction allocated object IDs, plus non-rollbackable `_rowid` and
+    // ever-created trackers surviving `ROLLBACK TO SAVEPOINT`.
     uint32_t min_next_table_id = 0;
     uint32_t min_next_index_id = 0;
     uint32_t min_next_seq_id = 0;
+    uint32_t min_next_schema_id = 0;
+    uint32_t min_next_view_id = 0;
     std::unordered_map<uint32_t, int64_t> staged_rowid_next;
     std::unordered_set<uint32_t> all_ever_created_table_ids;
     std::unordered_set<uint64_t> all_ever_created_index_keys;
@@ -703,6 +894,25 @@ class Catalog {
   [[nodiscard]] std::optional<SequenceCatalogEntry> ResolveSequenceByNameLocked(
       std::string_view norm_schema, std::string_view seq_name,
       const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::optional<SchemaCatalogEntry> ResolveSchemaByIdLocked(
+      uint32_t schema_id, const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::optional<SchemaCatalogEntry> ResolveSchemaByNameLocked(
+      std::string_view schema_name, const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::shared_ptr<const ViewCatalogEntry> ResolveViewByIdLocked(
+      uint32_t view_id, const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::shared_ptr<const ViewCatalogEntry> ResolveViewByNameLocked(
+      std::string_view norm_schema, std::string_view view_name,
+      const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::vector<std::string> ResolveEffectiveSearchPathLocked(
+      bool prepend_implicit_pg_catalog, const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListAllViewsLocked(const TxnCatalogOverlay* overlay) const;
 
   // Returns true iff `(norm_schema, name)` is currently occupied by ANY
   // relation-namespace object (table, index, or sequence) in `overlay` / global
@@ -753,9 +963,9 @@ class Catalog {
   SsiManager* ssi_manager_ = nullptr;
 
   // Protects `tables_by_name_`, `tables_by_id_`, `indexes_by_name_`,
-  // `sequences_by_name_`, `sequences_by_id_`, `stats_by_table_id_`,
-  // `next_table_id_`, `next_index_id_`, `next_seq_id_`, `txn_overlays_`, and
-  // `pending_drops_`.
+  // `sequences_by_name_`, `sequences_by_id_`, `schemas_by_name_`,
+  // `schemas_by_id_`, `views_by_name_`, `views_by_id_`, `stats_by_table_id_`,
+  // `next_*_id_`, `txn_overlays_`, and `pending_drops_`.
   mutable std::shared_mutex cache_mu_;
   std::map<SchemaObjectKey, std::shared_ptr<const TableCatalogEntry>,
            SchemaObjectLess>
@@ -765,10 +975,20 @@ class Catalog {
   std::map<SchemaObjectKey, IndexLocation, SchemaObjectLess> indexes_by_name_;
   std::map<SchemaObjectKey, uint32_t, SchemaObjectLess> sequences_by_name_;
   std::unordered_map<uint32_t, SequenceCatalogEntry> sequences_by_id_;
+  std::map<std::string, uint32_t, std::less<>> schemas_by_name_;
+  std::unordered_map<uint32_t, SchemaCatalogEntry> schemas_by_id_;
+  std::map<SchemaObjectKey, std::shared_ptr<const ViewCatalogEntry>,
+           SchemaObjectLess>
+      views_by_name_;
+  std::unordered_map<uint32_t, std::shared_ptr<const ViewCatalogEntry>>
+      views_by_id_;
   std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
+  bool schemas_initialized_on_disk_ = false;
   uint32_t next_table_id_ = 1;
   uint32_t next_index_id_ = 1;
   uint32_t next_seq_id_ = 1;
+  uint32_t next_schema_id_ = 2;
+  uint32_t next_view_id_ = 1;
   std::unordered_map<uint64_t, std::unique_ptr<TxnCatalogOverlay>>
       txn_overlays_;
   std::map<uint64_t, DeferredDropEntry> pending_drops_;
@@ -779,6 +999,8 @@ class Catalog {
   std::atomic<uint32_t> persisted_next_table_id_{1};
   std::atomic<uint32_t> persisted_next_index_id_{1};
   std::atomic<uint32_t> persisted_next_seq_id_{1};
+  std::atomic<uint32_t> persisted_next_schema_id_{2};
+  std::atomic<uint32_t> persisted_next_view_id_{1};
   std::atomic<uint64_t> next_gc_drop_id_{1};
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +

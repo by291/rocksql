@@ -37,6 +37,7 @@ add_library(rocksql_core STATIC
   src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
+  src/catalog/catalog_schema_view.cpp
   src/catalog/catalog_sequence.cpp
   src/catalog/catalog_txn_overlay.cpp
   src/catalog/pg_catalog/registry.cpp
@@ -176,6 +177,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_index_test.cpp
     tests/unit/p2_2a_catalog_sequence_test.cpp
     tests/unit/p2_2b_catalog_fk_overlay_test.cpp
+    tests/unit/p2_2c_schema_view_overlay_test.cpp
     tests/unit/virtual_catalog_test.cpp
     tests/unit/parser_test.cpp
     tests/unit/column_binding_test.cpp

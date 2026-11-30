@@ -1369,4 +1369,283 @@ Result<std::pair<int64_t, bool>> DeserializeSequenceValueJson(
   }
 }
 
+// -----------------------------------------------------------------------------
+// Schema & View Metadata JSON Serialization
+// -----------------------------------------------------------------------------
+
+Result<std::string> SerializeSchemaJson(const SchemaCatalogEntry& entry) {
+  if (entry.schema_id == 0 || entry.schema_name.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: schema entry requires non-zero schema_id and non-empty name");
+  }
+
+  try {
+    nlohmann::json doc = {
+        {"schema_id", entry.schema_id},
+        {"schema_name", entry.schema_name},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: schema JSON serialization failed: ") + e.what());
+  }
+}
+
+Result<SchemaCatalogEntry> DeserializeSchemaJson(std::string_view raw_json,
+                                                 uint32_t expected_schema_id) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object() ||
+        !doc.contains("schema_name") || !doc["schema_name"].is_string()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: corrupt JSON schema metadata for schema_id " +
+              std::to_string(expected_schema_id));
+    }
+
+    auto sid = ReadJsonUintField<uint32_t>(
+        doc, "schema_id", 1u, std::numeric_limits<uint32_t>::max());
+    if (!sid.ok()) {
+      return sid.status();
+    }
+    if (sid.value() != expected_schema_id) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: schema_id mismatch between cf_meta key and JSON payload");
+    }
+
+    SchemaCatalogEntry entry;
+    entry.schema_id = sid.value();
+    entry.schema_name = doc["schema_name"].get<std::string>();
+    if (entry.schema_name.empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: persisted schema has empty schema_name");
+    }
+    return entry;
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: schema JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing schema JSON: ") +
+            e.what());
+  }
+}
+
+Result<std::string> SerializeViewJson(const ViewCatalogEntry& entry) {
+  if (entry.view_id == 0 || entry.schema_name.empty() ||
+      entry.view_name.empty() || entry.query_sql.empty() ||
+      entry.columns.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: view entry requires valid view_id, names, query_sql, and "
+        "columns");
+  }
+
+  try {
+    nlohmann::json cols = nlohmann::json::array();
+    for (const ViewColumnDef& col : entry.columns) {
+      nlohmann::json col_obj = {
+          {"name", col.name},
+          {"type", TypeToCatalogString(col.type.id)},
+      };
+      if (col.type.id == TypeId::NUMERIC) {
+        col_obj["precision"] = col.type.precision;
+        col_obj["scale"] = col.type.scale;
+      }
+      cols.push_back(std::move(col_obj));
+    }
+
+    nlohmann::json dep_cols = nlohmann::json::array();
+    for (const auto& [tid, cid] : entry.dep_table_cols) {
+      dep_cols.push_back(nlohmann::json::array({tid, cid}));
+    }
+
+    nlohmann::json doc = {
+        {"view_id", entry.view_id},
+        {"schema_name", entry.schema_name},
+        {"view_name", entry.view_name},
+        {"query_sql", entry.query_sql},
+        {"columns", std::move(cols)},
+        {"created_search_path", entry.created_search_path},
+        {"dep_table_ids", entry.dep_table_ids},
+        {"dep_view_ids", entry.dep_view_ids},
+        {"dep_table_cols", std::move(dep_cols)},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: view JSON serialization failed: ") + e.what());
+  }
+}
+
+Result<ViewCatalogEntry> DeserializeViewJson(std::string_view raw_json,
+                                             uint32_t expected_view_id) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object() ||
+        !doc.contains("schema_name") || !doc["schema_name"].is_string() ||
+        !doc.contains("view_name") || !doc["view_name"].is_string() ||
+        !doc.contains("query_sql") || !doc["query_sql"].is_string() ||
+        !doc.contains("columns") || !doc["columns"].is_array() ||
+        !doc.contains("created_search_path") ||
+        !doc["created_search_path"].is_array() ||
+        !doc.contains("dep_table_ids") || !doc["dep_table_ids"].is_array() ||
+        !doc.contains("dep_view_ids") || !doc["dep_view_ids"].is_array() ||
+        !doc.contains("dep_table_cols") || !doc["dep_table_cols"].is_array()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: corrupt or malformed JSON view metadata for view_id " +
+              std::to_string(expected_view_id));
+    }
+
+    auto vid = ReadJsonUintField<uint32_t>(
+        doc, "view_id", 1u, std::numeric_limits<uint32_t>::max());
+    if (!vid.ok()) {
+      return vid.status();
+    }
+    if (vid.value() != expected_view_id) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: view_id mismatch between cf_meta key and JSON payload");
+    }
+
+    ViewCatalogEntry entry;
+    entry.view_id = vid.value();
+    entry.schema_name = doc["schema_name"].get<std::string>();
+    entry.view_name = doc["view_name"].get<std::string>();
+    entry.query_sql = doc["query_sql"].get<std::string>();
+    if (entry.schema_name.empty() || entry.view_name.empty() ||
+        entry.query_sql.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: persisted view has empty schema, view_name, or query_sql");
+    }
+
+    const auto& cols_json = doc["columns"];
+    if (cols_json.empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: persisted view has zero columns");
+    }
+    entry.columns.reserve(cols_json.size());
+    std::unordered_set<std::string_view> seen_cols;
+    for (const auto& col_json : cols_json) {
+      if (!col_json.is_object() || !col_json.contains("name") ||
+          !col_json["name"].is_string() || !col_json.contains("type") ||
+          !col_json["type"].is_string()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed column definition in JSON view metadata");
+      }
+
+      auto col_type =
+          TypeFromCatalogString(col_json["type"].get<std::string>());
+      if (!col_type.ok()) {
+        return col_type.status();
+      }
+      LogicalType resolved_type = col_type.value();
+      if (resolved_type.id == TypeId::NUMERIC) {
+        auto p_res = ReadJsonUintField<uint8_t>(col_json, "precision", 0u, 255u);
+        if (!p_res.ok()) {
+          return p_res.status();
+        }
+        auto s_res = ReadJsonUintField<uint8_t>(col_json, "scale", 0u, 255u);
+        if (!s_res.ok()) {
+          return s_res.status();
+        }
+        if (!LogicalType::IsValidNumericSpec(p_res.value(), s_res.value())) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid NUMERIC precision/scale in JSON view metadata");
+        }
+        resolved_type.precision = p_res.value();
+        resolved_type.scale = s_res.value();
+      }
+
+      ViewColumnDef col{col_json["name"].get<std::string>(), resolved_type};
+      if (col.name.empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: persisted view column has empty name");
+      }
+      entry.columns.push_back(std::move(col));
+      if (!seen_cols.insert(entry.columns.back().name).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: persisted view contains duplicate column name");
+      }
+    }
+
+    for (const auto& sp_el : doc["created_search_path"]) {
+      if (!sp_el.is_string()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed created_search_path entry in view JSON");
+      }
+      entry.created_search_path.push_back(sp_el.get<std::string>());
+    }
+
+    auto read_uint32_elem = [](const nlohmann::json& el,
+                               const char* field) -> Result<uint32_t> {
+      if (!el.is_number_unsigned() &&
+          !(el.is_number_integer() && el.get<int64_t>() >= 0)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            std::string("Catalog: malformed integer in view field '") + field +
+                "'");
+      }
+      const uint64_t raw = el.get<uint64_t>();
+      if (raw > std::numeric_limits<uint32_t>::max()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            std::string("Catalog: out-of-range integer in view field '") +
+                field + "'");
+      }
+      return static_cast<uint32_t>(raw);
+    };
+
+    for (const auto& el : doc["dep_table_ids"]) {
+      auto v = read_uint32_elem(el, "dep_table_ids");
+      if (!v.ok()) return v.status();
+      entry.dep_table_ids.push_back(v.value());
+    }
+    for (const auto& el : doc["dep_view_ids"]) {
+      auto v = read_uint32_elem(el, "dep_view_ids");
+      if (!v.ok()) return v.status();
+      entry.dep_view_ids.push_back(v.value());
+    }
+    for (const auto& el : doc["dep_table_cols"]) {
+      if (!el.is_array() || el.size() != 2) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed dep_table_cols pair in view JSON");
+      }
+      auto tid = read_uint32_elem(el[0], "dep_table_cols[0]");
+      if (!tid.ok()) return tid.status();
+      auto cid = read_uint32_elem(el[1], "dep_table_cols[1]");
+      if (!cid.ok()) return cid.status();
+      entry.dep_table_cols.emplace_back(tid.value(), cid.value());
+    }
+
+    return entry;
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: view JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing view JSON: ") +
+            e.what());
+  }
+}
+
 }  // namespace rocksql::catalog_detail

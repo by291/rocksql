@@ -30,6 +30,7 @@ enum class SqlState {
   SYNTAX_ERROR,                 // 42601: syntax_error
   UNDEFINED_TABLE,              // 42P01: undefined_table
   DUPLICATE_PREPARED_STATEMENT, // 42P05: duplicate_prepared_statement
+  DUPLICATE_SCHEMA,             // 42P06: duplicate_schema
   DUPLICATE_TABLE,              // 42P07: duplicate_table
   INVALID_COLUMN_REFERENCE,     // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
   INVALID_TABLE_DEFINITION,     // 42P16: invalid_table_definition
@@ -41,10 +42,13 @@ enum class SqlState {
   DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
   GROUPING_ERROR,               // 42803: grouping_error
   DATATYPE_MISMATCH,            // 42804: datatype_mismatch
+  WRONG_OBJECT_TYPE,            // 42809: wrong_object_type (e.g. DROP TABLE on view)
   INVALID_FOREIGN_KEY,          // 42830: invalid_foreign_key
   UNDEFINED_FUNCTION,           // 42883: undefined_function (or operator mismatch)
   GENERATED_ALWAYS,             // 428C9: generated_always (IDENTITY ALWAYS write)
+  RESERVED_NAME,                // 42939: reserved_name (e.g. pg_* schema prefix)
   INDETERMINATE_DATATYPE,       // 42P18: indeterminate_datatype (unbound/unresolved $n)
+  INVALID_SCHEMA_NAME,          // 3F000: invalid_schema_name (missing schema / empty search_path)
   CARDINALITY_VIOLATION,        // 21000: cardinality_violation (scalar subquery > 1 row)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
   FOREIGN_KEY_VIOLATION,        // 23503: foreign_key_violation
@@ -90,6 +94,8 @@ enum class SqlState {
       return "42P01";
     case SqlState::DUPLICATE_PREPARED_STATEMENT:
       return "42P05";
+    case SqlState::DUPLICATE_SCHEMA:
+      return "42P06";
     case SqlState::DUPLICATE_TABLE:
       return "42P07";
     case SqlState::INVALID_COLUMN_REFERENCE:
@@ -112,14 +118,20 @@ enum class SqlState {
       return "42803";
     case SqlState::DATATYPE_MISMATCH:
       return "42804";
+    case SqlState::WRONG_OBJECT_TYPE:
+      return "42809";
     case SqlState::INVALID_FOREIGN_KEY:
       return "42830";
     case SqlState::UNDEFINED_FUNCTION:
       return "42883";
     case SqlState::GENERATED_ALWAYS:
       return "428C9";
+    case SqlState::RESERVED_NAME:
+      return "42939";
     case SqlState::INDETERMINATE_DATATYPE:
       return "42P18";
+    case SqlState::INVALID_SCHEMA_NAME:
+      return "3F000";
     case SqlState::CARDINALITY_VIOLATION:
       return "21000";
     case SqlState::NOT_NULL_VIOLATION:

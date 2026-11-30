@@ -820,6 +820,199 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
             meta_iter->status().ToString());
   }
 
+  // 8. Load persisted `SCHEMA` entries under `"schema:"`, check
+  //    `"meta:schemas_initialized"` for legacy DB migration, and recover
+  //    monotonic `seq:next_schema_id`.
+  uint64_t max_schema_id = kPublicSchemaId;
+  const std::string_view schema_prefix(kSchemaKeyPrefix);
+  for (meta_iter->Seek(
+           rocksdb::Slice(schema_prefix.data(), schema_prefix.size()));
+       meta_iter->Valid(); meta_iter->Next()) {
+    const rocksdb::Slice key_slice = meta_iter->key();
+    const std::string_view key(key_slice.data(), key_slice.size());
+    if (!key.starts_with(schema_prefix)) {
+      break;
+    }
+
+    uint64_t parsed_sch_id = 0;
+    if (!ParseExactUint64(key.substr(schema_prefix.size()), &parsed_sch_id) ||
+        parsed_sch_id == 0 ||
+        parsed_sch_id > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered invalid schema key '" + std::string(key) +
+              "'");
+    }
+
+    const uint32_t sch_id = static_cast<uint32_t>(parsed_sch_id);
+    const rocksdb::Slice val_slice = meta_iter->value();
+    auto parsed_schema = catalog_detail::DeserializeSchemaJson(
+        std::string_view(val_slice.data(), val_slice.size()), sch_id);
+    if (!parsed_schema.ok()) {
+      return parsed_schema.status();
+    }
+
+    const std::string& sch_name = parsed_schema.value().schema_name;
+    if (!catalog->schemas_by_name_.emplace(sch_name, sch_id).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load detected duplicate schema name '" + sch_name + "'");
+    }
+    catalog->schemas_by_id_.emplace(sch_id, std::move(parsed_schema).value());
+    max_schema_id = std::max<uint64_t>(max_schema_id, sch_id);
+  }
+  if (!meta_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::Load failed scanning schema metadata: " +
+            meta_iter->status().ToString());
+  }
+
+  auto sch_init_meta = engine->GetMeta(kSchemasInitializedKey);
+  if (!sch_init_meta.ok()) {
+    return sch_init_meta.status();
+  }
+  catalog->schemas_initialized_on_disk_ = sch_init_meta.value().has_value();
+
+  uint64_t next_sch_id = max_schema_id + 1;
+  auto next_sch_meta = engine->GetMeta(kNextSchemaIdKey);
+  if (!next_sch_meta.ok()) {
+    return next_sch_meta.status();
+  }
+  if (next_sch_meta.value().has_value()) {
+    uint64_t persisted_next_sch = 0;
+    if (!ParseExactUint64(*next_sch_meta.value(), &persisted_next_sch) ||
+        persisted_next_sch < 2) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered corrupt seq:next_schema_id value");
+    }
+    next_sch_id = std::max(next_sch_id, persisted_next_sch);
+  }
+
+  if (!catalog->schemas_initialized_on_disk_) {
+    // Fresh or legacy (pre-2.2c) database: seed built-in `"public"` (`id = 1`)
+    // plus any distinct non-`"public"` schemas already present on persisted
+    // tables or sequences so reopening legacy databases preserves every schema.
+    if (!catalog->schemas_by_name_.contains(kDefaultSchema) &&
+        !catalog->schemas_by_id_.contains(kPublicSchemaId)) {
+      SchemaCatalogEntry pub{kPublicSchemaId, kDefaultSchema};
+      catalog->schemas_by_name_.emplace(pub.schema_name, pub.schema_id);
+      catalog->schemas_by_id_.emplace(pub.schema_id, std::move(pub));
+    }
+
+    auto ensure_legacy_schema = [&](const std::string& sname) {
+      if (sname.empty() || sname == kPgCatalogSchema ||
+          catalog->schemas_by_name_.contains(sname)) {
+        return;
+      }
+      if (next_sch_id <= std::numeric_limits<uint32_t>::max()) {
+        const uint32_t assigned = static_cast<uint32_t>(next_sch_id++);
+        SchemaCatalogEntry entry{assigned, sname};
+        catalog->schemas_by_name_.emplace(entry.schema_name, assigned);
+        catalog->schemas_by_id_.emplace(assigned, std::move(entry));
+      }
+    };
+
+    // Collect distinct schema names in sorted order for deterministic IDs.
+    std::vector<std::string> legacy_schemas;
+    for (const auto& [tid, tbl] : catalog->tables_by_id_) {
+      (void)tid;
+      legacy_schemas.push_back(tbl->schema_name);
+    }
+    for (const auto& [sid, seq] : catalog->sequences_by_id_) {
+      (void)sid;
+      legacy_schemas.push_back(seq.schema_name);
+    }
+    std::sort(legacy_schemas.begin(), legacy_schemas.end());
+    legacy_schemas.erase(
+        std::unique(legacy_schemas.begin(), legacy_schemas.end()),
+        legacy_schemas.end());
+    for (const std::string& sname : legacy_schemas) {
+      ensure_legacy_schema(sname);
+    }
+  }
+
+  if (next_sch_id > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::Load: next_schema_id exceeds uint32_t");
+  }
+  catalog->next_schema_id_ = static_cast<uint32_t>(next_sch_id);
+  catalog->persisted_next_schema_id_.store(catalog->next_schema_id_,
+                                           std::memory_order_relaxed);
+
+  // 9. Load persisted `VIEW` definitions under `"view:"` and recover monotonic
+  //    `seq:next_view_id`.
+  uint64_t max_view_id = 0;
+  const std::string_view view_prefix(kViewKeyPrefix);
+  for (meta_iter->Seek(rocksdb::Slice(view_prefix.data(), view_prefix.size()));
+       meta_iter->Valid(); meta_iter->Next()) {
+    const rocksdb::Slice key_slice = meta_iter->key();
+    const std::string_view key(key_slice.data(), key_slice.size());
+    if (!key.starts_with(view_prefix)) {
+      break;
+    }
+
+    uint64_t parsed_vid = 0;
+    if (!ParseExactUint64(key.substr(view_prefix.size()), &parsed_vid) ||
+        parsed_vid == 0 ||
+        parsed_vid > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered invalid view key '" + std::string(key) +
+              "'");
+    }
+
+    const uint32_t vid = static_cast<uint32_t>(parsed_vid);
+    const rocksdb::Slice val_slice = meta_iter->value();
+    auto parsed_view = catalog_detail::DeserializeViewJson(
+        std::string_view(val_slice.data(), val_slice.size()), vid);
+    if (!parsed_view.ok()) {
+      return parsed_view.status();
+    }
+
+    auto view_ptr =
+        std::make_shared<const ViewCatalogEntry>(std::move(parsed_view).value());
+    const SchemaObjectKey name_key{view_ptr->schema_name, view_ptr->view_name};
+    if (!catalog->views_by_name_.emplace(name_key, view_ptr).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load detected duplicate view name '" +
+              view_ptr->schema_name + "." + view_ptr->view_name + "'");
+    }
+    catalog->views_by_id_.emplace(vid, std::move(view_ptr));
+    max_view_id = std::max<uint64_t>(max_view_id, vid);
+  }
+  if (!meta_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::Load failed scanning view metadata: " +
+            meta_iter->status().ToString());
+  }
+
+  uint64_t next_vid = max_view_id + 1;
+  auto next_vid_meta = engine->GetMeta(kNextViewIdKey);
+  if (!next_vid_meta.ok()) {
+    return next_vid_meta.status();
+  }
+  if (next_vid_meta.value().has_value()) {
+    uint64_t persisted_next_vid = 0;
+    if (!ParseExactUint64(*next_vid_meta.value(), &persisted_next_vid) ||
+        persisted_next_vid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered corrupt seq:next_view_id value");
+    }
+    next_vid = std::max(next_vid, persisted_next_vid);
+  }
+  if (next_vid > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::Load: next_view_id exceeds uint32_t");
+  }
+  catalog->next_view_id_ = static_cast<uint32_t>(next_vid);
+  catalog->persisted_next_view_id_.store(catalog->next_view_id_,
+                                         std::memory_order_relaxed);
+
   return catalog;
 }
 

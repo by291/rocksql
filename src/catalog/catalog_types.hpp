@@ -25,6 +25,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -459,6 +460,80 @@ struct DeferredDropEntry {
   std::vector<std::pair<std::string, std::string>> data_delete_ranges;
 
   bool operator==(const DeferredDropEntry&) const = default;
+};
+
+// Persistent catalog metadata for a user-visible SQL schema (`cf_meta["schema:<id>"]`).
+// Built-in `"public"` uses fixed `schema_id = 1` (PG OID `2200`); user-created
+// schemas allocate monotonic IDs starting at `2` (PG OID `300'000'000 + id`).
+struct SchemaCatalogEntry {
+  uint32_t schema_id = 0;
+  std::string schema_name;
+
+  bool operator==(const SchemaCatalogEntry&) const = default;
+};
+
+// Resolved output column descriptor persisted on a `ViewCatalogEntry`.
+struct ViewColumnDef {
+  std::string name;
+  LogicalType type;
+
+  bool operator==(const ViewColumnDef&) const = default;
+};
+
+// Persistent catalog metadata for a read-only SQL `VIEW` (`cf_meta["view:<id>"]`).
+//
+// Stores the canonically deparsed SELECT SQL text (`query_sql`), the session
+// `search_path` captured at creation/replacement time (`created_search_path`),
+// and direct dependency IDs (`dep_table_ids`, `dep_view_ids`, `dep_table_cols`)
+// so `DROP` / `ALTER TABLE` enforce PostgreSQL `RESTRICT` / `CASCADE` semantics
+// and callers switching `search_path` never silently re-bind a view onto
+// different tables.
+struct ViewCatalogEntry {
+  uint32_t view_id = 0;
+  std::string schema_name = "public";
+  std::string view_name;
+  std::string query_sql;
+  std::vector<ViewColumnDef> columns;
+  std::vector<std::string> created_search_path;
+  std::vector<uint32_t> dep_table_ids;
+  std::vector<uint32_t> dep_view_ids;
+  std::vector<std::pair<uint32_t, uint32_t>> dep_table_cols;
+
+  bool operator==(const ViewCatalogEntry&) const = default;
+};
+
+// Validated input passed to `Catalog::CreateViewInTxn` after binding and
+// dependency extraction in `Binder::BindCreateView`.
+struct CreateViewRequest {
+  std::string schema_name;
+  std::string view_name;
+  bool or_replace = false;
+  std::string query_sql;
+  std::vector<ViewColumnDef> columns;
+  std::vector<std::string> created_search_path;
+  std::vector<uint32_t> dep_table_ids;
+  std::vector<uint32_t> dep_view_ids;
+  std::vector<std::pair<uint32_t, uint32_t>> dep_table_cols;
+};
+
+// Outcome kind for unified `search_path`-aware relation resolution via
+// `Catalog::ResolveRelation`.
+enum class ResolvedRelationKind : uint8_t {
+  NONE = 0,
+  TABLE = 1,
+  VIEW = 2,
+  SEQUENCE = 3,
+  VIRTUAL_PG_CATALOG = 4,
+};
+
+// Result of `Catalog::ResolveRelation`, carrying the resolved schema name and
+// typed catalog entry (if any) in one atomic `cache_mu_` lookup.
+struct ResolvedRelation {
+  ResolvedRelationKind kind = ResolvedRelationKind::NONE;
+  std::string schema_name;
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::shared_ptr<const ViewCatalogEntry> view;
+  std::optional<SequenceCatalogEntry> sequence;
 };
 
 }  // namespace rocksql

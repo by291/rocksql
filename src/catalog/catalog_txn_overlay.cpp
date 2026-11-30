@@ -365,6 +365,13 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTableInTxn(
   std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
   const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
 
+  if (!ResolveSchemaByNameLocked(new_entry.schema_name, existing_ov)
+           .has_value()) {
+    return Status::Error(
+        SqlState::INVALID_SCHEMA_NAME,
+        "schema \"" + new_entry.schema_name + "\" does not exist");
+  }
+
   if (const std::shared_ptr<const TableCatalogEntry> existing =
           ResolveTableByNameLocked(new_entry.schema_name, new_entry.table_name,
                                    existing_ov);
@@ -528,6 +535,22 @@ Status Catalog::DropTableInTxn(std::string_view schema, std::string_view name,
     }
     if (Status st = check_fk_dep(utbl.get()); !st.ok()) {
       return st;
+    }
+  }
+
+  // Defense-in-depth `RESTRICT` view dependency check: reject dropping a table
+  // while any surviving view still references `entry->table_id` (callers
+  // handling `CASCADE` drop dependent views before `DropTableInTxn`).
+  for (const auto& view : ListAllViewsLocked(ov)) {
+    if (view == nullptr) {
+      continue;
+    }
+    if (std::find(view->dep_table_ids.begin(), view->dep_table_ids.end(),
+                  entry->table_id) != view->dep_table_ids.end()) {
+      return Status::Errorf(
+          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+          "cannot drop table \"{}\" because view \"{}\" depends on it",
+          entry->table_name, view->view_name);
     }
   }
 
@@ -1078,7 +1101,8 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
                                       const std::string& name,
                                       uint32_t self_tid,
                                       uint32_t self_iid,
-                                      uint32_t self_sid) -> bool {
+                                      uint32_t self_sid,
+                                      uint32_t self_vid) -> bool {
     if (const auto tit = tables_by_name_.find(SchemaObjectView{schema, name});
         tit != tables_by_name_.end() &&
         tit->second->table_id != self_tid &&
@@ -1092,6 +1116,19 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
                                                : tit->second;
       if (eff_tbl != nullptr && eff_tbl->schema_name == schema &&
           eff_tbl->table_name == name) {
+        return true;
+      }
+    }
+    if (const auto vit = views_by_name_.find(SchemaObjectView{schema, name});
+        vit != views_by_name_.end() &&
+        vit->second->view_id != self_vid &&
+        !st.deleted_view_ids.contains(vit->second->view_id)) {
+      const uint32_t hit_vid = vit->second->view_id;
+      const std::shared_ptr<const ViewCatalogEntry> eff_view =
+          st.upserted_views.contains(hit_vid) ? st.upserted_views.at(hit_vid)
+                                              : vit->second;
+      if (eff_view != nullptr && eff_view->schema_name == schema &&
+          eff_view->view_name == name) {
         return true;
       }
     }
@@ -1181,7 +1218,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
 
     if (is_created || is_renamed) {
       if (committed_name_conflicts(entry_ptr->schema_name,
-                                   entry_ptr->table_name, tid, 0, 0)) {
+                                   entry_ptr->table_name, tid, 0, 0, 0)) {
         return Status::Error(
             SqlState::DUPLICATE_TABLE,
             "relation \"" + entry_ptr->table_name + "\" already exists");
@@ -1193,9 +1230,13 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         (global_it != tables_by_id_.end())
             ? global_it->second->EffectivePkName()
             : std::string{};
-    if (!new_pk_name.empty() && (is_created || new_pk_name != old_pk_name)) {
+    const bool schema_changed =
+        !is_created && global_it != tables_by_id_.end() &&
+        global_it->second->schema_name != entry_ptr->schema_name;
+    if (!new_pk_name.empty() &&
+        (is_created || schema_changed || new_pk_name != old_pk_name)) {
       if (committed_name_conflicts(entry_ptr->schema_name, new_pk_name, tid, 0,
-                                   0)) {
+                                   0, 0)) {
         return Status::Error(
             SqlState::DUPLICATE_TABLE,
             "relation \"" + new_pk_name + "\" already exists");
@@ -1204,9 +1245,10 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
 
     for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
       const uint64_t key_id = EncodeIndexKeyId(tid, idx.index_id);
-      if (st.created_index_keys.contains(key_id) || is_created) {
+      if (st.created_index_keys.contains(key_id) || is_created ||
+          schema_changed) {
         if (committed_name_conflicts(idx.schema_name, idx.index_name, 0,
-                                     idx.index_id, 0)) {
+                                     idx.index_id, 0, 0)) {
           return Status::Error(
               SqlState::DUPLICATE_TABLE,
               "relation \"" + idx.index_name + "\" already exists");
@@ -1291,9 +1333,15 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
     for (uint32_t sid : surviving_sids) {
       const SequenceCatalogEntry& seq_entry = st.upserted_sequences.at(sid);
-      if (st.created_seq_ids.contains(sid)) {
+      const auto prev_seq_it = sequences_by_id_.find(sid);
+      const bool seq_renamed =
+          !st.created_seq_ids.contains(sid) &&
+          prev_seq_it != sequences_by_id_.end() &&
+          (prev_seq_it->second.schema_name != seq_entry.schema_name ||
+           prev_seq_it->second.seq_name != seq_entry.seq_name);
+      if (st.created_seq_ids.contains(sid) || seq_renamed) {
         if (committed_name_conflicts(seq_entry.schema_name, seq_entry.seq_name,
-                                     0, 0, sid)) {
+                                     0, 0, sid, 0)) {
           return Status::Error(
               SqlState::DUPLICATE_TABLE,
               "relation \"" + seq_entry.seq_name + "\" already exists");
@@ -1357,10 +1405,144 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     }
   }
 
+  // 4b. Schemas: emit `cf_meta` deletes for dropped pre-existing schemas,
+  //     puts for surviving created/renamed schemas, and
+  //     `("meta:schemas_initialized", "1")` + any lazily seeded pre-existing
+  //     schemas (such as `"public"` on a fresh/legacy DB) so an explicit
+  //     `DROP SCHEMA public` never resurrects on reopen.
+  const bool touched_schemas =
+      !st.deleted_schema_ids.empty() || !st.upserted_schemas.empty();
+  for (uint32_t sch_id : st.deleted_schema_ids) {
+    if (schemas_by_id_.find(sch_id) != schemas_by_id_.end()) {
+      plan.meta_deletes.push_back(catalog_detail::SchemaMetaKey(sch_id));
+    }
+  }
+
+  std::vector<uint32_t> surviving_sch_ids;
+  surviving_sch_ids.reserve(st.upserted_schemas.size());
+  for (const auto& [sch_id, sch_entry] : st.upserted_schemas) {
+    (void)sch_entry;
+    if (!st.deleted_schema_ids.contains(sch_id)) {
+      surviving_sch_ids.push_back(sch_id);
+    }
+  }
+  std::sort(surviving_sch_ids.begin(), surviving_sch_ids.end());
+
+  bool has_surviving_created_schema = false;
+  for (uint32_t sch_id : surviving_sch_ids) {
+    const SchemaCatalogEntry& sch_entry = st.upserted_schemas.at(sch_id);
+    const auto prev_it = schemas_by_id_.find(sch_id);
+    const bool is_created = st.created_schema_ids.contains(sch_id);
+    const bool is_renamed = !is_created && prev_it != schemas_by_id_.end() &&
+                            prev_it->second.schema_name != sch_entry.schema_name;
+    if (is_created || is_renamed) {
+      if (const auto sit = schemas_by_name_.find(sch_entry.schema_name);
+          sit != schemas_by_name_.end() && sit->second != sch_id &&
+          !st.deleted_schema_ids.contains(sit->second)) {
+        const uint32_t hit_id = sit->second;
+        const std::string& eff_name =
+            st.upserted_schemas.contains(hit_id)
+                ? st.upserted_schemas.at(hit_id).schema_name
+                : schemas_by_id_.at(hit_id).schema_name;
+        if (eff_name == sch_entry.schema_name) {
+          return Status::Error(
+              SqlState::DUPLICATE_SCHEMA,
+              "schema \"" + sch_entry.schema_name + "\" already exists");
+        }
+      }
+    }
+
+    auto sch_json = catalog_detail::SerializeSchemaJson(sch_entry);
+    if (!sch_json.ok()) {
+      return sch_json.status();
+    }
+    plan.meta_puts.emplace_back(catalog_detail::SchemaMetaKey(sch_id),
+                                std::move(sch_json).value());
+    if (is_created) {
+      has_surviving_created_schema = true;
+    }
+  }
+
+  if (touched_schemas) {
+    plan.meta_puts.emplace_back(kSchemasInitializedKey, "1");
+    if (!schemas_initialized_on_disk_) {
+      // Materialize any surviving lazily-seeded schemas (such as built-in
+      // `"public"` `schema_id = 1`) onto disk alongside
+      // `meta:schemas_initialized = "1"` so they survive restart while any
+      // dropped schema stays dropped.
+      std::vector<uint32_t> seeded_ids;
+      seeded_ids.reserve(schemas_by_id_.size());
+      for (const auto& [sid, entry] : schemas_by_id_) {
+        (void)entry;
+        if (!st.deleted_schema_ids.contains(sid) &&
+            !st.upserted_schemas.contains(sid)) {
+          seeded_ids.push_back(sid);
+        }
+      }
+      std::sort(seeded_ids.begin(), seeded_ids.end());
+      for (uint32_t sid : seeded_ids) {
+        auto sch_json =
+            catalog_detail::SerializeSchemaJson(schemas_by_id_.at(sid));
+        if (!sch_json.ok()) {
+          return sch_json.status();
+        }
+        plan.meta_puts.emplace_back(catalog_detail::SchemaMetaKey(sid),
+                                    std::move(sch_json).value());
+      }
+    }
+  }
+
+  // 4c. Views: emit `cf_meta` deletes for dropped pre-existing views and
+  //     `view:<vid>` puts for surviving created/replaced/renamed views.
+  for (uint32_t vid : st.deleted_view_ids) {
+    if (views_by_id_.find(vid) != views_by_id_.end()) {
+      plan.meta_deletes.push_back(catalog_detail::ViewMetaKey(vid));
+    }
+  }
+
+  std::vector<uint32_t> surviving_vids;
+  surviving_vids.reserve(st.upserted_views.size());
+  for (const auto& [vid, vptr] : st.upserted_views) {
+    (void)vptr;
+    if (!st.deleted_view_ids.contains(vid)) {
+      surviving_vids.push_back(vid);
+    }
+  }
+  std::sort(surviving_vids.begin(), surviving_vids.end());
+
+  bool has_surviving_created_view = false;
+  for (uint32_t vid : surviving_vids) {
+    const std::shared_ptr<const ViewCatalogEntry>& vptr =
+        st.upserted_views.at(vid);
+    const auto prev_it = views_by_id_.find(vid);
+    const bool is_created = st.created_view_ids.contains(vid);
+    const bool is_renamed =
+        !is_created && prev_it != views_by_id_.end() &&
+        (prev_it->second->schema_name != vptr->schema_name ||
+         prev_it->second->view_name != vptr->view_name);
+    if (is_created || is_renamed) {
+      if (committed_name_conflicts(vptr->schema_name, vptr->view_name, 0, 0, 0,
+                                   vid)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + vptr->view_name + "\" already exists");
+      }
+    }
+
+    auto view_json = catalog_detail::SerializeViewJson(*vptr);
+    if (!view_json.ok()) {
+      return view_json.status();
+    }
+    plan.meta_puts.emplace_back(catalog_detail::ViewMetaKey(vid),
+                                std::move(view_json).value());
+    if (is_created) {
+      has_surviving_created_view = true;
+    }
+  }
+
   // 5. Record minimum monotonic sequence watermarks to enforce inside
   //    `ExecuteBarrierDdlCommit` so concurrent out-of-order commits never
-  //    regress `seq:next_table_id`, `seq:next_index_id`, or `seq:next_seq_id`
-  //    on disk.
+  //    regress persisted `seq:next_*_id` counters on disk.
   if (has_surviving_created_table) {
     plan.min_next_table_id = ov.min_next_table_id;
   }
@@ -1369,6 +1551,12 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   }
   if (has_surviving_created_seq) {
     plan.min_next_seq_id = ov.min_next_seq_id;
+  }
+  if (has_surviving_created_schema) {
+    plan.min_next_schema_id = ov.min_next_schema_id;
+  }
+  if (has_surviving_created_view) {
+    plan.min_next_view_id = ov.min_next_view_id;
   }
 
   plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
@@ -1440,6 +1628,31 @@ void Catalog::ApplyTxnOverlayCommit(
       }
     }
 
+    // 1c. Remove dropped pre-existing views and schemas before promoting
+    //     recreated same-name entries.
+    for (uint32_t vid : st.deleted_view_ids) {
+      if (const auto vit = views_by_id_.find(vid); vit != views_by_id_.end()) {
+        const auto name_it = views_by_name_.find(SchemaObjectView{
+            vit->second->schema_name, vit->second->view_name});
+        if (name_it != views_by_name_.end() &&
+            name_it->second->view_id == vid) {
+          views_by_name_.erase(name_it);
+        }
+        views_by_id_.erase(vit);
+      }
+    }
+
+    for (uint32_t sch_id : st.deleted_schema_ids) {
+      if (const auto sit = schemas_by_id_.find(sch_id);
+          sit != schemas_by_id_.end()) {
+        const auto name_it = schemas_by_name_.find(sit->second.schema_name);
+        if (name_it != schemas_by_name_.end() && name_it->second == sch_id) {
+          schemas_by_name_.erase(name_it);
+        }
+        schemas_by_id_.erase(sit);
+      }
+    }
+
     // 2. Remove dropped pre-existing index names on surviving tables before
     //    applying recreated same-name indexes.
     for (uint64_t idx_key : st.dropped_index_keys) {
@@ -1463,22 +1676,84 @@ void Catalog::ApplyTxnOverlayCommit(
       }
     }
 
-    // 2b. Remove old `tables_by_name_` entries for renamed surviving tables
-    //     BEFORE promoting any new table names (so swap renames like
-    //     `a -> tmp; b -> a; tmp -> b` never overwrite each other).
+    // 2b. Remove old `*_by_name_` entries for renamed surviving tables,
+    //     indexes, sequences, views, and schemas BEFORE promoting any new names
+    //     (so swap renames and schema renames never overwrite each other).
     for (const auto& [tid, entry_ptr] : st.upserted_tables) {
       if (st.deleted_table_ids.contains(tid)) {
         continue;
       }
       if (const auto git = tables_by_id_.find(tid);
-          git != tables_by_id_.end() &&
-          (git->second->schema_name != entry_ptr->schema_name ||
-           git->second->table_name != entry_ptr->table_name)) {
-        const auto old_name_it = tables_by_name_.find(SchemaObjectView{
-            git->second->schema_name, git->second->table_name});
-        if (old_name_it != tables_by_name_.end() &&
-            old_name_it->second->table_id == tid) {
-          tables_by_name_.erase(old_name_it);
+          git != tables_by_id_.end()) {
+        if (git->second->schema_name != entry_ptr->schema_name ||
+            git->second->table_name != entry_ptr->table_name) {
+          const auto old_name_it = tables_by_name_.find(SchemaObjectView{
+              git->second->schema_name, git->second->table_name});
+          if (old_name_it != tables_by_name_.end() &&
+              old_name_it->second->table_id == tid) {
+            tables_by_name_.erase(old_name_it);
+          }
+        }
+        if (git->second->schema_name != entry_ptr->schema_name) {
+          for (const IndexCatalogEntry& old_idx : git->second->indexes) {
+            const auto old_idx_it = indexes_by_name_.find(
+                SchemaObjectView{old_idx.schema_name, old_idx.index_name});
+            if (old_idx_it != indexes_by_name_.end() &&
+                old_idx_it->second.table_id == tid &&
+                old_idx_it->second.index_id == old_idx.index_id) {
+              indexes_by_name_.erase(old_idx_it);
+            }
+          }
+        }
+      }
+    }
+
+    for (const auto& [sid, seq_entry] : st.upserted_sequences) {
+      if (st.deleted_seq_ids.contains(sid)) {
+        continue;
+      }
+      if (const auto prev_it = sequences_by_id_.find(sid);
+          prev_it != sequences_by_id_.end() &&
+          (prev_it->second.schema_name != seq_entry.schema_name ||
+           prev_it->second.seq_name != seq_entry.seq_name)) {
+        const auto old_name_it = sequences_by_name_.find(SchemaObjectView{
+            prev_it->second.schema_name, prev_it->second.seq_name});
+        if (old_name_it != sequences_by_name_.end() &&
+            old_name_it->second == sid) {
+          sequences_by_name_.erase(old_name_it);
+        }
+      }
+    }
+
+    for (const auto& [vid, vptr] : st.upserted_views) {
+      if (st.deleted_view_ids.contains(vid)) {
+        continue;
+      }
+      if (const auto prev_it = views_by_id_.find(vid);
+          prev_it != views_by_id_.end() &&
+          (prev_it->second->schema_name != vptr->schema_name ||
+           prev_it->second->view_name != vptr->view_name)) {
+        const auto old_name_it = views_by_name_.find(SchemaObjectView{
+            prev_it->second->schema_name, prev_it->second->view_name});
+        if (old_name_it != views_by_name_.end() &&
+            old_name_it->second->view_id == vid) {
+          views_by_name_.erase(old_name_it);
+        }
+      }
+    }
+
+    for (const auto& [sch_id, sch_entry] : st.upserted_schemas) {
+      if (st.deleted_schema_ids.contains(sch_id)) {
+        continue;
+      }
+      if (const auto prev_it = schemas_by_id_.find(sch_id);
+          prev_it != schemas_by_id_.end() &&
+          prev_it->second.schema_name != sch_entry.schema_name) {
+        const auto old_name_it =
+            schemas_by_name_.find(prev_it->second.schema_name);
+        if (old_name_it != schemas_by_name_.end() &&
+            old_name_it->second == sch_id) {
+          schemas_by_name_.erase(old_name_it);
         }
       }
     }
@@ -1578,6 +1853,27 @@ void Catalog::ApplyTxnOverlayCommit(
       }
     }
 
+    // 3c. Promote surviving created/renamed schemas and created/replaced/
+    //     renamed views into global maps.
+    if (!st.deleted_schema_ids.empty() || !st.upserted_schemas.empty()) {
+      schemas_initialized_on_disk_ = true;
+    }
+    for (const auto& [sch_id, sch_entry] : st.upserted_schemas) {
+      if (st.deleted_schema_ids.contains(sch_id)) {
+        continue;
+      }
+      schemas_by_id_[sch_id] = sch_entry;
+      schemas_by_name_[sch_entry.schema_name] = sch_id;
+    }
+    for (const auto& [vid, vptr] : st.upserted_views) {
+      if (st.deleted_view_ids.contains(vid)) {
+        continue;
+      }
+      views_by_id_[vid] = vptr;
+      views_by_name_[SchemaObjectKey{vptr->schema_name, vptr->view_name}] =
+          vptr;
+    }
+
     // 4. Register any committed deferred physical drop entry so `VACUUM` /
     //    background GC reclaims its ranges once `safe_gc_ts >= drop_ts`.
     if (committed_drop.has_value()) {
@@ -1589,6 +1885,8 @@ void Catalog::ApplyTxnOverlayCommit(
     next_table_id_ = std::max(next_table_id_, ov->min_next_table_id);
     next_index_id_ = std::max(next_index_id_, ov->min_next_index_id);
     next_seq_id_ = std::max(next_seq_id_, ov->min_next_seq_id);
+    next_schema_id_ = std::max(next_schema_id_, ov->min_next_schema_id);
+    next_view_id_ = std::max(next_view_id_, ov->min_next_view_id);
   }
 
   if (has_deferred_drop && engine_ != nullptr) {

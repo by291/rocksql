@@ -347,6 +347,8 @@ std::optional<SequenceCatalogEntry> Catalog::ResolveSequenceByNameLocked(
   return ResolveSequenceByIdLocked(it->second, overlay);
 }
 
+namespace catalog_detail {
+
 // Formats a SQL identifier with PostgreSQL double-quoting (`"` -> `""`) when
 // it contains uppercase characters, spaces, dots, quotes, or other non-simple
 // identifier characters so re-parsing preserves the exact normalized name.
@@ -394,10 +396,15 @@ std::string EscapeSqlSingleQuotes(std::string_view text) {
   return out;
 }
 
+}  // namespace catalog_detail
+
 bool Catalog::RelationNameExistsLocked(
     std::string_view norm_schema, std::string_view name,
     const TxnCatalogOverlay* overlay) const {
   if (ResolveTableByNameLocked(norm_schema, name, overlay) != nullptr) {
+    return true;
+  }
+  if (ResolveViewByNameLocked(norm_schema, name, overlay) != nullptr) {
     return true;
   }
   if (ResolveSequenceByNameLocked(norm_schema, name, overlay).has_value()) {
@@ -635,10 +642,11 @@ Status Catalog::PrepareCreateTableExtrasLocked(
       // identifier double-quoting and single-quote escaping so mixed-case,
       // dotted, or apostrophe table/column names round-trip cleanly.
       const std::string qualified_seq =
-          QuoteSqlIdent(seq_entry.schema_name) + "." +
-          QuoteSqlIdent(seq_entry.seq_name);
+          catalog_detail::QuoteSqlIdent(seq_entry.schema_name) + "." +
+          catalog_detail::QuoteSqlIdent(seq_entry.seq_name);
       col.default_expr_sql =
-          "nextval('" + EscapeSqlSingleQuotes(qualified_seq) + "')";
+          "nextval('" + catalog_detail::EscapeSqlSingleQuotes(qualified_seq) +
+          "')";
     }
 
     out_sequences->push_back(std::move(seq_entry));
@@ -1039,6 +1047,13 @@ Result<SequenceCatalogEntry> Catalog::CreateSequenceInTxn(
 
   std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
   const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  if (!ResolveSchemaByNameLocked(new_entry.schema_name, existing_ov)
+           .has_value()) {
+    return Status::Error(
+        SqlState::INVALID_SCHEMA_NAME,
+        "schema \"" + new_entry.schema_name + "\" does not exist");
+  }
 
   if (const auto existing = ResolveSequenceByNameLocked(
           new_entry.schema_name, new_entry.seq_name, existing_ov);

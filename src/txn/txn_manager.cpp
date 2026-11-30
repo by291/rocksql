@@ -1150,7 +1150,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   if (write_status.ok()) {
     if (has_overlay && catalog != nullptr &&
         (plan.min_next_table_id > 0 || plan.min_next_index_id > 0 ||
-         plan.min_next_seq_id > 0)) {
+         plan.min_next_seq_id > 0 || plan.min_next_schema_id > 0 ||
+         plan.min_next_view_id > 0)) {
       auto persist_lock = catalog->AcquireMetaSeqPersistLock();
       if (plan.min_next_table_id > 0) {
         const uint32_t next_tid =
@@ -1171,6 +1172,20 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
             catalog->ComputeMonotonicNextSeqIdToPersist(plan.min_next_seq_id);
         batch.Put(engine_->cf_meta(), Catalog::kNextSeqIdKey,
                   std::to_string(next_sid));
+      }
+      if (plan.min_next_schema_id > 0) {
+        const uint32_t next_sch_id =
+            catalog->ComputeMonotonicNextSchemaIdToPersist(
+                plan.min_next_schema_id);
+        batch.Put(engine_->cf_meta(), Catalog::kNextSchemaIdKey,
+                  std::to_string(next_sch_id));
+      }
+      if (plan.min_next_view_id > 0) {
+        const uint32_t next_vid =
+            catalog->ComputeMonotonicNextViewIdToPersist(
+                plan.min_next_view_id);
+        batch.Put(engine_->cf_meta(), Catalog::kNextViewIdKey,
+                  std::to_string(next_vid));
       }
       write_status = engine_->WriteBatch(&batch, sync_wal_);
     } else {
