@@ -241,6 +241,34 @@ class Transaction {
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanPrefix(
       std::string_view prefix) const;
 
+  // --- Foreign-Key Enforcement Reads (Statement-Inclusive / Latest MVCC) ---
+
+  // Single live entry returned by `ScanPrefixIncludingLatest`, recording
+  // whether the entry originated from a post-snapshot committed write by
+  // another transaction (`commit_ts > read_ts_`).
+  struct LatestMergedEntry {
+    std::string logical_key;
+    std::string value;
+    bool from_post_snapshot_commit = false;
+    uint64_t commit_ts = 0;
+  };
+
+  // Point-reads `logical_key` from `(RocksDB @ read_ts_) MERGE committed_
+  // MERGE stmt_write_set_`. Tombstones in any overriding tier return
+  // `std::nullopt`. Used strictly by end-of-statement FK verification so
+  // multi-row self-referencing statements observe their own buffered writes.
+  [[nodiscard]] Result<std::optional<std::string>> GetIncludingStatement(
+      std::string_view logical_key) const;
+
+  // Materializes all live entries beginning with `prefix` by merging:
+  //   RocksDB newest committed version (`commit_ts <= watermark_->VisibleTs()`)
+  //     <- `committed_`
+  //     <- `stmt_write_set_`
+  // Used by `FkEnforcer` to detect both local uncommitted child rows AND
+  // post-snapshot committed child rows (closing Snapshot Isolation write skew).
+  [[nodiscard]] Result<std::vector<LatestMergedEntry>>
+  ScanPrefixIncludingLatest(std::string_view prefix) const;
+
  private:
   friend class TxnManager;
 

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "execution/fk_enforcer.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
@@ -23,7 +24,7 @@ PhysicalDelete::PhysicalDelete(
     std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
-    std::vector<uint32_t> extra_returning_col_slots)
+    std::vector<uint32_t> extra_returning_col_slots, Catalog* catalog)
     : table_(std::move(table)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
@@ -31,7 +32,10 @@ PhysicalDelete::PhysicalDelete(
       returning_state_(std::move(returning_state)),
       has_from_clause_(has_from_clause),
       target_col_slots_(std::move(target_col_slots)),
-      extra_returning_col_slots_(std::move(extra_returning_col_slots)) {
+      extra_returning_col_slots_(std::move(extra_returning_col_slots)),
+      catalog_(catalog != nullptr ? catalog
+                                  : (exec_ctx != nullptr ? exec_ctx->catalog
+                                                         : nullptr)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -48,8 +52,18 @@ PhysicalDelete::PhysicalDelete(
         target_col_slots_.push_back(static_cast<uint32_t>(c));
       }
     }
+
+    if (txn_ != nullptr && catalog_ != nullptr) {
+      has_incoming_fks_ =
+          !catalog_->ListReferencingForeignKeys(table_->table_id).empty();
+      if (has_incoming_fks_) {
+        fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_);
+      }
+    }
   }
 }
+
+PhysicalDelete::~PhysicalDelete() = default;
 
 Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   if (table_ == nullptr || txn_ == nullptr) {
@@ -201,6 +215,10 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       }
     }
 
+    if (fk_enforcer_ != nullptr && has_incoming_fks_) {
+      fk_enforcer_->RecordParentDelete(table_, row_vals);
+    }
+
     if (returning_state_ != nullptr) {
       if (extra_returning_col_slots_.empty()) {
         returning_state_->AppendRow(
@@ -226,6 +244,11 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
 }
 
 Status PhysicalDelete::Finalize() {
+  if (fk_enforcer_ != nullptr) {
+    if (Status st = fk_enforcer_->FinalizeAndVerify(); !st.ok()) {
+      return st;
+    }
+  }
   if (returning_state_ != nullptr) {
     returning_state_->MarkFinalized(rows_deleted_);
   }

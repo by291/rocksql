@@ -294,6 +294,19 @@ class TxnWriteBuffer {
   [[nodiscard]] Result<std::optional<WriteEntry>> FindCommitted(
       std::string_view logical_key) const;
 
+  // Looks up `logical_key` across BOTH the active statement tier (`stmt_mem_` +
+  // `stmt_spill_`) and the committed tier (`committed_`), with statement writes
+  // taking precedence. Used strictly by end-of-statement foreign-key checks so
+  // normal `FindCommitted` / `NewCommittedIterator` remain Halloween-safe.
+  [[nodiscard]] Result<std::optional<WriteEntry>> FindIncludingStatement(
+      std::string_view logical_key) const;
+
+  // Materializes all effective local mutations (`stmt_` overlaid on top of
+  // `committed_`, preserving deletion tombstones so callers can suppress older
+  // RocksDB versions) in ascending key order over `[start_key, end_key)`.
+  [[nodiscard]] Result<std::map<std::string, WriteEntry>> CollectEffectiveRange(
+      std::string_view start_key, std::string_view end_key) const;
+
   // Returns true iff `logical_key` has a live (`PUT` or `DELETE`, non-`ERASED`)
   // committed entry without copying its value payload.
   [[nodiscard]] Result<bool> HasCommitted(std::string_view logical_key) const;

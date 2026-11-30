@@ -77,6 +77,7 @@ add_library(rocksql_core STATIC
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
+  src/execution/fk_enforcer.cpp
   src/execution/pipeline.cpp
   src/execution/tuple_utils.cpp
   src/execution/operators/seq_scan.cpp

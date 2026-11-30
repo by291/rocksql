@@ -14,11 +14,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "catalog/catalog.hpp"
@@ -519,6 +522,324 @@ TEST(P22bAlterTruncateCtasFkTest,
   ASSERT_EQ(kl_reopened.rows.size(), 2u);
   EXPECT_EQ(kl_reopened.rows[0][0].GetInt4(), 10);
   EXPECT_EQ(kl_reopened.rows[0][1].GetText(), "ok");
+}
+
+// =============================================================================
+// Task 5: FOREIGN KEY Runtime Validation, Cross-Type Lossless Probes & Upsert
+// =============================================================================
+
+TEST(P22bAlterTruncateCtasFkTest, ForeignKeyChildValidationCrossTypeAndOnConflict) {
+  P22bTestDb env("fk_runtime_child_crosstype");
+
+  // 1. Basic child INSERT / UPDATE + MATCH SIMPLE composite NULL handling.
+  env.MustExec("CREATE TABLE p (k1 INT, k2 TEXT, PRIMARY KEY (k1, k2))");
+  env.MustExec("INSERT INTO p VALUES (1, 'a'), (2, 'b')");
+  env.MustExec(
+      "CREATE TABLE c ("
+      "  id INT PRIMARY KEY, "
+      "  pk1 INT, "
+      "  pk2 TEXT, "
+      "  note TEXT, "
+      "  FOREIGN KEY (pk1, pk2) REFERENCES p (k1, k2)"
+      ")");
+
+  env.MustExec("INSERT INTO c VALUES (1, 1, 'a', 'ok')");
+  // MATCH SIMPLE: partial or all NULL passes without matching parent.
+  env.MustExec("INSERT INTO c VALUES (2, 1, NULL, 'partial_null')");
+  env.MustExec("INSERT INTO c VALUES (3, NULL, 'zzz', 'partial_null2')");
+  env.MustExec("INSERT INTO c VALUES (4, NULL, NULL, 'all_null')");
+
+  // Missing parent rejected (`23503`).
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO c VALUES (5, 99, 'a', 'bad')").sql_state(),
+      SqlState::FOREIGN_KEY_VIOLATION);
+
+  // UPDATE changing non-FK column succeeds; changing FK column to invalid fails.
+  env.MustExec("UPDATE c SET note = 'updated' WHERE id = 1");
+  EXPECT_EQ(env.ExecStatus("UPDATE c SET pk1 = 99 WHERE id = 1").sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+  env.MustExec("UPDATE c SET pk1 = 2, pk2 = 'b' WHERE id = 1");
+
+  // 2. Cross-type lossless probes:
+  //    - INT8 <-> INT4 exact match passes; out-of-INT4-range fails `23503`.
+  //    - FLOAT8(2.0) -> INT4(2) passes; FLOAT8(1.5) -> INT4(2) fails `23503`.
+  //    - TIMESTAMP midnight -> DATE passes; non-midnight fails `23503`.
+  env.MustExec("CREATE TABLE p_int4 (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_int4 VALUES (2)");
+  env.MustExec("CREATE TABLE c_big (id INT PRIMARY KEY, pid BIGINT REFERENCES p_int4(id))");
+  env.MustExec("INSERT INTO c_big VALUES (1, 2)");
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO c_big VALUES (2, 5000000000)").sql_state(),
+      SqlState::FOREIGN_KEY_VIOLATION);
+
+  env.MustExec("CREATE TABLE c_flt (id INT PRIMARY KEY, pid DOUBLE PRECISION REFERENCES p_int4(id))");
+  env.MustExec("INSERT INTO c_flt VALUES (1, 2.0)");
+  EXPECT_EQ(env.ExecStatus("INSERT INTO c_flt VALUES (2, 1.5)").sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+
+  env.MustExec("CREATE TABLE p_dt (d DATE PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_dt VALUES ('2026-11-30')");
+  env.MustExec("CREATE TABLE c_ts (id INT PRIMARY KEY, ts TIMESTAMP REFERENCES p_dt(d))");
+  env.MustExec("INSERT INTO c_ts VALUES (1, '2026-11-30 00:00:00')");
+  EXPECT_EQ(
+      env.ExecStatus("INSERT INTO c_ts VALUES (2, '2026-11-30 12:34:56')")
+          .sql_state(),
+      SqlState::FOREIGN_KEY_VIOLATION);
+
+  // ON UPDATE CASCADE overflow (`INT8 -> INT4` out of range -> `22003`).
+  env.MustExec("CREATE TABLE p_big (id BIGINT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_big VALUES (1)");
+  env.MustExec(
+      "CREATE TABLE c_i4 (id INT PRIMARY KEY, pid INT REFERENCES p_big(id) ON UPDATE CASCADE)");
+  env.MustExec("INSERT INTO c_i4 VALUES (1, 1)");
+  EXPECT_EQ(
+      env.ExecStatus("UPDATE p_big SET id = 5000000000 WHERE id = 1")
+          .sql_state(),
+      SqlState::NUMERIC_OUT_OF_RANGE);
+
+  // 3. `INSERT ... ON CONFLICT DO UPDATE` enforces both child FK and parent cascade.
+  env.MustExec("CREATE TABLE pu (id INT PRIMARY KEY, code INT UNIQUE)");
+  env.MustExec("INSERT INTO pu VALUES (1, 10), (2, 20)");
+  env.MustExec(
+      "CREATE TABLE cu (id INT PRIMARY KEY, pcode INT REFERENCES pu(code) ON UPDATE CASCADE)");
+  env.MustExec("INSERT INTO cu VALUES (1, 10)");
+
+  // Child upsert setting invalid parent key fails `23503`.
+  EXPECT_EQ(
+      env.ExecStatus(
+             "INSERT INTO cu VALUES (1, 999) ON CONFLICT (id) DO UPDATE SET pcode = EXCLUDED.pcode")
+          .sql_state(),
+      SqlState::FOREIGN_KEY_VIOLATION);
+  // Parent upsert changing referenced `code` cascades to `cu`.
+  env.MustExec(
+      "INSERT INTO pu VALUES (1, 110) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code");
+  EXPECT_EQ(
+      env.MustExec("SELECT pcode FROM cu WHERE id = 1").rows[0][0].GetInt4(),
+      110);
+}
+
+// =============================================================================
+// Task 5: All 5 Referential Actions, Multi-Hop, Self-FK, PK Shift & Cycles
+// =============================================================================
+
+TEST(P22bAlterTruncateCtasFkTest, ForeignKeyAllFiveActionsMultiHopAndSelfCyclic) {
+  P22bTestDb env("fk_runtime_actions_cycles");
+
+  // 1. Multi-hop `ON DELETE CASCADE` + `ON UPDATE CASCADE` (parent -> child ->
+  //    grandchild) and verification that `rows_affected` / `RETURNING` reflect
+  //    ONLY parent rows.
+  env.MustExec("CREATE TABLE gp (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO gp VALUES (1), (2)");
+  env.MustExec(
+      "CREATE TABLE mid (id INT PRIMARY KEY, pid INT REFERENCES gp(id) "
+      "ON DELETE CASCADE ON UPDATE CASCADE)");
+  env.MustExec("INSERT INTO mid VALUES (10, 1), (20, 2)");
+  env.MustExec(
+      "CREATE TABLE leaf (id INT PRIMARY KEY, mid_id INT REFERENCES mid(id) "
+      "ON DELETE CASCADE)");
+  env.MustExec("INSERT INTO leaf VALUES (100, 10), (200, 20)");
+
+  auto del_res = env.MustExec("DELETE FROM gp WHERE id = 1 RETURNING id");
+  EXPECT_EQ(del_res.rows_affected, 1u);
+  ASSERT_EQ(del_res.rows.size(), 1u);
+  EXPECT_EQ(del_res.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM mid").rows[0][0].GetInt8(), 1);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM leaf").rows[0][0].GetInt8(), 1);
+
+  auto upd_res = env.MustExec("UPDATE gp SET id = 22 WHERE id = 2 RETURNING id");
+  EXPECT_EQ(upd_res.rows_affected, 1u);
+  EXPECT_EQ(
+      env.MustExec("SELECT pid FROM mid WHERE id = 20").rows[0][0].GetInt4(),
+      22);
+
+  // 2. `ON DELETE SET NULL` (including NOT NULL `23502` and CHECK `23514`).
+  env.MustExec("CREATE TABLE p_sn (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_sn VALUES (1), (2)");
+  env.MustExec(
+      "CREATE TABLE c_sn (id INT PRIMARY KEY, pid INT REFERENCES p_sn(id) ON DELETE SET NULL)");
+  env.MustExec("INSERT INTO c_sn VALUES (1, 1)");
+  env.MustExec("DELETE FROM p_sn WHERE id = 1");
+  EXPECT_TRUE(env.MustExec("SELECT pid FROM c_sn WHERE id = 1").rows[0][0].IsNull());
+
+  env.MustExec(
+      "CREATE TABLE c_sn_nn (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES p_sn(id) ON DELETE SET NULL)");
+  env.MustExec("INSERT INTO c_sn_nn VALUES (1, 2)");
+  EXPECT_EQ(env.ExecStatus("DELETE FROM p_sn WHERE id = 2").sql_state(),
+            SqlState::NOT_NULL_VIOLATION);
+
+  // 3. `ON DELETE SET DEFAULT` (valid default passes; missing parent default fails `23503`).
+  env.MustExec("CREATE TABLE p_sd (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_sd VALUES (0), (1), (2)");
+  env.MustExec(
+      "CREATE TABLE c_sd (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p_sd(id) ON DELETE SET DEFAULT)");
+  env.MustExec("INSERT INTO c_sd VALUES (1, 1)");
+  env.MustExec("DELETE FROM p_sd WHERE id = 1");
+  EXPECT_EQ(env.MustExec("SELECT pid FROM c_sd WHERE id = 1").rows[0][0].GetInt4(),
+            0);
+  // Deleting the default parent `0` itself would set `pid = 0` which no longer exists -> `23503`!
+  EXPECT_EQ(env.ExecStatus("DELETE FROM p_sd WHERE id = 0").sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+
+  // 4. Self-referencing multi-row INSERT (`(2, 1), (1, NULL)`).
+  env.MustExec(
+      "CREATE TABLE emp (id INT PRIMARY KEY, mgr_id INT REFERENCES emp(id) ON DELETE CASCADE)");
+  env.MustExec("INSERT INTO emp VALUES (2, 1), (1, NULL), (3, 2)");
+  env.MustExec("DELETE FROM emp WHERE id = 1");
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM emp").rows[0][0].GetInt8(), 0);
+
+  // 5. PK shift `UPDATE SET id = id + 1`:
+  //    - `NO ACTION` allows surviving key `2`;
+  //    - `RESTRICT` rejects `23503`;
+  //    - `ON UPDATE CASCADE` shifts children ONCE (`1->2, 2->3`) even with UNIQUE.
+  env.MustExec("CREATE TABLE p_na (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_na VALUES (1), (2)");
+  env.MustExec(
+      "CREATE TABLE c_na (id INT PRIMARY KEY, pid INT REFERENCES p_na(id) ON UPDATE NO ACTION)");
+  env.MustExec("INSERT INTO c_na VALUES (10, 2)");
+  env.MustExec("UPDATE p_na SET id = id + 1");  // 1->2, 2->3: key 2 still exists!
+  EXPECT_EQ(env.MustExec("SELECT pid FROM c_na WHERE id = 10").rows[0][0].GetInt4(),
+            2);
+
+  env.MustExec("CREATE TABLE p_re (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_re VALUES (1), (2)");
+  env.MustExec(
+      "CREATE TABLE c_re (id INT PRIMARY KEY, pid INT REFERENCES p_re(id) ON UPDATE RESTRICT)");
+  env.MustExec("INSERT INTO c_re VALUES (10, 2)");
+  EXPECT_EQ(env.ExecStatus("UPDATE p_re SET id = id + 1").sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+
+  env.MustExec("CREATE TABLE p_ca (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO p_ca VALUES (1), (2)");
+  env.MustExec(
+      "CREATE TABLE c_ca (id INT PRIMARY KEY, pid INT UNIQUE REFERENCES p_ca(id) ON UPDATE CASCADE)");
+  env.MustExec("INSERT INTO c_ca VALUES (10, 1), (20, 2)");
+  env.MustExec("UPDATE p_ca SET id = id + 1");
+  auto ca_rows = env.MustExec("SELECT id, pid FROM c_ca ORDER BY id");
+  ASSERT_EQ(ca_rows.rows.size(), 2u);
+  EXPECT_EQ(ca_rows.rows[0][1].GetInt4(), 2);
+  EXPECT_EQ(ca_rows.rows[1][1].GetInt4(), 3);
+
+  // 6. Cyclic `A <-> B` `ON DELETE CASCADE` terminates cleanly.
+  env.MustExec("CREATE TABLE cyc_a (id INT PRIMARY KEY, b_id INT)");
+  env.MustExec(
+      "CREATE TABLE cyc_b (id INT PRIMARY KEY, a_id INT REFERENCES cyc_a(id) ON DELETE CASCADE)");
+  env.MustExec(
+      "ALTER TABLE cyc_a ADD CONSTRAINT fk_ab FOREIGN KEY (b_id) REFERENCES cyc_b(id) ON DELETE CASCADE");
+  env.MustExec("INSERT INTO cyc_a VALUES (1, NULL)");
+  env.MustExec("INSERT INTO cyc_b VALUES (10, 1)");
+  env.MustExec("UPDATE cyc_a SET b_id = 10 WHERE id = 1");
+  env.MustExec("DELETE FROM cyc_a WHERE id = 1");
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM cyc_a").rows[0][0].GetInt8(), 0);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM cyc_b").rows[0][0].GetInt8(), 0);
+
+  // 7. Deep cascade > 64 hops raises `54001 PROGRAM_LIMIT_EXCEEDED`.
+  env.MustExec(
+      "CREATE TABLE chain_t (id INT PRIMARY KEY, parent_id INT REFERENCES chain_t(id) ON DELETE CASCADE)");
+  env.MustExec("INSERT INTO chain_t VALUES (0, NULL)");
+  for (int i = 1; i <= 70; ++i) {
+    env.MustExec("INSERT INTO chain_t VALUES (" + std::to_string(i) + ", " +
+                 std::to_string(i - 1) + ")");
+  }
+  EXPECT_EQ(env.ExecStatus("DELETE FROM chain_t WHERE id = 0").sql_state(),
+            SqlState::STATEMENT_TOO_COMPLEX);
+}
+
+// =============================================================================
+// Task 5: Concurrent Parent DELETE vs Child INSERT (SI Write-Skew -> 0 Orphans)
+// =============================================================================
+
+TEST(P22bAlterTruncateCtasFkTest, ForeignKeyConcurrentWriteSkewZeroOrphans) {
+  P22bTestDb env("fk_runtime_concurrency");
+
+  env.MustExec("CREATE TABLE p (id INT PRIMARY KEY)");
+  env.MustExec("CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id))");
+  env.MustExec("INSERT INTO p VALUES (1), (2)");
+
+  // Case A (REPEATABLE READ): T1 pins snapshot, T2 inserts child & commits,
+  // then T1 attempts `DELETE FROM p WHERE id = 1`. Because T2's child has
+  // `commit_ts > T1.read_ts`, T1 must NOT leave an orphan — it fails `40001`!
+  auto t1 = env.db->CreateSession();
+  auto t2 = env.db->CreateSession();
+  P22bTestDb::MustExecOn(t1.get(),
+                         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  P22bTestDb::MustExecOn(t1.get(), "SELECT id FROM p WHERE id = 1");
+
+  P22bTestDb::MustExecOn(t2.get(), "INSERT INTO c VALUES (10, 1)");
+
+  const Status del_st =
+      P22bTestDb::ExecStatusOn(t1.get(), "DELETE FROM p WHERE id = 1");
+  EXPECT_TRUE(del_st.sql_state() == SqlState::SERIALIZATION_FAILURE ||
+              del_st.sql_state() == SqlState::FOREIGN_KEY_VIOLATION);
+  P22bTestDb::MustExecOn(t1.get(), "ROLLBACK");
+
+  // Parent `1` is still alive -> zero orphans.
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM p WHERE id = 1").rows[0][0].GetInt8(),
+            1);
+
+  // Case B (Interleaved concurrent threads under READ COMMITTED):
+  // T_del deletes parent `2` inside a txn (holding EXCLUSIVE row lock on `p(2)`),
+  // T_ins concurrently runs `INSERT INTO c VALUES (20, 2)` under READ COMMITTED
+  // (blocks on SHARE lock on `p(2)`), then T_del commits -> T_ins wakes up and
+  // MUST fail `23503` (zero orphans)!
+  env.MustExec("INSERT INTO p VALUES (3)");
+  auto t_del = env.db->CreateSession();
+  auto t_ins = env.db->CreateSession();
+  P22bTestDb::MustExecOn(t_del.get(), "BEGIN");
+  P22bTestDb::MustExecOn(t_del.get(), "DELETE FROM p WHERE id = 2");
+
+  std::atomic<bool> ins_started{false};
+  Status ins_status = Status::Ok();
+  std::thread ins_thread([&]() {
+    P22bTestDb::MustExecOn(t_ins.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    ins_started.store(true, std::memory_order_release);
+    ins_status =
+        P22bTestDb::ExecStatusOn(t_ins.get(), "INSERT INTO c VALUES (20, 2)");
+    (void)P22bTestDb::ExecStatusOn(t_ins.get(), "ROLLBACK");
+  });
+
+  while (!ins_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  P22bTestDb::MustExecOn(t_del.get(), "COMMIT");
+  ins_thread.join();
+
+  EXPECT_EQ(ins_status.sql_state(), SqlState::FOREIGN_KEY_VIOLATION);
+  EXPECT_EQ(
+      env.MustExec("SELECT COUNT(*) FROM c WHERE pid = 2").rows[0][0].GetInt8(),
+      0);
+
+  // Case C (Interleaved concurrent threads under REPEATABLE READ):
+  // T_del2 deletes parent `3`, T_ins2 (RR) blocks on SHARE lock on `p(3)`,
+  // T_del2 commits -> T_ins2 wakes up and MUST fail `40001` (zero orphans)!
+  auto t_del2 = env.db->CreateSession();
+  auto t_ins2 = env.db->CreateSession();
+  P22bTestDb::MustExecOn(t_del2.get(), "BEGIN");
+  P22bTestDb::MustExecOn(t_del2.get(), "DELETE FROM p WHERE id = 3");
+
+  std::atomic<bool> ins2_started{false};
+  Status ins2_status = Status::Ok();
+  std::thread ins2_thread([&]() {
+    P22bTestDb::MustExecOn(t_ins2.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    ins2_started.store(true, std::memory_order_release);
+    ins2_status =
+        P22bTestDb::ExecStatusOn(t_ins2.get(), "INSERT INTO c VALUES (30, 3)");
+    (void)P22bTestDb::ExecStatusOn(t_ins2.get(), "ROLLBACK");
+  });
+
+  while (!ins2_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  P22bTestDb::MustExecOn(t_del2.get(), "COMMIT");
+  ins2_thread.join();
+
+  EXPECT_EQ(ins2_status.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  EXPECT_EQ(
+      env.MustExec("SELECT COUNT(*) FROM c WHERE pid = 3").rows[0][0].GetInt8(),
+      0);
 }
 
 }  // namespace

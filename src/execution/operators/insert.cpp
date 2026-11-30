@@ -14,6 +14,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/fk_enforcer.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
@@ -121,7 +122,22 @@ PhysicalInsert::PhysicalInsert(
       }
     }
   }
+
+  // Lazily instantiate `FkEnforcer` only when this table has outgoing FKs or
+  // (`ON CONFLICT DO UPDATE` + incoming FKs referencing this table).
+  if (table_ != nullptr && txn_ != nullptr && catalog_ != nullptr) {
+    if (on_conflict_.has_value() &&
+        on_conflict_->action == ast::OnConflictAction::DO_UPDATE) {
+      has_incoming_fks_ =
+          !catalog_->ListReferencingForeignKeys(table_->table_id).empty();
+    }
+    if (!table_->foreign_keys.empty() || has_incoming_fks_) {
+      fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_);
+    }
+  }
 }
+
+PhysicalInsert::~PhysicalInsert() = default;
 
 Result<bool> PhysicalInsert::KeyExistsForInsertCheck(
     const std::string& logical_key) {
@@ -824,6 +840,16 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       stmt_touched_pks_.insert(conflict_pk_key);
       stmt_touched_pks_.insert(new_pk_key);
 
+      if (fk_enforcer_ != nullptr) {
+        if (!table_->foreign_keys.empty()) {
+          fk_enforcer_->RecordChildRow(table_, updated_full_row);
+        }
+        if (has_incoming_fks_) {
+          fk_enforcer_->RecordParentUpdate(table_, existing_full_row,
+                                           updated_full_row);
+        }
+      }
+
       if (returning_state_ != nullptr) {
         returning_state_->AppendRow(
             std::span<const Value>(updated_full_row.data(), user_col_count));
@@ -958,6 +984,10 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     }
 
     stmt_touched_pks_.insert(pk_key);
+
+    if (fk_enforcer_ != nullptr && !table_->foreign_keys.empty()) {
+      fk_enforcer_->RecordChildRow(table_, full_row_values);
+    }
 
     if (returning_state_ != nullptr) {
       returning_state_->AppendRow(
@@ -1182,6 +1212,10 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       }
     }
 
+    if (fk_enforcer_ != nullptr && !table_->foreign_keys.empty()) {
+      fk_enforcer_->RecordChildRow(table_, full_row_values);
+    }
+
     if (returning_state_ != nullptr) {
       returning_state_->AppendRow(
           std::span<const Value>(full_row_values.data(), user_col_count));
@@ -1194,6 +1228,11 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
 }
 
 Status PhysicalInsert::Finalize() {
+  if (fk_enforcer_ != nullptr) {
+    if (Status st = fk_enforcer_->FinalizeAndVerify(); !st.ok()) {
+      return st;
+    }
+  }
   if (returning_state_ != nullptr) {
     returning_state_->MarkFinalized(rows_inserted_);
   }

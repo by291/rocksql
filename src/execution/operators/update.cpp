@@ -16,6 +16,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/fk_enforcer.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -94,7 +95,7 @@ PhysicalUpdate::PhysicalUpdate(
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
     std::vector<uint32_t> extra_returning_col_slots,
-    std::vector<BoundCheckConstraint> check_constraints)
+    std::vector<BoundCheckConstraint> check_constraints, Catalog* catalog)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       txn_(txn),
@@ -104,7 +105,10 @@ PhysicalUpdate::PhysicalUpdate(
       has_from_clause_(has_from_clause),
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
-      check_constraints_(std::move(check_constraints)) {
+      check_constraints_(std::move(check_constraints)),
+      catalog_(catalog != nullptr ? catalog
+                                  : (exec_ctx != nullptr ? exec_ctx->catalog
+                                                         : nullptr)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -190,6 +194,46 @@ PhysicalUpdate::PhysicalUpdate(
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
           table_.get(), txn_, modifies_pk_, affected_index_indices_);
     }
+
+    // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least
+    // one outgoing FK column or at least one column referenced by an incoming
+    // child FK (zero overhead for non-FK column updates).
+    for (const ForeignKeyConstraintDef& fk : table_->foreign_keys) {
+      for (uint32_t cid : fk.col_ids) {
+        const auto cidx = table_->FindColumnIndexById(cid);
+        if (cidx.has_value() && *cidx < assigned_col_mask.size() &&
+            assigned_col_mask[*cidx]) {
+          modifies_outgoing_fk_ = true;
+          break;
+        }
+      }
+      if (modifies_outgoing_fk_) {
+        break;
+      }
+    }
+
+    if (catalog_ != nullptr) {
+      for (const auto& [child_tbl, fk] :
+           catalog_->ListReferencingForeignKeys(table_->table_id)) {
+        (void)child_tbl;
+        for (uint32_t ref_cid : fk.ref_col_ids) {
+          const auto pidx = table_->FindColumnIndexById(ref_cid);
+          if (pidx.has_value() && *pidx < assigned_col_mask.size() &&
+              assigned_col_mask[*pidx]) {
+            has_incoming_fks_ = true;
+            break;
+          }
+        }
+        if (has_incoming_fks_) {
+          break;
+        }
+      }
+    }
+
+    if (txn_ != nullptr && catalog_ != nullptr &&
+        (modifies_outgoing_fk_ || has_incoming_fks_)) {
+      fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_);
+    }
   }
 }
 
@@ -269,13 +313,31 @@ Status PhysicalUpdate::EmitOrBufferRow(
     std::span<const Value> old_row, std::span<const Value> new_row,
     std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
     std::span<const Value> extra_returning_vals) {
+  Status st = Status::Ok();
   if (!modifies_pk_ && !modifies_unique_index_) {
-    return ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals,
+    st = ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals,
+                                 extra_returning_vals);
+  } else {
+    assert(slow_path_buffer_ != nullptr);
+    st = slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals,
                                    extra_returning_vals);
   }
-  assert(slow_path_buffer_ != nullptr);
-  return slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals,
-                                   extra_returning_vals);
+  if (!st.ok()) {
+    return st;
+  }
+
+  if (fk_enforcer_ != nullptr) {
+    if (modifies_outgoing_fk_) {
+      fk_enforcer_->RecordChildRow(
+          table_, std::vector<Value>(new_row.begin(), new_row.end()));
+    }
+    if (has_incoming_fks_) {
+      fk_enforcer_->RecordParentUpdate(
+          table_, std::vector<Value>(old_row.begin(), old_row.end()),
+          std::vector<Value>(new_row.begin(), new_row.end()));
+    }
+  }
+  return Status::Ok();
 }
 
 Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
@@ -587,6 +649,11 @@ Status PhysicalUpdate::Finalize() {
   }
 
   if (!modifies_pk_ && !modifies_unique_index_) {
+    if (fk_enforcer_ != nullptr) {
+      if (Status st = fk_enforcer_->FinalizeAndVerify(); !st.ok()) {
+        return st;
+      }
+    }
     if (returning_state_ != nullptr) {
       returning_state_->MarkFinalized(rows_updated_);
     }
@@ -595,6 +662,12 @@ Status PhysicalUpdate::Finalize() {
 
   if (Status st = FinalizeSlowPath(); !st.ok()) {
     return st;
+  }
+
+  if (fk_enforcer_ != nullptr) {
+    if (Status st = fk_enforcer_->FinalizeAndVerify(); !st.ok()) {
+      return st;
+    }
   }
 
   if (returning_state_ != nullptr) {

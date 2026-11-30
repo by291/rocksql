@@ -1400,6 +1400,90 @@ Result<std::optional<WriteEntry>> TxnWriteBuffer::FindCommitted(
   return std::optional<WriteEntry>{std::move(decoded.write_entry)};
 }
 
+Result<std::optional<WriteEntry>> TxnWriteBuffer::FindIncludingStatement(
+    std::string_view logical_key) const {
+  // 1. Check in-memory active statement writes first (newest generation).
+  if (const auto it = stmt_mem_.find(logical_key); it != stmt_mem_.end()) {
+    return std::optional<WriteEntry>{it->second};
+  }
+
+  // 2. Check spilled active statement runs (if any).
+  if (stmt_spill_.HasRuns()) {
+    auto spilled = stmt_spill_.FindNewest(logical_key);
+    if (!spilled.ok()) {
+      return spilled.status();
+    }
+    if (spilled.value().has_value()) {
+      WriteEntry decoded;
+      if (Status st =
+              TxnWriteBufferCodec::DecodeStmtEntry(*spilled.value(), &decoded);
+          !st.ok()) {
+        return st;
+      }
+      return std::optional<WriteEntry>{std::move(decoded)};
+    }
+  }
+
+  // 3. Fall back to committed-statement tier.
+  return FindCommitted(logical_key);
+}
+
+Result<std::map<std::string, WriteEntry>> TxnWriteBuffer::CollectEffectiveRange(
+    std::string_view start_key, std::string_view end_key) const {
+  std::map<std::string, WriteEntry> out;
+  if (!end_key.empty() && start_key >= end_key) {
+    return out;
+  }
+
+  // 1. Seed with committed-statement writes in `[start_key, end_key)`.
+  {
+    Iterator it = NewCommittedIterator(start_key, end_key);
+    for (; it.Valid(); it.Next()) {
+      out.emplace(std::string(it.Key()), it.Entry());
+    }
+    if (!it.status().ok()) {
+      return it.status();
+    }
+  }
+
+  // 2. Overlay spilled active statement runs (newest-first, keeping only the
+  //    newest spilled version per key).
+  if (stmt_spill_.HasRuns()) {
+    SpillMergeCursor cur(stmt_spill_, MergeOrder::NEWEST_FIRST, start_key,
+                         end_key, /*mem=*/nullptr);
+    std::string last_spilled_key;
+    bool has_last = false;
+    while (cur.Valid()) {
+      if (!has_last || cur.Key() != last_spilled_key) {
+        last_spilled_key.assign(cur.Key());
+        has_last = true;
+        WriteEntry decoded;
+        if (Status st =
+                TxnWriteBufferCodec::DecodeStmtEntry(cur.Value(), &decoded);
+            !st.ok()) {
+          return st;
+        }
+        out.insert_or_assign(last_spilled_key, std::move(decoded));
+      }
+      cur.Next();
+    }
+    if (!cur.status().ok()) {
+      return cur.status();
+    }
+  }
+
+  // 3. Overlay in-memory active statement writes (always newest).
+  for (auto it = stmt_mem_.lower_bound(start_key); it != stmt_mem_.end();
+       ++it) {
+    if (!end_key.empty() && it->first >= end_key) {
+      break;
+    }
+    out.insert_or_assign(it->first, it->second);
+  }
+
+  return out;
+}
+
 Result<bool> TxnWriteBuffer::HasCommitted(std::string_view logical_key) const {
   if (live_committed_count_ == 0) {
     return false;

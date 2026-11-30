@@ -36,6 +36,7 @@
 namespace rocksql {
 
 class Catalog;
+class FkEnforcer;
 class Transaction;
 
 // Shared columnar buffer connecting a DML sink (`PhysicalInsert`,
@@ -102,6 +103,7 @@ class PhysicalInsert final : public PhysicalSink {
                  std::optional<BoundOnConflict> on_conflict = std::nullopt,
                  const ExecContext* exec_ctx = nullptr,
                  std::vector<BoundCheckConstraint> check_constraints = {});
+  ~PhysicalInsert() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -136,6 +138,9 @@ class PhysicalInsert final : public PhysicalSink {
   std::unordered_set<std::string> stmt_touched_pks_;
   std::unordered_set<std::string> stmt_vacated_keys_;
 
+  bool has_incoming_fks_ = false;
+  std::unique_ptr<FkEnforcer> fk_enforcer_;
+
   uint64_t rows_inserted_ = 0;
 };
 
@@ -169,7 +174,8 @@ class PhysicalUpdate final : public PhysicalSink {
                  bool has_from_clause = false,
                  std::vector<uint32_t> target_col_slots = {},
                  std::vector<uint32_t> extra_returning_col_slots = {},
-                 std::vector<BoundCheckConstraint> check_constraints = {});
+                 std::vector<BoundCheckConstraint> check_constraints = {},
+                 Catalog* catalog = nullptr);
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -228,6 +234,10 @@ class PhysicalUpdate final : public PhysicalSink {
   bool modifies_unique_index_ = false;
   std::vector<size_t> affected_index_indices_;
   std::unique_ptr<UpdatePlanBuffer> slow_path_buffer_;
+  Catalog* catalog_ = nullptr;
+  bool modifies_outgoing_fk_ = false;
+  bool has_incoming_fks_ = false;
+  std::unique_ptr<FkEnforcer> fk_enforcer_;
   uint64_t rows_updated_ = 0;
 };
 
@@ -246,7 +256,9 @@ class PhysicalDelete final : public PhysicalSink {
                  std::shared_ptr<DmlReturningState> returning_state = nullptr,
                  bool has_from_clause = false,
                  std::vector<uint32_t> target_col_slots = {},
-                 std::vector<uint32_t> extra_returning_col_slots = {});
+                 std::vector<uint32_t> extra_returning_col_slots = {},
+                 Catalog* catalog = nullptr);
+  ~PhysicalDelete() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -276,6 +288,9 @@ class PhysicalDelete final : public PhysicalSink {
   std::vector<LogicalType> full_schema_types_;
   std::vector<uint32_t> all_col_indices_;
   size_t user_col_count_ = 0;
+  Catalog* catalog_ = nullptr;
+  bool has_incoming_fks_ = false;
+  std::unique_ptr<FkEnforcer> fk_enforcer_;
   uint64_t rows_deleted_ = 0;
 };
 

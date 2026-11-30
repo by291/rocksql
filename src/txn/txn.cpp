@@ -381,4 +381,252 @@ std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
   return ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix));
 }
 
+Result<std::optional<std::string>> Transaction::GetIncludingStatement(
+    std::string_view logical_key) const {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetIncludingStatement called with null RocksEngine");
+  }
+
+  if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status st = ssi_manager_->OnReadPoint(txn_id_, logical_key); !st.ok()) {
+      return st;
+    }
+  }
+
+  auto local_res = write_buffer_.FindIncludingStatement(logical_key);
+  if (!local_res.ok()) {
+    return local_res.status();
+  }
+  if (local_res.value().has_value()) {
+    if (local_res.value()->is_delete) {
+      return std::optional<std::string>{std::nullopt};
+    }
+    return std::optional<std::string>{std::move(local_res.value()->value)};
+  }
+
+  // Fall back to RocksDB at `read_ts_` (same MVCC seek as `Transaction::Get`).
+  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, read_ts_);
+  const std::string upper_bound = KeyCodec::PrefixUpperBound(logical_key);
+
+  rocksdb::ReadOptions read_opts;
+  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
+  if (!upper_bound.empty()) {
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+
+  auto db_iter = engine_->NewDataIterator(read_opts);
+  if (!db_iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetIncludingStatement failed to allocate RocksDB iter");
+  }
+
+  db_iter->Seek(seek_key);
+  if (!db_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetIncludingStatement RocksDB seek failed: " +
+            db_iter->status().ToString());
+  }
+  if (!db_iter->Valid()) {
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  const rocksdb::Slice raw_key_slice = db_iter->key();
+  std::string_view decoded_lk;
+  uint64_t commit_ts = 0;
+  if (!KeyCodec::DecodeMvccKey(
+          std::string_view(raw_key_slice.data(), raw_key_slice.size()),
+          &decoded_lk, &commit_ts)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::GetIncludingStatement encountered malformed MVCC key");
+  }
+  if (decoded_lk != logical_key || commit_ts > read_ts_) {
+    return std::optional<std::string>{std::nullopt};
+  }
+
+  const rocksdb::Slice val_slice = db_iter->value();
+  const std::string_view val_view(val_slice.data(), val_slice.size());
+  if (RowCodec::IsTombstone(val_view)) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  return std::optional<std::string>{
+      std::string(val_view.data(), val_view.size())};
+}
+
+Result<std::vector<Transaction::LatestMergedEntry>>
+Transaction::ScanPrefixIncludingLatest(std::string_view prefix) const {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::ScanPrefixIncludingLatest called with null RocksEngine");
+  }
+
+  const std::string upper_bound = KeyCodec::PrefixUpperBound(prefix);
+  if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    if (Status st = ssi_manager_->OnReadRange(txn_id_, prefix, upper_bound);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  auto local_res = write_buffer_.CollectEffectiveRange(prefix, upper_bound);
+  if (!local_res.ok()) {
+    return local_res.status();
+  }
+  const auto& local_map = local_res.value();
+
+  const uint64_t visible_ts = (watermark_ != nullptr)
+                                  ? watermark_->VisibleTs()
+                                  : std::numeric_limits<uint64_t>::max();
+
+  rocksdb::ReadOptions read_opts;
+  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
+  if (!upper_bound.empty()) {
+    read_opts.iterate_upper_bound = &upper_slice;
+  }
+
+  auto db_iter = engine_->NewDataIterator(read_opts);
+  if (!db_iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::ScanPrefixIncludingLatest failed to open RocksDB iter");
+  }
+
+  // Helper advancing `db_iter` to the newest published version
+  // (`commit_ts <= visible_ts`) of the next distinct logical key in
+  // `[prefix, upper_bound)`.
+  struct DbEntry {
+    bool valid = false;
+    std::string logical_key;
+    std::string value;
+    bool is_tombstone = false;
+    uint64_t commit_ts = 0;
+  };
+
+  auto next_db_key = [&](bool first, const std::string& skip_key)
+      -> Result<DbEntry> {
+    if (first) {
+      db_iter->Seek(prefix);
+    } else {
+      // Skip all older MVCC versions of `skip_key`.
+      while (db_iter->Valid()) {
+        const rocksdb::Slice rk = db_iter->key();
+        std::string_view lk;
+        uint64_t ts = 0;
+        if (!KeyCodec::DecodeMvccKey(std::string_view(rk.data(), rk.size()),
+                                     &lk, &ts)) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "ScanPrefixIncludingLatest malformed MVCC key");
+        }
+        if (lk != skip_key) {
+          break;
+        }
+        db_iter->Next();
+      }
+    }
+
+    while (db_iter->Valid()) {
+      const rocksdb::Slice rk = db_iter->key();
+      std::string_view lk;
+      uint64_t ts = 0;
+      if (!KeyCodec::DecodeMvccKey(std::string_view(rk.data(), rk.size()), &lk,
+                                   &ts)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "ScanPrefixIncludingLatest malformed MVCC key");
+      }
+      if (lk < prefix) {
+        db_iter->Next();
+        continue;
+      }
+      if (!upper_bound.empty() && lk >= upper_bound) {
+        break;
+      }
+      if (ts > visible_ts) {
+        // Unpublished in-flight commit: skip to older version of same key.
+        db_iter->Next();
+        continue;
+      }
+
+      const rocksdb::Slice vs = db_iter->value();
+      const std::string_view vv(vs.data(), vs.size());
+      DbEntry out;
+      out.valid = true;
+      out.logical_key.assign(lk.data(), lk.size());
+      out.commit_ts = ts;
+      out.is_tombstone = RowCodec::IsTombstone(vv);
+      if (!out.is_tombstone) {
+        out.value.assign(vv.data(), vv.size());
+      }
+      return out;
+    }
+
+    if (!db_iter->status().ok()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ScanPrefixIncludingLatest RocksDB scan failed: " +
+                               db_iter->status().ToString());
+    }
+    return DbEntry{};
+  };
+
+  auto db_res = next_db_key(/*first=*/true, {});
+  if (!db_res.ok()) {
+    return db_res.status();
+  }
+  DbEntry cur_db = std::move(db_res).value();
+
+  std::vector<LatestMergedEntry> merged;
+  auto local_it = local_map.begin();
+
+  while (local_it != local_map.end() || cur_db.valid) {
+    if (local_it != local_map.end() &&
+        (!cur_db.valid || local_it->first < cur_db.logical_key)) {
+      if (!local_it->second.is_delete) {
+        merged.push_back(LatestMergedEntry{local_it->first,
+                                           local_it->second.value,
+                                           /*from_post_snapshot_commit=*/false,
+                                           /*commit_ts=*/0});
+      }
+      ++local_it;
+    } else if (cur_db.valid &&
+               (local_it == local_map.end() ||
+                cur_db.logical_key < local_it->first)) {
+      if (!cur_db.is_tombstone) {
+        merged.push_back(LatestMergedEntry{
+            cur_db.logical_key, std::move(cur_db.value),
+            /*from_post_snapshot_commit=*/cur_db.commit_ts > read_ts_,
+            cur_db.commit_ts});
+      }
+      const std::string prev_key = std::move(cur_db.logical_key);
+      db_res = next_db_key(/*first=*/false, prev_key);
+      if (!db_res.ok()) {
+        return db_res.status();
+      }
+      cur_db = std::move(db_res).value();
+    } else {
+      // Equal keys: local write buffer (`stmt_` over `committed_`) wins.
+      if (!local_it->second.is_delete) {
+        merged.push_back(LatestMergedEntry{local_it->first,
+                                           local_it->second.value,
+                                           /*from_post_snapshot_commit=*/false,
+                                           /*commit_ts=*/0});
+      }
+      ++local_it;
+      const std::string prev_key = std::move(cur_db.logical_key);
+      db_res = next_db_key(/*first=*/false, prev_key);
+      if (!db_res.ok()) {
+        return db_res.status();
+      }
+      cur_db = std::move(db_res).value();
+    }
+  }
+
+  return merged;
+}
+
 }  // namespace rocksql
