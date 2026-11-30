@@ -2211,6 +2211,16 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
     case ast::StmtKind::DROP_SEQUENCE:
       return BindDropSequence(static_cast<const ast::DropSequenceStmt&>(stmt));
 
+    case ast::StmtKind::CREATE_SCHEMA:
+    case ast::StmtKind::DROP_SCHEMA:
+    case ast::StmtKind::ALTER_SCHEMA:
+    case ast::StmtKind::CREATE_VIEW:
+    case ast::StmtKind::DROP_VIEW:
+    case ast::StmtKind::ALTER_VIEW:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "SCHEMA/VIEW statement binding not yet wired");
+
     case ast::StmtKind::UPDATE:
       return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog,
                         params);

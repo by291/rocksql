@@ -137,6 +137,15 @@ class LockManager {
   [[nodiscard]] static std::string EncodeSequenceMdlKey(
       std::string_view norm_schema, std::string_view seq_name);
 
+  // Encodes a canonical schema-level MDL key:
+  // `"\x00mdl:sch:" + schema_name`.
+  //
+  // Disjoint from KV row keys and all table/index/sequence MDL keys; acquired
+  // strictly ahead of `TABLE < INDEX < SEQUENCE` so `DROP/ALTER SCHEMA`
+  // serializes cleanly against concurrent object DDL and queries.
+  [[nodiscard]] static std::string EncodeSchemaMdlKey(
+      std::string_view schema_name);
+
   // Acquires a row or metadata lock in `mode` on `logical_key` (belonging to
   // `table_id`, or `0` for not-yet-resolved/not-yet-created MDL targets) on
   // behalf of `txn_id`.

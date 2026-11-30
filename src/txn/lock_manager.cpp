@@ -127,6 +127,17 @@ std::string LockManager::EncodeSequenceMdlKey(std::string_view norm_schema,
   return key;
 }
 
+std::string LockManager::EncodeSchemaMdlKey(std::string_view schema_name) {
+  // Distinct `"mdl:sch:"` prefix keeps schema MDL keys disjoint from tables,
+  // indexes, sequences, and KV data keys.
+  std::string key;
+  key.reserve(1 + 8 + schema_name.size());
+  key.push_back('\0');
+  key.append("mdl:sch:");
+  key.append(schema_name);
+  return key;
+}
+
 bool LockManager::CanGrantLocked(const LockBucket& bucket, uint64_t txn_id,
                                  RowLockMode mode) {
   const auto held_it = bucket.holders.find(txn_id);

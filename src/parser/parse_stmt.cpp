@@ -1286,7 +1286,9 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     const PgQuery__DropStmt& stmt) {
   if (stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_INDEX &&
-      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE) {
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
     return Unsupported(fmt::format(
         "DROP {}",
         PbEnumName(pg_query__object_type__descriptor, stmt.remove_type)));
@@ -1313,8 +1315,60 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
                          "Parser: DropStmt missing objects");
   }
   if (objects.size() != 1 &&
-      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
     return Unsupported("dropping multiple objects in one DROP statement");
+  }
+
+  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA) {
+    auto out = std::make_unique<ast::DropSchemaStmt>();
+    out->if_exists = (stmt.missing_ok != 0);
+    out->cascade = is_cascade;
+    out->schema_names.reserve(objects.size());
+
+    // For `OBJECT_SCHEMA`, `libpg-query` stores each schema name directly as a
+    // `NODE_STRING` inside `DropStmt.objects` (not wrapped in a `NODE_LIST`).
+    for (const PgQuery__Node* target : objects) {
+      auto sname = ExtractPgStringNode(target);
+      if (!sname.ok()) return sname.status();
+      if (sname.value().empty()) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "schema name cannot be empty");
+      }
+      out->schema_names.push_back(std::move(sname.value()));
+    }
+    return out;
+  }
+
+  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
+    auto out = std::make_unique<ast::DropViewStmt>();
+    out->if_exists = (stmt.missing_ok != 0);
+    out->cascade = is_cascade;
+    out->targets.reserve(objects.size());
+
+    for (const PgQuery__Node* target : objects) {
+      if (target == nullptr || target->node_case != PG_QUERY__NODE__NODE_LIST ||
+          target->list == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: expected List in DropStmt.objects");
+      }
+      const auto items = PbNodes(target->list->items, target->list->n_items);
+      if (items.empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: empty object name list in DropStmt");
+      }
+      auto qname = ExtractPgQualifiedName(
+          items, "cross-database catalog qualification in DROP");
+      if (!qname.ok()) return qname.status();
+
+      out->targets.push_back(ast::TableRef{
+          std::move(qname.value().schema),
+          std::move(qname.value().name),
+          {},
+      });
+    }
+    return out;
   }
 
   if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
@@ -1635,12 +1689,171 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
   return out;
 }
 
-// Parses `ALTER TABLE [IF EXISTS] t RENAME TO t2` and
-// `ALTER TABLE [IF EXISTS] t RENAME [COLUMN] c1 TO c2` into `AlterTableStmt`.
+// Canonically deparses a `PgQuery__Node` (e.g. `ViewStmt.query`) back into
+// valid PostgreSQL SQL via `libpg_query`'s built-in protobuf deparser so
+// persisted view definitions never depend on fragile raw SQL string slicing.
+Result<std::string> DeparseQueryNode(PgQuery__Node* query_node) {
+  if (query_node == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: null query node for deparse");
+  }
+
+  PgQuery__RawStmt raw = PG_QUERY__RAW_STMT__INIT;
+  raw.stmt = query_node;
+
+  PgQuery__RawStmt* stmts[1] = {&raw};
+  PgQuery__ParseResult pr = PG_QUERY__PARSE_RESULT__INIT;
+  pr.version = PG_VERSION_NUM;
+  pr.n_stmts = 1;
+  pr.stmts = stmts;
+
+  const size_t packed_size = pg_query__parse_result__get_packed_size(&pr);
+  std::vector<uint8_t> buf(packed_size);
+  pg_query__parse_result__pack(&pr, buf.data());
+
+  PgQueryProtobuf pb{};
+  pb.len = buf.size();
+  pb.data = reinterpret_cast<char*>(buf.data());
+
+  struct DeparseGuard {
+    PgQueryDeparseResult res;
+    ~DeparseGuard() { pg_query_free_deparse_result(res); }
+  } guard{pg_query_deparse_protobuf(pb)};
+
+  if (guard.res.error != nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Parser: failed to deparse view query: ") +
+            (guard.res.error->message != nullptr ? guard.res.error->message
+                                                 : "unknown error"));
+  }
+  if (guard.res.query == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: deparsed view query is null");
+  }
+  return std::string(guard.res.query);
+}
+
+// Parses `CREATE SCHEMA [IF NOT EXISTS] schema_name`. Rejects `AUTHORIZATION`
+// roles and inline schema element lists with `0A000`.
+Result<std::unique_ptr<ast::Statement>> ParseCreateSchemaStmt(
+    const PgQuery__CreateSchemaStmt& stmt) {
+  if (stmt.authrole != nullptr) {
+    return Unsupported("CREATE SCHEMA ... AUTHORIZATION");
+  }
+  if (!PbNodes(stmt.schema_elts, stmt.n_schema_elts).empty()) {
+    return Unsupported("CREATE SCHEMA with inline schema elements");
+  }
+
+  const std::string_view schema_name = PbStr(stmt.schemaname);
+  if (schema_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "CREATE SCHEMA requires a schema name");
+  }
+
+  auto out = std::make_unique<ast::CreateSchemaStmt>();
+  out->schema_name = std::string(schema_name);
+  out->if_not_exists = (stmt.if_not_exists != 0);
+  return out;
+}
+
+// Parses `CREATE [OR REPLACE] VIEW [schema.]v [(col1, ...)] AS <SelectStmt>`.
+// Rejects `TEMP`/`UNLOGGED` views, `WITH (...)` options, and `WITH CHECK OPTION`
+// with `0A000`, and canonically deparses `stmt.query` into `query_sql`.
+Result<std::unique_ptr<ast::Statement>> ParseViewStmt(
+    const PgQuery__ViewStmt& stmt) {
+  if (stmt.view == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: ViewStmt missing view RangeVar");
+  }
+  const std::string_view persistence = PbStr(stmt.view->relpersistence);
+  if (persistence == "t") {
+    return Unsupported("TEMPORARY VIEW");
+  }
+  if (persistence == "u") {
+    return Unsupported("UNLOGGED VIEW");
+  }
+  if (!PbNodes(stmt.options, stmt.n_options).empty()) {
+    return Unsupported("VIEW WITH (...) storage options");
+  }
+  if (stmt.with_check_option !=
+          PG_QUERY__VIEW_CHECK_OPTION__VIEW_CHECK_OPTION_UNDEFINED &&
+      stmt.with_check_option != PG_QUERY__VIEW_CHECK_OPTION__NO_CHECK_OPTION) {
+    return Unsupported("WITH CHECK OPTION on VIEW");
+  }
+
+  auto rel = ParseRangeVar(*stmt.view, /*allow_alias=*/false);
+  if (!rel.ok()) return rel.status();
+
+  if (stmt.query == nullptr ||
+      stmt.query->node_case != PG_QUERY__NODE__NODE_SELECT_STMT ||
+      stmt.query->select_stmt == nullptr) {
+    return Unsupported("non-SELECT query in CREATE VIEW");
+  }
+
+  auto parsed_query = ParseSelectStmtNode(*stmt.query->select_stmt,
+                                          /*allow_locking_clause=*/false);
+  if (!parsed_query.ok()) return parsed_query.status();
+
+  auto deparsed_sql = DeparseQueryNode(stmt.query);
+  if (!deparsed_sql.ok()) return deparsed_sql.status();
+
+  auto out = std::make_unique<ast::CreateViewStmt>();
+  out->schema_name = std::move(rel.value().schema_name);
+  out->view_name = std::move(rel.value().table_name);
+  out->or_replace = (stmt.replace != 0);
+  out->query = std::move(parsed_query.value());
+  out->query_sql = std::move(deparsed_sql.value());
+
+  const auto alias_nodes = PbNodes(stmt.aliases, stmt.n_aliases);
+  out->col_names.reserve(alias_nodes.size());
+  for (const PgQuery__Node* a_node : alias_nodes) {
+    auto col_name = ExtractPgStringNode(a_node);
+    if (!col_name.ok()) return col_name.status();
+    out->col_names.push_back(std::move(col_name.value()));
+  }
+
+  return out;
+}
+
+// Parses `ALTER SCHEMA old RENAME TO new`, `ALTER VIEW [IF EXISTS] v RENAME TO
+// new`, `ALTER TABLE [IF EXISTS] t RENAME TO t2`, and
+// `ALTER TABLE [IF EXISTS] t RENAME [COLUMN] c1 TO c2`.
 Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
     const PgQuery__RenameStmt& stmt) {
+  const std::string_view new_name = PbStr(stmt.newname);
+  if (new_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "RENAME missing new name");
+  }
+
+  // Note: for `OBJECT_SCHEMA`, `libpg-query` leaves `stmt.relation == nullptr`
+  // and stores the old schema name in `stmt.subname` — handle BEFORE the
+  // `relation == nullptr` guard below.
+  if (stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA) {
+    const std::string_view old_schema = PbStr(stmt.subname);
+    if (old_schema.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "ALTER SCHEMA RENAME missing source schema name");
+    }
+    auto out = std::make_unique<ast::AlterSchemaStmt>();
+    out->old_name = std::string(old_schema);
+    out->new_name = std::string(new_name);
+    return out;
+  }
+
   if (stmt.relation == nullptr) {
     return Unsupported("RENAME statement without table relation");
+  }
+
+  if (stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
+    auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
+    if (!rel.ok()) return rel.status();
+    auto out = std::make_unique<ast::AlterViewStmt>();
+    out->schema_name = std::move(rel.value().schema_name);
+    out->view_name = std::move(rel.value().table_name);
+    out->if_exists = (stmt.missing_ok != 0);
+    out->new_name = std::string(new_name);
+    return out;
   }
 
   if (stmt.rename_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
@@ -1653,11 +1866,6 @@ Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
 
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
   if (!rel.ok()) return rel.status();
-
-  const std::string_view new_name = PbStr(stmt.newname);
-  if (new_name.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR, "RENAME missing new name");
-  }
 
   auto out = std::make_unique<ast::AlterTableStmt>();
   out->schema_name = std::move(rel.value().schema_name);
@@ -2723,19 +2931,24 @@ Result<std::unique_ptr<ast::Statement>> ParseVariableSetStmt(
         return Status::Error(SqlState::SYNTAX_ERROR,
                              "SET statement requires a parameter value");
       }
-      if (args.size() != 1) {
+      if (args.size() != 1 && lower_name != "search_path") {
         return Unsupported("multi-argument SET statement");
-      }
-
-      auto val_res = ExtractGucValueText(args[0]);
-      if (!val_res.ok()) {
-        return val_res.status();
       }
 
       auto out = std::make_unique<ast::SetGucStmt>();
       out->name = lower_name;
       out->is_local = (stmt.is_local != 0);
-      out->value_text = std::move(val_res).value();
+      out->value_list.reserve(args.size());
+      for (const PgQuery__Node* arg : args) {
+        auto val_res = ExtractGucValueText(arg);
+        if (!val_res.ok()) {
+          return val_res.status();
+        }
+        out->value_list.push_back(std::move(val_res).value());
+      }
+      if (out->value_list.size() == 1) {
+        out->value_text = out->value_list[0];
+      }
       return out;
     }
 
@@ -3059,6 +3272,14 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
     case PG_QUERY__NODE__NODE_CREATE_TABLE_AS_STMT:
       if (node->create_table_as_stmt == nullptr) break;
       return ParseCreateTableAsStmt(*node->create_table_as_stmt);
+
+    case PG_QUERY__NODE__NODE_CREATE_SCHEMA_STMT:
+      if (node->create_schema_stmt == nullptr) break;
+      return ParseCreateSchemaStmt(*node->create_schema_stmt);
+
+    case PG_QUERY__NODE__NODE_VIEW_STMT:
+      if (node->view_stmt == nullptr) break;
+      return ParseViewStmt(*node->view_stmt);
 
     default:
       return Unsupported(fmt::format("statement '{}'", PbNodeTypeName(node)));

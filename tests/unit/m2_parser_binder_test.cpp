@@ -462,7 +462,7 @@ TEST(M2ParserBinderTest, ParsesSetShowResetGucStatementsAndRejections) {
 
   for (const char* unsup_sql : {
            "SHOW ALL",
-           "SET search_path TO public, pg_catalog",
+           "SET work_mem TO 1, 2",
            "SET statement_timeout FROM CURRENT",
        }) {
     auto res = Parser::Parse(unsup_sql);

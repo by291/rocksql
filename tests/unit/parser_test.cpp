@@ -78,7 +78,7 @@ TEST(ParserTest, EmptySyntaxErrorAndUnsupportedFeature) {
   EXPECT_FALSE(syn.ok());
   EXPECT_EQ(syn.status().sql_state(), SqlState::SYNTAX_ERROR);
 
-  auto unsup = Parser::Parse("CREATE VIEW v AS SELECT 1");
+  auto unsup = Parser::Parse("CREATE MATERIALIZED VIEW mv AS SELECT 1");
   EXPECT_FALSE(unsup.ok());
   EXPECT_EQ(unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 }
@@ -276,7 +276,7 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "GRANT SELECT ON t TO PUBLIC",
       "CREATE TABLE t (x TIMESTAMPTZ)",
       "CREATE TABLE t (x INT[])",
-      "DROP VIEW v",
+      "DROP MATERIALIZED VIEW mv",
   };
 
   for (const char* sql : unsupported_queries) {
@@ -688,6 +688,118 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
       "ALTER TABLE t SET LOGGED",
   };
   for (const char* sql : unsup_22b) {
+    auto r_unsup = Parser::Parse(sql);
+    EXPECT_FALSE(r_unsup.ok()) << sql;
+    EXPECT_EQ(r_unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql;
+  }
+}
+
+TEST(ParserTest, Phase22cSchemaViewAndSearchPathStatements) {
+  // 1. CREATE / DROP / ALTER SCHEMA.
+  {
+    auto r = Parser::Parse(
+        "CREATE SCHEMA IF NOT EXISTS analytics;"
+        "DROP SCHEMA IF EXISTS s1, s2 CASCADE;"
+        "ALTER SCHEMA analytics RENAME TO reporting;");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 3u);
+
+    const auto& cs = static_cast<const ast::CreateSchemaStmt&>(*r.value()[0]);
+    EXPECT_EQ(cs.schema_name, "analytics");
+    EXPECT_TRUE(cs.if_not_exists);
+
+    const auto& ds = static_cast<const ast::DropSchemaStmt&>(*r.value()[1]);
+    EXPECT_EQ(ds.schema_names, (std::vector<std::string>{"s1", "s2"}));
+    EXPECT_TRUE(ds.if_exists);
+    EXPECT_TRUE(ds.cascade);
+
+    const auto& as = static_cast<const ast::AlterSchemaStmt&>(*r.value()[2]);
+    EXPECT_EQ(as.old_name, "analytics");
+    EXPECT_EQ(as.new_name, "reporting");
+  }
+
+  // 2. CREATE [OR REPLACE] / DROP / ALTER VIEW + canonical protobuf deparsing.
+  {
+    auto r = Parser::Parse(
+        "CREATE OR REPLACE VIEW app.v_users (uid, uname) AS "
+        "SELECT id, name FROM app.users WHERE active = true;"
+        "DROP VIEW IF EXISTS app.v1, v2 CASCADE;"
+        "ALTER VIEW IF EXISTS app.v_users RENAME TO v_active_users;");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 3u);
+
+    const auto& cv = static_cast<const ast::CreateViewStmt&>(*r.value()[0]);
+    EXPECT_EQ(cv.schema_name, "app");
+    EXPECT_EQ(cv.view_name, "v_users");
+    EXPECT_TRUE(cv.or_replace);
+    EXPECT_EQ(cv.col_names, (std::vector<std::string>{"uid", "uname"}));
+    ASSERT_NE(cv.query, nullptr);
+    EXPECT_FALSE(cv.query_sql.empty());
+    // Re-parsing deparsed `query_sql` must succeed cleanly.
+    auto reparsed = Parser::Parse(cv.query_sql);
+    ASSERT_TRUE(reparsed.ok()) << cv.query_sql << ": "
+                               << reparsed.status().message();
+    ASSERT_EQ(reparsed.value().size(), 1u);
+    EXPECT_EQ(reparsed.value()[0]->kind, ast::StmtKind::SELECT);
+
+    const auto& dv = static_cast<const ast::DropViewStmt&>(*r.value()[1]);
+    ASSERT_EQ(dv.targets.size(), 2u);
+    EXPECT_EQ(dv.targets[0].schema_name, "app");
+    EXPECT_EQ(dv.targets[0].table_name, "v1");
+    EXPECT_EQ(dv.targets[1].schema_name, "");
+    EXPECT_EQ(dv.targets[1].table_name, "v2");
+    EXPECT_TRUE(dv.if_exists);
+    EXPECT_TRUE(dv.cascade);
+
+    const auto& av = static_cast<const ast::AlterViewStmt&>(*r.value()[2]);
+    EXPECT_EQ(av.schema_name, "app");
+    EXPECT_EQ(av.view_name, "v_users");
+    EXPECT_TRUE(av.if_exists);
+    EXPECT_EQ(av.new_name, "v_active_users");
+  }
+
+  // 3. Multi-arg and single-string `SET search_path` + `DEFAULT`/`RESET`/`SHOW`.
+  {
+    auto r = Parser::Parse(
+        "SET search_path = \"$user\", app, public;"
+        "SET LOCAL search_path TO 's1, s2';"
+        "SET search_path TO DEFAULT;"
+        "RESET search_path;"
+        "SHOW search_path;");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().size(), 5u);
+
+    const auto& s1 = static_cast<const ast::SetGucStmt&>(*r.value()[0]);
+    EXPECT_EQ(s1.name, "search_path");
+    EXPECT_FALSE(s1.is_local);
+    EXPECT_EQ(s1.value_list, (std::vector<std::string>{"$user", "app", "public"}));
+
+    const auto& s2 = static_cast<const ast::SetGucStmt&>(*r.value()[1]);
+    EXPECT_EQ(s2.name, "search_path");
+    EXPECT_TRUE(s2.is_local);
+    EXPECT_EQ(s2.value_text, "s1, s2");
+    EXPECT_EQ(s2.value_list, (std::vector<std::string>{"s1, s2"}));
+
+    const auto& s3 = static_cast<const ast::SetGucStmt&>(*r.value()[2]);
+    EXPECT_TRUE(s3.is_default);
+
+    const auto& s4 = static_cast<const ast::SetGucStmt&>(*r.value()[3]);
+    EXPECT_TRUE(s4.is_reset);
+
+    const auto& s5 = static_cast<const ast::ShowGucStmt&>(*r.value()[4]);
+    EXPECT_EQ(s5.name, "search_path");
+  }
+
+  // 4. Unsupported P2.2c modifiers -> `0A000`.
+  const char* unsup_22c[] = {
+      "CREATE SCHEMA s AUTHORIZATION rocksql",
+      "CREATE SCHEMA s CREATE TABLE t (id INT)",
+      "CREATE TEMP VIEW tv AS SELECT 1",
+      "CREATE VIEW v WITH (security_barrier = true) AS SELECT 1",
+      "CREATE VIEW v AS SELECT 1 WITH CHECK OPTION",
+  };
+  for (const char* sql : unsup_22c) {
     auto r_unsup = Parser::Parse(sql);
     EXPECT_FALSE(r_unsup.ok()) << sql;
     EXPECT_EQ(r_unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)

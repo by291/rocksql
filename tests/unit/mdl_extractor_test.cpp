@@ -530,4 +530,72 @@ TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
   }
 }
 
+TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
+  // 1. CREATE/DROP/ALTER SCHEMA emit SCHEMA domain EXCLUSIVE locks sorted.
+  {
+    auto cs = ParseOne("CREATE SCHEMA app");
+    std::vector<MdlLockTarget> exp_cs = {
+        {LockResourceKind::OBJECT, "app", "", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::SCHEMA},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*cs), exp_cs);
+
+    auto ds = ParseOne("DROP SCHEMA z_sch, a_sch CASCADE");
+    std::vector<MdlLockTarget> exp_ds = {
+        {LockResourceKind::OBJECT, "a_sch", "", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::OBJECT, "z_sch", "", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::SCHEMA},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*ds), exp_ds);
+
+    auto as = ParseOne("ALTER SCHEMA old_s RENAME TO new_s");
+    std::vector<MdlLockTarget> exp_as = {
+        {LockResourceKind::OBJECT, "new_s", "", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::OBJECT, "old_s", "", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::SCHEMA},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*as), exp_as);
+  }
+
+  // 2. CREATE VIEW locks SCHEMA SHARE strictly before TABLE (view EXCLUSIVE +
+  //    source tables SHARE), sharing the TABLE domain to prevent races.
+  {
+    auto cv = ParseOne("CREATE VIEW app.v AS SELECT * FROM public.t1");
+    std::vector<MdlLockTarget> exp_cv = {
+        {LockResourceKind::OBJECT, "app", "", RowLockMode::SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::RELATION, "app", "v", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE,
+         MdlObjectDomain::TABLE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*cv), exp_cv);
+  }
+
+  // 3. DROP VIEW and ALTER VIEW RENAME lock targets in TABLE domain.
+  {
+    auto dv = ParseOne("DROP VIEW app.v2, app.v1 CASCADE");
+    std::vector<MdlLockTarget> exp_dv = {
+        {LockResourceKind::RELATION, "app", "v1", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "app", "v2", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*dv), exp_dv);
+
+    auto av = ParseOne("ALTER VIEW app.v_old RENAME TO v_new");
+    std::vector<MdlLockTarget> exp_av = {
+        {LockResourceKind::OBJECT, "app", "", RowLockMode::SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::RELATION, "app", "v_new", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "app", "v_old", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*av), exp_av);
+  }
+}
+
 }  // namespace

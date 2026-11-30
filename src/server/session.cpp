@@ -52,6 +52,18 @@ namespace {
 
 std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
   switch (kind) {
+    case ast::StmtKind::CREATE_SCHEMA:
+      return "CREATE SCHEMA";
+    case ast::StmtKind::DROP_SCHEMA:
+      return "DROP SCHEMA";
+    case ast::StmtKind::ALTER_SCHEMA:
+      return "ALTER SCHEMA";
+    case ast::StmtKind::CREATE_VIEW:
+      return "CREATE VIEW";
+    case ast::StmtKind::DROP_VIEW:
+      return "DROP VIEW";
+    case ast::StmtKind::ALTER_VIEW:
+      return "ALTER VIEW";
     case ast::StmtKind::CREATE_TABLE:
       return "CREATE TABLE";
     case ast::StmtKind::CREATE_TABLE_AS:
@@ -82,7 +94,13 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
 }
 
 bool IsDdlStmt(ast::StmtKind kind) noexcept {
-  return kind == ast::StmtKind::CREATE_TABLE ||
+  return kind == ast::StmtKind::CREATE_SCHEMA ||
+         kind == ast::StmtKind::DROP_SCHEMA ||
+         kind == ast::StmtKind::ALTER_SCHEMA ||
+         kind == ast::StmtKind::CREATE_VIEW ||
+         kind == ast::StmtKind::DROP_VIEW ||
+         kind == ast::StmtKind::ALTER_VIEW ||
+         kind == ast::StmtKind::CREATE_TABLE ||
          kind == ast::StmtKind::CREATE_TABLE_AS ||
          kind == ast::StmtKind::ALTER_TABLE ||
          kind == ast::StmtKind::DROP_TABLE ||
@@ -608,6 +626,12 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
       return Status::Error(
           SqlState::READ_ONLY_SQL_TRANSACTION,
           "cannot execute DELETE in a read-only transaction");
+    case ast::StmtKind::CREATE_SCHEMA:
+    case ast::StmtKind::DROP_SCHEMA:
+    case ast::StmtKind::ALTER_SCHEMA:
+    case ast::StmtKind::CREATE_VIEW:
+    case ast::StmtKind::DROP_VIEW:
+    case ast::StmtKind::ALTER_VIEW:
     case ast::StmtKind::CREATE_TABLE:
     case ast::StmtKind::CREATE_TABLE_AS:
     case ast::StmtKind::ALTER_TABLE:

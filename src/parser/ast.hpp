@@ -336,6 +336,12 @@ struct DefaultExpr : Expr {
 
 // Discriminator for top-level SQL statement AST nodes.
 enum class StmtKind {
+  CREATE_SCHEMA,
+  DROP_SCHEMA,
+  ALTER_SCHEMA,
+  CREATE_VIEW,
+  DROP_VIEW,
+  ALTER_VIEW,
   CREATE_TABLE,
   CREATE_TABLE_AS,
   ALTER_TABLE,
@@ -875,9 +881,9 @@ struct SetSessionCharacteristicsStmt : Statement {
 // `RESET ALL`.
 // Parameter `name` is normalized to ASCII lowercase (empty when
 // `is_reset_all == true`). Numeric/string/bool constants are captured verbatim
-// as `value_text` so `Session` validates parameter-specific syntax (e.g.
-// durations, negative values -> `22023`) and unknown GUC names (`42704`)
-// uniformly at execution time.
+// as `value_text` (and multi-argument lists such as `SET search_path = a, b`
+// populate `value_list`) so `Session` validates parameter-specific syntax
+// (`22023`) and unknown GUC names (`42704`) uniformly at execution time.
 struct SetGucStmt : Statement {
   std::string name;
   bool is_local = false;
@@ -885,6 +891,7 @@ struct SetGucStmt : Statement {
   bool is_reset = false;
   bool is_reset_all = false;
   std::string value_text;
+  std::vector<std::string> value_list;
 
   SetGucStmt() noexcept : Statement(StmtKind::SET_GUC) {}
 };
@@ -938,6 +945,64 @@ struct CreateTableAsStmt : Statement {
   std::unique_ptr<SelectStmt> query;
 
   CreateTableAsStmt() noexcept : Statement(StmtKind::CREATE_TABLE_AS) {}
+};
+
+// `CREATE SCHEMA [IF NOT EXISTS] schema_name`.
+struct CreateSchemaStmt : Statement {
+  std::string schema_name;
+  bool if_not_exists = false;
+
+  CreateSchemaStmt() noexcept : Statement(StmtKind::CREATE_SCHEMA) {}
+};
+
+// `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`.
+struct DropSchemaStmt : Statement {
+  std::vector<std::string> schema_names;
+  bool if_exists = false;
+  bool cascade = false;
+
+  DropSchemaStmt() noexcept : Statement(StmtKind::DROP_SCHEMA) {}
+};
+
+// `ALTER SCHEMA old_name RENAME TO new_name`.
+struct AlterSchemaStmt : Statement {
+  std::string old_name;
+  std::string new_name;
+
+  AlterSchemaStmt() noexcept : Statement(StmtKind::ALTER_SCHEMA) {}
+};
+
+// `CREATE [OR REPLACE] VIEW [schema.]view_name [(col_names...)] AS <SelectStmt>`.
+// `query_sql` holds the canonically deparsed SELECT text produced by
+// `pg_query_deparse_protobuf` for persistence in `ViewCatalogEntry`.
+struct CreateViewStmt : Statement {
+  std::string schema_name;
+  std::string view_name;
+  bool or_replace = false;
+  std::vector<std::string> col_names;
+  std::unique_ptr<SelectStmt> query;
+  std::string query_sql;
+
+  CreateViewStmt() noexcept : Statement(StmtKind::CREATE_VIEW) {}
+};
+
+// `DROP VIEW [IF EXISTS] [schema.]v1 [, v2 ...] [RESTRICT | CASCADE]`.
+struct DropViewStmt : Statement {
+  std::vector<TableRef> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  DropViewStmt() noexcept : Statement(StmtKind::DROP_VIEW) {}
+};
+
+// `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`.
+struct AlterViewStmt : Statement {
+  std::string schema_name;
+  std::string view_name;
+  bool if_exists = false;
+  std::string new_name;
+
+  AlterViewStmt() noexcept : Statement(StmtKind::ALTER_VIEW) {}
 };
 
 // Single `col = value` assignment inside `UPDATE ... SET` or

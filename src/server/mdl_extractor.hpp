@@ -31,14 +31,20 @@ namespace ast {
 struct Statement;
 }  // namespace ast
 
-// Canonical MDL object domain ordered strictly as `TABLE < INDEX < SEQUENCE`
-// so multi-object DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`,
-// `CREATE/ALTER/DROP SEQUENCE`) and DML defaults acquire locks in one globally
-// consistent order without AB-BA deadlocks.
+// Canonical MDL object domain ordered strictly as
+// `SCHEMA < TABLE < INDEX < SEQUENCE` so multi-object DDL (`CREATE/DROP/ALTER
+// SCHEMA`, `CREATE/DROP/ALTER TABLE`, `CREATE/DROP/ALTER VIEW`, `CREATE/DROP
+// INDEX`, `CREATE/ALTER/DROP SEQUENCE`) and queries acquire locks in one
+// globally consistent order without AB-BA deadlocks.
+//
+// Tables and views deliberately share `MdlObjectDomain::TABLE` (`RELATION`
+// resource kind, `EncodeTableMdlKey`) to eliminate `CREATE TABLE s.x` vs
+// `CREATE VIEW s.x` races and `TABLE <-> VIEW` AB-BA cycles.
 enum class MdlObjectDomain : uint8_t {
-  TABLE = 0,
-  INDEX = 1,
-  SEQUENCE = 2,
+  SCHEMA = 0,
+  TABLE = 1,
+  INDEX = 2,
+  SEQUENCE = 3,
 };
 
 // One metadata lock target extracted from an unbound SQL AST.

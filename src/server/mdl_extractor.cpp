@@ -139,13 +139,77 @@ class MdlCollector {
 
   void WalkStatement(const ast::Statement& stmt) {
     switch (stmt.kind) {
+      case ast::StmtKind::CREATE_SCHEMA: {
+        const auto& s = static_cast<const ast::CreateSchemaStmt&>(stmt);
+        AddSchemaTarget(s.schema_name, RowLockMode::EXCLUSIVE);
+        return;
+      }
+
+      case ast::StmtKind::DROP_SCHEMA: {
+        const auto& s = static_cast<const ast::DropSchemaStmt&>(stmt);
+        for (const std::string& sch : s.schema_names) {
+          AddSchemaTarget(sch, RowLockMode::EXCLUSIVE);
+        }
+        return;
+      }
+
+      case ast::StmtKind::ALTER_SCHEMA: {
+        const auto& s = static_cast<const ast::AlterSchemaStmt&>(stmt);
+        AddSchemaTarget(s.old_name, RowLockMode::EXCLUSIVE);
+        AddSchemaTarget(s.new_name, RowLockMode::EXCLUSIVE);
+        return;
+      }
+
+      case ast::StmtKind::CREATE_VIEW: {
+        const auto& s = static_cast<const ast::CreateViewStmt&>(stmt);
+        const std::string target_schema = ResolveCreationSchema(s.schema_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  target_schema, s.view_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        if (s.query != nullptr) {
+          CteNameSet empty_ctes;
+          WalkSelect(*s.query, empty_ctes);
+        }
+        return;
+      }
+
+      case ast::StmtKind::DROP_VIEW: {
+        const auto& s = static_cast<const ast::DropViewStmt&>(stmt);
+        for (const ast::TableRef& ref : s.targets) {
+          const std::string target_schema =
+              ResolveLookupSchema(ref.schema_name, ref.table_name);
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    target_schema, ref.table_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
+      case ast::StmtKind::ALTER_VIEW: {
+        const auto& s = static_cast<const ast::AlterViewStmt&>(stmt);
+        const std::string target_schema =
+            ResolveLookupSchema(s.schema_name, s.view_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  target_schema, s.view_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        if (!s.new_name.empty()) {
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    target_schema, s.new_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
       case ast::StmtKind::CREATE_TABLE: {
         const auto& s = static_cast<const ast::CreateTableStmt&>(stmt);
+        const std::string target_schema = ResolveCreationSchema(s.schema_name);
         // `Binder::BindCreateTable` only rejects explicit `pg_catalog.*`;
-        // unqualified `CREATE TABLE pg_class` targets `"public"."pg_class"`,
-        // so we must NOT treat unqualified virtual names as bypassed here.
+        // unqualified `CREATE TABLE pg_class` targets the active creation
+        // schema, so we must NOT treat unqualified virtual names as bypassed.
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  target_schema, s.table_name, RowLockMode::EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
 
         // Explicitly named `PRIMARY KEY` and `UNIQUE` constraints reserve an
@@ -153,19 +217,19 @@ class MdlCollector {
         // (`TABLE < INDEX`).
         if (!s.pk_constraint_name.empty()) {
           AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                    s.schema_name, s.pk_constraint_name, RowLockMode::EXCLUSIVE,
+                    target_schema, s.pk_constraint_name, RowLockMode::EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
         }
         for (const ast::ColumnSpec& col : s.columns) {
           if (col.is_primary_key && !col.pk_constraint_name.empty()) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                      s.schema_name, col.pk_constraint_name,
+                      target_schema, col.pk_constraint_name,
                       RowLockMode::EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
           if (col.is_unique && !col.unique_constraint_name.empty()) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                      s.schema_name, col.unique_constraint_name,
+                      target_schema, col.unique_constraint_name,
                       RowLockMode::EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
@@ -174,20 +238,22 @@ class MdlCollector {
           // slip past the newly created FK without MDL.
           for (const ast::ForeignKeySpec& fk : col.foreign_keys) {
             AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                      fk.ref_schema, fk.ref_table, RowLockMode::EXCLUSIVE,
+                      ResolveLookupSchema(fk.ref_schema, fk.ref_table),
+                      fk.ref_table, RowLockMode::EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
         }
         for (const ast::UniqueConstraintSpec& uq : s.unique_constraints) {
           if (!uq.name.empty()) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                      s.schema_name, uq.name, RowLockMode::EXCLUSIVE,
+                      target_schema, uq.name, RowLockMode::EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
         }
         for (const ast::ForeignKeySpec& fk : s.foreign_keys) {
           AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                    fk.ref_schema, fk.ref_table, RowLockMode::EXCLUSIVE,
+                    ResolveLookupSchema(fk.ref_schema, fk.ref_table),
+                    fk.ref_table, RowLockMode::EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
         }
         return;
@@ -195,8 +261,9 @@ class MdlCollector {
 
       case ast::StmtKind::CREATE_TABLE_AS: {
         const auto& s = static_cast<const ast::CreateTableAsStmt&>(stmt);
+        const std::string target_schema = ResolveCreationSchema(s.schema_name);
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  target_schema, s.table_name, RowLockMode::EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
         if (s.query != nullptr) {
           CteNameSet empty_ctes;
@@ -607,6 +674,49 @@ class MdlCollector {
   }
 
  private:
+  void AddSchemaTarget(std::string_view schema_name, RowLockMode mode) {
+    if (schema_name.empty() || schema_name == "pg_catalog") {
+      return;
+    }
+    targets_.push_back(MdlLockTarget{
+        LockResourceKind::OBJECT,
+        std::string(schema_name),
+        "",
+        mode,
+        MdlObjectDomain::SCHEMA,
+    });
+  }
+
+  std::string ResolveCreationSchema(std::string_view raw_schema) const {
+    if (!raw_schema.empty()) {
+      return std::string(raw_schema);
+    }
+    if (catalog_ != nullptr) {
+      if (auto res = catalog_->ResolveCreationSchema(""); res.ok()) {
+        return res.value();
+      }
+    }
+    return std::string(Catalog::kDefaultSchema);
+  }
+
+  std::string ResolveLookupSchema(std::string_view raw_schema,
+                                  std::string_view name) const {
+    if (!raw_schema.empty()) {
+      return std::string(raw_schema);
+    }
+    if (catalog_ != nullptr && !name.empty()) {
+      if (auto rel_res = catalog_->ResolveRelation("", name);
+          rel_res.ok() && rel_res.value().kind != ResolvedRelationKind::NONE) {
+        return rel_res.value().schema_name;
+      }
+      if (auto create_res = catalog_->ResolveCreationSchema("");
+          create_res.ok()) {
+        return create_res.value();
+      }
+    }
+    return std::string(Catalog::kDefaultSchema);
+  }
+
   void AddTarget(LockResourceKind kind, std::string_view raw_schema,
                  std::string_view name, RowLockMode mode,
                  bool check_virtual_unqualified) {
@@ -629,27 +739,50 @@ class MdlCollector {
       return;
     }
 
-    // Unqualified virtual `pg_catalog` names (e.g. `pg_locks`,
-    // `pg_stat_activity`, `pg_class`) bypass MDL so admin queries never block
-    // behind DDL — unless shadowed by an ordinary persistent user table in
-    // `"public"` (`catalog_ != nullptr && catalog_->GetTable("public", name).ok()`).
-    //
-    // `information_schema` is intentionally NOT bypassed here because `Binder`
-    // permits creating and querying persistent user tables inside
-    // `information_schema`.
-    if (check_virtual_unqualified && domain == MdlObjectDomain::TABLE &&
-        raw_schema.empty() && LookupVirtualCatalogTable(name) != nullptr) {
-      const bool shadowed_in_public =
-          (catalog_ != nullptr &&
-           catalog_->GetTable(Catalog::kDefaultSchema, name).ok());
-      if (!shadowed_in_public) {
+    // Resolve unqualified names through the active `ScopedSearchPath` when a
+    // `Catalog` is available, respecting both explicit `pg_catalog` ordering
+    // and implicit `pg_catalog` virtual-table bypass.
+    std::string norm_schema;
+    if (!raw_schema.empty()) {
+      norm_schema = std::string(raw_schema);
+    } else if (catalog_ != nullptr) {
+      if (domain == MdlObjectDomain::INDEX) {
+        if (auto idx_res = catalog_->ResolveIndex("", name); idx_res.ok()) {
+          norm_schema = idx_res.value().schema_name;
+        } else {
+          norm_schema = ResolveCreationSchema("");
+        }
+      } else {
+        auto rel_res = catalog_->ResolveRelation("", name);
+        if (rel_res.ok()) {
+          const ResolvedRelation& rel = rel_res.value();
+          if (check_virtual_unqualified && domain == MdlObjectDomain::TABLE &&
+              rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+            return;
+          }
+          if (rel.kind == ResolvedRelationKind::TABLE ||
+              rel.kind == ResolvedRelationKind::VIEW ||
+              rel.kind == ResolvedRelationKind::SEQUENCE) {
+            norm_schema = rel.schema_name;
+          } else {
+            norm_schema = ResolveCreationSchema("");
+          }
+        } else {
+          norm_schema = ResolveCreationSchema("");
+        }
+      }
+    } else {
+      if (check_virtual_unqualified && domain == MdlObjectDomain::TABLE &&
+          LookupVirtualCatalogTable(name) != nullptr) {
         return;
       }
+      norm_schema = std::string(Catalog::kDefaultSchema);
     }
 
-    std::string norm_schema = raw_schema.empty()
-                                  ? std::string(Catalog::kDefaultSchema)
-                                  : std::string(raw_schema);
+    if (norm_schema == "pg_catalog") {
+      return;
+    }
+
     targets_.push_back(MdlLockTarget{
         kind,
         std::move(norm_schema),
