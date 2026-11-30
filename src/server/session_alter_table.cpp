@@ -1748,20 +1748,18 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     return st;
   }
 
-  // Guard referenced parent tables for inline `REFERENCES` under RR/SER.
+  // Guard referenced parent tables for inline `REFERENCES` under RR/SER,
+  // honoring `ScopedSearchPath` via `Catalog::ResolveTable`.
   for (const ast::ForeignKeySpec& fk_spec : spec.foreign_keys) {
-    const std::string ref_schema = fk_spec.ref_schema.empty()
-                                       ? std::string(Catalog::kDefaultSchema)
-                                       : fk_spec.ref_schema;
-    if (!(ref_schema == cur.schema_name &&
-          fk_spec.ref_table == cur.table_name)) {
-      auto p_res = catalog->GetTable(ref_schema, fk_spec.ref_table);
-      if (p_res.ok()) {
-        if (Status st = GuardPostSnapshotWrites(*catalog, p_res.value()->table_id,
-                                                *txn, "ADD COLUMN REFERENCES");
-            !st.ok()) {
-          return st;
-        }
+    if (fk_spec.ref_schema == "pg_catalog") {
+      continue;
+    }
+    auto p_res = catalog->ResolveTable(fk_spec.ref_schema, fk_spec.ref_table);
+    if (p_res.ok() && p_res.value()->table_id != cur.table_id) {
+      if (Status st = GuardPostSnapshotWrites(*catalog, p_res.value()->table_id,
+                                              *txn, "ADD COLUMN REFERENCES");
+          !st.ok()) {
+        return st;
       }
     }
   }

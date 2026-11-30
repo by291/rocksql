@@ -1134,29 +1134,49 @@ Status Catalog::RenameSchemaInTxn(std::string_view old_name,
       if (own_it == owned_seq_by_col.end()) {
         continue;
       }
-      // Rewrite `SERIAL` synthesized `nextval('<old_schema>.<seq>')` (and
-      // `nextval('<old_schema>.<seq>'::regclass)` from `ALTER TABLE ADD COLUMN`)
-      // defaults when their owning table and sequence move to `new_name`.
-      const std::string old_qualified =
+      // Rewrite `SERIAL` synthesized `nextval('<old_schema>.<seq>')` defaults
+      // in both `QuoteSqlIdent` form (`CREATE TABLE`) and unconditionally
+      // double-quoted form (`ALTER TABLE ADD COLUMN ... SERIAL`, with or
+      // without `::regclass`) when the owning table and sequence move.
+      auto always_quote_ident = [](std::string_view ident) {
+        std::string out;
+        out.reserve(ident.size() + 2);
+        out.push_back('"');
+        for (char ch : ident) {
+          if (ch == '"') {
+            out.push_back('"');
+          }
+          out.push_back(ch);
+        }
+        out.push_back('"');
+        return out;
+      };
+
+      const std::string old_min_esc = catalog_detail::EscapeSqlSingleQuotes(
           catalog_detail::QuoteSqlIdent(prev_schema) + "." +
-          catalog_detail::QuoteSqlIdent(own_it->second);
-      const std::string old_escaped =
-          catalog_detail::EscapeSqlSingleQuotes(old_qualified);
-      const std::string expected_old_plain =
-          "nextval('" + old_escaped + "')";
-      const std::string expected_old_regclass =
-          "nextval('" + old_escaped + "'::regclass)";
-      if (*col.default_expr_sql == expected_old_plain ||
-          *col.default_expr_sql == expected_old_regclass) {
-        const std::string new_qualified =
+          catalog_detail::QuoteSqlIdent(own_it->second));
+      const std::string old_full_esc = catalog_detail::EscapeSqlSingleQuotes(
+          always_quote_ident(prev_schema) + "." +
+          always_quote_ident(own_it->second));
+
+      const std::string exp_min_plain = "nextval('" + old_min_esc + "')";
+      const std::string exp_min_rc =
+          "nextval('" + old_min_esc + "'::regclass)";
+      const std::string exp_full_plain = "nextval('" + old_full_esc + "')";
+      const std::string exp_full_rc =
+          "nextval('" + old_full_esc + "'::regclass)";
+
+      const bool matched_plain = (*col.default_expr_sql == exp_min_plain ||
+                                  *col.default_expr_sql == exp_full_plain);
+      const bool matched_rc = (*col.default_expr_sql == exp_min_rc ||
+                               *col.default_expr_sql == exp_full_rc);
+      if (matched_plain || matched_rc) {
+        const std::string new_esc = catalog_detail::EscapeSqlSingleQuotes(
             catalog_detail::QuoteSqlIdent(new_name) + "." +
-            catalog_detail::QuoteSqlIdent(own_it->second);
-        const std::string new_escaped =
-            catalog_detail::EscapeSqlSingleQuotes(new_qualified);
-        col.default_expr_sql =
-            (*col.default_expr_sql == expected_old_regclass)
-                ? ("nextval('" + new_escaped + "'::regclass)")
-                : ("nextval('" + new_escaped + "')");
+            catalog_detail::QuoteSqlIdent(own_it->second));
+        col.default_expr_sql = matched_rc
+                                   ? ("nextval('" + new_esc + "'::regclass)")
+                                   : ("nextval('" + new_esc + "')");
       }
     }
 

@@ -596,6 +596,43 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
     };
     EXPECT_EQ(ExtractMdlTargets(*av), exp_av);
   }
+
+  // 4. Finding #2: Unqualified `ALTER TABLE t RENAME TO t2` and `ADD CONSTRAINT
+  //    uq UNIQUE (id)` resolve `t` via `ScopedSearchPath` and lock `t2` / `uq`
+  //    in `t`'s actual schema (`public`), NOT in the first creation schema `s1`.
+  {
+    auto tmp = FreshTestDir("rocksql_mdl_p22c_alter_schema_test");
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), false).value();
+
+    ASSERT_TRUE(cat->CreateTable(CreateTableRequest{
+                        "public", "t", {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}},
+                        {"id"}})
+                    .ok());
+
+    ScopedSearchPath sp({"s1", "public"});
+    auto ren = ParseOne("ALTER TABLE t RENAME TO t2");
+    std::vector<MdlLockTarget> exp_ren = {
+        {LockResourceKind::RELATION, "public", "t", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*ren, cat.get()), exp_ren);
+
+    auto uq = ParseOne("ALTER TABLE t ADD CONSTRAINT uq_t_id UNIQUE (id)");
+    std::vector<MdlLockTarget> exp_uq = {
+        {LockResourceKind::RELATION, "public", "t", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::TABLE},
+        {LockResourceKind::OBJECT, "public", "uq_t_id", RowLockMode::EXCLUSIVE,
+         MdlObjectDomain::INDEX},
+    };
+    EXPECT_EQ(ExtractMdlTargets(*uq, cat.get()), exp_uq);
+
+    cat.reset();
+    eng.reset();
+    std::filesystem::remove_all(tmp);
+  }
 }
 
 }  // namespace

@@ -470,5 +470,127 @@ TEST_F(P22cViewSchemaSearchPathTest, ConcurrentViewAndSchemaMdlSerialization) {
   EXPECT_EQ(ExecOk(*s2, "DROP SCHEMA app CASCADE").command_tag, "DROP SCHEMA");
 }
 
+// =============================================================================
+// 5. Whole-Branch Review Findings Regression Suite (Findings #1 - #9)
+// =============================================================================
+
+TEST_F(P22cViewSchemaSearchPathTest, ReviewFindingsRegressionSuite) {
+  auto sess = MakeSession();
+
+  // Finding #1: Concurrent/back-to-back `DROP SCHEMA public` + `CREATE SCHEMA s2`
+  // on a freshly opened DB never resurrects `public` upon reopen.
+  {
+    auto s_a = MakeSession();
+    auto s_b = MakeSession();
+    std::thread t1([&]() { (void)s_a->Execute("DROP SCHEMA public"); });
+    std::thread t2([&]() { (void)s_b->Execute("CREATE SCHEMA s_concurrent"); });
+    t1.join();
+    t2.join();
+  }
+  sess.reset();
+  OpenDb();
+  sess = MakeSession();
+  // `public` MUST remain dropped and `s_concurrent` MUST exist!
+  ExpectError(*sess, "CREATE TABLE orphan (id INT)",
+              SqlState::INVALID_SCHEMA_NAME);
+  ExecOk(*sess, "CREATE SCHEMA public");
+  ExecOk(*sess, "DROP SCHEMA s_concurrent");
+
+  // Finding #4: `ALTER TABLE ADD COLUMN ... SERIAL` followed by `ALTER SCHEMA
+  // RENAME TO` rewrites the synthesized `nextval(...)` default cleanly.
+  ExecOk(*sess, "CREATE SCHEMA ser_old");
+  ExecOk(*sess, "CREATE TABLE ser_old.t (v INT)");
+  ExecOk(*sess, "ALTER TABLE ser_old.t ADD COLUMN id SERIAL");
+  ExecOk(*sess, "ALTER SCHEMA ser_old RENAME TO ser_new");
+  ExecOk(*sess, "INSERT INTO ser_new.t (v) VALUES (10), (20)");
+  auto ser_rows = ExecOk(*sess, "SELECT id, v FROM ser_new.t ORDER BY id");
+  ASSERT_EQ(ser_rows.rows.size(), 2u);
+  EXPECT_EQ(ser_rows.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(ser_rows.rows[1][0].GetInt4(), 2);
+
+  // Finding #5: `ALTER TABLE ADD COLUMN ... REFERENCES parent` under RR/SER
+  // resolves `parent` via `search_path` for `GuardPostSnapshotWrites` (`40001`).
+  ExecOk(*sess, "CREATE SCHEMA fk_s");
+  ExecOk(*sess, "CREATE TABLE fk_s.parent (id INT PRIMARY KEY)");
+  ExecOk(*sess, "INSERT INTO fk_s.parent VALUES (1), (2)");
+  ExecOk(*sess, "CREATE TABLE fk_s.child (cid INT PRIMARY KEY)");
+  ExecOk(*sess, "INSERT INTO fk_s.child VALUES (10)");
+  {
+    auto s_rr = MakeSession();
+    auto s_w = MakeSession();
+    ExecOk(*s_rr, "SET search_path = fk_s, public");
+    ExecOk(*s_rr, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    ExecOk(*s_rr, "SELECT * FROM fk_s.child");
+    // Concurrent writer deletes parent row `1` after `s_rr` pinned its snapshot.
+    ExecOk(*s_w, "DELETE FROM fk_s.parent WHERE id = 1");
+    ExpectError(*s_rr,
+                "ALTER TABLE fk_s.child ADD COLUMN pid INT DEFAULT 1 "
+                "REFERENCES parent(id)",
+                SqlState::SERIALIZATION_FAILURE);
+    ExecOk(*s_rr, "ROLLBACK");
+  }
+
+  // Finding #6: `pg_table_is_visible` matches `Catalog::ResolveRelation` on
+  // user table shadowing virtual `pg_catalog` AND ignores index names in an
+  // earlier schema when checking table visibility.
+  ExecOk(*sess, "CREATE TABLE public.pg_tablespace (id INT PRIMARY KEY)");
+  EXPECT_TRUE(
+      ExecOk(*sess,
+             "SELECT pg_table_is_visible('public.pg_tablespace'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  ExecOk(*sess, "SET search_path = pg_catalog, public");
+  EXPECT_FALSE(
+      ExecOk(*sess,
+             "SELECT pg_table_is_visible('public.pg_tablespace'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  ExecOk(*sess, "RESET search_path");
+
+  ExecOk(*sess, "CREATE SCHEMA idx_s");
+  ExecOk(*sess, "CREATE TABLE idx_s.base (a INT)");
+  ExecOk(*sess, "CREATE INDEX dup_nm ON idx_s.base (a)");
+  ExecOk(*sess, "CREATE TABLE public.dup_nm (x INT)");
+  ExecOk(*sess, "SET search_path = idx_s, public");
+  EXPECT_TRUE(
+      ExecOk(*sess, "SELECT pg_table_is_visible('public.dup_nm'::regclass)")
+          .rows[0][0]
+          .GetBool());
+  ExecOk(*sess, "RESET search_path");
+
+  // Finding #7: `pg_get_viewdef(text)` handles quoted identifiers, embedded
+  // dots, whitespace, and case folding identically to `regclass`.
+  ExecOk(*sess, "CREATE SCHEMA \"MySchema\"");
+  ExecOk(*sess, "CREATE VIEW \"MySchema\".\"My.View\" AS SELECT 7 AS n");
+  ExecOk(*sess, "CREATE VIEW public.lower_v AS SELECT 8 AS m");
+  auto vd_q =
+      ExecOk(*sess, "SELECT pg_get_viewdef(' \"MySchema\".\"My.View\" ')");
+  EXPECT_NE(vd_q.rows[0][0].GetText().find("SELECT"), std::string::npos);
+  auto vd_u = ExecOk(*sess, "SELECT pg_get_viewdef('LOWER_V')");
+  EXPECT_NE(vd_u.rows[0][0].GetText().find("SELECT"), std::string::npos);
+
+  // Finding #8: `CREATE VIEW` with unreferenced `WITH` CTE still records
+  // column-level `dep_table_cols`, blocking `ALTER TABLE DROP/RENAME/TYPE`.
+  ExecOk(*sess, "CREATE TABLE cte_base (a INT, b INT)");
+  ExecOk(*sess,
+         "CREATE VIEW cte_unused_v AS "
+         "WITH unused_c AS (SELECT b FROM cte_base) SELECT 1 AS ok");
+  ExpectError(*sess, "ALTER TABLE cte_base DROP COLUMN b",
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  ExpectError(*sess, "ALTER TABLE cte_base RENAME COLUMN b TO b2",
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  ExpectError(*sess, "ALTER TABLE cte_base ALTER COLUMN b TYPE BIGINT",
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  // Column `a` is truly unreferenced even in the CTE, so dropping it succeeds!
+  ExecOk(*sess, "ALTER TABLE cte_base DROP COLUMN a");
+  EXPECT_EQ(ExecOk(*sess, "SELECT ok FROM cte_unused_v").rows[0][0].GetInt4(),
+            1);
+
+  // Finding #9: Unqualified `DROP TABLE [IF EXISTS] pg_class` returns `42809`.
+  ExpectError(*sess, "DROP TABLE pg_class", SqlState::WRONG_OBJECT_TYPE);
+  ExpectError(*sess, "DROP TABLE IF EXISTS pg_class",
+              SqlState::WRONG_OBJECT_TYPE);
+}
+
 }  // namespace
 }  // namespace rocksql

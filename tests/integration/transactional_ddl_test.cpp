@@ -254,6 +254,8 @@ TEST(TransactionalDdlTest, Area1AtomicCommitInTxnIndexScanAndRestartDurability) 
 
   {
     auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    const auto baseline_meta =
+        SnapshotColumnFamily(db->engine(), db->engine()->cf_meta());
     auto s = db->CreateSession();
 
     ASSERT_TRUE(s->Execute("BEGIN").ok());
@@ -275,7 +277,8 @@ TEST(TransactionalDdlTest, Area1AtomicCommitInTxnIndexScanAndRestartDurability) 
 
     // Zero RocksDB metadata or data writes may hit disk before `COMMIT` so a
     // crash mid-transaction leaves zero partial DDL state.
-    EXPECT_TRUE(SnapshotColumnFamily(db->engine(), db->engine()->cf_meta()).empty());
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(), db->engine()->cf_meta()),
+              baseline_meta);
     EXPECT_TRUE(SnapshotColumnFamily(db->engine(), db->engine()->cf_data()).empty());
 
     // Inside the SAME uncommitted transaction, the planner sees `idx_t_k` via

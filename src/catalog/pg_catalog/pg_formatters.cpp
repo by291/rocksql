@@ -361,6 +361,7 @@ std::optional<std::string> FormatPgViewDef(const Catalog& catalog,
 bool IsPgRelationVisible(const Catalog& catalog, int64_t rel_oid) {
   std::string target_schema;
   std::string target_name;
+  bool is_index = false;
 
   // 1. Locate `rel_oid` across views, sequences, tables, PK indexes, and
   //    secondary indexes.
@@ -389,12 +390,14 @@ bool IsPgRelationVisible(const Catalog& catalog, int64_t rel_oid) {
           PgPkIndexOid(tbl->table_id) == rel_oid) {
         target_schema = tbl->schema_name;
         target_name = tbl->EffectivePkName();
+        is_index = true;
         break;
       }
       for (const IndexCatalogEntry& idx : tbl->indexes) {
         if (PgIndexOid(idx.index_id) == rel_oid) {
           target_schema = idx.schema_name;
           target_name = idx.index_name;
+          is_index = true;
           break;
         }
       }
@@ -408,23 +411,39 @@ bool IsPgRelationVisible(const Catalog& catalog, int64_t rel_oid) {
     return false;
   }
 
-  // 2. Walk effective search path (including implicit `pg_catalog` first):
-  //    visible iff we reach `target_schema` before any earlier schema shadows
-  //    `target_name` with another relation/index/sequence.
+  // 2. Walk the explicit effective search path (matching `Catalog::ResolveRelation`
+  //    order where user schemas precede implicit `pg_catalog`, while an explicit
+  //    `pg_catalog` entry in `search_path` shadows user schemas after it).
+  //    Shadowing checks stay strictly within the matching namespace:
+  //    table/view/sequence vs index.
   const std::vector<std::string> path =
-      catalog.ResolveEffectiveSearchPath(/*include_implicit_pg_catalog=*/true);
+      catalog.ResolveEffectiveSearchPath(/*include_implicit_pg_catalog=*/false);
   for (const std::string& sch : path) {
     if (sch == target_schema) {
       return true;
     }
     if (sch == Catalog::kPgCatalogSchema) {
-      if (LookupVirtualCatalogTable(target_name) != nullptr) {
+      if (!is_index && LookupVirtualCatalogTable(target_name) != nullptr) {
         return false;
       }
       continue;
     }
-    if (catalog.RelationNameExists(sch, target_name)) {
-      return false;
+    if (is_index) {
+      if (catalog.GetIndex(sch, target_name).ok()) {
+        return false;
+      }
+      for (const auto& t : catalog.ListTablesInSchema(sch)) {
+        if (t != nullptr && HasExplicitPrimaryKey(*t) &&
+            t->EffectivePkName() == target_name) {
+          return false;
+        }
+      }
+    } else {
+      if (catalog.GetTable(sch, target_name).ok() ||
+          catalog.GetView(sch, target_name).ok() ||
+          catalog.GetSequence(sch, target_name).ok()) {
+        return false;
+      }
     }
   }
   return false;

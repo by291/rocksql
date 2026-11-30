@@ -263,6 +263,10 @@ struct CreateSequenceRequest {
   std::string owned_by_schema;
   std::string owned_by_table;
   std::string owned_by_col;
+
+  // When true (set by SQL `Binder`), standalone `Catalog::CreateSequence`
+  // strictly enforces that `schema_name` exists under `cache_mu_` (`3F000`).
+  bool require_schema_exists = false;
 };
 
 // Input parameters for `Catalog::AlterSequence` / `AlterSequenceInTxn`.
@@ -390,6 +394,10 @@ struct CreateTableRequest {
   std::vector<CreateTableAutoSeqSpec> auto_sequences;
   std::string pk_constraint_name;
   std::vector<CreateTableForeignKeySpec> foreign_keys;
+
+  // When true (set by SQL `Binder`), standalone `Catalog::CreateTable`
+  // strictly enforces that `schema_name` exists under `cache_mu_` (`3F000`).
+  bool require_schema_exists = false;
 
   CreateTableRequest() = default;
   CreateTableRequest(std::string schema, std::string tbl,

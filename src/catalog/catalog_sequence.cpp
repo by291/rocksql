@@ -761,6 +761,14 @@ Result<SequenceCatalogEntry> Catalog::CreateSequence(
 
   std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
 
+  if (req.require_schema_exists &&
+      !ResolveSchemaByNameLocked(new_entry.schema_name, /*overlay=*/nullptr)
+           .has_value()) {
+    return Status::Error(
+        SqlState::INVALID_SCHEMA_NAME,
+        "schema \"" + new_entry.schema_name + "\" does not exist");
+  }
+
   if (const auto existing = ResolveSequenceByNameLocked(
           new_entry.schema_name, new_entry.seq_name, /*overlay=*/nullptr);
       existing.has_value()) {

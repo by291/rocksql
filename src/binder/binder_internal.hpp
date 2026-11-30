@@ -202,6 +202,10 @@ struct ViewExpandState {
   std::vector<uint32_t> direct_dep_table_ids;
   std::vector<uint32_t> direct_dep_view_ids;
   std::unordered_set<uint64_t> nested_view_table_indices;
+  // Direct base-table `(table_id, col_id)` references collected from `WITH`
+  // CTE definitions during `BuildLocalCteScope` (ensuring unreferenced CTEs
+  // inside a `CREATE VIEW` query still record exact column dependencies).
+  std::vector<std::pair<uint32_t, uint32_t>> cte_dep_table_cols;
 };
 
 // Thread-local RAII scope installing `ViewExpandState*` across nested
@@ -372,5 +376,11 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // Infers PostgreSQL's default output column name for a `SELECT` or `RETURNING`
 // target expression when no explicit `AS alias` is specified.
 [[nodiscard]] std::string InferOutputColumnName(const ast::TargetEntry& target);
+
+// Collects direct depth-0 `(table_id, col_id)` column dependencies from `sel`
+// (stopping at expanded child views in `view_state.nested_view_table_indices`).
+void CollectViewSelectDeps(
+    const BoundSelect& sel, const ViewExpandState& view_state,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols);
 
 }  // namespace rocksql::binder_detail

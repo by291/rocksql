@@ -354,6 +354,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
   req.schema_name = std::move(sch_res).value();
   req.table_name = stmt.table_name;
   req.if_not_exists = stmt.if_not_exists;
+  req.require_schema_exists = true;
   req.columns.reserve(stmt.columns.size());
 
   std::unordered_map<std::string_view, uint32_t> col_indices;
@@ -946,7 +947,8 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
     }
     const ResolvedRelation& rel = rel_res.value();
     if (rel.kind == ResolvedRelationKind::VIEW ||
-        rel.kind == ResolvedRelationKind::SEQUENCE) {
+        rel.kind == ResolvedRelationKind::SEQUENCE ||
+        rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
       return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                            "\"" + ref.table_name + "\" is not a table");
     }
@@ -1057,6 +1059,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
     return req_res.status();
   }
 
+  req_res.value().require_schema_exists = true;
   return std::make_unique<BoundCreateSequence>(std::move(req_res.value()));
 }
 
@@ -2194,7 +2197,7 @@ Result<std::unique_ptr<BoundStatement>> BindAnalyze(
 // Schema & View DDL Binders + Exact Direct Column Dependency Extraction
 // -----------------------------------------------------------------------------
 
-void CollectViewSelectDeps(
+void CollectViewSelectDepsImpl(
     const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
     std::vector<std::pair<uint32_t, uint32_t>>* out_cols);
 
@@ -2303,7 +2306,7 @@ void CollectViewExprDeps(
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
       CollectViewExprDeps(sub.test_expr.get(), view_state, out_cols);
       if (sub.subquery != nullptr) {
-        CollectViewSelectDeps(*sub.subquery, view_state, out_cols);
+        CollectViewSelectDepsImpl(*sub.subquery, view_state, out_cols);
       }
       return;
     }
@@ -2340,7 +2343,7 @@ void CollectViewTableRefDeps(
         return;
       }
       if (sub.subquery != nullptr) {
-        CollectViewSelectDeps(*sub.subquery, view_state, out_cols);
+        CollectViewSelectDepsImpl(*sub.subquery, view_state, out_cols);
       }
       return;
     }
@@ -2355,14 +2358,14 @@ void CollectViewTableRefDeps(
   }
 }
 
-void CollectViewSelectDeps(
+void CollectViewSelectDepsImpl(
     const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
     std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
   if (sel.set_left != nullptr) {
-    CollectViewSelectDeps(*sel.set_left, view_state, out_cols);
+    CollectViewSelectDepsImpl(*sel.set_left, view_state, out_cols);
   }
   if (sel.set_right != nullptr) {
-    CollectViewSelectDeps(*sel.set_right, view_state, out_cols);
+    CollectViewSelectDepsImpl(*sel.set_right, view_state, out_cols);
   }
 
   for (const auto& row : sel.values_rows) {
@@ -2538,8 +2541,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
     }
   }
 
-  std::vector<std::pair<uint32_t, uint32_t>> dep_cols;
-  CollectViewSelectDeps(bound_select, view_state, &dep_cols);
+  std::vector<std::pair<uint32_t, uint32_t>> dep_cols =
+      std::move(view_state.cte_dep_table_cols);
+  binder_detail::CollectViewSelectDeps(bound_select, view_state, &dep_cols);
 
   auto dedup_sort = [](auto& vec) {
     std::sort(vec.begin(), vec.end());
@@ -2824,6 +2828,16 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 }
 
 }  // namespace
+
+namespace binder_detail {
+
+void CollectViewSelectDeps(
+    const BoundSelect& sel, const ViewExpandState& view_state,
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+  CollectViewSelectDepsImpl(sel, view_state, out_cols);
+}
+
+}  // namespace binder_detail
 
 // -----------------------------------------------------------------------------
 // Public Binder Entry Points

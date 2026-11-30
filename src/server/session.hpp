@@ -336,16 +336,17 @@ class Session {
       uint64_t owner_id,
       const std::function<std::vector<MdlLockTarget>(const Catalog&)>&
           compute_targets,
-      std::string_view op_name);
+      std::string_view op_name,
+      std::vector<MdlLockTarget>* out_locked = nullptr);
   [[nodiscard]] Status AcquireDropIndexMdl(uint64_t owner_id,
                                            const ast::DropIndexStmt& stmt);
   [[nodiscard]] Status AcquireDropTableMdl(uint64_t owner_id,
                                            const ast::DropTableStmt& stmt);
   [[nodiscard]] Status AcquireSequenceMdl(uint64_t owner_id,
                                           const ast::Statement& stmt);
-  [[nodiscard]] Status AcquireStatementMdl(uint64_t owner_id,
-                                           const ast::Statement& stmt,
-                                           bool force_share = false);
+  [[nodiscard]] Status AcquireStatementMdl(
+      uint64_t owner_id, const ast::Statement& stmt, bool force_share = false,
+      std::vector<MdlLockTarget>* out_locked = nullptr);
   [[nodiscard]] Status AcquirePostBindDmlSequenceMdl(
       uint64_t owner_id, const BoundStatement& bound);
   [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);

@@ -274,8 +274,14 @@ class MdlCollector {
 
       case ast::StmtKind::ALTER_TABLE: {
         const auto& s = static_cast<const ast::AlterTableStmt&>(stmt);
+        // Resolve the target table's schema ONCE so `RENAME TO` and added
+        // PK/UNIQUE constraint index names lock the exact same schema as the
+        // target table (never drifting to `ResolveCreationSchema("")` when the
+        // target table lives in a downstream `search_path` schema).
+        const std::string target_schema =
+            ResolveLookupSchema(s.schema_name, s.table_name);
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  target_schema, s.table_name, RowLockMode::EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
 
         for (const ast::AlterTableAction& act : s.actions) {
@@ -283,7 +289,7 @@ class MdlCollector {
             case ast::AlterTableActionKind::RENAME_TABLE:
               if (!act.new_name.empty()) {
                 AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                          s.schema_name, act.new_name, RowLockMode::EXCLUSIVE,
+                          target_schema, act.new_name, RowLockMode::EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
               break;
@@ -291,14 +297,14 @@ class MdlCollector {
               if (act.column_spec.is_primary_key &&
                   !act.column_spec.pk_constraint_name.empty()) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                          s.schema_name, act.column_spec.pk_constraint_name,
+                          target_schema, act.column_spec.pk_constraint_name,
                           RowLockMode::EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
               if (act.column_spec.is_unique &&
                   !act.column_spec.unique_constraint_name.empty()) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                          s.schema_name, act.column_spec.unique_constraint_name,
+                          target_schema, act.column_spec.unique_constraint_name,
                           RowLockMode::EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
@@ -328,7 +334,7 @@ class MdlCollector {
             case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
               if (!act.constraint_name.empty()) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                          s.schema_name, act.constraint_name,
+                          target_schema, act.constraint_name,
                           RowLockMode::EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
@@ -336,7 +342,7 @@ class MdlCollector {
             case ast::AlterTableActionKind::ADD_UNIQUE:
               if (!act.unique_spec.name.empty()) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                          s.schema_name, act.unique_spec.name,
+                          target_schema, act.unique_spec.name,
                           RowLockMode::EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }

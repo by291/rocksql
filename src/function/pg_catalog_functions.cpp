@@ -455,17 +455,79 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
 
   std::optional<std::string> def;
   if (arg_vecs[0].type().id == TypeId::TEXT) {
-    // Support PostgreSQL's `pg_get_viewdef('schema.view')` text overload by
-    // resolving an optional `schema.name` pair via `Catalog::ResolveRelation`.
+    // Parse PostgreSQL `[schema.]view_name` with full quote awareness (leading/
+    // trailing whitespace trim, `""` unescaping inside `"..."`, quote-aware `.`
+    // splitting, and ASCII case folding for unquoted identifiers).
+    auto trim_ws = [](std::string_view sv) {
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                             sv.front() == '\n' || sv.front() == '\r')) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                             sv.back() == '\n' || sv.back() == '\r')) {
+        sv.remove_suffix(1);
+      }
+      return sv;
+    };
+
+    auto parse_ident = [](std::string_view s) -> std::string {
+      if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s.remove_prefix(1);
+        s.remove_suffix(1);
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+          if (s[i] == '"' && i + 1 < s.size() && s[i + 1] == '"') {
+            out.push_back('"');
+            ++i;
+          } else {
+            out.push_back(s[i]);
+          }
+        }
+        return out;
+      }
+      std::string out;
+      out.reserve(s.size());
+      for (char ch : s) {
+        out.push_back(text_utils::ToLowerAscii(ch));
+      }
+      return out;
+    };
+
     const std::string_view raw = arg_vecs[0].GetText(in_idx);
+    const std::string_view trimmed = trim_ws(raw);
+    if (trimmed.empty()) {
+      return Status::Error(SqlState::UNDEFINED_TABLE,
+                           "relation \"\" does not exist");
+    }
+
+    bool in_quotes = false;
+    size_t dot_pos = std::string_view::npos;
+    for (size_t i = 0; i < trimmed.size(); ++i) {
+      if (trimmed[i] == '"') {
+        if (in_quotes && i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
+          ++i;
+        } else {
+          in_quotes = !in_quotes;
+        }
+      } else if (trimmed[i] == '.' && !in_quotes) {
+        if (dot_pos != std::string_view::npos) {
+          return Status::Errorf(SqlState::UNDEFINED_TABLE,
+                                "relation \"{}\" does not exist", raw);
+        }
+        dot_pos = i;
+      }
+    }
+
     std::string schema;
     std::string name;
-    if (const size_t dot = raw.find('.'); dot != std::string_view::npos) {
-      schema = std::string(raw.substr(0, dot));
-      name = std::string(raw.substr(dot + 1));
+    if (dot_pos != std::string_view::npos) {
+      schema = parse_ident(trim_ws(trimmed.substr(0, dot_pos)));
+      name = parse_ident(trim_ws(trimmed.substr(dot_pos + 1)));
     } else {
-      name = std::string(raw);
+      name = parse_ident(trimmed);
     }
+
     auto rel_res = ctx->catalog->ResolveRelation(schema, name);
     if (!rel_res.ok()) {
       return rel_res.status();

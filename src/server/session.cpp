@@ -1273,12 +1273,14 @@ Result<QueryResult> Session::ExecuteInIdleState(
     const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
     ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
 
-    std::vector<MdlLockTarget> targets =
-        ExtractMdlTargets(stmt, db_->catalog());
-    if (Status mdl_st = AcquireMdlTargets(owner_id, targets); !mdl_st.ok()) {
+    std::vector<MdlLockTarget> locked_targets;
+    if (Status mdl_st = AcquireStatementMdl(owner_id, stmt,
+                                            /*force_share=*/false,
+                                            &locked_targets);
+        !mdl_st.ok()) {
       return mdl_st;
     }
-    return ExecuteAnalyze(stmt, &targets);
+    return ExecuteAnalyze(stmt, &locked_targets);
   }
 
   // ---------------------------------------------------------------------------

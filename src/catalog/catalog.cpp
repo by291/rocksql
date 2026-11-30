@@ -931,6 +931,28 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     for (const std::string& sname : legacy_schemas) {
       ensure_legacy_schema(sname);
     }
+
+    // Persist the seeded schemas and `meta:schemas_initialized = "1"`
+    // atomically during `Catalog::Load()` so concurrent runtime transactions
+    // (`DROP SCHEMA public` + `CREATE SCHEMA s2`) never race on lazy on-disk
+    // initialization in `PrepareTxnOverlayCommit`.
+    rocksdb::WriteBatch init_batch;
+    for (const auto& [sid, entry] : catalog->schemas_by_id_) {
+      auto json_res = catalog_detail::SerializeSchemaJson(entry);
+      if (!json_res.ok()) {
+        return json_res.status();
+      }
+      init_batch.Put(engine->cf_meta(), catalog_detail::SchemaMetaKey(sid),
+                     json_res.value());
+    }
+    init_batch.Put(engine->cf_meta(), kSchemasInitializedKey, "1");
+    init_batch.Put(engine->cf_meta(), kNextSchemaIdKey,
+                   std::to_string(next_sch_id));
+    if (Status wb_st = engine->WriteBatch(&init_batch, /*sync_wal=*/true);
+        !wb_st.ok()) {
+      return wb_st;
+    }
+    catalog->schemas_initialized_on_disk_ = true;
   }
 
   if (next_sch_id > std::numeric_limits<uint32_t>::max()) {
@@ -1031,6 +1053,14 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   }
 
   std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  if (req.require_schema_exists &&
+      !ResolveSchemaByNameLocked(new_entry.schema_name, /*overlay=*/nullptr)
+           .has_value()) {
+    return Status::Error(
+        SqlState::INVALID_SCHEMA_NAME,
+        "schema \"" + new_entry.schema_name + "\" does not exist");
+  }
 
   const SchemaObjectView lookup_key{new_entry.schema_name,
                                     new_entry.table_name};

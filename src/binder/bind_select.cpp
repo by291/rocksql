@@ -1040,6 +1040,15 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
       return cte_bound_res.status();
     }
 
+    // Record direct depth-0 column dependencies from every CTE definition
+    // (including unreferenced CTEs) when binding a `CREATE VIEW` query so
+    // `ALTER TABLE DROP/RENAME/TYPE COLUMN` cannot break stored CTE SQL.
+    if (ViewExpandState* vs = ScopedViewExpandState::Current();
+        vs != nullptr && vs->collect_deps && vs->depth == 0) {
+      CollectViewSelectDeps(*cte_bound_res.value(), *vs,
+                            &vs->cte_dep_table_cols);
+    }
+
     if (cte.col_aliases.size() > cte_bound_res.value()->select_list.size()) {
       return Status::Error(
           SqlState::SYNTAX_ERROR,
