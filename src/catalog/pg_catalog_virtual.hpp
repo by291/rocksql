@@ -110,6 +110,12 @@ inline constexpr int64_t kDefaultCollationOid = 100;
          static_cast<int64_t>(check_idx) + 1LL;
 }
 
+[[nodiscard]] constexpr int64_t PgFkConstraintOid(uint32_t table_id,
+                                                  uint32_t fk_id) noexcept {
+  return (int64_t{5} << 40) + (static_cast<int64_t>(table_id) << 16) +
+         static_cast<int64_t>(fk_id);
+}
+
 // Encodes `NUMERIC(precision, scale)` into PostgreSQL's `pg_attribute.atttypmod`
 // packing formula: `((precision << 16) | scale) + VARHDRSZ (4)`.
 [[nodiscard]] constexpr int32_t EncodeNumericTypmod(uint8_t precision,

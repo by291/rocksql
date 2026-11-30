@@ -184,8 +184,8 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
                 : std::string("?"));
       }
       return fmt::format("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})",
-                         QuotePgIdentIfNeeded(tbl->table_name + "_pkey"),
-                         schema, q_tbl, fmt::join(pk_cols, ", "));
+                         QuotePgIdentIfNeeded(tbl->EffectivePkName()), schema,
+                         q_tbl, fmt::join(pk_cols, ", "));
     }
 
     // Case 2: Secondary indexes declared via `CREATE [UNIQUE] INDEX`.
@@ -271,6 +271,70 @@ std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
           PgCheckConstraintOid(tbl->table_id, static_cast<uint32_t>(ci))) {
         return fmt::format("CHECK ({})", tbl->check_constraints[ci].expr_sql);
       }
+    }
+
+    // 4. Foreign key constraints (`'f'`).
+    for (const ForeignKeyConstraintDef& fk : tbl->foreign_keys) {
+      if (con_oid != PgFkConstraintOid(tbl->table_id, fk.fk_id)) {
+        continue;
+      }
+
+      std::vector<std::string> child_cols;
+      child_cols.reserve(fk.col_ids.size());
+      for (uint32_t cid : fk.col_ids) {
+        const auto cidx = tbl->FindColumnIndexById(cid);
+        child_cols.push_back(
+            (cidx.has_value() && *cidx < tbl->columns.size())
+                ? QuotePgIdentIfNeeded(tbl->columns[*cidx].name)
+                : std::string("?"));
+      }
+
+      std::string parent_qual = "?";
+      std::vector<std::string> parent_cols;
+      auto parent_res = catalog.GetTableById(fk.ref_table_id);
+      if (parent_res.ok() && parent_res.value() != nullptr) {
+        const TableCatalogEntry& parent = *parent_res.value();
+        parent_qual = fmt::format("{}.{}",
+                                  QuotePgIdentIfNeeded(parent.schema_name),
+                                  QuotePgIdentIfNeeded(parent.table_name));
+        parent_cols.reserve(fk.ref_col_ids.size());
+        for (uint32_t rcid : fk.ref_col_ids) {
+          const auto pidx = parent.FindColumnIndexById(rcid);
+          parent_cols.push_back(
+              (pidx.has_value() && *pidx < parent.columns.size())
+                  ? QuotePgIdentIfNeeded(parent.columns[*pidx].name)
+                  : std::string("?"));
+        }
+      }
+
+      auto format_action = [](ForeignKeyAction act) -> std::string_view {
+        switch (act) {
+          case ForeignKeyAction::NO_ACTION:
+            return "";
+          case ForeignKeyAction::RESTRICT:
+            return "RESTRICT";
+          case ForeignKeyAction::CASCADE:
+            return "CASCADE";
+          case ForeignKeyAction::SET_NULL:
+            return "SET NULL";
+          case ForeignKeyAction::SET_DEFAULT:
+            return "SET DEFAULT";
+        }
+        return "";
+      };
+
+      std::string out = fmt::format("FOREIGN KEY ({}) REFERENCES {}({})",
+                                    fmt::join(child_cols, ", "), parent_qual,
+                                    fmt::join(parent_cols, ", "));
+      if (const std::string_view upd = format_action(fk.on_update);
+          !upd.empty()) {
+        out += fmt::format(" ON UPDATE {}", upd);
+      }
+      if (const std::string_view del = format_action(fk.on_delete);
+          !del.empty()) {
+        out += fmt::format(" ON DELETE {}", del);
+      }
+      return out;
     }
   }
 

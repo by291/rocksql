@@ -643,6 +643,106 @@ TEST(M4PgCatalogTest, VirtualOidRangesRemainDisjointAbove8191) {
   EXPECT_LT(PgAttrdefOid(1000000, 65535), PgPkConstraintOid(0));
   EXPECT_LT(PgPkConstraintOid(1000000), PgUniqueConstraintOid(0));
   EXPECT_LT(PgUniqueConstraintOid(1000000), PgCheckConstraintOid(0, 0));
+  EXPECT_LT(PgCheckConstraintOid(1000000, 65535), PgFkConstraintOid(0, 1));
+}
+
+TEST(M4PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
+  ScopedTempDir dir("rocksql_m4_pg_catalog_fk_pk_test");
+  auto db = OpenTestDb(dir);
+  auto s = db->CreateSession();
+
+  // 1. Custom PK constraint name + table rename preserving implicit `<old>_pkey`.
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE custom_pk_t (a INT, b INT, CONSTRAINT my_custom_pk PRIMARY KEY (a, b));"
+           "CREATE TABLE orig_tbl (id INT PRIMARY KEY, code INT UNIQUE);"
+           "ALTER TABLE orig_tbl RENAME TO renamed_tbl;")
+          .ok());
+
+  QueryResult pk_class = MustExecOne(
+      s.get(),
+      "SELECT relname, pg_get_indexdef(oid, 0, true) FROM pg_class "
+      "WHERE relkind = 'i' AND relname IN ('my_custom_pk', 'orig_tbl_pkey') "
+      "ORDER BY relname");
+  ASSERT_EQ(pk_class.rows.size(), 2u);
+  EXPECT_EQ(pk_class.rows[0][0].GetText(), "my_custom_pk");
+  EXPECT_EQ(
+      pk_class.rows[0][1].GetText(),
+      "CREATE UNIQUE INDEX my_custom_pk ON public.custom_pk_t USING btree (a, b)");
+  EXPECT_EQ(pk_class.rows[1][0].GetText(), "orig_tbl_pkey");
+  EXPECT_EQ(
+      pk_class.rows[1][1].GetText(),
+      "CREATE UNIQUE INDEX orig_tbl_pkey ON public.renamed_tbl USING btree (id)");
+
+  QueryResult pk_con = MustExecOne(
+      s.get(),
+      "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+      "WHERE contype = 'p' ORDER BY conname");
+  ASSERT_EQ(pk_con.rows.size(), 2u);
+  EXPECT_EQ(pk_con.rows[0][0].GetText(), "my_custom_pk");
+  EXPECT_EQ(pk_con.rows[0][1].GetText(), "PRIMARY KEY (a, b)");
+  EXPECT_EQ(pk_con.rows[1][0].GetText(), "orig_tbl_pkey");
+  EXPECT_EQ(pk_con.rows[1][1].GetText(), "PRIMARY KEY (id)");
+
+  // 2. Foreign keys across all 5 actions, composite keys, and parent UNIQUE index.
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE fk_child ("
+           "  id INT PRIMARY KEY, "
+           "  pa INT, pb INT, "
+           "  rcode INT, "
+           "  rid1 INT, rid2 INT, rid3 INT, "
+           "  CONSTRAINT fk_comp FOREIGN KEY (pa, pb) REFERENCES custom_pk_t (a, b) "
+           "    ON UPDATE CASCADE ON DELETE RESTRICT, "
+           "  CONSTRAINT fk_uq FOREIGN KEY (rcode) REFERENCES renamed_tbl (code) "
+           "    ON UPDATE SET NULL ON DELETE SET DEFAULT, "
+           "  CONSTRAINT fk_na FOREIGN KEY (rid1) REFERENCES renamed_tbl (id)"
+           ");")
+          .ok());
+
+  QueryResult fks = MustExecOne(
+      s.get(),
+      "SELECT c.conname, c.contype, c.conrelid, c.confrelid, c.conindid, "
+      "       c.confupdtype, c.confdeltype, c.confmatchtype, c.conkey, c.confkey, "
+      "       pg_get_constraintdef(c.oid), p.relname "
+      "FROM pg_constraint c "
+      "JOIN pg_class p ON p.oid = c.confrelid "
+      "WHERE c.contype = 'f' "
+      "ORDER BY c.conname");
+  ASSERT_EQ(fks.rows.size(), 3u);
+
+  // fk_comp: composite PK ref, ON UPDATE CASCADE ('c'), ON DELETE RESTRICT ('r')
+  EXPECT_EQ(fks.rows[0][0].GetText(), "fk_comp");
+  EXPECT_EQ(fks.rows[0][1].GetText(), "f");
+  EXPECT_GT(fks.rows[0][4].GetInt8(), 0);
+  EXPECT_EQ(fks.rows[0][5].GetText(), "c");
+  EXPECT_EQ(fks.rows[0][6].GetText(), "r");
+  EXPECT_EQ(fks.rows[0][7].GetText(), "s");
+  EXPECT_EQ(fks.rows[0][8].GetText(), "{2,3}");
+  EXPECT_EQ(fks.rows[0][9].GetText(), "{1,2}");
+  EXPECT_EQ(fks.rows[0][10].GetText(),
+            "FOREIGN KEY (pa, pb) REFERENCES public.custom_pk_t(a, b) "
+            "ON UPDATE CASCADE ON DELETE RESTRICT");
+  EXPECT_EQ(fks.rows[0][11].GetText(), "custom_pk_t");
+
+  // fk_na: default NO ACTION ('a', 'a') omitted from pg_get_constraintdef
+  EXPECT_EQ(fks.rows[1][0].GetText(), "fk_na");
+  EXPECT_EQ(fks.rows[1][5].GetText(), "a");
+  EXPECT_EQ(fks.rows[1][6].GetText(), "a");
+  EXPECT_EQ(fks.rows[1][8].GetText(), "{5}");
+  EXPECT_EQ(fks.rows[1][9].GetText(), "{1}");
+  EXPECT_EQ(fks.rows[1][10].GetText(),
+            "FOREIGN KEY (rid1) REFERENCES public.renamed_tbl(id)");
+
+  // fk_uq: parent UNIQUE index ref, ON UPDATE SET NULL ('n'), ON DELETE SET DEFAULT ('d')
+  EXPECT_EQ(fks.rows[2][0].GetText(), "fk_uq");
+  EXPECT_EQ(fks.rows[2][5].GetText(), "n");
+  EXPECT_EQ(fks.rows[2][6].GetText(), "d");
+  EXPECT_EQ(fks.rows[2][8].GetText(), "{4}");
+  EXPECT_EQ(fks.rows[2][9].GetText(), "{2}");
+  EXPECT_EQ(fks.rows[2][10].GetText(),
+            "FOREIGN KEY (rcode) REFERENCES public.renamed_tbl(code) "
+            "ON UPDATE SET NULL ON DELETE SET DEFAULT");
 }
 
 }  // namespace
