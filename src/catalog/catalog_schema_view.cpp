@@ -1134,20 +1134,29 @@ Status Catalog::RenameSchemaInTxn(std::string_view old_name,
       if (own_it == owned_seq_by_col.end()) {
         continue;
       }
-      // Rewrite `SERIAL` synthesized `nextval('<old_schema>.<seq>')` defaults.
+      // Rewrite `SERIAL` synthesized `nextval('<old_schema>.<seq>')` (and
+      // `nextval('<old_schema>.<seq>'::regclass)` from `ALTER TABLE ADD COLUMN`)
+      // defaults when their owning table and sequence move to `new_name`.
       const std::string old_qualified =
           catalog_detail::QuoteSqlIdent(prev_schema) + "." +
           catalog_detail::QuoteSqlIdent(own_it->second);
-      const std::string expected_old_default =
-          "nextval('" + catalog_detail::EscapeSqlSingleQuotes(old_qualified) +
-          "')";
-      if (*col.default_expr_sql == expected_old_default) {
+      const std::string old_escaped =
+          catalog_detail::EscapeSqlSingleQuotes(old_qualified);
+      const std::string expected_old_plain =
+          "nextval('" + old_escaped + "')";
+      const std::string expected_old_regclass =
+          "nextval('" + old_escaped + "'::regclass)";
+      if (*col.default_expr_sql == expected_old_plain ||
+          *col.default_expr_sql == expected_old_regclass) {
         const std::string new_qualified =
             catalog_detail::QuoteSqlIdent(new_name) + "." +
             catalog_detail::QuoteSqlIdent(own_it->second);
+        const std::string new_escaped =
+            catalog_detail::EscapeSqlSingleQuotes(new_qualified);
         col.default_expr_sql =
-            "nextval('" +
-            catalog_detail::EscapeSqlSingleQuotes(new_qualified) + "')";
+            (*col.default_expr_sql == expected_old_regclass)
+                ? ("nextval('" + new_escaped + "'::regclass)")
+                : ("nextval('" + new_escaped + "')");
       }
     }
 

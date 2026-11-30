@@ -1350,10 +1350,45 @@ Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
   return AcquireMdlTargets(owner_id, seq_targets);
 }
 
+namespace session_detail {
+
+std::vector<std::shared_ptr<const ViewCatalogEntry>>
+CollectTransitiveDependentViewsReverseTopo(
+    const Catalog& catalog,
+    std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views) {
+  std::vector<std::shared_ptr<const ViewCatalogEntry>> ordered;
+  std::unordered_set<uint32_t> visited;
+
+  auto dfs = [&](auto&& self,
+                 const std::shared_ptr<const ViewCatalogEntry>& view) -> void {
+    if (view == nullptr || !visited.insert(view->view_id).second) {
+      return;
+    }
+    for (const auto& dep_view :
+         catalog.ListDependentViewsOfView(view->view_id)) {
+      self(self, dep_view);
+    }
+    ordered.push_back(view);
+  };
+
+  for (const auto& seed : seed_views) {
+    dfs(dfs, seed);
+  }
+  return ordered;
+}
+
+}  // namespace session_detail
+
 namespace {
 
 bool UsesUnifiedTransactionalDdl(ast::StmtKind kind) noexcept {
-  return kind == ast::StmtKind::DROP_TABLE ||
+  return kind == ast::StmtKind::CREATE_SCHEMA ||
+         kind == ast::StmtKind::DROP_SCHEMA ||
+         kind == ast::StmtKind::ALTER_SCHEMA ||
+         kind == ast::StmtKind::CREATE_VIEW ||
+         kind == ast::StmtKind::DROP_VIEW ||
+         kind == ast::StmtKind::ALTER_VIEW ||
+         kind == ast::StmtKind::DROP_TABLE ||
          kind == ast::StmtKind::DROP_INDEX ||
          kind == ast::StmtKind::TRUNCATE ||
          kind == ast::StmtKind::CREATE_TABLE_AS ||
@@ -1366,6 +1401,323 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const ast::Statement& stmt, Transaction* txn, const ExecContext* exec_ctx) {
   Catalog* catalog = db_->catalog();
   const uint64_t txn_id = txn->txn_id();
+  const size_t sp_depth = txn->savepoint_depth();
+
+  // ---------------------------------------------------------------------------
+  // `CREATE SCHEMA [IF NOT EXISTS] schema_name`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_SCHEMA) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create = static_cast<const BoundCreateSchema&>(*bound_res.value());
+    auto sch_res = catalog->CreateSchemaInTxn(
+        create.schema_name, create.if_not_exists, txn_id, sp_depth);
+    if (!sch_res.ok()) {
+      return sch_res.status();
+    }
+    return QueryResult{.command_tag = "CREATE SCHEMA"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_SCHEMA) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop = static_cast<const BoundDropSchema&>(*bound_res.value());
+
+    std::vector<std::string> schemas_to_drop;
+    std::unordered_set<std::string> drop_schema_set;
+    for (const std::string& sch : drop.schema_names) {
+      if (!catalog->GetSchema(sch).ok()) {
+        if (drop.if_exists) {
+          continue;
+        }
+        return Status::Errorf(SqlState::INVALID_SCHEMA_NAME,
+                              "schema \"{}\" does not exist", sch);
+      }
+      if (drop_schema_set.insert(sch).second) {
+        schemas_to_drop.push_back(sch);
+      }
+    }
+
+    if (schemas_to_drop.empty()) {
+      return QueryResult{.command_tag = "DROP SCHEMA"};
+    }
+
+    std::vector<std::shared_ptr<const TableCatalogEntry>> in_tables;
+    std::unordered_set<uint32_t> in_tids;
+    std::vector<std::shared_ptr<const ViewCatalogEntry>> seed_views;
+    std::vector<SequenceCatalogEntry> in_seqs;
+
+    for (const std::string& sch : schemas_to_drop) {
+      for (const auto& tbl : catalog->ListTablesInSchema(sch)) {
+        if (in_tids.insert(tbl->table_id).second) {
+          in_tables.push_back(tbl);
+        }
+      }
+      for (const auto& view : catalog->ListViewsInSchema(sch)) {
+        seed_views.push_back(view);
+      }
+      for (const SequenceCatalogEntry& seq :
+           catalog->ListSequencesInSchema(sch)) {
+        in_seqs.push_back(seq);
+      }
+    }
+
+    if (!drop.cascade) {
+      if (!in_tables.empty() || !seed_views.empty() || !in_seqs.empty()) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop schema \"{}\" because other objects depend on it",
+            schemas_to_drop.front());
+      }
+      for (const std::string& sch : schemas_to_drop) {
+        if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false,
+                                                 txn_id, sp_depth);
+            !st.ok()) {
+          return st;
+        }
+      }
+      return QueryResult{.command_tag = "DROP SCHEMA"};
+    }
+
+    // `DROP SCHEMA ... CASCADE` teardown order:
+    //   1. Drop all internal views plus all external views transitively
+    //      depending on any dropped table or view (reverse topological order).
+    //   2. Strip referencing FKs on surviving external child tables and
+    //      cross-table FKs between co-dropped tables.
+    //   3. Drop all tables in the dropped schemas (also drops owned sequences).
+    //   4. Drop all remaining standalone sequences in the dropped schemas.
+    //   5. Drop the schemas themselves.
+    for (const auto& tbl : in_tables) {
+      for (const auto& dep_view :
+           catalog->ListDependentViewsOfTable(tbl->table_id)) {
+        seed_views.push_back(dep_view);
+      }
+    }
+    const auto views_to_drop =
+        session_detail::CollectTransitiveDependentViewsReverseTopo(*catalog,
+                                                                   seed_views);
+    for (const auto& v : views_to_drop) {
+      if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
+                                             /*if_exists=*/false, txn_id,
+                                             sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    std::unordered_set<uint32_t> external_children_to_strip;
+    for (const auto& tbl : in_tables) {
+      for (const auto& [child_tbl, fk] :
+           catalog->ListReferencingForeignKeys(tbl->table_id)) {
+        (void)fk;
+        if (!in_tids.contains(child_tbl->table_id)) {
+          external_children_to_strip.insert(child_tbl->table_id);
+        }
+      }
+    }
+
+    for (uint32_t child_tid : external_children_to_strip) {
+      auto c_res = catalog->GetTableById(child_tid);
+      if (!c_res.ok()) {
+        continue;
+      }
+      TableCatalogEntry updated = *c_res.value();
+      std::erase_if(updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
+        return in_tids.contains(f.ref_table_id);
+      });
+      if (Status st = catalog->StageTableMutationInTxn(
+              txn_id, sp_depth,
+              std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    if (in_tables.size() > 1) {
+      for (const auto& tbl : in_tables) {
+        bool has_cross_drop_fk = false;
+        for (const ForeignKeyConstraintDef& fk : tbl->foreign_keys) {
+          if (fk.ref_table_id != tbl->table_id &&
+              in_tids.contains(fk.ref_table_id)) {
+            has_cross_drop_fk = true;
+            break;
+          }
+        }
+        if (has_cross_drop_fk) {
+          TableCatalogEntry updated = *tbl;
+          std::erase_if(updated.foreign_keys,
+                        [&](const ForeignKeyConstraintDef& f) {
+                          return in_tids.contains(f.ref_table_id);
+                        });
+          if (Status st = catalog->StageTableMutationInTxn(
+                  txn_id, sp_depth,
+                  std::make_shared<const TableCatalogEntry>(std::move(updated)),
+                  {});
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    for (const auto& tbl : in_tables) {
+      if (Status st = catalog->DropTableInTxn(tbl->schema_name, tbl->table_name,
+                                              /*if_exists=*/false, txn_id,
+                                              sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    for (const std::string& sch : schemas_to_drop) {
+      for (const SequenceCatalogEntry& seq :
+           catalog->ListSequencesInSchema(sch)) {
+        if (Status st = catalog->DropSequenceInTxn(
+                seq.schema_name, seq.seq_name, /*if_exists=*/false, txn_id,
+                sp_depth);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    for (const std::string& sch : schemas_to_drop) {
+      if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn_id,
+                                               sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    return QueryResult{.command_tag = "DROP SCHEMA"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `ALTER SCHEMA old_name RENAME TO new_name`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::ALTER_SCHEMA) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& alt = static_cast<const BoundAlterSchema&>(*bound_res.value());
+    if (Status st = catalog->RenameSchemaInTxn(alt.old_name, alt.new_name,
+                                               txn_id, sp_depth);
+        !st.ok()) {
+      return st;
+    }
+    return QueryResult{.command_tag = "ALTER SCHEMA"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `CREATE [OR REPLACE] VIEW [schema.]view_name [(cols...)] AS <SelectStmt>`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_VIEW) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create = static_cast<const BoundCreateView&>(*bound_res.value());
+    auto view_res =
+        catalog->CreateViewInTxn(create.request, txn_id, sp_depth);
+    if (!view_res.ok()) {
+      return view_res.status();
+    }
+    return QueryResult{.command_tag = "CREATE VIEW"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_VIEW) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop = static_cast<const BoundDropView&>(*bound_res.value());
+
+    std::vector<std::shared_ptr<const ViewCatalogEntry>> drop_views;
+    std::unordered_set<uint32_t> drop_vids;
+    for (const auto& [sch, vname] : drop.targets) {
+      auto v_res = catalog->GetView(sch, vname);
+      if (!v_res.ok()) {
+        if (drop.if_exists &&
+            v_res.status().sql_state() == SqlState::UNDEFINED_TABLE) {
+          continue;
+        }
+        return v_res.status();
+      }
+      if (drop_vids.insert(v_res.value()->view_id).second) {
+        drop_views.push_back(v_res.value());
+      }
+    }
+
+    if (drop_views.empty()) {
+      return QueryResult{.command_tag = "DROP VIEW"};
+    }
+
+    // Under `RESTRICT`, reject if any surviving view outside `drop_vids`
+    // depends on any target view.
+    if (!drop.cascade) {
+      for (const auto& v : drop_views) {
+        for (const auto& dep : catalog->ListDependentViewsOfView(v->view_id)) {
+          if (!drop_vids.contains(dep->view_id)) {
+            return Status::Errorf(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop view \"{}\" because view \"{}\" depends on it",
+                v->view_name, dep->view_name);
+          }
+        }
+      }
+    }
+
+    // Post-order DFS handles both `CASCADE` (including external transitive
+    // dependents) and multi-view `DROP VIEW v1, v2` regardless of listed order.
+    const auto ordered_drops =
+        session_detail::CollectTransitiveDependentViewsReverseTopo(*catalog,
+                                                                   drop_views);
+    for (const auto& v : ordered_drops) {
+      if (!drop.cascade && !drop_vids.contains(v->view_id)) {
+        continue;
+      }
+      if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
+                                             /*if_exists=*/false, txn_id,
+                                             sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    return QueryResult{.command_tag = "DROP VIEW"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::ALTER_VIEW) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& alt = static_cast<const BoundAlterView&>(*bound_res.value());
+    if (alt.if_exists &&
+        !catalog->GetView(alt.schema_name, alt.view_name).ok()) {
+      return QueryResult{.command_tag = "ALTER VIEW"};
+    }
+    if (Status st = catalog->RenameViewInTxn(alt.schema_name, alt.view_name,
+                                             alt.new_name, txn_id, sp_depth);
+        !st.ok()) {
+      return st;
+    }
+    return QueryResult{.command_tag = "ALTER VIEW"};
+  }
 
   // ---------------------------------------------------------------------------
   // `ALTER TABLE` (delegated to `session_alter_table.cpp` in Task 4)
@@ -1383,18 +1735,21 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (ctas.table_name.empty()) {
       return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
     }
-    const std::string schema = ctas.schema_name.empty()
-                                   ? std::string(Catalog::kDefaultSchema)
-                                   : ctas.schema_name;
-    if (schema == "pg_catalog") {
+    if (ctas.schema_name == "pg_catalog") {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
           "cannot create table in system catalog schema \"pg_catalog\"");
     }
 
+    auto schema_res = catalog->ResolveCreationSchema(ctas.schema_name);
+    if (!schema_res.ok()) {
+      return schema_res.status();
+    }
+    const std::string schema = std::move(schema_res).value();
+
     // PostgreSQL semantics: `CREATE TABLE IF NOT EXISTS` skips BOTH table
     // creation AND query execution when the relation already exists.
-    if (catalog->GetTable(schema, ctas.table_name).ok()) {
+    if (catalog->RelationNameExists(schema, ctas.table_name)) {
       if (ctas.if_not_exists) {
         return QueryResult{.command_tag = "SELECT 0"};
       }
@@ -1523,6 +1878,22 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
 
+    // Audit dependent views across all target tables (`RESTRICT` rejects
+    // `2BP01`; `CASCADE` collects direct seeds for reverse-topological drop).
+    std::vector<std::shared_ptr<const ViewCatalogEntry>> direct_dep_views;
+    for (const auto& tbl : drop_tables) {
+      for (const auto& dep_view :
+           catalog->ListDependentViewsOfTable(tbl->table_id)) {
+        if (!drop.cascade) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop table \"{}\" because view \"{}\" depends on it",
+              tbl->table_name, dep_view->view_name);
+        }
+        direct_dep_views.push_back(dep_view);
+      }
+    }
+
     // Collect referencing FKs from tables outside `drop_tids` (and strip FKs
     // between tables inside `drop_tids` so multi-table `DROP TABLE p, c` works
     // in any order).
@@ -1541,6 +1912,22 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
               tbl->table_name, fk.name, child_tbl->table_name);
         }
         surviving_children_to_strip.insert(child_tbl->table_id);
+      }
+    }
+
+    // Under `CASCADE`, drop all transitively dependent views in reverse
+    // topological order before stripping FKs and dropping base tables.
+    if (!direct_dep_views.empty()) {
+      const auto ordered_views =
+          session_detail::CollectTransitiveDependentViewsReverseTopo(
+              *catalog, direct_dep_views);
+      for (const auto& v : ordered_views) {
+        if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
+                                               /*if_exists=*/false, txn_id,
+                                               sp_depth);
+            !st.ok()) {
+          return st;
+        }
       }
     }
 

@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string_view>
+#include <vector>
 
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
@@ -35,6 +37,7 @@ class PipelineExecutor;
 class SessionActivity;
 class SessionRegistry;
 class Transaction;
+struct ViewCatalogEntry;
 
 namespace session_detail {
 
@@ -91,6 +94,16 @@ namespace session_detail {
   effective_ctx.lock_timeout_ms = lock_timeout_ms;
   return effective_ctx;
 }
+
+// Computes the transitive closure of views depending on `seed_views` (including
+// `seed_views` themselves) ordered in reverse topological order (dependent
+// outer views strictly before the inner views they reference) so cascading
+// drops never violate `Catalog::DropViewInTxn`'s defense-in-depth `RESTRICT`
+// check. Defined in `session_ddl.cpp`.
+[[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+CollectTransitiveDependentViewsReverseTopo(
+    const Catalog& catalog,
+    std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views);
 
 }  // namespace session_detail
 }  // namespace rocksql

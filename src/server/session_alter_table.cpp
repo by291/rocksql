@@ -958,6 +958,13 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
   if (act.new_name == cur.table_name) {
     return Status::Ok();
   }
+  if (auto dep_views = catalog->ListDependentViewsOfTable(cur.table_id);
+      !dep_views.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot rename table \"{}\" because view \"{}\" depends on it",
+        cur.table_name, dep_views.front()->view_name);
+  }
   if (RelationNameExists(*catalog, cur.schema_name, act.new_name)) {
     return Status::Errorf(SqlState::DUPLICATE_TABLE,
                           "relation \"{}\" already exists", act.new_name);
@@ -1015,6 +1022,15 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
   }
   if (act.new_name == act.col_name) {
     return Status::Ok();
+  }
+  if (auto dep_views = catalog->ListDependentViewsOfTableColumn(
+          cur.table_id, cur.columns[*old_idx].col_id);
+      !dep_views.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot rename column \"{}\" of table \"{}\" because view \"{}\" "
+        "depends on it",
+        act.col_name, cur.table_name, dep_views.front()->view_name);
   }
   if (cur.FindColumnIndex(act.new_name).has_value()) {
     return Status::Errorf(SqlState::DUPLICATE_COLUMN,
@@ -2116,6 +2132,19 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   const uint32_t drop_idx = *drop_idx_opt;
   const uint32_t drop_col_id = cur.columns[drop_idx].col_id;
 
+  // Audit views referencing `(cur.table_id, drop_col_id)` (`RESTRICT` rejects
+  // `2BP01`; `CASCADE` drops all transitively dependent views in reverse
+  // topological order after all pre-rewrite checks succeed).
+  const auto direct_dep_views =
+      catalog->ListDependentViewsOfTableColumn(cur.table_id, drop_col_id);
+  if (!direct_dep_views.empty() && !act.cascade) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot drop column \"{}\" of table \"{}\" because view \"{}\" depends "
+        "on it",
+        act.col_name, cur.table_name, direct_dep_views.front()->view_name);
+  }
+
   // Audit dependencies on `drop_col_id`:
   //   (a) Incoming child FKs referencing `drop_col_id` (always fail under
   //       `RESTRICT`; dropped under `CASCADE`).
@@ -2306,6 +2335,22 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
 
   // Drop any owned sequences (`SERIAL`, `IDENTITY`, or `OWNED BY`) attached to
   // `(cur.table_id, drop_col_id)`.
+  // Drop transitively dependent views under `CASCADE` in reverse topological
+  // order before dropping owned sequences and committing the rewritten table.
+  if (!direct_dep_views.empty()) {
+    const auto ordered_views =
+        session_detail::CollectTransitiveDependentViewsReverseTopo(
+            *catalog, direct_dep_views);
+    for (const auto& v : ordered_views) {
+      if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
+                                             /*if_exists=*/false, txn->txn_id(),
+                                             sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
   for (const SequenceCatalogEntry& seq :
        catalog->ListOwnedSequences(cur.table_id)) {
     if (seq.owned_by_col_id == drop_col_id) {
@@ -2343,6 +2388,18 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   const uint32_t col_idx = *col_idx_opt;
   const ColumnDef& old_col = cur.columns[col_idx];
   const uint32_t col_id = old_col.col_id;
+
+  // Reject altering the type of any column referenced by a dependent view
+  // (matching PostgreSQL's view column type dependency rule).
+  if (auto dep_views =
+          catalog->ListDependentViewsOfTableColumn(cur.table_id, col_id);
+      !dep_views.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot alter type of column \"{}\" of table \"{}\" because view "
+        "\"{}\" depends on it",
+        act.col_name, cur.table_name, dep_views.front()->view_name);
+  }
 
   // Identity columns must remain integer (`INT4` or `INT8`).
   if (old_col.identity != IdentityKind::NONE &&
@@ -2624,26 +2681,41 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
     const ast::AlterTableStmt& stmt, Transaction* txn,
     const ExecContext* exec_ctx) {
   Catalog* catalog = db_->catalog();
-  const std::string schema = stmt.schema_name.empty()
-                                 ? std::string(Catalog::kDefaultSchema)
-                                 : stmt.schema_name;
-  if (schema == "pg_catalog") {
+  if (stmt.schema_name == "pg_catalog") {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot alter system catalog relation in schema \"pg_catalog\"");
   }
 
-  auto initial_tbl_res = catalog->GetTable(schema, stmt.table_name);
-  if (!initial_tbl_res.ok()) {
+  auto rel_res = catalog->ResolveRelation(stmt.schema_name, stmt.table_name);
+  if (!rel_res.ok()) {
     if (stmt.if_exists &&
-        initial_tbl_res.status().sql_state() == SqlState::UNDEFINED_TABLE) {
+        rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
       return QueryResult{.command_tag = "ALTER TABLE"};
     }
-    return initial_tbl_res.status();
+    return rel_res.status();
   }
 
-  if (Status st =
-          Catalog::CheckTableSnapshotCompatible(*initial_tbl_res.value(), *txn);
+  const ResolvedRelation& rel = rel_res.value();
+  if (rel.kind == ResolvedRelationKind::VIEW ||
+      rel.kind == ResolvedRelationKind::SEQUENCE ||
+      rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
+                          "\"{}\" is not a table", stmt.table_name);
+  }
+  if (rel.kind == ResolvedRelationKind::NONE || rel.table == nullptr) {
+    if (stmt.if_exists) {
+      return QueryResult{.command_tag = "ALTER TABLE"};
+    }
+    return Status::Errorf(
+        SqlState::UNDEFINED_TABLE, "relation \"{}\" does not exist",
+        stmt.schema_name.empty() ? stmt.table_name
+                                 : (stmt.schema_name + "." + stmt.table_name));
+  }
+
+  const std::shared_ptr<const TableCatalogEntry>& initial_tbl = rel.table;
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*initial_tbl, *txn);
       !st.ok()) {
     return st;
   }
@@ -2655,8 +2727,8 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
   effective_ctx.txn = txn;
   effective_ctx.catalog = catalog;
 
-  const uint32_t target_tid = initial_tbl_res.value()->table_id;
-  std::string current_table_name = initial_tbl_res.value()->table_name;
+  const uint32_t target_tid = initial_tbl->table_id;
+  std::string current_table_name = initial_tbl->table_name;
   const size_t sp_depth = txn->savepoint_depth();
 
   for (const ast::AlterTableAction& act : stmt.actions) {

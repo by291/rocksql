@@ -231,6 +231,7 @@ if(BUILD_TESTING)
     tests/integration/p2_1b_upsert_and_join_dml_test.cpp
     tests/integration/p2_2a_sequences_defaults_check_unique_test.cpp
     tests/integration/p2_2b_alter_truncate_ctas_fk_test.cpp
+    tests/integration/p2_2c_view_schema_search_path_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
