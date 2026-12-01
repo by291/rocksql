@@ -41,6 +41,11 @@
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
+namespace {
+
+constexpr size_t kCancelCheckStride = 1024;
+
+}  // namespace
 
 // =============================================================================
 // NestedLoopJoinState
@@ -591,6 +596,13 @@ Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
 
   size_t out_row = 0;
   while (right_cursor_ < right_count && out_row < kStandardVectorSize) {
+    if ((right_cursor_ % kCancelCheckStride) == 0 &&
+        state_->exec_ctx != nullptr) {
+      if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+    }
     const uint64_t r_idx = right_cursor_++;
     if (state_->right_matched[static_cast<size_t>(r_idx)] != 0) {
       continue;

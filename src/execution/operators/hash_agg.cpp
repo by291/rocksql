@@ -186,6 +186,18 @@ HashAggState::HashAggState(const ExecContext* ctx,
 
 HashAggState::~HashAggState() noexcept { Cleanup(); }
 
+void HashAggState::SyncGroupVecTrackedBytes() noexcept {
+  const uint64_t desired =
+      static_cast<uint64_t>(groups.capacity()) * sizeof(HashAggGroupState);
+  if (desired > tracked_group_vec_bytes) {
+    tracker.Reserve(desired - tracked_group_vec_bytes);
+    tracked_group_vec_bytes = desired;
+  } else if (desired < tracked_group_vec_bytes) {
+    tracker.Release(tracked_group_vec_bytes - desired);
+    tracked_group_vec_bytes = desired;
+  }
+}
+
 void HashAggState::DestroyActiveGroups() noexcept {
   for (HashAggGroupState& grp : groups) {
     if (grp.state_buf == nullptr) {
@@ -206,6 +218,8 @@ void HashAggState::DestroyActiveGroups() noexcept {
   }
 
   std::vector<HashAggGroupState>{}.swap(groups);
+  SyncGroupVecTrackedBytes();
+
   if (tracked_group_state_bytes > 0) {
     tracker.Release(tracked_group_state_bytes);
     tracked_group_state_bytes = 0;
@@ -470,6 +484,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   if (state_->num_group_cols == 0) {
     if (state_->groups.empty()) {
       state_->groups.emplace_back();
+      state_->SyncGroupVecTrackedBytes();
       if (Status init_st = InitGroupAggBuffer(state_.get(), &state_->groups[0]);
           !init_st.ok()) {
         state_->Cleanup();
@@ -516,10 +531,16 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       // If the in-memory table is already frozen OR adding a new group would
       // exceed `work_mem`, freeze in-memory groups and route this unseen group
       // to its partition file.
+      const uint64_t group_vec_growth =
+          (state_->groups.size() == state_->groups.capacity())
+              ? std::max<uint64_t>(state_->groups.capacity(), 1) *
+                    sizeof(HashAggGroupState)
+              : 0;
       if (!state_->spilled && !state_->spill_dir.empty() &&
           state_->group_keys->RowCount() > 0 &&
           state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
-                                      state_->group_state_bytes)) {
+                                      state_->group_state_bytes +
+                                      group_vec_growth)) {
         init_sink_partitions();
       }
 
@@ -546,6 +567,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       const uint64_t new_gid = state_->group_keys->AppendRowFromVectors(gb_vecs, r);
       group_idx = static_cast<size_t>(new_gid);
       state_->groups.emplace_back();
+      state_->SyncGroupVecTrackedBytes();
       if (Status init_st =
               InitGroupAggBuffer(state_.get(), &state_->groups[group_idx]);
           !init_st.ok()) {
@@ -600,6 +622,7 @@ Status HashAggSink::Finalize() {
   //   - Grouped aggregate (`GROUP BY` present) with 0 input rows emits 0 rows.
   if (state_->num_group_cols == 0 && state_->groups.empty()) {
     state_->groups.emplace_back();
+    state_->SyncGroupVecTrackedBytes();
     if (Status init_st = InitGroupAggBuffer(state_.get(), &state_->groups.back());
         !init_st.ok()) {
       state_->Cleanup();
@@ -704,8 +727,7 @@ Status HashAggSource::LoadNextPartition() {
         return reader.status();
       }
 
-      std::vector<std::string> batch_raw_records;
-      batch_raw_records.reserve(kStandardVectorSize);
+      std::string spill_buf;
       size_t records_seen = 0;
 
       while (reader.Valid()) {
@@ -719,7 +741,6 @@ Status HashAggSource::LoadNextPartition() {
         // Decode up to `kStandardVectorSize` spilled records into `batch` so
         // `AggregateFunction::update` runs over standard `FLAT` `Vector`s.
         batch.Reset();
-        batch_raw_records.clear();
         size_t batch_rows = 0;
 
         while (reader.Valid() && batch_rows < kStandardVectorSize) {
@@ -730,7 +751,6 @@ Status HashAggSource::LoadNextPartition() {
               !st.ok()) {
             return st;
           }
-          batch_raw_records.emplace_back(payload);
           ++batch_rows;
           ++records_seen;
           reader.Next();
@@ -756,21 +776,34 @@ Status HashAggSource::LoadNextPartition() {
           if (found != nullptr) {
             group_idx = static_cast<size_t>(*found);
           } else {
-            // Recursive Partition-Freeze skew guard: freeze once > 1 group is
-            // resident and `work_mem` is hit (ensuring forward progress of >= 1
-            // finalized group per pass even under extreme skew!).
-            if (!part_frozen && state_->group_keys->RowCount() > 1 &&
+            // Recursive Partition-Freeze skew guard: freeze once `>= 1` group is
+            // resident and `work_mem` is hit. Because Partition-Freeze retains
+            // and finalizes resident groups in place (instead of migrating them
+            // back to disk), freezing at `RowCount() > 0` guarantees >= 1 group
+            // finalized per pass without allowing a 2x oversized-group overshoot.
+            const uint64_t group_vec_growth =
+                (state_->groups.size() == state_->groups.capacity())
+                    ? std::max<uint64_t>(state_->groups.capacity(), 1) *
+                          sizeof(HashAggGroupState)
+                    : 0;
+            if (!part_frozen && state_->group_keys->RowCount() > 0 &&
                 part.depth < HashAggState::kMaxPartitionDepth &&
                 state_->tracker.ShouldSpill(
                     state_->group_ht.NextGrowthBytes() +
-                    state_->group_state_bytes)) {
+                    state_->group_state_bytes + group_vec_growth)) {
               freeze_partition();
             }
 
             if (part_frozen) {
+              // Serialize lazily only once `part_frozen` engages so the common
+              // non-frozen partition pass incurs zero duplicate record copies.
+              if (Status st = spill_layout.SerializeVectorTuple(
+                      batch.columns(), r, &spill_buf);
+                  !st.ok()) {
+                return st;
+              }
               const size_t c_idx = PartitionOfHash(h);
-              if (Status st = child_partitions[c_idx].AppendRecord(
-                      batch_raw_records[r]);
+              if (Status st = child_partitions[c_idx].AppendRecord(spill_buf);
                   !st.ok()) {
                 return st;
               }
@@ -781,6 +814,7 @@ Status HashAggSource::LoadNextPartition() {
                 state_->group_keys->AppendRowFromVectors(gb_span, r);
             group_idx = static_cast<size_t>(new_gid);
             state_->groups.emplace_back();
+            state_->SyncGroupVecTrackedBytes();
             if (Status init_st = InitGroupAggBuffer(
                     state_.get(), &state_->groups[group_idx]);
                 !init_st.ok()) {
@@ -788,7 +822,7 @@ Status HashAggSource::LoadNextPartition() {
             }
             (void)state_->group_ht.InsertUnique(h, new_gid);
 
-            if (!part_frozen && state_->group_keys->RowCount() > 1 &&
+            if (!part_frozen && state_->group_keys->RowCount() > 0 &&
                 part.depth < HashAggState::kMaxPartitionDepth &&
                 state_->tracker.ShouldSpill()) {
               freeze_partition();

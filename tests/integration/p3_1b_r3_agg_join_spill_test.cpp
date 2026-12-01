@@ -545,5 +545,272 @@ TEST_F(P31bAggJoinSpillTest,
   sess.reset();
 }
 
+TEST_F(P31bAggJoinSpillTest,
+       ReviewHardeningFlippedOrientationEmptyPartitionsSkewErrorsAndNlj) {
+  OpenDb();
+  auto sess = db_->CreateSession();
+
+  // 1. Spilled `HashJoin` with `output_build_first == false` on `LEFT`, `RIGHT`,
+  //    and `FULL` (left table has 900 rows >> right table 200 rows, so CBO
+  //    selects right as Build and left as Probe!).
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE big_l ("
+                      "  id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT, pad TEXT"
+                      ")")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE small_r ("
+                      "  id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT, pad TEXT"
+                      ")")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO big_l "
+                      "SELECT g, g % 40, CASE WHEN g % 19 = 0 THEN NULL "
+                      "                       ELSE 'K_' || (g % 25)::text END, "
+                      "       g % 10, repeat('L', 800) "
+                      "FROM generate_series(1, 900) g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO small_r "
+                      "SELECT g, g % 40, CASE WHEN g % 17 = 0 THEN NULL "
+                      "                       ELSE 'K_' || (g % 20)::text END, "
+                      "       g % 10, repeat('R', 800) "
+                      "FROM generate_series(1, 200) g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE big_l").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE small_r").ok());
+
+  auto verify_equiv_and_plan = [&](const std::string& label,
+                                   const std::string& sql,
+                                   const std::string& required_plan_substr) {
+    SCOPED_TRACE(label);
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
+    const QueryResult mem = ExecSingle(sess.get(), sql);
+
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+    const QueryResult spill = ExecSingle(sess.get(), sql);
+    ExpectPgEquivalentRows(spill.rows, mem.rows);
+
+    const std::string plan = ExecExplainText(sess.get(), sql);
+    EXPECT_NE(plan.find("spill="), std::string::npos) << plan;
+    if (!required_plan_substr.empty()) {
+      EXPECT_NE(plan.find(required_plan_substr), std::string::npos) << plan;
+    }
+    EXPECT_EQ(CountSpillFiles(), 0U);
+    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  };
+
+  // Composite multi-column key `(k1, k2)` + residual + `build_first=false`.
+  verify_equiv_and_plan(
+      "FLIPPED_LEFT_COMPOSITE",
+      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+      "FROM big_l l LEFT JOIN small_r r "
+      "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v <= r.v "
+      "ORDER BY l.id ASC, r.id ASC NULLS LAST",
+      "build_first=false");
+
+  verify_equiv_and_plan(
+      "FLIPPED_RIGHT_COMPOSITE",
+      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+      "FROM big_l l RIGHT JOIN small_r r "
+      "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v >= r.v "
+      "ORDER BY r.id ASC, l.id ASC NULLS LAST",
+      "build_first=false");
+
+  verify_equiv_and_plan(
+      "FLIPPED_FULL_COMPOSITE",
+      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+      "FROM big_l l FULL OUTER JOIN small_r r "
+      "  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.v = r.v "
+      "ORDER BY l.id ASC NULLS LAST, r.id ASC NULLS LAST",
+      "build_first=false");
+
+  // 2. Empty-probe and sparse-build partitions under spill (`INNER`, `LEFT`,
+  //    `RIGHT`, `FULL`, `ANTI`), plus 0-column pruned probe side.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, k1 INT, k2 TEXT, pad TEXT)")
+          .ok());
+  verify_equiv_and_plan(
+      "EMPTY_PROBE_LEFT",
+      "SELECT r.id, e.id, length(r.pad), length(e.pad) "
+      "FROM small_r r LEFT JOIN empty_t e ON r.k1 = e.k1 AND r.k2 = e.k2 "
+      "ORDER BY r.id",
+      "");
+  verify_equiv_and_plan(
+      "EMPTY_PROBE_FULL",
+      "SELECT r.id, e.id, length(r.pad), length(e.pad) "
+      "FROM small_r r FULL OUTER JOIN empty_t e ON r.k1 = e.k1 AND r.k2 = e.k2 "
+      "ORDER BY r.id",
+      "");
+  verify_equiv_and_plan(
+      "EMPTY_PROBE_INNER",
+      "SELECT r.id, e.id, length(r.pad), length(e.pad) "
+      "FROM small_r r INNER JOIN empty_t e ON r.k1 = e.k1 AND r.k2 = e.k2 "
+      "ORDER BY r.id",
+      "");
+
+  // Wide join-key SEMI (`build_types` carries only the join key `pad`, 0 extra
+  // payload columns) exceeding `work_mem = '64kB'`!
+  verify_equiv_and_plan(
+      "PRUNED_BUILD_SIDE_SEMI",
+      "SELECT l.id FROM big_l l "
+      "WHERE l.pad IN (SELECT r.pad FROM small_r r) "
+      "ORDER BY l.id",
+      "");
+
+  // 3. Single-key extreme skew + `> 1024` fan-out with residual predicate and
+  //    `probe_outer` (`RIGHT JOIN`) under `work_mem = '64kB'`.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE skew_b (id INT PRIMARY KEY, k TEXT, v INT, pad TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE skew_p (id INT PRIMARY KEY, k TEXT, v INT, pad TEXT)")
+          .ok());
+  // 1100 identical-key rows (> kStandardVectorSize=1024 AND > 64 KiB work_mem!)
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO skew_b "
+                      "SELECT g, 'HOT', g % 10, repeat('S', 120) "
+                      "FROM generate_series(1, 1100) g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO skew_p "
+                      "SELECT g, CASE WHEN g <= 3 THEN 'HOT' ELSE 'MISS_' || g::text END, "
+                      "       g % 10, repeat('P', 120) "
+                      "FROM generate_series(1, 10) g")
+                  .ok());
+
+  verify_equiv_and_plan(
+      "SINGLE_KEY_FANOUT_RIGHT_RESIDUAL",
+      "SELECT b.id, p.id, length(b.pad), length(p.pad) "
+      "FROM skew_b b RIGHT JOIN skew_p p ON b.k = p.k AND b.v = p.v "
+      "ORDER BY p.id ASC, b.id ASC NULLS LAST",
+      "");
+
+  // Single-key extreme skew in `HashAgg` (`GROUP BY` 1 hot key + 250 cold keys).
+  verify_equiv_and_plan(
+      "HASHAGG_SINGLE_KEY_EXTREME_SKEW",
+      "SELECT k, COUNT(*), SUM(v), MIN(length(pad)) "
+      "FROM ("
+      "  SELECT k, v, pad FROM skew_b "
+      "  UNION ALL "
+      "  SELECT repeat('C', 500) || '_' || g::text, g, repeat('Z', 100) "
+      "  FROM generate_series(1, 250) g"
+      ") t "
+      "GROUP BY k ORDER BY k",
+      "HashAgg");
+
+  // 4. Narrow-row `INT4` `HashAgg` spilling purely via HT-doubling + `groups`
+  //    vector tracking (`work_mem = '64kB'`).
+  verify_equiv_and_plan(
+      "NARROW_INT4_HASHAGG_HT_SPILL",
+      "SELECT g, COUNT(*) FROM generate_series(1, 4000) g GROUP BY g ORDER BY g",
+      "HashAgg");
+
+  // 5. Runtime errors mid-spill (`1 / 0` in `HashJoin` residual and `INT8`
+  //    overflow `22003` in spilled `HashAgg`) leave 0 `.spill` files & 0 RAM.
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+  auto hj_err = sess->Execute(
+      "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+      "FROM big_l l INNER JOIN small_r r "
+      "  ON l.k1 = r.k1 AND (1 / (l.v - r.v)) >= 0");
+  EXPECT_FALSE(hj_err.ok());
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  auto agg_err = sess->Execute(
+      "SELECT repeat('O', 600) || '_' || (g % 250)::text AS k, "
+      "       SUM(CASE WHEN g = 250 THEN 9223372036854775807::bigint "
+      "                ELSE 9223372036854775807::bigint END) "
+      "FROM generate_series(1, 500) g "
+      "GROUP BY repeat('O', 600) || '_' || (g % 250)::text");
+  EXPECT_FALSE(agg_err.ok());
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  // 6. Suspended `ClosePortal()` on BOTH spilled `HashAgg` and spilled `FULL JOIN`.
+  ASSERT_TRUE(
+      sess->Parse("spilled_agg_portal_stmt",
+                  "SELECT k1, k2, COUNT(*), MAX(length(pad)) "
+                  "FROM big_l GROUP BY k1, k2",
+                  {})
+          .ok());
+  ASSERT_TRUE(sess->Bind("spilled_agg_portal", "spilled_agg_portal_stmt", {},
+                         {}, {})
+                  .ok());
+  auto agg_part = sess->ExecutePortal("spilled_agg_portal", /*max_rows=*/3);
+  ASSERT_TRUE(agg_part.ok()) << agg_part.status().message();
+  EXPECT_TRUE(agg_part.value().suspended);
+  ASSERT_TRUE(sess->ClosePortal("spilled_agg_portal").ok());
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  ASSERT_TRUE(
+      sess->Parse("spilled_full_portal_stmt",
+                  "SELECT l.id, r.id, length(l.pad), length(r.pad) "
+                  "FROM big_l l FULL OUTER JOIN small_r r ON l.k2 = r.k2",
+                  {})
+          .ok());
+  ASSERT_TRUE(sess->Bind("spilled_full_portal", "spilled_full_portal_stmt", {},
+                         {}, {})
+                  .ok());
+  auto full_part = sess->ExecutePortal("spilled_full_portal", /*max_rows=*/5);
+  ASSERT_TRUE(full_part.ok()) << full_part.status().message();
+  EXPECT_TRUE(full_part.value().suspended);
+  ASSERT_TRUE(sess->ClosePortal("spilled_full_portal").ok());
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  // 7. `NestedLoopJoin` `INNER` (non-equi), `RIGHT`, `SEMI`, `ANTI`, and early
+  //    `LIMIT` with `MemoryManager::CurrentBytes() == 0` checks.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE nlj2_a (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE nlj2_b (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO nlj2_a SELECT g, g FROM generate_series(1, 15) g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO nlj2_b SELECT g, g * 2 FROM generate_series(1, 10) g")
+          .ok());
+
+  EXPECT_GT(ExecSingle(sess.get(),
+                       "SELECT a.id, b.id FROM nlj2_a a INNER JOIN nlj2_b b "
+                       "ON a.v < b.v")
+                .rows.size(),
+            0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  EXPECT_GT(ExecSingle(sess.get(),
+                       "SELECT a.id, b.id FROM nlj2_a a RIGHT JOIN nlj2_b b "
+                       "ON a.v > b.v + 8")
+                .rows.size(),
+            0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  EXPECT_GT(ExecSingle(sess.get(),
+                       "SELECT a.id FROM nlj2_a a "
+                       "WHERE EXISTS (SELECT 1 FROM nlj2_b b WHERE b.v > a.v)")
+                .rows.size(),
+            0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  EXPECT_EQ(ExecSingle(sess.get(),
+                       "SELECT a.id FROM nlj2_a a "
+                       "WHERE NOT EXISTS (SELECT 1 FROM nlj2_b b "
+                       "                  WHERE b.v > a.v + 10)")
+                .rows.size(),
+            6U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  EXPECT_EQ(ExecSingle(sess.get(),
+                       "SELECT a.id, b.id FROM nlj2_a a FULL JOIN nlj2_b b "
+                       "ON a.v < b.v LIMIT 4")
+                .rows.size(),
+            4U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  sess.reset();
+}
+
 }  // namespace
 }  // namespace rocksql

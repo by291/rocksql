@@ -23,8 +23,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
@@ -307,6 +305,9 @@ struct HashAggState {
   HashAggState(const HashAggState&) = delete;
   HashAggState& operator=(const HashAggState&) = delete;
 
+  // Syncs `groups.capacity() * sizeof(HashAggGroupState)` with `tracker`.
+  void SyncGroupVecTrackedBytes() noexcept;
+
   // Destroys every initialized aggregate state across active groups and
   // releases over-aligned buffers, `group_ht`, and `group_keys`.
   void DestroyActiveGroups() noexcept;
@@ -337,6 +338,7 @@ struct HashAggState {
   LinearProbingHashTable group_ht;
   std::vector<HashAggGroupState> groups;
   uint64_t tracked_group_state_bytes = 0;
+  uint64_t tracked_group_vec_bytes = 0;
 
   std::unique_ptr<TupleDataCollection> active_results;
   std::vector<SequentialSpillFile> sink_partitions;
@@ -628,6 +630,7 @@ class HashJoinProbeSink final : public PhysicalSink {
  private:
   std::shared_ptr<HashJoinState> state_;
   HashJoinProbeOp probe_op_;
+  DataChunk unused_spill_out_;
 };
 
 // Downstream source paired with `HashJoinProbeSink` when `build_outer == true`.

@@ -947,7 +947,9 @@ Status RowLayout::SerializeRow(const uint8_t* row, std::string* out) const {
                              "spill column value exceeds uint32 length limit");
       }
       AppendU32Le(static_cast<uint32_t>(sv.size()), out);
-      out->append(sv.data(), sv.size());
+      if (!sv.empty()) {
+        out->append(sv.data(), sv.size());
+      }
     } else {
       const size_t sz = FixedColumnSize(tid);
       if (sz > 0) {
@@ -1055,7 +1057,9 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
               "spill column value exceeds uint32 length limit");
         }
         AppendU32Le(static_cast<uint32_t>(sv.size()), out);
-        out->append(sv.data(), sv.size());
+        if (!sv.empty()) {
+          out->append(sv.data(), sv.size());
+        }
         break;
       }
     }
@@ -1194,11 +1198,11 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
   for (size_t c = 0; c < types_.size(); ++c) {
     const bool in_target =
         (c >= src_col_offset && c < src_col_offset + col_count);
-    const size_t out_c = dst_col_offset + (c - src_col_offset);
     const TypeId tid = types_[c].id;
 
     if (tid == TypeId::SQL_NULL || IsNull(base, c)) {
       if (in_target) {
+        const size_t out_c = dst_col_offset + (c - src_col_offset);
         dst->data(out_c).SetNull(dst_row);
       }
       continue;
@@ -1217,6 +1221,7 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
       }
 
       if (in_target) {
+        const size_t out_c = dst_col_offset + (c - src_col_offset);
         const std::string_view sv(reinterpret_cast<const char*>(base + pos),
                                   len);
         if (tid == TypeId::TEXT) {
@@ -1238,6 +1243,7 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
     }
 
     if (in_target) {
+      const size_t out_c = dst_col_offset + (c - src_col_offset);
       const uint8_t* ptr = base + pos;
       switch (tid) {
         case TypeId::BOOLEAN:

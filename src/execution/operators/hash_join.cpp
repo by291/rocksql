@@ -1274,6 +1274,13 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
 
         while (active_unmatched_build_cursor < b_count &&
                out_row < kStandardVectorSize) {
+          if ((active_unmatched_build_cursor % kCancelCheckStride) == 0 &&
+              exec_ctx != nullptr) {
+            if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+              Cleanup();
+              return st;
+            }
+          }
           const uint64_t b_idx = active_unmatched_build_cursor++;
           if (build_matched[static_cast<size_t>(b_idx)] != 0) {
             continue;
@@ -1684,7 +1691,7 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
 
     if (build_empty) {
       if (state_->join_type == JoinType::ANTI) {
-        CopyChunkRowToChunk(input, r, output, out_row, 0);
+        CopyVectorSpanRowToChunk(input.columns(), r, output, out_row, 0);
         ++out_row;
       } else if (state_->probe_outer) {
         if (state_->build_outer) {
@@ -1703,7 +1710,8 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
           if (build_cols > 0) {
             NullPadChunkCols(output, out_row, build_offset, build_cols);
           }
-          CopyChunkRowToChunk(input, r, output, out_row, probe_offset);
+          CopyVectorSpanRowToChunk(input.columns(), r, output, out_row,
+                                   probe_offset);
           ++out_row;
         }
       }
@@ -1827,10 +1835,12 @@ Result<SinkResult> HashJoinProbeSink::Consume(const DataChunk& chunk) {
   if (state_->spilled) {
     // In spilled mode, `probe_op_.Execute` partitions probe rows directly to
     // disk (and spills guaranteed-unmatched `FULL JOIN` probe rows to
-    // `unmatched_probe_file`) emitting 0 in-memory output chunks.
-    DataChunk unused_out;
-    unused_out.Initialize(state_->output_types, kStandardVectorSize);
-    auto res = probe_op_.Execute(chunk, &unused_out);
+    // `unmatched_probe_file`) emitting 0 in-memory output chunks. Reuse a
+    // 0-capacity dummy chunk so no 1024-row `VectorBuffer`s are allocated.
+    if (unused_spill_out_.column_count() != state_->output_types.size()) {
+      unused_spill_out_.Initialize(state_->output_types, 0);
+    }
+    auto res = probe_op_.Execute(chunk, &unused_spill_out_);
     if (!res.ok()) {
       state_->Cleanup();
       return res.status();
@@ -1930,6 +1940,13 @@ Result<SourceResult> HashJoinUnmatchedSource::GetData(DataChunk* chunk) {
 
   size_t out_row = 0;
   while (build_cursor_ < build_count && out_row < kStandardVectorSize) {
+    if ((build_cursor_ % kCancelCheckStride) == 0 &&
+        state_->exec_ctx != nullptr) {
+      if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+    }
     const uint64_t b_idx = build_cursor_++;
     if (state_->build_matched[static_cast<size_t>(b_idx)] != 0) {
       continue;
