@@ -653,7 +653,7 @@ TEST(M3OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
     ASSERT_EQ(p_simp->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
     const auto* scan =
         static_cast<const PhysicalIndexScanNode*>(p_simp->children[0].get());
-    EXPECT_TRUE(scan->spec.is_point_lookup);
+    EXPECT_TRUE(scan->spec.AllPointLookups());
 
     auto p_false = plan_phys("SELECT tag FROM events WHERE id = 42 AND FALSE");
     const auto* vals = static_cast<const PhysicalValuesNode*>(

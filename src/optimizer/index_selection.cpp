@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -37,8 +38,10 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/text_utils.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql {
 
@@ -184,20 +187,99 @@ bool AreBoundExprsEquivalentForIndex(const BoundExpr& a,
   return BoundExprEquals(a, b);
 }
 
-struct ExtractedComparison {
+// Safety caps on compile-time `OR` / `IN` multi-range expansion so massive
+// lists fall back gracefully to `SeqScan` rather than blowing up plan size.
+constexpr size_t kMaxIndexOrBranches = 1024;
+constexpr size_t kMaxIndexCrossProductBranches = 64;
+
+// Normalized indexable constraint extracted from one conjunct over `LogicalGet`:
+//   - Standard comparison (`is_prefix_like == false`): `col <op> bound_expr`
+//     where `op` is one of `=`, `<`, `<=`, `>`, `>=` (also produced for
+//     wildcard-free `col LIKE 'abc'` exact equalities).
+//   - Prefix `LIKE` range (`is_prefix_like == true`): `col >= bound_expr`
+//     (inclusive) and optional `col < like_upper_expr` (exclusive). When
+//     `exact_consumable == false` (e.g. `LIKE 'abc_d'`, `LIKE 'abc%xyz'`, or
+//     truncated trailing UTF-8), the range serves as a sound superset while
+//     retaining the original `LIKE` conjunct in the residual `LogicalFilter`.
+struct ExtractedPredicate {
   uint32_t table_col_idx = 0;
+  bool is_prefix_like = false;
   BinaryOp op = BinaryOp::EQ;
-  const BoundExpr* bound_expr = nullptr;
+  std::unique_ptr<BoundExpr> bound_expr;
+  std::optional<std::unique_ptr<BoundExpr>> like_upper_expr;
+  bool exact_consumable = true;
 };
 
-std::optional<ExtractedComparison> TryExtractColComparison(
+std::optional<ExtractedPredicate> TryExtractColPredicate(
     const BoundExpr& expr, const LogicalGet& get) {
   if (expr.kind != BoundExprKind::BINARY || get.table == nullptr) {
     return std::nullopt;
   }
 
   const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
-  if (!IsRangeOrEqOp(bin.op) || bin.left == nullptr || bin.right == nullptr) {
+  if (bin.left == nullptr || bin.right == nullptr) {
+    return std::nullopt;
+  }
+
+  // Case 1: Case-sensitive constant prefix `LIKE` (`col LIKE 'abc%'`).
+  // Never extract `ILIKE` (case-insensitive cannot map to binary UTF-8 range).
+  if (bin.op == BinaryOp::LIKE) {
+    if (bin.left->kind != BoundExprKind::COLUMN_REF ||
+        bin.right->kind != BoundExprKind::CONSTANT) {
+      return std::nullopt;
+    }
+
+    const auto& col_ref = static_cast<const BoundColumnRefExpr&>(*bin.left);
+    const auto& pat_const = static_cast<const BoundConstantExpr&>(*bin.right);
+    if (pat_const.value.IsNull() ||
+        col_ref.return_type.id != TypeId::TEXT ||
+        pat_const.value.Type().id != TypeId::TEXT) {
+      return std::nullopt;
+    }
+
+    if (!col_ref.binding.IsValid() ||
+        col_ref.binding.table_index != get.table_index) {
+      return std::nullopt;
+    }
+
+    const uint32_t table_col_idx = col_ref.binding.column_index;
+    if (table_col_idx >= get.table->columns.size() ||
+        IsHiddenRowIdColumn(*get.table, table_col_idx) ||
+        get.table->columns[table_col_idx].type.id != TypeId::TEXT) {
+      return std::nullopt;
+    }
+
+    const text_utils::LikePrefixAnalysis analysis =
+        text_utils::AnalyzeLikePrefix(pat_const.value.GetText());
+    if (!analysis.is_indexable) {
+      return std::nullopt;
+    }
+
+    ExtractedPredicate pred;
+    pred.table_col_idx = table_col_idx;
+    if (analysis.is_exact_equality) {
+      pred.is_prefix_like = false;
+      pred.op = BinaryOp::EQ;
+      pred.bound_expr = std::make_unique<BoundConstantExpr>(
+          Value::MakeText(analysis.literal_prefix));
+      pred.exact_consumable = true;
+      return pred;
+    }
+
+    pred.is_prefix_like = true;
+    pred.bound_expr = std::make_unique<BoundConstantExpr>(
+        Value::MakeText(analysis.literal_prefix));
+    const std::string upper = KeyCodec::PrefixUpperBound(analysis.literal_prefix);
+    if (!upper.empty()) {
+      pred.like_upper_expr =
+          std::make_unique<BoundConstantExpr>(Value::MakeText(upper));
+    }
+    pred.exact_consumable = analysis.is_exact_prefix;
+    return pred;
+  }
+
+  // Case 2: Standard equality or range comparison (`=`, `<`, `<=`, `>`, `>=`).
+  if (!IsRangeOrEqOp(bin.op)) {
     return std::nullopt;
   }
 
@@ -224,7 +306,8 @@ std::optional<ExtractedComparison> TryExtractColComparison(
   }
 
   // Compile-time NULL constant comparisons (`col = NULL`, `col < NULL`) never
-  // match and must remain in the residual filter rather than creating a bound.
+  // match and must remain in the residual filter (or be handled by fault-safe
+  // OR branch pruning) rather than creating a KeyCodec bound.
   if (bound_expr->kind == BoundExprKind::CONSTANT &&
       static_cast<const BoundConstantExpr&>(*bound_expr).value.IsNull()) {
     return std::nullopt;
@@ -249,7 +332,119 @@ std::optional<ExtractedComparison> TryExtractColComparison(
     return std::nullopt;
   }
 
-  return ExtractedComparison{table_col_idx, norm_op, bound_expr};
+  ExtractedPredicate pred;
+  pred.table_col_idx = table_col_idx;
+  pred.is_prefix_like = false;
+  pred.op = norm_op;
+  pred.bound_expr = bound_expr->Clone();
+  pred.exact_consumable = true;
+  return pred;
+}
+
+// Flattens nested `BoolOp::OR` expressions into a flat list of disjunct views.
+void CollectOrDisjunctViews(const BoundExpr* expr,
+                            std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::OR) {
+      for (const auto& arg : b.args) {
+        CollectOrDisjunctViews(arg.get(), out);
+      }
+      return;
+    }
+  }
+  out->push_back(expr);
+}
+
+// Returns true iff `c` statically evaluates to FALSE or NULL for every row
+// (e.g. `FALSE`, `NULL`, `col = NULL`, `col < NULL`, `col LIKE NULL`).
+bool IsStaticallyUnsatisfiableConjunct(const BoundExpr* c) noexcept {
+  if (c == nullptr) {
+    return false;
+  }
+  if (c->kind == BoundExprKind::CONSTANT) {
+    const Value& v = static_cast<const BoundConstantExpr&>(*c).value;
+    if (v.IsNull()) {
+      return true;
+    }
+    return v.Type().id == TypeId::BOOLEAN && !v.GetBool();
+  }
+  if (c->kind == BoundExprKind::BINARY) {
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
+        bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
+        bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE ||
+        bin.op == BinaryOp::LIKE || bin.op == BinaryOp::ILIKE) {
+      const bool left_null =
+          bin.left != nullptr && bin.left->kind == BoundExprKind::CONSTANT &&
+          static_cast<const BoundConstantExpr&>(*bin.left).value.IsNull();
+      const bool right_null =
+          bin.right != nullptr && bin.right->kind == BoundExprKind::CONSTANT &&
+          static_cast<const BoundConstantExpr&>(*bin.right).value.IsNull();
+      return left_null || right_null;
+    }
+  }
+  return false;
+}
+
+// Returns true iff a branch conjunct list is provably unsatisfiable AND none
+// of its conjuncts can raise a runtime error (`22012` / `22P02` / `22003`), so
+// omitting this branch from a multi-range scan preserves exact error semantics.
+bool IsSafelySkippableEmptyBranch(
+    const std::vector<const BoundExpr*>& branch_conjuncts) noexcept {
+  bool any_unsat = false;
+  for (const BoundExpr* c : branch_conjuncts) {
+    if (optimizer_detail::MayRaiseRuntimeError(c)) {
+      return false;
+    }
+    if (IsStaticallyUnsatisfiableConjunct(c)) {
+      any_unsat = true;
+    }
+  }
+  return any_unsat;
+}
+
+// Returns true iff two `IndexScanRange` specs represent the exact same compile-
+// time key interval (used to deduplicate constant duplicates like `IN (1, 1)`).
+bool AreIndexScanRangesIdentical(const IndexScanRange& a,
+                                 const IndexScanRange& b) noexcept {
+  if (a.is_point_lookup != b.is_point_lookup ||
+      a.eq_prefix_exprs.size() != b.eq_prefix_exprs.size() ||
+      a.range_low.has_value() != b.range_low.has_value() ||
+      a.range_high.has_value() != b.range_high.has_value()) {
+    return false;
+  }
+
+  for (size_t i = 0; i < a.eq_prefix_exprs.size(); ++i) {
+    if (a.eq_prefix_exprs[i] == nullptr || b.eq_prefix_exprs[i] == nullptr ||
+        !AreBoundExprsEquivalentForIndex(*a.eq_prefix_exprs[i],
+                                         *b.eq_prefix_exprs[i])) {
+      return false;
+    }
+  }
+
+  if (a.range_low.has_value()) {
+    if (a.range_low->inclusive != b.range_low->inclusive ||
+        a.range_low->expr == nullptr || b.range_low->expr == nullptr ||
+        !AreBoundExprsEquivalentForIndex(*a.range_low->expr,
+                                         *b.range_low->expr)) {
+      return false;
+    }
+  }
+
+  if (a.range_high.has_value()) {
+    if (a.range_high->inclusive != b.range_high->inclusive ||
+        a.range_high->expr == nullptr || b.range_high->expr == nullptr ||
+        !AreBoundExprsEquivalentForIndex(*a.range_high->expr,
+                                         *b.range_high->expr)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 // Attempts to merge a lower bound (`col > expr` / `col >= expr`) into `*low`.
@@ -320,65 +515,38 @@ bool TightenUpperBound(std::optional<IndexKeyBound>* high,
   return false;
 }
 
-struct IndexCandidateEval {
-  IndexScanSpec spec;
+struct SingleRangeExtraction {
+  IndexScanRange range;
   std::vector<bool> consumed;
   size_t matched_prefix = 0;
-  bool is_pk = false;
-  bool is_pk_point = false;
-  bool is_unique_point = false;
-  bool no_extra_lookup = false;
-  uint32_t tie_index_id = 0;
-  double est_scan_rows = 0.0;
-  double est_cost = 0.0;
+  size_t eq_prefix_len = 0;
 };
 
-std::optional<IndexCandidateEval> EvaluateIndexCandidate(
-    const TableCatalogEntry& table,
-    const std::optional<IndexCatalogEntry>& index,
-    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
-    const std::vector<std::optional<ExtractedComparison>>& extracted,
-    const LogicalGet& get,
-    const std::set<uint32_t>& parent_needed_table_cols,
-    const LogicalColumnStatMap& get_stat_map,
-    const std::optional<TableStats>& tbl_stats) {
-  std::vector<uint32_t> key_cols;
-  if (!index.has_value()) {
-    if (table.has_hidden_rowid || table.pk_col_indices.empty()) {
-      return std::nullopt;
-    }
-    key_cols = table.pk_col_indices;
-  } else {
-    if (index->key_columns.empty()) {
-      return std::nullopt;
-    }
-    key_cols.reserve(index->key_columns.size());
-    for (const IndexColumnDef& kc : index->key_columns) {
-      key_cols.push_back(kc.col_idx);
-    }
-  }
-
-  IndexCandidateEval eval;
-  eval.spec.index = index;
-  eval.consumed.assign(conjuncts.size(), false);
-  eval.is_pk = !index.has_value();
-  eval.tie_index_id = eval.is_pk ? 0u : index->index_id;
+// Greedily extracts one `IndexScanRange` for `key_cols` from a flat list of
+// normalized predicates (`extracted`), marking each consumed conjunct in
+// `out.consumed`.
+SingleRangeExtraction ExtractSingleRangeForKeyCols(
+    const std::vector<uint32_t>& key_cols, bool unique_candidate,
+    const std::vector<std::optional<ExtractedPredicate>>& extracted) {
+  SingleRangeExtraction out;
+  out.consumed.assign(extracted.size(), false);
 
   for (uint32_t key_col : key_cols) {
     const BoundExpr* eq_expr = nullptr;
     for (size_t i = 0; i < extracted.size(); ++i) {
-      if (!extracted[i].has_value() || extracted[i]->table_col_idx != key_col ||
+      if (!extracted[i].has_value() || extracted[i]->is_prefix_like ||
+          extracted[i]->table_col_idx != key_col ||
           extracted[i]->op != BinaryOp::EQ) {
         continue;
       }
 
       if (eq_expr == nullptr) {
-        eq_expr = extracted[i]->bound_expr;
-        eval.spec.eq_prefix_exprs.push_back(eq_expr->Clone());
-        eval.consumed[i] = true;
+        eq_expr = extracted[i]->bound_expr.get();
+        out.range.eq_prefix_exprs.push_back(eq_expr->Clone());
+        out.consumed[i] = extracted[i]->exact_consumable;
       } else if (AreBoundExprsEquivalentForIndex(*extracted[i]->bound_expr,
                                                  *eq_expr)) {
-        eval.consumed[i] = true;
+        out.consumed[i] = extracted[i]->exact_consumable;
       }
       // Conflicting constants (`id = 1 AND id = 2`) or distinct dynamic
       // expressions (`id = $1 AND id = $2`) remain unconsumed in the residual
@@ -389,23 +557,39 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
       continue;
     }
 
-    // Once the equality prefix ends, consume any range bounds on this column
-    // and stop matching deeper index key columns.
+    // Once the equality prefix ends, consume range / prefix-LIKE bounds on
+    // this column and stop matching deeper index key columns.
     for (size_t i = 0; i < extracted.size(); ++i) {
-      if (!extracted[i].has_value() || extracted[i]->table_col_idx != key_col) {
+      if (!extracted[i].has_value() ||
+          extracted[i]->table_col_idx != key_col) {
+        continue;
+      }
+
+      if (extracted[i]->is_prefix_like) {
+        const bool lo_ok = TightenLowerBound(
+            &out.range.range_low, *extracted[i]->bound_expr, /*inclusive=*/true);
+        bool hi_ok = true;
+        if (extracted[i]->like_upper_expr.has_value()) {
+          hi_ok = TightenUpperBound(&out.range.range_high,
+                                    *(*extracted[i]->like_upper_expr),
+                                    /*inclusive=*/false);
+        }
+        if (lo_ok && hi_ok && extracted[i]->exact_consumable) {
+          out.consumed[i] = true;
+        }
         continue;
       }
 
       const BinaryOp op = extracted[i]->op;
       if (op == BinaryOp::GT || op == BinaryOp::GTE) {
-        if (TightenLowerBound(&eval.spec.range_low, *extracted[i]->bound_expr,
+        if (TightenLowerBound(&out.range.range_low, *extracted[i]->bound_expr,
                               op == BinaryOp::GTE)) {
-          eval.consumed[i] = true;
+          out.consumed[i] = extracted[i]->exact_consumable;
         }
       } else if (op == BinaryOp::LT || op == BinaryOp::LTE) {
-        if (TightenUpperBound(&eval.spec.range_high, *extracted[i]->bound_expr,
+        if (TightenUpperBound(&out.range.range_high, *extracted[i]->bound_expr,
                               op == BinaryOp::LTE)) {
-          eval.consumed[i] = true;
+          out.consumed[i] = extracted[i]->exact_consumable;
         }
       }
     }
@@ -414,30 +598,57 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
   }
 
   const bool has_range =
-      eval.spec.range_low.has_value() || eval.spec.range_high.has_value();
-  eval.matched_prefix =
-      eval.spec.eq_prefix_exprs.size() + (has_range ? 1u : 0u);
-  if (eval.matched_prefix == 0) {
-    return std::nullopt;
+      out.range.range_low.has_value() || out.range.range_high.has_value();
+  out.eq_prefix_len = out.range.eq_prefix_exprs.size();
+  out.matched_prefix = out.eq_prefix_len + (has_range ? 1u : 0u);
+  out.range.is_point_lookup =
+      !has_range && out.eq_prefix_len == key_cols.size() && unique_candidate;
+  return out;
+}
+
+struct IndexCandidateEval {
+  IndexScanSpec spec;
+  std::vector<bool> consumed;
+  size_t matched_prefix = 0;
+  size_t min_eq_prefix = 0;
+  size_t consumed_count = 0;
+  bool is_pk = false;
+  bool is_pk_point = false;
+  bool is_unique_point = false;
+  bool no_extra_lookup = false;
+  uint32_t tie_index_id = 0;
+  double est_scan_rows = 0.0;
+  double est_cost = 0.0;
+};
+
+// Populates covering, point-lookup flags, consumed count, and stats-aware cost
+// estimates for a completed `IndexCandidateEval`.
+void FinalizeCandidateEval(
+    IndexCandidateEval* eval, const TableCatalogEntry& table,
+    const std::optional<IndexCatalogEntry>& index,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const LogicalGet& get,
+    const std::set<uint32_t>& parent_needed_table_cols,
+    const std::optional<TableStats>& tbl_stats, const Catalog* catalog) {
+  const bool all_points = eval->spec.AllPointLookups();
+  eval->is_pk_point = eval->is_pk && all_points;
+  eval->is_unique_point = !eval->is_pk && index.has_value() &&
+                          index->is_unique && all_points;
+
+  eval->consumed_count = 0;
+  for (bool c : eval->consumed) {
+    if (c) {
+      ++eval->consumed_count;
+    }
   }
 
-  const bool unique_candidate = eval.is_pk || index->is_unique;
-  eval.spec.is_point_lookup =
-      !has_range &&
-      eval.spec.eq_prefix_exprs.size() == key_cols.size() &&
-      unique_candidate;
-
-  eval.is_pk_point = eval.is_pk && eval.spec.is_point_lookup;
-  eval.is_unique_point =
-      !eval.is_pk && index->is_unique && eval.spec.is_point_lookup;
-
-  if (eval.is_pk) {
-    eval.no_extra_lookup = true;
+  if (eval->is_pk) {
+    eval->no_extra_lookup = true;
   } else {
     std::set<uint32_t> needed_cols = parent_needed_table_cols;
     std::unordered_set<ColumnBinding> residual_bindings;
     for (size_t i = 0; i < conjuncts.size(); ++i) {
-      if (!eval.consumed[i]) {
+      if (!eval->consumed[i]) {
         CollectReferencedBindings(conjuncts[i].get(), &residual_bindings);
       }
     }
@@ -447,44 +658,246 @@ std::optional<IndexCandidateEval> EvaluateIndexCandidate(
       }
     }
     std::vector<uint32_t> needed_vec(needed_cols.begin(), needed_cols.end());
-    eval.no_extra_lookup =
+    eval->no_extra_lookup =
         optimizer_detail::AreColumnsCoveredBySecondaryIndex(table, *index,
                                                             needed_vec);
   }
 
-  // Stats-aware cost calculation over the conjuncts enforced by this index.
   if (tbl_stats.has_value()) {
-    std::vector<const BoundExpr*> consumed_exprs;
-    for (size_t i = 0; i < conjuncts.size(); ++i) {
-      if (eval.consumed[i]) {
-        consumed_exprs.push_back(conjuncts[i].get());
-      }
-    }
-    const double sel = CostModel::EstimateLogicalAndConjunctsSelectivity(
-        consumed_exprs, get_stat_map);
+    const double sel =
+        CostModel::EstimateIndexSpecSelectivity(table, eval->spec, catalog);
     double est_rows = static_cast<double>(tbl_stats->row_count) * sel;
-    if (eval.spec.is_point_lookup) {
-      est_rows = std::min(est_rows, 1.0);
+    if (all_points) {
+      est_rows = std::min(est_rows,
+                          static_cast<double>(eval->spec.ranges.size()));
     }
-    eval.est_scan_rows = est_rows;
-    eval.est_cost =
-        CostModel::EstimateIndexScanCost(est_rows, eval.no_extra_lookup);
+    eval->est_scan_rows = est_rows;
+    eval->est_cost = CostModel::EstimateIndexScanCost(
+        est_rows, eval->no_extra_lookup, eval->spec.ranges.size());
+  }
+}
+
+// Evaluates a single-range index candidate from top-level non-OR `conjuncts`.
+std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
+    const TableCatalogEntry& table,
+    const std::optional<IndexCatalogEntry>& index,
+    const std::vector<uint32_t>& key_cols,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const std::vector<std::optional<ExtractedPredicate>>& extracted,
+    const LogicalGet& get,
+    const std::set<uint32_t>& parent_needed_table_cols,
+    const std::optional<TableStats>& tbl_stats, const Catalog* catalog) {
+  const bool unique_candidate = !index.has_value() || index->is_unique;
+  SingleRangeExtraction ext =
+      ExtractSingleRangeForKeyCols(key_cols, unique_candidate, extracted);
+  if (ext.matched_prefix == 0) {
+    return std::nullopt;
   }
 
+  IndexCandidateEval eval;
+  eval.spec.index = index;
+  eval.spec.ranges.push_back(std::move(ext.range));
+  eval.consumed = std::move(ext.consumed);
+  eval.matched_prefix = ext.matched_prefix;
+  eval.min_eq_prefix = ext.eq_prefix_len;
+  eval.is_pk = !index.has_value();
+  eval.tie_index_id = eval.is_pk ? 0u : index->index_id;
+
+  FinalizeCandidateEval(&eval, table, index, conjuncts, get,
+                        parent_needed_table_cols, tbl_stats, catalog);
+  return eval;
+}
+
+// Evaluates a multi-range candidate combining top-level non-OR conjuncts with
+// one `OR` conjunct (or a bounded 2-`OR` cross-product) over candidate `index`.
+//
+// Soundness invariants:
+//   - Rule A: Every non-skippable branch MUST constrain at least `key_cols[0]`.
+//   - Rule B: Each `OR` conjunct in `or_conjunct_indices` is marked consumed
+//     only if every branch conjunct was 100% consumed; otherwise the `OR` stays
+//     in the residual `LogicalFilter` while the multi-range scan serves as a
+//     sound superset.
+//   - Fault safety: A statically unsatisfiable branch (`col = NULL`, `FALSE`)
+//     is skipped ONLY if no conjunct in that branch `MayRaiseRuntimeError`. If
+//     all branches are statically empty, the candidate is emitted only if no
+//     top-level conjunct `MayRaiseRuntimeError`.
+std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
+    const TableCatalogEntry& table,
+    const std::optional<IndexCatalogEntry>& index,
+    const std::vector<uint32_t>& key_cols,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const std::vector<std::optional<ExtractedPredicate>>& top_extracted,
+    const std::vector<size_t>& or_conjunct_indices,
+    const std::vector<std::vector<const BoundExpr*>>& branch_combos,
+    const LogicalGet& get,
+    const std::set<uint32_t>& parent_needed_table_cols,
+    const std::optional<TableStats>& tbl_stats, const Catalog* catalog) {
+  if (branch_combos.empty()) {
+    return std::nullopt;
+  }
+
+  std::unordered_set<size_t> active_or_set(or_conjunct_indices.begin(),
+                                           or_conjunct_indices.end());
+
+  // Collect base (non-expanded) conjunct indices for merging into every branch.
+  std::vector<size_t> base_indices;
+  base_indices.reserve(conjuncts.size());
+  bool any_top_may_fault = false;
+  for (size_t i = 0; i < conjuncts.size(); ++i) {
+    if (optimizer_detail::MayRaiseRuntimeError(conjuncts[i].get())) {
+      any_top_may_fault = true;
+    }
+    if (!active_or_set.contains(i)) {
+      base_indices.push_back(i);
+    }
+  }
+
+  const bool unique_candidate = !index.has_value() || index->is_unique;
+  IndexCandidateEval eval;
+  eval.spec.index = index;
+  eval.consumed.assign(conjuncts.size(), false);
+  eval.is_pk = !index.has_value();
+  eval.tie_index_id = eval.is_pk ? 0u : index->index_id;
+
+  // Base conjuncts are consumed only if consumed across EVERY surviving branch.
+  std::vector<bool> base_consumed_all(base_indices.size(), true);
+  bool all_or_branches_exact = true;
+  size_t min_matched_prefix = std::numeric_limits<size_t>::max();
+  size_t min_eq_prefix = std::numeric_limits<size_t>::max();
+
+  for (const std::vector<const BoundExpr*>& combo_disjuncts : branch_combos) {
+    std::vector<const BoundExpr*> branch_conjuncts;
+    for (const BoundExpr* d : combo_disjuncts) {
+      CollectAndConjunctViews(d, &branch_conjuncts);
+    }
+
+    if (IsSafelySkippableEmptyBranch(branch_conjuncts)) {
+      continue;
+    }
+
+    // Build merged predicate list: `[base_conjuncts..., branch_conjuncts...]`.
+    std::vector<std::optional<ExtractedPredicate>> merged_preds;
+    merged_preds.reserve(base_indices.size() + branch_conjuncts.size());
+    for (size_t bi : base_indices) {
+      if (top_extracted[bi].has_value()) {
+        ExtractedPredicate copy;
+        copy.table_col_idx = top_extracted[bi]->table_col_idx;
+        copy.is_prefix_like = top_extracted[bi]->is_prefix_like;
+        copy.op = top_extracted[bi]->op;
+        copy.bound_expr = top_extracted[bi]->bound_expr
+                              ? top_extracted[bi]->bound_expr->Clone()
+                              : nullptr;
+        if (top_extracted[bi]->like_upper_expr.has_value()) {
+          copy.like_upper_expr =
+              (*top_extracted[bi]->like_upper_expr)->Clone();
+        }
+        copy.exact_consumable = top_extracted[bi]->exact_consumable;
+        merged_preds.push_back(std::move(copy));
+      } else {
+        merged_preds.push_back(std::nullopt);
+      }
+    }
+    for (const BoundExpr* bc : branch_conjuncts) {
+      merged_preds.push_back(bc ? TryExtractColPredicate(*bc, get)
+                                : std::nullopt);
+    }
+
+    SingleRangeExtraction ext =
+        ExtractSingleRangeForKeyCols(key_cols, unique_candidate, merged_preds);
+
+    // Soundness Rule A: every non-empty branch MUST match `key_cols[0]`.
+    if (ext.matched_prefix == 0) {
+      return std::nullopt;
+    }
+
+    min_matched_prefix = std::min(min_matched_prefix, ext.matched_prefix);
+    min_eq_prefix = std::min(min_eq_prefix, ext.eq_prefix_len);
+
+    for (size_t k = 0; k < base_indices.size(); ++k) {
+      if (!ext.consumed[k]) {
+        base_consumed_all[k] = false;
+      }
+    }
+    for (size_t k = base_indices.size(); k < merged_preds.size(); ++k) {
+      if (!ext.consumed[k]) {
+        all_or_branches_exact = false;
+      }
+    }
+
+    // Compile-time deduplication for identical constant ranges (`IN (1, 1, 2)`).
+    bool duplicate = false;
+    for (const IndexScanRange& existing : eval.spec.ranges) {
+      if (AreIndexScanRangesIdentical(existing, ext.range)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) {
+      eval.spec.ranges.push_back(std::move(ext.range));
+    }
+  }
+
+  // If every branch was statically unsatisfiable (e.g. `id IN (NULL, NULL)`),
+  // only emit an empty 0-range index scan when no top-level conjunct can raise
+  // a runtime fault (preserving mandatory error evaluation like `1/0 = 1`).
+  if (eval.spec.ranges.empty()) {
+    if (any_top_may_fault) {
+      return std::nullopt;
+    }
+    eval.matched_prefix = 1;
+    eval.min_eq_prefix = 0;
+    for (size_t or_idx : or_conjunct_indices) {
+      eval.consumed[or_idx] = true;
+    }
+    FinalizeCandidateEval(&eval, table, index, conjuncts, get,
+                          parent_needed_table_cols, tbl_stats, catalog);
+    return eval;
+  }
+
+  for (size_t k = 0; k < base_indices.size(); ++k) {
+    if (base_consumed_all[k]) {
+      eval.consumed[base_indices[k]] = true;
+    }
+  }
+  if (all_or_branches_exact) {
+    for (size_t or_idx : or_conjunct_indices) {
+      eval.consumed[or_idx] = true;
+    }
+  }
+
+  eval.matched_prefix =
+      (min_matched_prefix == std::numeric_limits<size_t>::max())
+          ? 0
+          : min_matched_prefix;
+  eval.min_eq_prefix =
+      (min_eq_prefix == std::numeric_limits<size_t>::max()) ? 0 : min_eq_prefix;
+
+  FinalizeCandidateEval(&eval, table, index, conjuncts, get,
+                        parent_needed_table_cols, tbl_stats, catalog);
   return eval;
 }
 
 bool IsBetterM2RboCandidate(const IndexCandidateEval& a,
                             const IndexCandidateEval& b) noexcept {
+  // Single-row PK point lookup always beats multi-range/non-unique scans.
+  const bool a_single_pk = a.is_pk_point && a.spec.ranges.size() == 1;
+  const bool b_single_pk = b.is_pk_point && b.spec.ranges.size() == 1;
+  if (a_single_pk != b_single_pk) return a_single_pk;
   if (a.is_pk_point != b.is_pk_point) return a.is_pk_point;
   if (a.is_unique_point != b.is_unique_point) return a.is_unique_point;
   if (a.matched_prefix != b.matched_prefix) {
     return a.matched_prefix > b.matched_prefix;
   }
   if (a.no_extra_lookup != b.no_extra_lookup) return a.no_extra_lookup;
-  const size_t a_eq = a.spec.eq_prefix_exprs.size();
-  const size_t b_eq = b.spec.eq_prefix_exprs.size();
-  if (a_eq != b_eq) return a_eq > b_eq;
+  if (a.min_eq_prefix != b.min_eq_prefix) {
+    return a.min_eq_prefix > b.min_eq_prefix;
+  }
+  if (a.consumed_count != b.consumed_count) {
+    return a.consumed_count > b.consumed_count;
+  }
+  if (a.spec.ranges.size() != b.spec.ranges.size()) {
+    return a.spec.ranges.size() < b.spec.ranges.size();
+  }
   if (a.is_pk != b.is_pk) return a.is_pk;
   return a.tie_index_id < b.tie_index_id;
 }
@@ -495,8 +908,10 @@ bool IsBetterCostedCandidate(const IndexCandidateEval& a,
   if (!has_stats) {
     return IsBetterM2RboCandidate(a, b);
   }
-  const bool a_pk1 = a.is_pk_point && a.est_scan_rows <= 1.0;
-  const bool b_pk1 = b.is_pk_point && b.est_scan_rows <= 1.0;
+  const bool a_pk1 =
+      a.is_pk_point && a.spec.ranges.size() == 1 && a.est_scan_rows <= 1.0;
+  const bool b_pk1 =
+      b.is_pk_point && b.spec.ranges.size() == 1 && b.est_scan_rows <= 1.0;
   if (a_pk1 != b_pk1) {
     return a_pk1;
   }
@@ -540,10 +955,28 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   std::vector<std::unique_ptr<BoundExpr>> conjuncts;
   FlattenAndConjuncts(filter_owner->predicate->Clone(), &conjuncts);
 
-  std::vector<std::optional<ExtractedComparison>> extracted;
+  std::vector<std::optional<ExtractedPredicate>> extracted;
   extracted.reserve(conjuncts.size());
-  for (const auto& c : conjuncts) {
-    extracted.push_back(TryExtractColComparison(*c, get));
+
+  // Identify top-level `OR` conjuncts eligible for multi-range expansion.
+  struct TopOrInfo {
+    size_t conjunct_idx = 0;
+    std::vector<const BoundExpr*> disjuncts;
+  };
+  std::vector<TopOrInfo> top_ors;
+
+  for (size_t i = 0; i < conjuncts.size(); ++i) {
+    const BoundExpr* c = conjuncts[i].get();
+    extracted.push_back(c ? TryExtractColPredicate(*c, get) : std::nullopt);
+
+    if (c != nullptr && c->kind == BoundExprKind::BOOL &&
+        static_cast<const BoundBoolExpr&>(*c).op == BoolOp::OR) {
+      std::vector<const BoundExpr*> disjuncts;
+      CollectOrDisjunctViews(c, &disjuncts);
+      if (!disjuncts.empty() && disjuncts.size() <= kMaxIndexOrBranches) {
+        top_ors.push_back(TopOrInfo{i, std::move(disjuncts)});
+      }
+    }
   }
 
   std::optional<TableStats> tbl_stats;
@@ -551,14 +984,9 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     tbl_stats = catalog->GetTableStats(get.table->table_id);
   }
   const bool has_stats = tbl_stats.has_value();
-  const auto get_stat_map =
-      CostModel::ResolveLogicalColumnStatMap(get, catalog);
 
   std::optional<IndexCandidateEval> best;
-  auto consider = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
-    auto cand = EvaluateIndexCandidate(
-        *get.table, idx_opt, conjuncts, extracted, get,
-        parent_needed_table_cols, get_stat_map, tbl_stats);
+  auto accept_if_better = [&](std::optional<IndexCandidateEval> cand) {
     if (cand.has_value() &&
         (!best.has_value() ||
          IsBetterCostedCandidate(*cand, *best, has_stats))) {
@@ -566,17 +994,78 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     }
   };
 
-  consider(std::nullopt);
+  auto consider_index = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
+    std::vector<uint32_t> key_cols;
+    if (!idx_opt.has_value()) {
+      if (get.table->has_hidden_rowid || get.table->pk_col_indices.empty()) {
+        return;
+      }
+      key_cols = get.table->pk_col_indices;
+    } else {
+      if (idx_opt->key_columns.empty()) {
+        return;
+      }
+      key_cols.reserve(idx_opt->key_columns.size());
+      for (const IndexColumnDef& kc : idx_opt->key_columns) {
+        key_cols.push_back(kc.col_idx);
+      }
+    }
+
+    // 1. Baseline single-range candidate from top-level non-OR predicates.
+    accept_if_better(EvaluateSingleRangeCandidate(
+        *get.table, idx_opt, key_cols, conjuncts, extracted, get,
+        parent_needed_table_cols, tbl_stats, catalog));
+
+    // 2. Single-OR multi-range candidates (`IN`, `NOT BETWEEN`, same-index `OR`).
+    for (const TopOrInfo& info : top_ors) {
+      std::vector<std::vector<const BoundExpr*>> combos;
+      combos.reserve(info.disjuncts.size());
+      for (const BoundExpr* d : info.disjuncts) {
+        combos.push_back({d});
+      }
+      accept_if_better(EvaluateMultiRangeCandidate(
+          *get.table, idx_opt, key_cols, conjuncts, extracted,
+          {info.conjunct_idx}, combos, get, parent_needed_table_cols,
+          tbl_stats, catalog));
+    }
+
+    // 3. Bounded 2-OR cross-product candidates (`a IN (1, 2) AND b IN (10, 20)`
+    //    on composite index `(a, b)` when `|D1| * |D2| <= 64`).
+    if (key_cols.size() >= 2 && top_ors.size() >= 2) {
+      for (size_t i = 0; i < top_ors.size(); ++i) {
+        for (size_t j = i + 1; j < top_ors.size(); ++j) {
+          const size_t prod =
+              top_ors[i].disjuncts.size() * top_ors[j].disjuncts.size();
+          if (prod == 0 || prod > kMaxIndexCrossProductBranches) {
+            continue;
+          }
+          std::vector<std::vector<const BoundExpr*>> combos;
+          combos.reserve(prod);
+          for (const BoundExpr* d1 : top_ors[i].disjuncts) {
+            for (const BoundExpr* d2 : top_ors[j].disjuncts) {
+              combos.push_back({d1, d2});
+            }
+          }
+          accept_if_better(EvaluateMultiRangeCandidate(
+              *get.table, idx_opt, key_cols, conjuncts, extracted,
+              {top_ors[i].conjunct_idx, top_ors[j].conjunct_idx}, combos, get,
+              parent_needed_table_cols, tbl_stats, catalog));
+        }
+      }
+    }
+  };
+
+  consider_index(std::nullopt);
   for (const IndexCatalogEntry& idx : get.table->indexes) {
     // MVCC index snapshot safety (`created_commit_ts`): skip any secondary
-    // index backfilled strictly after the caller's snapshot (`idx.created_commit_ts
-    // > snapshot_read_ts`), falling back to `SeqScan` (or older indexes).
-    // Uncommitted indexes in the creating transaction's own overlay carry
-    // `created_commit_ts == 0` so RYOW scans succeed immediately.
+    // index backfilled strictly after the caller's snapshot
+    // (`idx.created_commit_ts > snapshot_read_ts`), falling back to `SeqScan`
+    // (or older indexes). Uncommitted indexes in the creating transaction's
+    // own overlay carry `created_commit_ts == 0` so RYOW scans succeed.
     if (idx.created_commit_ts > snapshot_read_ts) {
       continue;
     }
-    consider(idx);
+    consider_index(idx);
   }
 
   if (!best.has_value()) {
@@ -584,13 +1073,14 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   // Cost-based SeqScan vs IndexScan cutoff when TableStats is available:
-  // compare `SeqScan (N * 1.0)` vs `IndexScan (est_rows * factor + 2.0)`,
-  // while always keeping PK point lookups (`est_rows <= 1`).
+  // compare `SeqScan (N * 1.0)` vs `IndexScan (est_rows * factor + 2 * ranges)`,
+  // while always keeping single-row PK point lookups (`est_rows <= 1`).
   if (has_stats) {
     const double seq_cost =
         CostModel::EstimateSeqScanCost(static_cast<double>(tbl_stats->row_count));
     const bool always_prefer_pk =
-        best->is_pk_point && best->est_scan_rows <= 1.0;
+        best->is_pk_point && best->spec.ranges.size() == 1 &&
+        best->est_scan_rows <= 1.0;
     if (!always_prefer_pk && best->est_cost > seq_cost) {
       return filter_owner;
     }

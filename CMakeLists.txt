@@ -191,6 +191,7 @@ if(BUILD_TESTING)
     tests/unit/m3_stats_analyze_test.cpp
     tests/unit/m2_planner_explain_test.cpp
     tests/unit/m3_optimizer_test.cpp
+    tests/unit/p2_3_multirange_like_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp

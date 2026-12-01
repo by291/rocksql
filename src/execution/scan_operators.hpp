@@ -101,13 +101,21 @@ class PhysicalVirtualScan final : public PhysicalSource {
 // columns are decoded straight from `(index_key, index_val)` without reading
 // the base table row.
 //
-// Runtime bound evaluation (P1.2 / `R2-a`):
-//   On the first `GetData()` call, `EnsureBoundsEvaluated()` evaluates every
-//   expression in `spec_.eq_prefix_exprs`, `spec_.range_low`, and
-//   `spec_.range_high` once against a 1-row, 0-column synthetic `DataChunk`
-//   using `exec_ctx_`. If any bound evaluates to `NULL`, `has_null_bound_` is
-//   set and the scan short-circuits cleanly to `SourceResult::FINISHED` (0 rows)
-//   without reaching `KeyCodec`.
+// Multi-Range & Runtime Bound Evaluation (P1.2 + P2.3):
+//   - On the first `GetData()` call, `EnsureBoundsEvaluated()` evaluates every
+//     `IndexScanRange` in `spec_.ranges` independently against a 1-row,
+//     0-column synthetic `DataChunk` using `exec_ctx_`.
+//   - If any bound within a single range evaluates to `NULL`, ONLY that range
+//     is discarded so sibling ranges in `IN ($1, $2)` / `OR` scans still emit
+//     their matching rows.
+//   - If all surviving ranges are unique point lookups, point keys are sorted
+//     and deduplicated for the `txn_->Get()` fast path. Otherwise, all ranges
+//     are translated into exact half-open byte intervals `[start_key, end_key)`
+//     (preserving `ASC`/`DESC` and unique `0x00`/`0x01` partitions), sorted,
+//     and coalesced so overlapping `OR` / `IN` ranges never emit duplicate rows.
+//   - `ResetForResolvedRanges()` allows `IndexNestedLoopProbeOp` to reuse one
+//     pre-initialized `PhysicalIndexScan` across outer probe rows with zero
+//     per-row metadata setup overhead.
 class PhysicalIndexScan final : public PhysicalSource {
  public:
   PhysicalIndexScan(std::shared_ptr<const TableCatalogEntry> table,
@@ -126,11 +134,24 @@ class PhysicalIndexScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
-  // Materialized scalar range bound produced once by `EnsureBoundsEvaluated()`.
+  // Materialized scalar range bound produced once by `EnsureBoundsEvaluated()`
+  // or passed directly by `IndexNestedLoopProbeOp`.
   struct ResolvedRangeBound {
     Value value;
     bool inclusive = true;
   };
+
+  // Fully evaluated key-space interval ready for RocksDB key encoding.
+  struct ResolvedRange {
+    std::vector<Value> eq_prefix;
+    std::optional<ResolvedRangeBound> range_low;
+    std::optional<ResolvedRangeBound> range_high;
+    bool is_point_lookup = false;
+  };
+
+  // Resets scan cursor state and installs pre-evaluated `ranges` for a fresh
+  // probe cycle (closing any active `TxnIterator` first).
+  void ResetForResolvedRanges(std::vector<ResolvedRange> ranges) noexcept;
 
  private:
   struct CoveringSlot {
@@ -144,6 +165,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   };
 
   [[nodiscard]] Status EnsureBoundsEvaluated();
+  [[nodiscard]] bool AllResolvedPointLookups() const noexcept;
+  [[nodiscard]] Status InitPointLookups();
   [[nodiscard]] Result<SourceResult> GetDataPointLookup(DataChunk* chunk);
   [[nodiscard]] Result<SourceResult> GetDataRangeScan(DataChunk* chunk);
   [[nodiscard]] Status InitRangeScans();
@@ -161,17 +184,16 @@ class PhysicalIndexScan final : public PhysicalSource {
   const Transaction* txn_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
 
-  std::vector<Value> resolved_eq_prefix_;
-  std::optional<ResolvedRangeBound> resolved_range_low_;
-  std::optional<ResolvedRangeBound> resolved_range_high_;
+  std::vector<ResolvedRange> resolved_ranges_;
   bool bounds_evaluated_ = false;
-  bool has_null_bound_ = false;
+
+  std::vector<std::string> point_keys_;
+  size_t point_cursor_ = 0;
 
   std::vector<ScanRange> scan_ranges_;
   size_t range_cursor_ = 0;
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
-  bool point_finished_ = false;
   bool covering_slots_valid_ = true;
 };
 

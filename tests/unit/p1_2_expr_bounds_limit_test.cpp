@@ -230,9 +230,11 @@ TEST(P12ExprBoundsLimitTest, PhysicalIndexScanEvaluatesParamAndNullShortCircuit)
     std::unique_ptr<Transaction> txn = env.db->txn_manager()->Begin();
 
     IndexScanSpec spec;
-    spec.eq_prefix_exprs.push_back(
+    IndexScanRange rng;
+    rng.eq_prefix_exprs.push_back(
         std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4}));
-    spec.is_point_lookup = true;
+    rng.is_point_lookup = true;
+    spec.ranges.push_back(std::move(rng));
 
     std::vector<Value> params{param_val};
     ExecContext exec_ctx;
@@ -296,11 +298,13 @@ TEST(P12ExprBoundsLimitTest, PhysicalIndexScanPropagatesBoundEvalError) {
   // (`1 / $1`), then bind `$1 = 0` so `EnsureBoundsEvaluated()` propagates
   // `SqlState::DIVISION_BY_ZERO` (`22012`).
   IndexScanSpec spec;
-  spec.eq_prefix_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+  IndexScanRange rng;
+  rng.eq_prefix_exprs.push_back(std::make_unique<BoundBinaryExpr>(
       BinaryOp::DIV, LogicalType{TypeId::INT4},
       std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
       std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4})));
-  spec.is_point_lookup = true;
+  rng.is_point_lookup = true;
+  spec.ranges.push_back(std::move(rng));
 
   std::vector<Value> params{Value::MakeInt4(0)};
   ExecContext exec_ctx;
@@ -382,7 +386,7 @@ TEST(P12ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
     const auto* scan =
         static_cast<const PhysicalIndexScanNode*>(plan->children[0].get());
     EXPECT_FALSE(scan->spec.index.has_value());
-    EXPECT_TRUE(scan->spec.is_point_lookup);
+    EXPECT_TRUE(scan->spec.AllPointLookups());
     EXPECT_NE(exp.find("IndexScan on users using PRIMARY"), std::string::npos)
         << exp;
     EXPECT_NE(exp.find("cond=[id = $1]"), std::string::npos) << exp;
@@ -599,9 +603,10 @@ TEST(P12ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
         << inner_exp;
     const auto* scan =
         static_cast<const PhysicalIndexScanNode*>(inner_phys->children[0].get());
-    EXPECT_TRUE(scan->spec.is_point_lookup);
-    ASSERT_EQ(scan->spec.eq_prefix_exprs.size(), 1u);
-    EXPECT_EQ(scan->spec.eq_prefix_exprs[0]->kind,
+    EXPECT_TRUE(scan->spec.AllPointLookups());
+    ASSERT_EQ(scan->spec.ranges.size(), 1u);
+    ASSERT_EQ(scan->spec.ranges[0].eq_prefix_exprs.size(), 1u);
+    EXPECT_EQ(scan->spec.ranges[0].eq_prefix_exprs[0]->kind,
               BoundExprKind::OUTER_COLUMN_REF);
     EXPECT_NE(inner_exp.find("cond=[id = outer#ref_id]"), std::string::npos)
         << inner_exp;
@@ -699,7 +704,7 @@ TEST(P12ExprBoundsLimitTest, CompositeDescAndUniquePartialPrefixDynamicRange) {
     const auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_u_grp_tag");
-    EXPECT_FALSE(scan->spec.is_point_lookup);
+    EXPECT_FALSE(scan->spec.AllPointLookups());
 
     auto res = env.ExecPrepared("s_uniq_partial", kSql, {"1"});
     ASSERT_TRUE(res.ok()) << res.status().message();

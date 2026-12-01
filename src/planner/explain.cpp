@@ -468,32 +468,63 @@ std::string FormatIndexConditions(const TableCatalogEntry* table,
     return fmt::format("key{}", key_pos);
   };
 
-  std::vector<std::string> parts;
-  parts.reserve(spec.eq_prefix_exprs.size() + 2);
-  for (size_t i = 0; i < spec.eq_prefix_exprs.size(); ++i) {
-    parts.push_back(fmt::format(
-        "{} = {}", col_name_for(i),
-        FormatBoundExpr(spec.eq_prefix_exprs[i].get(), nullptr, false,
-                        subplan_labels)));
+  auto format_single_range = [&](const IndexScanRange& rng,
+                                 bool parenthesize_multi) -> std::string {
+    std::vector<std::string> parts;
+    parts.reserve(rng.eq_prefix_exprs.size() + 2);
+    for (size_t i = 0; i < rng.eq_prefix_exprs.size(); ++i) {
+      parts.push_back(fmt::format(
+          "{} = {}", col_name_for(i),
+          FormatBoundExpr(rng.eq_prefix_exprs[i].get(), nullptr, false,
+                          subplan_labels)));
+    }
+
+    const size_t range_pos = rng.eq_prefix_exprs.size();
+    if (rng.range_low.has_value()) {
+      const char* op = rng.range_low->inclusive ? ">=" : ">";
+      parts.push_back(fmt::format(
+          "{} {} {}", col_name_for(range_pos), op,
+          FormatBoundExpr(rng.range_low->expr.get(), nullptr, false,
+                          subplan_labels)));
+    }
+    if (rng.range_high.has_value()) {
+      const char* op = rng.range_high->inclusive ? "<=" : "<";
+      parts.push_back(fmt::format(
+          "{} {} {}", col_name_for(range_pos), op,
+          FormatBoundExpr(rng.range_high->expr.get(), nullptr, false,
+                          subplan_labels)));
+    }
+
+    if (parenthesize_multi && parts.size() > 1) {
+      return fmt::format("({})", fmt::join(parts, ", "));
+    }
+    return fmt::format("{}", fmt::join(parts, ", "));
+  };
+
+  if (spec.ranges.empty()) {
+    return "[]";
   }
 
-  const size_t range_pos = spec.eq_prefix_exprs.size();
-  if (spec.range_low.has_value()) {
-    const char* op = spec.range_low->inclusive ? ">=" : ">";
-    parts.push_back(fmt::format(
-        "{} {} {}", col_name_for(range_pos), op,
-        FormatBoundExpr(spec.range_low->expr.get(), nullptr, false,
-                        subplan_labels)));
-  }
-  if (spec.range_high.has_value()) {
-    const char* op = spec.range_high->inclusive ? "<=" : "<";
-    parts.push_back(fmt::format(
-        "{} {} {}", col_name_for(range_pos), op,
-        FormatBoundExpr(spec.range_high->expr.get(), nullptr, false,
-                        subplan_labels)));
+  if (spec.ranges.size() == 1) {
+    return fmt::format("[{}]", format_single_range(spec.ranges[0], false));
   }
 
-  return fmt::format("[{}]", fmt::join(parts, ", "));
+  // Cap multi-range EXPLAIN display at 4 intervals so large IN (...) lists stay
+  // concise and readable.
+  constexpr size_t kMaxDisplayedRanges = 4;
+  const size_t display_count =
+      std::min(spec.ranges.size(), kMaxDisplayedRanges);
+  std::vector<std::string> range_strs;
+  range_strs.reserve(display_count);
+  for (size_t i = 0; i < display_count; ++i) {
+    range_strs.push_back(format_single_range(spec.ranges[i], true));
+  }
+
+  if (spec.ranges.size() > kMaxDisplayedRanges) {
+    return fmt::format("[{} ... (+{} more)]", fmt::join(range_strs, " OR "),
+                       spec.ranges.size() - kMaxDisplayedRanges);
+  }
+  return fmt::format("[{}]", fmt::join(range_strs, " OR "));
 }
 
 // Concatenates `[lhs || rhs]` column schemas for formatting `SEMI`/`ANTI`
@@ -562,7 +593,9 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
               ? std::string_view(scan.spec.index->index_name)
               : std::string_view("PRIMARY");
       const std::string_view mode =
-          scan.spec.is_point_lookup ? "point" : "range";
+          scan.spec.AllPointLookups()
+              ? (scan.spec.ranges.size() > 1 ? "multi-point" : "point")
+              : (scan.spec.ranges.size() > 1 ? "multi-range" : "range");
       const std::string_view covering = scan.spec.is_covering ? "true" : "false";
 
       return fmt::format(

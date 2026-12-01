@@ -164,6 +164,118 @@ bool MatchLike(std::string_view text, std::string_view pattern,
   return pi == pattern.size();
 }
 
+namespace {
+
+// Returns true iff `sv` ends with a truncated 1..3-byte prefix of a valid
+// 2/3/4-byte UTF-8 sequence that could merge with a following continuation
+// byte (`0x80..0xBF`) in stored text.
+bool HasIncompleteTrailingUtf8(std::string_view sv) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+
+  // Walk backwards across up to 3 trailing continuation bytes (`10xxxxxx`).
+  size_t cont = 0;
+  while (cont < 3 && cont < sv.size()) {
+    const unsigned char b =
+        static_cast<unsigned char>(sv[sv.size() - 1 - cont]);
+    if ((b & 0xC0u) == 0x80u) {
+      ++cont;
+    } else {
+      break;
+    }
+  }
+
+  if (cont == sv.size()) {
+    // Only bare continuation bytes remain — not a valid UTF-8 lead prefix.
+    return false;
+  }
+
+  const unsigned char lead =
+      static_cast<unsigned char>(sv[sv.size() - 1 - cont]);
+  size_t expected_len = 1;
+  if ((lead & 0xE0u) == 0xC0u) {
+    expected_len = 2;
+  } else if ((lead & 0xF0u) == 0xE0u) {
+    expected_len = 3;
+  } else if ((lead & 0xF8u) == 0xF0u) {
+    expected_len = 4;
+  } else {
+    return false;
+  }
+
+  return (1u + cont) < expected_len;
+}
+
+}  // namespace
+
+LikePrefixAnalysis AnalyzeLikePrefix(std::string_view pattern) {
+  LikePrefixAnalysis out;
+  out.literal_prefix.reserve(pattern.size());
+
+  size_t pi = 0;
+  bool saw_wildcard = false;
+  bool has_malformed_utf8_token = false;
+
+  // Tokenize the leading literal segment using the exact `\` escape and UTF-8
+  // code-point stepping rules of `MatchLike(..., false)`.
+  while (pi < pattern.size()) {
+    const char ch = pattern[pi];
+    if (ch == '%' || ch == '_') {
+      saw_wildcard = true;
+      break;
+    }
+
+    const bool escaped = (ch == '\\' && pi + 1 < pattern.size());
+    const size_t lit_pi = escaped ? (pi + 1) : pi;
+    const size_t plen = Utf8CharLen(pattern, lit_pi);
+
+    // If a non-ASCII byte decoded with length 1 (truncated/malformed UTF-8 or
+    // a backslash splitting a multi-byte sequence), `MatchLike` compares
+    // code-point lengths (`tlen == plen`) rather than raw byte prefixes. Mark
+    // exactness unsafe so callers retain the residual `LIKE` filter.
+    const unsigned char first_byte = static_cast<unsigned char>(pattern[lit_pi]);
+    if ((first_byte & 0x80u) != 0 && plen == 1) {
+      has_malformed_utf8_token = true;
+    }
+
+    out.literal_prefix.append(pattern.substr(lit_pi, plen));
+    pi = lit_pi + plen;
+  }
+
+  // Case 1: No unescaped wildcards anywhere in the pattern.
+  if (!saw_wildcard) {
+    if (!has_malformed_utf8_token) {
+      out.is_exact_equality = true;
+      out.is_indexable = true;
+    } else if (!out.literal_prefix.empty()) {
+      out.is_indexable = true;
+    }
+    return out;
+  }
+
+  // Case 2: Pattern starts with `%` or `_` (empty literal prefix).
+  if (out.literal_prefix.empty()) {
+    return out;
+  }
+
+  // Case 3: Non-empty literal prefix followed by wildcards. Check whether
+  // every remaining byte in `pattern` is an unescaped `%`.
+  bool only_trailing_percent = true;
+  while (pi < pattern.size()) {
+    if (pattern[pi] != '%') {
+      only_trailing_percent = false;
+      break;
+    }
+    ++pi;
+  }
+
+  out.is_indexable = true;
+  out.is_exact_prefix = only_trailing_percent && !has_malformed_utf8_token &&
+                        !HasIncompleteTrailingUtf8(out.literal_prefix);
+  return out;
+}
+
 Status EvalPosixRegex(std::string_view text, std::string_view pattern_sv,
                       bool case_insensitive, bool negated, bool* out_matched) {
   bool matched = false;

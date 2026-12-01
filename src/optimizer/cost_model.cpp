@@ -16,7 +16,9 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/text_utils.hpp"
 #include "optimizer/optimizer.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -250,6 +252,32 @@ double EstimateDynamicComparisonSelectivity(BinaryOp op,
   return CostModel::kDefaultRangeSelectivity;
 }
 
+// Estimates selectivity for a case-sensitive `col LIKE <const>` pattern using
+// `AnalyzeLikePrefix` so longer literal prefixes receive proportionally lower
+// selectivity than generic wildcard scans.
+double EstimatePrefixLikeSelectivity(std::string_view pattern,
+                                     const ColumnStats* cs) noexcept {
+  const double non_null =
+      (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
+  const double ndv =
+      (cs != nullptr) ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
+                      : (1.0 / CostModel::kDefaultEqSelectivity);
+
+  const text_utils::LikePrefixAnalysis analysis =
+      text_utils::AnalyzeLikePrefix(pattern);
+  if (analysis.is_exact_equality) {
+    return std::clamp(non_null / ndv, 0.0, 1.0);
+  }
+  if (!analysis.is_indexable || analysis.literal_prefix.empty()) {
+    return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0, 1.0);
+  }
+
+  const size_t prefix_len = std::min<size_t>(analysis.literal_prefix.size(), 6);
+  const double heuristic = 0.25 * std::pow(0.5, static_cast<double>(prefix_len));
+  const double floor_sel = 1.0 / ndv;
+  return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
+}
+
 double EstimateSingleComparisonSelectivity(
     const BoundBinaryExpr& bin,
     const std::vector<ColumnStatSource>& col_sources) {
@@ -334,6 +362,12 @@ double EstimateSingleComparisonSelectivity(
     }
 
     case BinaryOp::LIKE:
+      if (bin.right != nullptr && bin.right->kind == BoundExprKind::CONSTANT &&
+          cmp.constant.Type().id == TypeId::TEXT) {
+        return EstimatePrefixLikeSelectivity(cmp.constant.GetText(), cs);
+      }
+      return CostModel::kDefaultRangeSelectivity;
+
     case BinaryOp::ILIKE:
     case BinaryOp::REGEX_MATCH:
     case BinaryOp::REGEX_NOT_MATCH:
@@ -344,6 +378,138 @@ double EstimateSingleComparisonSelectivity(
     default:
       return CostModel::kDefaultOtherSelectivity;
   }
+}
+
+// Estimates selectivity for a TEXT `[low_prefix, upper)` prefix range bound
+// (`col >= P AND col < PrefixUpperBound(P)`) inside `IndexScanRange`.
+std::optional<double> TryEstimateTextPrefixRangeSelectivity(
+    const std::optional<IndexKeyBound>& range_low,
+    const std::optional<IndexKeyBound>& range_high,
+    const ColumnStats* cs) noexcept {
+  if (!range_low.has_value() || !range_low->inclusive ||
+      range_low->expr == nullptr ||
+      range_low->expr->kind != BoundExprKind::CONSTANT) {
+    return std::nullopt;
+  }
+
+  const Value& lo_val =
+      static_cast<const BoundConstantExpr&>(*range_low->expr).value;
+  if (lo_val.IsNull() || lo_val.Type().id != TypeId::TEXT ||
+      lo_val.GetText().empty()) {
+    return std::nullopt;
+  }
+
+  const std::string& prefix = lo_val.GetText();
+  const std::string expected_upper = KeyCodec::PrefixUpperBound(prefix);
+
+  bool matches_prefix_upper = false;
+  if (expected_upper.empty()) {
+    matches_prefix_upper = !range_high.has_value();
+  } else if (range_high.has_value() && !range_high->inclusive &&
+             range_high->expr != nullptr &&
+             range_high->expr->kind == BoundExprKind::CONSTANT) {
+    const Value& hi_val =
+        static_cast<const BoundConstantExpr&>(*range_high->expr).value;
+    matches_prefix_upper = !hi_val.IsNull() &&
+                           hi_val.Type().id == TypeId::TEXT &&
+                           hi_val.GetText() == expected_upper;
+  }
+
+  if (!matches_prefix_upper) {
+    return std::nullopt;
+  }
+
+  const double non_null =
+      (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
+  const double ndv =
+      (cs != nullptr) ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
+                      : (1.0 / CostModel::kDefaultEqSelectivity);
+  const size_t prefix_len = std::min<size_t>(prefix.size(), 6);
+  const double heuristic = 0.25 * std::pow(0.5, static_cast<double>(prefix_len));
+  const double floor_sel = 1.0 / ndv;
+  return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
+}
+
+double EstimateSingleRangeSelectivity(
+    const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
+    const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
+    double base_rows) {
+  if (!tbl_stats.has_value() || tbl_stats->row_count == 0) {
+    if (rng.is_point_lookup) {
+      return 0.01;
+    }
+    if (rng.range_low.has_value() || rng.range_high.has_value()) {
+      if (auto text_sel = TryEstimateTextPrefixRangeSelectivity(
+              rng.range_low, rng.range_high, nullptr);
+          text_sel.has_value()) {
+        return *text_sel;
+      }
+    }
+    return CostModel::kDefaultRangeSelectivity;
+  }
+
+  double sel = 1.0;
+  for (size_t i = 0; i < rng.eq_prefix_exprs.size() && i < key_cols.size();
+       ++i) {
+    const uint32_t col_idx = key_cols[i];
+    const ColumnStats* cs =
+        (col_idx < table.columns.size())
+            ? FindColumnStats(*tbl_stats, table.columns[col_idx].col_id)
+            : nullptr;
+    if (cs != nullptr) {
+      const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+      const double ndv = static_cast<double>(std::max<uint64_t>(1, cs->ndv));
+      sel *= std::clamp(non_null / ndv, 0.0, 1.0);
+    } else {
+      sel *= CostModel::kDefaultEqSelectivity;
+    }
+  }
+
+  const size_t range_pos = rng.eq_prefix_exprs.size();
+  if ((rng.range_low.has_value() || rng.range_high.has_value()) &&
+      range_pos < key_cols.size()) {
+    const uint32_t col_idx = key_cols[range_pos];
+    const ColumnStats* cs =
+        (col_idx < table.columns.size())
+            ? FindColumnStats(*tbl_stats, table.columns[col_idx].col_id)
+            : nullptr;
+    if (auto text_sel = TryEstimateTextPrefixRangeSelectivity(
+            rng.range_low, rng.range_high, cs);
+        text_sel.has_value()) {
+      sel *= *text_sel;
+    } else if (cs != nullptr) {
+      auto extract_const_double =
+          [](const std::optional<IndexKeyBound>& bound)
+              -> std::optional<double> {
+        if (!bound.has_value() || bound->expr == nullptr ||
+            bound->expr->kind != BoundExprKind::CONSTANT) {
+          return std::nullopt;
+        }
+        return NumericLikeToDouble(
+            static_cast<const BoundConstantExpr&>(*bound->expr).value);
+      };
+
+      const std::optional<double> lo_d = extract_const_double(rng.range_low);
+      const std::optional<double> hi_d = extract_const_double(rng.range_high);
+      const bool lo_inc = rng.range_low ? rng.range_low->inclusive : true;
+      const bool hi_inc = rng.range_high ? rng.range_high->inclusive : true;
+      if ((rng.range_low.has_value() && !lo_d.has_value()) ||
+          (rng.range_high.has_value() && !hi_d.has_value())) {
+        const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+        sel *= std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
+                          1.0);
+      } else {
+        sel *= EstimateRangeFraction(*cs, lo_d, lo_inc, hi_d, hi_inc);
+      }
+    } else {
+      sel *= CostModel::kDefaultRangeSelectivity;
+    }
+  }
+
+  if (rng.is_point_lookup && base_rows > 0.0) {
+    sel = std::min(sel, 1.0 / base_rows);
+  }
+  return std::clamp(sel, 0.0, 1.0);
 }
 
 std::vector<ColumnStatSource> BuildScanColumnSources(
@@ -372,82 +538,7 @@ std::vector<ColumnStatSource> BuildScanColumnSources(
   return sources;
 }
 
-double EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
-                                    const IndexScanSpec& spec,
-                                    const Catalog* catalog) {
-  if (catalog == nullptr) {
-    return spec.is_point_lookup ? 0.01 : CostModel::kDefaultRangeSelectivity;
-  }
-  auto tbl_stats = catalog->GetTableStats(table.table_id);
-  if (!tbl_stats.has_value() || tbl_stats->row_count == 0) {
-    return spec.is_point_lookup ? 0.01 : CostModel::kDefaultRangeSelectivity;
-  }
-
-  std::vector<uint32_t> key_cols;
-  if (spec.index.has_value()) {
-    for (const IndexColumnDef& kc : spec.index->key_columns) {
-      key_cols.push_back(kc.col_idx);
-    }
-  } else {
-    key_cols = table.pk_col_indices;
-  }
-
-  double sel = 1.0;
-  for (size_t i = 0; i < spec.eq_prefix_exprs.size() && i < key_cols.size();
-       ++i) {
-    const uint32_t col_idx = key_cols[i];
-    const ColumnStats* cs =
-        (col_idx < table.columns.size())
-            ? FindColumnStats(*tbl_stats, table.columns[col_idx].col_id)
-            : nullptr;
-    if (cs != nullptr) {
-      const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
-      const double ndv = static_cast<double>(std::max<uint64_t>(1, cs->ndv));
-      sel *= std::clamp(non_null / ndv, 0.0, 1.0);
-    } else {
-      sel *= CostModel::kDefaultEqSelectivity;
-    }
-  }
-
-  const size_t range_pos = spec.eq_prefix_exprs.size();
-  if ((spec.range_low.has_value() || spec.range_high.has_value()) &&
-      range_pos < key_cols.size()) {
-    const uint32_t col_idx = key_cols[range_pos];
-    const ColumnStats* cs =
-        (col_idx < table.columns.size())
-            ? FindColumnStats(*tbl_stats, table.columns[col_idx].col_id)
-            : nullptr;
-    if (cs != nullptr) {
-      auto extract_const_double =
-          [](const std::optional<IndexKeyBound>& bound)
-              -> std::optional<double> {
-        if (!bound.has_value() || bound->expr == nullptr ||
-            bound->expr->kind != BoundExprKind::CONSTANT) {
-          return std::nullopt;
-        }
-        return NumericLikeToDouble(
-            static_cast<const BoundConstantExpr&>(*bound->expr).value);
-      };
-
-      const std::optional<double> lo_d = extract_const_double(spec.range_low);
-      const std::optional<double> hi_d = extract_const_double(spec.range_high);
-      const bool lo_inc = spec.range_low ? spec.range_low->inclusive : true;
-      const bool hi_inc = spec.range_high ? spec.range_high->inclusive : true;
-      if ((spec.range_low.has_value() && !lo_d.has_value()) ||
-          (spec.range_high.has_value() && !hi_d.has_value())) {
-        const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
-        sel *= std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
-                          1.0);
-      } else {
-        sel *= EstimateRangeFraction(*cs, lo_d, lo_inc, hi_d, hi_inc);
-      }
-    } else {
-      sel *= CostModel::kDefaultRangeSelectivity;
-    }
-  }
-
-  return std::clamp(sel, 0.0, 1.0);
-}
+// (Replaced by `CostModel::EstimateIndexSpecSelectivity` below.)
 
 std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     const PhysicalPlanNode& node, const Catalog* catalog) {
@@ -778,10 +869,48 @@ double CostModel::EstimateSeqScanCost(double table_rows) noexcept {
   return std::max(0.0, table_rows) * 1.0;
 }
 
-double CostModel::EstimateIndexScanCost(double est_rows,
-                                        bool no_extra_lookup) noexcept {
+double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
+                                        size_t range_count) noexcept {
   const double clamped = std::max(0.0, est_rows);
-  return clamped * (no_extra_lookup ? 1.2 : 4.0) + 2.0;
+  const double seeks = static_cast<double>(std::max<size_t>(1, range_count));
+  return clamped * (no_extra_lookup ? 1.2 : 4.0) + 2.0 * seeks;
+}
+
+double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
+                                               const IndexScanSpec& spec,
+                                               const Catalog* catalog) {
+  if (spec.ranges.empty()) {
+    return 0.0;
+  }
+
+  std::optional<TableStats> tbl_stats;
+  if (catalog != nullptr) {
+    tbl_stats = catalog->GetTableStats(table.table_id);
+  }
+  const double base_rows =
+      (tbl_stats.has_value() && tbl_stats->row_count > 0)
+          ? static_cast<double>(tbl_stats->row_count)
+          : kDefaultTableRows;
+
+  std::vector<uint32_t> key_cols;
+  if (spec.index.has_value()) {
+    key_cols.reserve(spec.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+  } else {
+    key_cols = table.pk_col_indices;
+  }
+
+  // Combine per-range selectivities using inclusion-exclusion independence so
+  // overlapping multi-range OR/IN scans remain bounded cleanly in `[0, 1]`.
+  double fail_prob = 1.0;
+  for (const IndexScanRange& rng : spec.ranges) {
+    const double rng_sel = EstimateSingleRangeSelectivity(
+        table, key_cols, rng, tbl_stats, base_rows);
+    fail_prob *= (1.0 - rng_sel);
+  }
+  return std::clamp(1.0 - fail_prob, 0.0, 1.0);
 }
 
 CostEstimate CostModel::EstimateJoinStep(
@@ -925,12 +1054,15 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const double sel =
           EstimateIndexSpecSelectivity(*scan.table, scan.spec, catalog);
       double est_rows = base_rows * sel;
-      if (scan.spec.is_point_lookup) {
-        est_rows = std::min(est_rows, 1.0);
+      if (scan.spec.AllPointLookups()) {
+        est_rows = std::min(est_rows,
+                            static_cast<double>(scan.spec.ranges.size()));
       }
       const bool no_extra =
           !scan.spec.index.has_value() || scan.spec.is_covering;
-      return CostEstimate{est_rows, EstimateIndexScanCost(est_rows, no_extra)};
+      return CostEstimate{
+          est_rows,
+          EstimateIndexScanCost(est_rows, no_extra, scan.spec.ranges.size())};
     }
 
     case LogicalPlanKind::VALUES: {
@@ -1164,12 +1296,15 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const double sel =
           EstimateIndexSpecSelectivity(*scan.table, scan.spec, catalog);
       double est_rows = base_rows * sel;
-      if (scan.spec.is_point_lookup) {
-        est_rows = std::min(est_rows, 1.0);
+      if (scan.spec.AllPointLookups()) {
+        est_rows = std::min(est_rows,
+                            static_cast<double>(scan.spec.ranges.size()));
       }
       const bool no_extra =
           !scan.spec.index.has_value() || scan.spec.is_covering;
-      return CostEstimate{est_rows, EstimateIndexScanCost(est_rows, no_extra)};
+      return CostEstimate{
+          est_rows,
+          EstimateIndexScanCost(est_rows, no_extra, scan.spec.ranges.size())};
     }
 
     case PhysicalPlanKind::VALUES: {
@@ -1549,6 +1684,12 @@ double EstimateLogicalSingleComparisonSelectivity(
     }
 
     case BinaryOp::LIKE:
+      if (bin.right != nullptr && bin.right->kind == BoundExprKind::CONSTANT &&
+          cmp.constant.Type().id == TypeId::TEXT) {
+        return EstimatePrefixLikeSelectivity(cmp.constant.GetText(), cs);
+      }
+      return CostModel::kDefaultRangeSelectivity;
+
     case BinaryOp::ILIKE:
     case BinaryOp::REGEX_MATCH:
     case BinaryOp::REGEX_NOT_MATCH:

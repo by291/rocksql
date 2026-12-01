@@ -51,6 +51,34 @@ namespace rocksql::text_utils {
 [[nodiscard]] bool MatchLike(std::string_view text, std::string_view pattern,
                              bool case_insensitive) noexcept;
 
+// Result of statically analyzing a case-sensitive SQL `LIKE` pattern for
+// index range scan eligibility.
+//
+// Soundness invariants relative to `MatchLike(..., /*case_insensitive=*/false)`:
+//   - `is_exact_equality == true`: the pattern contains no unescaped `%` or `_`
+//     wildcards and only well-formed UTF-8 literal tokens, so `col LIKE pat` is
+//     100% equivalent to `col = literal_prefix` (even when `literal_prefix` is
+//     empty for `LIKE ''`).
+//   - `is_exact_prefix == true`: every character following `literal_prefix` is
+//     an unescaped `%`, `literal_prefix` is non-empty, and all literal tokens
+//     respect UTF-8 code-point boundaries, so `col LIKE pat` is 100% equivalent
+//     to `[literal_prefix, PrefixUpperBound(literal_prefix))` (or
+//     `col >= literal_prefix` if `PrefixUpperBound` is empty).
+//   - `is_indexable == true` with both exact flags `false`: `literal_prefix` is
+//     a sound byte-prefix superset (e.g., `LIKE 'abc_def'`, `LIKE 'abc%xyz'`,
+//     or a truncated/malformed UTF-8 lead byte before `%`), so the index range
+//     scan must retain the original `LIKE` predicate in a residual filter.
+struct LikePrefixAnalysis {
+  std::string literal_prefix;
+  bool is_exact_equality = false;
+  bool is_exact_prefix = false;
+  bool is_indexable = false;
+};
+
+// Extracts the longest static literal prefix from a case-sensitive SQL `LIKE`
+// pattern using the exact `\` escape semantics of `MatchLike`.
+[[nodiscard]] LikePrefixAnalysis AnalyzeLikePrefix(std::string_view pattern);
+
 // Evaluates PostgreSQL POSIX ERE text regular expression matching (`~`, `!~`,
 // `~*`, `!~*`). Invalid regex patterns (`std::regex_error`) are caught and
 // mapped cleanly to `SqlState::INVALID_REGULAR_EXPRESSION` (`2201B`).

@@ -111,14 +111,16 @@ void CollectPlanSubqueries(const PhysicalPlanNode& node,
   switch (node.kind) {
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
-      for (const auto& e : scan.spec.eq_prefix_exprs) {
-        CollectSubqueryExprs(e.get(), out);
-      }
-      if (scan.spec.range_low.has_value()) {
-        CollectSubqueryExprs(scan.spec.range_low->expr.get(), out);
-      }
-      if (scan.spec.range_high.has_value()) {
-        CollectSubqueryExprs(scan.spec.range_high->expr.get(), out);
+      for (const IndexScanRange& rng : scan.spec.ranges) {
+        for (const auto& e : rng.eq_prefix_exprs) {
+          CollectSubqueryExprs(e.get(), out);
+        }
+        if (rng.range_low.has_value()) {
+          CollectSubqueryExprs(rng.range_low->expr.get(), out);
+        }
+        if (rng.range_high.has_value()) {
+          CollectSubqueryExprs(rng.range_high->expr.get(), out);
+        }
       }
       break;
     }

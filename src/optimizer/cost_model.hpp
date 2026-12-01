@@ -69,12 +69,20 @@ class CostModel {
       const std::vector<ColumnStatSource>& col_sources);
 
   // Computes the output row count and cost of a sequential scan vs an index
-  // scan over `table` using `catalog` stats (if present).
+  // scan over `table` using `catalog` stats (if present). `range_count`
+  // charges per-range RocksDB seek overhead (`2.0 * max(1, range_count)`).
   [[nodiscard]] static double EstimateSeqScanRows(const TableCatalogEntry& table,
                                                   const Catalog* catalog);
   [[nodiscard]] static double EstimateSeqScanCost(double table_rows) noexcept;
-  [[nodiscard]] static double EstimateIndexScanCost(double est_rows,
-                                                    bool no_extra_lookup) noexcept;
+  [[nodiscard]] static double EstimateIndexScanCost(
+      double est_rows, bool no_extra_lookup, size_t range_count = 1) noexcept;
+
+  // Estimates combined selectivity across all `IndexScanRange`s in `spec`
+  // (using inclusion-exclusion independence across ranges and prefix-length
+  // scaling for TEXT prefix ranges).
+  [[nodiscard]] static double EstimateIndexSpecSelectivity(
+      const TableCatalogEntry& table, const IndexScanSpec& spec,
+      const Catalog* catalog);
 
   // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
   // and `PhysicalPlanNode` annotation).

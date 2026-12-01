@@ -480,14 +480,16 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
-      for (const auto& e : scan.spec.eq_prefix_exprs) {
-        visit(e.get());
-      }
-      if (scan.spec.range_low.has_value()) {
-        visit(scan.spec.range_low->expr.get());
-      }
-      if (scan.spec.range_high.has_value()) {
-        visit(scan.spec.range_high->expr.get());
+      for (const IndexScanRange& rng : scan.spec.ranges) {
+        for (const auto& e : rng.eq_prefix_exprs) {
+          visit(e.get());
+        }
+        if (rng.range_low.has_value()) {
+          visit(rng.range_low->expr.get());
+        }
+        if (rng.range_high.has_value()) {
+          visit(rng.range_high->expr.get());
+        }
       }
       return;
     }

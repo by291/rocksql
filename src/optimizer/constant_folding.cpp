@@ -801,18 +801,18 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
 
     case LogicalPlanKind::INDEX_SCAN: {
       auto& scan = static_cast<LogicalIndexScan&>(*node);
-      for (auto& expr : scan.spec.eq_prefix_exprs) {
-        expr = FoldConstantExpr(std::move(expr));
-      }
-      if (scan.spec.range_low.has_value() &&
-          scan.spec.range_low->expr != nullptr) {
-        scan.spec.range_low->expr =
-            FoldConstantExpr(std::move(scan.spec.range_low->expr));
-      }
-      if (scan.spec.range_high.has_value() &&
-          scan.spec.range_high->expr != nullptr) {
-        scan.spec.range_high->expr =
-            FoldConstantExpr(std::move(scan.spec.range_high->expr));
+      for (IndexScanRange& rng : scan.spec.ranges) {
+        for (auto& expr : rng.eq_prefix_exprs) {
+          expr = FoldConstantExpr(std::move(expr));
+        }
+        if (rng.range_low.has_value() && rng.range_low->expr != nullptr) {
+          rng.range_low->expr =
+              FoldConstantExpr(std::move(rng.range_low->expr));
+        }
+        if (rng.range_high.has_value() && rng.range_high->expr != nullptr) {
+          rng.range_high->expr =
+              FoldConstantExpr(std::move(rng.range_high->expr));
+        }
       }
       return node;
     }

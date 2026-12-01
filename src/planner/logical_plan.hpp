@@ -52,11 +52,11 @@ struct ColumnSchema {
   bool operator==(const ColumnSchema&) const = default;
 };
 
-// Inclusive or exclusive boundary value (in SQL value space) on the key column
 // Single range bound on the index key column immediately following
-// `IndexScanSpec::eq_prefix_exprs`. `expr` is a scan-invariant scalar
+// `IndexScanRange::eq_prefix_exprs`. `expr` is a scan-invariant scalar
 // expression (constant, parameter `$n`, outer column reference, or pure scalar
-// expression) evaluated once at `PhysicalIndexScan` startup.
+// expression; or an outer-relation column ref inside INLJ) evaluated before
+// constructing RocksDB seek keys.
 struct IndexKeyBound {
   std::unique_ptr<BoundExpr> expr;
   bool inclusive = true;
@@ -66,40 +66,29 @@ struct IndexKeyBound {
   }
 };
 
-// Access-path specification selected by the Planner/Optimizer:
-//   - `index == std::nullopt`: Primary Key scan on `table->pk_col_indices`.
-//   - `index.has_value()`: Secondary or unique index scan on `*index`.
-//   - `eq_prefix_exprs`: Scan-invariant scalar expressions matching leading
-//     key columns `[0 .. m-1]`, coerced to each key column's exact `LogicalType`.
-//   - `range_low` / `range_high`: Optional lower/upper bound expressions on key
-//     column `m` expressed in SQL value space (even when
-//     `index->key_columns[m].is_desc` is true; `PhysicalIndexScan` evaluates
-//     each bound once at startup and translates `DESC` bounds into bytewise
-//     `[start_key, end_key)` scans).
-//   - `is_point_lookup`: True iff `range_low` and `range_high` are both absent,
-//     all key columns are equality-matched, and the candidate is unique
+// One contiguous key-space interval on an index:
+//   - `eq_prefix_exprs`: expressions matching leading key columns `[0 .. m-1]`,
+//     coerced to each key column's exact `LogicalType`.
+//   - `range_low` / `range_high`: optional SQL-space lower/upper bounds on key
+//     column `m` (translated into bytewise `[start_key, end_key)` scans by
+//     `PhysicalIndexScan`, including `DESC` inversion and NULL exclusion).
+//   - `is_point_lookup`: true iff `range_low` and `range_high` are both absent,
+//     all key columns are equality-matched, and the candidate index is unique
 //     (PRIMARY KEY or `index->is_unique`).
-//   - `is_covering`: True iff this is a secondary index scan AND every column
-//     in `projected_col_indices` is present in `(index->key_columns ∪
-//     table->pk_col_indices)`. Always `false` for PK scans (which already read
-//     the clustered table row directly).
-struct IndexScanSpec {
-  std::optional<IndexCatalogEntry> index;
+struct IndexScanRange {
   std::vector<std::unique_ptr<BoundExpr>> eq_prefix_exprs;
   std::optional<IndexKeyBound> range_low;
   std::optional<IndexKeyBound> range_high;
   bool is_point_lookup = false;
-  bool is_covering = false;
 
-  IndexScanSpec() = default;
-  IndexScanSpec(const IndexScanSpec&) = delete;
-  IndexScanSpec& operator=(const IndexScanSpec&) = delete;
-  IndexScanSpec(IndexScanSpec&&) noexcept = default;
-  IndexScanSpec& operator=(IndexScanSpec&&) noexcept = default;
+  IndexScanRange() = default;
+  IndexScanRange(const IndexScanRange&) = delete;
+  IndexScanRange& operator=(const IndexScanRange&) = delete;
+  IndexScanRange(IndexScanRange&&) noexcept = default;
+  IndexScanRange& operator=(IndexScanRange&&) noexcept = default;
 
-  [[nodiscard]] IndexScanSpec Clone() const {
-    IndexScanSpec copy;
-    copy.index = index;
+  [[nodiscard]] IndexScanRange Clone() const {
+    IndexScanRange copy;
     copy.eq_prefix_exprs.reserve(eq_prefix_exprs.size());
     for (const auto& e : eq_prefix_exprs) {
       copy.eq_prefix_exprs.push_back(e ? e->Clone() : nullptr);
@@ -111,6 +100,55 @@ struct IndexScanSpec {
       copy.range_high = range_high->Clone();
     }
     copy.is_point_lookup = is_point_lookup;
+    return copy;
+  }
+};
+
+// Access-path specification selected by the Planner/Optimizer:
+//   - `index == std::nullopt`: Primary Key scan on `table->pk_col_indices`.
+//   - `index.has_value()`: Secondary or unique index scan on `*index`.
+//   - `ranges`: One or more key-space intervals (`IN`, `OR`, `NOT BETWEEN`,
+//     prefix `LIKE`, or single point/range). At runtime, `PhysicalIndexScan`
+//     evaluates each range independently, drops NULL-bound ranges, and either
+//     deduplicates exact point keys (`AllPointLookups()`) or sorts and
+//     coalesces overlapping bytewise `[start_key, end_key)` intervals so every
+//     matching row is emitted at most once.
+//   - `is_covering`: True iff this is a secondary index scan AND every column
+//     in `projected_col_indices` is present in `(index->key_columns U
+//     table->pk_col_indices)`. Always `false` for PK scans (which already read
+//     the clustered table row directly).
+struct IndexScanSpec {
+  std::optional<IndexCatalogEntry> index;
+  std::vector<IndexScanRange> ranges;
+  bool is_covering = false;
+
+  IndexScanSpec() = default;
+  IndexScanSpec(const IndexScanSpec&) = delete;
+  IndexScanSpec& operator=(const IndexScanSpec&) = delete;
+  IndexScanSpec(IndexScanSpec&&) noexcept = default;
+  IndexScanSpec& operator=(IndexScanSpec&&) noexcept = default;
+
+  // Returns true iff `ranges` is non-empty and every range is a full-key
+  // unique point lookup eligible for the `txn_->Get` fast path.
+  [[nodiscard]] bool AllPointLookups() const noexcept {
+    if (ranges.empty()) {
+      return false;
+    }
+    for (const IndexScanRange& r : ranges) {
+      if (!r.is_point_lookup) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] IndexScanSpec Clone() const {
+    IndexScanSpec copy;
+    copy.index = index;
+    copy.ranges.reserve(ranges.size());
+    for (const IndexScanRange& r : ranges) {
+      copy.ranges.push_back(r.Clone());
+    }
     copy.is_covering = is_covering;
     return copy;
   }

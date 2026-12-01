@@ -502,29 +502,31 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
     case LogicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const LogicalIndexScan&>(logical);
 
-      // Deep-clone `IndexScanSpec` and validate every bound expression against
-      // an empty `SlotMap{}` so parameters, outer column refs, and uncorrelated
-      // subqueries survive (and get eagerly pre-planned) while any illegal
-      // local `BoundColumnRefExpr` fails fast during physical lowering.
+      // Deep-clone `IndexScanSpec` and validate every bound expression across
+      // all ranges against an empty `SlotMap{}` so parameters, outer column
+      // refs, and uncorrelated subqueries survive (and get eagerly pre-planned)
+      // while any illegal local `BoundColumnRefExpr` fails fast during lowering.
       IndexScanSpec phys_spec = scan.spec.Clone();
       const SlotMap empty_slots;
-      if (Status st = ResolvePhysicalExprList(phys_spec.eq_prefix_exprs,
-                                              empty_slots, lctx);
-          !st.ok()) {
-        return st;
-      }
-      if (phys_spec.range_low.has_value()) {
-        if (Status st = ResolvePhysicalExpr(phys_spec.range_low->expr.get(),
-                                            empty_slots, lctx);
+      for (IndexScanRange& rng : phys_spec.ranges) {
+        if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs,
+                                                empty_slots, lctx);
             !st.ok()) {
           return st;
         }
-      }
-      if (phys_spec.range_high.has_value()) {
-        if (Status st = ResolvePhysicalExpr(phys_spec.range_high->expr.get(),
-                                            empty_slots, lctx);
-            !st.ok()) {
-          return st;
+        if (rng.range_low.has_value()) {
+          if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
+                                              empty_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+        if (rng.range_high.has_value()) {
+          if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
+                                              empty_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
         }
       }
 

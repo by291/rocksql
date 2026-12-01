@@ -120,9 +120,10 @@ TEST(M2PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsE
   ASSERT_EQ(p1->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
   auto* idx1 = static_cast<const PhysicalIndexScanNode*>(p1->children[0].get());
   EXPECT_FALSE(idx1->spec.index.has_value());
-  EXPECT_TRUE(idx1->spec.is_point_lookup);
+  EXPECT_TRUE(idx1->spec.AllPointLookups());
   EXPECT_FALSE(idx1->spec.is_covering);
-  EXPECT_EQ(ConstBoundValues(idx1->spec.eq_prefix_exprs),
+  ASSERT_EQ(idx1->spec.ranges.size(), 1u);
+  EXPECT_EQ(ConstBoundValues(idx1->spec.ranges[0].eq_prefix_exprs),
             (std::vector<Value>{Value::MakeInt4(42)}));
   EXPECT_EQ(idx1->projected_col_indices, (std::vector<uint32_t>{2}));
 
@@ -139,16 +140,17 @@ TEST(M2PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsE
   auto* idx2 = static_cast<const PhysicalIndexScanNode*>(p2->children[0].get());
   ASSERT_TRUE(idx2->spec.index.has_value());
   EXPECT_EQ(idx2->spec.index->index_name, "idx_age");
-  EXPECT_FALSE(idx2->spec.is_point_lookup);
+  EXPECT_FALSE(idx2->spec.AllPointLookups());
   EXPECT_TRUE(idx2->spec.is_covering);
-  ASSERT_TRUE(idx2->spec.range_low.has_value());
-  EXPECT_EQ(ConstBoundValue(idx2->spec.range_low->expr.get()),
+  ASSERT_EQ(idx2->spec.ranges.size(), 1u);
+  ASSERT_TRUE(idx2->spec.ranges[0].range_low.has_value());
+  EXPECT_EQ(ConstBoundValue(idx2->spec.ranges[0].range_low->expr.get()),
             Value::MakeInt4(20));
-  EXPECT_TRUE(idx2->spec.range_low->inclusive);
-  ASSERT_TRUE(idx2->spec.range_high.has_value());
-  EXPECT_EQ(ConstBoundValue(idx2->spec.range_high->expr.get()),
+  EXPECT_TRUE(idx2->spec.ranges[0].range_low->inclusive);
+  ASSERT_TRUE(idx2->spec.ranges[0].range_high.has_value());
+  EXPECT_EQ(ConstBoundValue(idx2->spec.ranges[0].range_high->expr.get()),
             Value::MakeInt4(30));
-  EXPECT_FALSE(idx2->spec.range_high->inclusive);
+  EXPECT_FALSE(idx2->spec.ranges[0].range_high->inclusive);
 
   std::string e2 = Planner::FormatExplain(*p2);
   EXPECT_NE(e2.find("idx_age"), std::string::npos) << e2;
@@ -200,8 +202,9 @@ TEST(M2PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsA
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     EXPECT_FALSE(scan->spec.index.has_value());
-    EXPECT_TRUE(scan->spec.is_point_lookup);
-    EXPECT_EQ(ConstBoundValues(scan->spec.eq_prefix_exprs),
+    EXPECT_TRUE(scan->spec.AllPointLookups());
+    ASSERT_EQ(scan->spec.ranges.size(), 1u);
+    EXPECT_EQ(ConstBoundValues(scan->spec.ranges[0].eq_prefix_exprs),
               (std::vector<Value>{Value::MakeInt4(7), Value::MakeInt4(11)}));
     EXPECT_FALSE(scan->spec.is_covering);
   }
@@ -220,7 +223,7 @@ TEST(M2PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsA
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_email_uniq");
-    EXPECT_TRUE(scan->spec.is_point_lookup);
+    EXPECT_TRUE(scan->spec.AllPointLookups());
     EXPECT_FALSE(scan->spec.is_covering);
 
     auto p_cov = env.PlanSql(
@@ -230,7 +233,7 @@ TEST(M2PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsA
         static_cast<const PhysicalIndexScanNode*>(p_cov->children[0].get());
     ASSERT_TRUE(scan_cov->spec.index.has_value());
     EXPECT_EQ(scan_cov->spec.index->index_name, "idx_email_uniq");
-    EXPECT_TRUE(scan_cov->spec.is_point_lookup);
+    EXPECT_TRUE(scan_cov->spec.AllPointLookups());
     EXPECT_TRUE(scan_cov->spec.is_covering);
   }
 
@@ -245,16 +248,17 @@ TEST(M2PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsA
     auto* scan = static_cast<const PhysicalIndexScanNode*>(p->children[0].get());
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_status_score_desc");
-    EXPECT_EQ(ConstBoundValues(scan->spec.eq_prefix_exprs),
+    ASSERT_EQ(scan->spec.ranges.size(), 1u);
+    EXPECT_EQ(ConstBoundValues(scan->spec.ranges[0].eq_prefix_exprs),
               (std::vector<Value>{Value::MakeInt4(2)}));
-    ASSERT_TRUE(scan->spec.range_low.has_value());
-    EXPECT_EQ(ConstBoundValue(scan->spec.range_low->expr.get()),
+    ASSERT_TRUE(scan->spec.ranges[0].range_low.has_value());
+    EXPECT_EQ(ConstBoundValue(scan->spec.ranges[0].range_low->expr.get()),
               Value::MakeInt4(20));
-    EXPECT_FALSE(scan->spec.range_low->inclusive);
-    ASSERT_TRUE(scan->spec.range_high.has_value());
-    EXPECT_EQ(ConstBoundValue(scan->spec.range_high->expr.get()),
+    EXPECT_FALSE(scan->spec.ranges[0].range_low->inclusive);
+    ASSERT_TRUE(scan->spec.ranges[0].range_high.has_value());
+    EXPECT_EQ(ConstBoundValue(scan->spec.ranges[0].range_high->expr.get()),
               Value::MakeInt4(40));
-    EXPECT_FALSE(scan->spec.range_high->inclusive);
+    EXPECT_FALSE(scan->spec.ranges[0].range_high->inclusive);
     EXPECT_FALSE(scan->spec.is_covering);
   }
 
@@ -317,7 +321,8 @@ TEST(M2PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConfl
     auto* leaf = FindLeaf(p.get());
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
-    EXPECT_EQ(ConstBoundValues(scan->spec.eq_prefix_exprs),
+    ASSERT_EQ(scan->spec.ranges.size(), 1u);
+    EXPECT_EQ(ConstBoundValues(scan->spec.ranges[0].eq_prefix_exprs),
               (std::vector<Value>{Value::MakeInt4(1)}));
   }
 
@@ -330,9 +335,10 @@ TEST(M2PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConfl
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     ASSERT_TRUE(scan->spec.index.has_value());
     EXPECT_EQ(scan->spec.index->index_name, "idx_ab");
-    EXPECT_TRUE(scan->spec.eq_prefix_exprs.empty());
-    ASSERT_TRUE(scan->spec.range_low.has_value());
-    EXPECT_EQ(ConstBoundValue(scan->spec.range_low->expr.get()),
+    ASSERT_EQ(scan->spec.ranges.size(), 1u);
+    EXPECT_TRUE(scan->spec.ranges[0].eq_prefix_exprs.empty());
+    ASSERT_TRUE(scan->spec.ranges[0].range_low.has_value());
+    EXPECT_EQ(ConstBoundValue(scan->spec.ranges[0].range_low->expr.get()),
               Value::MakeInt4(10));
     EXPECT_TRUE(scan->spec.is_covering);
   }
@@ -380,7 +386,7 @@ TEST(M2PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain
     ASSERT_EQ(upd->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(upd->children[0].get());
     EXPECT_FALSE(scan->spec.index.has_value());
-    EXPECT_TRUE(scan->spec.is_point_lookup);
+    EXPECT_TRUE(scan->spec.AllPointLookups());
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 2}));
 
     std::string exp = Planner::FormatExplain(*p);

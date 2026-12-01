@@ -90,12 +90,14 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
   auto* idx_scan = static_cast<const PhysicalIndexScanNode*>(
       physical.value()->children[0].get());
   EXPECT_FALSE(idx_scan->spec.index.has_value());
-  EXPECT_TRUE(idx_scan->spec.is_point_lookup);
+  EXPECT_TRUE(idx_scan->spec.AllPointLookups());
   EXPECT_FALSE(idx_scan->spec.is_covering);
-  ASSERT_EQ(idx_scan->spec.eq_prefix_exprs.size(), 1u);
-  ASSERT_EQ(idx_scan->spec.eq_prefix_exprs[0]->kind, BoundExprKind::CONSTANT);
+  ASSERT_EQ(idx_scan->spec.ranges.size(), 1u);
+  ASSERT_EQ(idx_scan->spec.ranges[0].eq_prefix_exprs.size(), 1u);
+  ASSERT_EQ(idx_scan->spec.ranges[0].eq_prefix_exprs[0]->kind,
+            BoundExprKind::CONSTANT);
   EXPECT_EQ(static_cast<const BoundConstantExpr&>(
-                *idx_scan->spec.eq_prefix_exprs[0])
+                *idx_scan->spec.ranges[0].eq_prefix_exprs[0])
                 .value,
             Value::MakeInt4(3));
   EXPECT_EQ(idx_scan->projected_col_indices, (std::vector<uint32_t>{0}));
