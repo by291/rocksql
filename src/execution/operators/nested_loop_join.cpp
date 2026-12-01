@@ -3,26 +3,28 @@
 // =============================================================================
 //
 // Implements `PhysicalNestedLoopJoin` (`CROSS`, `INNER`, `LEFT`, `RIGHT`,
-// `FULL`) for unconditional Cartesian products and non-equi predicates:
+// `FULL`, `SEMI`, `ANTI`) for unconditional Cartesian products and non-equi
+// predicates with compact `TupleDataCollection` right-side materialization:
 //
 //   1. `NestedLoopBuildSink` (`children[1]` right side):
-//      Materializes all right-side tuples (including 0-column pruned chunks so
-//      cardinality is preserved accurately for `COUNT(*)` / `SELECT a.id`),
-//      allocating `right_matched` flags when `right_outer == true`.
+//      Materializes all right-side tuples into compact block-allocated
+//      `TupleDataCollection` tracked by `MemoryTracker` (preserving exact row
+//      cardinality even on 0-column pruned schemas via `RowLayout({})`),
+//      allocating tracked `right_matched` flags when `right_outer == true`.
 //
 //   2. `NestedLoopProbeOp` (inline streaming probe for `CROSS` / `INNER` /
-//      `LEFT`) and `NestedLoopProbeSink` (probe collector when `right_outer ==
-//      true`):
-//      Pairs incoming `left_input` batches (`<= 1024` rows) against materialized
-//      `right_rows` in bounded `kStandardVectorSize` candidate rounds using
-//      `OperatorResult::HAVE_MORE_OUTPUT`, evaluates `condition` via
-//      `ExpressionExecutor::Select` when present, tracks `left_matched_` and
-//      `right_matched`, and handles empty left/right outer-join cases.
+//      `LEFT` / `SEMI` / `ANTI`) and `NestedLoopProbeSink` (`RIGHT` / `FULL`):
+//      Pairs incoming `left_input` batches (`<= 1024` rows) against compact
+//      `right_tuples` in bounded `kStandardVectorSize` candidate rounds using
+//      `OperatorResult::HAVE_MORE_OUTPUT`, writing right columns straight into
+//      `output` / `cand_chunk_` via `WriteCompactRowToChunkAt` (zero `Value`
+//      boxing).
 //
 //   3. `NestedLoopUnmatchedSource` (when `right_outer == true`, i.e., `RIGHT`
 //      or `FULL`):
 //      Drains probe-phase batches followed by every unmatched right-side row
-//      NULL-padded on left columns.
+//      NULL-padded on left columns, releasing memory and reporting telemetry
+//      deterministically in `Close()` / exhaustion / `~NestedLoopJoinState()`.
 // =============================================================================
 
 #include "execution/analytics_operators.hpp"
@@ -30,21 +32,76 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 
-// -----------------------------------------------------------------------------
+// =============================================================================
+// NestedLoopJoinState
+// =============================================================================
+
+NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
+                                         detail::PipelineTelemetryTable* tel,
+                                         const PhysicalPlanNode* node)
+    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+      telemetry(tel),
+      plan_node(node),
+      exec_ctx(ctx) {}
+
+NestedLoopJoinState::~NestedLoopJoinState() noexcept { Cleanup(); }
+
+void NestedLoopJoinState::ReportTelemetry() noexcept {
+  if (telemetry == nullptr || plan_node == nullptr) {
+    return;
+  }
+
+  if (tracker.peak_bytes() > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), 0, 0);
+  }
+}
+
+void NestedLoopJoinState::Cleanup() noexcept {
+  if (right_tuples != nullptr) {
+    right_tuples->Reset();
+  }
+
+  std::vector<uint8_t>().swap(right_matched);
+  if (tracked_matched_bytes > 0) {
+    tracker.Release(tracked_matched_bytes);
+    tracked_matched_bytes = 0;
+  }
+
+  probe_output_chunks.clear();
+  ReportTelemetry();
+  closed = true;
+}
+
+// =============================================================================
 // NestedLoopBuildSink
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 NestedLoopBuildSink::NestedLoopBuildSink(
-    std::shared_ptr<NestedLoopJoinState> state)
-    : state_(std::move(state)) {}
+    std::shared_ptr<NestedLoopJoinState> state, const ExecContext* exec_ctx)
+    : state_(std::move(state)), exec_ctx_(exec_ctx) {
+  if (state_ == nullptr) {
+    return;
+  }
+
+  if (state_->exec_ctx == nullptr && exec_ctx_ != nullptr) {
+    state_->exec_ctx = exec_ctx_;
+  }
+
+  state_->right_layout = RowLayout(state_->right_types);
+  state_->right_tuples = std::make_unique<TupleDataCollection>(
+      state_->right_layout, &state_->tracker);
+}
 
 Result<SinkResult> NestedLoopBuildSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
@@ -64,13 +121,24 @@ Result<SinkResult> NestedLoopBuildSink::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
-  state_->right_rows.reserve(state_->right_rows.size() + row_count);
-  for (size_t r = 0; r < row_count; ++r) {
-    state_->right_rows.push_back(
-        ExtractChunkRow(chunk, r, state_->right_types));
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
   }
+
+  state_->right_tuples->AppendChunk(chunk);
+
   if (state_->right_outer) {
-    state_->right_matched.resize(state_->right_rows.size(), 0);
+    state_->right_matched.resize(
+        static_cast<size_t>(state_->right_tuples->RowCount()), 0);
+    const uint64_t new_bytes =
+        static_cast<uint64_t>(state_->right_matched.capacity());
+    if (new_bytes > state_->tracked_matched_bytes) {
+      state_->tracker.Reserve(new_bytes - state_->tracked_matched_bytes);
+      state_->tracked_matched_bytes = new_bytes;
+    }
   }
 
   return SinkResult::NEED_MORE_INPUT;
@@ -83,18 +151,18 @@ Status NestedLoopBuildSink::Finalize() {
         "NestedLoopBuildSink::Finalize called with null state");
   }
 
+  state_->ReportTelemetry();
   state_->build_finalized = true;
   return Status::Ok();
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // NestedLoopProbeOp
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 NestedLoopProbeOp::NestedLoopProbeOp(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition,
-    const ExecContext* exec_ctx)
+    std::unique_ptr<BoundExpr> condition, const ExecContext* exec_ctx)
     : state_(std::move(state)),
       condition_(std::move(condition)),
       exec_ctx_(exec_ctx) {
@@ -122,13 +190,25 @@ void NestedLoopProbeOp::ResetInputCursor() noexcept {
   left_matched_.clear();
 }
 
+void NestedLoopProbeOp::Close() noexcept {
+  ResetInputCursor();
+  // Only release shared state directly when `!right_outer`; for `RIGHT`/`FULL`
+  // joins `NestedLoopProbeOp` runs inside `NestedLoopProbeSink`, and
+  // `NestedLoopUnmatchedSource` still needs `right_tuples` afterward.
+  if (state_ != nullptr && !state_->right_outer) {
+    state_->Cleanup();
+  }
+}
+
 Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
     const DataChunk& input, DataChunk* output) {
   const size_t input_count = input.size();
   const bool is_semi = (state_->join_type == JoinType::SEMI);
+  const uint64_t right_count =
+      (state_->right_tuples != nullptr) ? state_->right_tuples->RowCount() : 0;
 
   // Empty build side: SEMI emits 0 rows; ANTI emits every left row once.
-  if (state_->right_rows.empty()) {
+  if (right_count == 0) {
     if (is_semi) {
       output->SetCardinality(0);
     } else {
@@ -156,14 +236,12 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
   }
 
   const size_t left_cols = state_->left_types.size();
+  const size_t right_cols = state_->right_types.size();
   std::vector<uint8_t> matched(input_count, 0);
   size_t l_cursor = 0;
-  size_t r_cursor = 0;
+  uint64_t r_cursor = 0;
 
   while (l_cursor < input_count) {
-    // Check cooperative cancellation once per candidate batch round (<= 1024
-    // pairs) so selective SEMI/ANTI nested-loop joins abort promptly without
-    // finishing the entire input chunk.
     if (exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
         ResetInputCursor();
@@ -182,16 +260,16 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
         continue;
       }
 
-      const size_t avail = state_->right_rows.size() - r_cursor;
-      const size_t take =
-          std::min(avail, kStandardVectorSize - cand_left_rows_.size());
+      const uint64_t avail = right_count - r_cursor;
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(
+          avail, kStandardVectorSize - cand_left_rows_.size()));
       for (size_t i = 0; i < take; ++i) {
         cand_left_rows_.push_back(l_cursor);
         cand_right_indices_.push_back(r_cursor + i);
       }
       r_cursor += take;
 
-      if (r_cursor == state_->right_rows.size()) {
+      if (r_cursor == right_count) {
         ++l_cursor;
         r_cursor = 0;
       }
@@ -205,8 +283,11 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
     const size_t cand_count = cand_left_rows_.size();
     for (size_t i = 0; i < cand_count; ++i) {
       CopyChunkRowToChunk(input, cand_left_rows_[i], &cand_chunk_, i, 0);
-      WriteRowValuesToChunk(state_->right_rows[cand_right_indices_[i]],
-                            &cand_chunk_, i, left_cols);
+      if (right_cols > 0) {
+        state_->right_layout.WriteCompactRowToChunkAt(
+            state_->right_tuples->RowPtr(cand_right_indices_[i]), 0, right_cols,
+            &cand_chunk_, i, left_cols);
+      }
     }
     cand_chunk_.SetCardinality(cand_count);
 
@@ -276,11 +357,13 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
   const size_t left_cols = state_->left_types.size();
   const size_t right_cols = state_->right_types.size();
+  const uint64_t right_count =
+      (state_->right_tuples != nullptr) ? state_->right_tuples->RowCount() : 0;
 
   // Fast path when the materialized right side is completely empty:
   //   - `CROSS` / `INNER` / `RIGHT` emit 0 rows for every left batch.
   //   - `LEFT` / `FULL` emit every left row once padded with NULL right cols.
-  if (state_->right_rows.empty()) {
+  if (right_count == 0) {
     if (!state_->left_outer) {
       ResetInputCursor();
       output->SetCardinality(0);
@@ -289,7 +372,9 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
     for (size_t r = 0; r < input_count; ++r) {
       CopyChunkRowToChunk(input, r, output, r, 0);
-      NullPadChunkCols(output, r, left_cols, right_cols);
+      if (right_cols > 0) {
+        NullPadChunkCols(output, r, left_cols, right_cols);
+      }
     }
     output->SetCardinality(input_count);
     ResetInputCursor();
@@ -305,9 +390,6 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
   size_t out_row = 0;
   while (left_cursor_ < input_count) {
-    // Check cooperative cancellation once per `kStandardVectorSize` candidate
-    // batch round so highly selective non-equi joins (where `out_row == 0`
-    // keeps looping internally) abort immediately on cancel or timeout.
     if (exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
         ResetInputCursor();
@@ -321,16 +403,16 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
     while (left_cursor_ < input_count &&
            cand_left_rows_.size() < kStandardVectorSize) {
-      const size_t avail = state_->right_rows.size() - right_cursor_;
-      const size_t take =
-          std::min(avail, kStandardVectorSize - cand_left_rows_.size());
+      const uint64_t avail = right_count - right_cursor_;
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(
+          avail, kStandardVectorSize - cand_left_rows_.size()));
       for (size_t i = 0; i < take; ++i) {
         cand_left_rows_.push_back(left_cursor_);
         cand_right_indices_.push_back(right_cursor_ + i);
       }
       right_cursor_ += take;
 
-      if (right_cursor_ == state_->right_rows.size()) {
+      if (right_cursor_ == right_count) {
         if (state_->left_outer) {
           finished_left_rows_.push_back(left_cursor_);
         }
@@ -345,22 +427,28 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
     if (condition_ == nullptr) {
       for (size_t i = 0; i < cand_count; ++i) {
         const size_t l_row = cand_left_rows_[i];
-        const size_t r_idx = cand_right_indices_[i];
+        const uint64_t r_idx = cand_right_indices_[i];
         left_matched_[l_row] = 1;
         if (state_->right_outer) {
-          state_->right_matched[r_idx] = 1;
+          state_->right_matched[static_cast<size_t>(r_idx)] = 1;
         }
         CopyChunkRowToChunk(input, l_row, output, out_row, 0);
-        WriteRowValuesToChunk(state_->right_rows[r_idx], output, out_row,
-                              left_cols);
+        if (right_cols > 0) {
+          state_->right_layout.WriteCompactRowToChunkAt(
+              state_->right_tuples->RowPtr(r_idx), 0, right_cols, output,
+              out_row, left_cols);
+        }
         ++out_row;
       }
     } else {
       cand_chunk_.Reset();
       for (size_t i = 0; i < cand_count; ++i) {
         CopyChunkRowToChunk(input, cand_left_rows_[i], &cand_chunk_, i, 0);
-        WriteRowValuesToChunk(state_->right_rows[cand_right_indices_[i]],
-                              &cand_chunk_, i, left_cols);
+        if (right_cols > 0) {
+          state_->right_layout.WriteCompactRowToChunkAt(
+              state_->right_tuples->RowPtr(cand_right_indices_[i]), 0,
+              right_cols, &cand_chunk_, i, left_cols);
+        }
       }
       cand_chunk_.SetCardinality(cand_count);
 
@@ -376,10 +464,10 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
       for (size_t i = 0; i < matched_count; ++i) {
         const uint32_t cand_idx = sel.indices[i];
         const size_t l_row = cand_left_rows_[cand_idx];
-        const size_t r_idx = cand_right_indices_[cand_idx];
+        const uint64_t r_idx = cand_right_indices_[cand_idx];
         left_matched_[l_row] = 1;
         if (state_->right_outer) {
-          state_->right_matched[r_idx] = 1;
+          state_->right_matched[static_cast<size_t>(r_idx)] = 1;
         }
         CopyChunkRowToChunk(cand_chunk_, cand_idx, output, out_row, 0);
         ++out_row;
@@ -388,7 +476,9 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
       for (size_t l_row : finished_left_rows_) {
         if (left_matched_[l_row] == 0) {
           CopyChunkRowToChunk(input, l_row, output, out_row, 0);
-          NullPadChunkCols(output, out_row, left_cols, right_cols);
+          if (right_cols > 0) {
+            NullPadChunkCols(output, out_row, left_cols, right_cols);
+          }
           ++out_row;
         }
       }
@@ -408,14 +498,13 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
   return OperatorResult::NEED_MORE_INPUT;
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // NestedLoopProbeSink
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 NestedLoopProbeSink::NestedLoopProbeSink(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition,
-    const ExecContext* exec_ctx)
+    std::unique_ptr<BoundExpr> condition, const ExecContext* exec_ctx)
     : state_(state),
       probe_op_(std::move(state), std::move(condition), exec_ctx),
       exec_ctx_(exec_ctx) {}
@@ -427,10 +516,9 @@ Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
         "NestedLoopProbeSink::Consume called with null state");
   }
 
-  // Check cooperative cancellation before driving `probe_op_` across the next
-  // probe chunk (which also checks per `kStandardVectorSize` candidate round).
   if (exec_ctx_ != nullptr) {
     if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      state_->Cleanup();
       return st;
     }
   }
@@ -438,6 +526,7 @@ Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
   if (Status st = CollectProbeOperatorChunks(
           &probe_op_, chunk, state_->output_types, &state_->probe_output_chunks);
       !st.ok()) {
+    state_->Cleanup();
     return st;
   }
 
@@ -455,9 +544,9 @@ Status NestedLoopProbeSink::Finalize() {
   return Status::Ok();
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // NestedLoopUnmatchedSource
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 NestedLoopUnmatchedSource::NestedLoopUnmatchedSource(
     std::shared_ptr<NestedLoopJoinState> state,
@@ -479,6 +568,16 @@ Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
   }
 
   chunk->Reset();
+  if (state_->closed) {
+    return SourceResult::FINISHED;
+  }
+
+  if (state_->exec_ctx != nullptr) {
+    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
+  }
 
   if (DrainBufferedDataChunk(&state_->probe_output_chunks, &probe_chunk_cursor_,
                              chunk)) {
@@ -486,25 +585,44 @@ Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
   }
 
   const size_t left_cols = state_->left_types.size();
+  const size_t right_cols = state_->right_types.size();
+  const uint64_t right_count =
+      (state_->right_tuples != nullptr) ? state_->right_tuples->RowCount() : 0;
+
   size_t out_row = 0;
-  while (right_cursor_ < state_->right_rows.size() &&
-         out_row < kStandardVectorSize) {
-    const size_t r_idx = right_cursor_++;
-    if (state_->right_matched[r_idx] != 0) {
+  while (right_cursor_ < right_count && out_row < kStandardVectorSize) {
+    const uint64_t r_idx = right_cursor_++;
+    if (state_->right_matched[static_cast<size_t>(r_idx)] != 0) {
       continue;
     }
 
-    NullPadChunkCols(chunk, out_row, 0, left_cols);
-    WriteRowValuesToChunk(state_->right_rows[r_idx], chunk, out_row, left_cols);
+    if (left_cols > 0) {
+      NullPadChunkCols(chunk, out_row, 0, left_cols);
+    }
+    if (right_cols > 0) {
+      state_->right_layout.WriteCompactRowToChunkAt(
+          state_->right_tuples->RowPtr(r_idx), 0, right_cols, chunk, out_row,
+          left_cols);
+    }
     ++out_row;
   }
 
   if (out_row == 0) {
+    state_->Cleanup();
     return SourceResult::FINISHED;
   }
 
   chunk->SetCardinality(out_row);
+  if (right_cursor_ >= right_count) {
+    state_->Cleanup();
+  }
   return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+void NestedLoopUnmatchedSource::Close() noexcept {
+  if (state_ != nullptr) {
+    state_->Cleanup();
+  }
 }
 
 }  // namespace rocksql

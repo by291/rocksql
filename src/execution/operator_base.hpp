@@ -108,6 +108,17 @@ class PhysicalOperator {
   [[nodiscard]] virtual Result<OperatorResult> Execute(const DataChunk& input,
                                                        DataChunk* output) = 0;
 
+  // Emits post-EOF buffered output (e.g., spilled Grace Hash Join partitions)
+  // after the upstream stage has finished producing input rows. Default
+  // implementation is a no-op returning `OperatorResult::FINISHED` with 0 rows.
+  [[nodiscard]] virtual Result<OperatorResult> Drain(DataChunk* output) {
+    if (output != nullptr) {
+      output->Reset();
+      output->SetCardinality(0);
+    }
+    return OperatorResult::FINISHED;
+  }
+
   // Releases any open MVCC/RocksDB iterators held by streaming probe operators
   // (such as `IndexNestedLoopProbeOp`) when a pipeline finishes or stops early
   // (e.g., `LIMIT` or runtime error) before `Transaction::CommitStatement()`.

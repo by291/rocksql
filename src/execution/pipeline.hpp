@@ -143,6 +143,7 @@ class Pipeline {
     bool closed = false;
     bool source_exhausted = false;
     bool finished = false;
+    size_t drain_op_idx = 0;
     DataChunk source_chunk;
     std::vector<DataChunk> op_chunks;
     std::vector<uint8_t> op_has_more;
@@ -152,7 +153,7 @@ class Pipeline {
   [[nodiscard]] Status PushThroughOperators(size_t op_idx,
                                             const DataChunk& input,
                                             std::vector<DataChunk>* op_chunks,
-                                            bool* pipeline_finished);
+                                            size_t* finished_cutoff);
 
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
   // `ExecContext` throughout construction and destruction.

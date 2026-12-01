@@ -65,6 +65,10 @@ class DataChunk {
     return columns_[col];
   }
 
+  [[nodiscard]] std::span<const Vector> columns() const noexcept {
+    return columns_;
+  }
+
   [[nodiscard]] std::vector<LogicalType> types() const;
 
  private:

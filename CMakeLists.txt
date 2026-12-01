@@ -204,6 +204,7 @@ if(BUILD_TESTING)
     tests/unit/p2_4a_streaming_pipeline_test.cpp
     tests/unit/p2_4b_types_and_functions_test.cpp
     tests/unit/p3_1a_r3_memory_sort_distinct_test.cpp
+    tests/unit/p3_1b_r3_agg_join_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
@@ -249,6 +250,7 @@ if(BUILD_TESTING)
     tests/integration/p2_4a_streaming_portal_test.cpp
     tests/integration/p2_4b_types_and_functions_test.cpp
     tests/integration/p3_1a_r3_sort_distinct_spill_test.cpp
+    tests/integration/p3_1b_r3_agg_join_spill_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

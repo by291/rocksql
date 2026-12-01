@@ -188,7 +188,11 @@ class RowLayout {
       size_t col_count, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
 
-  // Computes the identical canonical PG hash directly over a compact row.
+  // Computes the identical canonical PG hash directly over a compact row or a
+  // caller-supplied vector span (`vecs.size() <= types_.size()`).
+  [[nodiscard]] uint64_t HashVectorTuple(
+      std::span<const Vector> vecs, size_t row_idx, uint64_t seed = 0,
+      std::string* jsonb_scratch = nullptr) const;
   [[nodiscard]] uint64_t HashCompactRow(
       const uint8_t* row, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
@@ -196,28 +200,42 @@ class RowLayout {
       const uint8_t* row, size_t start_col, size_t col_count,
       uint64_t seed = 0, std::string* jsonb_scratch = nullptr) const;
 
-  // PostgreSQL `IS NOT DISTINCT FROM` equality across all columns (NULL ==
-  // NULL, `-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
-  // `JSONB '1' == '1.0'`).
+  // PostgreSQL `IS NOT DISTINCT FROM` equality across all columns (or a
+  // leading/sub-range of columns) honoring NULL == NULL, `-0.0 == +0.0`,
+  // `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`, and `JSONB '1' == '1.0'`.
   [[nodiscard]] bool EqualCompactRowToChunk(const uint8_t* compact_row,
                                             const DataChunk& chunk,
                                             size_t chunk_row) const;
+  [[nodiscard]] bool EqualCompactRowRangeToVectors(
+      const uint8_t* compact_row, size_t start_col,
+      std::span<const Vector> vecs, size_t vec_row) const;
   [[nodiscard]] bool EqualCompactRows(const uint8_t* lhs,
                                       const uint8_t* rhs) const;
+  [[nodiscard]] bool EqualCompactRowRanges(const uint8_t* lhs,
+                                           const uint8_t* rhs,
+                                           size_t start_col,
+                                           size_t col_count) const;
 
   // --- Direct Chunk Projection & Binary Spill Serialization ------------------
 
   // Writes columns `[col_offset .. col_offset + col_count)` from compact `row`
-  // into `dst->data(0 .. col_count - 1)` at `dst_row`.
+  // into `dst->data(0 .. col_count - 1)` (or starting at `dst_col_offset`) at
+  // `dst_row`.
   void WriteCompactRowToChunk(const uint8_t* row, size_t col_offset,
                               size_t col_count, DataChunk* dst,
                               size_t dst_row) const;
+  void WriteCompactRowToChunkAt(const uint8_t* row, size_t src_col_offset,
+                                size_t col_count, DataChunk* dst,
+                                size_t dst_row, size_t dst_col_offset) const;
 
-  // Serializes a compact row or `DataChunk` row into a self-contained binary
-  // spill record `[null_bitmap][non-null column payloads]`.
+  // Serializes a compact row, `DataChunk` row, or vector span into a
+  // self-contained binary spill record `[null_bitmap][non-null column payloads]`.
   [[nodiscard]] Status SerializeRow(const uint8_t* row, std::string* out) const;
   [[nodiscard]] Status SerializeChunkRow(const DataChunk& chunk, size_t row_idx,
                                          std::string* out) const;
+  [[nodiscard]] Status SerializeVectorTuple(std::span<const Vector> vecs,
+                                            size_t row_idx,
+                                            std::string* out) const;
 
   // Decodes a binary spill record directly into a non-movable `RowBuffer`
   // (using a 2-pass pre-sized `varlen_arena` so pointers never dangle).
@@ -225,11 +243,17 @@ class RowLayout {
                                               RowBuffer* dst) const;
 
   // Decodes columns `[col_offset .. col_offset + col_count)` from a binary
-  // spill record straight into `dst->data(0 .. col_count - 1)` at `dst_row`.
+  // spill record straight into `dst->data(dst_col_offset .. +col_count)` at
+  // `dst_row`.
   [[nodiscard]] Status DeserializeRowToChunk(std::string_view bytes,
                                              size_t col_offset,
                                              size_t col_count, DataChunk* dst,
                                              size_t dst_row) const;
+  [[nodiscard]] Status DeserializeRowToChunkAt(std::string_view bytes,
+                                               size_t src_col_offset,
+                                               size_t col_count, DataChunk* dst,
+                                               size_t dst_row,
+                                               size_t dst_col_offset) const;
 
   // Returns the fixed slot width in bytes for a single column type.
   [[nodiscard]] static size_t FixedColumnSize(TypeId id) noexcept;

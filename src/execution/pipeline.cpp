@@ -496,7 +496,7 @@ Status BuildPipelineChain(
       std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
       if (node.kind == PhysicalPlanKind::HASH_AGG) {
         const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
-        auto state = std::make_shared<HashAggState>();
+        auto state = std::make_shared<HashAggState>(exec_ctx, telemetry, &node);
         state->output_types = out_types;
         emit_breaker(
             std::make_unique<HashAggSink>(state, CloneBoundExprs(agg.group_by),
@@ -559,7 +559,7 @@ Status BuildPipelineChain(
         }
       }
 
-      auto state = std::make_shared<HashJoinState>();
+      auto state = std::make_shared<HashJoinState>(exec_ctx, telemetry, &node);
       state->join_type = hj.join_type;
       state->build_outer =
           (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL);
@@ -654,7 +654,8 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalNestedLoopJoinNode expected 2 children");
       }
 
-      auto state = std::make_shared<NestedLoopJoinState>();
+      auto state =
+          std::make_shared<NestedLoopJoinState>(exec_ctx, telemetry, &node);
       state->join_type = nlj.join_type;
       state->left_outer =
           (nlj.join_type == JoinType::LEFT || nlj.join_type == JoinType::FULL);
@@ -679,8 +680,9 @@ Status BuildPipelineChain(
 
       pipelines->push_back(std::make_unique<Pipeline>(
           std::move(right_src), std::move(right_ops),
-          std::make_unique<NestedLoopBuildSink>(state), right_src_plan,
-          std::move(right_op_plans), &node, telemetry, exec_ctx));
+          std::make_unique<NestedLoopBuildSink>(state, exec_ctx),
+          right_src_plan, std::move(right_op_plans), &node, telemetry,
+          exec_ctx));
 
       std::unique_ptr<BoundExpr> cond =
           nlj.condition ? nlj.condition->Clone() : nullptr;
@@ -1221,7 +1223,7 @@ void Pipeline::CloseStream() noexcept {
 
 Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
                                       std::vector<DataChunk>* op_chunks,
-                                      bool* pipeline_finished) {
+                                      size_t* finished_cutoff) {
   if (op_idx == operators_.size()) {
     if (input.size() == 0) {
       return Status::Ok();
@@ -1245,7 +1247,8 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
       return sink_res.status();
     }
     if (sink_res.value() == SinkResult::FINISHED) {
-      *pipeline_finished = true;
+      // Sink completed early: skip draining all operators upstream of sink.
+      *finished_cutoff = std::max(*finished_cutoff, operators_.size() + 1);
     }
     return Status::Ok();
   }
@@ -1295,15 +1298,15 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
     const OperatorResult status_tag = op_res.value();
     if (status_tag == OperatorResult::FINISHED) {
       // Stop pulling upstream once this final batch finishes flowing down,
-      // while still pushing any non-empty emitted rows downstream first.
-      *pipeline_finished = true;
+      // while allowing downstream operators `> op_idx` to drain normally!
+      *finished_cutoff = std::max(*finished_cutoff, op_idx + 1);
     }
 
     // Track downstream early termination separately from this operator's own
     // `FINISHED` signal: an upstream `FINISHED` (e.g., `PhysicalLimit` reaching
     // limit 0 after emitting its last slice) must NOT abort `HAVE_MORE_OUTPUT`
     // fan-out loops in downstream operators while draining that final batch.
-    bool downstream_finished = false;
+    size_t downstream_cutoff = 0;
 
     // Critical Multi-Batch Invariant (Review Focus #4):
     // A selective operator (`PhysicalFilter`) or `LIMIT 0` can return with
@@ -1311,20 +1314,21 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
     // for empty chunks.
     if (out_chunk.size() > 0) {
       if (Status st = PushThroughOperators(op_idx + 1, out_chunk, op_chunks,
-                                           &downstream_finished);
+                                           &downstream_cutoff);
           !st.ok()) {
         return st;
       }
     }
 
-    if (downstream_finished) {
-      *pipeline_finished = true;
+    if (downstream_cutoff > 0) {
+      *finished_cutoff = std::max(*finished_cutoff, downstream_cutoff);
     }
 
     // Continue calling `Execute(same_input, &out_chunk)` ONLY while this
     // operator returned `HAVE_MORE_OUTPUT` and no downstream stage triggered
-    // early termination (`downstream_finished`).
-    if (status_tag != OperatorResult::HAVE_MORE_OUTPUT || downstream_finished) {
+    // early termination (`downstream_cutoff == 0`).
+    if (status_tag != OperatorResult::HAVE_MORE_OUTPUT ||
+        downstream_cutoff > 0) {
       break;
     }
   }
@@ -1385,6 +1389,8 @@ Status Pipeline::Execute() {
     op_chunks[i].Initialize(operators_[i]->OutputTypes(), kStandardVectorSize);
   }
 
+  size_t drain_start_idx = 0;
+
   while (true) {
     // Check cooperative cancellation / statement deadline once per source batch
     // before resetting buffers and pulling up to 1024 rows from `source_`.
@@ -1427,15 +1433,89 @@ Status Pipeline::Execute() {
       continue;
     }
 
-    bool pipeline_finished = false;
+    size_t finished_cutoff = 0;
     if (Status st = PushThroughOperators(/*op_idx=*/0, source_chunk, &op_chunks,
-                                         &pipeline_finished);
+                                         &finished_cutoff);
         !st.ok()) {
       return st;
     }
 
-    if (source_finished || pipeline_finished) {
+    if (finished_cutoff > 0) {
+      drain_start_idx = std::max(drain_start_idx, finished_cutoff);
       break;
+    }
+
+    if (source_finished) {
+      break;
+    }
+  }
+
+  // Drain any post-EOF buffered operators (e.g., spilled Grace Hash Joins)
+  // downstream of the early-termination cutoff `drain_start_idx`. Operators
+  // before `drain_start_idx` (e.g., upstream of a satisfied `PhysicalLimit`)
+  // are skipped cleanly, while operators downstream of `PhysicalLimit` still
+  // emit all rows they buffered from the limited stream.
+  for (size_t op_idx = drain_start_idx; op_idx < operators_.size(); ++op_idx) {
+    while (true) {
+      if (exec_ctx_ != nullptr) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
+      // Reset downstream chunks in reverse order before reusing
+      // `op_chunks[op_idx]` so zero-copy `Reference` handles drop refcounts
+      // back to 1 (avoiding CoW clones in `Drain`).
+      for (size_t j = op_chunks.size(); j-- > op_idx;) {
+        op_chunks[j].Reset();
+      }
+
+      DataChunk& out_chunk = op_chunks[op_idx];
+      const PhysicalPlanNode* op_node =
+          (op_idx < op_plan_nodes_.size()) ? op_plan_nodes_[op_idx] : nullptr;
+
+      Result<OperatorResult> drain_res = OperatorResult::FINISHED;
+      if (telemetry_ != nullptr && op_node != nullptr) {
+        const auto t0 = std::chrono::steady_clock::now();
+        drain_res = operators_[op_idx]->Drain(&out_chunk);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const uint64_t rows =
+            drain_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
+        telemetry_->AddStats(op_node, rows, ms);
+      } else {
+        drain_res = operators_[op_idx]->Drain(&out_chunk);
+      }
+
+      if (!drain_res.ok()) {
+        return drain_res.status();
+      }
+
+      const OperatorResult status_tag = drain_res.value();
+      size_t downstream_cutoff = 0;
+      if (out_chunk.size() > 0) {
+        if (Status st = PushThroughOperators(op_idx + 1, out_chunk, &op_chunks,
+                                             &downstream_cutoff);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      if (downstream_cutoff > 0) {
+        drain_start_idx = std::max(drain_start_idx, downstream_cutoff);
+        if (drain_start_idx > op_idx) {
+          break;
+        }
+      }
+
+      if (status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+        break;
+      }
+    }
+
+    if (drain_start_idx > op_idx + 1) {
+      op_idx = drain_start_idx - 1;
     }
   }
 
@@ -1538,55 +1618,104 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
         }
       }
       if (stream_.source_exhausted || any_op_finished) {
-        CloseStream();
-        return SourceResult::FINISHED;
-      }
-
-      // Drop downstream shared references in reverse order before resetting
-      // `source_chunk` to keep `buffer_.use_count() == 1` and avoid CoW clones.
-      for (size_t i = stream_.op_chunks.size(); i-- > 0;) {
-        stream_.op_chunks[i].Reset();
-      }
-      stream_.source_chunk.Reset();
-
-      Result<SourceResult> src_res = SourceResult::FINISHED;
-      if (telemetry_ != nullptr && source_plan_node_ != nullptr) {
-        const auto t0 = std::chrono::steady_clock::now();
-        src_res = source_->GetData(&stream_.source_chunk);
-        const auto t1 = std::chrono::steady_clock::now();
-        const double ms =
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const uint64_t rows =
-            src_res.ok() ? static_cast<uint64_t>(stream_.source_chunk.size())
-                         : 0;
-        telemetry_->AddStats(source_plan_node_, rows, ms);
-      } else {
-        src_res = source_->GetData(&stream_.source_chunk);
-      }
-
-      if (!src_res.ok()) {
-        CloseStream();
-        return src_res.status();
-      }
-
-      if (src_res.value() == SourceResult::FINISHED) {
-        stream_.source_exhausted = true;
-      }
-
-      if (stream_.source_chunk.size() == 0) {
-        if (stream_.source_exhausted) {
+        // Upstream source exhausted or an upstream operator finished early
+        // (e.g., `PhysicalLimit`): drain any post-EOF operators strictly at or
+        // after `stream_.drain_op_idx`.
+        if (stream_.drain_op_idx >= operators_.size()) {
           CloseStream();
           return SourceResult::FINISHED;
         }
-        continue;
-      }
 
-      if (operators_.empty()) {
-        out_chunk->Reference(stream_.source_chunk);
-        return SourceResult::HAVE_MORE_OUTPUT;
-      }
+        const size_t cur_drain = stream_.drain_op_idx;
+        for (size_t m = stream_.op_chunks.size(); m-- > cur_drain;) {
+          stream_.op_chunks[m].Reset();
+        }
 
-      start_op = 0;
+        DataChunk& drain_out = stream_.op_chunks[cur_drain];
+        const PhysicalPlanNode* op_node =
+            (cur_drain < op_plan_nodes_.size()) ? op_plan_nodes_[cur_drain]
+                                                : nullptr;
+
+        Result<OperatorResult> drain_res = OperatorResult::FINISHED;
+        if (telemetry_ != nullptr && op_node != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          drain_res = operators_[cur_drain]->Drain(&drain_out);
+          const auto t1 = std::chrono::steady_clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          const uint64_t rows =
+              drain_res.ok() ? static_cast<uint64_t>(drain_out.size()) : 0;
+          telemetry_->AddStats(op_node, rows, ms);
+        } else {
+          drain_res = operators_[cur_drain]->Drain(&drain_out);
+        }
+
+        if (!drain_res.ok()) {
+          CloseStream();
+          return drain_res.status();
+        }
+
+        if (drain_res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+          ++stream_.drain_op_idx;
+        }
+
+        if (drain_out.size() == 0) {
+          continue;
+        }
+
+        // If the draining operator is itself the terminal operator in this
+        // pipeline, emit its chunk directly without entering the forwarding loop.
+        if (cur_drain + 1 == operators_.size()) {
+          out_chunk->Reference(drain_out);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        start_op = cur_drain + 1;
+      } else {
+        // Drop downstream shared references in reverse order before resetting
+        // `source_chunk` to keep `buffer_.use_count() == 1` and avoid CoW clones.
+        for (size_t i = stream_.op_chunks.size(); i-- > 0;) {
+          stream_.op_chunks[i].Reset();
+        }
+        stream_.source_chunk.Reset();
+
+        Result<SourceResult> src_res = SourceResult::FINISHED;
+        if (telemetry_ != nullptr && source_plan_node_ != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          src_res = source_->GetData(&stream_.source_chunk);
+          const auto t1 = std::chrono::steady_clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          const uint64_t rows =
+              src_res.ok() ? static_cast<uint64_t>(stream_.source_chunk.size())
+                           : 0;
+          telemetry_->AddStats(source_plan_node_, rows, ms);
+        } else {
+          src_res = source_->GetData(&stream_.source_chunk);
+        }
+
+        if (!src_res.ok()) {
+          CloseStream();
+          return src_res.status();
+        }
+
+        if (src_res.value() == SourceResult::FINISHED) {
+          stream_.source_exhausted = true;
+        }
+
+        if (stream_.source_chunk.size() == 0) {
+          // On `source_exhausted` with 0 rows, loop around into the drain phase
+          // so post-EOF operators (e.g., spilled Grace Hash Join) emit cleanly.
+          continue;
+        }
+
+        if (operators_.empty()) {
+          out_chunk->Reference(stream_.source_chunk);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        start_op = 0;
+      }
     }
 
     // Push the active batch forward through `operators_[start_op .. k - 1]`.
@@ -1633,13 +1762,13 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
 
       if (tag == OperatorResult::FINISHED) {
         stream_.op_finished[j] = 1u;
-        // Stop pulling or fanning out upstream stages once a downstream
-        // operator (e.g., `PhysicalLimit`) signals completion, while still
-        // draining any non-empty rows `operators_[j]` just emitted through
-        // downstream operators `m > j`.
+        // Stop pulling or draining upstream stages once a downstream operator
+        // (e.g., `PhysicalLimit`) signals completion, while still allowing
+        // downstream stages `m > j` to process emitted rows and drain.
         for (size_t m = 0; m < j; ++m) {
           stream_.op_has_more[m] = 0u;
         }
+        stream_.drain_op_idx = std::max(stream_.drain_op_idx, j + 1);
       }
 
       // Skip downstream stages when an operator filters out 100% of a batch.

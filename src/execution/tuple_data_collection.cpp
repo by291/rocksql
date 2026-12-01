@@ -552,6 +552,71 @@ uint64_t RowLayout::HashChunkRowRange(const DataChunk& chunk, size_t row_idx,
   return SplitMix64(h ^ seed);
 }
 
+uint64_t RowLayout::HashVectorTuple(std::span<const Vector> vecs,
+                                    size_t row_idx, uint64_t seed,
+                                    std::string* jsonb_scratch) const {
+  assert(vecs.size() <= types_.size());
+  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+
+  for (size_t i = 0; i < vecs.size(); ++i) {
+    const Vector& vec = vecs[i];
+    if (types_[i].id == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
+      MixNull(&h, i);
+      continue;
+    }
+
+    MixU64(&h, kNonNullMixTag);
+    switch (types_[i].id) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        MixU64(&h, vec.GetBool(row_idx) ? 1ULL : 0ULL);
+        break;
+      case TypeId::INT4:
+        MixU64(&h, static_cast<uint64_t>(static_cast<uint32_t>(
+                       vec.GetInt4(row_idx))));
+        break;
+      case TypeId::DATE:
+        MixU64(&h, static_cast<uint64_t>(static_cast<uint32_t>(
+                       vec.GetDate(row_idx))));
+        break;
+      case TypeId::INT8:
+        MixU64(&h, static_cast<uint64_t>(vec.GetInt8(row_idx)));
+        break;
+      case TypeId::TIMESTAMP:
+        MixU64(&h, static_cast<uint64_t>(vec.GetTimestamp(row_idx)));
+        break;
+      case TypeId::TIMESTAMPTZ:
+        MixU64(&h, static_cast<uint64_t>(vec.GetTimestampTz(row_idx)));
+        break;
+      case TypeId::FLOAT8:
+        MixFloat8(&h, vec.GetFloat8(row_idx));
+        break;
+      case TypeId::NUMERIC:
+        MixInt128(&h, vec.GetNumeric(row_idx));
+        break;
+      case TypeId::INTERVAL:
+        MixInterval(&h, vec.GetInterval(row_idx));
+        break;
+      case TypeId::UUID:
+        MixUuid(&h, vec.GetUuid(row_idx));
+        break;
+      case TypeId::TEXT:
+        MixBytes(&h, vec.GetText(row_idx));
+        break;
+      case TypeId::BYTEA:
+        MixBytes(&h, vec.GetBytea(row_idx));
+        break;
+      case TypeId::JSONB:
+        MixJsonb(&h, vec.GetJsonb(row_idx), jsonb_scratch);
+        break;
+    }
+  }
+
+  return SplitMix64(h ^ seed);
+}
+
 uint64_t RowLayout::HashCompactRow(const uint8_t* row, uint64_t seed,
                                    std::string* jsonb_scratch) const {
   return HashCompactRowRange(row, 0, types_.size(), seed, jsonb_scratch);
@@ -616,11 +681,22 @@ uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
 bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,
                                        const DataChunk& chunk,
                                        size_t chunk_row) const {
-  for (size_t c = 0; c < types_.size(); ++c) {
+  return EqualCompactRowRangeToVectors(compact_row, 0, chunk.columns(),
+                                       chunk_row);
+}
+
+bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
+                                              size_t start_col,
+                                              std::span<const Vector> vecs,
+                                              size_t vec_row) const {
+  assert(start_col + vecs.size() <= types_.size());
+
+  for (size_t i = 0; i < vecs.size(); ++i) {
+    const size_t c = start_col + i;
     const TypeId tid = types_[c].id;
-    const Vector& vec = chunk.data(c);
+    const Vector& vec = vecs[i];
     const bool lhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, c);
-    const bool rhs_null = (tid == TypeId::SQL_NULL) || vec.IsNull(chunk_row);
+    const bool rhs_null = (tid == TypeId::SQL_NULL) || vec.IsNull(vec_row);
 
     if (lhs_null || rhs_null) {
       if (lhs_null != rhs_null) {
@@ -634,64 +710,64 @@ bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,
       case TypeId::INVALID:
         break;
       case TypeId::BOOLEAN:
-        if (GetBool(compact_row, c) != vec.GetBool(chunk_row)) {
+        if (GetBool(compact_row, c) != vec.GetBool(vec_row)) {
           return false;
         }
         break;
       case TypeId::INT4:
-        if (GetInt4(compact_row, c) != vec.GetInt4(chunk_row)) {
+        if (GetInt4(compact_row, c) != vec.GetInt4(vec_row)) {
           return false;
         }
         break;
       case TypeId::DATE:
-        if (GetDate(compact_row, c) != vec.GetDate(chunk_row)) {
+        if (GetDate(compact_row, c) != vec.GetDate(vec_row)) {
           return false;
         }
         break;
       case TypeId::INT8:
-        if (GetInt8(compact_row, c) != vec.GetInt8(chunk_row)) {
+        if (GetInt8(compact_row, c) != vec.GetInt8(vec_row)) {
           return false;
         }
         break;
       case TypeId::TIMESTAMP:
-        if (GetTimestamp(compact_row, c) != vec.GetTimestamp(chunk_row)) {
+        if (GetTimestamp(compact_row, c) != vec.GetTimestamp(vec_row)) {
           return false;
         }
         break;
       case TypeId::TIMESTAMPTZ:
-        if (GetTimestampTz(compact_row, c) != vec.GetTimestampTz(chunk_row)) {
+        if (GetTimestampTz(compact_row, c) != vec.GetTimestampTz(vec_row)) {
           return false;
         }
         break;
       case TypeId::FLOAT8: {
         const double a = GetFloat8(compact_row, c);
-        const double b = vec.GetFloat8(chunk_row);
+        const double b = vec.GetFloat8(vec_row);
         if (!((std::isnan(a) && std::isnan(b)) || a == b)) {
           return false;
         }
         break;
       }
       case TypeId::NUMERIC:
-        if (GetNumeric(compact_row, c) != vec.GetNumeric(chunk_row)) {
+        if (GetNumeric(compact_row, c) != vec.GetNumeric(vec_row)) {
           return false;
         }
         break;
       case TypeId::INTERVAL:
         if (ComparePgInterval(GetInterval(compact_row, c),
-                              vec.GetInterval(chunk_row)) != 0) {
+                              vec.GetInterval(vec_row)) != 0) {
           return false;
         }
         break;
       case TypeId::UUID:
-        if (GetUuid(compact_row, c) != vec.GetUuid(chunk_row)) {
+        if (GetUuid(compact_row, c) != vec.GetUuid(vec_row)) {
           return false;
         }
         break;
       case TypeId::TEXT:
       case TypeId::BYTEA: {
         const std::string_view rhs_sv = (tid == TypeId::TEXT)
-                                            ? vec.GetText(chunk_row)
-                                            : vec.GetBytea(chunk_row);
+                                            ? vec.GetText(vec_row)
+                                            : vec.GetBytea(vec_row);
         const uint8_t* slot = compact_row + col_offsets_[c];
         const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
         if (lhs_len != rhs_sv.size()) {
@@ -712,7 +788,7 @@ bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,
       }
       case TypeId::JSONB:
         if (jsonb::CompareJsonbText(GetStringView(compact_row, c),
-                                    vec.GetJsonb(chunk_row)) != 0) {
+                                    vec.GetJsonb(vec_row)) != 0) {
           return false;
         }
         break;
@@ -723,7 +799,16 @@ bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,
 }
 
 bool RowLayout::EqualCompactRows(const uint8_t* lhs, const uint8_t* rhs) const {
-  for (size_t c = 0; c < types_.size(); ++c) {
+  return EqualCompactRowRanges(lhs, rhs, 0, types_.size());
+}
+
+bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
+                                      size_t start_col,
+                                      size_t col_count) const {
+  assert(start_col + col_count <= types_.size());
+
+  for (size_t i = 0; i < col_count; ++i) {
+    const size_t c = start_col + i;
     const TypeId tid = types_[c].id;
     const bool lhs_null = (tid == TypeId::SQL_NULL) || IsNull(lhs, c);
     const bool rhs_null = (tid == TypeId::SQL_NULL) || IsNull(rhs, c);
@@ -823,13 +908,21 @@ bool RowLayout::EqualCompactRows(const uint8_t* lhs, const uint8_t* rhs) const {
 void RowLayout::WriteCompactRowToChunk(const uint8_t* row, size_t col_offset,
                                        size_t col_count, DataChunk* dst,
                                        size_t dst_row) const {
+  WriteCompactRowToChunkAt(row, col_offset, col_count, dst, dst_row, 0);
+}
+
+void RowLayout::WriteCompactRowToChunkAt(const uint8_t* row,
+                                         size_t src_col_offset,
+                                         size_t col_count, DataChunk* dst,
+                                         size_t dst_row,
+                                         size_t dst_col_offset) const {
   assert(dst != nullptr);
-  assert(col_offset + col_count <= types_.size());
-  assert(col_count <= dst->column_count());
+  assert(src_col_offset + col_count <= types_.size());
+  assert(dst_col_offset + col_count <= dst->column_count());
 
   for (size_t i = 0; i < col_count; ++i) {
-    WriteCompactCellToVector(*this, row, col_offset + i, &dst->data(i),
-                             dst_row);
+    WriteCompactCellToVector(*this, row, src_col_offset + i,
+                             &dst->data(dst_col_offset + i), dst_row);
   }
 }
 
@@ -868,14 +961,20 @@ Status RowLayout::SerializeRow(const uint8_t* row, std::string* out) const {
 
 Status RowLayout::SerializeChunkRow(const DataChunk& chunk, size_t row_idx,
                                     std::string* out) const {
+  return SerializeVectorTuple(chunk.columns(), row_idx, out);
+}
+
+Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
+                                       size_t row_idx, std::string* out) const {
   assert(out != nullptr);
+  assert(vecs.size() == types_.size());
   out->clear();
 
   if (bitmap_bytes_ > 0) {
     out->assign(bitmap_bytes_, '\0');
     auto* bitmap = reinterpret_cast<uint8_t*>(out->data());
     for (size_t c = 0; c < types_.size(); ++c) {
-      if (types_[c].id == TypeId::SQL_NULL || chunk.data(c).IsNull(row_idx)) {
+      if (types_[c].id == TypeId::SQL_NULL || vecs[c].IsNull(row_idx)) {
         SetNull(bitmap, c);
       }
     }
@@ -883,7 +982,7 @@ Status RowLayout::SerializeChunkRow(const DataChunk& chunk, size_t row_idx,
 
   for (size_t c = 0; c < types_.size(); ++c) {
     const TypeId tid = types_[c].id;
-    const Vector& vec = chunk.data(c);
+    const Vector& vec = vecs[c];
     if (tid == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
       continue;
     }
@@ -1072,9 +1171,17 @@ Status RowLayout::DeserializeRowToBuffer(std::string_view bytes,
 Status RowLayout::DeserializeRowToChunk(std::string_view bytes,
                                         size_t col_offset, size_t col_count,
                                         DataChunk* dst, size_t dst_row) const {
+  return DeserializeRowToChunkAt(bytes, col_offset, col_count, dst, dst_row, 0);
+}
+
+Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
+                                          size_t src_col_offset,
+                                          size_t col_count, DataChunk* dst,
+                                          size_t dst_row,
+                                          size_t dst_col_offset) const {
   assert(dst != nullptr);
-  assert(col_offset + col_count <= types_.size());
-  assert(col_count <= dst->column_count());
+  assert(src_col_offset + col_count <= types_.size());
+  assert(dst_col_offset + col_count <= dst->column_count());
 
   if (bytes.size() < bitmap_bytes_) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1085,8 +1192,9 @@ Status RowLayout::DeserializeRowToChunk(std::string_view bytes,
   size_t pos = bitmap_bytes_;
 
   for (size_t c = 0; c < types_.size(); ++c) {
-    const bool in_target = (c >= col_offset && c < col_offset + col_count);
-    const size_t out_c = c - col_offset;
+    const bool in_target =
+        (c >= src_col_offset && c < src_col_offset + col_count);
+    const size_t out_c = dst_col_offset + (c - src_col_offset);
     const TypeId tid = types_[c].id;
 
     if (tid == TypeId::SQL_NULL || IsNull(base, c)) {

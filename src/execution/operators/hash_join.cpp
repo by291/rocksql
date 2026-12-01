@@ -1,47 +1,68 @@
 // =============================================================================
-// execution/operators/hash_join.cpp — Vectorized Hash Join Operators
+// execution/operators/hash_join.cpp — Compact & Grace-Hash Spillable Hash Join
 // =============================================================================
 //
-// Implements `PhysicalHashJoin` via cooperating push-pipeline components over
-// shared `HashJoinState`:
+// Implements `PhysicalHashJoin` across all 6 join types (`INNER`, `LEFT`,
+// `RIGHT`, `FULL`, `SEMI`, `ANTI`), both `output_build_first` orientations,
+// and optional `residual_condition` predicates over shared `HashJoinState`:
 //
-//   1. `HashJoinBuildSink` (`children[0]` Build pipeline):
-//      Evaluates `build_keys`, skips rows with any NULL key from entering
-//      `buckets` (since SQL `NULL = NULL` evaluates to UNKNOWN, never TRUE),
-//      retaining them in `build_rows` only when `build_outer == true` so they
-//      still emit NULL-padded on the unmatched outer pass.
+//   1. In-Memory Fast Path:
+//      - `HashJoinBuildSink` stores `[build_keys..., build_cols...]` in a
+//        block-allocated `TupleDataCollection` indexed by `LinearProbingHashTable`
+//        with flat FIFO `KeyBucket{head, tail}` + `next_in_chain` duplicate-key
+//        chaining (zero `std::unordered_map<std::string, std::vector<size_t>>`
+//        or `std::vector<Value>` allocations).
+//      - `!build_outer` (`INNER`/`RIGHT`/`SEMI`/`ANTI`): streams directly
+//        inline through `HashJoinProbeOp::Execute` with zero output buffering.
+//      - `build_outer` (`LEFT`/`FULL`): probes in `HashJoinProbeSink` and
+//        drains matched + unmatched build rows in `HashJoinUnmatchedSource`.
 //
-//   2. `HashJoinProbeOp` (inline streaming probe for `INNER` / `RIGHT` in
-//      `(Build, Probe)` orientation) and `HashJoinProbeSink` (probe collector
-//      when `build_outer == true`):
-//      Evaluates `probe_keys`, probes `buckets`, optionally evaluates
-//      `residual_condition` against candidate pairs in `PhysicalHashJoinNode::
-//      schema` order (`build || probe` when `output_build_first == true`,
-//      `probe || build` when `false`), marks matched build/probe flags ONLY for
-//      pairs passing BOTH equi-keys and `residual_condition`, and streams
-//      batches up to `kStandardVectorSize` using `OperatorResult::HAVE_MORE_OUTPUT`.
-//
-//   3. `HashJoinUnmatchedSource` (when `build_outer == true`):
-//      Drains probe-phase output chunks first, then streams every build row
-//      whose `build_matched` flag remained 0 padded with NULL probe columns so
-//      downstream operators (`Projection`, `Filter`, `HashAgg`, `Sort`,
-//      `Limit`, `Distinct`, or parent joins) process one unified stream.
+//   2. Spilled Grace Hash Join Path (`work_mem` / `max_query_memory_bytes`):
+//      - `HashJoinBuildSink` transitions to 16 lazy build partitions (plus
+//        `null_key_build_file` when `build_outer`) and frees all build RAM.
+//      - `HashJoinProbeOp::Execute` partitions incoming probe tuples into 16
+//        matching probe partitions (immediately emitting or spilling
+//        guaranteed-unmatched NULL-key / empty-build-partition rows for
+//        `RIGHT` / `FULL` / `ANTI` without redundant I/O).
+//      - `HashJoinProbeOp::Drain()` (for `!build_outer`) and
+//        `HashJoinUnmatchedSource::GetData()` (for `build_outer`) drive the
+//        shared `HashJoinState::NextSpilledOutputChunk()` state machine one
+//        partition pair at a time, with recursive skew splitting (`depth < 4`,
+//        `build_ht.Size() > 1`), O(1)-RAM direct streaming for empty-probe /
+//        empty-build partitions, immediate partition unlinking, and
+//        deterministic `Close()` / destructor cleanup.
 // =============================================================================
 
 #include "execution/analytics_operators.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 namespace {
+
+constexpr size_t kCancelCheckStride = 1024;
+
+[[nodiscard]] constexpr uint64_t HashSeedForDepth(uint32_t depth) noexcept {
+  return static_cast<uint64_t>(depth) * 0x9e3779b97f4a7c15ULL;
+}
+
+[[nodiscard]] constexpr size_t PartitionOfHash(uint64_t hash) noexcept {
+  return static_cast<size_t>((hash >> 32) % HashJoinState::kNumPartitions);
+}
 
 Status EvaluateKeyExpressions(
     const std::vector<std::unique_ptr<BoundExpr>>& keys, const DataChunk& chunk,
@@ -65,10 +86,109 @@ Status EvaluateKeyExpressions(
   return Status::Ok();
 }
 
-bool RowHasNullKey(const std::vector<Vector>& key_vecs,
-                   size_t row_idx) noexcept {
+bool RowHasNullKey(std::span<const Vector> key_vecs, size_t row_idx) noexcept {
   for (const Vector& kv : key_vecs) {
-    if (kv.IsNull(row_idx)) {
+    if (kv.type().id == TypeId::SQL_NULL || kv.IsNull(row_idx)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Copies a single logical row from a span of source `Vector`s (`FLAT`,
+// `CONSTANT`, or `DICTIONARY`) directly into `dst` starting at `dst_col_offset`
+// with zero `Value` boxing.
+void CopyVectorSpanRowToChunk(std::span<const Vector> src_vecs, size_t src_row,
+                              DataChunk* dst, size_t dst_row,
+                              size_t dst_col_offset) {
+  for (size_t c = 0; c < src_vecs.size(); ++c) {
+    const Vector& src = src_vecs[c];
+    Vector& out = dst->data(dst_col_offset + c);
+    if (src.type().id == TypeId::SQL_NULL || src.IsNull(src_row)) {
+      out.SetNull(dst_row);
+      continue;
+    }
+
+    switch (src.type().id) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        out.SetNull(dst_row);
+        break;
+      case TypeId::BOOLEAN:
+        out.SetBool(dst_row, src.GetBool(src_row));
+        break;
+      case TypeId::INT4:
+        out.SetInt4(dst_row, src.GetInt4(src_row));
+        break;
+      case TypeId::DATE:
+        out.SetDate(dst_row, src.GetDate(src_row));
+        break;
+      case TypeId::INT8:
+        out.SetInt8(dst_row, src.GetInt8(src_row));
+        break;
+      case TypeId::TIMESTAMP:
+        out.SetTimestamp(dst_row, src.GetTimestamp(src_row));
+        break;
+      case TypeId::TIMESTAMPTZ:
+        out.SetTimestampTz(dst_row, src.GetTimestampTz(src_row));
+        break;
+      case TypeId::FLOAT8:
+        out.SetFloat8(dst_row, src.GetFloat8(src_row));
+        break;
+      case TypeId::NUMERIC:
+        out.SetNumeric(dst_row, src.GetNumeric(src_row));
+        break;
+      case TypeId::INTERVAL:
+        out.SetInterval(dst_row, src.GetInterval(src_row));
+        break;
+      case TypeId::UUID:
+        out.SetUuid(dst_row, src.GetUuid(src_row));
+        break;
+      case TypeId::TEXT:
+        out.SetText(dst_row, src.GetText(src_row));
+        break;
+      case TypeId::BYTEA:
+        out.SetBytea(dst_row, src.GetBytea(src_row));
+        break;
+      case TypeId::JSONB:
+        out.SetJsonb(dst_row, src.GetJsonb(src_row));
+        break;
+    }
+  }
+}
+
+// Appends `row_id` into `state->build_ht` + `state->key_buckets` +
+// `state->next_in_chain` in FIFO order for duplicate keys.
+void LinkBuildRowInHt(HashJoinState* state, uint64_t row_id, uint64_t hash,
+                      const uint8_t* row_ptr) {
+  const size_t k = state->key_types.size();
+  const RowLayout& build_layout = state->build_layout;
+
+  uint64_t* bucket_idx_ptr = state->build_ht.Find(hash, [&](uint64_t b_idx) {
+    const uint64_t head_id = state->key_buckets[static_cast<size_t>(b_idx)].head;
+    return build_layout.EqualCompactRowRanges(
+        state->build_tuples->RowPtr(head_id), row_ptr, 0, k);
+  });
+
+  if (bucket_idx_ptr != nullptr) {
+    HashJoinState::KeyBucket& bucket =
+        state->key_buckets[static_cast<size_t>(*bucket_idx_ptr)];
+    state->next_in_chain[static_cast<size_t>(bucket.tail)] = row_id;
+    bucket.tail = row_id;
+  } else {
+    const uint64_t new_bucket_idx =
+        static_cast<uint64_t>(state->key_buckets.size());
+    state->key_buckets.push_back(HashJoinState::KeyBucket{row_id, row_id});
+    (void)state->build_ht.InsertUnique(hash, new_bucket_idx);
+  }
+}
+
+// Checks whether a spilled build row has any NULL join key in `[0 .. k)`.
+bool CompactBuildRowHasNullKey(const RowLayout& layout, const uint8_t* row_ptr,
+                               size_t num_keys) noexcept {
+  for (size_t i = 0; i < num_keys; ++i) {
+    if (layout.types()[i].id == TypeId::SQL_NULL ||
+        RowLayout::IsNull(row_ptr, i)) {
       return true;
     }
   }
@@ -77,9 +197,1153 @@ bool RowHasNullKey(const std::vector<Vector>& key_vecs,
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
+// =============================================================================
+// HashJoinState
+// =============================================================================
+
+HashJoinState::HashJoinState(const ExecContext* ctx,
+                             detail::PipelineTelemetryTable* tel,
+                             const PhysicalPlanNode* node)
+    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+      telemetry(tel),
+      plan_node(node),
+      exec_ctx(ctx),
+      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      build_ht(&tracker) {}
+
+HashJoinState::~HashJoinState() noexcept { Cleanup(); }
+
+void HashJoinState::InitLayouts(std::vector<LogicalType> key_col_types) {
+  if (layouts_initialized) {
+    return;
+  }
+
+  key_types = std::move(key_col_types);
+  key_layout = RowLayout(key_types);
+
+  std::vector<LogicalType> b_types;
+  b_types.reserve(key_types.size() + build_types.size());
+  b_types.insert(b_types.end(), key_types.begin(), key_types.end());
+  b_types.insert(b_types.end(), build_types.begin(), build_types.end());
+  build_layout = RowLayout(std::move(b_types));
+
+  std::vector<LogicalType> p_types;
+  p_types.reserve(key_types.size() + probe_types.size());
+  p_types.insert(p_types.end(), key_types.begin(), key_types.end());
+  p_types.insert(p_types.end(), probe_types.begin(), probe_types.end());
+  probe_layout = RowLayout(std::move(p_types));
+
+  build_tuples = std::make_unique<TupleDataCollection>(build_layout, &tracker);
+  layouts_initialized = true;
+}
+
+void HashJoinState::InitResidualChunk() {
+  if (residual_condition == nullptr || cand_chunk.capacity() > 0) {
+    return;
+  }
+
+  if (join_type == JoinType::SEMI || join_type == JoinType::ANTI) {
+    // SEMI/ANTI `output_types` holds `probe_types` ONLY, whereas
+    // `residual_condition` evaluates against `[probe_cols..., build_cols...]`.
+    std::vector<LogicalType> cand_types;
+    cand_types.reserve(probe_types.size() + build_types.size());
+    cand_types.insert(cand_types.end(), probe_types.begin(), probe_types.end());
+    cand_types.insert(cand_types.end(), build_types.begin(), build_types.end());
+    cand_chunk.Initialize(cand_types, kStandardVectorSize);
+  } else {
+    cand_chunk.Initialize(output_types, kStandardVectorSize);
+  }
+}
+
+void HashJoinState::SyncAuxTrackedBytes() noexcept {
+  const uint64_t new_bytes =
+      static_cast<uint64_t>(key_buckets.capacity()) * sizeof(KeyBucket) +
+      static_cast<uint64_t>(next_in_chain.capacity()) * sizeof(uint64_t) +
+      static_cast<uint64_t>(build_matched.capacity()) * sizeof(uint8_t);
+
+  if (new_bytes > tracked_aux_bytes) {
+    tracker.Reserve(new_bytes - tracked_aux_bytes);
+  } else if (new_bytes < tracked_aux_bytes) {
+    tracker.Release(tracked_aux_bytes - new_bytes);
+  }
+  tracked_aux_bytes = new_bytes;
+}
+
+void HashJoinState::ReleaseInMemoryBuild() noexcept {
+  build_ht.Reset();
+  std::vector<KeyBucket>().swap(key_buckets);
+  std::vector<uint64_t>().swap(next_in_chain);
+  std::vector<uint8_t>().swap(build_matched);
+  SyncAuxTrackedBytes();
+
+  if (build_tuples != nullptr) {
+    build_tuples->Reset();
+  }
+}
+
+void HashJoinState::ReportTelemetry() noexcept {
+  if (telemetry == nullptr || plan_node == nullptr) {
+    return;
+  }
+
+  const uint64_t total_spilled = tracker.spilled_bytes();
+  const uint32_t total_runs = tracker.spill_count();
+  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
+                                     ? (total_spilled - reported_spilled_bytes)
+                                     : 0;
+  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
+                                  ? (total_runs - reported_spill_runs)
+                                  : 0;
+
+  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
+                                 runs_delta);
+  }
+
+  reported_spilled_bytes = total_spilled;
+  reported_spill_runs = total_runs;
+}
+
+void HashJoinState::ResetActiveProbeCursor() noexcept {
+  has_active_probe_input = false;
+  probe_cursor = 0;
+  chain_cursor = kNoNext;
+  probe_heads.clear();
+  probe_matched.clear();
+}
+
+void HashJoinState::Cleanup() noexcept {
+  // Always destroy all open `SequentialSpillFile::Reader`s strictly BEFORE
+  // resetting/unlinking any backing `SequentialSpillFile`s.
+  active_build_reader = SequentialSpillFile::Reader{};
+  active_probe_reader = SequentialSpillFile::Reader{};
+  null_key_build_reader = SequentialSpillFile::Reader{};
+  unmatched_probe_reader = SequentialSpillFile::Reader{};
+
+  active_build_file.Reset();
+  active_probe_file.Reset();
+  null_key_build_file.Reset();
+  unmatched_probe_file.Reset();
+
+  for (SequentialSpillFile& part : build_partitions) {
+    part.Reset();
+  }
+  build_partitions.clear();
+
+  for (SequentialSpillFile& part : probe_partitions) {
+    part.Reset();
+  }
+  probe_partitions.clear();
+
+  for (PendingPair& pair : pending_pairs) {
+    pair.build_file.Reset();
+    pair.probe_file.Reset();
+  }
+  pending_pairs.clear();
+
+  ReleaseInMemoryBuild();
+  probe_output_chunks.clear();
+  ResetActiveProbeCursor();
+  spilled_probe_batch_active = false;
+  spill_phase = SpillPhase::DONE;
+
+  ReportTelemetry();
+  closed = true;
+}
+
+Status HashJoinState::PrepareSpilledPairs() {
+  if (pairs_prepared) {
+    return Status::Ok();
+  }
+
+  if (unmatched_probe_file.RecordCount() > 0) {
+    if (Status st = unmatched_probe_file.Flush(); !st.ok()) {
+      return st;
+    }
+    tracker.RecordSpill(unmatched_probe_file.TotalDiskBytes(), 1);
+  }
+
+  for (size_t p = 0; p < probe_partitions.size(); ++p) {
+    if (probe_partitions[p].RecordCount() > 0) {
+      if (Status st = probe_partitions[p].Flush(); !st.ok()) {
+        return st;
+      }
+      tracker.RecordSpill(probe_partitions[p].TotalDiskBytes(), 1);
+    }
+  }
+
+  const size_t part_count = build_partitions.size();
+  for (size_t p = 0; p < part_count; ++p) {
+    SequentialSpillFile& bf = build_partitions[p];
+    SequentialSpillFile pf;
+    if (p < probe_partitions.size()) {
+      pf = std::move(probe_partitions[p]);
+    }
+
+    const bool has_build = (bf.RecordCount() > 0);
+    const bool has_probe = (pf.RecordCount() > 0);
+
+    if (!has_build) {
+      bf.Reset();
+      pf.Reset();
+      continue;
+    }
+
+    if (!has_probe && !build_outer) {
+      bf.Reset();
+      pf.Reset();
+      continue;
+    }
+
+    pending_pairs.push_back(PendingPair{std::move(bf), std::move(pf),
+                                        /*depth=*/0});
+  }
+
+  build_partitions.clear();
+  probe_partitions.clear();
+
+  if (spilled_probe_chunk.capacity() == 0 && layouts_initialized) {
+    spilled_probe_chunk.Initialize(probe_layout.types(), kStandardVectorSize);
+  }
+  InitResidualChunk();
+
+  pairs_prepared = true;
+  if (unmatched_probe_file.RecordCount() > 0) {
+    unmatched_probe_reader = unmatched_probe_file.NewReader();
+    if (!unmatched_probe_reader.status().ok()) {
+      return unmatched_probe_reader.status();
+    }
+    spill_phase = SpillPhase::STREAM_UNMATCHED_PROBES;
+  } else {
+    spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+  }
+
+  ReportTelemetry();
+  return Status::Ok();
+}
+
+Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
+    std::span<const Vector> key_vecs,
+    std::span<const Vector> probe_payload_vecs, size_t input_count,
+    DataChunk* output, uint64_t hash_seed) {
+  const bool is_semi = (join_type == JoinType::SEMI);
+  const size_t k = key_types.size();
+  const size_t probe_cols = probe_types.size();
+  const size_t build_cols = build_types.size();
+  std::string jsonb_scratch;
+
+  // Fast path without residual predicate: O(1) hash lookup per probe row,
+  // emitting each qualifying probe row at most once.
+  if (residual_condition == nullptr) {
+    size_t out_row = 0;
+
+    for (size_t r = 0; r < input_count; ++r) {
+      bool has_match = false;
+      if (!RowHasNullKey(key_vecs, r) && !build_ht.Empty()) {
+        const uint64_t h =
+            key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
+        const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
+          const uint64_t head_id =
+              key_buckets[static_cast<size_t>(b_idx)].head;
+          return build_layout.EqualCompactRowRangeToVectors(
+              build_tuples->RowPtr(head_id), 0, key_vecs, r);
+        });
+        has_match = (bucket_idx != nullptr);
+      }
+
+      const bool emit = is_semi ? has_match : !has_match;
+      if (emit) {
+        CopyVectorSpanRowToChunk(probe_payload_vecs, r, output, out_row, 0);
+        ++out_row;
+      }
+    }
+
+    output->SetCardinality(out_row);
+    ResetActiveProbeCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Residual-filter path: resolve each probe row's build chain head, then
+  // evaluate `(probe_row, build_row)` candidates in bounded
+  // `kStandardVectorSize` rounds against `cand_chunk` (`probe || build`).
+  std::vector<uint64_t> heads(input_count, kNoNext);
+  if (!build_ht.Empty()) {
+    for (size_t r = 0; r < input_count; ++r) {
+      if (RowHasNullKey(key_vecs, r)) {
+        continue;
+      }
+      const uint64_t h =
+          key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
+      const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
+        const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
+        return build_layout.EqualCompactRowRangeToVectors(
+            build_tuples->RowPtr(head_id), 0, key_vecs, r);
+      });
+      if (bucket_idx != nullptr) {
+        heads[r] = key_buckets[static_cast<size_t>(*bucket_idx)].head;
+      }
+    }
+  }
+
+  std::vector<uint8_t> matched(input_count, 0);
+  size_t p_cursor = 0;
+  uint64_t cur_node = kNoNext;
+  bool cur_init = false;
+
+  while (p_cursor < input_count) {
+    if (exec_ctx != nullptr) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        ResetActiveProbeCursor();
+        return st;
+      }
+    }
+
+    cand_build_indices.clear();
+    cand_probe_rows.clear();
+
+    while (p_cursor < input_count &&
+           cand_build_indices.size() < kStandardVectorSize) {
+      if (matched[p_cursor] != 0 || heads[p_cursor] == kNoNext) {
+        ++p_cursor;
+        cur_init = false;
+        continue;
+      }
+
+      if (!cur_init) {
+        cur_node = heads[p_cursor];
+        cur_init = true;
+      }
+
+      while (cur_node != kNoNext &&
+             cand_build_indices.size() < kStandardVectorSize) {
+        cand_build_indices.push_back(cur_node);
+        cand_probe_rows.push_back(p_cursor);
+        cur_node = next_in_chain[static_cast<size_t>(cur_node)];
+      }
+
+      if (cur_node == kNoNext) {
+        ++p_cursor;
+        cur_init = false;
+      }
+    }
+
+    if (cand_build_indices.empty()) {
+      break;
+    }
+
+    cand_chunk.Reset();
+    const size_t cand_count = cand_build_indices.size();
+    for (size_t i = 0; i < cand_count; ++i) {
+      CopyVectorSpanRowToChunk(probe_payload_vecs, cand_probe_rows[i],
+                               &cand_chunk, i, 0);
+      if (build_cols > 0) {
+        build_layout.WriteCompactRowToChunkAt(
+            build_tuples->RowPtr(cand_build_indices[i]), k, build_cols,
+            &cand_chunk, i, probe_cols);
+      }
+    }
+    cand_chunk.SetCardinality(cand_count);
+
+    SelectionVector sel;
+    auto sel_res = ExpressionExecutor::Select(*residual_condition, cand_chunk,
+                                              &sel, exec_ctx);
+    if (!sel_res.ok()) {
+      ResetActiveProbeCursor();
+      return sel_res.status();
+    }
+
+    const size_t matched_count = sel_res.value();
+    for (size_t i = 0; i < matched_count; ++i) {
+      matched[cand_probe_rows[sel.indices[i]]] = 1;
+    }
+  }
+
+  size_t out_row = 0;
+  for (size_t r = 0; r < input_count; ++r) {
+    const bool is_match = (matched[r] != 0);
+    const bool emit = is_semi ? is_match : !is_match;
+    if (emit) {
+      CopyVectorSpanRowToChunk(probe_payload_vecs, r, output, out_row, 0);
+      ++out_row;
+    }
+  }
+
+  output->SetCardinality(out_row);
+  ResetActiveProbeCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+Result<OperatorResult> HashJoinState::ProbeBatch(
+    std::span<const Vector> key_vecs,
+    std::span<const Vector> probe_payload_vecs, size_t input_count,
+    DataChunk* output, uint64_t hash_seed) {
+  output->Reset();
+  if (input_count == 0) {
+    ResetActiveProbeCursor();
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (join_type == JoinType::SEMI || join_type == JoinType::ANTI) {
+    return ProbeSemiAntiBatch(key_vecs, probe_payload_vecs, input_count, output,
+                              hash_seed);
+  }
+
+  const size_t k = key_types.size();
+  const size_t build_cols = build_types.size();
+  const size_t probe_cols = probe_types.size();
+  const size_t build_offset = output_build_first ? 0 : probe_cols;
+  const size_t probe_offset = output_build_first ? build_cols : 0;
+
+  if (!has_active_probe_input) {
+    probe_heads.assign(input_count, kNoNext);
+    probe_matched.assign(input_count, 0);
+
+    if (!build_ht.Empty()) {
+      std::string jsonb_scratch;
+      for (size_t r = 0; r < input_count; ++r) {
+        if (RowHasNullKey(key_vecs, r)) {
+          continue;
+        }
+        const uint64_t h =
+            key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
+        const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
+          const uint64_t head_id =
+              key_buckets[static_cast<size_t>(b_idx)].head;
+          return build_layout.EqualCompactRowRangeToVectors(
+              build_tuples->RowPtr(head_id), 0, key_vecs, r);
+        });
+        if (bucket_idx != nullptr) {
+          probe_heads[r] = key_buckets[static_cast<size_t>(*bucket_idx)].head;
+        }
+      }
+    }
+
+    probe_cursor = 0;
+    chain_cursor = kNoNext;
+    has_active_probe_input = true;
+  }
+
+  size_t out_row = 0;
+  while (probe_cursor < input_count) {
+    if (exec_ctx != nullptr) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        ResetActiveProbeCursor();
+        return st;
+      }
+    }
+
+    cand_build_indices.clear();
+    cand_probe_rows.clear();
+    direct_unmatched_probes.clear();
+    finished_cand_probes.clear();
+
+    size_t budget_used = 0;
+    while (probe_cursor < input_count && budget_used < kStandardVectorSize) {
+      if (chain_cursor == kNoNext) {
+        const uint64_t head = probe_heads[probe_cursor];
+        if (head == kNoNext) {
+          if (probe_outer) {
+            direct_unmatched_probes.push_back(probe_cursor);
+            ++budget_used;
+          }
+          ++probe_cursor;
+          continue;
+        }
+        chain_cursor = head;
+      }
+
+      while (chain_cursor != kNoNext && budget_used < kStandardVectorSize) {
+        cand_build_indices.push_back(chain_cursor);
+        cand_probe_rows.push_back(probe_cursor);
+        chain_cursor = next_in_chain[static_cast<size_t>(chain_cursor)];
+        ++budget_used;
+      }
+
+      if (chain_cursor == kNoNext) {
+        if (probe_outer) {
+          finished_cand_probes.push_back(probe_cursor);
+        }
+        ++probe_cursor;
+      }
+    }
+
+    out_row = 0;
+    if (residual_condition == nullptr) {
+      for (size_t i = 0; i < cand_build_indices.size(); ++i) {
+        const uint64_t b_idx = cand_build_indices[i];
+        const size_t p_row = cand_probe_rows[i];
+        if (build_outer) {
+          build_matched[static_cast<size_t>(b_idx)] = 1;
+        }
+        if (build_cols > 0) {
+          build_layout.WriteCompactRowToChunkAt(
+              build_tuples->RowPtr(b_idx), k, build_cols, output, out_row,
+              build_offset);
+        }
+        CopyVectorSpanRowToChunk(probe_payload_vecs, p_row, output, out_row,
+                                 probe_offset);
+        ++out_row;
+      }
+
+      for (size_t p_row : direct_unmatched_probes) {
+        if (build_cols > 0) {
+          NullPadChunkCols(output, out_row, build_offset, build_cols);
+        }
+        CopyVectorSpanRowToChunk(probe_payload_vecs, p_row, output, out_row,
+                                 probe_offset);
+        ++out_row;
+      }
+    } else {
+      if (!cand_build_indices.empty()) {
+        cand_chunk.Reset();
+        const size_t cand_count = cand_build_indices.size();
+        for (size_t i = 0; i < cand_count; ++i) {
+          if (build_cols > 0) {
+            build_layout.WriteCompactRowToChunkAt(
+                build_tuples->RowPtr(cand_build_indices[i]), k, build_cols,
+                &cand_chunk, i, build_offset);
+          }
+          CopyVectorSpanRowToChunk(probe_payload_vecs, cand_probe_rows[i],
+                                   &cand_chunk, i, probe_offset);
+        }
+        cand_chunk.SetCardinality(cand_count);
+
+        SelectionVector sel;
+        auto sel_res = ExpressionExecutor::Select(*residual_condition,
+                                                  cand_chunk, &sel, exec_ctx);
+        if (!sel_res.ok()) {
+          ResetActiveProbeCursor();
+          return sel_res.status();
+        }
+
+        const size_t matched_count = sel_res.value();
+        for (size_t i = 0; i < matched_count; ++i) {
+          const uint32_t cand_idx = sel.indices[i];
+          const uint64_t b_idx = cand_build_indices[cand_idx];
+          const size_t p_row = cand_probe_rows[cand_idx];
+          probe_matched[p_row] = 1;
+          if (build_outer) {
+            build_matched[static_cast<size_t>(b_idx)] = 1;
+          }
+          CopyChunkRowToChunk(cand_chunk, cand_idx, output, out_row, 0);
+          ++out_row;
+        }
+      }
+
+      for (size_t p_row : finished_cand_probes) {
+        if (probe_matched[p_row] == 0) {
+          if (build_cols > 0) {
+            NullPadChunkCols(output, out_row, build_offset, build_cols);
+          }
+          CopyVectorSpanRowToChunk(probe_payload_vecs, p_row, output, out_row,
+                                   probe_offset);
+          ++out_row;
+        }
+      }
+
+      for (size_t p_row : direct_unmatched_probes) {
+        if (build_cols > 0) {
+          NullPadChunkCols(output, out_row, build_offset, build_cols);
+        }
+        CopyVectorSpanRowToChunk(probe_payload_vecs, p_row, output, out_row,
+                                 probe_offset);
+        ++out_row;
+      }
+    }
+
+    output->SetCardinality(out_row);
+    if (out_row > 0) {
+      break;
+    }
+  }
+
+  if (probe_cursor < input_count) {
+    return OperatorResult::HAVE_MORE_OUTPUT;
+  }
+
+  ResetActiveProbeCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
+  output->Reset();
+  if (closed || spill_phase == SpillPhase::DONE) {
+    return SourceResult::FINISHED;
+  }
+
+  if (!pairs_prepared) {
+    if (Status st = PrepareSpilledPairs(); !st.ok()) {
+      Cleanup();
+      return st;
+    }
+  }
+
+  const size_t k = key_types.size();
+  const size_t build_cols = build_types.size();
+  const size_t probe_cols = probe_types.size();
+  const size_t build_offset = output_build_first ? 0 : probe_cols;
+  const size_t probe_offset = output_build_first ? build_cols : 0;
+  std::string jsonb_scratch;
+  std::string spill_buf;
+
+  while (true) {
+    if (exec_ctx != nullptr) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        Cleanup();
+        return st;
+      }
+    }
+
+    switch (spill_phase) {
+      case SpillPhase::UNINITIALIZED:
+        spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+        break;
+
+      case SpillPhase::STREAM_UNMATCHED_PROBES: {
+        // Spilled `FULL JOIN` guaranteed-unmatched probe rows (NULL key or
+        // empty build partition) streamed straight from disk in O(1) RAM.
+        output->Reset();
+        size_t out_row = 0;
+        while (unmatched_probe_reader.Valid() &&
+               out_row < kStandardVectorSize) {
+          if (build_cols > 0) {
+            NullPadChunkCols(output, out_row, build_offset, build_cols);
+          }
+          if (Status st = probe_layout.DeserializeRowToChunkAt(
+                  unmatched_probe_reader.Payload(), k, probe_cols, output,
+                  out_row, probe_offset);
+              !st.ok()) {
+            Cleanup();
+            return st;
+          }
+          ++out_row;
+          unmatched_probe_reader.Next();
+        }
+        if (!unmatched_probe_reader.status().ok()) {
+          Status err = unmatched_probe_reader.status();
+          Cleanup();
+          return err;
+        }
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        unmatched_probe_reader = SequentialSpillFile::Reader{};
+        unmatched_probe_file.Reset();
+        spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+        break;
+      }
+
+      case SpillPhase::LOAD_NEXT_PAIR: {
+        active_build_reader = SequentialSpillFile::Reader{};
+        active_probe_reader = SequentialSpillFile::Reader{};
+        active_build_file.Reset();
+        active_probe_file.Reset();
+        ReleaseInMemoryBuild();
+        ResetActiveProbeCursor();
+        spilled_probe_batch_active = false;
+
+        if (pending_pairs.empty()) {
+          if (build_outer && null_key_build_file.RecordCount() > 0) {
+            null_key_build_reader = null_key_build_file.NewReader();
+            if (!null_key_build_reader.status().ok()) {
+              Status err = null_key_build_reader.status();
+              Cleanup();
+              return err;
+            }
+            spill_phase = SpillPhase::STREAM_NULL_KEY_BUILD;
+            break;
+          }
+          Cleanup();
+          return SourceResult::FINISHED;
+        }
+
+        PendingPair pair = std::move(pending_pairs.back());
+        pending_pairs.pop_back();
+        active_build_file = std::move(pair.build_file);
+        active_probe_file = std::move(pair.probe_file);
+        active_pair_depth = pair.depth;
+        active_pair_seed = HashSeedForDepth(active_pair_depth + 1);
+
+        // O(1)-RAM fast paths for empty-probe (`build_outer`) or empty-build
+        // (`probe_outer` / `ANTI`) child partitions.
+        if (active_probe_file.RecordCount() == 0) {
+          active_probe_file.Reset();
+          if (!build_outer) {
+            active_build_file.Reset();
+            break;
+          }
+          active_build_reader = active_build_file.NewReader();
+          if (!active_build_reader.status().ok()) {
+            Status err = active_build_reader.status();
+            Cleanup();
+            return err;
+          }
+          spill_phase = SpillPhase::STREAM_EMPTY_PROBE_BUILD;
+          break;
+        }
+
+        if (active_build_file.RecordCount() == 0) {
+          active_build_file.Reset();
+          if (!probe_outer && join_type != JoinType::ANTI) {
+            active_probe_file.Reset();
+            break;
+          }
+          active_probe_reader = active_probe_file.NewReader();
+          if (!active_probe_reader.status().ok()) {
+            Status err = active_probe_reader.status();
+            Cleanup();
+            return err;
+          }
+          spill_phase = SpillPhase::STREAM_EMPTY_BUILD_PROBE;
+          break;
+        }
+
+        // Load `active_build_file` into `build_tuples` + `build_ht`, triggering
+        // recursive Grace-Hash re-partitioning if `build_ht.Size() > 1` and
+        // `work_mem` is exceeded (`depth < kMaxPartitionDepth`).
+        bool split_triggered = false;
+        {
+          SequentialSpillFile::Reader b_reader = active_build_file.NewReader();
+          if (!b_reader.status().ok()) {
+            Status err = b_reader.status();
+            Cleanup();
+            return err;
+          }
+
+          size_t loaded_rows = 0;
+          while (b_reader.Valid()) {
+            if ((loaded_rows % kCancelCheckStride) == 0 &&
+                exec_ctx != nullptr) {
+              if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+                Cleanup();
+                return st;
+              }
+            }
+            ++loaded_rows;
+
+            if (build_ht.Size() > 1 &&
+                active_pair_depth < kMaxPartitionDepth &&
+                tracker.ShouldSpill(build_ht.NextGrowthBytes() + 32)) {
+              std::vector<SequentialSpillFile> child_builds;
+              std::vector<SequentialSpillFile> child_probes;
+              child_builds.reserve(kNumPartitions);
+              child_probes.reserve(kNumPartitions);
+              for (size_t c = 0; c < kNumPartitions; ++c) {
+                child_builds.emplace_back(
+                    spill_dir,
+                    fmt::format("hj_b_d{}_p{}", active_pair_depth + 1, c));
+                child_probes.emplace_back(
+                    spill_dir,
+                    fmt::format("hj_p_d{}_p{}", active_pair_depth + 1, c));
+              }
+
+              // 1. Re-partition already-loaded build rows.
+              for (uint64_t r_id = 0; r_id < build_tuples->RowCount(); ++r_id) {
+                if ((r_id % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
+                  if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+                    Cleanup();
+                    return st;
+                  }
+                }
+                const uint8_t* ptr = build_tuples->RowPtr(r_id);
+                const uint64_t h = build_layout.HashCompactRowRange(
+                    ptr, 0, k, active_pair_seed, &jsonb_scratch);
+                if (Status st = build_layout.SerializeRow(ptr, &spill_buf);
+                    !st.ok()) {
+                  Cleanup();
+                  return st;
+                }
+                if (Status st =
+                        child_builds[PartitionOfHash(h)].AppendRecord(spill_buf);
+                    !st.ok()) {
+                  Cleanup();
+                  return st;
+                }
+              }
+
+              // 2. Re-partition remaining unread build records directly.
+              RowLayout::RowBuffer tmp_buf;
+              size_t b_rem = 0;
+              while (b_reader.Valid()) {
+                if ((b_rem % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
+                  if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+                    Cleanup();
+                    return st;
+                  }
+                }
+                ++b_rem;
+                const std::string_view raw = b_reader.Payload();
+                if (Status st =
+                        build_layout.DeserializeRowToBuffer(raw, &tmp_buf);
+                    !st.ok()) {
+                  Cleanup();
+                  return st;
+                }
+                const uint64_t h = build_layout.HashCompactRowRange(
+                    tmp_buf.Data(), 0, k, active_pair_seed, &jsonb_scratch);
+                if (Status st =
+                        child_builds[PartitionOfHash(h)].AppendRecord(raw);
+                    !st.ok()) {
+                  Cleanup();
+                  return st;
+                }
+                b_reader.Next();
+              }
+              if (!b_reader.status().ok()) {
+                Status err = b_reader.status();
+                Cleanup();
+                return err;
+              }
+
+              // 3. Re-partition the entire matching `active_probe_file` with
+              //    the exact same `active_pair_seed`.
+              {
+                SequentialSpillFile::Reader p_reader =
+                    active_probe_file.NewReader();
+                if (!p_reader.status().ok()) {
+                  Status err = p_reader.status();
+                  Cleanup();
+                  return err;
+                }
+                RowLayout::RowBuffer p_buf;
+                size_t p_rem = 0;
+                while (p_reader.Valid()) {
+                  if ((p_rem % kCancelCheckStride) == 0 &&
+                      exec_ctx != nullptr) {
+                    if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+                      Cleanup();
+                      return st;
+                    }
+                  }
+                  ++p_rem;
+                  const std::string_view raw = p_reader.Payload();
+                  if (Status st =
+                          probe_layout.DeserializeRowToBuffer(raw, &p_buf);
+                      !st.ok()) {
+                    Cleanup();
+                    return st;
+                  }
+                  const uint64_t h = probe_layout.HashCompactRowRange(
+                      p_buf.Data(), 0, k, active_pair_seed, &jsonb_scratch);
+                  if (Status st =
+                          child_probes[PartitionOfHash(h)].AppendRecord(raw);
+                      !st.ok()) {
+                    Cleanup();
+                    return st;
+                  }
+                  p_reader.Next();
+                }
+                if (!p_reader.status().ok()) {
+                  Status err = p_reader.status();
+                  Cleanup();
+                  return err;
+                }
+              }
+
+              ReleaseInMemoryBuild();
+
+              for (size_t c = 0; c < kNumPartitions; ++c) {
+                const bool has_cb = (child_builds[c].RecordCount() > 0);
+                const bool has_cp = (child_probes[c].RecordCount() > 0);
+                const bool keep =
+                    (has_cb && (has_cp || build_outer)) ||
+                    (has_cp && (probe_outer || join_type == JoinType::ANTI));
+                if (!keep) {
+                  child_builds[c].Reset();
+                  child_probes[c].Reset();
+                  continue;
+                }
+
+                if (has_cb) {
+                  if (Status st = child_builds[c].Flush(); !st.ok()) {
+                    Cleanup();
+                    return st;
+                  }
+                  tracker.RecordSpill(child_builds[c].TotalDiskBytes(), 1);
+                }
+                if (has_cp) {
+                  if (Status st = child_probes[c].Flush(); !st.ok()) {
+                    Cleanup();
+                    return st;
+                  }
+                  tracker.RecordSpill(child_probes[c].TotalDiskBytes(), 1);
+                }
+
+                pending_pairs.push_back(PendingPair{std::move(child_builds[c]),
+                                                    std::move(child_probes[c]),
+                                                    active_pair_depth + 1});
+              }
+
+              split_triggered = true;
+              break;
+            }
+
+            auto id_res = build_tuples->AppendSerializedRow(b_reader.Payload());
+            if (!id_res.ok()) {
+              Cleanup();
+              return id_res.status();
+            }
+            const uint64_t row_id = id_res.value();
+            next_in_chain.push_back(kNoNext);
+            if (build_outer) {
+              build_matched.push_back(0);
+            }
+
+            const uint8_t* row_ptr = build_tuples->RowPtr(row_id);
+            const uint64_t h = build_layout.HashCompactRowRange(
+                row_ptr, 0, k, active_pair_seed, &jsonb_scratch);
+            LinkBuildRowInHt(this, row_id, h, row_ptr);
+            SyncAuxTrackedBytes();
+
+            b_reader.Next();
+          }
+
+          if (!split_triggered && !b_reader.status().ok()) {
+            Status err = b_reader.status();
+            Cleanup();
+            return err;
+          }
+        }
+
+        // Both build & probe local readers have exited scope cleanly.
+        active_build_file.Reset();
+        if (split_triggered) {
+          active_probe_file.Reset();
+          ReportTelemetry();
+          break;
+        }
+
+        active_probe_reader = active_probe_file.NewReader();
+        if (!active_probe_reader.status().ok()) {
+          Status err = active_probe_reader.status();
+          Cleanup();
+          return err;
+        }
+        spilled_probe_batch_active = false;
+        ReportTelemetry();
+        spill_phase = SpillPhase::PROBE_ACTIVE_PAIR;
+        break;
+      }
+
+      case SpillPhase::STREAM_EMPTY_PROBE_BUILD: {
+        output->Reset();
+        size_t out_row = 0;
+        while (active_build_reader.Valid() && out_row < kStandardVectorSize) {
+          if (build_cols > 0) {
+            if (Status st = build_layout.DeserializeRowToChunkAt(
+                    active_build_reader.Payload(), k, build_cols, output,
+                    out_row, build_offset);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+          }
+          if (probe_cols > 0) {
+            NullPadChunkCols(output, out_row, probe_offset, probe_cols);
+          }
+          ++out_row;
+          active_build_reader.Next();
+        }
+        if (!active_build_reader.status().ok()) {
+          Status err = active_build_reader.status();
+          Cleanup();
+          return err;
+        }
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        active_build_reader = SequentialSpillFile::Reader{};
+        active_build_file.Reset();
+        spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+        break;
+      }
+
+      case SpillPhase::STREAM_EMPTY_BUILD_PROBE: {
+        output->Reset();
+        size_t out_row = 0;
+        const bool is_anti = (join_type == JoinType::ANTI);
+        while (active_probe_reader.Valid() && out_row < kStandardVectorSize) {
+          if (!is_anti && build_cols > 0) {
+            NullPadChunkCols(output, out_row, build_offset, build_cols);
+          }
+          if (Status st = probe_layout.DeserializeRowToChunkAt(
+                  active_probe_reader.Payload(), k, probe_cols, output, out_row,
+                  is_anti ? 0 : probe_offset);
+              !st.ok()) {
+            Cleanup();
+            return st;
+          }
+          ++out_row;
+          active_probe_reader.Next();
+        }
+        if (!active_probe_reader.status().ok()) {
+          Status err = active_probe_reader.status();
+          Cleanup();
+          return err;
+        }
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        active_probe_reader = SequentialSpillFile::Reader{};
+        active_probe_file.Reset();
+        spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+        break;
+      }
+
+      case SpillPhase::PROBE_ACTIVE_PAIR: {
+        if (!spilled_probe_batch_active) {
+          spilled_probe_chunk.Reset();
+          size_t p_rows = 0;
+          while (active_probe_reader.Valid() && p_rows < kStandardVectorSize) {
+            if (Status st = probe_layout.DeserializeRowToChunkAt(
+                    active_probe_reader.Payload(), 0,
+                    probe_layout.column_count(), &spilled_probe_chunk, p_rows,
+                    0);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+            ++p_rows;
+            active_probe_reader.Next();
+          }
+          if (!active_probe_reader.status().ok()) {
+            Status err = active_probe_reader.status();
+            Cleanup();
+            return err;
+          }
+
+          if (p_rows == 0) {
+            active_probe_reader = SequentialSpillFile::Reader{};
+            active_probe_file.Reset();
+
+            // Release hash index immediately; retain `build_tuples` +
+            // `build_matched` only when `build_outer` needs unmatched emission.
+            build_ht.Reset();
+            std::vector<KeyBucket>().swap(key_buckets);
+            std::vector<uint64_t>().swap(next_in_chain);
+            SyncAuxTrackedBytes();
+
+            if (build_outer) {
+              active_unmatched_build_cursor = 0;
+              spill_phase = SpillPhase::EMIT_UNMATCHED_BUILD;
+            } else {
+              ReleaseInMemoryBuild();
+              spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+            }
+            break;
+          }
+
+          spilled_probe_chunk.SetCardinality(p_rows);
+          spilled_probe_batch_active = true;
+        }
+
+        const std::span<const Vector> key_span =
+            spilled_probe_chunk.columns().subspan(0, k);
+        const std::span<const Vector> payload_span =
+            spilled_probe_chunk.columns().subspan(k, probe_cols);
+
+        auto probe_res = ProbeBatch(key_span, payload_span,
+                                    spilled_probe_chunk.size(), output,
+                                    active_pair_seed);
+        if (!probe_res.ok()) {
+          Cleanup();
+          return probe_res.status();
+        }
+        if (probe_res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+          spilled_probe_batch_active = false;
+        }
+        if (output->size() > 0) {
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+        break;
+      }
+
+      case SpillPhase::EMIT_UNMATCHED_BUILD: {
+        output->Reset();
+        size_t out_row = 0;
+        const uint64_t b_count =
+            (build_tuples != nullptr) ? build_tuples->RowCount() : 0;
+
+        while (active_unmatched_build_cursor < b_count &&
+               out_row < kStandardVectorSize) {
+          const uint64_t b_idx = active_unmatched_build_cursor++;
+          if (build_matched[static_cast<size_t>(b_idx)] != 0) {
+            continue;
+          }
+          if (build_cols > 0) {
+            build_layout.WriteCompactRowToChunkAt(
+                build_tuples->RowPtr(b_idx), k, build_cols, output, out_row,
+                build_offset);
+          }
+          if (probe_cols > 0) {
+            NullPadChunkCols(output, out_row, probe_offset, probe_cols);
+          }
+          ++out_row;
+        }
+
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        ReleaseInMemoryBuild();
+        spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+        break;
+      }
+
+      case SpillPhase::STREAM_NULL_KEY_BUILD: {
+        output->Reset();
+        size_t out_row = 0;
+        while (null_key_build_reader.Valid() && out_row < kStandardVectorSize) {
+          if (build_cols > 0) {
+            if (Status st = build_layout.DeserializeRowToChunkAt(
+                    null_key_build_reader.Payload(), k, build_cols, output,
+                    out_row, build_offset);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+          }
+          if (probe_cols > 0) {
+            NullPadChunkCols(output, out_row, probe_offset, probe_cols);
+          }
+          ++out_row;
+          null_key_build_reader.Next();
+        }
+        if (!null_key_build_reader.status().ok()) {
+          Status err = null_key_build_reader.status();
+          Cleanup();
+          return err;
+        }
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        null_key_build_reader = SequentialSpillFile::Reader{};
+        null_key_build_file.Reset();
+        Cleanup();
+        return SourceResult::FINISHED;
+      }
+
+      case SpillPhase::DONE:
+        Cleanup();
+        return SourceResult::FINISHED;
+    }
+  }
+}
+
+// =============================================================================
 // HashJoinBuildSink
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 HashJoinBuildSink::HashJoinBuildSink(
     std::shared_ptr<HashJoinState> state,
@@ -87,7 +1351,77 @@ HashJoinBuildSink::HashJoinBuildSink(
     const ExecContext* exec_ctx)
     : state_(std::move(state)),
       build_keys_(std::move(build_keys)),
-      exec_ctx_(exec_ctx) {}
+      exec_ctx_(exec_ctx) {
+  if (state_ == nullptr) {
+    return;
+  }
+
+  if (state_->exec_ctx == nullptr && exec_ctx_ != nullptr) {
+    state_->exec_ctx = exec_ctx_;
+  }
+
+  std::vector<LogicalType> k_types;
+  k_types.reserve(build_keys_.size());
+  for (const auto& ke : build_keys_) {
+    k_types.push_back((ke != nullptr) ? ke->return_type
+                                      : LogicalType{TypeId::SQL_NULL});
+  }
+  state_->InitLayouts(std::move(k_types));
+}
+
+Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
+                                                 std::string* spill_buf) {
+  state_->build_partitions.clear();
+  state_->build_partitions.reserve(HashJoinState::kNumPartitions);
+  for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+    state_->build_partitions.emplace_back(
+        state_->spill_dir, fmt::format("hj_b_d0_p{}", p));
+  }
+  if (state_->build_outer) {
+    state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null");
+  }
+
+  const RowLayout& build_layout = state_->build_layout;
+  const TupleDataCollection& tuples = *state_->build_tuples;
+  const size_t k = state_->key_types.size();
+  const uint64_t seed0 = HashSeedForDepth(0);
+
+  for (uint64_t row_id = 0; row_id < tuples.RowCount(); ++row_id) {
+    if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    const uint8_t* ptr = tuples.RowPtr(row_id);
+    if (Status st = build_layout.SerializeRow(ptr, spill_buf); !st.ok()) {
+      return st;
+    }
+
+    if (CompactBuildRowHasNullKey(build_layout, ptr, k)) {
+      if (state_->build_outer) {
+        if (Status st = state_->null_key_build_file.AppendRecord(*spill_buf);
+            !st.ok()) {
+          return st;
+        }
+      }
+      continue;
+    }
+
+    const uint64_t h =
+        build_layout.HashCompactRowRange(ptr, 0, k, seed0, jsonb_scratch);
+    if (Status st =
+            state_->build_partitions[PartitionOfHash(h)].AppendRecord(
+                *spill_buf);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  state_->ReleaseInMemoryBuild();
+  state_->spilled = true;
+  return Status::Ok();
+}
 
 Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
@@ -106,37 +1440,137 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
+  }
+
   std::vector<Vector> key_vecs;
-  if (Status st = EvaluateKeyExpressions(build_keys_, chunk, &key_vecs,
-                                         exec_ctx_);
+  if (Status st =
+          EvaluateKeyExpressions(build_keys_, chunk, &key_vecs, exec_ctx_);
       !st.ok()) {
+    state_->Cleanup();
     return st;
   }
 
-  std::string key_buf;
+  // Assemble zero-copy `[key_vecs..., build_cols...]` span once per chunk.
+  std::vector<Vector> combined_cols;
+  combined_cols.reserve(key_vecs.size() + chunk.column_count());
+  for (const Vector& kv : key_vecs) {
+    combined_cols.push_back(kv);
+  }
+  for (size_t c = 0; c < chunk.column_count(); ++c) {
+    combined_cols.push_back(chunk.data(c));
+  }
+
+  const uint64_t seed0 = HashSeedForDepth(0);
+  std::string jsonb_scratch;
+  std::string spill_buf;
+
   for (size_t r = 0; r < row_count; ++r) {
     const bool has_null = RowHasNullKey(key_vecs, r);
 
     if (has_null) {
-      // NULL join keys never match any probe row under SQL equi-join rules.
-      // Retain them ONLY when the build side itself is outer-preserved.
-      if (state_->build_outer) {
-        state_->build_rows.push_back(
-            ExtractChunkRow(chunk, r, state_->build_types));
-        state_->build_matched.push_back(0);
+      if (!state_->build_outer) {
+        continue;
+      }
+
+      if (state_->spilled) {
+        if (Status st = state_->build_layout.SerializeVectorTuple(
+                combined_cols, r, &spill_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        if (Status st = state_->null_key_build_file.AppendRecord(spill_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        continue;
+      }
+
+      (void)state_->build_tuples->AppendRowFromVectors(combined_cols, r);
+      state_->next_in_chain.push_back(HashJoinState::kNoNext);
+      state_->build_matched.push_back(0);
+      state_->SyncAuxTrackedBytes();
+
+      if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+        if (Status st = TransitionBuildToSpill(&jsonb_scratch, &spill_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
       }
       continue;
     }
 
-    const size_t row_idx = state_->build_rows.size();
-    state_->build_rows.push_back(
-        ExtractChunkRow(chunk, r, state_->build_types));
+    const uint64_t h =
+        state_->key_layout.HashVectorTuple(key_vecs, r, seed0, &jsonb_scratch);
+
+    if (state_->spilled) {
+      if (Status st = state_->build_layout.SerializeVectorTuple(
+              combined_cols, r, &spill_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      if (Status st =
+              state_->build_partitions[PartitionOfHash(h)].AppendRecord(
+                  spill_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      continue;
+    }
+
+    // Check `ShouldSpill` BEFORE doubling `build_ht`.
+    if (!state_->spill_dir.empty() && state_->build_tuples->RowCount() > 0 &&
+        state_->tracker.ShouldSpill(state_->build_ht.NextGrowthBytes() + 32)) {
+      if (Status st = TransitionBuildToSpill(&jsonb_scratch, &spill_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      if (Status st = state_->build_layout.SerializeVectorTuple(
+              combined_cols, r, &spill_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      if (Status st =
+              state_->build_partitions[PartitionOfHash(h)].AppendRecord(
+                  spill_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      continue;
+    }
+
+    const uint64_t row_id =
+        state_->build_tuples->AppendRowFromVectors(combined_cols, r);
+    state_->next_in_chain.push_back(HashJoinState::kNoNext);
     if (state_->build_outer) {
       state_->build_matched.push_back(0);
     }
+    LinkBuildRowInHt(state_.get(), row_id, h,
+                     state_->build_tuples->RowPtr(row_id));
+    state_->SyncAuxTrackedBytes();
 
-    EncodeVectorTupleKey(key_vecs, r, &key_buf);
-    state_->buckets[key_buf].push_back(row_idx);
+    // Post-append check for wide varlen build rows (row `r` is already inside
+    // `build_tuples`, so `TransitionBuildToSpill` migrates it without
+    // duplicating it).
+    if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+      if (Status st = TransitionBuildToSpill(&jsonb_scratch, &spill_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+    }
   }
 
   return SinkResult::NEED_MORE_INPUT;
@@ -148,54 +1582,66 @@ Status HashJoinBuildSink::Finalize() {
                          "HashJoinBuildSink::Finalize called with null state");
   }
 
+  if (state_->spilled) {
+    for (SequentialSpillFile& part : state_->build_partitions) {
+      if (part.RecordCount() > 0) {
+        if (Status st = part.Flush(); !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->tracker.RecordSpill(part.TotalDiskBytes(), 1);
+      }
+    }
+    if (state_->null_key_build_file.RecordCount() > 0) {
+      if (Status st = state_->null_key_build_file.Flush(); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      state_->tracker.RecordSpill(state_->null_key_build_file.TotalDiskBytes(),
+                                  1);
+    }
+  }
+
+  state_->ReportTelemetry();
   state_->build_finalized = true;
   return Status::Ok();
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // HashJoinProbeOp
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 HashJoinProbeOp::HashJoinProbeOp(
     std::shared_ptr<HashJoinState> state,
     std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-    std::unique_ptr<BoundExpr> residual_condition,
-    const ExecContext* exec_ctx)
+    std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx)
     : state_(std::move(state)),
       probe_keys_(std::move(probe_keys)),
-      residual_condition_(std::move(residual_condition)),
       exec_ctx_(exec_ctx) {
-  if (state_ != nullptr && residual_condition_ != nullptr) {
-    if (state_->join_type == JoinType::SEMI ||
-        state_->join_type == JoinType::ANTI) {
-      // SEMI/ANTI `output_types` holds `probe_types` ONLY, whereas
-      // `residual_condition_` evaluates against `[probe_cols..., build_cols...]`.
-      std::vector<LogicalType> cand_types;
-      cand_types.reserve(state_->probe_types.size() +
-                         state_->build_types.size());
-      cand_types.insert(cand_types.end(), state_->probe_types.begin(),
-                        state_->probe_types.end());
-      cand_types.insert(cand_types.end(), state_->build_types.begin(),
-                        state_->build_types.end());
-      cand_chunk_.Initialize(cand_types, kStandardVectorSize);
-    } else {
-      cand_chunk_.Initialize(state_->output_types, kStandardVectorSize);
+  if (state_ != nullptr) {
+    if (state_->exec_ctx == nullptr && exec_ctx_ != nullptr) {
+      state_->exec_ctx = exec_ctx_;
     }
+    if (residual_condition != nullptr) {
+      state_->residual_condition = std::move(residual_condition);
+    }
+    state_->InitResidualChunk();
   }
 }
 
-void HashJoinProbeOp::ResetInputCursor() noexcept {
-  has_active_input_ = false;
-  probe_cursor_ = 0;
-  bucket_pos_ = 0;
-  probe_buckets_.clear();
-  probe_matched_.clear();
-}
-
-Result<OperatorResult> HashJoinProbeOp::ExecuteSemiAnti(const DataChunk& input,
-                                                        DataChunk* output) {
-  const size_t input_count = input.size();
-  const bool is_semi = (state_->join_type == JoinType::SEMI);
+Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
+    const DataChunk& input, DataChunk* output) {
+  if (state_->probe_partitions.empty()) {
+    state_->probe_partitions.reserve(HashJoinState::kNumPartitions);
+    for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+      state_->probe_partitions.emplace_back(
+          state_->spill_dir, fmt::format("hj_p_d0_p{}", p));
+    }
+    if (state_->build_outer && state_->probe_outer) {
+      state_->unmatched_probe_file.Configure(state_->spill_dir,
+                                             "hj_p_unmatched");
+    }
+  }
 
   std::vector<Vector> key_vecs;
   if (Status st =
@@ -204,125 +1650,78 @@ Result<OperatorResult> HashJoinProbeOp::ExecuteSemiAnti(const DataChunk& input,
     return st;
   }
 
-  // Fast path without residual predicate: O(1) bucket presence check per probe
-  // row, emitting each qualifying probe row at most once (ignoring build
-  // duplicates). NULL probe keys never match (`SEMI` skips; `ANTI` emits).
-  if (residual_condition_ == nullptr) {
-    std::string key_buf;
-    size_t out_row = 0;
+  std::vector<Vector> combined_probe;
+  combined_probe.reserve(key_vecs.size() + input.column_count());
+  for (const Vector& kv : key_vecs) {
+    combined_probe.push_back(kv);
+  }
+  for (size_t c = 0; c < input.column_count(); ++c) {
+    combined_probe.push_back(input.data(c));
+  }
 
-    for (size_t r = 0; r < input_count; ++r) {
-      bool has_match = false;
-      if (!RowHasNullKey(key_vecs, r) && !state_->buckets.empty()) {
-        EncodeVectorTupleKey(key_vecs, r, &key_buf);
-        auto it = state_->buckets.find(key_buf);
-        has_match = (it != state_->buckets.end() && !it->second.empty());
-      }
+  const size_t build_cols = state_->build_types.size();
+  const size_t probe_cols = state_->probe_types.size();
+  const size_t build_offset = state_->output_build_first ? 0 : probe_cols;
+  const size_t probe_offset = state_->output_build_first ? build_cols : 0;
+  const uint64_t seed0 = HashSeedForDepth(0);
+  const size_t input_count = input.size();
 
-      const bool emit = is_semi ? has_match : !has_match;
-      if (emit) {
+  std::string jsonb_scratch;
+  std::string spill_buf;
+  size_t out_row = 0;
+
+  for (size_t r = 0; r < input_count; ++r) {
+    const bool has_null = RowHasNullKey(key_vecs, r);
+    size_t part_idx = 0;
+    bool build_empty = has_null;
+
+    if (!has_null) {
+      const uint64_t h = state_->key_layout.HashVectorTuple(key_vecs, r, seed0,
+                                                            &jsonb_scratch);
+      part_idx = PartitionOfHash(h);
+      build_empty = (state_->build_partitions[part_idx].RecordCount() == 0);
+    }
+
+    if (build_empty) {
+      if (state_->join_type == JoinType::ANTI) {
         CopyChunkRowToChunk(input, r, output, out_row, 0);
         ++out_row;
+      } else if (state_->probe_outer) {
+        if (state_->build_outer) {
+          // Spilled `FULL JOIN`: spill guaranteed-unmatched probe rows to disk
+          // so `HashJoinProbeSink` never accumulates unbounded chunks in RAM.
+          if (Status st = state_->probe_layout.SerializeVectorTuple(
+                  combined_probe, r, &spill_buf);
+              !st.ok()) {
+            return st;
+          }
+          if (Status st = state_->unmatched_probe_file.AppendRecord(spill_buf);
+              !st.ok()) {
+            return st;
+          }
+        } else {
+          if (build_cols > 0) {
+            NullPadChunkCols(output, out_row, build_offset, build_cols);
+          }
+          CopyChunkRowToChunk(input, r, output, out_row, probe_offset);
+          ++out_row;
+        }
       }
+      continue;
     }
 
-    output->SetCardinality(out_row);
-    ResetInputCursor();
-    return OperatorResult::NEED_MORE_INPUT;
-  }
-
-  // Residual-filter path: resolve each probe row's candidate build bucket,
-  // then evaluate `(probe_row, build_row)` candidates in bounded
-  // `kStandardVectorSize` rounds against `cand_chunk_` (`probe || build`)
-  // until each probe row finds a qualifying match or exhausts its bucket.
-  const size_t probe_cols = state_->probe_types.size();
-  std::vector<const std::vector<size_t>*> buckets(input_count, nullptr);
-  if (!state_->buckets.empty()) {
-    std::string key_buf;
-    for (size_t r = 0; r < input_count; ++r) {
-      if (RowHasNullKey(key_vecs, r)) {
-        continue;
-      }
-      EncodeVectorTupleKey(key_vecs, r, &key_buf);
-      auto it = state_->buckets.find(key_buf);
-      if (it != state_->buckets.end()) {
-        buckets[r] = &it->second;
-      }
+    if (Status st = state_->probe_layout.SerializeVectorTuple(combined_probe, r,
+                                                              &spill_buf);
+        !st.ok()) {
+      return st;
     }
-  }
-
-  std::vector<uint8_t> matched(input_count, 0);
-  size_t p_cursor = 0;
-  size_t b_pos = 0;
-
-  while (p_cursor < input_count) {
-    cand_build_indices_.clear();
-    cand_probe_rows_.clear();
-
-    while (p_cursor < input_count &&
-           cand_build_indices_.size() < kStandardVectorSize) {
-      if (matched[p_cursor] != 0 || buckets[p_cursor] == nullptr ||
-          buckets[p_cursor]->empty()) {
-        ++p_cursor;
-        b_pos = 0;
-        continue;
-      }
-
-      const std::vector<size_t>& bucket = *buckets[p_cursor];
-      const size_t avail = bucket.size() - b_pos;
-      const size_t take =
-          std::min(avail, kStandardVectorSize - cand_build_indices_.size());
-      for (size_t i = 0; i < take; ++i) {
-        cand_build_indices_.push_back(bucket[b_pos + i]);
-        cand_probe_rows_.push_back(p_cursor);
-      }
-      b_pos += take;
-
-      if (b_pos == bucket.size()) {
-        ++p_cursor;
-        b_pos = 0;
-      }
-    }
-
-    if (cand_build_indices_.empty()) {
-      break;
-    }
-
-    cand_chunk_.Reset();
-    const size_t cand_count = cand_build_indices_.size();
-    for (size_t i = 0; i < cand_count; ++i) {
-      CopyChunkRowToChunk(input, cand_probe_rows_[i], &cand_chunk_, i, 0);
-      WriteRowValuesToChunk(state_->build_rows[cand_build_indices_[i]],
-                            &cand_chunk_, i, probe_cols);
-    }
-    cand_chunk_.SetCardinality(cand_count);
-
-    SelectionVector sel;
-    auto sel_res = ExpressionExecutor::Select(*residual_condition_, cand_chunk_,
-                                              &sel, exec_ctx_);
-    if (!sel_res.ok()) {
-      ResetInputCursor();
-      return sel_res.status();
-    }
-
-    const size_t matched_count = sel_res.value();
-    for (size_t i = 0; i < matched_count; ++i) {
-      matched[cand_probe_rows_[sel.indices[i]]] = 1;
-    }
-  }
-
-  size_t out_row = 0;
-  for (size_t r = 0; r < input_count; ++r) {
-    const bool is_match = (matched[r] != 0);
-    const bool emit = is_semi ? is_match : !is_match;
-    if (emit) {
-      CopyChunkRowToChunk(input, r, output, out_row, 0);
-      ++out_row;
+    if (Status st = state_->probe_partitions[part_idx].AppendRecord(spill_buf);
+        !st.ok()) {
+      return st;
     }
   }
 
   output->SetCardinality(out_row);
-  ResetInputCursor();
   return OperatorResult::NEED_MORE_INPUT;
 }
 
@@ -351,190 +1750,70 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
 
   const size_t input_count = input.size();
   if (input_count == 0) {
-    ResetInputCursor();
+    state_->ResetActiveProbeCursor();
     output->SetCardinality(0);
     return OperatorResult::NEED_MORE_INPUT;
   }
 
-  if (state_->join_type == JoinType::SEMI ||
-      state_->join_type == JoinType::ANTI) {
-    return ExecuteSemiAnti(input, output);
+  if (state_->spilled) {
+    return PartitionSpilledProbeBatch(input, output);
   }
 
-  const size_t build_cols = state_->build_types.size();
-  const size_t probe_cols = state_->probe_types.size();
-  const size_t build_offset = state_->output_build_first ? 0 : probe_cols;
-  const size_t probe_offset = state_->output_build_first ? build_cols : 0;
-
-  // On the first invocation for a new incoming probe batch, evaluate all probe
-  // join keys once and resolve each row's matching build bucket pointer.
-  if (!has_active_input_) {
-    std::vector<Vector> key_vecs;
-    if (Status st = EvaluateKeyExpressions(probe_keys_, input, &key_vecs,
-                                           exec_ctx_);
+  // In-memory fast path: evaluate probe keys once per incoming batch (reused
+  // across `HAVE_MORE_OUTPUT` fan-out calls on the same input chunk).
+  if (!state_->has_active_probe_input) {
+    if (Status st = EvaluateKeyExpressions(probe_keys_, input,
+                                           &active_key_vecs_, exec_ctx_);
         !st.ok()) {
       return st;
     }
-
-    probe_buckets_.assign(input_count, nullptr);
-    probe_matched_.assign(input_count, 0);
-
-    if (!state_->buckets.empty()) {
-      std::string key_buf;
-      for (size_t r = 0; r < input_count; ++r) {
-        if (RowHasNullKey(key_vecs, r)) {
-          continue;
-        }
-        EncodeVectorTupleKey(key_vecs, r, &key_buf);
-        auto it = state_->buckets.find(key_buf);
-        if (it != state_->buckets.end()) {
-          probe_buckets_[r] = &it->second;
-        }
-      }
-    }
-
-    probe_cursor_ = 0;
-    bucket_pos_ = 0;
-    has_active_input_ = true;
   }
 
-  // Pump candidate batches of at most `kStandardVectorSize` rows until either we
-  // produce >= 1 output row or the entire `input` batch is exhausted. Note that
-  // each round satisfies `matched_rows + unmatched_rows <= kStandardVectorSize`
-  // because every probe row in `finished_cand_probes_` consumed at least 1
-  // candidate slot in the same round.
-  size_t out_row = 0;
-  while (probe_cursor_ < input_count) {
-    cand_build_indices_.clear();
-    cand_probe_rows_.clear();
-    direct_unmatched_probes_.clear();
-    finished_cand_probes_.clear();
-
-    size_t budget_used = 0;
-    while (probe_cursor_ < input_count && budget_used < kStandardVectorSize) {
-      const std::vector<size_t>* bucket = probe_buckets_[probe_cursor_];
-      if (bucket == nullptr || bucket->empty()) {
-        if (state_->probe_outer) {
-          direct_unmatched_probes_.push_back(probe_cursor_);
-          ++budget_used;
-        }
-        ++probe_cursor_;
-        bucket_pos_ = 0;
-        continue;
-      }
-
-      const size_t avail = bucket->size() - bucket_pos_;
-      const size_t take = std::min(avail, kStandardVectorSize - budget_used);
-      for (size_t i = 0; i < take; ++i) {
-        cand_build_indices_.push_back((*bucket)[bucket_pos_ + i]);
-        cand_probe_rows_.push_back(probe_cursor_);
-      }
-      bucket_pos_ += take;
-      budget_used += take;
-
-      if (bucket_pos_ == bucket->size()) {
-        if (state_->probe_outer) {
-          finished_cand_probes_.push_back(probe_cursor_);
-        }
-        ++probe_cursor_;
-        bucket_pos_ = 0;
-      }
-    }
-
-    out_row = 0;
-
-    if (residual_condition_ == nullptr) {
-      for (size_t i = 0; i < cand_build_indices_.size(); ++i) {
-        const size_t b_idx = cand_build_indices_[i];
-        const size_t p_row = cand_probe_rows_[i];
-        if (state_->build_outer) {
-          state_->build_matched[b_idx] = 1;
-        }
-        WriteRowValuesToChunk(state_->build_rows[b_idx], output, out_row,
-                              build_offset);
-        CopyChunkRowToChunk(input, p_row, output, out_row, probe_offset);
-        ++out_row;
-      }
-
-      for (size_t p_row : direct_unmatched_probes_) {
-        NullPadChunkCols(output, out_row, build_offset, build_cols);
-        CopyChunkRowToChunk(input, p_row, output, out_row, probe_offset);
-        ++out_row;
-      }
-    } else {
-      if (!cand_build_indices_.empty()) {
-        cand_chunk_.Reset();
-        const size_t cand_count = cand_build_indices_.size();
-        for (size_t i = 0; i < cand_count; ++i) {
-          WriteRowValuesToChunk(state_->build_rows[cand_build_indices_[i]],
-                                &cand_chunk_, i, build_offset);
-          CopyChunkRowToChunk(input, cand_probe_rows_[i], &cand_chunk_, i,
-                              probe_offset);
-        }
-        cand_chunk_.SetCardinality(cand_count);
-
-        SelectionVector sel;
-        auto sel_res = ExpressionExecutor::Select(*residual_condition_,
-                                                  cand_chunk_, &sel, exec_ctx_);
-        if (!sel_res.ok()) {
-          ResetInputCursor();
-          return sel_res.status();
-        }
-
-        // Only pairs that satisfy BOTH equi-keys and `residual_condition`
-        // mark `probe_matched_` and `build_matched` as true matches.
-        const size_t matched_count = sel_res.value();
-        for (size_t i = 0; i < matched_count; ++i) {
-          const uint32_t cand_idx = sel.indices[i];
-          const size_t b_idx = cand_build_indices_[cand_idx];
-          const size_t p_row = cand_probe_rows_[cand_idx];
-          probe_matched_[p_row] = 1;
-          if (state_->build_outer) {
-            state_->build_matched[b_idx] = 1;
-          }
-          CopyChunkRowToChunk(cand_chunk_, cand_idx, output, out_row, 0);
-          ++out_row;
-        }
-      }
-
-      for (size_t p_row : finished_cand_probes_) {
-        if (probe_matched_[p_row] == 0) {
-          NullPadChunkCols(output, out_row, build_offset, build_cols);
-          CopyChunkRowToChunk(input, p_row, output, out_row, probe_offset);
-          ++out_row;
-        }
-      }
-
-      for (size_t p_row : direct_unmatched_probes_) {
-        NullPadChunkCols(output, out_row, build_offset, build_cols);
-        CopyChunkRowToChunk(input, p_row, output, out_row, probe_offset);
-        ++out_row;
-      }
-    }
-
-    output->SetCardinality(out_row);
-    if (out_row > 0) {
-      break;
-    }
-  }
-
-  if (probe_cursor_ < input_count) {
-    return OperatorResult::HAVE_MORE_OUTPUT;
-  }
-
-  ResetInputCursor();
-  return OperatorResult::NEED_MORE_INPUT;
+  return state_->ProbeBatch(active_key_vecs_, input.columns(), input_count,
+                            output, HashSeedForDepth(0));
 }
 
-// -----------------------------------------------------------------------------
+Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
+  if (output == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "HashJoinProbeOp::Drain called with null output");
+  }
+
+  output->Reset();
+  if (state_ == nullptr || !state_->spilled || state_->build_outer ||
+      state_->closed) {
+    output->SetCardinality(0);
+    return OperatorResult::FINISHED;
+  }
+
+  auto res = state_->NextSpilledOutputChunk(output);
+  if (!res.ok()) {
+    return res.status();
+  }
+  if (res.value() == SourceResult::FINISHED) {
+    return OperatorResult::FINISHED;
+  }
+  return OperatorResult::HAVE_MORE_OUTPUT;
+}
+
+void HashJoinProbeOp::Close() noexcept {
+  active_key_vecs_.clear();
+  // Only release shared state directly when `!build_outer`; for `LEFT`/`FULL`
+  // joins `HashJoinProbeOp` runs inside `HashJoinProbeSink`, and
+  // `HashJoinUnmatchedSource` still owns the remaining drain/unmatched phase.
+  if (state_ != nullptr && !state_->build_outer) {
+    state_->Cleanup();
+  }
+}
+
+// =============================================================================
 // HashJoinProbeSink
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 HashJoinProbeSink::HashJoinProbeSink(
     std::shared_ptr<HashJoinState> state,
     std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-    std::unique_ptr<BoundExpr> residual_condition,
-    const ExecContext* exec_ctx)
+    std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx)
     : state_(state),
       probe_op_(std::move(state), std::move(probe_keys),
                 std::move(residual_condition), exec_ctx) {}
@@ -545,9 +1824,24 @@ Result<SinkResult> HashJoinProbeSink::Consume(const DataChunk& chunk) {
                          "HashJoinProbeSink::Consume called with null state");
   }
 
+  if (state_->spilled) {
+    // In spilled mode, `probe_op_.Execute` partitions probe rows directly to
+    // disk (and spills guaranteed-unmatched `FULL JOIN` probe rows to
+    // `unmatched_probe_file`) emitting 0 in-memory output chunks.
+    DataChunk unused_out;
+    unused_out.Initialize(state_->output_types, kStandardVectorSize);
+    auto res = probe_op_.Execute(chunk, &unused_out);
+    if (!res.ok()) {
+      state_->Cleanup();
+      return res.status();
+    }
+    return SinkResult::NEED_MORE_INPUT;
+  }
+
   if (Status st = CollectProbeOperatorChunks(
           &probe_op_, chunk, state_->output_types, &state_->probe_output_chunks);
       !st.ok()) {
+    state_->Cleanup();
     return st;
   }
 
@@ -560,15 +1854,28 @@ Status HashJoinProbeSink::Finalize() {
                          "HashJoinProbeSink::Finalize called with null state");
   }
 
+  if (state_->spilled) {
+    if (Status st = state_->PrepareSpilledPairs(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
+    state_->probe_finalized = true;
+    return Status::Ok();
+  }
+
   // Release hash bucket index memory before the unmatched build scan begins.
-  std::unordered_map<std::string, std::vector<size_t>>{}.swap(state_->buckets);
+  state_->build_ht.Reset();
+  std::vector<HashJoinState::KeyBucket>().swap(state_->key_buckets);
+  std::vector<uint64_t>().swap(state_->next_in_chain);
+  state_->SyncAuxTrackedBytes();
+  state_->ReportTelemetry();
   state_->probe_finalized = true;
   return Status::Ok();
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // HashJoinUnmatchedSource
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 HashJoinUnmatchedSource::HashJoinUnmatchedSource(
     std::shared_ptr<HashJoinState> state, std::vector<LogicalType> output_types)
@@ -589,41 +1896,72 @@ Result<SourceResult> HashJoinUnmatchedSource::GetData(DataChunk* chunk) {
   }
 
   chunk->Reset();
+  if (state_->closed) {
+    return SourceResult::FINISHED;
+  }
 
-  // Phase 1: stream all probe-phase output chunks via zero-copy vector
-  // references, releasing each chunk from `state_` as it drains.
+  if (state_->exec_ctx != nullptr) {
+    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
+  }
+
+  if (state_->spilled) {
+    return state_->NextSpilledOutputChunk(chunk);
+  }
+
+  // Phase 1 (in-memory): stream all probe-phase output chunks via zero-copy
+  // vector references, releasing each chunk from `state_` as it drains.
   if (DrainBufferedDataChunk(&state_->probe_output_chunks, &probe_chunk_cursor_,
                              chunk)) {
     return SourceResult::HAVE_MORE_OUTPUT;
   }
 
-  // Phase 2: emit every build row not matched during probing (including
-  // NULL-key build rows), padded with NULLs on all probe output columns.
+  // Phase 2 (in-memory): emit every build row not matched during probing
+  // (including NULL-key build rows), padded with NULLs on all probe columns.
+  const size_t k = state_->key_types.size();
   const size_t build_cols = state_->build_types.size();
   const size_t probe_cols = state_->probe_types.size();
   const size_t build_offset = state_->output_build_first ? 0 : probe_cols;
   const size_t probe_offset = state_->output_build_first ? build_cols : 0;
+  const uint64_t build_count =
+      (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount() : 0;
 
   size_t out_row = 0;
-  while (build_cursor_ < state_->build_rows.size() &&
-         out_row < kStandardVectorSize) {
-    const size_t b_idx = build_cursor_++;
-    if (state_->build_matched[b_idx] != 0) {
+  while (build_cursor_ < build_count && out_row < kStandardVectorSize) {
+    const uint64_t b_idx = build_cursor_++;
+    if (state_->build_matched[static_cast<size_t>(b_idx)] != 0) {
       continue;
     }
 
-    WriteRowValuesToChunk(state_->build_rows[b_idx], chunk, out_row,
-                          build_offset);
-    NullPadChunkCols(chunk, out_row, probe_offset, probe_cols);
+    if (build_cols > 0) {
+      state_->build_layout.WriteCompactRowToChunkAt(
+          state_->build_tuples->RowPtr(b_idx), k, build_cols, chunk, out_row,
+          build_offset);
+    }
+    if (probe_cols > 0) {
+      NullPadChunkCols(chunk, out_row, probe_offset, probe_cols);
+    }
     ++out_row;
   }
 
   if (out_row == 0) {
+    state_->Cleanup();
     return SourceResult::FINISHED;
   }
 
   chunk->SetCardinality(out_row);
+  if (build_cursor_ >= build_count) {
+    state_->Cleanup();
+  }
   return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+void HashJoinUnmatchedSource::Close() noexcept {
+  if (state_ != nullptr) {
+    state_->Cleanup();
+  }
 }
 
 }  // namespace rocksql
