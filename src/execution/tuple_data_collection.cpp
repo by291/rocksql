@@ -1189,13 +1189,25 @@ TupleDataCollection::TupleDataCollection(std::vector<LogicalType> types,
 TupleDataCollection::TupleDataCollection(RowLayout layout,
                                          MemoryTracker* tracker)
     : layout_(std::move(layout)), tracker_(tracker) {
-  // Scale block granularity down (to min 4 KiB) when `work_mem` is tight
-  // (e.g., 64 KiB) so a single initial data + heap block does not immediately
-  // exceed `work_mem` and force false spills or recursive partition splits.
+  // Scale block granularity down (to min 4 KiB) when either per-operator
+  // `work_mem` OR instance-wide `max_query_memory_bytes` is tight (e.g.,
+  // 64 KiB) so a single initial data + heap block does not immediately exceed
+  // the effective memory budget and trigger false spills or recursive splits.
   size_t target_data = kDataBlockBytes;
   size_t target_heap = kHeapBlockBytes;
-  if (tracker_ != nullptr && tracker_->work_mem_bytes() > 0) {
-    const uint64_t quarter = tracker_->work_mem_bytes() / 4ULL;
+  uint64_t effective_budget = 0;
+  if (tracker_ != nullptr) {
+    effective_budget = tracker_->work_mem_bytes();
+    if (tracker_->manager() != nullptr &&
+        tracker_->manager()->MaxQueryMemoryBytes() > 0) {
+      const uint64_t global_cap = tracker_->manager()->MaxQueryMemoryBytes();
+      effective_budget = (effective_budget == 0)
+                             ? global_cap
+                             : std::min(effective_budget, global_cap);
+    }
+  }
+  if (effective_budget > 0) {
+    const uint64_t quarter = effective_budget / 4ULL;
     const size_t adaptive = static_cast<size_t>(
         std::clamp<uint64_t>(quarter, 4096ULL, kDataBlockBytes));
     target_data = adaptive;
@@ -1423,36 +1435,7 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
       }
       pos += len;
     } else {
-      const size_t sz = (c + 1 < layout_.column_count())
-                            ? (layout_.column_offset(c + 1) -
-                               layout_.column_offset(c))
-                            : 0;
-      // Derive exact fixed byte width from the type tag directly so trailing
-      // column padding doesn't affect validation.
-      size_t col_bytes = 0;
-      switch (tid) {
-        case TypeId::BOOLEAN:
-          col_bytes = 1;
-          break;
-        case TypeId::INT4:
-        case TypeId::DATE:
-          col_bytes = 4;
-          break;
-        case TypeId::INT8:
-        case TypeId::FLOAT8:
-        case TypeId::TIMESTAMP:
-        case TypeId::TIMESTAMPTZ:
-          col_bytes = 8;
-          break;
-        case TypeId::NUMERIC:
-        case TypeId::INTERVAL:
-        case TypeId::UUID:
-          col_bytes = 16;
-          break;
-        default:
-          col_bytes = sz;
-          break;
-      }
+      const size_t col_bytes = RowLayout::FixedColumnSize(tid);
       if (bytes.size() - pos < col_bytes) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated fixed column");
@@ -1497,30 +1480,7 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
         CompactStringSlot::WriteOutOfLine(col_dst, sv, heap_ptr);
       }
     } else {
-      size_t col_bytes = 0;
-      switch (tid) {
-        case TypeId::BOOLEAN:
-          col_bytes = 1;
-          break;
-        case TypeId::INT4:
-        case TypeId::DATE:
-          col_bytes = 4;
-          break;
-        case TypeId::INT8:
-        case TypeId::FLOAT8:
-        case TypeId::TIMESTAMP:
-        case TypeId::TIMESTAMPTZ:
-          col_bytes = 8;
-          break;
-        case TypeId::NUMERIC:
-        case TypeId::INTERVAL:
-        case TypeId::UUID:
-          col_bytes = 16;
-          break;
-        default:
-          col_bytes = 0;
-          break;
-      }
+      const size_t col_bytes = RowLayout::FixedColumnSize(tid);
       if (col_bytes > 0) {
         std::memcpy(col_dst, base + pos, col_bytes);
         pos += col_bytes;

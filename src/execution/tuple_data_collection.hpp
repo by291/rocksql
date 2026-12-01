@@ -231,9 +231,10 @@ class RowLayout {
                                              size_t col_count, DataChunk* dst,
                                              size_t dst_row) const;
 
- private:
+  // Returns the fixed slot width in bytes for a single column type.
   [[nodiscard]] static size_t FixedColumnSize(TypeId id) noexcept;
 
+ private:
   std::vector<LogicalType> types_;
   std::vector<size_t> col_offsets_;
   size_t bitmap_bytes_ = 0;

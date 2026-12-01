@@ -2414,12 +2414,15 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                                stmt.kind == ast::StmtKind::DELETE);
 
   if (txn_state_ == TxnState::FAILED_TXN || !candidate_kind) {
-    ExecContext exec_ctx;
+    ExecContext exec_ctx = session_detail::BuildEffectiveExecContext(
+        nullptr, activity_.get(),
+        (db_ != nullptr) ? db_->session_registry() : nullptr,
+        gucs_.effective.lock_timeout_ms, &seq_state_,
+        (db_ != nullptr) ? db_->memory_manager() : nullptr,
+        gucs_.effective.work_mem_bytes,
+        (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                         : std::string_view{});
     exec_ctx.params = bound_params;
-    exec_ctx.activity = activity_.get();
-    exec_ctx.session_registry = db_->session_registry();
-    exec_ctx.lock_timeout_ms = gucs_.effective.lock_timeout_ms;
-    exec_ctx.seq_state = &seq_state_;
 
     auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
     if (!res.ok()) {

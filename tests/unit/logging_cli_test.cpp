@@ -877,5 +877,58 @@ TEST(LoggingCliTest, TxnBufferConfigRejectsOutOfRangeValues) {
   }
 }
 
+TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
+  ScopedClearRocksqlEnv clear_env;
+
+  // Defaults match PostgreSQL 4 MiB work_mem and 0 (unlimited) global cap.
+  DbConfig defaults;
+  ASSERT_EQ(RunCli({"rocksql-server"}, &defaults).status, CliParseStatus::OK);
+  EXPECT_EQ(defaults.work_mem_bytes, 4ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(defaults.max_query_memory_bytes, 0ULL);
+
+  // Environment variables populate both knobs; CLI flags override env vars.
+  {
+    ScopedEnvVar env_wm("ROCKSQL_WORK_MEM", "131072");
+    ScopedEnvVar env_mq("ROCKSQL_MAX_QUERY_MEMORY", "2097152");
+
+    DbConfig from_env;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+    EXPECT_EQ(from_env.work_mem_bytes, 131072ULL);
+    EXPECT_EQ(from_env.max_query_memory_bytes, 2097152ULL);
+
+    DbConfig overridden;
+    ASSERT_EQ(RunCli({"rocksql-server", "--work-mem", "65536",
+                      "--max-query-memory", "1048576"},
+                     &overridden)
+                  .status,
+              CliParseStatus::OK);
+    EXPECT_EQ(overridden.work_mem_bytes, 65536ULL);
+    EXPECT_EQ(overridden.max_query_memory_bytes, 1048576ULL);
+  }
+
+  // Out-of-range CLI and env values must be rejected loudly.
+  DbConfig bad;
+  EXPECT_EQ(RunCli({"rocksql-server", "--work-mem", "65535"}, &bad).status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(RunCli({"rocksql-server", "--work-mem", "1073741825"}, &bad).status,
+            CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--max-query-memory", "68719476737"}, &bad)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--max-query-memory", "-1"}, &bad).status,
+      CliParseStatus::ERROR);
+
+  {
+    ScopedEnvVar bad_wm("ROCKSQL_WORK_MEM", "1024");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &bad).status, CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_mq("ROCKSQL_MAX_QUERY_MEMORY", "68719476737");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &bad).status, CliParseStatus::ERROR);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

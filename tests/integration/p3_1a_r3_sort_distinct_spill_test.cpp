@@ -417,6 +417,187 @@ TEST_F(P31aSpillIntegrationTest, GlobalMaxQueryMemoryForcesSpillCleanly) {
   EXPECT_EQ(CountSpillFiles(), 0U);
   EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
 
+  // Distinct must also spill cleanly under tight `max_query_memory_bytes`
+  // without bogus runaway recursion or leaked temp files.
+  const QueryResult explain_dist = ExecSingle(
+      sess.get(), "EXPLAIN ANALYZE SELECT DISTINCT body FROM mem_cap");
+  ASSERT_FALSE(explain_dist.rows.empty());
+  const std::string dist_plan = explain_dist.rows[0][0].GetText();
+  EXPECT_NE(dist_plan.find("spill="), std::string::npos) << dist_plan;
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  sess.reset();
+}
+
+TEST_F(P31aSpillIntegrationTest,
+       DbConfigWorkMemNormalizationAndRecursiveDistinctSkewSplit) {
+  // Pass out-of-range `work_mem_bytes = 0` to verify `Database::Open` clamps
+  // back to the default `4MB` instead of exposing invalid `0B`.
+  DbConfig cfg;
+  cfg.work_mem_bytes = 0;
+  OpenDb(cfg);
+  auto sess = db_->CreateSession();
+  EXPECT_EQ(ShowWorkMem(sess.get()), "4MB");
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE skew_dist (id INT PRIMARY KEY, payload TEXT)")
+          .ok());
+  // Insert 700 unique rows × ~2.2 KiB (~1.54 MiB total unique payload across
+  // 16 depth-0 partitions => average ~96 KiB/partition > 64 KiB `work_mem`),
+  // reliably triggering recursive `depth >= 1` partition splitting inside
+  // `DistinctSource::LoadNextPartition()`.
+  auto ins = sess->Execute(
+      "INSERT INTO skew_dist "
+      "SELECT g, repeat('S', 2200) || '_' || g::text "
+      "FROM generate_series(1, 700) AS g");
+  ASSERT_TRUE(ins.ok()) << ins.status().message();
+
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+  const QueryResult explain = ExecSingle(
+      sess.get(), "EXPLAIN ANALYZE SELECT DISTINCT payload FROM skew_dist");
+  ASSERT_FALSE(explain.rows.empty());
+  const std::string plan_text = explain.rows[0][0].GetText();
+  EXPECT_NE(plan_text.find("spill="), std::string::npos) << plan_text;
+
+  // Verify exact 700 distinct rows preserved across recursive depth-1+ splits.
+  const QueryResult rows =
+      ExecSingle(sess.get(), "SELECT DISTINCT payload FROM skew_dist");
+  EXPECT_EQ(rows.rows.size(), 700U);
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  sess.reset();
+}
+
+TEST_F(P31aSpillIntegrationTest,
+       CancellationDuringSpilledSortAndDistinctLeavesZeroLeaks) {
+  OpenDb();
+  auto sess = db_->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE cancel_t (id INT PRIMARY KEY, body TEXT)")
+          .ok());
+  auto ins = sess->Execute(
+      "INSERT INTO cancel_t "
+      "SELECT g, repeat('C', 2000) || '_' || g::text "
+      "FROM generate_series(1, 1000) AS g");
+  ASSERT_TRUE(ins.ok()) << ins.status().message();
+
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+
+  // Cancel spilled Sort mid-flight via `statement_timeout = '1ms'` over a
+  // cross-joined large sort stream, verifying 57014 and zero leaked spill
+  // files / zero resident memory.
+  ASSERT_TRUE(sess->Execute("SET statement_timeout = '1ms'").ok());
+  auto sort_cancel = sess->Execute(
+      "SELECT a.id, a.body FROM cancel_t a, generate_series(1, 50) g "
+      "ORDER BY a.body DESC, a.id DESC");
+  EXPECT_FALSE(sort_cancel.ok());
+  if (!sort_cancel.ok()) {
+    EXPECT_EQ(sort_cancel.status().sql_state(), SqlState::QUERY_CANCELED);
+  }
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  auto dist_cancel = sess->Execute(
+      "SELECT DISTINCT a.body || '_' || g::text "
+      "FROM cancel_t a, generate_series(1, 50) g");
+  EXPECT_FALSE(dist_cancel.ok());
+  if (!dist_cancel.ok()) {
+    EXPECT_EQ(dist_cancel.status().sql_state(), SqlState::QUERY_CANCELED);
+  }
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  sess.reset();
+}
+
+TEST_F(P31aSpillIntegrationTest,
+       EdgeCasesSubplansCtasAndEarlyPortalCloseZeroLeaks) {
+  OpenDb();
+  auto sess = db_->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE edge_t (id INT PRIMARY KEY, body TEXT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE empty_t (id INT PRIMARY KEY, body TEXT)")
+          .ok());
+  auto ins = sess->Execute(
+      "INSERT INTO edge_t "
+      "SELECT g, repeat('E', 1000) || '_' || (g % 150)::text "
+      "FROM generate_series(1, 300) AS g");
+  ASSERT_TRUE(ins.ok()) << ins.status().message();
+
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+
+  // 1. 0-row inputs and ORDER BY NULL / constant expressions.
+  EXPECT_TRUE(
+      ExecSingle(sess.get(), "SELECT id, body FROM empty_t ORDER BY body")
+          .rows.empty());
+  EXPECT_TRUE(
+      ExecSingle(sess.get(), "SELECT DISTINCT body FROM empty_t").rows.empty());
+  const QueryResult const_ord = ExecSingle(
+      sess.get(),
+      "SELECT id FROM edge_t ORDER BY NULL, 'const', (1 + 41), id ASC LIMIT 5");
+  ASSERT_EQ(const_ord.rows.size(), 5U);
+  EXPECT_EQ(const_ord.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(const_ord.rows[4][0].GetInt4(), 5);
+
+  // 2. Spilled Sort inside CREATE TABLE AS.
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE ctas_sorted AS "
+                      "SELECT id, body FROM edge_t ORDER BY body DESC, id ASC")
+                  .ok());
+  EXPECT_EQ(ExecSingle(sess.get(), "SELECT count(*) FROM ctas_sorted")
+                .rows[0][0]
+                .GetInt8(),
+            300);
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  // 3. Spilled Distinct inside InitPlan subquery AND unexecuted SubPlan must
+  // NEVER emit `(memory=...)` on `(never executed)`.
+  const QueryResult subplan_explain = ExecSingle(
+      sess.get(),
+      "EXPLAIN ANALYZE SELECT id FROM empty_t "
+      "WHERE EXISTS (SELECT DISTINCT body FROM edge_t)");
+  ASSERT_FALSE(subplan_explain.rows.empty());
+  std::string sp_text;
+  for (const auto& row : subplan_explain.rows) {
+    if (!sp_text.empty()) {
+      sp_text.push_back('\n');
+    }
+    sp_text += row[0].GetText();
+  }
+  EXPECT_NE(sp_text.find("(never executed)"), std::string::npos) << sp_text;
+  EXPECT_EQ(sp_text.find("(never executed) (memory="), std::string::npos)
+      << sp_text;
+
+  const QueryResult initplan_res = ExecSingle(
+      sess.get(),
+      "SELECT count(*) FROM (SELECT DISTINCT body FROM edge_t) d "
+      "WHERE d.body = (SELECT body FROM edge_t ORDER BY body DESC LIMIT 1)");
+  EXPECT_EQ(initplan_res.rows[0][0].GetInt8(), 1);
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
+  // 4. Early ClosePortal while a spilled Sort streaming portal is suspended
+  // mid-stream must unlink all `.spill` files and drop CurrentBytes() to 0.
+  ASSERT_TRUE(sess->Parse("spilled_sort_stmt",
+                          "SELECT id, body FROM edge_t ORDER BY body DESC", {})
+                  .ok());
+  ASSERT_TRUE(
+      sess->Bind("spilled_portal", "spilled_sort_stmt", {}, {}, {}).ok());
+  auto partial = sess->ExecutePortal("spilled_portal", /*max_rows=*/5);
+  ASSERT_TRUE(partial.ok()) << partial.status().message();
+  EXPECT_TRUE(partial.value().suspended);
+  EXPECT_EQ(partial.value().rows.size(), 5U);
+
+  ASSERT_TRUE(sess->ClosePortal("spilled_portal").ok());
+  EXPECT_EQ(CountSpillFiles(), 0U);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+
   sess.reset();
 }
 

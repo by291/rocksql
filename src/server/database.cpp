@@ -53,7 +53,22 @@ Database::~Database() {
 Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   const auto t0 = std::chrono::steady_clock::now();
 
-  auto engine_res = RocksEngine::Open(config.data_dir);
+  // Normalize query memory governance knobs so embedded C++ callers cannot
+  // violate `work_mem` GUC invariants (`[64 KiB, 1 GiB]`, default `4 MiB`) or
+  // exceed the 64 GiB global query memory ceiling.
+  DbConfig normalized = config;
+  if (normalized.work_mem_bytes == 0) {
+    normalized.work_mem_bytes = kDefaultWorkMemBytes;
+  } else {
+    normalized.work_mem_bytes = std::clamp(normalized.work_mem_bytes,
+                                           kMinWorkMemBytes, kMaxWorkMemBytes);
+  }
+  constexpr uint64_t kMaxQueryMemoryCeiling =
+      64ULL * 1024ULL * 1024ULL * 1024ULL;
+  normalized.max_query_memory_bytes =
+      std::min(normalized.max_query_memory_bytes, kMaxQueryMemoryCeiling);
+
+  auto engine_res = RocksEngine::Open(normalized.data_dir);
   if (!engine_res.ok()) {
     return engine_res.status();
   }
@@ -63,28 +78,29 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // unclean server crash strictly AFTER `RocksEngine::Open` acquires RocksDB's
   // exclusive directory LOCK.
   const std::string spill_dir =
-      (std::filesystem::path(config.data_dir) / "tmp").string();
+      (std::filesystem::path(normalized.data_dir) / "tmp").string();
   if (auto cleanup_res = CleanupStaleSpillFiles(spill_dir); !cleanup_res.ok()) {
     return cleanup_res.status();
   }
 
   const GroupCommitConfig group_commit_config{
-      .delay_us = config.group_commit_delay_us,
-      .max_batch_size = config.group_commit_max_batch_size,
-      .max_batch_bytes = config.group_commit_max_batch_bytes,
+      .delay_us = normalized.group_commit_delay_us,
+      .max_batch_size = normalized.group_commit_max_batch_size,
+      .max_batch_bytes = normalized.group_commit_max_batch_bytes,
   };
   const TxnBufferConfig txn_buffer_config{
-      .spill_bytes = config.txn_buffer_spill_bytes,
-      .max_write_bytes = config.txn_max_write_bytes,
+      .spill_bytes = normalized.txn_buffer_spill_bytes,
+      .max_write_bytes = normalized.txn_max_write_bytes,
       .spill_dir = spill_dir,
   };
   auto txn_manager = std::make_unique<TxnManager>(
-      engine.get(), config.sync_wal, group_commit_config, txn_buffer_config);
+      engine.get(), normalized.sync_wal, group_commit_config,
+      txn_buffer_config);
   if (!txn_manager->init_status().ok()) {
     return txn_manager->init_status();
   }
 
-  auto catalog_res = Catalog::Load(engine.get(), config.sync_wal);
+  auto catalog_res = Catalog::Load(engine.get(), normalized.sync_wal);
   if (!catalog_res.ok()) {
     return catalog_res.status();
   }
@@ -100,13 +116,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   catalog->SetSsiManager(txn_manager->ssi_manager());
 
   auto memory_manager =
-      std::make_unique<MemoryManager>(config.max_query_memory_bytes);
+      std::make_unique<MemoryManager>(normalized.max_query_memory_bytes);
 
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
-      config, spill_dir, std::move(engine), std::move(memory_manager),
+      normalized, spill_dir, std::move(engine), std::move(memory_manager),
       std::move(txn_manager), std::move(session_registry), std::move(catalog)));
 
   // Launch background GC only after all owned subsystems are fully constructed.

@@ -472,13 +472,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
         continue;
       }
 
-      if (!projected_col_indices_.empty()) {
-        if (Status st = DecodeLiveRowToChunk(
-                *row_res.value(), full_schema_types_, projected_col_indices_,
-                chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
+      if (Status st = DecodeLiveRowToChunk(
+              *row_res.value(), full_schema_types_, projected_col_indices_,
+              chunk, row_count);
+          !st.ok()) {
+        return st;
       }
       ++row_count;
       continue;
@@ -534,13 +532,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
           "row");
     }
 
-    if (!projected_col_indices_.empty()) {
-      if (Status st = DecodeLiveRowToChunk(
-              *row_res.value(), full_schema_types_, projected_col_indices_,
-              chunk, row_count);
-          !st.ok()) {
-        return st;
-      }
+    if (Status st = DecodeLiveRowToChunk(
+            *row_res.value(), full_schema_types_, projected_col_indices_,
+            chunk, row_count);
+        !st.ok()) {
+      return st;
     }
     ++row_count;
   }
@@ -718,13 +714,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
          iter_->Valid()) {
     if (!spec_.index.has_value()) {
       // Primary Key range scan: rows live directly at `iter_->Value()`.
-      if (!projected_col_indices_.empty()) {
-        if (Status st = DecodeLiveRowToChunk(
-                iter_->Value(), full_schema_types_, projected_col_indices_,
-                chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
+      if (Status st = DecodeLiveRowToChunk(
+              iter_->Value(), full_schema_types_, projected_col_indices_,
+              chunk, row_count);
+          !st.ok()) {
+        return st;
       }
       ++row_count;
     } else if (spec_.is_covering && projected_col_indices_.empty()) {
@@ -766,13 +760,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
               "table row");
         }
 
-        if (!projected_col_indices_.empty()) {
-          if (Status st = DecodeLiveRowToChunk(
-                  *row_res.value(), full_schema_types_, projected_col_indices_,
-                  chunk, row_count);
-              !st.ok()) {
-            return st;
-          }
+        if (Status st = DecodeLiveRowToChunk(
+                *row_res.value(), full_schema_types_, projected_col_indices_,
+                chunk, row_count);
+            !st.ok()) {
+          return st;
         }
       }
       ++row_count;
