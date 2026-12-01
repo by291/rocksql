@@ -99,7 +99,7 @@
 - **关键交付**：
   1. [x] **DML 生产能力**：`INSERT ... SELECT`、`INSERT/UPDATE/DELETE ... RETURNING`（含 **R4** DML 输出流化）、`INSERT ... ON CONFLICT (UPSERT)`、`UPDATE ... FROM` / `DELETE ... USING`。
   2. [x] **DDL 与约束体系**：`ALTER TABLE`、`DEFAULT`、`CHECK`、`FOREIGN KEY`、`SEQUENCE / SERIAL / IDENTITY`、`VIEW`、多 Schema 与 `search_path`。
-  3. [ ] **OLTP 查询性能**：`Index Nested Loop Join`、`IN`/`OR` 多区间索引扫描、前缀 `LIKE` 范围索引、`PreparedStatement` Plan Cache（Generic/Custom Plan）。
+  3. [x] **OLTP 查询性能**：`Index Nested Loop Join`、`IN`/`OR` 多区间索引扫描、前缀 `LIKE` 范围索引、`PreparedStatement` Plan Cache（Generic/Custom Plan）。
   4. [ ] **流式结果与类型函数补齐**：流式 `Portal` / Wire 输出（消除全量物化）、`TIMESTAMPTZ` / `INTERVAL` / `UUID` / `BYTEA` / `JSONB` 及高频日期/字符串/数学函数。
 
 ### Phase 3：OLAP 深度能力与大规模查询稳定性
