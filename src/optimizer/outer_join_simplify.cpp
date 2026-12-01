@@ -508,8 +508,8 @@ std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     return nullptr;
   }
 
-  // Also simplify outer joins nested inside correlated/uncorrelated subqueries
-  // attached to `BoundSubqueryExpr` nodes.
+  // Walk the top-level logical plan tree top-down; nested subqueries inside
+  // `BoundSubqueryExpr` are optimized independently when compiled.
   SimplifyRecursive(plan.get(), {});
   return plan;
 }

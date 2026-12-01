@@ -2469,6 +2469,17 @@ Result<QueryResult> Session::ExecuteAnalyze(
     }
   }
 
+  // Snapshot committed mutation counts for every target table STRICTLY BEFORE
+  // `txn_mgr->Begin()` so concurrent DML commits that land after our snapshot
+  // `read_ts` are never masked out when `UpdateTableStats` advances the
+  // baseline counter.
+  std::vector<uint64_t> observed_mods_per_target;
+  observed_mods_per_target.reserve(targets.size());
+  for (const auto& table : targets) {
+    observed_mods_per_target.push_back(
+        table ? catalog->SnapshotTableModificationCount(table->table_id) : 0u);
+  }
+
   // Pin a read-only REPEATABLE_READ snapshot in `TxnManager::ActiveTxnRegistry`
   // so `OldestActiveReadTs()` stays `<= txn->read_ts()` throughout the scan
   // across one or all tables, preventing concurrent `MvccGc` / `VACUUM` from
@@ -2494,15 +2505,13 @@ Result<QueryResult> Session::ExecuteAnalyze(
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{});
 
-  for (const auto& table : targets) {
+  for (size_t i = 0; i < targets.size(); ++i) {
+    const auto& table = targets[i];
     if (!table) {
       continue;
     }
 
-    // Snapshot committed mutation count BEFORE scanning so concurrent DML
-    // commits landing during `ANALYZE` are never lost when updating the baseline.
-    const uint64_t observed_mods =
-        catalog->SnapshotTableModificationCount(table->table_id);
+    const uint64_t observed_mods = observed_mods_per_target[i];
 
     auto stats_res = AnalyzeSingleTable(*txn, *table, &analyze_ctx);
     if (!stats_res.ok()) {

@@ -481,6 +481,27 @@ TEST(P32aCboEcOuterJoinTest,
     EXPECT_EQ(qr_cnt.rows[0][0].GetInt8(), 0);
   }
 
+  // (f) Single-table EC derivation (`WHERE a = b AND b = 42` -> derives `a = 42`
+  //     and enables `IndexScan` on indexed column `a`!).
+  {
+    ExecOk(*sess, "CREATE TABLE t_single (id INT PRIMARY KEY, a INT, b INT)");
+    ExecOk(*sess, "CREATE INDEX idx_tsingle_a ON t_single (a)");
+    ExecOk(*sess,
+           "INSERT INTO t_single "
+           "SELECT g, g, g FROM generate_series(1, 200) AS g");
+    ExecOk(*sess, "ANALYZE t_single");
+
+    const std::string sql_single =
+        "SELECT id FROM t_single WHERE a = b AND b = 42";
+    const std::string plan_single = ExplainText(*sess, sql_single);
+    EXPECT_NE(plan_single.find("IndexScan"), std::string::npos) << plan_single;
+    EXPECT_NE(plan_single.find("idx_tsingle_a"), std::string::npos)
+        << plan_single;
+    auto qr_single = ExecOk(*sess, sql_single);
+    ASSERT_EQ(qr_single.rows.size(), 1u);
+    EXPECT_EQ(qr_single.rows[0][0].GetInt4(), 42);
+  }
+
   sess.reset();
   db.reset();
   std::filesystem::remove_all(dir);

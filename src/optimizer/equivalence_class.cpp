@@ -498,8 +498,47 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       ConstantBindingMap next_consts = outer_constants;
       ExportConstantsFromEc(local_ec, &next_consts);
       if (!node->children.empty() && node->children[0] != nullptr) {
-        node->children[0] =
-            ApplyEcRecursive(std::move(node->children[0]), next_consts);
+        // Only propagate `next_consts` downward when the child is NOT a base
+        // leaf (`GET`/`VIRTUAL_SCAN`), because this `LogicalFilter` itself
+        // materializes any missing leaf constants directly into its own
+        // predicate below (avoiding stacked `Filter(Filter(Get))` wrappers).
+        const LogicalPlanKind child_kind = node->children[0]->kind;
+        const bool child_is_leaf = (child_kind == LogicalPlanKind::GET ||
+                                    child_kind == LogicalPlanKind::VIRTUAL_SCAN);
+        node->children[0] = ApplyEcRecursive(
+            std::move(node->children[0]),
+            child_is_leaf ? ConstantBindingMap{} : next_consts);
+      }
+
+      // Materialize any EC-derived constants targeting columns already present
+      // in this filter's output ONLY when the child is a base leaf (for joins
+      // underneath, `ProcessInnerRegion`/`ProcessOuterOrSemiJoin` already
+      // pushed constants onto the appropriate leaves).
+      auto& filter = static_cast<LogicalFilter&>(*node);
+      if (!filter.children.empty() && filter.children[0] != nullptr &&
+          (filter.children[0]->kind == LogicalPlanKind::GET ||
+           filter.children[0]->kind == LogicalPlanKind::VIRTUAL_SCAN)) {
+        std::vector<std::unique_ptr<BoundExpr>> derived_here;
+        for (const ColumnBinding& b : filter.bindings) {
+          const auto it = next_consts.find(b);
+          if (it == next_consts.end()) {
+            continue;
+          }
+          if (!TopFiltersAlreadyHaveColEqConst(&filter, b, it->second.value)) {
+            derived_here.push_back(MakeColEqConstExpr(
+                b, it->second.type, it->second.name, it->second.value));
+          }
+        }
+        if (!derived_here.empty()) {
+          std::vector<std::unique_ptr<BoundExpr>> merged;
+          if (filter.predicate != nullptr) {
+            merged.push_back(std::move(filter.predicate));
+          }
+          for (auto& d : derived_here) {
+            merged.push_back(std::move(d));
+          }
+          filter.predicate = CombineAndConjuncts(std::move(merged));
+        }
       }
       return node;
     }
@@ -522,7 +561,27 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       return node;
 
     case LogicalPlanKind::GET:
-    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::VIRTUAL_SCAN: {
+      // Materialize any outer constants propagated down to an unfiltered base
+      // leaf (for example, on the preserved side of an outer join when a
+      // parent scope pinned one of its columns).
+      if (!outer_constants.empty()) {
+        std::vector<std::unique_ptr<BoundExpr>> derived_leaf;
+        for (const ColumnBinding& b : node->bindings) {
+          const auto it = outer_constants.find(b);
+          if (it != outer_constants.end()) {
+            derived_leaf.push_back(MakeColEqConstExpr(
+                b, it->second.type, it->second.name, it->second.value));
+          }
+        }
+        if (!derived_leaf.empty()) {
+          return std::make_unique<LogicalFilter>(
+              CombineAndConjuncts(std::move(derived_leaf)), std::move(node));
+        }
+      }
+      return node;
+    }
+
     case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:

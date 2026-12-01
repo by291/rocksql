@@ -19,6 +19,8 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_internal.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -620,7 +622,13 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     auto parsed_stats =
         catalog_detail::DeserializeTableStatsJson(val, *tbl_it->second);
     if (!parsed_stats.ok()) {
-      return parsed_stats.status();
+      // Zero startup bricking: corrupt or schema-drifted persisted optimizer
+      // stats are non-authoritative metadata; warn and skip cleanly so
+      // `Database::Open()` always succeeds and `ANALYZE` can rebuild them.
+      spdlog::warn(
+          "catalog_load_skip_corrupt_stats table_id={} table={} reason=\"{}\"",
+          tid, tbl_it->second->table_name, parsed_stats.status().message());
+      continue;
     }
 
     if (!catalog->stats_by_table_id_
@@ -1815,15 +1823,20 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
   }
 
   // Advance `analyzed_at_modifications` strictly AFTER releasing `cache_mu_` so
-  // `mutation_mu_` remains an independent leaf mutex.
+  // `mutation_mu_` remains an independent leaf mutex. Use `find()` rather than
+  // `operator[]` so a table dropped concurrently via `EraseTableMutations()`
+  // is never re-inserted into `mutation_counters_`.
   {
     std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-    TableMutationCounter& counter = mutation_counters_[tid];
-    const uint64_t observed =
-        analyzed_at_mods.value_or(counter.total_modifications);
-    counter.analyzed_at_modifications =
-        std::max(counter.analyzed_at_modifications,
-                 std::min(observed, counter.total_modifications));
+    if (auto it = mutation_counters_.find(tid);
+        it != mutation_counters_.end()) {
+      TableMutationCounter& counter = it->second;
+      const uint64_t observed =
+          analyzed_at_mods.value_or(counter.total_modifications);
+      counter.analyzed_at_modifications =
+          std::max(counter.analyzed_at_modifications,
+                   std::min(observed, counter.total_modifications));
+    }
   }
 
   return Status::Ok();

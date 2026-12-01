@@ -412,14 +412,27 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
       }
     }
 
-    // Re-verify the table entry AFTER acquiring MDL to guard against a
-    // concurrent `DROP TABLE` / `ALTER TABLE` that raced with the initial peek.
+    // Re-verify the table entry AND its `(schema_name, table_name)` AFTER
+    // acquiring MDL to guard against concurrent `DROP TABLE`, `ALTER TABLE
+    // RENAME`, or `SET SCHEMA` racing between the lock-free peek and lock
+    // acquisition (otherwise we would hold MDL on a stale name!).
     auto verified_res = catalog_->GetTableById(tid);
     if (!verified_res.ok() || !verified_res.value()) {
       continue;
     }
     const std::shared_ptr<const TableCatalogEntry>& table =
         verified_res.value();
+    if (table->schema_name != schema_name || table->table_name != table_name) {
+      continue;
+    }
+
+    // Snapshot committed mutation count STRICTLY BEFORE `txn_manager_->Begin()`!
+    // Because `TxnManager` completes the commit watermark before firing the
+    // post-commit mutation callback, every commit counted in `observed_mods` is
+    // guaranteed visible in the snapshot we open next, while concurrent DML
+    // commits arriving after `Begin()` can never be masked out.
+    const uint64_t observed_mods =
+        catalog_->SnapshotTableModificationCount(tid);
 
     // Open a pinned `READ_ONLY` `REPEATABLE_READ` snapshot adopting `owner_id`.
     std::unique_ptr<Transaction> txn = txn_manager_->Begin(
@@ -428,11 +441,6 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
     if (!txn) {
       continue;
     }
-
-    // Snapshot committed mutation count BEFORE scanning so concurrent writes
-    // arriving during `AnalyzeSingleTable` are preserved for future passes.
-    const uint64_t observed_mods =
-        catalog_->SnapshotTableModificationCount(tid);
 
     auto stats_res = AnalyzeSingleTable(*txn, *table, /*exec_ctx=*/nullptr,
                                         &auto_analyze_stop_);

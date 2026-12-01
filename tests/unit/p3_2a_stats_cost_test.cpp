@@ -92,11 +92,17 @@ TEST(P32aStatsCostUnitTest,
   const std::string raw_bad_utf8 = std::string("a\x00\xff\xfe", 4);
   const std::string raw_bad_utf8_hi = std::string("z\x80\x00\x01", 4);
 
-  // Extended DATE values far outside `0001-01-01..9999-12-31` test the
-  // `{"days": int32}` fallback encoder so `Catalog::Load` never fails.
+  // Extended DATE and TIMESTAMP/TIMESTAMPTZ values outside `0001..9999` test
+  // the `{"days": int32}` and `{"usecs": int64}` fallback encoders so
+  // `Catalog::Load` always round-trips them losslessly regardless of timezone.
   const Value ext_date_lo = Value::MakeDate(-800000);
   const Value ext_date_mid = Value::MakeDate(100);
   const Value ext_date_hi = Value::MakeDate(3500000);
+  constexpr int64_t kUsecsPerDay = 86400LL * 1000000LL;
+  const Value ext_ts_lo = Value::MakeTimestamp(-800000LL * kUsecsPerDay);
+  const Value ext_ts_hi = Value::MakeTimestamp(3500000LL * kUsecsPerDay);
+  const Value ext_tstz_hi = Value::MakeTimestampTz(2921939LL * kUsecsPerDay +
+                                                   22LL * 3600LL * 1000000LL);
 
   uint32_t tid = 0;
   TableStats expected;
@@ -149,18 +155,13 @@ TEST(P32aStatsCostUnitTest,
         ColumnStats{7, 0.0, 300, ext_date_lo, ext_date_hi,
                     {{ext_date_lo, 0.2}},
                     {ext_date_lo, ext_date_mid, ext_date_hi}},
-        ColumnStats{8, 0.0, 400, Value::MakeTimestamp(-1000000),
-                    Value::MakeTimestamp(9000000),
+        ColumnStats{8, 0.0, 400, ext_ts_lo, ext_ts_hi,
                     {{Value::MakeTimestamp(0), 0.1}},
-                    {Value::MakeTimestamp(-1000000),
-                     Value::MakeTimestamp(4000000),
-                     Value::MakeTimestamp(9000000)}},
-        ColumnStats{9, 0.0, 400, Value::MakeTimestampTz(-2000000),
-                    Value::MakeTimestampTz(8000000),
-                    {{Value::MakeTimestampTz(1000), 0.1}},
+                    {ext_ts_lo, Value::MakeTimestamp(4000000), ext_ts_hi}},
+        ColumnStats{9, 0.0, 400, Value::MakeTimestampTz(-2000000), ext_tstz_hi,
+                    {{ext_tstz_hi, 0.1}},
                     {Value::MakeTimestampTz(-2000000),
-                     Value::MakeTimestampTz(3000000),
-                     Value::MakeTimestampTz(8000000)}},
+                     Value::MakeTimestampTz(3000000), ext_tstz_hi}},
         ColumnStats{10, 0.0, 50, Value::MakeInterval(PgInterval{0, 1, 0}),
                     Value::MakeInterval(PgInterval{1, 0, 0}),
                     {{Value::MakeInterval(PgInterval{0, 2, 0}), 0.2}},
@@ -224,26 +225,51 @@ TEST(P32aStatsCostUnitTest,
     EXPECT_TRUE(legacy->column_stats[0].mcv.empty());
     EXPECT_TRUE(legacy->column_stats[0].histogram_bounds.empty());
 
-    // Malformed histogram with only 1 boundary MUST fail validation cleanly.
+    // Malformed histogram (1 boundary) and duplicate MCV MUST NOT brick
+    // `Catalog::Load` (warn-and-skip), while `UpdateTableStats` strictly
+    // rejects malformed payloads and normalizes descending MCV order.
     const std::string bad_hist_json =
         "{\"table_id\":" + std::to_string(tid) +
         ",\"row_count\":50,\"column_stats\":[{\"col_id\":1,\"null_frac\":0.0,"
         "\"ndv\":50,\"histogram_bounds\":[\"10\"]}]}";
     put_meta(bad_hist_json);
-    auto bad_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
-    EXPECT_FALSE(bad_res.ok());
-    EXPECT_EQ(bad_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    auto skipped_hist = Catalog::Load(engine.get(), /*sync_wal=*/false);
+    ASSERT_TRUE(skipped_hist.ok()) << skipped_hist.status().message();
+    EXPECT_FALSE(skipped_hist.value()->GetTableStats(tid).has_value());
 
-    // Malformed MCV with duplicate values MUST fail validation cleanly.
     const std::string bad_mcv_json =
         "{\"table_id\":" + std::to_string(tid) +
         ",\"row_count\":50,\"column_stats\":[{\"col_id\":1,\"null_frac\":0.0,"
         "\"ndv\":50,\"mcv\":[{\"v\":\"5\",\"f\":0.4},"
         "{\"v\":\"5\",\"f\":0.2}]}]}";
     put_meta(bad_mcv_json);
-    auto bad_mcv_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
-    EXPECT_FALSE(bad_mcv_res.ok());
-    EXPECT_EQ(bad_mcv_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    auto skipped_mcv = Catalog::Load(engine.get(), /*sync_wal=*/false);
+    ASSERT_TRUE(skipped_mcv.ok()) << skipped_mcv.status().message();
+    EXPECT_FALSE(skipped_mcv.value()->GetTableStats(tid).has_value());
+
+    // Direct `UpdateTableStats` rejects 1-bound histogram, duplicate MCVs, and
+    // non-empty MCV when `null_frac == 1.0`, and enforces descending MCV sort.
+    TableStats bad_all_null;
+    bad_all_null.table_id = tid;
+    bad_all_null.row_count = 10;
+    bad_all_null.column_stats = {
+        ColumnStats{1, 1.0, 0, std::nullopt, std::nullopt,
+                    {{Value::MakeInt4(5), 1e-7}}, {}}};
+    EXPECT_FALSE(skipped_mcv.value()->UpdateTableStats(bad_all_null).ok());
+
+    TableStats unsorted_mcv;
+    unsorted_mcv.table_id = tid;
+    unsorted_mcv.row_count = 100;
+    unsorted_mcv.column_stats = {
+        ColumnStats{1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10),
+                    {{Value::MakeInt4(1), 0.1}, {Value::MakeInt4(2), 0.5}},
+                    {}}};
+    ASSERT_TRUE(skipped_mcv.value()->UpdateTableStats(unsorted_mcv).ok());
+    auto sorted = skipped_mcv.value()->GetTableStats(tid);
+    ASSERT_TRUE(sorted.has_value());
+    ASSERT_EQ(sorted->column_stats[0].mcv.size(), 2u);
+    EXPECT_EQ(sorted->column_stats[0].mcv[0].value, Value::MakeInt4(2));
+    EXPECT_DOUBLE_EQ(sorted->column_stats[0].mcv[0].freq, 0.5);
   }
 
   std::filesystem::remove_all(dir);
@@ -335,6 +361,47 @@ TEST(P32aStatsCostUnitTest,
                                     Value::MakeFloat8(3.5));
   EXPECT_NEAR(CostModel::EstimateSelectivity(i4_lt_frac.get(), srcs), 0.90,
               1e-9);
+
+  // Exact 128-bit `INT8` vs `NUMERIC(20,0)` coercion MUST NOT round `INT64_MAX`
+  // through 53-bit `double`, and `NUMERIC(5,2)` overflow/fractional inequalities
+  // MUST coerce cleanly rather than falling back to 0.30.
+  {
+    ColumnStats i8_cs;
+    i8_cs.col_id = 0;
+    i8_cs.ndv = 10;
+    i8_cs.min_val = Value::MakeInt8(0);
+    i8_cs.max_val = Value::MakeInt8(std::numeric_limits<int64_t>::max());
+    i8_cs.mcv = {{Value::MakeInt8(std::numeric_limits<int64_t>::max()), 0.40}};
+    std::vector<ColumnStatSource> i8_srcs = {
+        ColumnStatSource{LogicalType{TypeId::INT8}, ts, i8_cs, std::nullopt}};
+    auto i8_eq_max_num = MakeColConstCmp(
+        0, LogicalType{TypeId::INT8}, BinaryOp::EQ,
+        Value::MakeNumeric(static_cast<Int128>(std::numeric_limits<int64_t>::max()),
+                           20, 0));
+    EXPECT_NEAR(CostModel::EstimateSelectivity(i8_eq_max_num.get(), i8_srcs),
+                0.40, 1e-9);
+
+    ColumnStats num_cs;
+    num_cs.col_id = 0;
+    num_cs.ndv = 100;
+    num_cs.min_val = Value::MakeNumeric(0, 5, 2);
+    num_cs.max_val = Value::MakeNumeric(10000, 5, 2);  // 100.00
+    num_cs.histogram_bounds = {Value::MakeNumeric(0, 5, 2),
+                               Value::MakeNumeric(5000, 5, 2),
+                               Value::MakeNumeric(10000, 5, 2)};
+    std::vector<ColumnStatSource> num_srcs = {
+        ColumnStatSource{LogicalType::Numeric(5, 2), ts, num_cs, std::nullopt}};
+    auto num_lt_huge = MakeColConstCmp(
+        0, LogicalType::Numeric(5, 2), BinaryOp::LT,
+        Value::MakeNumeric(100000000LL, 12, 2));  // 1000000.00 > NUMERIC(5,2)
+    EXPECT_DOUBLE_EQ(CostModel::EstimateSelectivity(num_lt_huge.get(), num_srcs),
+                     1.0);
+    auto num_lt_frac = MakeColConstCmp(
+        0, LogicalType::Numeric(5, 2), BinaryOp::LT,
+        Value::MakeNumeric(50005, 10, 3));  // 50.005 -> <= 50.00 -> ~0.50
+    EXPECT_NEAR(CostModel::EstimateSelectivity(num_lt_frac.get(), num_srcs),
+                0.50, 0.02);
+  }
 
   // --- (c) Strictly monotonic HistCdf over plateau `[10, 20, 20, 30]` ---
   // Sweep `c_i4 <= v` and `c_i4 < v` across the plateau and confirm monotonic

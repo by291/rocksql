@@ -433,7 +433,9 @@ TEST(M3StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     ASSERT_TRUE(cat.value()->GetTableStats(t2_id).has_value());
     EXPECT_EQ(cat.value()->GetTableStats(t2_id)->row_count, 3u);
 
-    // Corrupt JSON under stats:<t2_id> must return INTERNAL_ERROR without throw.
+    // Corrupt JSON under stats:<t2_id> must NOT brick startup: `Catalog::Load`
+    // logs a warning and skips the corrupt stats entry cleanly so the database
+    // still opens and `ANALYZE` can rebuild stats.
     rocksdb::WriteBatch batch;
     batch.Put(eng->cf_meta(), "stats:" + std::to_string(t2_id),
               "{corrupt json!!!");
@@ -443,11 +445,11 @@ TEST(M3StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false);
-    EXPECT_FALSE(cat.ok());
-    EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
+    ASSERT_TRUE(cat.ok()) << cat.status().message();
+    EXPECT_FALSE(cat.value()->GetTableStats(t2_id).has_value());
   }
 
-  // Unparseable min_val text for column type must return INTERNAL_ERROR cleanly.
+  // Unparseable min_val text is likewise warned and skipped cleanly on Load.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     rocksdb::WriteBatch batch;
@@ -457,8 +459,8 @@ TEST(M3StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
-    EXPECT_FALSE(cat.ok());
-    EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
+    ASSERT_TRUE(cat.ok()) << cat.status().message();
+    EXPECT_FALSE(cat.value()->GetTableStats(t2_id).has_value());
   }
 
   std::filesystem::remove_all(tmp);

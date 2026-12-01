@@ -307,9 +307,11 @@ Status ValidateStatBoundaryValue(const ColumnDef& col,
 }
 
 // Serializes a non-NULL stat `Value` to JSON. Valid UTF-8 `TEXT`, standard
-// ISO `DATE`s, and all other types use `Value::ToPgText()` (100% compatible
-// with legacy JSON); non-UTF-8/NUL `TEXT` uses `{"hex": "..."}` and extended
-// `DATE` values outside `0001-01-01..9999-12-31` use `{"days": <int32>}` so
+// ISO `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`, and all other types use
+// `Value::ToPgText()` (100% compatible with legacy JSON); non-UTF-8/NUL `TEXT`
+// uses `{"hex": "..."}`, extended `DATE` outside `0001-01-01..9999-12-31` uses
+// `{"days": <int32>}`, and extended `TIMESTAMP`/`TIMESTAMPTZ` outside the
+// timezone-safe `0002-01-01..9998-12-31` window use `{"usecs": <int64>}` so
 // every valid runtime value round-trips without throwing or failing parse.
 nlohmann::json SerializeStatNonNullValue(const Value& val) {
   if (val.Type().id == TypeId::TEXT) {
@@ -325,6 +327,20 @@ nlohmann::json SerializeStatNonNullValue(const Value& val) {
     if (days < kMinIsoDateDays || days > kMaxIsoDateDays) {
       return nlohmann::json{{"days", days}};
     }
+  } else if (val.Type().id == TypeId::TIMESTAMP ||
+             val.Type().id == TypeId::TIMESTAMPTZ) {
+    // Microseconds since 2000-01-01 00:00:00 corresponding to `0002-01-01` ..
+    // `9998-12-31` (leaving a 1-year margin inside `0001..9999` so no valid
+    // timezone offset can shift a formatted TIMESTAMPTZ out of 4-digit years).
+    constexpr int64_t kUsecsPerDay = 86400LL * 1000000LL;
+    constexpr int64_t kMinSafeIsoUsecs = -729754LL * kUsecsPerDay;
+    constexpr int64_t kMaxSafeIsoUsecs = 2921574LL * kUsecsPerDay;
+    const int64_t usecs = (val.Type().id == TypeId::TIMESTAMP)
+                              ? val.GetTimestamp()
+                              : val.GetTimestampTz();
+    if (usecs < kMinSafeIsoUsecs || usecs > kMaxSafeIsoUsecs) {
+      return nlohmann::json{{"usecs", usecs}};
+    }
   }
   return val.ToPgText();
 }
@@ -336,8 +352,8 @@ nlohmann::json SerializeStatOptionalValue(const std::optional<Value>& val) {
   return SerializeStatNonNullValue(*val);
 }
 
-// Re-parses a persisted non-NULL stat JSON element (string, `{"hex": ...}`, or
-// `{"days": ...}`) using `col.type`.
+// Re-parses a persisted non-NULL stat JSON element (string, `{"hex": ...}`,
+// `{"days": ...}`, or `{"usecs": ...}`) using `col.type`.
 Result<Value> DeserializeStatNonNullValue(const nlohmann::json& elem,
                                           std::string_view field,
                                           const ColumnDef& col) {
@@ -374,6 +390,22 @@ Result<Value> DeserializeStatNonNullValue(const nlohmann::json& elem,
               "' for column '" + col.name + "'");
     }
     return Value::MakeDate(static_cast<int32_t>(raw_days));
+  }
+
+  if (elem.is_object() && (col.type.id == TypeId::TIMESTAMP ||
+                           col.type.id == TypeId::TIMESTAMPTZ)) {
+    const auto usecs_it = elem.find("usecs");
+    if (usecs_it == elem.end() || !usecs_it->is_number_integer() ||
+        elem.size() != 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed TIMESTAMP stat object in '" +
+              std::string(field) + "' for column '" + col.name + "'");
+    }
+    const int64_t raw_usecs = usecs_it->get<int64_t>();
+    return (col.type.id == TypeId::TIMESTAMP)
+               ? Value::MakeTimestamp(raw_usecs)
+               : Value::MakeTimestampTz(raw_usecs);
   }
 
   if (!elem.is_string()) {
@@ -1104,8 +1136,17 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     }
 
     const double non_null_budget = std::clamp(1.0 - clean_cs.null_frac, 0.0, 1.0);
+    if (!clean_cs.mcv.empty() && non_null_budget <= 0.0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: non-empty mcv with null_frac == 1.0 for column '" +
+              col->name + "'");
+    }
+
     std::unordered_set<std::string> seen_mcv_keys;
     seen_mcv_keys.reserve(clean_cs.mcv.size());
+    std::vector<std::pair<McvEntry, std::string>> keyed_mcv;
+    keyed_mcv.reserve(clean_cs.mcv.size());
     double mcv_freq_sum = 0.0;
     std::string enc_key;
 
@@ -1130,6 +1171,7 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
                 "'");
       }
       mcv_freq_sum += entry.freq;
+      keyed_mcv.emplace_back(entry, enc_key);
     }
 
     if (mcv_freq_sum > non_null_budget + 1e-6) {
@@ -1138,6 +1180,22 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
           "Catalog: mcv frequencies exceed non-null fraction for column '" +
               col->name + "'");
     }
+
+    // Enforce canonical `(freq DESC, canonical_key ASC)` ordering so
+    // `CostModel` can rely on `cs.mcv.back().freq` as the minimum MCV freq.
+    std::sort(keyed_mcv.begin(), keyed_mcv.end(),
+              [](const auto& a, const auto& b) {
+                if (a.first.freq != b.first.freq) {
+                  return a.first.freq > b.first.freq;
+                }
+                return a.second < b.second;
+              });
+    clean_cs.mcv.clear();
+    clean_cs.mcv.reserve(keyed_mcv.size());
+    for (auto& [entry, key] : keyed_mcv) {
+      clean_cs.mcv.push_back(std::move(entry));
+    }
+
     if (mcv_freq_sum > non_null_budget && mcv_freq_sum > 0.0) {
       // Absorb tiny floating-point rounding overshoot cleanly so downstream
       // selectivity formulas always see `sum(mcv.freq) <= 1.0 - null_frac`.

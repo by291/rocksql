@@ -4,10 +4,11 @@
 // optimizer/optimizer.hpp — RBO Passes, Join Reordering & Shared Expr Helpers
 // =============================================================================
 //
-// Declares the 6-pass logical optimizer pipeline (`Optimizer::Optimize`) plus
+// Declares the 8-pass logical optimizer pipeline (`Optimizer::Optimize`) plus
 // shared `BoundExpr` inspection/rewriting utilities shared across the split
 // optimizer pass modules (`constant_folding.cpp`, `subquery_decorrelate.cpp`,
-// `predicate_pushdown.cpp`, `join_order.cpp`, `index_selection.cpp`,
+// `outer_join_simplify.cpp`, `predicate_pushdown.cpp`,
+// `equivalence_class.cpp`, `join_order.cpp`, `index_selection.cpp`,
 // `column_pruning.cpp`), `cost_model.cpp`, and `planner.cpp` so zero
 // expression-walking logic is duplicated across translation units.
 // =============================================================================

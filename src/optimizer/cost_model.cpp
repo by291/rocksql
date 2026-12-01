@@ -202,6 +202,87 @@ CoercedStatComparison CoerceDoubleToIntColumn(double d, LogicalType col_type,
   }
 }
 
+// Exact integer power-of-ten helper for fixed-point `NUMERIC` rescaling.
+Int128 Pow10Int128(uint8_t exp) noexcept {
+  Int128 r = 1;
+  for (uint8_t i = 0; i < exp; ++i) {
+    r *= 10;
+  }
+  return r;
+}
+
+// Exact fixed-point coercion of a `NUMERIC(p, s)` constant against an `INT4` or
+// `INT8` column using `__int128` arithmetic (avoiding IEEE-754 53-bit `double`
+// rounding on large 64-bit integers like `INT64_MAX`).
+CoercedStatComparison CoerceNumericToIntColumn(const Value& constant,
+                                               LogicalType col_type,
+                                               BinaryOp op) {
+  const Int128 scaled = constant.GetNumeric();
+  const uint8_t scale = constant.Type().scale;
+  const Int128 denom = Pow10Int128(scale);
+
+  Int128 q = scaled / denom;
+  const Int128 rem = scaled % denom;
+  const bool is_integral = (rem == 0);
+
+  // Mathematical floor & ceil of `scaled / denom`:
+  //   - If `rem > 0`: `floor = q`, `ceil = q + 1`.
+  //   - If `rem < 0`: `floor = q - 1`, `ceil = q`.
+  const Int128 floor_i = (rem < 0) ? (q - 1) : q;
+  const Int128 ceil_i = (rem > 0) ? (q + 1) : q;
+
+  const Int128 min_i =
+      (col_type.id == TypeId::INT4)
+          ? static_cast<Int128>(std::numeric_limits<int32_t>::min())
+          : static_cast<Int128>(std::numeric_limits<int64_t>::min());
+  const Int128 max_i =
+      (col_type.id == TypeId::INT4)
+          ? static_cast<Int128>(std::numeric_limits<int32_t>::max())
+          : static_cast<Int128>(std::numeric_limits<int64_t>::max());
+
+  if (ceil_i < min_i || (is_integral && q < min_i)) {
+    return ResolveOutOfDomainOp(op, /*is_above=*/false);
+  }
+  if (floor_i > max_i || (is_integral && q > max_i)) {
+    return ResolveOutOfDomainOp(op, /*is_above=*/true);
+  }
+
+  auto make_int_val = [&](Int128 v) -> Value {
+    return (col_type.id == TypeId::INT4)
+               ? Value::MakeInt4(static_cast<int32_t>(v))
+               : Value::MakeInt8(static_cast<int64_t>(v));
+  };
+
+  if (is_integral) {
+    return {CoercedStatComparison::Kind::EXACT, make_int_val(q), op};
+  }
+
+  // Strictly fractional value inside `[min_i, max_i]` (note: `floor_i < min_i`
+  // or `ceil_i > max_i` can still occur for `min_i - 0.5` or `max_i + 0.5`).
+  switch (op) {
+    case BinaryOp::EQ:
+      return {CoercedStatComparison::Kind::ALWAYS_FALSE, Value{}, op};
+    case BinaryOp::NEQ:
+      return {CoercedStatComparison::Kind::ALWAYS_TRUE_NON_NULL, Value{}, op};
+    case BinaryOp::LT:
+    case BinaryOp::LTE:
+      if (floor_i < min_i) {
+        return ResolveOutOfDomainOp(op, /*is_above=*/false);
+      }
+      return {CoercedStatComparison::Kind::EXACT, make_int_val(floor_i),
+              BinaryOp::LTE};
+    case BinaryOp::GT:
+    case BinaryOp::GTE:
+      if (ceil_i > max_i) {
+        return ResolveOutOfDomainOp(op, /*is_above=*/true);
+      }
+      return {CoercedStatComparison::Kind::EXACT, make_int_val(ceil_i),
+              BinaryOp::GTE};
+    default:
+      return {CoercedStatComparison::Kind::UNCOERCIBLE, Value{}, op};
+  }
+}
+
 // Safely coerces `constant` to `col_type` before encoding via
 // `KeyCodec::EncodeValueAsc` so cross-type comparisons unwrapped from
 // `BoundCastExpr` (e.g. `INT4 col = 5000000000::INT8`, `INT4 col < 3.5`, or
@@ -221,29 +302,78 @@ CoercedStatComparison CoerceConstantToColumnTypeForStats(const Value& constant,
       return {CoercedStatComparison::Kind::EXACT, constant, op};
     }
 
-    // Rescale `NUMERIC` constant to `col_type.scale` cleanly without losing
-    // fractional comparison accuracy.
-    const auto d_opt = NumericLikeToDouble(constant);
-    auto cast_res = constant.CastTo(col_type);
-    if (cast_res.ok()) {
-      // Check if rescaling truncated non-zero fractional digits (`12.345` ->
-      // `NUMERIC(10, 2)`): round-trip back to `ctype` to detect exactness.
-      auto back = cast_res.value().CastTo(ctype);
-      if (back.ok() && back.value().GetNumeric() == constant.GetNumeric()) {
-        return {CoercedStatComparison::Kind::EXACT, std::move(cast_res).value(),
-                op};
+    // Exact fixed-point rescaling between `NUMERIC(p1, s1)` and `NUMERIC(p2, s2)`.
+    const Int128 src_scaled = constant.GetNumeric();
+    const Int128 max_abs = Pow10Int128(col_type.precision) - 1;
+    const Int128 min_val = -max_abs;
+
+    if (ctype.scale < col_type.scale) {
+      // Scaling UP: always exact unless multiplying by `10^(diff)` overflows
+      // `col_type.precision`.
+      const uint8_t diff = static_cast<uint8_t>(col_type.scale - ctype.scale);
+      const Int128 factor = Pow10Int128(diff);
+      const Int128 limit = max_abs / factor;
+      if (src_scaled > limit) {
+        return ResolveOutOfDomainOp(op, /*is_above=*/true);
       }
-      if (op == BinaryOp::EQ) {
+      if (src_scaled < -limit) {
+        return ResolveOutOfDomainOp(op, /*is_above=*/false);
+      }
+      return {CoercedStatComparison::Kind::EXACT,
+              Value::MakeNumeric(src_scaled * factor, col_type.precision,
+                                 col_type.scale),
+              op};
+    }
+
+    // Scaling DOWN (`ctype.scale > col_type.scale`): compute exact floor & ceil
+    // at `col_type.scale` so range bounds snap tightly and overflow resolves
+    // cleanly via `ResolveOutOfDomainOp`.
+    const uint8_t diff = static_cast<uint8_t>(ctype.scale - col_type.scale);
+    const Int128 denom = Pow10Int128(diff);
+    const Int128 q = src_scaled / denom;
+    const Int128 rem = src_scaled % denom;
+    const bool is_exact = (rem == 0);
+    const Int128 floor_s = (rem < 0) ? (q - 1) : q;
+    const Int128 ceil_s = (rem > 0) ? (q + 1) : q;
+
+    if (ceil_s < min_val || (is_exact && q < min_val)) {
+      return ResolveOutOfDomainOp(op, /*is_above=*/false);
+    }
+    if (floor_s > max_abs || (is_exact && q > max_abs)) {
+      return ResolveOutOfDomainOp(op, /*is_above=*/true);
+    }
+
+    if (is_exact) {
+      return {CoercedStatComparison::Kind::EXACT,
+              Value::MakeNumeric(q, col_type.precision, col_type.scale), op};
+    }
+
+    switch (op) {
+      case BinaryOp::EQ:
         return {CoercedStatComparison::Kind::ALWAYS_FALSE, Value{}, op};
-      }
-      if (op == BinaryOp::NEQ) {
+      case BinaryOp::NEQ:
         return {CoercedStatComparison::Kind::ALWAYS_TRUE_NON_NULL, Value{}, op};
-      }
+      case BinaryOp::LT:
+      case BinaryOp::LTE:
+        if (floor_s < min_val) {
+          return ResolveOutOfDomainOp(op, /*is_above=*/false);
+        }
+        return {
+            CoercedStatComparison::Kind::EXACT,
+            Value::MakeNumeric(floor_s, col_type.precision, col_type.scale),
+            BinaryOp::LTE};
+      case BinaryOp::GT:
+      case BinaryOp::GTE:
+        if (ceil_s > max_abs) {
+          return ResolveOutOfDomainOp(op, /*is_above=*/true);
+        }
+        return {
+            CoercedStatComparison::Kind::EXACT,
+            Value::MakeNumeric(ceil_s, col_type.precision, col_type.scale),
+            BinaryOp::GTE};
+      default:
+        return {CoercedStatComparison::Kind::UNCOERCIBLE, Value{}, op};
     }
-    if (d_opt.has_value()) {
-      return {CoercedStatComparison::Kind::UNCOERCIBLE, Value{}, op};
-    }
-    return {CoercedStatComparison::Kind::UNCOERCIBLE, Value{}, op};
   }
 
   // `INT4` column compared against `INT8` / `FLOAT8` / `NUMERIC`.
@@ -259,6 +389,9 @@ CoercedStatComparison CoerceConstantToColumnTypeForStats(const Value& constant,
       return {CoercedStatComparison::Kind::EXACT,
               Value::MakeInt4(static_cast<int32_t>(v)), op};
     }
+    if (ctype.id == TypeId::NUMERIC) {
+      return CoerceNumericToIntColumn(constant, col_type, op);
+    }
     if (const auto d = NumericLikeToDouble(constant); d.has_value()) {
       return CoerceDoubleToIntColumn(*d, col_type, op);
     }
@@ -270,6 +403,9 @@ CoercedStatComparison CoerceConstantToColumnTypeForStats(const Value& constant,
     if (ctype.id == TypeId::INT4) {
       return {CoercedStatComparison::Kind::EXACT,
               Value::MakeInt8(static_cast<int64_t>(constant.GetInt4())), op};
+    }
+    if (ctype.id == TypeId::NUMERIC) {
+      return CoerceNumericToIntColumn(constant, col_type, op);
     }
     if (const auto d = NumericLikeToDouble(constant); d.has_value()) {
       return CoerceDoubleToIntColumn(*d, col_type, op);
@@ -1426,7 +1562,58 @@ void ClearPinnedConstants(std::vector<ColumnStatSource>* sources) noexcept {
   }
 }
 
-// (Replaced by `CostModel::EstimateIndexSpecSelectivity` below.)
+// Propagates a `ColumnStatSource` through a `Projection` / `GROUP BY` output
+// expression. When `expr` is wrapped in `BoundCastExpr`, casts any
+// `pinned_constant` through the exact chain of casts so narrowing/rounding
+// casts (e.g. `CAST(1.6 AS INT4)`) yield `2` rather than stale `1.6`, and
+// updates `col_type` / clears incompatible raw `col_stats` on lossy casts.
+ColumnStatSource ProjectColumnStatSource(const BoundExpr* expr,
+                                         const ColumnStatSource& child_src) {
+  ColumnStatSource out = child_src;
+  if (expr == nullptr || expr->kind == BoundExprKind::COLUMN_REF) {
+    return out;
+  }
+
+  std::vector<LogicalType> cast_chain;
+  const BoundExpr* cur = expr;
+  while (cur != nullptr && cur->kind == BoundExprKind::CAST) {
+    cast_chain.push_back(cur->return_type);
+    cur = static_cast<const BoundCastExpr*>(cur)->arg.get();
+  }
+
+  if (out.pinned_constant.has_value()) {
+    Value folded = *out.pinned_constant;
+    bool cast_ok = true;
+    for (auto it = cast_chain.rbegin(); it != cast_chain.rend(); ++it) {
+      auto res = folded.CastTo(*it);
+      if (!res.ok()) {
+        cast_ok = false;
+        break;
+      }
+      folded = std::move(res).value();
+    }
+    if (cast_ok) {
+      out.pinned_constant = std::move(folded);
+    } else {
+      out.pinned_constant.reset();
+    }
+  }
+
+  // Only keep base `col_stats` if the output type preserves the original type
+  // family cleanly without lossy rounding (e.g., `FLOAT8 -> INT4` changes
+  // cardinality/bounds and must not reuse raw `FLOAT8` histograms).
+  if (!cast_chain.empty()) {
+    const LogicalType target = cast_chain.front();
+    const bool safe_widening =
+        (out.col_type == target) ||
+        (out.col_type.id == TypeId::INT4 && target.id == TypeId::INT8);
+    if (!safe_widening) {
+      out.col_stats.reset();
+      out.col_type = target;
+    }
+  }
+  return out;
+}
 
 std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     const PhysicalPlanNode& node, const Catalog* catalog) {
@@ -1488,7 +1675,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       for (size_t i = 0; i < proj.expressions.size(); ++i) {
         if (const auto* ref = UnwrapCastColumnRef(proj.expressions[i].get())) {
           if (ref->col_idx < child_srcs.size()) {
-            out[i] = child_srcs[ref->col_idx];
+            out[i] = ProjectColumnStatSource(proj.expressions[i].get(),
+                                             child_srcs[ref->col_idx]);
           }
         }
       }
@@ -1505,7 +1693,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       for (size_t i = 0; i < agg.group_by.size() && i < out.size(); ++i) {
         if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
           if (ref->col_idx < child_srcs.size()) {
-            out[i] = child_srcs[ref->col_idx];
+            out[i] = ProjectColumnStatSource(agg.group_by[i].get(),
+                                             child_srcs[ref->col_idx]);
           }
         }
       }
@@ -3151,7 +3340,9 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
         if (const auto* ref = UnwrapCastColumnRef(proj.expressions[i].get())) {
           if (const auto it = child_map.find(ref->binding);
               it != child_map.end()) {
-            out.emplace(proj.bindings[i], it->second);
+            out.emplace(proj.bindings[i],
+                        ProjectColumnStatSource(proj.expressions[i].get(),
+                                                it->second));
           }
         }
       }
@@ -3171,7 +3362,9 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
         if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
           if (const auto it = child_map.find(ref->binding);
               it != child_map.end()) {
-            out.emplace(agg.bindings[i], it->second);
+            out.emplace(agg.bindings[i],
+                        ProjectColumnStatSource(agg.group_by[i].get(),
+                                                it->second));
           }
         }
       }

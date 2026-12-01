@@ -555,9 +555,24 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
   }
   for (size_t lid = 0; lid < n; ++lid) {
     if (!intra_leaf_preds[lid].empty()) {
-      leaves[lid].node = std::make_unique<LogicalFilter>(
-          CombineAndConjuncts(std::move(intra_leaf_preds[lid])),
-          std::move(leaves[lid].node));
+      // Merge into an existing leaf `LogicalFilter` rather than stacking
+      // `LogicalFilter(LogicalFilter(...))` so downstream passes see a clean
+      // canonical single-filter shape.
+      if (leaves[lid].node->kind == LogicalPlanKind::FILTER) {
+        auto& existing = static_cast<LogicalFilter&>(*leaves[lid].node);
+        std::vector<std::unique_ptr<BoundExpr>> merged;
+        if (existing.predicate != nullptr) {
+          merged.push_back(std::move(existing.predicate));
+        }
+        for (auto& p : intra_leaf_preds[lid]) {
+          merged.push_back(std::move(p));
+        }
+        existing.predicate = CombineAndConjuncts(std::move(merged));
+      } else {
+        leaves[lid].node = std::make_unique<LogicalFilter>(
+            CombineAndConjuncts(std::move(intra_leaf_preds[lid])),
+            std::move(leaves[lid].node));
+      }
       leaves[lid].est = CostModel::EstimateLogicalPlan(*leaves[lid].node, catalog);
       leaves[lid].stat_map =
           CostModel::ResolveLogicalColumnStatMap(*leaves[lid].node, catalog);
