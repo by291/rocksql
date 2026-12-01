@@ -36,6 +36,15 @@ class DataChunk {
   // Resets every column vector to `FLAT` (all-valid) and sets `size_ = 0`.
   void Reset();
 
+  // Releases all column `Vector` handles and zeros `size_` / `capacity_` so a
+  // caller holding a zero-copy `Reference()` drops `VectorBuffer` refcounts
+  // back to 1 without triggering throwaway CoW allocations in `Vector::Reset()`.
+  void Clear() noexcept;
+
+  // Zero-copy shares every column `Vector` buffer from `other` and mirrors its
+  // active row count and capacity.
+  void Reference(const DataChunk& other);
+
   // Sets the active logical row count (`n <= capacity_`).
   void SetCardinality(size_t n);
 

@@ -24,6 +24,22 @@ void DataChunk::Reset() {
   size_ = 0;
 }
 
+void DataChunk::Clear() noexcept {
+  columns_.clear();
+  size_ = 0;
+  capacity_ = 0;
+}
+
+void DataChunk::Reference(const DataChunk& other) {
+  columns_.clear();
+  columns_.reserve(other.columns_.size());
+  for (const Vector& col : other.columns_) {
+    columns_.push_back(col);
+  }
+  size_ = other.size_;
+  capacity_ = other.capacity_;
+}
+
 void DataChunk::SetCardinality(size_t n) {
   assert(n <= capacity_);
   size_ = n;

@@ -84,13 +84,35 @@ class Pipeline {
 
   Pipeline(const Pipeline&) = delete;
   Pipeline& operator=(const Pipeline&) = delete;
-  Pipeline(Pipeline&&) noexcept = default;
-  Pipeline& operator=(Pipeline&&) noexcept = default;
+  Pipeline(Pipeline&& other) noexcept;
+  Pipeline& operator=(Pipeline&& other) noexcept;
+
+  // Ensures any open streaming `PhysicalOperator` / `PhysicalSource` iterators
+  // are released deterministically even if a partially drained `Pipeline` is
+  // destroyed early (e.g., on `ClosePortal`, `ROLLBACK`, or disconnect).
+  ~Pipeline() noexcept;
 
   // Pulls batches from `source_` until exhausted or terminated, pushing each
   // non-empty transformed batch through `operators_` (including multi-chunk
   // `HAVE_MORE_OUTPUT` loops) into `sink_`, and finalizing `sink_` at the end.
   [[nodiscard]] Status Execute();
+
+  // Pull-steppable streaming entrypoint: initializes reusable stage buffers on
+  // first call and emits at most ONE non-empty transformed `DataChunk`
+  // (`<= kStandardVectorSize` rows) from `source_ -> operators_` without
+  // invoking `sink_`.
+  //   - Returns `SourceResult::HAVE_MORE_OUTPUT` with `out_chunk->size() > 0`
+  //     when a batch is produced (zero-copy via `DataChunk::Reference`).
+  //   - Returns `SourceResult::FINISHED` with `out_chunk->size() == 0` once
+  //     exhausted or terminated early (e.g., `PhysicalLimit`), after calling
+  //     `CloseStream()`.
+  //   - On any error, calls `CloseStream()` before returning.
+  [[nodiscard]] Result<SourceResult> PullNextChunk(DataChunk* out_chunk);
+
+  // Idempotently closes all streaming operators and `source_` (releasing all
+  // active `TxnIterator`s) and marks the stream finished so subsequent
+  // `PullNextChunk()` calls never re-enter a closed source iterator.
+  void CloseStream() noexcept;
 
   [[nodiscard]] PhysicalSink* sink() const noexcept { return sink_.get(); }
 
@@ -109,6 +131,20 @@ class Pipeline {
   }
 
  private:
+  // Persistent per-stage cursor state enabling `PullNextChunk()` to pause and
+  // resume cleanly across arbitrary chains of `Filter`, `Projection`, `Limit`,
+  // and `HAVE_MORE_OUTPUT` fan-out operators (`HashJoinProbe`, `INLJ`).
+  struct StreamState {
+    bool initialized = false;
+    bool closed = false;
+    bool source_exhausted = false;
+    bool finished = false;
+    DataChunk source_chunk;
+    std::vector<DataChunk> op_chunks;
+    std::vector<uint8_t> op_has_more;
+    std::vector<uint8_t> op_finished;
+  };
+
   [[nodiscard]] Status PushThroughOperators(size_t op_idx,
                                             const DataChunk& input,
                                             std::vector<DataChunk>* op_chunks,
@@ -127,6 +163,9 @@ class Pipeline {
   std::vector<const PhysicalPlanNode*> op_plan_nodes_;
   const PhysicalPlanNode* sink_plan_node_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
+
+  bool execute_called_ = false;
+  StreamState stream_;
 };
 
 // Executes a topologically ordered multi-pipeline DAG for M1-M3 queries/DML.
@@ -150,6 +189,26 @@ class PipelineExecutor {
   // Executes every pipeline in topological order (dependency stages first, root
   // pipeline last), stopping immediately on the first error.
   [[nodiscard]] Status Execute();
+
+  // Returns true iff this executor's root pipeline emits query result rows
+  // (`SELECT` or `INSERT/UPDATE/DELETE ... RETURNING`) rather than a terminal
+  // DML sink, and therefore supports incremental `PullNextChunk()` streaming.
+  [[nodiscard]] bool IsStreamable() const noexcept {
+    return result_sink_ != nullptr && !pipelines_.empty();
+  }
+
+  // Executes all prerequisite dependency pipelines `[0 .. pipelines_.size() - 2]`
+  // (hash build sides, sort/agg/distinct breakers, and DML `RETURNING` write
+  // stages) once before streaming the root pipeline via `PullNextChunk()`.
+  [[nodiscard]] Status ExecuteDependencies();
+
+  // Pulls the next non-empty `DataChunk` (`<= kStandardVectorSize` rows) from
+  // the root pipeline `pipelines_.back()`. Requires `IsStreamable()` and a
+  // prior successful `ExecuteDependencies()` call.
+  [[nodiscard]] Result<SourceResult> PullNextChunk(DataChunk* out_chunk);
+
+  // Idempotently closes the root pipeline's streaming operators and source.
+  void CloseStream() noexcept;
 
   // Moves accumulated result rows out of the root `QueryResultSink`.
   [[nodiscard]] std::vector<std::vector<Value>> TakeResultRows();
@@ -192,6 +251,7 @@ class PipelineExecutor {
   PhysicalDelete* delete_sink_ = nullptr;
   std::shared_ptr<DmlReturningState> dml_returning_state_;
   bool executed_ = false;
+  bool dependencies_executed_ = false;
 };
 
 // Translates a `PhysicalPlanNode` tree into executable `Pipeline` /

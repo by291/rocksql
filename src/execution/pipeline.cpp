@@ -1123,6 +1123,81 @@ Pipeline::Pipeline(std::unique_ptr<PhysicalSource> source,
       sink_plan_node_(sink_plan_node),
       telemetry_(telemetry) {}
 
+Pipeline::Pipeline(Pipeline&& other) noexcept
+    : owned_exec_ctx_(std::move(other.owned_exec_ctx_)),
+      exec_ctx_(other.exec_ctx_),
+      source_(std::move(other.source_)),
+      operators_(std::move(other.operators_)),
+      sink_(std::move(other.sink_)),
+      source_plan_node_(other.source_plan_node_),
+      op_plan_nodes_(std::move(other.op_plan_nodes_)),
+      sink_plan_node_(other.sink_plan_node_),
+      telemetry_(other.telemetry_),
+      execute_called_(other.execute_called_),
+      stream_(std::move(other.stream_)) {
+  other.exec_ctx_ = nullptr;
+  other.stream_.closed = true;
+  other.stream_.finished = true;
+}
+
+Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+
+  CloseStream();
+
+  owned_exec_ctx_ = std::move(other.owned_exec_ctx_);
+  exec_ctx_ = other.exec_ctx_;
+  source_ = std::move(other.source_);
+  operators_ = std::move(other.operators_);
+  sink_ = std::move(other.sink_);
+  source_plan_node_ = other.source_plan_node_;
+  op_plan_nodes_ = std::move(other.op_plan_nodes_);
+  sink_plan_node_ = other.sink_plan_node_;
+  telemetry_ = other.telemetry_;
+  execute_called_ = other.execute_called_;
+  stream_ = std::move(other.stream_);
+
+  other.exec_ctx_ = nullptr;
+  other.stream_.closed = true;
+  other.stream_.finished = true;
+  return *this;
+}
+
+Pipeline::~Pipeline() noexcept { CloseStream(); }
+
+void Pipeline::CloseStream() noexcept {
+  if (stream_.closed) {
+    stream_.finished = true;
+    return;
+  }
+
+  // Close streaming operators before the source so operators holding inner probe
+  // iterators (such as `IndexNestedLoopProbeOp`) release them deterministically
+  // alongside the driving scan iterator.
+  for (auto& op : operators_) {
+    if (op != nullptr) {
+      op->Close();
+    }
+  }
+  if (source_ != nullptr) {
+    source_->Close();
+  }
+
+  stream_.source_chunk.Clear();
+  for (DataChunk& chunk : stream_.op_chunks) {
+    chunk.Clear();
+  }
+  stream_.op_has_more.clear();
+  stream_.op_finished.clear();
+
+  // Always mark both `closed` and `finished` so a closed or errored pipeline
+  // can never re-enter `source_->GetData()` on a reset iterator.
+  stream_.closed = true;
+  stream_.finished = true;
+}
+
 Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
                                       std::vector<DataChunk>* op_chunks,
                                       bool* pipeline_finished) {
@@ -1237,6 +1312,17 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
 }
 
 Status Pipeline::Execute() {
+  if (stream_.initialized) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Pipeline::Execute cannot be called after PullNextChunk()");
+  }
+  if (execute_called_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Pipeline::Execute called more than once");
+  }
+  execute_called_ = true;
+
   if (source_ == nullptr || sink_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Pipeline::Execute called with null source or sink");
@@ -1353,6 +1439,201 @@ Status Pipeline::Execute() {
   return sink_->Finalize();
 }
 
+Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
+  if (out_chunk == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Pipeline::PullNextChunk called with null out_chunk");
+  }
+
+  // Drop any caller-held zero-copy references immediately without triggering
+  // throwaway CoW `VectorBuffer` reallocations in `Vector::Reset()`.
+  out_chunk->Clear();
+
+  if (execute_called_) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Pipeline::PullNextChunk cannot be called after Execute()");
+  }
+
+  if (stream_.finished) {
+    CloseStream();
+    return SourceResult::FINISHED;
+  }
+
+  if (!stream_.initialized) {
+    if (source_ == nullptr) {
+      CloseStream();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Pipeline::PullNextChunk called with null source");
+    }
+
+    stream_.source_chunk.Initialize(source_->OutputTypes(),
+                                    kStandardVectorSize);
+    stream_.op_chunks.resize(operators_.size());
+    for (size_t i = 0; i < operators_.size(); ++i) {
+      if (operators_[i] == nullptr) {
+        CloseStream();
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Pipeline::PullNextChunk encountered null operator");
+      }
+      stream_.op_chunks[i].Initialize(operators_[i]->OutputTypes(),
+                                      kStandardVectorSize);
+    }
+
+    stream_.op_has_more.assign(operators_.size(), 0);
+    stream_.op_finished.assign(operators_.size(), 0);
+    stream_.initialized = true;
+  }
+
+  while (true) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        CloseStream();
+        return st;
+      }
+    }
+
+    // Resume from the deepest operator that still holds pending
+    // `HAVE_MORE_OUTPUT` fan-out rows for its current input chunk.
+    std::optional<size_t> resume_idx;
+    for (size_t i = operators_.size(); i-- > 0;) {
+      if (stream_.op_has_more[i] != 0) {
+        resume_idx = i;
+        break;
+      }
+    }
+
+    size_t start_op = 0;
+    if (resume_idx.has_value()) {
+      start_op = *resume_idx;
+    } else {
+      bool any_op_finished = false;
+      for (uint8_t flag : stream_.op_finished) {
+        if (flag != 0) {
+          any_op_finished = true;
+          break;
+        }
+      }
+      if (stream_.source_exhausted || any_op_finished) {
+        CloseStream();
+        return SourceResult::FINISHED;
+      }
+
+      // Drop downstream shared references in reverse order before resetting
+      // `source_chunk` to keep `buffer_.use_count() == 1` and avoid CoW clones.
+      for (size_t i = stream_.op_chunks.size(); i-- > 0;) {
+        stream_.op_chunks[i].Reset();
+      }
+      stream_.source_chunk.Reset();
+
+      Result<SourceResult> src_res = SourceResult::FINISHED;
+      if (telemetry_ != nullptr && source_plan_node_ != nullptr) {
+        const auto t0 = std::chrono::steady_clock::now();
+        src_res = source_->GetData(&stream_.source_chunk);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const uint64_t rows =
+            src_res.ok() ? static_cast<uint64_t>(stream_.source_chunk.size())
+                         : 0;
+        telemetry_->AddStats(source_plan_node_, rows, ms);
+      } else {
+        src_res = source_->GetData(&stream_.source_chunk);
+      }
+
+      if (!src_res.ok()) {
+        CloseStream();
+        return src_res.status();
+      }
+
+      if (src_res.value() == SourceResult::FINISHED) {
+        stream_.source_exhausted = true;
+      }
+
+      if (stream_.source_chunk.size() == 0) {
+        if (stream_.source_exhausted) {
+          CloseStream();
+          return SourceResult::FINISHED;
+        }
+        continue;
+      }
+
+      if (operators_.empty()) {
+        out_chunk->Reference(stream_.source_chunk);
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+
+      start_op = 0;
+    }
+
+    // Push the active batch forward through `operators_[start_op .. k - 1]`.
+    for (size_t j = start_op; j < operators_.size(); ++j) {
+      if (exec_ctx_ != nullptr) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          CloseStream();
+          return st;
+        }
+      }
+
+      for (size_t m = stream_.op_chunks.size(); m-- > j;) {
+        stream_.op_chunks[m].Reset();
+      }
+
+      const DataChunk& input =
+          (j == 0) ? stream_.source_chunk : stream_.op_chunks[j - 1];
+      DataChunk& stage_out = stream_.op_chunks[j];
+      const PhysicalPlanNode* op_node =
+          (j < op_plan_nodes_.size()) ? op_plan_nodes_[j] : nullptr;
+
+      Result<OperatorResult> op_res = OperatorResult::NEED_MORE_INPUT;
+      if (telemetry_ != nullptr && op_node != nullptr) {
+        const auto t0 = std::chrono::steady_clock::now();
+        op_res = operators_[j]->Execute(input, &stage_out);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const uint64_t rows =
+            op_res.ok() ? static_cast<uint64_t>(stage_out.size()) : 0;
+        telemetry_->AddStats(op_node, rows, ms);
+      } else {
+        op_res = operators_[j]->Execute(input, &stage_out);
+      }
+
+      if (!op_res.ok()) {
+        CloseStream();
+        return op_res.status();
+      }
+
+      const OperatorResult tag = op_res.value();
+      stream_.op_has_more[j] =
+          (tag == OperatorResult::HAVE_MORE_OUTPUT) ? 1u : 0u;
+
+      if (tag == OperatorResult::FINISHED) {
+        stream_.op_finished[j] = 1u;
+        // Stop pulling or fanning out upstream stages once a downstream
+        // operator (e.g., `PhysicalLimit`) signals completion, while still
+        // draining any non-empty rows `operators_[j]` just emitted through
+        // downstream operators `m > j`.
+        for (size_t m = 0; m < j; ++m) {
+          stream_.op_has_more[m] = 0u;
+        }
+      }
+
+      // Skip downstream stages when an operator filters out 100% of a batch.
+      if (stage_out.size() == 0) {
+        break;
+      }
+
+      if (j + 1 == operators_.size()) {
+        out_chunk->Reference(stage_out);
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+    }
+  }
+}
+
 // =============================================================================
 // PipelineExecutor
 // =============================================================================
@@ -1379,9 +1660,10 @@ PipelineExecutor::PipelineExecutor(
       dml_returning_state_(std::move(dml_returning_state)) {}
 
 Status PipelineExecutor::Execute() {
-  if (executed_) {
+  if (executed_ || dependencies_executed_) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PipelineExecutor::Execute called more than once");
+                         "PipelineExecutor::Execute called more than once or "
+                         "after streaming began");
   }
   executed_ = true;
 
@@ -1410,6 +1692,73 @@ Status PipelineExecutor::Execute() {
   }
 
   return Status::Ok();
+}
+
+Status PipelineExecutor::ExecuteDependencies() {
+  if (executed_) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PipelineExecutor::ExecuteDependencies called after Execute()");
+  }
+  if (!IsStreamable()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PipelineExecutor::ExecuteDependencies called on non-streamable plan");
+  }
+  if (dependencies_executed_) {
+    return Status::Ok();
+  }
+
+  const size_t dep_count = pipelines_.size() - 1;
+  for (size_t i = 0; i < dep_count; ++i) {
+    if (pipelines_[i] == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PipelineExecutor encountered null dependency pipeline");
+    }
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (Status st = pipelines_[i]->Execute(); !st.ok()) {
+      return st;
+    }
+  }
+
+  dependencies_executed_ = true;
+  return Status::Ok();
+}
+
+Result<SourceResult> PipelineExecutor::PullNextChunk(DataChunk* out_chunk) {
+  if (executed_) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PipelineExecutor::PullNextChunk called after Execute()");
+  }
+  if (!IsStreamable()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PipelineExecutor::PullNextChunk called on non-streamable plan");
+  }
+  if (!dependencies_executed_) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PipelineExecutor::PullNextChunk called before ExecuteDependencies()");
+  }
+
+  Pipeline* root = pipelines_.back().get();
+  if (root == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PipelineExecutor encountered null root pipeline");
+  }
+  return root->PullNextChunk(out_chunk);
+}
+
+void PipelineExecutor::CloseStream() noexcept {
+  if (!pipelines_.empty() && pipelines_.back() != nullptr) {
+    pipelines_.back()->CloseStream();
+  }
 }
 
 std::vector<std::vector<Value>> PipelineExecutor::TakeResultRows() {
