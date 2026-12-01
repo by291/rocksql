@@ -540,6 +540,19 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     return err;
   }
 
+  // Snapshot SQL text locally BEFORE any call that may trigger
+  // `AbortForTermination()` (which clears `portals_` and frees `portal`).
+  const std::string portal_sql = portal.sql;
+
+  // A portal whose streaming execution or materialization previously failed
+  // latches its failure status so re-`Execute` never falls through to an empty
+  // or partial `materialized_result` with `CommandComplete("")`.
+  if (portal.failed_status.has_value()) {
+    Status err = FailInTxn(*portal.failed_status);
+    LogQueryError("extended", portal_sql, current_txn_id, err, 0.0);
+    return err;
+  }
+
   if (!portal.executed && portal.stream == nullptr) {
     const auto started_at = std::chrono::steady_clock::now();
     last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
@@ -554,7 +567,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     // `ROLLBACK` clears `portals_` and `ROLLBACK TO SAVEPOINT` can erase this
     // portal if bound after the target savepoint — touching `portal` afterwards
     // would be UAF.
-    const std::string sql = portal.sql;
+    const std::string& sql = portal_sql;
     const std::shared_ptr<const ast::Statement> parsed_ast = portal.parsed_ast;
     const std::shared_ptr<PlanCacheState> plan_cache = portal.plan_cache;
     const std::vector<LogicalType> param_types = portal.param_types;
@@ -642,14 +655,16 @@ Result<PortalExecuteResult> Session::ExecutePortal(
           .count();
     };
 
-    ScopedStatementActivity stmt_guard(this, portal.sql);
+    ScopedStatementActivity stmt_guard(this, portal_sql);
 
     // Ensure no OTHER suspended portal holds open iterators/locks if the
-    // caller switched back to this portal.
-    if (txn_state_ == TxnState::IN_TXN) {
-      if (Status mat_st = MaterializeSuspendedInTxnPortals(&portal_name);
-          !mat_st.ok()) {
-        LogQueryError("extended", portal.sql, last_txn_id_, mat_st,
+    // caller switched back to this portal (both `IN_TXN` and `IDLE` modes).
+    {
+      Status mat_st = (txn_state_ == TxnState::IN_TXN)
+                          ? MaterializeSuspendedInTxnPortals(&portal_name)
+                          : MaterializeSuspendedIdlePortals(&portal_name);
+      if (!mat_st.ok()) {
+        LogQueryError("extended", portal_sql, last_txn_id_, mat_st,
                       elapsed_ms());
         return mat_st;
       }
@@ -665,12 +680,19 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     out.columns = st->columns;
 
     auto fail_portal_stream = [&](Status err) -> Status {
-      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
-      portal.stream.reset();
+      std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
+      AbortStreamingState(owned_st.get(),
+                          /*fail_in_txn=*/!owned_st->is_idle_autocommit);
+      owned_st.reset();
+      portal.materialized_result = {};
+      portal.row_cursor = 0;
+      portal.failed_status = err;
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        // Call LAST: `AbortForTermination()` clears `portals_` and frees
+        // `portal`. Log using local `portal_sql` only.
         AbortForTermination();
       }
-      LogQueryError("extended", portal.sql, last_txn_id_, err, elapsed_ms());
+      LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
       return err;
     };
 
@@ -734,30 +756,37 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     if (has_more) {
       out.suspended = true;
-      LogQueryComplete("extended", portal.sql, last_txn_id_, "PORTAL SUSPENDED",
+      LogQueryComplete("extended", portal_sql, last_txn_id_, "PORTAL SUSPENDED",
                        static_cast<uint64_t>(out.rows.size()), elapsed_ms());
       return out;
     }
 
-    auto fin_res = FinishStreamingState(st);
+    std::vector<ColumnSchema> cols = st->columns;
+    std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
+    auto fin_res = FinishStreamingState(owned_st.get());
+    owned_st.reset();
     if (!fin_res.ok()) {
       Status err = fin_res.status();
-      portal.stream.reset();
-      LogQueryError("extended", portal.sql, last_txn_id_, err, elapsed_ms());
+      if (auto live = portals_.find(portal_name); live != portals_.end()) {
+        live->second.materialized_result = {};
+        live->second.row_cursor = 0;
+        live->second.failed_status = err;
+      }
+      LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
       return err;
     }
 
     const std::string tag = std::move(fin_res).value();
-    portal.materialized_result.columns = st->columns;
+    portal.materialized_result.columns = std::move(cols);
     portal.materialized_result.rows.clear();
     portal.materialized_result.command_tag = tag;
     portal.row_cursor = 0;
     portal.executed = true;
-    portal.stream.reset();
+    portal.failed_status.reset();
 
     out.command_tag = tag;
     out.suspended = false;
-    LogQueryComplete("extended", portal.sql, last_txn_id_, tag,
+    LogQueryComplete("extended", portal_sql, last_txn_id_, tag,
                      static_cast<uint64_t>(out.rows.size()), elapsed_ms());
     return out;
   }
@@ -857,18 +886,31 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     return err;
   }
 
+  // Snapshot SQL text locally BEFORE any call that may trigger
+  // `AbortForTermination()` (which clears `portals_` and frees `portal`).
+  const std::string portal_sql = portal.sql;
+
+  // Reject re-execution of a portal whose prior streaming or materialization
+  // attempt failed rather than returning a bogus empty `CommandComplete`.
+  if (portal.failed_status.has_value()) {
+    Status err = FailInTxn(*portal.failed_status);
+    disarm_activity();
+    LogQueryError("extended", portal_sql, current_txn_id, err, 0.0);
+    return err;
+  }
+
   // Arm `statement_timeout` and `pg_stat_activity` ONCE on the first batch of
   // this `Execute` message so multi-batch streaming honors the original command
   // deadline instead of resetting it per batch.
   if (is_first_batch) {
-    BeginStreamingStatementActivity(portal.sql);
+    BeginStreamingStatementActivity(portal_sql);
     active_portal_exec_armed_ = true;
   }
 
   if (!portal.executed && portal.stream == nullptr) {
     last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
 
-    const std::string sql = portal.sql;
+    const std::string& sql = portal_sql;
     const std::shared_ptr<const ast::Statement> parsed_ast = portal.parsed_ast;
     const std::shared_ptr<PlanCacheState> plan_cache = portal.plan_cache;
     const std::vector<LogicalType> param_types = portal.param_types;
@@ -949,11 +991,13 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
   // Direct Columnar `DataChunk` -> Wire Streaming Path (`portal.stream`)
   // ---------------------------------------------------------------------------
   if (portal.stream != nullptr) {
-    if (is_first_batch && txn_state_ == TxnState::IN_TXN) {
-      if (Status mat_st = MaterializeSuspendedInTxnPortals(&portal_name);
-          !mat_st.ok()) {
+    if (is_first_batch) {
+      Status mat_st = (txn_state_ == TxnState::IN_TXN)
+                          ? MaterializeSuspendedInTxnPortals(&portal_name)
+                          : MaterializeSuspendedIdlePortals(&portal_name);
+      if (!mat_st.ok()) {
         disarm_activity();
-        LogQueryError("extended", portal.sql, last_txn_id_, mat_st,
+        LogQueryError("extended", portal_sql, last_txn_id_, mat_st,
                       elapsed_ms());
         return mat_st;
       }
@@ -966,13 +1010,20 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
                                                        : st->txn->txn_id());
 
     auto fail_portal_stream = [&](Status err) -> Status {
-      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
-      portal.stream.reset();
+      std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
+      AbortStreamingState(owned_st.get(),
+                          /*fail_in_txn=*/!owned_st->is_idle_autocommit);
+      owned_st.reset();
+      portal.materialized_result = {};
+      portal.row_cursor = 0;
+      portal.failed_status = err;
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        // Call LAST: `AbortForTermination()` clears `portals_` and frees
+        // `portal`. Log using local `portal_sql` only.
         AbortForTermination();
       }
       disarm_activity();
-      LogQueryError("extended", portal.sql, last_txn_id_, err, elapsed_ms());
+      LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
       return err;
     };
 
@@ -1062,32 +1113,39 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
 
     if (has_more) {
       wire_detail::AppendPortalSuspended(&pkt);
-      LogQueryComplete("extended", portal.sql, last_txn_id_, "PORTAL SUSPENDED",
+      LogQueryComplete("extended", portal_sql, last_txn_id_, "PORTAL SUSPENDED",
                        fetched_so_far, elapsed_ms());
       disarm_activity();
       return WireStreamBatch{
           .wire_bytes = pkt.TakeData(), .finished = true, .suspended = true};
     }
 
-    auto fin_res = FinishStreamingState(st);
+    std::vector<ColumnSchema> cols = st->columns;
+    std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
+    auto fin_res = FinishStreamingState(owned_st.get());
+    owned_st.reset();
     if (!fin_res.ok()) {
       Status err = fin_res.status();
-      portal.stream.reset();
+      if (auto live = portals_.find(portal_name); live != portals_.end()) {
+        live->second.materialized_result = {};
+        live->second.row_cursor = 0;
+        live->second.failed_status = err;
+      }
       disarm_activity();
-      LogQueryError("extended", portal.sql, last_txn_id_, err, elapsed_ms());
+      LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
       return err;
     }
 
     const std::string tag = std::move(fin_res).value();
-    portal.materialized_result.columns = st->columns;
+    portal.materialized_result.columns = std::move(cols);
     portal.materialized_result.rows.clear();
     portal.materialized_result.command_tag = tag;
     portal.row_cursor = 0;
     portal.executed = true;
-    portal.stream.reset();
+    portal.failed_status.reset();
 
     wire_detail::AppendCommandComplete(&pkt, tag);
-    LogQueryComplete("extended", portal.sql, last_txn_id_, tag, fetched_so_far,
+    LogQueryComplete("extended", portal_sql, last_txn_id_, tag, fetched_so_far,
                      elapsed_ms());
     disarm_activity();
     return WireStreamBatch{
@@ -1143,8 +1201,14 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
 void Session::AbortActivePortalExecute(const std::string& portal_name) noexcept {
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     if (it->second.stream != nullptr) {
-      AbortStreamingState(it->second.stream.get(), /*fail_in_txn=*/false);
-      it->second.stream.reset();
+      std::unique_ptr<StreamingQueryState> owned_st =
+          std::move(it->second.stream);
+      AbortStreamingState(owned_st.get(), /*fail_in_txn=*/false);
+      owned_st.reset();
+      it->second.materialized_result = {};
+      it->second.row_cursor = 0;
+      it->second.failed_status = Status::Error(
+          SqlState::QUERY_CANCELED, "portal execution aborted");
     }
   }
   if (active_portal_exec_armed_) {

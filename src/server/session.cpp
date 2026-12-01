@@ -1023,8 +1023,8 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
   //        savepoint recovery.
   //      - In `IN_TXN`, materialize remaining rows under the portal's snapshot
   //        so it stays readable after `ROLLBACK TO SAVEPOINT`.
+  std::vector<std::string> to_materialize;
   for (auto& [pname, portal] : portals_) {
-    (void)pname;
     if (portal.stream == nullptr || portal.stream->is_idle_autocommit) {
       continue;
     }
@@ -1035,10 +1035,15 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
       AbortStreamingState(portal.stream.get(), /*fail_in_txn=*/false);
       portal.stream.reset();
       portal.executed = false;
+      portal.failed_status.reset();
     } else {
-      if (Status mat_st = MaterializePortalStream(&portal); !mat_st.ok()) {
-        return mat_st;
-      }
+      to_materialize.push_back(pname);
+    }
+  }
+
+  for (const std::string& pname : to_materialize) {
+    if (Status mat_st = MaterializePortalStream(pname); !mat_st.ok()) {
+      return mat_st;
     }
   }
 
@@ -2689,14 +2694,23 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
       if (state->is_idle_autocommit && state->owned_txn && txn_mgr != nullptr) {
         txn_mgr->Abort(state->owned_txn.get());
         state->owned_txn.reset();
-      } else if (!state->is_idle_autocommit) {
+        state->finalized = true;
+        if (stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+          AbortForTermination();
+        }
+        return stmt_st;
+      }
+
+      // Mark finalized BEFORE `AbortForTermination()` because termination
+      // clears `portals_` and `simple_stream_`, which may own `state`.
+      state->finalized = true;
+      if (!state->is_idle_autocommit) {
         if (stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
           AbortForTermination();
         } else {
           txn_state_ = TxnState::FAILED_TXN;
         }
       }
-      state->finalized = true;
       return stmt_st;
     }
 
@@ -2706,6 +2720,9 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
         txn_mgr->Abort(state->owned_txn.get());
         state->owned_txn.reset();
         state->finalized = true;
+        if (commit_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+          AbortForTermination();
+        }
         return commit_st;
       }
       state->owned_txn.reset();
@@ -2763,27 +2780,32 @@ Status Session::CloseOrAbortPortalStream(Portal* portal) {
   return Status::Ok();
 }
 
-Status Session::MaterializePortalStream(Portal* portal) {
-  if (portal == nullptr || portal->stream == nullptr) {
+Status Session::MaterializePortalStream(const std::string& portal_name) {
+  auto it = portals_.find(portal_name);
+  if (it == portals_.end() || it->second.stream == nullptr) {
     return Status::Ok();
   }
 
-  StreamingQueryState* st = portal->stream.get();
+  // Detach ownership of the live stream into a local `unique_ptr` so even if
+  // `AbortForTermination()` clears `portals_` mid-cleanup, `stream` remains
+  // valid for the duration of teardown and we never dereference a freed Portal.
+  std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
+  StreamingQueryState* st = stream.get();
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
 
-  portal->materialized_result.columns = st->columns;
-  portal->materialized_result.rows.clear();
-  portal->row_cursor = 0;
+  // Accumulate all remaining rows into a local buffer so a mid-stream error
+  // never strands partial rows inside `portal.materialized_result`.
+  std::vector<ColumnSchema> columns = st->columns;
+  std::vector<std::vector<Value>> drained_rows;
 
   // First append any unread residual rows from `current_chunk`.
   if (st->chunk_cursor < st->current_chunk.size()) {
     const size_t rem = st->current_chunk.size() - st->chunk_cursor;
-    portal->materialized_result.rows.reserve(rem);
+    drained_rows.reserve(rem);
     for (size_t r = st->chunk_cursor; r < st->current_chunk.size(); ++r) {
-      portal->materialized_result.rows.push_back(
-          ExtractChunkRow(st->current_chunk, r, {}));
+      drained_rows.push_back(ExtractChunkRow(st->current_chunk, r, {}));
     }
     st->total_rows_emitted += rem;
     st->chunk_cursor = st->current_chunk.size();
@@ -2798,9 +2820,15 @@ Status Session::MaterializePortalStream(Portal* portal) {
     if (!pull_res.ok()) {
       Status err = pull_res.status();
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
-      portal->stream.reset();
+      stream.reset();
+
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         AbortForTermination();
+      } else if (auto live = portals_.find(portal_name);
+                 live != portals_.end()) {
+        live->second.materialized_result = {};
+        live->second.row_cursor = 0;
+        live->second.failed_status = err;
       }
       return err;
     }
@@ -2811,37 +2839,53 @@ Status Session::MaterializePortalStream(Portal* portal) {
     }
 
     const size_t n = chunk.size();
-    portal->materialized_result.rows.reserve(
-        portal->materialized_result.rows.size() + n);
+    drained_rows.reserve(drained_rows.size() + n);
     for (size_t r = 0; r < n; ++r) {
-      portal->materialized_result.rows.push_back(ExtractChunkRow(chunk, r, {}));
+      drained_rows.push_back(ExtractChunkRow(chunk, r, {}));
     }
     st->total_rows_emitted += n;
   }
 
   auto fin_res = FinishStreamingState(st);
+  stream.reset();
   if (!fin_res.ok()) {
     Status err = fin_res.status();
-    portal->stream.reset();
+    // Re-lookup `portal_name` because `FinishStreamingState` may have called
+    // `AbortForTermination()` and cleared `portals_`.
+    if (auto live = portals_.find(portal_name); live != portals_.end()) {
+      live->second.materialized_result = {};
+      live->second.row_cursor = 0;
+      live->second.failed_status = err;
+    }
     return err;
   }
 
-  portal->materialized_result.command_tag = std::move(fin_res).value();
-  portal->executed = true;
-  portal->stream.reset();
+  if (auto live = portals_.find(portal_name); live != portals_.end()) {
+    live->second.materialized_result.columns = std::move(columns);
+    live->second.materialized_result.rows = std::move(drained_rows);
+    live->second.materialized_result.command_tag = std::move(fin_res).value();
+    live->second.row_cursor = 0;
+    live->second.executed = true;
+    live->second.failed_status.reset();
+  }
   return Status::Ok();
 }
 
 Status Session::MaterializeSuspendedInTxnPortals(
     const std::string* skip_portal_name) {
-  for (auto& [pname, portal] : portals_) {
+  std::vector<std::string> targets;
+  for (const auto& [pname, portal] : portals_) {
     if (skip_portal_name != nullptr && pname == *skip_portal_name) {
       continue;
     }
     if (portal.stream == nullptr || portal.stream->is_idle_autocommit) {
       continue;
     }
-    if (Status st = MaterializePortalStream(&portal); !st.ok()) {
+    targets.push_back(pname);
+  }
+
+  for (const std::string& pname : targets) {
+    if (Status st = MaterializePortalStream(pname); !st.ok()) {
       return st;
     }
   }
@@ -2850,14 +2894,19 @@ Status Session::MaterializeSuspendedInTxnPortals(
 
 Status Session::MaterializeSuspendedIdlePortals(
     const std::string* skip_portal_name) {
-  for (auto& [pname, portal] : portals_) {
+  std::vector<std::string> targets;
+  for (const auto& [pname, portal] : portals_) {
     if (skip_portal_name != nullptr && pname == *skip_portal_name) {
       continue;
     }
     if (portal.stream == nullptr || !portal.stream->is_idle_autocommit) {
       continue;
     }
-    if (Status st = MaterializePortalStream(&portal); !st.ok()) {
+    targets.push_back(pname);
+  }
+
+  for (const std::string& pname : targets) {
+    if (Status st = MaterializePortalStream(pname); !st.ok()) {
       return st;
     }
   }
@@ -2865,14 +2914,19 @@ Status Session::MaterializeSuspendedIdlePortals(
 }
 
 Status Session::CloseAllStreamingPortals(bool abort_txns) {
-  Status first_err = Status::Ok();
+  // Detach all streams into a local vector FIRST so `FinishStreamingState()`
+  // triggering `AbortForTermination()` (which clears `portals_`) can never
+  // invalidate map iteration.
+  std::vector<std::unique_ptr<StreamingQueryState>> streams;
   for (auto& [pname, portal] : portals_) {
     (void)pname;
-    if (portal.stream == nullptr) {
-      continue;
+    if (portal.stream != nullptr) {
+      streams.push_back(std::move(portal.stream));
     }
+  }
 
-    std::unique_ptr<StreamingQueryState> stream = std::move(portal.stream);
+  Status first_err = Status::Ok();
+  for (auto& stream : streams) {
     if (abort_txns ||
         (!stream->is_idle_autocommit && txn_state_ == TxnState::FAILED_TXN)) {
       AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
@@ -2949,36 +3003,44 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
     return SimpleStatementStart{.done = true};
   }
 
+  // Copy `sql` and `stmt_started_at` locally BEFORE any helper that may call
+  // `AbortForTermination()` (which runs `AbortSimpleQueryStream()` and frees
+  // `*simple_stream_`), preventing heap-use-after-free in error logging.
+  const std::string sql = sq.sql;
+
   if (activity_ && activity_->IsTerminated()) {
     AbortForTermination();
     Status err = Status::Error(
         SqlState::ADMIN_SHUTDOWN,
         "terminating connection due to administrator command");
-    LogQueryError("simple", sq.sql, last_txn_id_, err, 0.0);
+    LogQueryError("simple", sql, last_txn_id_, err, 0.0);
     simple_stream_.reset();
     return err;
   }
 
   const ast::Statement* stmt_ptr = sq.stmts[sq.next_idx].get();
   ++sq.next_idx;
-  sq.stmt_started_at = std::chrono::steady_clock::now();
+  const auto stmt_started_at = std::chrono::steady_clock::now();
+  sq.stmt_started_at = stmt_started_at;
 
-  BeginStreamingStatementActivity(sq.sql);
+  BeginStreamingStatementActivity(sql);
   sq.stmt_activity_armed = true;
 
-  auto elapsed_ms = [&]() {
+  auto elapsed_ms = [&stmt_started_at]() {
     return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - sq.stmt_started_at)
+               std::chrono::steady_clock::now() - stmt_started_at)
         .count();
   };
 
   auto fail_stmt = [&](Status err) -> Status {
-    LogQueryError("simple", sq.sql, last_txn_id_, err, elapsed_ms());
-    if (sq.stmt_activity_armed) {
-      EndStreamingStatementActivity();
-      sq.stmt_activity_armed = false;
+    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
+    if (simple_stream_ != nullptr) {
+      if (simple_stream_->stmt_activity_armed) {
+        EndStreamingStatementActivity();
+        simple_stream_->stmt_activity_armed = false;
+      }
+      simple_stream_.reset();
     }
-    simple_stream_.reset();
     return err;
   };
 
@@ -2991,7 +3053,7 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
   bool is_streamable = false;
   QueryResult non_streaming;
   auto open_res = OpenStreamingQuery(
-      *stmt_ptr, sq.sql, /*param_type_hints=*/nullptr,
+      *stmt_ptr, sql, /*param_type_hints=*/nullptr,
       /*bound_params=*/nullptr, /*plan_cache=*/nullptr, &is_streamable,
       &non_streaming);
   if (!open_res.ok()) {
@@ -3005,11 +3067,15 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
           !non_streaming.rows.empty()
               ? static_cast<uint64_t>(non_streaming.rows.size())
               : non_streaming.rows_affected;
-      LogQueryComplete("simple", sq.sql, last_txn_id_,
+      LogQueryComplete("simple", sql, last_txn_id_,
                        non_streaming.command_tag, rows, ms);
     }
-    EndStreamingStatementActivity();
-    sq.stmt_activity_armed = false;
+    if (simple_stream_ != nullptr) {
+      if (simple_stream_->stmt_activity_armed) {
+        EndStreamingStatementActivity();
+        simple_stream_->stmt_activity_armed = false;
+      }
+    }
 
     SimpleStatementStart out;
     out.is_streaming = false;
@@ -3017,11 +3083,17 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
     return out;
   }
 
-  sq.active_stmt = std::move(open_res).value();
+  if (simple_stream_ == nullptr) {
+    return Status::Error(
+        SqlState::ADMIN_SHUTDOWN,
+        "terminating connection due to administrator command");
+  }
+
+  simple_stream_->active_stmt = std::move(open_res).value();
 
   SimpleStatementStart out;
   out.is_streaming = true;
-  out.columns = sq.active_stmt->columns;
+  out.columns = simple_stream_->active_stmt->columns;
   return out;
 }
 
@@ -3033,28 +3105,37 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   SimpleQueryStream& sq = *simple_stream_;
   StreamingQueryState* st = sq.active_stmt.get();
 
+  // Copy `sql` and `stmt_started_at` locally so error paths remain memory-safe
+  // even when `AbortForTermination()` destroys `simple_stream_`.
+  const std::string sql = sq.sql;
+  const auto stmt_started_at = sq.stmt_started_at;
+
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
 
-  auto elapsed_ms = [&]() {
+  auto elapsed_ms = [&stmt_started_at]() {
     return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - sq.stmt_started_at)
+               std::chrono::steady_clock::now() - stmt_started_at)
         .count();
   };
 
   auto fail_stream = [&](Status err) -> Status {
-    AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
-    sq.active_stmt.reset();
+    std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
+    AbortStreamingState(owned_st.get(),
+                        /*fail_in_txn=*/!owned_st->is_idle_autocommit);
+    owned_st.reset();
     if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();
     }
-    LogQueryError("simple", sq.sql, last_txn_id_, err, elapsed_ms());
-    if (sq.stmt_activity_armed) {
-      EndStreamingStatementActivity();
-      sq.stmt_activity_armed = false;
+    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
+    if (simple_stream_ != nullptr) {
+      if (simple_stream_->stmt_activity_armed) {
+        EndStreamingStatementActivity();
+        simple_stream_->stmt_activity_armed = false;
+      }
+      simple_stream_.reset();
     }
-    simple_stream_.reset();
     return err;
   };
 
@@ -3099,31 +3180,33 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
 
   WireStreamBatch batch;
   if (st->stream_exhausted && st->chunk_cursor >= st->current_chunk.size()) {
-    auto fin_res = FinishStreamingState(st);
+    const uint64_t total_rows = st->total_rows_emitted;
+    std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
+    auto fin_res = FinishStreamingState(owned_st.get());
+    owned_st.reset();
     if (!fin_res.ok()) {
       Status err = fin_res.status();
-      sq.active_stmt.reset();
-      LogQueryError("simple", sq.sql, last_txn_id_, err, elapsed_ms());
-      if (sq.stmt_activity_armed) {
-        EndStreamingStatementActivity();
-        sq.stmt_activity_armed = false;
+      LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
+      if (simple_stream_ != nullptr) {
+        if (simple_stream_->stmt_activity_armed) {
+          EndStreamingStatementActivity();
+          simple_stream_->stmt_activity_armed = false;
+        }
+        simple_stream_.reset();
       }
-      simple_stream_.reset();
       return err;
     }
 
     const std::string tag = std::move(fin_res).value();
-    const uint64_t total_rows = st->total_rows_emitted;
     wire_detail::AppendCommandComplete(&pkt, tag);
-    sq.active_stmt.reset();
 
     const double ms = elapsed_ms();
     if (ShouldLogQueryComplete(ms)) {
-      LogQueryComplete("simple", sq.sql, last_txn_id_, tag, total_rows, ms);
+      LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
     }
-    if (sq.stmt_activity_armed) {
+    if (simple_stream_ != nullptr && simple_stream_->stmt_activity_armed) {
       EndStreamingStatementActivity();
-      sq.stmt_activity_armed = false;
+      simple_stream_->stmt_activity_armed = false;
     }
 
     batch.finished = true;

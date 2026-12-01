@@ -332,5 +332,109 @@ TEST_F(P24aStreamingPortalTest,
   sess.reset();
 }
 
+// =============================================================================
+// 4. Failed Portal Re-Execute Latched Error & `ADMIN_SHUTDOWN` Safety
+// =============================================================================
+
+TEST_F(P24aStreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
+  auto sess = MakeSession();
+
+  // (a) Direct mid-stream `22012` error during `ExecutePortal` must latch the
+  //     error so re-executing the same portal never returns `Ok` with an empty
+  //     `CommandComplete("")`.
+  ASSERT_TRUE(sess->Parse(
+                      "s_err",
+                      "SELECT g, 1 / (g - 5000) "
+                      "FROM generate_series(1, 10000) AS g",
+                      {})
+                  .ok());
+  ASSERT_TRUE(sess->Bind("p_err", "s_err", {}, {}, {}).ok());
+
+  auto r1 = sess->ExecutePortal("p_err", /*max_rows=*/0);
+  ASSERT_FALSE(r1.ok());
+  EXPECT_EQ(r1.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+  auto r2 = sess->ExecutePortal("p_err", /*max_rows=*/0);
+  ASSERT_FALSE(r2.ok());
+  EXPECT_EQ(r2.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+  uint64_t fetched = 0;
+  auto r3 = sess->FetchPortalWireBatch("p_err", /*max_rows=*/0,
+                                       /*is_first_batch=*/true, &fetched);
+  ASSERT_FALSE(r3.ok());
+  EXPECT_EQ(r3.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  ASSERT_TRUE(sess->ClosePortal("p_err").ok());
+
+  // (b) Suspended IDLE portal that fails during `MaterializeSuspendedIdlePortals`
+  //     must NOT leak partial rows (6..4096) on subsequent `ExecutePortal`.
+  ASSERT_TRUE(sess->Bind("p_partial", "s_err", {}, {}, {}).ok());
+  auto first5 = sess->ExecutePortal("p_partial", /*max_rows=*/5);
+  ASSERT_TRUE(first5.ok());
+  EXPECT_TRUE(first5.value().suspended);
+  EXPECT_EQ(first5.value().rows.size(), 5u);
+
+  auto trig = sess->Execute("SELECT 1");
+  ASSERT_FALSE(trig.ok());
+  EXPECT_EQ(trig.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+  auto re_exec = sess->ExecutePortal("p_partial", /*max_rows=*/0);
+  ASSERT_FALSE(re_exec.ok());
+  EXPECT_EQ(re_exec.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  ASSERT_TRUE(sess->ClosePortal("p_partial").ok());
+
+  // (c) External termination (`ADMIN_SHUTDOWN`) during Simple Query streaming
+  //     must cleanly return `57P01` without dereferencing freed `simple_stream_`.
+  auto sess_term_simple = MakeSession();
+  const std::string pid_simple =
+      ExecOk(*sess_term_simple, "SELECT pg_backend_pid()").rows[0][0].ToPgText();
+  ASSERT_TRUE(
+      sess_term_simple
+          ->BeginSimpleQueryStream(
+              "SELECT g, pg_sleep(0.001) "
+              "FROM generate_series(1, 50000) AS g "
+              "/* long_sql_payload_to_force_heap_std_string_allocation */")
+          .ok());
+  auto st_simple = sess_term_simple->StartNextSimpleStatement();
+  ASSERT_TRUE(st_simple.ok());
+  ASSERT_TRUE(st_simple.value().is_streaming);
+
+  // Terminate externally via `sess` while `sess_term_simple` is mid-stream.
+  ExecOk(*sess, "SELECT pg_terminate_backend(" + pid_simple + ")");
+  auto term_batch = sess_term_simple->FetchNextSimpleWireBatch();
+  ASSERT_FALSE(term_batch.ok());
+  EXPECT_EQ(term_batch.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
+  sess_term_simple.reset();
+
+  // (d) External termination (`ADMIN_SHUTDOWN`) during Extended Query streaming
+  //     must cleanly return `57P01` without dereferencing freed `portal.sql`.
+  auto sess_term_ext = MakeSession();
+  const std::string pid_ext =
+      ExecOk(*sess_term_ext, "SELECT pg_backend_pid()").rows[0][0].ToPgText();
+  ASSERT_TRUE(
+      sess_term_ext
+          ->Parse("s_term",
+                  "SELECT g, pg_sleep(0.001) "
+                  "FROM generate_series(1, 50000) AS g "
+                  "/* long_sql_payload_to_force_heap_std_string_allocation */",
+                  {})
+          .ok());
+  ASSERT_TRUE(sess_term_ext->Bind("p_term", "s_term", {}, {}, {}).ok());
+  uint64_t term_fetched = 0;
+  auto b1 = sess_term_ext->FetchPortalWireBatch(
+      "p_term", /*max_rows=*/2, /*is_first_batch=*/true, &term_fetched);
+  ASSERT_TRUE(b1.ok());
+  EXPECT_TRUE(b1.value().suspended);
+
+  ExecOk(*sess, "SELECT pg_terminate_backend(" + pid_ext + ")");
+  uint64_t term_fetched2 = 0;
+  auto b2 = sess_term_ext->FetchPortalWireBatch(
+      "p_term", /*max_rows=*/0, /*is_first_batch=*/true, &term_fetched2);
+  ASSERT_FALSE(b2.ok());
+  EXPECT_EQ(b2.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
+  sess_term_ext.reset();
+
+  sess.reset();
+}
+
 }  // namespace
 }  // namespace rocksql

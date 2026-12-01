@@ -434,6 +434,7 @@ class Session {
     bool is_rollback_to_savepoint = false;
     size_t created_at_savepoint_depth = 0;
     bool executed = false;
+    std::optional<Status> failed_status;
     std::unique_ptr<StreamingQueryState> stream;
     QueryResult materialized_result;
     size_t row_cursor = 0;
@@ -536,7 +537,7 @@ class Session {
   void AbortStreamingState(StreamingQueryState* state,
                            bool fail_in_txn) noexcept;
   [[nodiscard]] Status CloseOrAbortPortalStream(Portal* portal);
-  [[nodiscard]] Status MaterializePortalStream(Portal* portal);
+  [[nodiscard]] Status MaterializePortalStream(const std::string& portal_name);
   [[nodiscard]] Status MaterializeSuspendedInTxnPortals(
       const std::string* skip_portal_name = nullptr);
   [[nodiscard]] Status MaterializeSuspendedIdlePortals(
