@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -1234,6 +1235,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
   }
 
   const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
+  uint32_t dropped_tid = 0;
   {
     std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
 
@@ -1248,6 +1250,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
     }
 
     const std::shared_ptr<const TableCatalogEntry> entry = it->second;
+    dropped_tid = entry->table_id;
 
     // Enforce `RESTRICT` referential integrity: reject dropping a table while
     // any other surviving table holds a `FOREIGN KEY` referencing it.
@@ -1340,6 +1343,8 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
       }
     }
   }
+
+  EraseTableMutations(dropped_tid);
 
   // Wake background `Database::GcLoop()` so once `safe_gc_ts >= drop_ts`,
   // `ReclaimDeferredDrops` + `CompactData()` purge the dropped ranges even on
@@ -1758,51 +1763,179 @@ std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables()
   return tables;
 }
 
-Status Catalog::UpdateTableStats(const TableStats& stats) {
+Status Catalog::UpdateTableStats(const TableStats& stats,
+                                 std::optional<uint64_t> analyzed_at_mods) {
   if (engine_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog::UpdateTableStats called with null RocksEngine");
   }
 
-  // Hold `cache_mu_` uniquely across verification, RocksDB persistence, and
-  // cache publication so concurrent `ANALYZE` runs serialize cleanly and
-  // `DropTable` cannot interleave after the existence check.
-  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
-  const TxnCatalogOverlay* viewer_ov =
-      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  uint32_t tid = 0;
+  {
+    // Hold `cache_mu_` uniquely across verification, RocksDB persistence, and
+    // cache publication so concurrent `ANALYZE` runs serialize cleanly and
+    // `DropTable` cannot interleave after the existence check.
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    const TxnCatalogOverlay* viewer_ov =
+        FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
 
-  const std::shared_ptr<const TableCatalogEntry> tbl =
-      ResolveTableByIdLocked(stats.table_id, viewer_ov);
-  if (!tbl) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "table with id " + std::to_string(stats.table_id) + " does not exist");
+    const std::shared_ptr<const TableCatalogEntry> tbl =
+        ResolveTableByIdLocked(stats.table_id, viewer_ov);
+    if (!tbl) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "table with id " + std::to_string(stats.table_id) +
+              " does not exist");
+    }
+
+    TableStats normalized;
+    if (Status st = catalog_detail::ValidateAndNormalizeTableStats(
+            stats, *tbl, &normalized);
+        !st.ok()) {
+      return st;
+    }
+
+    auto serialized = catalog_detail::SerializeTableStatsJson(normalized);
+    if (!serialized.ok()) {
+      return serialized.status();
+    }
+
+    rocksdb::WriteBatch batch;
+    batch.Put(engine_->cf_meta(),
+              catalog_detail::StatsMetaKey(normalized.table_id),
+              serialized.value());
+    if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
+      return st;
+    }
+
+    tid = normalized.table_id;
+    stats_by_table_id_[tid] = std::move(normalized);
+    stats_versions_[tid] = next_stats_version_++;
   }
 
-  TableStats normalized;
-  if (Status st = catalog_detail::ValidateAndNormalizeTableStats(
-          stats, *tbl, &normalized);
-      !st.ok()) {
-    return st;
+  // Advance `analyzed_at_modifications` strictly AFTER releasing `cache_mu_` so
+  // `mutation_mu_` remains an independent leaf mutex.
+  {
+    std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+    TableMutationCounter& counter = mutation_counters_[tid];
+    const uint64_t observed =
+        analyzed_at_mods.value_or(counter.total_modifications);
+    counter.analyzed_at_modifications =
+        std::max(counter.analyzed_at_modifications,
+                 std::min(observed, counter.total_modifications));
   }
 
-  auto serialized = catalog_detail::SerializeTableStatsJson(normalized);
-  if (!serialized.ok()) {
-    return serialized.status();
-  }
-
-  rocksdb::WriteBatch batch;
-  batch.Put(engine_->cf_meta(), catalog_detail::StatsMetaKey(normalized.table_id),
-            serialized.value());
-  if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
-    return st;
-  }
-
-  const uint32_t tid = normalized.table_id;
-  stats_by_table_id_[tid] = std::move(normalized);
-  stats_versions_[tid] = next_stats_version_++;
   return Status::Ok();
+}
+
+void Catalog::RecordCommittedTableMutations(
+    const std::unordered_map<uint32_t, uint64_t>& counts) {
+  if (counts.empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+  for (const auto& [tid, delta] : counts) {
+    if (delta == 0) {
+      continue;
+    }
+    mutation_counters_[tid].total_modifications += delta;
+  }
+}
+
+uint64_t Catalog::SnapshotTableModificationCount(
+    uint32_t table_id) const noexcept {
+  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+  const auto it = mutation_counters_.find(table_id);
+  return (it != mutation_counters_.end()) ? it->second.total_modifications : 0;
+}
+
+uint64_t Catalog::GetTablePendingModifications(
+    uint32_t table_id) const noexcept {
+  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+  const auto it = mutation_counters_.find(table_id);
+  if (it == mutation_counters_.end()) {
+    return 0;
+  }
+  const TableMutationCounter& c = it->second;
+  return (c.total_modifications >= c.analyzed_at_modifications)
+             ? (c.total_modifications - c.analyzed_at_modifications)
+             : 0;
+}
+
+void Catalog::ResetTableMutations(uint32_t table_id) noexcept {
+  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+  if (auto it = mutation_counters_.find(table_id);
+      it != mutation_counters_.end()) {
+    it->second.analyzed_at_modifications = it->second.total_modifications;
+  }
+}
+
+void Catalog::EraseTableMutations(uint32_t table_id) noexcept {
+  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+  mutation_counters_.erase(table_id);
+}
+
+std::vector<uint32_t> Catalog::GetTablesDueForAutoAnalyze(
+    uint64_t threshold, double scale_factor) const {
+  // Phase 1: snapshot candidate `(table_id, pending_changes)` under leaf
+  // `mutation_mu_`, then release it BEFORE acquiring shared `cache_mu_`.
+  std::vector<std::pair<uint32_t, uint64_t>> candidates;
+  {
+    std::lock_guard<std::mutex> mut_lock(mutation_mu_);
+    candidates.reserve(mutation_counters_.size());
+    for (const auto& [tid, c] : mutation_counters_) {
+      const uint64_t pending =
+          (c.total_modifications >= c.analyzed_at_modifications)
+              ? (c.total_modifications - c.analyzed_at_modifications)
+              : 0;
+      if (pending > 0 && pending >= threshold) {
+        candidates.emplace_back(tid, pending);
+      }
+    }
+  }
+
+  if (candidates.empty()) {
+    return {};
+  }
+
+  // Phase 2: evaluate `pending >= threshold + floor(scale_factor * base_rows)`
+  // against live cataloged tables under shared `cache_mu_`.
+  const double safe_scale =
+      (std::isfinite(scale_factor) && scale_factor > 0.0) ? scale_factor : 0.0;
+  std::vector<uint32_t> due;
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    for (const auto& [tid, pending] : candidates) {
+      const auto tbl_it = tables_by_id_.find(tid);
+      if (tbl_it == tables_by_id_.end() || !tbl_it->second) {
+        continue;
+      }
+      if (tbl_it->second->schema_name == kPgCatalogSchema) {
+        continue;
+      }
+
+      uint64_t baseline_rows = 0;
+      if (const auto st_it = stats_by_table_id_.find(tid);
+          st_it != stats_by_table_id_.end()) {
+        baseline_rows = st_it->second.row_count;
+      }
+
+      const uint64_t scaled_extra = static_cast<uint64_t>(
+          std::floor(safe_scale * static_cast<double>(baseline_rows)));
+      const uint64_t required =
+          (threshold <= std::numeric_limits<uint64_t>::max() - scaled_extra)
+              ? (threshold + scaled_extra)
+              : std::numeric_limits<uint64_t>::max();
+      if (pending >= required) {
+        due.push_back(tid);
+      }
+    }
+  }
+
+  std::sort(due.begin(), due.end());
+  return due;
 }
 
 uint64_t Catalog::GetTableStatsVersion(uint32_t table_id) const noexcept {

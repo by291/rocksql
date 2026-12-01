@@ -1261,6 +1261,12 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     if (!st.deleted_table_ids.contains(tid) &&
         tables_by_id_.find(tid) != tables_by_id_.end()) {
       plan.meta_deletes.push_back(catalog_detail::StatsMetaKey(tid));
+      // Only suppress mutation counting for pure `TRUNCATE` (not row-rewriting
+      // `ALTER TABLE`), so an altered table whose stats were cleared still
+      // qualifies for background `AUTO-ANALYZE`.
+      if (!st.rewritten_table_ids.contains(tid)) {
+        plan.cleared_stats_table_ids.insert(tid);
+      }
     }
   }
 
@@ -1569,6 +1575,8 @@ void Catalog::ApplyTxnOverlayCommit(
     uint64_t txn_id, uint64_t commit_ts,
     std::optional<DeferredDropEntry> committed_drop) {
   bool has_deferred_drop = false;
+  std::vector<uint32_t> dropped_for_mutations;
+  std::vector<uint32_t> cleared_for_mutations;
   {
     std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
     const auto ov_it = txn_overlays_.find(txn_id);
@@ -1579,6 +1587,14 @@ void Catalog::ApplyTxnOverlayCommit(
     std::unique_ptr<TxnCatalogOverlay> ov = std::move(ov_it->second);
     txn_overlays_.erase(ov_it);
     const auto& st = ov->state;
+    dropped_for_mutations.assign(st.deleted_table_ids.begin(),
+                                 st.deleted_table_ids.end());
+    for (uint32_t tid : st.cleared_stats_table_ids) {
+      if (!st.deleted_table_ids.contains(tid) &&
+          !st.rewritten_table_ids.contains(tid)) {
+        cleared_for_mutations.push_back(tid);
+      }
+    }
 
     // 1. Remove dropped pre-existing tables first (clearing old names,
     //    attached index names, stats, and `_rowid` sequence state before
@@ -1905,6 +1921,15 @@ void Catalog::ApplyTxnOverlayCommit(
     if (any_ddl_mutation) {
       ddl_epoch_.fetch_add(1, std::memory_order_release);
     }
+  }
+
+  // Update per-table `AUTO-ANALYZE` mutation counters strictly AFTER releasing
+  // `cache_mu_` so `mutation_mu_` remains an independent leaf mutex.
+  for (uint32_t tid : dropped_for_mutations) {
+    EraseTableMutations(tid);
+  }
+  for (uint32_t tid : cleared_for_mutations) {
+    ResetTableMutations(tid);
   }
 
   if (has_deferred_drop && engine_ != nullptr) {

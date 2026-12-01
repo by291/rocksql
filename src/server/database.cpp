@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <utility>
@@ -15,7 +16,9 @@
 #include "catalog/catalog.hpp"
 #include "execution/memory_manager.hpp"
 #include "server/session.hpp"
+#include "server/stats_analyzer.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/spill_store.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -43,11 +46,14 @@ Database::Database(DbConfig config, std::string spill_dir,
       catalog_(std::move(catalog)) {}
 
 Database::~Database() {
-  // Explicitly join the background GC worker BEFORE `catalog_`,
-  // `session_registry_`, `txn_manager_`, and `engine_` member destructors run
-  // (C++ destroys members after the destructor body completes, in reverse
-  // declaration order).
+  // Explicitly join background workers and detach post-commit mutation hooks
+  // BEFORE `catalog_`, `session_registry_`, `txn_manager_`, and `engine_`
+  // member destructors run.
+  StopAutoAnalyzeThread();
   StopGcThread();
+  if (txn_manager_ != nullptr) {
+    txn_manager_->SetPostCommitMutationCallback(nullptr);
+  }
 }
 
 Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
@@ -67,6 +73,20 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       64ULL * 1024ULL * 1024ULL * 1024ULL;
   normalized.max_query_memory_bytes =
       std::min(normalized.max_query_memory_bytes, kMaxQueryMemoryCeiling);
+
+  // Normalize `AUTO-ANALYZE` knobs to safe bounded ranges.
+  constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
+  constexpr uint64_t kMaxAutoAnalyzeThreshold = 100000000;
+  normalized.auto_analyze_interval_ms =
+      std::min(normalized.auto_analyze_interval_ms, kMaxAutoAnalyzeIntervalMs);
+  normalized.auto_analyze_threshold = std::clamp<uint64_t>(
+      normalized.auto_analyze_threshold, 1, kMaxAutoAnalyzeThreshold);
+  if (!std::isfinite(normalized.auto_analyze_scale_factor) ||
+      normalized.auto_analyze_scale_factor < 0.0) {
+    normalized.auto_analyze_scale_factor = 0.0;
+  } else if (normalized.auto_analyze_scale_factor > 10.0) {
+    normalized.auto_analyze_scale_factor = 10.0;
+  }
 
   auto engine_res = RocksEngine::Open(normalized.data_dir);
   if (!engine_res.ok()) {
@@ -115,6 +135,15 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   catalog->SetLockManager(txn_manager->lock_manager());
   catalog->SetSsiManager(txn_manager->ssi_manager());
 
+  // Wire post-commit per-table mutation tracking into `Catalog` so committed
+  // DML batches and barrier commits drive `AUTO-ANALYZE` safely without
+  // counting rolled-back transactions.
+  Catalog* raw_catalog = catalog.get();
+  txn_manager->SetPostCommitMutationCallback(
+      [raw_catalog](const std::unordered_map<uint32_t, uint64_t>& counts) {
+        raw_catalog->RecordCommittedTableMutations(counts);
+      });
+
   auto memory_manager =
       std::make_unique<MemoryManager>(normalized.max_query_memory_bytes);
 
@@ -125,8 +154,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized, spill_dir, std::move(engine), std::move(memory_manager),
       std::move(txn_manager), std::move(session_registry), std::move(catalog)));
 
-  // Launch background GC only after all owned subsystems are fully constructed.
+  // Launch background workers only after all owned subsystems are constructed.
   db->StartGcThread();
+  db->StartAutoAnalyzeThread();
 
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
@@ -298,6 +328,190 @@ void Database::GcLoop() {
     // Release `gc_cv_mu_` before invoking `RunVacuumInternal()` (`gc_run_mu_`)
     // so `StopGcThread()` can never deadlock waiting on an active sweep.
     (void)RunVacuumInternal("background");
+  }
+}
+
+Result<AutoAnalyzeStats> Database::RunAutoAnalyzeOnce() {
+  return RunAutoAnalyzeInternal("manual");
+}
+
+Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
+    std::string_view trigger) {
+  std::lock_guard<std::mutex> run_lock(auto_analyze_run_mu_);
+
+  AutoAnalyzeStats summary;
+  const std::vector<uint32_t> due_tables = catalog_->GetTablesDueForAutoAnalyze(
+      config_.auto_analyze_threshold, config_.auto_analyze_scale_factor);
+  if (due_tables.empty()) {
+    return summary;
+  }
+
+  LockManager* lock_mgr = txn_manager_->lock_manager();
+  const auto t0 = std::chrono::steady_clock::now();
+
+  for (uint32_t tid : due_tables) {
+    if (auto_analyze_stop_.load(std::memory_order_relaxed)) {
+      break;
+    }
+
+    ++summary.tables_checked;
+
+    // Peek table name/schema without holding `cache_mu_` across `LockManager`.
+    auto peek_res = catalog_->GetTableById(tid);
+    if (!peek_res.ok() || !peek_res.value()) {
+      continue;
+    }
+    const std::string schema_name = peek_res.value()->schema_name;
+    const std::string table_name = peek_res.value()->table_name;
+    if (schema_name == Catalog::kPgCatalogSchema) {
+      continue;
+    }
+
+    // Allocate a lock-owner ID with RAII cleanup so MDL locks are ALWAYS
+    // released even on early skip, error, or shutdown.
+    const uint64_t owner_id = txn_manager_->AllocateLockOwnerId();
+    struct ScopedOwnerRelease {
+      LockManager* mgr = nullptr;
+      uint64_t id = 0;
+      ~ScopedOwnerRelease() {
+        if (mgr != nullptr) {
+          mgr->ReleaseAll(id);
+        }
+      }
+    } owner_guard{lock_mgr, owner_id};
+
+    // Acquire non-blocking `SHARE` MDL in strict canonical order
+    // (`SCHEMA` BEFORE `TABLE`) so background `AUTO-ANALYZE` never stalls DDL.
+    if (lock_mgr != nullptr) {
+      const std::string sch_key =
+          LockManager::EncodeSchemaMdlKey(schema_name);
+      auto sch_lock = lock_mgr->Acquire(
+          owner_id, /*session_pid=*/0, /*table_id=*/0, sch_key,
+          RowLockMode::SHARE, LockWaitPolicy::NOWAIT, /*activity=*/nullptr,
+          /*lock_timeout_ms=*/0, LockResourceKind::OBJECT);
+      if (!sch_lock.ok()) {
+        if (sch_lock.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+          ++summary.tables_skipped_locked;
+          continue;
+        }
+        return sch_lock.status();
+      }
+
+      const std::string tbl_key =
+          LockManager::EncodeTableMdlKey(schema_name, table_name);
+      auto tbl_lock = lock_mgr->Acquire(
+          owner_id, /*session_pid=*/0, tid, tbl_key, RowLockMode::SHARE,
+          LockWaitPolicy::NOWAIT, /*activity=*/nullptr, /*lock_timeout_ms=*/0,
+          LockResourceKind::RELATION);
+      if (!tbl_lock.ok()) {
+        if (tbl_lock.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+          ++summary.tables_skipped_locked;
+          continue;
+        }
+        return tbl_lock.status();
+      }
+    }
+
+    // Re-verify the table entry AFTER acquiring MDL to guard against a
+    // concurrent `DROP TABLE` / `ALTER TABLE` that raced with the initial peek.
+    auto verified_res = catalog_->GetTableById(tid);
+    if (!verified_res.ok() || !verified_res.value()) {
+      continue;
+    }
+    const std::shared_ptr<const TableCatalogEntry>& table =
+        verified_res.value();
+
+    // Open a pinned `READ_ONLY` `REPEATABLE_READ` snapshot adopting `owner_id`.
+    std::unique_ptr<Transaction> txn = txn_manager_->Begin(
+        IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+        /*deferrable=*/false, /*session_pid=*/0, owner_id);
+    if (!txn) {
+      continue;
+    }
+
+    // Snapshot committed mutation count BEFORE scanning so concurrent writes
+    // arriving during `AnalyzeSingleTable` are preserved for future passes.
+    const uint64_t observed_mods =
+        catalog_->SnapshotTableModificationCount(tid);
+
+    auto stats_res = AnalyzeSingleTable(*txn, *table, /*exec_ctx=*/nullptr,
+                                        &auto_analyze_stop_);
+    if (!stats_res.ok()) {
+      txn_manager_->Abort(txn.get());
+      if (stats_res.status().sql_state() == SqlState::QUERY_CANCELED) {
+        break;
+      }
+      spdlog::warn("auto_analyze_table_failed table_id={} table={} reason=\"{}\"",
+                   tid, table->table_name, stats_res.status().message());
+      continue;
+    }
+
+    if (Status upd_st =
+            catalog_->UpdateTableStats(stats_res.value(), observed_mods);
+        !upd_st.ok()) {
+      txn_manager_->Abort(txn.get());
+      spdlog::warn("auto_analyze_persist_failed table_id={} table={} reason=\"{}\"",
+                   tid, table->table_name, upd_st.message());
+      continue;
+    }
+
+    if (Status commit_st = txn_manager_->Commit(txn.get()); !commit_st.ok()) {
+      txn_manager_->Abort(txn.get());
+    }
+    ++summary.tables_analyzed;
+  }
+
+  if (summary.tables_analyzed > 0 || summary.tables_skipped_locked > 0) {
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    spdlog::info(
+        "auto_analyze trigger={} checked={} analyzed={} skipped_locked={} "
+        "elapsed_ms={:.2f}",
+        trigger, summary.tables_checked, summary.tables_analyzed,
+        summary.tables_skipped_locked, elapsed_ms);
+  }
+
+  return summary;
+}
+
+void Database::StartAutoAnalyzeThread() {
+  if (config_.auto_analyze_interval_ms == 0) {
+    return;
+  }
+
+  auto_analyze_thread_ = std::thread([this]() { AutoAnalyzeLoop(); });
+}
+
+void Database::StopAutoAnalyzeThread() {
+  {
+    std::lock_guard<std::mutex> lock(auto_analyze_cv_mu_);
+    auto_analyze_stop_.store(true, std::memory_order_release);
+  }
+
+  auto_analyze_cv_.notify_all();
+
+  if (auto_analyze_thread_.joinable()) {
+    auto_analyze_thread_.join();
+  }
+}
+
+void Database::AutoAnalyzeLoop() {
+  const auto interval = std::chrono::milliseconds(
+      std::min(config_.auto_analyze_interval_ms, kMaxGcWaitIntervalMs));
+
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lock(auto_analyze_cv_mu_);
+      if (auto_analyze_cv_.wait_for(lock, interval, [this]() {
+            return auto_analyze_stop_.load(std::memory_order_acquire);
+          })) {
+        return;
+      }
+    }
+
+    (void)RunAutoAnalyzeInternal("background");
   }
 }
 

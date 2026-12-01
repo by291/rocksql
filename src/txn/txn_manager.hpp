@@ -199,6 +199,15 @@ class TxnManager {
       std::function<Status(size_t batch_txn_count)> hook);
   [[nodiscard]] size_t PendingCommitQueueSizeForTest() const;
 
+  // Registers an optional post-commit callback receiving per-table committed
+  // row-modification counts (`KeyCodec::kTablePrefix` keys only, invoked
+  // strictly AFTER durable WAL commit, watermark publication, leader handoff,
+  // and catalog overlay application). Used by `Database` to drive
+  // `AUTO-ANALYZE`.
+  using PostCommitMutationCallback =
+      std::function<void(const std::unordered_map<uint32_t, uint64_t>&)>;
+  void SetPostCommitMutationCallback(PostCommitMutationCallback cb);
+
   // Exposes the shared row-level `LockManager` (e.g. for `Catalog` and live
   // `pg_catalog.pg_locks` snapshots).
   [[nodiscard]] LockManager* lock_manager() const noexcept {
@@ -278,10 +287,11 @@ class TxnManager {
   std::atomic<uint64_t> stat_max_batch_size_{0};
   std::atomic<uint64_t> stat_failed_batches_{0};
 
-  // Leaf mutex guarding test-hook installation/copy; never held while invoking
-  // the hook callback itself.
+  // Leaf mutex guarding test-hook and post-commit mutation callback
+  // installation/copy; never held while invoking either callback.
   mutable std::mutex test_hook_mu_;
   std::function<Status(size_t batch_txn_count)> before_write_batch_hook_;
+  PostCommitMutationCallback post_commit_mutation_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
   // unregisters forgotten transactions and releases row locks without dangling

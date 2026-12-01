@@ -20,6 +20,7 @@
 //   `gc_thread_` BEFORE any owned subsystem begins tearing down.
 // =============================================================================
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -52,6 +53,13 @@ struct SessionInitInfo {
   std::string timezone = "UTC";
 };
 
+// Summary counters returned by `Database::RunAutoAnalyzeOnce()`.
+struct AutoAnalyzeStats {
+  uint32_t tables_checked = 0;
+  uint32_t tables_analyzed = 0;
+  uint32_t tables_skipped_locked = 0;
+};
+
 class Database {
  public:
   ~Database();
@@ -78,6 +86,13 @@ class Database {
   // Serialized with the background GC worker via `gc_run_mu_`.
   [[nodiscard]] Result<GcStats> RunVacuum();
 
+  // Executes one synchronous `AUTO-ANALYZE` pass across all tables whose
+  // committed modifications since their last `ANALYZE` satisfy the configured
+  // threshold/scale factor. Uses `NOWAIT SHARE` MDL so user DDL is never
+  // blocked. Serialized with the background auto-analyze thread via
+  // `auto_analyze_run_mu_`.
+  [[nodiscard]] Result<AutoAnalyzeStats> RunAutoAnalyzeOnce();
+
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
@@ -103,10 +118,16 @@ class Database {
            std::unique_ptr<Catalog> catalog) noexcept;
 
   [[nodiscard]] Result<GcStats> RunVacuumInternal(std::string_view trigger);
+  [[nodiscard]] Result<AutoAnalyzeStats> RunAutoAnalyzeInternal(
+      std::string_view trigger);
 
   void StartGcThread();
   void StopGcThread();
   void GcLoop();
+
+  void StartAutoAnalyzeThread();
+  void StopAutoAnalyzeThread();
+  void AutoAnalyzeLoop();
 
   DbConfig config_;
   std::string spill_dir_;
@@ -140,9 +161,16 @@ class Database {
   uint64_t last_gc_ddl_gen_ = 0;
 
   // Declared AFTER `engine_`, `txn_manager_`, `catalog_`, and GC primitives so
-  // `StopGcThread()` in `~Database()` (plus C++ reverse-order destruction)
-  // guarantees `gc_thread_` finishes before any dependency is destroyed.
+  // `StopAutoAnalyzeThread()` + `StopGcThread()` in `~Database()` (plus C++
+  // reverse-order destruction) guarantee worker threads finish before any
+  // owned dependency is destroyed.
   std::thread gc_thread_;
+
+  std::mutex auto_analyze_cv_mu_;
+  std::condition_variable auto_analyze_cv_;
+  std::atomic<bool> auto_analyze_stop_{false};
+  std::mutex auto_analyze_run_mu_;
+  std::thread auto_analyze_thread_;
 };
 
 }  // namespace rocksql

@@ -108,7 +108,10 @@ class ScopedClearRocksqlEnv {
         txn_spill_bytes_("ROCKSQL_TXN_BUFFER_SPILL_BYTES", nullptr),
         txn_max_write_bytes_("ROCKSQL_TXN_MAX_WRITE_BYTES", nullptr),
         work_mem_("ROCKSQL_WORK_MEM", nullptr),
-        max_query_memory_("ROCKSQL_MAX_QUERY_MEMORY", nullptr) {}
+        max_query_memory_("ROCKSQL_MAX_QUERY_MEMORY", nullptr),
+        auto_analyze_interval_("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS", nullptr),
+        auto_analyze_threshold_("ROCKSQL_AUTO_ANALYZE_THRESHOLD", nullptr),
+        auto_analyze_scale_("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -132,6 +135,9 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar txn_max_write_bytes_;
   ScopedEnvVar work_mem_;
   ScopedEnvVar max_query_memory_;
+  ScopedEnvVar auto_analyze_interval_;
+  ScopedEnvVar auto_analyze_threshold_;
+  ScopedEnvVar auto_analyze_scale_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.
@@ -926,6 +932,76 @@ TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
   }
   {
     ScopedEnvVar bad_mq("ROCKSQL_MAX_QUERY_MEMORY", "68719476737");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &bad).status, CliParseStatus::ERROR);
+  }
+}
+
+TEST(LoggingCliTest, AutoAnalyzeCliEnvAndRangeValidation) {
+  ScopedClearRocksqlEnv clear_env;
+
+  // Embedded `DbConfig` defaults `auto_analyze_interval_ms` to 0 (disabled) so
+  // embedded tests remain deterministic, while `rocksql-server` CLI defaults
+  // to 5000ms out of the box.
+  DbConfig embedded_default;
+  EXPECT_EQ(embedded_default.auto_analyze_interval_ms, 0u);
+  EXPECT_EQ(embedded_default.auto_analyze_threshold, 50u);
+  EXPECT_DOUBLE_EQ(embedded_default.auto_analyze_scale_factor, 0.1);
+
+  DbConfig cli_defaults;
+  ASSERT_EQ(RunCli({"rocksql-server"}, &cli_defaults).status,
+            CliParseStatus::OK);
+  EXPECT_EQ(cli_defaults.auto_analyze_interval_ms, 5000u);
+  EXPECT_EQ(cli_defaults.auto_analyze_threshold, 50u);
+  EXPECT_DOUBLE_EQ(cli_defaults.auto_analyze_scale_factor, 0.1);
+
+  // Environment variables populate all three knobs; CLI flags override env.
+  {
+    ScopedEnvVar env_iv("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS", "250");
+    ScopedEnvVar env_th("ROCKSQL_AUTO_ANALYZE_THRESHOLD", "100");
+    ScopedEnvVar env_sf("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", "0.25");
+
+    DbConfig from_env;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+    EXPECT_EQ(from_env.auto_analyze_interval_ms, 250u);
+    EXPECT_EQ(from_env.auto_analyze_threshold, 100u);
+    EXPECT_DOUBLE_EQ(from_env.auto_analyze_scale_factor, 0.25);
+
+    DbConfig overridden;
+    ASSERT_EQ(RunCli({"rocksql-server", "--auto-analyze-interval-ms", "0",
+                      "--auto-analyze-threshold", "10",
+                      "--auto-analyze-scale-factor", "0.5"},
+                     &overridden)
+                  .status,
+              CliParseStatus::OK);
+    EXPECT_EQ(overridden.auto_analyze_interval_ms, 0u);
+    EXPECT_EQ(overridden.auto_analyze_threshold, 10u);
+    EXPECT_DOUBLE_EQ(overridden.auto_analyze_scale_factor, 0.5);
+  }
+
+  // Out-of-range CLI and env values must be rejected cleanly.
+  DbConfig bad;
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--auto-analyze-interval-ms", "3600001"}, &bad)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--auto-analyze-threshold", "0"}, &bad).status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--auto-analyze-scale-factor", "-0.01"}, &bad)
+          .status,
+      CliParseStatus::ERROR);
+  EXPECT_EQ(
+      RunCli({"rocksql-server", "--auto-analyze-scale-factor", "10.1"}, &bad)
+          .status,
+      CliParseStatus::ERROR);
+
+  {
+    ScopedEnvVar bad_iv("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS", "3600001");
+    EXPECT_EQ(RunCli({"rocksql-server"}, &bad).status, CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_sf("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", "nan");
     EXPECT_EQ(RunCli({"rocksql-server"}, &bad).status, CliParseStatus::ERROR);
   }
 }

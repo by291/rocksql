@@ -7,6 +7,7 @@
 #include <CLI/CLI.hpp>
 #include <fmt/format.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -237,6 +238,35 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxQueryMemoryCeiling))
           ->capture_default_str();
 
+  // Standalone `rocksql-server` enables background `AUTO-ANALYZE` by default
+  // (`5000` ms polling interval; `0` disables).
+  cfg.auto_analyze_interval_ms = 5000;
+  constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
+  constexpr uint64_t kMaxAutoAnalyzeThreshold = 100000000;
+
+  CLI::Option* opt_auto_analyze_interval =
+      app.add_option("--auto-analyze-interval-ms", cfg.auto_analyze_interval_ms,
+                     "Background AUTO-ANALYZE polling interval in ms "
+                     "(0 disables)")
+          ->envname("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
+          ->capture_default_str();
+
+  CLI::Option* opt_auto_analyze_threshold =
+      app.add_option("--auto-analyze-threshold", cfg.auto_analyze_threshold,
+                     "Minimum committed row modifications before AUTO-ANALYZE")
+          ->envname("ROCKSQL_AUTO_ANALYZE_THRESHOLD")
+          ->check(CLI::Range(uint64_t{1}, kMaxAutoAnalyzeThreshold))
+          ->capture_default_str();
+
+  CLI::Option* opt_auto_analyze_scale =
+      app.add_option("--auto-analyze-scale-factor",
+                     cfg.auto_analyze_scale_factor,
+                     "Fraction of table rows added to AUTO-ANALYZE threshold")
+          ->envname("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR")
+          ->check(CLI::Range(0.0, 10.0))
+          ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
@@ -259,9 +289,22 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
       {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
        opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
-       opt_work_mem, opt_max_query_memory});
+       opt_work_mem, opt_max_query_memory, opt_auto_analyze_interval,
+       opt_auto_analyze_threshold, opt_auto_analyze_scale});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
+  }
+
+  // `CLI::Range(0.0, 10.0)` allows IEEE-754 NaN because NaN comparisons return
+  // false; explicitly reject non-finite scale factors here.
+  if (!std::isfinite(cfg.auto_analyze_scale_factor) ||
+      cfg.auto_analyze_scale_factor < 0.0 ||
+      cfg.auto_analyze_scale_factor > 10.0) {
+    return CliParseResult{
+        .status = CliParseStatus::ERROR,
+        .message = "--auto-analyze-scale-factor must be a finite number in "
+                   "[0.0, 10.0].\nRun with --help for usage.",
+    };
   }
 
   cfg.port = static_cast<uint16_t>(port_value);

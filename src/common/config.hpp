@@ -146,6 +146,17 @@ struct DbConfig {
   // Optional instance-wide resident query-operator memory ceiling across all
   // concurrent sessions (`0` disables the global ceiling; range [0, 64 GiB]).
   uint64_t max_query_memory_bytes = 0;
+
+  // Background `AUTO-ANALYZE` worker configuration (PostgreSQL-style):
+  //   - `auto_analyze_interval_ms`: polling interval in ms (`0` disables the
+  //     background worker thread so embedded C++ tests remain deterministic;
+  //     the standalone `rocksql-server` CLI defaults to `5000` ms).
+  //   - `auto_analyze_threshold` & `auto_analyze_scale_factor`: a table becomes
+  //     due once committed row modifications since its last `ANALYZE` reach
+  //     `threshold + floor(scale_factor * baseline_rows)`.
+  uint64_t auto_analyze_interval_ms = 0;
+  uint64_t auto_analyze_threshold = 50;
+  double auto_analyze_scale_factor = 0.1;
 };
 
 }  // namespace rocksql

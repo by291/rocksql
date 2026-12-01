@@ -178,6 +178,12 @@ struct CatalogCommitPlan {
   // `effective_commit_ts` inside `TxnManager::ExecuteBarrierDdlCommit`.
   std::unordered_set<uint32_t> rewritten_table_ids;
 
+  // Surviving `table_id`s whose optimizer statistics were cleared inside this
+  // transaction (e.g., `TRUNCATE` or row-rewriting `ALTER TABLE`) so
+  // `ExecuteBarrierDdlCommit` skips counting their tombstones as pending
+  // `AUTO-ANALYZE` mutations.
+  std::unordered_set<uint32_t> cleared_stats_table_ids;
+
   // Surviving table snapshots requiring commit-timestamp stamping (either one
   // or more newly created indexes in `created_index_keys`, or membership in
   // `rewritten_table_ids`). Serialized into `table:<tid>` inside
@@ -602,14 +608,47 @@ class Catalog {
 
   // Validates `stats` against the target table (`42P01` if absent), persists
   // its JSON representation under `cf_meta["stats:<table_id>"]` via
-  // `WriteBatch`, and updates the in-memory `stats_by_table_id_` cache under
-  // `cache_mu_`.
-  [[nodiscard]] Status UpdateTableStats(const TableStats& stats);
+  // `WriteBatch`, updates the in-memory `stats_by_table_id_` cache under
+  // `cache_mu_`, and advances the table's `AUTO-ANALYZE` analyzed baseline
+  // (`analyzed_at_mods`, defaulting to current committed modifications).
+  [[nodiscard]] Status UpdateTableStats(
+      const TableStats& stats,
+      std::optional<uint64_t> analyzed_at_mods = std::nullopt);
 
   // Returns persisted optimizer statistics for `table_id`, or `std::nullopt`
   // if `ANALYZE` has not been run on that table.
   [[nodiscard]] std::optional<TableStats> GetTableStats(
       uint32_t table_id) const;
+
+  // --- Committed Table Mutation Tracking (`AUTO-ANALYZE`) ------------------
+
+  // Increments per-table committed row-modification counters strictly after
+  // durable WAL commit publication (never called for rolled-back transactions).
+  void RecordCommittedTableMutations(
+      const std::unordered_map<uint32_t, uint64_t>& counts);
+
+  // Snapshots a table's current monotonic committed modification count BEFORE
+  // `AnalyzeSingleTable` starts scanning so concurrent commits during analysis
+  // are never lost when `UpdateTableStats` advances the analyzed baseline.
+  [[nodiscard]] uint64_t SnapshotTableModificationCount(
+      uint32_t table_id) const noexcept;
+
+  // Returns pending committed modifications since the last `ANALYZE` for
+  // `table_id` (useful for observability and deterministic tests).
+  [[nodiscard]] uint64_t GetTablePendingModifications(
+      uint32_t table_id) const noexcept;
+
+  // Resets a table's pending modification baseline to 0 (e.g., on `TRUNCATE`).
+  void ResetTableMutations(uint32_t table_id) noexcept;
+
+  // Removes a dropped table's modification counter entry.
+  void EraseTableMutations(uint32_t table_id) noexcept;
+
+  // Returns sorted `table_id`s whose pending committed modifications since
+  // their last `ANALYZE` satisfy `changes >= threshold + floor(scale_factor *
+  // baseline_rows)`. Never nests `mutation_mu_` and `cache_mu_`.
+  [[nodiscard]] std::vector<uint32_t> GetTablesDueForAutoAnalyze(
+      uint64_t threshold, double scale_factor) const;
 
   // Monotonically increasing committed DDL epoch bumped on every schema,
   // table, index, view, or sequence catalog mutation. Used by session
@@ -1029,6 +1068,16 @@ class Catalog {
   mutable std::mutex seq_mu_;
   std::unordered_map<uint32_t, RowIdSequence> rowid_seqs_;
   std::unordered_map<uint32_t, SequenceRuntimeState> seq_runtime_;
+
+  // Dedicated leaf mutex protecting per-table committed modification counters
+  // for `AUTO-ANALYZE`. NEVER acquired while holding `cache_mu_` or any
+  // `TxnManager` / `LockManager` mutex.
+  struct TableMutationCounter {
+    uint64_t total_modifications = 0;
+    uint64_t analyzed_at_modifications = 0;
+  };
+  mutable std::mutex mutation_mu_;
+  std::unordered_map<uint32_t, TableMutationCounter> mutation_counters_;
 };
 
 }  // namespace rocksql

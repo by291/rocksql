@@ -733,6 +733,23 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   // is guaranteed to return `[base_ts + 1, base_ts + accepted_count]`.
   const uint64_t base_ts = watermark_->AllocatedTs();
 
+  // Track committed table-row mutations (`KeyCodec::kTablePrefix == 0x01` only,
+  // excluding secondary index `0x02` keys) across all accepted transactions in
+  // this group batch so `AUTO-ANALYZE` counts exact committed row changes.
+  std::unordered_map<uint32_t, uint64_t> batch_table_mutations;
+  auto decode_table_row_tid =
+      [](std::string_view lk) noexcept -> std::optional<uint32_t> {
+    if (lk.size() < 6 || static_cast<uint8_t>(lk[0]) != KeyCodec::kTablePrefix ||
+        lk[5] != '\0') {
+      return std::nullopt;
+    }
+    const uint32_t tid = (static_cast<uint32_t>(static_cast<uint8_t>(lk[1])) << 24) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(lk[2])) << 16) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(lk[3])) << 8) |
+                         static_cast<uint32_t>(static_cast<uint8_t>(lk[4]));
+    return tid;
+  };
+
   for (CommitRequest* r : batch) {
     Status mvcc_st = ValidateTxnMvccWrites(
         *r->txn, iter.get(), track_in_batch ? &in_batch_writes : nullptr,
@@ -783,6 +800,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     // Transaction accepted into the merged WAL batch. Append its MVCC keys and
     // update `in_batch_writes` (for multi-txn batches) so later transactions
     // in `batch` observe them.
+    std::unordered_map<uint32_t, uint64_t> txn_table_mutations;
     merged_batch.SetSavePoint();
     const Status emit_st = r->txn->write_buffer_.ForEachCommittedWrite(
         [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
@@ -793,6 +811,10 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                   ? (entry.value.empty() ? fallback_tombstone : entry.value)
                   : entry.value;
           merged_batch.Put(engine_->cf_data(), mvcc_key, payload);
+          if (const auto tid = decode_table_row_tid(logical_key);
+              tid.has_value()) {
+            ++txn_table_mutations[*tid];
+          }
           if (track_in_batch) {
             in_batch_writes.insert_or_assign(
                 std::string(logical_key),
@@ -810,6 +832,10 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       }
       r->status = emit_st;
       continue;
+    }
+
+    for (const auto& [tid, cnt] : txn_table_mutations) {
+      batch_table_mutations[tid] += cnt;
     }
     (void)merged_batch.PopSavePoint();
 
@@ -947,6 +973,19 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                          batch[i]->bumped_ts);
   }
 
+  // Publish committed per-table row modification counts strictly AFTER leader
+  // handoff so `Catalog::mutation_mu_` never contends with group commit.
+  if (!batch_table_mutations.empty()) {
+    PostCommitMutationCallback cb;
+    {
+      std::lock_guard<std::mutex> lock(test_hook_mu_);
+      cb = post_commit_mutation_cb_;
+    }
+    if (cb) {
+      cb(batch_table_mutations);
+    }
+  }
+
   if (!leader_req->status.ok()) {
     return leader_req->status;
   }
@@ -1059,6 +1098,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
   rocksdb::WriteBatch batch;
+  std::unordered_map<uint32_t, uint64_t> committed_table_mutations;
   const Status emit_st = txn->write_buffer_.ForEachCommittedWrite(
       [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
         if (is_key_dropped(logical_key)) {
@@ -1071,6 +1111,23 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
                 ? (entry.value.empty() ? fallback_tombstone : entry.value)
                 : entry.value;
         batch.Put(engine_->cf_data(), mvcc_key, payload);
+        if (logical_key.size() >= 6 &&
+            static_cast<uint8_t>(logical_key[0]) == KeyCodec::kTablePrefix &&
+            logical_key[5] == '\0') {
+          const uint32_t tid =
+              (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[1])) << 24) |
+              (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[2])) << 16) |
+              (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[3])) << 8) |
+              static_cast<uint32_t>(static_cast<uint8_t>(logical_key[4]));
+          // Exclude tables whose stats were explicitly cleared (`TRUNCATE`) or
+          // dropped in this transaction so `TRUNCATE` tombstones do not trigger
+          // a pointless background `ANALYZE` on an empty table.
+          if (!has_overlay ||
+              (!plan.cleared_stats_table_ids.contains(tid) &&
+               !plan.dropped_committed_table_ids.contains(tid))) {
+            ++committed_table_mutations[tid];
+          }
+        }
         return true;
       });
   if (!emit_st.ok()) {
@@ -1232,6 +1289,16 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   if (has_overlay) {
     catalog->ApplyTxnOverlayCommit(txn->txn_id_, effective_commit_ts,
                                    std::move(committed_drop));
+  }
+  if (!committed_table_mutations.empty()) {
+    PostCommitMutationCallback cb;
+    {
+      std::lock_guard<std::mutex> lock(test_hook_mu_);
+      cb = post_commit_mutation_cb_;
+    }
+    if (cb) {
+      cb(committed_table_mutations);
+    }
   }
   CompleteCommittedTransaction(txn, commit_ts, bump_global_ts);
   return Status::Ok();
@@ -1460,6 +1527,11 @@ void TxnManager::SetBeforeWriteBatchHookForTest(
     std::function<Status(size_t batch_txn_count)> hook) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
   before_write_batch_hook_ = std::move(hook);
+}
+
+void TxnManager::SetPostCommitMutationCallback(PostCommitMutationCallback cb) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  post_commit_mutation_cb_ = std::move(cb);
 }
 
 size_t TxnManager::PendingCommitQueueSizeForTest() const {
