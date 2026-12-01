@@ -203,12 +203,12 @@ TEST_F(P23PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
          ")");
   ExecOk(*sess, "CREATE INDEX idx_items_tag ON items (tag)");
 
-  // Insert 400 rows with distinct prefix buckets so prefix `LIKE 'pfx_1001%'`
-  // is strongly selective via `IndexScan` while generic `LIKE $1` falls back
-  // to `SeqScan`.
+  // Insert 400 rows with distinct prefix buckets (using `-`, not LIKE wildcard
+  // `_`) so prefix `LIKE 'pfx-1001%'` is genuinely 1/400 selective via
+  // `IndexScan` while generic `LIKE $1` falls back to `SeqScan`.
   ExecOk(*sess,
          "INSERT INTO items "
-         "SELECT g, 'pfx_' || (1000 + g)::text || '_row', g * 10 "
+         "SELECT g, 'pfx-' || (1000 + g)::text || '-row', g * 10 "
          "FROM generate_series(1, 400) AS g");
   ExecOk(*sess, "ANALYZE items");
 
@@ -268,7 +268,7 @@ TEST_F(P23PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
       sess->Parse("like_q", "SELECT id FROM items WHERE tag LIKE $1", {}).ok());
 
   for (int i = 1; i <= 8; ++i) {
-    std::string pat = "pfx_" + std::to_string(1000 + i) + "%";
+    std::string pat = "pfx-" + std::to_string(1000 + i) + "%";
     auto res = RunPrepared(*sess, "like_q", {pat});
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), i);
@@ -283,7 +283,7 @@ TEST_F(P23PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
 
   // `force_generic_plan` overrides cost rejection and still returns exact rows.
   ExecOk(*sess, "SET plan_cache_mode = force_generic_plan");
-  auto forced_gen = RunPrepared(*sess, "like_q", {"pfx_1009%"});
+  auto forced_gen = RunPrepared(*sess, "like_q", {"pfx-1009%"});
   ASSERT_EQ(forced_gen.rows.size(), 1u);
   EXPECT_EQ(forced_gen.rows[0][0].GetInt4(), 9);
   EXPECT_EQ(sess->GetPreparedStatementStats("like_q")->generic_plan_executions,
@@ -297,20 +297,20 @@ TEST_F(P23PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
 
   // `force_generic_plan`: preserves `$1` and uses `SeqScan`.
   const std::string exp_gen =
-      JoinExplainRows(RunPrepared(*sess, "exp_like", {"pfx_1001%"}));
+      JoinExplainRows(RunPrepared(*sess, "exp_like", {"pfx-1001%"}));
   EXPECT_NE(exp_gen.find("SeqScan"), std::string::npos) << exp_gen;
   EXPECT_NE(exp_gen.find("$1"), std::string::npos) << exp_gen;
 
   // `auto`: preserves `$1` for backward compatibility.
   ExecOk(*sess, "SET plan_cache_mode = auto");
   const std::string exp_auto =
-      JoinExplainRows(RunPrepared(*sess, "exp_like", {"pfx_1001%"}));
+      JoinExplainRows(RunPrepared(*sess, "exp_like", {"pfx-1001%"}));
   EXPECT_NE(exp_auto.find("$1"), std::string::npos) << exp_auto;
 
-  // `force_custom_plan`: substitutes `'pfx_1001%'` -> `IndexScan`!
+  // `force_custom_plan`: substitutes `'pfx-1001%'` -> `IndexScan`!
   ExecOk(*sess, "SET plan_cache_mode = force_custom_plan");
   const std::string exp_cust =
-      JoinExplainRows(RunPrepared(*sess, "exp_like", {"pfx_1001%"}));
+      JoinExplainRows(RunPrepared(*sess, "exp_like", {"pfx-1001%"}));
   EXPECT_NE(exp_cust.find("IndexScan"), std::string::npos) << exp_cust;
   EXPECT_NE(exp_cust.find("idx_items_tag"), std::string::npos) << exp_cust;
 

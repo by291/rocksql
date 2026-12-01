@@ -549,7 +549,7 @@ Projection (v) (cost=2.60 rows=2)
 query T nosort
 EXPLAIN SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
 ----
-Limit (limit=1) (cost=6.28 rows=1)
+Limit (limit=1) (cost=5.68 rows=1)
   -> Projection (id) (cost=6.28 rows=3)
     -> LockRows (mode=FOR UPDATE SKIP LOCKED) (cost=6.13 rows=3)
       -> Sort (keys=[id ASC NULLS LAST]) (cost=5.38 rows=3)

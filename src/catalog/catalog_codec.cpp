@@ -9,6 +9,7 @@
 
 #include "catalog/catalog_codec.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -21,6 +22,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/value.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql::catalog_detail {
 namespace {
@@ -172,6 +174,125 @@ const ColumnDef* FindColumnById(const TableCatalogEntry& table,
 
 // Validates and normalizes one optional stat boundary (`min_val` / `max_val`)
 // against `col.type`. SQL-NULL `Value` wrappers normalize to `std::nullopt`.
+// Returns true iff `s` is strictly valid UTF-8 and contains no embedded NUL
+// byte (required so `nlohmann::json::dump()` never throws `type_error.316`).
+bool IsJsonSafeUtf8(std::string_view s) noexcept {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c == 0x00) {
+      return false;
+    }
+    if (c <= 0x7F) {
+      ++i;
+      continue;
+    }
+
+    size_t extra = 0;
+    uint32_t cp = 0;
+    if ((c & 0xE0) == 0xC0) {
+      extra = 1;
+      cp = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+      extra = 2;
+      cp = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+      extra = 3;
+      cp = c & 0x07;
+    } else {
+      return false;
+    }
+
+    if (i + extra >= n) {
+      return false;
+    }
+    for (size_t k = 1; k <= extra; ++k) {
+      const unsigned char cont = static_cast<unsigned char>(s[i + k]);
+      if ((cont & 0xC0) != 0x80) {
+        return false;
+      }
+      cp = (cp << 6) | (cont & 0x3F);
+    }
+
+    // Reject overlong encodings, UTF-16 surrogates, and code points > U+10FFFF.
+    if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
+        (extra == 3 && cp < 0x10000) || (cp >= 0xD800 && cp <= 0xDFFF) ||
+        cp > 0x10FFFF) {
+      return false;
+    }
+    i += extra + 1;
+  }
+  return true;
+}
+
+std::string EncodeHexLower(std::string_view bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (unsigned char b : bytes) {
+    out.push_back(kHex[b >> 4]);
+    out.push_back(kHex[b & 0x0F]);
+  }
+  return out;
+}
+
+Result<std::string> DecodeHexBytes(std::string_view hex) {
+  if ((hex.size() & 1U) != 0U) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: odd-length hex string in persisted stats");
+  }
+
+  auto nibble = [](char ch) -> int {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+  };
+
+  std::string out;
+  out.reserve(hex.size() / 2);
+  for (size_t i = 0; i < hex.size(); i += 2) {
+    const int hi = nibble(hex[i]);
+    const int lo = nibble(hex[i + 1]);
+    if (hi < 0 || lo < 0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: invalid hex character in persisted stats");
+    }
+    out.push_back(static_cast<char>((hi << 4) | lo));
+  }
+  return out;
+}
+
+// Validates that a non-NULL stat value matches `col.type` (including exact
+// `(precision, scale)` for `NUMERIC`).
+Status ValidateStatNonNullValueType(const ColumnDef& col,
+                                    std::string_view field_name,
+                                    const Value& val) {
+  if (val.IsNull()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unexpected NULL value in '" + std::string(field_name) +
+            "' for column '" + col.name + "'");
+  }
+  if (val.Type().id != col.type.id) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: " + std::string(field_name) + " type mismatch for column '" +
+            col.name + "'");
+  }
+  if (col.type.id == TypeId::NUMERIC &&
+      (val.Type().precision != col.type.precision ||
+       val.Type().scale != col.type.scale)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: " + std::string(field_name) +
+            " NUMERIC(precision, scale) mismatch for column '" + col.name +
+            "'");
+  }
+  return Status::Ok();
+}
+
 Status ValidateStatBoundaryValue(const ColumnDef& col,
                                  std::string_view field_name,
                                  std::optional<Value>* val) {
@@ -182,24 +303,94 @@ Status ValidateStatBoundaryValue(const ColumnDef& col,
     val->reset();
     return Status::Ok();
   }
-  if ((*val)->Type().id != col.type.id) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: " + std::string(field_name) + " type mismatch for column '" +
-            col.name + "'");
-  }
-  return Status::Ok();
+  return ValidateStatNonNullValueType(col, field_name, **val);
 }
 
-// Encodes an optional stat boundary (`min_val` / `max_val`) as JSON `null` when
-// absent, or as its PostgreSQL text literal (`Value::ToPgText()`). Storing JSON
-// `null` vs string cleanly distinguishes SQL NULL from literal TEXT `"NULL"`
-// or `""`, while preserving exact `NUMERIC(p, s)` and `FLOAT8` `NaN` values.
+// Serializes a non-NULL stat `Value` to JSON. Valid UTF-8 `TEXT`, standard
+// ISO `DATE`s, and all other types use `Value::ToPgText()` (100% compatible
+// with legacy JSON); non-UTF-8/NUL `TEXT` uses `{"hex": "..."}` and extended
+// `DATE` values outside `0001-01-01..9999-12-31` use `{"days": <int32>}` so
+// every valid runtime value round-trips without throwing or failing parse.
+nlohmann::json SerializeStatNonNullValue(const Value& val) {
+  if (val.Type().id == TypeId::TEXT) {
+    const std::string_view tv = val.GetText();
+    if (!IsJsonSafeUtf8(tv)) {
+      return nlohmann::json{{"hex", EncodeHexLower(tv)}};
+    }
+  } else if (val.Type().id == TypeId::DATE) {
+    // Days since 2000-01-01 corresponding to `0001-01-01` .. `9999-12-31`.
+    constexpr int32_t kMinIsoDateDays = -730119;
+    constexpr int32_t kMaxIsoDateDays = 2921939;
+    const int32_t days = val.GetDate();
+    if (days < kMinIsoDateDays || days > kMaxIsoDateDays) {
+      return nlohmann::json{{"days", days}};
+    }
+  }
+  return val.ToPgText();
+}
+
 nlohmann::json SerializeStatOptionalValue(const std::optional<Value>& val) {
   if (!val.has_value() || val->IsNull()) {
     return nullptr;
   }
-  return val->ToPgText();
+  return SerializeStatNonNullValue(*val);
+}
+
+// Re-parses a persisted non-NULL stat JSON element (string, `{"hex": ...}`, or
+// `{"days": ...}`) using `col.type`.
+Result<Value> DeserializeStatNonNullValue(const nlohmann::json& elem,
+                                          std::string_view field,
+                                          const ColumnDef& col) {
+  if (elem.is_object() && col.type.id == TypeId::TEXT) {
+    const auto hex_it = elem.find("hex");
+    if (hex_it == elem.end() || !hex_it->is_string() || elem.size() != 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed hex TEXT stat object in '" + std::string(field) +
+              "' for column '" + col.name + "'");
+    }
+    auto decoded = DecodeHexBytes(hex_it->get<std::string>());
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+    return Value::MakeText(std::move(decoded).value());
+  }
+
+  if (elem.is_object() && col.type.id == TypeId::DATE) {
+    const auto days_it = elem.find("days");
+    if (days_it == elem.end() || !days_it->is_number_integer() ||
+        elem.size() != 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed DATE stat object in '" + std::string(field) +
+              "' for column '" + col.name + "'");
+    }
+    const int64_t raw_days = days_it->get<int64_t>();
+    if (raw_days < std::numeric_limits<int32_t>::min() ||
+        raw_days > std::numeric_limits<int32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: out-of-range DATE days in '" + std::string(field) +
+              "' for column '" + col.name + "'");
+    }
+    return Value::MakeDate(static_cast<int32_t>(raw_days));
+  }
+
+  if (!elem.is_string()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: persisted stat value in '" + std::string(field) +
+            "' must be string or hex object");
+  }
+
+  auto parsed = Value::ParseFromText(col.type, elem.get<std::string>());
+  if (!parsed.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: corrupt stat value in '" + std::string(field) +
+            "' for column '" + col.name + "': " + parsed.status().message());
+  }
+  return std::move(parsed).value();
 }
 
 // Re-parses a persisted `min_val` / `max_val` JSON field using `col.type`
@@ -210,19 +401,10 @@ Result<std::optional<Value>> DeserializeStatOptionalValue(
   if (it == obj.end() || it->is_null()) {
     return std::optional<Value>{std::nullopt};
   }
-  if (!it->is_string()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: persisted stat field '") + field +
-            "' must be string or null");
-  }
 
-  auto parsed = Value::ParseFromText(col.type, it->get<std::string>());
+  auto parsed = DeserializeStatNonNullValue(*it, field, col);
   if (!parsed.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: corrupt stat value in '" + std::string(field) +
-            "' for column '" + col.name + "': " + parsed.status().message());
+    return parsed.status();
   }
   return std::optional<Value>{std::move(parsed).value()};
 }
@@ -912,6 +1094,90 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
       return st;
     }
 
+    // Validate MCV entries: bounded size, type/scale match, finite (0, 1]
+    // frequencies, canonical uniqueness, and total mass <= (1 - null_frac).
+    if (clean_cs.mcv.size() > kMaxMcvEntries) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: mcv size exceeds kMaxMcvEntries for column '" + col->name +
+              "'");
+    }
+
+    const double non_null_budget = std::clamp(1.0 - clean_cs.null_frac, 0.0, 1.0);
+    std::unordered_set<std::string> seen_mcv_keys;
+    seen_mcv_keys.reserve(clean_cs.mcv.size());
+    double mcv_freq_sum = 0.0;
+    std::string enc_key;
+
+    for (const McvEntry& entry : clean_cs.mcv) {
+      if (Status st = ValidateStatNonNullValueType(*col, "mcv", entry.value);
+          !st.ok()) {
+        return st;
+      }
+      if (!std::isfinite(entry.freq) || entry.freq <= 0.0 ||
+          entry.freq > 1.0) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid mcv frequency for column '" + col->name + "'");
+      }
+
+      enc_key.clear();
+      KeyCodec::EncodeValueAsc(entry.value, &enc_key);
+      if (!seen_mcv_keys.insert(enc_key).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: duplicate canonical mcv value for column '" + col->name +
+                "'");
+      }
+      mcv_freq_sum += entry.freq;
+    }
+
+    if (mcv_freq_sum > non_null_budget + 1e-6) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: mcv frequencies exceed non-null fraction for column '" +
+              col->name + "'");
+    }
+    if (mcv_freq_sum > non_null_budget && mcv_freq_sum > 0.0) {
+      // Absorb tiny floating-point rounding overshoot cleanly so downstream
+      // selectivity formulas always see `sum(mcv.freq) <= 1.0 - null_frac`.
+      const double scale = non_null_budget / mcv_freq_sum;
+      for (McvEntry& entry : clean_cs.mcv) {
+        entry.freq *= scale;
+      }
+    }
+
+    // Validate equi-depth histogram bounds: empty or [2, kMaxHistogramBuckets+1]
+    // non-NULL values monotonically non-decreasing in canonical PG sort order.
+    if (!clean_cs.histogram_bounds.empty()) {
+      if (clean_cs.histogram_bounds.size() < 2 ||
+          clean_cs.histogram_bounds.size() > kMaxHistogramBuckets + 1) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid histogram_bounds size for column '" + col->name +
+                "'");
+      }
+
+      std::string prev_key;
+      for (size_t i = 0; i < clean_cs.histogram_bounds.size(); ++i) {
+        if (Status st = ValidateStatNonNullValueType(
+                *col, "histogram_bounds", clean_cs.histogram_bounds[i]);
+            !st.ok()) {
+          return st;
+        }
+        enc_key.clear();
+        KeyCodec::EncodeValueAsc(clean_cs.histogram_bounds[i], &enc_key);
+        if (i > 0 && enc_key < prev_key) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: histogram_bounds not sorted in ascending canonical "
+              "order for column '" +
+                  col->name + "'");
+        }
+        prev_key = enc_key;
+      }
+    }
+
     normalized.column_stats.push_back(std::move(clean_cs));
   }
 
@@ -923,13 +1189,34 @@ Result<std::string> SerializeTableStatsJson(const TableStats& stats) {
   try {
     nlohmann::json cols_json = nlohmann::json::array();
     for (const ColumnStats& cs : stats.column_stats) {
-      cols_json.push_back({
+      nlohmann::json col_obj = {
           {"col_id", cs.col_id},
           {"null_frac", cs.null_frac},
           {"ndv", cs.ndv},
           {"min_val", SerializeStatOptionalValue(cs.min_val)},
           {"max_val", SerializeStatOptionalValue(cs.max_val)},
-      });
+      };
+
+      if (!cs.mcv.empty()) {
+        nlohmann::json mcv_arr = nlohmann::json::array();
+        for (const McvEntry& entry : cs.mcv) {
+          mcv_arr.push_back({
+              {"v", SerializeStatNonNullValue(entry.value)},
+              {"f", entry.freq},
+          });
+        }
+        col_obj["mcv"] = std::move(mcv_arr);
+      }
+
+      if (!cs.histogram_bounds.empty()) {
+        nlohmann::json hist_arr = nlohmann::json::array();
+        for (const Value& bound : cs.histogram_bounds) {
+          hist_arr.push_back(SerializeStatNonNullValue(bound));
+        }
+        col_obj["histogram_bounds"] = std::move(hist_arr);
+      }
+
+      cols_json.push_back(std::move(col_obj));
     }
 
     nlohmann::json doc = {
@@ -1044,16 +1331,69 @@ Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
         return max_val.status();
       }
 
+      // Optional `mcv` array (absent or null in pre-Phase-3.2a persisted stats).
+      std::vector<McvEntry> mcv;
+      if (const auto mcv_it = cs_json.find("mcv");
+          mcv_it != cs_json.end() && !mcv_it->is_null()) {
+        if (!mcv_it->is_array()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: persisted 'mcv' field must be an array");
+        }
+        mcv.reserve(mcv_it->size());
+        for (const auto& elem : *mcv_it) {
+          if (!elem.is_object() || !elem.contains("v") || !elem.contains("f") ||
+              !elem["f"].is_number()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: malformed element in persisted 'mcv' array");
+          }
+          auto parsed_v = DeserializeStatNonNullValue(elem["v"], "mcv", *col);
+          if (!parsed_v.ok()) {
+            return parsed_v.status();
+          }
+          mcv.push_back(
+              McvEntry{std::move(parsed_v).value(), elem["f"].get<double>()});
+        }
+      }
+
+      // Optional `histogram_bounds` array (absent or null in legacy stats).
+      std::vector<Value> histogram_bounds;
+      if (const auto hist_it = cs_json.find("histogram_bounds");
+          hist_it != cs_json.end() && !hist_it->is_null()) {
+        if (!hist_it->is_array()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: persisted 'histogram_bounds' field must be an array");
+        }
+        histogram_bounds.reserve(hist_it->size());
+        for (const auto& elem : *hist_it) {
+          auto parsed_b =
+              DeserializeStatNonNullValue(elem, "histogram_bounds", *col);
+          if (!parsed_b.ok()) {
+            return parsed_b.status();
+          }
+          histogram_bounds.push_back(std::move(parsed_b).value());
+        }
+      }
+
       stats.column_stats.push_back(ColumnStats{
           col_id.value(),
           null_frac,
           ndv.value(),
           std::move(min_val).value(),
           std::move(max_val).value(),
+          std::move(mcv),
+          std::move(histogram_bounds),
       });
     }
 
-    return stats;
+    TableStats validated;
+    if (Status st = ValidateAndNormalizeTableStats(stats, table, &validated);
+        !st.ok()) {
+      return st;
+    }
+    return validated;
   } catch (const nlohmann::json::exception& e) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

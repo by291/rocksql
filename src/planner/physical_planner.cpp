@@ -734,6 +734,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         inner_phys->estimated_rows = per_probe_rows;
         inner_phys->estimated_cost = CostModel::EstimateIndexScanCost(
             per_probe_rows, no_extra, inner_phys->spec.ranges.size());
+        inner_phys->estimated_startup_cost =
+            2.0 * static_cast<double>(
+                      std::max<size_t>(1, inner_phys->spec.ranges.size()));
       }
 
       // Resolve `inner_residual_filter` against `inner_slots`, and resolve
@@ -1197,6 +1200,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
   const CostEstimate est = CostModel::EstimatePhysicalNode(*phys, lctx.catalog);
   phys->estimated_rows = est.rows;
   phys->estimated_cost = est.cost;
+  phys->estimated_startup_cost = est.startup_cost;
   return phys;
 }
 

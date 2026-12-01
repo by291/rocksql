@@ -431,6 +431,30 @@ struct CreateIndexRequest {
   std::vector<IndexColumnDef> key_columns;
 };
 
+// Maximum per-column sample rows retained via reservoir sampling during
+// `ANALYZE` for MCV and equi-depth histogram construction.
+inline constexpr size_t kAnalyzeSampleRows = 30000;
+
+// Maximum Most-Common-Value entries persisted per column in `ColumnStats::mcv`.
+inline constexpr size_t kMaxMcvEntries = 100;
+
+// Maximum equi-depth histogram buckets persisted per column (`<= 101` bounds).
+inline constexpr size_t kMaxHistogramBuckets = 100;
+
+// Maximum variable-length byte payload sampled into MCV / histogram summaries
+// so oversized blobs never bloat `cf_meta["stats:<table_id>"]`.
+inline constexpr size_t kMaxStatStringBytes = 1024;
+
+// Most-Common-Value summary entry stored in `ColumnStats::mcv`.
+// `freq` is the estimated fraction of ALL table rows (including NULLs) equal
+// to `value`, so `0.0 < freq <= 1.0` and `sum(mcv.freq) <= 1.0 - null_frac`.
+struct McvEntry {
+  Value value;
+  double freq = 0.0;
+
+  bool operator==(const McvEntry&) const = default;
+};
+
 // Per-column optimizer statistics collected by `ANALYZE` and persisted under
 // `cf_meta["stats:<table_id>"]`.
 struct ColumnStats {
@@ -439,6 +463,15 @@ struct ColumnStats {
   uint64_t ndv = 0;
   std::optional<Value> min_val;
   std::optional<Value> max_val;
+
+  // Top Most Common Values sorted by descending `freq`, tie-broken by
+  // canonical ascending `KeyCodec::EncodeValueAsc` byte order.
+  std::vector<McvEntry> mcv = {};
+
+  // Equi-depth quantile boundaries over non-NULL, non-MCV values sorted in
+  // canonical ascending `KeyCodec::EncodeValueAsc` byte order (`B + 1` bounds
+  // for `B` buckets, `2 <= size <= kMaxHistogramBuckets + 1`, or empty).
+  std::vector<Value> histogram_bounds = {};
 
   bool operator==(const ColumnStats&) const = default;
 };

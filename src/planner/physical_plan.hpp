@@ -75,6 +75,7 @@ struct PhysicalPlanNode {
   std::vector<std::unique_ptr<PhysicalPlanNode>> children;
   double estimated_rows = 0.0;
   double estimated_cost = 0.0;
+  double estimated_startup_cost = 0.0;
 
   PhysicalPlanNode(PhysicalPlanKind k, std::vector<ColumnSchema> out_schema)
       : kind(k), schema(std::move(out_schema)) {}

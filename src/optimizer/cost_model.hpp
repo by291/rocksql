@@ -28,18 +28,26 @@
 
 namespace rocksql {
 
-// Estimated output cardinality and cumulative subtree cost for an operator.
+// Estimated output cardinality, total subtree cost, and startup cost (cost paid
+// before emitting the first output row — used for `LIMIT` early-stop pricing).
 struct CostEstimate {
   double rows = 1.0;
   double cost = 1.0;
+  double startup_cost = 0.0;
 };
 
 // Describes one column slot in an operator's input schema back to its optional
 // base table statistics so predicates/joins over `BoundColumnRefExpr` can look
 // up `TableStats` and `ColumnStats` cleanly through filters and joins.
 struct ColumnStatSource {
+  LogicalType col_type{TypeId::INVALID};
   std::optional<TableStats> table_stats;
   std::optional<ColumnStats> col_stats;
+
+  // Non-empty when an upstream equality filter or single-range index prefix
+  // has pinned this column to a specific non-NULL constant `Value` (so
+  // EC-propagated equi-joins on both sides do not double-count selectivity).
+  std::optional<Value> pinned_constant;
 };
 
 // Position-independent logical column statistics lookup keyed by
