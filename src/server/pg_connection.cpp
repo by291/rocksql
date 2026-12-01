@@ -274,18 +274,25 @@ asio::awaitable<void> PgConnection::Serve(
     const auto exec = co_await asio::this_coro::executor;
     auto wake_timer = std::make_shared<asio::steady_timer>(exec);
 
-    // Post `wake_timer->cancel()` onto the connection's `io_context` executor
-    // so external `pg_terminate_backend(pid)` wakes an idle TCP coroutine
-    // immediately without waiting for the next client packet.
+    // Post `wake_timer->cancel()` AND `stream->cancel()` onto the connection's
+    // `io_context` executor so external `pg_terminate_backend(pid)` wakes both
+    // an idle read loop and any stalled TCP `async_write` backpressure wait
+    // immediately without waiting for the peer to drain its receive buffer.
     if (conn.session_->activity()) {
-      conn.session_->activity()->SetTerminateCallback([exec, wake_timer]() {
-        asio::post(exec, [wake_timer]() noexcept {
-          try {
-            wake_timer->cancel();
-          } catch (...) {
-          }
-        });
-      });
+      std::weak_ptr<wire_async::AsyncStream> weak_stream = conn.stream_;
+      conn.session_->activity()->SetTerminateCallback(
+          [exec, wake_timer, weak_stream]() {
+            asio::post(exec, [wake_timer, weak_stream]() noexcept {
+              try {
+                wake_timer->cancel();
+              } catch (...) {
+              }
+              if (auto s = weak_stream.lock()) {
+                asio::error_code ec;
+                s->cancel(ec);
+              }
+            });
+          });
     }
 
     // Clear the terminate callback BEFORE resetting `conn.session_` so no
@@ -588,19 +595,49 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
   spdlog::trace("wire_execute conn_id={} portal=\"{}\" max_rows={}", conn_id_,
                 msg.portal_name, msg.max_rows);
 
-  auto exec_res = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(), [&]() {
-        return session_->ExecutePortal(msg.portal_name, msg.max_rows);
-      });
-  if (co_await TerminateIfFatal(exec_res.status())) {
-    co_return false;
+  uint64_t rows_fetched = 0;
+  bool is_first_batch = true;
+
+  // Stream bounded wire-encoded batches from `WorkerPool` -> Asio `async_write`
+  // so large `Execute(max_rows=0)` or large `max_rows` fetches apply genuine
+  // TCP backpressure without materializing full result sets in server RAM.
+  while (true) {
+    auto batch_res = co_await RunOnWorkerPool(
+        worker_pool_, CurrentTaskPriority(), [&]() {
+          return session_->FetchPortalWireBatch(msg.portal_name, msg.max_rows,
+                                                is_first_batch, &rows_fetched);
+        });
+    is_first_batch = false;
+
+    if (co_await TerminateIfFatal(batch_res.status())) {
+      co_return false;
+    }
+    if (!batch_res.ok()) {
+      co_return co_await EmitExtendedError(batch_res.status());
+    }
+
+    const WireStreamBatch& batch = batch_res.value();
+    if (batch.empty_query) {
+      co_return (co_await wire_async::SendEmptyQueryResponse(*stream_)).ok();
+    }
+
+    if (!batch.wire_bytes.empty()) {
+      if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
+               .ok()) {
+        // Client socket reset or external termination mid-stream: release any
+        // open portal iterators and disarm statement activity immediately.
+        co_await RunOnWorkerPool(worker_pool_, CurrentTaskPriority(), [&]() {
+          session_->AbortActivePortalExecute(msg.portal_name);
+          return 0;
+        });
+        co_return false;
+      }
+    }
+
+    if (batch.finished) {
+      co_return true;
+    }
   }
-  if (!exec_res.ok()) {
-    co_return co_await EmitExtendedError(exec_res.status());
-  }
-  co_return (
-      co_await wire_async::SendPortalExecuteResult(*stream_, exec_res.value()))
-      .ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const CloseMsg& msg) {
@@ -634,42 +671,122 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
-  auto exec_res = co_await RunOnWorkerPool(
+  Status begin_st = co_await RunOnWorkerPool(
       worker_pool_, CurrentTaskPriority(),
-      [&]() { return session_->Execute(msg.query); });
-  if (co_await TerminateIfFatal(exec_res.status())) {
+      [&]() { return session_->BeginSimpleQueryStream(msg.query); });
+  if (co_await TerminateIfFatal(begin_st)) {
     co_return false;
   }
 
-  const char txn_status = session_->TransactionStatusChar();
-
-  if (!exec_res.ok()) {
-    // Keep the TCP session open after SQL errors so subsequent queries work
-    // (including `ROLLBACK` / `COMMIT` when `ReadyForQuery` is `'E'`).
-    if (!(co_await wire_async::SendErrorResponse(*stream_, exec_res.status()))
-             .ok()) {
+  if (!begin_st.ok()) {
+    if (!(co_await wire_async::SendErrorResponse(*stream_, begin_st)).ok()) {
       co_return false;
     }
-    co_return (co_await wire_async::SendReadyForQuery(*stream_, txn_status))
+    co_return (co_await wire_async::SendReadyForQuery(
+                   *stream_, session_->TransactionStatusChar()))
         .ok();
   }
 
-  const std::vector<QueryResult>& results = exec_res.value();
-  if (results.empty()) {
-    if (!(co_await wire_async::SendEmptyQueryResponse(*stream_)).ok()) {
+  auto abort_simple_on_io_error = [this]() -> asio::awaitable<void> {
+    co_await RunOnWorkerPool(worker_pool_, CurrentTaskPriority(), [this]() {
+      session_->AbortSimpleQueryStream();
+      return 0;
+    });
+  };
+
+  while (true) {
+    auto start_res = co_await RunOnWorkerPool(
+        worker_pool_, CurrentTaskPriority(),
+        [&]() { return session_->StartNextSimpleStatement(); });
+    if (co_await TerminateIfFatal(start_res.status())) {
       co_return false;
     }
-    co_return (co_await wire_async::SendReadyForQuery(*stream_, txn_status))
-        .ok();
-  }
 
-  for (const QueryResult& res : results) {
-    if (!(co_await wire_async::SendQueryResult(*stream_, res)).ok()) {
-      co_return false;
+    if (!start_res.ok()) {
+      if (!(co_await wire_async::SendErrorResponse(*stream_,
+                                                   start_res.status()))
+               .ok()) {
+        co_return false;
+      }
+      co_return (co_await wire_async::SendReadyForQuery(
+                     *stream_, session_->TransactionStatusChar()))
+          .ok();
+    }
+
+    const SimpleStatementStart& start = start_res.value();
+    if (start.empty_query) {
+      if (!(co_await wire_async::SendEmptyQueryResponse(*stream_)).ok()) {
+        co_return false;
+      }
+      break;
+    }
+    if (start.done) {
+      break;
+    }
+
+    if (!start.is_streaming) {
+      if (!(co_await wire_async::SendQueryResult(*stream_,
+                                                 start.non_streaming_result))
+               .ok()) {
+        co_await abort_simple_on_io_error();
+        co_return false;
+      }
+      continue;
+    }
+
+    // Streamable `SELECT` / `DML ... RETURNING`: defer sending `RowDescription`
+    // ('T') until the first bounded batch (`<= 64 KiB` / `4096` rows) succeeds
+    // and passes `TerminateIfFatal`, so immediate errors (`SELECT 1 / 0`) and
+    // self-termination (`SELECT pg_terminate_backend(pg_backend_pid())`) never
+    // emit a stray `'T'` frame ahead of `ErrorResponse` / `FATAL 57P01`.
+    bool sent_row_desc = false;
+
+    while (true) {
+      auto batch_res = co_await RunOnWorkerPool(
+          worker_pool_, CurrentTaskPriority(),
+          [&]() { return session_->FetchNextSimpleWireBatch(); });
+      if (co_await TerminateIfFatal(batch_res.status())) {
+        co_return false;
+      }
+
+      if (!batch_res.ok()) {
+        if (!(co_await wire_async::SendErrorResponse(*stream_,
+                                                     batch_res.status()))
+                 .ok()) {
+          co_return false;
+        }
+        co_return (co_await wire_async::SendReadyForQuery(
+                       *stream_, session_->TransactionStatusChar()))
+            .ok();
+      }
+
+      if (!sent_row_desc) {
+        if (!(co_await wire_async::SendRowDescription(*stream_, start.columns))
+                 .ok()) {
+          co_await abort_simple_on_io_error();
+          co_return false;
+        }
+        sent_row_desc = true;
+      }
+
+      const WireStreamBatch& batch = batch_res.value();
+      if (!batch.wire_bytes.empty()) {
+        if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
+                 .ok()) {
+          co_await abort_simple_on_io_error();
+          co_return false;
+        }
+      }
+
+      if (batch.finished) {
+        break;
+      }
     }
   }
 
-  co_return (co_await wire_async::SendReadyForQuery(*stream_, txn_status)).ok();
+  co_return (co_await wire_async::SendReadyForQuery(
+                 *stream_, session_->TransactionStatusChar()))
+      .ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const UnknownMsg& msg) {

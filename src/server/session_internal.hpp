@@ -17,15 +17,25 @@
 //   `server/session.hpp`.
 // =============================================================================
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "binder/bound_stmt.hpp"
 #include "common/status.hpp"
+#include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/pipeline.hpp"
+#include "parser/ast.hpp"
+#include "planner/physical_plan.hpp"
+#include "server/session.hpp"
+#include "txn/txn.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -105,5 +115,65 @@ CollectTransitiveDependentViewsReverseTopo(
     const Catalog& catalog,
     std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views);
 
+// Target per-hop wire batch limits between `WorkerPool` and Asio `async_write`:
+// bounds server RAM per connection while amortizing coroutine/pool switches.
+inline constexpr size_t kWireStreamBatchMaxRows = 4096;
+inline constexpr size_t kWireStreamBatchTargetBytes = 64u * 1024u;
+
 }  // namespace session_detail
+
+// -----------------------------------------------------------------------------
+// Private Streaming Execution State Definitions (shared across session*.cpp)
+// -----------------------------------------------------------------------------
+
+struct Session::PreparedExecutionPlan {
+  std::shared_ptr<const PhysicalPlanNode> physical_plan;
+  BoundStmtKind bound_kind = BoundStmtKind::SELECT;
+};
+
+// Live incremental execution state for a streamable `SELECT` or
+// `DML ... RETURNING` query (shared by suspended Extended Query `Portal`s and
+// active Simple Query wire streams).
+//
+// Strict Member Declaration Order (Reverse-Order Destruction Safety):
+//   `plan_keepalive`, `bound_params_keepalive`, and `owned_txn` are declared
+//   STRICTLY BEFORE `executor` and `current_chunk` so C++ teardown always
+//   closes and destroys `executor`'s `TxnIterator`s before releasing `owned_txn`
+//   or `plan_keepalive`. Always heap-allocate via `std::make_unique` and
+//   populate `bound_params_keepalive` BEFORE taking `&bound_params_keepalive`
+//   for `ExecContext::params`.
+struct Session::StreamingQueryState {
+  std::shared_ptr<const PhysicalPlanNode> plan_keepalive;
+  std::vector<Value> bound_params_keepalive;
+  std::unique_ptr<Transaction> owned_txn;
+
+  Transaction* txn = nullptr;
+  bool is_idle_autocommit = false;
+
+  BoundStmtKind bound_kind = BoundStmtKind::SELECT;
+  std::vector<ColumnSchema> columns;
+
+  std::unique_ptr<PipelineExecutor> executor;
+  DataChunk current_chunk;
+  size_t chunk_cursor = 0;
+  bool stream_exhausted = false;
+  bool finalized = false;
+
+  uint64_t total_rows_emitted = 0;
+  std::string sql;
+  std::chrono::steady_clock::time_point started_at{};
+};
+
+// Multi-statement Simple Query streaming cursor owned by `Session` while
+// `PgConnection::Handle(SimpleQueryMsg)` drains statements and row batches.
+struct Session::SimpleQueryStream {
+  std::string sql;
+  std::vector<std::unique_ptr<ast::Statement>> stmts;
+  size_t next_idx = 0;
+  std::chrono::steady_clock::time_point batch_started_at{};
+  std::chrono::steady_clock::time_point stmt_started_at{};
+  bool stmt_activity_armed = false;
+  std::unique_ptr<StreamingQueryState> active_stmt;
+};
+
 }  // namespace rocksql

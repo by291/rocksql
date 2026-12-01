@@ -63,6 +63,7 @@
 //     woken waiters always observe cleaned-up catalog state.
 // =============================================================================
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -131,6 +132,26 @@ struct PortalExecuteResult {
   bool empty_query = false;
 };
 
+// Describes the result of starting the next statement in a wire-streamed
+// Simple Query (`Session::StartNextSimpleStatement`).
+struct SimpleStatementStart {
+  bool done = false;
+  bool empty_query = false;
+  bool is_streaming = false;
+  std::vector<ColumnSchema> columns;
+  QueryResult non_streaming_result;
+};
+
+// One bounded wire-encoded batch produced by `Session::FetchNextSimpleWireBatch`
+// or `Session::FetchPortalWireBatch` for non-blocking TCP streaming in
+// `PgConnection`.
+struct WireStreamBatch {
+  std::string wire_bytes;
+  bool finished = false;
+  bool suspended = false;
+  bool empty_query = false;
+};
+
 // PostgreSQL-compatible `plan_cache_mode` GUC controlling how prepared
 // statements choose between Custom Plans (bound parameter values substituted
 // before optimization) and cached Generic Plans.
@@ -177,6 +198,20 @@ class Session {
   // transaction state. On any parse or execution error, stops immediately and
   // returns that error Status (transitioning `IN_TXN` -> `FAILED_TXN`).
   [[nodiscard]] Result<std::vector<QueryResult>> Execute(std::string_view sql);
+
+  // Wire-Streaming Simple Query API (used by `PgConnection` for O(chunk)
+  // resident memory and non-blocking TCP backpressure across large results):
+  [[nodiscard]] Status BeginSimpleQueryStream(std::string_view sql);
+  [[nodiscard]] Result<SimpleStatementStart> StartNextSimpleStatement();
+  [[nodiscard]] Result<WireStreamBatch> FetchNextSimpleWireBatch();
+  void AbortSimpleQueryStream() noexcept;
+
+  // Wire-Streaming Extended Query Portal API (used by `PgConnection` to stream
+  // `ExecuteMsg` batches directly from columnar `DataChunk`s to TCP):
+  [[nodiscard]] Result<WireStreamBatch> FetchPortalWireBatch(
+      const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
+      uint64_t* rows_fetched_this_execute);
+  void AbortActivePortalExecute(const std::string& portal_name) noexcept;
 
   // Extended Query Protocol Operations:
   [[nodiscard]] Status Parse(const std::string& stmt_name, std::string_view sql,
@@ -373,7 +408,19 @@ class Session {
     bool is_rollback_to_savepoint = false;
   };
 
+  struct StreamingQueryState;
+  struct SimpleQueryStream;
+  struct PreparedExecutionPlan;
+
   struct Portal {
+    Portal();
+    ~Portal();
+    Portal(Portal&&) noexcept;
+    Portal& operator=(Portal&&) noexcept;
+
+    Portal(const Portal&) = delete;
+    Portal& operator=(const Portal&) = delete;
+
     std::string stmt_name;
     std::string sql;
     std::shared_ptr<const ast::Statement> parsed_ast;
@@ -387,6 +434,7 @@ class Session {
     bool is_rollback_to_savepoint = false;
     size_t created_at_savepoint_depth = 0;
     bool executed = false;
+    std::unique_ptr<StreamingQueryState> stream;
     QueryResult materialized_result;
     size_t row_cursor = 0;
   };
@@ -474,6 +522,29 @@ class Session {
       const ast::Statement& stmt, Transaction* active_txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr);
+  [[nodiscard]] Result<PreparedExecutionPlan> PreparePlanForExecution(
+      const ast::Statement& stmt, Transaction* txn,
+      const std::vector<LogicalType>* param_type_hints,
+      const ExecContext* exec_ctx, PlanCacheState* plan_cache);
+  [[nodiscard]] Result<std::unique_ptr<StreamingQueryState>> OpenStreamingQuery(
+      const ast::Statement& stmt, std::string_view sql,
+      const std::vector<LogicalType>* param_type_hints,
+      const std::vector<Value>* bound_params, PlanCacheState* plan_cache,
+      bool* out_streamable, QueryResult* out_non_streaming);
+  [[nodiscard]] Result<std::string> FinishStreamingState(
+      StreamingQueryState* state);
+  void AbortStreamingState(StreamingQueryState* state,
+                           bool fail_in_txn) noexcept;
+  [[nodiscard]] Status CloseOrAbortPortalStream(Portal* portal);
+  [[nodiscard]] Status MaterializePortalStream(Portal* portal);
+  [[nodiscard]] Status MaterializeSuspendedInTxnPortals(
+      const std::string* skip_portal_name = nullptr);
+  [[nodiscard]] Status MaterializeSuspendedIdlePortals(
+      const std::string* skip_portal_name = nullptr);
+  [[nodiscard]] Status CloseAllStreamingPortals(bool abort_txns);
+  void BeginStreamingStatementActivity(std::string_view sql_text);
+  void EndStreamingStatementActivity() noexcept;
+
   [[nodiscard]] Result<QueryResult> ExecutePlanInTxn(
       const ast::Statement& stmt, Transaction* txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
@@ -533,6 +604,9 @@ class Session {
 
   std::unordered_map<std::string, PreparedStatement> prepared_statements_;
   std::unordered_map<std::string, Portal> portals_;
+  std::unique_ptr<SimpleQueryStream> simple_stream_;
+  std::chrono::steady_clock::time_point active_portal_exec_started_at_{};
+  bool active_portal_exec_armed_ = false;
 };
 
 }  // namespace rocksql
