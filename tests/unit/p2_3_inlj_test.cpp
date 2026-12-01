@@ -126,12 +126,14 @@ TEST(P23InljTest, CboCrossoverInnerLeftRightSemiAntiAndTelemetry) {
     env.MustExec("ANALYZE orders");
   }
 
-  // 1. Selective INNER JOIN -> picks IndexNestedLoopJoin with live loops=1!
+  // 1. Selective INNER JOIN on a non-join outer column (`u.name = 'u5'`) ->
+  //    cannot push a constant onto `o.user_id`, so CBO picks
+  //    IndexNestedLoopJoin with live loops=1!
   {
     const std::string sql =
         "SELECT u.name, o.id, o.amount "
         "FROM users u JOIN orders o ON o.user_id = u.id "
-        "WHERE u.id = 5 AND o.status = 'open' ORDER BY o.id";
+        "WHERE u.name = 'u5' AND o.status = 'open' ORDER BY o.id";
     const std::string plan = env.MustExplain(sql, /*analyze=*/true);
     EXPECT_NE(plan.find("IndexNestedLoopJoin [INNER]"), std::string::npos)
         << plan;
@@ -381,7 +383,7 @@ TEST(P23InljTest, RepeatableReadSnapshotGatesPostSnapshotInljIndex) {
   env.MustExec("CREATE INDEX idx_o_uid ON o (uid)", s2.get());
 
   const std::string sql =
-      "SELECT u.name, o.val FROM u JOIN o ON o.uid = u.id WHERE u.id = 10";
+      "SELECT u.name, o.val FROM u JOIN o ON o.uid = u.id WHERE u.name = 'u10'";
 
   // Session 1's older snapshot MUST NOT probe `idx_o_uid` (falls back to
   // HashJoin + SeqScan), while Session 2's fresh snapshot picks INLJ!

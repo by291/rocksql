@@ -2,25 +2,32 @@
 // optimizer/optimizer.cpp — Declarative Logical Optimizer Pass Pipeline
 // =============================================================================
 //
-// Orchestrates RockSQL's 6-pass logical optimizer pipeline (`Optimizer::Optimize`)
-// via the declarative `kOptimizerPipeline` descriptor table in strict M4 order:
+// Orchestrates RockSQL's 8-pass logical optimizer pipeline (`Optimizer::Optimize`)
+// via the declarative `kOptimizerPipeline` descriptor table in strict order:
 //
-//   1. `constant_folding`        (`constant_folding.cpp`)
+//   1. `constant_folding`          (`constant_folding.cpp`)
 //      Bottom-up constant evaluation, 3-valued boolean simplification, and
 //      `WHERE FALSE` / redundant `Filter(TRUE)` pruning before decorrelation.
-//   2. `subquery_decorrelation`  (`subquery_decorrelate.cpp`)
+//   2. `subquery_decorrelation`    (`subquery_decorrelate.cpp`)
 //      Lowers eligible `IN` and correlated `EXISTS` / `NOT EXISTS` filters into
-//      `SEMI` / `ANTI` `LogicalJoin`s before pushdown and join ordering.
-//   3. `predicate_pushdown`      (`predicate_pushdown.cpp`)
+//      `SEMI` / `ANTI` `LogicalJoin`s before outer-join simplification.
+//   3. `outer_join_simplification` (`outer_join_simplify.cpp`)
+//      Sound 3VL null-rejection analysis downgrading `FULL`/`LEFT`/`RIGHT`
+//      outer joins whose nullable side(s) are rejected above the join.
+//   4. `predicate_pushdown`        (`predicate_pushdown.cpp`)
 //      Pushes `WHERE` / `ON` conjuncts through projections, derived tables, and
 //      joins while strictly enforcing outer-join and `SEMI`/`ANTI` safety rules.
-//   4. `join_reordering`         (`join_order.cpp`)
+//   5. `equivalence_classes`       (`equivalence_class.cpp`)
+//      Scope-isolated Union-Find equivalence closure deriving transitive
+//      constant filters (and safe one-way outer/semi/anti constants) and
+//      pushing them down to base relations for index selection.
+//   6. `join_reordering`           (`join_order.cpp`)
 //      Runs Selinger subset DP (`n <= 8`) or greedy pair-merging (`n > 8`) over
-//      connected `INNER`/`CROSS` regions with outer joins as barriers.
-//   5. `index_selection`         (`index_selection.cpp`)
-//      Converts eligible `Filter(LogicalGet)` patterns into stats-costed
-//      `LogicalIndexScan`s (PK, unique, or secondary prefix/range scans).
-//   6. `column_pruning`          (`column_pruning.cpp`)
+//      connected `INNER`/`CROSS` regions with EC-deduplicated canonical edges.
+//   7. `index_selection`           (`index_selection.cpp`)
+//      Converts eligible `Filter(LogicalGet)` patterns into MCV+histogram-costed
+//      `LogicalIndexScan`s and eligible joins into `LogicalIndexNestedLoopJoin`.
+//   8. `column_pruning`            (`column_pruning.cpp`)
 //      Prunes unreferenced base/subquery columns top-down and recomputes exact
 //      secondary-index `is_covering` flags over the final pruned column sets.
 //
@@ -58,10 +65,22 @@ std::unique_ptr<LogicalPlanNode> RunSubqueryDecorrelationPass(
   return Optimizer::DecorrelateSubqueries(std::move(plan));
 }
 
+std::unique_ptr<LogicalPlanNode> RunOuterJoinSimplificationPass(
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
+    uint64_t /*snapshot_read_ts*/) {
+  return SimplifyOuterJoinsInPlan(std::move(plan));
+}
+
 std::unique_ptr<LogicalPlanNode> RunPredicatePushdownPass(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
     uint64_t /*snapshot_read_ts*/) {
   return PushDownPredicatesInPlan(std::move(plan));
+}
+
+std::unique_ptr<LogicalPlanNode> RunEquivalenceClassesPass(
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* /*catalog*/,
+    uint64_t /*snapshot_read_ts*/) {
+  return ApplyEquivalenceClassesInPlan(std::move(plan));
 }
 
 std::unique_ptr<LogicalPlanNode> RunJoinReorderingPass(
@@ -84,11 +103,14 @@ std::unique_ptr<LogicalPlanNode> RunColumnPruningPass(
   return plan;
 }
 
-// Authoritative M4 logical optimization pass sequence; order is load-bearing.
-constexpr std::array<OptimizerPass, 6> kOptimizerPipeline = {{
+// Authoritative Phase 3.2a logical optimization pass sequence; order is
+// load-bearing.
+constexpr std::array<OptimizerPass, 8> kOptimizerPipeline = {{
     {"constant_folding", &RunConstantFoldingPass},
     {"subquery_decorrelation", &RunSubqueryDecorrelationPass},
+    {"outer_join_simplification", &RunOuterJoinSimplificationPass},
     {"predicate_pushdown", &RunPredicatePushdownPass},
+    {"equivalence_classes", &RunEquivalenceClassesPass},
     {"join_reordering", &RunJoinReorderingPass},
     {"index_selection", &RunIndexSelectionPass},
     {"column_pruning", &RunColumnPruningPass},

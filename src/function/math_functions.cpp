@@ -935,6 +935,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindAbs,
       .eval = &RunScalarRowLoop<&EvalAbsRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -946,6 +947,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindRoundingFunc<true>,
       .eval = &RunScalarRowLoop<&EvalRoundingRow<DecimalRoundMode::ROUND_HALF_AWAY>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -957,6 +959,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindRoundingFunc<true>,
       .eval = &RunScalarRowLoop<&EvalRoundingRow<DecimalRoundMode::TRUNC>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -968,6 +971,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindRoundingFunc<false>,
       .eval = &RunScalarRowLoop<&EvalRoundingRow<DecimalRoundMode::CEIL>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -979,6 +983,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindRoundingFunc<false>,
       .eval = &RunScalarRowLoop<&EvalRoundingRow<DecimalRoundMode::FLOOR>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -990,6 +995,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindSign,
       .eval = &RunScalarRowLoop<&EvalSignRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1001,6 +1007,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindMod,
       .eval = &RunScalarRowLoop<&EvalModRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1012,6 +1019,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindFloatMathFunc<2, 2>,
       .eval = &RunScalarRowLoop<&EvalPowerRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1023,6 +1031,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindFloatMathFunc<1, 1>,
       .eval = &RunScalarRowLoop<&EvalSqrtRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1034,6 +1043,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindFloatMathFunc<1, 1>,
       .eval = &RunScalarRowLoop<&EvalExpRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1045,6 +1055,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindFloatMathFunc<1, 1>,
       .eval = &RunScalarRowLoop<&EvalLnRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1056,6 +1067,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindFloatMathFunc<1, 1>,
       .eval = &RunScalarRowLoop<&EvalLogRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1067,6 +1079,7 @@ void RegisterMathFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindFloatMathFunc<1, 2>,
       .eval = &RunScalarRowLoop<&EvalLogRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

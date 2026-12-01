@@ -1959,6 +1959,7 @@ void RegisterDateTimeFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::STABLE,
       .bind = &BindExtractFunc,
       .eval = &RunScalarRowLoop<&EvalExtractRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1970,6 +1971,7 @@ void RegisterDateTimeFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::STABLE,
       .bind = &BindDateTruncFunc,
       .eval = &RunScalarRowLoop<&EvalDateTruncRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

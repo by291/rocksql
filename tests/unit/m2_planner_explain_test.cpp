@@ -314,11 +314,19 @@ TEST(M2PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConfl
     EXPECT_EQ(FindLeaf(p.get())->kind, PhysicalPlanKind::SEQ_SCAN) << null_sql;
   }
 
-  // 2. Conflicting equalities keep extra equality in residual Filter
+  // 2. Conflicting constant equalities fold to empty VALUES via Equivalence
+  //    Classes, while an extra non-consumed predicate on the same key column
+  //    (`id = 1 AND id > 0`) stays in a residual Filter above IndexScan.
   {
-    auto p = env.PlanSql("SELECT note FROM items WHERE id = 1 AND id = 2");
-    ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::FILTER);
-    auto* leaf = FindLeaf(p.get());
+    auto p_empty = env.PlanSql("SELECT note FROM items WHERE id = 1 AND id = 2");
+    ASSERT_EQ(p_empty->children[0]->kind, PhysicalPlanKind::VALUES);
+    const auto* vals =
+        static_cast<const PhysicalValuesNode*>(p_empty->children[0].get());
+    EXPECT_TRUE(vals->rows.empty());
+
+    auto p_extra = env.PlanSql("SELECT note FROM items WHERE id = 1 AND id > 0");
+    ASSERT_EQ(p_extra->children[0]->kind, PhysicalPlanKind::FILTER);
+    auto* leaf = FindLeaf(p_extra.get());
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     ASSERT_EQ(scan->spec.ranges.size(), 1u);

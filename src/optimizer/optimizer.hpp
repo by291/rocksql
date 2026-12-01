@@ -102,13 +102,20 @@ class Optimizer {
 };
 
 // Individual pass entrypoints implemented across `constant_folding.cpp`,
-// `predicate_pushdown.cpp`, `join_order.cpp`, `index_selection.cpp`, and
+// `outer_join_simplify.cpp`, `predicate_pushdown.cpp`,
+// `equivalence_class.cpp`, `join_order.cpp`, `index_selection.cpp`, and
 // `column_pruning.cpp` (with `Optimizer::DecorrelateSubqueries` in
 // `subquery_decorrelate.cpp`):
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     std::unique_ptr<LogicalPlanNode> plan);
 
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan);
+
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan);
+
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(

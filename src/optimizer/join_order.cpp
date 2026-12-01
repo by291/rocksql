@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "optimizer/cost_model.hpp"
+#include "optimizer/equivalence_class.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {
@@ -48,6 +49,100 @@ struct JoinEdge {
   std::set<size_t> touched_leaves;
   bool is_equi = false;
 };
+
+// Direct same-type cross-leaf equality edge managed by `region_ec` so DP and
+// Greedy emit at most ONE canonical equi-join edge per equivalence class per
+// split (preventing selectivity squaring and redundant hash-join keys while
+// unlocking transitive join edges like `a.k = c.k` from `a.k = b.k, b.k = c.k`).
+struct EcOriginalEdge {
+  size_t class_id = 0;
+  size_t leaf_a = 0;
+  size_t leaf_b = 0;
+  std::unique_ptr<BoundExpr> expr;
+};
+
+struct RegionEcInfo {
+  EquivalenceClassSet ec_set;
+  std::vector<EcOriginalEdge> original_edges;
+  std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
+};
+
+// Synthesizes (or clones a preferred original) canonical `col_l = col_r` edge
+// for every equivalence class in `ec_info` that spans both `left_leaves` and
+// `right_leaves`, emitting AT MOST ONE edge per class.
+void AppendSpanningEcEdges(const RegionEcInfo& ec_info,
+                           const std::set<size_t>& left_leaves,
+                           const std::set<size_t>& right_leaves,
+                           std::vector<std::unique_ptr<BoundExpr>>* out_conds,
+                           bool* out_any_equi, bool* out_touches_both) {
+  for (size_t cid : ec_info.ec_set.ActiveClassIds()) {
+    const EquivalenceClass* cls = ec_info.ec_set.GetClass(cid);
+    if (cls == nullptr || cls->members.size() < 2) {
+      continue;
+    }
+
+    // Locate deterministic representative members on `left_leaves` and
+    // `right_leaves`.
+    std::optional<ColumnBinding> left_rep;
+    std::optional<ColumnBinding> right_rep;
+    for (const ColumnBinding& b : cls->members) {
+      const auto lit = ec_info.binding_to_leaf.find(b);
+      if (lit == ec_info.binding_to_leaf.end()) {
+        continue;
+      }
+      if (!left_rep.has_value() && left_leaves.contains(lit->second)) {
+        left_rep = b;
+      } else if (!right_rep.has_value() && right_leaves.contains(lit->second)) {
+        right_rep = b;
+      }
+    }
+
+    if (!left_rep.has_value() || !right_rep.has_value()) {
+      continue;
+    }
+
+    *out_touches_both = true;
+    *out_any_equi = true;
+
+    // Prefer an original user-written equality edge spanning `(left, right)`
+    // if one exists for this class; otherwise synthesize the transitive edge.
+    const BoundExpr* chosen_orig = nullptr;
+    for (const EcOriginalEdge& oe : ec_info.original_edges) {
+      if (oe.class_id != cid || oe.expr == nullptr) {
+        continue;
+      }
+      const bool spans =
+          (left_leaves.contains(oe.leaf_a) &&
+           right_leaves.contains(oe.leaf_b)) ||
+          (left_leaves.contains(oe.leaf_b) && right_leaves.contains(oe.leaf_a));
+      if (spans) {
+        chosen_orig = oe.expr.get();
+        break;
+      }
+    }
+
+    if (chosen_orig != nullptr) {
+      out_conds->push_back(chosen_orig->Clone());
+    } else {
+      std::string l_name;
+      std::string r_name;
+      if (const auto it = cls->member_names.find(*left_rep);
+          it != cls->member_names.end()) {
+        l_name = it->second;
+      }
+      if (const auto it = cls->member_names.find(*right_rep);
+          it != cls->member_names.end()) {
+        r_name = it->second;
+      }
+      out_conds->push_back(std::make_unique<BoundBinaryExpr>(
+          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(*left_rep, cls->member_type,
+                                               std::move(l_name)),
+          std::make_unique<BoundColumnRefExpr>(*right_rep, cls->member_type,
+                                               std::move(r_name))));
+    }
+  }
+}
 
 struct LeafEntry {
   std::unique_ptr<LogicalPlanNode> node;
@@ -175,6 +270,7 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
                                const PlanTreeShape& right,
                                const std::vector<LeafEntry>& leaves,
                                const std::vector<JoinEdge>& edges,
+                               const RegionEcInfo& ec_info,
                                const Catalog* catalog,
                                uint64_t snapshot_read_ts, bool* out_connected,
                                bool* out_flip_children) {
@@ -199,6 +295,7 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   bool any_equi = false;
   bool touches_both = false;
 
+  // 1. Collect all non-EC join edges newly spanned by `(left, right)`.
   for (const JoinEdge& edge : edges) {
     if (edge.touched_leaves.empty()) {
       continue;
@@ -227,6 +324,11 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
     }
     cond_exprs.push_back(edge.expr->Clone());
   }
+
+  // 2. Append at most ONE canonical equi-join edge per equivalence class
+  //    spanning `(left, right)`.
+  AppendSpanningEcEdges(ec_info, left.leaf_set, right.leaf_set, &cond_exprs,
+                        &any_equi, &touches_both);
 
   *out_connected = touches_both;
   if (!touches_both) {
@@ -280,20 +382,23 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
 }
 
 // Reconstructs the concrete `LogicalJoin` tree from the chosen `PlanTreeShape`
-// pool, attaching each satisfied join edge directly without coordinate decoding.
+// pool, attaching each satisfied non-EC join edge and exactly one canonical
+// edge per spanning equivalence class directly without coordinate decoding.
 std::unique_ptr<LogicalPlanNode> BuildLogicalJoinFromShape(
     size_t shape_idx, const std::vector<PlanTreeShape>& shapes,
     std::vector<LeafEntry>* leaves, std::vector<JoinEdge>* edges,
-    std::vector<bool>* edge_used) {
+    std::vector<bool>* edge_used, const RegionEcInfo& ec_info) {
   const PlanTreeShape& s = shapes[shape_idx];
   if (s.is_leaf) {
     return std::move((*leaves)[s.leaf_id].node);
   }
 
   auto left_node = BuildLogicalJoinFromShape(
-      static_cast<size_t>(s.left_idx), shapes, leaves, edges, edge_used);
+      static_cast<size_t>(s.left_idx), shapes, leaves, edges, edge_used,
+      ec_info);
   auto right_node = BuildLogicalJoinFromShape(
-      static_cast<size_t>(s.right_idx), shapes, leaves, edges, edge_used);
+      static_cast<size_t>(s.right_idx), shapes, leaves, edges, edge_used,
+      ec_info);
 
   const PlanTreeShape& left_shape = shapes[static_cast<size_t>(s.left_idx)];
   const PlanTreeShape& right_shape = shapes[static_cast<size_t>(s.right_idx)];
@@ -317,6 +422,11 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalJoinFromShape(
     }
   }
 
+  bool ec_equi = false;
+  bool ec_bridges = false;
+  AppendSpanningEcEdges(ec_info, left_shape.leaf_set, right_shape.leaf_set,
+                        &conds, &ec_equi, &ec_bridges);
+
   const JoinType jt = conds.empty() ? JoinType::CROSS : JoinType::INNER;
   auto cond_expr = CombineAndConjuncts(std::move(conds));
   return std::make_unique<LogicalJoin>(jt, std::move(cond_expr),
@@ -334,10 +444,48 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
   CollectInnerJoinRegion(std::move(root), &leaves, &raw_edges, &binding_to_leaf,
                          catalog, snapshot_read_ts);
 
+  // Partition `raw_edges` into:
+  //   1. Direct same-type cross-leaf column equalities -> `ec_info` (enabling
+  //      transitive DP edges like `a.k = c.k` without selectivity squaring);
+  //   2. All other edges (`a.x + 1 = b.y`, `CAST(a.x AS INT8) = b.y`,
+  //      non-equality residuals, 0-leaf constants) -> `edges` verbatim.
+  RegionEcInfo ec_info;
+  ec_info.binding_to_leaf = binding_to_leaf;
+
+  struct PendingEcEdge {
+    ColumnBinding a;
+    size_t leaf_a = 0;
+    size_t leaf_b = 0;
+    std::unique_ptr<BoundExpr> expr;
+  };
+  std::vector<PendingEcEdge> pending_ec_edges;
+
   const size_t n = leaves.size();
   std::vector<JoinEdge> edges;
   edges.reserve(raw_edges.size());
   for (auto& e : raw_edges) {
+    if (e != nullptr && e->kind == BoundExprKind::BINARY) {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*e);
+      if (bin.op == BinaryOp::EQ && bin.left != nullptr &&
+          bin.right != nullptr &&
+          bin.left->kind == BoundExprKind::COLUMN_REF &&
+          bin.right->kind == BoundExprKind::COLUMN_REF) {
+        const auto& l = static_cast<const BoundColumnRefExpr&>(*bin.left);
+        const auto& r = static_cast<const BoundColumnRefExpr&>(*bin.right);
+        const auto lit = binding_to_leaf.find(l.binding);
+        const auto rit = binding_to_leaf.find(r.binding);
+        if (lit != binding_to_leaf.end() && rit != binding_to_leaf.end() &&
+            lit->second != rit->second &&
+            ec_info.ec_set.AddColumnEquality(l.binding, l.return_type,
+                                             l.col_name, r.binding,
+                                             r.return_type, r.col_name)) {
+          pending_ec_edges.push_back(PendingEcEdge{
+              l.binding, lit->second, rit->second, std::move(e)});
+          continue;
+        }
+      }
+    }
+
     std::unordered_set<ColumnBinding> refs;
     CollectReferencedBindings(e.get(), &refs);
 
@@ -351,6 +499,69 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
     edge.is_equi = IsEquiJoinEdge(*e, binding_to_leaf);
     edge.expr = std::move(e);
     edges.push_back(std::move(edge));
+  }
+
+  // Finalize root class IDs on `original_edges` now that all Union-Find merges
+  // are complete.
+  ec_info.original_edges.reserve(pending_ec_edges.size());
+  for (PendingEcEdge& pe : pending_ec_edges) {
+    const auto cid = ec_info.ec_set.FindClassId(pe.a);
+    if (cid.has_value()) {
+      ec_info.original_edges.push_back(
+          EcOriginalEdge{*cid, pe.leaf_a, pe.leaf_b, std::move(pe.expr)});
+    }
+  }
+
+  // Induction base-case invariant: if an equivalence class has `>= 2` distinct
+  // column members belonging to the SAME leaf `L` (e.g. `a.x = b.x AND
+  // a.y = b.x`), attach `m_0 = m_j` directly onto `leaves[L]` so all members
+  // of `cid ∩ L` are guaranteed equal before emitting a single cross-leaf edge.
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> intra_leaf_preds(n);
+  for (size_t cid : ec_info.ec_set.ActiveClassIds()) {
+    const EquivalenceClass* cls = ec_info.ec_set.GetClass(cid);
+    if (cls == nullptr || cls->members.size() < 2) {
+      continue;
+    }
+    std::unordered_map<size_t, std::vector<ColumnBinding>> by_leaf;
+    for (const ColumnBinding& b : cls->members) {
+      if (const auto it = binding_to_leaf.find(b);
+          it != binding_to_leaf.end()) {
+        by_leaf[it->second].push_back(b);
+      }
+    }
+    for (const auto& [lid, cols] : by_leaf) {
+      if (cols.size() < 2) {
+        continue;
+      }
+      std::string first_name;
+      if (const auto nit = cls->member_names.find(cols[0]);
+          nit != cls->member_names.end()) {
+        first_name = nit->second;
+      }
+      for (size_t j = 1; j < cols.size(); ++j) {
+        std::string j_name;
+        if (const auto nit = cls->member_names.find(cols[j]);
+            nit != cls->member_names.end()) {
+          j_name = nit->second;
+        }
+        intra_leaf_preds[lid].push_back(std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(cols[0], cls->member_type,
+                                                 first_name),
+            std::make_unique<BoundColumnRefExpr>(cols[j], cls->member_type,
+                                                 std::move(j_name))));
+      }
+    }
+  }
+  for (size_t lid = 0; lid < n; ++lid) {
+    if (!intra_leaf_preds[lid].empty()) {
+      leaves[lid].node = std::make_unique<LogicalFilter>(
+          CombineAndConjuncts(std::move(intra_leaf_preds[lid])),
+          std::move(leaves[lid].node));
+      leaves[lid].est = CostModel::EstimateLogicalPlan(*leaves[lid].node, catalog);
+      leaves[lid].stat_map =
+          CostModel::ResolveLogicalColumnStatMap(*leaves[lid].node, catalog);
+    }
   }
 
   std::vector<PlanTreeShape> shapes;
@@ -416,8 +627,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
           bool edge_bridges = false;
           bool flip_children = false;
           const CostEstimate join_est = EvaluateJoinSplit(
-              l_shape, r_shape, leaves, edges, catalog, snapshot_read_ts,
-              &edge_bridges, &flip_children);
+              l_shape, r_shape, leaves, edges, ec_info, catalog,
+              snapshot_read_ts, &edge_bridges, &flip_children);
           const bool split_connected =
               l_shape.is_connected && r_shape.is_connected && edge_bridges;
           if (require_connected && !split_connected) {
@@ -499,8 +710,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
           bool edge_bridges = false;
           bool flip_children = false;
           const CostEstimate je = EvaluateJoinSplit(
-              shapes[li], shapes[rj], leaves, edges, catalog, snapshot_read_ts,
-              &edge_bridges, &flip_children);
+              shapes[li], shapes[rj], leaves, edges, ec_info, catalog,
+              snapshot_read_ts, &edge_bridges, &flip_children);
           const size_t oriented_left = flip_children ? rj : li;
           const size_t oriented_right = flip_children ? li : rj;
           const bool split_connected =
@@ -561,7 +772,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
 
   std::vector<bool> edge_used(edges.size(), false);
   auto new_root = BuildLogicalJoinFromShape(root_shape_idx, shapes, &leaves,
-                                            &edges, &edge_used);
+                                            &edges, &edge_used, ec_info);
 
   // Any 0-leaf constant conjuncts (e.g. `1 = 1` or `1 / 0 = 1`) not attached to
   // an internal join edge stay directly above the join region in a LogicalFilter.

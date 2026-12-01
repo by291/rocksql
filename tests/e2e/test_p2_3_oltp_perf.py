@@ -168,11 +168,13 @@ def test_p2_3_index_nested_loop_join_all_types_and_explain_analyze(
         assert "loops=3" in inner_ea, inner_ea
         assert conn.execute(inner_sql).fetchall() == [(1, 10), (2, 10)]
 
-        # 2. LEFT JOIN preserves non-matching user 3 with NULL order.
+        # 2. LEFT JOIN preserves non-matching user 3 with NULL order (filter on
+        #    non-join column `uname` so EC cannot push a static constant onto
+        #    `orders.user_id` and CBO genuinely picks `IndexNestedLoopJoin`).
         left_sql = (
             "SELECT u.id, o.oid "
             "FROM users u LEFT JOIN orders o ON o.user_id = u.id "
-            "WHERE u.id = 3"
+            "WHERE u.uname = 'u_3'"
         )
         left_ea = _explain_text(conn, "EXPLAIN ANALYZE " + left_sql)
         assert "IndexNestedLoopJoin [LEFT]" in left_ea, left_ea
@@ -246,7 +248,7 @@ def test_p2_3_plan_cache_mode_and_prepared_statement_invalidation(
         conn.execute("CREATE INDEX idx_accounts_handle ON accounts (handle)")
         conn.execute(
             "INSERT INTO accounts "
-            "SELECT g, 'acct_' || (1000 + g)::text || '_x', g * 100 "
+            "SELECT g, 'acct-' || (1000 + g)::text || '-x', g * 100 "
             "FROM generate_series(1, 300) AS g"
         )
         conn.execute("ANALYZE accounts")
@@ -264,13 +266,13 @@ def test_p2_3_plan_cache_mode_and_prepared_statement_invalidation(
 
         conn.execute("SET plan_cache_mode = force_generic_plan")
         gen_plan = _explain_text(
-            conn, like_explain_sql, ("acct_1005%",), prepare=True
+            conn, like_explain_sql, ("acct-1005%",), prepare=True
         )
         assert "SeqScan" in gen_plan and "$1" in gen_plan, gen_plan
 
         conn.execute("SET plan_cache_mode = force_custom_plan")
         cust_plan = _explain_text(
-            conn, like_explain_sql, ("acct_1005%",), prepare=True
+            conn, like_explain_sql, ("acct-1005%",), prepare=True
         )
         assert "IndexScan" in cust_plan and "idx_accounts_handle" in cust_plan, (
             cust_plan
@@ -281,7 +283,7 @@ def test_p2_3_plan_cache_mode_and_prepared_statement_invalidation(
         like_sql = "SELECT id FROM accounts WHERE handle LIKE %t"
         for i in range(1, 9):
             assert conn.execute(
-                like_sql, (f"acct_{1000 + i}%",), prepare=True
+                like_sql, (f"acct-{1000 + i}%",), prepare=True
             ).fetchall() == [(i,)]
 
         # 5. Live `ANALYZE`, DDL, and `search_path` invalidation over PG wire.

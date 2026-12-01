@@ -1659,6 +1659,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindUnaryTextFunc<TypeId::TEXT>,
       .eval = &RunScalarRowLoop<&EvalTextCaseFoldRow<true>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1670,6 +1671,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindUnaryTextFunc<TypeId::TEXT>,
       .eval = &RunScalarRowLoop<&EvalTextCaseFoldRow<false>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1681,6 +1683,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindUnaryTextFunc<TypeId::TEXT>,
       .eval = &RunScalarRowLoop<&EvalInitcapRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1692,6 +1695,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindLengthOrOctetLength<false>,
       .eval = &RunScalarRowLoop<&EvalLengthRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1703,6 +1707,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindLengthOrOctetLength<true>,
       .eval = &RunScalarRowLoop<&EvalOctetLengthRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1714,6 +1719,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindSubstrFunc<false>,
       .eval = &RunScalarRowLoop<&EvalSubstrRow<false>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1725,6 +1731,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindSubstrFunc<true>,
       .eval = &RunScalarRowLoop<&EvalSubstrRow<true>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1736,6 +1743,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindTrimFunc,
       .eval = &RunScalarRowLoop<&EvalTrimRow<true, true>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1747,6 +1755,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindTrimFunc,
       .eval = &RunScalarRowLoop<&EvalTrimRow<true, false>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1758,6 +1767,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindTrimFunc,
       .eval = &RunScalarRowLoop<&EvalTrimRow<false, true>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1769,6 +1779,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindReplaceFunc,
       .eval = &RunScalarRowLoop<&EvalReplaceRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1780,6 +1791,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindSplitPartFunc,
       .eval = &RunScalarRowLoop<&EvalSplitPartRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1791,6 +1803,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindTextIntFunc,
       .eval = &RunScalarRowLoop<&EvalLeftRightRow<true>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1802,6 +1815,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindTextIntFunc,
       .eval = &RunScalarRowLoop<&EvalLeftRightRow<false>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1813,6 +1827,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindPadFunc,
       .eval = &RunScalarRowLoop<&EvalPadRow<true>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1824,6 +1839,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindPadFunc,
       .eval = &RunScalarRowLoop<&EvalPadRow<false>>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1835,6 +1851,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindTextIntFunc,
       .eval = &RunScalarRowLoop<&EvalRepeatRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1846,6 +1863,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindUnaryTextFunc<TypeId::TEXT>,
       .eval = &RunScalarRowLoop<&EvalReverseRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -1857,6 +1875,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindStrposFunc,
       .eval = &RunScalarRowLoop<&EvalStrposRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

@@ -125,6 +125,12 @@ struct ScalarFunction {
   // `__array_op_any`, `__array_op_all`) that cannot be invoked directly by name
   // in user SQL queries.
   bool is_internal = false;
+
+  // Strict NULL-propagation allowlist flag (`default = false` for safety):
+  // set `true` ONLY when passing SQL `NULL` for ANY argument is guaranteed to
+  // evaluate to SQL `NULL` (never `TRUE`, `FALSE`, or a non-NULL value).
+  // Used by Outer Join Simplification's 3VL null-rejection analyzer.
+  bool is_strict = false;
 };
 
 }  // namespace rocksql

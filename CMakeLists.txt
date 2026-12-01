@@ -71,7 +71,9 @@ add_library(rocksql_core STATIC
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
   src/optimizer/constant_folding.cpp
+  src/optimizer/outer_join_simplify.cpp
   src/optimizer/predicate_pushdown.cpp
+  src/optimizer/equivalence_class.cpp
   src/optimizer/index_selection.cpp
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
@@ -115,6 +117,7 @@ add_library(rocksql_core STATIC
   src/server/session_ddl.cpp
   src/server/session_extended.cpp
   src/server/session_guc.cpp
+  src/server/stats_analyzer.cpp
   src/server/wire_codec.cpp
   src/server/pg_wire.cpp
   src/server/pg_connection.cpp
@@ -205,6 +208,8 @@ if(BUILD_TESTING)
     tests/unit/p2_4b_types_and_functions_test.cpp
     tests/unit/p3_1a_r3_memory_sort_distinct_test.cpp
     tests/unit/p3_1b_r3_agg_join_test.cpp
+    tests/unit/p3_2a_stats_cost_test.cpp
+    tests/unit/p3_2a_ec_outerjoin_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
@@ -251,6 +256,8 @@ if(BUILD_TESTING)
     tests/integration/p2_4b_types_and_functions_test.cpp
     tests/integration/p3_1a_r3_sort_distinct_spill_test.cpp
     tests/integration/p3_1b_r3_agg_join_spill_test.cpp
+    tests/integration/p3_2a_auto_analyze_test.cpp
+    tests/integration/p3_2a_cbo_ec_outerjoin_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

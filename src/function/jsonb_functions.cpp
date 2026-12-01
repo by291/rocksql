@@ -566,6 +566,7 @@ void RegisterJsonbFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindUnaryJsonbFunc<TypeId::TEXT>,
       .eval = &RunScalarRowLoop<&EvalJsonbTypeOfRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
@@ -577,6 +578,7 @@ void RegisterJsonbFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindUnaryJsonbFunc<TypeId::INT4>,
       .eval = &RunScalarRowLoop<&EvalJsonbArrayLengthRow>,
+      .is_strict = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

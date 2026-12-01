@@ -286,13 +286,14 @@ TEST(M3OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
     EXPECT_NE(inlj->inner_residual_filter, nullptr);
   }
 
-  // 4. FULL JOIN: ALL WHERE predicates stay ABOVE join; ALL ON predicates stay
-  //    in join condition (neither child gets a pushed Filter).
+  // 4. Non-simplifiable FULL JOIN (non-null-rejecting WHERE predicates):
+  //    ALL WHERE predicates stay ABOVE join; ALL ON predicates stay in join
+  //    condition (neither child gets a pushed Filter).
   {
     auto p = plan_phys(
         "SELECT a.id, b.id FROM a FULL OUTER JOIN b "
         "ON a.id = b.aid AND a.av = 1 AND b.bv = 2 "
-        "WHERE a.av = 3 AND b.bv = 4");
+        "WHERE COALESCE(a.av, 3) = 3 AND COALESCE(b.bv, 4) = 4");
     ASSERT_EQ(p->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::FILTER);
     const auto* hj = static_cast<const PhysicalHashJoinNode*>(
