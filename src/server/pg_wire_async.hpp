@@ -50,6 +50,12 @@ using AsyncStream = asio::generic::stream_protocol::socket;
 [[nodiscard]] asio::awaitable<Status> SendPortalExecuteResult(
     AsyncStream& stream, const PortalExecuteResult& res);
 
+// Writes pre-encoded PostgreSQL v3 backend frames (`DataRow`s plus optional
+// `CommandComplete` / `PortalSuspended`) directly to `stream`, providing
+// non-blocking TCP kernel send-buffer backpressure between streaming batches.
+[[nodiscard]] asio::awaitable<Status> SendRawBytes(AsyncStream& stream,
+                                                   std::string_view bytes);
+
 [[nodiscard]] asio::awaitable<Status> SendParseComplete(AsyncStream& stream);
 [[nodiscard]] asio::awaitable<Status> SendBindComplete(AsyncStream& stream);
 [[nodiscard]] asio::awaitable<Status> SendCloseComplete(AsyncStream& stream);

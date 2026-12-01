@@ -26,8 +26,10 @@
 #include <asio/write.hpp>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -37,11 +39,15 @@
 #include <utility>
 #include <vector>
 
+#include "execution/data_chunk.hpp"
 #include "server/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
 
+using wire_detail::AppendCommandComplete;
+using wire_detail::AppendDataRow;
+using wire_detail::AppendPortalSuspended;
 using wire_detail::DrainBytes;
 using wire_detail::IoError;
 using wire_detail::PacketBuffer;
@@ -98,35 +104,6 @@ void AppendRowDescription(PacketBuffer* buf,
     buf->AppendInt16(0);                     // format code (0 = text)
   }
   buf->FinishFrame(rd_frame);
-}
-
-// Appends a DataRow ('D') frame to `buf`:
-//   [type='D'][int32 len][int16 num_cols]
-//   For each value:
-//     NULL     -> [int32 -1]
-//     non-NULL -> [int32 byte_len][raw text bytes without NUL]
-void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row) {
-  const size_t row_frame = buf->BeginFrame('D');
-  buf->AppendUInt16(static_cast<uint16_t>(row.size()));
-
-  for (const Value& val : row) {
-    if (val.IsNull()) {
-      buf->AppendInt32(-1);
-    } else {
-      const std::string text = val.ToPgText();
-      buf->AppendInt32(static_cast<int32_t>(text.size()));
-      buf->AppendBytes(text);
-    }
-  }
-  buf->FinishFrame(row_frame);
-}
-
-// Appends a CommandComplete ('C') frame to `buf`:
-//   [type='C'][int32 len][command_tag\0]
-void AppendCommandComplete(PacketBuffer* buf, std::string_view tag) {
-  const size_t cc_frame = buf->BeginFrame('C');
-  buf->AppendCString(tag);
-  buf->FinishFrame(cc_frame);
 }
 
 PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key) {
@@ -535,6 +512,112 @@ asio::awaitable<Status> AsyncDrainBytes(wire_async::AsyncStream& stream,
 }
 
 }  // namespace
+
+namespace wire_detail {
+
+// Appends a DataRow ('D') frame from a materialized row tuple:
+//   [type='D'][int32 len][int16 num_cols]
+//   For each value:
+//     NULL     -> [int32 -1]
+//     non-NULL -> [int32 byte_len][raw text bytes without NUL]
+void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row) {
+  const size_t row_frame = buf->BeginFrame('D');
+  buf->AppendUInt16(static_cast<uint16_t>(row.size()));
+
+  for (const Value& val : row) {
+    if (val.IsNull()) {
+      buf->AppendInt32(-1);
+    } else {
+      const std::string text = val.ToPgText();
+      buf->AppendInt32(static_cast<int32_t>(text.size()));
+      buf->AppendBytes(text);
+    }
+  }
+  buf->FinishFrame(row_frame);
+}
+
+void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
+                         size_t start_row, size_t end_row) {
+  const size_t col_count = chunk.column_count();
+  const size_t clamped_end = std::min(end_row, chunk.size());
+
+  // Stack scratch buffer for zero-allocation `INT4` / `INT8` formatting.
+  char int_buf[32];
+
+  for (size_t r = start_row; r < clamped_end; ++r) {
+    const size_t row_frame = buf->BeginFrame('D');
+    buf->AppendUInt16(static_cast<uint16_t>(col_count));
+
+    for (size_t c = 0; c < col_count; ++c) {
+      const Vector& vec = chunk.data(c);
+      if (vec.IsNull(r)) {
+        buf->AppendInt32(-1);
+        continue;
+      }
+
+      switch (vec.type().id) {
+        case TypeId::BOOLEAN:
+          buf->AppendInt32(1);
+          buf->AppendByte(vec.GetBool(r) ? 't' : 'f');
+          break;
+
+        case TypeId::INT4: {
+          const auto [ptr, ec] =
+              std::to_chars(int_buf, int_buf + sizeof(int_buf), vec.GetInt4(r));
+          (void)ec;
+          const size_t len = static_cast<size_t>(ptr - int_buf);
+          buf->AppendInt32(static_cast<int32_t>(len));
+          buf->AppendBytes(std::string_view(int_buf, len));
+          break;
+        }
+
+        case TypeId::INT8: {
+          const auto [ptr, ec] =
+              std::to_chars(int_buf, int_buf + sizeof(int_buf), vec.GetInt8(r));
+          (void)ec;
+          const size_t len = static_cast<size_t>(ptr - int_buf);
+          buf->AppendInt32(static_cast<int32_t>(len));
+          buf->AppendBytes(std::string_view(int_buf, len));
+          break;
+        }
+
+        case TypeId::TEXT: {
+          const std::string_view sv = vec.GetText(r);
+          buf->AppendInt32(static_cast<int32_t>(sv.size()));
+          buf->AppendBytes(sv);
+          break;
+        }
+
+        case TypeId::FLOAT8:
+        case TypeId::NUMERIC:
+        case TypeId::DATE:
+        case TypeId::TIMESTAMP:
+        case TypeId::SQL_NULL:
+        case TypeId::INVALID: {
+          const std::string text = vec.GetValue(r).ToPgText();
+          buf->AppendInt32(static_cast<int32_t>(text.size()));
+          buf->AppendBytes(text);
+          break;
+        }
+      }
+    }
+
+    buf->FinishFrame(row_frame);
+  }
+}
+
+void AppendCommandComplete(PacketBuffer* buf, std::string_view tag) {
+  const size_t cc_frame = buf->BeginFrame('C');
+  buf->AppendCString(tag);
+  buf->FinishFrame(cc_frame);
+}
+
+void AppendPortalSuspended(PacketBuffer* buf) {
+  const size_t ps_frame = buf->BeginFrame('s');
+  buf->FinishFrame(ps_frame);
+}
+
+}  // namespace wire_detail
 
 // -----------------------------------------------------------------------------
 // Synchronous `PgWire` Public Entry Points (used by fd unit tests)
@@ -1118,6 +1201,14 @@ asio::awaitable<Status> SendPortalExecuteResult(
   }
 
   co_return co_await AsyncFlushPacket(stream, &buf);
+}
+
+asio::awaitable<Status> SendRawBytes(AsyncStream& stream,
+                                     std::string_view bytes) {
+  if (bytes.empty()) {
+    co_return Status::Ok();
+  }
+  co_return co_await AsyncWriteAll(stream, bytes.data(), bytes.size());
 }
 
 asio::awaitable<Status> SendParseComplete(AsyncStream& stream) {

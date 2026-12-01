@@ -21,8 +21,15 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "common/status.hpp"
+
+namespace rocksql {
+class DataChunk;
+class Value;
+}  // namespace rocksql
 
 namespace rocksql::wire_detail {
 
@@ -62,6 +69,7 @@ class PacketBuffer {
   [[nodiscard]] size_t size() const noexcept { return buf_.size(); }
   [[nodiscard]] bool empty() const noexcept { return buf_.empty(); }
   [[nodiscard]] const std::string& data() const noexcept { return buf_; }
+  [[nodiscard]] std::string TakeData() noexcept { return std::move(buf_); }
   void Clear() noexcept { buf_.clear(); }
 
   void AppendByte(char c) { buf_.push_back(c); }
@@ -123,5 +131,24 @@ class PayloadReader {
   std::string_view msg_name_;
   size_t pos_ = 0;
 };
+
+// -----------------------------------------------------------------------------
+// Shared Backend Result Frame Encoders (defined in pg_wire.cpp)
+// -----------------------------------------------------------------------------
+
+// Appends one PostgreSQL v3 `DataRow` ('D') frame from a materialized row.
+void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row);
+
+// Encodes rows `[start_row, end_row)` directly from columnar `DataChunk`
+// `Vector`s as PostgreSQL v3 `DataRow` ('D') frames without allocating
+// intermediate `std::vector<Value>` row tuples.
+void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
+                         size_t start_row, size_t end_row);
+
+// Appends a `CommandComplete` ('C') frame carrying `tag`.
+void AppendCommandComplete(PacketBuffer* buf, std::string_view tag);
+
+// Appends a `PortalSuspended` ('s') frame.
+void AppendPortalSuspended(PacketBuffer* buf);
 
 }  // namespace rocksql::wire_detail
