@@ -71,6 +71,9 @@ class Transaction {
 
   [[nodiscard]] uint64_t txn_id() const noexcept { return txn_id_; }
   [[nodiscard]] uint64_t read_ts() const noexcept { return read_ts_; }
+  [[nodiscard]] int64_t start_pg_usecs() const noexcept {
+    return start_pg_usecs_;
+  }
   [[nodiscard]] IsolationLevel isolation_level() const noexcept {
     return isolation_level_;
   }
@@ -283,6 +286,7 @@ class Transaction {
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;
+  int64_t start_pg_usecs_ = 0;
   IsolationLevel isolation_level_ = IsolationLevel::REPEATABLE_READ;
   AccessMode access_mode_ = AccessMode::READ_WRITE;
   bool deferrable_ = false;

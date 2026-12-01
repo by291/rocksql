@@ -11,7 +11,9 @@
 // =============================================================================
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -23,6 +25,57 @@ namespace rocksql {
 // `__int128`.
 __extension__ using Int128 = __int128;
 __extension__ using UInt128 = unsigned __int128;
+
+// PostgreSQL 16-byte `INTERVAL` physical representation:
+//   - `months`: calendar months (years * 12 + months)
+//   - `days`:   calendar days (DST-aware when added to `TIMESTAMPTZ`)
+//   - `usecs`:  exact microsecond time-of-day offset
+// Note: structural `operator==` tests exact field identity; SQL semantic
+// comparison (`=`, `<`, `ORDER BY`, `GROUP BY`, `KeyCodec`) MUST compare via
+// `IntervalTotalUsecs()` where `1 day == 24 hours` and `1 mon == 30 days`.
+struct PgInterval {
+  int32_t months = 0;
+  int32_t days = 0;
+  int64_t usecs = 0;
+
+  constexpr bool operator==(const PgInterval&) const noexcept = default;
+};
+
+// Computes PostgreSQL's canonical 128-bit total-microsecond comparison value
+// for an `INTERVAL` (`months * 30 days + days * 24 hours + usecs`), avoiding
+// 64-bit overflow across extreme month/day ranges.
+[[nodiscard]] constexpr Int128 IntervalTotalUsecs(
+    const PgInterval& iv) noexcept {
+  constexpr Int128 kUsecsPerDay = static_cast<Int128>(86'400'000'000LL);
+  constexpr Int128 kUsecsPerMonth = kUsecsPerDay * static_cast<Int128>(30);
+  return static_cast<Int128>(iv.months) * kUsecsPerMonth +
+         static_cast<Int128>(iv.days) * kUsecsPerDay +
+         static_cast<Int128>(iv.usecs);
+}
+
+// Compares two `PgInterval` values using PostgreSQL `interval_cmp_internal`
+// semantics (`-1`, `0`, or `+1`).
+[[nodiscard]] constexpr int ComparePgInterval(const PgInterval& a,
+                                              const PgInterval& b) noexcept {
+  const Int128 ta = IntervalTotalUsecs(a);
+  const Int128 tb = IntervalTotalUsecs(b);
+  return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
+}
+
+// PostgreSQL 16-byte RFC 4122 `UUID` stored in canonical big-endian byte order.
+// Unsigned lexicographical byte comparison matches PostgreSQL `uuid_cmp`.
+struct PgUuid {
+  std::array<uint8_t, 16> bytes{};
+
+  constexpr bool operator==(const PgUuid&) const noexcept = default;
+};
+
+// Compares two `PgUuid` values in unsigned big-endian byte order (`-1`/`0`/`1`).
+[[nodiscard]] inline int ComparePgUuid(const PgUuid& a,
+                                       const PgUuid& b) noexcept {
+  const int cmp = std::memcmp(a.bytes.data(), b.bytes.data(), 16);
+  return (cmp < 0) ? -1 : ((cmp > 0) ? 1 : 0);
+}
 
 // Compact enum identifying each built-in SQL data type supported by RockSQL.
 // - INVALID: sentinel for unresolved expressions or incompatible type pairs.
@@ -37,7 +90,12 @@ enum class TypeId : uint8_t {
   TEXT,
   NUMERIC,
   DATE,
-  TIMESTAMP
+  TIMESTAMP,
+  TIMESTAMPTZ,
+  INTERVAL,
+  UUID,
+  BYTEA,
+  JSONB
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
@@ -82,13 +140,17 @@ struct LogicalType {
   }
 
   // Returns the PostgreSQL `pg_type.oid` sent in RowDescription ('T') messages
-  // so clients (`psql`, `libpq`) interpret text-encoded DataRow payloads cleanly.
-  //   BOOL=16, INT8=20, INT4=23, TEXT=25, FLOAT8=701, UNKNOWN=705,
-  //   DATE=1082, TIMESTAMP=1114, NUMERIC=1700.
+  // so clients (`psql`, `libpq`, `psycopg`) interpret text-encoded DataRow
+  // payloads cleanly:
+  //   BOOL=16, BYTEA=17, INT8=20, INT4=23, TEXT=25, FLOAT8=701, UNKNOWN=705,
+  //   DATE=1082, TIMESTAMP=1114, TIMESTAMPTZ=1184, INTERVAL=1186, NUMERIC=1700,
+  //   UUID=2950, JSONB=3802.
   [[nodiscard]] constexpr uint32_t PgOid() const noexcept {
     switch (id) {
       case TypeId::BOOLEAN:
         return 16;
+      case TypeId::BYTEA:
+        return 17;
       case TypeId::INT8:
         return 20;
       case TypeId::INT4:
@@ -103,8 +165,16 @@ struct LogicalType {
         return 1082;
       case TypeId::TIMESTAMP:
         return 1114;
+      case TypeId::TIMESTAMPTZ:
+        return 1184;
+      case TypeId::INTERVAL:
+        return 1186;
       case TypeId::NUMERIC:
         return 1700;
+      case TypeId::UUID:
+        return 2950;
+      case TypeId::JSONB:
+        return 3802;
       case TypeId::INVALID:
         return 0;  // PG InvalidOid
     }
@@ -114,13 +184,16 @@ struct LogicalType {
   // Inverse mapping from PostgreSQL `pg_type.oid` (received in Extended Query
   // `Parse` parameter type hints) to RockSQL `LogicalType`.
   //   - `0` -> `SQL_NULL` (unspecified parameter type hint; inferred by Binder)
+  //   - `17` -> `BYTEA`
   //   - `20`, `26` (`oid`) -> `INT8` (Ruling M4-1: unsigned 32-bit PG OIDs fit
   //     losslessly in signed 64-bit `INT8`)
   //   - `21` (`int2`), `23` (`int4`) -> `INT4`
   //   - `18` (`char`), `19` (`name`), `25` (`text`), `1042` (`bpchar`),
   //     `1043` (`varchar`) -> `TEXT`
   //   - `700` (`float4`), `701` (`float8`) -> `FLOAT8`
-  //   - `1082` -> `DATE`, `1114` -> `TIMESTAMP`, `1700` -> `NUMERIC(18, 6)`
+  //   - `1082` -> `DATE`, `1114` -> `TIMESTAMP`, `1184` -> `TIMESTAMPTZ`,
+  //     `1186` -> `INTERVAL`, `1700` -> `NUMERIC(18, 6)`, `2950` -> `UUID`,
+  //     `114` (`json`) / `3802` (`jsonb`) -> `JSONB`
   //   - Any unsupported OID -> `INVALID`
   [[nodiscard]] static constexpr LogicalType FromPgOid(uint32_t oid) noexcept {
     switch (oid) {
@@ -128,6 +201,8 @@ struct LogicalType {
         return LogicalType{TypeId::SQL_NULL};
       case 16:
         return LogicalType{TypeId::BOOLEAN};
+      case 17:
+        return LogicalType{TypeId::BYTEA};
       case 20:
       case 26:
         return LogicalType{TypeId::INT8};
@@ -140,6 +215,9 @@ struct LogicalType {
       case 1042:
       case 1043:
         return LogicalType{TypeId::TEXT};
+      case 114:
+      case 3802:
+        return LogicalType{TypeId::JSONB};
       case 700:
       case 701:
         return LogicalType{TypeId::FLOAT8};
@@ -147,8 +225,14 @@ struct LogicalType {
         return LogicalType{TypeId::DATE};
       case 1114:
         return LogicalType{TypeId::TIMESTAMP};
+      case 1184:
+        return LogicalType{TypeId::TIMESTAMPTZ};
+      case 1186:
+        return LogicalType{TypeId::INTERVAL};
       case 1700:
         return Numeric();
+      case 2950:
+        return LogicalType{TypeId::UUID};
       default:
         return LogicalType{TypeId::INVALID};
     }
@@ -181,6 +265,16 @@ struct LogicalType {
         return "DATE";
       case TypeId::TIMESTAMP:
         return "TIMESTAMP";
+      case TypeId::TIMESTAMPTZ:
+        return "TIMESTAMPTZ";
+      case TypeId::INTERVAL:
+        return "INTERVAL";
+      case TypeId::UUID:
+        return "UUID";
+      case TypeId::BYTEA:
+        return "BYTEA";
+      case TypeId::JSONB:
+        return "JSONB";
     }
     return "INVALID";
   }
@@ -189,6 +283,11 @@ struct LogicalType {
   [[nodiscard]] constexpr bool IsNumeric() const noexcept {
     return id == TypeId::INT4 || id == TypeId::INT8 ||
            id == TypeId::NUMERIC || id == TypeId::FLOAT8;
+  }
+
+  // True for variable-length string/binary/JSONB types backed by `StringHeap`.
+  [[nodiscard]] constexpr bool IsVarLenBytes() const noexcept {
+    return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB;
   }
 
   constexpr bool operator==(const LogicalType& other) const noexcept = default;
@@ -202,7 +301,10 @@ struct LogicalType {
 //       * INT8 promotes as NUMERIC(19, 0) when combined with NUMERIC(p, s)
 //       * NUMERIC(p1, s1) + NUMERIC(p2, s2) ->
 //           NUMERIC(min(38, max(p1 - s1, p2 - s2) + max(s1, s2)), max(s1, s2))
-//   - Temporal promotion: DATE + TIMESTAMP -> TIMESTAMP
+//   - Temporal promotion:
+//       * DATE + TIMESTAMP -> TIMESTAMP
+//       * DATE + TIMESTAMPTZ -> TIMESTAMPTZ
+//       * TIMESTAMP + TIMESTAMPTZ -> TIMESTAMPTZ
 //   - Incompatible pairs (e.g. BOOLEAN + INT4, DATE + INT4) -> INVALID.
 [[nodiscard]] constexpr LogicalType CommonSuperType(LogicalType a,
                                                     LogicalType b) noexcept {
@@ -223,7 +325,13 @@ struct LogicalType {
     }
   }
 
-  // Temporal promotion: DATE widens implicitly to TIMESTAMP at 00:00:00.
+  // Temporal promotion lattice: DATE -> TIMESTAMP -> TIMESTAMPTZ.
+  if ((a.id == TypeId::TIMESTAMPTZ &&
+       (b.id == TypeId::DATE || b.id == TypeId::TIMESTAMP)) ||
+      (b.id == TypeId::TIMESTAMPTZ &&
+       (a.id == TypeId::DATE || a.id == TypeId::TIMESTAMP))) {
+    return LogicalType{TypeId::TIMESTAMPTZ};
+  }
   if ((a.id == TypeId::DATE && b.id == TypeId::TIMESTAMP) ||
       (a.id == TypeId::TIMESTAMP && b.id == TypeId::DATE)) {
     return LogicalType{TypeId::TIMESTAMP};

@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/jsonb_utils.hpp"
 #include "common/text_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
 
@@ -117,6 +118,16 @@ Status EvalIntBinaryScalar(BinaryOp op, IntT l, IntT r, bool* out_bool,
     case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
+    case BinaryOp::JSON_GET:
+    case BinaryOp::JSON_GET_TEXT:
+    case BinaryOp::JSON_PATH:
+    case BinaryOp::JSON_PATH_TEXT:
+    case BinaryOp::JSON_CONTAINS:
+    case BinaryOp::JSON_CONTAINED_BY:
+    case BinaryOp::JSON_EXISTS:
+    case BinaryOp::JSON_EXISTS_ANY:
+    case BinaryOp::JSON_EXISTS_ALL:
+    case BinaryOp::JSON_DELETE_PATH:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Unexpected non-integer BinaryOp on integer type");
   }
@@ -194,11 +205,50 @@ Status EvalFloatBinaryScalar(BinaryOp op, double l, double r, bool* out_bool,
     case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
+    case BinaryOp::JSON_GET:
+    case BinaryOp::JSON_GET_TEXT:
+    case BinaryOp::JSON_PATH:
+    case BinaryOp::JSON_PATH_TEXT:
+    case BinaryOp::JSON_CONTAINS:
+    case BinaryOp::JSON_CONTAINED_BY:
+    case BinaryOp::JSON_EXISTS:
+    case BinaryOp::JSON_EXISTS_ANY:
+    case BinaryOp::JSON_EXISTS_ALL:
+    case BinaryOp::JSON_DELETE_PATH:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Unexpected non-float BinaryOp on FLOAT8");
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR, "Unknown BinaryOp");
+}
+
+// Parses a PostgreSQL text-array string (`'{a,0,b}'`) into non-NULL path/key
+// elements. Sets `*has_null_elem` if any element in the array is SQL `NULL`.
+bool ExtractPgTextArrayStrings(std::string_view raw,
+                               std::vector<std::string>* out,
+                               bool* has_null_elem = nullptr) {
+  std::vector<std::optional<std::string>> elems;
+  bool braced = false;
+  text_utils::ParsePgArrayText(raw, &elems, &braced);
+  if (!braced && raw != "{}") {
+    // Allow plain `{...}` strictly for JSONB path/key arrays.
+    return false;
+  }
+  if (has_null_elem != nullptr) {
+    *has_null_elem = false;
+  }
+  out->clear();
+  out->reserve(elems.size());
+  for (auto& e : elems) {
+    if (!e.has_value()) {
+      if (has_null_elem != nullptr) {
+        *has_null_elem = true;
+      }
+      continue;
+    }
+    out->push_back(std::move(*e));
+  }
+  return true;
 }
 
 // Evaluates row `row_idx` of a binary expression once both inputs are known
@@ -209,8 +259,228 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
   const TypeId l_tid = left_vec.type().id;
   const TypeId r_tid = right_vec.type().id;
 
-  // Temporal DATE arithmetic allows mixed `(DATE, INT4)` / `(INT4, DATE)` plus
-  // `(DATE, DATE)` subtraction returning `INT4`.
+  // 1. Dedicated JSONB operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`,
+  //    `?|`, `?&`, `#-`) and `JSONB - TEXT/INT4`.
+  if (l_tid == TypeId::JSONB &&
+      (op == BinaryOp::JSON_GET || op == BinaryOp::JSON_GET_TEXT ||
+       op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+       op == BinaryOp::JSON_CONTAINS || op == BinaryOp::JSON_CONTAINED_BY ||
+       op == BinaryOp::JSON_EXISTS || op == BinaryOp::JSON_EXISTS_ANY ||
+       op == BinaryOp::JSON_EXISTS_ALL || op == BinaryOp::JSON_DELETE_PATH ||
+       op == BinaryOp::SUB)) {
+    auto lhs_res = jsonb::ParseJsonb(left_vec.GetJsonb(row_idx));
+    if (!lhs_res.ok()) {
+      return lhs_res.status();
+    }
+    const jsonb::JsonbNode& lhs_node = lhs_res.value();
+
+    if (op == BinaryOp::JSON_GET || op == BinaryOp::JSON_GET_TEXT) {
+      const jsonb::JsonbNode* target = nullptr;
+      if (r_tid == TypeId::TEXT) {
+        target = jsonb::JsonbGetField(lhs_node, right_vec.GetText(row_idx));
+      } else if (r_tid == TypeId::INT4) {
+        target = jsonb::JsonbGetIndex(lhs_node, right_vec.GetInt4(row_idx));
+      } else {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "ExpressionExecutor: unexpected JSONB -> RHS");
+      }
+
+      if (target == nullptr) {
+        out->SetNull(out_idx);
+        return Status::Ok();
+      }
+      if (op == BinaryOp::JSON_GET) {
+        out->SetJsonb(out_idx, jsonb::SerializeJsonb(*target));
+        return Status::Ok();
+      }
+      auto txt = jsonb::JsonbNodeToText(*target);
+      if (!txt.has_value()) {
+        out->SetNull(out_idx);
+      } else {
+        out->SetText(out_idx, *txt);
+      }
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT) {
+      std::vector<std::string> path;
+      bool has_null = false;
+      if (!ExtractPgTextArrayStrings(right_vec.GetText(row_idx), &path,
+                                     &has_null)) {
+        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                             "malformed array literal for jsonb path");
+      }
+      if (has_null) {
+        out->SetNull(out_idx);
+        return Status::Ok();
+      }
+      const jsonb::JsonbNode* target = jsonb::JsonbExtractPath(lhs_node, path);
+      if (target == nullptr) {
+        out->SetNull(out_idx);
+        return Status::Ok();
+      }
+      if (op == BinaryOp::JSON_PATH) {
+        out->SetJsonb(out_idx, jsonb::SerializeJsonb(*target));
+        return Status::Ok();
+      }
+      auto txt = jsonb::JsonbNodeToText(*target);
+      if (!txt.has_value()) {
+        out->SetNull(out_idx);
+      } else {
+        out->SetText(out_idx, *txt);
+      }
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::JSON_CONTAINS || op == BinaryOp::JSON_CONTAINED_BY) {
+      auto rhs_res = jsonb::ParseJsonb(right_vec.GetJsonb(row_idx));
+      if (!rhs_res.ok()) {
+        return rhs_res.status();
+      }
+      const bool res = (op == BinaryOp::JSON_CONTAINS)
+                           ? jsonb::JsonbContains(lhs_node, rhs_res.value())
+                           : jsonb::JsonbContains(rhs_res.value(), lhs_node);
+      out->SetBool(out_idx, res);
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::JSON_EXISTS) {
+      out->SetBool(out_idx,
+                   jsonb::JsonbExists(lhs_node, right_vec.GetText(row_idx)));
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::JSON_EXISTS_ANY || op == BinaryOp::JSON_EXISTS_ALL) {
+      std::vector<std::string> keys;
+      bool has_null = false;
+      if (!ExtractPgTextArrayStrings(right_vec.GetText(row_idx), &keys,
+                                     &has_null)) {
+        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                             "malformed array literal for jsonb key list");
+      }
+      if (op == BinaryOp::JSON_EXISTS_ANY) {
+        bool any = false;
+        for (const std::string& k : keys) {
+          if (jsonb::JsonbExists(lhs_node, k)) {
+            any = true;
+            break;
+          }
+        }
+        out->SetBool(out_idx, any);
+        return Status::Ok();
+      }
+      // `?&`: every key in array must exist (NULL element never matches).
+      bool all = !has_null;
+      for (size_t i = 0; all && i < keys.size(); ++i) {
+        if (!jsonb::JsonbExists(lhs_node, keys[i])) {
+          all = false;
+        }
+      }
+      out->SetBool(out_idx, all);
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::JSON_DELETE_PATH) {
+      std::vector<std::string> path;
+      bool has_null = false;
+      if (!ExtractPgTextArrayStrings(right_vec.GetText(row_idx), &path,
+                                     &has_null)) {
+        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                             "malformed array literal for jsonb path");
+      }
+      if (has_null) {
+        out->SetJsonb(out_idx, jsonb::SerializeJsonb(lhs_node));
+        return Status::Ok();
+      }
+      jsonb::JsonbNode res = jsonb::JsonbDeletePath(lhs_node, path);
+      out->SetJsonb(out_idx, jsonb::SerializeJsonb(res));
+      return Status::Ok();
+    }
+
+    if (op == BinaryOp::SUB) {
+      if (r_tid == TypeId::TEXT) {
+        jsonb::JsonbNode res =
+            jsonb::JsonbDeleteKey(lhs_node, right_vec.GetText(row_idx));
+        out->SetJsonb(out_idx, jsonb::SerializeJsonb(res));
+        return Status::Ok();
+      }
+      if (r_tid == TypeId::INT4) {
+        auto res = jsonb::JsonbDeleteIndex(lhs_node, right_vec.GetInt4(row_idx));
+        if (!res.ok()) {
+          return res.status();
+        }
+        out->SetJsonb(out_idx, jsonb::SerializeJsonb(res.value()));
+        return Status::Ok();
+      }
+    }
+  }
+
+  // 2. Mixed temporal arithmetic:
+  //    - `(TIMESTAMP, INTERVAL)` / `(INTERVAL, TIMESTAMP)` (`+` / `-`)
+  //    - `(TIMESTAMPTZ, INTERVAL)` / `(INTERVAL, TIMESTAMPTZ)` (`+` / `-`)
+  //    - `(INTERVAL, FLOAT8)` / `(FLOAT8, INTERVAL)` (`*` / `/`)
+  //    - `(DATE, INT4)` / `(INT4, DATE)` (`+` / `-`)
+  if ((l_tid == TypeId::TIMESTAMP && r_tid == TypeId::INTERVAL) ||
+      (l_tid == TypeId::INTERVAL && r_tid == TypeId::TIMESTAMP)) {
+    const int64_t ts = (l_tid == TypeId::TIMESTAMP)
+                           ? left_vec.GetTimestamp(row_idx)
+                           : right_vec.GetTimestamp(row_idx);
+    PgInterval iv = (l_tid == TypeId::INTERVAL) ? left_vec.GetInterval(row_idx)
+                                                : right_vec.GetInterval(row_idx);
+    if (op == BinaryOp::SUB) {
+      auto neg = datetime_utils::NegateInterval(iv);
+      if (!neg.ok()) {
+        return neg.status();
+      }
+      iv = neg.value();
+    }
+    auto res = datetime_utils::AddIntervalToTimestamp(ts, iv);
+    if (!res.ok()) {
+      return res.status();
+    }
+    out->SetTimestamp(out_idx, res.value());
+    return Status::Ok();
+  }
+
+  if ((l_tid == TypeId::TIMESTAMPTZ && r_tid == TypeId::INTERVAL) ||
+      (l_tid == TypeId::INTERVAL && r_tid == TypeId::TIMESTAMPTZ)) {
+    const int64_t tz_us = (l_tid == TypeId::TIMESTAMPTZ)
+                              ? left_vec.GetTimestampTz(row_idx)
+                              : right_vec.GetTimestampTz(row_idx);
+    PgInterval iv = (l_tid == TypeId::INTERVAL) ? left_vec.GetInterval(row_idx)
+                                                : right_vec.GetInterval(row_idx);
+    if (op == BinaryOp::SUB) {
+      auto neg = datetime_utils::NegateInterval(iv);
+      if (!neg.ok()) {
+        return neg.status();
+      }
+      iv = neg.value();
+    }
+    auto res = datetime_utils::AddIntervalToTimestampTz(tz_us, iv);
+    if (!res.ok()) {
+      return res.status();
+    }
+    out->SetTimestampTz(out_idx, res.value());
+    return Status::Ok();
+  }
+
+  if ((l_tid == TypeId::INTERVAL && r_tid == TypeId::FLOAT8) ||
+      (l_tid == TypeId::FLOAT8 && r_tid == TypeId::INTERVAL)) {
+    const PgInterval iv = (l_tid == TypeId::INTERVAL)
+                              ? left_vec.GetInterval(row_idx)
+                              : right_vec.GetInterval(row_idx);
+    const double factor = (l_tid == TypeId::FLOAT8)
+                              ? left_vec.GetFloat8(row_idx)
+                              : right_vec.GetFloat8(row_idx);
+    auto res = (op == BinaryOp::DIV) ? datetime_utils::DivideInterval(iv, factor)
+                                     : datetime_utils::ScaleInterval(iv, factor);
+    if (!res.ok()) {
+      return res.status();
+    }
+    out->SetInterval(out_idx, res.value());
+    return Status::Ok();
+  }
+
   if ((l_tid == TypeId::DATE && r_tid == TypeId::INT4) ||
       (l_tid == TypeId::INT4 && r_tid == TypeId::DATE)) {
     const int32_t d = (l_tid == TypeId::DATE) ? left_vec.GetDate(row_idx)
@@ -385,13 +655,123 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     }
 
     case TypeId::TIMESTAMP: {
+      const int64_t l_ts = left_vec.GetTimestamp(row_idx);
+      const int64_t r_ts = right_vec.GetTimestamp(row_idx);
+      if (op == BinaryOp::SUB) {
+        auto iv = datetime_utils::SubTimestampsToInterval(l_ts, r_ts);
+        if (!iv.ok()) {
+          return iv.status();
+        }
+        out->SetInterval(out_idx, iv.value());
+        return Status::Ok();
+      }
       if (!expr_detail::IsComparisonOp(op)) {
         return Status::Error(SqlState::UNDEFINED_FUNCTION,
                              "arithmetic operator invalid for TIMESTAMP");
       }
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, l_ts, r_ts));
+      return Status::Ok();
+    }
+
+    case TypeId::TIMESTAMPTZ: {
+      const int64_t l_ts = left_vec.GetTimestampTz(row_idx);
+      const int64_t r_ts = right_vec.GetTimestampTz(row_idx);
+      if (op == BinaryOp::SUB) {
+        auto iv = datetime_utils::SubTimestampsToInterval(l_ts, r_ts);
+        if (!iv.ok()) {
+          return iv.status();
+        }
+        out->SetInterval(out_idx, iv.value());
+        return Status::Ok();
+      }
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for TIMESTAMPTZ");
+      }
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, l_ts, r_ts));
+      return Status::Ok();
+    }
+
+    case TypeId::INTERVAL: {
+      const PgInterval l_iv = left_vec.GetInterval(row_idx);
+      const PgInterval r_iv = right_vec.GetInterval(row_idx);
+      if (op == BinaryOp::ADD) {
+        auto sum = datetime_utils::AddIntervals(l_iv, r_iv);
+        if (!sum.ok()) {
+          return sum.status();
+        }
+        out->SetInterval(out_idx, sum.value());
+        return Status::Ok();
+      }
+      if (op == BinaryOp::SUB) {
+        auto diff = datetime_utils::SubIntervals(l_iv, r_iv);
+        if (!diff.ok()) {
+          return diff.status();
+        }
+        out->SetInterval(out_idx, diff.value());
+        return Status::Ok();
+      }
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for INTERVAL");
+      }
       out->SetBool(out_idx, expr_detail::ApplyComparison(
-                                op, left_vec.GetTimestamp(row_idx),
-                                right_vec.GetTimestamp(row_idx)));
+                                op, ComparePgInterval(l_iv, r_iv), 0));
+      return Status::Ok();
+    }
+
+    case TypeId::UUID: {
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for UUID");
+      }
+      const int cmp =
+          ComparePgUuid(left_vec.GetUuid(row_idx), right_vec.GetUuid(row_idx));
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, cmp, 0));
+      return Status::Ok();
+    }
+
+    case TypeId::BYTEA: {
+      const std::string_view l_sv = left_vec.GetBytea(row_idx);
+      const std::string_view r_sv = right_vec.GetBytea(row_idx);
+      if (op == BinaryOp::CONCAT) {
+        std::string joined;
+        joined.reserve(l_sv.size() + r_sv.size());
+        joined.append(l_sv);
+        joined.append(r_sv);
+        out->SetBytea(out_idx, joined);
+        return Status::Ok();
+      }
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for BYTEA");
+      }
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, l_sv, r_sv));
+      return Status::Ok();
+    }
+
+    case TypeId::JSONB: {
+      const std::string_view l_sv = left_vec.GetJsonb(row_idx);
+      const std::string_view r_sv = right_vec.GetJsonb(row_idx);
+      if (op == BinaryOp::CONCAT) {
+        auto ln = jsonb::ParseJsonb(l_sv);
+        if (!ln.ok()) {
+          return ln.status();
+        }
+        auto rn = jsonb::ParseJsonb(r_sv);
+        if (!rn.ok()) {
+          return rn.status();
+        }
+        jsonb::JsonbNode merged = jsonb::JsonbConcat(ln.value(), rn.value());
+        out->SetJsonb(out_idx, jsonb::SerializeJsonb(merged));
+        return Status::Ok();
+      }
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "arithmetic operator invalid for JSONB");
+      }
+      const int cmp = jsonb::CompareJsonbText(l_sv, r_sv);
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, cmp, 0));
       return Status::Ok();
     }
 
@@ -456,6 +836,24 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
     case TypeId::TIMESTAMP:
       eq = left_vec.GetTimestamp(row_idx) == right_vec.GetTimestamp(row_idx);
       break;
+    case TypeId::TIMESTAMPTZ:
+      eq =
+          left_vec.GetTimestampTz(row_idx) == right_vec.GetTimestampTz(row_idx);
+      break;
+    case TypeId::INTERVAL:
+      eq = ComparePgInterval(left_vec.GetInterval(row_idx),
+                             right_vec.GetInterval(row_idx)) == 0;
+      break;
+    case TypeId::UUID:
+      eq = left_vec.GetUuid(row_idx) == right_vec.GetUuid(row_idx);
+      break;
+    case TypeId::BYTEA:
+      eq = left_vec.GetBytea(row_idx) == right_vec.GetBytea(row_idx);
+      break;
+    case TypeId::JSONB:
+      eq = jsonb::CompareJsonbText(left_vec.GetJsonb(row_idx),
+                                   right_vec.GetJsonb(row_idx)) == 0;
+      break;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -501,6 +899,21 @@ void CopyVectorElement(const Vector& src, size_t src_idx, Vector* dst,
     case TypeId::TIMESTAMP:
       dst->SetTimestamp(dst_idx, src.GetTimestamp(src_idx));
       return;
+    case TypeId::TIMESTAMPTZ:
+      dst->SetTimestampTz(dst_idx, src.GetTimestampTz(src_idx));
+      return;
+    case TypeId::INTERVAL:
+      dst->SetInterval(dst_idx, src.GetInterval(src_idx));
+      return;
+    case TypeId::UUID:
+      dst->SetUuid(dst_idx, src.GetUuid(src_idx));
+      return;
+    case TypeId::BYTEA:
+      dst->SetBytea(dst_idx, src.GetBytea(src_idx));
+      return;
+    case TypeId::JSONB:
+      dst->SetJsonb(dst_idx, src.GetJsonb(src_idx));
+      return;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       dst->SetNull(dst_idx);
@@ -529,17 +942,24 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
       case TypeId::NUMERIC:
         dst->SetNumeric(out_idx, arg_vec.GetNumeric(in_idx));
         return Status::Ok();
+      case TypeId::INTERVAL:
+        dst->SetInterval(out_idx, arg_vec.GetInterval(in_idx));
+        return Status::Ok();
       case TypeId::BOOLEAN:
       case TypeId::TEXT:
       case TypeId::DATE:
       case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
+      case TypeId::UUID:
+      case TypeId::BYTEA:
+      case TypeId::JSONB:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                             "unary '+' requires numeric type");
+                             "unary '+' requires numeric or interval type");
     }
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "unary '+' requires numeric type");
+                         "unary '+' requires numeric or interval type");
   }
 
   switch (return_type.id) {
@@ -576,14 +996,26 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
       dst->SetNumeric(out_idx, -v);
       return Status::Ok();
     }
+    case TypeId::INTERVAL: {
+      auto neg = datetime_utils::NegateInterval(arg_vec.GetInterval(in_idx));
+      if (!neg.ok()) {
+        return neg.status();
+      }
+      dst->SetInterval(out_idx, neg.value());
+      return Status::Ok();
+    }
     case TypeId::BOOLEAN:
     case TypeId::TEXT:
     case TypeId::DATE:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                           "unary '-' requires numeric type");
+                           "unary '-' requires numeric or interval type");
   }
   return Status::Error(SqlState::UNDEFINED_FUNCTION,
                        "unary '-' requires numeric type");

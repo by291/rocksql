@@ -58,6 +58,11 @@ std::string FormatValue(const Value& val) {
     case TypeId::NUMERIC:
     case TypeId::DATE:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return val.ToPgText();
@@ -108,6 +113,26 @@ const char* BinaryOpSymbol(BinaryOp op) noexcept {
       return "IS DISTINCT FROM";
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return "IS NOT DISTINCT FROM";
+    case BinaryOp::JSON_GET:
+      return "->";
+    case BinaryOp::JSON_GET_TEXT:
+      return "->>";
+    case BinaryOp::JSON_PATH:
+      return "#>";
+    case BinaryOp::JSON_PATH_TEXT:
+      return "#>>";
+    case BinaryOp::JSON_CONTAINS:
+      return "@>";
+    case BinaryOp::JSON_CONTAINED_BY:
+      return "<@";
+    case BinaryOp::JSON_EXISTS:
+      return "?";
+    case BinaryOp::JSON_EXISTS_ANY:
+      return "?|";
+    case BinaryOp::JSON_EXISTS_ALL:
+      return "?&";
+    case BinaryOp::JSON_DELETE_PATH:
+      return "#-";
   }
   return "?";
 }

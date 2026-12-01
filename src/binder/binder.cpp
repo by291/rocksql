@@ -1264,10 +1264,13 @@ Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
                                           LogicalType src_type,
                                           bool is_bare_string_literal) {
   const LogicalType target_type = target_col.type;
+  auto is_dt_point = [](TypeId t) noexcept {
+    return t == TypeId::DATE || t == TypeId::TIMESTAMP ||
+           t == TypeId::TIMESTAMPTZ;
+  };
   if (src_type == target_type || src_type.id == TypeId::SQL_NULL ||
       (src_type.IsNumeric() && target_type.IsNumeric()) ||
-      (src_type.id == TypeId::DATE && target_type.id == TypeId::TIMESTAMP) ||
-      (src_type.id == TypeId::TIMESTAMP && target_type.id == TypeId::DATE) ||
+      (is_dt_point(src_type.id) && is_dt_point(target_type.id)) ||
       target_type.id == TypeId::TEXT ||
       (src_type.id == TypeId::TEXT && is_bare_string_literal)) {
     return Status::Ok();

@@ -35,6 +35,8 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod) {
   switch (type_oid) {
     case 16:
       return "boolean";
+    case 17:
+      return "bytea";
     case 18:
       return "\"char\"";
     case 19:
@@ -53,6 +55,10 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod) {
       return "date";
     case 1114:
       return "timestamp without time zone";
+    case 1184:
+      return "timestamp with time zone";
+    case 1186:
+      return "interval";
     case 1700: {
       if (typmod >= 4) {
         const int32_t packed = typmod - 4;
@@ -62,6 +68,10 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod) {
       }
       return "numeric";
     }
+    case 2950:
+      return "uuid";
+    case 3802:
+      return "jsonb";
     default:
       return "???";
   }
@@ -80,6 +90,7 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name) {
   }
 
   if (lower == "bool" || lower == "boolean") return int64_t{16};
+  if (lower == "bytea") return int64_t{17};
   if (lower == "char" || lower == "\"char\"") return int64_t{18};
   if (lower == "name") return int64_t{19};
   if (lower == "int8" || lower == "bigint") return int64_t{20};
@@ -102,7 +113,13 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name) {
   if (lower == "timestamp" || lower == "timestamp without time zone") {
     return int64_t{1114};
   }
+  if (lower == "timestamptz" || lower == "timestamp with time zone") {
+    return int64_t{1184};
+  }
+  if (lower == "interval") return int64_t{1186};
   if (lower == "numeric" || lower == "decimal") return int64_t{1700};
+  if (lower == "uuid") return int64_t{2950};
+  if (lower == "jsonb") return int64_t{3802};
   return std::nullopt;
 }
 

@@ -54,9 +54,27 @@
 namespace rocksql {
 namespace {
 
-Status ValidateWireFormatCodes(const std::vector<int16_t>& formats,
-                               size_t expected_count,
-                               std::string_view kind_name) {
+bool SupportsBinaryParamType(TypeId id) noexcept {
+  return id == TypeId::BYTEA || id == TypeId::UUID || id == TypeId::JSONB ||
+         id == TypeId::TIMESTAMPTZ || id == TypeId::INTERVAL;
+}
+
+uint32_t ReadBeU32(const char* p) noexcept {
+  const auto* u = reinterpret_cast<const uint8_t*>(p);
+  return (static_cast<uint32_t>(u[0]) << 24) |
+         (static_cast<uint32_t>(u[1]) << 16) |
+         (static_cast<uint32_t>(u[2]) << 8) | static_cast<uint32_t>(u[3]);
+}
+
+uint64_t ReadBeU64(const char* p) noexcept {
+  return (static_cast<uint64_t>(ReadBeU32(p)) << 32) |
+         static_cast<uint64_t>(ReadBeU32(p + 4));
+}
+
+Status ValidateWireFormatCodes(
+    const std::vector<int16_t>& formats, size_t expected_count,
+    std::string_view kind_name,
+    const std::vector<LogicalType>* param_types = nullptr) {
   // PG v3 format code rules:
   //   - 0 entries: default text (0) for all items
   //   - 1 entry:   broadcast format code to all items
@@ -68,10 +86,32 @@ Status ValidateWireFormatCodes(const std::vector<int16_t>& formats,
         kind_name, expected_count);
   }
 
-  for (int16_t fmt : formats) {
+  for (size_t i = 0; i < formats.size(); ++i) {
+    const int16_t fmt = formats[i];
     if (fmt == 1) {
-      return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
-                            "binary {} format is not supported", kind_name);
+      // Allow PostgreSQL binary wire parameter format (`1`) for `BYTEA`,
+      // `UUID`, and `JSONB` parameters (sent by default by drivers such as
+      // `psycopg` for `%s` placeholders). Reject binary format for all other
+      // types and results.
+      bool allowed_binary = false;
+      if (param_types != nullptr && expected_count > 0) {
+        if (formats.size() == 1) {
+          allowed_binary = true;
+          for (const LogicalType& pt : *param_types) {
+            if (!SupportsBinaryParamType(pt.id)) {
+              allowed_binary = false;
+              break;
+            }
+          }
+        } else {
+          allowed_binary = SupportsBinaryParamType((*param_types)[i].id);
+        }
+      }
+      if (!allowed_binary) {
+        return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                              "binary {} format is not supported", kind_name);
+      }
+      continue;
     }
     if (fmt != 0) {
       return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
@@ -131,6 +171,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
   ScopedStatementActivity stmt_guard(this, sql);
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
@@ -346,6 +387,7 @@ Status Session::Bind(
   }
 
   ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
@@ -393,7 +435,7 @@ Status Session::Bind(
   }
 
   if (Status st = ValidateWireFormatCodes(param_formats, param_values.size(),
-                                          "parameter");
+                                          "parameter", &stmt.param_types);
       !st.ok()) {
     return fail(stmt.sql, FailInTxn(std::move(st)));
   }
@@ -404,12 +446,88 @@ Status Session::Bind(
     return fail(stmt.sql, FailInTxn(std::move(st)));
   }
 
+  auto param_is_binary = [&](size_t idx) noexcept -> bool {
+    if (param_formats.empty()) {
+      return false;
+    }
+    if (param_formats.size() == 1) {
+      return param_formats[0] == 1;
+    }
+    return param_formats[idx] == 1;
+  };
+
   std::vector<Value> bound_params;
   bound_params.reserve(param_values.size());
   for (size_t i = 0; i < param_values.size(); ++i) {
     if (!param_values[i].has_value()) {
       bound_params.push_back(Value::Null(stmt.param_types[i]));
       continue;
+    }
+
+    if (param_is_binary(i)) {
+      const std::string& raw = *param_values[i];
+      const TypeId pt_id = stmt.param_types[i].id;
+      if (pt_id == TypeId::BYTEA) {
+        bound_params.push_back(Value::MakeBytea(raw));
+        continue;
+      }
+      if (pt_id == TypeId::UUID) {
+        if (raw.size() != 16) {
+          return fail(
+              stmt.sql,
+              FailInTxn(Status::Error(
+                  SqlState::INVALID_TEXT_REPRESENTATION,
+                  "invalid binary uuid parameter length (expected 16 bytes)")));
+        }
+        PgUuid u{};
+        std::memcpy(u.bytes.data(), raw.data(), 16);
+        bound_params.push_back(Value::MakeUuid(u));
+        continue;
+      }
+      if (pt_id == TypeId::JSONB) {
+        if (raw.empty() || static_cast<uint8_t>(raw[0]) != 1u) {
+          return fail(stmt.sql,
+                      FailInTxn(Status::Error(
+                          SqlState::INVALID_TEXT_REPRESENTATION,
+                          "unsupported jsonb binary format version")));
+        }
+        auto parsed_jsonb = Value::ParseFromText(
+            stmt.param_types[i], std::string_view(raw.data() + 1, raw.size() - 1));
+        if (!parsed_jsonb.ok()) {
+          return fail(stmt.sql, FailInTxn(parsed_jsonb.status()));
+        }
+        bound_params.push_back(std::move(parsed_jsonb).value());
+        continue;
+      }
+      if (pt_id == TypeId::TIMESTAMPTZ) {
+        if (raw.size() != 8) {
+          return fail(
+              stmt.sql,
+              FailInTxn(Status::Error(
+                  SqlState::INVALID_TEXT_REPRESENTATION,
+                  "invalid binary timestamptz parameter length (expected 8 "
+                  "bytes)")));
+        }
+        const int64_t pg_usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
+        bound_params.push_back(Value::MakeTimestampTz(pg_usecs));
+        continue;
+      }
+      if (pt_id == TypeId::INTERVAL) {
+        if (raw.size() != 16) {
+          return fail(
+              stmt.sql,
+              FailInTxn(Status::Error(
+                  SqlState::INVALID_TEXT_REPRESENTATION,
+                  "invalid binary interval parameter length (expected 16 "
+                  "bytes)")));
+        }
+        PgInterval iv;
+        iv.usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
+        iv.days = static_cast<int32_t>(ReadBeU32(raw.data() + 8));
+        iv.months = static_cast<int32_t>(ReadBeU32(raw.data() + 12));
+        bound_params.push_back(Value::MakeInterval(iv));
+        continue;
+      }
     }
 
     auto parsed_val =
@@ -672,6 +790,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     StreamingQueryState* st = portal.stream.get();
     ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
     ScopedCatalogTxnView catalog_view(
         (st->is_idle_autocommit || st->txn == nullptr) ? 0
                                                        : st->txn->txn_id());
@@ -889,6 +1008,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
   // Snapshot SQL text locally BEFORE any call that may trigger
   // `AbortForTermination()` (which clears `portals_` and frees `portal`).
   const std::string portal_sql = portal.sql;
+  ScopedTimeZone outer_tz_guard(gucs_.effective.timezone_spec);
 
   // Reject re-execution of a portal whose prior streaming or materialization
   // attempt failed rather than returning a bogus empty `CommandComplete`.
@@ -1005,6 +1125,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
 
     StreamingQueryState* st = portal.stream.get();
     ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
     ScopedCatalogTxnView catalog_view(
         (st->is_idle_autocommit || st->txn == nullptr) ? 0
                                                        : st->txn->txn_id());

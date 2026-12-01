@@ -40,6 +40,7 @@ enum class SqlState {
   UNDEFINED_OBJECT,             // 42704: undefined_object (e.g. missing index)
   DUPLICATE_OBJECT,             // 42710: duplicate_object (e.g. existing index)
   DUPLICATE_ALIAS,              // 42712: duplicate_alias (dup table/alias in FROM)
+  AMBIGUOUS_FUNCTION,           // 42725: ambiguous_function / ambiguous operator
   GROUPING_ERROR,               // 42803: grouping_error
   DATATYPE_MISMATCH,            // 42804: datatype_mismatch
   WRONG_OBJECT_TYPE,            // 42809: wrong_object_type (e.g. DROP TABLE on view)
@@ -55,12 +56,19 @@ enum class SqlState {
   UNIQUE_VIOLATION,             // 23505: unique_violation
   CHECK_VIOLATION,              // 23514: check_violation
   NUMERIC_OUT_OF_RANGE,         // 22003: numeric_value_out_of_range
+  NULL_VALUE_NOT_ALLOWED,       // 22004: null_value_not_allowed
   INVALID_DATETIME_FORMAT,      // 22007: invalid_datetime_format
+  DATETIME_FIELD_OVERFLOW,      // 22008: datetime_field_overflow
   SEQUENCE_GENERATOR_LIMIT_EXCEEDED,  // 2200H: sequence_generator_limit_exceeded
+  SUBSTRING_ERROR,              // 22011: substring_error (negative length)
   DIVISION_BY_ZERO,             // 22012: division_by_zero
   INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
+  INVALID_ARGUMENT_FOR_LOGARITHM,     // 2201E: invalid_argument_for_logarithm
+  INVALID_ARGUMENT_FOR_POWER_FUNCTION,// 2201F: invalid_argument_for_power_function
   INVALID_PARAMETER_VALUE,      // 22023: invalid_parameter_value
+  ARRAY_SUBSCRIPT_ERROR,        // 2202E: array_subscript_error / byte offset error
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
+  UNTRANSLATABLE_CHARACTER,     // 22P05: untranslatable_character (e.g. \u0000 in jsonb)
   DEPENDENT_OBJECTS_STILL_EXIST,        // 2BP01: dependent_objects_still_exist
   ACTIVE_SQL_TRANSACTION,               // 25001: active_sql_transaction
   READ_ONLY_SQL_TRANSACTION,            // 25006: read_only_sql_transaction
@@ -73,6 +81,7 @@ enum class SqlState {
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
   DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
   CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
+  PROGRAM_LIMIT_EXCEEDED,               // 54000: program_limit_exceeded
   STATEMENT_TOO_COMPLEX,                // 54001: statement_too_complex (FK cascade depth)
   OBJECT_NOT_IN_PREREQUISITE_STATE,     // 55000: object_not_in_prerequisite_state
   LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
@@ -114,6 +123,8 @@ enum class SqlState {
       return "42710";
     case SqlState::DUPLICATE_ALIAS:
       return "42712";
+    case SqlState::AMBIGUOUS_FUNCTION:
+      return "42725";
     case SqlState::GROUPING_ERROR:
       return "42803";
     case SqlState::DATATYPE_MISMATCH:
@@ -144,18 +155,32 @@ enum class SqlState {
       return "23514";
     case SqlState::NUMERIC_OUT_OF_RANGE:
       return "22003";
+    case SqlState::NULL_VALUE_NOT_ALLOWED:
+      return "22004";
     case SqlState::INVALID_DATETIME_FORMAT:
       return "22007";
+    case SqlState::DATETIME_FIELD_OVERFLOW:
+      return "22008";
     case SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED:
       return "2200H";
+    case SqlState::SUBSTRING_ERROR:
+      return "22011";
     case SqlState::DIVISION_BY_ZERO:
       return "22012";
     case SqlState::INVALID_REGULAR_EXPRESSION:
       return "2201B";
+    case SqlState::INVALID_ARGUMENT_FOR_LOGARITHM:
+      return "2201E";
+    case SqlState::INVALID_ARGUMENT_FOR_POWER_FUNCTION:
+      return "2201F";
     case SqlState::INVALID_PARAMETER_VALUE:
       return "22023";
+    case SqlState::ARRAY_SUBSCRIPT_ERROR:
+      return "2202E";
     case SqlState::INVALID_TEXT_REPRESENTATION:
       return "22P02";
+    case SqlState::UNTRANSLATABLE_CHARACTER:
+      return "22P05";
     case SqlState::DEPENDENT_OBJECTS_STILL_EXIST:
       return "2BP01";
     case SqlState::ACTIVE_SQL_TRANSACTION:
@@ -180,6 +205,8 @@ enum class SqlState {
       return "40P01";
     case SqlState::CONFIGURATION_LIMIT_EXCEEDED:
       return "53400";
+    case SqlState::PROGRAM_LIMIT_EXCEEDED:
+      return "54000";
     case SqlState::STATEMENT_TOO_COMPLEX:
       return "54001";
     case SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE:

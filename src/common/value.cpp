@@ -7,10 +7,14 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <system_error>
+
+#include "common/jsonb_utils.hpp"
+#include "common/timezone.hpp"
 
 namespace rocksql {
 namespace {
@@ -42,9 +46,6 @@ inline constexpr UInt128 kMinInt64MagAsU128 = kMaxInt64AsU128 + UInt128{1};
 // 10957 days (30 years * 365 + 7 leap years: 1972..1996) after Unix epoch
 // `1970-01-01`.
 inline constexpr int64_t kPgUnixEpochDayOffset = 10957;
-inline constexpr int64_t kUsecsPerSec = 1'000'000LL;
-inline constexpr int64_t kSecsPerDay = 86'400LL;
-inline constexpr int64_t kUsecsPerDay = kSecsPerDay * kUsecsPerSec;
 
 // -----------------------------------------------------------------------------
 // ASCII Character & String Utilities
@@ -683,9 +684,822 @@ constexpr std::pair<int64_t, int64_t> FloorDivTimestamp(
   return {days, rem};
 }
 
+// Formats a PG timestamp (without timezone offset) as
+// `YYYY-MM-DD HH:MM:SS[.ffffff]` with trailing fractional zeros trimmed.
+std::string FormatLocalTimestamp(int64_t pg_usecs) {
+  const auto [pg_days, rem_usecs] = FloorDivTimestamp(pg_usecs);
+  const int64_t total_secs = rem_usecs / kUsecsPerSec;
+  const int64_t usec = rem_usecs % kUsecsPerSec;
+  const int hh = static_cast<int>(total_secs / 3600LL);
+  const int mm = static_cast<int>((total_secs % 3600LL) / 60LL);
+  const int ss = static_cast<int>(total_secs % 60LL);
+
+  std::string out = FormatIsoDate(pg_days);
+  char time_buf[16];
+  std::snprintf(time_buf, sizeof(time_buf), " %02d:%02d:%02d", hh, mm, ss);
+  out.append(time_buf);
+
+  if (usec > 0) {
+    char frac_buf[8];
+    std::snprintf(frac_buf, sizeof(frac_buf), ".%06lld",
+                  static_cast<long long>(usec));
+    std::string_view frac_sv(frac_buf, 7);
+    while (frac_sv.size() > 2 && frac_sv.back() == '0') {
+      frac_sv.remove_suffix(1);
+    }
+    out.append(frac_sv);
+  }
+  return out;
+}
+
+// Parses `TIMESTAMPTZ` text: accepts `YYYY-MM-DD` (midnight in active session
+// `TimeZone`) or `YYYY-MM-DD[ |T]HH:MM:SS[.f...][tz_suffix]`.
+// When an explicit offset/abbreviation suffix is supplied (`Z`, `+08:00`,
+// `-05`, `EST`, ...), converts directly to UTC; otherwise interprets the
+// wall-clock timestamp in `CurrentTimeZone()` and converts via `LocalToUtc`.
+Result<Value> ParseTimestampTzText(std::string_view raw) {
+  const std::string_view s = TrimAsciiWhitespace(raw);
+  if (s.size() < 10) {
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type timestamp with time zone: \"" +
+            std::string(raw) + "\"");
+  }
+
+  auto pg_days = ParseIsoDateSlice(s.substr(0, 10), raw,
+                                   "timestamp with time zone");
+  if (!pg_days.ok()) {
+    return pg_days.status();
+  }
+
+  if (s.size() == 10) {
+    const int64_t local_usecs =
+        static_cast<int64_t>(pg_days.value()) * kUsecsPerDay;
+    return Value::MakeTimestampTz(CurrentTimeZone()->LocalToUtc(local_usecs));
+  }
+
+  const char sep = s[10];
+  if (s.size() < 19 || (sep != ' ' && sep != 'T' && sep != 't') ||
+      s[13] != ':' || s[16] != ':') {
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type timestamp with time zone: \"" +
+            std::string(raw) + "\"");
+  }
+
+  int hh = 0;
+  int mm = 0;
+  int ss = 0;
+  if (!ParseFixedDigits(s.substr(11, 2), &hh) ||
+      !ParseFixedDigits(s.substr(14, 2), &mm) ||
+      !ParseFixedDigits(s.substr(17, 2), &ss)) {
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "invalid input syntax for type timestamp with time zone: \"" +
+            std::string(raw) + "\"");
+  }
+
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+    return Status::Error(
+        SqlState::INVALID_DATETIME_FORMAT,
+        "date/time field value out of range: \"" + std::string(raw) + "\"");
+  }
+
+  size_t pos = 19;
+  int64_t frac_usec = 0;
+  if (pos < s.size() && s[pos] == '.') {
+    ++pos;
+    const size_t fstart = pos;
+    int64_t weight = 100'000LL;
+    while (pos < s.size() && IsAsciiDigit(s[pos])) {
+      if (weight > 0) {
+        frac_usec += static_cast<int64_t>(s[pos] - '0') * weight;
+        weight /= 10;
+      }
+      ++pos;
+    }
+    if (pos == fstart) {
+      return Status::Error(
+          SqlState::INVALID_DATETIME_FORMAT,
+          "invalid input syntax for type timestamp with time zone: \"" +
+              std::string(raw) + "\"");
+    }
+  }
+
+  const int64_t time_usecs =
+      (static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mm) * 60LL +
+       static_cast<int64_t>(ss)) *
+          kUsecsPerSec +
+      frac_usec;
+  const int64_t wall_usecs =
+      static_cast<int64_t>(pg_days.value()) * kUsecsPerDay + time_usecs;
+
+  std::string_view suffix = TrimAsciiWhitespace(s.substr(pos));
+  if (suffix.empty()) {
+    // No explicit offset: interpret in active session `TimeZone`.
+    return Value::MakeTimestampTz(CurrentTimeZone()->LocalToUtc(wall_usecs));
+  }
+
+  int32_t offset_sec = 0;
+  if (ParseInlineTzSuffix(suffix, &offset_sec)) {
+    return Value::MakeTimestampTz(
+        wall_usecs - static_cast<int64_t>(offset_sec) * kUsecsPerSec);
+  }
+
+  // Also support full IANA zone suffix (e.g. `2026-06-01 12:00:00 Asia/Shanghai`).
+  auto tz_res = ResolveTimeZone(suffix);
+  if (tz_res.ok()) {
+    return Value::MakeTimestampTz(tz_res.value()->LocalToUtc(wall_usecs));
+  }
+
+  return Status::Error(
+      SqlState::INVALID_DATETIME_FORMAT,
+      "invalid input syntax for type timestamp with time zone: \"" +
+          std::string(raw) + "\"");
+}
+
+// -----------------------------------------------------------------------------
+// PostgreSQL `INTERVAL` Formatting & Parsing
+// -----------------------------------------------------------------------------
+
+std::string FormatPgInterval(const PgInterval& iv) {
+  std::string out;
+
+  const int32_t years = iv.months / 12;
+  const int32_t mons = iv.months % 12;
+
+  auto append_sep = [&]() {
+    if (!out.empty()) {
+      out.push_back(' ');
+    }
+  };
+
+  if (years != 0) {
+    append_sep();
+    out.append(std::to_string(years));
+    out.append((years == 1 || years == -1) ? " year" : " years");
+  }
+  if (mons != 0) {
+    append_sep();
+    out.append(std::to_string(mons));
+    out.append((mons == 1 || mons == -1) ? " mon" : " mons");
+  }
+  if (iv.days != 0) {
+    append_sep();
+    out.append(std::to_string(iv.days));
+    out.append((iv.days == 1 || iv.days == -1) ? " day" : " days");
+  }
+
+  if (iv.usecs != 0 || out.empty()) {
+    append_sep();
+    const bool neg = (iv.usecs < 0);
+    // Use unsigned 64-bit magnitude to avoid UB on `INT64_MIN`.
+    const uint64_t mag =
+        neg ? (uint64_t{0} - static_cast<uint64_t>(iv.usecs))
+            : static_cast<uint64_t>(iv.usecs);
+    const uint64_t total_secs = mag / static_cast<uint64_t>(kUsecsPerSec);
+    const uint64_t frac_usec = mag % static_cast<uint64_t>(kUsecsPerSec);
+    const uint64_t hh = total_secs / 3600ULL;
+    const uint64_t mm = (total_secs % 3600ULL) / 60ULL;
+    const uint64_t ss = total_secs % 60ULL;
+
+    if (neg) {
+      out.push_back('-');
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%02llu:%02llu:%02llu",
+                  static_cast<unsigned long long>(hh),
+                  static_cast<unsigned long long>(mm),
+                  static_cast<unsigned long long>(ss));
+    out.append(buf);
+
+    if (frac_usec != 0) {
+      char fbuf[8];
+      std::snprintf(fbuf, sizeof(fbuf), ".%06llu",
+                    static_cast<unsigned long long>(frac_usec));
+      std::string_view fsv(fbuf, 7);
+      while (fsv.size() > 2 && fsv.back() == '0') {
+        fsv.remove_suffix(1);
+      }
+      out.append(fsv);
+    }
+  }
+
+  return out;
+}
+
+// Parses a signed `[+|-]HH:MM[:SS[.ffffff]]` time component into microseconds.
+bool ParseHmsUsecs(std::string_view tok, int64_t* out_usecs) noexcept {
+  if (tok.empty()) {
+    return false;
+  }
+  bool neg = false;
+  if (tok.front() == '-') {
+    neg = true;
+    tok.remove_prefix(1);
+  } else if (tok.front() == '+') {
+    tok.remove_prefix(1);
+  }
+
+  const size_t c1 = tok.find(':');
+  if (c1 == std::string_view::npos || c1 == 0) {
+    return false;
+  }
+
+  int64_t hh = 0;
+  auto [p1, ec1] = std::from_chars(tok.data(), tok.data() + c1, hh);
+  if (ec1 != std::errc{} || p1 != tok.data() + c1 || hh < 0) {
+    return false;
+  }
+
+  std::string_view rest = tok.substr(c1 + 1);
+  const size_t c2 = rest.find(':');
+  std::string_view mm_sv =
+      (c2 == std::string_view::npos) ? rest : rest.substr(0, c2);
+  if (mm_sv.empty() || mm_sv.size() > 2) {
+    return false;
+  }
+  int64_t mm = 0;
+  auto [p2, ec2] = std::from_chars(mm_sv.data(), mm_sv.data() + mm_sv.size(), mm);
+  if (ec2 != std::errc{} || p2 != mm_sv.data() + mm_sv.size() || mm < 0 ||
+      mm > 59) {
+    return false;
+  }
+
+  int64_t ss = 0;
+  int64_t frac_usec = 0;
+  if (c2 != std::string_view::npos) {
+    std::string_view ss_part = rest.substr(c2 + 1);
+    const size_t dot = ss_part.find('.');
+    std::string_view ss_int =
+        (dot == std::string_view::npos) ? ss_part : ss_part.substr(0, dot);
+    if (ss_int.empty() || ss_int.size() > 2) {
+      return false;
+    }
+    auto [p3, ec3] =
+        std::from_chars(ss_int.data(), ss_int.data() + ss_int.size(), ss);
+    if (ec3 != std::errc{} || p3 != ss_int.data() + ss_int.size() || ss < 0 ||
+        ss > 59) {
+      return false;
+    }
+    if (dot != std::string_view::npos) {
+      std::string_view frac = ss_part.substr(dot + 1);
+      if (frac.empty()) {
+        return false;
+      }
+      int64_t weight = 100'000LL;
+      for (char ch : frac) {
+        if (!IsAsciiDigit(ch)) {
+          return false;
+        }
+        if (weight > 0) {
+          frac_usec += static_cast<int64_t>(ch - '0') * weight;
+          weight /= 10;
+        }
+      }
+    }
+  }
+
+  int64_t total_secs = 0;
+  if (__builtin_mul_overflow(hh, 3600LL, &total_secs) ||
+      __builtin_add_overflow(total_secs, mm * 60LL + ss, &total_secs)) {
+    return false;
+  }
+  int64_t total_us = 0;
+  if (__builtin_mul_overflow(total_secs, kUsecsPerSec, &total_us) ||
+      __builtin_add_overflow(total_us, frac_usec, &total_us)) {
+    return false;
+  }
+
+  *out_usecs = neg ? -total_us : total_us;
+  return true;
+}
+
+// Parses ISO-8601 duration strings (`P[n]Y[n]M[n]W[n]D[T[n]H[n]M[n]S]`).
+Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
+  bool global_neg = false;
+  if (!s.empty() && s.front() == '-') {
+    global_neg = true;
+    s.remove_prefix(1);
+  }
+  if (s.empty() || (s.front() != 'P' && s.front() != 'p')) {
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type interval: \"" +
+                             std::string(raw) + "\"");
+  }
+  s.remove_prefix(1);
+  if (s.empty()) {
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type interval: \"" +
+                             std::string(raw) + "\"");
+  }
+
+  int64_t months = 0;
+  int64_t days = 0;
+  int64_t usecs = 0;
+  bool in_time = false;
+  bool parsed_any = false;
+  size_t pos = 0;
+
+  while (pos < s.size()) {
+    if (s[pos] == 'T' || s[pos] == 't') {
+      if (in_time) {
+        return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                             "invalid input syntax for type interval: \"" +
+                                 std::string(raw) + "\"");
+      }
+      in_time = true;
+      ++pos;
+      continue;
+    }
+
+    const size_t num_start = pos;
+    if (s[pos] == '+' || s[pos] == '-') {
+      ++pos;
+    }
+    bool seen_digit = false;
+    bool seen_dot = false;
+    while (pos < s.size() && (IsAsciiDigit(s[pos]) || s[pos] == '.')) {
+      if (s[pos] == '.') {
+        if (seen_dot) {
+          break;
+        }
+        seen_dot = true;
+      } else {
+        seen_digit = true;
+      }
+      ++pos;
+    }
+    if (!seen_digit || pos >= s.size()) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
+    }
+
+    double val = 0.0;
+    std::string_view nsv = s.substr(num_start, pos - num_start);
+    if (!nsv.empty() && nsv.front() == '+') {
+      nsv.remove_prefix(1);
+    }
+    auto [ptr, ec] = std::from_chars(nsv.data(), nsv.data() + nsv.size(), val);
+    if (ec != std::errc{} || ptr != nsv.data() + nsv.size() ||
+        !std::isfinite(val)) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
+    }
+
+    const char unit = ToLowerAscii(s[pos++]);
+    parsed_any = true;
+    if (!in_time) {
+      if (unit == 'y') {
+        months += std::llround(val * 12.0);
+      } else if (unit == 'm') {
+        const double whole = std::trunc(val);
+        months += static_cast<int64_t>(whole);
+        days += std::llround((val - whole) * 30.0);
+      } else if (unit == 'w') {
+        const double d = val * 7.0;
+        const double whole = std::trunc(d);
+        days += static_cast<int64_t>(whole);
+        usecs += std::llround((d - whole) * static_cast<double>(kUsecsPerDay));
+      } else if (unit == 'd') {
+        const double whole = std::trunc(val);
+        days += static_cast<int64_t>(whole);
+        usecs += std::llround((val - whole) * static_cast<double>(kUsecsPerDay));
+      } else {
+        return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                             "invalid input syntax for type interval: \"" +
+                                 std::string(raw) + "\"");
+      }
+    } else {
+      if (unit == 'h') {
+        usecs += std::llround(val * 3600.0 * static_cast<double>(kUsecsPerSec));
+      } else if (unit == 'm') {
+        usecs += std::llround(val * 60.0 * static_cast<double>(kUsecsPerSec));
+      } else if (unit == 's') {
+        usecs += std::llround(val * static_cast<double>(kUsecsPerSec));
+      } else {
+        return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                             "invalid input syntax for type interval: \"" +
+                                 std::string(raw) + "\"");
+      }
+    }
+  }
+
+  if (!parsed_any) {
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type interval: \"" +
+                             std::string(raw) + "\"");
+  }
+
+  if (global_neg) {
+    months = -months;
+    days = -days;
+    usecs = -usecs;
+  }
+
+  if (months < std::numeric_limits<int32_t>::min() ||
+      months > std::numeric_limits<int32_t>::max() ||
+      days < std::numeric_limits<int32_t>::min() ||
+      days > std::numeric_limits<int32_t>::max()) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+
+  return Value::MakeInterval(
+      PgInterval{static_cast<int32_t>(months), static_cast<int32_t>(days),
+                 usecs});
+}
+
+// Parses PostgreSQL `INTERVAL` text literals (both PostgreSQL human format
+// `'1 year 2 mons 3 days 04:05:06.5'`, `'1d 2h'`, `'-01:30:00'`, `'500 ms'`,
+// `'2 weeks'`, `'10 seconds ago'`, and ISO-8601 `'P1Y2M3DT4H5M6S'`).
+Result<Value> ParseIntervalText(std::string_view raw) {
+  const std::string_view s = TrimAsciiWhitespace(raw);
+  if (s.empty()) {
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type interval: \"" +
+                             std::string(raw) + "\"");
+  }
+
+  if (s.front() == 'P' || s.front() == 'p' ||
+      (s.size() >= 2 && s[0] == '-' && (s[1] == 'P' || s[1] == 'p'))) {
+    return ParseIso8601Interval(raw, s);
+  }
+
+  // Split whitespace-separated tokens, also allowing glued `<num><unit>` tokens
+  // like `1d`, `2h`, `30m`, `500ms`.
+  std::vector<std::string_view> tokens;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    while (pos < s.size() && IsAsciiWhitespace(s[pos])) {
+      ++pos;
+    }
+    if (pos >= s.size()) {
+      break;
+    }
+    const size_t start = pos;
+    while (pos < s.size() && !IsAsciiWhitespace(s[pos])) {
+      ++pos;
+    }
+    std::string_view tok = s.substr(start, pos - start);
+    if (!tok.empty() && tok.back() == ',') {
+      tok.remove_suffix(1);
+    }
+    if (!tok.empty()) {
+      tokens.push_back(tok);
+    }
+  }
+
+  if (tokens.empty()) {
+    return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                         "invalid input syntax for type interval: \"" +
+                             std::string(raw) + "\"");
+  }
+
+  bool has_ago = false;
+  if (EqualsIgnoreCaseAscii(tokens.back(), "ago")) {
+    has_ago = true;
+    tokens.pop_back();
+    if (tokens.empty()) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
+    }
+  }
+
+  int64_t months = 0;
+  int64_t days = 0;
+  int64_t usecs = 0;
+
+  auto apply_unit = [&](double val, std::string_view raw_unit) -> bool {
+    std::string u;
+    u.reserve(raw_unit.size());
+    for (char ch : raw_unit) {
+      u.push_back(ToLowerAscii(ch));
+    }
+
+    if (u == "millennium" || u == "millennia" || u == "mil" || u == "mils") {
+      months += std::llround(val * 12000.0);
+      return true;
+    }
+    if (u == "century" || u == "centuries" || u == "cent" || u == "cents" ||
+        u == "c") {
+      months += std::llround(val * 1200.0);
+      return true;
+    }
+    if (u == "decade" || u == "decades" || u == "dec" || u == "decs") {
+      months += std::llround(val * 120.0);
+      return true;
+    }
+    if (u == "y" || u == "yr" || u == "yrs" || u == "year" || u == "years") {
+      const double m = val * 12.0;
+      const double whole = std::trunc(m);
+      months += static_cast<int64_t>(whole);
+      days += std::llround((m - whole) * 30.0);
+      return true;
+    }
+    if (u == "mon" || u == "mons" || u == "month" || u == "months") {
+      const double whole = std::trunc(val);
+      months += static_cast<int64_t>(whole);
+      days += std::llround((val - whole) * 30.0);
+      return true;
+    }
+    if (u == "w" || u == "week" || u == "weeks") {
+      const double d = val * 7.0;
+      const double whole = std::trunc(d);
+      days += static_cast<int64_t>(whole);
+      usecs += std::llround((d - whole) * static_cast<double>(kUsecsPerDay));
+      return true;
+    }
+    if (u == "d" || u == "day" || u == "days") {
+      const double whole = std::trunc(val);
+      days += static_cast<int64_t>(whole);
+      usecs += std::llround((val - whole) * static_cast<double>(kUsecsPerDay));
+      return true;
+    }
+    if (u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours") {
+      usecs += std::llround(val * 3600.0 * static_cast<double>(kUsecsPerSec));
+      return true;
+    }
+    if (u == "m" || u == "min" || u == "mins" || u == "minute" ||
+        u == "minutes") {
+      usecs += std::llround(val * 60.0 * static_cast<double>(kUsecsPerSec));
+      return true;
+    }
+    if (u == "s" || u == "sec" || u == "secs" || u == "second" ||
+        u == "seconds") {
+      usecs += std::llround(val * static_cast<double>(kUsecsPerSec));
+      return true;
+    }
+    if (u == "ms" || u == "msec" || u == "msecs" || u == "millisecond" ||
+        u == "milliseconds") {
+      usecs += std::llround(val * 1000.0);
+      return true;
+    }
+    if (u == "us" || u == "usec" || u == "usecs" || u == "microsecond" ||
+        u == "microseconds") {
+      usecs += std::llround(val);
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    std::string_view tok = tokens[i];
+
+    // Check `HH:MM[:SS[.f]]` time component.
+    if (tok.find(':') != std::string_view::npos) {
+      int64_t hms_us = 0;
+      if (!ParseHmsUsecs(tok, &hms_us)) {
+        return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                             "invalid input syntax for type interval: \"" +
+                                 std::string(raw) + "\"");
+      }
+      usecs += hms_us;
+      continue;
+    }
+
+    // Parse leading numeric prefix (possibly glued directly to unit like `2h`).
+    size_t nend = 0;
+    if (nend < tok.size() && (tok[nend] == '+' || tok[nend] == '-')) {
+      ++nend;
+    }
+    bool seen_digit = false;
+    bool seen_dot = false;
+    while (nend < tok.size() && (IsAsciiDigit(tok[nend]) || tok[nend] == '.')) {
+      if (tok[nend] == '.') {
+        if (seen_dot) {
+          break;
+        }
+        seen_dot = true;
+      } else {
+        seen_digit = true;
+      }
+      ++nend;
+    }
+    if (!seen_digit) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
+    }
+
+    std::string_view num_sv = tok.substr(0, nend);
+    if (!num_sv.empty() && num_sv.front() == '+') {
+      num_sv.remove_prefix(1);
+    }
+    double val = 0.0;
+    auto [ptr, ec] =
+        std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), val);
+    if (ec != std::errc{} || ptr != num_sv.data() + num_sv.size() ||
+        !std::isfinite(val)) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
+    }
+
+    std::string_view unit_sv = tok.substr(nend);
+    if (unit_sv.empty()) {
+      if (i + 1 < tokens.size() &&
+          tokens[i + 1].find(':') == std::string_view::npos &&
+          !IsAsciiDigit(tokens[i + 1].front()) &&
+          tokens[i + 1].front() != '+' && tokens[i + 1].front() != '-') {
+        unit_sv = tokens[++i];
+      } else if (i + 1 < tokens.size() &&
+                 tokens[i + 1].find(':') != std::string_view::npos) {
+        // SQL standard `'D HH:MM:SS'` format (e.g. `'3 04:05:06'`).
+        unit_sv = "days";
+      } else {
+        // Bare number defaults to seconds per PostgreSQL `INTERVAL '10'`.
+        unit_sv = "seconds";
+      }
+    }
+
+    if (!apply_unit(val, unit_sv)) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
+    }
+  }
+
+  if (has_ago) {
+    months = -months;
+    days = -days;
+    usecs = -usecs;
+  }
+
+  if (months < std::numeric_limits<int32_t>::min() ||
+      months > std::numeric_limits<int32_t>::max() ||
+      days < std::numeric_limits<int32_t>::min() ||
+      days > std::numeric_limits<int32_t>::max()) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+
+  return Value::MakeInterval(
+      PgInterval{static_cast<int32_t>(months), static_cast<int32_t>(days),
+                 usecs});
+}
+
+// -----------------------------------------------------------------------------
+// PostgreSQL `UUID` & `BYTEA` Formatting / Parsing
+// -----------------------------------------------------------------------------
+
+int HexNibble(char ch) noexcept {
+  if (ch >= '0' && ch <= '9') {
+    return ch - '0';
+  }
+  if (ch >= 'a' && ch <= 'f') {
+    return ch - 'a' + 10;
+  }
+  if (ch >= 'A' && ch <= 'F') {
+    return ch - 'A' + 10;
+  }
+  return -1;
+}
+
+std::string FormatPgUuid(const PgUuid& uuid) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(36);
+  for (size_t i = 0; i < 16; ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) {
+      out.push_back('-');
+    }
+    out.push_back(kHex[(uuid.bytes[i] >> 4) & 0x0Fu]);
+    out.push_back(kHex[uuid.bytes[i] & 0x0Fu]);
+  }
+  return out;
+}
+
+Result<Value> ParseUuidText(std::string_view raw) {
+  std::string_view s = TrimAsciiWhitespace(raw);
+  if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
+    s.remove_prefix(1);
+    s.remove_suffix(1);
+  }
+
+  // Extract 32 hex digits, allowing canonical hyphen positions or unhyphenated.
+  std::string hex;
+  hex.reserve(32);
+  bool saw_hyphen = false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '-') {
+      saw_hyphen = true;
+      // Validate standard hyphen positions (8, 13, 18, 23) when present.
+      if (s.size() != 36 || (i != 8 && i != 13 && i != 18 && i != 23)) {
+        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                             "invalid input syntax for type uuid: \"" +
+                                 std::string(raw) + "\"");
+      }
+      continue;
+    }
+    if (HexNibble(s[i]) < 0) {
+      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                           "invalid input syntax for type uuid: \"" +
+                               std::string(raw) + "\"");
+    }
+    hex.push_back(s[i]);
+  }
+
+  if (hex.size() != 32 || (saw_hyphen && s.size() != 36)) {
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type uuid: \"" +
+                             std::string(raw) + "\"");
+  }
+
+  PgUuid uuid;
+  for (size_t i = 0; i < 16; ++i) {
+    const int hi = HexNibble(hex[i * 2]);
+    const int lo = HexNibble(hex[i * 2 + 1]);
+    uuid.bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return Value::MakeUuid(uuid);
+}
+
+std::string FormatPgBytea(std::string_view bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(2 + bytes.size() * 2);
+  out.append("\\x");
+  for (unsigned char b : bytes) {
+    out.push_back(kHex[(b >> 4) & 0x0Fu]);
+    out.push_back(kHex[b & 0x0Fu]);
+  }
+  return out;
+}
+
+Result<Value> ParseByteaText(std::string_view raw) {
+  // 1. PostgreSQL hex format: starts with `\x` or `\X`.
+  if (raw.size() >= 2 && raw[0] == '\\' && (raw[1] == 'x' || raw[1] == 'X')) {
+    std::string out;
+    out.reserve((raw.size() - 2) / 2);
+    int hi = -1;
+    for (size_t i = 2; i < raw.size(); ++i) {
+      const char ch = raw[i];
+      if (IsAsciiWhitespace(ch)) {
+        if (hi != -1) {
+          return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                               "invalid hexadecimal data: odd number of digits");
+        }
+        continue;
+      }
+      const int nib = HexNibble(ch);
+      if (nib < 0) {
+        return Status::Errorf(SqlState::INVALID_TEXT_REPRESENTATION,
+                              "invalid hexadecimal digit: \"{}\"", ch);
+      }
+      if (hi == -1) {
+        hi = nib;
+      } else {
+        out.push_back(static_cast<char>((hi << 4) | nib));
+        hi = -1;
+      }
+    }
+    if (hi != -1) {
+      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                           "invalid hexadecimal data: odd number of digits");
+    }
+    return Value::MakeBytea(std::move(out));
+  }
+
+  // 2. PostgreSQL escape format: `\\` -> `\`, `\NNN` (3 octal digits 000..377).
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] != '\\') {
+      out.push_back(raw[i]);
+      continue;
+    }
+    if (i + 1 >= raw.size()) {
+      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                           "invalid input syntax for type bytea");
+    }
+    if (raw[i + 1] == '\\') {
+      out.push_back('\\');
+      ++i;
+      continue;
+    }
+    if (i + 3 < raw.size() && raw[i + 1] >= '0' && raw[i + 1] <= '3' &&
+        raw[i + 2] >= '0' && raw[i + 2] <= '7' && raw[i + 3] >= '0' &&
+        raw[i + 3] <= '7') {
+      const uint8_t b = static_cast<uint8_t>(
+          ((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) |
+          (raw[i + 3] - '0'));
+      out.push_back(static_cast<char>(b));
+      i += 3;
+      continue;
+    }
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type bytea");
+  }
+  return Value::MakeBytea(std::move(out));
+}
+
 }  // namespace
 
-std::string Value::ToPgText() const {
+std::string Value::ToPgText(const TimeZoneSpec* tz) const {
   if (IsNull()) {
     return "NULL";
   }
@@ -755,31 +1569,30 @@ std::string Value::ToPgText() const {
     case TypeId::DATE:
       return FormatIsoDate(static_cast<int64_t>(GetDate()));
 
-    case TypeId::TIMESTAMP: {
-      const auto [pg_days, rem_usecs] = FloorDivTimestamp(GetTimestamp());
-      const int64_t total_secs = rem_usecs / kUsecsPerSec;
-      const int64_t usec = rem_usecs % kUsecsPerSec;
-      const int hh = static_cast<int>(total_secs / 3600LL);
-      const int mm = static_cast<int>((total_secs % 3600LL) / 60LL);
-      const int ss = static_cast<int>(total_secs % 60LL);
+    case TypeId::TIMESTAMP:
+      return FormatLocalTimestamp(GetTimestamp());
 
-      std::string out = FormatIsoDate(pg_days);
-      char time_buf[16];
-      std::snprintf(time_buf, sizeof(time_buf), " %02d:%02d:%02d", hh, mm, ss);
-      out.append(time_buf);
-
-      if (usec > 0) {
-        char frac_buf[8];
-        std::snprintf(frac_buf, sizeof(frac_buf), ".%06lld",
-                      static_cast<long long>(usec));
-        std::string_view frac_sv(frac_buf, 7);
-        while (frac_sv.size() > 2 && frac_sv.back() == '0') {
-          frac_sv.remove_suffix(1);
-        }
-        out.append(frac_sv);
-      }
-      return out;
+    case TypeId::TIMESTAMPTZ: {
+      const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : CurrentTimeZone();
+      const LocalTimeInfo local = active_tz->UtcToLocal(GetTimestampTz());
+      // Always append numeric UTC offset (`+00`, `+08`, `-05:30`, ...) so
+      // serialized `TIMESTAMPTZ` values (including `ANALYZE` stats) round-trip
+      // unambiguously regardless of session `TimeZone`.
+      return FormatLocalTimestamp(local.local_pg_usecs) +
+             FormatPgUtcOffset(local.utc_offset_sec);
     }
+
+    case TypeId::INTERVAL:
+      return FormatPgInterval(GetInterval());
+
+    case TypeId::UUID:
+      return FormatPgUuid(GetUuid());
+
+    case TypeId::BYTEA:
+      return FormatPgBytea(GetBytea());
+
+    case TypeId::JSONB:
+      return GetJsonb();
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -845,6 +1658,26 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
 
     case TypeId::TIMESTAMP:
       return ParseTimestampText(text);
+
+    case TypeId::TIMESTAMPTZ:
+      return ParseTimestampTzText(text);
+
+    case TypeId::INTERVAL:
+      return ParseIntervalText(text);
+
+    case TypeId::UUID:
+      return ParseUuidText(text);
+
+    case TypeId::BYTEA:
+      return ParseByteaText(text);
+
+    case TypeId::JSONB: {
+      auto canon = jsonb::CanonicalizeJsonb(text);
+      if (!canon.ok()) {
+        return canon.status();
+      }
+      return Value::MakeJsonb(std::move(canon).value());
+    }
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -1079,6 +1912,16 @@ Result<Value> Value::CastTo(LogicalType target) const {
         }
         return Value::MakeTimestamp(usecs);
       }
+      if (target.id == TypeId::TIMESTAMPTZ) {
+        int64_t local_usecs = 0;
+        if (__builtin_mul_overflow(static_cast<int64_t>(GetDate()),
+                                   kUsecsPerDay, &local_usecs)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "timestamp out of range");
+        }
+        return Value::MakeTimestampTz(
+            CurrentTimeZone()->LocalToUtc(local_usecs));
+      }
       break;
     }
 
@@ -1093,9 +1936,64 @@ Result<Value> Value::CastTo(LogicalType target) const {
         }
         return Value::MakeDate(static_cast<int32_t>(pg_days));
       }
+      if (target.id == TypeId::TIMESTAMPTZ) {
+        return Value::MakeTimestampTz(
+            CurrentTimeZone()->LocalToUtc(GetTimestamp()));
+      }
       break;
     }
 
+    case TypeId::TIMESTAMPTZ: {
+      if (target.id == TypeId::TIMESTAMP) {
+        const LocalTimeInfo local =
+            CurrentTimeZone()->UtcToLocal(GetTimestampTz());
+        return Value::MakeTimestamp(local.local_pg_usecs);
+      }
+      if (target.id == TypeId::DATE) {
+        const LocalTimeInfo local =
+            CurrentTimeZone()->UtcToLocal(GetTimestampTz());
+        const auto [pg_days, rem_usecs] =
+            FloorDivTimestamp(local.local_pg_usecs);
+        (void)rem_usecs;
+        if (pg_days < std::numeric_limits<int32_t>::min() ||
+            pg_days > std::numeric_limits<int32_t>::max()) {
+          return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                               "date out of range");
+        }
+        return Value::MakeDate(static_cast<int32_t>(pg_days));
+      }
+      break;
+    }
+
+    case TypeId::JSONB: {
+      // PostgreSQL supports casting scalar JSONB booleans and numbers directly
+      // to `BOOLEAN`, `INT4`, `INT8`, `FLOAT8`, and `NUMERIC`.
+      auto parsed = jsonb::ParseJsonb(GetJsonb());
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      const jsonb::JsonbNode& node = parsed.value();
+      if (target.id == TypeId::BOOLEAN) {
+        if (node.kind != jsonb::JsonbKind::BOOL) {
+          return Status::Error(SqlState::DATATYPE_MISMATCH,
+                               "cannot cast jsonb value to type boolean");
+        }
+        return Value::MakeBool(node.bool_val);
+      }
+      if (target.IsNumeric()) {
+        if (node.kind != jsonb::JsonbKind::NUMBER) {
+          return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                                "cannot cast jsonb value to type {}",
+                                target.Name());
+        }
+        return ParseFromText(target, node.num_val.raw);
+      }
+      break;
+    }
+
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
     case TypeId::TEXT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -1106,5 +2004,232 @@ Result<Value> Value::CastTo(LogicalType target) const {
       SqlState::FEATURE_NOT_SUPPORTED,
       "cannot cast type " + type_.Name() + " to " + target.Name());
 }
+
+// =============================================================================
+// Shared Civil-Calendar & Temporal Arithmetic Helpers (`datetime_utils`)
+// =============================================================================
+
+namespace datetime_utils {
+
+int64_t PgDaysFromCivil(int64_t year, unsigned month, unsigned day) noexcept {
+  return UnixDaysFromCivil(year, month, day) - kPgUnixEpochDayOffset;
+}
+
+void CivilFromPgDays(int64_t pg_days, int64_t* year, unsigned* month,
+                     unsigned* day) noexcept {
+  const CivilDate c = rocksql::CivilFromPgDays(pg_days);
+  if (year != nullptr) {
+    *year = c.year;
+  }
+  if (month != nullptr) {
+    *month = c.month;
+  }
+  if (day != nullptr) {
+    *day = c.day;
+  }
+}
+
+unsigned DaysInMonth(int64_t year, unsigned month) noexcept {
+  return static_cast<unsigned>(
+      rocksql::DaysInMonth(year, static_cast<int>(month)));
+}
+
+std::pair<int64_t, int64_t> FloorDivTimestamp(int64_t pg_usecs) noexcept {
+  return rocksql::FloorDivTimestamp(pg_usecs);
+}
+
+std::string FormatIsoDate(int64_t pg_days) {
+  return rocksql::FormatIsoDate(pg_days);
+}
+
+int64_t CurrentUtcPgUsecs() noexcept {
+  const auto now = std::chrono::system_clock::now();
+  const int64_t unix_usecs =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          now.time_since_epoch())
+          .count();
+  return unix_usecs - kPgEpochUnixSec * kUsecsPerSec;
+}
+
+Result<int64_t> AddIntervalToTimestamp(int64_t ts_usecs, const PgInterval& iv) {
+  int64_t result = ts_usecs;
+
+  // 1. Add calendar months with PostgreSQL end-of-month clamping (e.g.
+  //    `2026-01-31 + 1 mon = 2026-02-28`).
+  if (iv.months != 0) {
+    const auto [pg_days, rem_usecs] = rocksql::FloorDivTimestamp(result);
+    const CivilDate c = rocksql::CivilFromPgDays(pg_days);
+
+    const int64_t total_months =
+        (c.year * 12LL + static_cast<int64_t>(c.month - 1)) +
+        static_cast<int64_t>(iv.months);
+    int64_t new_year = total_months / 12LL;
+    int64_t new_month0 = total_months % 12LL;
+    if (new_month0 < 0) {
+      new_month0 += 12LL;
+      --new_year;
+    }
+    const unsigned new_month = static_cast<unsigned>(new_month0 + 1);
+    const unsigned max_day = DaysInMonth(new_year, new_month);
+    const unsigned new_day = std::min(c.day, max_day);
+
+    const int64_t new_pg_days = PgDaysFromCivil(new_year, new_month, new_day);
+    int64_t base_usecs = 0;
+    if (__builtin_mul_overflow(new_pg_days, kUsecsPerDay, &base_usecs) ||
+        __builtin_add_overflow(base_usecs, rem_usecs, &result)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "timestamp out of range");
+    }
+  }
+
+  // 2. Add calendar days.
+  if (iv.days != 0) {
+    int64_t day_usecs = 0;
+    if (__builtin_mul_overflow(static_cast<int64_t>(iv.days), kUsecsPerDay,
+                               &day_usecs) ||
+        __builtin_add_overflow(result, day_usecs, &result)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "timestamp out of range");
+    }
+  }
+
+  // 3. Add exact microseconds.
+  if (iv.usecs != 0) {
+    if (__builtin_add_overflow(result, iv.usecs, &result)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "timestamp out of range");
+    }
+  }
+
+  return result;
+}
+
+Result<int64_t> AddIntervalToTimestampTz(int64_t tz_usecs, const PgInterval& iv,
+                                         const TimeZoneSpec* tz) {
+  int64_t cur_utc = tz_usecs;
+
+  // PostgreSQL DST-aware semantics: calendar `months` and `days` shift local
+  // wall-clock time in the active session timezone (so `+ 1 day` across a DST
+  // boundary stays at the same wall-clock hour), whereas `usecs` (`hours` /
+  // `minutes` / `seconds`) shift exact elapsed UTC time.
+  if (iv.months != 0 || iv.days != 0) {
+    const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : CurrentTimeZone();
+    const LocalTimeInfo local = active_tz->UtcToLocal(cur_utc);
+    const PgInterval cal_only{iv.months, iv.days, 0};
+    auto shifted_local = AddIntervalToTimestamp(local.local_pg_usecs, cal_only);
+    if (!shifted_local.ok()) {
+      return shifted_local.status();
+    }
+    cur_utc = active_tz->LocalToUtc(shifted_local.value());
+  }
+
+  if (iv.usecs != 0) {
+    if (__builtin_add_overflow(cur_utc, iv.usecs, &cur_utc)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "timestamp out of range");
+    }
+  }
+
+  return cur_utc;
+}
+
+Result<PgInterval> SubTimestampsToInterval(int64_t a_usecs, int64_t b_usecs) {
+  int64_t diff = 0;
+  if (__builtin_sub_overflow(a_usecs, b_usecs, &diff)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+  // Match PostgreSQL `timestamp_mi` (`interval_justify_hours`): split full
+  // 24-hour chunks into `days` while keeping the remainder in `usecs`.
+  const int64_t days = diff / kUsecsPerDay;
+  const int64_t rem = diff % kUsecsPerDay;
+  if (days < std::numeric_limits<int32_t>::min() ||
+      days > std::numeric_limits<int32_t>::max()) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+  return PgInterval{0, static_cast<int32_t>(days), rem};
+}
+
+Result<PgInterval> NegateInterval(const PgInterval& iv) {
+  if (iv.months == std::numeric_limits<int32_t>::min() ||
+      iv.days == std::numeric_limits<int32_t>::min() ||
+      iv.usecs == std::numeric_limits<int64_t>::min()) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+  return PgInterval{-iv.months, -iv.days, -iv.usecs};
+}
+
+Result<PgInterval> AddIntervals(const PgInterval& a, const PgInterval& b) {
+  int32_t months = 0;
+  int32_t days = 0;
+  int64_t usecs = 0;
+  if (__builtin_add_overflow(a.months, b.months, &months) ||
+      __builtin_add_overflow(a.days, b.days, &days) ||
+      __builtin_add_overflow(a.usecs, b.usecs, &usecs)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+  return PgInterval{months, days, usecs};
+}
+
+Result<PgInterval> SubIntervals(const PgInterval& a, const PgInterval& b) {
+  int32_t months = 0;
+  int32_t days = 0;
+  int64_t usecs = 0;
+  if (__builtin_sub_overflow(a.months, b.months, &months) ||
+      __builtin_sub_overflow(a.days, b.days, &days) ||
+      __builtin_sub_overflow(a.usecs, b.usecs, &usecs)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+  return PgInterval{months, days, usecs};
+}
+
+Result<PgInterval> ScaleInterval(const PgInterval& iv, double factor) {
+  if (std::isnan(factor) || std::isinf(factor)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+
+  // Match PostgreSQL `interval_mul`: cascade fractional months -> days (30d/mo)
+  // and fractional days -> usecs (24h/day).
+  const double month_d = static_cast<double>(iv.months) * factor;
+  const double whole_months = std::trunc(month_d);
+  const double frac_months = month_d - whole_months;
+
+  const double day_d =
+      static_cast<double>(iv.days) * factor + frac_months * 30.0;
+  const double whole_days = std::trunc(day_d);
+  const double frac_days = day_d - whole_days;
+
+  const double usec_d = static_cast<double>(iv.usecs) * factor +
+                        frac_days * static_cast<double>(kUsecsPerDay);
+
+  if (!std::isfinite(whole_months) || !std::isfinite(whole_days) ||
+      !std::isfinite(usec_d) ||
+      whole_months < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+      whole_months > static_cast<double>(std::numeric_limits<int32_t>::max()) ||
+      whole_days < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+      whole_days > static_cast<double>(std::numeric_limits<int32_t>::max()) ||
+      usec_d < -std::ldexp(1.0, 63) || usec_d >= std::ldexp(1.0, 63)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "interval out of range");
+  }
+
+  return PgInterval{static_cast<int32_t>(whole_months),
+                    static_cast<int32_t>(whole_days),
+                    static_cast<int64_t>(std::llround(usec_d))};
+}
+
+Result<PgInterval> DivideInterval(const PgInterval& iv, double divisor) {
+  if (divisor == 0.0) {
+    return Status::Error(SqlState::DIVISION_BY_ZERO, "division by zero");
+  }
+  return ScaleInterval(iv, 1.0 / divisor);
+}
+
+}  // namespace datetime_utils
 
 }  // namespace rocksql

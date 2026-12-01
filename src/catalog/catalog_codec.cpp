@@ -251,6 +251,16 @@ std::string_view TypeToCatalogString(TypeId id) noexcept {
       return "DATE";
     case TypeId::TIMESTAMP:
       return "TIMESTAMP";
+    case TypeId::TIMESTAMPTZ:
+      return "TIMESTAMPTZ";
+    case TypeId::INTERVAL:
+      return "INTERVAL";
+    case TypeId::UUID:
+      return "UUID";
+    case TypeId::BYTEA:
+      return "BYTEA";
+    case TypeId::JSONB:
+      return "JSONB";
     case TypeId::INVALID:
     case TypeId::SQL_NULL:
       return "INVALID";
@@ -282,6 +292,21 @@ Result<LogicalType> TypeFromCatalogString(std::string_view s) {
   }
   if (s == "TIMESTAMP") {
     return LogicalType{TypeId::TIMESTAMP};
+  }
+  if (s == "TIMESTAMPTZ") {
+    return LogicalType{TypeId::TIMESTAMPTZ};
+  }
+  if (s == "INTERVAL") {
+    return LogicalType{TypeId::INTERVAL};
+  }
+  if (s == "UUID") {
+    return LogicalType{TypeId::UUID};
+  }
+  if (s == "BYTEA") {
+    return LogicalType{TypeId::BYTEA};
+  }
+  if (s == "JSONB") {
+    return LogicalType{TypeId::JSONB};
   }
   return Status::Error(
       SqlState::INTERNAL_ERROR,

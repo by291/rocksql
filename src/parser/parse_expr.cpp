@@ -162,7 +162,9 @@ GetSimpleTypeTable() {
       {"name", {TypeId::TEXT, "type modifiers on TEXT/NAME"}},
 
       {"date", {TypeId::DATE, "type modifiers on DATE"}},
-      {"timestamp", {TypeId::TIMESTAMP, "type modifiers on TIMESTAMP"}},
+      {"uuid", {TypeId::UUID, "type modifiers on UUID"}},
+      {"bytea", {TypeId::BYTEA, "type modifiers on BYTEA"}},
+      {"jsonb", {TypeId::JSONB, "type modifiers on JSONB"}},
   };
   return kTable;
 }
@@ -572,6 +574,16 @@ const std::unordered_map<std::string_view, ast::BinaryOp>& GetBinaryOpTable() {
       {"!~", ast::BinaryOp::REGEX_NOT_MATCH},
       {"~*", ast::BinaryOp::REGEX_IMATCH},
       {"!~*", ast::BinaryOp::REGEX_NOT_IMATCH},
+      {"->", ast::BinaryOp::JSON_GET},
+      {"->>", ast::BinaryOp::JSON_GET_TEXT},
+      {"#>", ast::BinaryOp::JSON_PATH},
+      {"#>>", ast::BinaryOp::JSON_PATH_TEXT},
+      {"@>", ast::BinaryOp::JSON_CONTAINS},
+      {"<@", ast::BinaryOp::JSON_CONTAINED_BY},
+      {"?", ast::BinaryOp::JSON_EXISTS},
+      {"?|", ast::BinaryOp::JSON_EXISTS_ANY},
+      {"?&", ast::BinaryOp::JSON_EXISTS_ALL},
+      {"#-", ast::BinaryOp::JSON_DELETE_PATH},
   };
   return kOps;
 }
@@ -1082,7 +1094,8 @@ Result<std::unique_ptr<ast::Expr>> ParseCollateClause(
 }
 
 // Translates PostgreSQL's parens-free SQL value keywords (`CURRENT_SCHEMA`,
-// `CURRENT_CATALOG`) into zero-argument built-in function calls.
+// `CURRENT_CATALOG`, `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`)
+// into zero-argument built-in function calls.
 Result<std::unique_ptr<ast::Expr>> ParseSQLValueFunction(
     const PgQuery__SQLValueFunction& svf) {
   switch (svf.op) {
@@ -1094,11 +1107,77 @@ Result<std::unique_ptr<ast::Expr>> ParseSQLValueFunction(
       return std::make_unique<ast::FuncCallExpr>(
           "current_database", std::vector<std::unique_ptr<ast::Expr>>{});
 
+    case PG_QUERY__SQLVALUE_FUNCTION_OP__SVFOP_CURRENT_DATE:
+      return std::make_unique<ast::FuncCallExpr>(
+          "current_date", std::vector<std::unique_ptr<ast::Expr>>{});
+
+    case PG_QUERY__SQLVALUE_FUNCTION_OP__SVFOP_CURRENT_TIMESTAMP:
+    case PG_QUERY__SQLVALUE_FUNCTION_OP__SVFOP_CURRENT_TIMESTAMP_N:
+      return std::make_unique<ast::FuncCallExpr>(
+          "current_timestamp", std::vector<std::unique_ptr<ast::Expr>>{});
+
+    case PG_QUERY__SQLVALUE_FUNCTION_OP__SVFOP_LOCALTIMESTAMP:
+    case PG_QUERY__SQLVALUE_FUNCTION_OP__SVFOP_LOCALTIMESTAMP_N:
+      return std::make_unique<ast::FuncCallExpr>(
+          "localtimestamp", std::vector<std::unique_ptr<ast::Expr>>{});
+
     default:
       return Unsupported(fmt::format(
           "SQL value function '{}'",
           PbEnumName(pg_query__sqlvalue_function_op__descriptor, svf.op)));
   }
+}
+
+// Translates PostgreSQL `GREATEST(a, b, ...)` / `LEAST(a, b, ...)` (`MinMaxExpr`)
+// into standard built-in variadic function calls.
+Result<std::unique_ptr<ast::Expr>> ParseMinMaxExpr(
+    const PgQuery__MinMaxExpr& mm) {
+  std::string fn_name;
+  switch (mm.op) {
+    case PG_QUERY__MIN_MAX_OP__IS_GREATEST:
+      fn_name = "greatest";
+      break;
+    case PG_QUERY__MIN_MAX_OP__IS_LEAST:
+      fn_name = "least";
+      break;
+    default:
+      return Unsupported("unknown MinMaxExpr operator");
+  }
+
+  const auto raw_args = PbNodes(mm.args, mm.n_args);
+  if (raw_args.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "GREATEST/LEAST requires at least 1 argument");
+  }
+
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  args.reserve(raw_args.size());
+  for (const PgQuery__Node* a_node : raw_args) {
+    auto a_res = ParseExpr(a_node);
+    if (!a_res.ok()) return a_res.status();
+    args.push_back(std::move(a_res).value());
+  }
+
+  return std::make_unique<ast::FuncCallExpr>(std::move(fn_name),
+                                             std::move(args));
+}
+
+// Translates PostgreSQL `ARRAY[e1, e2, ...]` (`A_ArrayExpr`) into an internal
+// `__make_pg_array(...)` helper producing PG array-formatted `TEXT` (`{e1,e2}`),
+// enabling `doc #> ARRAY['a', '0']` and `doc ?| ARRAY['k1', 'k2']`.
+Result<std::unique_ptr<ast::Expr>> ParseAArrayExpr(
+    const PgQuery__AArrayExpr& arr) {
+  const auto elems = PbNodes(arr.elements, arr.n_elements);
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  args.reserve(elems.size());
+  for (const PgQuery__Node* elem : elems) {
+    auto e_res = ParseExpr(elem);
+    if (!e_res.ok()) return e_res.status();
+    args.push_back(std::move(e_res).value());
+  }
+
+  return std::make_unique<ast::FuncCallExpr>("__make_pg_array",
+                                             std::move(args));
 }
 
 // Converts array subscript chains (`arr[i][j]`) into nested
@@ -1272,8 +1351,48 @@ Result<LogicalType> ParseTypeName(const PgQuery__TypeName& type_name,
                                                  static_cast<uint8_t>(s_val)));
   }
 
-  if (raw_name == "timestamptz") {
-    return Unsupported("TIMESTAMP WITH TIME ZONE / TIMESTAMPTZ");
+  if (raw_name == "timestamp" || raw_name == "timestamptz") {
+    // PostgreSQL accepts optional fractional-second precision `(0..6)` on both
+    // `TIMESTAMP(p)` and `TIMESTAMPTZ(p)` (`TIMESTAMP(p) WITH TIME ZONE`).
+    if (has_typmods) {
+      if (typmods.size() != 1) {
+        return Status::Errorf(SqlState::SYNTAX_ERROR,
+                              "invalid type modifier for type {}", raw_name);
+      }
+      auto prec = ParseTypeModInt(typmods[0]);
+      if (!prec.ok()) return prec.status();
+      if (prec.value() < 0 || prec.value() > 6) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "TIMESTAMP({}) precision must be between 0 and 6", prec.value());
+      }
+    }
+    return maybe_array_type(
+        LogicalType{(raw_name == "timestamptz") ? TypeId::TIMESTAMPTZ
+                                                : TypeId::TIMESTAMP});
+  }
+
+  if (raw_name == "interval") {
+    // PostgreSQL emits either `[]`, `[field_mask]` (e.g. `INTERVAL '1' DAY`),
+    // or `[field_mask, precision]` (`INTERVAL DAY TO SECOND(3)`).
+    if (has_typmods) {
+      if (typmods.size() > 2) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "invalid type modifier for type interval");
+      }
+      auto mask_res = ParseTypeModInt(typmods[0]);
+      if (!mask_res.ok()) return mask_res.status();
+      if (typmods.size() == 2) {
+        auto prec = ParseTypeModInt(typmods[1]);
+        if (!prec.ok()) return prec.status();
+        if (prec.value() < 0 || prec.value() > 6) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "INTERVAL({}) precision must be between 0 and 6", prec.value());
+        }
+      }
+    }
+    return maybe_array_type(LogicalType{TypeId::INTERVAL});
   }
 
   return Unsupported(fmt::format("data type '{}'", raw_name));
@@ -1565,6 +1684,14 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
     case PG_QUERY__NODE__NODE_SQLVALUE_FUNCTION:
       if (node->sqlvalue_function == nullptr) break;
       return ParseSQLValueFunction(*node->sqlvalue_function);
+
+    case PG_QUERY__NODE__NODE_MIN_MAX_EXPR:
+      if (node->min_max_expr == nullptr) break;
+      return ParseMinMaxExpr(*node->min_max_expr);
+
+    case PG_QUERY__NODE__NODE_A_ARRAY_EXPR:
+      if (node->a_array_expr == nullptr) break;
+      return ParseAArrayExpr(*node->a_array_expr);
 
     case PG_QUERY__NODE__NODE_A_INDIRECTION:
       if (node->a_indirection == nullptr) break;

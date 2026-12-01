@@ -69,6 +69,7 @@ std::vector<std::vector<Value>> MaterializePgType(
 
   static constexpr PgTypeSeed kTypes[] = {
       {16, "bool", 1, true, "B", true, 0},
+      {17, "bytea", -1, false, "U", false, 0},
       {18, "char", 1, true, "Z", false, 0},
       {19, "name", 64, false, "S", false, kDefaultCollationOid},
       {20, "int8", 8, true, "N", false, 0},
@@ -78,7 +79,11 @@ std::vector<std::vector<Value>> MaterializePgType(
       {701, "float8", 8, true, "N", true, 0},
       {1082, "date", 4, true, "D", false, 0},
       {1114, "timestamp", 8, true, "D", false, 0},
+      {1184, "timestamptz", 8, true, "D", true, 0},
+      {1186, "interval", 16, false, "T", true, 0},
       {1700, "numeric", -1, false, "N", false, 0},
+      {2950, "uuid", 16, false, "U", false, 0},
+      {3802, "jsonb", -1, false, "U", false, 0},
   };
 
   std::vector<std::vector<Value>> rows;
@@ -216,7 +221,7 @@ void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry) {
   registry.RegisterTable(VirtualTable{
       .name = "pg_type",
       .columns = kPgTypeCols,
-      .estimate_rows = &EstimateFixedRows<11>,
+      .estimate_rows = &EstimateFixedRows<16>,
       .materialize = &MaterializePgType,
   });
 

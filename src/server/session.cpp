@@ -481,8 +481,21 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
     const PhysicalPlanNode& physical_plan, Transaction* txn, Catalog* catalog,
     bool collect_telemetry, const ExecContext* exec_ctx,
     double* out_elapsed_ms) {
+  ExecContext run_ctx;
+  if (exec_ctx != nullptr) {
+    run_ctx = *exec_ctx;
+  }
+  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+  if (run_ctx.txn_start_pg_usecs == 0) {
+    run_ctx.txn_start_pg_usecs =
+        (txn != nullptr) ? txn->start_pg_usecs() : now_usecs;
+  }
+  if (run_ctx.stmt_start_pg_usecs == 0) {
+    run_ctx.stmt_start_pg_usecs = now_usecs;
+  }
+
   auto exec_res = PipelineBuilder::BuildExecutor(
-      physical_plan, txn, catalog, collect_telemetry, exec_ctx);
+      physical_plan, txn, catalog, collect_telemetry, &run_ctx);
   if (!exec_res.ok()) {
     return exec_res.status();
   }
@@ -562,6 +575,12 @@ Session::Session(Database* db, SessionInitInfo init)
     }
   }
   reset_gucs_.application_name = init.application_name;
+  if (!init.timezone.empty()) {
+    if (auto tz_res = ResolveTimeZone(init.timezone); tz_res.ok()) {
+      reset_gucs_.timezone_spec = std::move(tz_res).value();
+      reset_gucs_.timezone = reset_gucs_.timezone_spec->name();
+    }
+  }
   gucs_ = GucFrame{reset_gucs_, reset_gucs_};
 
   activity_ = std::make_shared<SessionActivity>(
@@ -1211,6 +1230,7 @@ Result<QueryResult> Session::ExecuteStatement(
   // Activate this session's effective `search_path` for MDL extraction,
   // binding, planning, execution, and `pg_catalog` introspection functions.
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
 
   auto dispatch = [&]() -> Result<QueryResult> {
     switch (txn_state_) {
@@ -2011,6 +2031,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   // ---------------------------------------------------------------------------
   const uint64_t cur_ddl_epoch = catalog->ddl_epoch();
   const std::vector<std::string>& cur_search_path = gucs_.effective.search_path;
+  const std::string& cur_timezone = gucs_.effective.timezone;
   const std::vector<LogicalType> cur_param_types =
       (param_type_hints != nullptr) ? *param_type_hints
                                     : std::vector<LogicalType>{};
@@ -2033,13 +2054,14 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       const CachedGenericPlan& gp = *plan_cache->generic_plan;
       fingerprint_valid =
           gp.ddl_epoch == cur_ddl_epoch && gp.search_path == cur_search_path &&
-          gp.param_types == cur_param_types &&
+          gp.timezone == cur_timezone && gp.param_types == cur_param_types &&
           stats_versions_match(gp.table_stats_versions);
     }
     if (fingerprint_valid && plan_cache->warmup_tracked) {
       fingerprint_valid =
           plan_cache->tracked_ddl_epoch == cur_ddl_epoch &&
           plan_cache->tracked_search_path == cur_search_path &&
+          plan_cache->tracked_timezone == cur_timezone &&
           plan_cache->tracked_param_types == cur_param_types &&
           stats_versions_match(plan_cache->tracked_stats_versions);
     }
@@ -2049,6 +2071,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       plan_cache->warmup_tracked = false;
       plan_cache->tracked_ddl_epoch = 0;
       plan_cache->tracked_search_path.clear();
+      plan_cache->tracked_timezone.clear();
       plan_cache->tracked_param_types.clear();
       plan_cache->tracked_stats_versions.clear();
       plan_cache->custom_plan_count = 0;
@@ -2153,6 +2176,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     entry.estimated_cost = entry.physical_plan->estimated_cost;
     entry.ddl_epoch = cur_ddl_epoch;
     entry.search_path = cur_search_path;
+    entry.timezone = cur_timezone;
     entry.param_types = cur_param_types;
     entry.table_stats_versions = std::move(stats_versions);
     entry.max_index_created_commit_ts =
@@ -2230,6 +2254,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     plan_cache->warmup_tracked = true;
     plan_cache->tracked_ddl_epoch = cur_ddl_epoch;
     plan_cache->tracked_search_path = cur_search_path;
+    plan_cache->tracked_timezone = cur_timezone;
     plan_cache->tracked_param_types = cur_param_types;
     plan_cache->tracked_stats_versions = std::move(custom.stats_versions);
     ++plan_cache->custom_plan_count;
@@ -2404,6 +2429,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
 
   const bool is_idle = (txn_state_ == TxnState::IDLE);
   std::unique_ptr<Transaction> owned_txn;
@@ -2621,6 +2647,10 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       gucs_.effective.lock_timeout_ms, &seq_state_);
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
+  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+  stream_ctx.txn_start_pg_usecs =
+      (state->txn != nullptr) ? state->txn->start_pg_usecs() : now_usecs;
+  stream_ctx.stmt_start_pg_usecs = now_usecs;
 
   auto exec_res = PipelineBuilder::BuildExecutor(
       *state->plan_keepalive, state->txn, catalog, /*collect_telemetry=*/false,
@@ -2656,6 +2686,7 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   }
 
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (state->is_idle_autocommit || state->txn == nullptr)
           ? 0
@@ -2792,6 +2823,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
   StreamingQueryState* st = stream.get();
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
 
@@ -3111,6 +3143,7 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   const auto stmt_started_at = sq.stmt_started_at;
 
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
+  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
 

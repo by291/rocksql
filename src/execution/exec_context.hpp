@@ -134,6 +134,13 @@ struct ExecContext {
   // tests that do not execute sequence functions).
   SessionSequenceState* seq_state = nullptr;
 
+  // Transaction-start and statement-start timestamps in UTC PostgreSQL
+  // microseconds (`0` sentinel falls back to current system clock in
+  // standalone unit tests). Backs `now()` / `current_timestamp` /
+  // `transaction_timestamp()` and `statement_timestamp()`.
+  int64_t txn_start_pg_usecs = 0;
+  int64_t stmt_start_pg_usecs = 0;
+
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).
   // Performs ONLY lock-free atomic loads (zero syscalls) when

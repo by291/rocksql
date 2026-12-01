@@ -72,6 +72,7 @@ FROM pg_catalog.pg_type
 ORDER BY oid
 ----
 16	bool
+17	bytea
 18	char
 19	name
 20	int8
@@ -81,7 +82,11 @@ ORDER BY oid
 701	float8
 1082	date
 1114	timestamp
+1184	timestamptz
+1186	interval
 1700	numeric
+2950	uuid
+3802	jsonb
 
 query IIII nosort
 SELECT

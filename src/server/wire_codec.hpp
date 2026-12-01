@@ -28,6 +28,7 @@
 
 namespace rocksql {
 class DataChunk;
+class TimeZoneSpec;
 class Value;
 }  // namespace rocksql
 
@@ -137,13 +138,17 @@ class PayloadReader {
 // -----------------------------------------------------------------------------
 
 // Appends one PostgreSQL v3 `DataRow` ('D') frame from a materialized row.
-void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row);
+// When `tz != nullptr`, `TIMESTAMPTZ` values format in `*tz` (async-safe on
+// shared `io_context` threads without relying on `thread_local`).
+void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row,
+                   const TimeZoneSpec* tz = nullptr);
 
 // Encodes rows `[start_row, end_row)` directly from columnar `DataChunk`
 // `Vector`s as PostgreSQL v3 `DataRow` ('D') frames without allocating
 // intermediate `std::vector<Value>` row tuples.
 void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
-                         size_t start_row, size_t end_row);
+                         size_t start_row, size_t end_row,
+                         const TimeZoneSpec* tz = nullptr);
 
 // Appends a `CommandComplete` ('C') frame carrying `tag`.
 void AppendCommandComplete(PacketBuffer* buf, std::string_view tag);

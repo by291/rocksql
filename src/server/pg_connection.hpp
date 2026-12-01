@@ -59,6 +59,11 @@ class PgConnection {
   // mode; returns false iff writing to the client socket fails.
   [[nodiscard]] asio::awaitable<bool> EmitExtendedError(const Status& err);
 
+  // Emits `ParameterStatus('TimeZone', ...)` ('S') whenever `session_`'s
+  // effective `TimeZone` changed (via `SET`, `RESET`, `ROLLBACK`, or savepoint
+  // rollback), keeping wire drivers (`psql`/`psycopg`/JDBC) synchronized.
+  [[nodiscard]] asio::awaitable<bool> SyncReportedTimeZone();
+
   // Checks after a `worker_pool_` operation whether `25P03` (idle-in-txn
   // timeout) or `57P01` / `activity_->IsTerminated()` (administrator terminate)
   // occurred. If so, aborts any open transaction, sends a single `FATAL`
@@ -90,6 +95,7 @@ class PgConnection {
   std::unique_ptr<Session> session_;
   WorkerPool& worker_pool_;
   bool in_extended_error_ = false;
+  std::string last_reported_timezone_ = "UTC";
   std::string_view disconnect_reason_ = "io_error";
 };
 

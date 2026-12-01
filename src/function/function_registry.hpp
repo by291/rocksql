@@ -144,6 +144,8 @@ namespace function_detail {
 
 void RegisterMathFunctions(FunctionRegistry& registry);
 void RegisterStringFunctions(FunctionRegistry& registry);
+void RegisterDateTimeFunctions(FunctionRegistry& registry);
+void RegisterJsonbFunctions(FunctionRegistry& registry);
 void RegisterArrayFunctions(FunctionRegistry& registry);
 void RegisterPgCatalogFunctions(FunctionRegistry& registry);
 void RegisterSequenceFunctions(FunctionRegistry& registry);

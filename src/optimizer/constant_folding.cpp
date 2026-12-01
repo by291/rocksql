@@ -31,6 +31,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "execution/data_chunk.hpp"
+#include "common/jsonb_utils.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/vector.hpp"
 
@@ -107,6 +108,27 @@ int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
       const int64_t tb = b.GetTimestamp();
       return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
     }
+
+    case TypeId::TIMESTAMPTZ: {
+      const int64_t ta = a.GetTimestampTz();
+      const int64_t tb = b.GetTimestampTz();
+      return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
+    }
+
+    case TypeId::INTERVAL:
+      return ComparePgInterval(a.GetInterval(), b.GetInterval());
+
+    case TypeId::UUID:
+      return ComparePgUuid(a.GetUuid(), b.GetUuid());
+
+    case TypeId::BYTEA: {
+      const std::string& ba = a.GetBytea();
+      const std::string& bb = b.GetBytea();
+      return (ba < bb) ? -1 : ((ba > bb) ? 1 : 0);
+    }
+
+    case TypeId::JSONB:
+      return jsonb::CompareJsonbText(a.GetJsonb(), b.GetJsonb());
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -475,13 +497,54 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
       return TryFoldViaExecutor(bin);
 
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB: {
       if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
           bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
           bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
-        return std::make_unique<BoundConstantExpr>(Value::MakeBool(
-            ApplyComparison(bin.op, lval.GetTimestamp(), rval.GetTimestamp())));
+        const int cmp = CompareNonNullSqlValues(lval, rval);
+        bool res = false;
+        switch (bin.op) {
+          case BinaryOp::EQ:
+            res = (cmp == 0);
+            break;
+          case BinaryOp::NEQ:
+            res = (cmp != 0);
+            break;
+          case BinaryOp::LT:
+            res = (cmp < 0);
+            break;
+          case BinaryOp::LTE:
+            res = (cmp <= 0);
+            break;
+          case BinaryOp::GT:
+            res = (cmp > 0);
+            break;
+          case BinaryOp::GTE:
+            res = (cmp >= 0);
+            break;
+          default:
+            break;
+        }
+        return std::make_unique<BoundConstantExpr>(Value::MakeBool(res));
       }
-      return nullptr;
+
+      // Guard DST/TimeZone-dependent `TIMESTAMPTZ +/- INTERVAL` when calendar
+      // `months` or `days` are non-zero: must execute under active session TZ.
+      if ((lval.Type().id == TypeId::TIMESTAMPTZ &&
+           rval.Type().id == TypeId::INTERVAL &&
+           (rval.GetInterval().months != 0 || rval.GetInterval().days != 0)) ||
+          (rval.Type().id == TypeId::TIMESTAMPTZ &&
+           lval.Type().id == TypeId::INTERVAL &&
+           (lval.GetInterval().months != 0 || lval.GetInterval().days != 0))) {
+        return nullptr;
+      }
+
+      return TryFoldViaExecutor(bin);
+    }
 
     default:
       return nullptr;
@@ -678,6 +741,22 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
       if (c.arg != nullptr && c.arg->kind == BoundExprKind::CONSTANT) {
         const Value& src =
             static_cast<const BoundConstantExpr&>(*c.arg).value;
+        // Do NOT constant-fold casts involving `TIMESTAMPTZ` <-> (`TEXT`,
+        // `DATE`, `TIMESTAMP`) because parsing/formatting/zone conversion
+        // depends on the active session `TimeZone` GUC.
+        const TypeId st = src.Type().id;
+        const TypeId dt = c.return_type.id;
+        const bool tz_sensitive =
+            !src.IsNull() &&
+            ((st == TypeId::TIMESTAMPTZ &&
+              (dt == TypeId::TEXT || dt == TypeId::DATE ||
+               dt == TypeId::TIMESTAMP)) ||
+             (dt == TypeId::TIMESTAMPTZ &&
+              (st == TypeId::TEXT || st == TypeId::DATE ||
+               st == TypeId::TIMESTAMP)));
+        if (tz_sensitive) {
+          return expr;
+        }
         auto cast_res = src.CastTo(c.return_type);
         if (cast_res.ok()) {
           return std::make_unique<BoundConstantExpr>(

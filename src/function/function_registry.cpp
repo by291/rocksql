@@ -43,6 +43,8 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     // constructors.
     function_detail::RegisterMathFunctions(*reg);
     function_detail::RegisterStringFunctions(*reg);
+    function_detail::RegisterDateTimeFunctions(*reg);
+    function_detail::RegisterJsonbFunctions(*reg);
     function_detail::RegisterArrayFunctions(*reg);
     function_detail::RegisterPgCatalogFunctions(*reg);
     function_detail::RegisterSequenceFunctions(*reg);

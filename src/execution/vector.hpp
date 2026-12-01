@@ -115,7 +115,9 @@ struct VectorBuffer {
       std::vector<int64_t>,
       std::vector<double>,
       std::vector<std::string_view>,
-      std::vector<Int128>>;
+      std::vector<Int128>,
+      std::vector<PgInterval>,
+      std::vector<PgUuid>>;
 
   VectorBuffer(LogicalType col_type, size_t cap);
 
@@ -245,6 +247,11 @@ class Vector {
   [[nodiscard]] Int128 GetNumeric(size_t idx) const noexcept;
   [[nodiscard]] int32_t GetDate(size_t idx) const noexcept;
   [[nodiscard]] int64_t GetTimestamp(size_t idx) const noexcept;
+  [[nodiscard]] int64_t GetTimestampTz(size_t idx) const noexcept;
+  [[nodiscard]] PgInterval GetInterval(size_t idx) const noexcept;
+  [[nodiscard]] PgUuid GetUuid(size_t idx) const noexcept;
+  [[nodiscard]] std::string_view GetBytea(size_t idx) const noexcept;
+  [[nodiscard]] std::string_view GetJsonb(size_t idx) const noexcept;
 
   // Fast-path writers for FLAT (at `idx`) or CONSTANT (at `idx == 0`).
   void SetNull(size_t idx);
@@ -256,6 +263,11 @@ class Vector {
   void SetNumeric(size_t idx, Int128 val);
   void SetDate(size_t idx, int32_t val);
   void SetTimestamp(size_t idx, int64_t val);
+  void SetTimestampTz(size_t idx, int64_t val);
+  void SetInterval(size_t idx, PgInterval val);
+  void SetUuid(size_t idx, PgUuid val);
+  void SetBytea(size_t idx, std::string_view val);
+  void SetJsonb(size_t idx, std::string_view val);
 
   // Copies `val` into the underlying `StringHeap` for manual `GetData` writes.
   [[nodiscard]] std::string_view AddString(std::string_view val);

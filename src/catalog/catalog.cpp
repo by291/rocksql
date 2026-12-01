@@ -93,6 +93,11 @@ bool IsValidColumnStorageType(LogicalType type) noexcept {
     case TypeId::TEXT:
     case TypeId::DATE:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
       return true;
     case TypeId::NUMERIC:
       return LogicalType::IsValidNumericSpec(type.precision, type.scale);

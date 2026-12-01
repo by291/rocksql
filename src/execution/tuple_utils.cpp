@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/jsonb_utils.hpp"
 #include "execution/operator_base.hpp"
 #include "storage/key_codec.hpp"
 
@@ -99,6 +100,27 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
       const int64_t tb = b.GetTimestamp();
       return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
     }
+
+    case TypeId::TIMESTAMPTZ: {
+      const int64_t ta = a.GetTimestampTz();
+      const int64_t tb = b.GetTimestampTz();
+      return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
+    }
+
+    case TypeId::INTERVAL:
+      return ComparePgInterval(a.GetInterval(), b.GetInterval());
+
+    case TypeId::UUID:
+      return ComparePgUuid(a.GetUuid(), b.GetUuid());
+
+    case TypeId::BYTEA: {
+      const std::string& ba = a.GetBytea();
+      const std::string& bb = b.GetBytea();
+      return (ba < bb) ? -1 : ((ba > bb) ? 1 : 0);
+    }
+
+    case TypeId::JSONB:
+      return jsonb::CompareJsonbText(a.GetJsonb(), b.GetJsonb());
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

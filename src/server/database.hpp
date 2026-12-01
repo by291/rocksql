@@ -48,6 +48,7 @@ struct SessionInitInfo {
   std::string database = "rocksql";
   std::string application_name;
   std::string client_addr;
+  std::string timezone = "UTC";
 };
 
 class Database {

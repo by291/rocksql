@@ -17,6 +17,7 @@
 #include <rocksdb/slice.h>
 
 #include "common/session_activity.hpp"
+#include "common/value.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -36,6 +37,7 @@ Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
                          TxnBufferConfig txn_buffer_config)
     : txn_id_(txn_id),
       read_ts_(read_ts),
+      start_pg_usecs_(datetime_utils::CurrentUtcPgUsecs()),
       isolation_level_(isolation_level),
       access_mode_(access_mode),
       deferrable_(deferrable),

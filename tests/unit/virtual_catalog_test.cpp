@@ -143,7 +143,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       1.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_type"), nullptr),
-      11.0);
+      16.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_roles"), nullptr),
       1.0);

@@ -58,8 +58,15 @@ std::optional<double> NumericLikeToDouble(const Value& v) noexcept {
       return static_cast<double>(v.GetDate());
     case TypeId::TIMESTAMP:
       return static_cast<double>(v.GetTimestamp());
+    case TypeId::TIMESTAMPTZ:
+      return static_cast<double>(v.GetTimestampTz());
+    case TypeId::INTERVAL:
+      return static_cast<double>(IntervalTotalUsecs(v.GetInterval()));
     case TypeId::BOOLEAN:
     case TypeId::TEXT:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return std::nullopt;

@@ -51,12 +51,17 @@ enum class FunctionVolatility {
   // Pure deterministic function of its arguments — safe to constant-fold.
   IMMUTABLE,
 
+  // Constant within a single statement/transaction or dependent on session
+  // settings such as `TimeZone` (`now()`, `current_date`, `date_trunc` on
+  // `TIMESTAMPTZ`) — must NOT be constant-folded during stateless RBO.
+  STABLE,
+
   // Reads live metadata from `ExecContext::catalog` — must NOT be folded in
   // stateless RBO (e.g. `pg_get_indexdef`, `pg_relation_is_publishable`).
   CATALOG_DEPENDENT,
 
-  // Non-deterministic or side-effectful (e.g. future `now()`, `random()`) —
-  // must NEVER be constant-folded.
+  // Non-deterministic or side-effectful (`random()`, `clock_timestamp()`,
+  // `gen_random_uuid()`, `nextval()`) — must NEVER be constant-folded.
   VOLATILE,
 };
 

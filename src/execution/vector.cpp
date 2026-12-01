@@ -19,13 +19,20 @@ VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
       return std::vector<int32_t>(capacity, 0);
     case TypeId::INT8:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
       return std::vector<int64_t>(capacity, 0);
     case TypeId::FLOAT8:
       return std::vector<double>(capacity, 0.0);
     case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
       return std::vector<std::string_view>(capacity);
     case TypeId::NUMERIC:
       return std::vector<Int128>(capacity, 0);
+    case TypeId::INTERVAL:
+      return std::vector<PgInterval>(capacity);
+    case TypeId::UUID:
+      return std::vector<PgUuid>(capacity);
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return std::monostate{};
@@ -93,10 +100,10 @@ void VectorBuffer::Reset(size_t new_capacity) {
   if (new_capacity > capacity) {
     capacity = new_capacity;
     data = MakeStorage(type, capacity);
-  } else if (type.id == TypeId::TEXT) {
-    // Clear stale `std::string_view` slots before `string_heap.Reset()` frees
-    // `large_blocks_` / overflow blocks; otherwise `DetachForWrite()` could
-    // dereference freed strings at unused valid slots `[0..capacity)`.
+  } else if (type.IsVarLenBytes()) {
+    // Clear stale `std::string_view` slots for TEXT/BYTEA/JSONB before
+    // `string_heap.Reset()` frees `large_blocks_` / overflow blocks; otherwise
+    // `DetachForWrite()` could dereference freed slices at unused valid slots.
     auto& strings = std::get<std::vector<std::string_view>>(data);
     std::fill(strings.begin(), strings.end(), std::string_view{});
   }
@@ -237,6 +244,7 @@ void Vector::Flatten(size_t count) {
         break;
       case TypeId::INT8:
       case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
         std::get<std::vector<int64_t>>(flat_buf->data)[i] =
             std::get<std::vector<int64_t>>(buffer_->data)[phys];
         break;
@@ -248,7 +256,17 @@ void Vector::Flatten(size_t count) {
         std::get<std::vector<Int128>>(flat_buf->data)[i] =
             std::get<std::vector<Int128>>(buffer_->data)[phys];
         break;
-      case TypeId::TEXT: {
+      case TypeId::INTERVAL:
+        std::get<std::vector<PgInterval>>(flat_buf->data)[i] =
+            std::get<std::vector<PgInterval>>(buffer_->data)[phys];
+        break;
+      case TypeId::UUID:
+        std::get<std::vector<PgUuid>>(flat_buf->data)[i] =
+            std::get<std::vector<PgUuid>>(buffer_->data)[phys];
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+      case TypeId::JSONB: {
         const std::string_view sv =
             std::get<std::vector<std::string_view>>(buffer_->data)[phys];
         std::get<std::vector<std::string_view>>(flat_buf->data)[i] =
@@ -308,6 +326,25 @@ Value Vector::GetValue(size_t idx) const {
     case TypeId::TIMESTAMP:
       return Value::MakeTimestamp(
           std::get<std::vector<int64_t>>(buffer_->data)[phys]);
+    case TypeId::TIMESTAMPTZ:
+      return Value::MakeTimestampTz(
+          std::get<std::vector<int64_t>>(buffer_->data)[phys]);
+    case TypeId::INTERVAL:
+      return Value::MakeInterval(
+          std::get<std::vector<PgInterval>>(buffer_->data)[phys]);
+    case TypeId::UUID:
+      return Value::MakeUuid(
+          std::get<std::vector<PgUuid>>(buffer_->data)[phys]);
+    case TypeId::BYTEA: {
+      const std::string_view sv =
+          std::get<std::vector<std::string_view>>(buffer_->data)[phys];
+      return Value::MakeBytea(std::string(sv));
+    }
+    case TypeId::JSONB: {
+      const std::string_view sv =
+          std::get<std::vector<std::string_view>>(buffer_->data)[phys];
+      return Value::MakeJsonb(std::string(sv));
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null(type_);
@@ -353,6 +390,21 @@ void Vector::SetValue(size_t idx, const Value& v) {
       break;
     case TypeId::TIMESTAMP:
       SetTimestamp(phys, v.GetTimestamp());
+      break;
+    case TypeId::TIMESTAMPTZ:
+      SetTimestampTz(phys, v.GetTimestampTz());
+      break;
+    case TypeId::INTERVAL:
+      SetInterval(phys, v.GetInterval());
+      break;
+    case TypeId::UUID:
+      SetUuid(phys, v.GetUuid());
+      break;
+    case TypeId::BYTEA:
+      SetBytea(phys, v.GetBytea());
+      break;
+    case TypeId::JSONB:
+      SetJsonb(phys, v.GetJsonb());
       break;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -401,6 +453,33 @@ int32_t Vector::GetDate(size_t idx) const noexcept {
 int64_t Vector::GetTimestamp(size_t idx) const noexcept {
   assert(type_.id == TypeId::TIMESTAMP);
   return std::get<std::vector<int64_t>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+int64_t Vector::GetTimestampTz(size_t idx) const noexcept {
+  assert(type_.id == TypeId::TIMESTAMPTZ);
+  return std::get<std::vector<int64_t>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+PgInterval Vector::GetInterval(size_t idx) const noexcept {
+  assert(type_.id == TypeId::INTERVAL);
+  return std::get<std::vector<PgInterval>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+PgUuid Vector::GetUuid(size_t idx) const noexcept {
+  assert(type_.id == TypeId::UUID);
+  return std::get<std::vector<PgUuid>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+std::string_view Vector::GetBytea(size_t idx) const noexcept {
+  assert(type_.id == TypeId::BYTEA);
+  return std::get<std::vector<std::string_view>>(
+      buffer_->data)[PhysicalIndex(idx)];
+}
+
+std::string_view Vector::GetJsonb(size_t idx) const noexcept {
+  assert(type_.id == TypeId::JSONB);
+  return std::get<std::vector<std::string_view>>(
+      buffer_->data)[PhysicalIndex(idx)];
 }
 
 void Vector::SetNull(size_t idx) {
@@ -475,6 +554,50 @@ void Vector::SetTimestamp(size_t idx, int64_t val) {
   std::get<std::vector<int64_t>>(buffer_->data)[phys] = val;
 }
 
+void Vector::SetTimestampTz(size_t idx, int64_t val) {
+  assert(vector_type_ != VectorType::DICTIONARY &&
+         type_.id == TypeId::TIMESTAMPTZ);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<int64_t>>(buffer_->data)[phys] = val;
+}
+
+void Vector::SetInterval(size_t idx, PgInterval val) {
+  assert(vector_type_ != VectorType::DICTIONARY &&
+         type_.id == TypeId::INTERVAL);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<PgInterval>>(buffer_->data)[phys] = val;
+}
+
+void Vector::SetUuid(size_t idx, PgUuid val) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::UUID);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<PgUuid>>(buffer_->data)[phys] = val;
+}
+
+void Vector::SetBytea(size_t idx, std::string_view val) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::BYTEA);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<std::string_view>>(buffer_->data)[phys] =
+      buffer_->string_heap.AddString(val);
+}
+
+void Vector::SetJsonb(size_t idx, std::string_view val) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::JSONB);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  buffer_->validity.SetValid(phys);
+  std::get<std::vector<std::string_view>>(buffer_->data)[phys] =
+      buffer_->string_heap.AddString(val);
+}
+
 std::string_view Vector::AddString(std::string_view val) {
   DetachForWrite();
   return buffer_->string_heap.AddString(val);
@@ -506,6 +629,7 @@ void Vector::DetachForWrite() {
         break;
       case TypeId::INT8:
       case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
         std::get<std::vector<int64_t>>(cloned->data)[i] =
             std::get<std::vector<int64_t>>(buffer_->data)[i];
         break;
@@ -517,7 +641,17 @@ void Vector::DetachForWrite() {
         std::get<std::vector<Int128>>(cloned->data)[i] =
             std::get<std::vector<Int128>>(buffer_->data)[i];
         break;
-      case TypeId::TEXT: {
+      case TypeId::INTERVAL:
+        std::get<std::vector<PgInterval>>(cloned->data)[i] =
+            std::get<std::vector<PgInterval>>(buffer_->data)[i];
+        break;
+      case TypeId::UUID:
+        std::get<std::vector<PgUuid>>(cloned->data)[i] =
+            std::get<std::vector<PgUuid>>(buffer_->data)[i];
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+      case TypeId::JSONB: {
         const std::string_view sv =
             std::get<std::vector<std::string_view>>(buffer_->data)[i];
         std::get<std::vector<std::string_view>>(cloned->data)[i] =

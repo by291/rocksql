@@ -392,6 +392,28 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     return QueryResult{.command_tag = tag};
   }
 
+  if (stmt.name == "timezone" || stmt.name == "time zone") {
+    std::string new_name = reset_gucs_.timezone;
+    std::shared_ptr<const TimeZoneSpec> new_spec = reset_gucs_.timezone_spec;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto tz_res = ResolveTimeZone(stmt.value_text);
+      if (!tz_res.ok()) {
+        return tz_res.status();
+      }
+      new_spec = std::move(tz_res).value();
+      new_name = new_spec->name();
+    }
+    if (persist_session) {
+      gucs_.session.timezone = new_name;
+      gucs_.session.timezone_spec = new_spec;
+    }
+    if (apply_effective) {
+      gucs_.effective.timezone = std::move(new_name);
+      gucs_.effective.timezone_spec = std::move(new_spec);
+    }
+    return QueryResult{.command_tag = tag};
+  }
+
   return Status::Errorf(SqlState::UNDEFINED_OBJECT,
                         "unrecognized configuration parameter \"{}\"",
                         stmt.name);
@@ -412,6 +434,8 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = FormatSearchPathDisplay(gucs_.effective.search_path);
   } else if (stmt.name == "plan_cache_mode") {
     val = std::string(PgPlanCacheModeDisplay(gucs_.effective.plan_cache_mode));
+  } else if (stmt.name == "timezone" || stmt.name == "time zone") {
+    val = gucs_.effective.timezone;
   } else if (stmt.name == "server_version") {
     val = "16.0 (RockSQL)";
   } else if (stmt.name == "transaction_isolation") {

@@ -253,7 +253,8 @@ Result<Value> FinalizeCountState(const AggregateExecSpec& /*spec*/,
 }
 
 // -----------------------------------------------------------------------------
-// 2. SUM (`INT4`/`INT8` -> `INT8`, `FLOAT8` -> `FLOAT8`, `NUMERIC` -> `NUMERIC`)
+// 2. SUM (`INT4`/`INT8` -> `INT8`, `FLOAT8` -> `FLOAT8`, `NUMERIC` -> `NUMERIC`,
+//    `INTERVAL` -> `INTERVAL`)
 // -----------------------------------------------------------------------------
 
 struct SumState {
@@ -262,6 +263,7 @@ struct SumState {
   int64_t int_sum = 0;
   double float_sum = 0.0;
   UInt128 num_mag = 0;
+  PgInterval iv_sum{};
 };
 
 Result<std::unique_ptr<BoundExpr>> BindSumAgg(
@@ -294,6 +296,8 @@ Result<std::unique_ptr<BoundExpr>> BindSumAgg(
                           ? LogicalType::kDefaultNumericScale
                           : arg_type.scale;
     ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, s);
+  } else if (arg_type.id == TypeId::INTERVAL) {
+    ret_type = LogicalType{TypeId::INTERVAL};
   } else {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function sum(" + arg_type.Name() + ") does not exist");
@@ -377,6 +381,21 @@ Status UpdateSumState(const AggregateExecSpec& spec,
       return AddNumericToSumState(val_neg, val_mag, st);
     }
 
+    case TypeId::INTERVAL: {
+      const PgInterval v = arg_vecs[0]->GetInterval(row_idx);
+      if (!st->has_value) {
+        st->iv_sum = v;
+        st->has_value = true;
+        return Status::Ok();
+      }
+      auto added = datetime_utils::AddIntervals(st->iv_sum, v);
+      if (!added.ok()) {
+        return added.status();
+      }
+      st->iv_sum = added.value();
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
                            "SUM unsupported for type " + arg_type.Name());
@@ -409,6 +428,15 @@ Status CombineSumState(const AggregateExecSpec& spec, const uint8_t* src_state,
     case TypeId::NUMERIC:
       return AddNumericToSumState(src->num_neg, src->num_mag, dst);
 
+    case TypeId::INTERVAL: {
+      auto added = datetime_utils::AddIntervals(dst->iv_sum, src->iv_sum);
+      if (!added.ok()) {
+        return added.status();
+      }
+      dst->iv_sum = added.value();
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "SUM::Combine unexpected return type");
@@ -433,12 +461,16 @@ Result<Value> FinalizeSumState(const AggregateExecSpec& spec,
     return Value::MakeNumeric(JoinSignedNumeric(st->num_neg, st->num_mag),
                               out_type.precision, out_type.scale);
   }
+  if (spec.return_type.id == TypeId::INTERVAL) {
+    return Value::MakeInterval(st->iv_sum);
+  }
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "SUM::Finalize unexpected return type");
 }
 
 // -----------------------------------------------------------------------------
-// 3. AVG (`INT4`/`INT8`/`FLOAT8` -> `FLOAT8`, `NUMERIC` -> 256-bit exact)
+// 3. AVG (`INT4`/`INT8`/`FLOAT8` -> `FLOAT8`, `NUMERIC` -> 256-bit exact,
+//    `INTERVAL` -> `INTERVAL`)
 // -----------------------------------------------------------------------------
 
 struct AvgState {
@@ -449,6 +481,7 @@ struct AvgState {
   double float_sum = 0.0;
   UInt128 num_mag_hi = 0;
   UInt128 num_mag_lo = 0;
+  PgInterval iv_sum{};
 };
 
 Result<std::unique_ptr<BoundExpr>> BindAvgAgg(
@@ -479,6 +512,8 @@ Result<std::unique_ptr<BoundExpr>> BindAvgAgg(
     const uint8_t out_s =
         std::max<uint8_t>(LogicalType::kDefaultNumericScale, in_s);
     ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, out_s);
+  } else if (arg_type.id == TypeId::INTERVAL) {
+    ret_type = LogicalType{TypeId::INTERVAL};
   } else {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function avg(" + arg_type.Name() + ") does not exist");
@@ -540,6 +575,22 @@ Status UpdateAvgState(const AggregateExecSpec& spec,
       return Status::Ok();
     }
 
+    case TypeId::INTERVAL: {
+      const PgInterval v = arg_vecs[0]->GetInterval(row_idx);
+      if (st->count == 0) {
+        st->iv_sum = v;
+        st->count = 1;
+        return Status::Ok();
+      }
+      auto added = datetime_utils::AddIntervals(st->iv_sum, v);
+      if (!added.ok()) {
+        return added.status();
+      }
+      st->iv_sum = added.value();
+      ++st->count;
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,
                            "AVG unsupported for type " + arg_type.Name());
@@ -580,6 +631,15 @@ Status CombineAvgState(const AggregateExecSpec& spec, const uint8_t* src_state,
       AccumulateSigned256(src->num_neg, src->num_mag_hi, src->num_mag_lo,
                           &dst->num_neg, &dst->num_mag_hi, &dst->num_mag_lo);
       return Status::Ok();
+
+    case TypeId::INTERVAL: {
+      auto added = datetime_utils::AddIntervals(dst->iv_sum, src->iv_sum);
+      if (!added.ok()) {
+        return added.status();
+      }
+      dst->iv_sum = added.value();
+      return Status::Ok();
+    }
 
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -683,6 +743,14 @@ Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
   }
   if (arg_type.id == TypeId::NUMERIC) {
     return FinalizeNumericAvg(*st, spec);
+  }
+  if (arg_type.id == TypeId::INTERVAL) {
+    auto avg_iv = datetime_utils::DivideInterval(
+        st->iv_sum, static_cast<double>(st->count));
+    if (!avg_iv.ok()) {
+      return avg_iv.status();
+    }
+    return Value::MakeInterval(avg_iv.value());
   }
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "AVG::Finalize unexpected argument type");

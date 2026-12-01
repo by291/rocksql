@@ -68,6 +68,16 @@ bool AreColumnsCoveredBySecondaryIndex(
     if (!covered_cols.contains(col_idx)) {
       return false;
     }
+    // `KeyCodec` collapses semantically equivalent `INTERVAL` (`1 mon` vs
+    // `30 days`) and `JSONB` numeric display scale (`1.0` vs `1`) to canonical
+    // MemComparable sort keys, so queries projecting those columns must always
+    // fetch exact `RowCodec` values from the base table.
+    if (col_idx < table.columns.size()) {
+      const TypeId tid = table.columns[col_idx].type.id;
+      if (tid == TypeId::INTERVAL || tid == TypeId::JSONB) {
+        return false;
+      }
+    }
   }
   return true;
 }

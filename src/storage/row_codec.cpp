@@ -106,6 +106,32 @@ void AppendColumnPayload(const Value& val, std::string* out) {
       AppendUint64LE(static_cast<uint64_t>(val.GetTimestamp()), out);
       return;
 
+    case TypeId::TIMESTAMPTZ:
+      AppendUint64LE(static_cast<uint64_t>(val.GetTimestampTz()), out);
+      return;
+
+    case TypeId::INTERVAL: {
+      const PgInterval iv = val.GetInterval();
+      AppendUint32LE(static_cast<uint32_t>(iv.months), out);
+      AppendUint32LE(static_cast<uint32_t>(iv.days), out);
+      AppendUint64LE(static_cast<uint64_t>(iv.usecs), out);
+      return;
+    }
+
+    case TypeId::UUID: {
+      const PgUuid uuid = val.GetUuid();
+      out->append(reinterpret_cast<const char*>(uuid.bytes.data()), 16);
+      return;
+    }
+
+    case TypeId::BYTEA:
+      out->append(val.GetBytea());
+      return;
+
+    case TypeId::JSONB:
+      out->append(val.GetJsonb());
+      return;
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       assert(false && "Non-null column cannot have SQL_NULL or INVALID TypeId");
@@ -178,6 +204,42 @@ Result<Value> DecodeColumnPayload(LogicalType type, std::string_view cell) {
       }
       return Value::MakeTimestamp(
           static_cast<int64_t>(ReadUint64LE(cell.data())));
+
+    case TypeId::TIMESTAMPTZ:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid TIMESTAMPTZ payload length");
+      }
+      return Value::MakeTimestampTz(
+          static_cast<int64_t>(ReadUint64LE(cell.data())));
+
+    case TypeId::INTERVAL: {
+      if (cell.size() != 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid INTERVAL payload length");
+      }
+      PgInterval iv;
+      iv.months = static_cast<int32_t>(ReadUint32LE(cell.data()));
+      iv.days = static_cast<int32_t>(ReadUint32LE(cell.data() + 4));
+      iv.usecs = static_cast<int64_t>(ReadUint64LE(cell.data() + 8));
+      return Value::MakeInterval(iv);
+    }
+
+    case TypeId::UUID: {
+      if (cell.size() != 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid UUID payload length");
+      }
+      PgUuid uuid;
+      std::memcpy(uuid.bytes.data(), cell.data(), 16);
+      return Value::MakeUuid(uuid);
+    }
+
+    case TypeId::BYTEA:
+      return Value::MakeBytea(std::string(cell));
+
+    case TypeId::JSONB:
+      return Value::MakeJsonb(std::string(cell));
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

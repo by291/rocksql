@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -426,6 +427,58 @@ Status EvalArrayQuantifiedRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// __make_pg_array(elem1, elem2, ...) -> TEXT (`{e1,e2,...}`)
+// -----------------------------------------------------------------------------
+// Parser desugaring target for PostgreSQL `ARRAY[e1, e2, ...]` expressions.
+// Serializes each element into canonical PostgreSQL text-array syntax so
+// `ARRAY['a', 'b']` composes seamlessly with JSONB path/key operators (`#>`,
+// `#>>`, `?|`, `?&`, `#-`, `jsonb_set`), `array_to_string`, `array_upper`, and
+// `= ANY(ARRAY[...])`.
+
+Result<std::unique_ptr<BoundExpr>> BindMakePgArray(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.reserve(fc.args.size());
+
+  for (const auto& ast_arg : fc.args) {
+    auto bound_res = binder_detail::BindExpr(*ast_arg, ctx);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    args.push_back(std::move(bound_res.value()));
+  }
+
+  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
+Status EvalMakePgArrayRow(const BoundScalarFuncExpr& /*sf*/,
+                          const std::vector<Vector>& arg_vecs, size_t in_idx,
+                          Vector* dst, size_t out_idx,
+                          const ExecContext* /*ctx*/) {
+  std::string out;
+  out.push_back('{');
+
+  for (size_t i = 0; i < arg_vecs.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+
+    if (arg_vecs[i].IsNull(in_idx)) {
+      out.append("NULL");
+      continue;
+    }
+
+    const Value val = arg_vecs[i].GetValue(in_idx);
+    text_utils::FormatPgArrayElement(val.ToPgText(), &out);
+  }
+
+  out.push_back('}');
+  dst->SetText(out_idx, out);
+  return Status::Ok();
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -488,6 +541,18 @@ void RegisterArrayFunctions(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindArrayQuantifiedOp,
       .eval = &RunScalarRowLoop<&EvalArrayQuantifiedRow<true>>,
+      .is_internal = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "__make_pg_array",
+      .explain_name = "ARRAY",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = std::numeric_limits<size_t>::max(),
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .bind = &BindMakePgArray,
+      .eval = &RunScalarRowLoop<&EvalMakePgArrayRow>,
       .is_internal = true,
   });
 }

@@ -154,11 +154,11 @@ TEST(M3ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
   EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(sel->targets[11].expr.get())->op,
             ast::BinaryOp::IS_NOT_DISTINCT_FROM);
 
-  // TIMESTAMPTZ / TIMESTAMP WITH TIME ZONE and unsupported function shapes -> 0A000
+  // Unsupported types (INET/CIDR) and unsupported function shapes -> 0A000
   const char* unsup[] = {
-      "CREATE TABLE bad (ts TIMESTAMPTZ)",
-      "CREATE TABLE bad (ts TIMESTAMP WITH TIME ZONE)",
-      "SELECT 'a'::TIMESTAMPTZ",
+      "CREATE TABLE bad (ip INET)",
+      "CREATE TABLE bad (net CIDR)",
+      "SELECT 'a'::INET",
       "SELECT STDDEV(1)",
       "SELECT ABS(1) OVER ()",
       "SELECT COUNT(DISTINCT 1)",

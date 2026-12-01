@@ -74,9 +74,15 @@ constexpr int16_t PgTypeSize(LogicalType type) noexcept {
     case TypeId::INT8:
     case TypeId::FLOAT8:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
       return 8;
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+      return 16;
     case TypeId::TEXT:
     case TypeId::NUMERIC:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return -1;
@@ -106,7 +112,8 @@ void AppendRowDescription(PacketBuffer* buf,
   buf->FinishFrame(rd_frame);
 }
 
-PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key) {
+PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key,
+                                  std::string_view timezone = "UTC") {
   PacketBuffer buf;
   buf.Reserve(256);
 
@@ -118,13 +125,14 @@ PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key) {
   }
 
   // 2. ParameterStatus ('S'): [type='S'][len][name\0][value\0]
-  static constexpr std::array<std::pair<std::string_view, std::string_view>, 6>
+  const std::string_view eff_tz = timezone.empty() ? "UTC" : timezone;
+  const std::array<std::pair<std::string_view, std::string_view>, 6>
       kStartupParams = {{
           {"server_version", "16.0 (RockSQL)"},
           {"client_encoding", "UTF8"},
           {"server_encoding", "UTF8"},
           {"DateStyle", "ISO, MDY"},
-          {"TimeZone", "UTC"},
+          {"TimeZone", eff_tz},
           {"standard_conforming_strings", "on"},
       }};
 
@@ -520,7 +528,8 @@ namespace wire_detail {
 //   For each value:
 //     NULL     -> [int32 -1]
 //     non-NULL -> [int32 byte_len][raw text bytes without NUL]
-void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row) {
+void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row,
+                   const TimeZoneSpec* tz) {
   const size_t row_frame = buf->BeginFrame('D');
   buf->AppendUInt16(static_cast<uint16_t>(row.size()));
 
@@ -528,7 +537,7 @@ void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row) {
     if (val.IsNull()) {
       buf->AppendInt32(-1);
     } else {
-      const std::string text = val.ToPgText();
+      const std::string text = val.ToPgText(tz);
       buf->AppendInt32(static_cast<int32_t>(text.size()));
       buf->AppendBytes(text);
     }
@@ -537,7 +546,8 @@ void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row) {
 }
 
 void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
-                         size_t start_row, size_t end_row) {
+                         size_t start_row, size_t end_row,
+                         const TimeZoneSpec* tz) {
   const size_t col_count = chunk.column_count();
   const size_t clamped_end = std::min(end_row, chunk.size());
 
@@ -588,13 +598,26 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
           break;
         }
 
+        case TypeId::JSONB: {
+          // Canonical PG JSONB text is stored directly in `StringHeap`, so we
+          // stream it zero-copy without allocating an intermediate `Value`.
+          const std::string_view sv = vec.GetJsonb(r);
+          buf->AppendInt32(static_cast<int32_t>(sv.size()));
+          buf->AppendBytes(sv);
+          break;
+        }
+
         case TypeId::FLOAT8:
         case TypeId::NUMERIC:
         case TypeId::DATE:
         case TypeId::TIMESTAMP:
+        case TypeId::TIMESTAMPTZ:
+        case TypeId::INTERVAL:
+        case TypeId::UUID:
+        case TypeId::BYTEA:
         case TypeId::SQL_NULL:
         case TypeId::INVALID: {
-          const std::string text = vec.GetValue(r).ToPgText();
+          const std::string text = vec.GetValue(r).ToPgText(tz);
           buf->AppendInt32(static_cast<int32_t>(text.size()));
           buf->AppendBytes(text);
           break;
@@ -1068,8 +1091,20 @@ asio::awaitable<Result<StartupPacket>> ReadStartup(AsyncStream& stream) {
 }
 
 asio::awaitable<Status> SendStartupOk(AsyncStream& stream, uint32_t backend_pid,
-                                      uint32_t secret_key) {
-  PacketBuffer buf = BuildStartupOkPacket(backend_pid, secret_key);
+                                      uint32_t secret_key,
+                                      std::string_view timezone) {
+  PacketBuffer buf = BuildStartupOkPacket(backend_pid, secret_key, timezone);
+  co_return co_await AsyncFlushPacket(stream, &buf);
+}
+
+asio::awaitable<Status> SendParameterStatus(AsyncStream& stream,
+                                            std::string_view key,
+                                            std::string_view val) {
+  PacketBuffer buf;
+  const size_t f = buf.BeginFrame('S');
+  buf.AppendCString(key);
+  buf.AppendCString(val);
+  buf.FinishFrame(f);
   co_return co_await AsyncFlushPacket(stream, &buf);
 }
 
@@ -1152,7 +1187,8 @@ asio::awaitable<Result<FrontendMessage>> ReadMessage(AsyncStream& stream) {
 }
 
 asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
-                                        const QueryResult& res) {
+                                        const QueryResult& res,
+                                        const TimeZoneSpec* tz) {
   PacketBuffer buf;
   buf.Reserve(256);
 
@@ -1160,7 +1196,7 @@ asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
     AppendRowDescription(&buf, res.columns);
 
     for (const std::vector<Value>& row : res.rows) {
-      AppendDataRow(&buf, row);
+      AppendDataRow(&buf, row, tz);
 
       if (buf.size() >= kFlushThresholdBytes) {
         if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {
@@ -1175,7 +1211,8 @@ asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
 }
 
 asio::awaitable<Status> SendPortalExecuteResult(
-    AsyncStream& stream, const PortalExecuteResult& res) {
+    AsyncStream& stream, const PortalExecuteResult& res,
+    const TimeZoneSpec* tz) {
   if (res.empty_query) {
     co_return co_await SendEmptyQueryResponse(stream);
   }
@@ -1184,7 +1221,7 @@ asio::awaitable<Status> SendPortalExecuteResult(
   buf.Reserve(256);
 
   for (const std::vector<Value>& row : res.rows) {
-    AppendDataRow(&buf, row);
+    AppendDataRow(&buf, row, tz);
 
     if (buf.size() >= kFlushThresholdBytes) {
       if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {

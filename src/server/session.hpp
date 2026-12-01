@@ -75,6 +75,7 @@
 
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
+#include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/exec_context.hpp"
@@ -266,6 +267,13 @@ class Session {
   [[nodiscard]] std::shared_ptr<SessionActivity> activity() const noexcept {
     return activity_;
   }
+  [[nodiscard]] const std::shared_ptr<const TimeZoneSpec>&
+  effective_timezone() const noexcept {
+    return gucs_.effective.timezone_spec;
+  }
+  [[nodiscard]] const std::string& effective_timezone_name() const noexcept {
+    return gucs_.effective.timezone;
+  }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
@@ -280,8 +288,17 @@ class Session {
     std::string application_name;
     std::vector<std::string> search_path = {"$user", "public"};
     PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
+    std::string timezone = "UTC";
+    std::shared_ptr<const TimeZoneSpec> timezone_spec = UtcTimeZone();
 
-    bool operator==(const SessionGucs&) const = default;
+    bool operator==(const SessionGucs& o) const {
+      return statement_timeout_ms == o.statement_timeout_ms &&
+             idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
+             lock_timeout_ms == o.lock_timeout_ms &&
+             application_name == o.application_name &&
+             search_path == o.search_path &&
+             plan_cache_mode == o.plan_cache_mode && timezone == o.timezone;
+    }
   };
 
   // Transactional GUC invariant:
@@ -366,6 +383,7 @@ class Session {
 
     uint64_t ddl_epoch = 0;
     std::vector<std::string> search_path;
+    std::string timezone;
     std::vector<LogicalType> param_types;
     std::vector<std::pair<uint32_t, uint64_t>> table_stats_versions;
     uint64_t max_index_created_commit_ts = 0;
@@ -380,10 +398,11 @@ class Session {
     std::optional<CachedGenericPlan> generic_plan;
 
     // Warmup-window invalidation fingerprint so DDL / `ANALYZE` / `search_path`
-    // changes during runs 1..5 reset `custom_plan_count` & `total_custom_cost`.
+    // / `TimeZone` changes during runs 1..5 reset warmup counters.
     bool warmup_tracked = false;
     uint64_t tracked_ddl_epoch = 0;
     std::vector<std::string> tracked_search_path;
+    std::string tracked_timezone;
     std::vector<LogicalType> tracked_param_types;
     std::vector<std::pair<uint32_t, uint64_t>> tracked_stats_versions;
     uint64_t custom_plan_count = 0;

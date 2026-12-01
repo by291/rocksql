@@ -2789,6 +2789,34 @@ Result<std::string> ExtractGucValueText(const PgQuery__Node* arg) {
                          "Parser: null argument node in SET statement");
   }
 
+  // `SET TIME ZONE INTERVAL '+08:00'` wraps the literal string inside a
+  // `TypeCast` targeting `interval`; unwrap only `interval` casts.
+  if (arg->node_case == PG_QUERY__NODE__NODE_TYPE_CAST &&
+      arg->type_cast != nullptr && arg->type_cast->arg != nullptr &&
+      arg->type_cast->type_name != nullptr) {
+    auto base_t = ExtractBaseTypeName(*arg->type_cast->type_name);
+    if (base_t.ok() && base_t.value() == "interval") {
+      return ExtractGucValueText(arg->type_cast->arg);
+    }
+  }
+
+  // `SET TIME ZONE -5` or `SET TIME ZONE +8` may emit a unary `A_Expr`
+  // wrapping an integer/float `A_Const`.
+  if (arg->node_case == PG_QUERY__NODE__NODE_A_EXPR &&
+      arg->a_expr != nullptr &&
+      arg->a_expr->kind == PG_QUERY__A__EXPR__KIND__AEXPR_OP &&
+      arg->a_expr->lexpr == nullptr && arg->a_expr->rexpr != nullptr) {
+    const auto op_nodes = PbNodes(arg->a_expr->name, arg->a_expr->n_name);
+    if (op_nodes.size() == 1) {
+      auto op_res = ExtractPgStringNode(op_nodes[0]);
+      if (op_res.ok() && (op_res.value() == "-" || op_res.value() == "+")) {
+        auto rhs_res = ExtractGucValueText(arg->a_expr->rexpr);
+        if (!rhs_res.ok()) return rhs_res.status();
+        return op_res.value() + rhs_res.value();
+      }
+    }
+  }
+
   if (arg->node_case == PG_QUERY__NODE__NODE_A_CONST &&
       arg->a_const != nullptr) {
     const PgQuery__AConst& c = *arg->a_const;

@@ -239,6 +239,14 @@ asio::awaitable<void> PgConnection::Serve(
         it != startup.parameters.end()) {
       app_name = it->second;
     }
+    std::string startup_tz = "UTC";
+    if (auto it = startup.parameters.find("TimeZone");
+        it != startup.parameters.end()) {
+      startup_tz = it->second;
+    } else if (auto it2 = startup.parameters.find("timezone");
+               it2 != startup.parameters.end()) {
+      startup_tz = it2->second;
+    }
     const std::string user =
         startup.user.empty() ? std::string("rocksql") : startup.user;
     const std::string database =
@@ -248,10 +256,12 @@ asio::awaitable<void> PgConnection::Serve(
     // + `ReadyForQuery` so an immediate post-handshake `CancelRequest` or
     // `pg_stat_activity` query on another connection never races registration.
     auto session = db->CreateSession(SessionInitInfo{
-        backend_pid, secret_key, user, database, app_name, peer_addr});
+        backend_pid, secret_key, user, database, app_name, peer_addr,
+        startup_tz});
 
+    const std::string active_tz = session->effective_timezone_name();
     if (Status st = co_await wire_async::SendStartupOk(*stream, backend_pid,
-                                                       secret_key);
+                                                       secret_key, active_tz);
         !st.ok()) {
       spdlog::warn(
           "client_startup_write_failed conn_id={} peer={} sqlstate={} "
@@ -270,6 +280,7 @@ asio::awaitable<void> PgConnection::Serve(
     //    (`57P01`), or `PgServer::Stop()`.
     PgConnection conn(std::move(stream), backend_pid, std::move(peer_addr),
                       std::move(session), worker_pool);
+    conn.last_reported_timezone_ = active_tz;
 
     const auto exec = co_await asio::this_coro::executor;
     auto wake_timer = std::make_shared<asio::steady_timer>(exec);
@@ -510,6 +521,19 @@ asio::awaitable<bool> PgConnection::DispatchMessage(
 // Per-Message Coroutine Handlers
 // -----------------------------------------------------------------------------
 
+asio::awaitable<bool> PgConnection::SyncReportedTimeZone() {
+  const std::string& cur_tz = session_->effective_timezone_name();
+  if (cur_tz == last_reported_timezone_) {
+    co_return true;
+  }
+  if (!(co_await wire_async::SendParameterStatus(*stream_, "TimeZone", cur_tz))
+           .ok()) {
+    co_return false;
+  }
+  last_reported_timezone_ = cur_tz;
+  co_return true;
+}
+
 asio::awaitable<bool> PgConnection::Handle(const EofMsg& /*msg*/) {
   disconnect_reason_ = "eof";
   co_return false;
@@ -635,7 +659,7 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
     }
 
     if (batch.finished) {
-      co_return true;
+      co_return co_await SyncReportedTimeZone();
     }
   }
 }
@@ -725,8 +749,13 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
 
     if (!start.is_streaming) {
-      if (!(co_await wire_async::SendQueryResult(*stream_,
-                                                 start.non_streaming_result))
+      if (!co_await SyncReportedTimeZone()) {
+        co_await abort_simple_on_io_error();
+        co_return false;
+      }
+      if (!(co_await wire_async::SendQueryResult(
+                *stream_, start.non_streaming_result,
+                session_->effective_timezone().get()))
                .ok()) {
         co_await abort_simple_on_io_error();
         co_return false;

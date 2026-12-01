@@ -274,7 +274,7 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT COUNT(DISTINCT id) FROM t",
       "SELECT 1 INTERSECT SELECT 2",
       "GRANT SELECT ON t TO PUBLIC",
-      "CREATE TABLE t (x TIMESTAMPTZ)",
+      "CREATE TABLE t (x INET)",
       "CREATE TABLE t (x INT[])",
       "DROP MATERIALIZED VIEW mv",
   };
@@ -414,8 +414,8 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
 
   // Additional unsupported constructs -> FEATURE_NOT_SUPPORTED
   const char* extra_unsup[] = {
-      "CREATE TABLE t (a BYTEA)",
-      "SELECT ARRAY[1, 2]",
+      "CREATE TABLE t (a CIDR)",
+      "SELECT B'101'",
       "SELECT 1 > ALL (SELECT 1)",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 'abc' SIMILAR TO 'a%'",

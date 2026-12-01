@@ -59,6 +59,16 @@ namespace rocksql::expr_detail {
     case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
+    case BinaryOp::JSON_GET:
+    case BinaryOp::JSON_GET_TEXT:
+    case BinaryOp::JSON_PATH:
+    case BinaryOp::JSON_PATH_TEXT:
+    case BinaryOp::JSON_CONTAINS:
+    case BinaryOp::JSON_CONTAINED_BY:
+    case BinaryOp::JSON_EXISTS:
+    case BinaryOp::JSON_EXISTS_ANY:
+    case BinaryOp::JSON_EXISTS_ALL:
+    case BinaryOp::JSON_DELETE_PATH:
       return false;
   }
   return false;
@@ -122,6 +132,16 @@ template <typename T>
     case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
+    case BinaryOp::JSON_GET:
+    case BinaryOp::JSON_GET_TEXT:
+    case BinaryOp::JSON_PATH:
+    case BinaryOp::JSON_PATH_TEXT:
+    case BinaryOp::JSON_CONTAINS:
+    case BinaryOp::JSON_CONTAINED_BY:
+    case BinaryOp::JSON_EXISTS:
+    case BinaryOp::JSON_EXISTS_ANY:
+    case BinaryOp::JSON_EXISTS_ALL:
+    case BinaryOp::JSON_DELETE_PATH:
       return false;
   }
   return false;
@@ -157,6 +177,16 @@ template <typename T>
     case BinaryOp::REGEX_NOT_IMATCH:
     case BinaryOp::IS_DISTINCT_FROM:
     case BinaryOp::IS_NOT_DISTINCT_FROM:
+    case BinaryOp::JSON_GET:
+    case BinaryOp::JSON_GET_TEXT:
+    case BinaryOp::JSON_PATH:
+    case BinaryOp::JSON_PATH_TEXT:
+    case BinaryOp::JSON_CONTAINS:
+    case BinaryOp::JSON_CONTAINED_BY:
+    case BinaryOp::JSON_EXISTS:
+    case BinaryOp::JSON_EXISTS_ANY:
+    case BinaryOp::JSON_EXISTS_ALL:
+    case BinaryOp::JSON_DELETE_PATH:
       return false;
   }
   return false;

@@ -4,9 +4,15 @@
 
 #include "storage/key_codec.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstring>
+#include <limits>
+
+#include "common/jsonb_utils.hpp"
+#include "common/timezone.hpp"
 
 namespace rocksql {
 namespace {
@@ -269,6 +275,41 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       return;
     }
 
+    case TypeId::TIMESTAMPTZ: {
+      // TIMESTAMPTZ stores UTC microseconds since 2000-01-01Z -> 8-byte sign flip.
+      const uint64_t u =
+          static_cast<uint64_t>(val.GetTimestampTz()) ^ (uint64_t{1} << 63);
+      AppendUint64BE(u, out);
+      return;
+    }
+
+    case TypeId::INTERVAL: {
+      // Encode PostgreSQL's canonical 128-bit total-microsecond comparison key
+      // so semantically equal intervals (`1 day` == `24 hours`, `1 mon` ==
+      // `30 days`) produce identical MemComparable bytes across PK, UNIQUE,
+      // IndexScan, GROUP BY, DISTINCT, and HashJoin.
+      const Int128 total = IntervalTotalUsecs(val.GetInterval());
+      const UInt128 u = static_cast<UInt128>(total) ^ (UInt128{1} << 127);
+      AppendUint128BE(u, out);
+      return;
+    }
+
+    case TypeId::UUID: {
+      const PgUuid uuid = val.GetUuid();
+      out->append(reinterpret_cast<const char*>(uuid.bytes.data()), 16);
+      return;
+    }
+
+    case TypeId::BYTEA:
+      // Binary-safe TiDB-style 8-byte chunking preserves exact unsigned byte
+      // order across arbitrary `0x00..0xFF` bytes without delimiter ambiguity.
+      EncodeTextChunks(val.GetBytea(), out);
+      return;
+
+    case TypeId::JSONB:
+      jsonb::EncodeJsonbAsc(val.GetJsonb(), out);
+      return;
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       assert(false && "Non-null Value cannot have SQL_NULL or INVALID TypeId");
@@ -389,6 +430,78 @@ Result<Value> KeyCodec::DecodeValueAsc(LogicalType type,
       return Value::MakeTimestamp(static_cast<int64_t>(u));
     }
 
+    case TypeId::TIMESTAMPTZ: {
+      if (cursor->size() < 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeValueAsc: truncated TIMESTAMPTZ");
+      }
+      const uint64_t u = ReadUint64BE(cursor->data()) ^ (uint64_t{1} << 63);
+      cursor->remove_prefix(8);
+      return Value::MakeTimestampTz(static_cast<int64_t>(u));
+    }
+
+    case TypeId::INTERVAL: {
+      if (cursor->size() < 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeValueAsc: truncated INTERVAL");
+      }
+      const UInt128 u = ReadUint128BE(cursor->data()) ^ (UInt128{1} << 127);
+      cursor->remove_prefix(16);
+
+      // Decompose `total_usecs` into `(months, days, rem_usecs)` safely
+      // without overflowing `int32_t` even for extreme multi-million-month
+      // intervals (`IntervalTotalUsecs(decoded) == total`).
+      const Int128 total = static_cast<Int128>(u);
+      constexpr Int128 kDayUs = static_cast<Int128>(kUsecsPerDay);
+      const Int128 total_days = total / kDayUs;
+      const int64_t rem_usecs = static_cast<int64_t>(total % kDayUs);
+
+      Int128 months128 = total_days / static_cast<Int128>(30);
+      Int128 days128 = total_days % static_cast<Int128>(30);
+      constexpr Int128 kMaxI32 =
+          static_cast<Int128>(std::numeric_limits<int32_t>::max());
+      constexpr Int128 kMinI32 =
+          static_cast<Int128>(std::numeric_limits<int32_t>::min());
+      if (months128 > kMaxI32) {
+        days128 += (months128 - kMaxI32) * static_cast<Int128>(30);
+        months128 = kMaxI32;
+      } else if (months128 < kMinI32) {
+        days128 += (months128 - kMinI32) * static_cast<Int128>(30);
+        months128 = kMinI32;
+      }
+      days128 = std::clamp(days128, kMinI32, kMaxI32);
+      return Value::MakeInterval(PgInterval{static_cast<int32_t>(months128),
+                                            static_cast<int32_t>(days128),
+                                            rem_usecs});
+    }
+
+    case TypeId::UUID: {
+      if (cursor->size() < 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeValueAsc: truncated UUID");
+      }
+      PgUuid uuid;
+      std::memcpy(uuid.bytes.data(), cursor->data(), 16);
+      cursor->remove_prefix(16);
+      return Value::MakeUuid(uuid);
+    }
+
+    case TypeId::BYTEA: {
+      auto bytes = DecodeTextChunks(cursor);
+      if (!bytes.ok()) {
+        return bytes.status();
+      }
+      return Value::MakeBytea(std::move(bytes).value());
+    }
+
+    case TypeId::JSONB: {
+      auto canon = jsonb::DecodeJsonbAsc(cursor);
+      if (!canon.ok()) {
+        return canon.status();
+      }
+      return Value::MakeJsonb(std::move(canon).value());
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(
@@ -457,14 +570,18 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
     case TypeId::INT8:
     case TypeId::FLOAT8:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
       encoded_len = 1 + 8;
       break;
 
     case TypeId::NUMERIC:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
       encoded_len = 1 + 16;
       break;
 
-    case TypeId::TEXT: {
+    case TypeId::TEXT:
+    case TypeId::BYTEA: {
       // Under ASC chunk encoding, full 8-byte blocks end with `0xFF` and the
       // final block ends with `0xF7..0xFE`. Under DESC bitwise inversion, full
       // blocks end with `~0xFF == 0x00` and the final block ends with a
@@ -474,7 +591,7 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
         if (cursor->size() < offset + kTextChunkSize + 1) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
-              "KeyCodec::DecodeValueDesc: truncated TEXT chunk");
+              "KeyCodec::DecodeValueDesc: truncated TEXT/BYTEA chunk");
         }
 
         const uint8_t inv_marker =
@@ -485,6 +602,16 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
         }
       }
       encoded_len = offset;
+      break;
+    }
+
+    case TypeId::JSONB: {
+      auto span_res =
+          jsonb::ScanInvertedJsonbPayloadSpan(cursor->substr(1));
+      if (!span_res.ok()) {
+        return span_res.status();
+      }
+      encoded_len = 1 + span_res.value();
       break;
     }
 

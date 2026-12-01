@@ -132,6 +132,16 @@ std::string FormatLogicalTypeSql(LogicalType t) {
       return "date";
     case TypeId::TIMESTAMP:
       return "timestamp";
+    case TypeId::TIMESTAMPTZ:
+      return "timestamp with time zone";
+    case TypeId::INTERVAL:
+      return "interval";
+    case TypeId::UUID:
+      return "uuid";
+    case TypeId::BYTEA:
+      return "bytea";
+    case TypeId::JSONB:
+      return "jsonb";
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return "text";
@@ -196,6 +206,23 @@ std::string FormatLiteralValue(const Value& val) {
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) +
              " AS timestamp)";
 
+    case TypeId::TIMESTAMPTZ:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) +
+             " AS timestamp with time zone)";
+
+    case TypeId::INTERVAL:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) +
+             " AS interval)";
+
+    case TypeId::UUID:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS uuid)";
+
+    case TypeId::BYTEA:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS bytea)";
+
+    case TypeId::JSONB:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS jsonb)";
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return "NULL";
@@ -245,6 +272,26 @@ std::string_view BinaryOpSql(BinaryOp op) noexcept {
       return "IS DISTINCT FROM";
     case BinaryOp::IS_NOT_DISTINCT_FROM:
       return "IS NOT DISTINCT FROM";
+    case BinaryOp::JSON_GET:
+      return "->";
+    case BinaryOp::JSON_GET_TEXT:
+      return "->>";
+    case BinaryOp::JSON_PATH:
+      return "#>";
+    case BinaryOp::JSON_PATH_TEXT:
+      return "#>>";
+    case BinaryOp::JSON_CONTAINS:
+      return "@>";
+    case BinaryOp::JSON_CONTAINED_BY:
+      return "<@";
+    case BinaryOp::JSON_EXISTS:
+      return "?";
+    case BinaryOp::JSON_EXISTS_ANY:
+      return "?|";
+    case BinaryOp::JSON_EXISTS_ALL:
+      return "?&";
+    case BinaryOp::JSON_DELETE_PATH:
+      return "#-";
   }
   return "=";
 }
@@ -388,6 +435,18 @@ std::string FormatExpr(const Expr& expr) {
           return base + "[" + idx + "]";
         }
         return "(" + base + ")[" + idx + "]";
+      }
+
+      if (e.func_name == "__make_pg_array") {
+        std::string out = "ARRAY[";
+        for (size_t i = 0; i < e.args.size(); ++i) {
+          if (i > 0) {
+            out += ", ";
+          }
+          out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
+        }
+        out += "]";
+        return out;
       }
 
       if ((e.func_name == "__array_op_any" ||

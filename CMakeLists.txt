@@ -18,9 +18,11 @@ find_package(GTest CONFIG REQUIRED)
 
 add_library(rocksql_core STATIC
   src/common/blocking_wait_scope.cpp
+  src/common/jsonb_utils.cpp
   src/common/logging.cpp
   src/common/session_activity.cpp
   src/common/text_utils.cpp
+  src/common/timezone.cpp
   src/common/value.cpp
   src/storage/rocks_engine.cpp
   src/storage/key_codec.cpp
@@ -57,6 +59,8 @@ add_library(rocksql_core STATIC
   src/function/function_helpers.cpp
   src/function/math_functions.cpp
   src/function/string_functions.cpp
+  src/function/datetime_functions.cpp
+  src/function/jsonb_functions.cpp
   src/function/array_functions.cpp
   src/function/pg_catalog_functions.cpp
   src/function/sequence_functions.cpp
@@ -196,6 +200,7 @@ if(BUILD_TESTING)
     tests/unit/p2_3_multirange_like_test.cpp
     tests/unit/p2_3_inlj_test.cpp
     tests/unit/p2_4a_streaming_pipeline_test.cpp
+    tests/unit/p2_4b_types_and_functions_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
@@ -239,6 +244,7 @@ if(BUILD_TESTING)
     tests/integration/p2_2c_view_schema_search_path_test.cpp
     tests/integration/p2_3_plan_cache_test.cpp
     tests/integration/p2_4a_streaming_portal_test.cpp
+    tests/integration/p2_4b_types_and_functions_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

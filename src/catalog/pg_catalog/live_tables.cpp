@@ -315,9 +315,27 @@ PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
     case TypeId::INT8:
     case TypeId::FLOAT8:
     case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
       meta.attlen = 8;
       meta.attbyval = true;
       meta.attalign = "d";
+      break;
+    case TypeId::INTERVAL:
+      meta.attlen = 16;
+      meta.attbyval = false;
+      meta.attalign = "d";
+      break;
+    case TypeId::UUID:
+      meta.attlen = 16;
+      meta.attbyval = false;
+      meta.attalign = "c";
+      break;
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      meta.attlen = -1;
+      meta.attbyval = false;
+      meta.attalign = "i";
+      meta.attstorage = "x";
       break;
     case TypeId::TEXT:
       meta.attlen = -1;

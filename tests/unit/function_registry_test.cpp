@@ -41,9 +41,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 32 built-in scalar functions must be registered with valid metadata
+  // All 96 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 32u);
+  EXPECT_EQ(all.size(), 96u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -275,7 +275,8 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
   // Internal array operator helpers must be marked internal and rejected by SQL
   // parsing with FEATURE_NOT_SUPPORTED.
   for (std::string_view internal_name :
-       {"__array_subscript", "__array_op_any", "__array_op_all"}) {
+       {"__array_subscript", "__array_op_any", "__array_op_all",
+        "__make_pg_array"}) {
     const ScalarFunction* fn = registry.LookupScalar(internal_name);
     ASSERT_NE(fn, nullptr) << internal_name;
     EXPECT_TRUE(fn->is_internal) << internal_name;
@@ -288,7 +289,10 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
   }
 
   // Every user-facing registered scalar function (and alias) must be marked
-  // non-internal and accepted by the SQL parser.
+  // non-internal and accepted by the SQL parser. SQL-standard keyword syntax
+  // functions (`GREATEST`, `LEAST`, `TRIM`, `POSITION`, `EXTRACT`,
+  // `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`) use their standard
+  // grammar shapes.
   size_t user_facing_count = 0;
   for (const auto& fn : registry.AllScalars()) {
     if (fn->is_internal) {
@@ -297,7 +301,23 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
     ++user_facing_count;
 
     auto check_parse = [](std::string_view sql_name) {
-      auto res = Parser::Parse("SELECT " + std::string(sql_name) + "()");
+      std::string sql;
+      if (sql_name == "greatest" || sql_name == "least") {
+        sql = "SELECT " + std::string(sql_name) + "(1, 2)";
+      } else if (sql_name == "trim") {
+        sql = "SELECT trim(' a ')";
+      } else if (sql_name == "position") {
+        sql = "SELECT position('a' IN 'abc')";
+      } else if (sql_name == "extract") {
+        sql = "SELECT extract(year FROM DATE '2026-01-01')";
+      } else if (sql_name == "current_date" ||
+                 sql_name == "current_timestamp" ||
+                 sql_name == "localtimestamp") {
+        sql = "SELECT " + std::string(sql_name);
+      } else {
+        sql = "SELECT " + std::string(sql_name) + "()";
+      }
+      auto res = Parser::Parse(sql);
       EXPECT_TRUE(res.ok()) << sql_name << ": " << res.status().message();
     };
     check_parse(fn->name);
@@ -305,7 +325,7 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 29u);
+  EXPECT_EQ(user_facing_count, 92u);
 
   // Unknown functions still fail parse cleanly with FEATURE_NOT_SUPPORTED.
   auto unknown = Parser::Parse("SELECT stddev(1)");

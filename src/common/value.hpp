@@ -24,21 +24,28 @@
 
 namespace rocksql {
 
+class TimeZoneSpec;
+
 // Tagged scalar SQL value combining a `LogicalType` with a `std::variant`
 // payload. Typed NULLs store `std::monostate` while retaining their target
 // `LogicalType` (e.g. `Value::Null(LogicalType::Numeric(10, 2))`).
 //
 // Physical storage inside `Variant`:
-//   - NUMERIC:   `Int128` (`__int128` scaled by `10^type_.scale`)
-//   - DATE:      `int32_t` (days since PostgreSQL epoch `2000-01-01`)
-//   - TIMESTAMP: `int64_t` (microseconds since `2000-01-01 00:00:00`)
-//   (DATE and TIMESTAMP share C++ integer types with INT4/INT8 and are strictly
-//   disambiguated via `type_.id` in `Expect<T>`.)
+//   - NUMERIC:     `Int128` (`__int128` scaled by `10^type_.scale`)
+//   - DATE:        `int32_t` (days since PostgreSQL epoch `2000-01-01`)
+//   - TIMESTAMP:   `int64_t` (microseconds since `2000-01-01 00:00:00`)
+//   - TIMESTAMPTZ: `int64_t` (UTC microseconds since `2000-01-01 00:00:00Z`)
+//   - INTERVAL:    `PgInterval` (`{months, days, usecs}`, 16 bytes)
+//   - UUID:        `PgUuid` (16 big-endian bytes)
+//   - BYTEA:       `std::string` (arbitrary binary bytes)
+//   - JSONB:       `std::string` (canonical PG-sorted UTF-8 JSONB text)
+//   (Shared C++ storage types are strictly disambiguated via `type_.id` in
+//   `Expect<T>`.)
 class Value {
  public:
   using Int128 = rocksql::Int128;
   using Variant = std::variant<std::monostate, bool, int32_t, int64_t, double,
-                               std::string, Int128>;
+                               std::string, Int128, PgInterval, PgUuid>;
 
   // Default Value is an untyped SQL_NULL.
   Value() = default;
@@ -88,6 +95,26 @@ class Value {
     return Value(LogicalType{TypeId::TIMESTAMP}, pg_usecs);
   }
 
+  [[nodiscard]] static Value MakeTimestampTz(int64_t utc_pg_usecs) {
+    return Value(LogicalType{TypeId::TIMESTAMPTZ}, utc_pg_usecs);
+  }
+
+  [[nodiscard]] static Value MakeInterval(PgInterval iv) {
+    return Value(LogicalType{TypeId::INTERVAL}, iv);
+  }
+
+  [[nodiscard]] static Value MakeUuid(PgUuid uuid) {
+    return Value(LogicalType{TypeId::UUID}, uuid);
+  }
+
+  [[nodiscard]] static Value MakeBytea(std::string bytes) {
+    return Value(LogicalType{TypeId::BYTEA}, std::move(bytes));
+  }
+
+  [[nodiscard]] static Value MakeJsonb(std::string canonical_json) {
+    return Value(LogicalType{TypeId::JSONB}, std::move(canonical_json));
+  }
+
   // --- Inspection & Typed Accessors ------------------------------------------
 
   [[nodiscard]] bool IsNull() const noexcept {
@@ -128,14 +155,39 @@ class Value {
     return Expect<int64_t>(TypeId::TIMESTAMP);
   }
 
+  [[nodiscard]] int64_t GetTimestampTz() const {
+    return Expect<int64_t>(TypeId::TIMESTAMPTZ);
+  }
+
+  [[nodiscard]] PgInterval GetInterval() const {
+    return Expect<PgInterval>(TypeId::INTERVAL);
+  }
+
+  [[nodiscard]] PgUuid GetUuid() const {
+    return Expect<PgUuid>(TypeId::UUID);
+  }
+
+  [[nodiscard]] const std::string& GetBytea() const {
+    return Expect<std::string>(TypeId::BYTEA);
+  }
+
+  [[nodiscard]] const std::string& GetJsonb() const {
+    return Expect<std::string>(TypeId::JSONB);
+  }
+
   // --- PostgreSQL Text Formatting, Parsing & Checked Casting -----------------
 
   // Formats the value in PostgreSQL wire text format (`"t"` / `"f"` for
   // BOOLEAN, `"NaN"` / `"Infinity"` / `"-Infinity"` for special FLOAT8s,
-  // fixed-scale decimal for NUMERIC, ISO `YYYY-MM-DD` for DATE, and
-  // `YYYY-MM-DD HH:MM:SS[.ffffff]` with trailing fractional zeros trimmed for
-  // TIMESTAMP). Callers emitting wire DataRows check `IsNull()` first.
-  [[nodiscard]] std::string ToPgText() const;
+  // fixed-scale decimal for NUMERIC, ISO `YYYY-MM-DD` for DATE,
+  // `YYYY-MM-DD HH:MM:SS[.ffffff]` for TIMESTAMP, ISO + offset for TIMESTAMPTZ,
+  // PG `postgres` style for INTERVAL, canonical lowercase hyphenated UUID,
+  // `\x...` hex for BYTEA, and canonical PG JSONB text).
+  //
+  // When `tz != nullptr`, `TIMESTAMPTZ` values format in `*tz`; when `tz ==
+  // nullptr`, `CurrentTimeZone()` is used. Callers on shared Asio `io_context`
+  // threads MUST pass the session's `TimeZoneSpec*` explicitly.
+  [[nodiscard]] std::string ToPgText(const TimeZoneSpec* tz = nullptr) const;
 
   // Parses a PostgreSQL text literal into the requested concrete type.
   // `ParseFromText(TypeId::NUMERIC, text)` defaults to `NUMERIC(18, 6)`.
@@ -181,5 +233,51 @@ class Value {
   LogicalType type_{TypeId::SQL_NULL};
   Variant data_{std::monostate{}};
 };
+
+// -----------------------------------------------------------------------------
+// Shared Civil-Calendar & Temporal Arithmetic Helpers
+// -----------------------------------------------------------------------------
+namespace datetime_utils {
+
+// Returns days since PostgreSQL epoch `2000-01-01` for valid civil `(y, m, d)`.
+[[nodiscard]] int64_t PgDaysFromCivil(int64_t year, unsigned month,
+                                      unsigned day) noexcept;
+
+// Converts PostgreSQL days since `2000-01-01` to civil `(year, month, day)`.
+void CivilFromPgDays(int64_t pg_days, int64_t* year, unsigned* month,
+                     unsigned* day) noexcept;
+
+// Returns the number of days in `(year, month)` (`month` in `1..12`).
+[[nodiscard]] unsigned DaysInMonth(int64_t year, unsigned month) noexcept;
+
+// Splits signed PG microseconds into `(pg_days, time_of_day_usecs)` where
+// `time_of_day_usecs` is always in `[0, kUsecsPerDay)`.
+[[nodiscard]] std::pair<int64_t, int64_t> FloorDivTimestamp(
+    int64_t pg_usecs) noexcept;
+
+// Formats PostgreSQL days as ISO `YYYY-MM-DD` (or `YYYY-MM-DD BC` for <= 0).
+[[nodiscard]] std::string FormatIsoDate(int64_t pg_days);
+
+// Returns current system wall-clock time in UTC PG microseconds.
+[[nodiscard]] int64_t CurrentUtcPgUsecs() noexcept;
+
+// Checked calendar-aware temporal arithmetic (`22003` on overflow):
+[[nodiscard]] Result<int64_t> AddIntervalToTimestamp(int64_t ts_usecs,
+                                                     const PgInterval& iv);
+[[nodiscard]] Result<int64_t> AddIntervalToTimestampTz(
+    int64_t tz_usecs, const PgInterval& iv, const TimeZoneSpec* tz = nullptr);
+[[nodiscard]] Result<PgInterval> SubTimestampsToInterval(int64_t a_usecs,
+                                                         int64_t b_usecs);
+[[nodiscard]] Result<PgInterval> NegateInterval(const PgInterval& iv);
+[[nodiscard]] Result<PgInterval> AddIntervals(const PgInterval& a,
+                                              const PgInterval& b);
+[[nodiscard]] Result<PgInterval> SubIntervals(const PgInterval& a,
+                                              const PgInterval& b);
+[[nodiscard]] Result<PgInterval> ScaleInterval(const PgInterval& iv,
+                                               double factor);
+[[nodiscard]] Result<PgInterval> DivideInterval(const PgInterval& iv,
+                                                double divisor);
+
+}  // namespace datetime_utils
 
 }  // namespace rocksql
