@@ -664,6 +664,120 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(logical);
+      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr ||
+          inlj.children[1]->kind != LogicalPlanKind::INDEX_SCAN) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "LowerLogicalNode: LogicalIndexNestedLoopJoin requires outer and "
+            "LogicalIndexScan inner children");
+      }
+
+      auto outer_res = LowerLogicalNode(*inlj.children[0], lctx);
+      if (!outer_res.ok()) {
+        return outer_res.status();
+      }
+      auto outer_phys = std::move(outer_res).value();
+
+      auto outer_slots_res =
+          BuildSlotMap(inlj.children[0]->bindings, "INLJ.outer");
+      if (!outer_slots_res.ok()) {
+        return outer_slots_res.status();
+      }
+      const SlotMap& outer_slots = outer_slots_res.value();
+
+      const auto& inner_logical =
+          static_cast<const LogicalIndexScan&>(*inlj.children[1]);
+      auto inner_slots_res =
+          BuildSlotMap(inner_logical.bindings, "INLJ.inner");
+      if (!inner_slots_res.ok()) {
+        return inner_slots_res.status();
+      }
+      const SlotMap& inner_slots = inner_slots_res.value();
+
+      // Resolve all inner `IndexScanSpec` lookup expressions against `outer`'s
+      // `SlotMap` so `IndexNestedLoopProbeOp` can evaluate them directly on
+      // outer input chunks.
+      IndexScanSpec phys_spec = inner_logical.spec.Clone();
+      for (IndexScanRange& rng : phys_spec.ranges) {
+        if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs,
+                                                outer_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+        if (rng.range_low.has_value()) {
+          if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
+                                              outer_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+        if (rng.range_high.has_value()) {
+          if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
+                                              outer_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+
+      auto inner_phys = std::make_unique<PhysicalIndexScanNode>(
+          inner_logical.table, std::move(phys_spec),
+          inner_logical.projected_col_indices, inner_logical.schema);
+      if (inner_phys->table != nullptr) {
+        const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
+            *inner_phys->table, inner_phys->spec, lctx.catalog);
+        const bool no_extra =
+            !inner_phys->spec.index.has_value() || inner_phys->spec.is_covering;
+        inner_phys->estimated_rows = per_probe_rows;
+        inner_phys->estimated_cost = CostModel::EstimateIndexScanCost(
+            per_probe_rows, no_extra, inner_phys->spec.ranges.size());
+      }
+
+      // Resolve `inner_residual_filter` against `inner_slots`, and resolve
+      // `residual_condition` uniformly against `outer || inner` (matching
+      // `IndexNestedLoopProbeOp`'s evaluation layout regardless of
+      // `output_outer_first`).
+      std::unique_ptr<BoundExpr> phys_inner_filter =
+          inlj.inner_residual_filter ? inlj.inner_residual_filter->Clone()
+                                     : nullptr;
+      if (phys_inner_filter != nullptr) {
+        if (Status st = ResolvePhysicalExpr(phys_inner_filter.get(),
+                                            inner_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      std::unique_ptr<BoundExpr> phys_residual =
+          inlj.residual_condition ? inlj.residual_condition->Clone() : nullptr;
+      if (phys_residual != nullptr) {
+        std::vector<ColumnBinding> outer_inner_bindings =
+            inlj.children[0]->bindings;
+        outer_inner_bindings.insert(outer_inner_bindings.end(),
+                                    inner_logical.bindings.begin(),
+                                    inner_logical.bindings.end());
+        auto combined_slots_res =
+            BuildSlotMap(outer_inner_bindings, "INLJ.outer_inner");
+        if (!combined_slots_res.ok()) {
+          return combined_slots_res.status();
+        }
+        if (Status st = ResolvePhysicalExpr(
+                phys_residual.get(), combined_slots_res.value(), lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      phys = std::make_unique<PhysicalIndexNestedLoopJoinNode>(
+          inlj.join_type, inlj.output_outer_first, std::move(phys_inner_filter),
+          std::move(phys_residual), inlj.schema, std::move(outer_phys),
+          std::move(inner_phys));
+      break;
+    }
+
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(logical);
       auto child = LowerSingleChild(agg, "LogicalAggregate", lctx);

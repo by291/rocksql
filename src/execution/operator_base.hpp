@@ -107,6 +107,11 @@ class PhysicalOperator {
   // the current batch rather than ending the pipeline.
   [[nodiscard]] virtual Result<OperatorResult> Execute(const DataChunk& input,
                                                        DataChunk* output) = 0;
+
+  // Releases any open MVCC/RocksDB iterators held by streaming probe operators
+  // (such as `IndexNestedLoopProbeOp`) when a pipeline finishes or stops early
+  // (e.g., `LIMIT` or runtime error) before `Transaction::CommitStatement()`.
+  virtual void Close() noexcept {}
 };
 
 // Terminal consumer at the tail of a push pipeline.

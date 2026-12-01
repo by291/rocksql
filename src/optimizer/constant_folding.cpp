@@ -930,6 +930,19 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       return node;
     }
 
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
+      if (inlj.inner_residual_filter != nullptr) {
+        inlj.inner_residual_filter =
+            FoldConstantExpr(std::move(inlj.inner_residual_filter));
+      }
+      if (inlj.residual_condition != nullptr) {
+        inlj.residual_condition =
+            FoldConstantExpr(std::move(inlj.residual_condition));
+      }
+      return node;
+    }
+
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
       for (auto& gb : agg.group_by) {

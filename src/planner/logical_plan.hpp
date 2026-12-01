@@ -166,6 +166,7 @@ enum class LogicalPlanKind {
   PROJECTION,
   SUBQUERY,
   JOIN,
+  INDEX_NESTED_LOOP_JOIN,
   AGGREGATE,
   SORT,
   LIMIT,
@@ -457,6 +458,68 @@ struct LogicalJoin : LogicalPlanNode {
     out.insert(out.end(), lhs.begin(), lhs.end());
     out.insert(out.end(), rhs.begin(), rhs.end());
     return out;
+  }
+};
+
+// Cost-based Index Nested Loop Join (INLJ) node selected in Pass 5:
+//   - `children[0]` is the outer driver subtree (streamed without inner
+//     materialization).
+//   - `children[1]` is always a `LogicalIndexScan` on the inner base table
+//     whose `spec.ranges` expressions reference outer `ColumnBinding`s and/or
+//     scan-invariant expressions.
+//   - `join_type` is one of `INNER`, `LEFT`, `SEMI`, `ANTI` (`RIGHT` joins
+//     eligible for INLJ are flipped to `LEFT` with `output_outer_first = false`).
+//   - When `join_type` is `SEMI`/`ANTI`, `output_outer_first` is `true` and
+//     `schema`/`bindings` equal `outer` ONLY. Otherwise, `schema`/`bindings`
+//     are `outer || inner` (`output_outer_first == true`) or `inner || outer`
+//     (`output_outer_first == false`), preserving logical `left || right`.
+//   - `inner_residual_filter` (optional) holds unconsumed inner-only predicates
+//     evaluated on probed inner rows before match determination.
+//   - `residual_condition` (optional) holds unconsumed join predicates over
+//     `outer U inner` evaluated before match determination / NULL-padding.
+struct LogicalIndexNestedLoopJoin : LogicalPlanNode {
+  JoinType join_type;
+  bool output_outer_first = true;
+  std::unique_ptr<BoundExpr> inner_residual_filter;
+  std::unique_ptr<BoundExpr> residual_condition;
+
+  [[nodiscard]] static std::vector<ColumnSchema> InljOutputSchema(
+      JoinType jt, bool outer_first, const std::vector<ColumnSchema>& outer,
+      const std::vector<ColumnSchema>& inner) {
+    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+      return outer;
+    }
+    return outer_first ? LogicalJoin::ConcatSchemas(outer, inner)
+                       : LogicalJoin::ConcatSchemas(inner, outer);
+  }
+
+  [[nodiscard]] static std::vector<ColumnBinding> InljOutputBindings(
+      JoinType jt, bool outer_first, const std::vector<ColumnBinding>& outer,
+      const std::vector<ColumnBinding>& inner) {
+    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+      return outer;
+    }
+    return outer_first
+               ? LogicalJoin::JoinOutputBindings(JoinType::INNER, outer, inner)
+               : LogicalJoin::JoinOutputBindings(JoinType::INNER, inner, outer);
+  }
+
+  LogicalIndexNestedLoopJoin(JoinType jt, bool outer_first,
+                             std::unique_ptr<BoundExpr> inner_filter,
+                             std::unique_ptr<BoundExpr> residual_cond,
+                             std::unique_ptr<LogicalPlanNode> outer,
+                             std::unique_ptr<LogicalIndexScan> inner)
+      : LogicalPlanNode(
+            LogicalPlanKind::INDEX_NESTED_LOOP_JOIN,
+            InljOutputSchema(jt, outer_first, outer->schema, inner->schema),
+            InljOutputBindings(jt, outer_first, outer->bindings,
+                               inner->bindings)),
+        join_type(jt),
+        output_outer_first(outer_first),
+        inner_residual_filter(std::move(inner_filter)),
+        residual_condition(std::move(residual_cond)) {
+    children.push_back(std::move(outer));
+    children.push_back(std::move(inner));
   }
 };
 

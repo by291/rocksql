@@ -444,9 +444,10 @@ std::string FormatColumnList(const TableCatalogEntry* table,
   return fmt::format("[{}]", fmt::join(cols, ", "));
 }
 
-std::string FormatIndexConditions(const TableCatalogEntry* table,
-                                  const IndexScanSpec& spec,
-                                  const SubplanLabelMap* subplan_labels) {
+std::string FormatIndexConditions(
+    const TableCatalogEntry* table, const IndexScanSpec& spec,
+    const SubplanLabelMap* subplan_labels,
+    const std::vector<ColumnSchema>* bound_expr_schema = nullptr) {
   std::vector<uint32_t> key_col_indices;
   if (spec.index.has_value()) {
     key_col_indices.reserve(spec.index->key_columns.size());
@@ -475,8 +476,8 @@ std::string FormatIndexConditions(const TableCatalogEntry* table,
     for (size_t i = 0; i < rng.eq_prefix_exprs.size(); ++i) {
       parts.push_back(fmt::format(
           "{} = {}", col_name_for(i),
-          FormatBoundExpr(rng.eq_prefix_exprs[i].get(), nullptr, false,
-                          subplan_labels)));
+          FormatBoundExpr(rng.eq_prefix_exprs[i].get(), bound_expr_schema,
+                          false, subplan_labels)));
     }
 
     const size_t range_pos = rng.eq_prefix_exprs.size();
@@ -484,14 +485,14 @@ std::string FormatIndexConditions(const TableCatalogEntry* table,
       const char* op = rng.range_low->inclusive ? ">=" : ">";
       parts.push_back(fmt::format(
           "{} {} {}", col_name_for(range_pos), op,
-          FormatBoundExpr(rng.range_low->expr.get(), nullptr, false,
+          FormatBoundExpr(rng.range_low->expr.get(), bound_expr_schema, false,
                           subplan_labels)));
     }
     if (rng.range_high.has_value()) {
       const char* op = rng.range_high->inclusive ? "<=" : "<";
       parts.push_back(fmt::format(
           "{} {} {}", col_name_for(range_pos), op,
-          FormatBoundExpr(rng.range_high->expr.get(), nullptr, false,
+          FormatBoundExpr(rng.range_high->expr.get(), bound_expr_schema, false,
                           subplan_labels)));
     }
 
@@ -543,8 +544,9 @@ std::vector<ColumnSchema> CombineSchemasForExplain(
   return combined;
 }
 
-std::string FormatNodeLine(const PhysicalPlanNode& node,
-                           const SubplanLabelMap* subplan_labels) {
+std::string FormatNodeLine(
+    const PhysicalPlanNode& node, const SubplanLabelMap* subplan_labels,
+    const std::vector<ColumnSchema>* override_input_schema = nullptr) {
   const std::vector<ColumnSchema>* child_schema =
       (!node.children.empty() && node.children[0] != nullptr)
           ? &node.children[0]->schema
@@ -601,7 +603,8 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
       return fmt::format(
           "IndexScan on {} using {} ({}, covering={}, cond={}, cols={})", tbl,
           idx_name, mode, covering,
-          FormatIndexConditions(scan.table.get(), scan.spec, subplan_labels),
+          FormatIndexConditions(scan.table.get(), scan.spec, subplan_labels,
+                                override_input_schema),
           FormatColumnList(scan.table.get(), scan.projected_col_indices,
                            scan.schema));
     }
@@ -706,6 +709,51 @@ std::string FormatNodeLine(const PhysicalPlanNode& node,
       }
       return fmt::format("NestedLoopJoin [{}] (cond={})",
                          JoinTypeLabel(nlj.join_type), cond_str);
+    }
+
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      const std::vector<ColumnSchema>* outer_schema =
+          (inlj.children.size() > 0 && inlj.children[0] != nullptr)
+              ? &inlj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* inner_schema =
+          (inlj.children.size() > 1 && inlj.children[1] != nullptr)
+              ? &inlj.children[1]->schema
+              : nullptr;
+
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "IndexNestedLoopJoin [{}]",
+                     JoinTypeLabel(inlj.join_type));
+
+      std::vector<std::string> attrs;
+      if (inlj.inner_residual_filter != nullptr) {
+        attrs.push_back(fmt::format(
+            "inner_filter={}",
+            FormatBoundExpr(inlj.inner_residual_filter.get(), inner_schema,
+                            false, subplan_labels)));
+      }
+      if (inlj.residual_condition != nullptr) {
+        // `residual_condition` always evaluates over `outer || inner`
+        // uniformly across `INNER`/`LEFT`/`SEMI`/`ANTI` regardless of
+        // `output_outer_first`.
+        const std::vector<ColumnSchema> cond_schema =
+            CombineSchemasForExplain(outer_schema, inner_schema);
+        attrs.push_back(fmt::format(
+            "join_filter={}",
+            FormatBoundExpr(inlj.residual_condition.get(), &cond_schema, false,
+                            subplan_labels)));
+      }
+      if (!inlj.output_outer_first) {
+        attrs.push_back("outer_first=false");
+      }
+
+      if (!attrs.empty()) {
+        fmt::format_to(out, " ({})", fmt::join(attrs, ", "));
+      }
+      return fmt::to_string(buf);
     }
 
     case PhysicalPlanKind::HASH_AGG: {
@@ -930,10 +978,11 @@ const OperatorTelemetry* FindTelemetry(
   return nullptr;
 }
 
-void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
-                     bool is_subplan,
-                     const std::vector<OperatorTelemetry>* actual_stats,
-                     size_t* next_subplan_id, fmt::memory_buffer* buf) {
+void AppendPlanLines(
+    const PhysicalPlanNode& node, size_t depth, bool is_subplan,
+    const std::vector<OperatorTelemetry>* actual_stats, size_t* next_subplan_id,
+    fmt::memory_buffer* buf,
+    const std::vector<ColumnSchema>* override_input_schema = nullptr) {
   // Collect all visible precompiled expression subqueries attached to `node`
   // (excluding hidden EPQ shadow predicates so `EXPLAIN UPDATE/DELETE/FOR
   // UPDATE` never duplicates subplan blocks already attached to child Filters).
@@ -968,8 +1017,8 @@ void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
   const uint64_t est_rows = static_cast<uint64_t>(
       std::llround(node.estimated_rows < 0.0 ? 0.0 : node.estimated_rows));
   fmt::format_to(out, "{} (cost={:.2f} rows={})",
-                 FormatNodeLine(node, &subplan_labels), node.estimated_cost,
-                 est_rows);
+                 FormatNodeLine(node, &subplan_labels, override_input_schema),
+                 node.estimated_cost, est_rows);
 
   if (const OperatorTelemetry* tel = FindTelemetry(&node, actual_stats)) {
     if (is_subplan) {
@@ -993,11 +1042,24 @@ void AppendPlanLines(const PhysicalPlanNode& node, size_t depth,
                     next_subplan_id, buf);
   }
 
-  for (const auto& child : node.children) {
-    if (child != nullptr) {
-      AppendPlanLines(*child, depth + 1, is_subplan, actual_stats,
-                      next_subplan_id, buf);
+  for (size_t ci = 0; ci < node.children.size(); ++ci) {
+    const auto& child = node.children[ci];
+    if (child == nullptr) {
+      continue;
     }
+
+    // For `IndexNestedLoopJoin`, `children[1]` is the probed inner `IndexScan`
+    // executed once per outer row (`loops=N` / `(never executed)`), and its
+    // `IndexScanSpec` lookup expressions reference `children[0]->schema`.
+    const bool is_inlj_inner =
+        (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1);
+    const std::vector<ColumnSchema>* child_override_schema =
+        (is_inlj_inner && node.children[0] != nullptr)
+            ? &node.children[0]->schema
+            : nullptr;
+
+    AppendPlanLines(*child, depth + 1, is_subplan || is_inlj_inner,
+                    actual_stats, next_subplan_id, buf, child_override_schema);
   }
 }
 

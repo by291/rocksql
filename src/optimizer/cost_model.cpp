@@ -649,6 +649,33 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       return l_srcs;
     }
 
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr) {
+        return std::vector<ColumnStatSource>(inlj.schema.size());
+      }
+      auto outer_srcs =
+          ResolvePhysicalColumnSources(*inlj.children[0], catalog);
+      if (inlj.join_type == JoinType::SEMI ||
+          inlj.join_type == JoinType::ANTI) {
+        return outer_srcs;
+      }
+      auto inner_srcs =
+          ResolvePhysicalColumnSources(*inlj.children[1], catalog);
+      std::vector<ColumnStatSource> out;
+      out.reserve(outer_srcs.size() + inner_srcs.size());
+      if (inlj.output_outer_first) {
+        out.insert(out.end(), outer_srcs.begin(), outer_srcs.end());
+        out.insert(out.end(), inner_srcs.begin(), inner_srcs.end());
+      } else {
+        out.insert(out.end(), inner_srcs.begin(), inner_srcs.end());
+        out.insert(out.end(), outer_srcs.begin(), outer_srcs.end());
+      }
+      return out;
+    }
+
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
     case PhysicalPlanKind::DELETE:
@@ -911,6 +938,67 @@ double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
     fail_prob *= (1.0 - rng_sel);
   }
   return std::clamp(1.0 - fail_prob, 0.0, 1.0);
+}
+
+double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
+                                           const IndexScanSpec& spec,
+                                           const Catalog* catalog) {
+  if (spec.ranges.empty()) {
+    return 0.0;
+  }
+
+  const double base_rows = EstimateSeqScanRows(table, catalog);
+  const bool has_stats =
+      (catalog != nullptr && catalog->GetTableStats(table.table_id).has_value());
+
+  double sel = 0.0;
+  if (has_stats) {
+    sel = EstimateIndexSpecSelectivity(table, spec, catalog);
+  } else {
+    // Without table statistics, apply per-prefix equality selectivity (`0.1^m`)
+    // so selective FK/PK equality probes accurately beat full-table HashJoin
+    // while unfiltered large outer tables still prefer HashJoin.
+    double fail_prob = 1.0;
+    for (const IndexScanRange& rng : spec.ranges) {
+      double r_sel = 1.0;
+      if (rng.is_point_lookup) {
+        r_sel = 1.0 / std::max(1.0, base_rows);
+      } else {
+        for (size_t i = 0; i < rng.eq_prefix_exprs.size(); ++i) {
+          r_sel *= kDefaultEqSelectivity;
+        }
+        if (rng.range_low.has_value() || rng.range_high.has_value()) {
+          r_sel *= kDefaultRangeSelectivity;
+        }
+      }
+      fail_prob *= (1.0 - std::clamp(r_sel, 0.0, 1.0));
+    }
+    sel = std::clamp(1.0 - fail_prob, 0.0, 1.0);
+  }
+
+  double per_probe = base_rows * sel;
+  if (spec.AllPointLookups()) {
+    per_probe =
+        std::min(per_probe, static_cast<double>(spec.ranges.size()));
+  }
+  return std::max(0.0, per_probe);
+}
+
+double CostModel::EstimateInljCost(const CostEstimate& outer_est,
+                                   double per_probe_inner_rows,
+                                   bool inner_no_extra_lookup,
+                                   size_t inner_range_count, double out_rows,
+                                   bool has_residual_filter) noexcept {
+  const double outer_rows = std::max(0.0, outer_est.rows);
+  const double clamped_inner = std::max(0.0, per_probe_inner_rows);
+  const double seeks =
+      static_cast<double>(std::max<size_t>(1, inner_range_count));
+  const double row_factor =
+      (inner_no_extra_lookup ? 1.2 : 4.0) + (has_residual_filter ? 0.5 : 0.0);
+  const double per_probe_cost =
+      clamped_inner * row_factor + kInljProbeSetupCost * seeks;
+  return outer_est.cost + outer_rows * per_probe_cost +
+         std::max(0.0, out_rows) * 0.2;
 }
 
 CostEstimate CostModel::EstimateJoinStep(
@@ -1177,6 +1265,65 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
                                      has_equi);
+    }
+
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(node);
+      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr ||
+          inlj.children[1]->kind != LogicalPlanKind::INDEX_SCAN) {
+        return CostEstimate{0.0, 0.0};
+      }
+
+      const CostEstimate outer_est =
+          EstimateLogicalPlan(*inlj.children[0], catalog);
+      const auto& inner_scan =
+          static_cast<const LogicalIndexScan&>(*inlj.children[1]);
+      if (inner_scan.table == nullptr) {
+        return outer_est;
+      }
+
+      const double per_probe_rows =
+          EstimateInljPerProbeRows(*inner_scan.table, inner_scan.spec, catalog);
+      double residual_sel = 1.0;
+      if (inlj.inner_residual_filter != nullptr) {
+        const auto inner_stats =
+            ResolveLogicalColumnStatMap(inner_scan, catalog);
+        residual_sel *= EstimateLogicalSelectivity(
+            inlj.inner_residual_filter.get(), inner_stats);
+      }
+      if (inlj.residual_condition != nullptr) {
+        auto combined_stats =
+            ResolveLogicalColumnStatMap(*inlj.children[0], catalog);
+        auto inner_stats = ResolveLogicalColumnStatMap(inner_scan, catalog);
+        for (auto& [b, src] : inner_stats) {
+          combined_stats.emplace(b, std::move(src));
+        }
+        residual_sel *= EstimateLogicalSelectivity(
+            inlj.residual_condition.get(), combined_stats);
+      }
+
+      const double matched_rows =
+          outer_est.rows * per_probe_rows * std::clamp(residual_sel, 0.0, 1.0);
+      double out_rows = matched_rows;
+      if (inlj.join_type == JoinType::LEFT) {
+        out_rows = std::max(outer_est.rows, matched_rows);
+      } else if (inlj.join_type == JoinType::SEMI) {
+        out_rows = std::min(outer_est.rows, std::max(0.0, matched_rows));
+      } else if (inlj.join_type == JoinType::ANTI) {
+        out_rows = std::max(
+            0.0,
+            outer_est.rows - std::min(outer_est.rows, std::max(0.0, matched_rows)));
+      }
+
+      const bool no_extra =
+          !inner_scan.spec.index.has_value() || inner_scan.spec.is_covering;
+      const bool has_residual = inlj.inner_residual_filter != nullptr ||
+                                inlj.residual_condition != nullptr;
+      const double cost = EstimateInljCost(
+          outer_est, per_probe_rows, no_extra, inner_scan.spec.ranges.size(),
+          out_rows, has_residual);
+      return CostEstimate{out_rows, cost};
     }
 
     case LogicalPlanKind::AGGREGATE: {
@@ -1454,6 +1601,63 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       combined.insert(combined.end(), r_srcs.begin(), r_srcs.end());
       return EstimateJoinStep(nlj.join_type, l_est, r_est, nlj.condition.get(),
                               combined, /*is_hash_join=*/false);
+    }
+
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr ||
+          inlj.children[1]->kind != PhysicalPlanKind::INDEX_SCAN) {
+        return CostEstimate{0.0, 0.0};
+      }
+
+      const CostEstimate outer_est{inlj.children[0]->estimated_rows,
+                                   inlj.children[0]->estimated_cost};
+      const auto& inner_scan =
+          static_cast<const PhysicalIndexScanNode&>(*inlj.children[1]);
+      if (inner_scan.table == nullptr) {
+        return outer_est;
+      }
+
+      const double per_probe_rows =
+          EstimateInljPerProbeRows(*inner_scan.table, inner_scan.spec, catalog);
+      double residual_sel = 1.0;
+      if (inlj.inner_residual_filter != nullptr) {
+        const auto inner_srcs =
+            ResolvePhysicalColumnSources(inner_scan, catalog);
+        residual_sel *=
+            EstimateSelectivity(inlj.inner_residual_filter.get(), inner_srcs);
+      }
+      if (inlj.residual_condition != nullptr) {
+        auto combined = ResolvePhysicalColumnSources(*inlj.children[0], catalog);
+        auto inner_srcs = ResolvePhysicalColumnSources(inner_scan, catalog);
+        combined.insert(combined.end(), inner_srcs.begin(), inner_srcs.end());
+        residual_sel *=
+            EstimateSelectivity(inlj.residual_condition.get(), combined);
+      }
+
+      const double matched_rows =
+          outer_est.rows * per_probe_rows * std::clamp(residual_sel, 0.0, 1.0);
+      double out_rows = matched_rows;
+      if (inlj.join_type == JoinType::LEFT) {
+        out_rows = std::max(outer_est.rows, matched_rows);
+      } else if (inlj.join_type == JoinType::SEMI) {
+        out_rows = std::min(outer_est.rows, std::max(0.0, matched_rows));
+      } else if (inlj.join_type == JoinType::ANTI) {
+        out_rows = std::max(
+            0.0,
+            outer_est.rows - std::min(outer_est.rows, std::max(0.0, matched_rows)));
+      }
+
+      const bool no_extra =
+          !inner_scan.spec.index.has_value() || inner_scan.spec.is_covering;
+      const bool has_residual = inlj.inner_residual_filter != nullptr ||
+                                inlj.residual_condition != nullptr;
+      const double cost = EstimateInljCost(
+          outer_est, per_probe_rows, no_extra, inner_scan.spec.ranges.size(),
+          out_rows, has_residual);
+      return CostEstimate{out_rows, cost};
     }
 
     case PhysicalPlanKind::HASH_AGG: {
@@ -1976,6 +2180,24 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
       }
       auto r_map = ResolveLogicalColumnStatMap(*join.children[1], catalog);
       for (auto& [k, v] : r_map) {
+        out.emplace(k, std::move(v));
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(node);
+      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr) {
+        return {};
+      }
+      auto out = ResolveLogicalColumnStatMap(*inlj.children[0], catalog);
+      if (inlj.join_type == JoinType::SEMI ||
+          inlj.join_type == JoinType::ANTI) {
+        return out;
+      }
+      auto inner_map = ResolveLogicalColumnStatMap(*inlj.children[1], catalog);
+      for (auto& [k, v] : inner_map) {
         out.emplace(k, std::move(v));
       }
       return out;

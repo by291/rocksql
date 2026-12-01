@@ -716,14 +716,14 @@ TEST(M2PlannerExplainTest,
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
     auto* lr =
         static_cast<const PhysicalLockRowsNode*>(phys->children[0].get());
-    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::HASH_JOIN);
+    ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN);
     const auto* join = lr->children[0].get();
     ASSERT_EQ(join->children[0]->kind, PhysicalPlanKind::SEQ_SCAN);
-    ASSERT_EQ(join->children[1]->kind, PhysicalPlanKind::SEQ_SCAN);
+    ASSERT_EQ(join->children[1]->kind, PhysicalPlanKind::INDEX_SCAN);
     const auto* left_scan =
         static_cast<const PhysicalSeqScanNode*>(join->children[0].get());
     const auto* right_scan =
-        static_cast<const PhysicalSeqScanNode*>(join->children[1].get());
+        static_cast<const PhysicalIndexScanNode*>(join->children[1].get());
     EXPECT_EQ(left_scan->table->table_name, "small_tbl");
     EXPECT_EQ(right_scan->table->table_name, "big_tbl");
     EXPECT_EQ(left_scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));

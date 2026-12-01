@@ -66,8 +66,8 @@ std::unique_ptr<LogicalPlanNode> RunPredicatePushdownPass(
 
 std::unique_ptr<LogicalPlanNode> RunJoinReorderingPass(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
-    uint64_t /*snapshot_read_ts*/) {
-  return ReorderJoinsInPlan(std::move(plan), catalog);
+    uint64_t snapshot_read_ts) {
+  return ReorderJoinsInPlan(std::move(plan), catalog, snapshot_read_ts);
 }
 
 std::unique_ptr<LogicalPlanNode> RunIndexSelectionPass(

@@ -212,16 +212,23 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
       },
       /*include_epq_predicates=*/true);
 
-  for (const auto& child : node.children) {
+  for (size_t ci = 0; ci < node.children.size(); ++ci) {
+    const auto& child = node.children[ci];
     if (child != nullptr) {
-      RegisterPlanTelemetry(*child, telemetry, increment_loops);
+      // For `INDEX_NESTED_LOOP_JOIN`, `children[1]` is the inner probed
+      // `IndexScan` executed once per outer row (`loops` starts at 0 and
+      // increments per outer row inside `IndexNestedLoopProbeOp`).
+      const bool child_inc =
+          increment_loops &&
+          !(node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1);
+      RegisterPlanTelemetry(*child, telemetry, child_inc);
     }
   }
 }
 
 // Increments `loops` by 1 for every operator in `node`'s direct plan tree
-// (stopping before nested subplans, which increment only when they themselves
-// are invoked).
+// (stopping before nested subplans and INLJ inner probes, which increment only
+// when they themselves are invoked).
 void IncrementPlanLoops(const PhysicalPlanNode& node,
                         detail::PipelineTelemetryTable* telemetry) {
   if (telemetry == nullptr) {
@@ -229,8 +236,10 @@ void IncrementPlanLoops(const PhysicalPlanNode& node,
   }
 
   telemetry->IncrementLoops(&node);
-  for (const auto& child : node.children) {
-    if (child != nullptr) {
+  for (size_t ci = 0; ci < node.children.size(); ++ci) {
+    const auto& child = node.children[ci];
+    if (child != nullptr &&
+        !(node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1)) {
       IncrementPlanLoops(*child, telemetry);
     }
   }
@@ -710,6 +719,50 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 physical operator execution not yet "
+            "implemented");
+      }
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      if (inlj.children.size() != 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr ||
+          inlj.children[1]->kind != PhysicalPlanKind::INDEX_SCAN) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalIndexNestedLoopJoinNode requires outer "
+            "and PhysicalIndexScanNode inner children");
+      }
+
+      // Stream outer chunks (`children[0]`) directly into
+      // `IndexNestedLoopProbeOp` with zero pipeline break and zero inner
+      // materialization.
+      if (Status st = BuildPipelineChain(
+              *inlj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              out_source, out_source_plan, out_operators, out_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      const auto& inner_scan_node =
+          static_cast<const PhysicalIndexScanNode&>(*inlj.children[1]);
+      out_operators->push_back(std::make_unique<IndexNestedLoopProbeOp>(
+          inlj.join_type, inlj.output_outer_first,
+          ExtractSchemaTypes(inlj.children[0]->schema),
+          ExtractSchemaTypes(inner_scan_node.schema),
+          ExtractSchemaTypes(inlj.schema), inner_scan_node.table,
+          inner_scan_node.spec.Clone(), inner_scan_node.projected_col_indices,
+          inlj.inner_residual_filter ? inlj.inner_residual_filter->Clone()
+                                     : nullptr,
+          inlj.residual_condition ? inlj.residual_condition->Clone() : nullptr,
+          txn, exec_ctx, telemetry, inlj.children[1].get()));
+      record_op_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::LOCK_ROWS: {
       const auto& lr = static_cast<const PhysicalLockRowsNode&>(node);
       if (lr.children.size() != 1 || lr.children[0] == nullptr) {
@@ -969,7 +1022,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::HASH_JOIN:
-    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
+    case PhysicalPlanKind::NESTED_LOOP_JOIN:
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(
               plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,
               &out->source_plan, &out->ops, &out->op_plans,
@@ -1188,13 +1242,26 @@ Status Pipeline::Execute() {
                          "Pipeline::Execute called with null source or sink");
   }
 
-  // Always release any active source `TxnIterator` before returning (whether
-  // on exhaustion, early LIMIT termination, or runtime error) so no iterator
+  // Always release any active source AND streaming-operator `TxnIterator`s
+  // (e.g., `IndexNestedLoopProbeOp`) before returning — whether on normal
+  // exhaustion, early `LIMIT` termination, or runtime error — so no iterator
   // outlives the pipeline into `Transaction::CommitStatement()`.
-  struct SourceCloseGuard {
+  struct PipelineCloseGuard {
     PhysicalSource* src;
-    ~SourceCloseGuard() noexcept { src->Close(); }
-  } source_close_guard{source_.get()};
+    std::vector<std::unique_ptr<PhysicalOperator>>* ops;
+    ~PipelineCloseGuard() noexcept {
+      if (ops != nullptr) {
+        for (auto& op : *ops) {
+          if (op != nullptr) {
+            op->Close();
+          }
+        }
+      }
+      if (src != nullptr) {
+        src->Close();
+      }
+    }
+  } pipeline_close_guard{source_.get(), &operators_};
 
   // Allocate one reusable DataChunk for the source and one per streaming
   // operator, matching each stage's exact OutputTypes() schema so downstream

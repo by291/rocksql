@@ -188,12 +188,12 @@ TEST(M3OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering)
   EXPECT_NE(plan_str("SELECT grp FROM big WHERE id = 42").find("IndexScan"),
             std::string::npos);
 
-  // Review Focus #4: 3-table join chooses HashJoin and puts smaller side on
-  // build.
+  // Review Focus #4: 3-table selective PK chain chooses IndexNestedLoopJoin
+  // driving from `tiny` -> `small` -> `big`.
   std::string j_exp = plan_str(
       "SELECT big.id FROM big, small, tiny "
       "WHERE big.id = small.big_id AND small.id = tiny.small_id");
-  EXPECT_NE(j_exp.find("HashJoin"), std::string::npos);
+  EXPECT_NE(j_exp.find("IndexNestedLoopJoin"), std::string::npos) << j_exp;
 
   // Review Focus #2: `WHERE small.id IS NULL` above LEFT JOIN MUST stay above
   // Join (NOT pushed into small).
@@ -266,7 +266,9 @@ TEST(M3OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
   }
 
   // 3. RIGHT JOIN: right-only WHERE pushes into right; left-only WHERE stays
-  //    ABOVE join; left-only ON pushes into left.
+  //    ABOVE join; left-only ON (`a.av = 3`) attaches to inner `a` (via INLJ
+  //    `inner_residual_filter` after flipping `RIGHT` -> `LEFT` INLJ on `a`'s
+  //    PK `id = b.aid`).
   {
     auto p = plan_phys(
         "SELECT b.id FROM a RIGHT JOIN b "
@@ -274,12 +276,14 @@ TEST(M3OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
         "WHERE b.bv = 9 AND a.id IS NULL");
     ASSERT_EQ(p->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::FILTER);
-    const auto* hj = static_cast<const PhysicalHashJoinNode*>(
+    const auto* inlj = static_cast<const PhysicalIndexNestedLoopJoinNode*>(
         p->children[0]->children[0].get());
-    ASSERT_EQ(hj->kind, PhysicalPlanKind::HASH_JOIN);
-    EXPECT_EQ(hj->join_type, JoinType::RIGHT);
-    EXPECT_EQ(hj->children[0]->kind, PhysicalPlanKind::FILTER);
-    EXPECT_EQ(hj->children[1]->kind, PhysicalPlanKind::FILTER);
+    ASSERT_EQ(inlj->kind, PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN);
+    EXPECT_EQ(inlj->join_type, JoinType::LEFT);
+    EXPECT_FALSE(inlj->output_outer_first);
+    EXPECT_EQ(inlj->children[0]->kind, PhysicalPlanKind::FILTER);
+    EXPECT_EQ(inlj->children[1]->kind, PhysicalPlanKind::INDEX_SCAN);
+    EXPECT_NE(inlj->inner_residual_filter, nullptr);
   }
 
   // 4. FULL JOIN: ALL WHERE predicates stay ABOVE join; ALL ON predicates stay

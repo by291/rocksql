@@ -98,6 +98,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/hash_agg.cpp
   src/execution/operators/hash_join.cpp
   src/execution/operators/nested_loop_join.cpp
+  src/execution/operators/index_nested_loop_join.cpp
   src/execution/operators/union_table_func.cpp
   src/server/cli_config.cpp
   src/server/database.cpp
@@ -192,6 +193,7 @@ if(BUILD_TESTING)
     tests/unit/m2_planner_explain_test.cpp
     tests/unit/m3_optimizer_test.cpp
     tests/unit/p2_3_multirange_like_test.cpp
+    tests/unit/p2_3_inlj_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp

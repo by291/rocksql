@@ -19,9 +19,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
 
 namespace rocksql::optimizer_detail {
@@ -61,5 +64,19 @@ namespace rocksql::optimizer_detail {
 [[nodiscard]] bool ComputeIsCovering(
     const TableCatalogEntry& table, const IndexScanSpec& spec,
     const std::vector<uint32_t>& projected_col_indices);
+
+// -----------------------------------------------------------------------------
+// Index Nested Loop Join (INLJ) Candidate Costing Helper
+// -----------------------------------------------------------------------------
+
+// Lightweight cost-only INLJ preview shared with Pass 4 (`join_order.cpp`) so
+// Subset DP and Greedy join ordering evaluate INLJ alongside HashJoin when
+// ordering multi-way joins over selective anchors and indexed FK/PK tables.
+[[nodiscard]] std::optional<double> EstimateBestInljJoinCost(
+    JoinType join_type, const CostEstimate& outer_est,
+    const std::unordered_set<ColumnBinding>& outer_bindings,
+    const LogicalPlanNode& inner_node, const BoundExpr* join_condition,
+    double estimated_out_rows, const Catalog* catalog,
+    uint64_t snapshot_read_ts);
 
 }  // namespace rocksql::optimizer_detail

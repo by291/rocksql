@@ -35,9 +35,16 @@
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/scan_operators.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
+
+struct PhysicalPlanNode;
+
+namespace detail {
+struct PipelineTelemetryTable;
+}  // namespace detail
 
 // Shared materialization and sort-permutation buffer owned jointly by
 // `SortSink` (child pipeline tail) and `SortSource` (parent pipeline head).
@@ -467,6 +474,95 @@ class NestedLoopUnmatchedSource final : public PhysicalSource {
   std::vector<LogicalType> output_types_;
   size_t probe_chunk_cursor_ = 0;
   size_t right_cursor_ = 0;
+};
+
+// Streaming Index Nested Loop Join probe operator (`INNER`, `LEFT`, `SEMI`,
+// `ANTI`, plus `RIGHT` flipped to `LEFT` with `output_outer_first = false`).
+//
+// Zero-materialization execution:
+//   - Pre-evaluates all inner `IndexScanSpec::ranges` bound expressions once
+//     per incoming outer `DataChunk` (vectorized), then probes a single reused
+//     `PhysicalIndexScan` per outer row against `txn`.
+//   - Supports `inner_residual_filter` (evaluated over inner chunk),
+//     `residual_condition` (evaluated over `outer || inner`), `SEMI`/`ANTI`
+//     first-match short-circuiting, `HAVE_MORE_OUTPUT` fan-out pagination,
+//     live `EXPLAIN ANALYZE` `loops` telemetry on `inner_plan_node`, and
+//     deterministic iterator cleanup via `Close()`.
+class IndexNestedLoopProbeOp final : public PhysicalOperator {
+ public:
+  IndexNestedLoopProbeOp(
+      JoinType join_type, bool output_outer_first,
+      std::vector<LogicalType> outer_types,
+      std::vector<LogicalType> inner_types,
+      std::vector<LogicalType> output_types,
+      std::shared_ptr<const TableCatalogEntry> inner_table,
+      IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+      std::unique_ptr<BoundExpr> inner_residual_filter,
+      std::unique_ptr<BoundExpr> residual_condition, const Transaction* txn,
+      const ExecContext* exec_ctx = nullptr,
+      detail::PipelineTelemetryTable* telemetry = nullptr,
+      const PhysicalPlanNode* inner_plan_node = nullptr);
+
+  ~IndexNestedLoopProbeOp() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+  void Close() noexcept override;
+
+ private:
+  struct EvaluatedRangeVectors {
+    std::vector<Vector> eq_vecs;
+    std::optional<Vector> low_vec;
+    bool low_inclusive = true;
+    std::optional<Vector> high_vec;
+    bool high_inclusive = true;
+    bool is_point_lookup = false;
+  };
+
+  [[nodiscard]] Status EvaluateChunkRanges(const DataChunk& input);
+  [[nodiscard]] std::vector<PhysicalIndexScan::ResolvedRange>
+  SliceRowRanges(size_t outer_row) const;
+  [[nodiscard]] Status EvaluateInnerFilter();
+  [[nodiscard]] Result<bool> EvaluateJoinResidual(const DataChunk& outer_chunk,
+                                                  size_t outer_row,
+                                                  size_t inner_row);
+  void AppendMatchedRow(const DataChunk& outer_chunk, size_t outer_row,
+                        size_t inner_row, DataChunk* output,
+                        size_t out_row) const;
+  void AppendUnmatchedOuterRow(const DataChunk& outer_chunk, size_t outer_row,
+                               DataChunk* output, size_t out_row) const;
+
+  JoinType join_type_ = JoinType::INNER;
+  bool output_outer_first_ = true;
+  std::vector<LogicalType> outer_types_;
+  std::vector<LogicalType> inner_types_;
+  std::vector<LogicalType> output_types_;
+
+  IndexScanSpec lookup_spec_;
+  std::unique_ptr<BoundExpr> inner_residual_filter_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+  PhysicalIndexScan inner_scan_;
+  const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* inner_plan_node_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t outer_cursor_ = 0;
+  bool probe_active_ = false;
+  bool inner_scan_exhausted_ = false;
+  bool outer_matched_ = false;
+
+  std::vector<EvaluatedRangeVectors> chunk_range_vecs_;
+  DataChunk inner_chunk_;
+  size_t inner_row_cursor_ = 0;
+  std::vector<uint8_t> inner_filter_passed_;
+  DataChunk residual_cand_chunk_;
 };
 
 }  // namespace rocksql

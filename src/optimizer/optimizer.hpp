@@ -111,7 +111,8 @@ class Optimizer {
     std::unique_ptr<LogicalPlanNode> plan);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog);
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,

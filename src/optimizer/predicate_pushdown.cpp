@@ -661,6 +661,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return WrapWithFilterIfNonEmpty(std::move(node),

@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "optimizer/cost_model.hpp"
+#include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {
 namespace {
@@ -67,7 +68,8 @@ struct PlanTreeShape {
 
 // Forward declaration for mutual recursion across optimization barriers.
 std::unique_ptr<LogicalPlanNode> OptimizeNode(
-    std::unique_ptr<LogicalPlanNode> node, const Catalog* catalog);
+    std::unique_ptr<LogicalPlanNode> node, const Catalog* catalog,
+    uint64_t snapshot_read_ts);
 
 // Returns true when `expr` is an equality comparison `lhs = rhs` whose LHS and
 // RHS reference non-empty, disjoint sets of leaf relations inside the current
@@ -128,16 +130,16 @@ void CollectInnerJoinRegion(
     std::unique_ptr<LogicalPlanNode> node, std::vector<LeafEntry>* leaves,
     std::vector<std::unique_ptr<BoundExpr>>* raw_edges,
     std::unordered_map<ColumnBinding, size_t>* binding_to_leaf,
-    const Catalog* catalog) {
+    const Catalog* catalog, uint64_t snapshot_read_ts) {
   if (node->kind == LogicalPlanKind::JOIN) {
     auto join = std::unique_ptr<LogicalJoin>(
         static_cast<LogicalJoin*>(node.release()));
     if (join->join_type == JoinType::INNER ||
         join->join_type == JoinType::CROSS) {
       CollectInnerJoinRegion(std::move(join->children[0]), leaves, raw_edges,
-                             binding_to_leaf, catalog);
+                             binding_to_leaf, catalog, snapshot_read_ts);
       CollectInnerJoinRegion(std::move(join->children[1]), leaves, raw_edges,
-                             binding_to_leaf, catalog);
+                             binding_to_leaf, catalog, snapshot_read_ts);
 
       if (join->condition != nullptr) {
         FlattenAndConjuncts(std::move(join->condition), raw_edges);
@@ -151,7 +153,7 @@ void CollectInnerJoinRegion(
   }
 
   std::unique_ptr<LogicalPlanNode> opt_leaf =
-      OptimizeNode(std::move(node), catalog);
+      OptimizeNode(std::move(node), catalog, snapshot_read_ts);
   const size_t leaf_id = leaves->size();
 
   for (const ColumnBinding& b : opt_leaf->bindings) {
@@ -165,14 +167,19 @@ void CollectInnerJoinRegion(
   leaves->push_back(std::move(entry));
 }
 
-// Computes `EstimateLogicalJoinStep` for joining two sub-plans (`left`,
-// `right`) using all `edges` newly satisfied by `left.leaf_set U right.leaf_set`
-// (and not yet completely inside `left` or `right`).
+// Computes the best join cost (minimum of HashJoin/NLJ and INLJ when either
+// side is a single indexable base-table leaf) for joining `left` and `right`
+// across all newly satisfied join edges. Sets `*out_flip_children = true` when
+// INLJ prefers driving from `right` into `left`.
 CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
                                const PlanTreeShape& right,
                                const std::vector<LeafEntry>& leaves,
                                const std::vector<JoinEdge>& edges,
-                               bool* out_connected) {
+                               const Catalog* catalog,
+                               uint64_t snapshot_read_ts, bool* out_connected,
+                               bool* out_flip_children) {
+  *out_flip_children = false;
+
   std::set<size_t> union_leaves = left.leaf_set;
   union_leaves.insert(right.leaf_set.begin(), right.leaf_set.end());
 
@@ -229,9 +236,47 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   }
 
   auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
-  return CostModel::EstimateLogicalJoinStep(JoinType::INNER, left.est,
-                                            right.est, combined_cond.get(),
-                                            combined_stats, any_equi);
+  CostEstimate best_est = CostModel::EstimateLogicalJoinStep(
+      JoinType::INNER, left.est, right.est, combined_cond.get(), combined_stats,
+      any_equi);
+
+  // Evaluate INLJ when either side is a single base-table leaf so Subset DP
+  // and Greedy naturally choose selective-anchor -> indexed-FK/PK join chains.
+  auto collect_shape_bindings = [&](const PlanTreeShape& shape) {
+    std::unordered_set<ColumnBinding> bindings;
+    for (size_t lid : shape.leaf_order) {
+      for (const ColumnBinding& b : leaves[lid].node->bindings) {
+        bindings.insert(b);
+      }
+    }
+    return bindings;
+  };
+
+  if (right.is_leaf && leaves[right.leaf_id].node != nullptr) {
+    const auto outer_bindings = collect_shape_bindings(left);
+    if (auto inlj_cost = optimizer_detail::EstimateBestInljJoinCost(
+            JoinType::INNER, left.est, outer_bindings,
+            *leaves[right.leaf_id].node, combined_cond.get(), best_est.rows,
+            catalog, snapshot_read_ts);
+        inlj_cost.has_value() && *inlj_cost < best_est.cost) {
+      best_est.cost = *inlj_cost;
+      *out_flip_children = false;
+    }
+  }
+
+  if (left.is_leaf && leaves[left.leaf_id].node != nullptr) {
+    const auto outer_bindings = collect_shape_bindings(right);
+    if (auto inlj_cost = optimizer_detail::EstimateBestInljJoinCost(
+            JoinType::INNER, right.est, outer_bindings,
+            *leaves[left.leaf_id].node, combined_cond.get(), best_est.rows,
+            catalog, snapshot_read_ts);
+        inlj_cost.has_value() && *inlj_cost < best_est.cost) {
+      best_est.cost = *inlj_cost;
+      *out_flip_children = true;
+    }
+  }
+
+  return best_est;
 }
 
 // Reconstructs the concrete `LogicalJoin` tree from the chosen `PlanTreeShape`
@@ -280,13 +325,14 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalJoinFromShape(
 }
 
 std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
-    std::unique_ptr<LogicalPlanNode> root, const Catalog* catalog) {
+    std::unique_ptr<LogicalPlanNode> root, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
   std::vector<LeafEntry> leaves;
   std::vector<std::unique_ptr<BoundExpr>> raw_edges;
   std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
 
   CollectInnerJoinRegion(std::move(root), &leaves, &raw_edges, &binding_to_leaf,
-                         catalog);
+                         catalog, snapshot_read_ts);
 
   const size_t n = leaves.size();
   std::vector<JoinEdge> edges;
@@ -368,8 +414,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
           const PlanTreeShape& l_shape = shapes[static_cast<size_t>(l_idx)];
           const PlanTreeShape& r_shape = shapes[static_cast<size_t>(r_idx)];
           bool edge_bridges = false;
+          bool flip_children = false;
           const CostEstimate join_est = EvaluateJoinSplit(
-              l_shape, r_shape, leaves, edges, &edge_bridges);
+              l_shape, r_shape, leaves, edges, catalog, snapshot_read_ts,
+              &edge_bridges, &flip_children);
           const bool split_connected =
               l_shape.is_connected && r_shape.is_connected && edge_bridges;
           if (require_connected && !split_connected) {
@@ -378,8 +426,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
 
           if (join_est.cost < best_cost) {
             best_cost = join_est.cost;
-            best_left = l_idx;
-            best_right = r_idx;
+            best_left = flip_children ? r_idx : l_idx;
+            best_right = flip_children ? l_idx : r_idx;
             best_connected = split_connected;
             best_est = join_est;
           }
@@ -432,6 +480,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       size_t best_cj = 0;
       size_t best_ai = 0;
       size_t best_aj = 0;
+      size_t best_c_left = 0;
+      size_t best_c_right = 0;
+      size_t best_a_left = 0;
+      size_t best_a_right = 0;
       bool found_connected = false;
       CostEstimate best_c_est{};
       CostEstimate best_a_est{};
@@ -445,8 +497,12 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
           }
 
           bool edge_bridges = false;
+          bool flip_children = false;
           const CostEstimate je = EvaluateJoinSplit(
-              shapes[li], shapes[rj], leaves, edges, &edge_bridges);
+              shapes[li], shapes[rj], leaves, edges, catalog, snapshot_read_ts,
+              &edge_bridges, &flip_children);
+          const size_t oriented_left = flip_children ? rj : li;
+          const size_t oriented_right = flip_children ? li : rj;
           const bool split_connected =
               shapes[li].is_connected && shapes[rj].is_connected && edge_bridges;
 
@@ -455,12 +511,16 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
             best_connected_cost = je.cost;
             best_ci = i;
             best_cj = j;
+            best_c_left = oriented_left;
+            best_c_right = oriented_right;
             best_c_est = je;
           }
           if (je.cost < best_any_cost) {
             best_any_cost = je.cost;
             best_ai = i;
             best_aj = j;
+            best_a_left = oriented_left;
+            best_a_right = oriented_right;
             best_a_est = je;
           }
         }
@@ -470,11 +530,11 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       const size_t pick_j = found_connected ? best_cj : best_aj;
       const CostEstimate pick_est = found_connected ? best_c_est : best_a_est;
 
-      size_t li = active[pick_i];
-      size_t rj = active[pick_j];
-      if (shapes[rj].est.rows < shapes[li].est.rows) {
-        std::swap(li, rj);
-      }
+      // Preserve the exact driver/inner orientation chosen by
+      // `EvaluateJoinSplit` (avoiding a post-selection row-count swap that
+      // would clobber INLJ orientation).
+      const size_t li = found_connected ? best_c_left : best_a_left;
+      const size_t rj = found_connected ? best_c_right : best_a_right;
 
       PlanTreeShape combined;
       combined.is_leaf = false;
@@ -521,7 +581,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
 }
 
 std::unique_ptr<LogicalPlanNode> OptimizeNode(
-    std::unique_ptr<LogicalPlanNode> node, const Catalog* catalog) {
+    std::unique_ptr<LogicalPlanNode> node, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -548,7 +609,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
         const std::vector<ColumnBinding> orig_bindings = child->bindings;
         const std::vector<ColumnSchema> orig_schema = child->schema;
 
-        child = OptimizeNode(std::move(child), catalog);
+        child = OptimizeNode(std::move(child), catalog, snapshot_read_ts);
 
         if (child != nullptr && child->bindings != orig_bindings &&
             orig_bindings.size() == node->schema.size() &&
@@ -571,19 +632,30 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       auto& join = static_cast<LogicalJoin&>(*node);
       if (join.join_type == JoinType::INNER ||
           join.join_type == JoinType::CROSS) {
-        return OptimizeInnerJoinRegion(std::move(node), catalog);
+        return OptimizeInnerJoinRegion(std::move(node), catalog,
+                                       snapshot_read_ts);
       }
 
       // Outer joins (`LEFT`, `RIGHT`, `FULL`) and semi/anti joins (`SEMI`,
       // `ANTI`) are optimization barriers: optimize left and right subtrees
       // independently and refresh output schema + bindings.
-      join.children[0] = OptimizeNode(std::move(join.children[0]), catalog);
-      join.children[1] = OptimizeNode(std::move(join.children[1]), catalog);
+      join.children[0] =
+          OptimizeNode(std::move(join.children[0]), catalog, snapshot_read_ts);
+      join.children[1] =
+          OptimizeNode(std::move(join.children[1]), catalog, snapshot_read_ts);
       join.schema = LogicalJoin::JoinOutputSchema(
           join.join_type, join.children[0]->schema, join.children[1]->schema);
       join.bindings = LogicalJoin::JoinOutputBindings(
           join.join_type, join.children[0]->bindings,
           join.children[1]->bindings);
+      return node;
+    }
+
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      if (!node->children.empty() && node->children[0] != nullptr) {
+        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog,
+                                         snapshot_read_ts);
+      }
       return node;
     }
 
@@ -599,7 +671,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       // `sub.bindings` identically so outer references remain invariant.
       const std::vector<ColumnBinding> orig_child_bindings =
           sub.children[0]->bindings;
-      sub.children[0] = OptimizeNode(std::move(sub.children[0]), catalog);
+      sub.children[0] =
+          OptimizeNode(std::move(sub.children[0]), catalog, snapshot_read_ts);
 
       const auto& new_child_bindings = sub.children[0]->bindings;
       if (orig_child_bindings != new_child_bindings &&
@@ -641,7 +714,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::LOCK_ROWS: {
       if (!node->children.empty() && node->children[0] != nullptr) {
-        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog);
+        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog,
+                                         snapshot_read_ts);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
       }
@@ -654,7 +728,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE: {
       if (!node->children.empty() && node->children[0] != nullptr) {
-        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog);
+        node->children[0] = OptimizeNode(std::move(node->children[0]), catalog,
+                                         snapshot_read_ts);
       }
       return node;
     }
@@ -666,8 +741,9 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
 }  // namespace
 
 std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog) {
-  return OptimizeNode(std::move(plan), catalog);
+    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    uint64_t snapshot_read_ts) {
+  return OptimizeNode(std::move(plan), catalog, snapshot_read_ts);
 }
 
 }  // namespace rocksql

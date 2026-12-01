@@ -1,0 +1,473 @@
+// =============================================================================
+// execution/operators/index_nested_loop_join.cpp — Streaming INLJ Probe Op
+// =============================================================================
+//
+// Implements `IndexNestedLoopProbeOp`:
+//   - Vectorized per-chunk evaluation of inner `IndexScanSpec::ranges`
+//     expressions referencing the outer input `DataChunk`.
+//   - Per-outer-row probing against a single pre-initialized
+//     `PhysicalIndexScan` via `ResetForResolvedRanges()` (zero inner
+//     materialization, zero per-row schema setup overhead).
+//   - Full support for `INNER`, `LEFT`, `SEMI` (first-match short-circuit),
+//     `ANTI` (first-match short-circuit), `output_outer_first` orientation
+//     (flipped `INNER` / flipped `RIGHT -> LEFT`), `inner_residual_filter`,
+//     `residual_condition`, `HAVE_MORE_OUTPUT` fan-out pagination, cooperative
+//     cancellation checks, live `EXPLAIN ANALYZE` `loops` telemetry, and
+//     deterministic `Close()` iterator cleanup.
+// =============================================================================
+
+#include "execution/analytics_operators.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "execution/expression_executor.hpp"
+#include "execution/pipeline.hpp"
+
+namespace rocksql {
+
+IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
+    JoinType join_type, bool output_outer_first,
+    std::vector<LogicalType> outer_types, std::vector<LogicalType> inner_types,
+    std::vector<LogicalType> output_types,
+    std::shared_ptr<const TableCatalogEntry> inner_table,
+    IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+    std::unique_ptr<BoundExpr> inner_residual_filter,
+    std::unique_ptr<BoundExpr> residual_condition, const Transaction* txn,
+    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+    const PhysicalPlanNode* inner_plan_node)
+    : join_type_(join_type),
+      output_outer_first_(output_outer_first),
+      outer_types_(std::move(outer_types)),
+      inner_types_(std::move(inner_types)),
+      output_types_(std::move(output_types)),
+      lookup_spec_(inner_spec.Clone()),
+      inner_residual_filter_(std::move(inner_residual_filter)),
+      residual_condition_(std::move(residual_condition)),
+      inner_scan_(std::move(inner_table), std::move(inner_spec),
+                  std::move(inner_projected_cols), txn, exec_ctx),
+      exec_ctx_(exec_ctx),
+      telemetry_(telemetry),
+      inner_plan_node_(inner_plan_node) {
+  inner_chunk_.Initialize(inner_scan_.OutputTypes(), kStandardVectorSize);
+
+  if (residual_condition_ != nullptr) {
+    // `residual_condition_` always evaluates against `outer || inner`
+    // uniformly across `INNER`, `LEFT`, `SEMI`, `ANTI` regardless of
+    // `output_outer_first_`.
+    std::vector<LogicalType> combined_types;
+    combined_types.reserve(outer_types_.size() + inner_types_.size());
+    combined_types.insert(combined_types.end(), outer_types_.begin(),
+                          outer_types_.end());
+    combined_types.insert(combined_types.end(), inner_types_.begin(),
+                          inner_types_.end());
+    residual_cand_chunk_.Initialize(combined_types, 1);
+  }
+}
+
+IndexNestedLoopProbeOp::~IndexNestedLoopProbeOp() { Close(); }
+
+void IndexNestedLoopProbeOp::Close() noexcept {
+  inner_scan_.Close();
+  has_active_input_ = false;
+  probe_active_ = false;
+  inner_scan_exhausted_ = false;
+  outer_matched_ = false;
+  inner_row_cursor_ = 0;
+  inner_chunk_.Reset();
+}
+
+Status IndexNestedLoopProbeOp::EvaluateChunkRanges(const DataChunk& input) {
+  const size_t n = input.size();
+  chunk_range_vecs_.clear();
+  chunk_range_vecs_.reserve(lookup_spec_.ranges.size());
+
+  for (const IndexScanRange& rng : lookup_spec_.ranges) {
+    EvaluatedRangeVectors ev;
+    ev.is_point_lookup = rng.is_point_lookup;
+    ev.eq_vecs.reserve(rng.eq_prefix_exprs.size());
+
+    for (const auto& eq_expr : rng.eq_prefix_exprs) {
+      if (eq_expr == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "IndexNestedLoopProbeOp: null eq_prefix expression");
+      }
+      Vector out(eq_expr->return_type, n);
+      if (Status st =
+              ExpressionExecutor::Evaluate(*eq_expr, input, &out, exec_ctx_);
+          !st.ok()) {
+        return st;
+      }
+      ev.eq_vecs.push_back(std::move(out));
+    }
+
+    if (rng.range_low.has_value()) {
+      if (rng.range_low->expr == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "IndexNestedLoopProbeOp: null range_low expression");
+      }
+      Vector out(rng.range_low->expr->return_type, n);
+      if (Status st = ExpressionExecutor::Evaluate(*rng.range_low->expr, input,
+                                                   &out, exec_ctx_);
+          !st.ok()) {
+        return st;
+      }
+      ev.low_vec = std::move(out);
+      ev.low_inclusive = rng.range_low->inclusive;
+    }
+
+    if (rng.range_high.has_value()) {
+      if (rng.range_high->expr == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "IndexNestedLoopProbeOp: null range_high expression");
+      }
+      Vector out(rng.range_high->expr->return_type, n);
+      if (Status st = ExpressionExecutor::Evaluate(*rng.range_high->expr, input,
+                                                   &out, exec_ctx_);
+          !st.ok()) {
+        return st;
+      }
+      ev.high_vec = std::move(out);
+      ev.high_inclusive = rng.range_high->inclusive;
+    }
+
+    chunk_range_vecs_.push_back(std::move(ev));
+  }
+
+  return Status::Ok();
+}
+
+std::vector<PhysicalIndexScan::ResolvedRange>
+IndexNestedLoopProbeOp::SliceRowRanges(size_t outer_row) const {
+  std::vector<PhysicalIndexScan::ResolvedRange> out;
+  out.reserve(chunk_range_vecs_.size());
+
+  for (const EvaluatedRangeVectors& ev : chunk_range_vecs_) {
+    PhysicalIndexScan::ResolvedRange rr;
+    rr.is_point_lookup = ev.is_point_lookup;
+    rr.eq_prefix.reserve(ev.eq_vecs.size());
+
+    bool has_null = false;
+    for (const Vector& v : ev.eq_vecs) {
+      Value val = v.GetValue(outer_row);
+      if (val.IsNull()) {
+        has_null = true;
+        break;
+      }
+      rr.eq_prefix.push_back(std::move(val));
+    }
+    if (has_null) {
+      continue;
+    }
+
+    if (ev.low_vec.has_value()) {
+      Value val = ev.low_vec->GetValue(outer_row);
+      if (val.IsNull()) {
+        continue;
+      }
+      rr.range_low = PhysicalIndexScan::ResolvedRangeBound{std::move(val),
+                                                           ev.low_inclusive};
+    }
+
+    if (ev.high_vec.has_value()) {
+      Value val = ev.high_vec->GetValue(outer_row);
+      if (val.IsNull()) {
+        continue;
+      }
+      rr.range_high = PhysicalIndexScan::ResolvedRangeBound{std::move(val),
+                                                            ev.high_inclusive};
+    }
+
+    out.push_back(std::move(rr));
+  }
+
+  return out;
+}
+
+Status IndexNestedLoopProbeOp::EvaluateInnerFilter() {
+  const size_t n = inner_chunk_.size();
+  inner_filter_passed_.assign(n, 1u);
+  if (inner_residual_filter_ == nullptr || n == 0) {
+    return Status::Ok();
+  }
+
+  Vector mask(LogicalType{TypeId::BOOLEAN}, n);
+  if (Status st = ExpressionExecutor::Evaluate(*inner_residual_filter_,
+                                               inner_chunk_, &mask, exec_ctx_);
+      !st.ok()) {
+    return st;
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    const Value v = mask.GetValue(i);
+    inner_filter_passed_[i] =
+        (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) ? 1u
+                                                                       : 0u;
+  }
+  return Status::Ok();
+}
+
+Result<bool> IndexNestedLoopProbeOp::EvaluateJoinResidual(
+    const DataChunk& outer_chunk, size_t outer_row, size_t inner_row) {
+  if (residual_condition_ == nullptr) {
+    return true;
+  }
+
+  residual_cand_chunk_.Reset();
+  const size_t outer_cols = outer_types_.size();
+  for (size_t c = 0; c < outer_cols; ++c) {
+    residual_cand_chunk_.data(c).SetValue(
+        0, outer_chunk.data(c).GetValue(outer_row));
+  }
+  for (size_t c = 0; c < inner_types_.size(); ++c) {
+    residual_cand_chunk_.data(outer_cols + c)
+        .SetValue(0, inner_chunk_.data(c).GetValue(inner_row));
+  }
+  residual_cand_chunk_.SetCardinality(1);
+
+  Vector out(LogicalType{TypeId::BOOLEAN}, 1);
+  if (Status st = ExpressionExecutor::Evaluate(
+          *residual_condition_, residual_cand_chunk_, &out, exec_ctx_);
+      !st.ok()) {
+    return st;
+  }
+
+  const Value v = out.GetValue(0);
+  return !v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool();
+}
+
+void IndexNestedLoopProbeOp::AppendMatchedRow(const DataChunk& outer_chunk,
+                                              size_t outer_row,
+                                              size_t inner_row,
+                                              DataChunk* output,
+                                              size_t out_row) const {
+  const size_t outer_cols = outer_types_.size();
+  if (join_type_ == JoinType::SEMI || join_type_ == JoinType::ANTI) {
+    for (size_t c = 0; c < outer_cols; ++c) {
+      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+    }
+    return;
+  }
+
+  const size_t inner_cols = inner_types_.size();
+  if (output_outer_first_) {
+    for (size_t c = 0; c < outer_cols; ++c) {
+      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+    }
+    for (size_t c = 0; c < inner_cols; ++c) {
+      output->data(outer_cols + c)
+          .SetValue(out_row, inner_chunk_.data(c).GetValue(inner_row));
+    }
+  } else {
+    for (size_t c = 0; c < inner_cols; ++c) {
+      output->data(c).SetValue(out_row, inner_chunk_.data(c).GetValue(inner_row));
+    }
+    for (size_t c = 0; c < outer_cols; ++c) {
+      output->data(inner_cols + c)
+          .SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+    }
+  }
+}
+
+void IndexNestedLoopProbeOp::AppendUnmatchedOuterRow(
+    const DataChunk& outer_chunk, size_t outer_row, DataChunk* output,
+    size_t out_row) const {
+  const size_t outer_cols = outer_types_.size();
+  if (join_type_ == JoinType::ANTI) {
+    for (size_t c = 0; c < outer_cols; ++c) {
+      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+    }
+    return;
+  }
+
+  const size_t inner_cols = inner_types_.size();
+  if (output_outer_first_) {
+    for (size_t c = 0; c < outer_cols; ++c) {
+      output->data(c).SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+    }
+    for (size_t c = 0; c < inner_cols; ++c) {
+      output->data(outer_cols + c).SetNull(out_row);
+    }
+  } else {
+    for (size_t c = 0; c < inner_cols; ++c) {
+      output->data(c).SetNull(out_row);
+    }
+    for (size_t c = 0; c < outer_cols; ++c) {
+      output->data(inner_cols + c)
+          .SetValue(out_row, outer_chunk.data(c).GetValue(outer_row));
+    }
+  }
+}
+
+Result<OperatorResult> IndexNestedLoopProbeOp::Execute(const DataChunk& input,
+                                                       DataChunk* output) {
+  if (output == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "IndexNestedLoopProbeOp::Execute called with null output chunk");
+  }
+
+  output->Reset();
+  if (input.size() == 0) {
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (!has_active_input_) {
+    if (Status st = EvaluateChunkRanges(input); !st.ok()) {
+      return st;
+    }
+    has_active_input_ = true;
+    outer_cursor_ = 0;
+    probe_active_ = false;
+    inner_scan_exhausted_ = false;
+    outer_matched_ = false;
+    inner_row_cursor_ = 0;
+    inner_chunk_.Reset();
+  }
+
+  size_t out_count = 0;
+  while (outer_cursor_ < input.size() && out_count < kStandardVectorSize) {
+    if (!probe_active_) {
+      // Cooperative cancellation check every 64 outer probes so long OLTP
+      // INLJ loops respect `statement_timeout` and `pg_cancel_backend`.
+      if (exec_ctx_ != nullptr && (outer_cursor_ & 63u) == 0u) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          Close();
+          return st;
+        }
+      }
+
+      if (telemetry_ != nullptr && inner_plan_node_ != nullptr) {
+        telemetry_->IncrementLoops(inner_plan_node_);
+      }
+
+      std::vector<PhysicalIndexScan::ResolvedRange> row_ranges =
+          SliceRowRanges(outer_cursor_);
+      inner_scan_.ResetForResolvedRanges(std::move(row_ranges));
+      probe_active_ = true;
+      inner_scan_exhausted_ = false;
+      outer_matched_ = false;
+      inner_row_cursor_ = 0;
+      inner_chunk_.Reset();
+    }
+
+    // Drain matching inner rows for `outer_cursor_` until either the output
+    // batch fills (`kStandardVectorSize`), the inner probe short-circuits
+    // (`SEMI`/`ANTI`), or `inner_scan_` exhausts.
+    while (probe_active_ && out_count < kStandardVectorSize) {
+      if (inner_row_cursor_ >= inner_chunk_.size()) {
+        if (inner_scan_exhausted_) {
+          break;
+        }
+
+        inner_chunk_.Reset();
+        Result<SourceResult> scan_res = SourceResult::FINISHED;
+        if (telemetry_ != nullptr && inner_plan_node_ != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          scan_res = inner_scan_.GetData(&inner_chunk_);
+          const auto t1 = std::chrono::steady_clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          const uint64_t rows =
+              scan_res.ok() ? static_cast<uint64_t>(inner_chunk_.size()) : 0;
+          telemetry_->AddStats(inner_plan_node_, rows, ms);
+        } else {
+          scan_res = inner_scan_.GetData(&inner_chunk_);
+        }
+
+        if (!scan_res.ok()) {
+          Close();
+          return scan_res.status();
+        }
+
+        if (scan_res.value() == SourceResult::FINISHED) {
+          inner_scan_exhausted_ = true;
+          if (inner_chunk_.size() == 0) {
+            break;
+          }
+        }
+
+        if (Status st = EvaluateInnerFilter(); !st.ok()) {
+          Close();
+          return st;
+        }
+        inner_row_cursor_ = 0;
+      }
+
+      while (inner_row_cursor_ < inner_chunk_.size() &&
+             out_count < kStandardVectorSize) {
+        const size_t ir = inner_row_cursor_++;
+        if (ir < inner_filter_passed_.size() && inner_filter_passed_[ir] == 0) {
+          continue;
+        }
+
+        if (residual_condition_ != nullptr) {
+          auto res_ok = EvaluateJoinResidual(input, outer_cursor_, ir);
+          if (!res_ok.ok()) {
+            Close();
+            return res_ok.status();
+          }
+          if (!res_ok.value()) {
+            continue;
+          }
+        }
+
+        outer_matched_ = true;
+        if (join_type_ == JoinType::SEMI) {
+          AppendMatchedRow(input, outer_cursor_, ir, output, out_count++);
+          inner_scan_.Close();
+          probe_active_ = false;
+          ++outer_cursor_;
+          break;
+        }
+        if (join_type_ == JoinType::ANTI) {
+          inner_scan_.Close();
+          probe_active_ = false;
+          ++outer_cursor_;
+          break;
+        }
+
+        AppendMatchedRow(input, outer_cursor_, ir, output, out_count++);
+      }
+    }
+
+    // If this outer row finished probing without short-circuiting, emit its
+    // unmatched tuple for `LEFT`/`ANTI` (preserving cursor if output is full).
+    if (probe_active_ && inner_scan_exhausted_ &&
+        inner_row_cursor_ >= inner_chunk_.size()) {
+      const bool needs_unmatched_emit =
+          !outer_matched_ &&
+          (join_type_ == JoinType::LEFT || join_type_ == JoinType::ANTI);
+      if (needs_unmatched_emit && out_count >= kStandardVectorSize) {
+        break;
+      }
+
+      if (needs_unmatched_emit) {
+        AppendUnmatchedOuterRow(input, outer_cursor_, output, out_count++);
+      }
+
+      inner_scan_.Close();
+      probe_active_ = false;
+      ++outer_cursor_;
+    }
+  }
+
+  output->SetCardinality(out_count);
+
+  if (outer_cursor_ < input.size() || probe_active_) {
+    return OperatorResult::HAVE_MORE_OUTPUT;
+  }
+
+  has_active_input_ = false;
+  inner_scan_.Close();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+}  // namespace rocksql

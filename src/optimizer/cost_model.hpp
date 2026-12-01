@@ -53,6 +53,9 @@ class CostModel {
   static constexpr double kDefaultRangeSelectivity = 0.3;
   static constexpr double kDefaultNullTestSelectivity = 0.05;
   static constexpr double kDefaultOtherSelectivity = 0.5;
+  // Per-probe RocksDB seek / point-Get setup overhead for Index Nested Loop
+  // Join (`INLJ`), reflecting random seek cost vs sequential table scan.
+  static constexpr double kInljProbeSetupCost = 10.0;
 
   // Estimates selectivity in `[0.0, 1.0]` for `predicate` evaluated against
   // input columns described by `col_sources`.
@@ -81,6 +84,19 @@ class CostModel {
   // (using inclusion-exclusion independence across ranges and prefix-length
   // scaling for TEXT prefix ranges).
   [[nodiscard]] static double EstimateIndexSpecSelectivity(
+      const TableCatalogEntry& table, const IndexScanSpec& spec,
+      const Catalog* catalog);
+
+  // Estimates total INLJ cost (`outer_est.cost + outer_rows * per_probe_cost +
+  // out_rows * 0.2`) given outer cardinality/cost, per-probe inner rows, and
+  // whether probed inner rows undergo per-row residual filter evaluation.
+  [[nodiscard]] static double EstimateInljCost(
+      const CostEstimate& outer_est, double per_probe_inner_rows,
+      bool inner_no_extra_lookup, size_t inner_range_count, double out_rows,
+      bool has_residual_filter = false) noexcept;
+
+  // Estimates per-probe inner row count for an INLJ lookup spec on `table`.
+  [[nodiscard]] static double EstimateInljPerProbeRows(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
       const Catalog* catalog);
 

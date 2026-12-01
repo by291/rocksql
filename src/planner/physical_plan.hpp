@@ -52,6 +52,7 @@ enum class PhysicalPlanKind {
   PROJECTION,
   HASH_JOIN,
   NESTED_LOOP_JOIN,
+  INDEX_NESTED_LOOP_JOIN,
   HASH_AGG,
   SORT,
   LIMIT,
@@ -258,6 +259,38 @@ struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
         condition(std::move(cond)) {
     children.push_back(std::move(left_probe));
     children.push_back(std::move(right_build));
+  }
+};
+
+// Streaming Index Nested Loop Join physical operator:
+//   - `children[0]`: outer driver plan (streamed directly into
+//     `IndexNestedLoopProbeOp` with zero inner materialization).
+//   - `children[1]`: inner `PhysicalIndexScanNode` whose `spec.ranges`
+//     expressions are resolved against `children[0]->schema` (outer slots!).
+//   - `inner_residual_filter`: resolved against `children[1]->schema`.
+//   - `residual_condition`: resolved against `children[0]->schema ||
+//     children[1]->schema` (`outer || inner`, uniformly across `INNER`, `LEFT`,
+//     `SEMI`, `ANTI` regardless of `output_outer_first`).
+struct PhysicalIndexNestedLoopJoinNode : PhysicalPlanNode {
+  JoinType join_type;
+  bool output_outer_first = true;
+  std::unique_ptr<BoundExpr> inner_residual_filter;
+  std::unique_ptr<BoundExpr> residual_condition;
+
+  PhysicalIndexNestedLoopJoinNode(
+      JoinType jt, bool outer_first, std::unique_ptr<BoundExpr> inner_filter,
+      std::unique_ptr<BoundExpr> residual_cond,
+      std::vector<ColumnSchema> out_schema,
+      std::unique_ptr<PhysicalPlanNode> outer,
+      std::unique_ptr<PhysicalIndexScanNode> inner)
+      : PhysicalPlanNode(PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN,
+                         std::move(out_schema)),
+        join_type(jt),
+        output_outer_first(outer_first),
+        inner_residual_filter(std::move(inner_filter)),
+        residual_condition(std::move(residual_cond)) {
+    children.push_back(std::move(outer));
+    children.push_back(std::move(inner));
   }
 };
 
@@ -549,6 +582,14 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       visit(nlj.condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      visit(inlj.inner_residual_filter.get());
+      visit(inlj.residual_condition.get());
       return;
     }
 

@@ -182,6 +182,82 @@ void PruneSubtree(LogicalPlanNode* node,
       return;
     }
 
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
+      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr) {
+        return;
+      }
+
+      const std::unordered_set<ColumnBinding> outer_avail(
+          inlj.children[0]->bindings.begin(), inlj.children[0]->bindings.end());
+      const std::unordered_set<ColumnBinding> inner_avail(
+          inlj.children[1]->bindings.begin(), inlj.children[1]->bindings.end());
+      const bool is_semi_anti = (inlj.join_type == JoinType::SEMI ||
+                                 inlj.join_type == JoinType::ANTI);
+
+      std::unordered_set<ColumnBinding> outer_needed;
+      std::unordered_set<ColumnBinding> inner_needed;
+
+      auto add_bindings = [&](const std::unordered_set<ColumnBinding>& refs) {
+        for (const ColumnBinding& b : refs) {
+          if (outer_avail.contains(b)) {
+            outer_needed.insert(b);
+          } else if (inner_avail.contains(b)) {
+            inner_needed.insert(b);
+          }
+        }
+      };
+
+      if (preserve_all) {
+        outer_needed = outer_avail;
+        if (!is_semi_anti) {
+          inner_needed = inner_avail;
+        }
+      } else {
+        add_bindings(needed_bindings);
+      }
+
+      // Retain every outer binding referenced by the inner index lookup spec,
+      // plus every binding referenced by `inner_residual_filter` or
+      // `residual_condition`.
+      std::unordered_set<ColumnBinding> expr_bindings;
+      if (inlj.children[1]->kind == LogicalPlanKind::INDEX_SCAN) {
+        const auto& inner_scan =
+            static_cast<const LogicalIndexScan&>(*inlj.children[1]);
+        for (const IndexScanRange& rng : inner_scan.spec.ranges) {
+          for (const auto& e : rng.eq_prefix_exprs) {
+            CollectReferencedBindings(e.get(), &expr_bindings);
+          }
+          if (rng.range_low.has_value()) {
+            CollectReferencedBindings(rng.range_low->expr.get(), &expr_bindings);
+          }
+          if (rng.range_high.has_value()) {
+            CollectReferencedBindings(rng.range_high->expr.get(),
+                                      &expr_bindings);
+          }
+        }
+      }
+      CollectReferencedBindings(inlj.inner_residual_filter.get(),
+                                &expr_bindings);
+      CollectReferencedBindings(inlj.residual_condition.get(), &expr_bindings);
+      add_bindings(expr_bindings);
+
+      PruneSubtree(inlj.children[0].get(), outer_needed, preserve_all);
+      // For `SEMI`/`ANTI` without residual inner columns, `inner_needed` is
+      // empty so `FinalizeCoveringFlags` upgrades secondary probes to covering!
+      PruneSubtree(inlj.children[1].get(), inner_needed,
+                   is_semi_anti ? false : preserve_all);
+
+      inlj.schema = LogicalIndexNestedLoopJoin::InljOutputSchema(
+          inlj.join_type, inlj.output_outer_first, inlj.children[0]->schema,
+          inlj.children[1]->schema);
+      inlj.bindings = LogicalIndexNestedLoopJoin::InljOutputBindings(
+          inlj.join_type, inlj.output_outer_first, inlj.children[0]->bindings,
+          inlj.children[1]->bindings);
+      return;
+    }
+
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
       if (proj.children.empty() || proj.children[0] == nullptr) {
