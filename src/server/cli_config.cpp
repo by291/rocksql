@@ -214,6 +214,29 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxTxnMaxWriteBytes))
           ->capture_default_str();
 
+  // Query-operator memory governance bounds:
+  //   - work_mem_bytes in [64 KiB, 1 GiB]: per-operator memory budget before
+  //     spilling `Sort` / `Distinct` / `HashAgg` / `HashJoin` to disk.
+  //   - max_query_memory_bytes in [0, 64 GiB]: optional instance-wide ceiling
+  //     across all concurrent sessions (0 = unlimited).
+  constexpr uint64_t kMaxQueryMemoryCeiling =
+      64ULL * 1024ULL * 1024ULL * 1024ULL;
+
+  CLI::Option* opt_work_mem =
+      app.add_option("--work-mem", cfg.work_mem_bytes,
+                     "Default per-operator work_mem in bytes (64KiB..1GiB)")
+          ->envname("ROCKSQL_WORK_MEM")
+          ->check(CLI::Range(kMinWorkMemBytes, kMaxWorkMemBytes))
+          ->capture_default_str();
+
+  CLI::Option* opt_max_query_memory =
+      app.add_option("--max-query-memory", cfg.max_query_memory_bytes,
+                     "Instance-wide resident query memory limit in bytes "
+                     "(0 = unlimited)")
+          ->envname("ROCKSQL_MAX_QUERY_MEMORY")
+          ->check(CLI::Range(uint64_t{0}, kMaxQueryMemoryCeiling))
+          ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
@@ -235,7 +258,8 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
       {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
-       opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes});
+       opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
+       opt_work_mem, opt_max_query_memory});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
   }

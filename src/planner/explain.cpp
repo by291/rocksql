@@ -1003,6 +1003,37 @@ const OperatorTelemetry* FindTelemetry(
   return nullptr;
 }
 
+// Formats a memory or spill byte count concisely for `EXPLAIN ANALYZE`
+// (exact integer when cleanly divisible by GiB/MiB/KiB, otherwise 1 decimal).
+std::string FormatTelemetryBytes(uint64_t bytes) {
+  constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  constexpr uint64_t kKiB = 1024ULL;
+
+  if (bytes >= kGiB) {
+    if ((bytes % kGiB) == 0) {
+      return fmt::format("{}GB", bytes / kGiB);
+    }
+    return fmt::format("{:.1f}GB",
+                       static_cast<double>(bytes) / static_cast<double>(kGiB));
+  }
+  if (bytes >= kMiB) {
+    if ((bytes % kMiB) == 0) {
+      return fmt::format("{}MB", bytes / kMiB);
+    }
+    return fmt::format("{:.1f}MB",
+                       static_cast<double>(bytes) / static_cast<double>(kMiB));
+  }
+  if (bytes >= kKiB) {
+    if ((bytes % kKiB) == 0) {
+      return fmt::format("{}kB", bytes / kKiB);
+    }
+    return fmt::format("{:.1f}kB",
+                       static_cast<double>(bytes) / static_cast<double>(kKiB));
+  }
+  return fmt::format("{}B", bytes);
+}
+
 void AppendPlanLines(
     const PhysicalPlanNode& node, size_t depth, bool is_subplan,
     const std::vector<OperatorTelemetry>* actual_stats, size_t* next_subplan_id,
@@ -1046,16 +1077,31 @@ void AppendPlanLines(
                  node.estimated_cost, est_rows);
 
   if (const OperatorTelemetry* tel = FindTelemetry(&node, actual_stats)) {
-    if (is_subplan) {
-      if (tel->loops == 0) {
-        fmt::format_to(out, " (never executed)");
-      } else {
-        fmt::format_to(out, " (actual rows={} time={:.2f}ms loops={})",
-                       tel->actual_rows, tel->elapsed_ms, tel->loops);
-      }
+    const bool never_executed = is_subplan && tel->loops == 0;
+    if (never_executed) {
+      fmt::format_to(out, " (never executed)");
+    } else if (is_subplan) {
+      fmt::format_to(out, " (actual rows={} time={:.2f}ms loops={})",
+                     tel->actual_rows, tel->elapsed_ms, tel->loops);
     } else {
       fmt::format_to(out, " (actual rows={} time={:.2f}ms)", tel->actual_rows,
                      tel->elapsed_ms);
+    }
+
+    // Append memory & spill telemetry strictly for executed operators that
+    // recorded non-zero memory or spill activity, leaving existing
+    // `(actual rows=... time=...ms)` assertions intact.
+    if (!never_executed &&
+        (tel->peak_memory_bytes > 0 || tel->spilled_bytes > 0)) {
+      if (tel->spilled_bytes > 0) {
+        fmt::format_to(out, " (memory={} spill={} runs={})",
+                       FormatTelemetryBytes(tel->peak_memory_bytes),
+                       FormatTelemetryBytes(tel->spilled_bytes),
+                       tel->spill_runs);
+      } else {
+        fmt::format_to(out, " (memory={})",
+                       FormatTelemetryBytes(tel->peak_memory_bytes));
+      }
     }
   }
 

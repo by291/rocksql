@@ -36,6 +36,7 @@
 namespace rocksql {
 
 class Catalog;
+class MemoryManager;
 class RocksEngine;
 class Session;
 class TxnManager;
@@ -85,10 +86,18 @@ class Database {
     return session_registry_.get();
   }
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
+  [[nodiscard]] MemoryManager* memory_manager() const noexcept {
+    return memory_manager_.get();
+  }
+  [[nodiscard]] const std::string& spill_dir() const noexcept {
+    return spill_dir_;
+  }
   [[nodiscard]] const DbConfig& config() const noexcept { return config_; }
 
  private:
-  Database(DbConfig config, std::unique_ptr<RocksEngine> engine,
+  Database(DbConfig config, std::string spill_dir,
+           std::unique_ptr<RocksEngine> engine,
+           std::unique_ptr<MemoryManager> memory_manager,
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog) noexcept;
@@ -100,10 +109,13 @@ class Database {
   void GcLoop();
 
   DbConfig config_;
+  std::string spill_dir_;
 
-  // Declaration order ensures `catalog_` is destroyed before `session_registry_`
-  // and both `catalog_` and `txn_manager_` are destroyed before `engine_`.
+  // Declaration order ensures `memory_manager_` outlives all session/operator
+  // trackers, `catalog_` is destroyed before `session_registry_`, and both
+  // `catalog_` and `txn_manager_` are destroyed before `engine_`.
   std::unique_ptr<RocksEngine> engine_;
+  std::unique_ptr<MemoryManager> memory_manager_;
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;

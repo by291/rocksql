@@ -58,6 +58,9 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->seq_state = caller_ctx->seq_state;
     effective->txn_start_pg_usecs = caller_ctx->txn_start_pg_usecs;
     effective->stmt_start_pg_usecs = caller_ctx->stmt_start_pg_usecs;
+    effective->memory_manager = caller_ctx->memory_manager;
+    effective->work_mem_bytes = caller_ctx->work_mem_bytes;
+    effective->spill_dir = caller_ctx->spill_dir;
   }
 
   effective->txn =
@@ -505,7 +508,7 @@ Status BuildPipelineChain(
             std::move(child_op_plans));
       } else if (node.kind == PhysicalPlanKind::SORT) {
         const auto& sort = static_cast<const PhysicalSortNode&>(node);
-        auto state = std::make_shared<SortState>();
+        auto state = std::make_shared<SortState>(exec_ctx, telemetry, &node);
         emit_breaker(
             std::make_unique<SortSink>(state, CloneOrderBy(sort.order_by),
                                        out_types, exec_ctx),
@@ -514,9 +517,10 @@ Status BuildPipelineChain(
             std::move(child_src), child_src_plan, std::move(child_ops),
             std::move(child_op_plans));
       } else {
-        auto state = std::make_shared<DistinctState>();
+        auto state =
+            std::make_shared<DistinctState>(exec_ctx, telemetry, &node);
         emit_breaker(
-            std::make_unique<DistinctSink>(state, out_types),
+            std::make_unique<DistinctSink>(state, out_types, exec_ctx),
             std::make_unique<DistinctSource>(std::move(state),
                                              std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
@@ -1078,6 +1082,21 @@ void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node, uint64_t row
   const size_t idx = Register(node);
   records[idx].actual_rows += rows;
   records[idx].elapsed_ms += elapsed_ms;
+}
+
+void PipelineTelemetryTable::RecordMemoryStats(const PhysicalPlanNode* node,
+                                               uint64_t peak_memory_bytes,
+                                               uint64_t spilled_bytes_delta,
+                                               uint32_t spill_runs_delta) {
+  if (node == nullptr) {
+    return;
+  }
+
+  const size_t idx = Register(node);
+  records[idx].peak_memory_bytes =
+      std::max(records[idx].peak_memory_bytes, peak_memory_bytes);
+  records[idx].spilled_bytes += spilled_bytes_delta;
+  records[idx].spill_runs += spill_runs_delta;
 }
 
 }  // namespace detail

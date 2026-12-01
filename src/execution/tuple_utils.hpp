@@ -111,6 +111,17 @@ void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
     std::span<const LogicalType> output_types,
     std::vector<DataChunk>* out_chunks);
 
+// Zero-allocation `RowCodec` direct-to-`DataChunk` decoder used by `SeqScan`
+// and `IndexScan` hot paths. Validates the live row header and writes each
+// projected column directly into `dst->data(out_c)` at row `dst_row` without
+// boxing `Value`s or allocating intermediate `std::vector<Value>`/`std::string`.
+[[nodiscard]] Status DecodeLiveRowToChunk(
+    std::string_view raw_val,
+    std::span<const LogicalType> full_schema,
+    std::span<const uint32_t> projected_col_indices,
+    DataChunk* dst,
+    size_t dst_row);
+
 // Pops the next chunk at `*cursor` from `chunks` into `dst` via zero-copy
 // vector references, releasing the drained chunk and returning `true` if a
 // chunk was produced.

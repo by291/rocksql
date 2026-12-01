@@ -80,12 +80,16 @@ namespace session_detail {
     double* out_elapsed_ms);
 
 // Builds an effective `ExecContext` for statement execution / `EXPLAIN ANALYZE`
-// by layering session activity, registry, sequence state, and the active
+// by layering session activity, registry, sequence state, memory governance
+// (`memory_manager`, `work_mem_bytes`, `spill_dir`), and the active
 // `lock_timeout` GUC onto `base_ctx`.
 [[nodiscard]] inline ExecContext BuildEffectiveExecContext(
     const ExecContext* base_ctx, SessionActivity* activity,
     SessionRegistry* session_registry, uint64_t lock_timeout_ms,
-    SessionSequenceState* seq_state = nullptr) {
+    SessionSequenceState* seq_state = nullptr,
+    MemoryManager* memory_manager = nullptr,
+    uint64_t work_mem_bytes = kDefaultWorkMemBytes,
+    std::string_view spill_dir = {}) {
   ExecContext effective_ctx;
   if (base_ctx != nullptr) {
     effective_ctx = *base_ctx;
@@ -99,9 +103,16 @@ namespace session_detail {
   if (effective_ctx.seq_state == nullptr) {
     effective_ctx.seq_state = seq_state;
   }
-  // Thread the session's active `lock_timeout` GUC into row-locking operators
-  // (`PhysicalLockRows`, `PhysicalUpdate`, `PhysicalDelete`).
+  if (effective_ctx.memory_manager == nullptr) {
+    effective_ctx.memory_manager = memory_manager;
+  }
+  if (effective_ctx.spill_dir.empty() && !spill_dir.empty()) {
+    effective_ctx.spill_dir = std::string(spill_dir);
+  }
+  // Thread the session's active `lock_timeout` and `work_mem` GUCs into
+  // row-locking and buffering/spillable operators.
   effective_ctx.lock_timeout_ms = lock_timeout_ms;
+  effective_ctx.work_mem_bytes = work_mem_bytes;
   return effective_ctx;
 }
 

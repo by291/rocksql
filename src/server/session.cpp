@@ -570,6 +570,7 @@ Session::Session(Database* db, SessionInitInfo init)
     reset_gucs_.idle_in_txn_timeout_ms =
         db_->config().idle_in_transaction_timeout_ms;
     reset_gucs_.lock_timeout_ms = db_->config().lock_timeout_ms;
+    reset_gucs_.work_mem_bytes = db_->config().work_mem_bytes;
     if (conn_id_ == 0 && db_->session_registry() != nullptr) {
       conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
     }
@@ -2342,7 +2343,11 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_);
+      gucs_.effective.lock_timeout_ms, &seq_state_,
+      (db_ != nullptr) ? db_->memory_manager() : nullptr,
+      gucs_.effective.work_mem_bytes,
+      (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                       : std::string_view{});
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,
@@ -2574,7 +2579,11 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   ExecContext temp_ctx = session_detail::BuildEffectiveExecContext(
       nullptr, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_);
+      gucs_.effective.lock_timeout_ms, &seq_state_,
+      (db_ != nullptr) ? db_->memory_manager() : nullptr,
+      gucs_.effective.work_mem_bytes,
+      (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                       : std::string_view{});
   temp_ctx.params = bound_params;
 
   auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
@@ -2644,7 +2653,11 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   ExecContext stream_ctx = session_detail::BuildEffectiveExecContext(
       nullptr, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_);
+      gucs_.effective.lock_timeout_ms, &seq_state_,
+      (db_ != nullptr) ? db_->memory_manager() : nullptr,
+      gucs_.effective.work_mem_bytes,
+      (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                       : std::string_view{});
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();

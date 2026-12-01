@@ -34,9 +34,13 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/hash_table.hpp"
+#include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/scan_operators.hpp"
+#include "execution/tuple_data_collection.hpp"
 #include "planner/logical_plan.hpp"
+#include "txn/spill_store.hpp"
 
 namespace rocksql {
 
@@ -46,18 +50,77 @@ namespace detail {
 struct PipelineTelemetryTable;
 }  // namespace detail
 
-// Shared materialization and sort-permutation buffer owned jointly by
-// `SortSink` (child pipeline tail) and `SortSource` (parent pipeline head).
+// Shared compact-row & external K-way merge state owned jointly by `SortSink`
+// (child pipeline tail) and `SortSource` (parent pipeline head).
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so child collections (`in_mem_tuples`) release
+//   their tracked bytes before `tracker` destructs. `spill_file` is declared
+//   BEFORE `merge_cursors` so `~SortState()` / `Cleanup()` destroys open
+//   `SequentialSpillFile::Reader`s before closing and unlinking `spill_file`.
 struct SortState {
-  std::vector<bool> is_desc;
-  std::vector<bool> nulls_first;
-  std::vector<std::vector<Value>> payload_rows;
-  std::vector<std::vector<Value>> sort_keys;
+  static constexpr size_t kMaxMergeFanIn = 32;
+
+  struct SortRun {
+    uint64_t start_offset = 0;
+    uint64_t end_offset = 0;
+    uint64_t row_count = 0;
+    uint32_t run_id = 0;
+  };
+
+  struct MergeCursor {
+    SequentialSpillFile::Reader reader;
+    RowLayout::RowBuffer current;
+    uint32_t run_id = 0;
+    uint64_t seq_in_run = 0;
+  };
+
+  explicit SortState(const ExecContext* ctx = nullptr,
+                     detail::PipelineTelemetryTable* tel = nullptr,
+                     const PhysicalPlanNode* node = nullptr);
+  ~SortState() noexcept;
+
+  SortState(const SortState&) = delete;
+  SortState& operator=(const SortState&) = delete;
+
+  // Idempotently reports peak memory and unreported spill deltas to
+  // `EXPLAIN ANALYZE` telemetry (safe across `Finalize`, exhaustion, `Close`).
+  void ReportTelemetry() noexcept;
+
+  // Releases merge cursors, unlinks the spill file, frees in-memory blocks,
+  // and flushes final telemetry. Idempotent and safe on early `LIMIT` or error.
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  std::vector<SortOrderSpec> order_specs;
+  size_t num_keys = 0;
+  size_t num_payload = 0;
+  RowLayout layout;
+  std::unique_ptr<TupleDataCollection> in_mem_tuples;
+  std::vector<uint64_t> sorted_perm;
+
+  SequentialSpillFile spill_file;
+  std::vector<SortRun> runs;
+  uint32_t next_run_id = 0;
+
+  std::vector<std::unique_ptr<MergeCursor>> merge_cursors;
+  std::vector<size_t> merge_heap;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
   bool finalized = false;
+  bool closed = false;
 };
 
-// Blocking sort sink evaluating `order_by` key expressions, buffering incoming
-// rows, and computing a stable PG-ordered permutation in `Finalize()`.
+// Blocking sort sink evaluating `order_by` key expressions, buffering compact
+// `[keys..., payload...]` rows into `TupleDataCollection`, spilling sorted runs
+// into a single `SequentialSpillFile` when `work_mem` is exceeded, and running
+// multi-pass K-way merge compaction in `Finalize()`.
 class SortSink final : public PhysicalSink {
  public:
   SortSink(std::shared_ptr<SortState> state,
@@ -69,14 +132,18 @@ class SortSink final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
  private:
+  [[nodiscard]] Status FlushInMemoryRun();
+  [[nodiscard]] Status CompactRunsIfNeeded();
+
   std::shared_ptr<SortState> state_;
   std::vector<BoundOrderByItem> order_by_;
   std::vector<LogicalType> schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
 };
 
-// Streaming source emitting sorted tuples from `SortState` in batches of at
-// most `kStandardVectorSize` (`1024`) rows.
+// Streaming source emitting sorted tuples from `SortState` (either gathered
+// directly from in-memory `TupleDataCollection` or streamed from a K-way
+// min-heap over spilled runs) in batches of at most `kStandardVectorSize`.
 class SortSource final : public PhysicalSource {
  public:
   SortSource(std::shared_ptr<SortState> state,
@@ -88,6 +155,7 @@ class SortSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
  private:
   std::shared_ptr<SortState> state_;
@@ -95,31 +163,78 @@ class SortSource final : public PhysicalSource {
   size_t cursor_ = 0;
 };
 
-// Shared deduplication state owned jointly by `DistinctSink` and
-// `DistinctSource`, retaining first-seen row order under PostgreSQL
-// distinctness (`NULL == NULL`, `-0.0 == +0.0`, `NaN == NaN`).
+// Shared compact-row & partitioned Grace-Hash deduplication state owned jointly
+// by `DistinctSink` and `DistinctSource`, matching PostgreSQL distinctness
+// (`NULL == NULL`, `-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
+// `JSONB '1' == '1.0'`).
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so `tuples` and `ht` release tracked bytes
+//   before `tracker` destructs.
 struct DistinctState {
-  std::unordered_set<std::string> seen_keys;
-  std::vector<std::vector<Value>> rows;
+  static constexpr size_t kNumPartitions = 16;
+  static constexpr uint32_t kMaxPartitionDepth = 4;
+
+  struct PendingPartition {
+    SequentialSpillFile file;
+    uint32_t depth = 0;
+  };
+
+  explicit DistinctState(const ExecContext* ctx = nullptr,
+                         detail::PipelineTelemetryTable* tel = nullptr,
+                         const PhysicalPlanNode* node = nullptr);
+  ~DistinctState() noexcept;
+
+  DistinctState(const DistinctState&) = delete;
+  DistinctState& operator=(const DistinctState&) = delete;
+
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  RowLayout layout;
+  std::unique_ptr<TupleDataCollection> tuples;
+  LinearProbingHashTable ht;
+
+  std::vector<SequentialSpillFile> sink_partitions;
+  std::vector<PendingPartition> pending_partitions;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool spilled = false;
   bool finalized = false;
+  bool closed = false;
 };
 
-// Blocking duplicate-elimination sink hashing full canonicalized row keys.
+// Blocking duplicate-elimination sink using `LinearProbingHashTable` +
+// `TupleDataCollection` in memory, transitioning to 16-way partitioned spill
+// when `work_mem` is exceeded.
 class DistinctSink final : public PhysicalSink {
  public:
   DistinctSink(std::shared_ptr<DistinctState> state,
-               std::vector<LogicalType> schema_types);
+               std::vector<LogicalType> schema_types,
+               const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
  private:
+  [[nodiscard]] Status TransitionToSpill(std::string* jsonb_scratch,
+                                         std::string* spill_buf);
+
   std::shared_ptr<DistinctState> state_;
   std::vector<LogicalType> schema_types_;
+  const ExecContext* exec_ctx_ = nullptr;
 };
 
 // Streaming source emitting deduplicated rows from `DistinctState` in batches
-// of at most `kStandardVectorSize` (`1024`) rows.
+// of at most `kStandardVectorSize`, deduplicating one spilled partition at a
+// time with recursive skew splitting and immediate partition unlink.
 class DistinctSource final : public PhysicalSource {
  public:
   DistinctSource(std::shared_ptr<DistinctState> state,
@@ -131,11 +246,14 @@ class DistinctSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
  private:
+  [[nodiscard]] Status LoadNextPartition();
+
   std::shared_ptr<DistinctState> state_;
   std::vector<LogicalType> output_types_;
-  size_t cursor_ = 0;
+  uint64_t cursor_ = 0;
 };
 
 // Per-group state tracking the group's output key columns and a single

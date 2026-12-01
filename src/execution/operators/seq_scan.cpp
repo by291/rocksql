@@ -7,8 +7,8 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
-#include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -87,19 +87,15 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
 
   size_t row_count = 0;
   while (row_count < kStandardVectorSize && iter_->Valid()) {
-    // Decode only the pruned columns retained by Planner's column-pruning pass.
-    // Note: `projected_col_indices_` may be empty (e.g., `SELECT 1 FROM t`), in
-    // which case `DecodeRow` still validates the row header while `row_count`
-    // advances so downstream `PhysicalProjection` receives accurate cardinality.
-    auto decoded = RowCodec::DecodeRow(iter_->Value(), full_schema_types_,
-                                       projected_col_indices_);
-    if (!decoded.ok()) {
-      return decoded.status();
-    }
-
-    const std::vector<Value>& row_vals = decoded.value();
-    for (size_t c = 0; c < row_vals.size(); ++c) {
-      chunk->data(c).SetValue(row_count, row_vals[c]);
+    // Decode projected columns straight into `chunk` with zero intermediate
+    // `std::vector<Value>` or `std::string` allocations. When
+    // `projected_col_indices_` is empty (e.g. `SELECT 1 FROM t`), the row
+    // header is still validated while `row_count` advances for downstream ops.
+    if (Status st = DecodeLiveRowToChunk(iter_->Value(), full_schema_types_,
+                                         projected_col_indices_, chunk,
+                                         row_count);
+        !st.ok()) {
+      return st;
     }
 
     ++row_count;

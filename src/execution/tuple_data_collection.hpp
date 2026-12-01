@@ -1,0 +1,328 @@
+#pragma once
+
+// =============================================================================
+// execution/tuple_data_collection.hpp — Compact Row Layout & Block Tuple Store
+// =============================================================================
+//
+// Cache-friendly, block-allocated row storage replacing `std::vector<Value>`
+// materialization inside blocking operators (`Sort`, `Distinct`, and in Phase
+// 3.1b `HashAgg`, `HashJoin`, `NestedLoopJoin`):
+//
+//   1. `RowLayout`:
+//      Describes the fixed-width byte layout of a tuple schema:
+//        `[null_bitmap: (N + 7) / 8 bytes][col_0][col_1]...[col_{N-1}]`
+//      padded to an 8-byte multiple (`min 8 bytes` even for 0-column schemas).
+//      Variable-length columns (`TEXT`, `BYTEA`, `JSONB`) use a 16-byte
+//      `CompactStringSlot`:
+//        - `len <= 12`: stored completely inline (zero arena allocation, zero
+//          pointer chasing, zero-filled tail bytes).
+//        - `len > 12`:  first 4 bytes stored as an inline prefix (for fast
+//          inequality/comparison rejection on `TEXT`/`BYTEA`) + stable 8-byte
+//          `const char*` pointing into a pointer-stable heap arena.
+//      All multi-byte reads/writes use `std::memcpy` for strict-aliasing and
+//      unaligned-access safety.
+//
+//   2. `TupleDataCollection`:
+//      Stores fixed-width rows in 64 KiB `DataBlock`s (or `row_width` when a
+//      single row exceeds 64 KiB) and out-of-line varlen bytes in 64 KiB
+//      pointer-stable `HeapBlock`s (plus dedicated `large_heap_blocks_` for
+//      single values > 64 KiB). Supports O(1) random access via contiguous
+//      `uint64_t row_id`, direct `DataChunk` append/gather (respecting `FLAT`,
+//      `CONSTANT`, and `DICTIONARY` vectors), exact `MemoryTracker*` byte
+//      accounting, and binary-safe spill serialization.
+//
+//   3. `RowBuffer`:
+//      Non-copyable, non-movable single-row buffer backed by `std::vector<char>`
+//      (explicitly avoiding `std::string` SSO pointer invalidation) used by
+//      external `Sort` K-way merge cursors so on-disk merge heads reuse the
+//      exact same `RowLayout::CompareRows` and `WriteCompactRowToChunk` paths.
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/memory_manager.hpp"
+
+namespace rocksql {
+
+// Sort ordering specification for a single key column in `RowLayout`.
+struct SortOrderSpec {
+  bool is_desc = false;
+  bool nulls_first = false;
+};
+
+// 16-byte inline/prefix string slot stored inside `RowLayout` fixed rows for
+// `TEXT`, `BYTEA`, and `JSONB` columns.
+struct CompactStringSlot {
+  static constexpr uint32_t kInlineMaxBytes = 12;
+  static constexpr size_t kSlotBytes = 16;
+
+  // Writes a string of length `<= kInlineMaxBytes` inline and zero-fills any
+  // unused tail bytes in `[4 + len .. 15]`.
+  static void WriteInline(uint8_t* dst, std::string_view sv) noexcept;
+
+  // Writes a string of length `> kInlineMaxBytes` storing its 4-byte prefix
+  // at `[4..7]` and its stable arena pointer `heap_ptr` at `[8..15]`.
+  static void WriteOutOfLine(uint8_t* dst, std::string_view sv,
+                             const char* heap_ptr) noexcept;
+
+  // Reads the byte length stored in `[0..3]`.
+  [[nodiscard]] static uint32_t ReadLength(const uint8_t* src) noexcept;
+
+  // Returns a zero-copy `std::string_view` over either the inline bytes or the
+  // out-of-line arena allocation.
+  [[nodiscard]] static std::string_view ReadView(const uint8_t* src) noexcept;
+};
+
+// Fixed-width compact tuple layout descriptor and PG-exact row operations.
+class RowLayout {
+ public:
+  // Non-copyable, non-movable standalone single-row container used by external
+  // merge cursors. Varlen payloads are backed by `std::vector<char>` (never
+  // `std::string` SSO) and sized in a single allocation before patching
+  // out-of-line `CompactStringSlot` pointers.
+  struct RowBuffer {
+    RowBuffer() = default;
+    ~RowBuffer() = default;
+
+    RowBuffer(const RowBuffer&) = delete;
+    RowBuffer& operator=(const RowBuffer&) = delete;
+    RowBuffer(RowBuffer&&) = delete;
+    RowBuffer& operator=(RowBuffer&&) = delete;
+
+    std::vector<uint8_t> fixed_slot;
+    std::vector<char> varlen_arena;
+    bool valid = false;
+
+    [[nodiscard]] const uint8_t* Data() const noexcept {
+      return fixed_slot.data();
+    }
+
+    void Clear() noexcept {
+      valid = false;
+      varlen_arena.clear();
+    }
+  };
+
+  RowLayout() = default;
+  explicit RowLayout(std::vector<LogicalType> types);
+
+  // --- Layout Metadata -------------------------------------------------------
+
+  [[nodiscard]] const std::vector<LogicalType>& types() const noexcept {
+    return types_;
+  }
+  [[nodiscard]] size_t column_count() const noexcept { return types_.size(); }
+  [[nodiscard]] size_t bitmap_bytes() const noexcept { return bitmap_bytes_; }
+  [[nodiscard]] size_t row_width() const noexcept { return row_width_; }
+  [[nodiscard]] size_t column_offset(size_t col) const noexcept {
+    return col_offsets_[col];
+  }
+  [[nodiscard]] bool has_varlen() const noexcept { return has_varlen_; }
+
+  // --- Null Bitmap & Typed Field Accessors -----------------------------------
+
+  [[nodiscard]] static bool IsNull(const uint8_t* row, size_t col) noexcept {
+    return (row[col >> 3] & static_cast<uint8_t>(1U << (col & 7U))) != 0;
+  }
+
+  static void SetNull(uint8_t* row, size_t col) noexcept {
+    row[col >> 3] |= static_cast<uint8_t>(1U << (col & 7U));
+  }
+
+  static void SetNotNull(uint8_t* row, size_t col) noexcept {
+    row[col >> 3] &= static_cast<uint8_t>(~(1U << (col & 7U)));
+  }
+
+  [[nodiscard]] bool GetBool(const uint8_t* row, size_t col) const noexcept;
+  [[nodiscard]] int32_t GetInt4(const uint8_t* row, size_t col) const noexcept;
+  [[nodiscard]] int64_t GetInt8(const uint8_t* row, size_t col) const noexcept;
+  [[nodiscard]] double GetFloat8(const uint8_t* row, size_t col) const noexcept;
+  [[nodiscard]] Int128 GetNumeric(const uint8_t* row,
+                                  size_t col) const noexcept;
+  [[nodiscard]] int32_t GetDate(const uint8_t* row, size_t col) const noexcept;
+  [[nodiscard]] int64_t GetTimestamp(const uint8_t* row,
+                                     size_t col) const noexcept;
+  [[nodiscard]] int64_t GetTimestampTz(const uint8_t* row,
+                                       size_t col) const noexcept;
+  [[nodiscard]] PgInterval GetInterval(const uint8_t* row,
+                                       size_t col) const noexcept;
+  [[nodiscard]] PgUuid GetUuid(const uint8_t* row, size_t col) const noexcept;
+  [[nodiscard]] std::string_view GetStringView(const uint8_t* row,
+                                               size_t col) const noexcept;
+
+  // --- PG-Exact Comparison (Sort) --------------------------------------------
+
+  // Compares column `col` of `lhs` and `rhs` honoring `is_desc` and
+  // `nulls_first` (`-1`, `0`, or `+1`). Matches PostgreSQL total order for all
+  // 13 scalar types (including FLOAT8 NaN/-0.0, INTERVAL, UUID, TEXT/BYTEA
+  // unsigned bytes, and JSONB container order).
+  [[nodiscard]] int CompareColumn(const uint8_t* lhs, const uint8_t* rhs,
+                                  size_t col, bool is_desc,
+                                  bool nulls_first) const;
+
+  // Compares leading columns `[0 .. order_specs.size())` of `lhs` and `rhs`.
+  [[nodiscard]] int CompareRows(
+      const uint8_t* lhs, const uint8_t* rhs,
+      std::span<const SortOrderSpec> order_specs) const;
+
+  // --- Canonical PG Hashing & Distinctness Equality --------------------------
+
+  // Computes a 64-bit SplitMix64-avalanched canonical PG hash over all columns
+  // of `chunk` at logical row `row_idx` (or a sub-range `[start_col,
+  // start_col + col_count)`). `jsonb_scratch` is an optional reusable buffer
+  // avoiding per-row allocations when hashing `JSONB` columns.
+  [[nodiscard]] uint64_t HashChunkRow(
+      const DataChunk& chunk, size_t row_idx, uint64_t seed = 0,
+      std::string* jsonb_scratch = nullptr) const;
+  [[nodiscard]] uint64_t HashChunkRowRange(
+      const DataChunk& chunk, size_t row_idx, size_t start_col,
+      size_t col_count, uint64_t seed = 0,
+      std::string* jsonb_scratch = nullptr) const;
+
+  // Computes the identical canonical PG hash directly over a compact row.
+  [[nodiscard]] uint64_t HashCompactRow(
+      const uint8_t* row, uint64_t seed = 0,
+      std::string* jsonb_scratch = nullptr) const;
+  [[nodiscard]] uint64_t HashCompactRowRange(
+      const uint8_t* row, size_t start_col, size_t col_count,
+      uint64_t seed = 0, std::string* jsonb_scratch = nullptr) const;
+
+  // PostgreSQL `IS NOT DISTINCT FROM` equality across all columns (NULL ==
+  // NULL, `-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
+  // `JSONB '1' == '1.0'`).
+  [[nodiscard]] bool EqualCompactRowToChunk(const uint8_t* compact_row,
+                                            const DataChunk& chunk,
+                                            size_t chunk_row) const;
+  [[nodiscard]] bool EqualCompactRows(const uint8_t* lhs,
+                                      const uint8_t* rhs) const;
+
+  // --- Direct Chunk Projection & Binary Spill Serialization ------------------
+
+  // Writes columns `[col_offset .. col_offset + col_count)` from compact `row`
+  // into `dst->data(0 .. col_count - 1)` at `dst_row`.
+  void WriteCompactRowToChunk(const uint8_t* row, size_t col_offset,
+                              size_t col_count, DataChunk* dst,
+                              size_t dst_row) const;
+
+  // Serializes a compact row or `DataChunk` row into a self-contained binary
+  // spill record `[null_bitmap][non-null column payloads]`.
+  [[nodiscard]] Status SerializeRow(const uint8_t* row, std::string* out) const;
+  [[nodiscard]] Status SerializeChunkRow(const DataChunk& chunk, size_t row_idx,
+                                         std::string* out) const;
+
+  // Decodes a binary spill record directly into a non-movable `RowBuffer`
+  // (using a 2-pass pre-sized `varlen_arena` so pointers never dangle).
+  [[nodiscard]] Status DeserializeRowToBuffer(std::string_view bytes,
+                                              RowBuffer* dst) const;
+
+  // Decodes columns `[col_offset .. col_offset + col_count)` from a binary
+  // spill record straight into `dst->data(0 .. col_count - 1)` at `dst_row`.
+  [[nodiscard]] Status DeserializeRowToChunk(std::string_view bytes,
+                                             size_t col_offset,
+                                             size_t col_count, DataChunk* dst,
+                                             size_t dst_row) const;
+
+ private:
+  [[nodiscard]] static size_t FixedColumnSize(TypeId id) noexcept;
+
+  std::vector<LogicalType> types_;
+  std::vector<size_t> col_offsets_;
+  size_t bitmap_bytes_ = 0;
+  size_t row_width_ = 8;
+  bool has_varlen_ = false;
+};
+
+// Block-allocated, pointer-stable collection of compact rows with exact
+// `MemoryTracker` byte accounting.
+class TupleDataCollection {
+ public:
+  static constexpr size_t kDataBlockBytes = 64 * 1024;
+  static constexpr size_t kHeapBlockBytes = 64 * 1024;
+
+  explicit TupleDataCollection(std::vector<LogicalType> types,
+                               MemoryTracker* tracker = nullptr);
+  explicit TupleDataCollection(RowLayout layout,
+                               MemoryTracker* tracker = nullptr);
+  ~TupleDataCollection() noexcept;
+
+  TupleDataCollection(const TupleDataCollection&) = delete;
+  TupleDataCollection& operator=(const TupleDataCollection&) = delete;
+  TupleDataCollection(TupleDataCollection&& other) noexcept;
+  TupleDataCollection& operator=(TupleDataCollection&& other) noexcept;
+
+  // Appends a single row from `chunk` at logical row `chunk_row` and returns
+  // its contiguous `row_id`.
+  [[nodiscard]] uint64_t AppendRow(const DataChunk& chunk, size_t chunk_row);
+
+  // Appends a single row assembled from an arbitrary vector span (e.g.,
+  // `[sort_keys..., payload_cols...]`) at logical row `row_idx`.
+  [[nodiscard]] uint64_t AppendRowFromVectors(std::span<const Vector> cols,
+                                              size_t row_idx);
+
+  // Appends all rows `[0 .. chunk.size())` of `chunk`.
+  void AppendChunk(const DataChunk& chunk);
+
+  // Decodes a binary spill record produced by `RowLayout::SerializeRow` or
+  // `SerializeChunkRow` directly into the collection and returns its `row_id`.
+  [[nodiscard]] Result<uint64_t> AppendSerializedRow(std::string_view bytes);
+
+  // Returns an O(1) pointer to compact row `row_id`.
+  // Precondition: `row_id < RowCount()`.
+  [[nodiscard]] const uint8_t* RowPtr(uint64_t row_id) const noexcept;
+
+  // Gathers columns `[col_offset .. col_offset + col_count)` for every `row_id`
+  // in `row_ids` directly into `out` (resets `out` and sets cardinality).
+  void GatherToChunk(std::span<const uint64_t> row_ids, size_t col_offset,
+                     size_t col_count, DataChunk* out) const;
+
+  // Gathers a contiguous range `[start_row_id .. start_row_id + count)` of
+  // columns `[col_offset .. col_offset + col_count)` directly into `out`.
+  void GatherRangeToChunk(uint64_t start_row_id, size_t count,
+                          size_t col_offset, size_t col_count,
+                          DataChunk* out) const;
+
+  // Releases all data/heap blocks and returns exact tracked bytes to `tracker_`.
+  void Reset() noexcept;
+
+  [[nodiscard]] uint64_t RowCount() const noexcept { return row_count_; }
+  [[nodiscard]] bool Empty() const noexcept { return row_count_ == 0; }
+  [[nodiscard]] uint64_t ResidentBytes() const noexcept {
+    return tracked_bytes_;
+  }
+  [[nodiscard]] const RowLayout& layout() const noexcept { return layout_; }
+
+ private:
+  struct HeapBlock {
+    std::unique_ptr<char[]> data;
+    size_t capacity = 0;
+    size_t used = 0;
+  };
+
+  [[nodiscard]] uint8_t* AllocateRowSlot();
+  [[nodiscard]] const char* CopyVarLenToArena(std::string_view sv);
+  void WriteVectorCell(uint8_t* row_ptr, size_t col, const Vector& vec,
+                       size_t row_idx);
+  void TrackAdditionalBytes(uint64_t bytes) noexcept;
+
+  RowLayout layout_;
+  MemoryTracker* tracker_ = nullptr;
+  size_t block_bytes_ = kDataBlockBytes;
+  size_t heap_block_bytes_ = kHeapBlockBytes;
+  size_t rows_per_block_ = 1;
+  uint64_t row_count_ = 0;
+  std::vector<std::unique_ptr<uint8_t[]>> data_blocks_;
+  std::vector<HeapBlock> heap_blocks_;
+  std::vector<std::unique_ptr<char[]>> large_heap_blocks_;
+  uint64_t tracked_bytes_ = 0;
+};
+
+}  // namespace rocksql

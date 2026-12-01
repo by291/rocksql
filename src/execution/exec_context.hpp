@@ -25,12 +25,14 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/config.hpp"
 #include "common/session_activity.hpp"
 #include "common/value.hpp"
 
 namespace rocksql {
 
 class Catalog;
+class MemoryManager;
 class Transaction;
 
 namespace detail {
@@ -140,6 +142,13 @@ struct ExecContext {
   // `transaction_timestamp()` and `statement_timestamp()`.
   int64_t txn_start_pg_usecs = 0;
   int64_t stmt_start_pg_usecs = 0;
+
+  // Instance-wide query memory manager (`nullptr` in standalone unit tests),
+  // active session `work_mem` byte budget, and temporary spill directory
+  // (`<data_dir>/tmp`, empty disables spilling in standalone unit tests).
+  MemoryManager* memory_manager = nullptr;
+  uint64_t work_mem_bytes = kDefaultWorkMemBytes;
+  std::string spill_dir;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).

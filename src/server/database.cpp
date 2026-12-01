@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "execution/memory_manager.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/spill_store.hpp"
@@ -27,12 +28,16 @@ constexpr uint64_t kMaxGcWaitIntervalMs = uint64_t{365} * 24 * 3600 * 1000;
 
 }  // namespace
 
-Database::Database(DbConfig config, std::unique_ptr<RocksEngine> engine,
+Database::Database(DbConfig config, std::string spill_dir,
+                   std::unique_ptr<RocksEngine> engine,
+                   std::unique_ptr<MemoryManager> memory_manager,
                    std::unique_ptr<TxnManager> txn_manager,
                    std::unique_ptr<SessionRegistry> session_registry,
                    std::unique_ptr<Catalog> catalog) noexcept
     : config_(std::move(config)),
+      spill_dir_(std::move(spill_dir)),
       engine_(std::move(engine)),
+      memory_manager_(std::move(memory_manager)),
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)) {}
@@ -94,12 +99,15 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   catalog->SetLockManager(txn_manager->lock_manager());
   catalog->SetSsiManager(txn_manager->ssi_manager());
 
+  auto memory_manager =
+      std::make_unique<MemoryManager>(config.max_query_memory_bytes);
+
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
-      config, std::move(engine), std::move(txn_manager),
-      std::move(session_registry), std::move(catalog)));
+      config, spill_dir, std::move(engine), std::move(memory_manager),
+      std::move(txn_manager), std::move(session_registry), std::move(catalog)));
 
   // Launch background GC only after all owned subsystems are fully constructed.
   db->StartGcThread();

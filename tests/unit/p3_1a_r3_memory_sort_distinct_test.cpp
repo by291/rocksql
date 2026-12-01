@@ -1,0 +1,506 @@
+// =============================================================================
+// tests/unit/p3_1a_r3_memory_sort_distinct_test.cpp — Phase 3.1a R3 Unit Tests
+// =============================================================================
+//
+// Verifies the Phase 3.1a core storage-layout, hashing, memory-governance, and
+// spill-reader building blocks in isolation:
+//   1. `DecodeLiveRowToChunk` zero-allocation decoding across all 13 `TypeId`s,
+//      NULLs, empty projections, and corrupt payload rejection.
+//   2. `RowLayout` & `TupleDataCollection`: inline (<= 12B) / heap (> 12B) /
+//      large (> 64 KiB) varlen storage with embedded `\0`, `CONSTANT` &
+//      `DICTIONARY` vector inputs, binary spill round-trips (`SerializeRow`,
+//      `SerializeChunkRow`, `AppendSerializedRow`, `DeserializeRowToBuffer`,
+//      `DeserializeRowToChunk`), PG total-order comparison, canonical PG
+//      hashing (`-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
+//      `JSONB '1' == '1.0'`), and exact `MemoryTracker` zero-leak accounting.
+//   3. `LinearProbingHashTable`: 100K insert/find/dedup accuracy, 2x rehashes,
+//      `NextGrowthBytes()`, and zero-leak `MemoryTracker` teardown.
+//   4. `MemoryManager`: concurrent multi-thread atomic reserve/release, peak
+//      watermarks, and `max_query_memory_bytes` enforcement.
+//   5. `SequentialSpillFile::NewRangeReader`: multi-run single-fd append,
+//      concurrent independent range reads, empty ranges, and invalid ranges.
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/hash_table.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/tuple_data_collection.hpp"
+#include "execution/tuple_utils.hpp"
+#include "storage/row_codec.hpp"
+#include "txn/spill_store.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+class ScopedSpillTempDir {
+ public:
+  explicit ScopedSpillTempDir(const std::string& suffix) {
+    path_ = fs::temp_directory_path() / ("rocksql_p3_1a_unit_" + suffix);
+    fs::remove_all(path_);
+    fs::create_directories(path_);
+  }
+
+  ~ScopedSpillTempDir() {
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+
+  [[nodiscard]] std::string path() const { return path_.string(); }
+
+ private:
+  fs::path path_;
+};
+
+std::vector<LogicalType> AllThirteenTypes() {
+  return {
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::TEXT},
+      LogicalType::Numeric(18, 4),
+      LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},
+      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},
+  };
+}
+
+PgUuid MakeSampleUuid(uint8_t seed) {
+  PgUuid u;
+  for (size_t i = 0; i < 16; ++i) {
+    u.bytes[i] = static_cast<uint8_t>(seed + i);
+  }
+  return u;
+}
+
+TEST(P31aR3UnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) {
+  const std::vector<LogicalType> schema = AllThirteenTypes();
+
+  std::string binary_blob("ab\0cd\xff\0ef", 9);
+  const std::vector<Value> row_full = {
+      Value::MakeBool(true),
+      Value::MakeInt4(-42),
+      Value::MakeInt8(9876543210123LL),
+      Value::MakeFloat8(3.14159265),
+      Value::MakeText("hello_world_long_text"),
+      Value::MakeNumeric(static_cast<Int128>(123456789LL), 18, 4),
+      Value::MakeDate(10000),
+      Value::MakeTimestamp(123456789000LL),
+      Value::MakeTimestampTz(-987654321000LL),
+      Value::MakeInterval(PgInterval{2, 15, 500000}),
+      Value::MakeUuid(MakeSampleUuid(0x10)),
+      Value::MakeBytea(binary_blob),
+      Value::MakeJsonb("{\"a\": 1, \"b\": \"hi\"}"),
+  };
+
+  std::vector<Value> row_nulls;
+  for (const LogicalType& t : schema) {
+    row_nulls.push_back(Value::Null(t));
+  }
+
+  const std::string enc_full = RowCodec::EncodeLiveRow(1, row_full);
+  const std::string enc_nulls = RowCodec::EncodeLiveRow(1, row_nulls);
+
+  // Full 13-column decode directly into DataChunk.
+  std::vector<uint32_t> all_proj(schema.size());
+  for (size_t i = 0; i < schema.size(); ++i) {
+    all_proj[i] = static_cast<uint32_t>(i);
+  }
+
+  DataChunk chunk;
+  chunk.Initialize(schema, 4);
+  ASSERT_TRUE(DecodeLiveRowToChunk(enc_full, schema, all_proj, &chunk, 0).ok());
+  ASSERT_TRUE(
+      DecodeLiveRowToChunk(enc_nulls, schema, all_proj, &chunk, 1).ok());
+  chunk.SetCardinality(2);
+
+  for (size_t c = 0; c < schema.size(); ++c) {
+    EXPECT_EQ(chunk.data(c).GetValue(0), row_full[c]) << "col=" << c;
+    EXPECT_TRUE(chunk.data(c).IsNull(1)) << "col=" << c;
+  }
+
+  // Empty projection still validates row header cleanly.
+  DataChunk empty_chunk;
+  empty_chunk.Initialize({}, 2);
+  ASSERT_TRUE(
+      DecodeLiveRowToChunk(enc_full, schema, {}, &empty_chunk, 0).ok());
+
+  // Corrupt payload (truncated & wrong tag) must fail with INTERNAL_ERROR.
+  std::string bad_tag = enc_full;
+  bad_tag[0] = '\x7f';
+  EXPECT_FALSE(DecodeLiveRowToChunk(bad_tag, schema, all_proj, &chunk, 0).ok());
+
+  std::string truncated = enc_full.substr(0, 3);
+  EXPECT_FALSE(
+      DecodeLiveRowToChunk(truncated, schema, all_proj, &chunk, 0).ok());
+}
+
+TEST(P31aR3UnitTest, TupleDataCollectionInlineHeapLargeAndSpillRoundTrip) {
+  MemoryManager mgr(0);
+  {
+    MemoryTracker tracker(&mgr, 4ULL * 1024ULL * 1024ULL);
+    const std::vector<LogicalType> types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+        LogicalType{TypeId::BYTEA},
+        LogicalType{TypeId::JSONB},
+    };
+    TupleDataCollection col(types, &tracker);
+
+    // Prepare 3 rows exercising inline (<= 12B), standard heap (> 12B), and
+    // oversized large heap (> 64 KiB), including embedded NUL bytes in BYTEA.
+    const std::string inline_str = "short_12byte";
+    const std::string heap_str(500, 'x');
+    const std::string large_str(90 * 1024, 'Z');
+    std::string nul_bytea("abc\0def\0ghi\xff\0xyz", 16);
+
+    DataChunk in;
+    in.Initialize(types, 4);
+    in.data(0).SetInt4(0, 1);
+    in.data(1).SetText(0, inline_str);
+    in.data(2).SetBytea(0, std::string_view("a\0b", 3));
+    in.data(3).SetJsonb(0, "1");
+
+    in.data(0).SetInt4(1, 2);
+    in.data(1).SetText(1, heap_str);
+    in.data(2).SetBytea(1, nul_bytea);
+    in.data(3).SetJsonb(1, "{\"k\": \"val_exceeding_12_bytes\"}");
+
+    in.data(0).SetNull(2);
+    in.data(1).SetText(2, large_str);
+    in.data(2).SetNull(2);
+    in.data(3).SetJsonb(2, "1.0");
+    in.SetCardinality(3);
+
+    col.AppendChunk(in);
+    EXPECT_EQ(col.RowCount(), 3U);
+    EXPECT_GT(col.ResidentBytes(), 90U * 1024U);
+    EXPECT_EQ(tracker.used_bytes(), col.ResidentBytes());
+    EXPECT_EQ(mgr.CurrentBytes(), col.ResidentBytes());
+
+    // Verify GatherToChunk round-trip.
+    DataChunk out;
+    out.Initialize(types, 4);
+    const uint64_t perm[3] = {2, 0, 1};
+    col.GatherToChunk(perm, 0, types.size(), &out);
+    ASSERT_EQ(out.size(), 3U);
+    EXPECT_TRUE(out.data(0).IsNull(0));
+    EXPECT_EQ(out.data(1).GetText(0), large_str);
+    EXPECT_TRUE(out.data(2).IsNull(0));
+    EXPECT_EQ(out.data(3).GetJsonb(0), "1.0");
+    EXPECT_EQ(out.data(0).GetInt4(1), 1);
+    EXPECT_EQ(out.data(1).GetText(1), inline_str);
+    EXPECT_EQ(out.data(2).GetBytea(1), std::string_view("a\0b", 3));
+    EXPECT_EQ(out.data(0).GetInt4(2), 2);
+    EXPECT_EQ(out.data(1).GetText(2), heap_str);
+    EXPECT_EQ(out.data(2).GetBytea(2), nul_bytea);
+
+    // Verify binary spill serialization -> AppendSerializedRow & RowBuffer
+    // & DeserializeRowToChunk round-trips.
+    TupleDataCollection col2(types, &tracker);
+    std::string serialized;
+    RowLayout::RowBuffer row_buf;
+    DataChunk direct_chunk;
+    direct_chunk.Initialize(types, 3);
+
+    for (uint64_t r = 0; r < 3; ++r) {
+      ASSERT_TRUE(col.layout().SerializeRow(col.RowPtr(r), &serialized).ok());
+      auto id_res = col2.AppendSerializedRow(serialized);
+      ASSERT_TRUE(id_res.ok()) << id_res.status().message();
+      EXPECT_TRUE(col.layout().EqualCompactRows(col.RowPtr(r),
+                                                col2.RowPtr(id_res.value())));
+
+      ASSERT_TRUE(
+          col.layout().DeserializeRowToBuffer(serialized, &row_buf).ok());
+      EXPECT_TRUE(
+          col.layout().EqualCompactRows(col.RowPtr(r), row_buf.Data()));
+
+      ASSERT_TRUE(
+          col.layout()
+              .DeserializeRowToChunk(serialized, 0, types.size(), &direct_chunk,
+                                     static_cast<size_t>(r))
+              .ok());
+    }
+    direct_chunk.SetCardinality(3);
+    EXPECT_EQ(direct_chunk.data(1).GetText(2), large_str);
+    EXPECT_EQ(direct_chunk.data(2).GetBytea(1), nul_bytea);
+
+    // Corrupt serialized record must fail cleanly without mutating row count.
+    EXPECT_FALSE(col2.AppendSerializedRow(serialized.substr(0, 2)).ok());
+    EXPECT_EQ(col2.RowCount(), 3U);
+
+    // Test CONSTANT and DICTIONARY vector inputs into TupleDataCollection.
+    DataChunk sliced;
+    sliced.Initialize(types, 2);
+    sliced.data(0).SetConstant(Value::MakeInt4(77));
+    sliced.data(1).SetText(0, "row0_string_value");
+    sliced.data(1).SetText(1, "row1_string_value");
+    sliced.data(2).SetBytea(0, "b0");
+    sliced.data(2).SetBytea(1, "b1");
+    sliced.data(3).SetJsonb(0, "true");
+    sliced.data(3).SetJsonb(1, "false");
+    sliced.SetCardinality(2);
+    SelectionVector sel{{1}};
+    sliced.Slice(sel, 1);
+
+    const uint64_t sliced_id = col2.AppendRow(sliced, 0);
+    EXPECT_EQ(col2.layout().GetInt4(col2.RowPtr(sliced_id), 0), 77);
+    EXPECT_EQ(col2.layout().GetStringView(col2.RowPtr(sliced_id), 1),
+              "row1_string_value");
+    EXPECT_EQ(col2.layout().GetStringView(col2.RowPtr(sliced_id), 3), "false");
+
+    col.Reset();
+    col2.Reset();
+    EXPECT_EQ(tracker.used_bytes(), 0U);
+  }
+  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+}
+
+TEST(P31aR3UnitTest, CanonicalPgHashingEqualityAndTotalOrderComparison) {
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::JSONB},
+  };
+  TupleDataCollection col(types);
+
+  const double qnan1 = std::numeric_limits<double>::quiet_NaN();
+  const double qnan2 = -std::numeric_limits<double>::quiet_NaN();
+
+  DataChunk chunk;
+  chunk.Initialize(types, 4);
+  // Row 0: -0.0, 1 month, JSONB 1
+  chunk.data(0).SetFloat8(0, -0.0);
+  chunk.data(1).SetInterval(0, PgInterval{1, 0, 0});
+  chunk.data(2).SetJsonb(0, "1");
+
+  // Row 1: +0.0, 30 days, JSONB 1.0 (PG-equal to Row 0 across all 3 columns!)
+  chunk.data(0).SetFloat8(1, +0.0);
+  chunk.data(1).SetInterval(1, PgInterval{0, 30, 0});
+  chunk.data(2).SetJsonb(1, "1.0");
+
+  // Row 2: +NaN, NULL, JSONB {"b": 2, "a": 1}
+  chunk.data(0).SetFloat8(2, qnan1);
+  chunk.data(1).SetNull(2);
+  chunk.data(2).SetJsonb(2, "{\"a\": 1, \"b\": 2}");
+
+  // Row 3: -NaN, NULL, JSONB {"a": 1.0, "b": 2.0} (PG-equal to Row 2!)
+  chunk.data(0).SetFloat8(3, qnan2);
+  chunk.data(1).SetNull(3);
+  chunk.data(2).SetJsonb(3, "{\"a\": 1.0, \"b\": 2.0}");
+  chunk.SetCardinality(4);
+
+  col.AppendChunk(chunk);
+
+  std::string scratch;
+  for (uint64_t seed : {uint64_t{0}, uint64_t{0x9e3779b97f4a7c15ULL}}) {
+    const uint64_t h0_chunk = col.layout().HashChunkRow(chunk, 0, seed, &scratch);
+    const uint64_t h1_chunk = col.layout().HashChunkRow(chunk, 1, seed, &scratch);
+    const uint64_t h0_compact =
+        col.layout().HashCompactRow(col.RowPtr(0), seed, &scratch);
+    const uint64_t h1_compact =
+        col.layout().HashCompactRow(col.RowPtr(1), seed, &scratch);
+    EXPECT_EQ(h0_chunk, h1_chunk);
+    EXPECT_EQ(h0_chunk, h0_compact);
+    EXPECT_EQ(h1_chunk, h1_compact);
+
+    const uint64_t h2 = col.layout().HashCompactRow(col.RowPtr(2), seed, &scratch);
+    const uint64_t h3 = col.layout().HashCompactRow(col.RowPtr(3), seed, &scratch);
+    EXPECT_EQ(h2, h3);
+    EXPECT_NE(h0_compact, h2);
+  }
+
+  EXPECT_TRUE(col.layout().EqualCompactRows(col.RowPtr(0), col.RowPtr(1)));
+  EXPECT_TRUE(col.layout().EqualCompactRowToChunk(col.RowPtr(0), chunk, 1));
+  EXPECT_TRUE(col.layout().EqualCompactRows(col.RowPtr(2), col.RowPtr(3)));
+  EXPECT_FALSE(col.layout().EqualCompactRows(col.RowPtr(0), col.RowPtr(2)));
+
+  // PG FLOAT8 total order: finite < NaN, and NULLS FIRST/LAST override.
+  const SortOrderSpec asc_nulls_last[1] = {{false, false}};
+  EXPECT_EQ(col.layout().CompareRows(col.RowPtr(0), col.RowPtr(1), asc_nulls_last),
+            0);
+  EXPECT_LT(col.layout().CompareRows(col.RowPtr(0), col.RowPtr(2), asc_nulls_last),
+            0);
+  EXPECT_EQ(col.layout().CompareRows(col.RowPtr(2), col.RowPtr(3), asc_nulls_last),
+            0);
+}
+
+TEST(P31aR3UnitTest, LinearProbingHashTableHighVolumeAndMemoryTracking) {
+  MemoryManager mgr(0);
+  {
+    MemoryTracker tracker(&mgr, 64ULL * 1024ULL * 1024ULL);
+    LinearProbingHashTable ht(&tracker);
+
+    const size_t kTotalKeys = 100000;
+    std::vector<uint64_t> values;
+    values.reserve(kTotalKeys);
+
+    auto mix = [](uint64_t x) noexcept {
+      x += 0x9e3779b97f4a7c15ULL;
+      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+      return x ^ (x >> 31);
+    };
+
+    for (size_t i = 0; i < kTotalKeys; ++i) {
+      const uint64_t key = static_cast<uint64_t>(i);
+      const uint64_t h = mix(key);
+      auto [ptr, inserted] = ht.Emplace(h, key, [&](uint64_t existing) {
+        return existing == key;
+      });
+      ASSERT_TRUE(inserted);
+      ASSERT_NE(ptr, nullptr);
+      EXPECT_EQ(*ptr, key);
+    }
+
+    EXPECT_EQ(ht.Size(), kTotalKeys);
+    EXPECT_EQ(tracker.used_bytes(), ht.MemoryBytes());
+    EXPECT_GT(ht.MemoryBytes(), 0U);
+
+    // Duplicate probe must return inserted == false and existing payload.
+    for (size_t i = 0; i < kTotalKeys; i += 7) {
+      const uint64_t key = static_cast<uint64_t>(i);
+      const uint64_t h = mix(key);
+      const uint64_t* found =
+          ht.Find(h, [&](uint64_t existing) { return existing == key; });
+      ASSERT_NE(found, nullptr);
+      EXPECT_EQ(*found, key);
+
+      auto [ptr, inserted] = ht.Emplace(h, key + 999999, [&](uint64_t existing) {
+        return existing == key;
+      });
+      EXPECT_FALSE(inserted);
+      EXPECT_EQ(*ptr, key);
+    }
+
+    // Absent key lookup must return nullptr.
+    const uint64_t missing = 999999999ULL;
+    EXPECT_EQ(ht.Find(mix(missing),
+                      [&](uint64_t existing) { return existing == missing; }),
+              nullptr);
+
+    ht.Reset();
+    EXPECT_EQ(ht.Size(), 0U);
+    EXPECT_EQ(tracker.used_bytes(), 0U);
+  }
+  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+}
+
+TEST(P31aR3UnitTest, MemoryManagerConcurrentReserveReleaseAndLimit) {
+  constexpr uint64_t kLimit = 1024ULL * 1024ULL;  // 1 MiB
+  MemoryManager mgr(kLimit);
+
+  EXPECT_TRUE(mgr.TryReserve(512 * 1024));
+  EXPECT_FALSE(mgr.TryReserve(600 * 1024));
+  EXPECT_TRUE(mgr.WouldExceedLimit(600 * 1024));
+  EXPECT_FALSE(mgr.WouldExceedLimit(512 * 1024));
+  mgr.Release(512 * 1024);
+  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+
+  // Concurrent multi-thread reserve/release stress check.
+  constexpr int kThreads = 4;
+  constexpr int kIters = 2000;
+  std::vector<std::thread> workers;
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&mgr]() {
+      for (int i = 0; i < kIters; ++i) {
+        mgr.ForceReserve(4096);
+        mgr.Release(4096);
+      }
+    });
+  }
+  for (auto& th : workers) {
+    th.join();
+  }
+
+  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+  EXPECT_GE(mgr.PeakBytes(), 4096U);
+}
+
+TEST(P31aR3UnitTest, SequentialSpillFileMultiRunNewRangeReader) {
+  ScopedSpillTempDir dir("range_reader");
+  SequentialSpillFile file(dir.path(), "runs");
+
+  // Append 3 logical runs into a single file descriptor.
+  struct RunRange {
+    uint64_t start;
+    uint64_t end;
+    std::vector<std::string> expected;
+  };
+  std::vector<RunRange> ranges;
+
+  for (int run = 0; run < 3; ++run) {
+    const uint64_t start = file.CurrentWriteOffset();
+    std::vector<std::string> expected;
+    for (int i = 0; i < 50; ++i) {
+      std::string rec = "run" + std::to_string(run) + "_rec_" +
+                        std::to_string(i) + "_" + std::string(100, 'a');
+      ASSERT_TRUE(file.AppendRecord(rec).ok());
+      expected.push_back(std::move(rec));
+    }
+    ASSERT_TRUE(file.Flush().ok());
+    const uint64_t end = file.CurrentWriteOffset();
+    ranges.push_back(RunRange{start, end, std::move(expected)});
+  }
+
+  // Open all 3 range readers simultaneously and interleave reads.
+  std::vector<SequentialSpillFile::Reader> readers;
+  for (const auto& r : ranges) {
+    readers.push_back(file.NewRangeReader(r.start, r.end));
+    ASSERT_TRUE(readers.back().status().ok());
+  }
+
+  for (size_t i = 0; i < 50; ++i) {
+    for (size_t r = 0; r < 3; ++r) {
+      ASSERT_TRUE(readers[r].Valid());
+      EXPECT_EQ(readers[r].Payload(), ranges[r].expected[i]);
+      readers[r].Next();
+      ASSERT_TRUE(readers[r].status().ok());
+    }
+  }
+  for (size_t r = 0; r < 3; ++r) {
+    EXPECT_FALSE(readers[r].Valid());
+  }
+
+  // Empty range must return a clean exhausted reader.
+  auto empty_r = file.NewRangeReader(ranges[0].start, ranges[0].start);
+  EXPECT_TRUE(empty_r.status().ok());
+  EXPECT_FALSE(empty_r.Valid());
+
+  // Out-of-bounds and inverted ranges must latch INTERNAL_ERROR.
+  auto bad_r1 = file.NewRangeReader(ranges[0].end, ranges[0].start);
+  EXPECT_FALSE(bad_r1.status().ok());
+  auto bad_r2 = file.NewRangeReader(0, file.TotalDiskBytes() + 1);
+  EXPECT_FALSE(bad_r2.status().ok());
+
+  const std::string saved_path = file.file_path();
+  ASSERT_FALSE(saved_path.empty());
+  EXPECT_TRUE(fs::exists(saved_path));
+
+  readers.clear();
+  file.Reset();
+  EXPECT_FALSE(fs::exists(saved_path));
+}
+
+}  // namespace
+}  // namespace rocksql

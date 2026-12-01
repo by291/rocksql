@@ -1274,6 +1274,39 @@ SequentialSpillFile::Reader SequentialSpillFile::NewReader() {
   return reader;
 }
 
+SequentialSpillFile::Reader SequentialSpillFile::NewRangeReader(
+    uint64_t start_offset, uint64_t end_offset) {
+  Reader reader;
+  if (const Status flush_st = Flush(); !flush_st.ok()) {
+    reader.status_ = flush_st;
+    return reader;
+  }
+
+  if (start_offset > end_offset || end_offset > flushed_disk_bytes_) {
+    reader.status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SequentialSpillFile::NewRangeReader invalid range [{}, {}) for "
+        "file size {}",
+        start_offset, end_offset, flushed_disk_bytes_);
+    return reader;
+  }
+
+  if (start_offset == end_offset) {
+    return reader;
+  }
+
+  if (fd_ < 0) {
+    reader.status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequentialSpillFile::NewRangeReader called without open fd");
+    return reader;
+  }
+
+  PreadBufInit(&reader.reader_, fd_, start_offset, end_offset);
+  reader.Advance();
+  return reader;
+}
+
 void SequentialSpillFile::Reader::Next() {
   if (!Valid()) {
     return;

@@ -274,6 +274,9 @@ class Session {
   [[nodiscard]] const std::string& effective_timezone_name() const noexcept {
     return gucs_.effective.timezone;
   }
+  [[nodiscard]] uint64_t effective_work_mem_bytes() const noexcept {
+    return gucs_.effective.work_mem_bytes;
+  }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
@@ -285,6 +288,7 @@ class Session {
     uint64_t statement_timeout_ms = 0;
     uint64_t idle_in_txn_timeout_ms = 0;
     uint64_t lock_timeout_ms = 0;
+    uint64_t work_mem_bytes = kDefaultWorkMemBytes;
     std::string application_name;
     std::vector<std::string> search_path = {"$user", "public"};
     PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
@@ -295,6 +299,7 @@ class Session {
       return statement_timeout_ms == o.statement_timeout_ms &&
              idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
              lock_timeout_ms == o.lock_timeout_ms &&
+             work_mem_bytes == o.work_mem_bytes &&
              application_name == o.application_name &&
              search_path == o.search_path &&
              plan_cache_mode == o.plan_cache_mode && timezone == o.timezone;

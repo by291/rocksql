@@ -14,6 +14,13 @@
 
 namespace rocksql {
 
+// PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
+// `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
+// 1 GiB].
+inline constexpr uint64_t kMinWorkMemBytes = 64ULL * 1024ULL;
+inline constexpr uint64_t kDefaultWorkMemBytes = 4ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxWorkMemBytes = 1024ULL * 1024ULL * 1024ULL;
+
 // Configuration knobs controlling `TxnManager`'s Leader-Follower group-commit
 // WAL batch coalescing pipeline.
 struct GroupCommitConfig {
@@ -129,6 +136,16 @@ struct DbConfig {
   // default 256 MiB, raising SQLSTATE 53400 when exceeded).
   uint64_t txn_buffer_spill_bytes = 16ULL * 1024ULL * 1024ULL;
   uint64_t txn_max_write_bytes = 256ULL * 1024ULL * 1024ULL;
+
+  // Per-operator query execution memory budget (`SET work_mem` session default,
+  // range [64 KiB, 1 GiB], default 4 MiB). Buffering operators (`Sort`,
+  // `Distinct`, `HashAgg`, `HashJoin`) spill to `<data_dir>/tmp` once resident
+  // memory exceeds this threshold.
+  uint64_t work_mem_bytes = kDefaultWorkMemBytes;
+
+  // Optional instance-wide resident query-operator memory ceiling across all
+  // concurrent sessions (`0` disables the global ceiling; range [0, 64 GiB]).
+  uint64_t max_query_memory_bytes = 0;
 };
 
 }  // namespace rocksql

@@ -38,6 +38,9 @@ struct OperatorTelemetry {
   uint64_t actual_rows = 0;
   double elapsed_ms = 0.0;
   uint64_t loops = 0;
+  uint64_t peak_memory_bytes = 0;
+  uint64_t spilled_bytes = 0;
+  uint32_t spill_runs = 0;
 };
 
 // Discriminator for physical plan nodes across M1–M4.

@@ -13,11 +13,15 @@
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
 
+#include <fmt/format.h>
+
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "common/config.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "parser/ast.hpp"
@@ -108,6 +112,112 @@ Result<PlanCacheMode> ParsePlanCacheMode(std::string_view raw) {
   return Status::Errorf(
       SqlState::INVALID_PARAMETER_VALUE,
       "invalid value for parameter \"plan_cache_mode\": \"{}\"", raw);
+}
+
+// Parses a PostgreSQL `work_mem` size literal into exact bytes within
+// `[kMinWorkMemBytes, kMaxWorkMemBytes]` (`[64kB, 1GB]`).
+// Matches PostgreSQL conventions:
+//   - Bare integer (no unit suffix) is interpreted as kilobytes (`kB`).
+//   - Case-insensitive unit suffixes: `B`, `kB`, `MB`, `GB`.
+//   - Negative, empty, malformed, overflowed, or out-of-range values fail with
+//     SQLSTATE `22023` (`INVALID_PARAMETER_VALUE`).
+Result<uint64_t> ParseWorkMemBytes(std::string_view raw) {
+  auto is_space = [](char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  };
+
+  std::string_view sv = raw;
+  while (!sv.empty() && is_space(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_space(sv.back())) {
+    sv.remove_suffix(1);
+  }
+
+  if (sv.empty() || sv.front() < '0' || sv.front() > '9') {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"work_mem\": \"{}\"",
+                          raw);
+  }
+
+  uint64_t magnitude = 0;
+  size_t pos = 0;
+  while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
+    const uint64_t digit = static_cast<uint64_t>(sv[pos] - '0');
+    if (magnitude > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "value \"{}\" is out of range for parameter "
+                            "\"work_mem\"",
+                            raw);
+    }
+    magnitude = magnitude * 10ULL + digit;
+    ++pos;
+  }
+
+  while (pos < sv.size() && is_space(sv[pos])) {
+    ++pos;
+  }
+
+  std::string unit;
+  while (pos < sv.size()) {
+    const char ch = sv[pos++];
+    unit.push_back((ch >= 'A' && ch <= 'Z')
+                       ? static_cast<char>(ch - 'A' + 'a')
+                       : ch);
+  }
+
+  // PostgreSQL `work_mem` uses kilobytes as its default unit for bare numbers.
+  uint64_t multiplier = 1024ULL;
+  if (unit.empty() || unit == "kb") {
+    multiplier = 1024ULL;
+  } else if (unit == "b") {
+    multiplier = 1ULL;
+  } else if (unit == "mb") {
+    multiplier = 1024ULL * 1024ULL;
+  } else if (unit == "gb") {
+    multiplier = 1024ULL * 1024ULL * 1024ULL;
+  } else {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"work_mem\": \"{}\"",
+                          raw);
+  }
+
+  if (magnitude > std::numeric_limits<uint64_t>::max() / multiplier) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "value \"{}\" is out of range for parameter "
+                          "\"work_mem\"",
+                          raw);
+  }
+
+  const uint64_t bytes = magnitude * multiplier;
+  if (bytes < kMinWorkMemBytes || bytes > kMaxWorkMemBytes) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter \"work_mem\" "
+        "(64kB .. 1GB)",
+        raw);
+  }
+
+  return bytes;
+}
+
+// Formats `work_mem` bytes using PostgreSQL's largest exact binary unit
+// (`GB`, `MB`, `kB`, or `B`).
+std::string FormatWorkMemBytes(uint64_t bytes) {
+  constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  constexpr uint64_t kKiB = 1024ULL;
+
+  if (bytes >= kGiB && (bytes % kGiB) == 0) {
+    return fmt::format("{}GB", bytes / kGiB);
+  }
+  if (bytes >= kMiB && (bytes % kMiB) == 0) {
+    return fmt::format("{}MB", bytes / kMiB);
+  }
+  if (bytes >= kKiB && (bytes % kKiB) == 0) {
+    return fmt::format("{}kB", bytes / kKiB);
+  }
+  return fmt::format("{}B", bytes);
 }
 
 bool IsReadOnlyGuc(std::string_view name) noexcept {
@@ -327,6 +437,24 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     return apply_timeout_guc(&SessionGucs::lock_timeout_ms);
   }
 
+  if (stmt.name == "work_mem") {
+    uint64_t new_val = reset_gucs_.work_mem_bytes;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParseWorkMemBytes(stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_val = parsed.value();
+    }
+    if (persist_session) {
+      gucs_.session.work_mem_bytes = new_val;
+    }
+    if (apply_effective) {
+      gucs_.effective.work_mem_bytes = new_val;
+    }
+    return QueryResult{.command_tag = tag};
+  }
+
   if (stmt.name == "application_name") {
     const std::string new_val =
         (stmt.is_default || stmt.is_reset) ? reset_gucs_.application_name
@@ -428,6 +556,8 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = FormatPgTimeoutMs(gucs_.effective.idle_in_txn_timeout_ms);
   } else if (stmt.name == "lock_timeout") {
     val = FormatPgTimeoutMs(gucs_.effective.lock_timeout_ms);
+  } else if (stmt.name == "work_mem") {
+    val = FormatWorkMemBytes(gucs_.effective.work_mem_bytes);
   } else if (stmt.name == "application_name") {
     val = gucs_.effective.application_name;
   } else if (stmt.name == "search_path") {

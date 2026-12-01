@@ -1864,7 +1864,11 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
         exec_ctx, activity_.get(),
         (db_ != nullptr) ? db_->session_registry() : nullptr,
-        gucs_.effective.lock_timeout_ms, &seq_state_);
+        gucs_.effective.lock_timeout_ms, &seq_state_,
+        (db_ != nullptr) ? db_->memory_manager() : nullptr,
+        gucs_.effective.work_mem_bytes,
+        (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                         : std::string_view{});
 
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
         *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
@@ -2908,7 +2912,11 @@ Result<QueryResult> Session::ExecuteExplain(
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_);
+      gucs_.effective.lock_timeout_ms, &seq_state_,
+      (db_ != nullptr) ? db_->memory_manager() : nullptr,
+      gucs_.effective.work_mem_bytes,
+      (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                       : std::string_view{});
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

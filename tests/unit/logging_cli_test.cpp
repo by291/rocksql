@@ -106,7 +106,9 @@ class ScopedClearRocksqlEnv {
         gc_max_batch_size_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE", nullptr),
         gc_max_batch_bytes_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", nullptr),
         txn_spill_bytes_("ROCKSQL_TXN_BUFFER_SPILL_BYTES", nullptr),
-        txn_max_write_bytes_("ROCKSQL_TXN_MAX_WRITE_BYTES", nullptr) {}
+        txn_max_write_bytes_("ROCKSQL_TXN_MAX_WRITE_BYTES", nullptr),
+        work_mem_("ROCKSQL_WORK_MEM", nullptr),
+        max_query_memory_("ROCKSQL_MAX_QUERY_MEMORY", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -128,6 +130,8 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar gc_max_batch_bytes_;
   ScopedEnvVar txn_spill_bytes_;
   ScopedEnvVar txn_max_write_bytes_;
+  ScopedEnvVar work_mem_;
+  ScopedEnvVar max_query_memory_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.

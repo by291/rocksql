@@ -56,6 +56,10 @@ struct PipelineTelemetryTable {
   size_t Register(const PhysicalPlanNode* node);
   void IncrementLoops(const PhysicalPlanNode* node);
   void AddStats(const PhysicalPlanNode* node, uint64_t rows, double elapsed_ms);
+  void RecordMemoryStats(const PhysicalPlanNode* node,
+                         uint64_t peak_memory_bytes,
+                         uint64_t spilled_bytes_delta,
+                         uint32_t spill_runs_delta);
 };
 
 }  // namespace detail

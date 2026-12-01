@@ -1,23 +1,163 @@
 // =============================================================================
-// execution/operators/sort.cpp — Blocking Sort Breaker (`SortSink` & `SortSource`)
+// execution/operators/sort.cpp — External K-Way Merge Sort Breaker
+// =============================================================================
+//
+// Implements `SortState`, `SortSink`, and `SortSource`:
+//   - Packs `[sort_keys..., payload_cols...]` into a single compact block-
+//     allocated `TupleDataCollection` tracked by `MemoryTracker`.
+//   - Fast in-memory path: sorts a `uint64_t` `row_id` permutation via
+//     `std::stable_sort` and gathers payload columns straight into output
+//     `DataChunk`s with zero `Value` boxing.
+//   - External spill path: whenever resident memory exceeds `work_mem` (or
+//     `MemoryManager::max_query_memory_bytes`), sorts and flushes an immutable
+//     run into a single `SequentialSpillFile` (1 OS fd across arbitrary run
+//     counts). When more than `kMaxMergeFanIn` (`32`) runs accumulate,
+//     `Finalize()` compacts ALL runs in contiguous groups of up to 32 into a
+//     replacement file before opening the final streaming K-way min-heap.
+//   - Exact stability preservation: min-heap ties break by `(run_id,
+//     seq_in_run)` ascending, matching `std::stable_sort` across arbitrary
+//     multi-pass external merges.
+//   - Deterministic teardown: `SortSource::Close()` and `~SortState()` destroy
+//     all merge cursors, unlink `.spill` files, release `MemoryTracker` bytes,
+//     and flush delta-only telemetry on completion, early `LIMIT`, cancellation,
+//     or error.
 // =============================================================================
 
 #include "execution/analytics_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <numeric>
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "execution/expression_executor.hpp"
-#include "execution/tuple_utils.hpp"
+#include "execution/pipeline.hpp"
 
 namespace rocksql {
+namespace {
 
-// -----------------------------------------------------------------------------
+constexpr size_t kCancelCheckStride = 4096;
+
+// Min-heap comparator over indices into `cursors` for `std::push_heap` /
+// `std::pop_heap` (which build a max-heap, so returning `true` when `lhs > rhs`
+// places the smallest tuple at `heap.front()`).
+struct MergeHeapGreater {
+  const RowLayout* layout = nullptr;
+  std::span<const SortOrderSpec> order_specs;
+  const std::vector<std::unique_ptr<SortState::MergeCursor>>* cursors = nullptr;
+
+  [[nodiscard]] bool operator()(size_t lhs_idx, size_t rhs_idx) const {
+    const SortState::MergeCursor& lhs = *(*cursors)[lhs_idx];
+    const SortState::MergeCursor& rhs = *(*cursors)[rhs_idx];
+
+    const int cmp = layout->CompareRows(lhs.current.Data(), rhs.current.Data(),
+                                        order_specs);
+    if (cmp != 0) {
+      return cmp > 0;
+    }
+
+    // Tie-break equal keys by ascending `(run_id, seq_in_run)` so external
+    // merges preserve arrival-order stability identically to `std::stable_sort`.
+    if (lhs.run_id != rhs.run_id) {
+      return lhs.run_id > rhs.run_id;
+    }
+    return lhs.seq_in_run > rhs.seq_in_run;
+  }
+};
+
+// Opens a bounded `SequentialSpillFile::Reader` for `run` and preloads its
+// first record into `cursor->current`. Returns `false` if the run is empty.
+[[nodiscard]] Result<bool> InitMergeCursor(
+    SequentialSpillFile* spill_file, const SortState::SortRun& run,
+    const RowLayout& layout, SortState::MergeCursor* cursor) {
+  cursor->run_id = run.run_id;
+  cursor->seq_in_run = 0;
+  cursor->reader =
+      spill_file->NewRangeReader(run.start_offset, run.end_offset);
+
+  if (!cursor->reader.status().ok()) {
+    return cursor->reader.status();
+  }
+  if (!cursor->reader.Valid()) {
+    return false;
+  }
+
+  if (Status st =
+          layout.DeserializeRowToBuffer(cursor->reader.Payload(),
+                                        &cursor->current);
+      !st.ok()) {
+    return st;
+  }
+
+  return true;
+}
+
+}  // namespace
+
+// =============================================================================
+// SortState
+// =============================================================================
+
+SortState::SortState(const ExecContext* ctx,
+                     detail::PipelineTelemetryTable* tel,
+                     const PhysicalPlanNode* node)
+    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+      telemetry(tel),
+      plan_node(node),
+      exec_ctx(ctx),
+      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}) {}
+
+SortState::~SortState() noexcept { Cleanup(); }
+
+void SortState::ReportTelemetry() noexcept {
+  if (telemetry == nullptr || plan_node == nullptr) {
+    return;
+  }
+
+  const uint64_t total_spilled = tracker.spilled_bytes();
+  const uint32_t total_runs = tracker.spill_count();
+  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
+                                     ? (total_spilled - reported_spilled_bytes)
+                                     : 0;
+  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
+                                  ? (total_runs - reported_spill_runs)
+                                  : 0;
+
+  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
+                                 runs_delta);
+  }
+
+  reported_spilled_bytes = total_spilled;
+  reported_spill_runs = total_runs;
+}
+
+void SortState::Cleanup() noexcept {
+  // Always destroy merge cursors holding raw fd references strictly BEFORE
+  // closing and unlinking `spill_file`.
+  merge_heap.clear();
+  merge_cursors.clear();
+  spill_file.Reset();
+  runs.clear();
+  std::vector<uint64_t>().swap(sorted_perm);
+
+  if (in_mem_tuples != nullptr) {
+    in_mem_tuples->Reset();
+  }
+
+  ReportTelemetry();
+  closed = true;
+}
+
+// =============================================================================
 // SortSink
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 SortSink::SortSink(std::shared_ptr<SortState> state,
                    std::vector<BoundOrderByItem> order_by,
@@ -27,14 +167,210 @@ SortSink::SortSink(std::shared_ptr<SortState> state,
       order_by_(std::move(order_by)),
       schema_types_(std::move(schema_types)),
       exec_ctx_(exec_ctx) {
-  if (state_ != nullptr) {
-    state_->is_desc.reserve(order_by_.size());
-    state_->nulls_first.reserve(order_by_.size());
-    for (const BoundOrderByItem& ob : order_by_) {
-      state_->is_desc.push_back(ob.is_desc);
-      state_->nulls_first.push_back(ob.nulls_first);
+  if (state_ == nullptr) {
+    return;
+  }
+
+  state_->num_keys = order_by_.size();
+  state_->num_payload = schema_types_.size();
+  state_->order_specs.clear();
+  state_->order_specs.reserve(order_by_.size());
+
+  // Build unified compact row layout `[sort_key_0 .. k-1, payload_0 .. m-1]`
+  // so sort comparisons read contiguous leading slots and payload emission
+  // projects `[num_keys .. num_keys + num_payload)` directly into output chunks.
+  std::vector<LogicalType> combined_types;
+  combined_types.reserve(order_by_.size() + schema_types_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    state_->order_specs.push_back(SortOrderSpec{ob.is_desc, ob.nulls_first});
+    combined_types.push_back((ob.expr != nullptr)
+                                 ? ob.expr->return_type
+                                 : LogicalType{TypeId::SQL_NULL});
+  }
+  for (const LogicalType& t : schema_types_) {
+    combined_types.push_back(t);
+  }
+
+  state_->layout = RowLayout(std::move(combined_types));
+  state_->in_mem_tuples =
+      std::make_unique<TupleDataCollection>(state_->layout, &state_->tracker);
+
+  if (!state_->spill_dir.empty()) {
+    state_->spill_file.Configure(state_->spill_dir, "sort_runs");
+  }
+}
+
+Status SortSink::FlushInMemoryRun() {
+  if (state_->in_mem_tuples == nullptr ||
+      state_->in_mem_tuples->RowCount() == 0) {
+    return Status::Ok();
+  }
+
+  const uint64_t n = state_->in_mem_tuples->RowCount();
+  std::vector<uint64_t> perm(static_cast<size_t>(n));
+  std::iota(perm.begin(), perm.end(), uint64_t{0});
+
+  const TupleDataCollection& tuples = *state_->in_mem_tuples;
+  const RowLayout& layout = state_->layout;
+  const std::span<const SortOrderSpec> specs(state_->order_specs);
+
+  std::stable_sort(perm.begin(), perm.end(),
+                   [&](uint64_t lhs, uint64_t rhs) {
+                     return layout.CompareRows(tuples.RowPtr(lhs),
+                                               tuples.RowPtr(rhs), specs) < 0;
+                   });
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
     }
   }
+
+  const uint64_t start_offset = state_->spill_file.CurrentWriteOffset();
+  std::string rec_buf;
+  rec_buf.reserve(layout.row_width() + 64);
+
+  for (size_t i = 0; i < perm.size(); ++i) {
+    if ((i % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    if (Status st = layout.SerializeRow(tuples.RowPtr(perm[i]), &rec_buf);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = state_->spill_file.AppendRecord(rec_buf); !st.ok()) {
+      return st;
+    }
+  }
+
+  if (Status st = state_->spill_file.Flush(); !st.ok()) {
+    return st;
+  }
+
+  const uint64_t end_offset = state_->spill_file.CurrentWriteOffset();
+  state_->runs.push_back(SortState::SortRun{
+      .start_offset = start_offset,
+      .end_offset = end_offset,
+      .row_count = n,
+      .run_id = state_->next_run_id++,
+  });
+  state_->tracker.RecordSpill(end_offset - start_offset, 1);
+
+  // Release all in-memory data and heap blocks immediately after flushing.
+  state_->in_mem_tuples->Reset();
+  return Status::Ok();
+}
+
+Status SortSink::CompactRunsIfNeeded() {
+  const RowLayout& layout = state_->layout;
+  const std::span<const SortOrderSpec> specs(state_->order_specs);
+
+  while (state_->runs.size() > SortState::kMaxMergeFanIn) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    // Compact ALL existing runs in contiguous groups of at most
+    // `kMaxMergeFanIn` (`32`) into a single fresh replacement file. Once every
+    // group finishes and all local readers destruct, swapping `spill_file`
+    // immediately closes and unlinks the superseded temp file.
+    SequentialSpillFile replacement(state_->spill_dir, "sort_compact");
+    std::vector<SortState::SortRun> next_runs;
+    next_runs.reserve((state_->runs.size() + SortState::kMaxMergeFanIn - 1) /
+                      SortState::kMaxMergeFanIn);
+    uint32_t next_id = 0;
+
+    for (size_t group_start = 0; group_start < state_->runs.size();
+         group_start += SortState::kMaxMergeFanIn) {
+      const size_t group_end =
+          std::min(group_start + SortState::kMaxMergeFanIn,
+                   state_->runs.size());
+
+      std::vector<std::unique_ptr<SortState::MergeCursor>> group_cursors;
+      group_cursors.reserve(group_end - group_start);
+      std::vector<size_t> heap;
+      heap.reserve(group_end - group_start);
+
+      const MergeHeapGreater comp{&layout, specs, &group_cursors};
+
+      for (size_t i = group_start; i < group_end; ++i) {
+        auto cursor = std::make_unique<SortState::MergeCursor>();
+        auto init_res = InitMergeCursor(&state_->spill_file, state_->runs[i],
+                                        layout, cursor.get());
+        if (!init_res.ok()) {
+          return init_res.status();
+        }
+        if (init_res.value()) {
+          const size_t slot = group_cursors.size();
+          group_cursors.push_back(std::move(cursor));
+          heap.push_back(slot);
+          std::push_heap(heap.begin(), heap.end(), comp);
+        }
+      }
+
+      const uint64_t start_offset = replacement.CurrentWriteOffset();
+      uint64_t merged_rows = 0;
+
+      while (!heap.empty()) {
+        if ((merged_rows % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+
+        std::pop_heap(heap.begin(), heap.end(), comp);
+        const size_t slot = heap.back();
+        heap.pop_back();
+
+        SortState::MergeCursor& cur = *group_cursors[slot];
+        if (Status st = replacement.AppendRecord(cur.reader.Payload());
+            !st.ok()) {
+          return st;
+        }
+        ++merged_rows;
+
+        cur.reader.Next();
+        if (!cur.reader.status().ok()) {
+          return cur.reader.status();
+        }
+        if (cur.reader.Valid()) {
+          if (Status st = layout.DeserializeRowToBuffer(cur.reader.Payload(),
+                                                        &cur.current);
+              !st.ok()) {
+            return st;
+          }
+          ++cur.seq_in_run;
+          heap.push_back(slot);
+          std::push_heap(heap.begin(), heap.end(), comp);
+        }
+      }
+
+      if (Status st = replacement.Flush(); !st.ok()) {
+        return st;
+      }
+
+      const uint64_t end_offset = replacement.CurrentWriteOffset();
+      next_runs.push_back(SortState::SortRun{
+          .start_offset = start_offset,
+          .end_offset = end_offset,
+          .row_count = merged_rows,
+          .run_id = next_id++,
+      });
+      state_->tracker.RecordSpill(end_offset - start_offset, 1);
+    }
+
+    // All `group_cursors` have exited scope cleanly; safe to swap & unlink.
+    state_->spill_file = std::move(replacement);
+    state_->runs = std::move(next_runs);
+    state_->next_run_id = next_id;
+  }
+
+  return Status::Ok();
 }
 
 Result<SinkResult> SortSink::Consume(const DataChunk& chunk) {
@@ -54,35 +390,44 @@ Result<SinkResult> SortSink::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+
   // Evaluate every `ORDER BY` key expression across the incoming batch once.
-  std::vector<Vector> key_vecs;
-  key_vecs.reserve(order_by_.size());
+  std::vector<Vector> combined_cols;
+  combined_cols.reserve(order_by_.size() + col_count);
   for (const BoundOrderByItem& ob : order_by_) {
     if (ob.expr == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "SortSink::Consume encountered null order_by expr");
     }
-    key_vecs.emplace_back(ob.expr->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*ob.expr, chunk,
-                                                 &key_vecs.back(), exec_ctx_);
+    combined_cols.emplace_back(ob.expr->return_type, row_count);
+    if (Status st = ExpressionExecutor::Evaluate(
+            *ob.expr, chunk, &combined_cols.back(), exec_ctx_);
         !st.ok()) {
       return st;
     }
   }
 
-  // Materialize payload rows together with their evaluated sort key tuples.
-  state_->payload_rows.reserve(state_->payload_rows.size() + row_count);
-  state_->sort_keys.reserve(state_->sort_keys.size() + row_count);
+  // Append zero-copy shared `Vector` handles for payload columns behind keys.
+  for (size_t c = 0; c < col_count; ++c) {
+    combined_cols.push_back(chunk.data(c));
+  }
 
+  // Check `ShouldSpill()` per row so wide-row chunks spill promptly without
+  // buffering an entire 1024-row batch above `work_mem`.
   for (size_t r = 0; r < row_count; ++r) {
-    std::vector<Value> keys;
-    keys.reserve(key_vecs.size());
-    for (const Vector& kv : key_vecs) {
-      keys.push_back(kv.GetValue(r));
-    }
+    (void)state_->in_mem_tuples->AppendRowFromVectors(combined_cols, r);
 
-    state_->payload_rows.push_back(ExtractChunkRow(chunk, r, schema_types_));
-    state_->sort_keys.push_back(std::move(keys));
+    if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill() &&
+        state_->in_mem_tuples->RowCount() > 0) {
+      if (Status st = FlushInMemoryRun(); !st.ok()) {
+        return st;
+      }
+    }
   }
 
   return SinkResult::NEED_MORE_INPUT;
@@ -98,50 +443,83 @@ Status SortSink::Finalize() {
     return Status::Ok();
   }
 
-  const size_t n = state_->payload_rows.size();
-  std::vector<size_t> perm(n);
-  std::iota(perm.begin(), perm.end(), 0);
-
-  // Sort an index permutation via `std::stable_sort` so equal keys preserve
-  // arrival order and large row vectors are never swapped during sorting.
-  // Each key column respects exact PostgreSQL NULL placement (`ASC NULLS LAST`,
-  // `DESC NULLS FIRST`, or explicit `NULLS FIRST/LAST` overrides).
-  const auto& keys = state_->sort_keys;
-  const auto& is_desc = state_->is_desc;
-  const auto& nulls_first = state_->nulls_first;
-  const size_t num_keys = is_desc.size();
-
-  std::stable_sort(perm.begin(), perm.end(),
-                   [&](size_t lhs, size_t rhs) noexcept {
-                     const auto& lk = keys[lhs];
-                     const auto& rk = keys[rhs];
-                     for (size_t k = 0; k < num_keys; ++k) {
-                       const int cmp = CompareSortValues(lk[k], rk[k],
-                                                         is_desc[k],
-                                                         nulls_first[k]);
-                       if (cmp != 0) {
-                         return cmp < 0;
-                       }
-                     }
-                     return false;
-                   });
-
-  // Materialize sorted order in one O(n) move pass and release sort key memory.
-  std::vector<std::vector<Value>> sorted;
-  sorted.reserve(n);
-  for (size_t idx : perm) {
-    sorted.push_back(std::move(state_->payload_rows[idx]));
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
   }
-  state_->payload_rows = std::move(sorted);
-  std::vector<std::vector<Value>>{}.swap(state_->sort_keys);
 
+  const RowLayout& layout = state_->layout;
+  const std::span<const SortOrderSpec> specs(state_->order_specs);
+
+  // Fast path: all rows fit within `work_mem` with zero disk spills.
+  if (state_->runs.empty()) {
+    const uint64_t n =
+        (state_->in_mem_tuples != nullptr) ? state_->in_mem_tuples->RowCount()
+                                           : 0;
+    state_->sorted_perm.resize(static_cast<size_t>(n));
+    std::iota(state_->sorted_perm.begin(), state_->sorted_perm.end(),
+              uint64_t{0});
+
+    if (n > 1) {
+      const TupleDataCollection& tuples = *state_->in_mem_tuples;
+      std::stable_sort(state_->sorted_perm.begin(), state_->sorted_perm.end(),
+                       [&](uint64_t lhs, uint64_t rhs) {
+                         return layout.CompareRows(tuples.RowPtr(lhs),
+                                                   tuples.RowPtr(rhs),
+                                                   specs) < 0;
+                       });
+    }
+
+    state_->ReportTelemetry();
+    state_->finalized = true;
+    return Status::Ok();
+  }
+
+  // External merge path: flush any remaining in-memory tail rows so all data
+  // resides in sorted runs, compact down to <= `kMaxMergeFanIn` runs, and open
+  // the streaming K-way min-heap consumed by `SortSource::GetData`.
+  if (state_->in_mem_tuples != nullptr &&
+      state_->in_mem_tuples->RowCount() > 0) {
+    if (Status st = FlushInMemoryRun(); !st.ok()) {
+      return st;
+    }
+  }
+
+  if (Status st = CompactRunsIfNeeded(); !st.ok()) {
+    return st;
+  }
+
+  state_->merge_cursors.clear();
+  state_->merge_cursors.reserve(state_->runs.size());
+  state_->merge_heap.clear();
+  state_->merge_heap.reserve(state_->runs.size());
+
+  const MergeHeapGreater comp{&layout, specs, &state_->merge_cursors};
+  for (const SortState::SortRun& run : state_->runs) {
+    auto cursor = std::make_unique<SortState::MergeCursor>();
+    auto init_res =
+        InitMergeCursor(&state_->spill_file, run, layout, cursor.get());
+    if (!init_res.ok()) {
+      return init_res.status();
+    }
+    if (init_res.value()) {
+      const size_t slot = state_->merge_cursors.size();
+      state_->merge_cursors.push_back(std::move(cursor));
+      state_->merge_heap.push_back(slot);
+      std::push_heap(state_->merge_heap.begin(), state_->merge_heap.end(),
+                     comp);
+    }
+  }
+
+  state_->ReportTelemetry();
   state_->finalized = true;
   return Status::Ok();
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // SortSource
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 SortSource::SortSource(std::shared_ptr<SortState> state,
                        std::vector<LogicalType> output_types)
@@ -153,8 +531,97 @@ Result<SourceResult> SortSource::GetData(DataChunk* chunk) {
         SqlState::INTERNAL_ERROR,
         "SortSource::GetData called with unfinalized state");
   }
-  return EmitMaterializedRows(state_->payload_rows, output_types_.size(),
-                              &cursor_, chunk);
+
+  if (chunk == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SortSource::GetData called with null chunk");
+  }
+
+  chunk->Reset();
+  if (state_->closed) {
+    return SourceResult::FINISHED;
+  }
+
+  if (state_->exec_ctx != nullptr) {
+    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
+  }
+
+  // In-memory gather path.
+  if (state_->runs.empty()) {
+    if (cursor_ >= state_->sorted_perm.size()) {
+      state_->Cleanup();
+      return SourceResult::FINISHED;
+    }
+
+    const size_t remaining = state_->sorted_perm.size() - cursor_;
+    const size_t batch = std::min<size_t>(remaining, kStandardVectorSize);
+    const std::span<const uint64_t> slice(state_->sorted_perm.data() + cursor_,
+                                          batch);
+
+    state_->in_mem_tuples->GatherToChunk(slice, state_->num_keys,
+                                         state_->num_payload, chunk);
+    cursor_ += batch;
+
+    if (cursor_ >= state_->sorted_perm.size()) {
+      state_->Cleanup();
+    }
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  // External streaming K-way min-heap merge path.
+  if (state_->merge_heap.empty()) {
+    state_->Cleanup();
+    return SourceResult::FINISHED;
+  }
+
+  const RowLayout& layout = state_->layout;
+  const MergeHeapGreater comp{&layout, state_->order_specs,
+                              &state_->merge_cursors};
+  size_t out_rows = 0;
+
+  while (out_rows < kStandardVectorSize && !state_->merge_heap.empty()) {
+    std::pop_heap(state_->merge_heap.begin(), state_->merge_heap.end(), comp);
+    const size_t slot = state_->merge_heap.back();
+    state_->merge_heap.pop_back();
+
+    SortState::MergeCursor& cur = *state_->merge_cursors[slot];
+    layout.WriteCompactRowToChunk(cur.current.Data(), state_->num_keys,
+                                  state_->num_payload, chunk, out_rows++);
+
+    cur.reader.Next();
+    if (!cur.reader.status().ok()) {
+      Status err = cur.reader.status();
+      state_->Cleanup();
+      return err;
+    }
+    if (cur.reader.Valid()) {
+      if (Status st =
+              layout.DeserializeRowToBuffer(cur.reader.Payload(), &cur.current);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      ++cur.seq_in_run;
+      state_->merge_heap.push_back(slot);
+      std::push_heap(state_->merge_heap.begin(), state_->merge_heap.end(),
+                     comp);
+    }
+  }
+
+  chunk->SetCardinality(out_rows);
+  if (state_->merge_heap.empty()) {
+    state_->Cleanup();
+  }
+  return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+void SortSource::Close() noexcept {
+  if (state_ != nullptr) {
+    state_->Cleanup();
+  }
 }
 
 }  // namespace rocksql

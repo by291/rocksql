@@ -1,0 +1,1586 @@
+// =============================================================================
+// execution/tuple_data_collection.cpp — Compact Row Layout & Block Tuple Store
+// =============================================================================
+
+#include "execution/tuple_data_collection.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include "common/jsonb_utils.hpp"
+
+namespace rocksql {
+namespace {
+
+// Rounds `value` up to a multiple of `alignment` (power of two).
+[[nodiscard]] constexpr size_t AlignUp(size_t value, size_t alignment) noexcept {
+  return (value + (alignment - 1)) & ~(alignment - 1);
+}
+
+// Strict-aliasing and unaligned-access safe POD readers/writers.
+template <typename T>
+[[nodiscard]] inline T ReadPod(const uint8_t* ptr) noexcept {
+  T value;
+  std::memcpy(&value, ptr, sizeof(T));
+  return value;
+}
+
+template <typename T>
+inline void WritePod(uint8_t* ptr, const T& value) noexcept {
+  std::memcpy(ptr, &value, sizeof(T));
+}
+
+// Encodes/decodes little-endian `uint32_t` for binary spill serialization.
+inline void AppendU32Le(uint32_t value, std::string* out) {
+  char buf[4];
+  buf[0] = static_cast<char>(value & 0xFFU);
+  buf[1] = static_cast<char>((value >> 8) & 0xFFU);
+  buf[2] = static_cast<char>((value >> 16) & 0xFFU);
+  buf[3] = static_cast<char>((value >> 24) & 0xFFU);
+  out->append(buf, sizeof(buf));
+}
+
+[[nodiscard]] inline uint32_t ReadU32Le(const uint8_t* src) noexcept {
+  return static_cast<uint32_t>(src[0]) |
+         (static_cast<uint32_t>(src[1]) << 8) |
+         (static_cast<uint32_t>(src[2]) << 16) |
+         (static_cast<uint32_t>(src[3]) << 24);
+}
+
+// -----------------------------------------------------------------------------
+// Canonical SplitMix64 Hashing Helpers
+// -----------------------------------------------------------------------------
+
+constexpr uint64_t kHashInitConstant = 0x517cc1b727220a95ULL;
+constexpr uint64_t kNullMixTag = 0x9e3779b97f4a7c15ULL;
+constexpr uint64_t kNonNullMixTag = 0x2545f4914f6cdd1dULL;
+
+[[nodiscard]] constexpr uint64_t SplitMix64(uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline void MixU64(uint64_t* h, uint64_t v) noexcept {
+  *h = SplitMix64(*h ^ v);
+}
+
+inline void MixNull(uint64_t* h, size_t col_idx) noexcept {
+  MixU64(h, kNullMixTag ^ (static_cast<uint64_t>(col_idx) * kHashInitConstant));
+}
+
+inline void MixFloat8(uint64_t* h, double val) noexcept {
+  uint64_t bits = 0;
+  if (std::isnan(val)) {
+    // Canonical quiet NaN bit pattern so all NaN representations hash identically.
+    bits = 0x7ff8000000000000ULL;
+  } else if (val == 0.0) {
+    // Normalize -0.0 and +0.0 to identical canonical zero bits.
+    bits = 0ULL;
+  } else {
+    std::memcpy(&bits, &val, sizeof(bits));
+  }
+  MixU64(h, bits);
+}
+
+inline void MixInt128(uint64_t* h, Int128 val) noexcept {
+  const UInt128 u = static_cast<UInt128>(val);
+  MixU64(h, static_cast<uint64_t>(u));
+  MixU64(h, static_cast<uint64_t>(u >> 64));
+}
+
+inline void MixInterval(uint64_t* h, const PgInterval& iv) noexcept {
+  // Hash PostgreSQL's canonical 128-bit total-microsecond representation so
+  // `INTERVAL '1 mon'` and `INTERVAL '30 days'` always produce identical hashes.
+  MixInt128(h, IntervalTotalUsecs(iv));
+}
+
+inline void MixUuid(uint64_t* h, const PgUuid& uuid) noexcept {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  std::memcpy(&lo, uuid.bytes.data(), sizeof(lo));
+  std::memcpy(&hi, uuid.bytes.data() + 8, sizeof(hi));
+  MixU64(h, lo);
+  MixU64(h, hi);
+}
+
+inline void MixBytes(uint64_t* h, std::string_view sv) noexcept {
+  // Mix exact length first so adjacent column boundaries ("a","bc") vs
+  // ("ab","c") can never collide.
+  MixU64(h, static_cast<uint64_t>(sv.size()));
+
+  const auto* ptr = reinterpret_cast<const uint8_t*>(sv.data());
+  size_t remaining = sv.size();
+
+  while (remaining >= 8) {
+    uint64_t word = 0;
+    std::memcpy(&word, ptr, sizeof(word));
+    MixU64(h, word);
+    ptr += 8;
+    remaining -= 8;
+  }
+
+  if (remaining > 0) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, ptr, remaining);
+    MixU64(h, tail);
+  }
+}
+
+inline void MixJsonb(uint64_t* h, std::string_view canonical_jsonb,
+                     std::string* scratch) {
+  // Encode via MemComparable `EncodeJsonbAsc` so numerically equal JSONB values
+  // with distinct display text (e.g., `1` vs `1.0` vs `1e0`) hash identically.
+  std::string local_buf;
+  std::string* target = (scratch != nullptr) ? scratch : &local_buf;
+  target->clear();
+  jsonb::EncodeJsonbAsc(canonical_jsonb, target);
+  MixBytes(h, *target);
+}
+
+[[nodiscard]] inline int CompareUnsignedBytes(std::string_view a,
+                                              std::string_view b) noexcept {
+  const size_t min_len = std::min(a.size(), b.size());
+  if (min_len > 0) {
+    const int cmp = std::memcmp(a.data(), b.data(), min_len);
+    if (cmp != 0) {
+      return (cmp < 0) ? -1 : 1;
+    }
+  }
+  return (a.size() < b.size()) ? -1 : ((a.size() > b.size()) ? 1 : 0);
+}
+
+// Writes a single raw fixed-width or varlen value from `src` into a `Vector`
+// at `dst_row`.
+void WriteCompactCellToVector(const RowLayout& layout, const uint8_t* row,
+                              size_t col, Vector* dst_vec, size_t dst_row) {
+  if (RowLayout::IsNull(row, col)) {
+    dst_vec->SetNull(dst_row);
+    return;
+  }
+
+  switch (layout.types()[col].id) {
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      dst_vec->SetNull(dst_row);
+      return;
+    case TypeId::BOOLEAN:
+      dst_vec->SetBool(dst_row, layout.GetBool(row, col));
+      return;
+    case TypeId::INT4:
+      dst_vec->SetInt4(dst_row, layout.GetInt4(row, col));
+      return;
+    case TypeId::INT8:
+      dst_vec->SetInt8(dst_row, layout.GetInt8(row, col));
+      return;
+    case TypeId::FLOAT8:
+      dst_vec->SetFloat8(dst_row, layout.GetFloat8(row, col));
+      return;
+    case TypeId::TEXT:
+      dst_vec->SetText(dst_row, layout.GetStringView(row, col));
+      return;
+    case TypeId::NUMERIC:
+      dst_vec->SetNumeric(dst_row, layout.GetNumeric(row, col));
+      return;
+    case TypeId::DATE:
+      dst_vec->SetDate(dst_row, layout.GetDate(row, col));
+      return;
+    case TypeId::TIMESTAMP:
+      dst_vec->SetTimestamp(dst_row, layout.GetTimestamp(row, col));
+      return;
+    case TypeId::TIMESTAMPTZ:
+      dst_vec->SetTimestampTz(dst_row, layout.GetTimestampTz(row, col));
+      return;
+    case TypeId::INTERVAL:
+      dst_vec->SetInterval(dst_row, layout.GetInterval(row, col));
+      return;
+    case TypeId::UUID:
+      dst_vec->SetUuid(dst_row, layout.GetUuid(row, col));
+      return;
+    case TypeId::BYTEA:
+      dst_vec->SetBytea(dst_row, layout.GetStringView(row, col));
+      return;
+    case TypeId::JSONB:
+      dst_vec->SetJsonb(dst_row, layout.GetStringView(row, col));
+      return;
+  }
+}
+
+}  // namespace
+
+// =============================================================================
+// CompactStringSlot
+// =============================================================================
+
+void CompactStringSlot::WriteInline(uint8_t* dst,
+                                    std::string_view sv) noexcept {
+  assert(sv.size() <= kInlineMaxBytes);
+  const auto len = static_cast<uint32_t>(sv.size());
+  WritePod<uint32_t>(dst, len);
+
+  if (len > 0) {
+    std::memcpy(dst + 4, sv.data(), len);
+  }
+
+  // Zero-fill unused tail bytes `[4 + len .. 15]` so raw slot bytes stay
+  // deterministic and uninitialized padding can never leak or confuse readers.
+  const size_t tail_bytes = kSlotBytes - 4 - len;
+  if (tail_bytes > 0) {
+    std::memset(dst + 4 + len, 0, tail_bytes);
+  }
+}
+
+void CompactStringSlot::WriteOutOfLine(uint8_t* dst, std::string_view sv,
+                                       const char* heap_ptr) noexcept {
+  assert(sv.size() > kInlineMaxBytes);
+  const auto len = static_cast<uint32_t>(sv.size());
+  WritePod<uint32_t>(dst, len);
+  std::memcpy(dst + 4, sv.data(), 4);
+  WritePod<const char*>(dst + 8, heap_ptr);
+}
+
+uint32_t CompactStringSlot::ReadLength(const uint8_t* src) noexcept {
+  return ReadPod<uint32_t>(src);
+}
+
+std::string_view CompactStringSlot::ReadView(const uint8_t* src) noexcept {
+  const uint32_t len = ReadLength(src);
+  if (len <= kInlineMaxBytes) {
+    return std::string_view(reinterpret_cast<const char*>(src + 4), len);
+  }
+
+  const char* ptr = ReadPod<const char*>(src + 8);
+  return std::string_view(ptr, len);
+}
+
+// =============================================================================
+// RowLayout
+// =============================================================================
+
+size_t RowLayout::FixedColumnSize(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::INVALID:
+    case TypeId::SQL_NULL:
+      return 0;
+    case TypeId::BOOLEAN:
+      return 1;
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return 4;
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return 8;
+    case TypeId::NUMERIC:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+      return 16;
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      return CompactStringSlot::kSlotBytes;
+  }
+  return 0;
+}
+
+RowLayout::RowLayout(std::vector<LogicalType> types)
+    : types_(std::move(types)) {
+  bitmap_bytes_ = (types_.size() + 7) / 8;
+  col_offsets_.resize(types_.size(), 0);
+
+  size_t offset = bitmap_bytes_;
+  for (size_t c = 0; c < types_.size(); ++c) {
+    col_offsets_[c] = offset;
+    offset += FixedColumnSize(types_[c].id);
+    if (types_[c].IsVarLenBytes()) {
+      has_varlen_ = true;
+    }
+  }
+
+  // Pad every row to an 8-byte multiple (minimum 8 bytes even for 0-column
+  // pruned schemas so block addressing math never divides by zero).
+  row_width_ = std::max<size_t>(8, AlignUp(offset, 8));
+}
+
+bool RowLayout::GetBool(const uint8_t* row, size_t col) const noexcept {
+  return row[col_offsets_[col]] != 0;
+}
+
+int32_t RowLayout::GetInt4(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<int32_t>(row + col_offsets_[col]);
+}
+
+int64_t RowLayout::GetInt8(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<int64_t>(row + col_offsets_[col]);
+}
+
+double RowLayout::GetFloat8(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<double>(row + col_offsets_[col]);
+}
+
+Int128 RowLayout::GetNumeric(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<Int128>(row + col_offsets_[col]);
+}
+
+int32_t RowLayout::GetDate(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<int32_t>(row + col_offsets_[col]);
+}
+
+int64_t RowLayout::GetTimestamp(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<int64_t>(row + col_offsets_[col]);
+}
+
+int64_t RowLayout::GetTimestampTz(const uint8_t* row,
+                                  size_t col) const noexcept {
+  return ReadPod<int64_t>(row + col_offsets_[col]);
+}
+
+PgInterval RowLayout::GetInterval(const uint8_t* row,
+                                  size_t col) const noexcept {
+  return ReadPod<PgInterval>(row + col_offsets_[col]);
+}
+
+PgUuid RowLayout::GetUuid(const uint8_t* row, size_t col) const noexcept {
+  return ReadPod<PgUuid>(row + col_offsets_[col]);
+}
+
+std::string_view RowLayout::GetStringView(const uint8_t* row,
+                                          size_t col) const noexcept {
+  return CompactStringSlot::ReadView(row + col_offsets_[col]);
+}
+
+int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
+                             bool is_desc, bool nulls_first) const {
+  const bool lhs_null = IsNull(lhs, col);
+  const bool rhs_null = IsNull(rhs, col);
+
+  // NULL placement is controlled solely by `nulls_first` and is never inverted
+  // by `is_desc` (matching PostgreSQL `ORDER BY ... NULLS FIRST/LAST`).
+  if (lhs_null && rhs_null) {
+    return 0;
+  }
+  if (lhs_null) {
+    return nulls_first ? -1 : 1;
+  }
+  if (rhs_null) {
+    return nulls_first ? 1 : -1;
+  }
+
+  int cmp = 0;
+  switch (types_[col].id) {
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      cmp = 0;
+      break;
+
+    case TypeId::BOOLEAN: {
+      const bool a = GetBool(lhs, col);
+      const bool b = GetBool(rhs, col);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+
+    case TypeId::INT4:
+    case TypeId::DATE: {
+      const int32_t a = GetInt4(lhs, col);
+      const int32_t b = GetInt4(rhs, col);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ: {
+      const int64_t a = GetInt8(lhs, col);
+      const int64_t b = GetInt8(rhs, col);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+
+    case TypeId::NUMERIC: {
+      const Int128 a = GetNumeric(lhs, col);
+      const Int128 b = GetNumeric(rhs, col);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+
+    case TypeId::FLOAT8: {
+      // PostgreSQL total order for float8: `-Inf < finite < +Inf < NaN`,
+      // `-0.0 == +0.0`, and `NaN == NaN`.
+      const double a = GetFloat8(lhs, col);
+      const double b = GetFloat8(rhs, col);
+      const bool a_nan = std::isnan(a);
+      const bool b_nan = std::isnan(b);
+      if (a_nan || b_nan) {
+        cmp = (a_nan && b_nan) ? 0 : (a_nan ? 1 : -1);
+      } else {
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      }
+      break;
+    }
+
+    case TypeId::INTERVAL:
+      cmp = ComparePgInterval(GetInterval(lhs, col), GetInterval(rhs, col));
+      break;
+
+    case TypeId::UUID:
+      cmp = ComparePgUuid(GetUuid(lhs, col), GetUuid(rhs, col));
+      break;
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA: {
+      const uint8_t* lhs_slot = lhs + col_offsets_[col];
+      const uint8_t* rhs_slot = rhs + col_offsets_[col];
+      const uint32_t lhs_len = CompactStringSlot::ReadLength(lhs_slot);
+      const uint32_t rhs_len = CompactStringSlot::ReadLength(rhs_slot);
+
+      // Fast-path 4-byte unsigned prefix check using `std::memcmp` (endian-safe)
+      // avoids dereferencing out-of-line heap pointers on early mismatches.
+      if (lhs_len >= 4 && rhs_len >= 4) {
+        const int prefix_cmp = std::memcmp(lhs_slot + 4, rhs_slot + 4, 4);
+        if (prefix_cmp != 0) {
+          cmp = (prefix_cmp < 0) ? -1 : 1;
+          break;
+        }
+      }
+
+      cmp = CompareUnsignedBytes(CompactStringSlot::ReadView(lhs_slot),
+                                 CompactStringSlot::ReadView(rhs_slot));
+      break;
+    }
+
+    case TypeId::JSONB:
+      // Never short-circuit JSONB on raw byte length or prefix because
+      // `1` and `1.0` have distinct raw bytes/lengths yet compare equal.
+      cmp = jsonb::CompareJsonbText(GetStringView(lhs, col),
+                                    GetStringView(rhs, col));
+      break;
+  }
+
+  return is_desc ? -cmp : cmp;
+}
+
+int RowLayout::CompareRows(const uint8_t* lhs, const uint8_t* rhs,
+                           std::span<const SortOrderSpec> order_specs) const {
+  for (size_t c = 0; c < order_specs.size(); ++c) {
+    const int cmp = CompareColumn(lhs, rhs, c, order_specs[c].is_desc,
+                                  order_specs[c].nulls_first);
+    if (cmp != 0) {
+      return cmp;
+    }
+  }
+  return 0;
+}
+
+uint64_t RowLayout::HashChunkRow(const DataChunk& chunk, size_t row_idx,
+                                 uint64_t seed,
+                                 std::string* jsonb_scratch) const {
+  return HashChunkRowRange(chunk, row_idx, 0, types_.size(), seed,
+                           jsonb_scratch);
+}
+
+uint64_t RowLayout::HashChunkRowRange(const DataChunk& chunk, size_t row_idx,
+                                      size_t start_col, size_t col_count,
+                                      uint64_t seed,
+                                      std::string* jsonb_scratch) const {
+  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+
+  for (size_t i = 0; i < col_count; ++i) {
+    const size_t col = start_col + i;
+    const Vector& vec = chunk.data(col);
+
+    if (types_[col].id == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
+      MixNull(&h, i);
+      continue;
+    }
+
+    MixU64(&h, kNonNullMixTag);
+    switch (types_[col].id) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        MixU64(&h, vec.GetBool(row_idx) ? 1ULL : 0ULL);
+        break;
+      case TypeId::INT4:
+        MixU64(&h, static_cast<uint64_t>(static_cast<uint32_t>(
+                       vec.GetInt4(row_idx))));
+        break;
+      case TypeId::DATE:
+        MixU64(&h, static_cast<uint64_t>(static_cast<uint32_t>(
+                       vec.GetDate(row_idx))));
+        break;
+      case TypeId::INT8:
+        MixU64(&h, static_cast<uint64_t>(vec.GetInt8(row_idx)));
+        break;
+      case TypeId::TIMESTAMP:
+        MixU64(&h, static_cast<uint64_t>(vec.GetTimestamp(row_idx)));
+        break;
+      case TypeId::TIMESTAMPTZ:
+        MixU64(&h, static_cast<uint64_t>(vec.GetTimestampTz(row_idx)));
+        break;
+      case TypeId::FLOAT8:
+        MixFloat8(&h, vec.GetFloat8(row_idx));
+        break;
+      case TypeId::NUMERIC:
+        MixInt128(&h, vec.GetNumeric(row_idx));
+        break;
+      case TypeId::INTERVAL:
+        MixInterval(&h, vec.GetInterval(row_idx));
+        break;
+      case TypeId::UUID:
+        MixUuid(&h, vec.GetUuid(row_idx));
+        break;
+      case TypeId::TEXT:
+        MixBytes(&h, vec.GetText(row_idx));
+        break;
+      case TypeId::BYTEA:
+        MixBytes(&h, vec.GetBytea(row_idx));
+        break;
+      case TypeId::JSONB:
+        MixJsonb(&h, vec.GetJsonb(row_idx), jsonb_scratch);
+        break;
+    }
+  }
+
+  return SplitMix64(h ^ seed);
+}
+
+uint64_t RowLayout::HashCompactRow(const uint8_t* row, uint64_t seed,
+                                   std::string* jsonb_scratch) const {
+  return HashCompactRowRange(row, 0, types_.size(), seed, jsonb_scratch);
+}
+
+uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
+                                        size_t col_count, uint64_t seed,
+                                        std::string* jsonb_scratch) const {
+  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+
+  for (size_t i = 0; i < col_count; ++i) {
+    const size_t col = start_col + i;
+
+    if (types_[col].id == TypeId::SQL_NULL || IsNull(row, col)) {
+      MixNull(&h, i);
+      continue;
+    }
+
+    MixU64(&h, kNonNullMixTag);
+    switch (types_[col].id) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        MixU64(&h, GetBool(row, col) ? 1ULL : 0ULL);
+        break;
+      case TypeId::INT4:
+      case TypeId::DATE:
+        MixU64(&h, static_cast<uint64_t>(
+                       static_cast<uint32_t>(GetInt4(row, col))));
+        break;
+      case TypeId::INT8:
+      case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
+        MixU64(&h, static_cast<uint64_t>(GetInt8(row, col)));
+        break;
+      case TypeId::FLOAT8:
+        MixFloat8(&h, GetFloat8(row, col));
+        break;
+      case TypeId::NUMERIC:
+        MixInt128(&h, GetNumeric(row, col));
+        break;
+      case TypeId::INTERVAL:
+        MixInterval(&h, GetInterval(row, col));
+        break;
+      case TypeId::UUID:
+        MixUuid(&h, GetUuid(row, col));
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+        MixBytes(&h, GetStringView(row, col));
+        break;
+      case TypeId::JSONB:
+        MixJsonb(&h, GetStringView(row, col), jsonb_scratch);
+        break;
+    }
+  }
+
+  return SplitMix64(h ^ seed);
+}
+
+bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,
+                                       const DataChunk& chunk,
+                                       size_t chunk_row) const {
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    const Vector& vec = chunk.data(c);
+    const bool lhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, c);
+    const bool rhs_null = (tid == TypeId::SQL_NULL) || vec.IsNull(chunk_row);
+
+    if (lhs_null || rhs_null) {
+      if (lhs_null != rhs_null) {
+        return false;
+      }
+      continue;
+    }
+
+    switch (tid) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        if (GetBool(compact_row, c) != vec.GetBool(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::INT4:
+        if (GetInt4(compact_row, c) != vec.GetInt4(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::DATE:
+        if (GetDate(compact_row, c) != vec.GetDate(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::INT8:
+        if (GetInt8(compact_row, c) != vec.GetInt8(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::TIMESTAMP:
+        if (GetTimestamp(compact_row, c) != vec.GetTimestamp(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::TIMESTAMPTZ:
+        if (GetTimestampTz(compact_row, c) != vec.GetTimestampTz(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::FLOAT8: {
+        const double a = GetFloat8(compact_row, c);
+        const double b = vec.GetFloat8(chunk_row);
+        if (!((std::isnan(a) && std::isnan(b)) || a == b)) {
+          return false;
+        }
+        break;
+      }
+      case TypeId::NUMERIC:
+        if (GetNumeric(compact_row, c) != vec.GetNumeric(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::INTERVAL:
+        if (ComparePgInterval(GetInterval(compact_row, c),
+                              vec.GetInterval(chunk_row)) != 0) {
+          return false;
+        }
+        break;
+      case TypeId::UUID:
+        if (GetUuid(compact_row, c) != vec.GetUuid(chunk_row)) {
+          return false;
+        }
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA: {
+        const std::string_view rhs_sv = (tid == TypeId::TEXT)
+                                            ? vec.GetText(chunk_row)
+                                            : vec.GetBytea(chunk_row);
+        const uint8_t* slot = compact_row + col_offsets_[c];
+        const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
+        if (lhs_len != rhs_sv.size()) {
+          return false;
+        }
+        if (lhs_len == 0) {
+          break;
+        }
+        if (lhs_len > CompactStringSlot::kInlineMaxBytes &&
+            std::memcmp(slot + 4, rhs_sv.data(), 4) != 0) {
+          return false;
+        }
+        const std::string_view lhs_sv = CompactStringSlot::ReadView(slot);
+        if (std::memcmp(lhs_sv.data(), rhs_sv.data(), lhs_len) != 0) {
+          return false;
+        }
+        break;
+      }
+      case TypeId::JSONB:
+        if (jsonb::CompareJsonbText(GetStringView(compact_row, c),
+                                    vec.GetJsonb(chunk_row)) != 0) {
+          return false;
+        }
+        break;
+    }
+  }
+
+  return true;
+}
+
+bool RowLayout::EqualCompactRows(const uint8_t* lhs, const uint8_t* rhs) const {
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    const bool lhs_null = (tid == TypeId::SQL_NULL) || IsNull(lhs, c);
+    const bool rhs_null = (tid == TypeId::SQL_NULL) || IsNull(rhs, c);
+
+    if (lhs_null || rhs_null) {
+      if (lhs_null != rhs_null) {
+        return false;
+      }
+      continue;
+    }
+
+    switch (tid) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        if (GetBool(lhs, c) != GetBool(rhs, c)) {
+          return false;
+        }
+        break;
+      case TypeId::INT4:
+      case TypeId::DATE:
+        if (GetInt4(lhs, c) != GetInt4(rhs, c)) {
+          return false;
+        }
+        break;
+      case TypeId::INT8:
+      case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
+        if (GetInt8(lhs, c) != GetInt8(rhs, c)) {
+          return false;
+        }
+        break;
+      case TypeId::FLOAT8: {
+        const double a = GetFloat8(lhs, c);
+        const double b = GetFloat8(rhs, c);
+        if (!((std::isnan(a) && std::isnan(b)) || a == b)) {
+          return false;
+        }
+        break;
+      }
+      case TypeId::NUMERIC:
+        if (GetNumeric(lhs, c) != GetNumeric(rhs, c)) {
+          return false;
+        }
+        break;
+      case TypeId::INTERVAL:
+        if (ComparePgInterval(GetInterval(lhs, c), GetInterval(rhs, c)) != 0) {
+          return false;
+        }
+        break;
+      case TypeId::UUID:
+        if (GetUuid(lhs, c) != GetUuid(rhs, c)) {
+          return false;
+        }
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA: {
+        const uint8_t* lhs_slot = lhs + col_offsets_[c];
+        const uint8_t* rhs_slot = rhs + col_offsets_[c];
+        const uint32_t lhs_len = CompactStringSlot::ReadLength(lhs_slot);
+        const uint32_t rhs_len = CompactStringSlot::ReadLength(rhs_slot);
+        if (lhs_len != rhs_len) {
+          return false;
+        }
+        if (lhs_len == 0) {
+          break;
+        }
+        if (lhs_len <= CompactStringSlot::kInlineMaxBytes) {
+          if (std::memcmp(lhs_slot + 4, rhs_slot + 4, lhs_len) != 0) {
+            return false;
+          }
+          break;
+        }
+        if (std::memcmp(lhs_slot + 4, rhs_slot + 4, 4) != 0) {
+          return false;
+        }
+        const std::string_view a = CompactStringSlot::ReadView(lhs_slot);
+        const std::string_view b = CompactStringSlot::ReadView(rhs_slot);
+        if (std::memcmp(a.data(), b.data(), lhs_len) != 0) {
+          return false;
+        }
+        break;
+      }
+      case TypeId::JSONB:
+        if (jsonb::CompareJsonbText(GetStringView(lhs, c),
+                                    GetStringView(rhs, c)) != 0) {
+          return false;
+        }
+        break;
+    }
+  }
+
+  return true;
+}
+
+void RowLayout::WriteCompactRowToChunk(const uint8_t* row, size_t col_offset,
+                                       size_t col_count, DataChunk* dst,
+                                       size_t dst_row) const {
+  assert(dst != nullptr);
+  assert(col_offset + col_count <= types_.size());
+  assert(col_count <= dst->column_count());
+
+  for (size_t i = 0; i < col_count; ++i) {
+    WriteCompactCellToVector(*this, row, col_offset + i, &dst->data(i),
+                             dst_row);
+  }
+}
+
+Status RowLayout::SerializeRow(const uint8_t* row, std::string* out) const {
+  assert(out != nullptr);
+  out->clear();
+
+  if (bitmap_bytes_ > 0) {
+    out->append(reinterpret_cast<const char*>(row), bitmap_bytes_);
+  }
+
+  for (size_t c = 0; c < types_.size(); ++c) {
+    if (types_[c].id == TypeId::SQL_NULL || IsNull(row, c)) {
+      continue;
+    }
+
+    const TypeId tid = types_[c].id;
+    if (types_[c].IsVarLenBytes()) {
+      const std::string_view sv = GetStringView(row, c);
+      if (sv.size() > std::numeric_limits<uint32_t>::max()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "spill column value exceeds uint32 length limit");
+      }
+      AppendU32Le(static_cast<uint32_t>(sv.size()), out);
+      out->append(sv.data(), sv.size());
+    } else {
+      const size_t sz = FixedColumnSize(tid);
+      if (sz > 0) {
+        out->append(reinterpret_cast<const char*>(row + col_offsets_[c]), sz);
+      }
+    }
+  }
+
+  return Status::Ok();
+}
+
+Status RowLayout::SerializeChunkRow(const DataChunk& chunk, size_t row_idx,
+                                    std::string* out) const {
+  assert(out != nullptr);
+  out->clear();
+
+  if (bitmap_bytes_ > 0) {
+    out->assign(bitmap_bytes_, '\0');
+    auto* bitmap = reinterpret_cast<uint8_t*>(out->data());
+    for (size_t c = 0; c < types_.size(); ++c) {
+      if (types_[c].id == TypeId::SQL_NULL || chunk.data(c).IsNull(row_idx)) {
+        SetNull(bitmap, c);
+      }
+    }
+  }
+
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    const Vector& vec = chunk.data(c);
+    if (tid == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
+      continue;
+    }
+
+    switch (tid) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN: {
+        const uint8_t b = vec.GetBool(row_idx) ? 1 : 0;
+        out->push_back(static_cast<char>(b));
+        break;
+      }
+      case TypeId::INT4: {
+        const int32_t v = vec.GetInt4(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::DATE: {
+        const int32_t v = vec.GetDate(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::INT8: {
+        const int64_t v = vec.GetInt8(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::TIMESTAMP: {
+        const int64_t v = vec.GetTimestamp(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::TIMESTAMPTZ: {
+        const int64_t v = vec.GetTimestampTz(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::FLOAT8: {
+        const double v = vec.GetFloat8(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::NUMERIC: {
+        const Int128 v = vec.GetNumeric(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::INTERVAL: {
+        const PgInterval v = vec.GetInterval(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::UUID: {
+        const PgUuid v = vec.GetUuid(row_idx);
+        out->append(reinterpret_cast<const char*>(&v), sizeof(v));
+        break;
+      }
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+      case TypeId::JSONB: {
+        const std::string_view sv =
+            (tid == TypeId::TEXT)
+                ? vec.GetText(row_idx)
+                : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
+                                          : vec.GetJsonb(row_idx));
+        if (sv.size() > std::numeric_limits<uint32_t>::max()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "spill column value exceeds uint32 length limit");
+        }
+        AppendU32Le(static_cast<uint32_t>(sv.size()), out);
+        out->append(sv.data(), sv.size());
+        break;
+      }
+    }
+  }
+
+  return Status::Ok();
+}
+
+Status RowLayout::DeserializeRowToBuffer(std::string_view bytes,
+                                         RowBuffer* dst) const {
+  assert(dst != nullptr);
+  dst->valid = false;
+
+  if (bytes.size() < bitmap_bytes_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupt spill row: truncated null bitmap");
+  }
+
+  const auto* base = reinterpret_cast<const uint8_t*>(bytes.data());
+
+  // Pass 1: validate record bounds and compute total out-of-line varlen bytes
+  // so `dst->varlen_arena` is resized ONCE before any `const char*` pointers
+  // are written into `dst->fixed_slot`.
+  size_t pos = bitmap_bytes_;
+  size_t total_out_of_line = 0;
+
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    if (tid == TypeId::SQL_NULL || IsNull(base, c)) {
+      continue;
+    }
+
+    if (types_[c].IsVarLenBytes()) {
+      if (bytes.size() - pos < 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated varlen header");
+      }
+      const uint32_t len = ReadU32Le(base + pos);
+      pos += 4;
+      if (bytes.size() - pos < len) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated varlen payload");
+      }
+      if (len > CompactStringSlot::kInlineMaxBytes) {
+        total_out_of_line += len;
+      }
+      pos += len;
+    } else {
+      const size_t sz = FixedColumnSize(tid);
+      if (bytes.size() - pos < sz) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated fixed column");
+      }
+      pos += sz;
+    }
+  }
+
+  if (pos != bytes.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupt spill row: trailing unread bytes");
+  }
+
+  // Pass 2: materialize fixed slot + pre-sized varlen arena.
+  dst->fixed_slot.assign(row_width_, 0);
+  dst->varlen_arena.resize(total_out_of_line);
+
+  uint8_t* slot_base = dst->fixed_slot.data();
+  if (bitmap_bytes_ > 0) {
+    std::memcpy(slot_base, base, bitmap_bytes_);
+  }
+
+  pos = bitmap_bytes_;
+  size_t arena_pos = 0;
+
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    if (tid == TypeId::SQL_NULL) {
+      SetNull(slot_base, c);
+      continue;
+    }
+    if (IsNull(slot_base, c)) {
+      continue;
+    }
+
+    if (types_[c].IsVarLenBytes()) {
+      const uint32_t len = ReadU32Le(base + pos);
+      pos += 4;
+      const std::string_view sv(reinterpret_cast<const char*>(base + pos), len);
+      pos += len;
+
+      uint8_t* col_dst = slot_base + col_offsets_[c];
+      if (len <= CompactStringSlot::kInlineMaxBytes) {
+        CompactStringSlot::WriteInline(col_dst, sv);
+      } else {
+        char* heap_dst = dst->varlen_arena.data() + arena_pos;
+        std::memcpy(heap_dst, sv.data(), len);
+        arena_pos += len;
+        CompactStringSlot::WriteOutOfLine(col_dst, sv, heap_dst);
+      }
+    } else {
+      const size_t sz = FixedColumnSize(tid);
+      if (sz > 0) {
+        std::memcpy(slot_base + col_offsets_[c], base + pos, sz);
+        pos += sz;
+      }
+    }
+  }
+
+  dst->valid = true;
+  return Status::Ok();
+}
+
+Status RowLayout::DeserializeRowToChunk(std::string_view bytes,
+                                        size_t col_offset, size_t col_count,
+                                        DataChunk* dst, size_t dst_row) const {
+  assert(dst != nullptr);
+  assert(col_offset + col_count <= types_.size());
+  assert(col_count <= dst->column_count());
+
+  if (bytes.size() < bitmap_bytes_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupt spill row: truncated null bitmap");
+  }
+
+  const auto* base = reinterpret_cast<const uint8_t*>(bytes.data());
+  size_t pos = bitmap_bytes_;
+
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const bool in_target = (c >= col_offset && c < col_offset + col_count);
+    const size_t out_c = c - col_offset;
+    const TypeId tid = types_[c].id;
+
+    if (tid == TypeId::SQL_NULL || IsNull(base, c)) {
+      if (in_target) {
+        dst->data(out_c).SetNull(dst_row);
+      }
+      continue;
+    }
+
+    if (types_[c].IsVarLenBytes()) {
+      if (bytes.size() - pos < 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated varlen header");
+      }
+      const uint32_t len = ReadU32Le(base + pos);
+      pos += 4;
+      if (bytes.size() - pos < len) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated varlen payload");
+      }
+
+      if (in_target) {
+        const std::string_view sv(reinterpret_cast<const char*>(base + pos),
+                                  len);
+        if (tid == TypeId::TEXT) {
+          dst->data(out_c).SetText(dst_row, sv);
+        } else if (tid == TypeId::BYTEA) {
+          dst->data(out_c).SetBytea(dst_row, sv);
+        } else {
+          dst->data(out_c).SetJsonb(dst_row, sv);
+        }
+      }
+      pos += len;
+      continue;
+    }
+
+    const size_t sz = FixedColumnSize(tid);
+    if (bytes.size() - pos < sz) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "corrupt spill row: truncated fixed column");
+    }
+
+    if (in_target) {
+      const uint8_t* ptr = base + pos;
+      switch (tid) {
+        case TypeId::BOOLEAN:
+          dst->data(out_c).SetBool(dst_row, *ptr != 0);
+          break;
+        case TypeId::INT4:
+          dst->data(out_c).SetInt4(dst_row, ReadPod<int32_t>(ptr));
+          break;
+        case TypeId::DATE:
+          dst->data(out_c).SetDate(dst_row, ReadPod<int32_t>(ptr));
+          break;
+        case TypeId::INT8:
+          dst->data(out_c).SetInt8(dst_row, ReadPod<int64_t>(ptr));
+          break;
+        case TypeId::TIMESTAMP:
+          dst->data(out_c).SetTimestamp(dst_row, ReadPod<int64_t>(ptr));
+          break;
+        case TypeId::TIMESTAMPTZ:
+          dst->data(out_c).SetTimestampTz(dst_row, ReadPod<int64_t>(ptr));
+          break;
+        case TypeId::FLOAT8:
+          dst->data(out_c).SetFloat8(dst_row, ReadPod<double>(ptr));
+          break;
+        case TypeId::NUMERIC:
+          dst->data(out_c).SetNumeric(dst_row, ReadPod<Int128>(ptr));
+          break;
+        case TypeId::INTERVAL:
+          dst->data(out_c).SetInterval(dst_row, ReadPod<PgInterval>(ptr));
+          break;
+        case TypeId::UUID:
+          dst->data(out_c).SetUuid(dst_row, ReadPod<PgUuid>(ptr));
+          break;
+        default:
+          break;
+      }
+    }
+
+    pos += sz;
+  }
+
+  if (pos != bytes.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupt spill row: trailing unread bytes");
+  }
+
+  return Status::Ok();
+}
+
+// =============================================================================
+// TupleDataCollection
+// =============================================================================
+
+TupleDataCollection::TupleDataCollection(std::vector<LogicalType> types,
+                                         MemoryTracker* tracker)
+    : TupleDataCollection(RowLayout(std::move(types)), tracker) {}
+
+TupleDataCollection::TupleDataCollection(RowLayout layout,
+                                         MemoryTracker* tracker)
+    : layout_(std::move(layout)), tracker_(tracker) {
+  // Scale block granularity down (to min 4 KiB) when `work_mem` is tight
+  // (e.g., 64 KiB) so a single initial data + heap block does not immediately
+  // exceed `work_mem` and force false spills or recursive partition splits.
+  size_t target_data = kDataBlockBytes;
+  size_t target_heap = kHeapBlockBytes;
+  if (tracker_ != nullptr && tracker_->work_mem_bytes() > 0) {
+    const uint64_t quarter = tracker_->work_mem_bytes() / 4ULL;
+    const size_t adaptive = static_cast<size_t>(
+        std::clamp<uint64_t>(quarter, 4096ULL, kDataBlockBytes));
+    target_data = adaptive;
+    target_heap = adaptive;
+  }
+
+  block_bytes_ = std::max(target_data, layout_.row_width());
+  heap_block_bytes_ = target_heap;
+  rows_per_block_ = block_bytes_ / layout_.row_width();
+  assert(rows_per_block_ >= 1);
+}
+
+TupleDataCollection::~TupleDataCollection() noexcept { Reset(); }
+
+TupleDataCollection::TupleDataCollection(TupleDataCollection&& other) noexcept
+    : layout_(std::move(other.layout_)),
+      tracker_(other.tracker_),
+      block_bytes_(other.block_bytes_),
+      heap_block_bytes_(other.heap_block_bytes_),
+      rows_per_block_(other.rows_per_block_),
+      row_count_(std::exchange(other.row_count_, 0)),
+      data_blocks_(std::move(other.data_blocks_)),
+      heap_blocks_(std::move(other.heap_blocks_)),
+      large_heap_blocks_(std::move(other.large_heap_blocks_)),
+      tracked_bytes_(std::exchange(other.tracked_bytes_, 0)) {}
+
+TupleDataCollection& TupleDataCollection::operator=(
+    TupleDataCollection&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+
+  Reset();
+  layout_ = std::move(other.layout_);
+  tracker_ = other.tracker_;
+  block_bytes_ = other.block_bytes_;
+  heap_block_bytes_ = other.heap_block_bytes_;
+  rows_per_block_ = other.rows_per_block_;
+  row_count_ = std::exchange(other.row_count_, 0);
+  data_blocks_ = std::move(other.data_blocks_);
+  heap_blocks_ = std::move(other.heap_blocks_);
+  large_heap_blocks_ = std::move(other.large_heap_blocks_);
+  tracked_bytes_ = std::exchange(other.tracked_bytes_, 0);
+  return *this;
+}
+
+void TupleDataCollection::TrackAdditionalBytes(uint64_t bytes) noexcept {
+  tracked_bytes_ += bytes;
+  if (tracker_ != nullptr) {
+    tracker_->Reserve(bytes);
+  }
+}
+
+uint8_t* TupleDataCollection::AllocateRowSlot() {
+  const size_t block_idx = static_cast<size_t>(row_count_ / rows_per_block_);
+  const size_t offset_in_block =
+      static_cast<size_t>(row_count_ % rows_per_block_) * layout_.row_width();
+
+  if (block_idx >= data_blocks_.size()) {
+    auto block = std::make_unique<uint8_t[]>(block_bytes_);
+    data_blocks_.push_back(std::move(block));
+    TrackAdditionalBytes(static_cast<uint64_t>(block_bytes_));
+  }
+
+  uint8_t* slot = data_blocks_[block_idx].get() + offset_in_block;
+  std::memset(slot, 0, layout_.row_width());
+  return slot;
+}
+
+const char* TupleDataCollection::CopyVarLenToArena(std::string_view sv) {
+  assert(sv.size() > CompactStringSlot::kInlineMaxBytes);
+
+  // Oversized single values (> `heap_block_bytes_`) get a dedicated allocation
+  // so standard heap blocks never waste trailing space.
+  if (sv.size() > heap_block_bytes_) {
+    auto buf = std::make_unique<char[]>(sv.size());
+    std::memcpy(buf.get(), sv.data(), sv.size());
+    const char* ptr = buf.get();
+    large_heap_blocks_.push_back(std::move(buf));
+    TrackAdditionalBytes(static_cast<uint64_t>(sv.size()));
+    return ptr;
+  }
+
+  if (heap_blocks_.empty() ||
+      heap_blocks_.back().capacity - heap_blocks_.back().used < sv.size()) {
+    HeapBlock block;
+    block.data = std::make_unique<char[]>(heap_block_bytes_);
+    block.capacity = heap_block_bytes_;
+    block.used = 0;
+    heap_blocks_.push_back(std::move(block));
+    TrackAdditionalBytes(static_cast<uint64_t>(heap_block_bytes_));
+  }
+
+  HeapBlock& active = heap_blocks_.back();
+  char* dst = active.data.get() + active.used;
+  std::memcpy(dst, sv.data(), sv.size());
+  active.used += sv.size();
+  return dst;
+}
+
+void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
+                                          const Vector& vec, size_t row_idx) {
+  const TypeId tid = layout_.types()[col].id;
+  if (tid == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
+    RowLayout::SetNull(row_ptr, col);
+    return;
+  }
+
+  uint8_t* col_ptr = row_ptr + layout_.column_offset(col);
+  switch (tid) {
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      RowLayout::SetNull(row_ptr, col);
+      return;
+    case TypeId::BOOLEAN:
+      *col_ptr = vec.GetBool(row_idx) ? 1 : 0;
+      return;
+    case TypeId::INT4:
+      WritePod<int32_t>(col_ptr, vec.GetInt4(row_idx));
+      return;
+    case TypeId::DATE:
+      WritePod<int32_t>(col_ptr, vec.GetDate(row_idx));
+      return;
+    case TypeId::INT8:
+      WritePod<int64_t>(col_ptr, vec.GetInt8(row_idx));
+      return;
+    case TypeId::TIMESTAMP:
+      WritePod<int64_t>(col_ptr, vec.GetTimestamp(row_idx));
+      return;
+    case TypeId::TIMESTAMPTZ:
+      WritePod<int64_t>(col_ptr, vec.GetTimestampTz(row_idx));
+      return;
+    case TypeId::FLOAT8:
+      WritePod<double>(col_ptr, vec.GetFloat8(row_idx));
+      return;
+    case TypeId::NUMERIC:
+      WritePod<Int128>(col_ptr, vec.GetNumeric(row_idx));
+      return;
+    case TypeId::INTERVAL:
+      WritePod<PgInterval>(col_ptr, vec.GetInterval(row_idx));
+      return;
+    case TypeId::UUID:
+      WritePod<PgUuid>(col_ptr, vec.GetUuid(row_idx));
+      return;
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB: {
+      const std::string_view sv =
+          (tid == TypeId::TEXT)
+              ? vec.GetText(row_idx)
+              : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
+                                        : vec.GetJsonb(row_idx));
+      if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+        CompactStringSlot::WriteInline(col_ptr, sv);
+      } else {
+        const char* heap_ptr = CopyVarLenToArena(sv);
+        CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
+      }
+      return;
+    }
+  }
+}
+
+uint64_t TupleDataCollection::AppendRow(const DataChunk& chunk,
+                                        size_t chunk_row) {
+  assert(chunk.column_count() == layout_.column_count());
+  uint8_t* slot = AllocateRowSlot();
+  const uint64_t row_id = row_count_++;
+
+  for (size_t c = 0; c < layout_.column_count(); ++c) {
+    WriteVectorCell(slot, c, chunk.data(c), chunk_row);
+  }
+
+  return row_id;
+}
+
+uint64_t TupleDataCollection::AppendRowFromVectors(std::span<const Vector> cols,
+                                                   size_t row_idx) {
+  assert(cols.size() == layout_.column_count());
+  uint8_t* slot = AllocateRowSlot();
+  const uint64_t row_id = row_count_++;
+
+  for (size_t c = 0; c < cols.size(); ++c) {
+    WriteVectorCell(slot, c, cols[c], row_idx);
+  }
+
+  return row_id;
+}
+
+void TupleDataCollection::AppendChunk(const DataChunk& chunk) {
+  for (size_t r = 0; r < chunk.size(); ++r) {
+    (void)AppendRow(chunk, r);
+  }
+}
+
+Result<uint64_t> TupleDataCollection::AppendSerializedRow(
+    std::string_view bytes) {
+  const size_t bitmap_bytes = layout_.bitmap_bytes();
+  if (bytes.size() < bitmap_bytes) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupt spill row: truncated null bitmap");
+  }
+
+  const auto* base = reinterpret_cast<const uint8_t*>(bytes.data());
+
+  // Pre-validate exact record boundaries before allocating a row slot so a
+  // corrupt spill record never leaves a half-populated row in the collection.
+  size_t pos = bitmap_bytes;
+  for (size_t c = 0; c < layout_.column_count(); ++c) {
+    const TypeId tid = layout_.types()[c].id;
+    if (tid == TypeId::SQL_NULL || RowLayout::IsNull(base, c)) {
+      continue;
+    }
+
+    if (layout_.types()[c].IsVarLenBytes()) {
+      if (bytes.size() - pos < 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated varlen header");
+      }
+      const uint32_t len = ReadU32Le(base + pos);
+      pos += 4;
+      if (bytes.size() - pos < len) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated varlen payload");
+      }
+      pos += len;
+    } else {
+      const size_t sz = (c + 1 < layout_.column_count())
+                            ? (layout_.column_offset(c + 1) -
+                               layout_.column_offset(c))
+                            : 0;
+      // Derive exact fixed byte width from the type tag directly so trailing
+      // column padding doesn't affect validation.
+      size_t col_bytes = 0;
+      switch (tid) {
+        case TypeId::BOOLEAN:
+          col_bytes = 1;
+          break;
+        case TypeId::INT4:
+        case TypeId::DATE:
+          col_bytes = 4;
+          break;
+        case TypeId::INT8:
+        case TypeId::FLOAT8:
+        case TypeId::TIMESTAMP:
+        case TypeId::TIMESTAMPTZ:
+          col_bytes = 8;
+          break;
+        case TypeId::NUMERIC:
+        case TypeId::INTERVAL:
+        case TypeId::UUID:
+          col_bytes = 16;
+          break;
+        default:
+          col_bytes = sz;
+          break;
+      }
+      if (bytes.size() - pos < col_bytes) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "corrupt spill row: truncated fixed column");
+      }
+      pos += col_bytes;
+    }
+  }
+
+  if (pos != bytes.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "corrupt spill row: trailing unread bytes");
+  }
+
+  uint8_t* slot = AllocateRowSlot();
+  const uint64_t row_id = row_count_++;
+  if (bitmap_bytes > 0) {
+    std::memcpy(slot, base, bitmap_bytes);
+  }
+
+  pos = bitmap_bytes;
+  for (size_t c = 0; c < layout_.column_count(); ++c) {
+    const TypeId tid = layout_.types()[c].id;
+    if (tid == TypeId::SQL_NULL) {
+      RowLayout::SetNull(slot, c);
+      continue;
+    }
+    if (RowLayout::IsNull(slot, c)) {
+      continue;
+    }
+
+    uint8_t* col_dst = slot + layout_.column_offset(c);
+    if (layout_.types()[c].IsVarLenBytes()) {
+      const uint32_t len = ReadU32Le(base + pos);
+      pos += 4;
+      const std::string_view sv(reinterpret_cast<const char*>(base + pos), len);
+      pos += len;
+
+      if (len <= CompactStringSlot::kInlineMaxBytes) {
+        CompactStringSlot::WriteInline(col_dst, sv);
+      } else {
+        const char* heap_ptr = CopyVarLenToArena(sv);
+        CompactStringSlot::WriteOutOfLine(col_dst, sv, heap_ptr);
+      }
+    } else {
+      size_t col_bytes = 0;
+      switch (tid) {
+        case TypeId::BOOLEAN:
+          col_bytes = 1;
+          break;
+        case TypeId::INT4:
+        case TypeId::DATE:
+          col_bytes = 4;
+          break;
+        case TypeId::INT8:
+        case TypeId::FLOAT8:
+        case TypeId::TIMESTAMP:
+        case TypeId::TIMESTAMPTZ:
+          col_bytes = 8;
+          break;
+        case TypeId::NUMERIC:
+        case TypeId::INTERVAL:
+        case TypeId::UUID:
+          col_bytes = 16;
+          break;
+        default:
+          col_bytes = 0;
+          break;
+      }
+      if (col_bytes > 0) {
+        std::memcpy(col_dst, base + pos, col_bytes);
+        pos += col_bytes;
+      }
+    }
+  }
+
+  return row_id;
+}
+
+const uint8_t* TupleDataCollection::RowPtr(uint64_t row_id) const noexcept {
+  assert(row_id < row_count_);
+  const size_t block_idx = static_cast<size_t>(row_id / rows_per_block_);
+  const size_t offset_in_block =
+      static_cast<size_t>(row_id % rows_per_block_) * layout_.row_width();
+  return data_blocks_[block_idx].get() + offset_in_block;
+}
+
+void TupleDataCollection::GatherToChunk(std::span<const uint64_t> row_ids,
+                                        size_t col_offset, size_t col_count,
+                                        DataChunk* out) const {
+  assert(out != nullptr);
+  out->Reset();
+
+  for (size_t i = 0; i < row_ids.size(); ++i) {
+    layout_.WriteCompactRowToChunk(RowPtr(row_ids[i]), col_offset, col_count,
+                                   out, i);
+  }
+
+  out->SetCardinality(row_ids.size());
+}
+
+void TupleDataCollection::GatherRangeToChunk(uint64_t start_row_id,
+                                             size_t count, size_t col_offset,
+                                             size_t col_count,
+                                             DataChunk* out) const {
+  assert(out != nullptr);
+  assert(start_row_id + count <= row_count_);
+  out->Reset();
+
+  for (size_t i = 0; i < count; ++i) {
+    layout_.WriteCompactRowToChunk(RowPtr(start_row_id + i), col_offset,
+                                   col_count, out, i);
+  }
+
+  out->SetCardinality(count);
+}
+
+void TupleDataCollection::Reset() noexcept {
+  data_blocks_.clear();
+  heap_blocks_.clear();
+  large_heap_blocks_.clear();
+  row_count_ = 0;
+
+  if (tracked_bytes_ > 0) {
+    if (tracker_ != nullptr) {
+      tracker_->Release(tracked_bytes_);
+    }
+    tracked_bytes_ = 0;
+  }
+}
+
+}  // namespace rocksql

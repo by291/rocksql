@@ -30,8 +30,8 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
-#include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -153,13 +153,6 @@ bool UpperBoundLess(const std::string& a, const std::string& b) noexcept {
     return true;
   }
   return a < b;
-}
-
-void PopulateChunkRow(DataChunk* chunk, size_t row_idx,
-                      std::span<const Value> row_vals) {
-  for (size_t c = 0; c < row_vals.size(); ++c) {
-    chunk->data(c).SetValue(row_idx, row_vals[c]);
-  }
 }
 
 }  // namespace
@@ -480,12 +473,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       }
 
       if (!projected_col_indices_.empty()) {
-        auto decoded = RowCodec::DecodeRow(
-            *row_res.value(), full_schema_types_, projected_col_indices_);
-        if (!decoded.ok()) {
-          return decoded.status();
+        if (Status st = DecodeLiveRowToChunk(
+                *row_res.value(), full_schema_types_, projected_col_indices_,
+                chunk, row_count);
+            !st.ok()) {
+          return st;
         }
-        PopulateChunkRow(chunk, row_count, decoded.value());
       }
       ++row_count;
       continue;
@@ -542,12 +535,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     }
 
     if (!projected_col_indices_.empty()) {
-      auto decoded_row = RowCodec::DecodeRow(
-          *row_res.value(), full_schema_types_, projected_col_indices_);
-      if (!decoded_row.ok()) {
-        return decoded_row.status();
+      if (Status st = DecodeLiveRowToChunk(
+              *row_res.value(), full_schema_types_, projected_col_indices_,
+              chunk, row_count);
+          !st.ok()) {
+        return st;
       }
-      PopulateChunkRow(chunk, row_count, decoded_row.value());
     }
     ++row_count;
   }
@@ -726,12 +719,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     if (!spec_.index.has_value()) {
       // Primary Key range scan: rows live directly at `iter_->Value()`.
       if (!projected_col_indices_.empty()) {
-        auto decoded = RowCodec::DecodeRow(iter_->Value(), full_schema_types_,
-                                           projected_col_indices_);
-        if (!decoded.ok()) {
-          return decoded.status();
+        if (Status st = DecodeLiveRowToChunk(
+                iter_->Value(), full_schema_types_, projected_col_indices_,
+                chunk, row_count);
+            !st.ok()) {
+          return st;
         }
-        PopulateChunkRow(chunk, row_count, decoded.value());
       }
       ++row_count;
     } else if (spec_.is_covering && projected_col_indices_.empty()) {
@@ -774,12 +767,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
         }
 
         if (!projected_col_indices_.empty()) {
-          auto decoded_row = RowCodec::DecodeRow(
-              *row_res.value(), full_schema_types_, projected_col_indices_);
-          if (!decoded_row.ok()) {
-            return decoded_row.status();
+          if (Status st = DecodeLiveRowToChunk(
+                  *row_res.value(), full_schema_types_, projected_col_indices_,
+                  chunk, row_count);
+              !st.ok()) {
+            return st;
           }
-          PopulateChunkRow(chunk, row_count, decoded_row.value());
         }
       }
       ++row_count;

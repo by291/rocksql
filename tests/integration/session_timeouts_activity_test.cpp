@@ -243,7 +243,8 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
   }
 
   for (const char* unk_sql :
-       {"SET work_mem = '64MB'", "SHOW work_mem", "RESET work_mem"}) {
+       {"SET nonexistent_guc_param = '64MB'", "SHOW nonexistent_guc_param",
+        "RESET nonexistent_guc_param"}) {
     auto res = sess->Execute(unk_sql);
     EXPECT_FALSE(res.ok()) << unk_sql;
     EXPECT_EQ(res.status().sql_state(), SqlState::UNDEFINED_OBJECT) << unk_sql;

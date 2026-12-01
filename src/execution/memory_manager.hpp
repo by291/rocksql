@@ -1,0 +1,142 @@
+#pragma once
+
+// =============================================================================
+// execution/memory_manager.hpp — Query Memory Manager & Per-Operator Tracker
+// =============================================================================
+//
+// Provides two-tier memory governance for buffering/blocking query operators
+// (`Sort`, `Distinct`, and in Phase 3.1b `HashAgg`, `HashJoin`, `NestedLoopJoin`):
+//
+//   1. `MemoryManager` (Database-wide):
+//      Lock-free atomic accounting of total resident operator memory across all
+//      concurrent sessions, enforcing an optional instance-wide soft ceiling
+//      (`DbConfig::max_query_memory_bytes`, 0 = unlimited).
+//
+//   2. `MemoryTracker` (Per-operator RAII budget):
+//      Tracks a single operator's resident memory (`used_bytes_`, `peak_bytes_`)
+//      and spill telemetry (`spilled_bytes_`, `spill_count_`) against both the
+//      session's `work_mem` limit and the instance-wide `MemoryManager` limit.
+//      Automatically releases any residual reservation on destruction so early
+//      `LIMIT` termination, query cancellation (`57014`), or runtime errors
+//      never leak memory accounting.
+//
+// Ownership Invariant:
+//   `MemoryTracker` is non-copyable and non-movable so child containers
+//   (`TupleDataCollection`, `LinearProbingHashTable`) may safely hold a raw
+//   `MemoryTracker*`. Always declare `MemoryTracker` BEFORE its child
+//   containers inside an operator state struct so child destructors release
+//   their tracked bytes while the tracker is still alive.
+// =============================================================================
+
+#include <atomic>
+#include <cstdint>
+
+namespace rocksql {
+
+// Instance-wide lock-free memory manager owned by `Database`.
+class MemoryManager {
+ public:
+  // Constructs a memory manager with an optional global query memory budget
+  // (`0` means no instance-wide cap; per-operator `work_mem` still applies).
+  explicit MemoryManager(uint64_t max_query_memory_bytes = 0) noexcept;
+
+  MemoryManager(const MemoryManager&) = delete;
+  MemoryManager& operator=(const MemoryManager&) = delete;
+  MemoryManager(MemoryManager&&) = delete;
+  MemoryManager& operator=(MemoryManager&&) = delete;
+
+  // Attempts to atomically reserve `bytes` without exceeding
+  // `max_query_memory_bytes_` (when non-zero). Returns `true` and updates
+  // `peak_bytes_` on success; leaves `current_bytes_` unchanged on failure.
+  [[nodiscard]] bool TryReserve(uint64_t bytes) noexcept;
+
+  // Unconditionally accounts for `bytes` already committed by an operator
+  // (e.g., an unavoidable minimum block allocation) and updates `peak_bytes_`.
+  void ForceReserve(uint64_t bytes) noexcept;
+
+  // Releases `bytes` back to the global pool using saturating subtraction.
+  void Release(uint64_t bytes) noexcept;
+
+  // Returns `true` iff reserving `additional_bytes` on top of current global
+  // usage would exceed `max_query_memory_bytes_` (always `false` when `0`).
+  [[nodiscard]] bool WouldExceedLimit(
+      uint64_t additional_bytes = 0) const noexcept;
+
+  [[nodiscard]] uint64_t CurrentBytes() const noexcept {
+    return current_bytes_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] uint64_t PeakBytes() const noexcept {
+    return peak_bytes_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] uint64_t MaxQueryMemoryBytes() const noexcept {
+    return max_query_memory_bytes_;
+  }
+
+  // Resets the high-water mark to the current resident usage (for tests).
+  void ResetPeakBytes() noexcept {
+    peak_bytes_.store(current_bytes_.load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
+  }
+
+ private:
+  void UpdatePeak(uint64_t candidate) noexcept;
+
+  uint64_t max_query_memory_bytes_ = 0;
+  std::atomic<uint64_t> current_bytes_{0};
+  std::atomic<uint64_t> peak_bytes_{0};
+};
+
+// Per-operator RAII memory & spill tracker bound to a single `work_mem` budget
+// and an optional global `MemoryManager`.
+class MemoryTracker {
+ public:
+  explicit MemoryTracker(MemoryManager* manager = nullptr,
+                         uint64_t work_mem_bytes = 0) noexcept
+      : manager_(manager), work_mem_bytes_(work_mem_bytes) {}
+
+  ~MemoryTracker() noexcept;
+
+  MemoryTracker(const MemoryTracker&) = delete;
+  MemoryTracker& operator=(const MemoryTracker&) = delete;
+  MemoryTracker(MemoryTracker&&) = delete;
+  MemoryTracker& operator=(MemoryTracker&&) = delete;
+
+  // Accounts for `bytes` of newly allocated resident memory in this operator
+  // and propagates the reservation to the parent `MemoryManager` (if any).
+  void Reserve(uint64_t bytes) noexcept;
+
+  // Releases `bytes` of freed resident memory (clamped to `used_bytes_`) and
+  // returns them to the parent `MemoryManager`.
+  void Release(uint64_t bytes) noexcept;
+
+  // Records a spill event (bytes written to disk and run/partition count).
+  void RecordSpill(uint64_t bytes, uint32_t runs = 1) noexcept;
+
+  // Returns `true` iff keeping `additional_bytes` in RAM would exceed either
+  // this operator's `work_mem_bytes_` budget or the instance-wide
+  // `MemoryManager::max_query_memory_bytes_` ceiling.
+  [[nodiscard]] bool ShouldSpill(uint64_t additional_bytes = 0) const noexcept;
+
+  [[nodiscard]] uint64_t used_bytes() const noexcept { return used_bytes_; }
+  [[nodiscard]] uint64_t peak_bytes() const noexcept { return peak_bytes_; }
+  [[nodiscard]] uint64_t spilled_bytes() const noexcept {
+    return spilled_bytes_;
+  }
+  [[nodiscard]] uint32_t spill_count() const noexcept { return spill_count_; }
+  [[nodiscard]] uint64_t work_mem_bytes() const noexcept {
+    return work_mem_bytes_;
+  }
+  [[nodiscard]] MemoryManager* manager() const noexcept { return manager_; }
+
+ private:
+  MemoryManager* manager_ = nullptr;
+  uint64_t work_mem_bytes_ = 0;
+  uint64_t used_bytes_ = 0;
+  uint64_t peak_bytes_ = 0;
+  uint64_t spilled_bytes_ = 0;
+  uint32_t spill_count_ = 0;
+};
+
+}  // namespace rocksql

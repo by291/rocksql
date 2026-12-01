@@ -2721,7 +2721,11 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_);
+      gucs_.effective.lock_timeout_ms, &seq_state_,
+      (db_ != nullptr) ? db_->memory_manager() : nullptr,
+      gucs_.effective.work_mem_bytes,
+      (db_ != nullptr) ? std::string_view(db_->spill_dir())
+                       : std::string_view{});
   effective_ctx.txn = txn;
   effective_ctx.catalog = catalog;
 

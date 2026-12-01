@@ -430,6 +430,14 @@ class SequentialSpillFile {
   [[nodiscard]] uint64_t TotalDiskBytes() const noexcept {
     return flushed_disk_bytes_;
   }
+
+  // Returns the current logical write offset including any buffered but not
+  // yet flushed bytes. Used by external `Sort` to delimit contiguous runs
+  // appended into a single `SequentialSpillFile` (1 fd across all runs).
+  [[nodiscard]] uint64_t CurrentWriteOffset() const noexcept {
+    return flushed_disk_bytes_ + static_cast<uint64_t>(write_buf_.size());
+  }
+
   [[nodiscard]] const std::string& file_path() const noexcept {
     return file_path_;
   }
@@ -437,6 +445,13 @@ class SequentialSpillFile {
   // Flushes any buffered tail bytes and returns a positional-`pread()` reader
   // starting at the first record. Multiple readers may coexist safely.
   [[nodiscard]] Reader NewReader();
+
+  // Flushes any buffered tail bytes and returns a positional-`pread()` reader
+  // bounded strictly to `[start_offset, end_offset)`. Returns a clean exhausted
+  // reader (`!Valid()`, `status().ok()`) when `start_offset == end_offset`, or
+  // an error-latched reader when the range is invalid.
+  [[nodiscard]] Reader NewRangeReader(uint64_t start_offset,
+                                      uint64_t end_offset);
 
   void Reset() noexcept;
 
