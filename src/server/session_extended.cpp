@@ -141,7 +141,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return fail(std::move(err));
   }
 
-  const auto& stmts = parsed_res.value();
+  auto& stmts = parsed_res.value();
   if (stmts.size() > 1) {
     if (stmt_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
       prepared_statements_.erase("");
@@ -210,10 +210,18 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         "Session::Parse encountered null parsed statement")));
   }
 
-  if (stmts[0]->kind == ast::StmtKind::SET_GUC ||
-      stmts[0]->kind == ast::StmtKind::SHOW_GUC ||
-      stmts[0]->kind == ast::StmtKind::ALTER_TABLE ||
-      stmts[0]->kind == ast::StmtKind::CREATE_TABLE_AS) {
+  // Snapshot the parsed immutable AST and allocate a fresh `PlanCacheState`
+  // immediately BEFORE any early-return branch (`SET_GUC`, `SHOW_GUC`,
+  // `ALTER_TABLE`, `CREATE_TABLE_AS`) so every non-empty `PreparedStatement`
+  // carries a non-null `parsed_ast` and `ExecutePortal` never re-parses SQL.
+  entry.parsed_ast =
+      std::shared_ptr<const ast::Statement>(std::move(stmts[0]));
+  entry.plan_cache = std::make_shared<PlanCacheState>();
+
+  if (entry.parsed_ast->kind == ast::StmtKind::SET_GUC ||
+      entry.parsed_ast->kind == ast::StmtKind::SHOW_GUC ||
+      entry.parsed_ast->kind == ast::StmtKind::ALTER_TABLE ||
+      entry.parsed_ast->kind == ast::StmtKind::CREATE_TABLE_AS) {
     for (size_t i = 0; i < param_hints.size(); ++i) {
       if (param_hints[i].id == TypeId::SQL_NULL) {
         return fail(FailInTxn(Status::Errorf(
@@ -223,8 +231,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     }
 
     entry.param_types = std::move(param_hints);
-    if (stmts[0]->kind == ast::StmtKind::SHOW_GUC) {
-      const auto& show_stmt = static_cast<const ast::ShowGucStmt&>(*stmts[0]);
+    if (entry.parsed_ast->kind == ast::StmtKind::SHOW_GUC) {
+      const auto& show_stmt =
+          static_cast<const ast::ShowGucStmt&>(*entry.parsed_ast);
       entry.columns = {ColumnSchema{show_stmt.name, LogicalType{TypeId::TEXT}}};
       entry.returns_rows = true;
     }
@@ -265,8 +274,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     }
   }};
 
-  if (Status mdl_st =
-          AcquireStatementMdl(mdl_owner_id, *stmts[0], /*force_share=*/true);
+  if (Status mdl_st = AcquireStatementMdl(mdl_owner_id, *entry.parsed_ast,
+                                          /*force_share=*/true);
       !mdl_st.ok()) {
     if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();
@@ -275,17 +284,17 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   std::vector<LogicalType> resolved_params;
-  auto bound_res = Binder::BindWithParams(*stmts[0], *catalog, param_hints,
-                                          &resolved_params);
+  auto bound_res = Binder::BindWithParams(*entry.parsed_ast, *catalog,
+                                          param_hints, &resolved_params);
   if (!bound_res.ok()) {
     return fail(FailInTxn(bound_res.status()));
   }
 
   const BoundStatement& bound = *bound_res.value();
   entry.param_types = std::move(resolved_params);
-  entry.is_txn_end = IsTxnEndStatement(*stmts[0]);
+  entry.is_txn_end = IsTxnEndStatement(*entry.parsed_ast);
   entry.is_rollback_to_savepoint =
-      IsRollbackToSavepointStatement(*stmts[0]);
+      IsRollbackToSavepointStatement(*entry.parsed_ast);
 
   const bool dml_has_returning =
       (bound.kind == BoundStmtKind::INSERT &&
@@ -400,11 +409,14 @@ Status Session::Bind(
     bound_params.push_back(std::move(parsed_val).value());
   }
 
-  // Snapshot SQL and type metadata onto the portal so closing `stmt_name`
-  // after Bind cannot invalidate an already-bound portal.
+  // Snapshot SQL, parsed AST, PlanCacheState, and type metadata onto the
+  // portal so closing or overwriting `stmt_name` after Bind never aliases or
+  // invalidates an already-bound portal.
   Portal portal;
   portal.stmt_name = stmt_name;
   portal.sql = stmt.sql;
+  portal.parsed_ast = stmt.parsed_ast;
+  portal.plan_cache = stmt.plan_cache;
   portal.param_types = stmt.param_types;
   portal.columns = stmt.columns;
   portal.bound_params = std::move(bound_params);
@@ -527,14 +539,16 @@ Result<PortalExecuteResult> Session::ExecutePortal(
           .count();
     };
 
-    // Re-parse and re-bind from `portal.sql` under Table-Level MDL on first
-    // execution so any concurrent DDL (e.g. `DROP TABLE`) between `Parse` and
-    // `Execute` fails cleanly with `42P01` and never touches stale catalog
-    // pointers. Copy `is_txn_end` and `is_rollback_to_savepoint` locally
+    // Execute using the immutable `parsed_ast` and `plan_cache` snapshotted
+    // onto `portal` at `Bind` time (avoiding re-parsing on every execution
+    // while still acquiring full Table-Level MDL and validating catalog epochs
+    // inside `ExecuteStatement` / `ExecutePlanInTxn`). Copy local handles
     // before executing because `COMMIT`/`ROLLBACK` clears all `portals_`, and
     // `ROLLBACK TO SAVEPOINT` can erase this very portal if it was bound after
     // the target savepoint — touching `portal` afterwards would be UAF.
     const std::string sql = portal.sql;
+    const std::shared_ptr<const ast::Statement> parsed_ast = portal.parsed_ast;
+    const std::shared_ptr<PlanCacheState> plan_cache = portal.plan_cache;
     const std::vector<LogicalType> param_types = portal.param_types;
     const std::vector<Value> bound_params = portal.bound_params;
     const bool is_txn_end = portal.is_txn_end;
@@ -542,21 +556,10 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     ScopedStatementActivity stmt_guard(this, sql);
 
-    auto parsed_res = Parser::Parse(sql);
-    if (!parsed_res.ok()) {
-      Status err = FailInTxn(parsed_res.status());
-      LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
-      return err;
-    }
-    const auto& stmts = parsed_res.value();
-    if (stmts.empty()) {
-      portal.executed = true;
-      return PortalExecuteResult{.empty_query = true};
-    }
-    if (stmts.size() > 1 || stmts[0] == nullptr) {
+    if (parsed_ast == nullptr) {
       Status err = FailInTxn(Status::Error(
           SqlState::INTERNAL_ERROR,
-          "Session::ExecutePortal encountered invalid prepared statement AST"));
+          "Session::ExecutePortal encountered null prepared statement AST"));
       LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
       return err;
     }
@@ -568,7 +571,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     exec_ctx.lock_timeout_ms = gucs_.effective.lock_timeout_ms;
     exec_ctx.seq_state = &seq_state_;
 
-    auto exec_res = ExecuteStatement(*stmts[0], &param_types, &exec_ctx);
+    auto exec_res = ExecuteStatement(*parsed_ast, &param_types, &exec_ctx,
+                                     plan_cache.get());
     if (!exec_res.ok()) {
       LogQueryError("extended", sql, last_txn_id_, exec_res.status(),
                     elapsed_ms());
@@ -648,6 +652,33 @@ Status Session::ClosePortal(const std::string& portal_name) {
   ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
   portals_.erase(portal_name);
   return Status::Ok();
+}
+
+std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
+    const std::string& stmt_name) const {
+  const auto it = prepared_statements_.find(stmt_name);
+  if (it == prepared_statements_.end()) {
+    return std::nullopt;
+  }
+
+  PreparedStatementStats stats;
+  if (const auto& cache = it->second.plan_cache; cache != nullptr) {
+    stats.custom_plan_executions = cache->total_custom_executions;
+    stats.generic_plan_executions = cache->total_generic_executions;
+    stats.cache_invalidations = cache->total_invalidations;
+    stats.has_cached_generic_plan = cache->generic_plan.has_value();
+
+    if (cache->custom_plan_count > 0) {
+      stats.avg_custom_cost =
+          cache->total_custom_cost /
+          static_cast<double>(cache->custom_plan_count);
+    }
+
+    if (cache->generic_plan.has_value()) {
+      stats.cached_generic_cost = cache->generic_plan->estimated_cost;
+    }
+  }
+  return stats;
 }
 
 void Session::Sync() {

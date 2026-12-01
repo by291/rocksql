@@ -1759,9 +1759,15 @@ void Catalog::ApplyTxnOverlayCommit(
     }
 
     // 2c. Invalidate in-memory optimizer stats cleared by `TRUNCATE` or
-    //     row-rewriting `ALTER TABLE`.
+    //     row-rewriting `ALTER TABLE` and advance per-table stats versions.
+    for (uint32_t tid : st.deleted_table_ids) {
+      stats_versions_.erase(tid);
+    }
     for (uint32_t tid : st.cleared_stats_table_ids) {
       stats_by_table_id_.erase(tid);
+      if (!st.deleted_table_ids.contains(tid)) {
+        stats_versions_[tid] = next_stats_version_++;
+      }
     }
 
     // 3. Promote all surviving upserted tables (stamping `created_commit_ts =
@@ -1887,6 +1893,18 @@ void Catalog::ApplyTxnOverlayCommit(
     next_seq_id_ = std::max(next_seq_id_, ov->min_next_seq_id);
     next_schema_id_ = std::max(next_schema_id_, ov->min_next_schema_id);
     next_view_id_ = std::max(next_view_id_, ov->min_next_view_id);
+
+    // Advance `ddl_epoch_` strictly when this committed overlay altered any
+    // schema, table, index, view, or sequence catalog metadata.
+    const bool any_ddl_mutation =
+        !st.upserted_tables.empty() || !st.deleted_table_ids.empty() ||
+        !st.created_index_keys.empty() || !st.dropped_index_keys.empty() ||
+        !st.upserted_sequences.empty() || !st.deleted_seq_ids.empty() ||
+        !st.upserted_schemas.empty() || !st.deleted_schema_ids.empty() ||
+        !st.upserted_views.empty() || !st.deleted_view_ids.empty();
+    if (any_ddl_mutation) {
+      ddl_epoch_.fetch_add(1, std::memory_order_release);
+    }
   }
 
   if (has_deferred_drop && engine_ != nullptr) {

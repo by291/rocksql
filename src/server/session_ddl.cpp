@@ -39,6 +39,7 @@
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
+#include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
@@ -1260,8 +1261,9 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
   return Status::Ok();
 }
 
-Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
-                                              const BoundStatement& bound) {
+Status Session::AcquirePostBindDmlSequenceMdl(
+    uint64_t owner_id, const BoundStatement& bound,
+    std::vector<MdlLockTarget>* out_seq_targets) {
   const TableCatalogEntry* target_table = nullptr;
   bool is_delete = false;
   bool is_update_like = false;
@@ -1359,11 +1361,21 @@ Status Session::AcquirePostBindDmlSequenceMdl(uint64_t owner_id,
   }
 
   if (seq_targets.empty()) {
+    if (out_seq_targets != nullptr) {
+      out_seq_targets->clear();
+    }
     return Status::Ok();
   }
 
   CanonicalizeMdlTargets(&seq_targets);
-  return AcquireMdlTargets(owner_id, seq_targets);
+  if (Status acq_st = AcquireMdlTargets(owner_id, seq_targets); !acq_st.ok()) {
+    return acq_st;
+  }
+
+  if (out_seq_targets != nullptr) {
+    *out_seq_targets = std::move(seq_targets);
+  }
+  return Status::Ok();
 }
 
 namespace session_detail {
@@ -2825,7 +2837,7 @@ Result<QueryResult> Session::ExecuteExplain(
                          "Session::ExecuteExplain expected BoundExplain");
   }
 
-  const auto& explain = static_cast<const BoundExplain&>(*bound_res.value());
+  auto& explain = static_cast<BoundExplain&>(*bound_res.value());
   if (explain.inner == nullptr) {
     rollback_transient_explain_mdl();
     if (owned_txn) {
@@ -2833,6 +2845,25 @@ Result<QueryResult> Session::ExecuteExplain(
     }
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::ExecuteExplain missing inner statement");
+  }
+
+  // In `force_custom_plan` mode over Extended Query with bound parameters,
+  // substitute concrete parameter values before optimization so `EXPLAIN`
+  // displays the exact Custom Plan (e.g., prefix `LIKE $1` -> `IndexScan`).
+  // In `auto` and `force_generic_plan`, preserve `$n` placeholders for
+  // backward compatibility with generic `EXPLAIN` inspection.
+  if (gucs_.effective.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
+      exec_ctx != nullptr && exec_ctx->params != nullptr &&
+      !exec_ctx->params->empty()) {
+    if (Status sub_st = SubstituteParamsInBoundStatement(explain.inner.get(),
+                                                         *exec_ctx->params);
+        !sub_st.ok()) {
+      rollback_transient_explain_mdl();
+      if (owned_txn) {
+        txn_mgr->Abort(owned_txn.get());
+      }
+      return sub_st;
+    }
   }
 
   auto physical_res = session_detail::BuildPhysicalPlan(

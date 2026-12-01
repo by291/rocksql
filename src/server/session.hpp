@@ -86,6 +86,7 @@ namespace rocksql {
 class Database;
 struct BoundStatement;
 struct ExecContext;
+struct PhysicalPlanNode;
 struct SessionInitInfo;
 class Transaction;
 
@@ -128,6 +129,26 @@ struct PortalExecuteResult {
   std::string command_tag;
   bool suspended = false;
   bool empty_query = false;
+};
+
+// PostgreSQL-compatible `plan_cache_mode` GUC controlling how prepared
+// statements choose between Custom Plans (bound parameter values substituted
+// before optimization) and cached Generic Plans.
+enum class PlanCacheMode : uint8_t {
+  AUTO = 0,
+  FORCE_GENERIC_PLAN = 1,
+  FORCE_CUSTOM_PLAN = 2,
+};
+
+// Public observability snapshot for a session's named or unnamed
+// `PreparedStatement` plan cache (`Session::GetPreparedStatementStats`).
+struct PreparedStatementStats {
+  uint64_t custom_plan_executions = 0;
+  uint64_t generic_plan_executions = 0;
+  uint64_t cache_invalidations = 0;
+  bool has_cached_generic_plan = false;
+  double avg_custom_cost = 0.0;
+  double cached_generic_cost = 0.0;
 };
 
 class Session {
@@ -180,6 +201,12 @@ class Session {
 
   [[nodiscard]] Status ClosePortal(const std::string& portal_name);
 
+  // Returns plan-cache execution and invalidation statistics for the prepared
+  // statement named `stmt_name` (or `std::nullopt` if no such statement is
+  // prepared in this session).
+  [[nodiscard]] std::optional<PreparedStatementStats> GetPreparedStatementStats(
+      const std::string& stmt_name) const;
+
   void Sync();
 
   // Transitions an active `IN_TXN` block to `FAILED_TXN` when a wire-level
@@ -217,6 +244,7 @@ class Session {
     uint64_t lock_timeout_ms = 0;
     std::string application_name;
     std::vector<std::string> search_path = {"$user", "public"};
+    PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
 
     bool operator==(const SessionGucs&) const = default;
   };
@@ -291,8 +319,51 @@ class Session {
     uint64_t owner_id_ = 0;
   };
 
+  // Immutable cached Generic Plan compiled for a `PreparedStatement` together
+  // with its invalidation fingerprint, post-bind sequence MDL requirements,
+  // and MVCC index-creation watermark.
+  struct CachedGenericPlan {
+    std::shared_ptr<const PhysicalPlanNode> physical_plan;
+    BoundStmtKind bound_kind = BoundStmtKind::SELECT;
+    std::vector<ColumnSchema> output_schema;
+    std::vector<MdlLockTarget> post_bind_seq_mdl_targets;
+    double estimated_cost = 0.0;
+
+    uint64_t ddl_epoch = 0;
+    std::vector<std::string> search_path;
+    std::vector<LogicalType> param_types;
+    std::vector<std::pair<uint32_t, uint64_t>> table_stats_versions;
+    uint64_t max_index_created_commit_ts = 0;
+  };
+
+  // Per-`PreparedStatement` plan cache state shared via `std::shared_ptr`
+  // between `PreparedStatement` and any `Portal` bound from it so closing or
+  // overwriting the statement never aliases or invalidates an open portal.
+  struct PlanCacheState {
+    static constexpr uint64_t kCustomPlanWarmupCount = 5;
+
+    std::optional<CachedGenericPlan> generic_plan;
+
+    // Warmup-window invalidation fingerprint so DDL / `ANALYZE` / `search_path`
+    // changes during runs 1..5 reset `custom_plan_count` & `total_custom_cost`.
+    bool warmup_tracked = false;
+    uint64_t tracked_ddl_epoch = 0;
+    std::vector<std::string> tracked_search_path;
+    std::vector<LogicalType> tracked_param_types;
+    std::vector<std::pair<uint32_t, uint64_t>> tracked_stats_versions;
+    uint64_t custom_plan_count = 0;
+    double total_custom_cost = 0.0;
+
+    // Cumulative observability counters surfaced by `GetPreparedStatementStats`.
+    uint64_t total_custom_executions = 0;
+    uint64_t total_generic_executions = 0;
+    uint64_t total_invalidations = 0;
+  };
+
   struct PreparedStatement {
     std::string sql;
+    std::shared_ptr<const ast::Statement> parsed_ast;
+    std::shared_ptr<PlanCacheState> plan_cache;
     std::vector<uint32_t> param_oids;
     std::vector<LogicalType> param_types;
     std::vector<ColumnSchema> columns;
@@ -305,6 +376,8 @@ class Session {
   struct Portal {
     std::string stmt_name;
     std::string sql;
+    std::shared_ptr<const ast::Statement> parsed_ast;
+    std::shared_ptr<PlanCacheState> plan_cache;
     std::vector<LogicalType> param_types;
     std::vector<ColumnSchema> columns;
     std::vector<Value> bound_params;
@@ -348,7 +421,8 @@ class Session {
       uint64_t owner_id, const ast::Statement& stmt, bool force_share = false,
       std::vector<MdlLockTarget>* out_locked = nullptr);
   [[nodiscard]] Status AcquirePostBindDmlSequenceMdl(
-      uint64_t owner_id, const BoundStatement& bound);
+      uint64_t owner_id, const BoundStatement& bound,
+      std::vector<MdlLockTarget>* out_seq_targets = nullptr);
   [[nodiscard]] Status BeginChainedTxn(TxnCharacteristics chars);
   [[nodiscard]] Result<QueryResult> ExecuteAbortOrRollback(
       bool chain, std::string_view reason);
@@ -370,15 +444,16 @@ class Session {
   [[nodiscard]] Result<QueryResult> ExecuteStatement(
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints = nullptr,
-      const ExecContext* exec_ctx = nullptr);
+      const ExecContext* exec_ctx = nullptr,
+      PlanCacheState* plan_cache = nullptr);
   [[nodiscard]] Result<QueryResult> ExecuteInIdleState(
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints,
-      const ExecContext* exec_ctx);
+      const ExecContext* exec_ctx, PlanCacheState* plan_cache);
   [[nodiscard]] Result<QueryResult> ExecuteInActiveTxnState(
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints,
-      const ExecContext* exec_ctx);
+      const ExecContext* exec_ctx, PlanCacheState* plan_cache);
   [[nodiscard]] Result<QueryResult> ExecuteInFailedTxnState(
       const ast::Statement& stmt);
 
@@ -402,7 +477,8 @@ class Session {
   [[nodiscard]] Result<QueryResult> ExecutePlanInTxn(
       const ast::Statement& stmt, Transaction* txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
-      const ExecContext* exec_ctx = nullptr);
+      const ExecContext* exec_ctx = nullptr,
+      PlanCacheState* plan_cache = nullptr);
 
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
 

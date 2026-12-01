@@ -611,6 +611,18 @@ class Catalog {
   [[nodiscard]] std::optional<TableStats> GetTableStats(
       uint32_t table_id) const;
 
+  // Monotonically increasing committed DDL epoch bumped on every schema,
+  // table, index, view, or sequence catalog mutation. Used by session
+  // `PreparedStatement` plan caches for O(1) DDL invalidation checks.
+  [[nodiscard]] uint64_t ddl_epoch() const noexcept {
+    return ddl_epoch_.load(std::memory_order_acquire);
+  }
+
+  // Returns the monotonic optimizer statistics version for `table_id` (0 if
+  // never analyzed or dropped). Bumped whenever `ANALYZE` persists new stats
+  // or a transactional DDL clears/replaces `table_id`'s stats.
+  [[nodiscard]] uint64_t GetTableStatsVersion(uint32_t table_id) const noexcept;
+
   // Looks up an index by `(schema, index_name)`. Empty `schema` defaults to
   // `"public"`. Returns `42704` (`UNDEFINED_OBJECT`) if not found.
   [[nodiscard]] Result<IndexCatalogEntry> GetIndex(
@@ -983,6 +995,9 @@ class Catalog {
   std::unordered_map<uint32_t, std::shared_ptr<const ViewCatalogEntry>>
       views_by_id_;
   std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
+  std::unordered_map<uint32_t, uint64_t> stats_versions_;
+  uint64_t next_stats_version_ = 1;
+  std::atomic<uint64_t> ddl_epoch_{1};
   bool schemas_initialized_on_disk_ = false;
   uint32_t next_table_id_ = 1;
   uint32_t next_index_id_ = 1;

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/logging.hpp"
@@ -39,6 +40,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "function/function_registry.hpp"
+#include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
@@ -372,6 +374,87 @@ bool IsLockFreeSelectNode(
   }
 
   return true;
+}
+
+// Recursively scans `node` (including INLJ inner index scans and precompiled
+// `BoundSubqueryExpr::compiled_plan` subplans) to find the maximum
+// `created_commit_ts` among all secondary/unique indexes referenced by the
+// physical plan. Used to gate cached Generic Plan reuse under older
+// `REPEATABLE READ` / `SERIALIZABLE` snapshots.
+uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
+  uint64_t max_ts = 0;
+
+  if (node.kind == PhysicalPlanKind::INDEX_SCAN) {
+    const auto& iscan = static_cast<const PhysicalIndexScanNode&>(node);
+    if (iscan.spec.index.has_value()) {
+      max_ts = std::max(max_ts, iscan.spec.index->created_commit_ts);
+    }
+  }
+
+  for (const auto& child : node.children) {
+    if (child != nullptr) {
+      max_ts = std::max(max_ts, CollectPlanMaxIndexCreatedCommitTs(*child));
+    }
+  }
+
+  ForEachPhysicalNodeExpr(
+      node,
+      [&](const BoundExpr& root_expr) {
+        VisitBoundExpr(root_expr, [&](const BoundExpr& expr) {
+          if (expr.kind == BoundExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const BoundSubqueryExpr&>(expr);
+            if (sub.compiled_plan != nullptr) {
+              max_ts = std::max(
+                  max_ts,
+                  CollectPlanMaxIndexCreatedCommitTs(*sub.compiled_plan));
+            }
+          }
+        });
+      },
+      /*include_epq_predicates=*/true);
+
+  return max_ts;
+}
+
+// Captures the current monotonic optimizer statistics version for each
+// referenced base table (already sorted & deduplicated by `table_id`).
+std::vector<std::pair<uint32_t, uint64_t>> CollectTableStatsVersions(
+    const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables,
+    const Catalog* catalog) {
+  std::vector<std::pair<uint32_t, uint64_t>> versions;
+  if (catalog == nullptr) {
+    return versions;
+  }
+
+  versions.reserve(tables.size());
+  for (const auto& tbl : tables) {
+    if (tbl != nullptr) {
+      versions.emplace_back(tbl->table_id,
+                            catalog->GetTableStatsVersion(tbl->table_id));
+    }
+  }
+  return versions;
+}
+
+// Returns true if any referenced table has a secondary/unique index whose
+// `created_commit_ts > snapshot_read_ts`. When true, a newly compiled Generic
+// Plan is NOT persisted into `PlanCacheState::generic_plan` so an older
+// `REPEATABLE READ` snapshot can never poison future transactions with a
+// degraded `SeqScan` plan.
+bool AnyIndexHiddenBySnapshot(
+    const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables,
+    uint64_t snapshot_read_ts) noexcept {
+  for (const auto& tbl : tables) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (idx.created_commit_ts > snapshot_read_ts) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -1060,7 +1143,7 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
 Result<QueryResult> Session::ExecuteStatement(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   // Activate this session's effective `search_path` for MDL extraction,
   // binding, planning, execution, and `pg_catalog` introspection functions.
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
@@ -1070,9 +1153,10 @@ Result<QueryResult> Session::ExecuteStatement(
       case TxnState::FAILED_TXN:
         return ExecuteInFailedTxnState(stmt);
       case TxnState::IN_TXN:
-        return ExecuteInActiveTxnState(stmt, param_type_hints, exec_ctx);
+        return ExecuteInActiveTxnState(stmt, param_type_hints, exec_ctx,
+                                       plan_cache);
       case TxnState::IDLE:
-        return ExecuteInIdleState(stmt, param_type_hints, exec_ctx);
+        return ExecuteInIdleState(stmt, param_type_hints, exec_ctx, plan_cache);
     }
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session encountered unknown transaction state");
@@ -1120,7 +1204,7 @@ Result<QueryResult> Session::ExecuteInFailedTxnState(
 Result<QueryResult> Session::ExecuteInIdleState(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   TxnManager* txn_mgr = db_->txn_manager();
 
   // ---------------------------------------------------------------------------
@@ -1375,8 +1459,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
     }
   }
 
-  auto exec_res =
-      ExecutePlanInTxn(stmt, txn.get(), param_type_hints, exec_ctx);
+  auto exec_res = ExecutePlanInTxn(stmt, txn.get(), param_type_hints, exec_ctx,
+                                   plan_cache);
   if (!exec_res.ok()) {
     txn_mgr->Abort(txn.get());
     return exec_res.status();
@@ -1393,7 +1477,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
 Result<QueryResult> Session::ExecuteInActiveTxnState(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   TxnManager* txn_mgr = db_->txn_manager();
   // Expose only this transaction's uncommitted DDL overlay to all catalog
   // lookups/allocations during statement execution inside `IN_TXN`.
@@ -1738,8 +1822,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
   txn_mgr->BeginStatement(active_txn_.get());
 
-  auto exec_res =
-      ExecutePlanInTxn(stmt, active_txn_.get(), param_type_hints, exec_ctx);
+  auto exec_res = ExecutePlanInTxn(stmt, active_txn_.get(), param_type_hints,
+                                   exec_ctx, plan_cache);
   if (!exec_res.ok()) {
     // Discard only the failing statement's buffered mutations and newly
     // acquired locks, then mark the explicit transaction block aborted (`'E'`)
@@ -1759,83 +1843,403 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 Result<QueryResult> Session::ExecutePlanInTxn(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   Catalog* catalog = db_->catalog();
 
-  auto bound_res =
-      (param_type_hints != nullptr)
-          ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
-          : Binder::Bind(stmt, *catalog);
-  if (!bound_res.ok()) {
-    return bound_res.status();
-  }
-  const BoundStatement& bound = *bound_res.value();
+  // Executes an already-compiled physical plan inside `txn` and formats the
+  // PostgreSQL `QueryResult` (row set + command tag / `rows_affected`).
+  auto run_physical_plan =
+      [&](const PhysicalPlanNode& physical_plan,
+          BoundStmtKind bound_kind) -> Result<QueryResult> {
+    ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
+        exec_ctx, activity_.get(),
+        (db_ != nullptr) ? db_->session_registry() : nullptr,
+        gucs_.effective.lock_timeout_ms, &seq_state_);
 
-  // Acquire canonical `SHARE` sequence MDL (`TABLE < SEQUENCE`) for any
-  // `IDENTITY` or `DEFAULT nextval(...)` sequences referenced by target table
-  // columns on `INSERT` / `UPDATE`.
-  if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), bound);
-      !seq_mdl_st.ok()) {
-    return seq_mdl_st;
-  }
+    auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
+        physical_plan, txn, catalog, /*collect_telemetry=*/false,
+        &effective_ctx, nullptr);
+    if (!exec_res.ok()) {
+      return exec_res.status();
+    }
+    std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
 
-  auto physical_res =
-      session_detail::BuildPhysicalPlan(bound, catalog, txn->read_ts());
-  if (!physical_res.ok()) {
-    return physical_res.status();
-  }
-  const PhysicalPlanNode& physical_plan = *physical_res.value();
+    QueryResult result;
+    if (physical_plan.kind == PhysicalPlanKind::INSERT) {
+      const uint64_t affected = exec->rows_affected();
+      result.command_tag = fmt::format("INSERT 0 {}", affected);
+      result.rows_affected = affected;
+      return result;
+    }
 
-  ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
-      exec_ctx, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_);
+    if (physical_plan.kind == PhysicalPlanKind::UPDATE) {
+      const uint64_t affected = exec->rows_affected();
+      result.command_tag = fmt::format("UPDATE {}", affected);
+      result.rows_affected = affected;
+      return result;
+    }
 
-  auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
-      physical_plan, txn, catalog, /*collect_telemetry=*/false, &effective_ctx,
-      nullptr);
-  if (!exec_res.ok()) {
-    return exec_res.status();
-  }
-  std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
+    if (physical_plan.kind == PhysicalPlanKind::DELETE) {
+      const uint64_t affected = exec->rows_affected();
+      result.command_tag = fmt::format("DELETE {}", affected);
+      result.rows_affected = affected;
+      return result;
+    }
 
-  QueryResult result;
-  if (physical_plan.kind == PhysicalPlanKind::INSERT) {
-    const uint64_t affected = exec->rows_affected();
-    result.command_tag = fmt::format("INSERT 0 {}", affected);
-    result.rows_affected = affected;
+    result.columns = physical_plan.schema;
+    result.rows = exec->TakeResultRows();
+    if (bound_kind == BoundStmtKind::INSERT) {
+      result.rows_affected = exec->rows_affected();
+      result.command_tag = fmt::format("INSERT 0 {}", result.rows_affected);
+    } else if (bound_kind == BoundStmtKind::UPDATE) {
+      result.rows_affected = exec->rows_affected();
+      result.command_tag = fmt::format("UPDATE {}", result.rows_affected);
+    } else if (bound_kind == BoundStmtKind::DELETE) {
+      result.rows_affected = exec->rows_affected();
+      result.command_tag = fmt::format("DELETE {}", result.rows_affected);
+    } else {
+      result.command_tag = fmt::format("SELECT {}", result.rows.size());
+    }
     return result;
+  };
+
+  // Bypass persistent plan caching for Simple Query statements, non-DML/SELECT
+  // statements, or transactions with staged uncommitted DDL overlays (so RYOW
+  // sees uncommitted schema changes and `ROLLBACK` can never leave a poisoned
+  // plan in cache).
+  const bool cache_eligible =
+      plan_cache != nullptr &&
+      (stmt.kind == ast::StmtKind::SELECT ||
+       stmt.kind == ast::StmtKind::INSERT ||
+       stmt.kind == ast::StmtKind::UPDATE ||
+       stmt.kind == ast::StmtKind::DELETE) &&
+      !catalog->HasActiveTxnOverlay(txn->txn_id());
+
+  if (!cache_eligible) {
+    auto bound_res =
+        (param_type_hints != nullptr)
+            ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
+            : Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    std::unique_ptr<BoundStatement> bound = std::move(bound_res).value();
+
+    // Acquire canonical `SHARE` sequence MDL (`TABLE < SEQUENCE`) for any
+    // `IDENTITY` or `DEFAULT nextval(...)` sequences referenced by target table
+    // columns on `INSERT` / `UPDATE`.
+    if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound);
+        !seq_mdl_st.ok()) {
+      return seq_mdl_st;
+    }
+
+    if (plan_cache != nullptr &&
+        gucs_.effective.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
+        exec_ctx != nullptr && exec_ctx->params != nullptr &&
+        !exec_ctx->params->empty()) {
+      if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
+                                                           *exec_ctx->params);
+          !sub_st.ok()) {
+        return sub_st;
+      }
+    }
+
+    auto physical_res =
+        session_detail::BuildPhysicalPlan(*bound, catalog, txn->read_ts());
+    if (!physical_res.ok()) {
+      return physical_res.status();
+    }
+    return run_physical_plan(*physical_res.value(), bound->kind);
   }
 
-  if (physical_plan.kind == PhysicalPlanKind::UPDATE) {
-    const uint64_t affected = exec->rows_affected();
-    result.command_tag = fmt::format("UPDATE {}", affected);
-    result.rows_affected = affected;
-    return result;
+  // ---------------------------------------------------------------------------
+  // PreparedStatement Plan Cache Validation (DDL Epoch, search_path, Stats)
+  // ---------------------------------------------------------------------------
+  const uint64_t cur_ddl_epoch = catalog->ddl_epoch();
+  const std::vector<std::string>& cur_search_path = gucs_.effective.search_path;
+  const std::vector<LogicalType> cur_param_types =
+      (param_type_hints != nullptr) ? *param_type_hints
+                                    : std::vector<LogicalType>{};
+
+  auto stats_versions_match =
+      [catalog](const std::vector<std::pair<uint32_t, uint64_t>>& recorded) {
+        for (const auto& [table_id, ver] : recorded) {
+          if (catalog->GetTableStatsVersion(table_id) != ver) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+  const bool has_tracked_state =
+      plan_cache->generic_plan.has_value() || plan_cache->warmup_tracked;
+  if (has_tracked_state) {
+    bool fingerprint_valid = true;
+    if (plan_cache->generic_plan.has_value()) {
+      const CachedGenericPlan& gp = *plan_cache->generic_plan;
+      fingerprint_valid =
+          gp.ddl_epoch == cur_ddl_epoch && gp.search_path == cur_search_path &&
+          gp.param_types == cur_param_types &&
+          stats_versions_match(gp.table_stats_versions);
+    }
+    if (fingerprint_valid && plan_cache->warmup_tracked) {
+      fingerprint_valid =
+          plan_cache->tracked_ddl_epoch == cur_ddl_epoch &&
+          plan_cache->tracked_search_path == cur_search_path &&
+          plan_cache->tracked_param_types == cur_param_types &&
+          stats_versions_match(plan_cache->tracked_stats_versions);
+    }
+
+    if (!fingerprint_valid) {
+      plan_cache->generic_plan.reset();
+      plan_cache->warmup_tracked = false;
+      plan_cache->tracked_ddl_epoch = 0;
+      plan_cache->tracked_search_path.clear();
+      plan_cache->tracked_param_types.clear();
+      plan_cache->tracked_stats_versions.clear();
+      plan_cache->custom_plan_count = 0;
+      plan_cache->total_custom_cost = 0.0;
+      ++plan_cache->total_invalidations;
+    }
   }
 
-  if (physical_plan.kind == PhysicalPlanKind::DELETE) {
-    const uint64_t affected = exec->rows_affected();
-    result.command_tag = fmt::format("DELETE {}", affected);
-    result.rows_affected = affected;
-    return result;
+  // ---------------------------------------------------------------------------
+  // Plan Builders (Custom Plan vs Generic Plan)
+  // ---------------------------------------------------------------------------
+  struct BuiltCustomPlan {
+    std::unique_ptr<PhysicalPlanNode> physical_plan;
+    BoundStmtKind bound_kind = BoundStmtKind::SELECT;
+    double estimated_cost = 0.0;
+    std::vector<std::pair<uint32_t, uint64_t>> stats_versions;
+  };
+
+  struct BuiltGenericPlan {
+    CachedGenericPlan entry;
+    bool any_index_hidden_by_snapshot = false;
+  };
+
+  auto build_custom_plan = [&]() -> Result<BuiltCustomPlan> {
+    auto bound_res =
+        (param_type_hints != nullptr)
+            ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
+            : Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    std::unique_ptr<BoundStatement> bound = std::move(bound_res).value();
+
+    if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound);
+        !seq_mdl_st.ok()) {
+      return seq_mdl_st;
+    }
+
+    // Collect referenced base tables BEFORE parameter substitution & constant
+    // folding so tables eliminated by dead-branch folding during warmup still
+    // trigger cache invalidation when `ANALYZE` runs on them.
+    const auto bound_tables = CollectBoundStatementTables(*bound);
+    auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
+
+    if (exec_ctx != nullptr && exec_ctx->params != nullptr &&
+        !exec_ctx->params->empty()) {
+      if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
+                                                           *exec_ctx->params);
+          !sub_st.ok()) {
+        return sub_st;
+      }
+    }
+
+    auto physical_res =
+        session_detail::BuildPhysicalPlan(*bound, catalog, txn->read_ts());
+    if (!physical_res.ok()) {
+      return physical_res.status();
+    }
+
+    BuiltCustomPlan out;
+    out.bound_kind = bound->kind;
+    out.estimated_cost = physical_res.value()->estimated_cost;
+    out.physical_plan = std::move(physical_res).value();
+    out.stats_versions = std::move(stats_versions);
+    return out;
+  };
+
+  auto build_generic_plan = [&]() -> Result<BuiltGenericPlan> {
+    auto bound_res =
+        (param_type_hints != nullptr)
+            ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
+            : Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    std::unique_ptr<BoundStatement> bound = std::move(bound_res).value();
+
+    std::vector<MdlLockTarget> seq_targets;
+    if (Status seq_mdl_st =
+            AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound, &seq_targets);
+        !seq_mdl_st.ok()) {
+      return seq_mdl_st;
+    }
+
+    const auto bound_tables = CollectBoundStatementTables(*bound);
+    auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
+    const bool any_hidden =
+        AnyIndexHiddenBySnapshot(bound_tables, txn->read_ts());
+
+    auto physical_res =
+        session_detail::BuildPhysicalPlan(*bound, catalog, txn->read_ts());
+    if (!physical_res.ok()) {
+      return physical_res.status();
+    }
+
+    CachedGenericPlan entry;
+    entry.physical_plan =
+        std::shared_ptr<const PhysicalPlanNode>(std::move(physical_res).value());
+    entry.bound_kind = bound->kind;
+    entry.output_schema = entry.physical_plan->schema;
+    entry.post_bind_seq_mdl_targets = std::move(seq_targets);
+    entry.estimated_cost = entry.physical_plan->estimated_cost;
+    entry.ddl_epoch = cur_ddl_epoch;
+    entry.search_path = cur_search_path;
+    entry.param_types = cur_param_types;
+    entry.table_stats_versions = std::move(stats_versions);
+    entry.max_index_created_commit_ts =
+        CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan);
+
+    return BuiltGenericPlan{std::move(entry), any_hidden};
+  };
+
+  // ---------------------------------------------------------------------------
+  // Plan Cache Mode Decision Matrix
+  // ---------------------------------------------------------------------------
+  const PlanCacheMode mode = gucs_.effective.plan_cache_mode;
+
+  // 1. `force_custom_plan`: always bind + substitute params + replan fresh.
+  if (mode == PlanCacheMode::FORCE_CUSTOM_PLAN) {
+    auto custom_res = build_custom_plan();
+    if (!custom_res.ok()) {
+      return custom_res.status();
+    }
+    BuiltCustomPlan custom = std::move(custom_res).value();
+    ++plan_cache->total_custom_executions;
+    return run_physical_plan(*custom.physical_plan, custom.bound_kind);
   }
 
-  result.columns = physical_plan.schema;
-  result.rows = exec->TakeResultRows();
-  if (bound.kind == BoundStmtKind::INSERT) {
-    result.rows_affected = exec->rows_affected();
-    result.command_tag = fmt::format("INSERT 0 {}", result.rows_affected);
-  } else if (bound.kind == BoundStmtKind::UPDATE) {
-    result.rows_affected = exec->rows_affected();
-    result.command_tag = fmt::format("UPDATE {}", result.rows_affected);
-  } else if (bound.kind == BoundStmtKind::DELETE) {
-    result.rows_affected = exec->rows_affected();
-    result.command_tag = fmt::format("DELETE {}", result.rows_affected);
+  // 2. `force_generic_plan` OR `auto` with 0 parameters:
+  //    Cache and reuse a Generic Plan starting from execution #1.
+  if (mode == PlanCacheMode::FORCE_GENERIC_PLAN || cur_param_types.empty()) {
+    if (plan_cache->generic_plan.has_value() &&
+        txn->read_ts() >=
+            plan_cache->generic_plan->max_index_created_commit_ts) {
+      const CachedGenericPlan& cached = *plan_cache->generic_plan;
+      if (!cached.post_bind_seq_mdl_targets.empty()) {
+        if (Status seq_st = AcquireMdlTargets(
+                txn->txn_id(), cached.post_bind_seq_mdl_targets);
+            !seq_st.ok()) {
+          return seq_st;
+        }
+      }
+      ++plan_cache->total_generic_executions;
+      return run_physical_plan(*cached.physical_plan, cached.bound_kind);
+    }
+
+    auto generic_res = build_generic_plan();
+    if (!generic_res.ok()) {
+      return generic_res.status();
+    }
+    BuiltGenericPlan local_generic = std::move(generic_res).value();
+
+    // Persist into the session cache strictly when this snapshot saw every
+    // committed index on referenced tables, preventing an older REPEATABLE
+    // READ snapshot from poisoning future transactions with a degraded SeqScan.
+    if (!local_generic.any_index_hidden_by_snapshot &&
+        !plan_cache->generic_plan.has_value()) {
+      plan_cache->generic_plan = local_generic.entry;
+    }
+
+    ++plan_cache->total_generic_executions;
+    return run_physical_plan(*local_generic.entry.physical_plan,
+                             local_generic.entry.bound_kind);
+  }
+
+  // 3. `auto` with parameters:
+  //    - Runs 1..5: execute Custom Plans to collect average custom cost.
+  //    - Runs 6+: evaluate Generic Plan cost vs `avg_custom_cost`; adopt the
+  //      Generic Plan iff `generic_cost <= avg_custom_cost + 1e-9`.
+  if (plan_cache->custom_plan_count < PlanCacheState::kCustomPlanWarmupCount) {
+    auto custom_res = build_custom_plan();
+    if (!custom_res.ok()) {
+      return custom_res.status();
+    }
+    BuiltCustomPlan custom = std::move(custom_res).value();
+
+    plan_cache->warmup_tracked = true;
+    plan_cache->tracked_ddl_epoch = cur_ddl_epoch;
+    plan_cache->tracked_search_path = cur_search_path;
+    plan_cache->tracked_param_types = cur_param_types;
+    plan_cache->tracked_stats_versions = std::move(custom.stats_versions);
+    ++plan_cache->custom_plan_count;
+    plan_cache->total_custom_cost += custom.estimated_cost;
+    ++plan_cache->total_custom_executions;
+
+    return run_physical_plan(*custom.physical_plan, custom.bound_kind);
+  }
+
+  // Obtain candidate Generic Plan (reuse cached entry when snapshot-safe;
+  // otherwise build a local candidate once without poisoning the cache).
+  std::optional<CachedGenericPlan> local_generic_holder;
+  const CachedGenericPlan* candidate = nullptr;
+  bool candidate_from_cache = false;
+
+  if (plan_cache->generic_plan.has_value() &&
+      txn->read_ts() >=
+          plan_cache->generic_plan->max_index_created_commit_ts) {
+    candidate = &(*plan_cache->generic_plan);
+    candidate_from_cache = true;
   } else {
-    result.command_tag = fmt::format("SELECT {}", result.rows.size());
+    auto generic_res = build_generic_plan();
+    if (!generic_res.ok()) {
+      return generic_res.status();
+    }
+    BuiltGenericPlan built = std::move(generic_res).value();
+
+    if (!built.any_index_hidden_by_snapshot &&
+        !plan_cache->generic_plan.has_value()) {
+      plan_cache->generic_plan = std::move(built.entry);
+      candidate = &(*plan_cache->generic_plan);
+    } else {
+      local_generic_holder = std::move(built.entry);
+      candidate = &(*local_generic_holder);
+    }
   }
-  return result;
+
+  const double avg_custom_cost =
+      plan_cache->total_custom_cost /
+      static_cast<double>(plan_cache->custom_plan_count);
+
+  if (candidate->estimated_cost <= avg_custom_cost + 1e-9) {
+    if (candidate_from_cache && !candidate->post_bind_seq_mdl_targets.empty()) {
+      if (Status seq_st = AcquireMdlTargets(
+              txn->txn_id(), candidate->post_bind_seq_mdl_targets);
+          !seq_st.ok()) {
+        return seq_st;
+      }
+    }
+    ++plan_cache->total_generic_executions;
+    return run_physical_plan(*candidate->physical_plan, candidate->bound_kind);
+  }
+
+  // Generic Plan is strictly more expensive than `avg_custom_cost` (e.g.,
+  // `WHERE name LIKE $1` where custom plans use prefix `IndexScan` while the
+  // generic plan falls back to `SeqScan`): stay on a fresh Custom Plan.
+  auto custom_res = build_custom_plan();
+  if (!custom_res.ok()) {
+    return custom_res.status();
+  }
+  BuiltCustomPlan custom = std::move(custom_res).value();
+
+  ++plan_cache->custom_plan_count;
+  plan_cache->total_custom_cost += custom.estimated_cost;
+  ++plan_cache->total_custom_executions;
+  return run_physical_plan(*custom.physical_plan, custom.bound_kind);
 }
 
 }  // namespace rocksql

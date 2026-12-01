@@ -865,6 +865,7 @@ Result<SequenceCatalogEntry> Catalog::CreateSequence(
                              /*persisted_is_called=*/false});
   }
 
+  ddl_epoch_.fetch_add(1, std::memory_order_release);
   return new_entry;
 }
 
@@ -984,6 +985,7 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
     rt.persisted_is_called = new_is_called;
   }
 
+  ddl_epoch_.fetch_add(1, std::memory_order_release);
   return Status::Ok();
 }
 
@@ -1032,6 +1034,7 @@ Status Catalog::DropSequence(std::string_view schema, std::string_view seq_name,
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
     seq_runtime_.erase(existing->seq_id);
   }
+  ddl_epoch_.fetch_add(1, std::memory_order_release);
   return Status::Ok();
 }
 

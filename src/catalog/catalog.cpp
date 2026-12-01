@@ -1180,6 +1180,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
     }
   }
 
+  ddl_epoch_.fetch_add(1, std::memory_order_release);
   return entry_ptr;
 }
 
@@ -1324,6 +1325,8 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
     tables_by_name_.erase(it);
     tables_by_id_.erase(entry->table_id);
     stats_by_table_id_.erase(entry->table_id);
+    stats_versions_.erase(entry->table_id);
+    ddl_epoch_.fetch_add(1, std::memory_order_release);
     {
       std::lock_guard<std::mutex> seq_lock(seq_mu_);
       rowid_seqs_.erase(entry->table_id);
@@ -1531,6 +1534,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
   tables_by_id_[table_id] = std::move(updated_ptr);
   indexes_by_name_.emplace(idx_key,
                            IndexLocation{table_id, assigned_index_id});
+  ddl_epoch_.fetch_add(1, std::memory_order_release);
 
   return new_index;
 }
@@ -1654,6 +1658,7 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
     tables_by_name_[tbl_key] = updated_ptr;
     tables_by_id_[loc.table_id] = std::move(updated_ptr);
     indexes_by_name_.erase(idx_it);
+    ddl_epoch_.fetch_add(1, std::memory_order_release);
   }
 
   engine_->NotifyDataRangeDeleted();
@@ -1789,8 +1794,16 @@ Status Catalog::UpdateTableStats(const TableStats& stats) {
     return st;
   }
 
-  stats_by_table_id_[normalized.table_id] = std::move(normalized);
+  const uint32_t tid = normalized.table_id;
+  stats_by_table_id_[tid] = std::move(normalized);
+  stats_versions_[tid] = next_stats_version_++;
   return Status::Ok();
+}
+
+uint64_t Catalog::GetTableStatsVersion(uint32_t table_id) const noexcept {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const auto it = stats_versions_.find(table_id);
+  return (it != stats_versions_.end()) ? it->second : 0;
 }
 
 std::optional<TableStats> Catalog::GetTableStats(uint32_t table_id) const {

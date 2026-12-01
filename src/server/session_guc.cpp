@@ -72,6 +72,44 @@ std::string_view PgDeferrableDisplay(bool deferrable) noexcept {
   return deferrable ? "on" : "off";
 }
 
+std::string_view PgPlanCacheModeDisplay(PlanCacheMode mode) noexcept {
+  switch (mode) {
+    case PlanCacheMode::AUTO:
+      return "auto";
+    case PlanCacheMode::FORCE_GENERIC_PLAN:
+      return "force_generic_plan";
+    case PlanCacheMode::FORCE_CUSTOM_PLAN:
+      return "force_custom_plan";
+  }
+  return "auto";
+}
+
+// Parses a PostgreSQL `plan_cache_mode` GUC value case-insensitively
+// (`auto`, `force_generic_plan`, `force_custom_plan`).
+Result<PlanCacheMode> ParsePlanCacheMode(std::string_view raw) {
+  std::string lowered;
+  lowered.reserve(raw.size());
+  for (char ch : raw) {
+    lowered.push_back((ch >= 'A' && ch <= 'Z')
+                          ? static_cast<char>(ch - 'A' + 'a')
+                          : ch);
+  }
+
+  if (lowered == "auto") {
+    return PlanCacheMode::AUTO;
+  }
+  if (lowered == "force_generic_plan") {
+    return PlanCacheMode::FORCE_GENERIC_PLAN;
+  }
+  if (lowered == "force_custom_plan") {
+    return PlanCacheMode::FORCE_CUSTOM_PLAN;
+  }
+
+  return Status::Errorf(
+      SqlState::INVALID_PARAMETER_VALUE,
+      "invalid value for parameter \"plan_cache_mode\": \"{}\"", raw);
+}
+
 bool IsReadOnlyGuc(std::string_view name) noexcept {
   return name == "server_version" || name == "transaction_isolation" ||
          name == "transaction_read_only" || name == "transaction_deferrable" ||
@@ -336,6 +374,24 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     return QueryResult{.command_tag = tag};
   }
 
+  if (stmt.name == "plan_cache_mode") {
+    PlanCacheMode new_mode = reset_gucs_.plan_cache_mode;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParsePlanCacheMode(stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_mode = parsed.value();
+    }
+    if (persist_session) {
+      gucs_.session.plan_cache_mode = new_mode;
+    }
+    if (apply_effective) {
+      gucs_.effective.plan_cache_mode = new_mode;
+    }
+    return QueryResult{.command_tag = tag};
+  }
+
   return Status::Errorf(SqlState::UNDEFINED_OBJECT,
                         "unrecognized configuration parameter \"{}\"",
                         stmt.name);
@@ -354,6 +410,8 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = gucs_.effective.application_name;
   } else if (stmt.name == "search_path") {
     val = FormatSearchPathDisplay(gucs_.effective.search_path);
+  } else if (stmt.name == "plan_cache_mode") {
+    val = std::string(PgPlanCacheModeDisplay(gucs_.effective.plan_cache_mode));
   } else if (stmt.name == "server_version") {
     val = "16.0 (RockSQL)";
   } else if (stmt.name == "transaction_isolation") {

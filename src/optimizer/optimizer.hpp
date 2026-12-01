@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -117,6 +118,26 @@ class Optimizer {
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
+
+// -----------------------------------------------------------------------------
+// PreparedStatement Custom-Plan Parameter Substitution & Dependency Collection
+// -----------------------------------------------------------------------------
+
+// Replaces every `BoundParamExpr` (`$1`, `$2`, ...) recursively across `stmt`
+// (including derived tables, CTE expansions, DML clauses, and nested
+// `BoundSubqueryExpr::subquery` trees) with a typed `BoundConstantExpr` using
+// `params[param_idx - 1]`. Mirrors `EvalParam` type checking and `NUMERIC`
+// scale rescaling so Custom Plans optimize with exact bound parameter values.
+[[nodiscard]] Status SubstituteParamsInBoundStatement(
+    BoundStatement* stmt, std::span<const Value> params);
+
+// Collects every base `TableCatalogEntry` referenced anywhere in `stmt`
+// (across `FROM`, `JOIN`, derived tables, nested `BoundSubqueryExpr`s, and DML
+// targets), sorted and deduplicated by `table_id`. Used by the session plan
+// cache to record per-table statistics versions and snapshot index visibility
+// even when constant folding eliminates a branch during optimization.
+[[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
+CollectBoundStatementTables(const BoundStatement& stmt);
 
 void PruneColumnsInPlan(LogicalPlanNode* root);
 void FinalizeCoveringFlags(LogicalPlanNode* node);
