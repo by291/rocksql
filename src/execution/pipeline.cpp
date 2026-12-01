@@ -56,6 +56,8 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->lock_timeout_ms = caller_ctx->lock_timeout_ms;
     effective->telemetry = caller_ctx->telemetry;
     effective->seq_state = caller_ctx->seq_state;
+    effective->txn_start_pg_usecs = caller_ctx->txn_start_pg_usecs;
+    effective->stmt_start_pg_usecs = caller_ctx->stmt_start_pg_usecs;
   }
 
   effective->txn =

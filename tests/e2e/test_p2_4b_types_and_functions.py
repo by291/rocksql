@@ -23,7 +23,7 @@ import uuid
 import pytest
 from psycopg.types.json import Jsonb
 
-from conftest import RockSqlServer
+from conftest import PgRawClient, RockSqlServer
 
 
 def test_p2_4b_five_new_types_psycopg_roundtrip_and_extended_params(
@@ -104,6 +104,33 @@ def test_p2_4b_timezone_guc_parameter_status_and_dst_over_wire(
 
         conn.execute("RESET TIME ZONE")
         assert conn.info.parameter_status("TimeZone") == "UTC"
+
+    # Finding #6 regression: `SET TIME ZONE` inside an explicit transaction
+    # followed by `ROLLBACK` must synchronize `ParameterStatus('TimeZone', ...)`
+    # back to `'UTC'`.
+    with server.connect(autocommit=False) as tx_conn:
+        assert tx_conn.info.parameter_status("TimeZone") == "UTC"
+        tx_conn.execute("SET TIME ZONE 'Asia/Tokyo'")
+        assert tx_conn.info.parameter_status("TimeZone") == "Asia/Tokyo"
+        tx_conn.rollback()
+        assert tx_conn.info.parameter_status("TimeZone") == "UTC"
+
+    # Also verify Extended Query wire ordering: `ParameterStatus('TimeZone')`
+    # ('S') arrives strictly BEFORE `CommandComplete` ('C').
+    with PgRawClient("127.0.0.1", server.port) as raw:
+        raw.startup(user="tz_wire", database="rocksql", drain=False)
+        _, rfq = raw.read_until_ready()
+        assert rfq == "I"
+
+        raw.send_parse("s_tz", "SET TIME ZONE 'Asia/Tokyo'")
+        raw.send_bind("p_tz", "s_tz")
+        raw.send_execute("p_tz", 0)
+        raw.send_sync()
+        msgs, rfq = raw.read_until_ready()
+        assert rfq == "I"
+        tags = [m[0] for m in msgs]
+        assert "S" in tags and "C" in tags
+        assert tags.index("S") < tags.index("C")
 
 
 def test_p2_4b_psql_cli_types_and_functions(server: RockSqlServer) -> None:

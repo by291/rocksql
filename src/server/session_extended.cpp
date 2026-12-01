@@ -509,6 +509,17 @@ Status Session::Bind(
                   "bytes)")));
         }
         const int64_t pg_usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
+        // Enforce PostgreSQL's documented timestamp range (`4713 BC` ..
+        // `294276 AD`) so timezone offset adjustments never overflow `int64_t`.
+        constexpr int64_t kMinPgTimestampUsecs = -210'866'803'200'000'000LL;
+        constexpr int64_t kMaxPgTimestampUsecs = 9'223'371'331'200'000'000LL;
+        if (pg_usecs < kMinPgTimestampUsecs ||
+            pg_usecs > kMaxPgTimestampUsecs) {
+          return fail(
+              stmt.sql,
+              FailInTxn(Status::Error(SqlState::DATETIME_FIELD_OVERFLOW,
+                                      "timestamp out of range")));
+        }
         bound_params.push_back(Value::MakeTimestampTz(pg_usecs));
         continue;
       }

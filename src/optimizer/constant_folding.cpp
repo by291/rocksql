@@ -224,7 +224,11 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
              op == BinaryOp::MUL || op == BinaryOp::DIV ||
              op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
              op == BinaryOp::REGEX_NOT_MATCH ||
-             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH;
+             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
+             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::JSON_EXISTS_ANY ||
+             op == BinaryOp::JSON_EXISTS_ALL ||
+             op == BinaryOp::JSON_DELETE_PATH;
     }
     return false;
   });
@@ -421,8 +425,11 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
   if (bin.op == BinaryOp::CONCAT || bin.op == BinaryOp::LIKE ||
       bin.op == BinaryOp::ILIKE || bin.op == BinaryOp::REGEX_MATCH ||
       bin.op == BinaryOp::REGEX_NOT_MATCH || bin.op == BinaryOp::REGEX_IMATCH ||
-      bin.op == BinaryOp::REGEX_NOT_IMATCH || lval.Type().id == TypeId::NUMERIC ||
-      lval.Type().id == TypeId::DATE || rval.Type().id == TypeId::DATE) {
+      bin.op == BinaryOp::REGEX_NOT_IMATCH ||
+      lval.Type().id != rval.Type().id || lval.Type().id == TypeId::NUMERIC ||
+      lval.Type().id == TypeId::DATE || rval.Type().id == TypeId::DATE ||
+      lval.Type().id == TypeId::INTERVAL ||
+      rval.Type().id == TypeId::INTERVAL) {
     return TryFoldViaExecutor(bin);
   }
 

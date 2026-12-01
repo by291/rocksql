@@ -455,6 +455,9 @@ asio::awaitable<void> PgConnection::Serve(
 
 asio::awaitable<bool> PgConnection::EmitExtendedError(const Status& err) {
   in_extended_error_ = true;
+  if (!co_await SyncReportedTimeZone()) {
+    co_return false;
+  }
   co_return (co_await wire_async::SendErrorResponse(*stream_, err)).ok();
 }
 
@@ -645,6 +648,15 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       co_return (co_await wire_async::SendEmptyQueryResponse(*stream_)).ok();
     }
 
+    if (batch.finished) {
+      // Sync `ParameterStatus('TimeZone', ...)` strictly BEFORE flushing the
+      // final `CommandComplete` frame so drivers observe the updated GUC ahead
+      // of completion (matching PostgreSQL and `SimpleQueryMsg`).
+      if (!co_await SyncReportedTimeZone()) {
+        co_return false;
+      }
+    }
+
     if (!batch.wire_bytes.empty()) {
       if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
                .ok()) {
@@ -659,7 +671,7 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
     }
 
     if (batch.finished) {
-      co_return co_await SyncReportedTimeZone();
+      co_return true;
     }
   }
 }
@@ -727,6 +739,9 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
 
     if (!start_res.ok()) {
+      if (!co_await SyncReportedTimeZone()) {
+        co_return false;
+      }
       if (!(co_await wire_async::SendErrorResponse(*stream_,
                                                    start_res.status()))
                .ok()) {
@@ -779,6 +794,9 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
       }
 
       if (!batch_res.ok()) {
+        if (!co_await SyncReportedTimeZone()) {
+          co_return false;
+        }
         if (!(co_await wire_async::SendErrorResponse(*stream_,
                                                      batch_res.status()))
                  .ok()) {

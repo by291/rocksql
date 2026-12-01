@@ -80,11 +80,18 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbArg(
 }
 
 // Parses a PostgreSQL text-array literal into path segments for `jsonb_set`,
-// rejecting any NULL path element with SQLSTATE `22004`.
+// rejecting malformed (unbraced) array strings with `22P02` and any NULL path
+// element with SQLSTATE `22004`.
 Status ParseStrictJsonbPathArray(std::string_view raw_arr,
                                  std::vector<std::string>* out_path) {
   std::vector<std::optional<std::string>> elems;
-  text_utils::ParsePgArrayText(raw_arr, &elems);
+  bool braced = false;
+  text_utils::ParsePgArrayText(raw_arr, &elems, &braced);
+  if (!braced) {
+    return Status::Error(
+        SqlState::INVALID_TEXT_REPRESENTATION,
+        "malformed array literal: \"" + std::string(raw_arr) + "\"");
+  }
 
   out_path->clear();
   out_path->reserve(elems.size());

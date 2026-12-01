@@ -449,5 +449,109 @@ TEST_F(P24bTypesAndFunctionsTest, HighFrequencyDateStringByteaAndMathFunctions) 
   sess.reset();
 }
 
+// =============================================================================
+// 5. Phase 2.4b Whole-Branch Review Findings Regression Suite
+// =============================================================================
+
+TEST_F(P24bTypesAndFunctionsTest, ReviewFindingsRegressionSuite) {
+  auto sess = db_->CreateSession();
+
+  // Finding #1 (Critical): `numeric * INTERVAL` constant folding must not
+  // abort in `TryFoldBinary` when LHS is `FLOAT8` and RHS is `INTERVAL`.
+  EXPECT_EQ(ScalarText(*sess, "SELECT 2 * INTERVAL '1 hour'"), "02:00:00");
+  EXPECT_EQ(ScalarText(*sess, "SELECT 1.5 * INTERVAL '30 seconds'"),
+            "00:00:45");
+
+  // Finding #2 (High): Year-boundary POSIX DST rules (southern hemisphere and
+  // extended negative hours crossing Jan 1).
+  EXPECT_EQ(
+      ScalarText(*sess,
+                 "SELECT TIMESTAMPTZ '2025-12-31 15:45:00+00' "
+                 "AT TIME ZONE 'SGT-8SDT,M3.1.0/0,J1/0:30'"),
+      "2025-12-31 23:45:00");
+  EXPECT_EQ(
+      ScalarText(*sess,
+                 "SELECT TIMESTAMPTZ '2022-12-31 21:30:00+00' "
+                 "AT TIME ZONE 'FOO-2FDT,M1.1.0/-1,M10.1.0/0'"),
+      "2023-01-01 00:30:00");
+
+  // Finding #3 (High): Extreme `INTERVAL` text literals return `22003` cleanly
+  // without `std::llround` / signed overflow UB.
+  EXPECT_EQ(ExecErr(*sess, "SELECT INTERVAL '99999999999999999999 us'")
+                .sql_state(),
+            SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(ExecErr(*sess, "SELECT INTERVAL 'P100000000000000000000Y'")
+                .sql_state(),
+            SqlState::NUMERIC_OUT_OF_RANGE);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              "SELECT INTERVAL '2000000000:00:00 2000000000:00:00'")
+          .sql_state(),
+      SqlState::NUMERIC_OUT_OF_RANGE);
+
+  // Finding #4 & #10 (High/Low): Large `DATE` values (`make_date(400000, 1, 1)`)
+  // never overflow `pg_days * kUsecsPerDay` in `EXTRACT` / `to_char`, and
+  // `1 BC` (`make_date(-1, 1, 1)`) reports `EXTRACT(YEAR) = -1`.
+  EXPECT_EQ(ScalarText(*sess, "SELECT EXTRACT(YEAR FROM make_date(400000, 1, 1))"),
+            "400000");
+  EXPECT_EQ(
+      ScalarText(*sess,
+                 "SELECT to_char(make_date(400000, 1, 1), 'YYYY-MM-DD')"),
+      "400000-01-01");
+  EXPECT_EQ(ScalarText(*sess, "SELECT EXTRACT(YEAR FROM make_date(-1, 1, 1))"),
+            "-1");
+  EXPECT_EQ(
+      ScalarText(*sess, "SELECT EXTRACT(CENTURY FROM make_date(-1, 1, 1))"),
+      "-1");
+
+  // Finding #5 (High): `jsonb_set` rejects unbraced non-array path strings
+  // with `22P02`.
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT jsonb_set('{"a": 1}'::jsonb, 'not_an_array', '2'::jsonb))")
+          .sql_state(),
+      SqlState::INVALID_TEXT_REPRESENTATION);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT jsonb_set('{"a": 1}'::jsonb, 'a b', '2'::jsonb))")
+          .sql_state(),
+      SqlState::INVALID_TEXT_REPRESENTATION);
+
+  // Finding #7 (Medium): `to_char(INTERVAL '-5 minutes', 'HH24:MI:SS')`
+  // preserves the negative sign even when `hours == 0`.
+  EXPECT_EQ(
+      ScalarText(*sess, "SELECT to_char(INTERVAL '-5 minutes', 'HH24:MI:SS')"),
+      "00:-05:00");
+
+  // Finding #8 (Medium): `MayRaiseRuntimeError` blocks `FALSE AND (...)` from
+  // swallowing `22P02` errors on faulting JSONB path/key operators.
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT FALSE AND ('{"a": 1}'::jsonb #> 'not_an_array' IS NOT NULL))")
+          .sql_state(),
+      SqlState::INVALID_TEXT_REPRESENTATION);
+
+  // Finding #9 (Low): Huge numeric timezone & >24h user POSIX timezone reject
+  // cleanly with `22023`.
+  EXPECT_EQ(ExecErr(*sess, "SET TIME ZONE '99999999999999999999'").sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ExecErr(*sess, "SET TIME ZONE 'FOO100'").sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Finding #11 (Low): Out-of-range binary `TIMESTAMPTZ` parameter rejects
+  // cleanly with `22008` in `Session::Bind`.
+  ASSERT_TRUE(sess->Parse("bin_tz", "SELECT $1::timestamptz", {1184}).ok());
+  std::string max_i64_be(8, '\0');
+  max_i64_be[0] = '\x7f';
+  for (size_t i = 1; i < 8; ++i) {
+    max_i64_be[i] = '\xff';
+  }
+  Status bin_st = sess->Bind("bin_tz_p", "bin_tz", {1}, {max_i64_be}, {});
+  EXPECT_FALSE(bin_st.ok());
+  EXPECT_EQ(bin_st.sql_state(), SqlState::DATETIME_FIELD_OVERFLOW);
+
+  sess.reset();
+}
+
 }  // namespace
 }  // namespace rocksql

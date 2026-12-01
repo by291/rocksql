@@ -526,10 +526,21 @@ Result<double> ExtractFromInterval(std::string_view field,
                         "interval units \"{}\" not supported", field);
 }
 
+DecomposedTimestamp DecomposePgDate(int64_t pg_days) noexcept {
+  DecomposedTimestamp d;
+  d.pg_days = pg_days;
+  datetime_utils::CivilFromPgDays(pg_days, &d.year, &d.month, &d.day);
+  return d;
+}
+
 Result<double> ExtractFromDateOrTimestamp(std::string_view field,
                                           const DecomposedTimestamp& d,
                                           bool has_tz, int32_t utc_offset_sec,
-                                          int64_t epoch_usecs) {
+                                          double epoch_secs) {
+  // PostgreSQL omits year 0: astronomical civil year 0 is `1 BC` (`-1`),
+  // civil year -1 is `2 BC` (`-2`), etc.
+  const int64_t pg_year = (d.year <= 0) ? (d.year - 1) : d.year;
+
   if (field == "millennium" || field == "millennia" || field == "mils") {
     return static_cast<double>(PgMillennium(d.year));
   }
@@ -537,13 +548,14 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
     return static_cast<double>(PgCentury(d.year));
   }
   if (field == "decade" || field == "decades" || field == "dec") {
-    return static_cast<double>(d.year / 10);
+    return static_cast<double>(pg_year / 10);
   }
   if (field == "year" || field == "years" || field == "y") {
-    return static_cast<double>(d.year);
+    return static_cast<double>(pg_year);
   }
   if (field == "isoyear") {
-    return static_cast<double>(IsoYearAndWeek(d.pg_days).first);
+    const int64_t iso_y = IsoYearAndWeek(d.pg_days).first;
+    return static_cast<double>((iso_y <= 0) ? (iso_y - 1) : iso_y);
   }
   if (field == "quarter") {
     return static_cast<double>((d.month - 1) / 3 + 1);
@@ -586,7 +598,7 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
     return static_cast<double>(d.second) * 1e6 + static_cast<double>(d.usec);
   }
   if (field == "epoch") {
-    return PgUsecsToUnixEpochSeconds(epoch_usecs);
+    return epoch_secs;
   }
   if (field == "timezone") {
     if (!has_tz) {
@@ -640,10 +652,11 @@ Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
 
   if (src_id == TypeId::DATE) {
     const int64_t pg_days = arg_vecs[1].GetDate(in_idx);
-    const int64_t pg_usecs = pg_days * kUsecsPerDay;
-    const DecomposedTimestamp d = DecomposePgTimestamp(pg_usecs);
+    const DecomposedTimestamp d = DecomposePgDate(pg_days);
+    const double epoch_secs =
+        static_cast<double>(pg_days + 10'957LL) * 86'400.0;
     auto res = ExtractFromDateOrTimestamp(field, d, /*has_tz=*/false, 0,
-                                          pg_usecs);
+                                          epoch_secs);
     if (!res.ok()) {
       return res.status();
     }
@@ -654,8 +667,8 @@ Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
   if (src_id == TypeId::TIMESTAMP) {
     const int64_t pg_usecs = arg_vecs[1].GetTimestamp(in_idx);
     const DecomposedTimestamp d = DecomposePgTimestamp(pg_usecs);
-    auto res = ExtractFromDateOrTimestamp(field, d, /*has_tz=*/false, 0,
-                                          pg_usecs);
+    auto res = ExtractFromDateOrTimestamp(
+        field, d, /*has_tz=*/false, 0, PgUsecsToUnixEpochSeconds(pg_usecs));
     if (!res.ok()) {
       return res.status();
     }
@@ -667,8 +680,9 @@ Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
     const int64_t utc_usecs = arg_vecs[1].GetTimestampTz(in_idx);
     const LocalTimeInfo local = CurrentTimeZone()->UtcToLocal(utc_usecs);
     const DecomposedTimestamp d = DecomposePgTimestamp(local.local_pg_usecs);
-    auto res = ExtractFromDateOrTimestamp(field, d, /*has_tz=*/true,
-                                          local.utc_offset_sec, utc_usecs);
+    auto res = ExtractFromDateOrTimestamp(
+        field, d, /*has_tz=*/true, local.utc_offset_sec,
+        PgUsecsToUnixEpochSeconds(utc_usecs));
     if (!res.ok()) {
       return res.status();
     }
@@ -1717,16 +1731,27 @@ std::string FormatTemporalToChar(std::string_view pattern,
 
 std::string FormatIntervalToChar(std::string_view pattern,
                                  const PgInterval& iv) {
-  DecomposedTimestamp pseudo;
-  pseudo.year = iv.months / 12;
-  pseudo.month = static_cast<unsigned>(std::abs(iv.months % 12) + 1);
-  pseudo.day = static_cast<unsigned>(std::abs(iv.days));
-  const int64_t abs_u = std::abs(iv.usecs);
-  pseudo.hour = static_cast<int>(abs_u / (3600LL * kUsecsPerSec));
-  pseudo.minute =
-      static_cast<int>((abs_u % (3600LL * kUsecsPerSec)) / (60LL * kUsecsPerSec));
-  pseudo.second = static_cast<int>((abs_u % (60LL * kUsecsPerSec)) / kUsecsPerSec);
-  pseudo.usec = static_cast<int>(abs_u % kUsecsPerSec);
+  // Compute unsigned magnitude of `iv.usecs` to avoid `std::abs(INT64_MIN)` UB,
+  // and preserve the negative sign across all non-zero time fields (matching
+  // PostgreSQL `to_char(INTERVAL '-5 minutes', 'HH24:MI:SS')` -> `00:-05:00`).
+  const bool neg_time = (iv.usecs < 0);
+  const uint64_t abs_u =
+      neg_time ? (uint64_t{0} - static_cast<uint64_t>(iv.usecs))
+               : static_cast<uint64_t>(iv.usecs);
+  constexpr uint64_t kHourUs = 3600ULL * static_cast<uint64_t>(kUsecsPerSec);
+  constexpr uint64_t kMinUs = 60ULL * static_cast<uint64_t>(kUsecsPerSec);
+  constexpr uint64_t kSecUs = static_cast<uint64_t>(kUsecsPerSec);
+
+  const int64_t abs_h = static_cast<int64_t>(abs_u / kHourUs);
+  const int64_t abs_m = static_cast<int64_t>((abs_u % kHourUs) / kMinUs);
+  const int64_t abs_s = static_cast<int64_t>((abs_u % kMinUs) / kSecUs);
+  const int64_t abs_us = static_cast<int64_t>(abs_u % kSecUs);
+
+  const int64_t signed_h = neg_time ? -abs_h : abs_h;
+  const int64_t signed_m = neg_time ? -abs_m : abs_m;
+  const int64_t signed_s = neg_time ? -abs_s : abs_s;
+  const int64_t signed_ms = neg_time ? -(abs_us / 1000) : (abs_us / 1000);
+  const int64_t signed_us = neg_time ? -abs_us : abs_us;
 
   // Format common interval tokens (`YYYY`, `MM`, `DD`, `HH24`, `MI`, `SS`,
   // `MS`, `US`), preserving literal text.
@@ -1779,22 +1804,22 @@ std::string FormatIntervalToChar(std::string_view pattern,
       out.append(FormatIntField(iv.days, 2, fm));
       pos += 2;
     } else if (match_ci("HH24") || match_ci("HH12")) {
-      out.append(FormatIntField(iv.usecs / (3600LL * kUsecsPerSec), 2, fm));
+      out.append(FormatIntField(signed_h, 2, fm));
       pos += 4;
     } else if (match_ci("HH")) {
-      out.append(FormatIntField(iv.usecs / (3600LL * kUsecsPerSec), 2, fm));
+      out.append(FormatIntField(signed_h, 2, fm));
       pos += 2;
     } else if (match_ci("MI")) {
-      out.append(FormatIntField(pseudo.minute, 2, fm));
+      out.append(FormatIntField(signed_m, 2, fm));
       pos += 2;
     } else if (match_ci("SS")) {
-      out.append(FormatIntField(pseudo.second, 2, fm));
+      out.append(FormatIntField(signed_s, 2, fm));
       pos += 2;
     } else if (match_ci("MS")) {
-      out.append(FormatIntField(pseudo.usec / 1000, 3, fm));
+      out.append(FormatIntField(signed_ms, 3, fm));
       pos += 2;
     } else if (match_ci("US")) {
-      out.append(FormatIntField(pseudo.usec, 6, fm));
+      out.append(FormatIntField(signed_us, 6, fm));
       pos += 2;
     } else {
       out.push_back(pattern[pos++]);
@@ -1821,10 +1846,9 @@ Status EvalToCharRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   if (val_id == TypeId::DATE) {
-    const int64_t pg_usecs =
-        static_cast<int64_t>(arg_vecs[0].GetDate(in_idx)) * kUsecsPerDay;
+    const int64_t pg_days = arg_vecs[0].GetDate(in_idx);
     dst->SetText(out_idx,
-                 FormatTemporalToChar(fmt_str, DecomposePgTimestamp(pg_usecs),
+                 FormatTemporalToChar(fmt_str, DecomposePgDate(pg_days),
                                       /*has_tz=*/false, 0, ""));
     return Status::Ok();
   }

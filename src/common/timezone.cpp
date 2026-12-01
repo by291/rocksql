@@ -17,6 +17,7 @@
 #include "common/timezone.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -446,8 +447,10 @@ bool EvalPosixRuleAtUtc(const TimeZoneSpec::PosixRule& rule,
     return true;
   }
 
-  // Approximate local year using standard offset to compute this year's DST
-  // transition instants in UTC.
+  // Approximate local year using standard offset, then evaluate DST transition
+  // instants across `{year - 1, year, year + 1}` so southern-hemisphere or
+  // extended-hour (`/-1`, `/25`) rules crossing Dec 31 / Jan 1 never pick the
+  // wrong calendar year's transition.
   const int64_t approx_local = utc_unix_sec + rule.std_offset_sec;
   int64_t approx_days = approx_local / 86400LL;
   if (approx_local % 86400LL < 0) {
@@ -455,20 +458,34 @@ bool EvalPosixRuleAtUtc(const TimeZoneSpec::PosixRule& rule,
   }
   const int64_t year = CivilYearFromUnixDays(approx_days);
 
-  // `dst_start` is specified in standard local time; `dst_end` is specified in
-  // daylight local time.
-  const int64_t start_utc =
-      EvalPosixChangeLocalUnixSec(rule.dst_start, year) - rule.std_offset_sec;
-  const int64_t end_utc =
-      EvalPosixChangeLocalUnixSec(rule.dst_end, year) - rule.dst_offset_sec;
+  struct PosixTransition {
+    int64_t utc_sec = 0;
+    bool enters_dst = false;
+  };
+  std::array<PosixTransition, 6> events{};
+  size_t idx = 0;
+  for (int64_t y = year - 1; y <= year + 1; ++y) {
+    // `dst_start` is specified in standard local time; `dst_end` is specified
+    // in daylight local time.
+    events[idx++] = PosixTransition{
+        EvalPosixChangeLocalUnixSec(rule.dst_start, y) - rule.std_offset_sec,
+        true};
+    events[idx++] = PosixTransition{
+        EvalPosixChangeLocalUnixSec(rule.dst_end, y) - rule.dst_offset_sec,
+        false};
+  }
+  std::sort(events.begin(), events.end(),
+            [](const PosixTransition& a, const PosixTransition& b) noexcept {
+              return a.utc_sec < b.utc_sec;
+            });
 
-  bool in_dst = false;
-  if (start_utc < end_utc) {
-    // Northern hemisphere (spring -> fall).
-    in_dst = (utc_unix_sec >= start_utc && utc_unix_sec < end_utc);
-  } else {
-    // Southern hemisphere (fall -> spring across New Year).
-    in_dst = (utc_unix_sec >= start_utc || utc_unix_sec < end_utc);
+  bool in_dst = !events.front().enters_dst;
+  for (const PosixTransition& ev : events) {
+    if (utc_unix_sec >= ev.utc_sec) {
+      in_dst = ev.enters_dst;
+    } else {
+      break;
+    }
   }
 
   *out_offset_sec = in_dst ? rule.dst_offset_sec : rule.std_offset_sec;
@@ -560,6 +577,9 @@ bool ParseTzifBlock(const std::vector<uint8_t>& buf, size_t offset,
   for (uint32_t i = 0; i < typecnt; ++i) {
     const uint8_t* rec = buf.data() + ttinfo_off + i * 6u;
     const int32_t utoff = ReadBeI32(rec);
+    if (utoff == std::numeric_limits<int32_t>::min()) {
+      return false;
+    }
     const bool isdst = (rec[4] != 0);
     const uint8_t desig = rec[5];
 
@@ -911,8 +931,13 @@ LocalTimeInfo TimeZoneSpec::UtcToLocal(int64_t utc_pg_usecs) const noexcept {
   LookupUtcUnixSec(utc_unix_sec, &offset_sec, &is_dst, &abbr);
 
   LocalTimeInfo info;
-  info.local_pg_usecs =
-      utc_pg_usecs + static_cast<int64_t>(offset_sec) * kUsecsPerSec;
+  const int64_t off_usecs = static_cast<int64_t>(offset_sec) * kUsecsPerSec;
+  int64_t local_usecs = 0;
+  if (__builtin_add_overflow(utc_pg_usecs, off_usecs, &local_usecs)) {
+    local_usecs = (off_usecs >= 0) ? std::numeric_limits<int64_t>::max()
+                                   : std::numeric_limits<int64_t>::min();
+  }
+  info.local_pg_usecs = local_usecs;
   info.utc_offset_sec = offset_sec;
   info.is_dst = is_dst;
   info.abbr = std::move(abbr);
@@ -921,8 +946,14 @@ LocalTimeInfo TimeZoneSpec::UtcToLocal(int64_t utc_pg_usecs) const noexcept {
 
 int64_t TimeZoneSpec::LocalToUtc(int64_t local_pg_usecs) const noexcept {
   if (is_fixed_) {
-    return local_pg_usecs -
-           static_cast<int64_t>(fixed_offset_sec_) * kUsecsPerSec;
+    const int64_t off_usecs =
+        static_cast<int64_t>(fixed_offset_sec_) * kUsecsPerSec;
+    int64_t utc_usecs = 0;
+    if (__builtin_sub_overflow(local_pg_usecs, off_usecs, &utc_usecs)) {
+      return (off_usecs >= 0) ? std::numeric_limits<int64_t>::min()
+                              : std::numeric_limits<int64_t>::max();
+    }
+    return utc_usecs;
   }
 
   int64_t local_pg_sec = local_pg_usecs / kUsecsPerSec;
@@ -971,7 +1002,16 @@ int64_t TimeZoneSpec::LocalToUtc(int64_t local_pg_usecs) const noexcept {
   }
 
   const int64_t utc_unix_sec = local_unix_sec - chosen_off;
-  return (utc_unix_sec - kPgEpochUnixSec) * kUsecsPerSec + sub_usec;
+  int64_t scaled_sec = 0;
+  int64_t out_usecs = 0;
+  if (__builtin_mul_overflow(utc_unix_sec - kPgEpochUnixSec, kUsecsPerSec,
+                             &scaled_sec) ||
+      __builtin_add_overflow(scaled_sec, sub_usec, &out_usecs)) {
+    return (utc_unix_sec >= kPgEpochUnixSec)
+               ? std::numeric_limits<int64_t>::max()
+               : std::numeric_limits<int64_t>::min();
+  }
+  return out_usecs;
 }
 
 // =============================================================================
@@ -1061,7 +1101,7 @@ Result<std::shared_ptr<const TimeZoneSpec>> ResolveTimeZone(
       auto [ptr, ec] = std::from_chars(num_sv.data(),
                                        num_sv.data() + num_sv.size(), hours);
       if (ec == std::errc{} && ptr == num_sv.data() + num_sv.size() &&
-          std::isfinite(hours)) {
+          std::isfinite(hours) && std::abs(hours) <= 24.0) {
         const int64_t secs = std::llround(hours * 3600.0);
         if (secs >= -kMaxUtcOffsetSec && secs <= kMaxUtcOffsetSec) {
           resolved = TimeZoneSpec::MakeFixed(
@@ -1100,9 +1140,18 @@ Result<std::shared_ptr<const TimeZoneSpec>> ResolveTimeZone(
   }
 
   // 7. Generic POSIX TZ string fallback (e.g. `EST5EDT,M3.2.0,M11.1.0`).
+  //    Enforce `kMaxUtcOffsetSec` on user-supplied POSIX offsets (whereas TZif
+  //    footers may legitimately carry wider historical offsets).
   if (!resolved) {
     TimeZoneSpec::PosixRule posix = ParsePosixTzFooter(spec);
-    if (posix.valid) {
+    const bool offsets_in_range =
+        posix.valid &&
+        std::abs(static_cast<int64_t>(posix.std_offset_sec)) <=
+            kMaxUtcOffsetSec &&
+        (!posix.has_dst ||
+         std::abs(static_cast<int64_t>(posix.dst_offset_sec)) <=
+             kMaxUtcOffsetSec);
+    if (offsets_in_range) {
       if (!posix.has_dst) {
         resolved = TimeZoneSpec::MakeFixed(
             std::string(spec), posix.std_offset_sec, posix.std_abbr);
@@ -1134,21 +1183,24 @@ Result<std::shared_ptr<const TimeZoneSpec>> ResolveTimeZone(
 
 std::string FormatPgUtcOffset(int32_t offset_sec) {
   const bool neg = (offset_sec < 0);
-  const int32_t mag = neg ? -offset_sec : offset_sec;
-  const int hh = mag / 3600;
-  const int mm = (mag % 3600) / 60;
-  const int ss = mag % 60;
+  const int64_t mag = neg ? -static_cast<int64_t>(offset_sec)
+                          : static_cast<int64_t>(offset_sec);
+  const int64_t hh = mag / 3600;
+  const int64_t mm = (mag % 3600) / 60;
+  const int64_t ss = mag % 60;
 
-  char buf[16];
+  char buf[32];
   int len = 0;
   if (ss != 0) {
-    len = std::snprintf(buf, sizeof(buf), "%c%02d:%02d:%02d", neg ? '-' : '+',
-                        hh, mm, ss);
+    len = std::snprintf(buf, sizeof(buf), "%c%02lld:%02lld:%02lld",
+                        neg ? '-' : '+', static_cast<long long>(hh),
+                        static_cast<long long>(mm), static_cast<long long>(ss));
   } else if (mm != 0) {
-    len = std::snprintf(buf, sizeof(buf), "%c%02d:%02d", neg ? '-' : '+', hh,
-                        mm);
+    len = std::snprintf(buf, sizeof(buf), "%c%02lld:%02lld", neg ? '-' : '+',
+                        static_cast<long long>(hh), static_cast<long long>(mm));
   } else {
-    len = std::snprintf(buf, sizeof(buf), "%c%02d", neg ? '-' : '+', hh);
+    len = std::snprintf(buf, sizeof(buf), "%c%02lld", neg ? '-' : '+',
+                        static_cast<long long>(hh));
   }
   return std::string(buf, static_cast<size_t>(len));
 }

@@ -975,6 +975,52 @@ bool ParseHmsUsecs(std::string_view tok, int64_t* out_usecs) noexcept {
   return true;
 }
 
+// Bounds-checked double -> int64_t rounding and checked int64_t accumulation
+// helpers protecting `INTERVAL` parsers against `std::llround` domain UB and
+// signed 64-bit overflow.
+bool CheckedRoundDoubleToInt64(double val, int64_t* out) noexcept {
+  constexpr double kSafeMax = 9.223372036854774e18;
+  if (!std::isfinite(val) || val < -kSafeMax || val > kSafeMax) {
+    return false;
+  }
+  *out = static_cast<int64_t>(std::llround(val));
+  return true;
+}
+
+bool CheckedTruncDoubleToInt64(double val, int64_t* out) noexcept {
+  constexpr double kSafeMax = 9.223372036854774e18;
+  if (!std::isfinite(val) || val < -kSafeMax || val > kSafeMax) {
+    return false;
+  }
+  *out = static_cast<int64_t>(std::trunc(val));
+  return true;
+}
+
+bool CheckedAddScaledDouble(int64_t* acc, double val, double scale) noexcept {
+  int64_t delta = 0;
+  if (!CheckedRoundDoubleToInt64(val * scale, &delta)) {
+    return false;
+  }
+  return !__builtin_add_overflow(*acc, delta, acc);
+}
+
+bool CheckedAddWholeAndFrac(int64_t* whole_acc, int64_t* frac_acc, double val,
+                            double frac_scale) noexcept {
+  int64_t whole = 0;
+  if (!CheckedTruncDoubleToInt64(val, &whole)) {
+    return false;
+  }
+  if (__builtin_add_overflow(*whole_acc, whole, whole_acc)) {
+    return false;
+  }
+  const double frac = val - std::trunc(val);
+  return CheckedAddScaledDouble(frac_acc, frac, frac_scale);
+}
+
+bool CheckedNegateI64(int64_t* v) noexcept {
+  return !__builtin_sub_overflow(int64_t{0}, *v, v);
+}
+
 // Parses ISO-8601 duration strings (`P[n]Y[n]M[n]W[n]D[T[n]H[n]M[n]S]`).
 Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
   bool global_neg = false;
@@ -1051,22 +1097,18 @@ Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
 
     const char unit = ToLowerAscii(s[pos++]);
     parsed_any = true;
+    bool ok_arith = true;
     if (!in_time) {
       if (unit == 'y') {
-        months += std::llround(val * 12.0);
+        ok_arith = CheckedAddScaledDouble(&months, val, 12.0);
       } else if (unit == 'm') {
-        const double whole = std::trunc(val);
-        months += static_cast<int64_t>(whole);
-        days += std::llround((val - whole) * 30.0);
+        ok_arith = CheckedAddWholeAndFrac(&months, &days, val, 30.0);
       } else if (unit == 'w') {
-        const double d = val * 7.0;
-        const double whole = std::trunc(d);
-        days += static_cast<int64_t>(whole);
-        usecs += std::llround((d - whole) * static_cast<double>(kUsecsPerDay));
+        ok_arith = CheckedAddWholeAndFrac(&days, &usecs, val * 7.0,
+                                          static_cast<double>(kUsecsPerDay));
       } else if (unit == 'd') {
-        const double whole = std::trunc(val);
-        days += static_cast<int64_t>(whole);
-        usecs += std::llround((val - whole) * static_cast<double>(kUsecsPerDay));
+        ok_arith = CheckedAddWholeAndFrac(&days, &usecs, val,
+                                          static_cast<double>(kUsecsPerDay));
       } else {
         return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
                              "invalid input syntax for type interval: \"" +
@@ -1074,16 +1116,23 @@ Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
       }
     } else {
       if (unit == 'h') {
-        usecs += std::llround(val * 3600.0 * static_cast<double>(kUsecsPerSec));
+        ok_arith = CheckedAddScaledDouble(
+            &usecs, val, 3600.0 * static_cast<double>(kUsecsPerSec));
       } else if (unit == 'm') {
-        usecs += std::llround(val * 60.0 * static_cast<double>(kUsecsPerSec));
+        ok_arith = CheckedAddScaledDouble(
+            &usecs, val, 60.0 * static_cast<double>(kUsecsPerSec));
       } else if (unit == 's') {
-        usecs += std::llround(val * static_cast<double>(kUsecsPerSec));
+        ok_arith = CheckedAddScaledDouble(&usecs, val,
+                                          static_cast<double>(kUsecsPerSec));
       } else {
         return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
                              "invalid input syntax for type interval: \"" +
                                  std::string(raw) + "\"");
       }
+    }
+    if (!ok_arith) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "interval out of range");
     }
   }
 
@@ -1094,9 +1143,11 @@ Result<Value> ParseIso8601Interval(std::string_view raw, std::string_view s) {
   }
 
   if (global_neg) {
-    months = -months;
-    days = -days;
-    usecs = -usecs;
+    if (!CheckedNegateI64(&months) || !CheckedNegateI64(&days) ||
+        !CheckedNegateI64(&usecs)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "interval out of range");
+    }
   }
 
   if (months < std::numeric_limits<int32_t>::min() ||
@@ -1173,77 +1224,68 @@ Result<Value> ParseIntervalText(std::string_view raw) {
   int64_t days = 0;
   int64_t usecs = 0;
 
-  auto apply_unit = [&](double val, std::string_view raw_unit) -> bool {
+  // Returns Status::Ok() on match, INVALID_DATETIME_FORMAT on unrecognized
+  // unit, or NUMERIC_OUT_OF_RANGE on 64-bit/double overflow.
+  auto apply_unit = [&](double val, std::string_view raw_unit) -> Status {
     std::string u;
     u.reserve(raw_unit.size());
     for (char ch : raw_unit) {
       u.push_back(ToLowerAscii(ch));
     }
 
+    bool recognized = true;
+    bool ok_arith = true;
+
     if (u == "millennium" || u == "millennia" || u == "mil" || u == "mils") {
-      months += std::llround(val * 12000.0);
-      return true;
+      ok_arith = CheckedAddScaledDouble(&months, val, 12000.0);
+    } else if (u == "century" || u == "centuries" || u == "cent" ||
+               u == "cents" || u == "c") {
+      ok_arith = CheckedAddScaledDouble(&months, val, 1200.0);
+    } else if (u == "decade" || u == "decades" || u == "dec" || u == "decs") {
+      ok_arith = CheckedAddScaledDouble(&months, val, 120.0);
+    } else if (u == "y" || u == "yr" || u == "yrs" || u == "year" ||
+               u == "years") {
+      ok_arith = CheckedAddWholeAndFrac(&months, &days, val * 12.0, 30.0);
+    } else if (u == "mon" || u == "mons" || u == "month" || u == "months") {
+      ok_arith = CheckedAddWholeAndFrac(&months, &days, val, 30.0);
+    } else if (u == "w" || u == "week" || u == "weeks") {
+      ok_arith = CheckedAddWholeAndFrac(&days, &usecs, val * 7.0,
+                                        static_cast<double>(kUsecsPerDay));
+    } else if (u == "d" || u == "day" || u == "days") {
+      ok_arith = CheckedAddWholeAndFrac(&days, &usecs, val,
+                                        static_cast<double>(kUsecsPerDay));
+    } else if (u == "h" || u == "hr" || u == "hrs" || u == "hour" ||
+               u == "hours") {
+      ok_arith = CheckedAddScaledDouble(
+          &usecs, val, 3600.0 * static_cast<double>(kUsecsPerSec));
+    } else if (u == "m" || u == "min" || u == "mins" || u == "minute" ||
+               u == "minutes") {
+      ok_arith = CheckedAddScaledDouble(
+          &usecs, val, 60.0 * static_cast<double>(kUsecsPerSec));
+    } else if (u == "s" || u == "sec" || u == "secs" || u == "second" ||
+               u == "seconds") {
+      ok_arith = CheckedAddScaledDouble(&usecs, val,
+                                        static_cast<double>(kUsecsPerSec));
+    } else if (u == "ms" || u == "msec" || u == "msecs" ||
+               u == "millisecond" || u == "milliseconds") {
+      ok_arith = CheckedAddScaledDouble(&usecs, val, 1000.0);
+    } else if (u == "us" || u == "usec" || u == "usecs" ||
+               u == "microsecond" || u == "microseconds") {
+      ok_arith = CheckedAddScaledDouble(&usecs, val, 1.0);
+    } else {
+      recognized = false;
     }
-    if (u == "century" || u == "centuries" || u == "cent" || u == "cents" ||
-        u == "c") {
-      months += std::llround(val * 1200.0);
-      return true;
+
+    if (!recognized) {
+      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                           "invalid input syntax for type interval: \"" +
+                               std::string(raw) + "\"");
     }
-    if (u == "decade" || u == "decades" || u == "dec" || u == "decs") {
-      months += std::llround(val * 120.0);
-      return true;
+    if (!ok_arith) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "interval out of range");
     }
-    if (u == "y" || u == "yr" || u == "yrs" || u == "year" || u == "years") {
-      const double m = val * 12.0;
-      const double whole = std::trunc(m);
-      months += static_cast<int64_t>(whole);
-      days += std::llround((m - whole) * 30.0);
-      return true;
-    }
-    if (u == "mon" || u == "mons" || u == "month" || u == "months") {
-      const double whole = std::trunc(val);
-      months += static_cast<int64_t>(whole);
-      days += std::llround((val - whole) * 30.0);
-      return true;
-    }
-    if (u == "w" || u == "week" || u == "weeks") {
-      const double d = val * 7.0;
-      const double whole = std::trunc(d);
-      days += static_cast<int64_t>(whole);
-      usecs += std::llround((d - whole) * static_cast<double>(kUsecsPerDay));
-      return true;
-    }
-    if (u == "d" || u == "day" || u == "days") {
-      const double whole = std::trunc(val);
-      days += static_cast<int64_t>(whole);
-      usecs += std::llround((val - whole) * static_cast<double>(kUsecsPerDay));
-      return true;
-    }
-    if (u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours") {
-      usecs += std::llround(val * 3600.0 * static_cast<double>(kUsecsPerSec));
-      return true;
-    }
-    if (u == "m" || u == "min" || u == "mins" || u == "minute" ||
-        u == "minutes") {
-      usecs += std::llround(val * 60.0 * static_cast<double>(kUsecsPerSec));
-      return true;
-    }
-    if (u == "s" || u == "sec" || u == "secs" || u == "second" ||
-        u == "seconds") {
-      usecs += std::llround(val * static_cast<double>(kUsecsPerSec));
-      return true;
-    }
-    if (u == "ms" || u == "msec" || u == "msecs" || u == "millisecond" ||
-        u == "milliseconds") {
-      usecs += std::llround(val * 1000.0);
-      return true;
-    }
-    if (u == "us" || u == "usec" || u == "usecs" || u == "microsecond" ||
-        u == "microseconds") {
-      usecs += std::llround(val);
-      return true;
-    }
-    return false;
+    return Status::Ok();
   };
 
   for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1257,7 +1299,10 @@ Result<Value> ParseIntervalText(std::string_view raw) {
                              "invalid input syntax for type interval: \"" +
                                  std::string(raw) + "\"");
       }
-      usecs += hms_us;
+      if (__builtin_add_overflow(usecs, hms_us, &usecs)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "interval out of range");
+      }
       continue;
     }
 
@@ -1316,17 +1361,17 @@ Result<Value> ParseIntervalText(std::string_view raw) {
       }
     }
 
-    if (!apply_unit(val, unit_sv)) {
-      return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
-                           "invalid input syntax for type interval: \"" +
-                               std::string(raw) + "\"");
+    if (Status st = apply_unit(val, unit_sv); !st.ok()) {
+      return st;
     }
   }
 
   if (has_ago) {
-    months = -months;
-    days = -days;
-    usecs = -usecs;
+    if (!CheckedNegateI64(&months) || !CheckedNegateI64(&days) ||
+        !CheckedNegateI64(&usecs)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "interval out of range");
+    }
   }
 
   if (months < std::numeric_limits<int32_t>::min() ||
