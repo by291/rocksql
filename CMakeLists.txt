@@ -77,6 +77,7 @@ add_library(rocksql_core STATIC
   src/optimizer/index_selection.cpp
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
+  src/optimizer/physical_properties.cpp
   src/optimizer/join_order.cpp
   src/optimizer/param_substitution.cpp
   src/optimizer/subquery_decorrelate.cpp
@@ -211,6 +212,7 @@ if(BUILD_TESTING)
     tests/unit/p3_2a_stats_cost_test.cpp
     tests/unit/p3_2a_ec_outerjoin_test.cpp
     tests/unit/p3_2b_reverse_scan_test.cpp
+    tests/unit/p3_2b_physical_props_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
@@ -259,6 +261,7 @@ if(BUILD_TESTING)
     tests/integration/p3_1b_r3_agg_join_spill_test.cpp
     tests/integration/p3_2a_auto_analyze_test.cpp
     tests/integration/p3_2a_cbo_ec_outerjoin_test.cpp
+    tests/integration/p3_2b_sort_elim_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

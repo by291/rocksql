@@ -1801,22 +1801,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
 // `OFFSET` `BoundExpr`, returning `std::nullopt` for dynamic expressions
 // (parameters, scalar functions, or subqueries) or `NULL`.
 std::optional<int64_t> ExtractConstLimitValue(const BoundExpr* expr) noexcept {
-  if (expr == nullptr || expr->kind != BoundExprKind::CONSTANT) {
-    return std::nullopt;
-  }
-
-  const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
-  if (v.IsNull()) {
-    return std::nullopt;
-  }
-
-  if (v.Type().id == TypeId::INT8) {
-    return std::max<int64_t>(0, v.GetInt8());
-  }
-  if (v.Type().id == TypeId::INT4) {
-    return std::max<int64_t>(0, static_cast<int64_t>(v.GetInt4()));
-  }
-  return std::nullopt;
+  return CostModel::ExtractConstLimitValue(expr);
 }
 
 // Estimates post-LIMIT/OFFSET row cardinality. Constant expressions use exact
@@ -3539,6 +3524,66 @@ CostEstimate CostModel::EstimateLogicalJoinStep(
   }
 
   return CostEstimate{out_rows, step_cost, std::min(startup_cost, step_cost)};
+}
+
+std::optional<int64_t> CostModel::ExtractConstLimitValue(
+    const BoundExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::CONSTANT) {
+    return std::nullopt;
+  }
+
+  const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
+  if (v.IsNull()) {
+    return std::nullopt;
+  }
+
+  if (v.Type().id == TypeId::INT8) {
+    return std::max<int64_t>(0, v.GetInt8());
+  }
+  if (v.Type().id == TypeId::INT4) {
+    return std::max<int64_t>(0, static_cast<int64_t>(v.GetInt4()));
+  }
+  return std::nullopt;
+}
+
+CostEstimate CostModel::EstimateSortCost(
+    const CostEstimate& child_est) noexcept {
+  const double rows = std::max(0.0, child_est.rows);
+  const double sort_cost = rows * std::log2(std::max(2.0, rows)) * 0.5;
+  const double total = child_est.cost + sort_cost;
+  return CostEstimate{rows, total, total};
+}
+
+CostEstimate CostModel::EstimateTopNHeapCost(const CostEstimate& child_est,
+                                             double fetch_rows) noexcept {
+  const double rows = std::max(0.0, child_est.rows);
+  const double k = std::max(1.0, fetch_rows);
+
+  if (k < rows) {
+    const double heap_cost = rows * std::log2(std::max(2.0, k)) * 0.35;
+    const double total = child_est.cost + heap_cost;
+    return CostEstimate{std::min(rows, k), total, total};
+  }
+
+  // When `K >= child_est.rows`, a bounded heap inspects every row and provides
+  // no asymptotic reduction over a full sort.
+  const CostEstimate sort_est = EstimateSortCost(child_est);
+  return CostEstimate{std::min(rows, std::max(0.0, fetch_rows)), sort_est.cost,
+                      sort_est.startup_cost};
+}
+
+CostEstimate CostModel::EstimateBoundedLimitCost(
+    const CostEstimate& child_est, double fetch_rows) noexcept {
+  const double rows = std::max(0.0, child_est.rows);
+  const double child_startup =
+      std::clamp(child_est.startup_cost, 0.0, std::max(0.0, child_est.cost));
+  const double run_cost = std::max(0.0, child_est.cost - child_startup);
+  const double clamped_fetch = std::min(rows, std::max(0.0, fetch_rows));
+  const double fetch_frac =
+      (rows > 0.0) ? std::clamp(clamped_fetch / rows, 0.0, 1.0) : 0.0;
+
+  return CostEstimate{clamped_fetch, child_startup + run_cost * fetch_frac,
+                      child_startup};
 }
 
 }  // namespace rocksql

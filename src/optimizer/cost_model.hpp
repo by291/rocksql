@@ -147,6 +147,29 @@ class CostModel {
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(
       const PhysicalPlanNode& node, const Catalog* catalog);
+
+  // Extracts a non-negative compile-time constant integer from a `LIMIT` or
+  // `OFFSET` `BoundExpr`, returning `std::nullopt` for dynamic expressions
+  // (parameters, scalar functions, or subqueries) or SQL `NULL`.
+  [[nodiscard]] static std::optional<int64_t> ExtractConstLimitValue(
+      const BoundExpr* expr) noexcept;
+
+  // Estimates full `Sort` cost (`rows * log2(max(2, rows)) * 0.5`) above a
+  // child subtree, charging 100% of total cost as `startup_cost` (pipeline
+  // breaker).
+  [[nodiscard]] static CostEstimate EstimateSortCost(
+      const CostEstimate& child_est) noexcept;
+
+  // Estimates bounded `TopN` heap cost (`rows * log2(max(2, fetch_rows)) * 0.35`
+  // when `fetch_rows < child_est.rows`, falling back to `EstimateSortCost`).
+  [[nodiscard]] static CostEstimate EstimateTopNHeapCost(
+      const CostEstimate& child_est, double fetch_rows) noexcept;
+
+  // Estimates effective cost of pulling at most `fetch_rows` from a child
+  // subtree, preserving full `startup_cost` and prorating streaming run cost
+  // (`cost - startup_cost`) by `min(fetch_rows, child.rows) / child.rows`.
+  [[nodiscard]] static CostEstimate EstimateBoundedLimitCost(
+      const CostEstimate& child_est, double fetch_rows) noexcept;
 };
 
 }  // namespace rocksql

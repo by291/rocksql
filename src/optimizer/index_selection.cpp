@@ -2050,4 +2050,123 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
                                 snapshot_read_ts);
 }
 
+std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
+    const LogicalGet& get, const BoundExpr* filter_predicate,
+    const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
+    std::optional<bool> unique_nulls_first, const Catalog* catalog) {
+  if (get.table == nullptr) {
+    return std::nullopt;
+  }
+
+  std::vector<uint32_t> key_cols;
+  if (!index.has_value()) {
+    if (get.table->has_hidden_rowid || get.table->pk_col_indices.empty()) {
+      return std::nullopt;
+    }
+    key_cols = get.table->pk_col_indices;
+  } else {
+    if (index->key_columns.empty()) {
+      return std::nullopt;
+    }
+    key_cols.reserve(index->key_columns.size());
+    for (const IndexColumnDef& kc : index->key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+  }
+
+  // Attempt to consume eligible predicates from `filter_predicate` into tight
+  // single-range or multi-range index bounds before falling back to a full
+  // index scan over `[prefix, PrefixUpperBound(prefix))`.
+  std::optional<IndexCandidateEval> best;
+  std::vector<std::unique_ptr<BoundExpr>> conjuncts;
+
+  if (filter_predicate != nullptr) {
+    FlattenAndConjuncts(filter_predicate->Clone(), &conjuncts);
+
+    std::set<uint32_t> needed_table_cols(get.projected_col_indices.begin(),
+                                         get.projected_col_indices.end());
+
+    std::vector<std::optional<ExtractedPredicate>> extracted;
+    extracted.reserve(conjuncts.size());
+
+    struct TopOrInfo {
+      size_t conjunct_idx = 0;
+      std::vector<const BoundExpr*> disjuncts;
+    };
+    std::vector<TopOrInfo> top_ors;
+
+    for (size_t i = 0; i < conjuncts.size(); ++i) {
+      const BoundExpr* c = conjuncts[i].get();
+      extracted.push_back(c ? TryExtractColPredicate(*c, get) : std::nullopt);
+
+      if (c != nullptr && c->kind == BoundExprKind::BOOL &&
+          static_cast<const BoundBoolExpr&>(*c).op == BoolOp::OR) {
+        std::vector<const BoundExpr*> disjuncts;
+        CollectOrDisjunctViews(c, &disjuncts);
+        if (!disjuncts.empty() && disjuncts.size() <= kMaxIndexOrBranches) {
+          top_ors.push_back(TopOrInfo{i, std::move(disjuncts)});
+        }
+      }
+    }
+
+    std::optional<TableStats> tbl_stats;
+    if (catalog != nullptr) {
+      tbl_stats = catalog->GetTableStats(get.table->table_id);
+    }
+    const bool has_stats = tbl_stats.has_value();
+
+    auto accept_if_better = [&](std::optional<IndexCandidateEval> cand) {
+      if (cand.has_value() &&
+          (!best.has_value() ||
+           IsBetterCostedCandidate(*cand, *best, has_stats))) {
+        best = std::move(cand);
+      }
+    };
+
+    accept_if_better(EvaluateSingleRangeCandidate(
+        *get.table, index, key_cols, conjuncts, extracted, get,
+        needed_table_cols, tbl_stats, catalog));
+
+    for (const TopOrInfo& info : top_ors) {
+      std::vector<std::vector<const BoundExpr*>> combos;
+      combos.reserve(info.disjuncts.size());
+      for (const BoundExpr* d : info.disjuncts) {
+        combos.push_back({d});
+      }
+      accept_if_better(EvaluateMultiRangeCandidate(
+          *get.table, index, key_cols, conjuncts, extracted,
+          {info.conjunct_idx}, combos, get, needed_table_cols, tbl_stats,
+          catalog));
+    }
+  }
+
+  OrderedIndexCandidate result;
+  if (best.has_value()) {
+    result.spec = std::move(best->spec);
+
+    std::vector<std::unique_ptr<BoundExpr>> residual;
+    for (size_t i = 0; i < conjuncts.size(); ++i) {
+      if (!best->consumed[i]) {
+        residual.push_back(std::move(conjuncts[i]));
+      }
+    }
+    result.residual_predicate = CombineAndConjuncts(std::move(residual));
+  } else {
+    // Full-index scan: one unconstrained `IndexScanRange{}` with the entire
+    // original filter preserved intact as residual above the scan.
+    result.spec.index = index;
+    result.spec.ranges.push_back(IndexScanRange{});
+    if (filter_predicate != nullptr) {
+      result.residual_predicate = filter_predicate->Clone();
+    }
+  }
+
+  result.spec.scan_direction = scan_direction;
+  result.spec.unique_nulls_first = unique_nulls_first;
+  result.spec.is_covering = optimizer_detail::ComputeIsCovering(
+      *get.table, result.spec, get.projected_col_indices);
+
+  return result;
+}
+
 }  // namespace rocksql

@@ -1,0 +1,176 @@
+#pragma once
+
+// =============================================================================
+// optimizer/physical_properties.hpp — OrderSpec, Interesting Orders & Properties
+// =============================================================================
+//
+// Models physical ordering guarantees (`OrderSpec`) and supporting logical
+// facts (`EquivalenceClassSet`, `constant_bindings`, `non_null_bindings`) in
+// logical `ColumnBinding` space so `PhysicalPlanner` can:
+//
+//   1. Push required orderings (`OrderSpec`) top-down from `LogicalSort` and
+//      `PhysicalMergeJoin` candidates to leaf scans (`LogicalGet` /
+//      `LogicalIndexScan`) across `Projection`, `Subquery`, `Filter`, `Limit`,
+//      `LockRows`, and outer-preserving `IndexNestedLoopJoin`.
+//   2. Derive and propagate bottom-up `PhysicalProperties` from PK-ordered
+//      `PhysicalSeqScan`, `FORWARD`/`BACKWARD` `PhysicalIndexScan` (including
+//      single-column unique `0x00`/`0x01` partition alignment and conservative
+//      multi-column nullable unique safety), `Filter`, `Projection`,
+//      `Subquery`, `INLJ`, `Sort`, and `MergeJoin`.
+//   3. Decide soundly whether a child's `PhysicalProperties` satisfies a
+//      required `OrderSpec` (`OrderSatisfies`), skipping constant columns,
+//      honoring same-type equivalence classes (`a = b`), and ignoring
+//      `NULLS FIRST` vs `NULLS LAST` strictly on provably non-NULL columns.
+// =============================================================================
+
+#include <cstddef>
+#include <optional>
+#include <unordered_set>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
+#include "catalog/catalog.hpp"
+#include "optimizer/equivalence_class.hpp"
+#include "planner/logical_plan.hpp"
+
+namespace rocksql {
+
+// One key component in an ordering specification (logical `ColumnBinding`
+// space, invariant across column pruning and slot shifts).
+struct OrderKey {
+  ColumnBinding binding;
+  bool is_desc = false;
+  bool nulls_first = false;
+};
+
+// Ordered sequence of `OrderKey`s representing either a top-down required
+// ordering or a bottom-up provided ordering.
+struct OrderSpec {
+  std::vector<OrderKey> keys;
+
+  [[nodiscard]] bool Empty() const noexcept { return keys.empty(); }
+  [[nodiscard]] size_t Size() const noexcept { return keys.size(); }
+};
+
+// Bottom-up physical guarantees delivered by a lowered physical subtree,
+// expressed in the corresponding `LogicalPlanNode::bindings` space.
+struct PhysicalProperties {
+  OrderSpec order;
+  EquivalenceClassSet eq_classes;
+  std::unordered_set<ColumnBinding> constant_bindings;
+  std::unordered_set<ColumnBinding> non_null_bindings;
+};
+
+// -----------------------------------------------------------------------------
+// Sound Order Satisfaction & Equivalence Helpers
+// -----------------------------------------------------------------------------
+
+// Returns `true` iff `b` (or any binding EC-equivalent to `b`) is guaranteed to
+// hold a single constant value across all output rows of `props`.
+[[nodiscard]] bool IsBindingConstantInProps(const PhysicalProperties& props,
+                                            ColumnBinding b) noexcept;
+
+// Returns `true` iff `b` (or any binding EC-equivalent to `b`) is guaranteed
+// non-NULL across all output rows of `props`.
+[[nodiscard]] bool IsBindingNonNullInProps(const PhysicalProperties& props,
+                                           ColumnBinding b) noexcept;
+
+// Returns `true` iff `provided` soundly guarantees every key in `required`:
+//   - Constant columns (and their EC equivalents) are skipped on both sides.
+//   - Duplicate or EC-equivalent keys already matched earlier in `required`
+//     are automatically satisfied (ties on key `k` imply ties on `k' == k`).
+//   - Binding match accepts `prov.binding == req.binding` or
+//     `provided.eq_classes.AreEquivalent(...)`.
+//   - Direction must match strictly (`prov.is_desc == req.is_desc`).
+//   - NULL ordering must match (`prov.nulls_first == req.nulls_first`) unless
+//     either `req.binding` or `prov.binding` is provably non-NULL.
+[[nodiscard]] bool OrderSatisfies(const PhysicalProperties& provided,
+                                  const OrderSpec& required) noexcept;
+
+// -----------------------------------------------------------------------------
+// Top-Down Required Order Conversion & Mapping
+// -----------------------------------------------------------------------------
+
+// Converts `LogicalSort::order_by` items into a required `OrderSpec` when every
+// item is either a direct `BoundColumnRefExpr` (with valid binding) or a
+// non-volatile `BoundConstantExpr` / `BoundParamExpr` (skipped as constant).
+// Returns `std::nullopt` if any item is a general computed expression (e.g.
+// `a + 1` or a cast) that cannot be satisfied by raw column ordering alone.
+[[nodiscard]] std::optional<OrderSpec> OrderSpecFromOrderByItems(
+    const std::vector<BoundOrderByItem>& items);
+
+// Maps a parent's `required` order backward through `LogicalProjection` into
+// child `ColumnBinding` space. Returns an empty `OrderSpec` if any required key
+// references a computed non-column expression (since a sort cannot be avoided).
+[[nodiscard]] OrderSpec MapRequiredOrderThroughProjection(
+    const LogicalProjection& proj, const OrderSpec& required);
+
+// Maps a parent's `required` order positionally backward through
+// `LogicalSubquery` (`sub.bindings[i] -> child.bindings[i]`).
+[[nodiscard]] OrderSpec MapRequiredOrderThroughSubquery(
+    const LogicalSubquery& sub, const OrderSpec& required);
+
+// Maps a parent's `required` order to the outer child of an INLJ when every
+// key in `required` references the outer child's bindings. Returns an empty
+// `OrderSpec` if any key references the inner child.
+[[nodiscard]] OrderSpec MapRequiredOrderThroughInljOuter(
+    const LogicalIndexNestedLoopJoin& inlj, const OrderSpec& required);
+
+// -----------------------------------------------------------------------------
+// Bottom-Up Property Derivation & Propagation
+// -----------------------------------------------------------------------------
+
+// Derives properties for `PhysicalSeqScanNode` lowered from `LogicalGet`:
+//   - Tables with an explicit user Primary Key (`!has_hidden_rowid`) emit
+//     `pk_col_indices` in `ASC NULLS LAST` order (maximal projected prefix),
+//     with all catalog `NOT NULL` and PK columns in `non_null_bindings`.
+[[nodiscard]] PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get);
+
+// Derives properties for `PhysicalIndexScanNode` over `table` and `spec`:
+//   - Emits `OrderKey`s for single-partition scans (PK, non-unique secondary
+//     index + trailing PK tie-breakers, all-non-NULL multi-column unique index,
+//     or single-column unique index with `unique_nulls_first`).
+//   - Conservatively emits empty `order` for multi-column unique indexes whose
+//     `0x00` NULL partition may be scanned.
+//   - Records single-range `eq_prefix_exprs` columns in `constant_bindings` and
+//     `non_null_bindings` (skipping pruned constant prefix columns cleanly so
+//     `WHERE a = 5 ORDER BY b` still exposes `b`'s ordering).
+[[nodiscard]] PhysicalProperties DeriveIndexScanProperties(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const std::vector<uint32_t>& projected_col_indices,
+    const std::vector<ColumnBinding>& bindings);
+
+// Propagates `child_props` through `LogicalFilter`, preserving `order` while
+// adding `col = const/param` to `constant_bindings`, same-type `col_a = col_b`
+// to `eq_classes`, and 3VL null-rejected columns (`RejectsNulls`) to
+// `non_null_bindings`.
+[[nodiscard]] PhysicalProperties PropagateFilterProperties(
+    const PhysicalProperties& child_props, const BoundExpr* predicate);
+
+// Propagates `child_props` forward through `LogicalProjection::expressions`,
+// mapping direct `BoundColumnRefExpr` outputs (and merging duplicate references
+// to the same child binding into `eq_classes`) and marking constant/parameter
+// projections in `constant_bindings`.
+[[nodiscard]] PhysicalProperties PropagateProjectionProperties(
+    const PhysicalProperties& child_props, const LogicalProjection& proj);
+
+// Propagates `child_props` positionally through `LogicalSubquery`
+// (`child.bindings[i] -> sub.bindings[i]`).
+[[nodiscard]] PhysicalProperties PropagateSubqueryProperties(
+    const PhysicalProperties& child_props, const LogicalSubquery& sub);
+
+// Propagates outer-child properties through `LogicalIndexNestedLoopJoin`
+// (`INNER`/`LEFT`/`SEMI`/`ANTI`), keeping outer ordering intact and never
+// leaking nullable inner-side constants/non-NULLs or cross-side ECs.
+[[nodiscard]] PhysicalProperties PropagateInljProperties(
+    const PhysicalProperties& outer_props, JoinType join_type);
+
+// Derives output properties for an emitted `PhysicalSortNode`, retaining all
+// child `eq_classes`, `constant_bindings`, and `non_null_bindings` while
+// setting `order` to the leading prefix of direct column keys in `order_by`.
+[[nodiscard]] PhysicalProperties DeriveSortProperties(
+    const PhysicalProperties& child_props,
+    const std::vector<BoundOrderByItem>& order_by);
+
+}  // namespace rocksql

@@ -150,4 +150,26 @@ CollectBoundStatementTables(const BoundStatement& stmt);
 void PruneColumnsInPlan(LogicalPlanNode* root);
 void FinalizeCoveringFlags(LogicalPlanNode* node);
 
+// -----------------------------------------------------------------------------
+// Order-Driven Index Scan Candidate Synthesis (Phase 3.2b Physical Planner)
+// -----------------------------------------------------------------------------
+
+// Result of synthesizing an index scan targeting one specific index (or Primary
+// Key when `index == std::nullopt`) over a `LogicalGet` and optional
+// `LogicalFilter` predicate.
+struct OrderedIndexCandidate {
+  IndexScanSpec spec;
+  std::unique_ptr<BoundExpr> residual_predicate;  // nullptr if 100% consumed
+};
+
+// Synthesizes an `IndexScanSpec` for `index` (or PK when `std::nullopt`) over
+// `get` and optional `filter_predicate`, extracting eligible single/multi-range
+// bounds via the index-selection engine (respecting `MayRaiseRuntimeError`) or
+// falling back to a full-index scan (`ranges = {IndexScanRange{}}`) with
+// `filter_predicate` preserved as residual. Always computes `spec.is_covering`.
+[[nodiscard]] std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
+    const LogicalGet& get, const BoundExpr* filter_predicate,
+    const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
+    std::optional<bool> unique_nulls_first, const Catalog* catalog);
+
 }  // namespace rocksql

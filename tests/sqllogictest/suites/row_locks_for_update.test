@@ -549,11 +549,10 @@ Projection (v) (cost=2.60 rows=2)
 query T nosort
 EXPLAIN SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
 ----
-Limit (limit=1) (cost=5.68 rows=1)
-  -> Projection (id) (cost=6.28 rows=3)
-    -> LockRows (mode=FOR UPDATE SKIP LOCKED) (cost=6.13 rows=3)
-      -> Sort (keys=[id ASC NULLS LAST]) (cost=5.38 rows=3)
-        -> SeqScan on jobs (cols=[id]) (cost=3.00 rows=3)
+Limit (limit=1) (cost=1.30 rows=1)
+  -> Projection (id) (cost=3.90 rows=3)
+    -> LockRows (mode=FOR UPDATE SKIP LOCKED) (cost=3.75 rows=3)
+      -> SeqScan on jobs (cols=[id]) (cost=3.00 rows=3)
 
 query T nosort
 EXPLAIN SELECT t1.v, t2.w FROM t1 JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1 FOR SHARE OF t2 NOWAIT

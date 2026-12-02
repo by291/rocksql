@@ -31,10 +31,12 @@
 
 #include "planner/planner.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -45,6 +47,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/physical_properties.hpp"
 #include "planner/planner_internal.hpp"
 
 namespace rocksql {
@@ -64,8 +67,16 @@ struct LowerContext {
   uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
 };
 
-Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
-    const LogicalPlanNode& logical, const LowerContext& lctx);
+// Lowered physical subtree paired with its bottom-up `PhysicalProperties`
+// expressed in the corresponding `LogicalPlanNode::bindings` space.
+struct LoweredPlan {
+  std::unique_ptr<PhysicalPlanNode> node;
+  PhysicalProperties props;
+};
+
+Result<LoweredPlan> LowerLogicalNode(
+    const LogicalPlanNode& logical, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows, const LowerContext& lctx);
 
 // Eagerly lowers an expression subquery's `BoundSelect` through the full
 // `LogicalPlan -> OptimizeLogicalPlan -> PhysicalPlan` pipeline so
@@ -310,17 +321,341 @@ bool ExprUsesOnlyBindings(const BoundExpr* expr, const SlotMap& allowed_slots) {
   return true;
 }
 
+// Annotates a freshly constructed `PhysicalPlanNode` with its `CostModel`
+// `(rows, cost, startup_cost)` estimates.
+void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
+  const CostEstimate est = CostModel::EstimatePhysicalNode(*node, lctx.catalog);
+  node->estimated_rows = est.rows;
+  node->estimated_cost = est.cost;
+  node->estimated_startup_cost = est.startup_cost;
+}
+
+// Validates and eagerly compiles every bound expression inside `spec->ranges`
+// against an empty `SlotMap{}` so parameters, outer column refs, and
+// uncorrelated scalar subqueries pass while illegal local column refs fail.
+Status ResolveIndexScanSpecRanges(IndexScanSpec* spec,
+                                  const LowerContext& lctx) {
+  const SlotMap empty_slots;
+  for (IndexScanRange& rng : spec->ranges) {
+    if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs, empty_slots,
+                                            lctx);
+        !st.ok()) {
+      return st;
+    }
+    if (rng.range_low.has_value()) {
+      if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
+                                          empty_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+    }
+    if (rng.range_high.has_value()) {
+      if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
+                                          empty_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+  return Status::Ok();
+}
+
+// Prices a candidate leaf plan under an enclosing `required_order` and optional
+// constant `enclosing_limit_rows`:
+//   - When `satisfies_order == true`, no parent `Sort`/`TopN` is needed and
+//     streaming `LIMIT` early-stop prorates run cost.
+//   - When `satisfies_order == false`, the parent must pay `TopN` (under
+//     `LIMIT`) or full `Sort` above the candidate.
+double ComputeEffectiveOrderedCost(
+    const PhysicalPlanNode& node, bool satisfies_order,
+    std::optional<double> enclosing_limit_rows) noexcept {
+  const CostEstimate est{node.estimated_rows, node.estimated_cost,
+                         node.estimated_startup_cost};
+  if (satisfies_order) {
+    if (enclosing_limit_rows.has_value()) {
+      return CostModel::EstimateBoundedLimitCost(est, *enclosing_limit_rows)
+          .cost;
+    }
+    return est.cost;
+  }
+
+  if (enclosing_limit_rows.has_value()) {
+    return CostModel::EstimateTopNHeapCost(est, *enclosing_limit_rows).cost;
+  }
+  return CostModel::EstimateSortCost(est).cost;
+}
+
+// Lowers a `LogicalIndexScan` (optionally wrapped by `enclosing_filter`),
+// flipping `scan_direction` and/or single-column `unique_nulls_first` when
+// doing so satisfies `required_order` at zero additional scan cost.
+Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
+                                       const LogicalFilter* enclosing_filter,
+                                       const OrderSpec& required_order,
+                                       const LowerContext& lctx) {
+  IndexScanSpec phys_spec = scan.spec.Clone();
+  if (Status st = ResolveIndexScanSpecRanges(&phys_spec, lctx); !st.ok()) {
+    return st;
+  }
+
+  auto scan_node = std::make_unique<PhysicalIndexScanNode>(
+      scan.table, std::move(phys_spec), scan.projected_col_indices,
+      scan.schema);
+  AnnotateNodeCost(scan_node.get(), lctx);
+
+  PhysicalProperties base_props;
+  if (scan.table != nullptr) {
+    base_props = DeriveIndexScanProperties(*scan.table, scan_node->spec,
+                                           scan.projected_col_indices,
+                                           scan.bindings);
+  }
+
+  // If `required_order` is not yet satisfied, probe direction / single-column
+  // unique NULL-partition flips on the exact same index (preserving all bounds
+  // and identical scan cost).
+  if (!required_order.Empty() && scan.table != nullptr) {
+    PhysicalProperties check_props =
+        (enclosing_filter != nullptr)
+            ? PropagateFilterProperties(base_props,
+                                        enclosing_filter->predicate.get())
+            : base_props;
+
+    if (!OrderSatisfies(check_props, required_order)) {
+      const bool is_single_col_unique =
+          scan_node->spec.index.has_value() &&
+          scan_node->spec.index->is_unique &&
+          scan_node->spec.index->key_columns.size() == 1;
+
+      std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
+      variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
+      variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
+      if (is_single_col_unique) {
+        variants.emplace_back(ScanDirection::FORWARD, true);
+        variants.emplace_back(ScanDirection::FORWARD, false);
+        variants.emplace_back(ScanDirection::BACKWARD, true);
+        variants.emplace_back(ScanDirection::BACKWARD, false);
+      }
+
+      const ScanDirection orig_dir = scan_node->spec.scan_direction;
+      const std::optional<bool> orig_unf = scan_node->spec.unique_nulls_first;
+      bool matched = false;
+
+      for (const auto& [dir, unf] : variants) {
+        scan_node->spec.scan_direction = dir;
+        scan_node->spec.unique_nulls_first = unf;
+        PhysicalProperties cand_props = DeriveIndexScanProperties(
+            *scan.table, scan_node->spec, scan.projected_col_indices,
+            scan.bindings);
+        PhysicalProperties cand_post =
+            (enclosing_filter != nullptr)
+                ? PropagateFilterProperties(cand_props,
+                                            enclosing_filter->predicate.get())
+                : cand_props;
+        if (OrderSatisfies(cand_post, required_order)) {
+          base_props = std::move(cand_props);
+          matched = true;
+          break;
+        }
+      }
+
+      if (!matched) {
+        scan_node->spec.scan_direction = orig_dir;
+        scan_node->spec.unique_nulls_first = orig_unf;
+      }
+    }
+  }
+
+  if (enclosing_filter == nullptr) {
+    return LoweredPlan{std::move(scan_node), std::move(base_props)};
+  }
+
+  auto slots_res = BuildSlotMap(scan.bindings, "LogicalFilter");
+  if (!slots_res.ok()) {
+    return slots_res.status();
+  }
+  auto pred = enclosing_filter->predicate ? enclosing_filter->predicate->Clone()
+                                          : nullptr;
+  if (Status st = ResolvePhysicalExpr(pred.get(), slots_res.value(), lctx);
+      !st.ok()) {
+    return st;
+  }
+
+  auto filter_node = std::make_unique<PhysicalFilterNode>(
+      std::move(pred), enclosing_filter->schema, std::move(scan_node));
+  AnnotateNodeCost(filter_node.get(), lctx);
+
+  PhysicalProperties out_props = PropagateFilterProperties(
+      base_props, enclosing_filter->predicate.get());
+  return LoweredPlan{std::move(filter_node), std::move(out_props)};
+}
+
+// Lowers a `LogicalGet` (optionally wrapped by `enclosing_filter`). When an
+// ancestor requests `required_order` that the baseline `SeqScan` does not
+// satisfy, enumerates PK + snapshot-visible secondary indexes in `FORWARD` /
+// `BACKWARD` (and single-column unique `unique_nulls_first`) modes and picks
+// the strictly lowest effective cost plan (`IndexScan [+ Filter]` vs
+// `SeqScan [+ Filter] + Sort/TopN`, factoring in `enclosing_limit_rows`).
+Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
+                                 const LogicalFilter* enclosing_filter,
+                                 const OrderSpec& required_order,
+                                 std::optional<double> enclosing_limit_rows,
+                                 const LowerContext& lctx) {
+  auto seq_node = std::make_unique<PhysicalSeqScanNode>(
+      get.table, get.projected_col_indices, get.schema);
+  AnnotateNodeCost(seq_node.get(), lctx);
+
+  PhysicalProperties base_props = DeriveSeqScanProperties(get);
+  std::unique_ptr<PhysicalPlanNode> base_node = std::move(seq_node);
+
+  std::optional<SlotMap> get_slots;
+  if (enclosing_filter != nullptr) {
+    auto slots_res = BuildSlotMap(get.bindings, "LogicalFilter");
+    if (!slots_res.ok()) {
+      return slots_res.status();
+    }
+    get_slots = std::move(slots_res).value();
+
+    auto pred = enclosing_filter->predicate
+                    ? enclosing_filter->predicate->Clone()
+                    : nullptr;
+    if (Status st = ResolvePhysicalExpr(pred.get(), *get_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
+
+    auto filter_node = std::make_unique<PhysicalFilterNode>(
+        std::move(pred), enclosing_filter->schema, std::move(base_node));
+    AnnotateNodeCost(filter_node.get(), lctx);
+    base_node = std::move(filter_node);
+    base_props = PropagateFilterProperties(base_props,
+                                           enclosing_filter->predicate.get());
+  }
+
+  // Fast path: no ordering requested, baseline already satisfies order (e.g.
+  // PK-ordered `SeqScan` for `ORDER BY pk ASC`), or table metadata unavailable.
+  if (required_order.Empty() || OrderSatisfies(base_props, required_order) ||
+      get.table == nullptr) {
+    return LoweredPlan{std::move(base_node), std::move(base_props)};
+  }
+
+  const BoundExpr* filter_pred =
+      (enclosing_filter != nullptr) ? enclosing_filter->predicate.get()
+                                    : nullptr;
+
+  double best_cost = ComputeEffectiveOrderedCost(
+      *base_node, /*satisfies_order=*/false, enclosing_limit_rows);
+  LoweredPlan best_plan{std::move(base_node), std::move(base_props)};
+
+  // Collect candidate access paths: explicit Primary Key + snapshot-visible
+  // secondary indexes (`created_commit_ts <= snapshot_read_ts`).
+  std::vector<std::optional<IndexCatalogEntry>> candidates;
+  if (!get.table->has_hidden_rowid && !get.table->pk_col_indices.empty()) {
+    candidates.push_back(std::nullopt);
+  }
+  for (const IndexCatalogEntry& idx : get.table->indexes) {
+    if (idx.created_commit_ts > lctx.snapshot_read_ts) {
+      continue;
+    }
+    candidates.push_back(idx);
+  }
+
+  for (const std::optional<IndexCatalogEntry>& idx_opt : candidates) {
+    auto base_cand = BuildIndexCandidateForOrder(
+        get, filter_pred, idx_opt, ScanDirection::FORWARD, std::nullopt,
+        lctx.catalog);
+    if (!base_cand.has_value()) {
+      continue;
+    }
+
+    const bool is_single_col_unique =
+        idx_opt.has_value() && idx_opt->is_unique &&
+        idx_opt->key_columns.size() == 1;
+
+    std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
+    variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
+    variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
+    if (is_single_col_unique) {
+      variants.emplace_back(ScanDirection::FORWARD, true);
+      variants.emplace_back(ScanDirection::FORWARD, false);
+      variants.emplace_back(ScanDirection::BACKWARD, true);
+      variants.emplace_back(ScanDirection::BACKWARD, false);
+    }
+
+    for (const auto& [dir, unf] : variants) {
+      base_cand->spec.scan_direction = dir;
+      base_cand->spec.unique_nulls_first = unf;
+
+      PhysicalProperties cand_props = DeriveIndexScanProperties(
+          *get.table, base_cand->spec, get.projected_col_indices, get.bindings);
+      if (filter_pred != nullptr) {
+        cand_props = PropagateFilterProperties(cand_props, filter_pred);
+      }
+
+      if (!OrderSatisfies(cand_props, required_order)) {
+        continue;
+      }
+
+      // Satisfies `required_order`: materialize and cost the physical subtree.
+      IndexScanSpec phys_spec = base_cand->spec.Clone();
+      if (Status st = ResolveIndexScanSpecRanges(&phys_spec, lctx); !st.ok()) {
+        return st;
+      }
+
+      std::unique_ptr<PhysicalPlanNode> cand_node =
+          std::make_unique<PhysicalIndexScanNode>(
+              get.table, std::move(phys_spec), get.projected_col_indices,
+              get.schema);
+      AnnotateNodeCost(cand_node.get(), lctx);
+
+      if (base_cand->residual_predicate != nullptr) {
+        if (!get_slots.has_value()) {
+          auto slots_res = BuildSlotMap(get.bindings, "LogicalFilter");
+          if (!slots_res.ok()) {
+            return slots_res.status();
+          }
+          get_slots = std::move(slots_res).value();
+        }
+        auto res_pred = base_cand->residual_predicate->Clone();
+        if (Status st = ResolvePhysicalExpr(res_pred.get(), *get_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+        auto res_filter = std::make_unique<PhysicalFilterNode>(
+            std::move(res_pred), enclosing_filter->schema,
+            std::move(cand_node));
+        AnnotateNodeCost(res_filter.get(), lctx);
+        cand_node = std::move(res_filter);
+      }
+
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *cand_node, /*satisfies_order=*/true, enclosing_limit_rows);
+      if (cand_cost < best_cost) {
+        best_cost = cand_cost;
+        best_plan = LoweredPlan{std::move(cand_node), std::move(cand_props)};
+      }
+
+      // Cost of a single index is invariant across direction / NULL-partition
+      // variants, so the first satisfying variant is optimal for this index.
+      break;
+    }
+  }
+
+  return best_plan;
+}
+
 // Validates that a unary logical operator has exactly 1 non-null child and
-// recursively lowers that child into a physical node.
-Result<std::unique_ptr<PhysicalPlanNode>> LowerSingleChild(
-    const LogicalPlanNode& logical, std::string_view node_label,
-    const LowerContext& lctx) {
+// recursively lowers that child into a physical node + properties.
+Result<LoweredPlan> LowerSingleChild(const LogicalPlanNode& logical,
+                                     std::string_view node_label,
+                                     const OrderSpec& required_order,
+                                     std::optional<double> enclosing_limit_rows,
+                                     const LowerContext& lctx) {
   if (logical.children.size() != 1 || logical.children[0] == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Planner: " + std::string(node_label) + " expected 1 child");
   }
-  return LowerLogicalNode(*logical.children[0], lctx);
+  return LowerLogicalNode(*logical.children[0], required_order,
+                          enclosing_limit_rows, lctx);
 }
 
 // Lowers a `LogicalJoin` into either `PhysicalHashJoinNode` (when at least one
@@ -334,17 +669,19 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
                          "Planner: LogicalJoin expected 2 children");
   }
 
-  auto left_res = LowerLogicalNode(*join.children[0], lctx);
+  auto left_res =
+      LowerLogicalNode(*join.children[0], OrderSpec{}, std::nullopt, lctx);
   if (!left_res.ok()) {
     return left_res.status();
   }
-  auto right_res = LowerLogicalNode(*join.children[1], lctx);
+  auto right_res =
+      LowerLogicalNode(*join.children[1], OrderSpec{}, std::nullopt, lctx);
   if (!right_res.ok()) {
     return right_res.status();
   }
 
-  auto left_phys = std::move(left_res.value());
-  auto right_phys = std::move(right_res.value());
+  auto left_phys = std::move(left_res.value().node);
+  auto right_phys = std::move(right_res.value().node);
 
   auto left_slots_res =
       BuildSlotMap(join.children[0]->bindings, "LogicalJoin.left");
@@ -480,16 +817,17 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
 // Recursive Logical -> Physical Lowering Dispatch
 // -----------------------------------------------------------------------------
 
-Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
-    const LogicalPlanNode& logical, const LowerContext& lctx) {
+Result<LoweredPlan> LowerLogicalNode(
+    const LogicalPlanNode& logical, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows, const LowerContext& lctx) {
   std::unique_ptr<PhysicalPlanNode> phys;
+  PhysicalProperties out_props;
 
   switch (logical.kind) {
     case LogicalPlanKind::GET: {
-      const auto& get = static_cast<const LogicalGet&>(logical);
-      phys = std::make_unique<PhysicalSeqScanNode>(
-          get.table, get.projected_col_indices, get.schema);
-      break;
+      return LowerGetLeaf(static_cast<const LogicalGet&>(logical),
+                          /*enclosing_filter=*/nullptr, required_order,
+                          enclosing_limit_rows, lctx);
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN: {
@@ -500,40 +838,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
     }
 
     case LogicalPlanKind::INDEX_SCAN: {
-      const auto& scan = static_cast<const LogicalIndexScan&>(logical);
-
-      // Deep-clone `IndexScanSpec` and validate every bound expression across
-      // all ranges against an empty `SlotMap{}` so parameters, outer column
-      // refs, and uncorrelated subqueries survive (and get eagerly pre-planned)
-      // while any illegal local `BoundColumnRefExpr` fails fast during lowering.
-      IndexScanSpec phys_spec = scan.spec.Clone();
-      const SlotMap empty_slots;
-      for (IndexScanRange& rng : phys_spec.ranges) {
-        if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs,
-                                                empty_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
-        if (rng.range_low.has_value()) {
-          if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
-                                              empty_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-        }
-        if (rng.range_high.has_value()) {
-          if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
-                                              empty_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-        }
-      }
-
-      phys = std::make_unique<PhysicalIndexScanNode>(
-          scan.table, std::move(phys_spec), scan.projected_col_indices,
-          scan.schema);
-      break;
+      return LowerIndexScanLeaf(static_cast<const LogicalIndexScan&>(logical),
+                                /*enclosing_filter=*/nullptr, required_order,
+                                lctx);
     }
 
     case LogicalPlanKind::VALUES: {
@@ -575,22 +882,45 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "Planner: LogicalUnion expected 2 children");
       }
-      auto left_res = LowerLogicalNode(*u.children[0], lctx);
+      auto left_res =
+          LowerLogicalNode(*u.children[0], OrderSpec{}, std::nullopt, lctx);
       if (!left_res.ok()) {
         return left_res.status();
       }
-      auto right_res = LowerLogicalNode(*u.children[1], lctx);
+      auto right_res =
+          LowerLogicalNode(*u.children[1], OrderSpec{}, std::nullopt, lctx);
       if (!right_res.ok()) {
         return right_res.status();
       }
       phys = std::make_unique<PhysicalUnionNode>(
-          u.schema, std::move(left_res.value()), std::move(right_res.value()));
+          u.schema, std::move(left_res.value().node),
+          std::move(right_res.value().node));
       break;
     }
 
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(logical);
-      auto child = LowerSingleChild(filter, "LogicalFilter", lctx);
+      if (filter.children.size() != 1 || filter.children[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalFilter expected 1 child");
+      }
+
+      // Fuse leaf-level `Filter(Get)` and `Filter(IndexScan)` lowering so
+      // order-driven index selection sees the complete local predicate intact
+      // and prices `Filter -> IndexScan` directly under `enclosing_limit_rows`.
+      if (filter.children[0]->kind == LogicalPlanKind::GET) {
+        return LowerGetLeaf(static_cast<const LogicalGet&>(*filter.children[0]),
+                            &filter, required_order, enclosing_limit_rows,
+                            lctx);
+      }
+      if (filter.children[0]->kind == LogicalPlanKind::INDEX_SCAN) {
+        return LowerIndexScanLeaf(
+            static_cast<const LogicalIndexScan&>(*filter.children[0]), &filter,
+            required_order, lctx);
+      }
+
+      auto child = LowerLogicalNode(*filter.children[0], required_order,
+                                    std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -607,14 +937,19 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         return st;
       }
 
+      out_props = PropagateFilterProperties(child.value().props,
+                                            filter.predicate.get());
       phys = std::make_unique<PhysicalFilterNode>(
-          std::move(pred), filter.schema, std::move(child.value()));
+          std::move(pred), filter.schema, std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::PROJECTION: {
       const auto& proj = static_cast<const LogicalProjection&>(logical);
-      auto child = LowerSingleChild(proj, "LogicalProjection", lctx);
+      const OrderSpec child_req =
+          MapRequiredOrderThroughProjection(proj, required_order);
+      auto child = LowerSingleChild(proj, "LogicalProjection", child_req,
+                                    enclosing_limit_rows, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -632,26 +967,32 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         return st;
       }
 
+      out_props = PropagateProjectionProperties(child.value().props, proj);
       phys = std::make_unique<PhysicalProjectionNode>(
-          std::move(exprs), proj.schema, std::move(child.value()));
+          std::move(exprs), proj.schema, std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::SUBQUERY: {
       const auto& sub = static_cast<const LogicalSubquery&>(logical);
-      auto child = LowerSingleChild(sub, "LogicalSubquery", lctx);
+      const OrderSpec child_req =
+          MapRequiredOrderThroughSubquery(sub, required_order);
+      auto child = LowerSingleChild(sub, "LogicalSubquery", child_req,
+                                    enclosing_limit_rows, lctx);
       if (!child.ok()) {
         return child.status();
       }
 
       // Lower transparently to the child's physical plan while updating top
-      // schema column names to match derived-table / CTE aliases.
-      phys = std::move(child.value());
-      for (size_t i = 0; i < phys->schema.size() && i < sub.schema.size();
+      // schema column names to match derived-table / CTE aliases and remapping
+      // `PhysicalProperties` positionally into `sub.bindings`.
+      LoweredPlan lowered = std::move(child).value();
+      for (size_t i = 0; i < lowered.node->schema.size() && i < sub.schema.size();
            ++i) {
-        phys->schema[i].name = sub.schema[i].name;
+        lowered.node->schema[i].name = sub.schema[i].name;
       }
-      return phys;
+      lowered.props = PropagateSubqueryProperties(lowered.props, sub);
+      return lowered;
     }
 
     case LogicalPlanKind::JOIN: {
@@ -675,11 +1016,19 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
             "LogicalIndexScan inner children");
       }
 
-      auto outer_res = LowerLogicalNode(*inlj.children[0], lctx);
+      const OrderSpec outer_req =
+          MapRequiredOrderThroughInljOuter(inlj, required_order);
+      const std::optional<double> outer_limit =
+          (inlj.join_type == JoinType::LEFT) ? enclosing_limit_rows
+                                             : std::nullopt;
+      auto outer_res =
+          LowerLogicalNode(*inlj.children[0], outer_req, outer_limit, lctx);
       if (!outer_res.ok()) {
         return outer_res.status();
       }
-      auto outer_phys = std::move(outer_res).value();
+      auto outer_phys = std::move(outer_res.value().node);
+      out_props =
+          PropagateInljProperties(outer_res.value().props, inlj.join_type);
 
       auto outer_slots_res =
           BuildSlotMap(inlj.children[0]->bindings, "INLJ.outer");
@@ -783,7 +1132,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(logical);
-      auto child = LowerSingleChild(agg, "LogicalAggregate", lctx);
+      auto child = LowerSingleChild(agg, "LogicalAggregate", OrderSpec{},
+                                    std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -811,21 +1161,37 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
       phys = std::make_unique<PhysicalHashAggNode>(
           std::move(group_by), std::move(aggs), agg.schema,
-          std::move(child.value()));
+          std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::SORT: {
       const auto& sort = static_cast<const LogicalSort&>(logical);
-      auto child = LowerSingleChild(sort, "LogicalSort", lctx);
+      const std::optional<OrderSpec> sort_order_opt =
+          OrderSpecFromOrderByItems(sort.order_by);
+      const OrderSpec child_req =
+          sort_order_opt.has_value() ? *sort_order_opt : OrderSpec{};
+
+      auto child = LowerSingleChild(sort, "LogicalSort", child_req,
+                                    enclosing_limit_rows, lctx);
       if (!child.ok()) {
         return child.status();
+      }
+
+      // Sort elimination: when the child subtree already guarantees the
+      // required ordering (e.g. PK `SeqScan`, `FORWARD`/`BACKWARD` `IndexScan`,
+      // or an already-sorted upstream operator), elide `PhysicalSortNode`!
+      if (sort_order_opt.has_value() &&
+          OrderSatisfies(child.value().props, *sort_order_opt)) {
+        return child;
       }
 
       auto slots_res = BuildSlotMap(sort.children[0]->bindings, "LogicalSort");
       if (!slots_res.ok()) {
         return slots_res.status();
       }
+
+      out_props = DeriveSortProperties(child.value().props, sort.order_by);
 
       auto order_by = CloneOrderByItems(sort.order_by);
       for (auto& ob : order_by) {
@@ -836,14 +1202,36 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         }
       }
 
-      phys = std::make_unique<PhysicalSortNode>(std::move(order_by),
-                                                std::move(child.value()));
+      phys = std::make_unique<PhysicalSortNode>(
+          std::move(order_by), std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const LogicalLimit&>(logical);
-      auto child = LowerSingleChild(lim, "LogicalLimit", lctx);
+
+      // Compute combined static `offset + limit` fetch bound so downstream
+      // ordered index scans and joins price streaming early-stop accurately.
+      std::optional<double> child_limit_rows = enclosing_limit_rows;
+      const auto const_limit = CostModel::ExtractConstLimitValue(lim.limit.get());
+      const auto const_offset =
+          (lim.offset == nullptr)
+              ? std::optional<int64_t>{0}
+              : CostModel::ExtractConstLimitValue(lim.offset.get());
+      if (const_limit.has_value() && const_offset.has_value()) {
+        const double fetch = static_cast<double>(*const_offset) +
+                             static_cast<double>(*const_limit);
+        child_limit_rows = enclosing_limit_rows.has_value()
+                               ? std::min(*enclosing_limit_rows, fetch)
+                               : fetch;
+      } else if (lim.limit == nullptr && const_offset.has_value() &&
+                 enclosing_limit_rows.has_value()) {
+        child_limit_rows =
+            *enclosing_limit_rows + static_cast<double>(*const_offset);
+      }
+
+      auto child = LowerSingleChild(lim, "LogicalLimit", required_order,
+                                    child_limit_rows, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -864,25 +1252,29 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         return st;
       }
 
+      out_props = std::move(child.value().props);
       phys = std::make_unique<PhysicalLimitNode>(
           std::move(limit_expr), std::move(offset_expr),
-          std::move(child.value()));
+          std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::DISTINCT: {
       const auto& dist = static_cast<const LogicalDistinct&>(logical);
-      auto child = LowerSingleChild(dist, "LogicalDistinct", lctx);
+      auto child = LowerSingleChild(dist, "LogicalDistinct", OrderSpec{},
+                                    std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
-      phys = std::make_unique<PhysicalDistinctNode>(std::move(child.value()));
+      phys = std::make_unique<PhysicalDistinctNode>(
+          std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::LOCK_ROWS: {
       const auto& lr = static_cast<const LogicalLockRows&>(logical);
-      auto child = LowerSingleChild(lr, "LogicalLockRows", lctx);
+      auto child = LowerSingleChild(lr, "LogicalLockRows", required_order,
+                                    enclosing_limit_rows, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -957,16 +1349,18 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         }
       }
 
+      out_props = std::move(child.value().props);
       phys = std::make_unique<PhysicalLockRowsNode>(
           std::move(phys_targets), lr.single_base_table_epq,
           std::move(epq_base_col_map), std::move(epq_pred),
-          lr.single_row_streaming, std::move(child.value()));
+          lr.single_row_streaming, std::move(child.value().node));
       break;
     }
 
     case LogicalPlanKind::INSERT: {
       const auto& ins = static_cast<const LogicalInsert&>(logical);
-      auto child = LowerSingleChild(ins, "LogicalInsert", lctx);
+      auto child = LowerSingleChild(ins, "LogicalInsert", OrderSpec{},
+                                    std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -1033,7 +1427,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       phys = std::make_unique<PhysicalInsertNode>(
-          ins.table, ins.column_indices, std::move(child.value()),
+          ins.table, ins.column_indices, std::move(child.value().node),
           ins.has_returning, ins.schema, std::move(phys_conflict),
           std::move(phys_checks));
       break;
@@ -1041,7 +1435,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::UPDATE: {
       const auto& upd = static_cast<const LogicalUpdate&>(logical);
-      auto child = LowerSingleChild(upd, "LogicalUpdate", lctx);
+      auto child = LowerSingleChild(upd, "LogicalUpdate", OrderSpec{},
+                                    std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -1124,7 +1519,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       phys = std::make_unique<PhysicalUpdateNode>(
-          upd.table, std::move(assigns), std::move(child.value()),
+          upd.table, std::move(assigns), std::move(child.value().node),
           std::move(where_pred), upd.has_returning, upd.schema,
           upd.has_from_clause, std::move(target_col_slots),
           std::move(extra_returning_col_slots), std::move(phys_checks));
@@ -1133,7 +1528,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
 
     case LogicalPlanKind::DELETE: {
       const auto& del = static_cast<const LogicalDelete&>(logical);
-      auto child = LowerSingleChild(del, "LogicalDelete", lctx);
+      auto child = LowerSingleChild(del, "LogicalDelete", OrderSpec{},
+                                    std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -1184,7 +1580,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
       }
 
       phys = std::make_unique<PhysicalDeleteNode>(
-          del.table, std::move(child.value()), std::move(where_pred),
+          del.table, std::move(child.value().node), std::move(where_pred),
           del.has_returning, del.schema, del.has_from_clause,
           std::move(target_col_slots), std::move(extra_returning_col_slots));
       break;
@@ -1197,11 +1593,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerLogicalNode(
         "Planner::CreatePhysicalPlan: unknown LogicalPlanKind");
   }
 
-  const CostEstimate est = CostModel::EstimatePhysicalNode(*phys, lctx.catalog);
-  phys->estimated_rows = est.rows;
-  phys->estimated_cost = est.cost;
-  phys->estimated_startup_cost = est.startup_cost;
-  return phys;
+  AnnotateNodeCost(phys.get(), lctx);
+  return LoweredPlan{std::move(phys), std::move(out_props)};
 }
 
 }  // namespace
@@ -1219,7 +1612,13 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
     const LogicalPlanNode& logical, const Catalog* catalog,
     uint64_t snapshot_read_ts) {
-  return LowerLogicalNode(logical, LowerContext{catalog, snapshot_read_ts});
+  auto lowered_res = LowerLogicalNode(
+      logical, OrderSpec{}, std::nullopt,
+      LowerContext{catalog, snapshot_read_ts});
+  if (!lowered_res.ok()) {
+    return lowered_res.status();
+  }
+  return std::move(lowered_res.value().node);
 }
 
 }  // namespace rocksql
