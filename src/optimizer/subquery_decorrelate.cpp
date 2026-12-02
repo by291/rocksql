@@ -2806,18 +2806,64 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
   return plan;
 }
 
+[[nodiscard]] bool IsLosslessCast(const BoundCastExpr& cast) noexcept {
+  if (cast.arg == nullptr) {
+    return false;
+  }
+  const TypeId src = cast.arg->return_type.id;
+  const TypeId dst = cast.return_type.id;
+  if (src == dst && cast.arg->return_type == cast.return_type) {
+    return true;
+  }
+  if (src == TypeId::SQL_NULL) {
+    return true;
+  }
+  if (dst == TypeId::TEXT) {
+    return true;
+  }
+  if (src == TypeId::INT4 &&
+      (dst == TypeId::INT8 || dst == TypeId::FLOAT8)) {
+    return true;
+  }
+  if (src == TypeId::INT8 && dst == TypeId::FLOAT8) {
+    return true;
+  }
+  if (src == TypeId::DATE && dst == TypeId::TIMESTAMP) {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsTotalNonFaultingScalarFunc(
+    const ScalarFunction* fn) noexcept {
+  if (fn == nullptr || fn->volatility == FunctionVolatility::VOLATILE) {
+    return false;
+  }
+  const std::string_view n = fn->name;
+  return n == "length" || n == "char_length" || n == "character_length" ||
+         n == "octet_length" || n == "lower" || n == "upper" || n == "trim" ||
+         n == "btrim" || n == "ltrim" || n == "rtrim" || n == "concat" ||
+         n == "concat_ws" || n == "reverse" || n == "strpos" ||
+         n == "starts_with";
+}
+
 // Like `optimizer_detail::MayRaiseRuntimeError`, except standalone bound
-// `$n` parameters (`BoundExprKind::PARAM`) are already type-checked at Bind
-// time and cannot fault by themselves.
+// `$n` parameters, lossless widening casts (e.g. `INT4 -> INT8`), and total
+// non-faulting string functions (e.g. `LENGTH(text)`) cannot fault at runtime.
 [[nodiscard]] bool ExprMayFaultInBuild(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
   return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY ||
-        node.kind == BoundExprKind::CAST ||
-        node.kind == BoundExprKind::SCALAR_FUNC) {
+    if (node.kind == BoundExprKind::SUBQUERY) {
       return true;
+    }
+    if (node.kind == BoundExprKind::CAST) {
+      return !IsLosslessCast(static_cast<const BoundCastExpr&>(node));
+    }
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      return !IsTotalNonFaultingScalarFunc(
+          static_cast<const BoundScalarFuncExpr&>(node).func);
     }
     if (node.kind == BoundExprKind::UNARY) {
       return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
@@ -2977,17 +3023,16 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
     //     expressions onto the Build side (while `select_list` / `agg->args`
     //     only run above `D JOIN` in Case 2 and receive 0 rows when `D` is
     //     empty).
-    if (is_uncorrelated && SubqueryMayRaiseRuntimeError(*sub.subquery)) {
+    if (is_uncorrelated &&
+        (SubqueryMayRaiseInEagerBuild(*sub.subquery) ||
+         (is_quantified &&
+          ExprMayFaultInBuild(sub.subquery->select_list[0].expr.get())))) {
       return false;
     }
     if (SubqueryMayRaiseInEagerBuild(*sub.subquery)) {
       return false;
     }
-    if (after_prior_filter && is_quantified &&
-        ExprMayFaultInBuild(sub.subquery->select_list[0].expr.get()) &&
-        is_uncorrelated) {
-      return false;
-    }
+    (void)after_prior_filter;
   }
 
   return true;
