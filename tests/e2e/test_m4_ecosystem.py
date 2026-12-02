@@ -550,13 +550,15 @@ def test_p1_4_planner_subquery_preplanning_and_nested_explain(
             "INSERT INTO p1_4_inner VALUES (10, 'ten'), (20, 'twenty')"
         )
 
-        # 1. EXPLAIN on correlated scalar subquery exposes `SCALAR(SubPlan 1)`
-        #    and the inner PK `IndexScan on p1_4_inner using PRIMARY`.
+        # 1. EXPLAIN on correlated scalar subquery (pinned to `SubPlan` via
+        #    `OFFSET 0`) exposes `SCALAR(SubPlan 1)` and the inner PK
+        #    `IndexScan on p1_4_inner using PRIMARY`.
         explain_corr = "\n".join(
             row[0]
             for row in conn.execute(
                 "EXPLAIN SELECT o.id, "
-                "  (SELECT i.label FROM p1_4_inner i WHERE i.id = o.ref_id) "
+                "  (SELECT i.label FROM p1_4_inner i "
+                "   WHERE i.id = o.ref_id OFFSET 0) "
                 "FROM p1_4_outer o ORDER BY o.id"
             ).fetchall()
         )
@@ -572,7 +574,8 @@ def test_p1_4_planner_subquery_preplanning_and_nested_explain(
             row[0]
             for row in conn.execute(
                 "EXPLAIN ANALYZE SELECT o.id, "
-                "  (SELECT i.label FROM p1_4_inner i WHERE i.id = o.ref_id) "
+                "  (SELECT i.label FROM p1_4_inner i "
+                "   WHERE i.id = o.ref_id OFFSET 0) "
                 "FROM p1_4_outer o ORDER BY o.id"
             ).fetchall()
         )
@@ -580,13 +583,13 @@ def test_p1_4_planner_subquery_preplanning_and_nested_explain(
         assert "loops=4)" in analyze_corr, analyze_corr
         assert "actual rows=2 " in analyze_corr, analyze_corr
 
-        # 3. EXPLAIN ANALYZE on uncorrelated `NOT IN` exposes `InitPlan 1`
-        #    with `loops=1` (cached once per statement).
+        # 3. EXPLAIN ANALYZE on constant-LHS uncorrelated `NOT IN` exposes
+        #    `InitPlan 1` with `loops=1` (cached once per statement).
         analyze_init = "\n".join(
             row[0]
             for row in conn.execute(
                 "EXPLAIN ANALYZE SELECT id FROM p1_4_outer "
-                "WHERE ref_id NOT IN (SELECT id FROM p1_4_inner)"
+                "WHERE 1 NOT IN (SELECT id FROM p1_4_inner)"
             ).fetchall()
         )
         assert "InitPlan 1" in analyze_init, analyze_init
@@ -597,7 +600,8 @@ def test_p1_4_planner_subquery_preplanning_and_nested_explain(
             row[0]
             for row in conn.execute(
                 "EXPLAIN ANALYZE SELECT e.id, "
-                "  (SELECT i.label FROM p1_4_inner i WHERE i.id = e.ref_id) "
+                "  (SELECT i.label FROM p1_4_inner i "
+                "   WHERE i.id = e.ref_id OFFSET 0) "
                 "FROM p1_4_empty e"
             ).fetchall()
         )
