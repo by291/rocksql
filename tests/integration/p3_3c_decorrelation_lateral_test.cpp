@@ -918,5 +918,171 @@ TEST_F(P33cDecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// 6. Independent `pro` Review Findings Regression Suite (Findings 1–5)
+// -----------------------------------------------------------------------------
+
+TEST_F(P33cDecorrelationLateralTest, ReviewFindingsRegressionSuite) {
+  auto s = MakeSession();
+
+  ExecOk(*s, "CREATE TABLE ra (id INT PRIMARY KEY, x INT, flag BOOLEAN)");
+  ExecOk(*s, "CREATE TABLE rb (id INT PRIMARY KEY, k INT, v INT, flag BOOLEAN)");
+  ExecOk(*s, "CREATE TABLE rc (id INT PRIMARY KEY, z INT, flag BOOLEAN)");
+  ExecOk(*s, "CREATE TABLE rd (id INT PRIMARY KEY, z INT)");
+  ExecOk(*s, "CREATE TABLE rempty (id INT PRIMARY KEY, x INT)");
+  ExecOk(*s, "CREATE TABLE rt4 (id INT PRIMARY KEY)");
+  ExecOk(*s, "CREATE TABLE rt8 (id BIGINT PRIMARY KEY)");
+
+  ExecOk(*s, "INSERT INTO ra VALUES (1, 2, true), (5, 2, false)");
+  ExecOk(*s, "INSERT INTO rb VALUES (10, 0, 0, false), (11, 1, 5, true)");
+  ExecOk(*s, "INSERT INTO rc VALUES (100, 1, true)");
+  ExecOk(*s, "INSERT INTO rd VALUES (200, 2)");
+  ExecOk(*s, "INSERT INTO rt4 VALUES (1), (2)");
+  ExecOk(*s, "INSERT INTO rt8 VALUES (1), (2), (3)");
+
+  // Finding 1: `VisitOuterRefsInExpr` MUST NOT abort traversal on `SUBQUERY`
+  // (`VisitControl::SKIP_CHILDREN`, not `STOP`), so sibling `b.k = a.id` after
+  // a surviving conditional subquery is still detected as correlated.
+  {
+    QueryResult r = ExecOk(
+        *s,
+        "SELECT a.id FROM ra a "
+        "WHERE EXISTS ("
+        "  SELECT 1 FROM rb b "
+        "  WHERE (CASE WHEN b.flag THEN EXISTS (SELECT 10 / c.z FROM rc c) "
+        "              ELSE FALSE END) "
+        "     OR b.k = a.id"
+        ") ORDER BY a.id");
+    // b(11, flag=true) satisfies CASE -> matches both a.id=1 and a.id=5.
+    ASSERT_EQ(r.rows.size(), 2u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(r.rows[1][0].GetInt4(), 5);
+
+    // When `CASE` is FALSE for all `b` rows, ONLY `b.k = a.id` can match!
+    QueryResult r2 = ExecOk(
+        *s,
+        "SELECT a.id FROM ra a "
+        "WHERE EXISTS ("
+        "  SELECT 1 FROM rb b "
+        "  WHERE (CASE WHEN b.id < 0 THEN EXISTS (SELECT 10 / c.z FROM rc c) "
+        "              ELSE FALSE END) "
+        "     OR b.k = a.id"
+        ") ORDER BY a.id");
+    ASSERT_EQ(r2.rows.size(), 1u);
+    EXPECT_EQ(r2.rows[0][0].GetInt4(), 1);
+  }
+
+  // Finding 2: `BindSubqueryExpr` MUST NOT mutate `bound_sub->select_list[0]`
+  // in-place, preserving `VALUES`, `SELECT DISTINCT ... ORDER BY`, and
+  // `UNION ... ORDER BY` with cross-type numeric widening.
+  {
+    QueryResult r_vals = ExecOk(
+        *s,
+        "SELECT 1.5 IN (VALUES (1), (2)), "
+        "       1::INT8 IN (VALUES (1::INT4)), "
+        "       1::INT8 > ANY (VALUES (0::INT4), (2::INT4)), "
+        "       5::INT8 > ALL (VALUES (1::INT4), (2::INT4))");
+    ASSERT_EQ(r_vals.rows.size(), 1u);
+    EXPECT_FALSE(r_vals.rows[0][0].GetBool());
+    EXPECT_TRUE(r_vals.rows[0][1].GetBool());
+    EXPECT_TRUE(r_vals.rows[0][2].GetBool());
+    EXPECT_TRUE(r_vals.rows[0][3].GetBool());
+
+    QueryResult r_dist = ExecOk(
+        *s,
+        "SELECT 1::INT8 IN (SELECT DISTINCT id FROM rt4 ORDER BY id), "
+        "       1::INT8 IN (SELECT 1 UNION SELECT 2 ORDER BY 1)");
+    ASSERT_EQ(r_dist.rows.size(), 1u);
+    EXPECT_TRUE(r_dist.rows[0][0].GetBool());
+    EXPECT_TRUE(r_dist.rows[0][1].GetBool());
+
+    // Decorrelated cross-type `INT8 IN (SELECT DISTINCT INT4 ORDER BY INT4)`
+    // and `INT8 IN (VALUES (INT4))`.
+    QueryResult r_dec = ExecOk(
+        *s,
+        "SELECT t.id FROM rt8 t "
+        "WHERE t.id IN (SELECT DISTINCT id FROM rt4 ORDER BY id) "
+        "  AND t.id IN (VALUES (1), (2)) "
+        "ORDER BY t.id");
+    ASSERT_EQ(r_dec.rows.size(), 2u);
+    EXPECT_EQ(r_dec.rows[0][0].GetInt8(), 1);
+    EXPECT_EQ(r_dec.rows[1][0].GetInt8(), 2);
+  }
+
+  // Finding 3: `TryFastPathUnnest` MUST NOT inline/push faulting `10 / b.v`
+  // past correlated `WHERE b.k > a.id` guards in `SEMI`, `MARK`, or `SINGLE`.
+  {
+    QueryResult r_semi = ExecOk(
+        *s,
+        "SELECT a.id FROM ra a "
+        "WHERE a.id = 5 AND a.x IN (SELECT 10 / b.v FROM rb b WHERE b.k > a.id)");
+    EXPECT_TRUE(r_semi.rows.empty());
+
+    QueryResult r_mark = ExecOk(
+        *s,
+        "SELECT a.id, a.x IN (SELECT 10 / b.v FROM rb b WHERE b.k > a.id) "
+        "FROM ra a WHERE a.id = 5");
+    ASSERT_EQ(r_mark.rows.size(), 1u);
+    EXPECT_FALSE(r_mark.rows[0][1].GetBool());
+
+    QueryResult r_single = ExecOk(
+        *s,
+        "SELECT a.id, (SELECT 10 / b.v FROM rb b WHERE b.k > a.id) "
+        "FROM ra a WHERE a.id = 5");
+    ASSERT_EQ(r_single.rows.size(), 1u);
+    EXPECT_TRUE(r_single.rows[0][1].IsNull());
+  }
+
+  // Finding 4: `ExtractProjectionSubqueries` & `ExtractFilterSubqueries` MUST
+  // NOT evaluate faulting inner `SELECT`/`WHERE` expressions eagerly when
+  // `WHERE` filters out all outer rows or the outer table is empty.
+  {
+    QueryResult r_proj = ExecOk(
+        *s,
+        "SELECT (SELECT 10 / b.v FROM rb b WHERE b.k = a.id) "
+        "FROM ra a WHERE a.id < 0");
+    EXPECT_TRUE(r_proj.rows.empty());
+
+    QueryResult r_proj_where = ExecOk(
+        *s,
+        "SELECT (SELECT b.id FROM rb b WHERE b.k = a.id AND 10 / b.v > 1) "
+        "FROM ra a WHERE a.id < 0");
+    EXPECT_TRUE(r_proj_where.rows.empty());
+
+    QueryResult r_empty = ExecOk(
+        *s,
+        "SELECT e.id FROM rempty e "
+        "WHERE e.x = (SELECT b.id FROM rb b WHERE b.k = e.id AND 10 / b.v > 1)");
+    EXPECT_TRUE(r_empty.rows.empty());
+  }
+
+  // Finding 5: `RewriteLocalColumnRefs` MUST remap `BoundOuterColRefExpr`s
+  // inside nested `BoundSubqueryExpr::test_expr` when `TryFastPathUnnest`
+  // lifts correlated `LATERAL` filter predicates above `LogicalSubquery`.
+  {
+    QueryResult r = ExecOk(
+        *s,
+        "SELECT a.id, s.id FROM ra a "
+        "LEFT JOIN LATERAL ("
+        "  SELECT b.id FROM rb b "
+        "  WHERE a.flag = b.flag "
+        "     OR (CASE WHEN b.flag THEN EXISTS ("
+        "           SELECT 1 FROM rc c "
+        "           WHERE c.flag OR (b.v IN (SELECT 10 / d.z FROM rd d))"
+        "         ) ELSE FALSE END)"
+        ") s ON TRUE "
+        "ORDER BY a.id, s.id");
+    // a(1, flag=true) matches b(11, flag=true);
+    // a(5, flag=false) matches b(10, flag=false) via a.flag=b.flag AND b(11) via CASE!
+    ASSERT_EQ(r.rows.size(), 3u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(r.rows[0][1].GetInt4(), 11);
+    EXPECT_EQ(r.rows[1][0].GetInt4(), 5);
+    EXPECT_EQ(r.rows[1][1].GetInt4(), 10);
+    EXPECT_EQ(r.rows[2][0].GetInt4(), 5);
+    EXPECT_EQ(r.rows[2][1].GetInt4(), 11);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

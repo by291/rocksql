@@ -110,8 +110,20 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
         if (row[0].IsNull()) {
           res.has_null = true;
         } else {
+          const Value* val_ptr = &row[0];
+          Value cast_storage;
+          if (expected_scalar_type.id != TypeId::SQL_NULL &&
+              expected_scalar_type.id != TypeId::INVALID &&
+              row[0].Type() != expected_scalar_type) {
+            auto cast_res = row[0].CastTo(expected_scalar_type);
+            if (!cast_res.ok()) {
+              return cast_res.status();
+            }
+            cast_storage = std::move(cast_res).value();
+            val_ptr = &cast_storage;
+          }
           key.clear();
-          KeyCodec::EncodeValueAsc(row[0], &key);
+          KeyCodec::EncodeValueAsc(*val_ptr, &key);
           res.encoded_keys.insert(key);
         }
       }
@@ -131,6 +143,14 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
         }
         if (row[0].IsNull()) {
           res.has_null = true;
+        } else if (expected_scalar_type.id != TypeId::SQL_NULL &&
+                   expected_scalar_type.id != TypeId::INVALID &&
+                   row[0].Type() != expected_scalar_type) {
+          auto cast_res = row[0].CastTo(expected_scalar_type);
+          if (!cast_res.ok()) {
+            return cast_res.status();
+          }
+          res.rhs_values.push_back(std::move(cast_res).value());
         } else {
           res.rhs_values.push_back(row[0]);
         }
@@ -407,7 +427,10 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       if (!rows_res.ok()) {
         return rows_res.status();
       }
-      auto mat_res = MaterializeSubqueryResult(sub.sub_kind, sub.return_type,
+      const LogicalType expected_rhs_type =
+          (sub.test_expr != nullptr) ? sub.test_expr->return_type
+                                     : sub.return_type;
+      auto mat_res = MaterializeSubqueryResult(sub.sub_kind, expected_rhs_type,
                                                rows_res.value());
       if (!mat_res.ok()) {
         return mat_res.status();
@@ -513,7 +536,10 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     if (!rows_res.ok()) {
       return rows_res.status();
     }
-    auto mat_res = MaterializeSubqueryResult(sub.sub_kind, sub.return_type,
+    const LogicalType expected_rhs_type =
+        (sub.test_expr != nullptr) ? sub.test_expr->return_type
+                                   : sub.return_type;
+    auto mat_res = MaterializeSubqueryResult(sub.sub_kind, expected_rhs_type,
                                              rows_res.value());
     if (!mat_res.ok()) {
       return mat_res.status();

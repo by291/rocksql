@@ -1460,9 +1460,13 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
             inner_expr->return_type.Name());
   }
 
+  // Coerce `bound_test` to `common` without mutating `bound_sub->select_list`
+  // in-place (which would desynchronize `VALUES` rows, `DISTINCT ORDER BY`,
+  // and `UNION ORDER BY` invariants). Both `subquery_decorrelate` and
+  // `SubqueryExecutor` widen RHS values to `test_expr->return_type` (`common`)
+  // at comparison time.
   if (common.id != TypeId::SQL_NULL) {
     bound_test = EnsureCast(std::move(bound_test), common);
-    inner_expr = EnsureCast(std::move(inner_expr), common);
   }
 
   SubqueryKind bound_kind = SubqueryKind::IN_SUBQUERY;

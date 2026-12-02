@@ -125,13 +125,13 @@ void VisitOuterRefsInExpr(const BoundExpr* expr, uint32_t depth_offset,
     return;
   }
 
-  VisitBoundExpr(*expr, [&](const BoundExpr& node) -> bool {
+  VisitBoundExpr(*expr, [&](const BoundExpr& node) -> VisitControl {
     if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
       const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
       if (oref.outer_depth > depth_offset) {
         fn(oref, oref.outer_depth - depth_offset);
       }
-      return true;
+      return VisitControl::CONTINUE;
     }
 
     if (node.kind == BoundExprKind::SUBQUERY) {
@@ -140,39 +140,40 @@ void VisitOuterRefsInExpr(const BoundExpr* expr, uint32_t depth_offset,
         VisitBoundSelectAtDepth(
             *sub.subquery, depth_offset + 1,
             [&](const BoundExpr& inner_e, uint32_t cur_offset) {
-              VisitBoundExpr(inner_e, [&](const BoundExpr& inner_node) -> bool {
-                if (inner_node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-                  const auto& oref =
-                      static_cast<const BoundOuterColRefExpr&>(inner_node);
-                  if (oref.outer_depth > cur_offset) {
-                    fn(oref, oref.outer_depth - cur_offset);
-                  }
-                  return true;
-                }
-                if (inner_node.kind == BoundExprKind::SUBQUERY) {
-                  // `VisitBoundSelectAtDepth` already recurses into nested
-                  // `BoundSubqueryExpr::subquery` with `cur_offset + 1`; do
-                  // not double-visit `subquery` here, only `test_expr`.
-                  const auto& nested =
-                      static_cast<const BoundSubqueryExpr&>(inner_node);
-                  if (nested.test_expr != nullptr) {
-                    VisitOuterRefsInExpr(nested.test_expr.get(), cur_offset,
-                                         fn);
-                  }
-                  return false;
-                }
-                return true;
-              });
+              VisitBoundExpr(
+                  inner_e, [&](const BoundExpr& inner_node) -> VisitControl {
+                    if (inner_node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+                      const auto& oref =
+                          static_cast<const BoundOuterColRefExpr&>(inner_node);
+                      if (oref.outer_depth > cur_offset) {
+                        fn(oref, oref.outer_depth - cur_offset);
+                      }
+                      return VisitControl::CONTINUE;
+                    }
+                    if (inner_node.kind == BoundExprKind::SUBQUERY) {
+                      // `VisitBoundSelectAtDepth` already recurses into nested
+                      // `BoundSubqueryExpr::subquery` with `cur_offset + 1`; do
+                      // not double-visit `subquery` here, only `test_expr`.
+                      const auto& nested =
+                          static_cast<const BoundSubqueryExpr&>(inner_node);
+                      if (nested.test_expr != nullptr) {
+                        VisitOuterRefsInExpr(nested.test_expr.get(), cur_offset,
+                                             fn);
+                      }
+                      return VisitControl::SKIP_CHILDREN;
+                    }
+                    return VisitControl::CONTINUE;
+                  });
             });
       }
       // Still visit `sub.test_expr` at `depth_offset`.
       if (sub.test_expr != nullptr) {
         VisitOuterRefsInExpr(sub.test_expr.get(), depth_offset, fn);
       }
-      return false;
+      return VisitControl::SKIP_CHILDREN;
     }
 
-    return true;
+    return VisitControl::CONTINUE;
   });
 }
 
@@ -761,15 +762,16 @@ void RewriteLocalColumnRefs(
       }
       if (sub.subquery != nullptr) {
         // Depth-1 outer refs inside a nested subquery point to this scope's
-        // local columns; remap their binding if replaced.
-        VisitBoundSelectAtDepthMut(
-            *sub.subquery, 1,
-            [&](std::unique_ptr<BoundExpr>& inner_e, uint32_t cur_depth) {
-              if (inner_e == nullptr) {
+        // local columns; remap their binding (including inside nested
+        // `BoundSubqueryExpr::test_expr`) if replaced.
+        std::function<void(std::unique_ptr<BoundExpr>&, uint32_t)>
+            remap_outer_at_depth = [&](std::unique_ptr<BoundExpr>& target,
+                                       uint32_t cur_depth) {
+              if (target == nullptr) {
                 return;
               }
               TransformBoundExpr(
-                  inner_e, [&](std::unique_ptr<BoundExpr>& inner_slot) {
+                  target, [&](std::unique_ptr<BoundExpr>& inner_slot) {
                     if (inner_slot == nullptr) {
                       return VisitControl::SKIP_CHILDREN;
                     }
@@ -790,13 +792,19 @@ void RewriteLocalColumnRefs(
                       auto& nested =
                           static_cast<BoundSubqueryExpr&>(*inner_slot);
                       if (nested.test_expr != nullptr) {
-                        RewriteOuterRefsInExprImpl(nested.test_expr, cur_depth,
-                                                   nullptr, false);
+                        remap_outer_at_depth(nested.test_expr, cur_depth);
                       }
+                      RefreshSubqueryOuterRefs(&nested);
                       return VisitControl::SKIP_CHILDREN;
                     }
                     return VisitControl::CONTINUE;
                   });
+            };
+
+        VisitBoundSelectAtDepthMut(
+            *sub.subquery, 1,
+            [&](std::unique_ptr<BoundExpr>& inner_e, uint32_t cur_depth) {
+              remap_outer_at_depth(inner_e, cur_depth);
             });
         RefreshSubqueryOuterRefs(&sub);
       }
@@ -2184,12 +2192,27 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
       !drop_proj_for_exists &&
       (jt == JoinType::SEMI || (jt == JoinType::MARK && dj->mark_null_aware)) &&
       proj_node != nullptr && proj_node->expressions.size() == 1 &&
-      !IsUnsafeToSubstituteExpr(proj_node->expressions[0].get());
+      !IsUnsafeToSubstituteExpr(proj_node->expressions[0].get()) &&
+      !optimizer_detail::MayRaiseRuntimeError(proj_node->expressions[0].get());
 
   if ((jt == JoinType::SEMI || jt == JoinType::ANTI || jt == JoinType::MARK) &&
       proj_node != nullptr && !drop_proj_for_exists &&
       !inline_single_proj_col) {
     return false;
+  }
+
+  // For `LEFT`/`SINGLE`: keeping `proj_node` BELOW the join would evaluate
+  // `proj_node->expressions` on every right-table row BEFORE correlated filters
+  // (`pulled_pred`) run or even when `T1` is empty. Decline Case 1 when any
+  // projection expression may fault so Case 2 evaluates `proj_node` ABOVE
+  // `D JOIN base`.
+  if ((jt == JoinType::LEFT || jt == JoinType::SINGLE) &&
+      proj_node != nullptr) {
+    for (const auto& e : proj_node->expressions) {
+      if (optimizer_detail::MayRaiseRuntimeError(e.get())) {
+        return false;
+      }
+    }
   }
 
   // For `EXISTS`/`NOT EXISTS`/`MARK(!mark_null_aware)`: ensure dropping
@@ -2783,6 +2806,107 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
   return plan;
 }
 
+// Like `optimizer_detail::MayRaiseRuntimeError`, except standalone bound
+// `$n` parameters (`BoundExprKind::PARAM`) are already type-checked at Bind
+// time and cannot fault by themselves.
+[[nodiscard]] bool ExprMayFaultInBuild(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SUBQUERY ||
+        node.kind == BoundExprKind::CAST ||
+        node.kind == BoundExprKind::SCALAR_FUNC) {
+      return true;
+    }
+    if (node.kind == BoundExprKind::UNARY) {
+      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
+    }
+    if (node.kind == BoundExprKind::BINARY) {
+      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
+      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
+             op == BinaryOp::MUL || op == BinaryOp::DIV ||
+             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
+             op == BinaryOp::REGEX_NOT_MATCH ||
+             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
+             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::JSON_EXISTS_ANY ||
+             op == BinaryOp::JSON_EXISTS_ALL ||
+             op == BinaryOp::JSON_DELETE_PATH;
+    }
+    return false;
+  });
+}
+
+// Returns `true` if any expression in `sel` could execute eagerly on the Build
+// side of a decorrelated join even when the outer relation `T1` (and domain
+// `D`) produces 0 rows:
+//   - Pure-inner (non-correlated) `WHERE` conjuncts pushed onto the base table
+//   - `FROM` table functions, join `ON` clauses, or derived tables
+//   - `VALUES` cells or non-constant `LIMIT`/`OFFSET`
+[[nodiscard]] bool SubqueryMayRaiseInEagerBuild(const BoundSelect& sel) {
+  if (sel.set_left != nullptr && SubqueryMayRaiseInEagerBuild(*sel.set_left)) {
+    return true;
+  }
+  if (sel.set_right != nullptr &&
+      SubqueryMayRaiseInEagerBuild(*sel.set_right)) {
+    return true;
+  }
+  for (const auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->is_recursive) {
+      return true;
+    }
+    if (cte->query != nullptr && SubqueryMayRaiseInEagerBuild(*cte->query)) {
+      return true;
+    }
+  }
+  if (TableRefHasTableFunc(sel.from_ref.get())) {
+    return true;
+  }
+  if (sel.from_ref != nullptr) {
+    bool from_faults = false;
+    VisitBoundTableRefExprs(*sel.from_ref, [&](const BoundExpr& expr) -> bool {
+      if (ExprMayFaultInBuild(&expr)) {
+        from_faults = true;
+        return false;
+      }
+      return true;
+    });
+    if (from_faults) {
+      return true;
+    }
+  }
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      if (ExprMayFaultInBuild(cell.get())) {
+        return true;
+      }
+    }
+  }
+  if (sel.limit != nullptr &&
+      !ExtractConstantNonNegativeLimit(sel.limit.get()).has_value()) {
+    return true;
+  }
+  if (sel.offset != nullptr &&
+      !ExtractConstantNonNegativeLimit(sel.offset.get()).has_value()) {
+    return true;
+  }
+  if (sel.where_expr != nullptr) {
+    std::vector<const BoundExpr*> where_views;
+    CollectAndConjunctViews(sel.where_expr.get(), &where_views);
+    for (const BoundExpr* v : where_views) {
+      if (v != nullptr && !ExprHasOuterRefAtMinDepth(v, /*min_depth=*/1) &&
+          ExprMayFaultInBuild(v)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Determines whether a `BoundSubqueryExpr` is eligible and fault-safe to hoist.
 [[nodiscard]] bool IsHoistSafe(const BoundSubqueryExpr& sub,
                                bool in_conditional,
@@ -2814,7 +2938,9 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
   // uncorrelated `IN`/`ANY`/`ALL` (e.g., `1 IN (SELECT ...)` or `WHERE id =
   // (SELECT MIN(id) FROM u)`) on the O(1) cached `InitPlan` so PK/index bounds
   // and zero-join caching are preserved.
-  if (!sub.is_correlated && sub.outer_col_bindings.empty()) {
+  const bool is_uncorrelated =
+      (!sub.is_correlated && sub.outer_col_bindings.empty());
+  if (is_uncorrelated) {
     if (sub.sub_kind == SubqueryKind::SCALAR ||
         sub.sub_kind == SubqueryKind::EXISTS) {
       return false;
@@ -2842,12 +2968,24 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
         !IsGuaranteedAtMostOneRow(*sub.subquery)) {
       return false;
     }
-  } else if (after_prior_filter) {
-    // Sequential `AND` conjunct after an earlier filter: filtered rows never
-    // reach Probe (so `21000` cannot fire spuriously), but an eager HashJoin
-    // Build pipeline on `right` could still evaluate a faulting inner expr
-    // even when Probe has 0 rows.
-    if (SubqueryMayRaiseRuntimeError(*sub.subquery)) {
+  } else {
+    // Even outside `CASE`/`OR`, an outer table or prior `WHERE` filter may
+    // yield 0 rows while an eager `HashJoin` Build pipeline still scans `right`:
+    //   - Uncorrelated subqueries run their entire plan (including
+    //     `select_list`) on the Build side.
+    //   - Correlated subqueries may push pure-inner `WHERE` / `FROM` / `VALUES`
+    //     expressions onto the Build side (while `select_list` / `agg->args`
+    //     only run above `D JOIN` in Case 2 and receive 0 rows when `D` is
+    //     empty).
+    if (is_uncorrelated && SubqueryMayRaiseRuntimeError(*sub.subquery)) {
+      return false;
+    }
+    if (SubqueryMayRaiseInEagerBuild(*sub.subquery)) {
+      return false;
+    }
+    if (after_prior_filter && is_quantified &&
+        ExprMayFaultInBuild(sub.subquery->select_list[0].expr.get()) &&
+        is_uncorrelated) {
       return false;
     }
   }
@@ -3061,8 +3199,7 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
 
       // `IN_SUBQUERY` / `ANY_SUBQUERY` / `ALL_SUBQUERY`:
       if (right->schema.size() != 1 || right->bindings.size() != 1 ||
-          !right->bindings[0].IsValid() ||
-          right->schema[0].type != sub.test_expr->return_type) {
+          !right->bindings[0].IsValid()) {
         return;
       }
 
@@ -3072,11 +3209,16 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
                  : (sub.sub_kind == SubqueryKind::IN_SUBQUERY ? BinaryOp::EQ
                                                               : sub.compare_op);
 
-      auto rhs_ref = std::make_unique<BoundColumnRefExpr>(
-          right->bindings[0], right->schema[0].type, right->schema[0].name);
+      std::unique_ptr<BoundExpr> rhs_expr =
+          std::make_unique<BoundColumnRefExpr>(
+              right->bindings[0], right->schema[0].type, right->schema[0].name);
+      if (rhs_expr->return_type != sub.test_expr->return_type) {
+        rhs_expr = std::make_unique<BoundCastExpr>(
+            std::move(rhs_expr), sub.test_expr->return_type);
+      }
       auto mark_test = std::make_unique<BoundBinaryExpr>(
           test_op, LogicalType{TypeId::BOOLEAN}, sub.test_expr->Clone(),
-          std::move(rhs_ref));
+          std::move(rhs_expr));
 
       const ColumnBinding mark_b{AllocateTableIndex(), 0};
       if (!TryCommitDependentJoin(current, JoinType::MARK, nullptr,
@@ -3153,17 +3295,20 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
 
   // `IN_SUBQUERY` / `ANY_SUBQUERY` / `ALL_SUBQUERY`:
   if (right->schema.size() != 1 || right->bindings.size() != 1 ||
-      !right->bindings[0].IsValid() ||
-      right->schema[0].type != sub->test_expr->return_type) {
+      !right->bindings[0].IsValid()) {
     return false;
   }
 
   auto make_cmp = [&](BinaryOp op) {
-    auto rhs_ref = std::make_unique<BoundColumnRefExpr>(
+    std::unique_ptr<BoundExpr> rhs_expr = std::make_unique<BoundColumnRefExpr>(
         right->bindings[0], right->schema[0].type, right->schema[0].name);
+    if (rhs_expr->return_type != sub->test_expr->return_type) {
+      rhs_expr = std::make_unique<BoundCastExpr>(
+          std::move(rhs_expr), sub->test_expr->return_type);
+    }
     return std::make_unique<BoundBinaryExpr>(
         op, LogicalType{TypeId::BOOLEAN}, sub->test_expr->Clone(),
-        std::move(rhs_ref));
+        std::move(rhs_expr));
   };
 
   if (sub->sub_kind == SubqueryKind::IN_SUBQUERY ||
@@ -3312,7 +3457,7 @@ std::unique_ptr<LogicalPlanNode> ExtractProjectionSubqueries(
   std::unique_ptr<LogicalPlanNode> current = std::move(proj->children[0]);
   for (auto& e : proj->expressions) {
     HoistSubqueriesInExpr(e, &current, /*in_conditional=*/false,
-                          /*after_prior_filter=*/false);
+                          /*after_prior_filter=*/true);
   }
   proj->children[0] = std::move(current);
   return proj;
