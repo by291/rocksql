@@ -1669,10 +1669,13 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
       });
     }
 
+    // Use `anchor_scope` (which strips `cte.name`) so an identically named
+    // outer CTE cannot leak into `ORDER BY` / `LIMIT` / `OFFSET` subqueries
+    // attached to the inner recursive `UNION` AST node.
     BindContext outer_ctx;
     outer_ctx.params = params;
     outer_ctx.parent = parent_ctx;
-    outer_ctx.cte_scope = cte_visible_scope.get();
+    outer_ctx.cte_scope = &anchor_scope;
     outer_ctx.catalog = &catalog;
 
     if (Status st = BindSetOrderAndLimit(q, outer_ctx, &shell); !st.ok()) {

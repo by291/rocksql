@@ -347,15 +347,24 @@ void CteScanSource::Close() noexcept {
 WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
                                      const ExecContext* ctx,
                                      detail::PipelineTelemetryTable* tel,
-                                     const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
-      telemetry(tel),
+                                     const PhysicalPlanNode* node,
+                                     MemoryTracker* external_tracker)
+    : telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
       spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
       layout(std::move(types)) {
-  in_mem_tuples = std::make_unique<TupleDataCollection>(layout, &tracker);
+  if (external_tracker != nullptr) {
+    tracker = external_tracker;
+    owns_tracker = false;
+  } else {
+    owned_tracker.emplace(
+        (ctx != nullptr) ? ctx->memory_manager : nullptr,
+        (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes);
+    tracker = &(*owned_tracker);
+    owns_tracker = true;
+  }
+  in_mem_tuples = std::make_unique<TupleDataCollection>(layout, tracker);
 }
 
 WorkingTableState::~WorkingTableState() noexcept { Cleanup(); }
@@ -419,7 +428,7 @@ Status WorkingTableState::AppendChunk(const DataChunk& chunk) {
   if (!spilled) {
     in_mem_tuples->AppendChunk(chunk);
     total_rows += row_count;
-    if (!spill_dir.empty() && tracker.ShouldSpill()) {
+    if (!spill_dir.empty() && tracker->ShouldSpill()) {
       return SpillResidentToDisk();
     }
     return Status::Ok();
@@ -443,7 +452,7 @@ Status WorkingTableState::AppendChunkRow(const DataChunk& chunk,
   if (!spilled) {
     (void)in_mem_tuples->AppendRow(chunk, row_idx);
     ++total_rows;
-    if (!spill_dir.empty() && tracker.ShouldSpill()) {
+    if (!spill_dir.empty() && tracker->ShouldSpill()) {
       return SpillResidentToDisk();
     }
     return Status::Ok();
@@ -467,7 +476,7 @@ Status WorkingTableState::AppendSerializedRow(std::string_view bytes) {
       return id_res.status();
     }
     ++total_rows;
-    if (!spill_dir.empty() && tracker.ShouldSpill()) {
+    if (!spill_dir.empty() && tracker->ShouldSpill()) {
       return SpillResidentToDisk();
     }
     return Status::Ok();
@@ -485,7 +494,7 @@ Status WorkingTableState::FinalizeForRead() {
     if (Status st = spill_file.Flush(); !st.ok()) {
       return st;
     }
-    tracker.RecordSpill(spill_file.TotalDiskBytes(), 1);
+    tracker->RecordSpill(spill_file.TotalDiskBytes(), 1);
   }
   finalized = true;
   ReportTelemetry();
@@ -493,12 +502,16 @@ Status WorkingTableState::FinalizeForRead() {
 }
 
 void WorkingTableState::ReportTelemetry() noexcept {
-  if (telemetry == nullptr || plan_node == nullptr) {
+  // When sharing `RecursiveUnionSource::tracker_`, telemetry is reported once
+  // by `RecursiveUnionSource::ReportTelemetry()` so deltas are never double-
+  // counted and peak memory reflects the true concurrent sum.
+  if (!owns_tracker || telemetry == nullptr || plan_node == nullptr ||
+      tracker == nullptr) {
     return;
   }
 
-  const uint64_t total_spilled = tracker.spilled_bytes();
-  const uint32_t total_runs = tracker.spill_count();
+  const uint64_t total_spilled = tracker->spilled_bytes();
+  const uint32_t total_runs = tracker->spill_count();
   const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
                                      ? (total_spilled - reported_spilled_bytes)
                                      : 0;
@@ -506,9 +519,9 @@ void WorkingTableState::ReportTelemetry() noexcept {
                                   ? (total_runs - reported_spill_runs)
                                   : 0;
 
-  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
-                                 runs_delta);
+  if (tracker->peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker->peak_bytes(),
+                                 spilled_delta, runs_delta);
   }
 
   reported_spilled_bytes = total_spilled;
@@ -700,7 +713,7 @@ Status RecursiveUnionSource::StartAnchorExecutor() {
   }
 
   next_working_table_ = std::make_shared<WorkingTableState>(
-      output_types_, exec_ctx_, telemetry_, plan_node_);
+      output_types_, exec_ctx_, telemetry_, plan_node_, &tracker_);
   spill_emit_start_row_ = 0;
 
   const bool collect_tel = (telemetry_ != nullptr);
@@ -725,7 +738,7 @@ Status RecursiveUnionSource::StartRecursiveExecutor() {
   }
 
   next_working_table_ = std::make_shared<WorkingTableState>(
-      output_types_, exec_ctx_, telemetry_, plan_node_);
+      output_types_, exec_ctx_, telemetry_, plan_node_, &tracker_);
   spill_emit_start_row_ = 0;
 
   const bool collect_tel = (telemetry_ != nullptr);

@@ -1564,14 +1564,19 @@ class CteScanSource final : public PhysicalSource {
 // `ExecContext::work_table_registry[cte_id]` while `RecursiveUnionSource`
 // executes the recursive term (`children[1]`).
 //
-// Member Destruction Order Invariant:
-//   `tracker` is declared FIRST so `in_mem_tuples` releases tracked bytes
-//   strictly before `tracker` destructs.
+// Memory Budget Sharing Invariant:
+//   When `external_tracker != nullptr` (provided by `RecursiveUnionSource`),
+//   all concurrent buffers (`working_table_`, `next_working_table_`, and
+//   `in_mem_seen_` / `seen_ht_`) share ONE `MemoryTracker` bounded by a single
+//   `work_mem_bytes` budget and report unified concurrent peak memory on
+//   `PhysicalRecursiveUnionNode`. `owned_tracker` is declared FIRST so
+//   standalone callers still maintain safe destruction order.
 struct WorkingTableState {
   WorkingTableState(std::vector<LogicalType> types,
                     const ExecContext* ctx = nullptr,
                     detail::PipelineTelemetryTable* tel = nullptr,
-                    const PhysicalPlanNode* node = nullptr);
+                    const PhysicalPlanNode* node = nullptr,
+                    MemoryTracker* external_tracker = nullptr);
   ~WorkingTableState() noexcept;
 
   WorkingTableState(const WorkingTableState&) = delete;
@@ -1585,7 +1590,9 @@ struct WorkingTableState {
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
 
-  MemoryTracker tracker;
+  std::optional<MemoryTracker> owned_tracker;
+  MemoryTracker* tracker = nullptr;
+  bool owns_tracker = true;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;

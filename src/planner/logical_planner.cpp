@@ -51,11 +51,165 @@ struct PlannerCteEntry {
 
 using PlannerCteMap = std::unordered_map<uint64_t, PlannerCteEntry>;
 
+// Live reachability statistics computed strictly from the active query/DML
+// consumer in reverse topological CTE order so dead CTE chains (`c2` unused ->
+// `c1` only referenced by `c2`) are never materialized or executed and never
+// disable single-reference inlining for live CTEs.
+struct LiveCteUsage {
+  uint32_t ref_count = 0;
+  bool referenced_in_subquery = false;
+};
+
+using LiveCteUsageMap = std::unordered_map<uint64_t, LiveCteUsage>;
+
 Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
     const BoundSelect& sel, const PlannerCteMap* cte_map);
 
-// PostgreSQL 12+ CTE materialization policy:
-//   - Dead CTE (`ref_count == 0`): never materialize or execute.
+void CountCteRefsInSelect(const BoundSelect& sel, bool in_subquery,
+                          LiveCteUsageMap* out);
+void CountCteRefsInSelectBody(const BoundSelect& sel, bool in_subquery,
+                              LiveCteUsageMap* out);
+
+void CountCteRefsInExpr(const BoundExpr* expr, bool /*in_subquery*/,
+                        LiveCteUsageMap* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  VisitBoundExpr(*expr, [&](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      if (sub.subquery != nullptr) {
+        // Crossing an expression subquery boundary (`EXISTS`/`IN`/scalar/
+        // `ARRAY`) requires any referenced outer CTE to be materialized.
+        CountCteRefsInSelect(*sub.subquery, /*in_subquery=*/true, out);
+      }
+    }
+  });
+}
+
+void CountCteRefsInTableRef(const BoundTableRef* ref, bool in_subquery,
+                            LiveCteUsageMap* out) {
+  if (ref == nullptr) {
+    return;
+  }
+  switch (ref->kind) {
+    case BoundTableRefKind::CTE_SCAN: {
+      const auto& cs = static_cast<const BoundCteScanRef&>(*ref);
+      LiveCteUsage& u = (*out)[cs.cte_id];
+      ++u.ref_count;
+      if (in_subquery) {
+        u.referenced_in_subquery = true;
+      }
+      return;
+    }
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryTableRef&>(*ref);
+      if (sub.subquery != nullptr) {
+        CountCteRefsInSelect(*sub.subquery, in_subquery, out);
+      }
+      return;
+    }
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(*ref);
+      CountCteRefsInTableRef(j.left.get(), in_subquery, out);
+      CountCteRefsInTableRef(j.right.get(), in_subquery, out);
+      CountCteRefsInExpr(j.condition.get(), in_subquery, out);
+      return;
+    }
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+      for (const auto& arg : tf.args) {
+        CountCteRefsInExpr(arg.get(), in_subquery, out);
+      }
+      return;
+    }
+    case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::WORK_TABLE:
+      return;
+  }
+}
+
+void PropagateLiveCteRefs(
+    const std::vector<std::unique_ptr<BoundCteDef>>& ctes, bool in_subquery,
+    LiveCteUsageMap* out) {
+  for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
+    const BoundCteDef* cte = it->get();
+    if (cte == nullptr) {
+      continue;
+    }
+    const auto u_it = out->find(cte->cte_id);
+    if (u_it == out->end() || u_it->second.ref_count == 0) {
+      // Unreachable dead CTE: do not walk its body so upstream CTEs referenced
+      // solely by dead CTEs stay at `ref_count == 0`.
+      continue;
+    }
+
+    if (cte->query != nullptr) {
+      CountCteRefsInSelect(*cte->query, in_subquery, out);
+    }
+    if (cte->anchor_query != nullptr) {
+      CountCteRefsInSelect(*cte->anchor_query, in_subquery, out);
+    }
+    if (cte->recursive_query != nullptr) {
+      CountCteRefsInSelect(*cte->recursive_query, in_subquery, out);
+    }
+    for (const BoundOrderByItem& ob : cte->recursive_order_by) {
+      CountCteRefsInExpr(ob.expr.get(), in_subquery, out);
+    }
+    CountCteRefsInExpr(cte->recursive_limit.get(), in_subquery, out);
+    CountCteRefsInExpr(cte->recursive_offset.get(), in_subquery, out);
+  }
+}
+
+void CountCteRefsInSelectBody(const BoundSelect& sel, bool in_subquery,
+                              LiveCteUsageMap* out) {
+  if (sel.set_left != nullptr) {
+    CountCteRefsInSelect(*sel.set_left, in_subquery, out);
+  }
+  if (sel.set_right != nullptr) {
+    CountCteRefsInSelect(*sel.set_right, in_subquery, out);
+  }
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      CountCteRefsInExpr(cell.get(), in_subquery, out);
+    }
+  }
+  CountCteRefsInTableRef(sel.from_ref.get(), in_subquery, out);
+  CountCteRefsInExpr(sel.where_expr.get(), in_subquery, out);
+  for (const BoundSelectItem& item : sel.select_list) {
+    CountCteRefsInExpr(item.expr.get(), in_subquery, out);
+  }
+  for (const auto& gb : sel.group_by) {
+    CountCteRefsInExpr(gb.get(), in_subquery, out);
+  }
+  for (const auto& agg : sel.aggregates) {
+    CountCteRefsInExpr(agg.get(), in_subquery, out);
+  }
+  for (const auto& gf : sel.grouping_funcs) {
+    CountCteRefsInExpr(gf.get(), in_subquery, out);
+  }
+  CountCteRefsInExpr(sel.having_expr.get(), in_subquery, out);
+  for (const auto& w : sel.windows) {
+    CountCteRefsInExpr(w.get(), in_subquery, out);
+  }
+  for (const BoundOrderByItem& ob : sel.order_by) {
+    CountCteRefsInExpr(ob.expr.get(), in_subquery, out);
+  }
+  CountCteRefsInExpr(sel.limit.get(), in_subquery, out);
+  CountCteRefsInExpr(sel.offset.get(), in_subquery, out);
+}
+
+void CountCteRefsInSelect(const BoundSelect& sel, bool in_subquery,
+                          LiveCteUsageMap* out) {
+  CountCteRefsInSelectBody(sel, in_subquery, out);
+  if (!sel.ctes.empty()) {
+    PropagateLiveCteRefs(sel.ctes, in_subquery, out);
+  }
+}
+
+// PostgreSQL 12+ CTE materialization policy using live reachability counts:
+//   - Dead CTE (`usage.ref_count == 0`): never materialize or execute.
 //   - Explicit `NOT MATERIALIZED` (non-recursive): inline (already handled in
 //     Binder, never reaches here as `BoundCteScanRef`).
 //   - Explicit `MATERIALIZED`: always materialize once into a `LogicalCteAnchor`.
@@ -67,13 +221,14 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
 //   - Non-recursive `DEFAULT`: materialize iff `ref_count >= 2`, contains a
 //     `VOLATILE` function (`nextval`, `random`, etc.), or is referenced inside
 //     an expression subquery (`EXISTS` / `IN` / scalar / `ARRAY`).
-[[nodiscard]] bool ShouldMaterializeCte(const BoundCteDef& cte) noexcept {
-  if (cte.ref_count == 0) {
+[[nodiscard]] bool ShouldMaterializeCte(const BoundCteDef& cte,
+                                        const LiveCteUsage& usage) noexcept {
+  if (usage.ref_count == 0) {
     return false;
   }
   if (cte.is_recursive) {
     return cte.materialize == ast::CteMaterialize::MATERIALIZED ||
-           cte.ref_count >= 2 || cte.referenced_in_subquery;
+           usage.ref_count >= 2 || usage.referenced_in_subquery;
   }
   if (cte.materialize == ast::CteMaterialize::NOT_MATERIALIZED) {
     return false;
@@ -81,8 +236,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
   if (cte.materialize == ast::CteMaterialize::MATERIALIZED) {
     return true;
   }
-  return cte.ref_count >= 2 || cte.contains_volatile ||
-         cte.referenced_in_subquery;
+  return usage.ref_count >= 2 || cte.contains_volatile ||
+         usage.referenced_in_subquery;
 }
 
 // Aligns a set-operation or recursive-union branch plan to `target_schema`
@@ -194,12 +349,12 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildCteProducerPlan(
   return cur;
 }
 
-// Registers `ctes` into `local_map` (inheriting any `outer_map`) and wraps
-// `consumer` with `LogicalCteAnchor` nodes for every materialized CTE in
-// reverse topological order so dependencies always execute before dependents.
+// Registers `ctes` into `local_map` (inheriting any `outer_map`) using exact
+// live reachability `live_usage`, and wraps `consumer` with `LogicalCteAnchor`
+// nodes for every live materialized CTE in reverse topological order.
 PlannerCteMap BuildScopedCteMap(
     const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
-    const PlannerCteMap* outer_map) {
+    const LiveCteUsageMap& live_usage, const PlannerCteMap* outer_map) {
   PlannerCteMap local_map;
   if (outer_map != nullptr) {
     local_map = *outer_map;
@@ -208,8 +363,12 @@ PlannerCteMap BuildScopedCteMap(
     if (cte == nullptr) {
       continue;
     }
+    LiveCteUsage u;
+    if (const auto it = live_usage.find(cte->cte_id); it != live_usage.end()) {
+      u = it->second;
+    }
     local_map[cte->cte_id] =
-        PlannerCteEntry{cte.get(), ShouldMaterializeCte(*cte)};
+        PlannerCteEntry{cte.get(), ShouldMaterializeCte(*cte, u)};
   }
   return local_map;
 }
@@ -220,7 +379,11 @@ Result<std::unique_ptr<LogicalPlanNode>> WrapWithCteAnchors(
     std::unique_ptr<LogicalPlanNode> consumer) {
   for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
     const BoundCteDef* cte = it->get();
-    if (cte == nullptr || !ShouldMaterializeCte(*cte)) {
+    if (cte == nullptr) {
+      continue;
+    }
+    const auto map_it = local_map.find(cte->cte_id);
+    if (map_it == local_map.end() || !map_it->second.materialize) {
       continue;
     }
     auto prod_res = BuildCteProducerPlan(*cte, &local_map);
@@ -1239,7 +1402,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
   PlannerCteMap local_cte_map;
   const PlannerCteMap* cte_map = outer_cte_map;
   if (!sel.ctes.empty()) {
-    local_cte_map = BuildScopedCteMap(sel.ctes, outer_cte_map);
+    LiveCteUsageMap live_usage;
+    CountCteRefsInSelectBody(sel, /*in_subquery=*/false, &live_usage);
+    PropagateLiveCteRefs(sel.ctes, /*in_subquery=*/false, &live_usage);
+    local_cte_map = BuildScopedCteMap(sel.ctes, live_usage, outer_cte_map);
     cte_map = &local_cte_map;
   }
 
@@ -1403,7 +1569,31 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
   PlannerCteMap local_cte_map;
   const PlannerCteMap* cte_map = nullptr;
   if (!ins.ctes.empty()) {
-    local_cte_map = BuildScopedCteMap(ins.ctes, nullptr);
+    LiveCteUsageMap live_usage;
+    for (const auto& row : ins.rows) {
+      for (const auto& cell : row) {
+        CountCteRefsInExpr(cell.get(), /*in_subquery=*/false, &live_usage);
+      }
+    }
+    if (ins.source_query != nullptr) {
+      CountCteRefsInSelect(*ins.source_query, /*in_subquery=*/false,
+                           &live_usage);
+    }
+    for (const auto& expr : ins.select_col_exprs) {
+      CountCteRefsInExpr(expr.get(), /*in_subquery=*/false, &live_usage);
+    }
+    if (ins.on_conflict.has_value()) {
+      for (const BoundUpdateAssignment& a : ins.on_conflict->assignments) {
+        CountCteRefsInExpr(a.value.get(), /*in_subquery=*/false, &live_usage);
+      }
+      CountCteRefsInExpr(ins.on_conflict->where_expr.get(),
+                         /*in_subquery=*/false, &live_usage);
+    }
+    for (const BoundSelectItem& item : ins.returning_list) {
+      CountCteRefsInExpr(item.expr.get(), /*in_subquery=*/false, &live_usage);
+    }
+    PropagateLiveCteRefs(ins.ctes, /*in_subquery=*/false, &live_usage);
+    local_cte_map = BuildScopedCteMap(ins.ctes, live_usage, nullptr);
     cte_map = &local_cte_map;
   }
 
@@ -1514,7 +1704,19 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
   PlannerCteMap local_cte_map;
   const PlannerCteMap* cte_map = nullptr;
   if (!upd.ctes.empty()) {
-    local_cte_map = BuildScopedCteMap(upd.ctes, nullptr);
+    LiveCteUsageMap live_usage;
+    CountCteRefsInTableRef(upd.from_ref.get(), /*in_subquery=*/false,
+                           &live_usage);
+    for (const BoundUpdateAssignment& a : upd.assignments) {
+      CountCteRefsInExpr(a.value.get(), /*in_subquery=*/false, &live_usage);
+    }
+    CountCteRefsInExpr(upd.where_expr.get(), /*in_subquery=*/false,
+                       &live_usage);
+    for (const BoundSelectItem& item : upd.returning_list) {
+      CountCteRefsInExpr(item.expr.get(), /*in_subquery=*/false, &live_usage);
+    }
+    PropagateLiveCteRefs(upd.ctes, /*in_subquery=*/false, &live_usage);
+    local_cte_map = BuildScopedCteMap(upd.ctes, live_usage, nullptr);
     cte_map = &local_cte_map;
   }
 
@@ -1572,7 +1774,16 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
   PlannerCteMap local_cte_map;
   const PlannerCteMap* cte_map = nullptr;
   if (!del.ctes.empty()) {
-    local_cte_map = BuildScopedCteMap(del.ctes, nullptr);
+    LiveCteUsageMap live_usage;
+    CountCteRefsInTableRef(del.using_ref.get(), /*in_subquery=*/false,
+                           &live_usage);
+    CountCteRefsInExpr(del.where_expr.get(), /*in_subquery=*/false,
+                       &live_usage);
+    for (const BoundSelectItem& item : del.returning_list) {
+      CountCteRefsInExpr(item.expr.get(), /*in_subquery=*/false, &live_usage);
+    }
+    PropagateLiveCteRefs(del.ctes, /*in_subquery=*/false, &live_usage);
+    local_cte_map = BuildScopedCteMap(del.ctes, live_usage, nullptr);
     cte_map = &local_cte_map;
   }
 

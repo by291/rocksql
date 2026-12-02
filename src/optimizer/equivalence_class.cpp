@@ -503,8 +503,11 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
         // materializes any missing leaf constants directly into its own
         // predicate below (avoiding stacked `Filter(Filter(Get))` wrappers).
         const LogicalPlanKind child_kind = node->children[0]->kind;
-        const bool child_is_leaf = (child_kind == LogicalPlanKind::GET ||
-                                    child_kind == LogicalPlanKind::VIRTUAL_SCAN);
+        const bool child_is_leaf =
+            (child_kind == LogicalPlanKind::GET ||
+             child_kind == LogicalPlanKind::VIRTUAL_SCAN ||
+             child_kind == LogicalPlanKind::CTE_SCAN ||
+             child_kind == LogicalPlanKind::WORK_TABLE_SCAN);
         node->children[0] = ApplyEcRecursive(
             std::move(node->children[0]),
             child_is_leaf ? ConstantBindingMap{} : next_consts);
@@ -517,7 +520,9 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       auto& filter = static_cast<LogicalFilter&>(*node);
       if (!filter.children.empty() && filter.children[0] != nullptr &&
           (filter.children[0]->kind == LogicalPlanKind::GET ||
-           filter.children[0]->kind == LogicalPlanKind::VIRTUAL_SCAN)) {
+           filter.children[0]->kind == LogicalPlanKind::VIRTUAL_SCAN ||
+           filter.children[0]->kind == LogicalPlanKind::CTE_SCAN ||
+           filter.children[0]->kind == LogicalPlanKind::WORK_TABLE_SCAN)) {
         std::vector<std::unique_ptr<BoundExpr>> derived_here;
         for (const ColumnBinding& b : filter.bindings) {
           const auto it = next_consts.find(b);

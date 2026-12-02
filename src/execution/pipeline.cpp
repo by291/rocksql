@@ -2328,6 +2328,13 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
 Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
     bool collect_telemetry, const ExecContext* exec_ctx) {
+  // Declare `owned_telemetry` BEFORE `effective_ctx` so any early error return
+  // destroys `effective_ctx` (and `cte_registry` / `CteMaterializeState`
+  // destructors calling `ReportTelemetry()`) strictly before `owned_telemetry`
+  // is freed, matching `PipelineExecutor`'s member destruction order.
+  std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry;
+  detail::PipelineTelemetryTable* active_telemetry = nullptr;
+
   std::shared_ptr<ExecContext> effective_ctx =
       MakeEffectiveExecContext(txn, catalog, exec_ctx);
 
@@ -2341,8 +2348,6 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   //      nested subplan nodes (`loops = 0`), and publish it on `effective_ctx`.
   //   3. Disabled (`!collect_telemetry`): explicitly clear `telemetry` on
   //      `effective_ctx` so callers opting out never mutate an inherited table.
-  std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry;
-  detail::PipelineTelemetryTable* active_telemetry = nullptr;
   if (collect_telemetry && exec_ctx != nullptr &&
       exec_ctx->telemetry != nullptr) {
     active_telemetry = exec_ctx->telemetry;

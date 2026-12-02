@@ -594,5 +594,97 @@ TEST_F(P33bRecursiveCteTest, PostgresValidationRulesNumericParamsAndViews) {
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 }
 
+// =============================================================================
+// 5. Whole-Branch Code Review Regression Suite
+// =============================================================================
+
+TEST_F(P33bRecursiveCteTest, ReviewFindingsRegressionSuite) {
+  auto sess = MakeSession();
+
+  ExecOk(*sess, "CREATE TABLE r_items (id INT PRIMARY KEY, v INT)");
+  ExecOk(*sess,
+         "INSERT INTO r_items SELECT g, g * 10 FROM generate_series(1, 50) AS g");
+  ExecOk(*sess, "ANALYZE r_items");
+
+  // Finding #1a: Transitive dead CTE chain (`c2` unused -> `c1` only used by
+  // `c2`) must NEVER execute `c1` even when `c1` is `MATERIALIZED` or volatile.
+  auto dead_chain = ExecOk(
+      *sess,
+      "WITH "
+      "  c1 AS MATERIALIZED (SELECT 1 / 0 AS boom), "
+      "  c2 AS (SELECT * FROM c1) "
+      "SELECT 42");
+  ASSERT_EQ(dead_chain.rows.size(), 1u);
+  EXPECT_EQ(dead_chain.rows[0][0].GetInt4(), 42);
+
+  // Finding #1b: Dead CTE referencing a live CTE multiple times must NOT
+  // inflate live `ref_count` or disable single-reference inlining / IndexScan.
+  const std::string live_inline_plan = ExplainText(
+      *sess,
+      "EXPLAIN WITH "
+      "  live_c AS (SELECT id, v FROM r_items), "
+      "  dead_c AS (SELECT a.id FROM live_c a JOIN live_c b ON a.id = b.id) "
+      "SELECT v FROM live_c WHERE id = 5");
+  EXPECT_EQ(live_inline_plan.find("CTEAnchor"), std::string::npos)
+      << live_inline_plan;
+  EXPECT_NE(live_inline_plan.find("IndexScan"), std::string::npos)
+      << live_inline_plan;
+
+  // Finding #2: `EXPLAIN ANALYZE` early failure in `BuildExecutor` after a
+  // `CTEAnchor` registers `CteMaterializeState` (dynamic `LIMIT $1` with `-1`)
+  // must unwind `effective_ctx` before `owned_telemetry` cleanly (`22003`).
+  ASSERT_TRUE(
+      sess->Parse(
+              "s_ea_neg_lim",
+              "EXPLAIN ANALYZE WITH c AS MATERIALIZED (SELECT 1 AS x) "
+              "SELECT * FROM c LIMIT $1",
+              {})
+          .ok());
+  ASSERT_TRUE(sess->Bind("p_ea_neg", "s_ea_neg_lim", {}, {"-1"}, {}).ok());
+  auto neg_res = sess->ExecutePortal("p_ea_neg", /*max_rows=*/0);
+  ASSERT_FALSE(neg_res.ok());
+  EXPECT_EQ(neg_res.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  ASSERT_TRUE(sess->ClosePortal("p_ea_neg").ok());
+
+  // Finding #3: Outer CTE with the same name `r` must NOT leak into outer
+  // `LIMIT` subqueries attached to an inner `WITH RECURSIVE r`.
+  ExpectError(
+      *sess,
+      "WITH r(x) AS (SELECT 1 AS x) "
+      "SELECT * FROM ("
+      "  WITH RECURSIVE r(n) AS ("
+      "    SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 "
+      "    LIMIT (SELECT x FROM r)"
+      "  ) SELECT n FROM r"
+      ") sub",
+      SqlState::UNDEFINED_TABLE);
+
+  // Finding #4: `EquivalenceClass` merges derived constants into a single
+  // `Filter` above `CTEScan` rather than stacking two `Filter` nodes.
+  const std::string ec_plan = ExplainText(
+      *sess,
+      "EXPLAIN WITH c AS MATERIALIZED (SELECT 1 AS a, 1 AS b) "
+      "SELECT a, b FROM c WHERE a = b AND b = 1");
+  const size_t first_filter = ec_plan.find("Filter (");
+  ASSERT_NE(first_filter, std::string::npos) << ec_plan;
+  EXPECT_EQ(ec_plan.find("Filter (", first_filter + 1), std::string::npos)
+      << ec_plan;
+
+  // Finding #5: Shared single `MemoryTracker` across `RecursiveUnionSource`
+  // and `WorkingTableState`s bounds concurrent memory cleanly under tight
+  // `work_mem = '64kB'` with zero leftover spill files.
+  ExecOk(*sess, "SET work_mem = '64kB'");
+  auto shared_mem = ExecOk(
+      *sess,
+      "WITH RECURSIVE s(id, pad) AS ("
+      "  SELECT g, repeat('m', 120) FROM generate_series(1, 800) AS g "
+      "  UNION ALL "
+      "  SELECT id + 800, pad FROM s WHERE id <= 800"
+      ") SELECT COUNT(*) FROM s");
+  ASSERT_EQ(shared_mem.rows.size(), 1u);
+  EXPECT_EQ(shared_mem.rows[0][0].GetInt8(), 1600);
+  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql
