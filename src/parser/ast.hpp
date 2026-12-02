@@ -104,7 +104,9 @@ enum class SubqueryKind {
   EXISTS,
   IN_SUBQUERY,
   SCALAR,
-  ARRAY
+  ARRAY,
+  ANY_SUBQUERY,
+  ALL_SUBQUERY
 };
 
 struct SelectStmt;
@@ -345,14 +347,17 @@ struct GroupingFuncExpr : Expr {
 };
 
 // Unbound expression subquery (`EXISTS (SELECT ...)`, `test IN (SELECT ...)`,
-// or scalar `(SELECT ...)`). `test_expr` is non-null only for `IN_SUBQUERY`.
+// `test <op> ANY|ALL (SELECT ...)`, scalar `(SELECT ...)`, or `ARRAY(...)`).
+// `test_expr` is non-null for `IN_SUBQUERY`, `ANY_SUBQUERY`, and `ALL_SUBQUERY`;
+// `compare_op` specifies the quantified comparison operator (default `EQ`).
 struct SubqueryExpr : Expr {
   SubqueryKind sub_kind;
   std::unique_ptr<Expr> test_expr;
   std::unique_ptr<SelectStmt> subquery;
+  BinaryOp compare_op = BinaryOp::EQ;
 
   SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
-               std::unique_ptr<SelectStmt> sub);
+               std::unique_ptr<SelectStmt> sub, BinaryOp cmp_op = BinaryOp::EQ);
   ~SubqueryExpr() override;
 };
 
@@ -668,15 +673,17 @@ struct TableRefExpr : TableExpr {
 };
 
 // Derived table inside a `FROM` tree:
-// `(SELECT ...) AS alias [(col_alias0, col_alias1, ...)]`.
+// `[LATERAL] (SELECT ...) AS alias [(col_alias0, col_alias1, ...)]`.
 struct SubqueryTableExpr : TableExpr {
   std::unique_ptr<SelectStmt> query;
   std::string alias;
   std::vector<std::string> col_aliases;
+  bool is_lateral = false;
 
   SubqueryTableExpr(std::unique_ptr<SelectStmt> sub_query,
                     std::string sub_alias,
-                    std::vector<std::string> sub_col_aliases = {});
+                    std::vector<std::string> sub_col_aliases = {},
+                    bool lateral = false);
   ~SubqueryTableExpr() override;
 };
 
@@ -702,21 +709,24 @@ struct JoinTableExpr : TableExpr {
         using_cols(std::move(using_columns)) {}
 };
 
-// Table-valued function in `FROM` (`fn(args...) [AS alias[(c1, c2, ...)]]`).
+// Table-valued function in `FROM` (`[LATERAL] fn(args...) [AS alias[(c1, ...)]]`).
 struct TableFuncExpr : TableExpr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
   std::string alias;
   std::vector<std::string> col_aliases;
+  bool is_lateral = false;
 
   TableFuncExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
                 std::string tbl_alias,
-                std::vector<std::string> column_aliases = {})
+                std::vector<std::string> column_aliases = {},
+                bool lateral = false)
       : TableExpr(TableExprKind::TABLE_FUNC),
         func_name(std::move(name)),
         args(std::move(arguments)),
         alias(std::move(tbl_alias)),
-        col_aliases(std::move(column_aliases)) {}
+        col_aliases(std::move(column_aliases)),
+        is_lateral(lateral) {}
 };
 
 // Optional materialization hint on a CTE (`AS [NOT] MATERIALIZED (...)`).
@@ -849,11 +859,12 @@ struct SelectStmt : Statement {
 
 inline SubqueryTableExpr::SubqueryTableExpr(
     std::unique_ptr<SelectStmt> sub_query, std::string sub_alias,
-    std::vector<std::string> sub_col_aliases)
+    std::vector<std::string> sub_col_aliases, bool lateral)
     : TableExpr(TableExprKind::SUBQUERY),
       query(std::move(sub_query)),
       alias(std::move(sub_alias)),
-      col_aliases(std::move(sub_col_aliases)) {}
+      col_aliases(std::move(sub_col_aliases)),
+      is_lateral(lateral) {}
 
 inline SubqueryTableExpr::~SubqueryTableExpr() = default;
 
@@ -895,11 +906,13 @@ inline SelectStmt::SelectStmt() noexcept : Statement(StmtKind::SELECT) {}
 inline SelectStmt::~SelectStmt() = default;
 
 inline SubqueryExpr::SubqueryExpr(SubqueryKind k, std::unique_ptr<Expr> test,
-                                  std::unique_ptr<SelectStmt> sub)
+                                  std::unique_ptr<SelectStmt> sub,
+                                  BinaryOp cmp_op)
     : Expr(ExprKind::SUBQUERY),
       sub_kind(k),
       test_expr(std::move(test)),
-      subquery(std::move(sub)) {}
+      subquery(std::move(sub)),
+      compare_op(cmp_op) {}
 
 inline SubqueryExpr::~SubqueryExpr() = default;
 

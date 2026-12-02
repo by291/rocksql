@@ -58,6 +58,7 @@ struct CachedSubqueryResult {
   bool is_empty = true;
   bool has_null = false;
   std::unordered_set<std::string> encoded_keys;
+  std::vector<Value> rhs_values;
 };
 
 // Statement-scoped cache shared across root operators and nested subqueries:

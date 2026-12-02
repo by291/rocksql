@@ -269,8 +269,7 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "WITH RECURSIVE cte AS (SELECT 1 AS x) SEARCH BREADTH FIRST BY x SET seq SELECT * FROM cte",
       "WITH RECURSIVE cte AS (SELECT 1 AS x) CYCLE x SET is_cycle USING path SELECT * FROM cte",
       "SELECT * FROM a NATURAL JOIN b",
-      "SELECT * FROM LATERAL (SELECT 1) sub",
-      "SELECT 1 < ALL (SELECT 1)",
+      "SELECT 'a' LIKE ANY (SELECT 'a')",
       "GRANT SELECT ON t TO PUBLIC",
       "CREATE TABLE t (x INET)",
       "CREATE TABLE t (x INT[])",
@@ -414,7 +413,7 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
   const char* extra_unsup[] = {
       "CREATE TABLE t (a CIDR)",
       "SELECT B'101'",
-      "SELECT 1 > ALL (SELECT 1)",
+      "SELECT 'a' LIKE ALL (SELECT 'a')",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 'abc' SIMILAR TO 'a%'",
       "SELECT * FROM ONLY t",

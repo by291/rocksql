@@ -279,15 +279,22 @@ struct BoundBaseTableRef : BoundTableRef {
 // Derived-table or non-recursive CTE binding in a `FROM` tree.
 // Output columns are exposed to the enclosing query under `{table_index, i}`
 // with optional column alias overrides resolved in `col_names`.
+// When `is_lateral == true`, `subquery` may reference sibling `FROM` columns
+// at `outer_depth == 1` (`lateral_outer_bindings`) and enclosing outer queries
+// at `outer_depth >= 2`.
 struct BoundSubqueryTableRef : BoundTableRef {
   std::unique_ptr<BoundSelect> subquery;
   std::string alias;
   std::vector<std::string> col_names;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  bool is_lateral = false;
+  std::vector<ColumnBinding> lateral_outer_bindings;
 
   BoundSubqueryTableRef(std::unique_ptr<BoundSelect> sub,
                         std::string sub_alias, std::vector<std::string> cols,
-                        uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex);
+                        uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                        bool lateral = false,
+                        std::vector<ColumnBinding> lateral_bindings = {});
   ~BoundSubqueryTableRef() override;
 };
 
@@ -330,6 +337,9 @@ struct BoundJoinRef : BoundTableRef {
 // Bound table-valued function leaf referencing an immutable `TableFunction`
 // descriptor owned by `FunctionRegistry::Instance()` (e.g. `generate_series`)
 // with multi-column output definitions and optional `bind_data`.
+// When `is_lateral == true`, `args` reference sibling `FROM` columns at
+// `outer_depth == 1` (`lateral_outer_bindings`) and enclosing queries at
+// `outer_depth >= 2`.
 struct BoundTableFuncRef : BoundTableRef {
   const TableFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
@@ -337,20 +347,26 @@ struct BoundTableFuncRef : BoundTableRef {
   std::string alias;
   std::vector<TableFuncColumn> columns;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  bool is_lateral = false;
+  std::vector<ColumnBinding> lateral_outer_bindings;
 
   BoundTableFuncRef(const TableFunction* fn,
                     std::vector<std::unique_ptr<BoundExpr>> fn_args,
                     std::shared_ptr<const TableFuncBindData> fn_bind_data,
                     std::string tbl_alias,
                     std::vector<TableFuncColumn> out_columns,
-                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                    bool lateral = false,
+                    std::vector<ColumnBinding> lateral_bindings = {})
       : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
         func(fn),
         args(std::move(fn_args)),
         bind_data(std::move(fn_bind_data)),
         alias(std::move(tbl_alias)),
         columns(std::move(out_columns)),
-        table_index(tbl_idx) {}
+        table_index(tbl_idx),
+        is_lateral(lateral),
+        lateral_outer_bindings(std::move(lateral_bindings)) {}
 };
 
 // Reference to a bound CTE (`WITH name AS (...)`) inside a `FROM` tree.
@@ -524,12 +540,15 @@ struct BoundSelect : BoundStatement {
 
 inline BoundSubqueryTableRef::BoundSubqueryTableRef(
     std::unique_ptr<BoundSelect> sub, std::string sub_alias,
-    std::vector<std::string> cols, uint64_t tbl_idx)
+    std::vector<std::string> cols, uint64_t tbl_idx, bool lateral,
+    std::vector<ColumnBinding> lateral_bindings)
     : BoundTableRef(BoundTableRefKind::SUBQUERY),
       subquery(std::move(sub)),
       alias(std::move(sub_alias)),
       col_names(std::move(cols)),
-      table_index(tbl_idx) {}
+      table_index(tbl_idx),
+      is_lateral(lateral),
+      lateral_outer_bindings(std::move(lateral_bindings)) {}
 
 inline BoundSubqueryTableRef::~BoundSubqueryTableRef() = default;
 

@@ -118,6 +118,26 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
       return res;
     }
 
+    case SubqueryKind::ANY_SUBQUERY:
+    case SubqueryKind::ALL_SUBQUERY: {
+      res.is_empty = rows.empty();
+      res.rhs_values.reserve(rows.size());
+      for (const auto& row : rows) {
+        if (row.size() != 1) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ExpressionExecutor: quantified subquery returned wrong column "
+              "count");
+        }
+        if (row[0].IsNull()) {
+          res.has_null = true;
+        } else {
+          res.rhs_values.push_back(row[0]);
+        }
+      }
+      return res;
+    }
+
     case SubqueryKind::ARRAY: {
       std::string arr = "{";
       for (size_t i = 0; i < rows.size(); ++i) {
@@ -148,6 +168,68 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
 
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "ExpressionExecutor: unknown SubqueryKind");
+}
+
+// Evaluates a single non-NULL SQL comparison `lhs <op> rhs` using PostgreSQL
+// total ordering (`CompareNonNullPgValues`).
+bool EvalQuantifiedComparison(BinaryOp op, const Value& lhs,
+                              const Value& rhs) noexcept {
+  const int cmp = CompareNonNullPgValues(lhs, rhs);
+  switch (op) {
+    case BinaryOp::EQ:
+      return cmp == 0;
+    case BinaryOp::NEQ:
+      return cmp != 0;
+    case BinaryOp::LT:
+      return cmp < 0;
+    case BinaryOp::LTE:
+      return cmp <= 0;
+    case BinaryOp::GT:
+      return cmp > 0;
+    case BinaryOp::GTE:
+      return cmp >= 0;
+    default:
+      return false;
+  }
+}
+
+// Evaluates SQL 3-valued `test_val <op> ANY|ALL (rhs)`:
+//   - `ANY`: empty -> FALSE; NULL test -> NULL; any TRUE -> TRUE; else
+//     `has_null ? NULL : FALSE`.
+//   - `ALL`: empty -> TRUE; NULL test -> NULL; any FALSE -> FALSE; else
+//     `has_null ? NULL : TRUE`.
+void WriteQuantifiedResultAtRow(SubqueryKind kind, BinaryOp op,
+                                const CachedSubqueryResult& rhs,
+                                const Vector& test_vec, size_t test_row,
+                                Vector* out, size_t out_row) {
+  const bool is_all = (kind == SubqueryKind::ALL_SUBQUERY);
+  if (rhs.is_empty) {
+    out->SetBool(out_row, is_all);
+    return;
+  }
+  if (test_vec.IsNull(test_row)) {
+    out->SetNull(out_row);
+    return;
+  }
+
+  const Value lhs = test_vec.GetValue(test_row);
+  for (const Value& v : rhs.rhs_values) {
+    const bool matched = EvalQuantifiedComparison(op, lhs, v);
+    if (!is_all && matched) {
+      out->SetBool(out_row, true);
+      return;
+    }
+    if (is_all && !matched) {
+      out->SetBool(out_row, false);
+      return;
+    }
+  }
+
+  if (rhs.has_null) {
+    out->SetNull(out_row);
+  } else {
+    out->SetBool(out_row, is_all);
+  }
 }
 
 // Evaluates SQL 3-valued `test_val IN rhs`:
@@ -266,10 +348,15 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   Vector test_vec(
       sub.test_expr ? sub.test_expr->return_type : LogicalType{TypeId::BOOLEAN},
       count);
-  if (sub.sub_kind == SubqueryKind::IN_SUBQUERY) {
+  const bool needs_test_expr =
+      (sub.sub_kind == SubqueryKind::IN_SUBQUERY ||
+       sub.sub_kind == SubqueryKind::ANY_SUBQUERY ||
+       sub.sub_kind == SubqueryKind::ALL_SUBQUERY);
+  if (needs_test_expr) {
     if (sub.test_expr == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundSubqueryExpr(IN_SUBQUERY) missing test_expr");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "BoundSubqueryExpr(quantified) missing test_expr");
     }
     if (Status st =
             ExpressionExecutor::Evaluate(*sub.test_expr, chunk, &test_vec, ctx);
@@ -349,21 +436,32 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     }
 
     if (rhs->is_empty) {
-      out->SetConstant(Value::MakeBool(false));
+      out->SetConstant(
+          Value::MakeBool(sub.sub_kind == SubqueryKind::ALL_SUBQUERY));
       return Status::Ok();
     }
 
     std::string scratch_key;
+    auto write_row = [&](size_t test_row, Vector* dst, size_t dst_row) {
+      if (sub.sub_kind == SubqueryKind::IN_SUBQUERY) {
+        WriteInResultAtRow(*rhs, test_vec, test_row, dst, dst_row,
+                           &scratch_key);
+      } else {
+        WriteQuantifiedResultAtRow(sub.sub_kind, sub.compare_op, *rhs, test_vec,
+                                   test_row, dst, dst_row);
+      }
+    };
+
     if (test_vec.vector_type() == VectorType::CONSTANT) {
       Vector tmp(LogicalType{TypeId::BOOLEAN}, 1);
-      WriteInResultAtRow(*rhs, test_vec, 0, &tmp, 0, &scratch_key);
+      write_row(0, &tmp, 0);
       out->SetConstant(tmp.GetValue(0));
       return Status::Ok();
     }
 
     out->Reset(count);
     for (size_t i = 0; i < count; ++i) {
-      WriteInResultAtRow(*rhs, test_vec, i, out, i, &scratch_key);
+      write_row(i, out, i);
     }
     return Status::Ok();
   }
@@ -432,6 +530,11 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
         break;
       case SubqueryKind::IN_SUBQUERY:
         WriteInResultAtRow(row_res, test_vec, r, out, r, &scratch_key);
+        break;
+      case SubqueryKind::ANY_SUBQUERY:
+      case SubqueryKind::ALL_SUBQUERY:
+        WriteQuantifiedResultAtRow(sub.sub_kind, sub.compare_op, row_res,
+                                   test_vec, r, out, r);
         break;
     }
   }

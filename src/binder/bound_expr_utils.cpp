@@ -163,7 +163,7 @@ BoundSubqueryExpr::BoundSubqueryExpr(
     SubqueryKind kind_in, LogicalType ret_type, std::unique_ptr<BoundExpr> test,
     std::unique_ptr<BoundSelect> sub,
     std::vector<ColumnBinding> outer_bindings, bool correlated, uint64_t id,
-    std::shared_ptr<const PhysicalPlanNode> plan)
+    std::shared_ptr<const PhysicalPlanNode> plan, BinaryOp cmp_op)
     : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
       sub_kind(kind_in),
       test_expr(std::move(test)),
@@ -171,7 +171,8 @@ BoundSubqueryExpr::BoundSubqueryExpr(
       outer_col_bindings(std::move(outer_bindings)),
       is_correlated(correlated),
       subquery_id(id != 0 ? id : NextBoundSubqueryId()),
-      compiled_plan(std::move(plan)) {}
+      compiled_plan(std::move(plan)),
+      compare_op(cmp_op) {}
 
 BoundSubqueryExpr::~BoundSubqueryExpr() = default;
 
@@ -189,7 +190,7 @@ std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
   return std::make_unique<BoundSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_bindings,
-      is_correlated, cloned_id, compiled_plan);
+      is_correlated, cloned_id, compiled_plan, compare_op);
 }
 
 // -----------------------------------------------------------------------------
@@ -214,7 +215,7 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
       const auto& s = static_cast<const BoundSubqueryTableRef&>(ref);
       return std::make_unique<BoundSubqueryTableRef>(
           s.subquery ? CloneBoundSelect(*s.subquery) : nullptr, s.alias,
-          s.col_names, s.table_index);
+          s.col_names, s.table_index, s.is_lateral, s.lateral_outer_bindings);
     }
 
     case BoundTableRefKind::JOIN: {
@@ -234,7 +235,7 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
       }
       return std::make_unique<BoundTableFuncRef>(
           tf.func, std::move(cloned_args), tf.bind_data, tf.alias, tf.columns,
-          tf.table_index);
+          tf.table_index, tf.is_lateral, tf.lateral_outer_bindings);
     }
 
     case BoundTableRefKind::CTE_SCAN: {
@@ -403,7 +404,8 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
     case BoundTableRefKind::SUBQUERY: {
       const auto& sa = static_cast<const BoundSubqueryTableRef&>(*a);
       const auto& sb = static_cast<const BoundSubqueryTableRef&>(*b);
-      if (sa.alias != sb.alias || sa.col_names != sb.col_names) {
+      if (sa.alias != sb.alias || sa.col_names != sb.col_names ||
+          sa.is_lateral != sb.is_lateral) {
         return false;
       }
       if (!env->BindPair(sa.table_index, sb.table_index)) {
@@ -433,7 +435,7 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
           (ta.func != nullptr && tb.func != nullptr &&
            ta.func->name == tb.func->name);
       if (!same_func || ta.alias != tb.alias || ta.columns != tb.columns ||
-          ta.args.size() != tb.args.size()) {
+          ta.is_lateral != tb.is_lateral || ta.args.size() != tb.args.size()) {
         return false;
       }
       if (!env->BindPair(ta.table_index, tb.table_index)) {
@@ -892,7 +894,7 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
     case BoundExprKind::SUBQUERY: {
       const auto& sa = static_cast<const BoundSubqueryExpr&>(a);
       const auto& sb = static_cast<const BoundSubqueryExpr&>(b);
-      if (sa.sub_kind != sb.sub_kind ||
+      if (sa.sub_kind != sb.sub_kind || sa.compare_op != sb.compare_op ||
           !NullableBoundExprEqualsImpl(sa.test_expr.get(), sb.test_expr.get(),
                                        env)) {
         return false;
@@ -936,27 +938,28 @@ void CollectSelectOuterBindings(const BoundSelect& sel, uint32_t target_depth,
     return;
   }
 
-  VisitBoundSelectExprs(sel, [&](const BoundExpr& expr) {
-    VisitBoundExpr(expr, [&](const BoundExpr& node) {
-      if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-        const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
-        if (oref.outer_depth == target_depth) {
-          if (oref.binding.IsValid()) {
-            out_bindings->insert(oref.binding);
+  VisitBoundSelectAtDepth(
+      sel, target_depth, [&](const BoundExpr& expr, uint32_t cur_depth) {
+        VisitBoundExpr(expr, [&](const BoundExpr& node) {
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth == cur_depth) {
+              if (oref.binding.IsValid()) {
+                out_bindings->insert(oref.binding);
+              }
+              *out_any_outer_ref = true;
+            } else if (oref.outer_depth > cur_depth) {
+              *out_any_outer_ref = true;
+            }
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+            if (sub.subquery != nullptr) {
+              CollectSelectOuterBindings(*sub.subquery, cur_depth + 1,
+                                         out_bindings, out_any_outer_ref);
+            }
           }
-          *out_any_outer_ref = true;
-        } else if (oref.outer_depth > target_depth) {
-          *out_any_outer_ref = true;
-        }
-      } else if (node.kind == BoundExprKind::SUBQUERY) {
-        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
-        if (sub.subquery != nullptr) {
-          CollectSelectOuterBindings(*sub.subquery, target_depth + 1,
-                                     out_bindings, out_any_outer_ref);
-        }
-      }
-    });
-  });
+        });
+      });
 }
 
 }  // namespace rocksql

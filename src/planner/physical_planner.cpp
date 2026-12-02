@@ -147,12 +147,13 @@ Status ResolveSubqueryOuterSlots(BoundSelect* sel, uint32_t target_depth,
   }
 
   Status err = Status::Ok();
-  VisitBoundSelectExprsMut(
-      *sel, [target_depth, &outer_slots, &err](std::unique_ptr<BoundExpr>& e) {
+  VisitBoundSelectAtDepthMut(
+      *sel, target_depth,
+      [&outer_slots, &err](std::unique_ptr<BoundExpr>& e, uint32_t cur_depth) {
         if (!err.ok() || e == nullptr) {
           return;
         }
-        VisitBoundExprMut(*e, [target_depth, &outer_slots,
+        VisitBoundExprMut(*e, [cur_depth, &outer_slots,
                                &err](BoundExpr& node) -> bool {
           if (!err.ok()) {
             return false;
@@ -160,7 +161,7 @@ Status ResolveSubqueryOuterSlots(BoundSelect* sel, uint32_t target_depth,
 
           if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
             auto& oref = static_cast<BoundOuterColRefExpr&>(node);
-            if (oref.outer_depth == target_depth) {
+            if (oref.outer_depth == cur_depth) {
               if (!oref.binding.IsValid()) {
                 err = Status::Error(
                     SqlState::INTERNAL_ERROR,
@@ -186,7 +187,7 @@ Status ResolveSubqueryOuterSlots(BoundSelect* sel, uint32_t target_depth,
             auto& sub = static_cast<BoundSubqueryExpr&>(node);
             if (sub.subquery != nullptr) {
               Status nested = ResolveSubqueryOuterSlots(
-                  sub.subquery.get(), target_depth + 1, outer_slots);
+                  sub.subquery.get(), cur_depth + 1, outer_slots);
               if (!nested.ok()) {
                 err = std::move(nested);
                 return false;

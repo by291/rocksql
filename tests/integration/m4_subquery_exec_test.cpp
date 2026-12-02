@@ -247,10 +247,6 @@ TEST(M4SubqueryExecTest, UncorrelatedScalarInAndExistsSemantics) {
             SqlState::SYNTAX_ERROR);
   EXPECT_EQ(ExecErrorState(s.get(), "SELECT 1 IN (SELECT 'abc')"),
             SqlState::UNDEFINED_FUNCTION);
-  EXPECT_EQ(ExecErrorState(s.get(), "SELECT 1 > ALL (SELECT y FROM rhs_no_null)"),
-            SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(ExecErrorState(s.get(), "SELECT 1 > ANY (SELECT y FROM rhs_no_null)"),
-            SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(ExecErrorState(s.get(), "SELECT (1, 2) IN (SELECT 1, 2)"),
             SqlState::FEATURE_NOT_SUPPORTED);
 }

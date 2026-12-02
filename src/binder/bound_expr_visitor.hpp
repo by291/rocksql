@@ -481,6 +481,359 @@ bool ForEachChildTableRefMut(BoundTableRef& ref, Fn&& fn) {
 }
 
 template <typename ExprFn>
+bool VisitBoundSelectAtDepth(const BoundSelect& sel, uint32_t depth,
+                             ExprFn&& fn);
+
+template <typename ExprFn>
+bool VisitBoundSelectAtDepthMut(BoundSelect& sel, uint32_t depth, ExprFn&& fn);
+
+namespace detail {
+
+template <typename Fn, typename Arg>
+inline bool InvokeDepthBool(Fn&& fn, Arg&& arg, uint32_t depth) {
+  if constexpr (std::is_void_v<
+                    std::invoke_result_t<Fn&, Arg&&, uint32_t>>) {
+    fn(std::forward<Arg>(arg), depth);
+    return true;
+  } else {
+    return static_cast<bool>(fn(std::forward<Arg>(arg), depth));
+  }
+}
+
+}  // namespace detail
+
+// Depth-aware counterpart to `VisitBoundTableRefExprs`. Increments `depth`
+// whenever entering a `LATERAL` `BoundSubqueryTableRef::subquery` or `LATERAL`
+// `BoundTableFuncRef::args` so `BoundOuterColRefExpr::outer_depth` matching
+// distinguishes sibling lateral references from enclosing outer-query scopes.
+template <typename ExprFn>
+bool VisitBoundTableRefAtDepth(const BoundTableRef& ref, uint32_t depth,
+                               ExprFn&& fn) {
+  switch (ref.kind) {
+    case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
+      return true;
+
+    case BoundTableRefKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryTableRef&>(ref);
+      if (sub.subquery != nullptr) {
+        return VisitBoundSelectAtDepth(*sub.subquery,
+                                       sub.is_lateral ? (depth + 1) : depth,
+                                       fn);
+      }
+      return true;
+    }
+
+    case BoundTableRefKind::JOIN: {
+      const auto& join = static_cast<const BoundJoinRef&>(ref);
+      if (join.left != nullptr &&
+          !VisitBoundTableRefAtDepth(*join.left, depth, fn)) {
+        return false;
+      }
+      if (join.right != nullptr &&
+          !VisitBoundTableRefAtDepth(*join.right, depth, fn)) {
+        return false;
+      }
+      if (join.condition != nullptr &&
+          !detail::InvokeDepthBool(fn, *join.condition, depth)) {
+        return false;
+      }
+      return true;
+    }
+
+    case BoundTableRefKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const BoundTableFuncRef&>(ref);
+      const uint32_t arg_depth = tf.is_lateral ? (depth + 1) : depth;
+      for (const auto& arg : tf.args) {
+        if (arg != nullptr && !detail::InvokeDepthBool(fn, *arg, arg_depth)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  return true;
+}
+
+// Mutable counterpart to `VisitBoundTableRefAtDepth`.
+template <typename ExprFn>
+bool VisitBoundTableRefAtDepthMut(BoundTableRef& ref, uint32_t depth,
+                                  ExprFn&& fn) {
+  switch (ref.kind) {
+    case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
+      return true;
+
+    case BoundTableRefKind::SUBQUERY: {
+      auto& sub = static_cast<BoundSubqueryTableRef&>(ref);
+      if (sub.subquery != nullptr) {
+        return VisitBoundSelectAtDepthMut(*sub.subquery,
+                                          sub.is_lateral ? (depth + 1) : depth,
+                                          fn);
+      }
+      return true;
+    }
+
+    case BoundTableRefKind::JOIN: {
+      auto& join = static_cast<BoundJoinRef&>(ref);
+      if (join.left != nullptr &&
+          !VisitBoundTableRefAtDepthMut(*join.left, depth, fn)) {
+        return false;
+      }
+      if (join.right != nullptr &&
+          !VisitBoundTableRefAtDepthMut(*join.right, depth, fn)) {
+        return false;
+      }
+      if (join.condition != nullptr &&
+          !detail::InvokeDepthBool(fn, join.condition, depth)) {
+        return false;
+      }
+      return true;
+    }
+
+    case BoundTableRefKind::TABLE_FUNC: {
+      auto& tf = static_cast<BoundTableFuncRef&>(ref);
+      const uint32_t arg_depth = tf.is_lateral ? (depth + 1) : depth;
+      for (auto& arg : tf.args) {
+        if (arg != nullptr && !detail::InvokeDepthBool(fn, arg, arg_depth)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  return true;
+}
+
+// Depth-aware counterpart to `VisitBoundSelectExprs`, passing
+// `(const BoundExpr&, uint32_t current_depth)` to `fn` and incrementing
+// `current_depth` across `LATERAL` `FROM` subqueries / table functions.
+template <typename ExprFn>
+bool VisitBoundSelectAtDepth(const BoundSelect& sel, uint32_t depth,
+                             ExprFn&& fn) {
+  auto visit = [&](const std::unique_ptr<BoundExpr>& expr) -> bool {
+    if (expr == nullptr) {
+      return true;
+    }
+    return detail::InvokeDepthBool(fn, *expr, depth);
+  };
+
+  if (sel.set_left != nullptr &&
+      !VisitBoundSelectAtDepth(*sel.set_left, depth, fn)) {
+    return false;
+  }
+  if (sel.set_right != nullptr &&
+      !VisitBoundSelectAtDepth(*sel.set_right, depth, fn)) {
+    return false;
+  }
+
+  for (const auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr &&
+        !VisitBoundSelectAtDepth(*cte->query, depth, fn)) {
+      return false;
+    }
+    if (cte->anchor_query != nullptr &&
+        !VisitBoundSelectAtDepth(*cte->anchor_query, depth, fn)) {
+      return false;
+    }
+    if (cte->recursive_query != nullptr &&
+        !VisitBoundSelectAtDepth(*cte->recursive_query, depth, fn)) {
+      return false;
+    }
+    for (const BoundOrderByItem& ob : cte->recursive_order_by) {
+      if (!visit(ob.expr)) {
+        return false;
+      }
+    }
+    if (!visit(cte->recursive_limit) || !visit(cte->recursive_offset)) {
+      return false;
+    }
+  }
+
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      if (!visit(cell)) {
+        return false;
+      }
+    }
+  }
+
+  if (sel.from_ref != nullptr &&
+      !VisitBoundTableRefAtDepth(*sel.from_ref, depth, fn)) {
+    return false;
+  }
+  if (!visit(sel.where_expr)) {
+    return false;
+  }
+
+  for (const BoundSelectItem& item : sel.select_list) {
+    if (!visit(item.expr)) {
+      return false;
+    }
+  }
+  for (const auto& gb : sel.group_by) {
+    if (!visit(gb)) {
+      return false;
+    }
+  }
+  for (const auto& agg : sel.aggregates) {
+    if (agg != nullptr && !detail::InvokeDepthBool(fn, *agg, depth)) {
+      return false;
+    }
+  }
+  for (const auto& gf : sel.grouping_funcs) {
+    if (gf != nullptr && !detail::InvokeDepthBool(fn, *gf, depth)) {
+      return false;
+    }
+  }
+  if (!visit(sel.having_expr)) {
+    return false;
+  }
+  for (const auto& w : sel.windows) {
+    if (w != nullptr && !detail::InvokeDepthBool(fn, *w, depth)) {
+      return false;
+    }
+  }
+  for (const BoundOrderByItem& ob : sel.order_by) {
+    if (!visit(ob.expr)) {
+      return false;
+    }
+  }
+
+  if (!visit(sel.limit) || !visit(sel.offset)) {
+    return false;
+  }
+
+  return true;
+}
+
+// Mutable counterpart to `VisitBoundSelectAtDepth`.
+template <typename ExprFn>
+bool VisitBoundSelectAtDepthMut(BoundSelect& sel, uint32_t depth, ExprFn&& fn) {
+  auto visit = [&](std::unique_ptr<BoundExpr>& expr) -> bool {
+    if (expr == nullptr) {
+      return true;
+    }
+    return detail::InvokeDepthBool(fn, expr, depth);
+  };
+
+  if (sel.set_left != nullptr &&
+      !VisitBoundSelectAtDepthMut(*sel.set_left, depth, fn)) {
+    return false;
+  }
+  if (sel.set_right != nullptr &&
+      !VisitBoundSelectAtDepthMut(*sel.set_right, depth, fn)) {
+    return false;
+  }
+
+  for (auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr &&
+        !VisitBoundSelectAtDepthMut(*cte->query, depth, fn)) {
+      return false;
+    }
+    if (cte->anchor_query != nullptr &&
+        !VisitBoundSelectAtDepthMut(*cte->anchor_query, depth, fn)) {
+      return false;
+    }
+    if (cte->recursive_query != nullptr &&
+        !VisitBoundSelectAtDepthMut(*cte->recursive_query, depth, fn)) {
+      return false;
+    }
+    for (BoundOrderByItem& ob : cte->recursive_order_by) {
+      if (!visit(ob.expr)) {
+        return false;
+      }
+    }
+    if (!visit(cte->recursive_limit) || !visit(cte->recursive_offset)) {
+      return false;
+    }
+  }
+
+  for (auto& row : sel.values_rows) {
+    for (auto& cell : row) {
+      if (!visit(cell)) {
+        return false;
+      }
+    }
+  }
+
+  if (sel.from_ref != nullptr &&
+      !VisitBoundTableRefAtDepthMut(*sel.from_ref, depth, fn)) {
+    return false;
+  }
+  if (!visit(sel.where_expr)) {
+    return false;
+  }
+
+  for (BoundSelectItem& item : sel.select_list) {
+    if (!visit(item.expr)) {
+      return false;
+    }
+  }
+  for (auto& gb : sel.group_by) {
+    if (!visit(gb)) {
+      return false;
+    }
+  }
+  for (auto& agg : sel.aggregates) {
+    if (agg != nullptr) {
+      for (auto& arg : agg->args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      if (!visit(agg->filter_expr)) {
+        return false;
+      }
+    }
+  }
+  for (auto& gf : sel.grouping_funcs) {
+    if (gf != nullptr) {
+      for (auto& arg : gf->args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+    }
+  }
+  if (!visit(sel.having_expr)) {
+    return false;
+  }
+  for (auto& w : sel.windows) {
+    if (w != nullptr) {
+      if (!ForEachChildExprMut(*w, [&](std::unique_ptr<BoundExpr>& child) {
+            return detail::InvokeDepthBool(fn, child, depth);
+          })) {
+        return false;
+      }
+    }
+  }
+  for (BoundOrderByItem& ob : sel.order_by) {
+    if (!visit(ob.expr)) {
+      return false;
+    }
+  }
+
+  if (!visit(sel.limit) || !visit(sel.offset)) {
+    return false;
+  }
+
+  return true;
+}
+
+template <typename ExprFn>
 bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn);
 
 template <typename ExprFn>

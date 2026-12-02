@@ -95,13 +95,15 @@ enum class BoundExprKind {
   SUBQUERY
 };
 
-// Supported expression subquery forms (`EXISTS`, `IN`, scalar `(SELECT ...)`,
-// and `ARRAY(SELECT ...)`).
+// Supported expression subquery forms (`EXISTS`, `IN`, `op ANY`, `op ALL`,
+// scalar `(SELECT ...)`, and `ARRAY(SELECT ...)`).
 enum class SubqueryKind {
   EXISTS,
   IN_SUBQUERY,
   SCALAR,
-  ARRAY
+  ARRAY,
+  ANY_SUBQUERY,
+  ALL_SUBQUERY
 };
 
 struct BoundSelect;
@@ -707,13 +709,15 @@ struct BoundSubqueryExpr : BoundExpr {
   bool is_correlated = false;
   uint64_t subquery_id = 0;
   std::shared_ptr<const PhysicalPlanNode> compiled_plan;
+  BinaryOp compare_op = BinaryOp::EQ;
 
   BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
                     std::unique_ptr<BoundExpr> test,
                     std::unique_ptr<BoundSelect> sub,
                     std::vector<ColumnBinding> outer_bindings = {},
                     bool correlated = false, uint64_t id = 0,
-                    std::shared_ptr<const PhysicalPlanNode> plan = nullptr);
+                    std::shared_ptr<const PhysicalPlanNode> plan = nullptr,
+                    BinaryOp cmp_op = BinaryOp::EQ);
   ~BoundSubqueryExpr() override;
 
   // Assigns a fresh unique `subquery_id` after an optimizer rewrite mutates a

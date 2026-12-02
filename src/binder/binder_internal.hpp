@@ -384,10 +384,15 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 
 // Recursively binds a `FROM`-clause `ast::TableExpr` tree into `BoundTableRef`
 // and populates `out_ctx` with contiguous column offsets.
+//   - `lateral_ctx`: preceding sibling `FROM` relations visible to `LATERAL`
+//     derived tables and (implicitly `LATERAL`) table functions.
+//   - `forbidden_lateral_ctx`: preceding `LEFT` sibling relations across a
+//     `RIGHT` / `FULL` join boundary that MUST fail with `42P01` if referenced.
 [[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
-    BindContext* out_ctx);
+    BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
+    const BindContext* forbidden_lateral_ctx = nullptr);
 
 // Builds lexical CTE scope and populates `out_ctes` in topological dependency
 // order (rejecting duplicates with `42712`, mutual recursion with `0A000`, and

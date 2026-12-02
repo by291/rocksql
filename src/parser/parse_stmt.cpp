@@ -60,9 +60,7 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeVarTableExpr(
 
 Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
     const PgQuery__RangeSubselect& sub) {
-  if (sub.lateral) {
-    return Unsupported("LATERAL subquery");
-  }
+  const bool is_lateral = (sub.lateral != 0);
 
   if (sub.alias == nullptr || PbStr(sub.alias->aliasname).empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
@@ -96,12 +94,12 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeSubselect(
 
   return std::make_unique<ast::SubqueryTableExpr>(
       std::move(inner_sel.value()), std::move(alias_name),
-      std::move(col_aliases));
+      std::move(col_aliases), is_lateral);
 }
 
 Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     const PgQuery__RangeFunction& rf) {
-  if (rf.lateral) return Unsupported("LATERAL table function");
+  const bool is_lateral = (rf.lateral != 0);
   if (rf.ordinality) return Unsupported("WITH ORDINALITY table function");
   if (rf.is_rowsfrom) return Unsupported("ROWS FROM table function");
   if (!PbNodes(rf.coldeflist, rf.n_coldeflist).empty()) {
@@ -187,7 +185,7 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
 
   return std::make_unique<ast::TableFuncExpr>(
       func_name, std::move(args), std::move(alias_name),
-      std::move(col_aliases));
+      std::move(col_aliases), is_lateral);
 }
 
 Result<std::unique_ptr<ast::TableExpr>> ParseJoinExpr(

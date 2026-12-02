@@ -1162,15 +1162,34 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
 
 // Parses PostgreSQL `SubLink` expression subqueries:
 //   - `EXISTS_SUBLINK` -> `SubqueryKind::EXISTS`
+// Parses PostgreSQL `SubLink`:
+//   - `EXISTS_SUBLINK` -> `SubqueryKind::EXISTS`
 //   - `ANY_SUBLINK` with empty `oper_name` (`IN`) or `"="` (`= ANY`) ->
-//     `SubqueryKind::IN_SUBQUERY`
+//     `SubqueryKind::IN_SUBQUERY` (`BinaryOp::EQ`); other comparison operators
+//     (`<>`/`!=`, `<`, `<=`, `>`, `>=`) -> `SubqueryKind::ANY_SUBQUERY`
+//   - `ALL_SUBLINK` with any of the 6 comparison operators ->
+//     `SubqueryKind::ALL_SUBQUERY`
 //   - `EXPR_SUBLINK` -> `SubqueryKind::SCALAR`
 //   - `ARRAY_SUBLINK` -> `SubqueryKind::ARRAY`
-// Rejects `ALL_SUBLINK`, `ROWCOMPARE_SUBLINK`, `MULTIEXPR_SUBLINK`, and
-// non-`=` `ANY_SUBLINK` operators with SQLSTATE `0A000`.
+// Rejects `ROWCOMPARE_SUBLINK`, `MULTIEXPR_SUBLINK`, and non-comparison
+// quantified operators with SQLSTATE `0A000`.
 Result<std::unique_ptr<ast::Expr>> ParseSubLink(
     const PgQuery__SubLink& sublink) {
+  auto parse_quantified_op = [](std::string_view op_name,
+                                std::string_view label)
+      -> Result<ast::BinaryOp> {
+    if (op_name == "=") return ast::BinaryOp::EQ;
+    if (op_name == "<>" || op_name == "!=") return ast::BinaryOp::NEQ;
+    if (op_name == "<") return ast::BinaryOp::LT;
+    if (op_name == "<=") return ast::BinaryOp::LE;
+    if (op_name == ">") return ast::BinaryOp::GT;
+    if (op_name == ">=") return ast::BinaryOp::GE;
+    return Unsupported(
+        fmt::format("{} subquery operator '{}'", label, op_name));
+  };
+
   ast::SubqueryKind sub_kind;
+  ast::BinaryOp compare_op = ast::BinaryOp::EQ;
   std::unique_ptr<ast::Expr> test_expr;
 
   switch (sublink.sub_link_type) {
@@ -1195,33 +1214,50 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
       }
       break;
 
-    case PG_QUERY__SUB_LINK_TYPE__ANY_SUBLINK: {
+    case PG_QUERY__SUB_LINK_TYPE__ANY_SUBLINK:
+    case PG_QUERY__SUB_LINK_TYPE__ALL_SUBLINK: {
+      const bool is_all =
+          (sublink.sub_link_type == PG_QUERY__SUB_LINK_TYPE__ALL_SUBLINK);
+      const std::string_view quant_label = is_all ? "ALL" : "ANY";
+
       const auto oper_nodes = PbNodes(sublink.oper_name, sublink.n_oper_name);
       if (!oper_nodes.empty()) {
         auto qname = ExtractPgQualifiedName(
-            oper_nodes, "multi-part ANY subquery operator");
+            oper_nodes, is_all ? "multi-part ALL subquery operator"
+                               : "multi-part ANY subquery operator");
         if (!qname.ok()) return qname.status();
 
         if (!qname.value().schema.empty() &&
             ToLowerAscii(qname.value().schema) != "pg_catalog") {
-          return Unsupported(fmt::format("ANY subquery operator '{}.{}'",
-                                         qname.value().schema,
+          return Unsupported(fmt::format("{} subquery operator '{}.{}'",
+                                         quant_label, qname.value().schema,
                                          qname.value().name));
         }
-        if (qname.value().name != "=") {
-          return Unsupported(
-              fmt::format("ANY subquery operator '{}'", qname.value().name));
-        }
+
+        auto op_res = parse_quantified_op(qname.value().name, quant_label);
+        if (!op_res.ok()) return op_res.status();
+        compare_op = op_res.value();
+      } else if (is_all) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: ALL_SUBLINK missing oper_name");
       }
 
       if (sublink.testexpr == nullptr) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Parser: ANY_SUBLINK missing testexpr");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            fmt::format("Parser: {}_SUBLINK missing testexpr", quant_label));
       }
       auto test_res = ParseExpr(sublink.testexpr);
       if (!test_res.ok()) return test_res.status();
       test_expr = std::move(test_res.value());
-      sub_kind = ast::SubqueryKind::IN_SUBQUERY;
+
+      if (is_all) {
+        sub_kind = ast::SubqueryKind::ALL_SUBQUERY;
+      } else if (compare_op == ast::BinaryOp::EQ) {
+        sub_kind = ast::SubqueryKind::IN_SUBQUERY;
+      } else {
+        sub_kind = ast::SubqueryKind::ANY_SUBQUERY;
+      }
       break;
     }
 
@@ -1246,7 +1282,7 @@ Result<std::unique_ptr<ast::Expr>> ParseSubLink(
   if (!inner_sel.ok()) return inner_sel.status();
 
   return std::make_unique<ast::SubqueryExpr>(
-      sub_kind, std::move(test_expr), std::move(inner_sel.value()));
+      sub_kind, std::move(test_expr), std::move(inner_sel.value()), compare_op);
 }
 
 // Accepts standard no-op collations (`default`, `C`, `POSIX`, optionally
@@ -1642,7 +1678,7 @@ std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
       const auto& s = static_cast<const ast::SubqueryTableExpr&>(node);
       return std::make_unique<ast::SubqueryTableExpr>(
           s.query ? CloneSelectStmt(*s.query) : nullptr, s.alias,
-          s.col_aliases);
+          s.col_aliases, s.is_lateral);
     }
 
     case ast::TableExprKind::TABLE_FUNC: {
@@ -1653,7 +1689,8 @@ std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
         cloned_args.push_back(a ? CloneExpr(*a) : nullptr);
       }
       return std::make_unique<ast::TableFuncExpr>(
-          tf.func_name, std::move(cloned_args), tf.alias, tf.col_aliases);
+          tf.func_name, std::move(cloned_args), tf.alias, tf.col_aliases,
+          tf.is_lateral);
     }
   }
   return nullptr;
@@ -1833,7 +1870,7 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
       const auto& e = static_cast<const ast::SubqueryExpr&>(expr);
       return std::make_unique<ast::SubqueryExpr>(
           e.sub_kind, e.test_expr ? CloneExpr(*e.test_expr) : nullptr,
-          e.subquery ? CloneSelectStmt(*e.subquery) : nullptr);
+          e.subquery ? CloneSelectStmt(*e.subquery) : nullptr, e.compare_op);
     }
     case ast::ExprKind::DEFAULT_VALUE:
       return std::make_unique<ast::DefaultExpr>();

@@ -1366,13 +1366,59 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
         std::move(bound_sub), std::move(outer_bindings), is_correlated);
   }
 
-  // SubqueryKind::IN_SUBQUERY: bind `test_expr` in `ctx`, propagate `$n`
-  // parameter types, coerce bare string literals, and unify both sides to
-  // `CommonSuperType` so runtime KeyCodec equality sees identical types.
+  // Quantified subqueries (`IN_SUBQUERY`, `ANY_SUBQUERY`, `ALL_SUBQUERY`):
+  // bind `test_expr` in `ctx`, propagate `$n` parameter types, coerce bare
+  // string literals, and unify both sides to `CommonSuperType` so runtime
+  // equality/ordering comparisons see identical types.
   if (sub_ast.test_expr == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Binder: IN subquery missing test_expr");
+                         "Binder: quantified subquery missing test_expr");
   }
+
+  auto map_quant_op = [](ast::BinaryOp op) -> Result<BinaryOp> {
+    switch (op) {
+      case ast::BinaryOp::EQ:
+        return BinaryOp::EQ;
+      case ast::BinaryOp::NEQ:
+        return BinaryOp::NEQ;
+      case ast::BinaryOp::LT:
+        return BinaryOp::LT;
+      case ast::BinaryOp::LE:
+        return BinaryOp::LTE;
+      case ast::BinaryOp::GT:
+        return BinaryOp::GT;
+      case ast::BinaryOp::GE:
+        return BinaryOp::GTE;
+      default:
+        return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                             "unsupported quantified subquery operator");
+    }
+  };
+
+  auto cmp_op_res = map_quant_op(sub_ast.compare_op);
+  if (!cmp_op_res.ok()) {
+    return cmp_op_res.status();
+  }
+  const BinaryOp cmp_op = cmp_op_res.value();
+
+  auto op_symbol = [](BinaryOp op) -> std::string_view {
+    switch (op) {
+      case BinaryOp::EQ:
+        return "=";
+      case BinaryOp::NEQ:
+        return "<>";
+      case BinaryOp::LT:
+        return "<";
+      case BinaryOp::LTE:
+        return "<=";
+      case BinaryOp::GT:
+        return ">";
+      case BinaryOp::GTE:
+        return ">=";
+      default:
+        return "?";
+    }
+  };
 
   auto test_res = BindExpr(*sub_ast.test_expr, ctx);
   if (!test_res.ok()) {
@@ -1409,7 +1455,8 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   if (common.id == TypeId::INVALID) {
     return Status::Error(
         SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + bound_test->return_type.Name() + " = " +
+        "operator does not exist: " + bound_test->return_type.Name() + " " +
+            std::string(op_symbol(cmp_op)) + " " +
             inner_expr->return_type.Name());
   }
 
@@ -1418,10 +1465,17 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
     inner_expr = EnsureCast(std::move(inner_expr), common);
   }
 
+  SubqueryKind bound_kind = SubqueryKind::IN_SUBQUERY;
+  if (sub_ast.sub_kind == ast::SubqueryKind::ANY_SUBQUERY) {
+    bound_kind = SubqueryKind::ANY_SUBQUERY;
+  } else if (sub_ast.sub_kind == ast::SubqueryKind::ALL_SUBQUERY) {
+    bound_kind = SubqueryKind::ALL_SUBQUERY;
+  }
+
   return std::make_unique<BoundSubqueryExpr>(
-      SubqueryKind::IN_SUBQUERY, LogicalType{TypeId::BOOLEAN},
-      std::move(bound_test), std::move(bound_sub), std::move(outer_bindings),
-      is_correlated);
+      bound_kind, LogicalType{TypeId::BOOLEAN}, std::move(bound_test),
+      std::move(bound_sub), std::move(outer_bindings), is_correlated,
+      /*id=*/0, /*plan=*/nullptr, cmp_op);
 }
 
 }  // namespace

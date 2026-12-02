@@ -107,25 +107,27 @@ void ShiftOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth,
     return;
   }
 
-  VisitBoundSelectExprsMut(
-      *sel, [min_depth, depth_delta](std::unique_ptr<BoundExpr>& expr) {
+  VisitBoundSelectAtDepthMut(
+      *sel, min_depth,
+      [depth_delta](std::unique_ptr<BoundExpr>& expr, uint32_t cur_min_depth) {
         if (expr == nullptr) {
           return;
         }
-        VisitBoundExprMut(*expr, [min_depth, depth_delta](BoundExpr& node) {
-          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
-            if (oref.outer_depth >= min_depth) {
-              oref.outer_depth += depth_delta;
-            }
-          } else if (node.kind == BoundExprKind::SUBQUERY) {
-            auto& sub = static_cast<BoundSubqueryExpr&>(node);
-            if (sub.subquery != nullptr) {
-              ShiftOuterDepthsInSelect(sub.subquery.get(), min_depth + 1,
-                                       depth_delta);
-            }
-          }
-        });
+        VisitBoundExprMut(
+            *expr, [cur_min_depth, depth_delta](BoundExpr& node) {
+              if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+                auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+                if (oref.outer_depth >= cur_min_depth) {
+                  oref.outer_depth += depth_delta;
+                }
+              } else if (node.kind == BoundExprKind::SUBQUERY) {
+                auto& sub = static_cast<BoundSubqueryExpr&>(node);
+                if (sub.subquery != nullptr) {
+                  ShiftOuterDepthsInSelect(sub.subquery.get(),
+                                           cur_min_depth + 1, depth_delta);
+                }
+              }
+            });
       });
 }
 
@@ -171,9 +173,10 @@ void SubstituteSelectOuterBindings(
     return;
   }
 
-  VisitBoundSelectExprsMut(
-      *sel, [target_depth, &mapping](std::unique_ptr<BoundExpr>& expr) {
-        expr = SubstituteSubqueryOuterBindings(std::move(expr), target_depth,
+  VisitBoundSelectAtDepthMut(
+      *sel, target_depth,
+      [&mapping](std::unique_ptr<BoundExpr>& expr, uint32_t cur_depth) {
+        expr = SubstituteSubqueryOuterBindings(std::move(expr), cur_depth,
                                                mapping);
       });
 }

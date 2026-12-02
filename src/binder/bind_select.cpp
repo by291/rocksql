@@ -523,10 +523,103 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
           "\" does not exist");
 }
 
+// Decrements every `BoundOuterColRefExpr::outer_depth >= min_depth` by `1`
+// inside `expr` (depth-aware across nested `BoundSubqueryExpr`s and `LATERAL`
+// table refs). Used when a `LATERAL` derived table or table function binds
+// against a sibling `lateral_ctx` frame without actually referencing any
+// sibling columns, collapsing the unused frame so ancestor depths stay exact.
+void DecrementOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth);
+
+void DecrementOuterDepthsInExpr(BoundExpr* expr, uint32_t min_depth) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  VisitBoundExprMut(*expr, [min_depth](BoundExpr& node) {
+    if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+      if (oref.outer_depth >= min_depth) {
+        --oref.outer_depth;
+      }
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(node);
+      if (sub.subquery != nullptr) {
+        DecrementOuterDepthsInSelect(sub.subquery.get(), min_depth + 1);
+      }
+    }
+  });
+}
+
+void DecrementOuterDepthsInSelect(BoundSelect* sel, uint32_t min_depth) {
+  if (sel == nullptr) {
+    return;
+  }
+
+  VisitBoundSelectAtDepthMut(
+      *sel, min_depth,
+      [](std::unique_ptr<BoundExpr>& expr, uint32_t cur_min_depth) {
+        DecrementOuterDepthsInExpr(expr.get(), cur_min_depth);
+      });
+}
+
+// Collects `BoundOuterColRefExpr::binding` values at `target_depth` inside an
+// expression (including nested subqueries at `target_depth + 1`).
+void CollectExprOuterBindingsAtDepth(const BoundExpr* expr,
+                                     uint32_t target_depth,
+                                     std::set<ColumnBinding>* out_bindings) {
+  if (expr == nullptr || out_bindings == nullptr) {
+    return;
+  }
+
+  VisitBoundExpr(*expr, [target_depth, out_bindings](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+      if (oref.outer_depth == target_depth && oref.binding.IsValid()) {
+        out_bindings->insert(oref.binding);
+      }
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      if (sub.subquery != nullptr) {
+        bool ignored = false;
+        CollectSelectOuterBindings(*sub.subquery, target_depth + 1,
+                                   out_bindings, &ignored);
+      }
+    }
+  });
+}
+
+// Returns true iff `err` is an unresolved table/column error (`42P01` or
+// `42703`) that could stem from referencing a sibling relation forbidden by a
+// `RIGHT` / `FULL` join boundary.
+bool IsLateralScopeMissingError(const Status& err) noexcept {
+  return err.sql_state() == SqlState::UNDEFINED_TABLE ||
+         err.sql_state() == SqlState::UNDEFINED_COLUMN;
+}
+
+Status MakeForbiddenLateralJoinError() {
+  return Status::Error(
+      SqlState::UNDEFINED_TABLE,
+      "invalid reference to FROM-clause entry (the combining JOIN type must be "
+      "INNER or LEFT for a LATERAL reference)");
+}
+
+// Copies all table bindings and visible columns from `src` into `dst` (used to
+// construct `rhs_lateral_ctx` / `rhs_forbidden_ctx` preserving `USING`
+// coalescing and unqualified column visibility).
+void AppendLateralScopeBindings(const BindContext& src, BindContext* dst) {
+  for (const TableBinding& tbl : src.tables) {
+    dst->tables.push_back(tbl);
+  }
+  for (const OutputColumnBinding& col : src.columns) {
+    dst->columns.push_back(col);
+  }
+}
+
 Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     const ast::TableFuncExpr& tf, const Catalog& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
-    BindContext* out_ctx) {
+    BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
+    const BindContext* forbidden_lateral_ctx = nullptr) {
   const TableFunction* fn =
       FunctionRegistry::Instance().LookupTable(tf.func_name);
   if (fn == nullptr) {
@@ -555,14 +648,42 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
             " argument(s), got " + std::to_string(tf.args.size()));
   }
 
+  // Table functions in `FROM` are implicitly `LATERAL` per PostgreSQL whenever
+  // preceding sibling `FROM` relations are in scope (`lateral_ctx != nullptr`).
+  const bool has_lateral_scope =
+      (lateral_ctx != nullptr && !lateral_ctx->tables.empty());
   BindContext arg_ctx;
   arg_ctx.params = params;
-  arg_ctx.parent = parent_ctx;
+  arg_ctx.parent = has_lateral_scope ? lateral_ctx : parent_ctx;
   arg_ctx.cte_scope = cte_scope;
   arg_ctx.catalog = &catalog;
 
   auto bind_res = fn->bind(*fn, tf, arg_ctx);
   if (!bind_res.ok()) {
+    if (forbidden_lateral_ctx != nullptr &&
+        !forbidden_lateral_ctx->tables.empty() &&
+        IsLateralScopeMissingError(bind_res.status())) {
+      // Probe against `forbidden_lateral_ctx` to confirm whether the reference
+      // actually targeted a forbidden `RIGHT` / `FULL` LHS sibling relation.
+      BindContext probe_ctx;
+      probe_ctx.params = params;
+      probe_ctx.parent = parent_ctx;
+      probe_ctx.cte_scope = cte_scope;
+      probe_ctx.catalog = &catalog;
+      if (has_lateral_scope) {
+        AppendLateralScopeBindings(*lateral_ctx, &probe_ctx);
+      }
+      AppendLateralScopeBindings(*forbidden_lateral_ctx, &probe_ctx);
+
+      BindContext probe_arg_ctx;
+      probe_arg_ctx.params = params;
+      probe_arg_ctx.parent = &probe_ctx;
+      probe_arg_ctx.cte_scope = cte_scope;
+      probe_arg_ctx.catalog = &catalog;
+      if (fn->bind(*fn, tf, probe_arg_ctx).ok()) {
+        return MakeForbiddenLateralJoinError();
+      }
+    }
     return bind_res.status();
   }
   TableFuncBindResult bound = std::move(bind_res.value());
@@ -571,6 +692,26 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
         SqlState::INTERNAL_ERROR,
         "TableFunction '" + std::string(fn->name) +
             "' returned an empty output column schema");
+  }
+
+  // Check whether any bound argument actually referenced a depth-1 sibling
+  // column from `lateral_ctx`. If not, collapse the unused lateral depth frame
+  // so any references to enclosing queries stay at exact `outer_depth`.
+  bool eff_is_lateral = false;
+  std::vector<ColumnBinding> lateral_outer_bindings;
+  if (has_lateral_scope) {
+    std::set<ColumnBinding> lat_set;
+    for (const auto& arg : bound.bound_args) {
+      CollectExprOuterBindingsAtDepth(arg.get(), /*target_depth=*/1, &lat_set);
+    }
+    if (!lat_set.empty()) {
+      eff_is_lateral = true;
+      lateral_outer_bindings.assign(lat_set.begin(), lat_set.end());
+    } else {
+      for (auto& arg : bound.bound_args) {
+        DecrementOuterDepthsInExpr(arg.get(), /*min_depth=*/2);
+      }
+    }
   }
 
   const std::string eff_alias =
@@ -615,7 +756,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
 
   return std::make_unique<BoundTableFuncRef>(
       fn, std::move(bound.bound_args), std::move(bound.bind_data), eff_alias,
-      std::move(bound.columns), table_index);
+      std::move(bound.columns), table_index, eff_is_lateral,
+      std::move(lateral_outer_bindings));
 }
 
 // Desugars `JOIN ... USING (c1, c2, ...)` into `left.c1 = right.c1 AND ...`
@@ -710,7 +852,9 @@ Result<std::unique_ptr<BoundExpr>> BindJoinUsingClause(
 Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
     const ast::JoinTableExpr& join, const Catalog& catalog,
     ParamBindState* params, const CteScope* cte_scope,
-    const BindContext* parent_ctx, BindContext* out_ctx) {
+    const BindContext* parent_ctx, BindContext* out_ctx,
+    const BindContext* lateral_ctx = nullptr,
+    const BindContext* forbidden_lateral_ctx = nullptr) {
   if (join.left == nullptr || join.right == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Binder: JoinTableExpr missing left or right child");
@@ -735,18 +879,57 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
     right_cte_ptr = &right_cte_scope;
   }
 
-  // Bind left and right subtrees independently; every leaf allocates a fresh
-  // globally unique `table_index`.
+  // Bind left subtree first; every leaf allocates a fresh globally unique
+  // `table_index`. Any enclosing `lateral_ctx` remains visible to `join.left`.
   BindContext left_ctx;
   left_ctx.params = params;
   left_ctx.parent = parent_ctx;
   left_ctx.cte_scope = left_cte_ptr;
   left_ctx.catalog = &catalog;
   auto left_res = BindTableExpr(*join.left, catalog, params, left_cte_ptr,
-                                parent_ctx, &left_ctx);
+                                parent_ctx, &left_ctx, lateral_ctx,
+                                forbidden_lateral_ctx);
   if (!left_res.ok()) {
     return left_res.status();
   }
+
+  // Build the lateral scope visible to `join.right`:
+  //   - `CROSS` / `INNER` / `LEFT`: `left_ctx` is legally visible to `LATERAL`
+  //     subqueries and (implicitly `LATERAL`) table functions on `join.right`.
+  //   - `RIGHT` / `FULL`: `left_ctx` is FORBIDDEN to `join.right` (`42P01`).
+  const bool allow_lateral_from_left =
+      (join.join_type == JoinType::CROSS || join.join_type == JoinType::INNER ||
+       join.join_type == JoinType::LEFT);
+
+  BindContext rhs_lateral_ctx;
+  rhs_lateral_ctx.params = params;
+  rhs_lateral_ctx.parent = parent_ctx;
+  rhs_lateral_ctx.cte_scope = right_cte_ptr;
+  rhs_lateral_ctx.catalog = &catalog;
+
+  BindContext rhs_forbidden_ctx;
+  rhs_forbidden_ctx.params = params;
+  rhs_forbidden_ctx.parent = parent_ctx;
+  rhs_forbidden_ctx.cte_scope = right_cte_ptr;
+  rhs_forbidden_ctx.catalog = &catalog;
+
+  if (lateral_ctx != nullptr) {
+    AppendLateralScopeBindings(*lateral_ctx, &rhs_lateral_ctx);
+  }
+  if (forbidden_lateral_ctx != nullptr) {
+    AppendLateralScopeBindings(*forbidden_lateral_ctx, &rhs_forbidden_ctx);
+  }
+
+  if (allow_lateral_from_left) {
+    AppendLateralScopeBindings(left_ctx, &rhs_lateral_ctx);
+  } else {
+    AppendLateralScopeBindings(left_ctx, &rhs_forbidden_ctx);
+  }
+
+  const BindContext* rhs_lat_ptr =
+      rhs_lateral_ctx.tables.empty() ? nullptr : &rhs_lateral_ctx;
+  const BindContext* rhs_forb_ptr =
+      rhs_forbidden_ctx.tables.empty() ? nullptr : &rhs_forbidden_ctx;
 
   BindContext right_ctx;
   right_ctx.params = params;
@@ -754,7 +937,8 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   right_ctx.cte_scope = right_cte_ptr;
   right_ctx.catalog = &catalog;
   auto right_res = BindTableExpr(*join.right, catalog, params, right_cte_ptr,
-                                 parent_ctx, &right_ctx);
+                                 parent_ctx, &right_ctx, rhs_lat_ptr,
+                                 rhs_forb_ptr);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -836,26 +1020,27 @@ Status ValidateGroupedSubquerySelect(
     const BoundSelect& sel, uint32_t target_depth,
     const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
   Status st = Status::Ok();
-  VisitBoundSelectExprs(sel, [&](const BoundExpr& expr) -> bool {
-    VisitBoundExpr(expr, [&](const BoundExpr& node) -> bool {
-      if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-        const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
-        if (oref.outer_depth == target_depth) {
-          const BoundColumnRefExpr as_local(oref.binding, oref.return_type,
-                                            oref.col_name);
-          st = ValidateGroupedExpr(&as_local, group_by);
-        }
-      } else if (node.kind == BoundExprKind::SUBQUERY) {
-        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
-        if (sub.subquery != nullptr) {
-          st = ValidateGroupedSubquerySelect(*sub.subquery, target_depth + 1,
-                                             group_by);
-        }
-      }
-      return st.ok();
-    });
-    return st.ok();
-  });
+  VisitBoundSelectAtDepth(
+      sel, target_depth, [&](const BoundExpr& expr, uint32_t cur_depth) -> bool {
+        VisitBoundExpr(expr, [&](const BoundExpr& node) -> bool {
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth == cur_depth) {
+              const BoundColumnRefExpr as_local(oref.binding, oref.return_type,
+                                                oref.col_name);
+              st = ValidateGroupedExpr(&as_local, group_by);
+            }
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+            if (sub.subquery != nullptr) {
+              st = ValidateGroupedSubquerySelect(*sub.subquery, cur_depth + 1,
+                                                 group_by);
+            }
+          }
+          return st.ok();
+        });
+        return st.ok();
+      });
   return st;
 }
 
@@ -3003,7 +3188,8 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
 Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
-    BindContext* out_ctx) {
+    BindContext* out_ctx, const BindContext* lateral_ctx,
+    const BindContext* forbidden_lateral_ctx) {
   out_ctx->params = params;
   out_ctx->parent = parent_ctx;
   out_ctx->cte_scope = cte_scope;
@@ -3046,22 +3232,72 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
       sub_cte_ptr = &sub_cte_scope;
     }
 
+    // Only `LATERAL` derived tables see sibling `FROM` relations (`lateral_ctx`).
+    const bool use_lateral_scope =
+        (sub_ast.is_lateral && lateral_ctx != nullptr &&
+         !lateral_ctx->tables.empty());
+    const BindContext* sub_parent = use_lateral_scope ? lateral_ctx : parent_ctx;
+
     auto sub_res = BindSubqueryRelation(
         *sub_ast.query, sub_ast.col_aliases, sub_ast.alias, sub_ast.alias,
-        /*is_cte=*/false, catalog, params, sub_cte_ptr, parent_ctx, out_ctx);
+        /*is_cte=*/false, catalog, params, sub_cte_ptr, sub_parent, out_ctx);
     if (!sub_res.ok()) {
+      if (sub_ast.is_lateral && forbidden_lateral_ctx != nullptr &&
+          !forbidden_lateral_ctx->tables.empty() &&
+          IsLateralScopeMissingError(sub_res.status())) {
+        BindContext probe_ctx;
+        probe_ctx.params = params;
+        probe_ctx.parent = parent_ctx;
+        probe_ctx.cte_scope = sub_cte_ptr;
+        probe_ctx.catalog = &catalog;
+        if (use_lateral_scope) {
+          AppendLateralScopeBindings(*lateral_ctx, &probe_ctx);
+        }
+        AppendLateralScopeBindings(*forbidden_lateral_ctx, &probe_ctx);
+        BindContext dummy_out;
+        if (BindSubqueryRelation(*sub_ast.query, sub_ast.col_aliases,
+                                 sub_ast.alias, sub_ast.alias, /*is_cte=*/false,
+                                 catalog, params, sub_cte_ptr, &probe_ctx,
+                                 &dummy_out)
+                .ok()) {
+          return MakeForbiddenLateralJoinError();
+        }
+      }
       return sub_res.status();
     }
-    return std::move(sub_res.value());
+
+    std::unique_ptr<BoundSubqueryTableRef> bound_sub_ref =
+        std::move(sub_res.value());
+    if (use_lateral_scope && bound_sub_ref->subquery != nullptr) {
+      std::set<ColumnBinding> lat_bindings;
+      bool any_outer = false;
+      CollectSelectOuterBindings(*bound_sub_ref->subquery, /*target_depth=*/1,
+                                 &lat_bindings, &any_outer);
+      if (!lat_bindings.empty()) {
+        bound_sub_ref->is_lateral = true;
+        bound_sub_ref->lateral_outer_bindings.assign(lat_bindings.begin(),
+                                                     lat_bindings.end());
+      } else {
+        // Redundant `LATERAL`: collapse the unused sibling frame so any outer
+        // query references remain at exact `outer_depth`.
+        DecrementOuterDepthsInSelect(bound_sub_ref->subquery.get(),
+                                     /*min_depth=*/2);
+        bound_sub_ref->is_lateral = false;
+      }
+    }
+
+    return std::move(bound_sub_ref);
   }
 
   if (node.kind == ast::TableExprKind::TABLE_FUNC) {
     return BindTableFuncExpr(static_cast<const ast::TableFuncExpr&>(node),
-                             catalog, params, cte_scope, parent_ctx, out_ctx);
+                             catalog, params, cte_scope, parent_ctx, out_ctx,
+                             lateral_ctx, forbidden_lateral_ctx);
   }
 
   return BindJoinTableExpr(static_cast<const ast::JoinTableExpr&>(node),
-                           catalog, params, cte_scope, parent_ctx, out_ctx);
+                           catalog, params, cte_scope, parent_ctx, out_ctx,
+                           lateral_ctx, forbidden_lateral_ctx);
 }
 
 // Resolves named `WINDOW w1 AS (...), w2 AS (w1 ...)` definitions into a flat

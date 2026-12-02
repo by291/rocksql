@@ -500,6 +500,16 @@ std::string FormatBoundExpr(const BoundExpr* expr,
                              FormatBoundExpr(sub.test_expr.get(), input_schema,
                                              true, subplan_labels),
                              sub_str);
+        case SubqueryKind::ANY_SUBQUERY:
+          return fmt::format("{} {} ANY({})",
+                             FormatBoundExpr(sub.test_expr.get(), input_schema,
+                                             true, subplan_labels),
+                             BinaryOpSymbol(sub.compare_op), sub_str);
+        case SubqueryKind::ALL_SUBQUERY:
+          return fmt::format("{} {} ALL({})",
+                             FormatBoundExpr(sub.test_expr.get(), input_schema,
+                                             true, subplan_labels),
+                             BinaryOpSymbol(sub.compare_op), sub_str);
         case SubqueryKind::SCALAR:
           return fmt::format("SCALAR({})", sub_str);
         case SubqueryKind::ARRAY:

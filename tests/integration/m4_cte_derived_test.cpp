@@ -160,15 +160,12 @@ TEST(M4CteDerivedTest, DerivedTablesAggregationColumnAliasesAndErrors) {
   }
 
   // 4. Error checks: missing alias -> 42601, too many col aliases -> 42601,
-  //    LATERAL -> 0A000, schema-qualified alias -> 42P01, duplicate col -> 42702.
+  //    schema-qualified alias -> 42P01, duplicate col -> 42702.
   EXPECT_EQ(ExecErrorState(s.get(), "SELECT * FROM (SELECT 1)"),
             SqlState::SYNTAX_ERROR);
   EXPECT_EQ(ExecErrorState(s.get(),
                            "SELECT * FROM (SELECT id, name FROM emp) e(a, b, c)"),
             SqlState::SYNTAX_ERROR);
-  EXPECT_EQ(ExecErrorState(s.get(),
-                           "SELECT * FROM LATERAL (SELECT 1 AS a) sub"),
-            SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(ExecErrorState(s.get(),
                            "SELECT public.sub.a FROM (SELECT 1 AS a) sub"),
             SqlState::UNDEFINED_TABLE);

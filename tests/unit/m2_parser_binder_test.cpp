@@ -522,7 +522,7 @@ TEST(M2ParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring) {
       "UPDATE items SET a[1] = 2",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 1 NOT BETWEEN SYMMETRIC 0 AND 2",
-      "SELECT 1 > ANY (SELECT 1)",
+      "SELECT 'a' LIKE ANY (SELECT 'a')",
   };
   for (const char* sql : unsup_dml_ddl) {
     auto res = Parser::Parse(sql);

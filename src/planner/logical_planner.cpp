@@ -728,10 +728,12 @@ void RewriteAggSubquerySelect(
     return;
   }
 
-  VisitBoundSelectExprsMut(*sel, [&](std::unique_ptr<BoundExpr>& expr) {
-    RewriteAggSubqueryExprInPlace(expr, target_depth, agg_table_index, group_by,
-                                  agg_schema);
-  });
+  VisitBoundSelectAtDepthMut(
+      *sel, target_depth,
+      [&](std::unique_ptr<BoundExpr>& expr, uint32_t cur_depth) {
+        RewriteAggSubqueryExprInPlace(expr, cur_depth, agg_table_index,
+                                      group_by, agg_schema);
+      });
 }
 
 // Rewrites expressions above `LogicalAggregate` (`SELECT`, `HAVING`,
