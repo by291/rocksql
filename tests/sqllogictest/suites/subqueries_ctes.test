@@ -119,7 +119,8 @@ ORDER BY s.salary
 200
 
 # Derived table error SQLSTATEs: missing alias (42601), extra col aliases (42601),
-# LATERAL (0A000), schema-qualified alias (42P01), duplicate output col (42702)
+# LATERAL support & RIGHT JOIN LATERAL rejection (42P01), schema-qualified alias
+# (42P01), duplicate output col (42702)
 
 statement error 42601
 SELECT * FROM (SELECT 1)
@@ -127,8 +128,13 @@ SELECT * FROM (SELECT 1)
 statement error 42601
 SELECT * FROM (SELECT id, name FROM emp) e(a, b, c)
 
-statement error 0A000
+query I nosort
 SELECT * FROM LATERAL (SELECT 1 AS a) sub
+----
+1
+
+statement error 42P01
+SELECT * FROM emp e RIGHT JOIN LATERAL (SELECT e.id AS a) sub ON TRUE
 
 statement error 42P01
 SELECT public.sub.a FROM (SELECT 1 AS a) sub
@@ -395,11 +401,13 @@ SELECT 1 IN (SELECT 1, 2)
 statement error 42883
 SELECT 1 IN (SELECT 'abc')
 
-statement error 0A000
-SELECT 1 > ALL (SELECT y FROM rhs_no_null)
+query TT nosort
+SELECT 1 > ALL (SELECT y FROM rhs_no_null), 15 > ANY (SELECT y FROM rhs_no_null)
+----
+f	t
 
 statement error 0A000
-SELECT 1 > ANY (SELECT y FROM rhs_no_null)
+SELECT 'a' LIKE ALL (SELECT 'a')
 
 statement error 0A000
 SELECT (1, 2) IN (SELECT 1, 2)

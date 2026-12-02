@@ -488,10 +488,10 @@ TEST(M4SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
     QueryResult exp = MustExecOne(
         s.get(),
         "EXPLAIN SELECT c.name, "
-        "  (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id) AS cnt "
+        "  (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id OFFSET 0) AS cnt "
         "FROM customers c "
-        "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id) "
-        "   OR c.id IN (SELECT cust_id FROM orders)");
+        "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id OFFSET 0) "
+        "   OR 1 IN (SELECT cust_id FROM orders)");
     std::string plan_text;
     for (const auto& row : exp.rows) {
       plan_text += row[0].GetText() + "\n";

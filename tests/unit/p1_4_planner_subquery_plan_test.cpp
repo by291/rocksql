@@ -186,10 +186,11 @@ TEST(P14PlannerSubqueryPlanTest,
   ASSERT_TRUE(
       env.session->Execute("INSERT INTO u VALUES (10, 1000), (20, 2000)").ok());
 
-  // 1. Mixed SCALAR, ARRAY, EXISTS (inside OR so not decorrelated), NOT IN,
-  //    nested `test_expr` subquery `(SELECT ...) IN (SELECT ...)`, and
-  //    `LIMIT (SELECT ...)`: every surviving `BoundSubqueryExpr` must carry a
-  //    non-null `compiled_plan` immediately after `CreatePhysicalPlan`.
+  // 1. Mixed SCALAR, ARRAY, EXISTS, NOT IN, nested `test_expr` subquery
+  //    `(SELECT ...) IN (SELECT ...)`, and `LIMIT (SELECT ...)`: every
+  //    surviving `BoundSubqueryExpr` must carry a non-null `compiled_plan`
+  //    immediately after `CreatePhysicalPlan` (decorrelated ones are lowered
+  //    to joins).
   const std::string_view kComplexSql =
       "SELECT t.id, "
       "       (SELECT u.v FROM u WHERE u.id = t.ref_id) AS sv, "
@@ -206,7 +207,9 @@ TEST(P14PlannerSubqueryPlanTest,
 
   std::vector<const BoundSubqueryExpr*> subs;
   CollectPlanSubqueries(*phys, &subs);
-  ASSERT_GE(subs.size(), 6u);
+  // Surviving `BoundSubqueryExpr`s: `ARRAY`, `(SELECT MIN(u.id))`,
+  // `(SELECT MIN) IN (SELECT u.id)`, and `LIMIT (SELECT COUNT(*))`.
+  ASSERT_GE(subs.size(), 4u);
 
   for (const BoundSubqueryExpr* sub : subs) {
     ASSERT_NE(sub, nullptr);
@@ -258,7 +261,8 @@ TEST(P14PlannerSubqueryPlanTest,
   ASSERT_TRUE(env.session->Execute("INSERT INTO c VALUES (1000, 100, 10), (1001, 101, 99)").ok());
 
   // 2-level correlated subquery where innermost `c` references BOTH parent
-  // `b.id` (depth 1) AND grandparent `a.x` (depth 2).
+  // `b.id` (depth 1) AND grandparent `a.x` (depth 2). Verify both decorrelated
+  // execution AND surviving `SubPlan` precompilation (via `OFFSET 0`).
   constexpr std::string_view kTwoLevelSql =
       "SELECT a.id, "
       "       (SELECT COUNT(*) FROM b "
@@ -266,7 +270,15 @@ TEST(P14PlannerSubqueryPlanTest,
       "          AND EXISTS (SELECT 1 FROM c WHERE c.b_id = b.id AND c.z = a.x)) "
       "FROM a ORDER BY a.id";
 
-  auto phys = BuildPhysPlan(*env.db, kTwoLevelSql);
+  constexpr std::string_view kTwoLevelSubplanSql =
+      "SELECT a.id, "
+      "       (SELECT COUNT(*) FROM b "
+      "        WHERE b.a_id = a.id "
+      "          AND EXISTS (SELECT 1 FROM c WHERE c.b_id = b.id AND c.z = a.x) "
+      "        OFFSET 0) "
+      "FROM a ORDER BY a.id";
+
+  auto phys = BuildPhysPlan(*env.db, kTwoLevelSubplanSql);
   std::vector<const BoundSubqueryExpr*> outer_subs;
   CollectPlanSubqueries(*phys, &outer_subs);
   ASSERT_EQ(outer_subs.size(), 1u);
@@ -371,11 +383,13 @@ TEST(P14PlannerSubqueryPlanTest,
     return out;
   };
 
-  // 1. Correlated scalar subquery directly exposes `SCALAR(SubPlan 1)` and its
-  //    inner PK `IndexScan on u using PRIMARY (cols=[v], cond=[id = outer#ref_id])`
-  //    in `EXPLAIN` (no manual inner-plan inspection required).
+  // 1. Correlated scalar subquery (pinned to `SubPlan` via `OFFSET 0`) exposes
+  //    `SCALAR(SubPlan 1)` and its inner PK
+  //    `IndexScan on u using PRIMARY (cols=[v], cond=[id = outer#ref_id])`
+  //    in `EXPLAIN`.
   const std::string corr_plan = run_explain(
-      "EXPLAIN SELECT t.id, (SELECT u.v FROM u WHERE u.id = t.ref_id) "
+      "EXPLAIN SELECT t.id, "
+      "  (SELECT u.v FROM u WHERE u.id = t.ref_id OFFSET 0) "
       "FROM t ORDER BY t.id");
   EXPECT_NE(corr_plan.find("SCALAR(SubPlan 1)"), std::string::npos)
       << corr_plan;
@@ -417,21 +431,21 @@ TEST(P14PlannerSubqueryPlanTest,
 
   const std::string upd_plan = run_explain(
       "EXPLAIN UPDATE t SET v = v + 1 "
-      "WHERE t.ref_id NOT IN (SELECT u.id FROM u)");
+      "WHERE 1 NOT IN (SELECT u.id FROM u)");
   EXPECT_NE(upd_plan.find("IN(InitPlan 1)"), std::string::npos) << upd_plan;
   EXPECT_EQ(count_occurrences(upd_plan, "InitPlan 1\n"), 1u) << upd_plan;
   EXPECT_EQ(upd_plan.find("InitPlan 2"), std::string::npos) << upd_plan;
 
   const std::string lock_plan = run_explain(
       "EXPLAIN SELECT id FROM t "
-      "WHERE t.ref_id NOT IN (SELECT u.id FROM u) FOR UPDATE");
+      "WHERE 1 NOT IN (SELECT u.id FROM u) FOR UPDATE");
   EXPECT_NE(lock_plan.find("IN(InitPlan 1)"), std::string::npos) << lock_plan;
   EXPECT_EQ(count_occurrences(lock_plan, "InitPlan 1\n"), 1u) << lock_plan;
   EXPECT_EQ(lock_plan.find("InitPlan 2"), std::string::npos) << lock_plan;
 
   const std::string del_plan = run_explain(
       "EXPLAIN DELETE FROM t "
-      "WHERE t.ref_id NOT IN (SELECT u.id FROM u)");
+      "WHERE 1 NOT IN (SELECT u.id FROM u)");
   EXPECT_NE(del_plan.find("IN(InitPlan 1)"), std::string::npos) << del_plan;
   EXPECT_EQ(count_occurrences(del_plan, "InitPlan 1\n"), 1u) << del_plan;
   EXPECT_EQ(del_plan.find("InitPlan 2"), std::string::npos) << del_plan;
@@ -453,8 +467,9 @@ TEST(P14PlannerSubqueryPlanTest,
       << tvf_plan;
   EXPECT_NE(tvf_plan.find("InitPlan 1\n"), std::string::npos) << tvf_plan;
 
-  // 5. 2-level nested correlated subquery shows `SubPlan 1` containing
-  //    `SubPlan 2` with both inner physical trees expanded.
+  // 5. 2-level nested correlated subquery (pinned to `SubPlan` via `OFFSET 0`)
+  //    shows `SubPlan 1` containing `SubPlan 2` with both inner physical trees
+  //    expanded.
   ASSERT_TRUE(
       env.session->Execute("CREATE TABLE w (id INT PRIMARY KEY, u_id INT)")
           .ok());
@@ -462,7 +477,9 @@ TEST(P14PlannerSubqueryPlanTest,
       "EXPLAIN SELECT t.id, "
       "  (SELECT COUNT(*) FROM u "
       "   WHERE u.id = t.ref_id "
-      "     AND (EXISTS (SELECT 1 FROM w WHERE w.u_id = u.id) OR t.v > 0)) "
+      "     AND (EXISTS (SELECT 1 FROM w WHERE w.u_id = u.id OFFSET 0) "
+      "          OR t.v > 0) "
+      "   OFFSET 0) "
       "FROM t");
   EXPECT_NE(nested_plan.find("SCALAR(SubPlan 1)"), std::string::npos)
       << nested_plan;
@@ -508,7 +525,8 @@ TEST(P14PlannerSubqueryPlanTest,
   // 1. Correlated `SubPlan 1` over 4 outer rows reports `loops=4` and
   //    accumulated `actual rows=2` on inner `IndexScan on u using PRIMARY`.
   const std::string corr_an = run_explain(
-      "EXPLAIN ANALYZE SELECT t.id, (SELECT u.v FROM u WHERE u.id = t.ref_id) "
+      "EXPLAIN ANALYZE SELECT t.id, "
+      "  (SELECT u.v FROM u WHERE u.id = t.ref_id OFFSET 0) "
       "FROM t ORDER BY t.id");
   EXPECT_NE(corr_an.find("SubPlan 1\n"), std::string::npos) << corr_an;
   EXPECT_NE(corr_an.find("loops=4)"), std::string::npos) << corr_an;
@@ -517,14 +535,15 @@ TEST(P14PlannerSubqueryPlanTest,
   // 2. Uncorrelated `InitPlan 1` over 4 outer rows caches its result after 1
   //    execution and reports `loops=1`.
   const std::string uncorr_an = run_explain(
-      "EXPLAIN ANALYZE SELECT id FROM t WHERE ref_id NOT IN (SELECT id FROM u)");
+      "EXPLAIN ANALYZE SELECT id FROM t WHERE 1 NOT IN (SELECT id FROM u)");
   EXPECT_NE(uncorr_an.find("InitPlan 1\n"), std::string::npos) << uncorr_an;
   EXPECT_NE(uncorr_an.find("loops=1)"), std::string::npos) << uncorr_an;
 
   // 3. Correlated `SubPlan 1` on an empty outer table is never invoked and
   //    reports `(never executed)`.
   const std::string empty_an = run_explain(
-      "EXPLAIN ANALYZE SELECT e.id, (SELECT u.v FROM u WHERE u.id = e.ref_id) "
+      "EXPLAIN ANALYZE SELECT e.id, "
+      "  (SELECT u.v FROM u WHERE u.id = e.ref_id OFFSET 0) "
       "FROM empty_t e");
   EXPECT_NE(empty_an.find("SubPlan 1\n"), std::string::npos) << empty_an;
   EXPECT_NE(empty_an.find("(never executed)"), std::string::npos) << empty_an;
@@ -549,7 +568,9 @@ TEST(P14PlannerSubqueryPlanTest,
       "EXPLAIN ANALYZE SELECT t.id, "
       "  (SELECT COUNT(*) FROM u "
       "   WHERE u.id = t.ref_id "
-      "     AND (EXISTS (SELECT 1 FROM w WHERE w.u_id = u.id) OR t.id < 0)) "
+      "     AND (EXISTS (SELECT 1 FROM w WHERE w.u_id = u.id OFFSET 0) "
+      "          OR t.id < 0) "
+      "   OFFSET 0) "
       "FROM t ORDER BY t.id");
   EXPECT_NE(two_lvl_an.find("SubPlan 1\n"), std::string::npos) << two_lvl_an;
   EXPECT_NE(two_lvl_an.find("SubPlan 2\n"), std::string::npos) << two_lvl_an;
@@ -623,7 +644,7 @@ TEST(P14PlannerSubqueryPlanTest,
   // 3. `PipelineBuilder::BuildExecutor(..., /*collect_telemetry=*/false, &ctx)`
   //    honors opt-out even when `ctx.telemetry != nullptr`.
   auto sub_phys = BuildPhysPlan(
-      *env.db, "SELECT id FROM t WHERE ref_id NOT IN (SELECT id FROM u)");
+      *env.db, "SELECT id FROM t WHERE 1 NOT IN (SELECT id FROM u)");
   detail::PipelineTelemetryTable foreign_table;
   ExecContext opt_out_ctx;
   opt_out_ctx.telemetry = &foreign_table;
@@ -642,7 +663,7 @@ TEST(P14PlannerSubqueryPlanTest,
   //    `u` row estimate drops from the 1000-row default to 2 rows).
   ASSERT_TRUE(env.session->Execute("ANALYZE u").ok());
   auto parsed =
-      Parser::Parse("SELECT id FROM t WHERE ref_id NOT IN (SELECT id FROM u)");
+      Parser::Parse("SELECT id FROM t WHERE 1 NOT IN (SELECT id FROM u)");
   ASSERT_TRUE(parsed.ok());
   auto bound = Binder::Bind(*parsed.value()[0], *env.db->catalog());
   ASSERT_TRUE(bound.ok());

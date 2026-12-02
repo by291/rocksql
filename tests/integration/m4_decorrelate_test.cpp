@@ -307,14 +307,15 @@ TEST(M4DecorrelateTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
   auto db = OpenDecorrelateDb(tmp);
   auto s = db->CreateSession();
 
-  // 1. Review Focus #2: `NOT IN` when RHS contains NULL MUST return 0 rows and
-  //    MUST NOT emit an unsafe `HashJoin [ANTI]`.
+  // 1. Review Focus #2: `NOT IN` when RHS contains NULL MUST return 0 rows,
+  //    MUST NOT emit an unsafe `HashJoin [ANTI]`, and uses null-aware `MARK`.
   {
     const std::string sql =
         "SELECT c.id FROM accounts c "
         "WHERE c.id NOT IN (SELECT o.cust_id FROM orders o)";
     const std::string plan = ExplainText(s.get(), sql);
     EXPECT_EQ(plan.find("HashJoin [ANTI]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin [MARK]"), std::string::npos) << plan;
 
     QueryResult res = MustExecOne(s.get(), sql);
     EXPECT_TRUE(res.rows.empty());
@@ -328,29 +329,40 @@ TEST(M4DecorrelateTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
         "                   WHERE o.cust_id IS NOT NULL)";
     const std::string plan = ExplainText(s.get(), sql);
     EXPECT_EQ(plan.find("HashJoin [ANTI]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin [MARK]"), std::string::npos) << plan;
 
     QueryResult res = MustExecOne(s.get(), sql);
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 3);
   }
 
-  // 3. LIMIT inside correlated EXISTS stays on Task 4's SubqueryExecutor.
+  // 3. Constant LIMIT inside correlated EXISTS is decorrelated via ROW_NUMBER()
+  //    in Phase 3.3c, while OFFSET stays on SubqueryExecutor.
   {
     const std::string sql =
         "SELECT c.id FROM accounts c "
         "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id LIMIT 1) "
         "ORDER BY c.id";
     const std::string plan = ExplainText(s.get(), sql);
-    EXPECT_EQ(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
 
     QueryResult res = MustExecOne(s.get(), sql);
     ASSERT_EQ(res.rows.size(), 3u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
     EXPECT_EQ(res.rows[2][0].GetInt4(), 4);
+
+    const std::string off_sql =
+        "SELECT c.id FROM accounts c "
+        "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = c.id "
+        "              LIMIT 1 OFFSET 0) ORDER BY c.id";
+    const std::string off_plan = ExplainText(s.get(), off_sql);
+    EXPECT_EQ(off_plan.find("HashJoin [SEMI]"), std::string::npos) << off_plan;
+    QueryResult off_res = MustExecOne(s.get(), off_sql);
+    ASSERT_EQ(off_res.rows.size(), 3u);
   }
 
-  // 4. GROUP BY / HAVING inside correlated EXISTS stays on SubqueryExecutor.
+  // 4. GROUP BY / HAVING inside correlated EXISTS is decorrelated in Phase 3.3c.
   {
     const std::string sql =
         "SELECT c.id FROM accounts c "
@@ -358,27 +370,28 @@ TEST(M4DecorrelateTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
         "              WHERE o.cust_id = c.id "
         "              GROUP BY o.cust_id HAVING COUNT(*) > 1)";
     const std::string plan = ExplainText(s.get(), sql);
-    EXPECT_EQ(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
 
     QueryResult res = MustExecOne(s.get(), sql);
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
   }
 
-  // 5. Un-grouped aggregate inside correlated EXISTS always yields 1 row!
+  // 5. Un-grouped aggregate inside correlated EXISTS always yields 1 row
+  //    (Count-Bug-free decorrelation via D LEFT JOIN + __present IS NOT NULL).
   {
     const std::string sql =
         "SELECT c.name FROM accounts c "
         "WHERE EXISTS (SELECT COUNT(*) FROM orders o WHERE o.cust_id = c.id) "
         "ORDER BY c.name";
     const std::string plan = ExplainText(s.get(), sql);
-    EXPECT_EQ(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
 
     QueryResult res = MustExecOne(s.get(), sql);
     ASSERT_EQ(res.rows.size(), 5u);
   }
 
-  // 6. Non-equi OR predicate in correlated EXISTS stays on SubqueryExecutor.
+  // 6. Non-equi OR predicate in correlated EXISTS lowers to NestedLoopJoin [SEMI].
   {
     const std::string sql =
         "SELECT c.id FROM accounts c "
@@ -395,7 +408,7 @@ TEST(M4DecorrelateTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
     EXPECT_EQ(res.rows[2][0].GetInt4(), 4);
   }
 
-  // 7. Grandparent outer reference inside nested EXISTS is NOT decorrelated.
+  // 7. Grandparent outer reference inside nested EXISTS is decorrelated in 3.3c.
   {
     const std::string sql =
         "SELECT c.id FROM accounts c "
@@ -405,7 +418,7 @@ TEST(M4DecorrelateTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
         "                            WHERE i.order_id = o.id AND i.tag = c.tier)) "
         "ORDER BY c.id";
     const std::string plan = ExplainText(s.get(), sql);
-    EXPECT_EQ(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin [SEMI]"), std::string::npos) << plan;
 
     QueryResult res = MustExecOne(s.get(), sql);
     ASSERT_EQ(res.rows.size(), 3u);
