@@ -387,6 +387,16 @@ Int128 Pow10Int128(uint8_t exp) noexcept {
   return p;
 }
 
+// Helper computing `10^exp` as `long double` for unscaled numeric fallback
+// comparisons when a probe value overflows `Int128` at `target_scale`.
+long double Pow10LongDouble(uint8_t exp) noexcept {
+  long double p = 1.0L;
+  for (uint8_t i = 0; i < exp; ++i) {
+    p *= 10.0L;
+  }
+  return p;
+}
+
 // Validates that a `RANGE` offset value is non-NULL, non-negative, and
 // non-NaN, returning SQLSTATE `22013` (`INVALID_PRECEDING_OR_FOLLOWING_SIZE`)
 // on violation.
@@ -613,7 +623,8 @@ Result<uint64_t> FindRangeOffsetBound(
         Int128 js = 0;
         if (!NumericToScaledInt128(jv, target_scale, &js)) {
           const long double jd = static_cast<long double>(NumericToDouble(jv));
-          const long double td = static_cast<long double>(target_s);
+          const long double td =
+              static_cast<long double>(target_s) / Pow10LongDouble(target_scale);
           return (jd < td) ? -1 : ((jd > td) ? 1 : 0);
         }
         if (js < target_s) return -1;
@@ -622,8 +633,24 @@ Result<uint64_t> FindRangeOffsetBound(
       });
     }
 
-    // Overflow fallback: target exceeded Int128 range -> clamp cleanly.
-    return clamp_inf(add_offset);
+    // Fallback when rescaling `cur_v` or `off_val` to `target_scale` overflows
+    // `Int128` (e.g. `NUMERIC(38, 0)` paired with `NUMERIC(38, 20)`): evaluate
+    // `cur +/- off` in unscaled `long double` before clamping on infinity.
+    const long double cur_ld = static_cast<long double>(NumericToDouble(cur_v));
+    const long double off_ld =
+        static_cast<long double>(NumericToDouble(off_val));
+    const long double target_ld =
+        add_offset ? (cur_ld + off_ld) : (cur_ld - off_ld);
+    if (std::isinf(target_ld)) {
+      return clamp_inf(target_ld > 0.0L);
+    }
+    return search_with([&](uint64_t j) -> int {
+      const long double jd = static_cast<long double>(NumericToDouble(
+          ReadCompactValue(order_layout, order_tuples.RowPtr(j), 0)));
+      if (jd < target_ld) return -1;
+      if (jd > target_ld) return 1;
+      return 0;
+    });
   }
 
   // 3. DATE +/- INT4/INT8 (days) or DATE +/- INTERVAL (promoted to TIMESTAMP).
@@ -1729,6 +1756,7 @@ void PhysicalWindowOperator::ResetEmitState() noexcept {
   stream_peer_start_ = 0;
   stream_peer_group_idx_ = 0;
   stream_peer_ends_.clear();
+  stream_multi_peer_aggs_.clear();
 
   emitting_partition_ = false;
   emit_is_spilled_stream_ = false;
@@ -1806,15 +1834,25 @@ bool PhysicalWindowOperator::AllWindowsSpillStreamEligible() const noexcept {
         continue;
 
       case WindowFuncKind::FIRST_VALUE:
+        // Safe to broadcast row 0 only when the frame cannot become empty at
+        // the start of the partition (i.e. `end` is at least `CURRENT ROW` or
+        // `FOLLOWING`, never `PRECEDING`).
         if (w->frame.exclude == WindowFrameExclude::NO_OTHERS &&
-            w->frame.start.kind == WindowFrameBoundKind::UNBOUNDED_PRECEDING) {
+            w->frame.start.kind == WindowFrameBoundKind::UNBOUNDED_PRECEDING &&
+            w->frame.end.kind != WindowFrameBoundKind::OFFSET_PRECEDING &&
+            w->frame.end.kind != WindowFrameBoundKind::UNBOUNDED_PRECEDING) {
           continue;
         }
         return false;
 
       case WindowFuncKind::LAST_VALUE:
+        // Safe to broadcast row N-1 only when the frame cannot become empty at
+        // the end of the partition (i.e. `start` is at most `CURRENT ROW` or
+        // `PRECEDING`, never `FOLLOWING`).
         if (w->frame.exclude == WindowFrameExclude::NO_OTHERS &&
-            w->frame.end.kind == WindowFrameBoundKind::UNBOUNDED_FOLLOWING) {
+            w->frame.end.kind == WindowFrameBoundKind::UNBOUNDED_FOLLOWING &&
+            w->frame.start.kind != WindowFrameBoundKind::OFFSET_FOLLOWING &&
+            w->frame.start.kind != WindowFrameBoundKind::UNBOUNDED_FOLLOWING) {
           continue;
         }
         return false;
@@ -1826,11 +1864,10 @@ bool PhysicalWindowOperator::AllWindowsSpillStreamEligible() const noexcept {
         const bool whole_part =
             w->frame.start.kind == WindowFrameBoundKind::UNBOUNDED_PRECEDING &&
             w->frame.end.kind == WindowFrameBoundKind::UNBOUNDED_FOLLOWING;
-        const bool rows_prefix =
-            w->frame.mode == WindowFrameMode::ROWS &&
+        const bool monotonic_prefix =
             w->frame.start.kind == WindowFrameBoundKind::UNBOUNDED_PRECEDING &&
             w->frame.end.kind == WindowFrameBoundKind::CURRENT_ROW;
-        if (whole_part || rows_prefix) {
+        if (whole_part || monotonic_prefix) {
           continue;
         }
         return false;
@@ -1855,9 +1892,12 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
   stream_last_values_.assign(nwin, Value::Null(TypeId::SQL_NULL));
   stream_running_aggs_.resize(nwin);
   stream_peer_ends_.clear();
+  stream_multi_peer_aggs_.assign(nwin, {});
 
   bool need_peer_ends = false;
+  bool any_peer_prefix_agg = false;
   std::vector<StreamingAggSlot> whole_aggs(nwin);
+  std::vector<StreamingAggSlot> peer_pass1_aggs(nwin);
   std::vector<bool> has_first(nwin, false);
 
   for (size_t wi = 0; wi < nwin; ++wi) {
@@ -1878,6 +1918,10 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
       if (w.frame.end.kind == WindowFrameBoundKind::UNBOUNDED_FOLLOWING) {
         whole_aggs[wi].Init(std::move(spec));
       } else {
+        if (w.frame.mode != WindowFrameMode::ROWS && !order_by_.empty()) {
+          peer_pass1_aggs[wi].Init(spec);
+          any_peer_prefix_agg = true;
+        }
         stream_running_aggs_[wi].Init(std::move(spec));
       }
     }
@@ -1895,6 +1939,8 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
   RowLayout::RowBuffer prev_ord_key;
   bool has_prev_ord = false;
   uint64_t row_idx = 0;
+  uint64_t cur_peer_group_id = 0;
+  uint64_t cur_peer_group_size = 0;
 
   {
     SequentialSpillFile::Reader reader = emit_spill_file_.NewReader();
@@ -1929,7 +1975,15 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
       }
       batch.SetCardinality(count);
 
-      if (need_peer_ends && !order_by_.empty()) {
+      // Track peer-group transitions for this batch (used by `CUME_DIST` and
+      // peer-grouped `RANGE`/`GROUPS` monotonic-prefix aggregates).
+      std::vector<bool> starts_new_group;
+      std::vector<uint64_t> closed_group_id;
+      std::vector<uint64_t> closed_group_size;
+      if ((need_peer_ends || any_peer_prefix_agg) && !order_by_.empty()) {
+        starts_new_group.assign(count, false);
+        closed_group_id.assign(count, 0);
+        closed_group_size.assign(count, 0);
         for (size_t oi = 0; oi < order_by_.size(); ++oi) {
           order_vecs[oi].Reset();
           if (Status st = ExpressionExecutor::Evaluate(*order_by_[oi].expr,
@@ -1943,11 +1997,22 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
           if (has_prev_ord &&
               !order_layout_.EqualCompactRowRangeToVectors(
                   prev_ord_key.Data(), 0, order_vecs, r)) {
-            stream_peer_ends_.push_back(row_idx + r);
+            if (need_peer_ends) {
+              stream_peer_ends_.push_back(row_idx + r);
+            }
+            starts_new_group[r] = true;
+            closed_group_id[r] = cur_peer_group_id;
+            closed_group_size[r] = cur_peer_group_size;
+            ++cur_peer_group_id;
+            cur_peer_group_size = 1;
             order_layout_.PackVectorTupleToBuffer(order_vecs, r, &prev_ord_key);
           } else if (!has_prev_ord) {
             order_layout_.PackVectorTupleToBuffer(order_vecs, r, &prev_ord_key);
             has_prev_ord = true;
+            cur_peer_group_id = 0;
+            cur_peer_group_size = 1;
+          } else {
+            ++cur_peer_group_size;
           }
         }
       }
@@ -1973,7 +2038,8 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
           }
           stream_last_values_[wi] = v.GetValue(count - 1);
         } else if (w.win_kind == WindowFuncKind::AGGREGATE &&
-                   whole_aggs[wi].initialized) {
+                   (whole_aggs[wi].initialized ||
+                    peer_pass1_aggs[wi].initialized)) {
           std::vector<Vector> arg_vecs;
           arg_vecs.reserve(w.args.size());
           std::vector<const Vector*> arg_ptrs;
@@ -1999,14 +2065,28 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
             }
           }
 
+          StreamingAggSlot& slot = whole_aggs[wi].initialized
+                                       ? whole_aggs[wi]
+                                       : peer_pass1_aggs[wi];
+          const bool track_peer = peer_pass1_aggs[wi].initialized;
+
           for (size_t r = 0; r < count; ++r) {
+            if (track_peer && starts_new_group[r] &&
+                closed_group_size[r] > 1) {
+              auto fin_res =
+                  slot.spec.func->finalize(slot.spec, slot.StatePtr());
+              if (!fin_res.ok()) {
+                return fin_res.status();
+              }
+              stream_multi_peer_aggs_[wi].emplace(closed_group_id[r],
+                                                  std::move(fin_res.value()));
+            }
             if (w.filter_expr != nullptr &&
                 (filter_vec.IsNull(r) || !filter_vec.GetBool(r))) {
               continue;
             }
-            if (Status st = whole_aggs[wi].spec.func->update(
-                    whole_aggs[wi].spec, arg_ptrs, r,
-                    whole_aggs[wi].StatePtr());
+            if (Status st = slot.spec.func->update(slot.spec, arg_ptrs, r,
+                                                   slot.StatePtr());
                 !st.ok()) {
               return st;
             }
@@ -2030,6 +2110,14 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
         return fin_res.status();
       }
       stream_whole_part_values_[wi] = std::move(fin_res.value());
+    } else if (peer_pass1_aggs[wi].initialized && cur_peer_group_size > 1) {
+      auto fin_res = peer_pass1_aggs[wi].spec.func->finalize(
+          peer_pass1_aggs[wi].spec, peer_pass1_aggs[wi].StatePtr());
+      if (!fin_res.ok()) {
+        return fin_res.status();
+      }
+      stream_multi_peer_aggs_[wi].emplace(cur_peer_group_id,
+                                          std::move(fin_res.value()));
     }
   }
 
@@ -2074,7 +2162,25 @@ Status PhysicalWindowOperator::EvaluateInMemoryPartition() {
   const PartitionPeerMeta meta = BuildPartitionPeerMeta(
       n, order_coll.get(), order_layout_, order_by_);
 
-  // Evaluate every window function in this group.
+  // Evaluate every window function in this group, accounting for temporary
+  // `win_cols` storage in `tracker_` via RAII until packed into
+  // `emit_win_tuples_`.
+  struct ScopedWinColsReservation {
+    MemoryTracker* tracker = nullptr;
+    uint64_t bytes = 0;
+    void Reserve(uint64_t delta) noexcept {
+      if (tracker != nullptr && delta > 0) {
+        tracker->Reserve(delta);
+        bytes += delta;
+      }
+    }
+    ~ScopedWinColsReservation() noexcept {
+      if (tracker != nullptr && bytes > 0) {
+        tracker->Release(bytes);
+      }
+    }
+  } win_cols_guard{&tracker_, 0};
+
   const size_t nwin = windows_.size();
   std::vector<std::vector<Value>> win_cols(nwin);
   for (size_t wi = 0; wi < nwin; ++wi) {
@@ -2085,6 +2191,7 @@ Status PhysicalWindowOperator::EvaluateInMemoryPartition() {
         !st.ok()) {
       return st;
     }
+    win_cols_guard.Reserve(win_cols[wi].capacity() * sizeof(Value));
   }
 
   // Pack window outputs into a compact `TupleDataCollection` so streaming
@@ -2397,6 +2504,9 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
           }
 
           StreamingAggSlot& slot = stream_running_aggs_[wi];
+          const bool peer_grouped =
+              (w.frame.mode != WindowFrameMode::ROWS) && !order_by_.empty();
+          const auto& peer_finals = stream_multi_peer_aggs_[wi];
           for (size_t r = 0; r < count; ++r) {
             if (w.filter_expr == nullptr ||
                 (!filter_vec.IsNull(r) && filter_vec.GetBool(r))) {
@@ -2404,6 +2514,13 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
                                                      slot.StatePtr());
                   !st.ok()) {
                 return st;
+              }
+            }
+            if (peer_grouped) {
+              auto pit = peer_finals.find(row_peer_groups[r]);
+              if (pit != peer_finals.end()) {
+                dst_vec.SetValue(r, pit->second);
+                continue;
               }
             }
             auto fin_res =

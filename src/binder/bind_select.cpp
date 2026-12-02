@@ -2020,12 +2020,13 @@ uint8_t LockWaitPolicyRank(LockWaitPolicy policy) noexcept {
 }
 
 Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
-                          const BoundSelect& bound,
+                          const BoundSelect& bound, bool has_window_clause,
                           std::vector<BoundRowLockTarget>* out_targets) {
   if (!bound.group_by.empty() || !bound.grouping_sets.empty() ||
       !bound.aggregates.empty() || !bound.grouping_funcs.empty() ||
-      !bound.windows.empty() || bound.having_expr != nullptr ||
-      bound.is_distinct || bound.set_op != ast::SetOpKind::NONE) {
+      !bound.windows.empty() || has_window_clause ||
+      bound.having_expr != nullptr || bound.is_distinct ||
+      bound.set_op != ast::SetOpKind::NONE) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "FOR UPDATE/SHARE is not allowed with GROUP BY, HAVING, DISTINCT, "
@@ -2429,6 +2430,7 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   // 8. Validate and bind optional `FOR UPDATE / FOR SHARE` locking clauses.
   if (!stmt.locking_clauses.empty()) {
     if (Status lc_st = BindLockingClauses(stmt.locking_clauses, *bound,
+                                          !stmt.window_clause.empty(),
                                           &bound->row_locks);
         !lc_st.ok()) {
       return lc_st;

@@ -160,8 +160,6 @@ TEST(M3ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
       "CREATE TABLE bad (net CIDR)",
       "SELECT 'a'::INET",
       "SELECT STDDEV(1)",
-      "SELECT ABS(1) OVER ()",
-      "SELECT COUNT(DISTINCT 1)",
       "SELECT ABS(1 ORDER BY 1)",
   };
   for (const char* sql : unsup) {

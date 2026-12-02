@@ -451,6 +451,101 @@ TEST_F(P33aWindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
       "SELECT COUNT(*) OVER (GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales_w;");
   ASSERT_FALSE(e9.ok());
   EXPECT_EQ(e9.status().sql_state(), SqlState::WINDOWING_ERROR);
+
+  //   - Parenthesized `OVER (w)` copying a framed window -> 42P20 (while bare
+  //     `OVER w` is legal).
+  auto e10 = sess.Execute(
+      "SELECT SUM(amt) OVER (w) FROM sales_w "
+      "WINDOW w AS (ORDER BY amt ROWS BETWEEN 1 PRECEDING AND CURRENT ROW);");
+  ASSERT_FALSE(e10.ok());
+  EXPECT_EQ(e10.status().sql_state(), SqlState::WINDOWING_ERROR);
+
+  QueryResult bare_ok = ExecOne(
+      sess,
+      "SELECT SUM(amt) OVER w FROM sales_w "
+      "WINDOW w AS (ORDER BY amt ROWS BETWEEN 1 PRECEDING AND CURRENT ROW);");
+  EXPECT_EQ(bare_ok.rows.size(), 4u);
+}
+
+TEST_F(P33aWindowTest, ReviewRegressionsSpillBoundaryNumericRangeAndVolatilePushdown) {
+  Session sess(db_.get());
+
+  // 1. Review Finding #1 & #2: Spilled FIRST_VALUE/LAST_VALUE boundary frames
+  //    must return NULL on empty edge frames, and spilled default RANGE prefix
+  //    with tied peer groups must compute exact peer-grouped totals in O(1) RAM.
+  ExecOne(sess,
+          "CREATE TABLE spill_edge (id INT PRIMARY KEY, grp INT, v INT, pad TEXT);");
+  ExecOne(sess,
+          "INSERT INTO spill_edge "
+          "SELECT g, (g / 2), g, "
+          "       'payload_' || CAST(g AS TEXT) || '_0123456789abcdefghijklmnopqrstuvwxyz' "
+          "FROM generate_series(0, 1499) AS g;");
+  ExecOne(sess, "SET work_mem = '64kB';");
+
+  QueryResult fv = ExecOne(
+      sess,
+      "SELECT id, "
+      "       FIRST_VALUE(id) OVER ("
+      "           ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), "
+      "       LAST_VALUE(id) OVER ("
+      "           ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) "
+      "FROM spill_edge ORDER BY id;");
+  ASSERT_EQ(fv.rows.size(), 1500u);
+  EXPECT_TRUE(fv.rows[0][1].IsNull());
+  EXPECT_EQ(fv.rows[1][1].GetInt4(), 0);
+  EXPECT_EQ(fv.rows[1498][2].GetInt4(), 1499);
+  EXPECT_TRUE(fv.rows[1499][2].IsNull());
+  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+
+  // Spilled default RANGE monotonic prefix over tied peer groups `grp = g/2`
+  // (`(0,1)->sum=1`, `(2,3)->sum=6`, ...):
+  QueryResult rng_spill = ExecOne(
+      sess,
+      "SELECT id, grp, SUM(v) OVER (ORDER BY grp) FROM spill_edge "
+      "ORDER BY id LIMIT 6;");
+  ASSERT_EQ(rng_spill.rows.size(), 6u);
+  EXPECT_EQ(rng_spill.rows[0][2].GetInt8(), 1);   // 0 + 1
+  EXPECT_EQ(rng_spill.rows[1][2].GetInt8(), 1);   // peer of 0
+  EXPECT_EQ(rng_spill.rows[2][2].GetInt8(), 6);   // 0+1+2+3
+  EXPECT_EQ(rng_spill.rows[3][2].GetInt8(), 6);   // peer of 2
+  EXPECT_EQ(rng_spill.rows[4][2].GetInt8(), 15);  // 0+1+2+3+4+5
+  EXPECT_EQ(rng_spill.rows[5][2].GetInt8(), 15);  // peer of 4
+  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+
+  ExecOne(sess, "SET work_mem = '4MB';");
+
+  // 2. Review Finding #3: NUMERIC RANGE offset binary search where a probe row
+  //    overflows Int128 at `target_scale = 20`.
+  ExecOne(sess, "CREATE TABLE num_rng (k NUMERIC(38, 0));");
+  ExecOne(sess,
+          "INSERT INTO num_rng VALUES "
+          "  (100000000000000000), "
+          "  (100000000000000000000);");
+  QueryResult nr = ExecOne(
+      sess,
+      "SELECT k, COUNT(*) OVER ("
+      "  ORDER BY k RANGE BETWEEN 0.00000000000000000001::NUMERIC(38, 20) PRECEDING "
+      "  AND CURRENT ROW"
+      ") FROM num_rng ORDER BY k;");
+  ASSERT_EQ(nr.rows.size(), 2u);
+  EXPECT_EQ(nr.rows[0][1].GetInt8(), 1);
+  EXPECT_EQ(nr.rows[1][1].GetInt8(), 1);
+
+  // 3. Review Finding #6: Outer predicate on partition key must NOT push past
+  //    a VOLATILE expression (`nextval`) inside a derived table's `OVER (...)`.
+  ExecOne(sess, "CREATE SEQUENCE win_vol_seq;");
+  ExecOne(sess, "CREATE TABLE vol_t (id INT PRIMARY KEY, k INT);");
+  ExecOne(sess, "INSERT INTO vol_t VALUES (1, 1), (2, 2), (3, 2), (4, 1);");
+  QueryResult vr = ExecOne(
+      sess,
+      "SELECT k, s FROM ("
+      "  SELECT k, SUM(nextval('win_vol_seq')) OVER (PARTITION BY k) AS s "
+      "  FROM vol_t"
+      ") sub WHERE sub.k = 1;");
+  ASSERT_EQ(vr.rows.size(), 2u);
+  QueryResult cv = ExecOne(sess, "SELECT currval('win_vol_seq');");
+  ASSERT_EQ(cv.rows.size(), 1u);
+  EXPECT_EQ(cv.rows[0][0].GetInt8(), 4);
 }
 
 }  // namespace

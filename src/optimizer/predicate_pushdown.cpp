@@ -328,6 +328,25 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
       return false;
     }
 
+    case LogicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const LogicalWindow&>(*node);
+      for (const auto& p : win.partition_by) {
+        if (ExprContainsVolatileScalar(p.get())) return true;
+      }
+      for (const auto& ob : win.order_by) {
+        if (ExprContainsVolatileScalar(ob.expr.get())) return true;
+      }
+      for (const auto& w : win.windows) {
+        if (ExprContainsVolatileScalar(w.get())) return true;
+      }
+      for (const auto& child : node->children) {
+        if (HasSubqueryPushdownBarrier(child.get())) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     case LogicalPlanKind::SUBQUERY:
       // Stop inspecting at nested subquery boundaries; each LogicalSubquery
       // decides independently when `PushDownRecursive` reaches it.

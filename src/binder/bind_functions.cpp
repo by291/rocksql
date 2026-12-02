@@ -285,11 +285,11 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
     }
     const bool base_has_frame =
         base_win->frame != nullptr && !base_win->frame->is_default;
-    const bool inline_has_frame =
-        inline_over.frame.has_value() && !inline_over.frame->is_default;
-    if (base_has_frame &&
-        (inline_has_frame || !inline_over.order_by.empty() ||
-         !inline_over.partition_by.empty())) {
+    // PostgreSQL rejects parenthesized `OVER (w ...)` (where `ref_name` is
+    // populated) unconditionally whenever `w` has a frame clause (`42P20`),
+    // even if no inline overrides are present; only bare `OVER w` (where
+    // `name` is populated and `ref_name` is empty) may reference a framed `w`.
+    if (base_has_frame && !inline_over.ref_name.empty()) {
       return Status::Error(SqlState::WINDOWING_ERROR,
                            "cannot copy window \"" + win_ref_name +
                                "\" because it has a frame clause");

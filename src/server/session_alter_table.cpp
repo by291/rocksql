@@ -312,8 +312,33 @@ bool ExprReferencesColumn(const ast::Expr& expr, std::string_view table_name,
           return true;
         }
       }
-      return f.agg_filter &&
-             ExprReferencesColumn(*f.agg_filter, table_name, col_name);
+      if (f.agg_filter &&
+          ExprReferencesColumn(*f.agg_filter, table_name, col_name)) {
+        return true;
+      }
+      if (f.over != nullptr) {
+        for (const auto& p : f.over->partition_by) {
+          if (p && ExprReferencesColumn(*p, table_name, col_name)) return true;
+        }
+        for (const auto& ob : f.over->order_by) {
+          if (ob.expr && ExprReferencesColumn(*ob.expr, table_name, col_name)) {
+            return true;
+          }
+        }
+        if (f.over->frame.has_value()) {
+          if (f.over->frame->start.offset &&
+              ExprReferencesColumn(*f.over->frame->start.offset, table_name,
+                                   col_name)) {
+            return true;
+          }
+          if (f.over->frame->end.offset &&
+              ExprReferencesColumn(*f.over->frame->end.offset, table_name,
+                                   col_name)) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
 
     case ast::ExprKind::GROUPING_FUNC: {
@@ -410,6 +435,20 @@ void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
         RenameColumnInExpr(a.get(), table_name, old_col, new_col);
       }
       RenameColumnInExpr(f.agg_filter.get(), table_name, old_col, new_col);
+      if (f.over != nullptr) {
+        for (auto& p : f.over->partition_by) {
+          RenameColumnInExpr(p.get(), table_name, old_col, new_col);
+        }
+        for (auto& ob : f.over->order_by) {
+          RenameColumnInExpr(ob.expr.get(), table_name, old_col, new_col);
+        }
+        if (f.over->frame.has_value()) {
+          RenameColumnInExpr(f.over->frame->start.offset.get(), table_name,
+                             old_col, new_col);
+          RenameColumnInExpr(f.over->frame->end.offset.get(), table_name,
+                             old_col, new_col);
+        }
+      }
       return;
     }
 
@@ -504,6 +543,20 @@ void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
         RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
       }
       RenameTableInExpr(f.agg_filter.get(), schema_name, old_tbl, new_tbl);
+      if (f.over != nullptr) {
+        for (auto& p : f.over->partition_by) {
+          RenameTableInExpr(p.get(), schema_name, old_tbl, new_tbl);
+        }
+        for (auto& ob : f.over->order_by) {
+          RenameTableInExpr(ob.expr.get(), schema_name, old_tbl, new_tbl);
+        }
+        if (f.over->frame.has_value()) {
+          RenameTableInExpr(f.over->frame->start.offset.get(), schema_name,
+                            old_tbl, new_tbl);
+          RenameTableInExpr(f.over->frame->end.offset.get(), schema_name,
+                            old_tbl, new_tbl);
+        }
+      }
       return;
     }
 

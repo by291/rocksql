@@ -1445,8 +1445,11 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   uint64_t stream_peer_start_ = 0;
   uint64_t stream_peer_group_idx_ = 0;
   // Precomputed peer-group end indices `[group_idx] -> end_row` from Pass 1
-  // for `CUME_DIST` / `RANGE` running prefix on spilled streams when needed.
+  // for `CUME_DIST` on spilled streams, plus finalized aggregate values for
+  // multi-row (`size > 1`) peer groups on `RANGE`/`GROUPS` monotonic prefixes
+  // (0 entries on unique sort keys, $O(1)$ per tied group).
   std::vector<uint64_t> stream_peer_ends_;
+  std::vector<std::unordered_map<uint64_t, Value>> stream_multi_peer_aggs_;
 
   // Input resumption cursor across `HAVE_MORE_OUTPUT` loops inside `Execute`.
   size_t input_resume_row_ = 0;

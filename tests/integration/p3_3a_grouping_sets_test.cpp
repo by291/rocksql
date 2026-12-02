@@ -253,6 +253,22 @@ TEST_F(P33aGroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
   ASSERT_EQ(e_bare.rows.size(), 1u);
   EXPECT_EQ(e_bare.rows[0][0].GetInt4(), 42);
 
+  // Review Finding #4: Correlated `EXISTS (... GROUP BY ())` must NOT be
+  // decorrelated into a SEMI join, because `GROUP BY ()` always emits 1 row
+  // even when 0 inner rows match the correlation predicate.
+  ExecOne(sess, "CREATE TABLE ex_outer (id INT PRIMARY KEY);");
+  ExecOne(sess, "CREATE TABLE ex_inner (id INT PRIMARY KEY);");
+  ExecOne(sess, "INSERT INTO ex_outer VALUES (1), (2), (3);");
+  QueryResult ex_res = ExecOne(
+      sess,
+      "SELECT o.id FROM ex_outer o "
+      "WHERE EXISTS (SELECT 1 FROM ex_inner i WHERE i.id = o.id GROUP BY ()) "
+      "ORDER BY o.id;");
+  ASSERT_EQ(ex_res.rows.size(), 3u);
+  EXPECT_EQ(ex_res.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(ex_res.rows[1][0].GetInt4(), 2);
+  EXPECT_EQ(ex_res.rows[2][0].GetInt4(), 3);
+
   // Review Focus #2B: Outer subquery WHERE over ROLLUP must NOT push `a IS NOT NULL`
   // or `a = 1` past LogicalAggregate and lose rolled-up rows!
   ExecOne(sess, "INSERT INTO empty_g VALUES (1, 10, 100), (2, 20, 200);");

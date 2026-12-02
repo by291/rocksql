@@ -483,12 +483,18 @@ std::string FormatExpr(const Expr& expr) {
       if (e.over != nullptr) {
         const WindowDef& w = *e.over;
         const std::string& wref = !w.ref_name.empty() ? w.ref_name : w.name;
-        out += " OVER (";
-        bool need_space = false;
-        if (!wref.empty()) {
-          out += FormatSqlIdentifier(wref);
-          need_space = true;
-        }
+        const bool bare_ref =
+            !wref.empty() && w.ref_name.empty() && w.partition_by.empty() &&
+            w.order_by.empty() && (!w.frame.has_value() || w.frame->is_default);
+        if (bare_ref) {
+          out += " OVER " + FormatSqlIdentifier(wref);
+        } else {
+          out += " OVER (";
+          bool need_space = false;
+          if (!wref.empty()) {
+            out += FormatSqlIdentifier(wref);
+            need_space = true;
+          }
         if (!w.partition_by.empty()) {
           if (need_space) out += " ";
           out += "PARTITION BY ";
@@ -542,7 +548,8 @@ std::string FormatExpr(const Expr& expr) {
             out += " EXCLUDE TIES";
           }
         }
-        out += ")";
+          out += ")";
+        }
       }
       return out;
     }

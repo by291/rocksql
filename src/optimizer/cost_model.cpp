@@ -2972,25 +2972,46 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{1.0, 1.0, 1.0};
       }
       const PhysicalPlanNode& ch = *agg.children[0];
-      const double total = ch.estimated_cost + ch.estimated_rows * 1.5;
+      const size_t set_count =
+          agg.grouping_sets.empty() ? 1 : agg.grouping_sets.size();
+      const double total =
+          ch.estimated_cost +
+          ch.estimated_rows * (1.5 * static_cast<double>(set_count));
       if (agg.group_by.empty()) {
-        return CostEstimate{1.0, total, total};
+        return CostEstimate{static_cast<double>(set_count), total, total};
       }
       const auto ch_srcs = ResolvePhysicalColumnSources(ch, catalog);
-      double est_groups = 1.0;
-      for (const auto& gb : agg.group_by) {
-        if (const auto* ref = UnwrapCastColumnRef(gb.get())) {
-          if (ref->col_idx < ch_srcs.size() &&
-              ch_srcs[ref->col_idx].col_stats.has_value()) {
-            est_groups *= static_cast<double>(
-                std::max<uint64_t>(1, ch_srcs[ref->col_idx].col_stats->ndv));
-            continue;
+      auto estimate_set_ndv = [&](const std::vector<size_t>& indices) {
+        double est = 1.0;
+        for (size_t idx : indices) {
+          if (idx < agg.group_by.size()) {
+            if (const auto* ref = UnwrapCastColumnRef(agg.group_by[idx].get())) {
+              if (ref->col_idx < ch_srcs.size() &&
+                  ch_srcs[ref->col_idx].col_stats.has_value()) {
+                est *= static_cast<double>(
+                    std::max<uint64_t>(1, ch_srcs[ref->col_idx].col_stats->ndv));
+                continue;
+              }
+            }
           }
+          est *= 10.0;
         }
-        est_groups *= 10.0;
+        return std::min(ch.estimated_rows, est);
+      };
+
+      double out_rows = 0.0;
+      if (agg.grouping_sets.empty()) {
+        std::vector<size_t> all_idx(agg.group_by.size());
+        for (size_t i = 0; i < agg.group_by.size(); ++i) {
+          all_idx[i] = i;
+        }
+        out_rows = estimate_set_ndv(all_idx);
+      } else {
+        for (const auto& gs : agg.grouping_sets) {
+          out_rows += gs.empty() ? 1.0 : estimate_set_ndv(gs);
+        }
       }
-      const double out_rows = std::min(ch.estimated_rows, est_groups);
-      return CostEstimate{out_rows, total, total};
+      return CostEstimate{std::max(1.0, out_rows), total, total};
     }
 
     case PhysicalPlanKind::SORT: {
