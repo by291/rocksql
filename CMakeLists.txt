@@ -277,6 +277,7 @@ if(BUILD_TESTING)
     tests/integration/p3_3a_window_test.cpp
     tests/integration/p3_3b_cte_dag_test.cpp
     tests/integration/p3_3b_recursive_cte_test.cpp
+    tests/integration/p3_3c_decorrelation_lateral_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
