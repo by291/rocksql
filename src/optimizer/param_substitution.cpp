@@ -167,6 +167,46 @@ Status SubstituteInSelect(BoundSelect& sel, std::span<const Value> params) {
   return first_err;
 }
 
+Status SubstituteInCtes(std::vector<std::unique_ptr<BoundCteDef>>& ctes,
+                        std::span<const Value> params) {
+  for (auto& cte : ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr) {
+      if (Status st = SubstituteInSelect(*cte->query, params); !st.ok()) {
+        return st;
+      }
+    }
+    if (cte->anchor_query != nullptr) {
+      if (Status st = SubstituteInSelect(*cte->anchor_query, params);
+          !st.ok()) {
+        return st;
+      }
+    }
+    if (cte->recursive_query != nullptr) {
+      if (Status st = SubstituteInSelect(*cte->recursive_query, params);
+          !st.ok()) {
+        return st;
+      }
+    }
+    for (BoundOrderByItem& ob : cte->recursive_order_by) {
+      if (Status st = SubstituteInExprSlot(ob.expr, params); !st.ok()) {
+        return st;
+      }
+    }
+    if (Status st = SubstituteInExprSlot(cte->recursive_limit, params);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = SubstituteInExprSlot(cte->recursive_offset, params);
+        !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
 Status SubstituteInSelectItems(std::vector<BoundSelectItem>& items,
                                std::span<const Value> params) {
   for (BoundSelectItem& item : items) {
@@ -239,6 +279,8 @@ void CollectTablesInTableRef(const BoundTableRef* ref, TableByIdMap* out) {
       return;
 
     case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
       return;
 
     case BoundTableRefKind::SUBQUERY: {
@@ -267,7 +309,32 @@ void CollectTablesInTableRef(const BoundTableRef* ref, TableByIdMap* out) {
   }
 }
 
+void CollectTablesInCtes(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
+                         TableByIdMap* out) {
+  for (const auto& cte : ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr) {
+      CollectTablesInSelect(*cte->query, out);
+    }
+    if (cte->anchor_query != nullptr) {
+      CollectTablesInSelect(*cte->anchor_query, out);
+    }
+    if (cte->recursive_query != nullptr) {
+      CollectTablesInSelect(*cte->recursive_query, out);
+    }
+    for (const BoundOrderByItem& ob : cte->recursive_order_by) {
+      CollectTablesInExpr(ob.expr.get(), out);
+    }
+    CollectTablesInExpr(cte->recursive_limit.get(), out);
+    CollectTablesInExpr(cte->recursive_offset.get(), out);
+  }
+}
+
 void CollectTablesInSelect(const BoundSelect& sel, TableByIdMap* out) {
+  CollectTablesInCtes(sel.ctes, out);
+
   if (sel.set_left != nullptr) {
     CollectTablesInSelect(*sel.set_left, out);
   }
@@ -294,6 +361,7 @@ void CollectTablesInStatement(const BoundStatement& stmt, TableByIdMap* out) {
 
     case BoundStmtKind::INSERT: {
       const auto& ins = static_cast<const BoundInsert&>(stmt);
+      CollectTablesInCtes(ins.ctes, out);
       RecordTable(ins.table, out);
       for (const auto& row : ins.rows) {
         for (const auto& cell : row) {
@@ -323,6 +391,7 @@ void CollectTablesInStatement(const BoundStatement& stmt, TableByIdMap* out) {
 
     case BoundStmtKind::UPDATE: {
       const auto& upd = static_cast<const BoundUpdate&>(stmt);
+      CollectTablesInCtes(upd.ctes, out);
       RecordTable(upd.table, out);
       CollectTablesInTableRef(upd.from_ref.get(), out);
       for (const BoundUpdateAssignment& assign : upd.assignments) {
@@ -340,6 +409,7 @@ void CollectTablesInStatement(const BoundStatement& stmt, TableByIdMap* out) {
 
     case BoundStmtKind::DELETE: {
       const auto& del = static_cast<const BoundDelete&>(stmt);
+      CollectTablesInCtes(del.ctes, out);
       RecordTable(del.table, out);
       CollectTablesInTableRef(del.using_ref.get(), out);
       CollectTablesInExpr(del.where_expr.get(), out);
@@ -376,6 +446,9 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
 
     case BoundStmtKind::INSERT: {
       auto& ins = static_cast<BoundInsert&>(*stmt);
+      if (Status st = SubstituteInCtes(ins.ctes, params); !st.ok()) {
+        return st;
+      }
       for (auto& row : ins.rows) {
         for (auto& cell : row) {
           if (Status st = SubstituteInExprSlot(cell, params); !st.ok()) {
@@ -415,6 +488,9 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
 
     case BoundStmtKind::UPDATE: {
       auto& upd = static_cast<BoundUpdate&>(*stmt);
+      if (Status st = SubstituteInCtes(upd.ctes, params); !st.ok()) {
+        return st;
+      }
       if (upd.from_ref != nullptr) {
         if (Status st = SubstituteInTableRef(*upd.from_ref, params); !st.ok()) {
           return st;
@@ -436,6 +512,9 @@ Status SubstituteParamsInBoundStatement(BoundStatement* stmt,
 
     case BoundStmtKind::DELETE: {
       auto& del = static_cast<BoundDelete&>(*stmt);
+      if (Status st = SubstituteInCtes(del.ctes, params); !st.ok()) {
+        return st;
+      }
       if (del.using_ref != nullptr) {
         if (Status st = SubstituteInTableRef(*del.using_ref, params); !st.ok()) {
           return st;

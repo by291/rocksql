@@ -2009,12 +2009,36 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return node;
 
+    case LogicalPlanKind::CTE_ANCHOR: {
+      if (node->children.size() >= 2) {
+        if (node->children[0] != nullptr) {
+          std::unordered_set<ColumnBinding> prod_all(
+              node->children[0]->bindings.begin(),
+              node->children[0]->bindings.end());
+          node->children[0] = SelectIndexesInSubtree(
+              std::move(node->children[0]), &prod_all, /*preserve_all=*/false,
+              catalog, snapshot_read_ts);
+        }
+        if (node->children[1] != nullptr) {
+          node->children[1] = SelectIndexesInSubtree(
+              std::move(node->children[1]), parent_needed_bindings,
+              preserve_all_columns, catalog, snapshot_read_ts);
+          node->schema = node->children[1]->schema;
+          node->bindings = node->children[1]->bindings;
+        }
+      }
+      return node;
+    }
+
     case LogicalPlanKind::UNION:
-    case LogicalPlanKind::SET_OP: {
+    case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::RECURSIVE_UNION: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
           std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),

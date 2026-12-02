@@ -865,6 +865,10 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::RECURSIVE_UNION:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::DISTINCT:
       return node;

@@ -1318,8 +1318,18 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
                          "Binder: SubqueryExpr missing catalog or subquery");
   }
 
+  // Inside a recursive CTE term, referencing the active recursive work table
+  // inside any expression subquery (`EXISTS`, `IN`, scalar, `ARRAY`) is
+  // forbidden by PostgreSQL (`42P19`).
+  CteScope sub_cte_scope;
+  const CteScope* sub_cte_scope_ptr = ctx.cte_scope;
+  if (ctx.cte_scope != nullptr) {
+    sub_cte_scope = ForbidWorkTablesInScope(*ctx.cte_scope, "a subquery");
+    sub_cte_scope_ptr = &sub_cte_scope;
+  }
+
   auto sub_res = BindSelectNode(*sub_ast.subquery, *ctx.catalog, ctx.params,
-                                ctx.cte_scope, &ctx);
+                                sub_cte_scope_ptr, &ctx);
   if (!sub_res.ok()) {
     return sub_res.status();
   }

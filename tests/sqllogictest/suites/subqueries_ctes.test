@@ -222,7 +222,7 @@ statement error 42712
 WITH c AS (SELECT id FROM emp) SELECT * FROM c JOIN c ON true
 
 statement error 0A000
-WITH RECURSIVE r AS (SELECT 1 AS x) SELECT * FROM r
+WITH RECURSIVE r AS (SELECT 1 AS x) SEARCH BREADTH FIRST BY x SET seq SELECT * FROM r
 
 statement error 0A000
 WITH d AS (INSERT INTO dept VALUES (9, 'x', 'X')) SELECT 1

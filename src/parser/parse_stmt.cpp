@@ -331,13 +331,14 @@ Result<std::vector<std::vector<std::unique_ptr<ast::Expr>>>> ParseValuesLists(
   return rows;
 }
 
-// Parses `SelectStmt.with_clause` into non-recursive `ast::CteDef` entries.
-// Rejects `WITH RECURSIVE`, `SEARCH`/`CYCLE` clauses, `MATERIALIZED` hints,
-// and non-`SELECT` (DML) CTE bodies with SQLSTATE `0A000`.
+// Parses `WithClause` (`WITH [RECURSIVE] ...`) into `ast::CteDef` entries,
+// decoding `[NOT] MATERIALIZED` hints cleanly. Rejects `SEARCH`/`CYCLE`
+// clauses and non-`SELECT` (DML) CTE bodies with SQLSTATE `0A000`.
 Status ParseWithClause(const PgQuery__WithClause& with_clause,
-                       std::vector<ast::CteDef>* out_ctes) {
-  if (with_clause.recursive) {
-    return Unsupported("WITH RECURSIVE");
+                       std::vector<ast::CteDef>* out_ctes,
+                       bool* out_with_recursive) {
+  if (out_with_recursive != nullptr) {
+    *out_with_recursive = with_clause.recursive;
   }
 
   const auto ctes = PbNodes(with_clause.ctes, with_clause.n_ctes);
@@ -355,13 +356,23 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
     }
     const PgQuery__CommonTableExpr& cte = *cte_node->common_table_expr;
 
-    if (cte.cterecursive) return Unsupported("WITH RECURSIVE");
     if (cte.search_clause != nullptr) return Unsupported("CTE SEARCH clause");
     if (cte.cycle_clause != nullptr) return Unsupported("CTE CYCLE clause");
 
-    if (cte.ctematerialized != PG_QUERY__CTEMATERIALIZE__CTEMATERIALIZE_UNDEFINED &&
-        cte.ctematerialized != PG_QUERY__CTEMATERIALIZE__CTEMaterializeDefault) {
-      return Unsupported("MATERIALIZED / NOT MATERIALIZED CTE modifier");
+    ast::CteMaterialize mat = ast::CteMaterialize::DEFAULT;
+    switch (cte.ctematerialized) {
+      case PG_QUERY__CTEMATERIALIZE__CTEMATERIALIZE_UNDEFINED:
+      case PG_QUERY__CTEMATERIALIZE__CTEMaterializeDefault:
+        mat = ast::CteMaterialize::DEFAULT;
+        break;
+      case PG_QUERY__CTEMATERIALIZE__CTEMaterializeAlways:
+        mat = ast::CteMaterialize::MATERIALIZED;
+        break;
+      case PG_QUERY__CTEMATERIALIZE__CTEMaterializeNever:
+        mat = ast::CteMaterialize::NOT_MATERIALIZED;
+        break;
+      default:
+        return Unsupported("unknown CTE materialization modifier");
     }
 
     const std::string_view ctename = PbStr(cte.ctename);
@@ -396,7 +407,8 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
 
     out_ctes->push_back(ast::CteDef{std::string(ctename),
                                     std::move(col_aliases),
-                                    std::move(cte_query.value())});
+                                    std::move(cte_query.value()), mat,
+                                    cte.cterecursive != 0});
   }
 
   return Status::Ok();
@@ -2310,7 +2322,8 @@ Result<std::unique_ptr<ast::Statement>> ParseInsertStmt(
   out->overriding = overriding;
 
   if (stmt.with_clause != nullptr) {
-    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes,
+                                      &out->with_recursive);
         !w_st.ok()) {
       return w_st;
     }
@@ -2413,7 +2426,8 @@ Result<std::unique_ptr<ast::Statement>> ParseUpdateStmt(
   out->target = std::move(rel.value());
 
   if (stmt.with_clause != nullptr) {
-    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes,
+                                      &out->with_recursive);
         !w_st.ok()) {
       return w_st;
     }
@@ -2493,7 +2507,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDeleteStmt(
   out->target = std::move(rel.value());
 
   if (stmt.with_clause != nullptr) {
-    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+    if (Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes,
+                                      &out->with_recursive);
         !w_st.ok()) {
       return w_st;
     }
@@ -3559,7 +3574,8 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   auto out = std::make_unique<ast::SelectStmt>();
 
   if (stmt.with_clause != nullptr) {
-    Status w_st = ParseWithClause(*stmt.with_clause, &out->ctes);
+    Status w_st =
+        ParseWithClause(*stmt.with_clause, &out->ctes, &out->with_recursive);
     if (!w_st.ok()) return w_st;
   }
 

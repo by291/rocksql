@@ -50,6 +50,7 @@ enum class SqlState {
   GENERATED_ALWAYS,             // 428C9: generated_always (IDENTITY ALWAYS write)
   RESERVED_NAME,                // 42939: reserved_name (e.g. pg_* schema prefix)
   INDETERMINATE_DATATYPE,       // 42P18: indeterminate_datatype (unbound/unresolved $n)
+  INVALID_RECURSION,            // 42P19: invalid_recursion (WITH RECURSIVE violation)
   INVALID_SCHEMA_NAME,          // 3F000: invalid_schema_name (missing schema / empty search_path)
   CARDINALITY_VIOLATION,        // 21000: cardinality_violation (scalar subquery > 1 row)
   NOT_NULL_VIOLATION,           // 23502: not_null_violation
@@ -147,6 +148,8 @@ enum class SqlState {
       return "42939";
     case SqlState::INDETERMINATE_DATATYPE:
       return "42P18";
+    case SqlState::INVALID_RECURSION:
+      return "42P19";
     case SqlState::INVALID_SCHEMA_NAME:
       return "3F000";
     case SqlState::CARDINALITY_VIOLATION:

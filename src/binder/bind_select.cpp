@@ -130,6 +130,39 @@ bool ContainsParam(const BoundExpr* expr) noexcept {
          });
 }
 
+// Returns true if `sel` (or any nested CTE / subquery expression inside `sel`)
+// invokes a `FunctionVolatility::VOLATILE` scalar function such as `nextval()`,
+// `random()`, `clock_timestamp()`, or `gen_random_uuid()`.
+// Used to trigger PostgreSQL 12+ auto-materialization for non-recursive CTEs.
+bool ContainsVolatileSelect(const BoundSelect& sel);
+
+bool ContainsVolatileExpr(const BoundExpr& root) {
+  return AnyBoundExpr(root, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      return sf.func != nullptr &&
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      return sub.subquery != nullptr && ContainsVolatileSelect(*sub.subquery);
+    }
+    return false;
+  });
+}
+
+bool ContainsVolatileSelect(const BoundSelect& sel) {
+  bool found = false;
+  VisitBoundSelectExprs(sel, [&](const BoundExpr& expr) {
+    if (ContainsVolatileExpr(expr)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
 // -----------------------------------------------------------------------------
 // FROM Relation, Table Function & Join Binders
 // -----------------------------------------------------------------------------
@@ -199,6 +232,98 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
 
   return std::make_unique<BoundSubqueryTableRef>(
       std::move(sub), std::move(alias), std::move(col_names), table_index);
+}
+
+// Binds an unqualified reference to a lexical CTE entry in `FROM`, `JOIN`, or
+// the `from_table` fallback:
+//   - Active recursive working table (`entry.is_work_table`): validates
+//     `work_table_forbid_msg` (`42P19`) and emits `BoundWorkTableRef`.
+//   - Explicit `AS NOT MATERIALIZED` non-recursive CTE: inlines a fresh
+//     `BoundSubqueryTableRef` via `BindSubqueryRelation` (matching PostgreSQL
+//     12+ forced-inlining semantics even across multiple references or
+//     expression subqueries).
+//   - Otherwise: increments `bound_cte->ref_count`, marks
+//     `referenced_in_subquery` when crossing an expression-subquery boundary,
+//     and emits `BoundCteScanRef` with a fresh `table_index`.
+Result<std::unique_ptr<BoundTableRef>> BindCteReference(
+    const CteBindingEntry& entry, const std::string& raw_table_name,
+    const std::string& raw_alias, const Catalog& catalog,
+    ParamBindState* params, const BindContext* parent_ctx,
+    BindContext* out_ctx) {
+  std::string eff_alias = !raw_alias.empty() ? raw_alias : raw_table_name;
+
+  if (entry.is_work_table) {
+    if (!entry.work_table_forbid_msg.empty()) {
+      return Status::Error(SqlState::INVALID_RECURSION,
+                           entry.work_table_forbid_msg);
+    }
+    if (entry.bound_cte == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Binder: recursive work table missing BoundCteDef");
+    }
+
+    const BoundCteDef& cte_def = *entry.bound_cte;
+    std::vector<BoundRelationColumn> rel_cols;
+    rel_cols.reserve(cte_def.col_names.size());
+    for (size_t i = 0; i < cte_def.col_names.size(); ++i) {
+      rel_cols.push_back(
+          BoundRelationColumn{cte_def.col_names[i], cte_def.col_types[i]});
+    }
+
+    const uint64_t table_index = AllocateTableIndex();
+    Status st = AddRelationBinding(
+        out_ctx,
+        TableBinding{"", "", eff_alias, std::move(rel_cols), table_index});
+    if (!st.ok()) {
+      return st;
+    }
+
+    return std::make_unique<BoundWorkTableRef>(
+        cte_def.cte_id, cte_def.name, std::move(eff_alias), cte_def.col_names,
+        cte_def.col_types, table_index);
+  }
+
+  if (entry.def == nullptr || entry.bound_cte == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Binder: CteBindingEntry missing definition");
+  }
+
+  if (entry.def->materialize == ast::CteMaterialize::NOT_MATERIALIZED &&
+      !entry.bound_cte->is_recursive) {
+    auto sub_res = BindSubqueryRelation(
+        *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
+        entry.def->name, /*is_cte=*/true, catalog, params,
+        entry.visible_scope.get(), parent_ctx, out_ctx);
+    if (!sub_res.ok()) {
+      return sub_res.status();
+    }
+    return std::move(sub_res.value());
+  }
+
+  BoundCteDef& cte_def = *entry.bound_cte;
+  ++cte_def.ref_count;
+  if (SubqueryNestingDepth(parent_ctx) > entry.defined_subquery_depth) {
+    cte_def.referenced_in_subquery = true;
+  }
+
+  std::vector<BoundRelationColumn> rel_cols;
+  rel_cols.reserve(cte_def.col_names.size());
+  for (size_t i = 0; i < cte_def.col_names.size(); ++i) {
+    rel_cols.push_back(
+        BoundRelationColumn{cte_def.col_names[i], cte_def.col_types[i]});
+  }
+
+  const uint64_t table_index = AllocateTableIndex();
+  Status st = AddRelationBinding(
+      out_ctx,
+      TableBinding{"", "", eff_alias, std::move(rel_cols), table_index});
+  if (!st.ok()) {
+    return st;
+  }
+
+  return std::make_unique<BoundCteScanRef>(
+      cte_def.cte_id, cte_def.name, std::move(eff_alias), cte_def.col_names,
+      cte_def.col_types, table_index);
 }
 
 // Resolves a FROM relation reference via `Catalog::ResolveRelation` (honoring
@@ -589,14 +714,33 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
                          "Binder: JoinTableExpr missing left or right child");
   }
 
+  // Enforce PostgreSQL `42P19`: a recursive self-reference must not appear on
+  // the nullable side of an outer join (`RIGHT`/`FULL` left child, `LEFT`/`FULL`
+  // right child).
+  CteScope left_cte_scope;
+  const CteScope* left_cte_ptr = cte_scope;
+  if (cte_scope != nullptr &&
+      (join.join_type == JoinType::RIGHT || join.join_type == JoinType::FULL)) {
+    left_cte_scope = ForbidWorkTablesInScope(*cte_scope, "an outer join");
+    left_cte_ptr = &left_cte_scope;
+  }
+
+  CteScope right_cte_scope;
+  const CteScope* right_cte_ptr = cte_scope;
+  if (cte_scope != nullptr &&
+      (join.join_type == JoinType::LEFT || join.join_type == JoinType::FULL)) {
+    right_cte_scope = ForbidWorkTablesInScope(*cte_scope, "an outer join");
+    right_cte_ptr = &right_cte_scope;
+  }
+
   // Bind left and right subtrees independently; every leaf allocates a fresh
   // globally unique `table_index`.
   BindContext left_ctx;
   left_ctx.params = params;
   left_ctx.parent = parent_ctx;
-  left_ctx.cte_scope = cte_scope;
+  left_ctx.cte_scope = left_cte_ptr;
   left_ctx.catalog = &catalog;
-  auto left_res = BindTableExpr(*join.left, catalog, params, cte_scope,
+  auto left_res = BindTableExpr(*join.left, catalog, params, left_cte_ptr,
                                 parent_ctx, &left_ctx);
   if (!left_res.ok()) {
     return left_res.status();
@@ -605,9 +749,9 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   BindContext right_ctx;
   right_ctx.params = params;
   right_ctx.parent = parent_ctx;
-  right_ctx.cte_scope = cte_scope;
+  right_ctx.cte_scope = right_cte_ptr;
   right_ctx.catalog = &catalog;
-  auto right_res = BindTableExpr(*join.right, catalog, params, cte_scope,
+  auto right_res = BindTableExpr(*join.right, catalog, params, right_cte_ptr,
                                  parent_ctx, &right_ctx);
   if (!right_res.ok()) {
     return right_res.status();
@@ -1015,11 +1159,33 @@ Result<const BoundExpr*> FindUniqueSelectAliasExpr(
 //     later CTEs) so unreferenced invalid CTEs and forward refs fail cleanly.
 }  // namespace
 
+CteScope ForbidWorkTablesInScope(const CteScope& scope,
+                                 std::string_view reason) {
+  CteScope copy = scope;
+  for (auto& [name, entry] : copy.entries) {
+    if (entry.is_work_table && entry.work_table_forbid_msg.empty()) {
+      entry.work_table_forbid_msg =
+          "recursive reference to query \"" + name +
+          "\" must not appear within " + std::string(reason);
+    }
+  }
+  return copy;
+}
+
+uint32_t SubqueryNestingDepth(const BindContext* parent_ctx) noexcept {
+  uint32_t depth = 0;
+  for (const BindContext* cur = parent_ctx; cur != nullptr; cur = cur->parent) {
+    ++depth;
+  }
+  return depth;
+}
+
 Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
-                          const Catalog& catalog, ParamBindState* params,
+                          bool with_recursive, const Catalog& catalog,
+                          ParamBindState* params,
                           const CteScope* outer_cte_scope,
-                          const BindContext* parent_ctx,
-                          CteScope* out_scope) {
+                          const BindContext* parent_ctx, CteScope* out_scope,
+                          std::vector<std::unique_ptr<BoundCteDef>>* out_ctes) {
   if (outer_cte_scope != nullptr) {
     *out_scope = *outer_cte_scope;
   }
@@ -1027,6 +1193,11 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
     return Status::Ok();
   }
 
+  // Note: full `WITH RECURSIVE` self-reference + topological sorting is wired
+  // in Commit 2; non-recursive CTEs inside `WITH RECURSIVE` bind normally here.
+  (void)with_recursive;
+
+  const uint32_t def_depth = SubqueryNestingDepth(parent_ctx);
   std::unordered_set<std::string_view> seen_in_with;
   seen_in_with.reserve(ctes.size());
 
@@ -1041,33 +1212,78 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
                            "Binder: CteDef missing query");
     }
 
-    auto cte_visible_scope = std::make_shared<CteScope>(*out_scope);
+    // For explicit `AS NOT MATERIALIZED` CTEs, the validation bind below is
+    // discarded once validated because each reference freshly inlines the AST.
+    // Snapshot and restore earlier CTEs' `ref_count` / `referenced_in_subquery`
+    // so validation does not double-count or artificially keep dead CTEs alive.
+    std::vector<std::pair<uint32_t, bool>> saved_cte_usage;
+    if (cte.materialize == ast::CteMaterialize::NOT_MATERIALIZED &&
+        out_ctes != nullptr) {
+      saved_cte_usage.reserve(out_ctes->size());
+      for (const auto& prev : *out_ctes) {
+        saved_cte_usage.emplace_back(prev->ref_count,
+                                     prev->referenced_in_subquery);
+      }
+    }
+
+    // Forbid referencing any enclosing recursive work table inside a nested
+    // local `WITH` CTE definition (`42P19`), while keeping outer work-table
+    // permissions intact for the enclosing query's own `FROM` clause.
+    auto cte_visible_scope = std::make_shared<CteScope>(
+        ForbidWorkTablesInScope(*out_scope, "a subquery"));
     auto cte_bound_res = BindSelectNode(*cte.query, catalog, params,
                                         cte_visible_scope.get(), parent_ctx);
     if (!cte_bound_res.ok()) {
       return cte_bound_res.status();
     }
+    if (!saved_cte_usage.empty() && out_ctes != nullptr) {
+      for (size_t i = 0; i < saved_cte_usage.size(); ++i) {
+        (*out_ctes)[i]->ref_count = saved_cte_usage[i].first;
+        (*out_ctes)[i]->referenced_in_subquery = saved_cte_usage[i].second;
+      }
+    }
+    std::unique_ptr<BoundSelect> bound_query = std::move(cte_bound_res.value());
 
     // Record direct depth-0 column dependencies from every CTE definition
     // (including unreferenced CTEs) when binding a `CREATE VIEW` query so
     // `ALTER TABLE DROP/RENAME/TYPE COLUMN` cannot break stored CTE SQL.
     if (ViewExpandState* vs = ScopedViewExpandState::Current();
         vs != nullptr && vs->collect_deps && vs->depth == 0) {
-      CollectViewSelectDeps(*cte_bound_res.value(), *vs,
-                            &vs->cte_dep_table_cols);
+      CollectViewSelectDeps(*bound_query, *vs, &vs->cte_dep_table_cols);
     }
 
-    if (cte.col_aliases.size() > cte_bound_res.value()->select_list.size()) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "WITH query \"" + cte.name + "\" has " +
-              std::to_string(cte_bound_res.value()->select_list.size()) +
-              " columns available but " +
-              std::to_string(cte.col_aliases.size()) + " columns specified");
+    auto cols_res = BuildSubqueryOutputColumns(*bound_query, cte.col_aliases,
+                                               cte.name, /*is_cte=*/true);
+    if (!cols_res.ok()) {
+      return cols_res.status();
+    }
+    auto [rel_cols, col_names] = std::move(cols_res.value());
+
+    auto bound_cte = std::make_unique<BoundCteDef>();
+    bound_cte->cte_id = AllocateCteId();
+    bound_cte->name = cte.name;
+    bound_cte->materialize = cte.materialize;
+    bound_cte->col_names = std::move(col_names);
+    bound_cte->col_types.reserve(rel_cols.size());
+    for (const BoundRelationColumn& col : rel_cols) {
+      bound_cte->col_types.push_back(col.type);
+    }
+    bound_cte->contains_volatile = ContainsVolatileSelect(*bound_query);
+    bound_cte->query = std::move(bound_query);
+
+    BoundCteDef* raw_cte = bound_cte.get();
+    if (out_ctes != nullptr) {
+      out_ctes->push_back(std::move(bound_cte));
     }
 
-    out_scope->entries[cte.name] =
-        CteBindingEntry{&cte, std::move(cte_visible_scope)};
+    out_scope->entries[cte.name] = CteBindingEntry{
+        &cte,
+        raw_cte,
+        std::move(cte_visible_scope),
+        def_depth,
+        /*is_work_table=*/false,
+        /*work_table_forbid_msg=*/{},
+    };
   }
   return Status::Ok();
 }
@@ -1355,18 +1571,13 @@ Status BindSelectFromClause(const ast::SelectStmt& stmt, const Catalog& catalog,
     if (stmt.from_table->schema_name.empty()) {
       const auto it = local_cte_scope.entries.find(stmt.from_table->table_name);
       if (it != local_cte_scope.entries.end()) {
-        const CteBindingEntry& entry = it->second;
-        std::string eff_alias = !stmt.from_table->alias.empty()
-                                    ? stmt.from_table->alias
-                                    : stmt.from_table->table_name;
-        auto sub_res = BindSubqueryRelation(
-            *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
-            entry.def->name, /*is_cte=*/true, catalog, params,
-            entry.visible_scope.get(), parent_ctx, ctx);
-        if (!sub_res.ok()) {
-          return sub_res.status();
+        auto cte_ref_res = BindCteReference(
+            it->second, stmt.from_table->table_name, stmt.from_table->alias,
+            catalog, params, parent_ctx, ctx);
+        if (!cte_ref_res.ok()) {
+          return cte_ref_res.status();
         }
-        bound->from_ref = std::move(sub_res.value());
+        bound->from_ref = std::move(cte_ref_res.value());
       }
     }
 
@@ -1974,6 +2185,28 @@ void CollectFromLockLeaves(const BoundTableRef& ref,
       return;
     }
 
+    case BoundTableRefKind::CTE_SCAN: {
+      const auto& c = static_cast<const BoundCteScanRef&>(ref);
+      out->push_back(FromLockLeaf{
+          !c.alias.empty() ? c.alias : c.cte_name,
+          /*is_base_table=*/false,
+          is_nullable_outer_side,
+          nullptr,
+      });
+      return;
+    }
+
+    case BoundTableRefKind::WORK_TABLE: {
+      const auto& w = static_cast<const BoundWorkTableRef&>(ref);
+      out->push_back(FromLockLeaf{
+          !w.alias.empty() ? w.alias : w.cte_name,
+          /*is_base_table=*/false,
+          is_nullable_outer_side,
+          nullptr,
+      });
+      return;
+    }
+
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& tf = static_cast<const BoundTableFuncRef&>(ref);
       const std::string fn_label =
@@ -2158,16 +2391,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
     if (tr.schema_name.empty() && cte_scope != nullptr) {
       const auto it = cte_scope->entries.find(tr.table_name);
       if (it != cte_scope->entries.end()) {
-        const CteBindingEntry& entry = it->second;
-        std::string eff_alias = !tr.alias.empty() ? tr.alias : tr.table_name;
-        auto sub_res = BindSubqueryRelation(
-            *entry.def->query, entry.def->col_aliases, std::move(eff_alias),
-            entry.def->name, /*is_cte=*/true, catalog, params,
-            entry.visible_scope.get(), parent_ctx, out_ctx);
-        if (!sub_res.ok()) {
-          return sub_res.status();
-        }
-        return std::move(sub_res.value());
+        return BindCteReference(it->second, tr.table_name, tr.alias, catalog,
+                                params, parent_ctx, out_ctx);
       }
     }
 
@@ -2185,9 +2410,18 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
                            "Binder: SubqueryTableExpr missing query");
     }
 
+    // Derived tables in `FROM` count as subqueries for PostgreSQL `42P19`
+    // recursive-reference checks.
+    CteScope sub_cte_scope;
+    const CteScope* sub_cte_ptr = cte_scope;
+    if (cte_scope != nullptr) {
+      sub_cte_scope = ForbidWorkTablesInScope(*cte_scope, "a subquery");
+      sub_cte_ptr = &sub_cte_scope;
+    }
+
     auto sub_res = BindSubqueryRelation(
         *sub_ast.query, sub_ast.col_aliases, sub_ast.alias, sub_ast.alias,
-        /*is_cte=*/false, catalog, params, cte_scope, parent_ctx, out_ctx);
+        /*is_cte=*/false, catalog, params, sub_cte_ptr, parent_ctx, out_ctx);
     if (!sub_res.ok()) {
       return sub_res.status();
     }
@@ -2297,16 +2531,16 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
     const CteScope* outer_cte_scope, const BindContext* parent_ctx,
     std::span<const LogicalType> fallback_col_types) {
+  auto bound = std::make_unique<BoundSelect>();
+  bound->is_distinct = stmt.distinct;
+
   CteScope local_cte_scope;
-  if (Status st = BuildLocalCteScope(stmt.ctes, catalog, params,
-                                     outer_cte_scope, parent_ctx,
-                                     &local_cte_scope);
+  if (Status st = BuildLocalCteScope(stmt.ctes, stmt.with_recursive, catalog,
+                                     params, outer_cte_scope, parent_ctx,
+                                     &local_cte_scope, &bound->ctes);
       !st.ok()) {
     return st;
   }
-
-  auto bound = std::make_unique<BoundSelect>();
-  bound->is_distinct = stmt.distinct;
 
   BindContext ctx;
   ctx.params = params;

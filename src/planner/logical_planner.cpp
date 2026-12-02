@@ -41,6 +41,200 @@ using planner_detail::CloneOrderByItems;
 using planner_detail::CloneUpdateAssignments;
 
 // -----------------------------------------------------------------------------
+// 0. CTE DAG Materialization Policy & Producer Builders
+// -----------------------------------------------------------------------------
+
+struct PlannerCteEntry {
+  const BoundCteDef* def = nullptr;
+  bool materialize = false;
+};
+
+using PlannerCteMap = std::unordered_map<uint64_t, PlannerCteEntry>;
+
+Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
+    const BoundSelect& sel, const PlannerCteMap* cte_map);
+
+// PostgreSQL 12+ CTE materialization policy:
+//   - Dead CTE (`ref_count == 0`): never materialize or execute.
+//   - Explicit `NOT MATERIALIZED` (non-recursive): inline (already handled in
+//     Binder, never reaches here as `BoundCteScanRef`).
+//   - Explicit `MATERIALIZED`: always materialize once into a `LogicalCteAnchor`.
+//   - Recursive CTE: inline as `LogicalRecursiveUnion` when referenced once
+//     from the outer query without `AS MATERIALIZED` and without crossing an
+//     expression subquery (so outer `LIMIT` terminates infinite recursion
+//     immediately via lazy streaming); otherwise materialize once so multi-ref
+//     and subquery consumers share the fixpoint result.
+//   - Non-recursive `DEFAULT`: materialize iff `ref_count >= 2`, contains a
+//     `VOLATILE` function (`nextval`, `random`, etc.), or is referenced inside
+//     an expression subquery (`EXISTS` / `IN` / scalar / `ARRAY`).
+[[nodiscard]] bool ShouldMaterializeCte(const BoundCteDef& cte) noexcept {
+  if (cte.ref_count == 0) {
+    return false;
+  }
+  if (cte.is_recursive) {
+    return cte.materialize == ast::CteMaterialize::MATERIALIZED ||
+           cte.ref_count >= 2 || cte.referenced_in_subquery;
+  }
+  if (cte.materialize == ast::CteMaterialize::NOT_MATERIALIZED) {
+    return false;
+  }
+  if (cte.materialize == ast::CteMaterialize::MATERIALIZED) {
+    return true;
+  }
+  return cte.ref_count >= 2 || cte.contains_volatile ||
+         cte.referenced_in_subquery;
+}
+
+// Aligns a set-operation or recursive-union branch plan to `target_schema`
+// types by wrapping a `LogicalProjection` with explicit `BoundCastExpr`s only
+// when any column type differs.
+std::unique_ptr<LogicalPlanNode> AlignBranchToSchema(
+    std::unique_ptr<LogicalPlanNode> branch,
+    const std::vector<ColumnSchema>& target_schema) {
+  if (branch->schema.size() != target_schema.size()) {
+    return branch;
+  }
+
+  bool needs_cast = false;
+  for (size_t i = 0; i < target_schema.size(); ++i) {
+    if (branch->schema[i].type != target_schema[i].type) {
+      needs_cast = true;
+      break;
+    }
+  }
+  if (!needs_cast) {
+    return branch;
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> cast_exprs;
+  cast_exprs.reserve(target_schema.size());
+  for (size_t i = 0; i < target_schema.size(); ++i) {
+    const ColumnBinding branch_binding =
+        (i < branch->bindings.size()) ? branch->bindings[i] : ColumnBinding{};
+    auto ref = std::make_unique<BoundColumnRefExpr>(
+        branch_binding, branch->schema[i].type, branch->schema[i].name);
+    if (branch->schema[i].type != target_schema[i].type) {
+      cast_exprs.push_back(std::make_unique<BoundCastExpr>(
+          std::move(ref), target_schema[i].type));
+    } else {
+      cast_exprs.push_back(std::move(ref));
+    }
+  }
+  return std::make_unique<LogicalProjection>(
+      std::move(cast_exprs), target_schema, std::move(branch),
+      AllocateTableIndex());
+}
+
+// Builds the producer logical plan for `cte` (either a non-recursive
+// `BoundSelect` or a `LogicalRecursiveUnion` with optional `ORDER BY` /
+// `LIMIT` / `OFFSET`), using `cte_map` for references to preceding/outer CTEs.
+Result<std::unique_ptr<LogicalPlanNode>> BuildCteProducerPlan(
+    const BoundCteDef& cte, const PlannerCteMap* cte_map) {
+  std::vector<ColumnSchema> cte_schema;
+  cte_schema.reserve(cte.col_names.size());
+  for (size_t i = 0; i < cte.col_names.size(); ++i) {
+    const LogicalType t = (i < cte.col_types.size())
+                              ? cte.col_types[i]
+                              : LogicalType{TypeId::SQL_NULL};
+    cte_schema.push_back(ColumnSchema{cte.col_names[i], t});
+  }
+
+  if (!cte.is_recursive) {
+    if (cte.query == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Planner: non-recursive BoundCteDef missing query");
+    }
+    auto plan_res = BuildSelectPlan(*cte.query, cte_map);
+    if (!plan_res.ok()) {
+      return plan_res.status();
+    }
+    std::unique_ptr<LogicalPlanNode> prod = std::move(plan_res.value());
+    for (size_t i = 0; i < prod->schema.size() && i < cte.col_names.size();
+         ++i) {
+      prod->schema[i].name = cte.col_names[i];
+    }
+    return prod;
+  }
+
+  if (cte.anchor_query == nullptr || cte.recursive_query == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Planner: recursive BoundCteDef missing anchor or recursive query");
+  }
+
+  auto anchor_res = BuildSelectPlan(*cte.anchor_query, cte_map);
+  if (!anchor_res.ok()) {
+    return anchor_res.status();
+  }
+  auto rec_res = BuildSelectPlan(*cte.recursive_query, cte_map);
+  if (!rec_res.ok()) {
+    return rec_res.status();
+  }
+
+  const uint64_t rec_tbl_idx =
+      (cte.recursive_output_table_index != ColumnBinding::kInvalidTableIndex)
+          ? cte.recursive_output_table_index
+          : AllocateTableIndex();
+
+  std::unique_ptr<LogicalPlanNode> cur = std::make_unique<LogicalRecursiveUnion>(
+      cte.cte_id, cte.name, cte.union_all, cte_schema,
+      AlignBranchToSchema(std::move(anchor_res.value()), cte_schema),
+      AlignBranchToSchema(std::move(rec_res.value()), cte_schema), rec_tbl_idx);
+
+  if (!cte.recursive_order_by.empty()) {
+    cur = std::make_unique<LogicalSort>(
+        CloneOrderByItems(cte.recursive_order_by), std::move(cur));
+  }
+  if (cte.recursive_limit != nullptr || cte.recursive_offset != nullptr) {
+    cur = std::make_unique<LogicalLimit>(
+        cte.recursive_limit ? cte.recursive_limit->Clone() : nullptr,
+        cte.recursive_offset ? cte.recursive_offset->Clone() : nullptr,
+        std::move(cur));
+  }
+  return cur;
+}
+
+// Registers `ctes` into `local_map` (inheriting any `outer_map`) and wraps
+// `consumer` with `LogicalCteAnchor` nodes for every materialized CTE in
+// reverse topological order so dependencies always execute before dependents.
+PlannerCteMap BuildScopedCteMap(
+    const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
+    const PlannerCteMap* outer_map) {
+  PlannerCteMap local_map;
+  if (outer_map != nullptr) {
+    local_map = *outer_map;
+  }
+  for (const auto& cte : ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    local_map[cte->cte_id] =
+        PlannerCteEntry{cte.get(), ShouldMaterializeCte(*cte)};
+  }
+  return local_map;
+}
+
+Result<std::unique_ptr<LogicalPlanNode>> WrapWithCteAnchors(
+    const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
+    const PlannerCteMap& local_map,
+    std::unique_ptr<LogicalPlanNode> consumer) {
+  for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
+    const BoundCteDef* cte = it->get();
+    if (cte == nullptr || !ShouldMaterializeCte(*cte)) {
+      continue;
+    }
+    auto prod_res = BuildCteProducerPlan(*cte, &local_map);
+    if (!prod_res.ok()) {
+      return prod_res.status();
+    }
+    consumer = std::make_unique<LogicalCteAnchor>(
+        cte->cte_id, cte->name, cte->is_recursive, std::move(prod_res.value()),
+        std::move(consumer));
+  }
+  return consumer;
+}
+
+// -----------------------------------------------------------------------------
 // 1. Leaf Relation & FROM-Tree Builders
 // -----------------------------------------------------------------------------
 
@@ -125,7 +319,7 @@ std::unique_ptr<LogicalVirtualScan> MakeVirtualTableScan(
 // produced under `{table_index, rowid_col_idx}` without perturbing any other
 // `ColumnBinding` in the query.
 Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
-    const BoundTableRef& ref,
+    const BoundTableRef& ref, const PlannerCteMap* cte_map = nullptr,
     const std::unordered_set<uint64_t>* locked_table_indices = nullptr) {
   if (ref.kind == BoundTableRefKind::BASE_TABLE) {
     const auto& bref = static_cast<const BoundBaseTableRef&>(ref);
@@ -156,7 +350,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
                            "Planner: BoundSubqueryTableRef missing subquery");
     }
 
-    auto child_res = Planner::CreateLogicalPlan(*sref.subquery);
+    auto child_res = BuildSelectPlan(*sref.subquery, cte_map);
     if (!child_res.ok()) {
       return child_res.status();
     }
@@ -174,6 +368,67 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
             : AllocateTableIndex();
     return std::make_unique<LogicalSubquery>(sref.alias, std::move(out_schema),
                                              std::move(child), tbl_idx);
+  }
+
+  if (ref.kind == BoundTableRefKind::CTE_SCAN) {
+    const auto& cref = static_cast<const BoundCteScanRef&>(ref);
+    const uint64_t tbl_idx =
+        (cref.table_index != ColumnBinding::kInvalidTableIndex)
+            ? cref.table_index
+            : AllocateTableIndex();
+
+    std::vector<ColumnSchema> out_schema;
+    out_schema.reserve(cref.col_names.size());
+    for (size_t i = 0; i < cref.col_names.size(); ++i) {
+      const LogicalType t = (i < cref.col_types.size())
+                                ? cref.col_types[i]
+                                : LogicalType{TypeId::SQL_NULL};
+      out_schema.push_back(ColumnSchema{cref.col_names[i], t});
+    }
+
+    // If the CTE is present in the enclosing `cte_map` and marked non-
+    // materialized (e.g. single-ref non-volatile `DEFAULT` or single-ref
+    // recursive CTE), inline its producer inside a `LogicalSubquery` so
+    // predicates, column pruning, and streaming `LIMIT` flow straight through.
+    // Otherwise (materialized CTE OR standalone expression subquery where the
+    // outer `cte_map` is absent), emit `LogicalCteScan` reading the enclosing
+    // `LogicalCteAnchor`'s materialized buffer.
+    if (cte_map != nullptr) {
+      const auto it = cte_map->find(cref.cte_id);
+      if (it != cte_map->end() && !it->second.materialize &&
+          it->second.def != nullptr) {
+        auto prod_res = BuildCteProducerPlan(*it->second.def, cte_map);
+        if (!prod_res.ok()) {
+          return prod_res.status();
+        }
+        return std::make_unique<LogicalSubquery>(
+            cref.alias, std::move(out_schema), std::move(prod_res.value()),
+            tbl_idx);
+      }
+    }
+
+    return std::make_unique<LogicalCteScan>(
+        cref.cte_id, cref.cte_name, cref.alias, std::move(out_schema), tbl_idx);
+  }
+
+  if (ref.kind == BoundTableRefKind::WORK_TABLE) {
+    const auto& wref = static_cast<const BoundWorkTableRef&>(ref);
+    const uint64_t tbl_idx =
+        (wref.table_index != ColumnBinding::kInvalidTableIndex)
+            ? wref.table_index
+            : AllocateTableIndex();
+
+    std::vector<ColumnSchema> out_schema;
+    out_schema.reserve(wref.col_names.size());
+    for (size_t i = 0; i < wref.col_names.size(); ++i) {
+      const LogicalType t = (i < wref.col_types.size())
+                                ? wref.col_types[i]
+                                : LogicalType{TypeId::SQL_NULL};
+      out_schema.push_back(ColumnSchema{wref.col_names[i], t});
+    }
+
+    return std::make_unique<LogicalWorkTableScan>(
+        wref.cte_id, wref.cte_name, wref.alias, std::move(out_schema), tbl_idx);
   }
 
   if (ref.kind == BoundTableRefKind::TABLE_FUNC) {
@@ -206,11 +461,11 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
   // directly (expressions carry stable `ColumnBinding`s and need zero
   // positional shifting or remapping).
   const auto& jref = static_cast<const BoundJoinRef&>(ref);
-  auto left_res = BuildFromPlan(*jref.left, locked_table_indices);
+  auto left_res = BuildFromPlan(*jref.left, cte_map, locked_table_indices);
   if (!left_res.ok()) {
     return left_res.status();
   }
-  auto right_res = BuildFromPlan(*jref.right, locked_table_indices);
+  auto right_res = BuildFromPlan(*jref.right, cte_map, locked_table_indices);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -439,18 +694,18 @@ std::unique_ptr<BoundExpr> RewriteExprOnProjection(
 // `LogicalProjection` casts whenever a branch's column type differs from the
 // coerced `union_schema`.
 Result<std::unique_ptr<LogicalPlanNode>> BuildUnionPlan(
-    const BoundSelect& sel) {
+    const BoundSelect& sel, const PlannerCteMap* cte_map) {
   if (sel.set_left == nullptr || sel.set_right == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Planner::CreateLogicalPlan: UNION missing left or right");
   }
 
-  auto left_res = Planner::CreateLogicalPlan(*sel.set_left);
+  auto left_res = BuildSelectPlan(*sel.set_left, cte_map);
   if (!left_res.ok()) {
     return left_res.status();
   }
-  auto right_res = Planner::CreateLogicalPlan(*sel.set_right);
+  auto right_res = BuildSelectPlan(*sel.set_right, cte_map);
   if (!right_res.ok()) {
     return right_res.status();
   }
@@ -461,43 +716,6 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUnionPlan(
     union_schema.push_back(ColumnSchema{item.name, item.expr->return_type});
   }
 
-  auto align_branch =
-      [&](std::unique_ptr<LogicalPlanNode> branch)
-          -> std::unique_ptr<LogicalPlanNode> {
-    if (branch->schema.size() != union_schema.size()) {
-      return branch;
-    }
-
-    bool needs_cast = false;
-    for (size_t i = 0; i < union_schema.size(); ++i) {
-      if (branch->schema[i].type != union_schema[i].type) {
-        needs_cast = true;
-        break;
-      }
-    }
-    if (!needs_cast) {
-      return branch;
-    }
-
-    std::vector<std::unique_ptr<BoundExpr>> cast_exprs;
-    cast_exprs.reserve(union_schema.size());
-    for (size_t i = 0; i < union_schema.size(); ++i) {
-      const ColumnBinding branch_binding =
-          (i < branch->bindings.size()) ? branch->bindings[i] : ColumnBinding{};
-      auto ref = std::make_unique<BoundColumnRefExpr>(
-          branch_binding, branch->schema[i].type, branch->schema[i].name);
-      if (branch->schema[i].type != union_schema[i].type) {
-        cast_exprs.push_back(std::make_unique<BoundCastExpr>(
-            std::move(ref), union_schema[i].type));
-      } else {
-        cast_exprs.push_back(std::move(ref));
-      }
-    }
-    return std::make_unique<LogicalProjection>(
-        std::move(cast_exprs), union_schema, std::move(branch),
-        AllocateTableIndex());
-  };
-
   const uint64_t union_table_index =
       (sel.output_table_index != ColumnBinding::kInvalidTableIndex)
           ? sel.output_table_index
@@ -506,15 +724,18 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUnionPlan(
   if (sel.set_op == ast::SetOpKind::UNION ||
       sel.set_op == ast::SetOpKind::UNION_ALL) {
     cur = std::make_unique<LogicalUnion>(
-        union_schema, align_branch(std::move(left_res.value())),
-        align_branch(std::move(right_res.value())), union_table_index);
+        union_schema, AlignBranchToSchema(std::move(left_res.value()), union_schema),
+        AlignBranchToSchema(std::move(right_res.value()), union_schema),
+        union_table_index);
     if (sel.set_op == ast::SetOpKind::UNION) {
       cur = std::make_unique<LogicalDistinct>(std::move(cur));
     }
   } else {
     cur = std::make_unique<LogicalSetOp>(
-        sel.set_op, union_schema, align_branch(std::move(left_res.value())),
-        align_branch(std::move(right_res.value())), union_table_index);
+        sel.set_op, union_schema,
+        AlignBranchToSchema(std::move(left_res.value()), union_schema),
+        AlignBranchToSchema(std::move(right_res.value()), union_schema),
+        union_table_index);
   }
   if (!sel.order_by.empty()) {
     cur = std::make_unique<LogicalSort>(CloneOrderByItems(sel.order_by),
@@ -908,7 +1129,7 @@ Result<std::vector<BoundOrderByItem>> ResolveOrderByOnProjection(
 }
 
 Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
-    const BoundSelect& sel) {
+    const BoundSelect& sel, const PlannerCteMap* cte_map) {
   if (sel.from_ref == nullptr) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
@@ -924,7 +1145,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
     locked_table_indices.insert(rt.table_index);
   }
 
-  auto from_res = BuildFromPlan(*sel.from_ref, &locked_table_indices);
+  auto from_res = BuildFromPlan(*sel.from_ref, cte_map, &locked_table_indices);
   if (!from_res.ok()) {
     return from_res.status();
   }
@@ -1014,22 +1235,46 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
 }
 
 Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
-    const BoundSelect& sel) {
+    const BoundSelect& sel, const PlannerCteMap* outer_cte_map) {
+  PlannerCteMap local_cte_map;
+  const PlannerCteMap* cte_map = outer_cte_map;
+  if (!sel.ctes.empty()) {
+    local_cte_map = BuildScopedCteMap(sel.ctes, outer_cte_map);
+    cte_map = &local_cte_map;
+  }
+
+  std::unique_ptr<LogicalPlanNode> cur;
   if (sel.set_op != ast::SetOpKind::NONE) {
-    return BuildUnionPlan(sel);
+    auto res = BuildUnionPlan(sel, cte_map);
+    if (!res.ok()) {
+      return res.status();
+    }
+    cur = std::move(res.value());
+    return sel.ctes.empty()
+               ? Result<std::unique_ptr<LogicalPlanNode>>(std::move(cur))
+               : WrapWithCteAnchors(sel.ctes, local_cte_map, std::move(cur));
   }
   if (!sel.values_rows.empty()) {
-    return BuildValuesPlan(sel);
+    cur = BuildValuesPlan(sel);
+    return sel.ctes.empty()
+               ? Result<std::unique_ptr<LogicalPlanNode>>(std::move(cur))
+               : WrapWithCteAnchors(sel.ctes, local_cte_map, std::move(cur));
   }
   if (!sel.row_locks.empty()) {
-    return BuildLockRowsSelectPlan(sel);
+    auto res = BuildLockRowsSelectPlan(sel, cte_map);
+    if (!res.ok()) {
+      return res.status();
+    }
+    cur = std::move(res.value());
+    return sel.ctes.empty()
+               ? Result<std::unique_ptr<LogicalPlanNode>>(std::move(cur))
+               : WrapWithCteAnchors(sel.ctes, local_cte_map, std::move(cur));
   }
 
   // 1. Build `FROM` tree (table scan, virtual scan, subquery, join tree, or
   //    table-less 1-row empty `LogicalValues`).
-  std::unique_ptr<LogicalPlanNode> cur;
   if (sel.from_ref != nullptr) {
-    auto from_res = BuildFromPlan(*sel.from_ref);
+    auto from_res = BuildFromPlan(*sel.from_ref, cte_map);
     if (!from_res.ok()) {
       return from_res.status();
     }
@@ -1107,6 +1352,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
         sel.offset ? sel.offset->Clone() : nullptr, std::move(cur));
   }
 
+  if (!sel.ctes.empty()) {
+    return WrapWithCteAnchors(sel.ctes, local_cte_map, std::move(cur));
+  }
   return cur;
 }
 
@@ -1152,6 +1400,13 @@ std::vector<BoundCheckConstraint> CloneCheckConstraints(
 
 Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
     const BoundInsert& ins) {
+  PlannerCteMap local_cte_map;
+  const PlannerCteMap* cte_map = nullptr;
+  if (!ins.ctes.empty()) {
+    local_cte_map = BuildScopedCteMap(ins.ctes, nullptr);
+    cte_map = &local_cte_map;
+  }
+
   const uint32_t user_col_count = UserColumnCount(*ins.table);
   const bool has_returning = !ins.returning_list.empty();
   const uint64_t tbl_idx =
@@ -1173,7 +1428,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
 
   std::unique_ptr<LogicalPlanNode> dml_node;
   if (ins.source_query != nullptr) {
-    auto src_res = BuildSelectPlan(*ins.source_query);
+    auto src_res = BuildSelectPlan(*ins.source_query, cte_map);
     if (!src_res.ok()) {
       return src_res.status();
     }
@@ -1246,11 +1501,23 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildInsertPlan(
         CloneCheckConstraints(ins.check_constraints));
   }
 
-  return WrapDmlReturning(std::move(dml_node), ins.returning_list);
+  std::unique_ptr<LogicalPlanNode> root =
+      WrapDmlReturning(std::move(dml_node), ins.returning_list);
+  if (!ins.ctes.empty()) {
+    return WrapWithCteAnchors(ins.ctes, local_cte_map, std::move(root));
+  }
+  return root;
 }
 
 Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
     const BoundUpdate& upd) {
+  PlannerCteMap local_cte_map;
+  const PlannerCteMap* cte_map = nullptr;
+  if (!upd.ctes.empty()) {
+    local_cte_map = BuildScopedCteMap(upd.ctes, nullptr);
+    cte_map = &local_cte_map;
+  }
+
   const bool has_returning = !upd.returning_list.empty();
   const bool has_from = (upd.from_ref != nullptr);
   const uint64_t tbl_idx =
@@ -1263,7 +1530,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
   std::vector<ColumnBinding> extra_returning_bindings;
 
   if (has_from) {
-    auto from_res = BuildFromPlan(*upd.from_ref);
+    auto from_res = BuildFromPlan(*upd.from_ref, cte_map);
     if (!from_res.ok()) {
       return from_res.status();
     }
@@ -1292,11 +1559,23 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
       std::move(epq_where), has_returning, tbl_idx, has_from,
       std::move(extra_returning_schema), std::move(extra_returning_bindings),
       CloneCheckConstraints(upd.check_constraints));
-  return WrapDmlReturning(std::move(dml_node), upd.returning_list);
+  std::unique_ptr<LogicalPlanNode> root =
+      WrapDmlReturning(std::move(dml_node), upd.returning_list);
+  if (!upd.ctes.empty()) {
+    return WrapWithCteAnchors(upd.ctes, local_cte_map, std::move(root));
+  }
+  return root;
 }
 
 Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
     const BoundDelete& del) {
+  PlannerCteMap local_cte_map;
+  const PlannerCteMap* cte_map = nullptr;
+  if (!del.ctes.empty()) {
+    local_cte_map = BuildScopedCteMap(del.ctes, nullptr);
+    cte_map = &local_cte_map;
+  }
+
   const bool has_returning = !del.returning_list.empty();
   const bool has_using = (del.using_ref != nullptr);
   const uint64_t tbl_idx =
@@ -1309,7 +1588,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
   std::vector<ColumnBinding> extra_returning_bindings;
 
   if (has_using) {
-    auto using_res = BuildFromPlan(*del.using_ref);
+    auto using_res = BuildFromPlan(*del.using_ref, cte_map);
     if (!using_res.ok()) {
       return using_res.status();
     }
@@ -1335,7 +1614,12 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
       del.table, std::move(cur), std::move(epq_where), has_returning, tbl_idx,
       has_using, std::move(extra_returning_schema),
       std::move(extra_returning_bindings));
-  return WrapDmlReturning(std::move(dml_node), del.returning_list);
+  std::unique_ptr<LogicalPlanNode> root =
+      WrapDmlReturning(std::move(dml_node), del.returning_list);
+  if (!del.ctes.empty()) {
+    return WrapWithCteAnchors(del.ctes, local_cte_map, std::move(root));
+  }
+  return root;
 }
 
 }  // namespace
@@ -1392,7 +1676,7 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
       return BuildDeletePlan(static_cast<const BoundDelete&>(stmt));
 
     case BoundStmtKind::SELECT:
-      return BuildSelectPlan(static_cast<const BoundSelect&>(stmt));
+      return BuildSelectPlan(static_cast<const BoundSelect&>(stmt), nullptr);
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

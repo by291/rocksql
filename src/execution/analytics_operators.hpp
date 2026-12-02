@@ -1460,4 +1460,100 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   bool closed_ = false;
 };
 
+// -----------------------------------------------------------------------------
+// Shared Spillable CTE Materialization & Scan Operators (`operators/cte.cpp`)
+// -----------------------------------------------------------------------------
+
+// Shared spillable row buffer owned by `CteMaterializeSink` (producer tail)
+// and stored in `ExecContext::cte_registry[cte_id]` so any number of
+// `CteScanSource` readers (including self-joins and nested expression
+// subqueries) can scan it concurrently or repeatedly.
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so `in_mem_tuples` releases tracked bytes
+//   strictly before `tracker` destructs.
+struct CteMaterializeState {
+  CteMaterializeState(std::vector<LogicalType> types,
+                      const ExecContext* ctx = nullptr,
+                      detail::PipelineTelemetryTable* tel = nullptr,
+                      const PhysicalPlanNode* node = nullptr);
+  ~CteMaterializeState() noexcept;
+
+  CteMaterializeState(const CteMaterializeState&) = delete;
+  CteMaterializeState& operator=(const CteMaterializeState&) = delete;
+
+  // Flushes currently resident in-memory rows into `spill_file` and drops
+  // `in_mem_tuples` so subsequent chunks stream directly to disk.
+  [[nodiscard]] Status SpillResidentToDisk();
+
+  // Idempotently reports peak memory and spill deltas to `EXPLAIN ANALYZE`.
+  void ReportTelemetry() noexcept;
+
+  // Releases in-memory tuples and unlinks any temporary spill file.
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  RowLayout layout;
+  std::unique_ptr<TupleDataCollection> in_mem_tuples;
+  SequentialSpillFile spill_file;
+  bool spilled = false;
+  uint64_t total_rows = 0;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool finalized = false;
+  bool closed = false;
+};
+
+// Producer sink for `PhysicalCteAnchorNode` (`children[0]`): buffers incoming
+// chunks into `CteMaterializeState` (spilling to `SequentialSpillFile` when
+// exceeding `work_mem`) and flushes cleanly in `Finalize()`.
+class CteMaterializeSink final : public PhysicalSink {
+ public:
+  CteMaterializeSink(std::shared_ptr<CteMaterializeState> state,
+                     const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<CteMaterializeState> state_;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string serialize_buf_;
+};
+
+// Consumer leaf source for `PhysicalCteScanNode`: lazily resolves `cte_id`
+// from `ExecContext::cte_registry` on first `GetData()` (strictly after the
+// anchor producer's `Finalize()`) and streams chunks from either RAM or an
+// independent POSIX `pread()` `SequentialSpillFile::Reader`.
+class CteScanSource final : public PhysicalSource {
+ public:
+  CteScanSource(uint64_t cte_id, std::vector<LogicalType> output_types,
+                const ExecContext* exec_ctx);
+  ~CteScanSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  uint64_t cte_id_ = 0;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  std::shared_ptr<CteMaterializeState> state_;
+  std::optional<SequentialSpillFile::Reader> spill_reader_;
+  uint64_t cursor_ = 0;
+  bool initialized_ = false;
+  bool closed_ = false;
+};
+
 }  // namespace rocksql

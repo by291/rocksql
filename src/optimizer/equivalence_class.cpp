@@ -552,6 +552,8 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::LOCK_ROWS:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::INSERT:
@@ -563,7 +565,9 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       return node;
 
     case LogicalPlanKind::GET:
-    case LogicalPlanKind::VIRTUAL_SCAN: {
+    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN: {
       // Materialize any outer constants propagated down to an unfiltered base
       // leaf (for example, on the preserved side of an outer join when a
       // parent scope pinned one of its columns).

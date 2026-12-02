@@ -150,17 +150,43 @@ struct OutputColumnBinding {
 
 struct CteScope;
 
-// Lexical CTE binding capturing the defining AST node alongside the snapshot
-// of `CteScope` visible at definition time (supporting chained CTEs and inner
-// `WITH` shadowing without leaking forward references).
+// Lexical CTE binding capturing the defining AST node, its pre-bound
+// `BoundCteDef` producer (for shared DAG / recursive execution), and the
+// snapshot of `CteScope` visible at definition time (for explicit `NOT
+// MATERIALIZED` fresh inlining without leaking forward references).
+//
+// Invariants:
+//   - `defined_subquery_depth` tracks the `parent_ctx` nesting depth at which
+//     the CTE was defined; any reference at a strictly deeper depth marks
+//     `bound_cte->referenced_in_subquery = true` so `LogicalPlanner` forces
+//     materialization at the enclosing `CTE_ANCHOR`.
+//   - While binding the recursive term of a `WITH RECURSIVE` CTE, the self
+//     entry has `is_work_table = true`. Descending into a subquery, local
+//     `WITH`, or nullable side of an outer join copies the scope and populates
+//     `work_table_forbid_msg` so any illegal self-reference fails immediately
+//     with SQLSTATE `42P19`.
 struct CteBindingEntry {
   const ast::CteDef* def = nullptr;
+  BoundCteDef* bound_cte = nullptr;
   std::shared_ptr<const CteScope> visible_scope;
+  uint32_t defined_subquery_depth = 0;
+  bool is_work_table = false;
+  std::string work_table_forbid_msg;
 };
 
 struct CteScope {
   std::unordered_map<std::string, CteBindingEntry> entries;
 };
+
+// Returns a copy of `scope` where every active `is_work_table` entry is marked
+// forbidden with `reason` (e.g. when entering a subquery, derived table, local
+// `WITH`, or nullable side of an outer join inside a recursive CTE term).
+[[nodiscard]] CteScope ForbidWorkTablesInScope(const CteScope& scope,
+                                               std::string_view reason);
+
+// Counts the expression-subquery nesting depth (`parent_ctx` chain length).
+[[nodiscard]] uint32_t SubqueryNestingDepth(
+    const BindContext* parent_ctx) noexcept;
 
 // Active binding scope holding 0, 1, or N joined relation bindings plus
 // aggregation rules for the current SQL clause:
@@ -363,14 +389,14 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx);
 
-// Builds lexical CTE scope in definition order (rejecting duplicates with
-// `42712` and validating each CTE body against preceding CTEs only).
-[[nodiscard]] Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
-                                        const Catalog& catalog,
-                                        ParamBindState* params,
-                                        const CteScope* outer_cte_scope,
-                                        const BindContext* parent_ctx,
-                                        CteScope* out_scope);
+// Builds lexical CTE scope and populates `out_ctes` in topological dependency
+// order (rejecting duplicates with `42712`, mutual recursion with `0A000`, and
+// illegal recursive references with `42P19`).
+[[nodiscard]] Status BuildLocalCteScope(
+    const std::vector<ast::CteDef>& ctes, bool with_recursive,
+    const Catalog& catalog, ParamBindState* params,
+    const CteScope* outer_cte_scope, const BindContext* parent_ctx,
+    CteScope* out_scope, std::vector<std::unique_ptr<BoundCteDef>>* out_ctes);
 
 // Binds a `SelectStmt` (CTE, `UNION`, `VALUES`, derived subquery, expression
 // subquery, or top-level query) against `catalog` and optional lexical parent.

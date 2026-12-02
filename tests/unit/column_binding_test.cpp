@@ -239,33 +239,59 @@ TEST(ColumnBindingTest, BinderAssignsUniqueTableIndicesAndBindings) {
 TEST(ColumnBindingTest, BinderSelfJoinedCteGetsDistinctTableIndices) {
   ColumnBindingTestEnv env("binder_cte");
 
+  // Default multi-ref CTE binds to shared `BoundCteDef` with two
+  // `BoundCteScanRef` leaves carrying distinct `table_index`es.
   auto bound_res = env.BindSql(
       "WITH c AS (SELECT id FROM t) "
       "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id");
   ASSERT_TRUE(bound_res.ok()) << bound_res.status().message();
 
   const auto& sel = static_cast<const BoundSelect&>(*bound_res.value());
-  const auto& join = static_cast<const BoundJoinRef&>(*sel.from_ref);
-  const auto& c1 = static_cast<const BoundSubqueryTableRef&>(*join.left);
-  const auto& c2 = static_cast<const BoundSubqueryTableRef&>(*join.right);
+  ASSERT_EQ(sel.ctes.size(), 1u);
+  EXPECT_EQ(sel.ctes[0]->ref_count, 2u);
 
-  const auto& c1_inner_t =
-      static_cast<const BoundBaseTableRef&>(*c1.subquery->from_ref);
-  const auto& c2_inner_t =
-      static_cast<const BoundBaseTableRef&>(*c2.subquery->from_ref);
+  const auto& join = static_cast<const BoundJoinRef&>(*sel.from_ref);
+  ASSERT_EQ(join.left->kind, BoundTableRefKind::CTE_SCAN);
+  ASSERT_EQ(join.right->kind, BoundTableRefKind::CTE_SCAN);
+  const auto& c1 = static_cast<const BoundCteScanRef&>(*join.left);
+  const auto& c2 = static_cast<const BoundCteScanRef&>(*join.right);
+
+  EXPECT_EQ(c1.cte_id, sel.ctes[0]->cte_id);
+  EXPECT_EQ(c2.cte_id, sel.ctes[0]->cte_id);
+  EXPECT_NE(c1.table_index, c2.table_index);
+
+  EXPECT_EQ(
+      static_cast<const BoundColumnRefExpr&>(*sel.select_list[0].expr).binding,
+      (ColumnBinding{c1.table_index, 0}));
+  EXPECT_EQ(
+      static_cast<const BoundColumnRefExpr&>(*sel.select_list[1].expr).binding,
+      (ColumnBinding{c2.table_index, 0}));
+
+  // Explicit `AS NOT MATERIALIZED` forces fresh inlining into two distinct
+  // `BoundSubqueryTableRef` trees with 4 distinct `table_index`es.
+  auto inlined_res = env.BindSql(
+      "WITH c AS NOT MATERIALIZED (SELECT id FROM t) "
+      "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id");
+  ASSERT_TRUE(inlined_res.ok()) << inlined_res.status().message();
+
+  const auto& isel = static_cast<const BoundSelect&>(*inlined_res.value());
+  const auto& ijoin = static_cast<const BoundJoinRef&>(*isel.from_ref);
+  ASSERT_EQ(ijoin.left->kind, BoundTableRefKind::SUBQUERY);
+  ASSERT_EQ(ijoin.right->kind, BoundTableRefKind::SUBQUERY);
+  const auto& ic1 = static_cast<const BoundSubqueryTableRef&>(*ijoin.left);
+  const auto& ic2 = static_cast<const BoundSubqueryTableRef&>(*ijoin.right);
+  const auto& ic1_inner_t =
+      static_cast<const BoundBaseTableRef&>(*ic1.subquery->from_ref);
+  const auto& ic2_inner_t =
+      static_cast<const BoundBaseTableRef&>(*ic2.subquery->from_ref);
 
   std::unordered_set<uint64_t> indices{
-      c1.table_index,
-      c2.table_index,
-      c1_inner_t.table_index,
-      c2_inner_t.table_index,
+      ic1.table_index,
+      ic2.table_index,
+      ic1_inner_t.table_index,
+      ic2_inner_t.table_index,
   };
   EXPECT_EQ(indices.size(), 4u);
-
-  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*sel.select_list[0].expr).binding,
-            (ColumnBinding{c1.table_index, 0}));
-  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*sel.select_list[1].expr).binding,
-            (ColumnBinding{c2.table_index, 0}));
 }
 
 TEST(ColumnBindingTest, BinderUnionValuesAndDmlAssignTableIndices) {

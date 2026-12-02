@@ -1608,22 +1608,24 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
     }
   }
 
-  // Build top-level `WITH` CTE scope when `WITH ... INSERT INTO ...` is used.
+  auto bound = std::make_unique<BoundInsert>();
+  bound->table = table;
+  bound->table_index = AllocateTableIndex();
+  bound->column_indices = target_col_indices;
+
+  // Build top-level `WITH [RECURSIVE]` CTE scope when `WITH ... INSERT INTO`
+  // is used, storing the bound CTE definitions directly on `bound->ctes`.
   binder_detail::CteScope insert_cte_scope;
   const binder_detail::CteScope* cte_scope_ptr = nullptr;
   if (!stmt.ctes.empty()) {
-    if (Status cte_st = BuildLocalCteScope(stmt.ctes, catalog, params, nullptr,
-                                           nullptr, &insert_cte_scope);
+    if (Status cte_st = BuildLocalCteScope(
+            stmt.ctes, stmt.with_recursive, catalog, params, nullptr, nullptr,
+            &insert_cte_scope, &bound->ctes);
         !cte_st.ok()) {
       return cte_st;
     }
     cte_scope_ptr = &insert_cte_scope;
   }
-
-  auto bound = std::make_unique<BoundInsert>();
-  bound->table = table;
-  bound->table_index = AllocateTableIndex();
-  bound->column_indices = target_col_indices;
 
   // Branch 0: `INSERT INTO t DEFAULT VALUES [ON CONFLICT ...] [RETURNING ...]`.
   if (stmt.default_values) {
@@ -1976,13 +1978,18 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
 
   const uint64_t target_table_index = AllocateTableIndex();
 
-  // Build optional top-level `WITH` CTE scope visible across `FROM`, `SET`,
-  // `WHERE`, and `RETURNING` subqueries.
+  auto bound = std::make_unique<BoundUpdate>();
+  bound->table = table;
+  bound->table_index = target_table_index;
+
+  // Build optional top-level `WITH [RECURSIVE]` CTE scope visible across
+  // `FROM`, `SET`, `WHERE`, and `RETURNING` subqueries.
   binder_detail::CteScope update_cte_scope;
   const binder_detail::CteScope* cte_scope_ptr = nullptr;
   if (!stmt.ctes.empty()) {
-    if (Status cte_st = BuildLocalCteScope(stmt.ctes, catalog, params, nullptr,
-                                           nullptr, &update_cte_scope);
+    if (Status cte_st = BuildLocalCteScope(
+            stmt.ctes, stmt.with_recursive, catalog, params, nullptr, nullptr,
+            &update_cte_scope, &bound->ctes);
         !cte_st.ok()) {
       return cte_st;
     }
@@ -2000,10 +2007,6 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   if (!ctx_st.ok()) {
     return ctx_st;
   }
-
-  auto bound = std::make_unique<BoundUpdate>();
-  bound->table = table;
-  bound->table_index = target_table_index;
 
   // Bind optional `FROM` table expression and merge its relation bindings and
   // output columns (preserving `JOIN ... USING` coalesced expressions) into
@@ -2114,13 +2117,18 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
 
   const uint64_t target_table_index = AllocateTableIndex();
 
-  // Build optional top-level `WITH` CTE scope visible across `USING`, `WHERE`,
-  // and `RETURNING` subqueries.
+  auto bound = std::make_unique<BoundDelete>();
+  bound->table = table;
+  bound->table_index = target_table_index;
+
+  // Build optional top-level `WITH [RECURSIVE]` CTE scope visible across
+  // `USING`, `WHERE`, and `RETURNING` subqueries.
   binder_detail::CteScope delete_cte_scope;
   const binder_detail::CteScope* cte_scope_ptr = nullptr;
   if (!stmt.ctes.empty()) {
-    if (Status cte_st = BuildLocalCteScope(stmt.ctes, catalog, params, nullptr,
-                                           nullptr, &delete_cte_scope);
+    if (Status cte_st = BuildLocalCteScope(
+            stmt.ctes, stmt.with_recursive, catalog, params, nullptr, nullptr,
+            &delete_cte_scope, &bound->ctes);
         !cte_st.ok()) {
       return cte_st;
     }
@@ -2138,10 +2146,6 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   if (!ctx_st.ok()) {
     return ctx_st;
   }
-
-  auto bound = std::make_unique<BoundDelete>();
-  bound->table = table;
-  bound->table_index = target_table_index;
 
   // Bind optional `USING` table expression and merge its relation bindings and
   // output columns into `ctx` (rejecting duplicate effective names with `42712`).
@@ -2356,6 +2360,8 @@ void CollectViewTableRefDeps(
   switch (ref->kind) {
     case BoundTableRefKind::BASE_TABLE:
     case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
       return;
 
     case BoundTableRefKind::JOIN: {
@@ -2390,6 +2396,26 @@ void CollectViewTableRefDeps(
 void CollectViewSelectDepsImpl(
     const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
     std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+  for (const auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr) {
+      CollectViewSelectDepsImpl(*cte->query, view_state, out_cols);
+    }
+    if (cte->anchor_query != nullptr) {
+      CollectViewSelectDepsImpl(*cte->anchor_query, view_state, out_cols);
+    }
+    if (cte->recursive_query != nullptr) {
+      CollectViewSelectDepsImpl(*cte->recursive_query, view_state, out_cols);
+    }
+    for (const BoundOrderByItem& ob : cte->recursive_order_by) {
+      CollectViewExprDeps(ob.expr.get(), view_state, out_cols);
+    }
+    CollectViewExprDeps(cte->recursive_limit.get(), view_state, out_cols);
+    CollectViewExprDeps(cte->recursive_offset.get(), view_state, out_cols);
+  }
+
   if (sel.set_left != nullptr) {
     CollectViewSelectDepsImpl(*sel.set_left, view_state, out_cols);
   }

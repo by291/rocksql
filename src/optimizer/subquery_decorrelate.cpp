@@ -96,6 +96,32 @@ bool HasOuterRefInSelect(const BoundSelect& sel, uint32_t min_depth) {
 // Checks every clause of `sel` EXCEPT its own top-level `where_expr` (though
 // nested derived tables in `from_ref` still inspect their own `where_expr`).
 bool HasOuterRefInSelectNonWhere(const BoundSelect& sel) {
+  for (const auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr && HasOuterRefInSelect(*cte->query, 1)) {
+      return true;
+    }
+    if (cte->anchor_query != nullptr &&
+        HasOuterRefInSelect(*cte->anchor_query, 1)) {
+      return true;
+    }
+    if (cte->recursive_query != nullptr &&
+        HasOuterRefInSelect(*cte->recursive_query, 1)) {
+      return true;
+    }
+    for (const BoundOrderByItem& ob : cte->recursive_order_by) {
+      if (HasOuterRef(ob.expr.get(), 1)) {
+        return true;
+      }
+    }
+    if (HasOuterRef(cte->recursive_limit.get(), 1) ||
+        HasOuterRef(cte->recursive_offset.get(), 1)) {
+      return true;
+    }
+  }
+
   if (sel.set_left != nullptr && HasOuterRefInSelectNonWhere(*sel.set_left)) {
     return true;
   }
@@ -326,12 +352,12 @@ bool TryDecorrelateCorrelatedExists(std::unique_ptr<LogicalPlanNode>* current,
   }
 
   BoundSelect& inner = *sub.subquery;
-  if (inner.set_op != ast::SetOpKind::NONE || !inner.values_rows.empty() ||
-      inner.from_ref == nullptr || inner.where_expr == nullptr ||
-      !inner.group_by.empty() || !inner.grouping_sets.empty() ||
-      !inner.aggregates.empty() || !inner.grouping_funcs.empty() ||
-      inner.having_expr != nullptr || inner.limit != nullptr ||
-      inner.offset != nullptr) {
+  if (!inner.ctes.empty() || inner.set_op != ast::SetOpKind::NONE ||
+      !inner.values_rows.empty() || inner.from_ref == nullptr ||
+      inner.where_expr == nullptr || !inner.group_by.empty() ||
+      !inner.grouping_sets.empty() || !inner.aggregates.empty() ||
+      !inner.grouping_funcs.empty() || inner.having_expr != nullptr ||
+      inner.limit != nullptr || inner.offset != nullptr) {
     return false;
   }
 

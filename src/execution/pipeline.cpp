@@ -61,6 +61,8 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->memory_manager = caller_ctx->memory_manager;
     effective->work_mem_bytes = caller_ctx->work_mem_bytes;
     effective->spill_dir = caller_ctx->spill_dir;
+    effective->cte_registry = caller_ctx->cte_registry;
+    effective->work_table_registry = caller_ctx->work_table_registry;
   }
 
   effective->txn =
@@ -72,6 +74,12 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
 
   if (effective->subquery_cache == nullptr) {
     effective->subquery_cache = std::make_shared<SubqueryExecCache>();
+  }
+  if (effective->cte_registry == nullptr) {
+    effective->cte_registry = std::make_shared<CteExecRegistry>();
+  }
+  if (effective->work_table_registry == nullptr) {
+    effective->work_table_registry = std::make_shared<WorkTableRegistry>();
   }
   return effective;
 }
@@ -223,17 +231,23 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
       // For `INDEX_NESTED_LOOP_JOIN`, `children[1]` is the inner probed
       // `IndexScan` executed once per outer row (`loops` starts at 0 and
       // increments per outer row inside `IndexNestedLoopProbeOp`).
-      const bool child_inc =
-          increment_loops &&
-          !(node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1);
+      // For `RECURSIVE_UNION`, `children[0]` (anchor) and `children[1]`
+      // (recursive term) are invoked dynamically by `RecursiveUnionSource`,
+      // which calls `PipelineBuilder::BuildExecutor` per execution so `anchor`
+      // gets `loops=1` and `recursive` gets exact `loops=K` (or 0 when
+      // anchor yields 0 rows).
+      const bool skip_auto_loop =
+          (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1) ||
+          (node.kind == PhysicalPlanKind::RECURSIVE_UNION);
+      const bool child_inc = increment_loops && !skip_auto_loop;
       RegisterPlanTelemetry(*child, telemetry, child_inc);
     }
   }
 }
 
 // Increments `loops` by 1 for every operator in `node`'s direct plan tree
-// (stopping before nested subplans and INLJ inner probes, which increment only
-// when they themselves are invoked).
+// (stopping before nested subplans, INLJ inner probes, and `RECURSIVE_UNION`
+// sub-branches, which increment only when they themselves are invoked).
 void IncrementPlanLoops(const PhysicalPlanNode& node,
                         detail::PipelineTelemetryTable* telemetry) {
   if (telemetry == nullptr) {
@@ -243,8 +257,10 @@ void IncrementPlanLoops(const PhysicalPlanNode& node,
   telemetry->IncrementLoops(&node);
   for (size_t ci = 0; ci < node.children.size(); ++ci) {
     const auto& child = node.children[ci];
-    if (child != nullptr &&
-        !(node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1)) {
+    const bool skip_auto_loop =
+        (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1) ||
+        (node.kind == PhysicalPlanKind::RECURSIVE_UNION);
+    if (child != nullptr && !skip_auto_loop) {
       IncrementPlanLoops(*child, telemetry);
     }
   }
@@ -427,6 +443,70 @@ Status BuildPipelineChain(
       record_source_plan(&node);
       return Status::Ok();
     }
+
+    case PhysicalPlanKind::CTE_ANCHOR: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: materialized CTE requires multi-pipeline "
+            "executor");
+      }
+      if (node.children.size() != 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalCteAnchorNode expected 2 children");
+      }
+      if (exec_ctx == nullptr || exec_ctx->cte_registry == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: CTE_ANCHOR missing ExecContext cte_registry");
+      }
+
+      const auto& anc = static_cast<const PhysicalCteAnchorNode&>(node);
+      std::vector<LogicalType> prod_types =
+          ExtractSchemaTypes(anc.children[0]->schema);
+      auto state = std::make_shared<CteMaterializeState>(
+          std::move(prod_types), exec_ctx, telemetry, &node);
+
+      std::unique_ptr<PhysicalSource> p_src;
+      const PhysicalPlanNode* p_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> p_ops;
+      std::vector<const PhysicalPlanNode*> p_op_plans;
+      if (Status st = BuildPipelineChain(
+              *anc.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              &p_src, &p_src_plan, &p_ops, &p_op_plans);
+          !st.ok()) {
+        return st;
+      }
+      pipelines->push_back(std::make_unique<Pipeline>(
+          std::move(p_src), std::move(p_ops),
+          std::make_unique<CteMaterializeSink>(state, exec_ctx), p_src_plan,
+          std::move(p_op_plans), &node, telemetry, exec_ctx));
+
+      // Always overwrite (never `try_emplace`) so repeated executions inside
+      // correlated subqueries or recursive terms never observe stale buffers.
+      (*exec_ctx->cte_registry)[anc.cte_id] = std::move(state);
+
+      return BuildPipelineChain(*anc.children[1], txn, allow_m3, exec_ctx,
+                                telemetry, pipelines, out_source,
+                                out_source_plan, out_operators, out_op_plans,
+                                out_dml_returning_state);
+    }
+
+    case PhysicalPlanKind::CTE_SCAN: {
+      const auto& cs = static_cast<const PhysicalCteScanNode&>(node);
+      *out_source = std::make_unique<CteScanSource>(
+          cs.cte_id, ExtractSchemaTypes(cs.schema), exec_ctx);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
+    case PhysicalPlanKind::RECURSIVE_UNION:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "feature not supported: WITH RECURSIVE execution not yet wired");
 
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
@@ -1198,6 +1278,56 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::CTE_ANCHOR: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: materialized CTE requires multi-pipeline "
+            "executor");
+      }
+      if (plan.children.size() != 2 || plan.children[0] == nullptr ||
+          plan.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalCteAnchorNode expected 2 children");
+      }
+      if (exec_ctx == nullptr || exec_ctx->cte_registry == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: CTE_ANCHOR missing ExecContext cte_registry");
+      }
+
+      const auto& anc = static_cast<const PhysicalCteAnchorNode&>(plan);
+      std::vector<LogicalType> prod_types =
+          ExtractSchemaTypes(anc.children[0]->schema);
+      auto state = std::make_shared<CteMaterializeState>(
+          std::move(prod_types), exec_ctx, telemetry, &plan);
+
+      std::unique_ptr<PhysicalSource> p_src;
+      const PhysicalPlanNode* p_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> p_ops;
+      std::vector<const PhysicalPlanNode*> p_op_plans;
+      if (Status st = BuildPipelineChain(
+              *anc.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              &p_src, &p_src_plan, &p_ops, &p_op_plans);
+          !st.ok()) {
+        return st;
+      }
+      pipelines->push_back(std::make_unique<Pipeline>(
+          std::move(p_src), std::move(p_ops),
+          std::make_unique<CteMaterializeSink>(state, exec_ctx), p_src_plan,
+          std::move(p_op_plans), &plan, telemetry, exec_ctx));
+
+      // Overwrite existing entry for re-entrant / correlated executions.
+      (*exec_ctx->cte_registry)[anc.cte_id] = std::move(state);
+
+      // Recurse into `BuildRootComponents` so consumer plans rooted at
+      // non-`RETURNING` DML (`INSERT` / `UPDATE` / `DELETE`) wire their DML
+      // sinks cleanly without falling through `BuildPipelineChain`.
+      return BuildRootComponents(*anc.children[1], txn, catalog, allow_m3,
+                                 exec_ctx, telemetry, pipelines, out);
+    }
+
     case PhysicalPlanKind::SEQ_SCAN:
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:
@@ -1205,6 +1335,9 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::SET_OP:
+    case PhysicalPlanKind::CTE_SCAN:
+    case PhysicalPlanKind::RECURSIVE_UNION:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
     case PhysicalPlanKind::FILTER:
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::HASH_AGG:
@@ -2211,10 +2344,20 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       root.source_plan, std::move(root.op_plans), root.sink_plan,
       active_telemetry, effective_ctx.get()));
 
+  // Unwrap any leading `PhysicalCteAnchorNode`s so `PipelineExecutor::Execute`
+  // recognizes non-`RETURNING` DML roots (`INSERT` / `UPDATE` / `DELETE`) and
+  // attributes `rows_affected()` telemetry to the actual DML operator node.
+  const PhysicalPlanNode* effective_root = &plan;
+  while (effective_root->kind == PhysicalPlanKind::CTE_ANCHOR &&
+         effective_root->children.size() >= 2 &&
+         effective_root->children[1] != nullptr) {
+    effective_root = effective_root->children[1].get();
+  }
+
   return std::make_unique<PipelineExecutor>(
       std::move(pipelines), std::move(owned_telemetry), active_telemetry,
-      std::move(effective_ctx), plan.kind, &plan, root.result_sink,
-      root.insert_sink, root.update_sink, root.delete_sink,
+      std::move(effective_ctx), effective_root->kind, effective_root,
+      root.result_sink, root.insert_sink, root.update_sink, root.delete_sink,
       std::move(root.dml_returning_state));
 }
 

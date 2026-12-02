@@ -69,6 +69,12 @@ struct ColumnBinding {
 // branches, and optimizer-created operators never collide.
 [[nodiscard]] uint64_t AllocateTableIndex() noexcept;
 
+// Allocates a globally unique, monotonically increasing CTE identifier (`>= 1`)
+// shared between a `BoundCteDef` producer and all of its `BoundCteScanRef` /
+// `BoundWorkTableRef` consumers (and runtime `CteExecRegistry` /
+// `WorkTableRegistry` slots).
+[[nodiscard]] uint64_t AllocateCteId() noexcept;
+
 // Discriminator for bound expression nodes.
 enum class BoundExprKind {
   CONSTANT,

@@ -240,7 +240,9 @@ enum class BoundTableRefKind {
   SUBQUERY,
   VIRTUAL_TABLE,
   JOIN,
-  TABLE_FUNC
+  TABLE_FUNC,
+  CTE_SCAN,
+  WORK_TABLE
 };
 
 // Base class for bound `FROM` trees giving every joined column a flat 0-based
@@ -351,6 +353,98 @@ struct BoundTableFuncRef : BoundTableRef {
         table_index(tbl_idx) {}
 };
 
+// Reference to a bound CTE (`WITH name AS (...)`) inside a `FROM` tree.
+// Carries the CTE's resolved output column names and types so standalone
+// subquery planners (which do not inherit the enclosing `PlannerCteMap`) can
+// emit `LogicalCteScan` directly.
+struct BoundCteScanRef : BoundTableRef {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  std::string alias;
+  std::vector<std::string> col_names;
+  std::vector<LogicalType> col_types;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
+  BoundCteScanRef(uint64_t id, std::string name, std::string tbl_alias,
+                  std::vector<std::string> cols, std::vector<LogicalType> types,
+                  uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+      : BoundTableRef(BoundTableRefKind::CTE_SCAN),
+        cte_id(id),
+        cte_name(std::move(name)),
+        alias(std::move(tbl_alias)),
+        col_names(std::move(cols)),
+        col_types(std::move(types)),
+        table_index(tbl_idx) {}
+};
+
+// Self-reference to an active recursive CTE's working table inside its
+// recursive term (`WITH RECURSIVE c AS (anchor UNION [ALL] ... FROM c)`).
+struct BoundWorkTableRef : BoundTableRef {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  std::string alias;
+  std::vector<std::string> col_names;
+  std::vector<LogicalType> col_types;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
+  BoundWorkTableRef(uint64_t id, std::string name, std::string tbl_alias,
+                    std::vector<std::string> cols,
+                    std::vector<LogicalType> types,
+                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+      : BoundTableRef(BoundTableRefKind::WORK_TABLE),
+        cte_id(id),
+        cte_name(std::move(name)),
+        alias(std::move(tbl_alias)),
+        col_names(std::move(cols)),
+        col_types(std::move(types)),
+        table_index(tbl_idx) {}
+};
+
+// Bound `WITH [RECURSIVE]` CTE definition attached in topological order to its
+// owning `BoundSelect`, `BoundInsert`, `BoundUpdate`, or `BoundDelete`.
+//
+// Invariants:
+//   - For non-recursive CTEs (`is_recursive == false`), `query` holds the
+//     bound CTE body while `anchor_query` and `recursive_query` are null.
+//   - For recursive CTEs (`is_recursive == true`), `query` is null,
+//     `anchor_query` and `recursive_query` hold the non-recursive and
+//     recursive terms, `union_all` distinguishes `UNION ALL` from `UNION`
+//     (distinct), and `recursive_order_by` / `recursive_limit` /
+//     `recursive_offset` hold any outer clauses attached to the recursive
+//     `UNION` node (referencing `recursive_output_table_index`).
+//   - `ref_count`, `contains_volatile`, and `referenced_in_subquery` drive
+//     PostgreSQL 12+ auto-materialization policy in `LogicalPlanner`.
+struct BoundCteDef {
+  uint64_t cte_id = 0;
+  std::string name;
+  ast::CteMaterialize materialize = ast::CteMaterialize::DEFAULT;
+  std::vector<std::string> col_names;
+  std::vector<LogicalType> col_types;
+
+  std::unique_ptr<BoundSelect> query;
+
+  bool is_recursive = false;
+  bool union_all = true;
+  std::unique_ptr<BoundSelect> anchor_query;
+  std::unique_ptr<BoundSelect> recursive_query;
+  uint64_t recursive_output_table_index = ColumnBinding::kInvalidTableIndex;
+  std::vector<BoundOrderByItem> recursive_order_by;
+  std::unique_ptr<BoundExpr> recursive_limit;
+  std::unique_ptr<BoundExpr> recursive_offset;
+
+  uint32_t ref_count = 0;
+  bool contains_volatile = false;
+  bool referenced_in_subquery = false;
+
+  BoundCteDef() noexcept;
+  ~BoundCteDef();
+
+  BoundCteDef(const BoundCteDef&) = delete;
+  BoundCteDef& operator=(const BoundCteDef&) = delete;
+  BoundCteDef(BoundCteDef&&) noexcept;
+  BoundCteDef& operator=(BoundCteDef&&) noexcept;
+};
+
 // Single bound `ORDER BY` sort key with resolved `is_desc` and `nulls_first`.
 // `BoundOrderByItem` is defined in `binder/bound_expr.hpp` so both
 // `BoundWindowExpr` and `BoundSelect` share it without circular includes.
@@ -376,6 +470,9 @@ struct BoundRowLockTarget {
 //   - `aggregates` contains the deduplicated set of all `BoundAggExpr` nodes
 //     referenced across `select_list`, `having_expr`, and `order_by`.
 struct BoundSelect : BoundStatement {
+  // Bound `WITH [RECURSIVE]` CTE definitions in topological dependency order.
+  std::vector<std::unique_ptr<BoundCteDef>> ctes;
+
   ast::SetOpKind set_op = ast::SetOpKind::NONE;
   std::unique_ptr<BoundSelect> set_left;
   std::unique_ptr<BoundSelect> set_right;
@@ -440,6 +537,11 @@ inline BoundSelect::BoundSelect() noexcept
     : BoundStatement(BoundStmtKind::SELECT) {}
 
 inline BoundSelect::~BoundSelect() = default;
+
+inline BoundCteDef::BoundCteDef() noexcept = default;
+inline BoundCteDef::~BoundCteDef() = default;
+inline BoundCteDef::BoundCteDef(BoundCteDef&&) noexcept = default;
+inline BoundCteDef& BoundCteDef::operator=(BoundCteDef&&) noexcept = default;
 
 // Bound `BEGIN` / `START TRANSACTION` with optional isolation level, access
 // mode, and deferrable flag (`std::nullopt` inherits session defaults at
@@ -630,6 +732,7 @@ struct BoundOnConflict {
 //     `LogicalPlanner::BuildInsertPlan` aligns & casts `source_query`'s outputs
 //     into `[0 .. user_col_count - 1]`.
 struct BoundInsert : BoundStatement {
+  std::vector<std::unique_ptr<BoundCteDef>> ctes;
   std::shared_ptr<const TableCatalogEntry> table;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<uint32_t> column_indices;
@@ -652,6 +755,7 @@ struct BoundInsert : BoundStatement {
 // scope (`table_index` + `from_ref`) and coerced to the target column's
 // declared `LogicalType`.
 struct BoundUpdate : BoundStatement {
+  std::vector<std::unique_ptr<BoundCteDef>> ctes;
   std::shared_ptr<const TableCatalogEntry> table;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::unique_ptr<BoundTableRef> from_ref;
@@ -666,6 +770,7 @@ struct BoundUpdate : BoundStatement {
 // Bound `[WITH ...] DELETE FROM table [USING using_ref] [WHERE predicate]
 // [RETURNING ...]`.
 struct BoundDelete : BoundStatement {
+  std::vector<std::unique_ptr<BoundCteDef>> ctes;
   std::shared_ptr<const TableCatalogEntry> table;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::unique_ptr<BoundTableRef> using_ref;

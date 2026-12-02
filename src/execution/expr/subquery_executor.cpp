@@ -313,6 +313,8 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.memory_manager = ctx->memory_manager;
       uncorr_ctx.work_mem_bytes = ctx->work_mem_bytes;
       uncorr_ctx.spill_dir = ctx->spill_dir;
+      uncorr_ctx.cte_registry = ctx->cte_registry;
+      uncorr_ctx.work_table_registry = ctx->work_table_registry;
 
       auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -394,6 +396,8 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   row_ctx.memory_manager = ctx->memory_manager;
   row_ctx.work_mem_bytes = ctx->work_mem_bytes;
   row_ctx.spill_dir = ctx->spill_dir;
+  row_ctx.cte_registry = ctx->cte_registry;
+  row_ctx.work_table_registry = ctx->work_table_registry;
 
   out->Reset(count);
   std::string scratch_key;

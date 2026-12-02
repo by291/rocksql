@@ -1652,6 +1652,15 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::SET_OP:
+    case PhysicalPlanKind::CTE_SCAN:
+    case PhysicalPlanKind::RECURSIVE_UNION:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
+      return std::vector<ColumnStatSource>(node.schema.size());
+
+    case PhysicalPlanKind::CTE_ANCHOR:
+      if (node.children.size() >= 2 && node.children[1] != nullptr) {
+        return ResolvePhysicalColumnSources(*node.children[1], catalog);
+      }
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case PhysicalPlanKind::FILTER: {
@@ -2317,6 +2326,32 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     case LogicalPlanKind::TABLE_FUNC:
       return CostEstimate{10.0, 5.0, 0.0};
 
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
+      return CostEstimate{100.0, 10.0, 0.0};
+
+    case LogicalPlanKind::CTE_ANCHOR: {
+      if (node.children.size() < 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate pe = EstimateLogicalPlan(*node.children[0], catalog);
+      const CostEstimate ce = EstimateLogicalPlan(*node.children[1], catalog);
+      return CostEstimate{ce.rows, pe.cost + ce.cost,
+                          pe.cost + ce.startup_cost};
+    }
+
+    case LogicalPlanKind::RECURSIVE_UNION: {
+      if (node.children.size() < 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate ae = EstimateLogicalPlan(*node.children[0], catalog);
+      const CostEstimate re = EstimateLogicalPlan(*node.children[1], catalog);
+      const double est_rows = std::max(1.0, ae.rows * 10.0);
+      return CostEstimate{est_rows, ae.cost + re.cost * 10.0, ae.startup_cost};
+    }
+
     case LogicalPlanKind::WINDOW: {
       const auto& win = static_cast<const LogicalWindow&>(node);
       if (win.children.empty() || win.children[0] == nullptr) {
@@ -2679,6 +2714,34 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::TABLE_FUNC:
       return CostEstimate{10.0, 5.0, 0.0};
+
+    case PhysicalPlanKind::CTE_SCAN:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
+      return CostEstimate{100.0, 10.0, 0.0};
+
+    case PhysicalPlanKind::CTE_ANCHOR: {
+      if (node.children.size() < 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& prod = *node.children[0];
+      const PhysicalPlanNode& cons = *node.children[1];
+      return CostEstimate{cons.estimated_rows,
+                          prod.estimated_cost + cons.estimated_cost,
+                          prod.estimated_cost + cons.estimated_startup_cost};
+    }
+
+    case PhysicalPlanKind::RECURSIVE_UNION: {
+      if (node.children.size() < 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& anc = *node.children[0];
+      const PhysicalPlanNode& rec = *node.children[1];
+      const double est_rows = std::max(1.0, anc.estimated_rows * 10.0);
+      return CostEstimate{est_rows, anc.estimated_cost + rec.estimated_cost * 10.0,
+                          anc.estimated_startup_cost};
+    }
 
     case PhysicalPlanKind::WINDOW: {
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
@@ -3511,6 +3574,15 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::RECURSIVE_UNION:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
+      return {};
+
+    case LogicalPlanKind::CTE_ANCHOR:
+      if (node.children.size() >= 2 && node.children[1] != nullptr) {
+        return ResolveLogicalColumnStatMap(*node.children[1], catalog);
+      }
       return {};
 
     case LogicalPlanKind::FILTER: {

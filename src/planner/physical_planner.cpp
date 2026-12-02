@@ -1350,6 +1350,68 @@ Result<LoweredPlan> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::CTE_ANCHOR: {
+      const auto& anc = static_cast<const LogicalCteAnchor&>(logical);
+      if (anc.children.size() < 2 || anc.children[0] == nullptr ||
+          anc.children[1] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalCteAnchor expected 2 children");
+      }
+      auto prod_res =
+          LowerLogicalNode(*anc.children[0], OrderSpec{}, std::nullopt, lctx);
+      if (!prod_res.ok()) {
+        return prod_res.status();
+      }
+      auto cons_res = LowerLogicalNode(*anc.children[1], required_order,
+                                       enclosing_limit_rows, lctx);
+      if (!cons_res.ok()) {
+        return cons_res.status();
+      }
+      out_props = std::move(cons_res.value().props);
+      phys = std::make_unique<PhysicalCteAnchorNode>(
+          anc.cte_id, anc.cte_name, anc.is_recursive,
+          std::move(prod_res.value().node), std::move(cons_res.value().node));
+      break;
+    }
+
+    case LogicalPlanKind::CTE_SCAN: {
+      const auto& cs = static_cast<const LogicalCteScan&>(logical);
+      phys = std::make_unique<PhysicalCteScanNode>(cs.cte_id, cs.cte_name,
+                                                   cs.alias, cs.schema);
+      break;
+    }
+
+    case LogicalPlanKind::RECURSIVE_UNION: {
+      const auto& ru = static_cast<const LogicalRecursiveUnion&>(logical);
+      if (ru.children.size() < 2 || ru.children[0] == nullptr ||
+          ru.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner: LogicalRecursiveUnion expected 2 children");
+      }
+      auto anc_res =
+          LowerLogicalNode(*ru.children[0], OrderSpec{}, std::nullopt, lctx);
+      if (!anc_res.ok()) {
+        return anc_res.status();
+      }
+      auto rec_res =
+          LowerLogicalNode(*ru.children[1], OrderSpec{}, std::nullopt, lctx);
+      if (!rec_res.ok()) {
+        return rec_res.status();
+      }
+      phys = std::make_unique<PhysicalRecursiveUnionNode>(
+          ru.cte_id, ru.cte_name, ru.union_all, ru.schema,
+          std::move(anc_res.value().node), std::move(rec_res.value().node));
+      break;
+    }
+
+    case LogicalPlanKind::WORK_TABLE_SCAN: {
+      const auto& wt = static_cast<const LogicalWorkTableScan&>(logical);
+      phys = std::make_unique<PhysicalWorkTableScanNode>(wt.cte_id, wt.cte_name,
+                                                         wt.alias, wt.schema);
+      break;
+    }
+
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(logical);
       if (filter.children.size() != 1 || filter.children[0] == nullptr) {

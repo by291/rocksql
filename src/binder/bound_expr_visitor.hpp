@@ -438,6 +438,8 @@ bool ForEachChildTableRef(const BoundTableRef& ref, Fn&& fn) {
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::SUBQUERY:
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
       return true;
 
     case BoundTableRefKind::JOIN: {
@@ -465,6 +467,8 @@ bool ForEachChildTableRefMut(BoundTableRef& ref, Fn&& fn) {
     case BoundTableRefKind::VIRTUAL_TABLE:
     case BoundTableRefKind::SUBQUERY:
     case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
       return true;
 
     case BoundTableRefKind::JOIN: {
@@ -493,6 +497,8 @@ bool VisitBoundTableRefExprs(const BoundTableRef& ref, ExprFn&& fn) {
   switch (ref.kind) {
     case BoundTableRefKind::BASE_TABLE:
     case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
       return true;
 
     case BoundTableRefKind::SUBQUERY: {
@@ -539,6 +545,8 @@ bool VisitBoundTableRefExprsMut(BoundTableRef& ref, ExprFn&& fn) {
   switch (ref.kind) {
     case BoundTableRefKind::BASE_TABLE:
     case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::CTE_SCAN:
+    case BoundTableRefKind::WORK_TABLE:
       return true;
 
     case BoundTableRefKind::SUBQUERY: {
@@ -602,6 +610,31 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
   }
   if (sel.set_right != nullptr && !VisitBoundSelectExprs(*sel.set_right, fn)) {
     return false;
+  }
+
+  for (const auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr && !VisitBoundSelectExprs(*cte->query, fn)) {
+      return false;
+    }
+    if (cte->anchor_query != nullptr &&
+        !VisitBoundSelectExprs(*cte->anchor_query, fn)) {
+      return false;
+    }
+    if (cte->recursive_query != nullptr &&
+        !VisitBoundSelectExprs(*cte->recursive_query, fn)) {
+      return false;
+    }
+    for (const BoundOrderByItem& ob : cte->recursive_order_by) {
+      if (!visit(ob.expr)) {
+        return false;
+      }
+    }
+    if (!visit(cte->recursive_limit) || !visit(cte->recursive_offset)) {
+      return false;
+    }
   }
 
   for (const auto& row : sel.values_rows) {
@@ -682,6 +715,31 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
   if (sel.set_right != nullptr &&
       !VisitBoundSelectExprsMut(*sel.set_right, fn)) {
     return false;
+  }
+
+  for (auto& cte : sel.ctes) {
+    if (cte == nullptr) {
+      continue;
+    }
+    if (cte->query != nullptr && !VisitBoundSelectExprsMut(*cte->query, fn)) {
+      return false;
+    }
+    if (cte->anchor_query != nullptr &&
+        !VisitBoundSelectExprsMut(*cte->anchor_query, fn)) {
+      return false;
+    }
+    if (cte->recursive_query != nullptr &&
+        !VisitBoundSelectExprsMut(*cte->recursive_query, fn)) {
+      return false;
+    }
+    for (BoundOrderByItem& ob : cte->recursive_order_by) {
+      if (!visit(ob.expr)) {
+        return false;
+      }
+    }
+    if (!visit(cte->recursive_limit) || !visit(cte->recursive_offset)) {
+      return false;
+    }
   }
 
   for (auto& row : sel.values_rows) {

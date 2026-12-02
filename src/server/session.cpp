@@ -341,6 +341,13 @@ bool IsLockFreeSelectNode(
   }
 
   std::unordered_set<std::string_view> ctes = outer_ctes;
+  if (sel.with_recursive) {
+    for (const ast::CteDef& cte : sel.ctes) {
+      if (!cte.name.empty()) {
+        ctes.insert(cte.name);
+      }
+    }
+  }
   for (const ast::CteDef& cte : sel.ctes) {
     if (cte.query == nullptr || !IsLockFreeSelectNode(*cte.query, ctes)) {
       return false;
@@ -2415,22 +2422,32 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
   std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
 
+  // Unwrap leading `PhysicalCteAnchorNode`s to inspect the true consumer kind
+  // (`WITH ... INSERT/UPDATE/DELETE` without `RETURNING` wraps the DML sink
+  // beneath one or more `CTE_ANCHOR` nodes).
+  const PhysicalPlanNode* effective_plan = prepared.physical_plan.get();
+  while (effective_plan->kind == PhysicalPlanKind::CTE_ANCHOR &&
+         effective_plan->children.size() >= 2 &&
+         effective_plan->children[1] != nullptr) {
+    effective_plan = effective_plan->children[1].get();
+  }
+
   QueryResult result;
-  if (prepared.physical_plan->kind == PhysicalPlanKind::INSERT) {
+  if (effective_plan->kind == PhysicalPlanKind::INSERT) {
     const uint64_t affected = exec->rows_affected();
     result.command_tag = fmt::format("INSERT 0 {}", affected);
     result.rows_affected = affected;
     return result;
   }
 
-  if (prepared.physical_plan->kind == PhysicalPlanKind::UPDATE) {
+  if (effective_plan->kind == PhysicalPlanKind::UPDATE) {
     const uint64_t affected = exec->rows_affected();
     result.command_tag = fmt::format("UPDATE {}", affected);
     result.rows_affected = affected;
     return result;
   }
 
-  if (prepared.physical_plan->kind == PhysicalPlanKind::DELETE) {
+  if (effective_plan->kind == PhysicalPlanKind::DELETE) {
     const uint64_t affected = exec->rows_affected();
     result.command_tag = fmt::format("DELETE {}", affected);
     result.rows_affected = affected;
@@ -2654,12 +2671,20 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   }
   PreparedExecutionPlan prepared = std::move(prepared_res).value();
 
-  // Plain non-`RETURNING` DML (`INSERT`, `UPDATE`, `DELETE`) executes directly
-  // via `ExecutePhysicalPlanInTxn` with no result rows to stream.
+  // Plain non-`RETURNING` DML (`INSERT`, `UPDATE`, `DELETE`) — including DML
+  // wrapped beneath one or more materialized `PhysicalCteAnchorNode`s —
+  // executes directly via `ExecutePhysicalPlanInTxn` with no result rows.
+  const PhysicalPlanNode* effective_plan = prepared.physical_plan.get();
+  while (effective_plan->kind == PhysicalPlanKind::CTE_ANCHOR &&
+         effective_plan->children.size() >= 2 &&
+         effective_plan->children[1] != nullptr) {
+    effective_plan = effective_plan->children[1].get();
+  }
+
   const bool is_streamable_plan =
-      prepared.physical_plan->kind != PhysicalPlanKind::INSERT &&
-      prepared.physical_plan->kind != PhysicalPlanKind::UPDATE &&
-      prepared.physical_plan->kind != PhysicalPlanKind::DELETE;
+      effective_plan->kind != PhysicalPlanKind::INSERT &&
+      effective_plan->kind != PhysicalPlanKind::UPDATE &&
+      effective_plan->kind != PhysicalPlanKind::DELETE;
 
   if (!is_streamable_plan) {
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
@@ -2682,9 +2707,9 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     QueryResult result;
     const uint64_t affected = exec->rows_affected();
     result.rows_affected = affected;
-    if (prepared.physical_plan->kind == PhysicalPlanKind::INSERT) {
+    if (effective_plan->kind == PhysicalPlanKind::INSERT) {
       result.command_tag = fmt::format("INSERT 0 {}", affected);
-    } else if (prepared.physical_plan->kind == PhysicalPlanKind::UPDATE) {
+    } else if (effective_plan->kind == PhysicalPlanKind::UPDATE) {
       result.command_tag = fmt::format("UPDATE {}", affected);
     } else {
       result.command_tag = fmt::format("DELETE {}", affected);

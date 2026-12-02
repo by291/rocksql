@@ -188,6 +188,10 @@ enum class LogicalPlanKind {
   VALUES,
   UNION,
   SET_OP,
+  CTE_ANCHOR,
+  CTE_SCAN,
+  RECURSIVE_UNION,
+  WORK_TABLE_SCAN,
   FILTER,
   PROJECTION,
   SUBQUERY,
@@ -400,6 +404,97 @@ struct LogicalSetOp : LogicalPlanNode {
     bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(left));
     children.push_back(std::move(right));
+  }
+};
+
+// Materialized CTE anchor evaluating `children[0]` (producer) once into a
+// spillable `CteMaterializeState` keyed by `cte_id`, then executing
+// `children[1]` (consumer) whose `LogicalCteScan` leaves read that buffer.
+struct LogicalCteAnchor : LogicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  bool is_recursive = false;
+
+  LogicalCteAnchor(uint64_t id, std::string name, bool recursive,
+                   std::unique_ptr<LogicalPlanNode> producer,
+                   std::unique_ptr<LogicalPlanNode> consumer)
+      : LogicalPlanNode(LogicalPlanKind::CTE_ANCHOR, consumer->schema,
+                        consumer->bindings),
+        cte_id(id),
+        cte_name(std::move(name)),
+        is_recursive(recursive) {
+    children.push_back(std::move(producer));
+    children.push_back(std::move(consumer));
+  }
+};
+
+// Leaf scan reading from a materialized `LogicalCteAnchor` identified by
+// `cte_id`. Each scan site owns its own `table_index` so self-joins
+// (`FROM c a JOIN c b`) keep disjoint logical column bindings.
+struct LogicalCteScan : LogicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  std::string alias;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
+  LogicalCteScan(uint64_t id, std::string name, std::string scan_alias,
+                 std::vector<ColumnSchema> out_schema,
+                 uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::CTE_SCAN, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        cte_id(id),
+        cte_name(std::move(name)),
+        alias(std::move(scan_alias)),
+        table_index(tbl_idx) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
+  }
+};
+
+// Semi-naive fixpoint operator for `WITH RECURSIVE`:
+//   - `children[0]`: non-recursive anchor term
+//   - `children[1]`: recursive term referencing `LogicalWorkTableScan(cte_id)`
+//   - `union_all`: true for `UNION ALL`, false for deduplicated `UNION`
+struct LogicalRecursiveUnion : LogicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  bool union_all = true;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
+  LogicalRecursiveUnion(uint64_t id, std::string name, bool is_union_all,
+                        std::vector<ColumnSchema> out_schema,
+                        std::unique_ptr<LogicalPlanNode> anchor,
+                        std::unique_ptr<LogicalPlanNode> recursive,
+                        uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::RECURSIVE_UNION, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        cte_id(id),
+        cte_name(std::move(name)),
+        union_all(is_union_all),
+        table_index(tbl_idx) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
+    children.push_back(std::move(anchor));
+    children.push_back(std::move(recursive));
+  }
+};
+
+// Leaf scan reading the active iteration's working table inside a
+// `LogicalRecursiveUnion`'s recursive branch (`children[1]`).
+struct LogicalWorkTableScan : LogicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  std::string alias;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
+  LogicalWorkTableScan(uint64_t id, std::string name, std::string scan_alias,
+                       std::vector<ColumnSchema> out_schema,
+                       uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::WORK_TABLE_SCAN, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        cte_id(id),
+        cte_name(std::move(name)),
+        alias(std::move(scan_alias)),
+        table_index(tbl_idx) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
   }
 };
 

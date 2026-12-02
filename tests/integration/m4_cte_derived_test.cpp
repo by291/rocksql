@@ -305,9 +305,11 @@ TEST(M4CteDerivedTest, NonRecursiveCtesChainedSelfJoinScopingAndRejections) {
                            "WITH c AS (SELECT id FROM emp) "
                            "SELECT * FROM c JOIN c ON true"),
             SqlState::DUPLICATE_ALIAS);
-  EXPECT_EQ(ExecErrorState(s.get(),
-                           "WITH RECURSIVE r AS (SELECT 1 AS x) SELECT * FROM r"),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ExecErrorState(s.get(),
+                     "WITH RECURSIVE r AS (SELECT 1 AS x) "
+                     "SEARCH BREADTH FIRST BY x SET seq SELECT * FROM r"),
+      SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(ExecErrorState(s.get(),
                            "WITH d AS (INSERT INTO dept VALUES (9, 'x', 'X')) "
                            "SELECT 1"),

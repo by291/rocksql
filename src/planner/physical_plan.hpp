@@ -52,6 +52,10 @@ enum class PhysicalPlanKind {
   VALUES,
   UNION,
   SET_OP,
+  CTE_ANCHOR,
+  CTE_SCAN,
+  RECURSIVE_UNION,
+  WORK_TABLE_SCAN,
   FILTER,
   PROJECTION,
   HASH_JOIN,
@@ -460,6 +464,78 @@ struct PhysicalDistinctNode : PhysicalPlanNode {
   }
 };
 
+// Materialized CTE anchor storing `children[0]` (producer) and `children[1]`
+// (consumer) in `PhysicalPlanNode::children` so telemetry, index-ts checks,
+// expression visitors, and EXPLAIN traverse both subplans uniformly.
+struct PhysicalCteAnchorNode : PhysicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  bool is_recursive = false;
+
+  PhysicalCteAnchorNode(uint64_t id, std::string name, bool recursive,
+                        std::unique_ptr<PhysicalPlanNode> producer,
+                        std::unique_ptr<PhysicalPlanNode> consumer)
+      : PhysicalPlanNode(PhysicalPlanKind::CTE_ANCHOR, consumer->schema),
+        cte_id(id),
+        cte_name(std::move(name)),
+        is_recursive(recursive) {
+    children.push_back(std::move(producer));
+    children.push_back(std::move(consumer));
+  }
+};
+
+// Leaf scan streaming rows from `ExecContext::cte_registry->at(cte_id)`.
+struct PhysicalCteScanNode : PhysicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  std::string alias;
+
+  PhysicalCteScanNode(uint64_t id, std::string name, std::string scan_alias,
+                      std::vector<ColumnSchema> out_schema)
+      : PhysicalPlanNode(PhysicalPlanKind::CTE_SCAN, std::move(out_schema)),
+        cte_id(id),
+        cte_name(std::move(name)),
+        alias(std::move(scan_alias)) {}
+};
+
+// Lazy streaming semi-naive fixpoint operator storing `children[0]` (anchor)
+// and `children[1]` (recursive term) in `PhysicalPlanNode::children`.
+struct PhysicalRecursiveUnionNode : PhysicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  bool union_all = true;
+
+  PhysicalRecursiveUnionNode(uint64_t id, std::string name, bool is_union_all,
+                             std::vector<ColumnSchema> out_schema,
+                             std::unique_ptr<PhysicalPlanNode> anchor,
+                             std::unique_ptr<PhysicalPlanNode> recursive)
+      : PhysicalPlanNode(PhysicalPlanKind::RECURSIVE_UNION,
+                         std::move(out_schema)),
+        cte_id(id),
+        cte_name(std::move(name)),
+        union_all(is_union_all) {
+    children.push_back(std::move(anchor));
+    children.push_back(std::move(recursive));
+  }
+};
+
+// Leaf scan reading the active iteration working table from
+// `ExecContext::work_table_registry->at(cte_id)`.
+struct PhysicalWorkTableScanNode : PhysicalPlanNode {
+  uint64_t cte_id = 0;
+  std::string cte_name;
+  std::string alias;
+
+  PhysicalWorkTableScanNode(uint64_t id, std::string name,
+                            std::string scan_alias,
+                            std::vector<ColumnSchema> out_schema)
+      : PhysicalPlanNode(PhysicalPlanKind::WORK_TABLE_SCAN,
+                         std::move(out_schema)),
+        cte_id(id),
+        cte_name(std::move(name)),
+        alias(std::move(scan_alias)) {}
+};
+
 // Row-level locking physical operator (`SELECT ... FOR UPDATE / FOR SHARE`)
 // with single-base-table `READ COMMITTED` EPQ refresh metadata and 1-row-per-push
 // streaming mode under `LIMIT`.
@@ -607,6 +683,10 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::SET_OP:
+    case PhysicalPlanKind::CTE_ANCHOR:
+    case PhysicalPlanKind::CTE_SCAN:
+    case PhysicalPlanKind::RECURSIVE_UNION:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
     case PhysicalPlanKind::DISTINCT:
       return;
 

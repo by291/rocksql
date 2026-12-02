@@ -817,12 +817,48 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return node;
 
+    case LogicalPlanKind::CTE_ANCHOR: {
+      if (node->children.size() >= 2) {
+        if (node->children[0] != nullptr) {
+          const std::vector<ColumnBinding> orig_bindings =
+              node->children[0]->bindings;
+          const std::vector<ColumnSchema> orig_schema =
+              node->children[0]->schema;
+          node->children[0] = OptimizeNode(std::move(node->children[0]),
+                                           catalog, snapshot_read_ts);
+          if (node->children[0] != nullptr &&
+              node->children[0]->bindings != orig_bindings &&
+              orig_bindings.size() == orig_schema.size()) {
+            std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+            proj_exprs.reserve(orig_bindings.size());
+            for (size_t i = 0; i < orig_bindings.size(); ++i) {
+              proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+                  orig_bindings[i], orig_schema[i].type, orig_schema[i].name));
+            }
+            node->children[0] = std::make_unique<LogicalProjection>(
+                std::move(proj_exprs), orig_schema,
+                std::move(node->children[0]), AllocateTableIndex());
+          }
+        }
+        if (node->children[1] != nullptr) {
+          node->children[1] = OptimizeNode(std::move(node->children[1]),
+                                           catalog, snapshot_read_ts);
+          node->schema = node->children[1]->schema;
+          node->bindings = node->children[1]->bindings;
+        }
+      }
+      return node;
+    }
+
     case LogicalPlanKind::UNION:
-    case LogicalPlanKind::SET_OP: {
+    case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::RECURSIVE_UNION: {
       for (auto& child : node->children) {
         if (child == nullptr) {
           continue;

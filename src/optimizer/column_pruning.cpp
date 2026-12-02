@@ -92,10 +92,31 @@ void PruneSubtree(LogicalPlanNode* node,
 
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
       return;
 
+    case LogicalPlanKind::CTE_ANCHOR: {
+      if (node->children.size() >= 2) {
+        if (node->children[0] != nullptr) {
+          std::unordered_set<ColumnBinding> prod_all(
+              node->children[0]->bindings.begin(),
+              node->children[0]->bindings.end());
+          PruneSubtree(node->children[0].get(), prod_all,
+                       /*preserve_all=*/false);
+        }
+        if (node->children[1] != nullptr) {
+          PruneSubtree(node->children[1].get(), needed_bindings, preserve_all);
+          node->schema = node->children[1]->schema;
+          node->bindings = node->children[1]->bindings;
+        }
+      }
+      return;
+    }
+
     case LogicalPlanKind::UNION:
-    case LogicalPlanKind::SET_OP: {
+    case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::RECURSIVE_UNION: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
           std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),

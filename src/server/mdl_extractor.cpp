@@ -534,6 +534,11 @@ class MdlCollector {
         // `query` / `values_rows` so CTE-shadowed names do not acquire bogus
         // relation locks while underlying base tables do.
         CteNameSet insert_ctes;
+        if (s.with_recursive) {
+          for (const ast::CteDef& cte : s.ctes) {
+            if (!cte.name.empty()) insert_ctes.insert(cte.name);
+          }
+        }
         for (const ast::CteDef& cte : s.ctes) {
           if (cte.query != nullptr) {
             WalkSelect(*cte.query, insert_ctes);
@@ -579,6 +584,11 @@ class MdlCollector {
 
         // Mirror `Binder::BuildLocalCteScope`'s sequential lexical CTE scope.
         CteNameSet update_ctes;
+        if (s.with_recursive) {
+          for (const ast::CteDef& cte : s.ctes) {
+            if (!cte.name.empty()) update_ctes.insert(cte.name);
+          }
+        }
         for (const ast::CteDef& cte : s.ctes) {
           if (cte.query != nullptr) {
             WalkSelect(*cte.query, update_ctes);
@@ -608,6 +618,11 @@ class MdlCollector {
                   /*check_virtual_unqualified=*/true);
 
         CteNameSet delete_ctes;
+        if (s.with_recursive) {
+          for (const ast::CteDef& cte : s.ctes) {
+            if (!cte.name.empty()) delete_ctes.insert(cte.name);
+          }
+        }
         for (const ast::CteDef& cte : s.ctes) {
           if (cte.query != nullptr) {
             WalkSelect(*cte.query, delete_ctes);
@@ -861,6 +876,13 @@ class MdlCollector {
     // visibility: each CTE query sees outer CTEs plus strictly preceding CTEs
     // in the same `WITH` list, NOT itself, before its name enters `local_ctes`.
     CteNameSet local_ctes = outer_ctes;
+    if (sel.with_recursive) {
+      for (const ast::CteDef& cte : sel.ctes) {
+        if (!cte.name.empty()) {
+          local_ctes.insert(cte.name);
+        }
+      }
+    }
     for (const ast::CteDef& cte : sel.ctes) {
       if (cte.query != nullptr) {
         WalkSelect(*cte.query, local_ctes);

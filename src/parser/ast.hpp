@@ -719,16 +719,27 @@ struct TableFuncExpr : TableExpr {
         col_aliases(std::move(column_aliases)) {}
 };
 
-// Single non-recursive Common Table Expression inside a `WITH` clause:
-// `name [(col_alias0, ...)] AS (SELECT ...)`.
+// Optional materialization hint on a CTE (`AS [NOT] MATERIALIZED (...)`).
+enum class CteMaterialize {
+  DEFAULT,
+  MATERIALIZED,
+  NOT_MATERIALIZED
+};
+
+// Single Common Table Expression inside a `WITH [RECURSIVE]` clause:
+// `name [(col_alias0, ...)] AS [[NOT] MATERIALIZED] (SELECT ...)`.
 struct CteDef {
   std::string name;
   std::vector<std::string> col_aliases;
   std::unique_ptr<SelectStmt> query;
+  CteMaterialize materialize = CteMaterialize::DEFAULT;
+  bool is_recursive = false;
 
   CteDef() noexcept;
   CteDef(std::string cte_name, std::vector<std::string> cte_col_aliases,
-         std::unique_ptr<SelectStmt> cte_query);
+         std::unique_ptr<SelectStmt> cte_query,
+         CteMaterialize cte_mat = CteMaterialize::DEFAULT,
+         bool cte_rec = false);
   ~CteDef();
 
   CteDef(const CteDef&) = delete;
@@ -811,6 +822,7 @@ struct GroupingSetItem {
 // is used, `grouping_sets` holds the structured `GROUP BY` items (while plain
 // `GROUP BY a, b` continues populating `group_by`).
 struct SelectStmt : Statement {
+  bool with_recursive = false;
   std::vector<CteDef> ctes;
   SetOpKind set_op = SetOpKind::NONE;
   std::unique_ptr<SelectStmt> set_left;
@@ -864,10 +876,13 @@ inline CteDef::CteDef() noexcept = default;
 
 inline CteDef::CteDef(std::string cte_name,
                       std::vector<std::string> cte_col_aliases,
-                      std::unique_ptr<SelectStmt> cte_query)
+                      std::unique_ptr<SelectStmt> cte_query,
+                      CteMaterialize cte_mat, bool cte_rec)
     : name(std::move(cte_name)),
       col_aliases(std::move(cte_col_aliases)),
-      query(std::move(cte_query)) {}
+      query(std::move(cte_query)),
+      materialize(cte_mat),
+      is_recursive(cte_rec) {}
 
 inline CteDef::~CteDef() = default;
 
@@ -1158,6 +1173,7 @@ struct InsertStmt : Statement {
   std::string schema_name;
   std::string table_name;
   std::string alias;
+  bool with_recursive = false;
   std::vector<CteDef> ctes;
   std::vector<std::string> columns;
   OverridingKind overriding = OverridingKind::NONE;
@@ -1173,6 +1189,7 @@ struct InsertStmt : Statement {
 // `[WITH ctes...] UPDATE [schema.]table [AS alias] SET assignments...
 //  [FROM from_expr] [WHERE where_clause] [RETURNING returning...]`.
 struct UpdateStmt : Statement {
+  bool with_recursive = false;
   std::vector<CteDef> ctes;
   TableRef target;
   std::vector<UpdateAssignment> assignments;
@@ -1186,6 +1203,7 @@ struct UpdateStmt : Statement {
 // `[WITH ctes...] DELETE FROM [schema.]table [AS alias]
 //  [USING using_expr] [WHERE where_clause] [RETURNING returning...]`.
 struct DeleteStmt : Statement {
+  bool with_recursive = false;
   std::vector<CteDef> ctes;
   TableRef target;
   std::unique_ptr<TableExpr> using_expr;

@@ -29,6 +29,11 @@ uint64_t AllocateTableIndex() noexcept {
   return next_table_index.fetch_add(1, std::memory_order_relaxed);
 }
 
+uint64_t AllocateCteId() noexcept {
+  static std::atomic<uint64_t> next_cte_id{1};
+  return next_cte_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 namespace {
 
 uint64_t NextBoundSubqueryId() noexcept {
@@ -48,6 +53,7 @@ uint64_t NextBoundSubqueryId() noexcept {
 //     reference and must match literally (`ta == tb`).
 struct TableIndexEnv {
   std::vector<std::pair<uint64_t, uint64_t>> pairs;
+  std::vector<std::pair<uint64_t, uint64_t>> cte_pairs;
 
   // Registers `ta <-> tb` as an alpha-equivalent inner relation pair.
   // Returns false if either side is already mapped to a different partner.
@@ -72,6 +78,41 @@ struct TableIndexEnv {
 
     pairs.emplace_back(ta, tb);
     return true;
+  }
+
+  // Registers `ca <-> cb` as an alpha-equivalent inner CTE pair.
+  [[nodiscard]] bool BindCtePair(uint64_t ca, uint64_t cb) {
+    if (ca == 0 && cb == 0) {
+      return true;
+    }
+    if (ca == 0 || cb == 0) {
+      return false;
+    }
+
+    for (const auto& [lhs, rhs] : cte_pairs) {
+      if (lhs == ca) {
+        return rhs == cb;
+      }
+      if (rhs == cb) {
+        return false;
+      }
+    }
+
+    cte_pairs.emplace_back(ca, cb);
+    return true;
+  }
+
+  // Compares two `cte_id` values under this scope.
+  [[nodiscard]] bool CteIdMatches(uint64_t ca, uint64_t cb) const noexcept {
+    for (const auto& [lhs, rhs] : cte_pairs) {
+      if (lhs == ca) {
+        return rhs == cb;
+      }
+      if (rhs == cb) {
+        return false;
+      }
+    }
+    return ca == cb;
   }
 
   // Compares two `table_index` values under this scope: bound inner tables
@@ -195,13 +236,64 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
           tf.func, std::move(cloned_args), tf.bind_data, tf.alias, tf.columns,
           tf.table_index);
     }
+
+    case BoundTableRefKind::CTE_SCAN: {
+      const auto& cs = static_cast<const BoundCteScanRef&>(ref);
+      return std::make_unique<BoundCteScanRef>(
+          cs.cte_id, cs.cte_name, cs.alias, cs.col_names, cs.col_types,
+          cs.table_index);
+    }
+
+    case BoundTableRefKind::WORK_TABLE: {
+      const auto& wt = static_cast<const BoundWorkTableRef&>(ref);
+      return std::make_unique<BoundWorkTableRef>(
+          wt.cte_id, wt.cte_name, wt.alias, wt.col_names, wt.col_types,
+          wt.table_index);
+    }
   }
 
   return nullptr;
 }
 
+std::unique_ptr<BoundCteDef> CloneBoundCteDef(const BoundCteDef& src) {
+  auto copy = std::make_unique<BoundCteDef>();
+  copy->cte_id = src.cte_id;
+  copy->name = src.name;
+  copy->materialize = src.materialize;
+  copy->col_names = src.col_names;
+  copy->col_types = src.col_types;
+  copy->query = src.query ? CloneBoundSelect(*src.query) : nullptr;
+  copy->is_recursive = src.is_recursive;
+  copy->union_all = src.union_all;
+  copy->anchor_query =
+      src.anchor_query ? CloneBoundSelect(*src.anchor_query) : nullptr;
+  copy->recursive_query =
+      src.recursive_query ? CloneBoundSelect(*src.recursive_query) : nullptr;
+  copy->recursive_output_table_index = src.recursive_output_table_index;
+  copy->recursive_order_by.reserve(src.recursive_order_by.size());
+  for (const BoundOrderByItem& ob : src.recursive_order_by) {
+    copy->recursive_order_by.push_back(BoundOrderByItem{
+        ob.expr ? ob.expr->Clone() : nullptr,
+        ob.is_desc,
+        ob.nulls_first,
+    });
+  }
+  copy->recursive_limit =
+      src.recursive_limit ? src.recursive_limit->Clone() : nullptr;
+  copy->recursive_offset =
+      src.recursive_offset ? src.recursive_offset->Clone() : nullptr;
+  copy->ref_count = src.ref_count;
+  copy->contains_volatile = src.contains_volatile;
+  copy->referenced_in_subquery = src.referenced_in_subquery;
+  return copy;
+}
+
 std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
   auto copy = std::make_unique<BoundSelect>();
+  copy->ctes.reserve(src.ctes.size());
+  for (const auto& cte : src.ctes) {
+    copy->ctes.push_back(cte ? CloneBoundCteDef(*cte) : nullptr);
+  }
   copy->set_op = src.set_op;
   copy->set_left = src.set_left ? CloneBoundSelect(*src.set_left) : nullptr;
   copy->set_right = src.set_right ? CloneBoundSelect(*src.set_right) : nullptr;
@@ -355,14 +447,89 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
       }
       return true;
     }
+
+    case BoundTableRefKind::CTE_SCAN: {
+      const auto& ca = static_cast<const BoundCteScanRef&>(*a);
+      const auto& cb = static_cast<const BoundCteScanRef&>(*b);
+      if (!env->CteIdMatches(ca.cte_id, cb.cte_id) ||
+          ca.cte_name != cb.cte_name || ca.alias != cb.alias ||
+          ca.col_names != cb.col_names || ca.col_types != cb.col_types) {
+        return false;
+      }
+      return env->BindPair(ca.table_index, cb.table_index);
+    }
+
+    case BoundTableRefKind::WORK_TABLE: {
+      const auto& wa = static_cast<const BoundWorkTableRef&>(*a);
+      const auto& wb = static_cast<const BoundWorkTableRef&>(*b);
+      if (!env->CteIdMatches(wa.cte_id, wb.cte_id) ||
+          wa.cte_name != wb.cte_name || wa.alias != wb.alias ||
+          wa.col_names != wb.col_names || wa.col_types != wb.col_types) {
+        return false;
+      }
+      return env->BindPair(wa.table_index, wb.table_index);
+    }
   }
 
   return false;
 }
 
+bool BoundCteDefEqualsImpl(const BoundCteDef& a, const BoundCteDef& b,
+                           TableIndexEnv* env) {
+  if (a.name != b.name || a.materialize != b.materialize ||
+      a.col_names != b.col_names || a.col_types != b.col_types ||
+      a.is_recursive != b.is_recursive || a.union_all != b.union_all ||
+      a.recursive_order_by.size() != b.recursive_order_by.size()) {
+    return false;
+  }
+
+  if (!env->BindCtePair(a.cte_id, b.cte_id)) {
+    return false;
+  }
+
+  if ((a.query == nullptr) != (b.query == nullptr) ||
+      (a.query != nullptr && !BoundSelectEqualsImpl(*a.query, *b.query, *env))) {
+    return false;
+  }
+  if ((a.anchor_query == nullptr) != (b.anchor_query == nullptr) ||
+      (a.anchor_query != nullptr &&
+       !BoundSelectEqualsImpl(*a.anchor_query, *b.anchor_query, *env))) {
+    return false;
+  }
+  if ((a.recursive_query == nullptr) != (b.recursive_query == nullptr) ||
+      (a.recursive_query != nullptr &&
+       !BoundSelectEqualsImpl(*a.recursive_query, *b.recursive_query, *env))) {
+    return false;
+  }
+
+  TableIndexEnv rec_env = *env;
+  if (!rec_env.BindPair(a.recursive_output_table_index,
+                        b.recursive_output_table_index)) {
+    return false;
+  }
+  for (size_t i = 0; i < a.recursive_order_by.size(); ++i) {
+    if (a.recursive_order_by[i].is_desc != b.recursive_order_by[i].is_desc ||
+        a.recursive_order_by[i].nulls_first !=
+            b.recursive_order_by[i].nulls_first ||
+        !NullableBoundExprEqualsImpl(a.recursive_order_by[i].expr.get(),
+                                     b.recursive_order_by[i].expr.get(),
+                                     rec_env)) {
+      return false;
+    }
+  }
+  if (!NullableBoundExprEqualsImpl(a.recursive_limit.get(),
+                                   b.recursive_limit.get(), rec_env) ||
+      !NullableBoundExprEqualsImpl(a.recursive_offset.get(),
+                                   b.recursive_offset.get(), rec_env)) {
+    return false;
+  }
+  return true;
+}
+
 bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
                            const TableIndexEnv& parent_env) {
-  if (a.set_op != b.set_op || a.table != b.table ||
+  if (a.ctes.size() != b.ctes.size() || a.set_op != b.set_op ||
+      a.table != b.table ||
       a.is_distinct != b.is_distinct ||
       a.values_rows.size() != b.values_rows.size() ||
       a.select_list.size() != b.select_list.size() ||
@@ -381,6 +548,14 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
   TableIndexEnv env = parent_env;
   if (!env.BindPair(a.output_table_index, b.output_table_index)) {
     return false;
+  }
+
+  for (size_t i = 0; i < a.ctes.size(); ++i) {
+    if ((a.ctes[i] == nullptr) != (b.ctes[i] == nullptr) ||
+        (a.ctes[i] != nullptr &&
+         !BoundCteDefEqualsImpl(*a.ctes[i], *b.ctes[i], &env))) {
+      return false;
+    }
   }
 
   if ((a.set_left == nullptr) != (b.set_left == nullptr) ||

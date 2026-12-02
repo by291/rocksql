@@ -312,6 +312,8 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::LOCK_ROWS:
       return true;
 
@@ -747,14 +749,32 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return WrapWithFilterIfNonEmpty(std::move(node),
                                        std::move(incoming_preds));
 
+    case LogicalPlanKind::CTE_ANCHOR: {
+      if (node->children.size() >= 2) {
+        if (node->children[0] != nullptr) {
+          node->children[0] = PushDownRecursive(std::move(node->children[0]), {});
+        }
+        if (node->children[1] != nullptr) {
+          node->children[1] = PushDownRecursive(std::move(node->children[1]),
+                                                std::move(incoming_preds));
+          return node;
+        }
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node),
+                                       std::move(incoming_preds));
+    }
+
     case LogicalPlanKind::UNION:
-    case LogicalPlanKind::SET_OP: {
+    case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::RECURSIVE_UNION: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
           ch = PushDownRecursive(std::move(ch), {});

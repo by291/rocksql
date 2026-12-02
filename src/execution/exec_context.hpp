@@ -35,6 +35,17 @@ class Catalog;
 class MemoryManager;
 class Transaction;
 
+struct CteMaterializeState;
+struct WorkingTableState;
+
+// Statement-scoped registries mapping `cte_id` -> materialized CTE buffer
+// (`CTE_ANCHOR` -> `CTE_SCAN`) and active recursive iteration working table
+// (`RECURSIVE_UNION` -> `WORK_TABLE_SCAN`).
+using CteExecRegistry =
+    std::unordered_map<uint64_t, std::shared_ptr<CteMaterializeState>>;
+using WorkTableRegistry =
+    std::unordered_map<uint64_t, std::shared_ptr<WorkingTableState>>;
+
 namespace detail {
 struct PipelineTelemetryTable;
 }  // namespace detail
@@ -149,6 +160,12 @@ struct ExecContext {
   MemoryManager* memory_manager = nullptr;
   uint64_t work_mem_bytes = kDefaultWorkMemBytes;
   std::string spill_dir;
+
+  // Statement-scoped materialized CTE buffers (`CTE_ANCHOR` -> `CTE_SCAN`)
+  // and active recursive working tables (`RECURSIVE_UNION` ->
+  // `WORK_TABLE_SCAN`), lazily initialized by `PipelineBuilder`.
+  std::shared_ptr<CteExecRegistry> cte_registry;
+  std::shared_ptr<WorkTableRegistry> work_table_registry;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).

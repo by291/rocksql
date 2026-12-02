@@ -62,6 +62,8 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::LOCK_ROWS:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
@@ -76,6 +78,8 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::JOIN:
@@ -347,11 +351,19 @@ void SimplifyRecursive(LogicalPlanNode* node,
       }
       return;
 
+    case LogicalPlanKind::CTE_ANCHOR:
+      if (node->children.size() >= 2) {
+        SimplifyRecursive(node->children[0].get(), {});
+        SimplifyRecursive(node->children[1].get(), std::move(above_preds));
+      }
+      return;
+
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
@@ -364,6 +376,8 @@ void SimplifyRecursive(LogicalPlanNode* node,
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
       return;

@@ -211,6 +211,18 @@ std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
       return tf.alias.empty() ? fmt::format("{}(...)", fn_name)
                               : fmt::format("{}(...) {}", fn_name, tf.alias);
     }
+    case BoundTableRefKind::CTE_SCAN: {
+      const auto& cs = static_cast<const BoundCteScanRef&>(*ref);
+      return (cs.alias.empty() || cs.alias == cs.cte_name)
+                 ? cs.cte_name
+                 : fmt::format("{} {}", cs.cte_name, cs.alias);
+    }
+    case BoundTableRefKind::WORK_TABLE: {
+      const auto& wt = static_cast<const BoundWorkTableRef&>(*ref);
+      return (wt.alias.empty() || wt.alias == wt.cte_name)
+                 ? wt.cte_name
+                 : fmt::format("{} {}", wt.cte_name, wt.alias);
+    }
   }
   return "<unknown>";
 }
@@ -1058,6 +1070,33 @@ std::string FormatNodeLine(
       }
     }
 
+    case PhysicalPlanKind::CTE_ANCHOR: {
+      const auto& anc = static_cast<const PhysicalCteAnchorNode&>(node);
+      return anc.is_recursive
+                 ? fmt::format("CTEAnchor ({} [RECURSIVE])", anc.cte_name)
+                 : fmt::format("CTEAnchor ({})", anc.cte_name);
+    }
+
+    case PhysicalPlanKind::CTE_SCAN: {
+      const auto& cs = static_cast<const PhysicalCteScanNode&>(node);
+      return (cs.alias.empty() || cs.alias == cs.cte_name)
+                 ? fmt::format("CTEScan on {}", cs.cte_name)
+                 : fmt::format("CTEScan on {} {}", cs.cte_name, cs.alias);
+    }
+
+    case PhysicalPlanKind::RECURSIVE_UNION: {
+      const auto& ru = static_cast<const PhysicalRecursiveUnionNode&>(node);
+      return fmt::format("RecursiveUnion ({} [{}])", ru.cte_name,
+                         ru.union_all ? "UNION ALL" : "UNION");
+    }
+
+    case PhysicalPlanKind::WORK_TABLE_SCAN: {
+      const auto& wt = static_cast<const PhysicalWorkTableScanNode&>(node);
+      return (wt.alias.empty() || wt.alias == wt.cte_name)
+                 ? fmt::format("WorkTableScan on {}", wt.cte_name)
+                 : fmt::format("WorkTableScan on {} {}", wt.cte_name, wt.alias);
+    }
+
     case PhysicalPlanKind::WINDOW: {
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
       const std::vector<ColumnSchema>* child_schema =
@@ -1310,14 +1349,18 @@ void AppendPlanLines(
     // For `IndexNestedLoopJoin`, `children[1]` is the probed inner `IndexScan`
     // executed once per outer row (`loops=N` / `(never executed)`), and its
     // `IndexScanSpec` lookup expressions reference `children[0]->schema`.
+    // For `RecursiveUnion`, `children[1]` is the recursive term executed `K >= 0`
+    // times (`loops=K` or `(never executed)` when anchor returns 0 rows).
     const bool is_inlj_inner =
         (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1);
+    const bool is_rec_term =
+        (node.kind == PhysicalPlanKind::RECURSIVE_UNION && ci == 1);
     const std::vector<ColumnSchema>* child_override_schema =
         (is_inlj_inner && node.children[0] != nullptr)
             ? &node.children[0]->schema
             : nullptr;
 
-    AppendPlanLines(*child, depth + 1, is_subplan || is_inlj_inner,
+    AppendPlanLines(*child, depth + 1, is_subplan || is_inlj_inner || is_rec_term,
                     actual_stats, next_subplan_id, buf, child_override_schema);
   }
 }
