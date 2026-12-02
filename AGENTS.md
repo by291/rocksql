@@ -105,6 +105,6 @@ Living roadmap: `docs/specs/2026-11-29-sql-module-roadmap-and-refactoring.md`
   - **Phase 3.2**: Histograms/MCV + `AUTO-ANALYZE`, `PhysicalProperties` / sort elimination, `Backward Index Scan`, `MergeJoin`, Equivalence Classes, Outer Join simplification.
   - **Phase 3.3a**: Aggregate `FILTER`/spillable `DISTINCT`, `GROUPING SETS`/`ROLLUP`/`CUBE`/`GROUPING()`, spillable `INTERSECT`/`EXCEPT`, Window functions & frames (Segment Tree + sort elimination).
   - **Phase 3.3b**: Spillable shared CTE DAG (`MATERIALIZED`/`NOT MATERIALIZED`/PG 12+ auto-policy) and lazy streaming `WITH RECURSIVE` with spillable `UNION` fixpoint dedup.
+  - **Phase 3.3c**: General Subquery Decorrelation (Neumann-Kemper Dependent Join, `IS NOT DISTINCT FROM` hash keys, 2VL/3VL `MARK` & `SINGLE` joins, filter-first Count-Bug-free `HashAgg`, `ANY`/`ALL`, `LATERAL` derived tables & table functions).
 - **Next Up**:
-  - **Phase 3.3c**: General Subquery Decorrelation (Dependent Join / Mark Join / Scalar & Aggregate correlation / `LATERAL`).
   - **Phase 3.4**: `GlobalState`/`LocalState` Morsel-Driven parallelism, Runtime Filters, native `ARRAY<T>` / `STRUCT` via `LogicalType::ExtraTypeInfo`.
