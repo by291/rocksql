@@ -64,7 +64,8 @@ class TxnIterator {
   // outlives this `TxnIterator` and is not mutated while scanning.
   TxnIterator(const RocksEngine* engine, TxnWriteBuffer::Iterator mem_iter,
               uint64_t read_ts, std::string_view start_key,
-              std::string_view end_key);
+              std::string_view end_key,
+              ScanDirection dir = ScanDirection::FORWARD);
 
   // Constructs a failed iterator holding `err` without allocating a RocksDB
   // iterator (`Valid()` returns `false`, `Next()` is a no-op, and `status()`
@@ -108,14 +109,19 @@ class TxnIterator {
   // Private error-only constructor backing `FromError()`.
   explicit TxnIterator(Status err);
 
-  // Advances `db_iter_` from its current position until it lands on the newest
-  // visible version (`commit_ts <= read_ts_`) of some logical key in
-  // `[start_key_, end_key_)`, or exhausts the range.
+  // Advances `db_iter_` forward until it lands on the newest visible version
+  // (`commit_ts <= read_ts_`) of some logical key in `[start_key_, end_key_)`,
+  // or exhausts the range.
   void FindNextVisibleDbEntry();
 
+  // Steps `db_iter_` backward (`Prev()`) across contiguous versions of each
+  // logical key (visited oldest-first due to `~commit_ts`), retaining the
+  // newest visible version (`max commit_ts <= read_ts_`) and suppressing
+  // tombstones in a single `O(V)` pass.
+  void FindPrevVisibleDbEntry();
+
   // Skips past all remaining (older) MVCC versions of `db_logical_key_` in
-  // `db_iter_` and then positions at the next visible logical key via
-  // `FindNextVisibleDbEntry()`.
+  // `db_iter_` and then positions at the next visible logical key.
   void AdvancePastCurrentDbKey();
 
   // Executes the two-way merge step between `mem_iter_` and `db_logical_key_`,
@@ -126,17 +132,21 @@ class TxnIterator {
 
   TxnWriteBuffer::Iterator mem_iter_;
 
+  ScanDirection dir_ = ScanDirection::FORWARD;
   uint64_t read_ts_ = 0;
   std::string start_key_;
   std::string end_key_;
+  rocksdb::Slice lower_bound_slice_;
   rocksdb::Slice upper_bound_slice_;
 
-  // Declaration order ensures `db_iter_` is destroyed BEFORE `upper_bound_slice_`
-  // and `end_key_` (which back `ReadOptions::iterate_upper_bound`).
+  // Declaration order ensures `db_iter_` is destroyed BEFORE
+  // `lower_bound_slice_`, `upper_bound_slice_`, `start_key_`, and `end_key_`
+  // (which back `ReadOptions::iterate_lower_bound` / `iterate_upper_bound`).
   std::unique_ptr<rocksdb::Iterator> db_iter_;
 
   bool db_has_entry_ = false;
   std::string db_logical_key_;
+  std::string db_value_;  // Materialized value for `ScanDirection::BACKWARD`
 
   Source active_source_ = Source::NONE;
   Status status_ = Status::Ok();

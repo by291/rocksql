@@ -706,9 +706,10 @@ Status SortedSpillStore::CompactRuns(
 }
 
 SortedSpillStore::RunCursor SortedSpillStore::NewRunCursor(
-    size_t run_idx, std::string_view start_key,
-    std::string_view end_key) const {
+    size_t run_idx, std::string_view start_key, std::string_view end_key,
+    ScanDirection dir) const {
   RunCursor cur;
+  cur.dir_ = dir;
   if (run_idx >= runs_.size()) {
     cur.status_ = Status::Errorf(
         SqlState::INTERNAL_ERROR,
@@ -728,6 +729,67 @@ SortedSpillStore::RunCursor SortedSpillStore::NewRunCursor(
     return cur;
   }
 
+  cur.start_key_ = std::string(start_key);
+  cur.end_key_ = std::string(end_key);
+
+  if (dir == ScanDirection::BACKWARD) {
+    if (run.index.empty()) {
+      return cur;
+    }
+
+    // Locate the last sparse anchor block whose `first_key` can still hold a
+    // key `< end_key` (or the final block when `end_key` is unbounded).
+    size_t block_idx = run.index.size() - 1;
+    if (!cur.end_key_.empty()) {
+      const auto it = std::lower_bound(
+          run.index.begin(), run.index.end(), std::string_view(cur.end_key_),
+          [](const SparseIndexEntry& anchor, std::string_view target) {
+            return anchor.first_key < target;
+          });
+      if (it == run.index.begin()) {
+        return cur;
+      }
+      block_idx = static_cast<size_t>(std::distance(run.index.begin(), it)) - 1;
+    }
+
+    cur.back_run_ = &run;
+    cur.back_fd_ = fd_;
+    cur.back_block_idx_ = block_idx;
+
+    // Load blocks backward until we find a block containing at least one key
+    // inside `[start_key_, end_key_)` or pass `start_key_`.
+    while (true) {
+      if (!cur.LoadBackwardBlock(cur.back_block_idx_)) {
+        cur.ReleaseBackwardBuffer();
+        return cur;
+      }
+      if (!cur.back_records_.empty()) {
+        cur.back_rec_idx_ = cur.back_records_.size() - 1;
+        const auto& rec = cur.back_records_[cur.back_rec_idx_];
+        cur.cur_key_.assign(
+            reinterpret_cast<const char*>(cur.back_block_buf_.data() +
+                                          rec.key_offset),
+            rec.key_len);
+        cur.cur_val_.assign(
+            reinterpret_cast<const char*>(cur.back_block_buf_.data() +
+                                          rec.val_offset),
+            rec.val_len);
+        cur.valid_ = true;
+        return cur;
+      }
+
+      // If this block's first key is already `< start_key_`, no earlier block
+      // can possibly contain a key `>= start_key_`.
+      if (cur.back_block_idx_ == 0 ||
+          (!cur.start_key_.empty() &&
+           run.index[cur.back_block_idx_].first_key < cur.start_key_)) {
+        cur.ReleaseBackwardBuffer();
+        return cur;
+      }
+      --cur.back_block_idx_;
+    }
+  }
+
   uint64_t seek_offset = run.start_offset;
   if (start_key > run.min_key) {
     const auto it = std::upper_bound(
@@ -741,7 +803,6 @@ SortedSpillStore::RunCursor SortedSpillStore::NewRunCursor(
   }
 
   PreadBufInit(&cur.reader_, fd_, seek_offset, run.end_offset);
-  cur.end_key_ = std::string(end_key);
 
   // Seek forward inside the initial sparse block skipping records `< start_key`
   // without reading/copying discarded values.
@@ -793,8 +854,139 @@ SortedSpillStore::RunCursor SortedSpillStore::NewRunCursor(
   return cur;
 }
 
+void SortedSpillStore::RunCursor::ReleaseBackwardBuffer() noexcept {
+  back_records_.clear();
+  back_records_.shrink_to_fit();
+  back_block_buf_.clear();
+  back_block_buf_.shrink_to_fit();
+}
+
+bool SortedSpillStore::RunCursor::LoadBackwardBlock(size_t block_idx) {
+  back_records_.clear();
+  if (back_run_ == nullptr || block_idx >= back_run_->index.size()) {
+    return false;
+  }
+
+  const uint64_t block_start = back_run_->index[block_idx].file_offset;
+  const uint64_t block_end =
+      (block_idx + 1 < back_run_->index.size())
+          ? back_run_->index[block_idx + 1].file_offset
+          : back_run_->end_offset;
+  if (block_end < block_start) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SortedSpillStore: invalid sparse block offset range");
+    return false;
+  }
+
+  const size_t block_bytes = static_cast<size_t>(block_end - block_start);
+  back_block_buf_.resize(block_bytes);
+  if (block_bytes > 0) {
+    const Status read_st =
+        PreadAll(back_fd_, back_block_buf_.data(), block_bytes, block_start);
+    if (!read_st.ok()) {
+      status_ = read_st;
+      return false;
+    }
+  }
+
+  // Parse all records inside this single sparse block and retain slices whose
+  // key lies within `[start_key_, end_key_)`.
+  size_t pos = 0;
+  while (pos < block_bytes) {
+    if (block_bytes - pos < 8) {
+      status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "SortedSpillStore: truncated record header in backward block");
+      return false;
+    }
+    const uint32_t key_len = DecodeU32Le(back_block_buf_.data() + pos);
+    const uint32_t val_len = DecodeU32Le(back_block_buf_.data() + pos + 4);
+    pos += 8;
+
+    const size_t payload_total =
+        static_cast<size_t>(key_len) + static_cast<size_t>(val_len);
+    if (payload_total > block_bytes - pos) {
+      status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "SortedSpillStore: truncated record payload in backward block");
+      return false;
+    }
+
+    const std::string_view key_view(
+        reinterpret_cast<const char*>(back_block_buf_.data() + pos), key_len);
+    const size_t key_off = pos;
+    const size_t val_off = pos + key_len;
+    pos += payload_total;
+
+    if (!end_key_.empty() && key_view >= end_key_) {
+      break;
+    }
+    if (!start_key_.empty() && key_view < start_key_) {
+      continue;
+    }
+    back_records_.push_back(
+        BackwardRecordSlice{key_off, key_len, val_off, val_len});
+  }
+
+  return true;
+}
+
+void SortedSpillStore::RunCursor::AdvanceBackward() {
+  if (back_rec_idx_ > 0) {
+    --back_rec_idx_;
+    const auto& rec = back_records_[back_rec_idx_];
+    cur_key_.assign(
+        reinterpret_cast<const char*>(back_block_buf_.data() + rec.key_offset),
+        rec.key_len);
+    cur_val_.assign(
+        reinterpret_cast<const char*>(back_block_buf_.data() + rec.val_offset),
+        rec.val_len);
+    valid_ = true;
+    return;
+  }
+
+  // Current block exhausted: step to earlier sparse blocks until we hit
+  // block 0 or a block whose anchor `first_key` is already `< start_key_`.
+  while (true) {
+    if (back_run_ == nullptr || back_block_idx_ == 0 ||
+        (!start_key_.empty() &&
+         back_run_->index[back_block_idx_].first_key < start_key_)) {
+      valid_ = false;
+      ReleaseBackwardBuffer();
+      return;
+    }
+
+    --back_block_idx_;
+    if (!LoadBackwardBlock(back_block_idx_)) {
+      valid_ = false;
+      ReleaseBackwardBuffer();
+      return;
+    }
+
+    if (!back_records_.empty()) {
+      back_rec_idx_ = back_records_.size() - 1;
+      const auto& rec = back_records_[back_rec_idx_];
+      cur_key_.assign(
+          reinterpret_cast<const char*>(back_block_buf_.data() +
+                                        rec.key_offset),
+          rec.key_len);
+      cur_val_.assign(
+          reinterpret_cast<const char*>(back_block_buf_.data() +
+                                        rec.val_offset),
+          rec.val_len);
+      valid_ = true;
+      return;
+    }
+  }
+}
+
 void SortedSpillStore::RunCursor::Next() {
   if (!Valid()) {
+    return;
+  }
+  if (dir_ == ScanDirection::BACKWARD) {
+    AdvanceBackward();
     return;
   }
   Advance();
@@ -859,14 +1051,15 @@ struct SpillMergeCursor::HeapLess {
 
   // `std::make_heap` / `push_heap` / `pop_heap` place the element that is
   // greatest under `HeapLess` at `heap_.front()`. Returning `true` when `lhs`
-  // has LOWER priority ensures `heap_.front()` always holds the smallest key
+  // has LOWER priority ensures `heap_.front()` always holds the next key in
+  // `cursor->dir_` order (`FORWARD`: smallest key; `BACKWARD`: largest key)
   // and, on ties, the requested generation direction (`OLDEST_FIRST` vs
   // `NEWEST_FIRST`).
   bool operator()(size_t lhs, size_t rhs) const noexcept {
     const std::string_view lk = cursor->SourceKey(lhs);
     const std::string_view rk = cursor->SourceKey(rhs);
     if (lk != rk) {
-      return lk > rk;
+      return (cursor->dir_ == ScanDirection::FORWARD) ? (lk > rk) : (lk < rk);
     }
     return (cursor->order_ == MergeOrder::OLDEST_FIRST) ? (lhs > rhs)
                                                         : (lhs < rhs);
@@ -876,12 +1069,14 @@ struct SpillMergeCursor::HeapLess {
 SpillMergeCursor::SpillMergeCursor(const SortedSpillStore& store,
                                    MergeOrder order, std::string_view start_key,
                                    std::string_view end_key,
-                                   MemorySource* mem_source)
+                                   MemorySource* mem_source, ScanDirection dir)
     : order_(order),
+      dir_(dir),
+      start_key_(start_key),
       end_key_(end_key),
       mem_source_(mem_source),
       mem_gen_(store.RunCount()) {
-  if (!end_key_.empty() && start_key >= end_key_) {
+  if (!end_key_.empty() && start_key_ >= end_key_) {
     return;
   }
 
@@ -889,7 +1084,7 @@ SpillMergeCursor::SpillMergeCursor(const SortedSpillStore& store,
   cursors_.reserve(run_count);
   for (size_t r = 0; r < run_count; ++r) {
     SortedSpillStore::RunCursor rc =
-        store.NewRunCursor(r, start_key, end_key_);
+        store.NewRunCursor(r, start_key_, end_key_, dir_);
     if (!rc.status().ok()) {
       status_ = rc.status();
       cursors_.clear();
@@ -906,14 +1101,26 @@ SpillMergeCursor::SpillMergeCursor(const SortedSpillStore& store,
   }
 
   if (mem_source_ != nullptr) {
-    if (!start_key.empty()) {
-      while (mem_source_->Valid() && mem_source_->Key() < start_key) {
-        mem_source_->Next();
+    if (dir_ == ScanDirection::FORWARD) {
+      if (!start_key_.empty()) {
+        while (mem_source_->Valid() && mem_source_->Key() < start_key_) {
+          mem_source_->Next();
+        }
       }
-    }
-    if (mem_source_->Valid() &&
-        (end_key_.empty() || mem_source_->Key() < end_key_)) {
-      heap_.push_back(mem_gen_);
+      if (mem_source_->Valid() &&
+          (end_key_.empty() || mem_source_->Key() < end_key_)) {
+        heap_.push_back(mem_gen_);
+      }
+    } else {
+      if (!end_key_.empty()) {
+        while (mem_source_->Valid() && mem_source_->Key() >= end_key_) {
+          mem_source_->Next();
+        }
+      }
+      if (mem_source_->Valid() &&
+          (start_key_.empty() || mem_source_->Key() >= start_key_)) {
+        heap_.push_back(mem_gen_);
+      }
     }
   }
 
@@ -924,6 +1131,8 @@ SpillMergeCursor::SpillMergeCursor(const SortedSpillStore& store,
 
 SpillMergeCursor::SpillMergeCursor(SpillMergeCursor&& other) noexcept
     : order_(other.order_),
+      dir_(other.dir_),
+      start_key_(std::move(other.start_key_)),
       end_key_(std::move(other.end_key_)),
       mem_source_(std::exchange(other.mem_source_, nullptr)),
       mem_gen_(std::exchange(other.mem_gen_, 0)),
@@ -937,6 +1146,8 @@ SpillMergeCursor& SpillMergeCursor::operator=(
     return *this;
   }
   order_ = other.order_;
+  dir_ = other.dir_;
+  start_key_ = std::move(other.start_key_);
   end_key_ = std::move(other.end_key_);
   mem_source_ = std::exchange(other.mem_source_, nullptr);
   mem_gen_ = std::exchange(other.mem_gen_, 0);
@@ -989,8 +1200,12 @@ void SpillMergeCursor::Next() {
 
   if (top == mem_gen_) {
     mem_source_->Next();
-    if (mem_source_->Valid() &&
-        (end_key_.empty() || mem_source_->Key() < end_key_)) {
+    const bool in_bounds =
+        mem_source_->Valid() &&
+        ((dir_ == ScanDirection::FORWARD)
+             ? (end_key_.empty() || mem_source_->Key() < end_key_)
+             : (start_key_.empty() || mem_source_->Key() >= start_key_));
+    if (in_bounds) {
       heap_.push_back(mem_gen_);
       std::push_heap(heap_.begin(), heap_.end(), HeapLess{this});
     }

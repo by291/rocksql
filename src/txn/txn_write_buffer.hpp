@@ -187,16 +187,23 @@ class TxnWriteBuffer {
     explicit Iterator(const TxnWriteBuffer* owner) noexcept;
     Iterator(const TxnWriteBuffer* owner, CommittedMap::const_iterator cur,
              CommittedMap::const_iterator end, std::string end_key);
+    Iterator(const TxnWriteBuffer* owner,
+             CommittedMap::const_reverse_iterator rcur,
+             CommittedMap::const_reverse_iterator rend);
     Iterator(const TxnWriteBuffer* owner, std::string_view start_key,
-             std::string_view end_key);
+             std::string_view end_key, ScanDirection dir);
 
     void AdvanceMemoryPastErased();
+    void AdvanceMemoryBackwardPastErased();
     void AdvanceMerge();
     [[nodiscard]] std::optional<uint64_t> ConflictTs() const noexcept;
 
     const TxnWriteBuffer* owner_ = nullptr;
+    ScanDirection dir_ = ScanDirection::FORWARD;
     CommittedMap::const_iterator cur_{};
     CommittedMap::const_iterator end_{};
+    CommittedMap::const_reverse_iterator rcur_{};
+    CommittedMap::const_reverse_iterator rend_{};
     std::string end_key_;
     std::unique_ptr<MergeState> merge_;
     bool valid_ = false;
@@ -312,10 +319,12 @@ class TxnWriteBuffer {
   [[nodiscard]] Result<bool> HasCommitted(std::string_view logical_key) const;
 
   // Returns a sorted iterator over live committed keys in `[start_key,
-  // end_key)` (empty `end_key` = unbounded). Includes tombstones so two-way
-  // MVCC merges suppress older RocksDB versions; excludes `ERASED` markers.
-  [[nodiscard]] Iterator NewCommittedIterator(std::string_view start_key,
-                                              std::string_view end_key) const;
+  // end_key)` (empty `end_key` = unbounded) in either `FORWARD` or `BACKWARD`
+  // order. Includes tombstones so two-way MVCC merges suppress older RocksDB
+  // versions; excludes `ERASED` markers.
+  [[nodiscard]] Iterator NewCommittedIterator(
+      std::string_view start_key, std::string_view end_key,
+      ScanDirection dir = ScanDirection::FORWARD) const;
 
   // True iff no live committed-statement writes are buffered (read-only fast
   // path).

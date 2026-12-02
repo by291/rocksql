@@ -250,14 +250,32 @@ class StmtOverrideCursor {
 
 struct TxnWriteBuffer::Iterator::MergeState {
   struct CommittedMemSource final : SpillMergeCursor::MemorySource {
+    ScanDirection dir = ScanDirection::FORWARD;
     CommittedMap::const_iterator cur{};
     CommittedMap::const_iterator end{};
+    CommittedMap::const_reverse_iterator rcur{};
+    CommittedMap::const_reverse_iterator rend{};
 
-    [[nodiscard]] bool Valid() const noexcept override { return cur != end; }
-    [[nodiscard]] std::string_view Key() const noexcept override {
-      return cur->first;
+    [[nodiscard]] bool Valid() const noexcept override {
+      return (dir == ScanDirection::FORWARD) ? (cur != end) : (rcur != rend);
     }
-    void Next() override { ++cur; }
+
+    [[nodiscard]] std::string_view Key() const noexcept override {
+      return (dir == ScanDirection::FORWARD) ? std::string_view(cur->first)
+                                             : std::string_view(rcur->first);
+    }
+
+    [[nodiscard]] const InternalCommittedEntry& CurrentEntry() const noexcept {
+      return (dir == ScanDirection::FORWARD) ? cur->second : rcur->second;
+    }
+
+    void Next() override {
+      if (dir == ScanDirection::FORWARD) {
+        ++cur;
+      } else {
+        ++rcur;
+      }
+    }
   };
 
   CommittedMemSource mem_source;
@@ -281,7 +299,11 @@ TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
                                    CommittedMap::const_iterator cur,
                                    CommittedMap::const_iterator end,
                                    std::string end_key)
-    : owner_(owner), cur_(cur), end_(end), end_key_(std::move(end_key)) {
+    : owner_(owner),
+      dir_(ScanDirection::FORWARD),
+      cur_(cur),
+      end_(end),
+      end_key_(std::move(end_key)) {
   if (owner_ != nullptr) {
     owner_->active_iterators_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -289,20 +311,47 @@ TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
 }
 
 TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
-                                   std::string_view start_key,
-                                   std::string_view end_key)
+                                   CommittedMap::const_reverse_iterator rcur,
+                                   CommittedMap::const_reverse_iterator rend)
     : owner_(owner),
+      dir_(ScanDirection::BACKWARD),
+      rcur_(rcur),
+      rend_(rend) {
+  if (owner_ != nullptr) {
+    owner_->active_iterators_.fetch_add(1, std::memory_order_relaxed);
+  }
+  AdvanceMemoryBackwardPastErased();
+}
+
+TxnWriteBuffer::Iterator::Iterator(const TxnWriteBuffer* owner,
+                                   std::string_view start_key,
+                                   std::string_view end_key, ScanDirection dir)
+    : owner_(owner),
+      dir_(dir),
       end_key_(end_key),
       merge_(std::make_unique<MergeState>()) {
   if (owner_ != nullptr) {
     owner_->active_iterators_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  merge_->mem_source.cur = owner->committed_mem_.lower_bound(start_key);
-  merge_->mem_source.end = owner->committed_mem_.end();
+  merge_->mem_source.dir = dir;
+  if (dir == ScanDirection::FORWARD) {
+    merge_->mem_source.cur = owner->committed_mem_.lower_bound(start_key);
+    merge_->mem_source.end = owner->committed_mem_.end();
+  } else {
+    const auto end_it = end_key.empty()
+                            ? owner->committed_mem_.end()
+                            : owner->committed_mem_.lower_bound(end_key);
+    const auto begin_it = start_key.empty()
+                              ? owner->committed_mem_.begin()
+                              : owner->committed_mem_.lower_bound(start_key);
+    merge_->mem_source.rcur = std::make_reverse_iterator(end_it);
+    merge_->mem_source.rend = std::make_reverse_iterator(begin_it);
+  }
+
   merge_->cursor =
       SpillMergeCursor(owner->committed_spill_, MergeOrder::NEWEST_FIRST,
-                       start_key, end_key_, &merge_->mem_source);
+                       start_key, end_key_, &merge_->mem_source, dir);
   if (!merge_->cursor.status().ok()) {
     status_ = merge_->cursor.status();
     valid_ = false;
@@ -320,8 +369,11 @@ TxnWriteBuffer::Iterator::~Iterator() noexcept {
 
 TxnWriteBuffer::Iterator::Iterator(Iterator&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
+      dir_(other.dir_),
       cur_(std::move(other.cur_)),
       end_(std::move(other.end_)),
+      rcur_(std::move(other.rcur_)),
+      rend_(std::move(other.rend_)),
       end_key_(std::move(other.end_key_)),
       merge_(std::move(other.merge_)),
       valid_(std::exchange(other.valid_, false)),
@@ -336,8 +388,11 @@ TxnWriteBuffer::Iterator& TxnWriteBuffer::Iterator::operator=(
     owner_->active_iterators_.fetch_sub(1, std::memory_order_relaxed);
   }
   owner_ = std::exchange(other.owner_, nullptr);
+  dir_ = other.dir_;
   cur_ = std::move(other.cur_);
   end_ = std::move(other.end_);
+  rcur_ = std::move(other.rcur_);
+  rend_ = std::move(other.rend_);
   end_key_ = std::move(other.end_key_);
   merge_ = std::move(other.merge_);
   valid_ = std::exchange(other.valid_, false);
@@ -360,6 +415,17 @@ void TxnWriteBuffer::Iterator::AdvanceMemoryPastErased() {
   }
 }
 
+void TxnWriteBuffer::Iterator::AdvanceMemoryBackwardPastErased() {
+  valid_ = false;
+  while (rcur_ != rend_) {
+    if (rcur_->second.kind != CommittedEntryKind::ERASED) {
+      valid_ = true;
+      return;
+    }
+    ++rcur_;
+  }
+}
+
 void TxnWriteBuffer::Iterator::AdvanceMerge() {
   valid_ = false;
   while (status_.ok() && merge_->cursor.Valid()) {
@@ -370,7 +436,7 @@ void TxnWriteBuffer::Iterator::AdvanceMerge() {
     CommittedEntryKind top_kind = CommittedEntryKind::PUT;
 
     if (merge_->cursor.IsMemory()) {
-      const InternalCommittedEntry& entry = merge_->mem_source.cur->second;
+      const InternalCommittedEntry& entry = merge_->mem_source.CurrentEntry();
       top_kind = entry.kind;
       merge_->cur_conflict_ts = entry.conflict_ts;
       if (top_kind != CommittedEntryKind::ERASED) {
@@ -426,6 +492,12 @@ void TxnWriteBuffer::Iterator::Next() {
     return;
   }
 
+  if (dir_ == ScanDirection::BACKWARD) {
+    ++rcur_;
+    AdvanceMemoryBackwardPastErased();
+    return;
+  }
+
   ++cur_;
   AdvanceMemoryPastErased();
 }
@@ -436,8 +508,11 @@ std::string_view TxnWriteBuffer::Iterator::Key() const {
   if (!Valid()) {
     return {};
   }
-  return (merge_ != nullptr) ? std::string_view(merge_->cur_key)
-                             : std::string_view(cur_->first);
+  if (merge_ != nullptr) {
+    return std::string_view(merge_->cur_key);
+  }
+  return (dir_ == ScanDirection::BACKWARD) ? std::string_view(rcur_->first)
+                                           : std::string_view(cur_->first);
 }
 
 const WriteEntry& TxnWriteBuffer::Iterator::Entry() const {
@@ -447,15 +522,22 @@ const WriteEntry& TxnWriteBuffer::Iterator::Entry() const {
     static const WriteEntry kEmptyEntry{};
     return kEmptyEntry;
   }
-  return (merge_ != nullptr) ? merge_->cur_entry : cur_->second.write_entry;
+  if (merge_ != nullptr) {
+    return merge_->cur_entry;
+  }
+  return (dir_ == ScanDirection::BACKWARD) ? rcur_->second.write_entry
+                                           : cur_->second.write_entry;
 }
 
 std::optional<uint64_t> TxnWriteBuffer::Iterator::ConflictTs() const noexcept {
   if (!Valid()) {
     return std::nullopt;
   }
-  return (merge_ != nullptr) ? merge_->cur_conflict_ts
-                             : cur_->second.conflict_ts;
+  if (merge_ != nullptr) {
+    return merge_->cur_conflict_ts;
+  }
+  return (dir_ == ScanDirection::BACKWARD) ? rcur_->second.conflict_ts
+                                           : cur_->second.conflict_ts;
 }
 
 // =============================================================================
@@ -1516,17 +1598,28 @@ Result<bool> TxnWriteBuffer::HasCommitted(std::string_view logical_key) const {
 }
 
 TxnWriteBuffer::Iterator TxnWriteBuffer::NewCommittedIterator(
-    std::string_view start_key, std::string_view end_key) const {
+    std::string_view start_key, std::string_view end_key,
+    ScanDirection dir) const {
   if (live_committed_count_ == 0 || (!end_key.empty() && start_key >= end_key)) {
     return Iterator(this);
   }
 
   if (!committed_spill_.HasRuns()) {
+    if (dir == ScanDirection::BACKWARD) {
+      const auto end_it = end_key.empty()
+                              ? committed_mem_.end()
+                              : committed_mem_.lower_bound(end_key);
+      const auto begin_it = start_key.empty()
+                                ? committed_mem_.begin()
+                                : committed_mem_.lower_bound(start_key);
+      return Iterator(this, std::make_reverse_iterator(end_it),
+                      std::make_reverse_iterator(begin_it));
+    }
     return Iterator(this, committed_mem_.lower_bound(start_key),
                     committed_mem_.end(), std::string(end_key));
   }
 
-  return Iterator(this, start_key, end_key);
+  return Iterator(this, start_key, end_key, dir);
 }
 
 Result<std::optional<uint64_t>> TxnWriteBuffer::LookupWriteConflictTs(

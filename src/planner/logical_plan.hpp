@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "txn/spill_store.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
@@ -122,6 +123,17 @@ struct IndexScanSpec {
   std::vector<IndexScanRange> ranges;
   bool is_covering = false;
 
+  // Direction in which RocksDB / `TxnWriteBuffer` keys are scanned (`FORWARD`
+  // ascending vs `BACKWARD` descending). Used by Phase 3.2b order-driven index
+  // selection (`ORDER BY col DESC LIMIT N` without `Sort`).
+  ScanDirection scan_direction = ScanDirection::FORWARD;
+
+  // Optional NULL-partition ordering override for single-column nullable unique
+  // indexes (`0x00` NULLs vs `0x01` non-NULLs): `true` visits `0x00` first
+  // (`NULLS FIRST`), `false` visits `0x01` first (`NULLS LAST`). When unset,
+  // defaults to PostgreSQL natural index order (`is_desc ^ (BACKWARD)`).
+  std::optional<bool> unique_nulls_first;
+
   IndexScanSpec() = default;
   IndexScanSpec(const IndexScanSpec&) = delete;
   IndexScanSpec& operator=(const IndexScanSpec&) = delete;
@@ -142,6 +154,17 @@ struct IndexScanSpec {
     return true;
   }
 
+  // Returns true iff this spec represents an unbounded full-index scan
+  // (single empty range with no equality prefix and no range bounds).
+  [[nodiscard]] bool IsFullIndexScan() const noexcept {
+    if (ranges.size() != 1) {
+      return false;
+    }
+    const IndexScanRange& r = ranges[0];
+    return !r.is_point_lookup && r.eq_prefix_exprs.empty() &&
+           !r.range_low.has_value() && !r.range_high.has_value();
+  }
+
   [[nodiscard]] IndexScanSpec Clone() const {
     IndexScanSpec copy;
     copy.index = index;
@@ -150,6 +173,8 @@ struct IndexScanSpec {
       copy.ranges.push_back(r.Clone());
     }
     copy.is_covering = is_covering;
+    copy.scan_direction = scan_direction;
+    copy.unique_nulls_first = unique_nulls_first;
     return copy;
   }
 };

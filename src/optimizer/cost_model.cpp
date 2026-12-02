@@ -1314,6 +1314,13 @@ double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
     double base_rows) {
+  // Unbounded full-index scan (`ORDER BY` / `MergeJoin` index scan) always
+  // covers 100% of the index regardless of whether table stats exist yet.
+  if (!rng.is_point_lookup && rng.eq_prefix_exprs.empty() &&
+      !rng.range_low.has_value() && !rng.range_high.has_value()) {
+    return 1.0;
+  }
+
   if (!tbl_stats.has_value() || tbl_stats->row_count == 0) {
     if (rng.is_point_lookup) {
       return 0.01;

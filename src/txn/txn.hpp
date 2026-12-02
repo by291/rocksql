@@ -231,12 +231,14 @@ class Transaction {
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
   // write_buffer_` for all logical keys in the half-open range
-  // `[start_key, end_key)`. An empty `end_key` denotes an unbounded upper end.
+  // `[start_key, end_key)` in `dir` (`FORWARD` ascending or `BACKWARD`
+  // descending) order. An empty `end_key` denotes an unbounded upper end.
   // Callers must ensure `this` outlives the returned iterator and must not call
   // `CommitStatement()` or `RollbackToSavepoint()` while the iterator is
   // active.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanRange(
-      std::string_view start_key, std::string_view end_key) const;
+      std::string_view start_key, std::string_view end_key,
+      ScanDirection dir = ScanDirection::FORWARD) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
   // write_buffer_` for all logical keys beginning with `prefix`, delegating

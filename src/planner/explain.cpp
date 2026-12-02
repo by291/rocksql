@@ -622,12 +622,17 @@ std::string FormatNodeLine(
       const std::string_view mode =
           scan.spec.AllPointLookups()
               ? (scan.spec.ranges.size() > 1 ? "multi-point" : "point")
-              : (scan.spec.ranges.size() > 1 ? "multi-range" : "range");
+              : (scan.spec.IsFullIndexScan()
+                     ? "full"
+                     : (scan.spec.ranges.size() > 1 ? "multi-range" : "range"));
       const std::string_view covering = scan.spec.is_covering ? "true" : "false";
+      const std::string_view dir_suffix =
+          (scan.spec.scan_direction == ScanDirection::BACKWARD) ? ", backward"
+                                                                : "";
 
       return fmt::format(
-          "IndexScan on {} using {} ({}, covering={}, cond={}, cols={})", tbl,
-          idx_name, mode, covering,
+          "IndexScan on {} using {} ({}, covering={}{}, cond={}, cols={})", tbl,
+          idx_name, mode, covering, dir_suffix,
           FormatIndexConditions(scan.table.get(), scan.spec, subplan_labels,
                                 override_input_schema),
           FormatColumnList(scan.table.get(), scan.projected_col_indices,

@@ -53,6 +53,13 @@
 
 namespace rocksql {
 
+// Logical key scan direction shared across spilled runs, `TxnWriteBuffer`,
+// `TxnIterator`, `Transaction::ScanRange`, and `IndexScanSpec`.
+enum class ScanDirection : uint8_t {
+  FORWARD = 0,
+  BACKWARD = 1,
+};
+
 namespace detail {
 
 // Caller-local buffered positional reader state backed by POSIX `pread()`.
@@ -87,13 +94,16 @@ struct PreadBuffer {
 // skip non-overlapping runs with zero disk I/O and seek directly to the target
 // 64 KiB block via `pread()`.
 class SortedSpillStore {
+  struct RunMeta;
+
  public:
   static constexpr size_t kSparseIndexStrideBytes = 64 * 1024;
   static constexpr size_t kIoBufferBytes = 64 * 1024;
   static constexpr size_t kMaxRunsBeforeCompaction = 16;
 
-  // Forward-only buffered `pread()` cursor over a single immutable run
-  // restricted to `[start_key, end_key)` (empty `end_key` = unbounded).
+  // Buffered `pread()` cursor over a single immutable run restricted to
+  // `[start_key, end_key)` (empty `end_key` = unbounded) in either `FORWARD`
+  // or `BACKWARD` logical-key order.
   class RunCursor {
    public:
     RunCursor() = default;
@@ -121,12 +131,35 @@ class SortedSpillStore {
    private:
     friend class SortedSpillStore;
 
-    void Advance();
+    // Parsed byte offsets for one record inside `back_block_buf_` during a
+    // `ScanDirection::BACKWARD` sparse-block scan.
+    struct BackwardRecordSlice {
+      size_t key_offset = 0;
+      uint32_t key_len = 0;
+      size_t val_offset = 0;
+      uint32_t val_len = 0;
+    };
 
+    void Advance();
+    void AdvanceBackward();
+    bool LoadBackwardBlock(size_t block_idx);
+    void ReleaseBackwardBuffer() noexcept;
+
+    ScanDirection dir_ = ScanDirection::FORWARD;
     detail::PreadBuffer reader_;
+    std::string start_key_;
     std::string end_key_;
     std::string cur_key_;
     std::string cur_val_;
+
+    // Backward sparse-block traversal state (unused in `FORWARD` mode).
+    const RunMeta* back_run_ = nullptr;
+    int back_fd_ = -1;
+    size_t back_block_idx_ = 0;
+    size_t back_rec_idx_ = 0;
+    std::vector<uint8_t> back_block_buf_;
+    std::vector<BackwardRecordSlice> back_records_;
+
     Status status_;
     bool valid_ = false;
   };
@@ -178,12 +211,14 @@ class SortedSpillStore {
       const std::function<bool(std::string_view val)>& drop_fn = nullptr);
 
   // Opens an independent positional-`pread()` cursor over `runs_[run_idx]`
-  // restricted to `[start_key, end_key)` (empty `end_key` = unbounded).
+  // restricted to `[start_key, end_key)` (empty `end_key` = unbounded) in
+  // either `FORWARD` or `BACKWARD` key order.
   // Precondition: no mutating operation (`AppendSortedRun`, `CompactRuns`,
   // `Reset`, move) occurs on this store while the cursor is active.
-  [[nodiscard]] RunCursor NewRunCursor(size_t run_idx,
-                                       std::string_view start_key = {},
-                                       std::string_view end_key = {}) const;
+  [[nodiscard]] RunCursor NewRunCursor(
+      size_t run_idx, std::string_view start_key = {},
+      std::string_view end_key = {},
+      ScanDirection dir = ScanDirection::FORWARD) const;
 
   // Closes `fd_`, unlinks `file_path_`, and clears run metadata. Idempotent.
   void Reset() noexcept;
@@ -260,7 +295,8 @@ class SpillMergeCursor {
   SpillMergeCursor(const SortedSpillStore& store, MergeOrder order,
                    std::string_view start_key = {},
                    std::string_view end_key = {},
-                   MemorySource* mem_source = nullptr);
+                   MemorySource* mem_source = nullptr,
+                   ScanDirection dir = ScanDirection::FORWARD);
   ~SpillMergeCursor() = default;
 
   SpillMergeCursor(const SpillMergeCursor&) = delete;
@@ -300,6 +336,8 @@ class SpillMergeCursor {
   [[nodiscard]] std::string_view SourceValue(size_t gen) const noexcept;
 
   MergeOrder order_ = MergeOrder::OLDEST_FIRST;
+  ScanDirection dir_ = ScanDirection::FORWARD;
+  std::string start_key_;
   std::string end_key_;
   MemorySource* mem_source_ = nullptr;
   size_t mem_gen_ = 0;

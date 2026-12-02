@@ -17,11 +17,14 @@ namespace rocksql {
 
 TxnIterator::TxnIterator(const RocksEngine* engine,
                          TxnWriteBuffer::Iterator mem_iter, uint64_t read_ts,
-                         std::string_view start_key, std::string_view end_key)
+                         std::string_view start_key, std::string_view end_key,
+                         ScanDirection dir)
     : mem_iter_(std::move(mem_iter)),
+      dir_(dir),
       read_ts_(read_ts),
       start_key_(start_key),
       end_key_(end_key),
+      lower_bound_slice_(start_key_.data(), start_key_.size()),
       upper_bound_slice_(end_key_.data(), end_key_.size()) {
   if (engine == nullptr) {
     mem_iter_ = TxnWriteBuffer::Iterator{};
@@ -43,18 +46,31 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
   }
 
   // Guard against callers passing a broader `mem_iter` than `[start_key_,
-  // end_key_)` by advancing past any entries strictly before `start_key_`.
-  while (mem_iter_.Valid() && mem_iter_.Key() < start_key_) {
-    mem_iter_.Next();
-    if (!mem_iter_.status().ok()) {
-      status_ = mem_iter_.status();
-      return;
+  // end_key_)` by advancing past out-of-range entries at the leading edge.
+  if (dir_ == ScanDirection::FORWARD) {
+    while (mem_iter_.Valid() && mem_iter_.Key() < start_key_) {
+      mem_iter_.Next();
+      if (!mem_iter_.status().ok()) {
+        status_ = mem_iter_.status();
+        return;
+      }
+    }
+  } else if (!end_key_.empty()) {
+    while (mem_iter_.Valid() && mem_iter_.Key() >= end_key_) {
+      mem_iter_.Next();
+      if (!mem_iter_.status().ok()) {
+        status_ = mem_iter_.status();
+        return;
+      }
     }
   }
 
-  // Bound the RocksDB iterator to `[start_key_, end_key_)` when a finite
-  // upper bound is provided so RocksDB skips trailing tables/indexes/SSTs.
+  // Bound the RocksDB iterator to `[start_key_, end_key_)` so RocksDB skips
+  // out-of-range tables, indexes, and SSTs in both forward and backward scans.
   rocksdb::ReadOptions read_opts;
+  if (!start_key_.empty() && dir_ == ScanDirection::BACKWARD) {
+    read_opts.iterate_lower_bound = &lower_bound_slice_;
+  }
   if (!end_key_.empty()) {
     read_opts.iterate_upper_bound = &upper_bound_slice_;
   }
@@ -67,8 +83,16 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
     return;
   }
 
-  db_iter_->Seek(start_key_);
-  FindNextVisibleDbEntry();
+  if (dir_ == ScanDirection::FORWARD) {
+    db_iter_->Seek(start_key_);
+    FindNextVisibleDbEntry();
+  } else {
+    // In RocksDB, `SeekToLast()` respects `iterate_upper_bound` and lands on
+    // the largest physical key strictly `< end_key_` (or the last key in
+    // `cf_data` when `end_key_` is empty).
+    db_iter_->SeekToLast();
+    FindPrevVisibleDbEntry();
+  }
   PositionToNextLiveEntry();
 }
 
@@ -141,6 +165,9 @@ std::string_view TxnIterator::Value() const {
   }
 
   if (active_source_ == Source::ROCKSDB) {
+    if (dir_ == ScanDirection::BACKWARD) {
+      return db_value_;
+    }
     const rocksdb::Slice val = db_iter_->value();
     return std::string_view(val.data(), val.size());
   }
@@ -198,7 +225,104 @@ void TxnIterator::FindNextVisibleDbEntry() {
   }
 }
 
+void TxnIterator::FindPrevVisibleDbEntry() {
+  db_has_entry_ = false;
+  db_logical_key_.clear();
+  db_value_.clear();
+
+  while (db_iter_->Valid()) {
+    const rocksdb::Slice raw_slice = db_iter_->key();
+    const std::string_view raw_key(raw_slice.data(), raw_slice.size());
+
+    std::string_view lk;
+    uint64_t commit_ts = 0;
+    if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &commit_ts)) {
+      status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnIterator encountered malformed MVCC key shorter than 8 bytes");
+      return;
+    }
+
+    if (!end_key_.empty() && lk >= end_key_) {
+      db_iter_->Prev();
+      continue;
+    }
+
+    if (!start_key_.empty() && lk < start_key_) {
+      // Lower bound crossed: all earlier physical keys have logical key
+      // `<= lk < start_key_`, so the backward RocksDB scan is complete.
+      return;
+    }
+
+    // Because versions of a logical key are stored newest-first (`~commit_ts`),
+    // walking backward via `Prev()` visits versions of `candidate_lk` from
+    // OLDEST to NEWEST. Scan the entire contiguous group sharing `candidate_lk`
+    // and retain the LAST (newest) version with `commit_ts <= read_ts_`.
+    std::string candidate_lk(lk.data(), lk.size());
+    bool found_visible = false;
+    std::string newest_val;
+
+    while (db_iter_->Valid()) {
+      const rocksdb::Slice cur_raw = db_iter_->key();
+      const std::string_view cur_view(cur_raw.data(), cur_raw.size());
+      std::string_view cur_lk;
+      uint64_t cur_ts = 0;
+      if (!KeyCodec::DecodeMvccKey(cur_view, &cur_lk, &cur_ts)) {
+        status_ = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "TxnIterator encountered malformed MVCC key shorter than 8 bytes");
+        return;
+      }
+      if (cur_lk != candidate_lk) {
+        // `db_iter_` is already positioned on the oldest version of the next
+        // smaller logical key, ready for the subsequent outer-loop iteration.
+        break;
+      }
+
+      if (cur_ts <= read_ts_) {
+        const rocksdb::Slice val_slice = db_iter_->value();
+        newest_val.assign(val_slice.data(), val_slice.size());
+        found_visible = true;
+      }
+      db_iter_->Prev();
+    }
+
+    if (!db_iter_->status().ok()) {
+      status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnIterator RocksDB backward scan failed: " +
+              db_iter_->status().ToString());
+      return;
+    }
+
+    if (!found_visible || RowCodec::IsTombstone(newest_val)) {
+      // Either no version was visible at `read_ts_` or the newest visible
+      // version is a tombstone (suppressing all older live versions).
+      continue;
+    }
+
+    db_logical_key_ = std::move(candidate_lk);
+    db_value_ = std::move(newest_val);
+    db_has_entry_ = true;
+    return;
+  }
+
+  if (!db_iter_->status().ok()) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnIterator RocksDB backward scan failed: " +
+            db_iter_->status().ToString());
+  }
+}
+
 void TxnIterator::AdvancePastCurrentDbKey() {
+  if (dir_ == ScanDirection::BACKWARD) {
+    // `FindPrevVisibleDbEntry()` already stepped `db_iter_` past all versions
+    // of `db_logical_key_`, so simply locate the next smaller visible key.
+    FindPrevVisibleDbEntry();
+    return;
+  }
+
   // Move `db_logical_key_` out before advancing so `prev_lk` remains valid and
   // unaliased throughout the loop and across `FindNextVisibleDbEntry()`.
   const std::string prev_lk = std::move(db_logical_key_);
@@ -243,16 +367,25 @@ void TxnIterator::PositionToNextLiveEntry() {
     }
 
     const bool has_mem =
-        mem_iter_.Valid() && (end_key_.empty() || mem_iter_.Key() < end_key_);
+        mem_iter_.Valid() &&
+        ((dir_ == ScanDirection::FORWARD)
+             ? (end_key_.empty() || mem_iter_.Key() < end_key_)
+             : (start_key_.empty() || mem_iter_.Key() >= start_key_));
     const bool has_db = db_has_entry_;
 
     if (!has_mem && !has_db) {
       return;
     }
 
-    // Branch 1: `mem_iter_` key is strictly smaller than RocksDB's key
-    // (or RocksDB is exhausted).
-    if (has_mem && (!has_db || mem_iter_.Key() < db_logical_key_)) {
+    // Branch 1: `mem_iter_` key comes strictly before RocksDB's key in the
+    // active scan direction (or RocksDB is exhausted).
+    const bool mem_precedes_db =
+        has_mem &&
+        (!has_db ||
+         ((dir_ == ScanDirection::FORWARD)
+              ? (mem_iter_.Key() < db_logical_key_)
+              : (mem_iter_.Key() > db_logical_key_)));
+    if (mem_precedes_db) {
       if (mem_iter_.Entry().is_delete) {
         // Tombstone for a key with no visible RocksDB version: suppress and
         // advance past it immediately since nothing is yielded to the caller.
@@ -291,15 +424,18 @@ void TxnIterator::PositionToNextLiveEntry() {
       return;
     }
 
-    // Branch 3: RocksDB key is strictly smaller than the next write-buffer key
-    // (or the write buffer is exhausted).
-    const rocksdb::Slice val_slice = db_iter_->value();
-    const std::string_view val_view(val_slice.data(), val_slice.size());
-    if (RowCodec::IsTombstone(val_view)) {
-      // Newest visible RocksDB version is a tombstone: suppress this key and
-      // skip all older versions so deleted rows never resurrect.
-      AdvancePastCurrentDbKey();
-      continue;
+    // Branch 3: RocksDB key comes strictly before the next write-buffer key
+    // (or the write buffer is exhausted). Note: in `BACKWARD` mode,
+    // `FindPrevVisibleDbEntry()` already filtered out tombstones.
+    if (dir_ == ScanDirection::FORWARD) {
+      const rocksdb::Slice val_slice = db_iter_->value();
+      const std::string_view val_view(val_slice.data(), val_slice.size());
+      if (RowCodec::IsTombstone(val_view)) {
+        // Newest visible RocksDB version is a tombstone: suppress this key and
+        // skip all older versions so deleted rows never resurrect.
+        AdvancePastCurrentDbKey();
+        continue;
+      }
     }
 
     active_source_ = Source::ROCKSDB;

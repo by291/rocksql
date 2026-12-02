@@ -210,6 +210,7 @@ if(BUILD_TESTING)
     tests/unit/p3_1b_r3_agg_join_test.cpp
     tests/unit/p3_2a_stats_cost_test.cpp
     tests/unit/p3_2a_ec_outerjoin_test.cpp
+    tests/unit/p3_2b_reverse_scan_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp

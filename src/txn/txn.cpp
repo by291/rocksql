@@ -363,7 +363,10 @@ Result<std::optional<std::string>> Transaction::Get(
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanRange(
-    std::string_view start_key, std::string_view end_key) const {
+    std::string_view start_key, std::string_view end_key,
+    ScanDirection dir) const {
+  // Register the identical half-open `[start_key, end_key)` SIRead range lock
+  // regardless of scan direction so SSI conflict detection is direction-invariant.
   if (engine_ != nullptr &&
       isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !safe_snapshot_exempt_ && ssi_manager_) {
@@ -374,8 +377,8 @@ std::unique_ptr<TxnIterator> Transaction::ScanRange(
   }
 
   return std::make_unique<TxnIterator>(
-      engine_, write_buffer_.NewCommittedIterator(start_key, end_key), read_ts_,
-      start_key, end_key);
+      engine_, write_buffer_.NewCommittedIterator(start_key, end_key, dir),
+      read_ts_, start_key, end_key, dir);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
