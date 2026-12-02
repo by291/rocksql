@@ -389,7 +389,20 @@ struct BoundSelect : BoundStatement {
   std::unique_ptr<BoundExpr> where_expr;
   bool is_distinct = false;
   std::vector<std::unique_ptr<BoundExpr>> group_by;
+
+  // Expanded grouping sets for `GROUPING SETS / ROLLUP / CUBE / () /
+  // GROUP BY DISTINCT`. Empty for ordinary `GROUP BY a, b` (zero-overhead fast
+  // path). Each inner vector lists sorted, deduplicated active indices into
+  // `group_by`.
+  std::vector<std::vector<size_t>> grouping_sets;
+
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+
+  // Deduplicated `GROUPING(...)` bitmask calls referenced across `select_list`,
+  // `having_expr`, and `order_by` (emitted as trailing `INT4` slots of
+  // `LogicalAggregate`).
+  std::vector<std::unique_ptr<BoundGroupingExpr>> grouping_funcs;
+
   std::unique_ptr<BoundExpr> having_expr;
   std::vector<BoundOrderByItem> order_by;
 

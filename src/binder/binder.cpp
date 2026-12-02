@@ -2306,6 +2306,14 @@ void CollectViewExprDeps(
       return;
     }
 
+    case BoundExprKind::GROUPING_FUNC: {
+      const auto& gf = static_cast<const BoundGroupingExpr&>(*expr);
+      for (const auto& a : gf.args) {
+        CollectViewExprDeps(a.get(), view_state, out_cols);
+      }
+      return;
+    }
+
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
       CollectViewExprDeps(sub.test_expr.get(), view_state, out_cols);

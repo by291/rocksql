@@ -234,10 +234,16 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
   for (const auto& gb : src.group_by) {
     copy->group_by.push_back(gb ? gb->Clone() : nullptr);
   }
+  copy->grouping_sets = src.grouping_sets;
 
   copy->aggregates.reserve(src.aggregates.size());
   for (const auto& agg : src.aggregates) {
     copy->aggregates.push_back(agg ? agg->CloneAgg() : nullptr);
+  }
+
+  copy->grouping_funcs.reserve(src.grouping_funcs.size());
+  for (const auto& gf : src.grouping_funcs) {
+    copy->grouping_funcs.push_back(gf ? gf->CloneGrouping() : nullptr);
   }
 
   copy->having_expr = src.having_expr ? src.having_expr->Clone() : nullptr;
@@ -356,7 +362,9 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
       a.values_rows.size() != b.values_rows.size() ||
       a.select_list.size() != b.select_list.size() ||
       a.group_by.size() != b.group_by.size() ||
+      a.grouping_sets != b.grouping_sets ||
       a.aggregates.size() != b.aggregates.size() ||
+      a.grouping_funcs.size() != b.grouping_funcs.size() ||
       a.order_by.size() != b.order_by.size() ||
       a.row_locks.size() != b.row_locks.size()) {
     return false;
@@ -429,6 +437,13 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
   for (size_t i = 0; i < a.aggregates.size(); ++i) {
     if (!NullableBoundExprEqualsImpl(a.aggregates[i].get(),
                                      b.aggregates[i].get(), env)) {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < a.grouping_funcs.size(); ++i) {
+    if (!NullableBoundExprEqualsImpl(a.grouping_funcs[i].get(),
+                                     b.grouping_funcs[i].get(), env)) {
       return false;
     }
   }
@@ -618,6 +633,21 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       }
       for (size_t i = 0; i < aa.args.size(); ++i) {
         if (!NullableBoundExprEqualsImpl(aa.args[i].get(), ab.args[i].get(),
+                                         env)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case BoundExprKind::GROUPING_FUNC: {
+      const auto& ga = static_cast<const BoundGroupingExpr&>(a);
+      const auto& gb = static_cast<const BoundGroupingExpr&>(b);
+      if (ga.args.size() != gb.args.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < ga.args.size(); ++i) {
+        if (!NullableBoundExprEqualsImpl(ga.args[i].get(), gb.args[i].get(),
                                          env)) {
           return false;
         }

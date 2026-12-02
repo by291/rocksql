@@ -241,6 +241,16 @@ bool IsLockFreeExpr(const ast::Expr* expr,
           return false;
         }
       }
+      return IsLockFreeExpr(fc.agg_filter.get(), ctes);
+    }
+
+    case ast::ExprKind::GROUPING_FUNC: {
+      const auto& gf = static_cast<const ast::GroupingFuncExpr&>(*expr);
+      for (const auto& arg : gf.args) {
+        if (!IsLockFreeExpr(arg.get(), ctes)) {
+          return false;
+        }
+      }
       return true;
     }
 

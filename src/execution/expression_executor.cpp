@@ -1750,10 +1750,11 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
     }
 
     case BoundExprKind::AGGREGATE:
+    case BoundExprKind::GROUPING_FUNC:
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
-          "feature not supported: aggregate expression evaluation requires "
-          "HashAgg operator");
+          "feature not supported: aggregate/GROUPING expression evaluation "
+          "requires HashAgg operator");
 
     case BoundExprKind::SUBQUERY:
       return expr_detail::EvalSubquery(

@@ -433,6 +433,7 @@ bool IsGuaranteedNullWhenNull(
     case BoundExprKind::CASE:
     case BoundExprKind::COALESCE:
     case BoundExprKind::AGGREGATE:
+    case BoundExprKind::GROUPING_FUNC:
     case BoundExprKind::SUBQUERY:
       return false;
   }

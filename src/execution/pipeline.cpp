@@ -521,9 +521,10 @@ Status BuildPipelineChain(
         auto state = std::make_shared<HashAggState>(exec_ctx, telemetry, &node);
         state->output_types = out_types;
         emit_breaker(
-            std::make_unique<HashAggSink>(state, CloneBoundExprs(agg.group_by),
-                                          CloneBoundAggs(agg.aggregates),
-                                          exec_ctx),
+            std::make_unique<HashAggSink>(
+                state, CloneBoundExprs(agg.group_by),
+                CloneBoundAggs(agg.aggregates), exec_ctx, agg.grouping_sets,
+                agg.grouping_func_args),
             std::make_unique<HashAggSource>(std::move(state),
                                             std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),

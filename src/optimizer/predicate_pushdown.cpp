@@ -644,7 +644,12 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::LOCK_ROWS: {
-      // Aggregate, Limit, and LockRows act as predicate pushdown barriers.
+      // Aggregate, Limit, and LockRows act as unconditional predicate pushdown
+      // barriers. In particular, keeping `LogicalAggregate` as a hard barrier
+      // guarantees rolled-up NULL rows and `GROUPING(...)` bitmasks from
+      // `GROUPING SETS / ROLLUP / CUBE` are never lost to unsafe pushdown; any
+      // future cross-Aggregate pushdown must restrict itself strictly to
+      // `group_by` slots present in *every* grouping set.
       if (!node->children.empty() && node->children[0] != nullptr) {
         node->children[0] = PushDownRecursive(std::move(node->children[0]), {});
       }

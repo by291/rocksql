@@ -430,6 +430,17 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       return out;
     }
 
+    case BoundExprKind::GROUPING_FUNC: {
+      const auto& gf = static_cast<const BoundGroupingExpr&>(*expr);
+      std::vector<std::string> args;
+      args.reserve(gf.args.size());
+      for (const auto& arg : gf.args) {
+        args.push_back(
+            FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
+      }
+      return fmt::format("GROUPING({})", fmt::join(args, ", "));
+    }
+
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
       std::string sub_str;
@@ -852,6 +863,11 @@ std::string FormatNodeLine(
             FormatBoundExpr(a.get(), child_schema, false, subplan_labels));
       }
 
+      if (!agg.grouping_sets.empty()) {
+        return fmt::format("HashAgg (Grouping Sets: {}, group_by=[{}], aggs=[{}])",
+                           agg.grouping_sets.size(), fmt::join(group_keys, ", "),
+                           fmt::join(aggs, ", "));
+      }
       return fmt::format("HashAgg (group_by=[{}], aggs=[{}])",
                          fmt::join(group_keys, ", "), fmt::join(aggs, ", "));
     }

@@ -483,6 +483,19 @@ std::string FormatExpr(const Expr& expr) {
       return out;
     }
 
+    case ExprKind::GROUPING_FUNC: {
+      const auto& e = static_cast<const GroupingFuncExpr&>(expr);
+      std::string out = "GROUPING(";
+      for (size_t i = 0; i < e.args.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
+      }
+      out += ")";
+      return out;
+    }
+
     case ExprKind::SUBQUERY:
       return "(<subquery>)";
 

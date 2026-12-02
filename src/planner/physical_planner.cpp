@@ -1585,7 +1585,8 @@ Result<LoweredPlan> LowerLogicalNode(
 
       phys = std::make_unique<PhysicalHashAggNode>(
           std::move(group_by), std::move(aggs), agg.schema,
-          std::move(child.value().node));
+          std::move(child.value().node), agg.grouping_sets,
+          agg.grouping_func_args);
       break;
     }
 

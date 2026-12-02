@@ -170,6 +170,16 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
       return visit(agg.filter_expr);
     }
 
+    case BoundExprKind::GROUPING_FUNC: {
+      const auto& gf = static_cast<const BoundGroupingExpr&>(expr);
+      for (const auto& arg : gf.args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     case BoundExprKind::SUBQUERY:
       // Intentionally stop at `subquery` so callers control nested-scope
       // descent explicitly, while still visiting `test_expr` in this scope.
@@ -256,6 +266,16 @@ bool ForEachChildExprMut(BoundExpr& expr, Fn&& fn) {
         }
       }
       return visit(agg.filter_expr);
+    }
+
+    case BoundExprKind::GROUPING_FUNC: {
+      auto& gf = static_cast<BoundGroupingExpr&>(expr);
+      for (auto& arg : gf.args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      return true;
     }
 
     case BoundExprKind::SUBQUERY:
@@ -568,6 +588,11 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
       return false;
     }
   }
+  for (const auto& gf : sel.grouping_funcs) {
+    if (gf != nullptr && !detail::InvokeChildBool(fn, *gf)) {
+      return false;
+    }
+  }
   if (!visit(sel.having_expr)) {
     return false;
   }
@@ -637,6 +662,18 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
   for (auto& agg : sel.aggregates) {
     if (agg != nullptr) {
       for (auto& arg : agg->args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      if (!visit(agg->filter_expr)) {
+        return false;
+      }
+    }
+  }
+  for (auto& gf : sel.grouping_funcs) {
+    if (gf != nullptr) {
+      for (auto& arg : gf->args) {
         if (!visit(arg)) {
           return false;
         }

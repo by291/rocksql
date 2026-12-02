@@ -263,7 +263,6 @@ TEST(ParserTest, InsertAndSelectExpressionsAndOperators) {
 TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
   const char* unsupported_queries[] = {
       "SELECT DISTINCT ON (id) id FROM t",
-      "SELECT id FROM t GROUP BY ROLLUP(id)",
       "SELECT id FROM t ORDER BY id USING <",
       "SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES",
       "WITH c AS (SELECT id FROM t FOR UPDATE) SELECT * FROM c",

@@ -341,17 +341,24 @@ struct PhysicalIndexNestedLoopJoinNode : PhysicalPlanNode {
 
 // Hash-based grouping & aggregation physical breaker (`group_by` and
 // `aggregates` evaluate against `children[0]->schema`).
+// Emits `[group_by..., aggregates..., grouping_funcs...]`.
 struct PhysicalHashAggNode : PhysicalPlanNode {
   std::vector<std::unique_ptr<BoundExpr>> group_by;
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+  std::vector<std::vector<size_t>> grouping_sets;
+  std::vector<std::vector<size_t>> grouping_func_args;
 
   PhysicalHashAggNode(std::vector<std::unique_ptr<BoundExpr>> gb,
                       std::vector<std::unique_ptr<BoundAggExpr>> aggs,
                       std::vector<ColumnSchema> out_schema,
-                      std::unique_ptr<PhysicalPlanNode> child)
+                      std::unique_ptr<PhysicalPlanNode> child,
+                      std::vector<std::vector<size_t>> gsets = {},
+                      std::vector<std::vector<size_t>> gfuncs = {})
       : PhysicalPlanNode(PhysicalPlanKind::HASH_AGG, std::move(out_schema)),
         group_by(std::move(gb)),
-        aggregates(std::move(aggs)) {
+        aggregates(std::move(aggs)),
+        grouping_sets(std::move(gsets)),
+        grouping_func_args(std::move(gfuncs)) {
     children.push_back(std::move(child));
   }
 };

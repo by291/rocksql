@@ -1881,6 +1881,41 @@ Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
       return BindFuncCall(static_cast<const ast::FuncCallExpr&>(expr), ctx,
                           expected_type);
 
+    case ast::ExprKind::GROUPING_FUNC: {
+      const auto& gf = static_cast<const ast::GroupingFuncExpr&>(expr);
+      if (!ctx.allow_aggregates || ctx.inside_aggregate) {
+        return Status::Error(
+            SqlState::GROUPING_ERROR,
+            "GROUPING must not be used in WHERE, GROUP BY, or inside an "
+            "aggregate");
+      }
+      if (gf.args.empty()) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "GROUPING requires at least 1 argument");
+      }
+      if (gf.args.size() > 31) {
+        return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                             "GROUPING supports at most 31 arguments");
+      }
+
+      // Arguments to `GROUPING(...)` must be plain grouping expressions (no
+      // aggregates allowed inside `GROUPING(...)`).
+      BindContext arg_ctx = ctx;
+      arg_ctx.allow_aggregates = false;
+      arg_ctx.collected_aggs = nullptr;
+
+      std::vector<std::unique_ptr<BoundExpr>> bound_args;
+      bound_args.reserve(gf.args.size());
+      for (const auto& a : gf.args) {
+        auto a_res = BindExpr(*a, arg_ctx);
+        if (!a_res.ok()) {
+          return a_res.status();
+        }
+        bound_args.push_back(std::move(a_res.value()));
+      }
+      return std::make_unique<BoundGroupingExpr>(std::move(bound_args));
+    }
+
     case ast::ExprKind::SUBQUERY:
       return BindSubqueryExpr(static_cast<const ast::SubqueryExpr&>(expr),
                               ctx);

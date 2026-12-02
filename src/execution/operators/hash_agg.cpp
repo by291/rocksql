@@ -432,6 +432,7 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
 
   const size_t g = state->num_group_cols;
   const size_t a = state->agg_specs.size();
+  const size_t f_count = state->num_grouping_funcs;
   const size_t group_count = state->groups.size();
   if (group_count == 0) {
     state->DestroyActiveGroups();
@@ -443,6 +444,14 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
   DataChunk batch;
   batch.Initialize(state->output_types, kStandardVectorSize);
 
+  // Scratch 1-column chunk used only when `has_set_id_col == true` to decode
+  // the leading `INT4 set_id` key slot for `GROUPING(...)` bitmask lookup.
+  DataChunk set_id_batch;
+  if (state->has_set_id_col && f_count > 0) {
+    const std::vector<LogicalType> set_id_types{LogicalType{TypeId::INT4}};
+    set_id_batch.Initialize(set_id_types, kStandardVectorSize);
+  }
+
   size_t idx = 0;
   while (idx < group_count) {
     if (state->exec_ctx != nullptr) {
@@ -453,11 +462,28 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
     }
 
     batch.Reset();
+    if (state->has_set_id_col && f_count > 0) {
+      set_id_batch.Reset();
+    }
     const size_t take = std::min<size_t>(kStandardVectorSize, group_count - idx);
 
     for (size_t row = 0; row < take; ++row) {
       const size_t gid = idx + row;
-      if (g > 0) {
+      size_t set_id = 0;
+
+      if (state->has_set_id_col) {
+        if (f_count > 0) {
+          state->group_layout.WriteCompactRowToChunkAt(
+              state->group_keys->RowPtr(static_cast<uint64_t>(gid)), 0, 1,
+              &set_id_batch, row, 0);
+          set_id = static_cast<size_t>(set_id_batch.data(0).GetInt4(row));
+        }
+        if (g > 0) {
+          state->group_layout.WriteCompactRowToChunkAt(
+              state->group_keys->RowPtr(static_cast<uint64_t>(gid)), 1, g,
+              &batch, row, 0);
+        }
+      } else if (g > 0) {
         state->group_layout.WriteCompactRowToChunkAt(
             state->group_keys->RowPtr(static_cast<uint64_t>(gid)), 0, g, &batch,
             row, 0);
@@ -479,6 +505,16 @@ Status FinalizeActiveGroupsToResults(HashAggState* state) {
           return val_res.status();
         }
         batch.data(g + j).SetValue(row, val_res.value());
+      }
+
+      for (size_t f = 0; f < f_count; ++f) {
+        int32_t mask = 0;
+        if (state->has_set_id_col &&
+            set_id < state->grouping_bitmasks.size() &&
+            f < state->grouping_bitmasks[set_id].size()) {
+          mask = state->grouping_bitmasks[set_id][f];
+        }
+        batch.data(g + a + f).SetValue(row, Value::MakeInt4(mask));
       }
     }
 
@@ -609,10 +645,13 @@ void HashAggState::Cleanup() noexcept {
 // HashAggSink
 // =============================================================================
 
-HashAggSink::HashAggSink(std::shared_ptr<HashAggState> state,
-                         std::vector<std::unique_ptr<BoundExpr>> group_by,
-                         std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
-                         const ExecContext* exec_ctx)
+HashAggSink::HashAggSink(
+    std::shared_ptr<HashAggState> state,
+    std::vector<std::unique_ptr<BoundExpr>> group_by,
+    std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+    const ExecContext* exec_ctx,
+    std::vector<std::vector<size_t>> grouping_sets,
+    std::vector<std::vector<size_t>> grouping_func_args)
     : state_(std::move(state)),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
@@ -626,14 +665,44 @@ HashAggSink::HashAggSink(std::shared_ptr<HashAggState> state,
   }
 
   state_->num_group_cols = group_by_.size();
+  state_->num_grouping_funcs = grouping_func_args.size();
+  state_->grouping_sets = std::move(grouping_sets);
+  state_->has_set_id_col = !state_->grouping_sets.empty();
+  state_->total_input_rows = 0;
+
+  // Precompute `INT4` `GROUPING(...)` bitmasks for every `(set_id, func_idx)`:
+  // bit `(k - 1 - i)` is 1 iff `arg_i` is rolled up (absent from `set_id`).
+  state_->grouping_bitmasks.clear();
+  if (state_->has_set_id_col && state_->num_grouping_funcs > 0) {
+    state_->grouping_bitmasks.resize(state_->grouping_sets.size());
+    for (size_t s = 0; s < state_->grouping_sets.size(); ++s) {
+      const auto& active = state_->grouping_sets[s];
+      state_->grouping_bitmasks[s].reserve(state_->num_grouping_funcs);
+      for (const auto& gb_indices : grouping_func_args) {
+        int32_t mask = 0;
+        const size_t k = gb_indices.size();
+        for (size_t i = 0; i < k; ++i) {
+          const bool is_active =
+              std::binary_search(active.begin(), active.end(), gb_indices[i]);
+          if (!is_active) {
+            mask |= (static_cast<int32_t>(1) << (k - 1 - i));
+          }
+        }
+        state_->grouping_bitmasks[s].push_back(mask);
+      }
+    }
+  }
+
   state_->agg_specs.clear();
   state_->agg_specs.reserve(aggregates_.size());
 
-  // Build group key layout from `output_types[0..g)` (fallback to expression
-  // return types if caller constructed `HashAggState` directly without
-  // pre-populating `output_types`).
+  // Build group key layout: prepend `INT4 set_id` when `has_set_id_col == true`,
+  // followed by `output_types[0..g)` (falling back to expression return types).
   std::vector<LogicalType> group_types;
-  group_types.reserve(group_by_.size());
+  group_types.reserve(state_->NumKeyCols());
+  if (state_->has_set_id_col) {
+    group_types.push_back(LogicalType{TypeId::INT4});
+  }
   for (size_t i = 0; i < group_by_.size(); ++i) {
     if (i < state_->output_types.size()) {
       group_types.push_back(state_->output_types[i]);
@@ -740,7 +809,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     return layout_status_;
   }
 
-  if (state_->output_types.size() != group_by_.size() + aggregates_.size()) {
+  if (state_->output_types.size() !=
+      group_by_.size() + aggregates_.size() + state_->num_grouping_funcs) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HashAggSink::Consume: schema arity mismatch");
   }
@@ -749,6 +819,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   if (row_count == 0) {
     return SinkResult::NEED_MORE_INPUT;
   }
+  state_->total_input_rows += row_count;
 
   if (exec_ctx_ != nullptr) {
     if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -833,29 +904,6 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  // Lazily build a flat vector span `[gb_vecs..., flattened_agg_args...,
-  // filter_pass_bools...]` ONLY if this batch spills unseen groups to disk.
-  std::vector<Vector> spill_cols;
-  auto ensure_spill_cols = [&]() {
-    if (!spill_cols.empty() || state_->spill_layout.column_count() == 0) {
-      return;
-    }
-    spill_cols.reserve(state_->spill_layout.column_count());
-    for (const Vector& v : gb_vecs) {
-      spill_cols.push_back(v);
-    }
-    for (size_t j = 0; j < agg_count; ++j) {
-      for (const Vector& v : agg_arg_vecs[j]) {
-        spill_cols.push_back(v);
-      }
-    }
-    for (size_t j = 0; j < agg_count; ++j) {
-      if (agg_filter_vecs[j].has_value()) {
-        spill_cols.push_back(*agg_filter_vecs[j]);
-      }
-    }
-  };
-
   auto init_sink_partitions = [&]() {
     state_->sink_partitions.clear();
     state_->sink_partitions.reserve(HashAggState::kNumPartitions);
@@ -869,9 +917,10 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   std::string jsonb_scratch;
   std::string spill_buf;
 
-  // 3. Ungrouped global aggregate fast path (`GROUP BY` absent): single group;
-  //    any `agg(DISTINCT ...)` spills independently via `DistinctAggTracker`.
-  if (state_->num_group_cols == 0) {
+  // 3. Ungrouped global aggregate fast path (`GROUP BY` absent and no explicit
+  //    grouping sets): single group; any `agg(DISTINCT ...)` spills
+  //    independently via `DistinctAggTracker`.
+  if (!state_->has_set_id_col && state_->num_group_cols == 0) {
     if (state_->groups.empty()) {
       state_->groups.emplace_back();
       state_->SyncGroupVecTrackedBytes();
@@ -898,93 +947,141 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
   // 4. Grouped aggregation using compact `TupleDataCollection` +
   //    `LinearProbingHashTable` with Partition-Freeze spilling.
+  //    Shared lambda processes one `(key_vecs)` view across all rows of `chunk`
+  //    so standard `GROUP BY` runs once and `GROUPING SETS / ROLLUP / CUBE`
+  //    loops over `set_id = 0..K-1` reusing the already-evaluated vectors.
   const RowLayout& group_layout = state_->group_layout;
   const uint64_t seed0 = HashSeedForDepth(0);
 
-  for (size_t r = 0; r < row_count; ++r) {
-    const uint64_t h =
-        group_layout.HashVectorTuple(gb_vecs, r, seed0, &jsonb_scratch);
+  auto consume_key_view = [&](const std::vector<Vector>& key_vecs) -> Status {
+    std::vector<Vector> local_spill_cols;
+    auto ensure_local_spill = [&]() {
+      if (!local_spill_cols.empty() || state_->spill_layout.column_count() == 0) {
+        return;
+      }
+      local_spill_cols.reserve(state_->spill_layout.column_count());
+      for (const Vector& v : key_vecs) {
+        local_spill_cols.push_back(v);
+      }
+      for (size_t j = 0; j < agg_count; ++j) {
+        for (const Vector& v : agg_arg_vecs[j]) {
+          local_spill_cols.push_back(v);
+        }
+      }
+      for (size_t j = 0; j < agg_count; ++j) {
+        if (agg_filter_vecs[j].has_value()) {
+          local_spill_cols.push_back(*agg_filter_vecs[j]);
+        }
+      }
+    };
 
-    const uint64_t* found =
-        state_->group_ht.Find(h, [&](uint64_t existing_gid) {
-          return group_layout.EqualCompactRowRangeToVectors(
-              state_->group_keys->RowPtr(existing_gid), 0, gb_vecs, r);
-        });
+    for (size_t r = 0; r < row_count; ++r) {
+      const uint64_t h =
+          group_layout.HashVectorTuple(key_vecs, r, seed0, &jsonb_scratch);
 
-    size_t group_idx = 0;
-    if (found != nullptr) {
-      group_idx = static_cast<size_t>(*found);
-    } else {
-      // If the in-memory table is already frozen OR adding a new group would
-      // exceed `work_mem`, freeze in-memory groups and route this unseen group
-      // to its partition file.
-      const uint64_t group_vec_growth =
-          (state_->groups.size() == state_->groups.capacity())
-              ? std::max<uint64_t>(state_->groups.capacity(), 1) *
-                    sizeof(HashAggGroupState)
-              : 0;
+      const uint64_t* found =
+          state_->group_ht.Find(h, [&](uint64_t existing_gid) {
+            return group_layout.EqualCompactRowRangeToVectors(
+                state_->group_keys->RowPtr(existing_gid), 0, key_vecs, r);
+          });
+
+      size_t group_idx = 0;
+      if (found != nullptr) {
+        group_idx = static_cast<size_t>(*found);
+      } else {
+        const uint64_t group_vec_growth =
+            (state_->groups.size() == state_->groups.capacity())
+                ? std::max<uint64_t>(state_->groups.capacity(), 1) *
+                      sizeof(HashAggGroupState)
+                : 0;
+        if (!state_->spilled && !state_->spill_dir.empty() &&
+            state_->group_keys->RowCount() > 0 &&
+            state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
+                                        state_->group_state_bytes +
+                                        group_vec_growth)) {
+          init_sink_partitions();
+        }
+
+        if (state_->spilled) {
+          ensure_local_spill();
+          if (Status st = state_->spill_layout.SerializeVectorTuple(
+                  local_spill_cols, r, &spill_buf);
+              !st.ok()) {
+            return st;
+          }
+          const size_t part_idx = PartitionOfHash(h);
+          if (Status st =
+                  state_->sink_partitions[part_idx].AppendRecord(spill_buf);
+              !st.ok()) {
+            return st;
+          }
+          continue;
+        }
+
+        const uint64_t new_gid =
+            state_->group_keys->AppendRowFromVectors(key_vecs, r);
+        group_idx = static_cast<size_t>(new_gid);
+        state_->groups.emplace_back();
+        state_->SyncGroupVecTrackedBytes();
+        if (Status init_st =
+                InitGroupAggBuffer(state_.get(), &state_->groups[group_idx]);
+            !init_st.ok()) {
+          return init_st;
+        }
+        (void)state_->group_ht.InsertUnique(h, new_gid);
+
+        if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+          init_sink_partitions();
+        }
+      }
+
+      for (size_t j = 0; j < agg_count; ++j) {
+        if (Status st = UpdateGroupAggregate(
+                state_.get(), j, group_idx, agg_arg_ptrs[j], agg_filter_ptrs[j],
+                &agg_distinct_vecs[j], r, &jsonb_scratch, &spill_buf);
+            !st.ok()) {
+          return st;
+        }
+      }
+
       if (!state_->spilled && !state_->spill_dir.empty() &&
-          state_->group_keys->RowCount() > 0 &&
-          state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
-                                      state_->group_state_bytes +
-                                      group_vec_growth)) {
-        init_sink_partitions();
-      }
-
-      if (state_->spilled) {
-        ensure_spill_cols();
-        if (Status st =
-                state_->spill_layout.SerializeVectorTuple(spill_cols, r,
-                                                          &spill_buf);
-            !st.ok()) {
-          state_->Cleanup();
-          return st;
-        }
-        const size_t part_idx = PartitionOfHash(h);
-        if (Status st =
-                state_->sink_partitions[part_idx].AppendRecord(spill_buf);
-            !st.ok()) {
-          state_->Cleanup();
-          return st;
-        }
-        continue;
-      }
-
-      // Allocate a new compact group key and aggregate state buffer in RAM.
-      const uint64_t new_gid = state_->group_keys->AppendRowFromVectors(gb_vecs, r);
-      group_idx = static_cast<size_t>(new_gid);
-      state_->groups.emplace_back();
-      state_->SyncGroupVecTrackedBytes();
-      if (Status init_st =
-              InitGroupAggBuffer(state_.get(), &state_->groups[group_idx]);
-          !init_st.ok()) {
-        state_->Cleanup();
-        return init_st;
-      }
-      (void)state_->group_ht.InsertUnique(h, new_gid);
-
-      // Post-append memory check: if a wide variable-length group key pushed
-      // resident memory over `work_mem`, freeze immediately for subsequent rows.
-      if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+          state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
         init_sink_partitions();
       }
     }
+    return Status::Ok();
+  };
 
-    for (size_t j = 0; j < agg_count; ++j) {
-      if (Status st = UpdateGroupAggregate(
-              state_.get(), j, group_idx, agg_arg_ptrs[j], agg_filter_ptrs[j],
-              &agg_distinct_vecs[j], r, &jsonb_scratch, &spill_buf);
-          !st.ok()) {
-        state_->Cleanup();
-        return st;
-      }
+  if (!state_->has_set_id_col) {
+    if (Status st = consume_key_view(gb_vecs); !st.ok()) {
+      state_->Cleanup();
+      return st;
     }
+    return SinkResult::NEED_MORE_INPUT;
+  }
 
-    // If a distinct tracker's in-memory growth pushed total resident memory
-    // over `work_mem`, also freeze the group table so no more new groups enter.
-    if (!state_->spilled && !state_->spill_dir.empty() &&
-        state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
-      init_sink_partitions();
+  // Multi-set / explicit grouping-set single-pass loop: prepend `CONSTANT
+  // INT4(set_id)` and mask inactive columns to `CONSTANT NULL` per set.
+  std::vector<Vector> null_gb_vecs;
+  null_gb_vecs.reserve(gb_vecs.size());
+  for (size_t i = 0; i < gb_vecs.size(); ++i) {
+    null_gb_vecs.emplace_back(Value::Null(group_layout.types()[1 + i]));
+  }
+
+  std::vector<Vector> set_key_vecs;
+  set_key_vecs.reserve(state_->NumKeyCols());
+  for (size_t set_id = 0; set_id < state_->grouping_sets.size(); ++set_id) {
+    const auto& active = state_->grouping_sets[set_id];
+    set_key_vecs.clear();
+    set_key_vecs.emplace_back(Value::MakeInt4(static_cast<int32_t>(set_id)));
+    for (size_t i = 0; i < gb_vecs.size(); ++i) {
+      const bool is_active =
+          std::binary_search(active.begin(), active.end(), i);
+      set_key_vecs.push_back(is_active ? gb_vecs[i] : null_gb_vecs[i]);
+    }
+    if (Status st = consume_key_view(set_key_vecs); !st.ok()) {
+      state_->Cleanup();
+      return st;
     }
   }
 
@@ -1004,22 +1101,50 @@ Status HashAggSink::Finalize() {
   }
 
   if (state_->output_types.size() !=
-      state_->num_group_cols + state_->agg_specs.size()) {
+      state_->num_group_cols + state_->agg_specs.size() +
+          state_->num_grouping_funcs) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HashAggSink::Finalize: schema arity mismatch");
   }
 
   // Empty-table SQL semantics:
-  //   - Ungrouped global aggregate (`GROUP BY` absent) with 0 input rows MUST
-  //     synthesize 1 default group emitting `(0, NULL, NULL, ...)`.
-  //   - Grouped aggregate (`GROUP BY` present) with 0 input rows emits 0 rows.
-  if (state_->num_group_cols == 0 && state_->groups.empty()) {
+  //   - Ungrouped global aggregate (`GROUP BY` absent, `!has_set_id_col`) with
+  //     0 input rows synthesizes 1 default group emitting `(0, NULL, ...)`.
+  //   - Explicit grouping sets (`has_set_id_col`) with 0 input rows synthesize
+  //     1 empty-group row for EVERY grouping set `s` whose active set is empty
+  //     `{}` (so `ROLLUP(a)` emits 1 grand-total row, `GROUPING SETS ((), ())`
+  //     emits 2 rows, and `GROUPING SETS ((a))` emits 0 rows).
+  //   - Ordinary grouped aggregate (`GROUP BY a`) with 0 input rows emits 0 rows.
+  if (!state_->has_set_id_col && state_->num_group_cols == 0 &&
+      state_->groups.empty()) {
     state_->groups.emplace_back();
     state_->SyncGroupVecTrackedBytes();
     if (Status init_st = InitGroupAggBuffer(state_.get(), &state_->groups.back());
         !init_st.ok()) {
       state_->Cleanup();
       return init_st;
+    }
+  } else if (state_->has_set_id_col && state_->total_input_rows == 0) {
+    for (size_t s = 0; s < state_->grouping_sets.size(); ++s) {
+      if (!state_->grouping_sets[s].empty()) {
+        continue;
+      }
+      std::vector<Vector> empty_key_vecs;
+      empty_key_vecs.reserve(state_->NumKeyCols());
+      empty_key_vecs.emplace_back(Value::MakeInt4(static_cast<int32_t>(s)));
+      for (size_t i = 0; i < state_->num_group_cols; ++i) {
+        empty_key_vecs.emplace_back(
+            Value::Null(state_->group_layout.types()[1 + i]));
+      }
+      (void)state_->group_keys->AppendRowFromVectors(empty_key_vecs, 0);
+      state_->groups.emplace_back();
+      state_->SyncGroupVecTrackedBytes();
+      if (Status init_st =
+              InitGroupAggBuffer(state_.get(), &state_->groups.back());
+          !init_st.ok()) {
+        state_->Cleanup();
+        return init_st;
+      }
     }
   }
 
@@ -1063,7 +1188,7 @@ HashAggSource::HashAggSource(std::shared_ptr<HashAggState> state,
 Status HashAggSource::LoadNextPartition() {
   const RowLayout& group_layout = state_->group_layout;
   const RowLayout& spill_layout = state_->spill_layout;
-  const size_t g = state_->num_group_cols;
+  const size_t g = state_->NumKeyCols();
   const size_t agg_count = state_->agg_specs.size();
 
   DataChunk batch;

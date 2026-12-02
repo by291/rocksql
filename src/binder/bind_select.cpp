@@ -714,7 +714,8 @@ Status ValidateGroupedSubquerySelect(
 Status ValidateGroupedExpr(
     const BoundExpr* expr,
     const std::vector<std::unique_ptr<BoundExpr>>& group_by) {
-  if (expr == nullptr || expr->kind == BoundExprKind::AGGREGATE) {
+  if (expr == nullptr || expr->kind == BoundExprKind::AGGREGATE ||
+      expr->kind == BoundExprKind::GROUPING_FUNC) {
     return Status::Ok();
   }
 
@@ -1439,63 +1440,329 @@ Status BindSelectTargets(const std::vector<ast::TargetEntry>& targets,
   return Status::Ok();
 }
 
-Status BindGroupByClause(const std::vector<std::unique_ptr<ast::Expr>>& group_by,
-                         const BindContext& ctx, BoundSelect* bound) {
-  bound->group_by.reserve(group_by.size());
-  for (const auto& gb_ast : group_by) {
-    if (gb_ast->kind == ast::ExprKind::LITERAL) {
-      const Value& lit_val = static_cast<const ast::LiteralExpr&>(*gb_ast).value;
-      if (!lit_val.IsNull() && (lit_val.Type().id == TypeId::INT4 ||
-                                lit_val.Type().id == TypeId::INT8)) {
-        const int64_t pos = (lit_val.Type().id == TypeId::INT4)
-                                ? static_cast<int64_t>(lit_val.GetInt4())
-                                : lit_val.GetInt8();
-        if (pos < 1 || static_cast<size_t>(pos) > bound->select_list.size()) {
-          return Status::Error(
-              SqlState::SYNTAX_ERROR,
-              "GROUP BY position " + std::to_string(pos) +
-                  " is not in select list");
-        }
-        const BoundExpr* target_expr =
-            bound->select_list[static_cast<size_t>(pos - 1)].expr.get();
-        if (ContainsAggregate(target_expr)) {
+constexpr size_t kMaxExpandedGroupingSets = 4096;
+
+// Binds one `GROUP BY` expression, resolving PostgreSQL integer ordinals
+// (`1..select_list.size()`) and fallback SELECT output aliases cleanly.
+Result<std::unique_ptr<BoundExpr>> BindSingleGroupByExpr(
+    const ast::Expr& gb_ast, const BindContext& ctx, const BoundSelect& bound) {
+  if (gb_ast.kind == ast::ExprKind::LITERAL) {
+    const Value& lit_val = static_cast<const ast::LiteralExpr&>(gb_ast).value;
+    if (!lit_val.IsNull() && (lit_val.Type().id == TypeId::INT4 ||
+                              lit_val.Type().id == TypeId::INT8)) {
+      const int64_t pos = (lit_val.Type().id == TypeId::INT4)
+                              ? static_cast<int64_t>(lit_val.GetInt4())
+                              : lit_val.GetInt8();
+      if (pos < 1 || static_cast<size_t>(pos) > bound.select_list.size()) {
+        return Status::Error(
+            SqlState::SYNTAX_ERROR,
+            "GROUP BY position " + std::to_string(pos) +
+                " is not in select list");
+      }
+      const BoundExpr* target_expr =
+          bound.select_list[static_cast<size_t>(pos - 1)].expr.get();
+      if (ContainsAggregate(target_expr)) {
+        return Status::Error(
+            SqlState::GROUPING_ERROR,
+            "aggregate functions are not allowed in GROUP BY");
+      }
+      return target_expr->Clone();
+    }
+  }
+
+  auto gb_res = BindExpr(gb_ast, ctx);
+  if (!gb_res.ok() &&
+      gb_res.status().sql_state() == SqlState::UNDEFINED_COLUMN &&
+      gb_ast.kind == ast::ExprKind::COLUMN_REF) {
+    const auto& cr = static_cast<const ast::ColumnRefExpr&>(gb_ast);
+    if (cr.schema_name.empty() && cr.table_name.empty()) {
+      auto alias_res = FindUniqueSelectAliasExpr(
+          bound.select_list, cr.column_name, "GROUP BY");
+      if (!alias_res.ok()) {
+        return alias_res.status();
+      }
+      if (alias_res.value() != nullptr) {
+        if (ContainsAggregate(alias_res.value())) {
           return Status::Error(
               SqlState::GROUPING_ERROR,
               "aggregate functions are not allowed in GROUP BY");
         }
-        bound->group_by.push_back(target_expr->Clone());
-        continue;
+        return alias_res.value()->Clone();
       }
+    }
+  }
+  return gb_res;
+}
+
+// Interns a bound grouping expression into `bound->group_by` (deduplicating via
+// `BoundExprEquals`) and returns its 0-based slot index.
+size_t InternGroupByExpr(std::unique_ptr<BoundExpr> expr, BoundSelect* bound) {
+  for (size_t i = 0; i < bound->group_by.size(); ++i) {
+    if (bound->group_by[i] != nullptr &&
+        BoundExprEquals(*bound->group_by[i], *expr)) {
+      return i;
+    }
+  }
+  const size_t idx = bound->group_by.size();
+  bound->group_by.push_back(std::move(expr));
+  return idx;
+}
+
+// Computes the sorted, deduplicated union of two grouping-set index vectors.
+std::vector<size_t> UnionGroupingIndexSets(const std::vector<size_t>& a,
+                                           const std::vector<size_t>& b) {
+  std::vector<size_t> out;
+  out.reserve(a.size() + b.size());
+  out.insert(out.end(), a.begin(), a.end());
+  out.insert(out.end(), b.begin(), b.end());
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+// Cartesian product of two lists of expanded grouping sets with strict
+// `kMaxExpandedGroupingSets` (4096) overflow protection (`54000`).
+Result<std::vector<std::vector<size_t>>> CartesianProductGroupingSets(
+    const std::vector<std::vector<size_t>>& lhs,
+    const std::vector<std::vector<size_t>>& rhs) {
+  if (!lhs.empty() && rhs.size() > kMaxExpandedGroupingSets / lhs.size()) {
+    return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                         "number of grouping sets exceeds maximum (4096)");
+  }
+
+  std::vector<std::vector<size_t>> out;
+  out.reserve(lhs.size() * rhs.size());
+  for (const auto& a : lhs) {
+    for (const auto& b : rhs) {
+      out.push_back(UnionGroupingIndexSets(a, b));
+    }
+  }
+  return out;
+}
+
+// Recursively expands one `ast::GroupingSetItem` into a list of canonical
+// grouping-set index vectors referencing `bound->group_by`.
+Result<std::vector<std::vector<size_t>>> ExpandGroupingSetItem(
+    const ast::GroupingSetItem& item, const BindContext& ctx,
+    BoundSelect* bound) {
+  switch (item.kind) {
+    case ast::GroupingSetKind::EMPTY:
+      return std::vector<std::vector<size_t>>{{}};
+
+    case ast::GroupingSetKind::SIMPLE: {
+      std::vector<size_t> set;
+      set.reserve(item.exprs.size());
+      for (const auto& expr_ast : item.exprs) {
+        auto gb_res = BindSingleGroupByExpr(*expr_ast, ctx, *bound);
+        if (!gb_res.ok()) {
+          return gb_res.status();
+        }
+        set.push_back(InternGroupByExpr(std::move(gb_res.value()), bound));
+      }
+      std::sort(set.begin(), set.end());
+      set.erase(std::unique(set.begin(), set.end()), set.end());
+      return std::vector<std::vector<size_t>>{std::move(set)};
     }
 
-    auto gb_res = BindExpr(*gb_ast, ctx);
-    if (!gb_res.ok() &&
-        gb_res.status().sql_state() == SqlState::UNDEFINED_COLUMN &&
-        gb_ast->kind == ast::ExprKind::COLUMN_REF) {
-      const auto& cr = static_cast<const ast::ColumnRefExpr&>(*gb_ast);
-      if (cr.schema_name.empty() && cr.table_name.empty()) {
-        auto alias_res = FindUniqueSelectAliasExpr(
-            bound->select_list, cr.column_name, "GROUP BY");
-        if (!alias_res.ok()) {
-          return alias_res.status();
+    case ast::GroupingSetKind::ROLLUP: {
+      // `ROLLUP(c_0, ..., c_{k-1})` produces `k + 1` prefix unions from
+      // `c_0 ∪ ... ∪ c_{k-1}` down to `{}`.
+      std::vector<std::vector<std::vector<size_t>>> child_expansions;
+      child_expansions.reserve(item.children.size());
+      for (const ast::GroupingSetItem& child : item.children) {
+        auto c_res = ExpandGroupingSetItem(child, ctx, bound);
+        if (!c_res.ok()) {
+          return c_res.status();
         }
-        if (alias_res.value() != nullptr) {
-          if (ContainsAggregate(alias_res.value())) {
-            return Status::Error(
-                SqlState::GROUPING_ERROR,
-                "aggregate functions are not allowed in GROUP BY");
-          }
-          bound->group_by.push_back(alias_res.value()->Clone());
-          continue;
+        child_expansions.push_back(std::move(c_res.value()));
+      }
+
+      // Build cumulative prefix products: `prefixes[p]` = product of `0..p-1`.
+      std::vector<std::vector<std::vector<size_t>>> prefixes;
+      prefixes.reserve(child_expansions.size() + 1);
+      prefixes.push_back(std::vector<std::vector<size_t>>{{}});
+      for (const auto& c_exp : child_expansions) {
+        auto prod_res = CartesianProductGroupingSets(prefixes.back(), c_exp);
+        if (!prod_res.ok()) {
+          return prod_res.status();
+        }
+        prefixes.push_back(std::move(prod_res.value()));
+      }
+
+      std::vector<std::vector<size_t>> out;
+      for (size_t p = prefixes.size(); p > 0; --p) {
+        if (out.size() + prefixes[p - 1].size() > kMaxExpandedGroupingSets) {
+          return Status::Error(
+              SqlState::PROGRAM_LIMIT_EXCEEDED,
+              "number of grouping sets exceeds maximum (4096)");
+        }
+        for (auto& s : prefixes[p - 1]) {
+          out.push_back(std::move(s));
         }
       }
+      return out;
     }
+
+    case ast::GroupingSetKind::CUBE: {
+      // `CUBE(c_0, ..., c_{k-1})` produces the Cartesian product of
+      // `(c_i, {})` for each element `c_i` (`2^k` subsets).
+      if (item.children.size() > 12) {
+        return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                             "number of grouping sets exceeds maximum (4096)");
+      }
+      std::vector<std::vector<size_t>> out{{}};
+      for (const ast::GroupingSetItem& child : item.children) {
+        auto c_res = ExpandGroupingSetItem(child, ctx, bound);
+        if (!c_res.ok()) {
+          return c_res.status();
+        }
+        std::vector<std::vector<size_t>> with_empty = std::move(c_res.value());
+        with_empty.push_back(std::vector<size_t>{});
+        auto prod_res = CartesianProductGroupingSets(out, with_empty);
+        if (!prod_res.ok()) {
+          return prod_res.status();
+        }
+        out = std::move(prod_res.value());
+      }
+      return out;
+    }
+
+    case ast::GroupingSetKind::SETS: {
+      std::vector<std::vector<size_t>> out;
+      for (const ast::GroupingSetItem& child : item.children) {
+        auto c_res = ExpandGroupingSetItem(child, ctx, bound);
+        if (!c_res.ok()) {
+          return c_res.status();
+        }
+        if (out.size() + c_res.value().size() > kMaxExpandedGroupingSets) {
+          return Status::Error(
+              SqlState::PROGRAM_LIMIT_EXCEEDED,
+              "number of grouping sets exceeds maximum (4096)");
+        }
+        for (auto& s : c_res.value()) {
+          out.push_back(std::move(s));
+        }
+      }
+      return out;
+    }
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "Binder: unknown GroupingSetKind");
+}
+
+Status BindGroupByClause(const ast::SelectStmt& stmt, const BindContext& ctx,
+                         BoundSelect* bound) {
+  if (!stmt.grouping_sets.empty()) {
+    std::vector<std::vector<size_t>> expanded{{}};
+    for (const ast::GroupingSetItem& item : stmt.grouping_sets) {
+      auto item_res = ExpandGroupingSetItem(item, ctx, bound);
+      if (!item_res.ok()) {
+        return item_res.status();
+      }
+      auto prod_res = CartesianProductGroupingSets(expanded, item_res.value());
+      if (!prod_res.ok()) {
+        return prod_res.status();
+      }
+      expanded = std::move(prod_res.value());
+    }
+
+    if (stmt.group_by_distinct) {
+      std::vector<std::vector<size_t>> deduped;
+      deduped.reserve(expanded.size());
+      for (auto& s : expanded) {
+        bool seen = false;
+        for (const auto& existing : deduped) {
+          if (existing == s) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen) {
+          deduped.push_back(std::move(s));
+        }
+      }
+      expanded = std::move(deduped);
+    }
+
+    bound->grouping_sets = std::move(expanded);
+    return Status::Ok();
+  }
+
+  bound->group_by.reserve(stmt.group_by.size());
+  for (const auto& gb_ast : stmt.group_by) {
+    auto gb_res = BindSingleGroupByExpr(*gb_ast, ctx, *bound);
     if (!gb_res.ok()) {
       return gb_res.status();
     }
     bound->group_by.push_back(std::move(gb_res.value()));
   }
   return Status::Ok();
+}
+
+// Validates and binds `group_by_indices` on every `BoundGroupingExpr` in
+// `select_list`, `having_expr`, and `order_by` (stopping at nested subqueries)
+// and collects the deduplicated set into `bound->grouping_funcs`.
+Status ResolveAndValidateGroupingFuncs(BoundSelect* bound) {
+  Status err = Status::Ok();
+
+  auto process_expr = [&](std::unique_ptr<BoundExpr>& root) {
+    if (!err.ok() || root == nullptr) {
+      return;
+    }
+    TransformBoundExpr(root, [&](std::unique_ptr<BoundExpr>& node) {
+      if (!err.ok()) {
+        return VisitControl::STOP;
+      }
+      if (node->kind != BoundExprKind::GROUPING_FUNC) {
+        return VisitControl::CONTINUE;
+      }
+
+      auto& gf = static_cast<BoundGroupingExpr&>(*node);
+      gf.group_by_indices.clear();
+      gf.group_by_indices.reserve(gf.args.size());
+
+      for (const auto& arg : gf.args) {
+        size_t match_idx = bound->group_by.size();
+        for (size_t i = 0; i < bound->group_by.size(); ++i) {
+          if (bound->group_by[i] != nullptr && arg != nullptr &&
+              BoundExprEquals(*arg, *bound->group_by[i])) {
+            match_idx = i;
+            break;
+          }
+        }
+        if (match_idx == bound->group_by.size()) {
+          err = Status::Error(
+              SqlState::GROUPING_ERROR,
+              "arguments to GROUPING must be grouping expressions of the "
+              "associated query level");
+          return VisitControl::STOP;
+        }
+        gf.group_by_indices.push_back(match_idx);
+      }
+
+      bool already_recorded = false;
+      for (const auto& existing : bound->grouping_funcs) {
+        if (existing != nullptr && BoundExprEquals(*existing, gf)) {
+          already_recorded = true;
+          break;
+        }
+      }
+      if (!already_recorded) {
+        bound->grouping_funcs.push_back(gf.CloneGrouping());
+      }
+      return VisitControl::SKIP_CHILDREN;
+    });
+  };
+
+  for (BoundSelectItem& item : bound->select_list) {
+    process_expr(item.expr);
+  }
+  process_expr(bound->having_expr);
+  for (BoundOrderByItem& ob : bound->order_by) {
+    process_expr(ob.expr);
+  }
+  return err;
 }
 
 // Binds `ORDER BY`:
@@ -1594,7 +1861,9 @@ Status BindOrderByClause(const std::vector<ast::OrderByItem>& order_by,
 
 Status ValidateGroupedSelect(const BoundSelect& bound) {
   const bool is_agg_query = !bound.group_by.empty() ||
+                            !bound.grouping_sets.empty() ||
                             !bound.aggregates.empty() ||
+                            !bound.grouping_funcs.empty() ||
                             bound.having_expr != nullptr;
   if (!is_agg_query) {
     return Status::Ok();
@@ -1725,7 +1994,8 @@ uint8_t LockWaitPolicyRank(LockWaitPolicy policy) noexcept {
 Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
                           const BoundSelect& bound,
                           std::vector<BoundRowLockTarget>* out_targets) {
-  if (!bound.group_by.empty() || !bound.aggregates.empty() ||
+  if (!bound.group_by.empty() || !bound.grouping_sets.empty() ||
+      !bound.aggregates.empty() || !bound.grouping_funcs.empty() ||
       bound.having_expr != nullptr || bound.is_distinct ||
       bound.set_op != ast::SetOpKind::NONE) {
     return Status::Error(
@@ -1963,16 +2233,15 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     return st;
   }
 
-  // 3. Bind `GROUP BY` (disallowing aggregates; resolving integer ordinals
-  //    `1..select_list.size()` and fallback output aliases cleanly).
+  // 3. Bind `GROUP BY` / `GROUPING SETS` / `ROLLUP` / `CUBE` (disallowing
+  //    aggregates; resolving integer ordinals and fallback output aliases).
   ctx.allow_aggregates = false;
   ctx.collected_aggs = nullptr;
-  if (Status st = BindGroupByClause(stmt.group_by, ctx, bound.get());
-      !st.ok()) {
+  if (Status st = BindGroupByClause(stmt, ctx, bound.get()); !st.ok()) {
     return st;
   }
 
-  // 4. Bind `HAVING` (aggregates allowed and collected).
+  // 4. Bind `HAVING` (aggregates and `GROUPING(...)` allowed and collected).
   ctx.allow_aggregates = true;
   ctx.collected_aggs = &bound->aggregates;
   auto having_res = BindBooleanPredicate(stmt.having.get(), ctx, "HAVING");
@@ -1985,6 +2254,11 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   if (Status st = BindOrderByClause(stmt.order_by, ctx,
                                     select_has_explicit_alias, bound.get());
       !st.ok()) {
+    return st;
+  }
+
+  // 5b. Validate & collect `GROUPING(...)` expressions against `bound->group_by`.
+  if (Status st = ResolveAndValidateGroupingFuncs(bound.get()); !st.ok()) {
     return st;
   }
 
@@ -2050,6 +2324,9 @@ std::string InferOutputColumnName(const ast::TargetEntry& target) {
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::FUNC_CALL) {
     return static_cast<const ast::FuncCallExpr*>(cur)->func_name;
+  }
+  if (cur != nullptr && cur->kind == ast::ExprKind::GROUPING_FUNC) {
+    return "grouping";
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
     return (static_cast<const ast::SubqueryExpr*>(cur)->sub_kind ==

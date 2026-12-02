@@ -83,6 +83,7 @@ enum class BoundExprKind {
   COALESCE,
   SCALAR_FUNC,
   AGGREGATE,
+  GROUPING_FUNC,
   SUBQUERY
 };
 
@@ -530,6 +531,39 @@ struct BoundAggExpr : BoundExpr {
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return CloneAgg();
+  }
+};
+
+// Bound SQL `GROUPING(arg_0, ..., arg_{k-1})` bitmask expression returning
+// `INT4` (`1 <= k <= 31`).
+//   - `args` stores the bound argument expressions validated against the
+//     enclosing query's `BoundSelect::group_by`.
+//   - `group_by_indices[i]` stores the matched index inside
+//     `BoundSelect::group_by` (populated during `ResolveAndValidateGroupingFuncs`).
+//   - Bit `(k - 1 - i)` is `1` when `group_by_indices[i]` is rolled up (absent
+//     from the active grouping set) and `0` when active.
+struct BoundGroupingExpr : BoundExpr {
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  std::vector<size_t> group_by_indices;
+
+  explicit BoundGroupingExpr(std::vector<std::unique_ptr<BoundExpr>> operands,
+                             std::vector<size_t> gb_indices = {})
+      : BoundExpr(BoundExprKind::GROUPING_FUNC, LogicalType{TypeId::INT4}),
+        args(std::move(operands)),
+        group_by_indices(std::move(gb_indices)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundGroupingExpr> CloneGrouping() const {
+    std::vector<std::unique_ptr<BoundExpr>> cloned;
+    cloned.reserve(args.size());
+    for (const auto& a : args) {
+      cloned.push_back(a ? a->Clone() : nullptr);
+    }
+    return std::make_unique<BoundGroupingExpr>(std::move(cloned),
+                                               group_by_indices);
+  }
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    return CloneGrouping();
   }
 };
 

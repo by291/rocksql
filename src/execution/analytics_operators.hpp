@@ -512,9 +512,21 @@ struct HashAggState {
 
   std::vector<LogicalType> output_types;
   size_t num_group_cols = 0;
+  size_t num_grouping_funcs = 0;
+  bool has_set_id_col = false;
+  uint64_t total_input_rows = 0;
+  std::vector<std::vector<size_t>> grouping_sets;
+  std::vector<std::vector<int32_t>> grouping_bitmasks;
   std::vector<AggregateExecSpec> agg_specs;
   size_t group_state_bytes = 0;
   size_t group_state_align = alignof(std::max_align_t);
+
+  // Number of physical key columns stored in `group_keys` (`num_group_cols` on
+  // the standard single-set path; `1 + num_group_cols` when `has_set_id_col`
+  // prepends `INT4 set_id` for `GROUPING SETS / ROLLUP / CUBE / ()`).
+  [[nodiscard]] size_t NumKeyCols() const noexcept {
+    return num_group_cols + (has_set_id_col ? 1 : 0);
+  }
 
   RowLayout group_layout;
   RowLayout spill_layout;
@@ -547,7 +559,9 @@ class HashAggSink final : public PhysicalSink {
   HashAggSink(std::shared_ptr<HashAggState> state,
               std::vector<std::unique_ptr<BoundExpr>> group_by,
               std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
-              const ExecContext* exec_ctx = nullptr);
+              const ExecContext* exec_ctx = nullptr,
+              std::vector<std::vector<size_t>> grouping_sets = {},
+              std::vector<std::vector<size_t>> grouping_func_args = {});
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;

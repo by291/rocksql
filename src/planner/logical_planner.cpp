@@ -318,13 +318,15 @@ void RewriteAggSubquerySelect(
 
 // Rewrites expressions above `LogicalAggregate` (`SELECT`, `HAVING`,
 // `ORDER BY`) so every `BoundAggExpr` becomes
-// `BoundColumnRefExpr({agg_table_index, g + j})` and every non-constant
-// subtree structurally matching `group_by[i]` becomes
+// `BoundColumnRefExpr({agg_table_index, g + j})`, every `BoundGroupingExpr`
+// becomes `BoundColumnRefExpr({agg_table_index, g + a + f})`, and every
+// non-constant subtree structurally matching `group_by[i]` becomes
 // `BoundColumnRefExpr({agg_table_index, i})`.
 std::unique_ptr<BoundExpr> RewriteAggOutputRefs(
     const BoundExpr& expr, uint64_t agg_table_index,
     const std::vector<std::unique_ptr<BoundExpr>>& group_by,
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggregates,
+    const std::vector<std::unique_ptr<BoundGroupingExpr>>& grouping_funcs,
     const std::vector<ColumnSchema>& agg_schema) {
   std::unique_ptr<BoundExpr> copy = expr.Clone();
   TransformBoundExpr(copy, [&](std::unique_ptr<BoundExpr>& node) {
@@ -334,6 +336,21 @@ std::unique_ptr<BoundExpr> RewriteAggOutputRefs(
         if (aggregates[j] != nullptr &&
             BoundExprEquals(*node, *aggregates[j])) {
           const uint32_t slot = static_cast<uint32_t>(g + j);
+          node = std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{agg_table_index, slot}, agg_schema[slot].type,
+              agg_schema[slot].name);
+          return VisitControl::SKIP_CHILDREN;
+        }
+      }
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    if (node->kind == BoundExprKind::GROUPING_FUNC) {
+      const size_t base = group_by.size() + aggregates.size();
+      for (size_t f = 0; f < grouping_funcs.size(); ++f) {
+        if (grouping_funcs[f] != nullptr &&
+            BoundExprEquals(*node, *grouping_funcs[f])) {
+          const uint32_t slot = static_cast<uint32_t>(base + f);
           node = std::make_unique<BoundColumnRefExpr>(
               ColumnBinding{agg_table_index, slot}, agg_schema[slot].type,
               agg_schema[slot].name);
@@ -555,7 +572,10 @@ PostAggStageResult BuildAggregateAndHaving(
   stage.proj_schema.reserve(sel.select_list.size());
   stage.order_items.reserve(sel.order_by.size());
 
-  const bool is_agg_query = !sel.group_by.empty() || !sel.aggregates.empty() ||
+  const bool is_agg_query = !sel.group_by.empty() ||
+                            !sel.grouping_sets.empty() ||
+                            !sel.aggregates.empty() ||
+                            !sel.grouping_funcs.empty() ||
                             sel.having_expr != nullptr;
   if (!is_agg_query) {
     for (const BoundSelectItem& item : sel.select_list) {
@@ -568,9 +588,11 @@ PostAggStageResult BuildAggregateAndHaving(
     return stage;
   }
 
-  // Construct flat aggregate output schema: `[group_by[0..g-1], agg[0..a-1]]`.
+  // Construct flat aggregate output schema:
+  // `[group_by[0..g-1], agg[0..a-1], grouping[0..f-1]]`.
   std::vector<ColumnSchema> agg_schema;
-  agg_schema.reserve(sel.group_by.size() + sel.aggregates.size());
+  agg_schema.reserve(sel.group_by.size() + sel.aggregates.size() +
+                     sel.grouping_funcs.size());
 
   for (size_t i = 0; i < sel.group_by.size(); ++i) {
     std::string name = "group_" + std::to_string(i);
@@ -600,29 +622,38 @@ PostAggStageResult BuildAggregateAndHaving(
     });
   }
 
+  std::vector<std::vector<size_t>> grouping_func_args;
+  grouping_func_args.reserve(sel.grouping_funcs.size());
+  for (size_t f = 0; f < sel.grouping_funcs.size(); ++f) {
+    agg_schema.push_back(
+        ColumnSchema{"grouping_" + std::to_string(f), LogicalType{TypeId::INT4}});
+    grouping_func_args.push_back(sel.grouping_funcs[f]->group_by_indices);
+  }
+
   // Allocate a dedicated `table_index` for this `LogicalAggregate` and rebind
   // downstream `SELECT`, `HAVING`, and `ORDER BY` expressions onto
-  // `{agg_table_index, i}` so no `BoundAggExpr` escapes above it.
+  // `{agg_table_index, i}` so no `BoundAggExpr` or `BoundGroupingExpr` escapes.
   const uint64_t agg_table_index = AllocateTableIndex();
 
   for (const BoundSelectItem& item : sel.select_list) {
     stage.proj_schema.push_back(
         ColumnSchema{item.name, item.expr->return_type});
     stage.proj_exprs.push_back(RewriteAggOutputRefs(
-        *item.expr, agg_table_index, sel.group_by, sel.aggregates, agg_schema));
+        *item.expr, agg_table_index, sel.group_by, sel.aggregates,
+        sel.grouping_funcs, agg_schema));
   }
 
   std::unique_ptr<BoundExpr> rewritten_having;
   if (sel.having_expr != nullptr) {
-    rewritten_having =
-        RewriteAggOutputRefs(*sel.having_expr, agg_table_index, sel.group_by,
-                             sel.aggregates, agg_schema);
+    rewritten_having = RewriteAggOutputRefs(
+        *sel.having_expr, agg_table_index, sel.group_by, sel.aggregates,
+        sel.grouping_funcs, agg_schema);
   }
 
   for (const BoundOrderByItem& ob : sel.order_by) {
     stage.order_items.push_back(BoundOrderByItem{
         RewriteAggOutputRefs(*ob.expr, agg_table_index, sel.group_by,
-                             sel.aggregates, agg_schema),
+                             sel.aggregates, sel.grouping_funcs, agg_schema),
         ob.is_desc,
         ob.nulls_first,
     });
@@ -630,7 +661,8 @@ PostAggStageResult BuildAggregateAndHaving(
 
   cur = std::make_unique<LogicalAggregate>(
       CloneExprList(sel.group_by), CloneAggList(sel.aggregates),
-      std::move(agg_schema), std::move(cur), agg_table_index);
+      std::move(agg_schema), std::move(cur), agg_table_index,
+      sel.grouping_sets, std::move(grouping_func_args));
 
   if (rewritten_having != nullptr) {
     cur = std::make_unique<LogicalFilter>(std::move(rewritten_having),

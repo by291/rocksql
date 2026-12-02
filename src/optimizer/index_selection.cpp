@@ -142,6 +142,7 @@ bool IsScanInvariantIndexBound(const BoundExpr& expr) noexcept {
     switch (node.kind) {
       case BoundExprKind::COLUMN_REF:
       case BoundExprKind::AGGREGATE:
+      case BoundExprKind::GROUPING_FUNC:
         invariant = false;
         return VisitControl::STOP;
 
@@ -1225,6 +1226,7 @@ bool IsValidInljBoundExpr(
       }
 
       case BoundExprKind::AGGREGATE:
+      case BoundExprKind::GROUPING_FUNC:
       case BoundExprKind::SUBQUERY:
         valid = false;
         return VisitControl::STOP;

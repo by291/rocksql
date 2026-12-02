@@ -1483,6 +1483,20 @@ std::unique_ptr<ast::TableExpr> CloneTableExpr(const ast::TableExpr& node) {
   return nullptr;
 }
 
+ast::GroupingSetItem CloneGroupingSetItem(const ast::GroupingSetItem& item) {
+  ast::GroupingSetItem out;
+  out.kind = item.kind;
+  out.exprs.reserve(item.exprs.size());
+  for (const auto& e : item.exprs) {
+    out.exprs.push_back(e ? CloneExpr(*e) : nullptr);
+  }
+  out.children.reserve(item.children.size());
+  for (const auto& c : item.children) {
+    out.children.push_back(CloneGroupingSetItem(c));
+  }
+  return out;
+}
+
 std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
   auto copy = std::make_unique<ast::SelectStmt>();
   copy->ctes.reserve(st.ctes.size());
@@ -1518,6 +1532,11 @@ std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
   for (const auto& g : st.group_by) {
     copy->group_by.push_back(g ? CloneExpr(*g) : nullptr);
   }
+  copy->grouping_sets.reserve(st.grouping_sets.size());
+  for (const auto& gs : st.grouping_sets) {
+    copy->grouping_sets.push_back(CloneGroupingSetItem(gs));
+  }
+  copy->group_by_distinct = st.group_by_distinct;
   copy->having = st.having ? CloneExpr(*st.having) : nullptr;
   copy->order_by.reserve(st.order_by.size());
   for (const auto& ob : st.order_by) {
@@ -1617,6 +1636,15 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
           e.func_name, std::move(cloned_args), e.agg_star, e.agg_distinct,
           e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr);
     }
+    case ast::ExprKind::GROUPING_FUNC: {
+      const auto& e = static_cast<const ast::GroupingFuncExpr&>(expr);
+      std::vector<std::unique_ptr<ast::Expr>> cloned_args;
+      cloned_args.reserve(e.args.size());
+      for (const auto& arg : e.args) {
+        cloned_args.push_back(arg ? CloneExpr(*arg) : nullptr);
+      }
+      return std::make_unique<ast::GroupingFuncExpr>(std::move(cloned_args));
+    }
     case ast::ExprKind::SUBQUERY: {
       const auto& e = static_cast<const ast::SubqueryExpr&>(expr);
       return std::make_unique<ast::SubqueryExpr>(
@@ -1683,6 +1711,20 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
     case PG_QUERY__NODE__NODE_FUNC_CALL:
       if (node->func_call == nullptr) break;
       return ParseFuncCall(*node->func_call);
+
+    case PG_QUERY__NODE__NODE_GROUPING_FUNC: {
+      if (node->grouping_func == nullptr) break;
+      const auto raw_args =
+          PbNodes(node->grouping_func->args, node->grouping_func->n_args);
+      std::vector<std::unique_ptr<ast::Expr>> args;
+      args.reserve(raw_args.size());
+      for (const PgQuery__Node* a_node : raw_args) {
+        auto a_res = ParseExpr(a_node);
+        if (!a_res.ok()) return a_res.status();
+        args.push_back(std::move(a_res.value()));
+      }
+      return std::make_unique<ast::GroupingFuncExpr>(std::move(args));
+    }
 
     case PG_QUERY__NODE__NODE_SUB_LINK:
       if (node->sub_link == nullptr) break;

@@ -629,8 +629,6 @@ TEST(M3ParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections
       "SELECT id FROM ledger ORDER BY id FETCH FIRST 2 ROWS WITH TIES",
       "SELECT SUM(id ORDER BY id) FROM ledger",
       "SELECT SUM(id) OVER () FROM ledger",
-      "SELECT dept FROM ledger GROUP BY ROLLUP(dept)",
-      "SELECT dept FROM ledger GROUP BY DISTINCT dept",
       "ANALYZE ledger1, ledger2",
       "ANALYZE ledger(id)",
       "ANALYZE VERBOSE ledger",

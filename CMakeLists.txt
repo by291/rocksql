@@ -267,6 +267,7 @@ if(BUILD_TESTING)
     tests/integration/p3_2b_topn_test.cpp
     tests/integration/p3_2b_merge_join_test.cpp
     tests/integration/p3_3a_agg_filter_distinct_test.cpp
+    tests/integration/p3_3a_grouping_sets_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

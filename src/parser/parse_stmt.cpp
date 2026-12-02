@@ -3444,6 +3444,99 @@ Status ParseLockingClauses(std::span<PgQuery__Node* const> locking_nodes,
   return Status::Ok();
 }
 
+// Recursively lowers a PostgreSQL `GROUP BY` element (`GroupingSet`,
+// composite `RowExpr`, or ordinary scalar expression) into `ast::GroupingSetItem`.
+Result<ast::GroupingSetItem> ParseGroupingSetNode(const PgQuery__Node* node) {
+  if (node == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: null GROUP BY element");
+  }
+
+  if (node->node_case == PG_QUERY__NODE__NODE_GROUPING_SET) {
+    if (node->grouping_set == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: null GroupingSet payload");
+    }
+    const PgQuery__GroupingSet& gs = *node->grouping_set;
+    const auto content = PbNodes(gs.content, gs.n_content);
+
+    ast::GroupingSetItem item;
+    switch (gs.kind) {
+      case PG_QUERY__GROUPING_SET_KIND__GROUPING_SET_EMPTY:
+        item.kind = ast::GroupingSetKind::EMPTY;
+        return item;
+
+      case PG_QUERY__GROUPING_SET_KIND__GROUPING_SET_SIMPLE: {
+        item.kind = ast::GroupingSetKind::SIMPLE;
+        item.exprs.reserve(content.size());
+        for (const PgQuery__Node* c : content) {
+          if (c != nullptr && c->node_case == PG_QUERY__NODE__NODE_ROW_EXPR &&
+              c->row_expr != nullptr) {
+            const auto row_args =
+                PbNodes(c->row_expr->args, c->row_expr->n_args);
+            for (const PgQuery__Node* ra : row_args) {
+              auto expr_res = ParseExpr(ra);
+              if (!expr_res.ok()) return expr_res.status();
+              item.exprs.push_back(std::move(expr_res.value()));
+            }
+          } else {
+            auto expr_res = ParseExpr(c);
+            if (!expr_res.ok()) return expr_res.status();
+            item.exprs.push_back(std::move(expr_res.value()));
+          }
+        }
+        return item;
+      }
+
+      case PG_QUERY__GROUPING_SET_KIND__GROUPING_SET_ROLLUP:
+        item.kind = ast::GroupingSetKind::ROLLUP;
+        break;
+
+      case PG_QUERY__GROUPING_SET_KIND__GROUPING_SET_CUBE:
+        item.kind = ast::GroupingSetKind::CUBE;
+        break;
+
+      case PG_QUERY__GROUPING_SET_KIND__GROUPING_SET_SETS:
+        item.kind = ast::GroupingSetKind::SETS;
+        break;
+
+      default:
+        return Unsupported("unknown GROUPING SET kind");
+    }
+
+    item.children.reserve(content.size());
+    for (const PgQuery__Node* c : content) {
+      auto child_res = ParseGroupingSetNode(c);
+      if (!child_res.ok()) return child_res.status();
+      item.children.push_back(std::move(child_res.value()));
+    }
+    return item;
+  }
+
+  // Composite `(a, b)` inside `ROLLUP((a, b), c)` or `CUBE((a, b), c)` arrives
+  // as a `RowExpr` in PostgreSQL's grammar.
+  if (node->node_case == PG_QUERY__NODE__NODE_ROW_EXPR &&
+      node->row_expr != nullptr) {
+    ast::GroupingSetItem item;
+    item.kind = ast::GroupingSetKind::SIMPLE;
+    const auto row_args = PbNodes(node->row_expr->args, node->row_expr->n_args);
+    item.exprs.reserve(row_args.size());
+    for (const PgQuery__Node* ra : row_args) {
+      auto expr_res = ParseExpr(ra);
+      if (!expr_res.ok()) return expr_res.status();
+      item.exprs.push_back(std::move(expr_res.value()));
+    }
+    return item;
+  }
+
+  auto expr_res = ParseExpr(node);
+  if (!expr_res.ok()) return expr_res.status();
+  ast::GroupingSetItem item;
+  item.kind = ast::GroupingSetKind::SIMPLE;
+  item.exprs.push_back(std::move(expr_res.value()));
+  return item;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -3462,7 +3555,6 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   if (!locking_nodes.empty() && !allow_locking_clause) {
     return Unsupported("FOR UPDATE / FOR SHARE in subquery, CTE, or UNION branch");
   }
-  if (stmt.group_distinct) return Unsupported("GROUP BY DISTINCT");
   if (stmt.limit_option == PG_QUERY__LIMIT_OPTION__LIMIT_OPTION_WITH_TIES) {
     return Unsupported("LIMIT / FETCH WITH TIES");
   }
@@ -3591,18 +3683,35 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     out->where_clause = std::move(where_expr.value());
   }
 
-  // Optional `GROUP BY` list (rejecting GROUPING SETS / ROLLUP / CUBE).
+  // Optional `GROUP BY` list: plain expressions populate `out->group_by` for
+  // fast-path compatibility, while `GROUPING SETS / ROLLUP / CUBE / () /
+  // GROUP BY DISTINCT` populate `out->grouping_sets`.
   const auto group_nodes = PbNodes(stmt.group_clause, stmt.n_group_clause);
   if (!group_nodes.empty()) {
-    out->group_by.reserve(group_nodes.size());
+    bool has_grouping_set = (stmt.group_distinct != 0);
     for (const PgQuery__Node* g_node : group_nodes) {
       if (g_node != nullptr &&
           g_node->node_case == PG_QUERY__NODE__NODE_GROUPING_SET) {
-        return Unsupported("GROUPING SETS / ROLLUP / CUBE");
+        has_grouping_set = true;
+        break;
       }
-      auto g_expr = ParseExpr(g_node);
-      if (!g_expr.ok()) return g_expr.status();
-      out->group_by.push_back(std::move(g_expr.value()));
+    }
+
+    out->group_by_distinct = (stmt.group_distinct != 0);
+    if (has_grouping_set) {
+      out->grouping_sets.reserve(group_nodes.size());
+      for (const PgQuery__Node* g_node : group_nodes) {
+        auto gs_res = ParseGroupingSetNode(g_node);
+        if (!gs_res.ok()) return gs_res.status();
+        out->grouping_sets.push_back(std::move(gs_res.value()));
+      }
+    } else {
+      out->group_by.reserve(group_nodes.size());
+      for (const PgQuery__Node* g_node : group_nodes) {
+        auto g_expr = ParseExpr(g_node);
+        if (!g_expr.ok()) return g_expr.status();
+        out->group_by.push_back(std::move(g_expr.value()));
+      }
     }
   }
 

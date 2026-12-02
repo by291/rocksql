@@ -904,8 +904,21 @@ class MdlCollector {
     for (const auto& gb : sel.group_by) {
       WalkExpr(gb.get(), local_ctes);
     }
+    for (const ast::GroupingSetItem& gs : sel.grouping_sets) {
+      WalkGroupingSetItem(gs, local_ctes);
+    }
     WalkExpr(sel.having.get(), local_ctes);
     WalkOrderAndLimit(sel, local_ctes);
+  }
+
+  void WalkGroupingSetItem(const ast::GroupingSetItem& item,
+                           const CteNameSet& active_ctes) {
+    for (const auto& e : item.exprs) {
+      WalkExpr(e.get(), active_ctes);
+    }
+    for (const ast::GroupingSetItem& child : item.children) {
+      WalkGroupingSetItem(child, active_ctes);
+    }
   }
 
   void WalkExpr(const ast::Expr* expr, const CteNameSet& active_ctes) {
@@ -991,6 +1004,15 @@ class MdlCollector {
         }
 
         for (const auto& arg : f.args) {
+          WalkExpr(arg.get(), active_ctes);
+        }
+        WalkExpr(f.agg_filter.get(), active_ctes);
+        return;
+      }
+
+      case ast::ExprKind::GROUPING_FUNC: {
+        const auto& g = static_cast<const ast::GroupingFuncExpr&>(*expr);
+        for (const auto& arg : g.args) {
           WalkExpr(arg.get(), active_ctes);
         }
         return;

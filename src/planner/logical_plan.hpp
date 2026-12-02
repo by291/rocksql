@@ -550,23 +550,35 @@ struct LogicalIndexNestedLoopJoin : LogicalPlanNode {
 
 // Grouping & aggregation operator.
 // Evaluates `group_by[0..g-1]` and `aggregates[0..a-1]` over `children[0]`,
-// producing output columns `[group_by_0..g-1, agg_0..a-1]` bound under
-// `table_index`.
+// producing output columns `[group_by_0..g-1, agg_0..a-1, grouping_0..f-1]`
+// bound under `table_index`.
+//   - When `grouping_sets` is empty, executes standard single-set `GROUP BY`.
+//   - When `grouping_sets` is non-empty, executes all expanded grouping sets
+//     in a single pass (`ROLLUP`, `CUBE`, `GROUPING SETS`, `GROUP BY ()`,
+//     `GROUP BY DISTINCT`).
+//   - Each entry in `grouping_func_args` holds the `group_by` slot indices for
+//     one deduplicated `GROUPING(...)` `INT4` output column.
 struct LogicalAggregate : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::vector<std::unique_ptr<BoundExpr>> group_by;
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+  std::vector<std::vector<size_t>> grouping_sets;
+  std::vector<std::vector<size_t>> grouping_func_args;
 
   LogicalAggregate(std::vector<std::unique_ptr<BoundExpr>> gb,
                    std::vector<std::unique_ptr<BoundAggExpr>> aggs,
                    std::vector<ColumnSchema> out_schema,
                    std::unique_ptr<LogicalPlanNode> child,
-                   uint64_t tbl_idx = AllocateTableIndex())
+                   uint64_t tbl_idx = AllocateTableIndex(),
+                   std::vector<std::vector<size_t>> gsets = {},
+                   std::vector<std::vector<size_t>> gfuncs = {})
       : LogicalPlanNode(LogicalPlanKind::AGGREGATE, std::move(out_schema),
                         MakeSequentialBindings(tbl_idx, 0)),
         table_index(tbl_idx),
         group_by(std::move(gb)),
-        aggregates(std::move(aggs)) {
+        aggregates(std::move(aggs)),
+        grouping_sets(std::move(gsets)),
+        grouping_func_args(std::move(gfuncs)) {
     bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(child));
   }

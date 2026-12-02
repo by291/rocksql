@@ -90,6 +90,7 @@ enum class ExprKind {
   CASE,
   COALESCE,
   FUNC_CALL,
+  GROUPING_FUNC,
   SUBQUERY,
   DEFAULT_VALUE
 };
@@ -329,6 +330,15 @@ struct FuncCallExpr : Expr {
         agg_star(is_agg_star),
         agg_distinct(is_agg_distinct),
         agg_filter(std::move(filter)) {}
+};
+
+// Unbound SQL `GROUPING(arg0, arg1, ...)` bitmask expression returning `INT4`.
+// Valid only in `SELECT`, `HAVING`, and `ORDER BY` clauses of grouped queries.
+struct GroupingFuncExpr : Expr {
+  std::vector<std::unique_ptr<Expr>> args;
+
+  explicit GroupingFuncExpr(std::vector<std::unique_ptr<Expr>> arguments)
+      : Expr(ExprKind::GROUPING_FUNC), args(std::move(arguments)) {}
 };
 
 // Unbound expression subquery (`EXISTS (SELECT ...)`, `test IN (SELECT ...)`,
@@ -738,11 +748,36 @@ struct LockingClause {
   std::vector<std::string> locked_rels;
 };
 
+// Discriminator for recursive `GROUP BY` grouping-set specifications parsed
+// from PostgreSQL `GroupingSet`.
+enum class GroupingSetKind {
+  EMPTY,
+  SIMPLE,
+  ROLLUP,
+  CUBE,
+  SETS
+};
+
+// Recursive grouping-set AST element:
+//   - `EMPTY`: empty grouping set `()`.
+//   - `SIMPLE`: one grouping element (`exprs.size() == 1`) or composite tuple
+//     `(a, b)` (`exprs.size() > 1`) treated as an indivisible unit in
+//     `ROLLUP`/`CUBE`/`GROUPING SETS`.
+//   - `ROLLUP` / `CUBE` / `SETS`: nested child `GroupingSetItem`s.
+struct GroupingSetItem {
+  GroupingSetKind kind = GroupingSetKind::SIMPLE;
+  std::vector<std::unique_ptr<Expr>> exprs;
+  std::vector<GroupingSetItem> children;
+};
+
 // `[WITH ctes...] SELECT [DISTINCT] targets [FROM from_expr] [WHERE ...]
-//                 [GROUP BY ...] [HAVING ...] [ORDER BY ...]
+//                 [GROUP BY [DISTINCT] ...] [HAVING ...] [ORDER BY ...]
 //                 [LIMIT ...] [OFFSET ...] [FOR UPDATE/SHARE ...]`.
 // `from_table` remains populated when `from_expr` is a single plain `TableRef`
 // for M1/M2 compatibility.
+// When `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUP BY ()`, or `GROUP BY DISTINCT`
+// is used, `grouping_sets` holds the structured `GROUP BY` items (while plain
+// `GROUP BY a, b` continues populating `group_by`).
 struct SelectStmt : Statement {
   std::vector<CteDef> ctes;
   SetOpKind set_op = SetOpKind::NONE;
@@ -755,6 +790,8 @@ struct SelectStmt : Statement {
   std::unique_ptr<Expr> where_clause;
   bool distinct = false;
   std::vector<std::unique_ptr<Expr>> group_by;
+  std::vector<GroupingSetItem> grouping_sets;
+  bool group_by_distinct = false;
   std::unique_ptr<Expr> having;
   std::vector<OrderByItem> order_by;
   std::unique_ptr<Expr> limit;

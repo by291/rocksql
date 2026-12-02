@@ -312,6 +312,17 @@ bool ExprReferencesColumn(const ast::Expr& expr, std::string_view table_name,
           return true;
         }
       }
+      return f.agg_filter &&
+             ExprReferencesColumn(*f.agg_filter, table_name, col_name);
+    }
+
+    case ast::ExprKind::GROUPING_FUNC: {
+      const auto& g = static_cast<const ast::GroupingFuncExpr&>(expr);
+      for (const auto& a : g.args) {
+        if (a && ExprReferencesColumn(*a, table_name, col_name)) {
+          return true;
+        }
+      }
       return false;
     }
 
@@ -398,6 +409,15 @@ void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
       for (auto& a : f.args) {
         RenameColumnInExpr(a.get(), table_name, old_col, new_col);
       }
+      RenameColumnInExpr(f.agg_filter.get(), table_name, old_col, new_col);
+      return;
+    }
+
+    case ast::ExprKind::GROUPING_FUNC: {
+      auto& g = static_cast<ast::GroupingFuncExpr&>(*expr);
+      for (auto& a : g.args) {
+        RenameColumnInExpr(a.get(), table_name, old_col, new_col);
+      }
       return;
     }
 
@@ -481,6 +501,15 @@ void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
     case ast::ExprKind::FUNC_CALL: {
       auto& f = static_cast<ast::FuncCallExpr&>(*expr);
       for (auto& a : f.args) {
+        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
+      }
+      RenameTableInExpr(f.agg_filter.get(), schema_name, old_tbl, new_tbl);
+      return;
+    }
+
+    case ast::ExprKind::GROUPING_FUNC: {
+      auto& g = static_cast<ast::GroupingFuncExpr&>(*expr);
+      for (auto& a : g.args) {
         RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
       }
       return;

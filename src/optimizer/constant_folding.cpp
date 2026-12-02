@@ -707,6 +707,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     case BoundExprKind::COLUMN_REF:
     case BoundExprKind::OUTER_COLUMN_REF:
     case BoundExprKind::AGGREGATE:
+    case BoundExprKind::GROUPING_FUNC:
     case BoundExprKind::SUBQUERY:
       return expr;
 
