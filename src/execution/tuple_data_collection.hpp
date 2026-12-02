@@ -174,6 +174,28 @@ class RowLayout {
       const uint8_t* lhs, const uint8_t* rhs,
       std::span<const SortOrderSpec> order_specs) const;
 
+  // Compares leading key vectors `key_vecs[0 .. order_specs.size())` at
+  // `row_idx` directly against compact `compact_row` with zero boxing or
+  // temporary allocations (`TopN` fast-reject path).
+  [[nodiscard]] int CompareVectorsToCompactRow(
+      std::span<const Vector> key_vecs, size_t row_idx,
+      const uint8_t* compact_row,
+      std::span<const SortOrderSpec> order_specs) const;
+
+  // Zero-copy PG-exact comparison of two `Vector` cells sharing an identical
+  // `LogicalType`, honoring `is_desc` and `nulls_first` across all 13 scalar
+  // types (`MergeJoin` streaming comparison).
+  [[nodiscard]] static int CompareVectorColumns(const Vector& lhs,
+                                                size_t lhs_row,
+                                                const Vector& rhs,
+                                                size_t rhs_row, bool is_desc,
+                                                bool nulls_first);
+
+  // Packs `vecs[0 .. column_count())` at `row_idx` directly into a standalone
+  // non-movable `RowBuffer` with single-allocation `varlen_arena` backing.
+  void PackVectorTupleToBuffer(std::span<const Vector> vecs, size_t row_idx,
+                               RowBuffer* dst) const;
+
   // --- Canonical PG Hashing & Distinctness Equality --------------------------
 
   // Computes a 64-bit SplitMix64-avalanched canonical PG hash over all columns

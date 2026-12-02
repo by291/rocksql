@@ -1117,6 +1117,15 @@ void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node) {
         AssertPhysicalExprSlotsResolved(ob.expr.get());
       }
       break;
+    case PhysicalPlanKind::TOP_N: {
+      const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+      for (const auto& ob : topn.order_by) {
+        AssertPhysicalExprSlotsResolved(ob.expr.get());
+      }
+      AssertPhysicalExprSlotsResolved(topn.limit.get());
+      AssertPhysicalExprSlotsResolved(topn.offset.get());
+      break;
+    }
     case PhysicalPlanKind::LOCK_ROWS:
       AssertPhysicalExprSlotsResolved(
           static_cast<const PhysicalLockRowsNode&>(node)

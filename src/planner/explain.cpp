@@ -820,6 +820,34 @@ std::string FormatNodeLine(
       return fmt::format("Sort (keys=[{}])", fmt::join(keys, ", "));
     }
 
+    case PhysicalPlanKind::TOP_N: {
+      const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+      std::vector<std::string> keys;
+      keys.reserve(topn.order_by.size());
+      for (const auto& ob : topn.order_by) {
+        keys.push_back(fmt::format(
+            "{} {} {}",
+            FormatBoundExpr(ob.expr.get(), child_schema, false, subplan_labels),
+            ob.is_desc ? "DESC" : "ASC",
+            ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+      }
+
+      std::vector<std::string> attrs;
+      attrs.push_back(fmt::format("keys=[{}]", fmt::join(keys, ", ")));
+      if (topn.limit != nullptr) {
+        attrs.push_back(fmt::format(
+            "limit={}",
+            FormatBoundExpr(topn.limit.get(), nullptr, false, subplan_labels)));
+      }
+      if (topn.offset != nullptr) {
+        attrs.push_back(fmt::format(
+            "offset={}",
+            FormatBoundExpr(topn.offset.get(), nullptr, false,
+                            subplan_labels)));
+      }
+      return fmt::format("TopN ({})", fmt::join(attrs, ", "));
+    }
+
     case PhysicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const PhysicalLimitNode&>(node);
       std::vector<std::string> parts;

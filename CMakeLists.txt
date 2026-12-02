@@ -104,6 +104,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/lock_rows.cpp
   src/execution/operators/limit.cpp
   src/execution/operators/sort.cpp
+  src/execution/operators/topn.cpp
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg.cpp
   src/execution/operators/hash_join.cpp
@@ -262,6 +263,7 @@ if(BUILD_TESTING)
     tests/integration/p3_2a_auto_analyze_test.cpp
     tests/integration/p3_2a_cbo_ec_outerjoin_test.cpp
     tests/integration/p3_2b_sort_elim_test.cpp
+    tests/integration/p3_2b_topn_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

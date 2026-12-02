@@ -478,6 +478,312 @@ int RowLayout::CompareRows(const uint8_t* lhs, const uint8_t* rhs,
   return 0;
 }
 
+int RowLayout::CompareVectorsToCompactRow(
+    std::span<const Vector> key_vecs, size_t row_idx,
+    const uint8_t* compact_row,
+    std::span<const SortOrderSpec> order_specs) const {
+  for (size_t c = 0; c < order_specs.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    const bool lhs_null = (tid == TypeId::SQL_NULL) || key_vecs[c].IsNull(row_idx);
+    const bool rhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, c);
+    if (lhs_null && rhs_null) {
+      continue;
+    }
+    if (lhs_null != rhs_null) {
+      if (order_specs[c].nulls_first) {
+        return lhs_null ? -1 : 1;
+      }
+      return lhs_null ? 1 : -1;
+    }
+
+    int cmp = 0;
+    const Vector& v = key_vecs[c];
+    switch (tid) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN: {
+        const bool a = v.GetBool(row_idx);
+        const bool b = GetBool(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::INT4: {
+        const int32_t a = v.GetInt4(row_idx);
+        const int32_t b = GetInt4(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::DATE: {
+        const int32_t a = v.GetDate(row_idx);
+        const int32_t b = GetDate(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::INT8: {
+        const int64_t a = v.GetInt8(row_idx);
+        const int64_t b = GetInt8(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::TIMESTAMP: {
+        const int64_t a = v.GetTimestamp(row_idx);
+        const int64_t b = GetTimestamp(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::TIMESTAMPTZ: {
+        const int64_t a = v.GetTimestampTz(row_idx);
+        const int64_t b = GetTimestampTz(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::NUMERIC: {
+        const Int128 a = v.GetNumeric(row_idx);
+        const Int128 b = GetNumeric(compact_row, c);
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        break;
+      }
+      case TypeId::FLOAT8: {
+        const double a = v.GetFloat8(row_idx);
+        const double b = GetFloat8(compact_row, c);
+        const bool a_nan = std::isnan(a);
+        const bool b_nan = std::isnan(b);
+        if (a_nan || b_nan) {
+          cmp = (a_nan && b_nan) ? 0 : (a_nan ? 1 : -1);
+        } else {
+          cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+        }
+        break;
+      }
+      case TypeId::INTERVAL:
+        cmp = ComparePgInterval(v.GetInterval(row_idx),
+                                GetInterval(compact_row, c));
+        break;
+      case TypeId::UUID:
+        cmp = ComparePgUuid(v.GetUuid(row_idx), GetUuid(compact_row, c));
+        break;
+      case TypeId::TEXT:
+        cmp = CompareUnsignedBytes(v.GetText(row_idx),
+                                   GetStringView(compact_row, c));
+        break;
+      case TypeId::BYTEA:
+        cmp = CompareUnsignedBytes(v.GetBytea(row_idx),
+                                   GetStringView(compact_row, c));
+        break;
+      case TypeId::JSONB:
+        cmp = jsonb::CompareJsonbText(v.GetJsonb(row_idx),
+                                      GetStringView(compact_row, c));
+        break;
+    }
+
+    if (cmp != 0) {
+      return order_specs[c].is_desc ? -cmp : cmp;
+    }
+  }
+  return 0;
+}
+
+int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
+                                    const Vector& rhs, size_t rhs_row,
+                                    bool is_desc, bool nulls_first) {
+  const TypeId tid = lhs.type().id;
+  const bool lhs_null = (tid == TypeId::SQL_NULL) || lhs.IsNull(lhs_row);
+  const bool rhs_null = (rhs.type().id == TypeId::SQL_NULL) || rhs.IsNull(rhs_row);
+  if (lhs_null && rhs_null) {
+    return 0;
+  }
+  if (lhs_null != rhs_null) {
+    if (nulls_first) {
+      return lhs_null ? -1 : 1;
+    }
+    return lhs_null ? 1 : -1;
+  }
+
+  int cmp = 0;
+  switch (tid) {
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      break;
+    case TypeId::BOOLEAN: {
+      const bool a = lhs.GetBool(lhs_row);
+      const bool b = rhs.GetBool(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::INT4: {
+      const int32_t a = lhs.GetInt4(lhs_row);
+      const int32_t b = rhs.GetInt4(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::DATE: {
+      const int32_t a = lhs.GetDate(lhs_row);
+      const int32_t b = rhs.GetDate(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::INT8: {
+      const int64_t a = lhs.GetInt8(lhs_row);
+      const int64_t b = rhs.GetInt8(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::TIMESTAMP: {
+      const int64_t a = lhs.GetTimestamp(lhs_row);
+      const int64_t b = rhs.GetTimestamp(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::TIMESTAMPTZ: {
+      const int64_t a = lhs.GetTimestampTz(lhs_row);
+      const int64_t b = rhs.GetTimestampTz(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::NUMERIC: {
+      const Int128 a = lhs.GetNumeric(lhs_row);
+      const Int128 b = rhs.GetNumeric(rhs_row);
+      cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      break;
+    }
+    case TypeId::FLOAT8: {
+      const double a = lhs.GetFloat8(lhs_row);
+      const double b = rhs.GetFloat8(rhs_row);
+      const bool a_nan = std::isnan(a);
+      const bool b_nan = std::isnan(b);
+      if (a_nan || b_nan) {
+        cmp = (a_nan && b_nan) ? 0 : (a_nan ? 1 : -1);
+      } else {
+        cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+      }
+      break;
+    }
+    case TypeId::INTERVAL:
+      cmp = ComparePgInterval(lhs.GetInterval(lhs_row),
+                              rhs.GetInterval(rhs_row));
+      break;
+    case TypeId::UUID:
+      cmp = ComparePgUuid(lhs.GetUuid(lhs_row), rhs.GetUuid(rhs_row));
+      break;
+    case TypeId::TEXT:
+      cmp = CompareUnsignedBytes(lhs.GetText(lhs_row), rhs.GetText(rhs_row));
+      break;
+    case TypeId::BYTEA:
+      cmp = CompareUnsignedBytes(lhs.GetBytea(lhs_row), rhs.GetBytea(rhs_row));
+      break;
+    case TypeId::JSONB:
+      cmp = jsonb::CompareJsonbText(lhs.GetJsonb(lhs_row),
+                                    rhs.GetJsonb(rhs_row));
+      break;
+  }
+
+  return is_desc ? -cmp : cmp;
+}
+
+void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
+                                        size_t row_idx, RowBuffer* dst) const {
+  assert(dst != nullptr);
+  assert(vecs.size() == types_.size());
+
+  dst->fixed_slot.assign(row_width_, 0);
+  dst->varlen_arena.clear();
+
+  // Pass 1: measure total out-of-line varlen bytes so `varlen_arena` allocates
+  // once without reallocation invalidating `CompactStringSlot` pointers.
+  size_t total_varlen_bytes = 0;
+  if (has_varlen_) {
+    for (size_t c = 0; c < types_.size(); ++c) {
+      if (!types_[c].IsVarLenBytes() || vecs[c].IsNull(row_idx)) {
+        continue;
+      }
+      const TypeId tid = types_[c].id;
+      const std::string_view sv =
+          (tid == TypeId::TEXT)
+              ? vecs[c].GetText(row_idx)
+              : ((tid == TypeId::BYTEA) ? vecs[c].GetBytea(row_idx)
+                                        : vecs[c].GetJsonb(row_idx));
+      if (sv.size() > CompactStringSlot::kInlineMaxBytes) {
+        total_varlen_bytes += sv.size();
+      }
+    }
+    if (total_varlen_bytes > 0) {
+      dst->varlen_arena.resize(total_varlen_bytes);
+    }
+  }
+
+  // Pass 2: populate null bitmap, fixed-width cells, and inline/out-of-line
+  // varlen slots.
+  uint8_t* row = dst->fixed_slot.data();
+  size_t arena_offset = 0;
+
+  for (size_t c = 0; c < types_.size(); ++c) {
+    const TypeId tid = types_[c].id;
+    const Vector& vec = vecs[c];
+    if (tid == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
+      SetNull(row, c);
+      continue;
+    }
+
+    uint8_t* cell = row + col_offsets_[c];
+    switch (tid) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        WritePod<uint8_t>(cell, vec.GetBool(row_idx) ? uint8_t{1} : uint8_t{0});
+        break;
+      case TypeId::INT4:
+        WritePod<int32_t>(cell, vec.GetInt4(row_idx));
+        break;
+      case TypeId::DATE:
+        WritePod<int32_t>(cell, vec.GetDate(row_idx));
+        break;
+      case TypeId::INT8:
+        WritePod<int64_t>(cell, vec.GetInt8(row_idx));
+        break;
+      case TypeId::TIMESTAMP:
+        WritePod<int64_t>(cell, vec.GetTimestamp(row_idx));
+        break;
+      case TypeId::TIMESTAMPTZ:
+        WritePod<int64_t>(cell, vec.GetTimestampTz(row_idx));
+        break;
+      case TypeId::FLOAT8:
+        WritePod<double>(cell, vec.GetFloat8(row_idx));
+        break;
+      case TypeId::NUMERIC:
+        WritePod<Int128>(cell, vec.GetNumeric(row_idx));
+        break;
+      case TypeId::INTERVAL:
+        WritePod<PgInterval>(cell, vec.GetInterval(row_idx));
+        break;
+      case TypeId::UUID:
+        WritePod<PgUuid>(cell, vec.GetUuid(row_idx));
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+      case TypeId::JSONB: {
+        const std::string_view sv =
+            (tid == TypeId::TEXT)
+                ? vec.GetText(row_idx)
+                : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
+                                          : vec.GetJsonb(row_idx));
+        if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+          CompactStringSlot::WriteInline(cell, sv);
+        } else {
+          char* heap_dst = dst->varlen_arena.data() + arena_offset;
+          std::memcpy(heap_dst, sv.data(), sv.size());
+          CompactStringSlot::WriteOutOfLine(cell, sv, heap_dst);
+          arena_offset += sv.size();
+        }
+        break;
+      }
+    }
+  }
+
+  dst->valid = true;
+}
+
 uint64_t RowLayout::HashChunkRow(const DataChunk& chunk, size_t row_idx,
                                  uint64_t seed,
                                  std::string* jsonb_scratch) const {

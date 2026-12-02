@@ -1209,6 +1209,10 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::LIMIT: {
       const auto& lim = static_cast<const LogicalLimit&>(logical);
+      if (lim.children.size() != 1 || lim.children[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalLimit expected 1 child");
+      }
 
       // Compute combined static `offset + limit` fetch bound so downstream
       // ordered index scans and joins price streaming early-stop accurately.
@@ -1230,12 +1234,6 @@ Result<LoweredPlan> LowerLogicalNode(
             *enclosing_limit_rows + static_cast<double>(*const_offset);
       }
 
-      auto child = LowerSingleChild(lim, "LogicalLimit", required_order,
-                                    child_limit_rows, lctx);
-      if (!child.ok()) {
-        return child.status();
-      }
-
       // Resolve `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:
       // parameters and uncorrelated scalar subqueries pass cleanly (and get
       // eagerly pre-planned) while any illegal local `BoundColumnRefExpr`
@@ -1250,6 +1248,157 @@ Result<LoweredPlan> LowerLogicalNode(
       if (Status st = ResolvePhysicalExpr(offset_expr.get(), empty_slots, lctx);
           !st.ok()) {
         return st;
+      }
+
+      // TopN Fusion (`PhysicalTopNNode`):
+      // Eligible ONLY when `lim.limit != nullptr` (never pure `OFFSET`) and
+      // the child matches:
+      //   - Pattern 1: `LogicalLimit(LogicalSort(X))`
+      //   - Pattern 2: `LogicalLimit(StripProjection(LogicalSort(X)))` where
+      //     every projection expression is a pure `BoundColumnRefExpr` over
+      //     `sort->bindings` (allowing `StripProjection` to pull ABOVE `TopN`
+      //     so it runs on `<= limit` rows instead of all `N` rows).
+      // Precedence: if `X` already satisfies `sort->order_by` (e.g. via
+      // Forward/Backward IndexScan or PK SeqScan), emit `PhysicalLimitNode`
+      // directly with `Sort` completely eliminated!
+      if (lim.limit != nullptr) {
+        const LogicalSort* fused_sort = nullptr;
+        const LogicalProjection* strip_proj = nullptr;
+
+        if (lim.children[0]->kind == LogicalPlanKind::SORT) {
+          fused_sort = static_cast<const LogicalSort*>(lim.children[0].get());
+        } else if (lim.children[0]->kind == LogicalPlanKind::PROJECTION) {
+          const auto* proj =
+              static_cast<const LogicalProjection*>(lim.children[0].get());
+          if (proj->children.size() == 1 && proj->children[0] != nullptr &&
+              proj->children[0]->kind == LogicalPlanKind::SORT) {
+            const auto* inner_sort =
+                static_cast<const LogicalSort*>(proj->children[0].get());
+            std::unordered_set<ColumnBinding> sort_binding_set(
+                inner_sort->bindings.begin(), inner_sort->bindings.end());
+            bool all_strip_refs = true;
+            for (const auto& e : proj->expressions) {
+              if (e == nullptr || e->kind != BoundExprKind::COLUMN_REF) {
+                all_strip_refs = false;
+                break;
+              }
+              const auto& ref = static_cast<const BoundColumnRefExpr&>(*e);
+              if (!ref.binding.IsValid() ||
+                  !sort_binding_set.contains(ref.binding)) {
+                all_strip_refs = false;
+                break;
+              }
+            }
+            if (all_strip_refs) {
+              strip_proj = proj;
+              fused_sort = inner_sort;
+            }
+          }
+        }
+
+        if (fused_sort != nullptr && fused_sort->children.size() == 1 &&
+            fused_sort->children[0] != nullptr) {
+          const std::optional<OrderSpec> sort_order_opt =
+              OrderSpecFromOrderByItems(fused_sort->order_by);
+          const OrderSpec child_req =
+              sort_order_opt.has_value() ? *sort_order_opt : OrderSpec{};
+
+          auto sort_child_res = LowerLogicalNode(
+              *fused_sort->children[0], child_req, child_limit_rows, lctx);
+          if (!sort_child_res.ok()) {
+            return sort_child_res.status();
+          }
+
+          LoweredPlan sort_child = std::move(sort_child_res).value();
+
+          // Precedence: if child ALREADY satisfies `sort_order_opt`, eliminate
+          // `Sort` completely and emit streaming `PhysicalLimitNode`!
+          if (sort_order_opt.has_value() &&
+              OrderSatisfies(sort_child.props, *sort_order_opt)) {
+            std::unique_ptr<PhysicalPlanNode> lim_child =
+                std::move(sort_child.node);
+            PhysicalProperties lim_props = std::move(sort_child.props);
+
+            if (strip_proj != nullptr) {
+              auto slots_res = BuildSlotMap(fused_sort->bindings,
+                                            "LogicalProjection");
+              if (!slots_res.ok()) {
+                return slots_res.status();
+              }
+              auto exprs = CloneExprList(strip_proj->expressions);
+              if (Status st = ResolvePhysicalExprList(
+                      exprs, slots_res.value(), lctx);
+                  !st.ok()) {
+                return st;
+              }
+              lim_props =
+                  PropagateProjectionProperties(lim_props, *strip_proj);
+              auto proj_node = std::make_unique<PhysicalProjectionNode>(
+                  std::move(exprs), strip_proj->schema, std::move(lim_child));
+              AnnotateNodeCost(proj_node.get(), lctx);
+              lim_child = std::move(proj_node);
+            }
+
+            auto lim_node = std::make_unique<PhysicalLimitNode>(
+                std::move(limit_expr), std::move(offset_expr),
+                std::move(lim_child));
+            AnnotateNodeCost(lim_node.get(), lctx);
+            return LoweredPlan{std::move(lim_node), std::move(lim_props)};
+          }
+
+          // Otherwise fuse `Limit + Sort` into bounded `PhysicalTopNNode`,
+          // pulling any hidden-sort-column `StripProjection` above `TopN`!
+          auto sort_slots_res =
+              BuildSlotMap(fused_sort->children[0]->bindings, "LogicalSort");
+          if (!sort_slots_res.ok()) {
+            return sort_slots_res.status();
+          }
+
+          PhysicalProperties topn_props =
+              DeriveSortProperties(sort_child.props, fused_sort->order_by);
+
+          auto order_by = CloneOrderByItems(fused_sort->order_by);
+          for (auto& ob : order_by) {
+            if (Status st = ResolvePhysicalExpr(
+                    ob.expr.get(), sort_slots_res.value(), lctx);
+                !st.ok()) {
+              return st;
+            }
+          }
+
+          auto topn_node = std::make_unique<PhysicalTopNNode>(
+              std::move(order_by), std::move(limit_expr),
+              std::move(offset_expr), std::move(sort_child.node));
+          AnnotateNodeCost(topn_node.get(), lctx);
+
+          if (strip_proj != nullptr) {
+            auto proj_slots_res =
+                BuildSlotMap(fused_sort->bindings, "LogicalProjection");
+            if (!proj_slots_res.ok()) {
+              return proj_slots_res.status();
+            }
+            auto exprs = CloneExprList(strip_proj->expressions);
+            if (Status st = ResolvePhysicalExprList(
+                    exprs, proj_slots_res.value(), lctx);
+                !st.ok()) {
+              return st;
+            }
+            PhysicalProperties proj_props =
+                PropagateProjectionProperties(topn_props, *strip_proj);
+            auto proj_node = std::make_unique<PhysicalProjectionNode>(
+                std::move(exprs), strip_proj->schema, std::move(topn_node));
+            AnnotateNodeCost(proj_node.get(), lctx);
+            return LoweredPlan{std::move(proj_node), std::move(proj_props)};
+          }
+
+          return LoweredPlan{std::move(topn_node), std::move(topn_props)};
+        }
+      }
+
+      auto child = LowerSingleChild(lim, "LogicalLimit", required_order,
+                                    child_limit_rows, lctx);
+      if (!child.ok()) {
+        return child.status();
       }
 
       out_props = std::move(child.value().props);

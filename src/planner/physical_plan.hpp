@@ -58,6 +58,7 @@ enum class PhysicalPlanKind {
   INDEX_NESTED_LOOP_JOIN,
   HASH_AGG,
   SORT,
+  TOP_N,
   LIMIT,
   DISTINCT,
   LOCK_ROWS,
@@ -324,6 +325,26 @@ struct PhysicalSortNode : PhysicalPlanNode {
                    std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::SORT, child->schema),
         order_by(std::move(items)) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Bounded heap sort fusing `LIMIT` (+ optional `OFFSET`) with `SORT` so at most
+// `offset + limit` rows are retained in memory (falling back to external
+// `SortState` when `work_mem` is exceeded or `offset + limit` is unbounded).
+struct PhysicalTopNNode : PhysicalPlanNode {
+  std::vector<BoundOrderByItem> order_by;
+  std::unique_ptr<BoundExpr> limit;
+  std::unique_ptr<BoundExpr> offset;
+
+  PhysicalTopNNode(std::vector<BoundOrderByItem> items,
+                   std::unique_ptr<BoundExpr> lim,
+                   std::unique_ptr<BoundExpr> off,
+                   std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::TOP_N, child->schema),
+        order_by(std::move(items)),
+        limit(std::move(lim)),
+        offset(std::move(off)) {
     children.push_back(std::move(child));
   }
 };
@@ -613,6 +634,16 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const auto& ob : s.order_by) {
         visit(ob.expr.get());
       }
+      return;
+    }
+
+    case PhysicalPlanKind::TOP_N: {
+      const auto& t = static_cast<const PhysicalTopNNode&>(node);
+      for (const auto& ob : t.order_by) {
+        visit(ob.expr.get());
+      }
+      visit(t.limit.get());
+      visit(t.offset.get());
       return;
     }
 

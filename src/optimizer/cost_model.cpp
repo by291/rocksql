@@ -1664,6 +1664,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     }
 
     case PhysicalPlanKind::SORT:
+    case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
@@ -2830,6 +2831,41 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           ch.estimated_rows * std::log2(std::max(2.0, ch.estimated_rows)) * 0.5;
       const double total = ch.estimated_cost + sort_cost;
       return CostEstimate{ch.estimated_rows, total, total};
+    }
+
+    case PhysicalPlanKind::TOP_N: {
+      const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+      if (topn.children.empty() || topn.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& ch = *topn.children[0];
+      const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
+                                ch.estimated_startup_cost};
+
+      const auto const_limit = ExtractConstLimitValue(topn.limit.get());
+      const auto const_offset =
+          (topn.offset == nullptr) ? std::optional<int64_t>{0}
+                                   : ExtractConstLimitValue(topn.offset.get());
+
+      if (const_limit.has_value() && const_offset.has_value()) {
+        if (*const_limit == 0) {
+          return CostEstimate{0.0, 0.0, 0.0};
+        }
+        const double fetch_k = static_cast<double>(*const_offset) +
+                               static_cast<double>(*const_limit);
+        const CostEstimate heap_est = EstimateTopNHeapCost(ch_est, fetch_k);
+        const double out_rows = std::min(
+            static_cast<double>(*const_limit),
+            std::max(0.0, ch_est.rows - static_cast<double>(*const_offset)));
+        return CostEstimate{out_rows, heap_est.cost, heap_est.startup_cost};
+      }
+
+      // Dynamic `LIMIT` / `OFFSET`: conservatively price as full Sort with
+      // clamped row estimate.
+      const CostEstimate sort_est = EstimateSortCost(ch_est);
+      const double out_rows = EstimateLimitRows(ch_est.rows, topn.limit.get(),
+                                                topn.offset.get());
+      return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
     }
 
     case PhysicalPlanKind::LIMIT: {

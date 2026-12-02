@@ -469,6 +469,7 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::HASH_AGG:
     case PhysicalPlanKind::SORT:
+    case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::DISTINCT: {
       if (!allow_m3) {
         return Status::Error(
@@ -480,6 +481,27 @@ Status BuildPipelineChain(
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: breaker node expected 1 child");
+      }
+
+      // For `TOP_N`, evaluate dynamic `LIMIT` / `OFFSET` expressions upfront
+      // before running the child pipeline so negative bounds fail fast with
+      // SQLSTATE `22003` (`NUMERIC_OUT_OF_RANGE`) even on empty inputs.
+      std::optional<int64_t> topn_limit_val;
+      std::optional<int64_t> topn_offset_val;
+      if (node.kind == PhysicalPlanKind::TOP_N) {
+        const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+        auto lim_res =
+            EvaluateLimitOrOffsetExpr(topn.limit.get(), "LIMIT", exec_ctx);
+        if (!lim_res.ok()) {
+          return lim_res.status();
+        }
+        auto off_res =
+            EvaluateLimitOrOffsetExpr(topn.offset.get(), "OFFSET", exec_ctx);
+        if (!off_res.ok()) {
+          return off_res.status();
+        }
+        topn_limit_val = lim_res.value();
+        topn_offset_val = off_res.value();
       }
 
       std::unique_ptr<PhysicalSource> child_src;
@@ -513,6 +535,17 @@ Status BuildPipelineChain(
             std::make_unique<SortSink>(state, CloneOrderBy(sort.order_by),
                                        out_types, exec_ctx),
             std::make_unique<SortSource>(std::move(state),
+                                         std::move(out_types)),
+            std::move(child_src), child_src_plan, std::move(child_ops),
+            std::move(child_op_plans));
+      } else if (node.kind == PhysicalPlanKind::TOP_N) {
+        const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+        auto state = std::make_shared<TopNState>(
+            topn_limit_val, topn_offset_val, exec_ctx, telemetry, &node);
+        emit_breaker(
+            std::make_unique<TopNSink>(state, CloneOrderBy(topn.order_by),
+                                       out_types, exec_ctx),
+            std::make_unique<TopNSource>(std::move(state),
                                          std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
             std::move(child_op_plans));
@@ -1026,6 +1059,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::HASH_AGG:
     case PhysicalPlanKind::SORT:
+    case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:

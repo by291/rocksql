@@ -447,8 +447,8 @@ TEST(M3AggSortLimitTest, MultiBatchSortDistinctLimitAndTelemetry) {
   }
 
   // Verify EXPLAIN ANALYZE telemetry includes actual rows across breakers!
-  EXPECT_NE(res.value().explain_analyze.find("Limit"), std::string::npos);
-  EXPECT_NE(res.value().explain_analyze.find("Sort"), std::string::npos);
+  // Phase 3.2b fuses `Limit + Sort` into bounded `TopN`.
+  EXPECT_NE(res.value().explain_analyze.find("TopN"), std::string::npos);
   EXPECT_NE(res.value().explain_analyze.find("Distinct"), std::string::npos);
   EXPECT_NE(res.value().explain_analyze.find("actual rows=10 "),
             std::string::npos);

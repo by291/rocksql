@@ -140,6 +140,15 @@ void CollectPlanSubqueries(const PhysicalPlanNode& node,
       CollectSubqueryExprs(lim.offset.get(), out);
       break;
     }
+    case PhysicalPlanKind::TOP_N: {
+      const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+      for (const auto& ob : topn.order_by) {
+        CollectSubqueryExprs(ob.expr.get(), out);
+      }
+      CollectSubqueryExprs(topn.limit.get(), out);
+      CollectSubqueryExprs(topn.offset.get(), out);
+      break;
+    }
     default:
       break;
   }

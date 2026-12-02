@@ -194,12 +194,15 @@ TEST_F(P32bSortElimTest, PkBackwardCoveringUniqueNullsAndSubquerySortElim) {
     EXPECT_NE(rows[4][0], "NULL");
   }
 
-  // 4. Nullable `ORDER BY score ASC NULLS FIRST` MUST keep Sort (index stores
-  //    NULLs last in ASC), whereas `WHERE score IS NOT NULL` eliminates Sort!
+  // 4. Nullable `ORDER BY score ASC NULLS FIRST` MUST keep Sort/TopN (index
+  //    stores NULLs last in ASC), whereas `WHERE score IS NOT NULL` eliminates
+  //    Sort/TopN completely!
   {
     const std::string plan_keep = ExplainText(
         *sess, "SELECT score FROM items ORDER BY score ASC NULLS FIRST LIMIT 5");
-    EXPECT_NE(plan_keep.find("Sort"), std::string::npos) << plan_keep;
+    EXPECT_TRUE(plan_keep.find("Sort") != std::string::npos ||
+                plan_keep.find("TopN") != std::string::npos)
+        << plan_keep;
 
     const auto rows = QueryRows(
         *sess, "SELECT score FROM items ORDER BY score ASC NULLS FIRST LIMIT 5");

@@ -700,32 +700,30 @@ TEST(M3OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) 
       Planner::CreateLogicalPlan(*bound).value(), db->catalog());
   auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()).value();
 
-  // Exact pipeline topology:
-  //   Limit -> Sort -> Distinct -> Projection -> Filter (HAVING) -> HashAgg ->
+  // Exact pipeline topology (Phase 3.2b fuses `Limit + Sort` into `TopN`):
+  //   TopN -> Distinct -> Projection -> Filter (HAVING) -> HashAgg ->
   //   HashJoin [LEFT] -> (Filter(d.id > 0) -> SeqScan/IndexScan(dept), SeqScan(emp))
-  ASSERT_EQ(phys->kind, PhysicalPlanKind::LIMIT);
-  const auto* lim = static_cast<const PhysicalLimitNode*>(phys.get());
-  ASSERT_NE(lim->limit, nullptr);
-  ASSERT_EQ(lim->limit->kind, BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*lim->limit).value.GetInt8(),
-            10);
-  ASSERT_NE(lim->offset, nullptr);
-  ASSERT_EQ(lim->offset->kind, BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr&>(*lim->offset).value.GetInt8(),
-            2);
+  ASSERT_EQ(phys->kind, PhysicalPlanKind::TOP_N);
+  const auto* topn = static_cast<const PhysicalTopNNode*>(phys.get());
+  ASSERT_NE(topn->limit, nullptr);
+  ASSERT_EQ(topn->limit->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(
+      static_cast<const BoundConstantExpr&>(*topn->limit).value.GetInt8(), 10);
+  ASSERT_NE(topn->offset, nullptr);
+  ASSERT_EQ(topn->offset->kind, BoundExprKind::CONSTANT);
+  EXPECT_EQ(
+      static_cast<const BoundConstantExpr&>(*topn->offset).value.GetInt8(), 2);
 
-  ASSERT_EQ(lim->children[0]->kind, PhysicalPlanKind::SORT);
-  const auto* sort = static_cast<const PhysicalSortNode*>(lim->children[0].get());
-  ASSERT_EQ(sort->order_by.size(), 2u);
-  EXPECT_TRUE(sort->order_by[0].is_desc);
-  EXPECT_FALSE(sort->order_by[0].nulls_first);
-  EXPECT_FALSE(ContainsAggregateExpr(sort->order_by[0].expr.get()));
+  ASSERT_EQ(topn->order_by.size(), 2u);
+  EXPECT_TRUE(topn->order_by[0].is_desc);
+  EXPECT_FALSE(topn->order_by[0].nulls_first);
+  EXPECT_FALSE(ContainsAggregateExpr(topn->order_by[0].expr.get()));
 
-  ASSERT_EQ(sort->children[0]->kind, PhysicalPlanKind::DISTINCT);
-  ASSERT_EQ(sort->children[0]->children[0]->kind,
+  ASSERT_EQ(topn->children[0]->kind, PhysicalPlanKind::DISTINCT);
+  ASSERT_EQ(topn->children[0]->children[0]->kind,
             PhysicalPlanKind::PROJECTION);
   const auto* proj = static_cast<const PhysicalProjectionNode*>(
-      sort->children[0]->children[0].get());
+      topn->children[0]->children[0].get());
   for (const auto& e : proj->expressions) {
     EXPECT_FALSE(ContainsAggregateExpr(e.get()));
   }
@@ -760,13 +758,11 @@ TEST(M3OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) 
   // Verify EXPLAIN cost + OperatorTelemetry rendering.
   std::vector<OperatorTelemetry> stats{
       {phys.get(), 4, 0.25},
-      {sort, 10, 1.50},
       {agg, 12, 2.00},
       {hj, 50, 3.75},
   };
   std::string exp_an = Planner::FormatExplain(*phys, &stats);
-  EXPECT_NE(exp_an.find("Limit"), std::string::npos) << exp_an;
-  EXPECT_NE(exp_an.find("Sort"), std::string::npos) << exp_an;
+  EXPECT_NE(exp_an.find("TopN"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("Distinct"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("HashAgg"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("HashJoin"), std::string::npos) << exp_an;

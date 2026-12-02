@@ -6,6 +6,8 @@
 //
 // Declares analytical pipeline breakers and join operators:
 //   - Sort:             `SortState`, `SortSink`, `SortSource`
+//   - TopN:             `TopNState`, `TopNSink`, `TopNSource` (bounded heap
+//                       sort with single-tracker spill fallback to `SortState`)
 //   - Distinct:         `DistinctState`, `DistinctSink`, `DistinctSource`
 //   - Hash Aggregate:   `HashAggGroupState`, `HashAggState`, `HashAggSink`,
 //                       `HashAggSource` (over-aligned RAII `AggregateFunction`
@@ -159,6 +161,143 @@ class SortSource final : public PhysicalSource {
   std::shared_ptr<SortState> state_;
   std::vector<LogicalType> output_types_;
   size_t cursor_ = 0;
+};
+
+// Shared bounded max-heap & spill-fallback state owned jointly by `TopNSink`
+// and `TopNSource`.
+//
+// Execution Modes:
+//   - `ZERO_LIMIT`: `limit == 0` -> returns `SinkResult::FINISHED` immediately
+//     without buffering any rows.
+//   - `HEAP`: bounded `O(K)` slot pool of non-movable `RowBuffer`s ordered as a
+//     max-heap by `(CompareRows, seq)` so `heap.front()` is always the worst
+//     row. If `work_mem` is exceeded mid-stream, flushes the sorted heap to
+//     `fallback_sort->spill_file` as `SortRun 0` (`run_id = 0`), frees ALL heap
+//     memory BEFORE opening `fallback_sort` runs (`run_id >= 1`), preserving
+//     exact stability with zero 2x peak memory spike.
+//   - `FALLBACK_SORT`: large-`K` (`offset + limit > kMaxTopNHeapRows`), NULL
+//     `limit`, or post-spill fallback routed through internal `SortState`
+//     (`telemetry = nullptr` so `TopNState::ReportTelemetry()` owns telemetry).
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so `slots` and `fallback_source`/`fallback_sort`
+//   destruct and release memory strictly before `tracker` destructs.
+struct TopNState {
+  static constexpr int64_t kMaxTopNHeapRows = 100000;
+
+  enum class Mode : uint8_t {
+    ZERO_LIMIT = 0,
+    HEAP = 1,
+    FALLBACK_SORT = 2,
+  };
+
+  struct HeapEntry {
+    RowLayout::RowBuffer row;
+    uint64_t seq = 0;
+    uint64_t tracked_bytes = 0;
+  };
+
+  TopNState(std::optional<int64_t> limit_val, std::optional<int64_t> offset_val,
+            const ExecContext* ctx = nullptr,
+            detail::PipelineTelemetryTable* tel = nullptr,
+            const PhysicalPlanNode* node = nullptr);
+  ~TopNState() noexcept;
+
+  TopNState(const TopNState&) = delete;
+  TopNState& operator=(const TopNState&) = delete;
+
+  // Releases all heap entries and returns their tracked bytes to `tracker`.
+  void ReleaseHeapMemory() noexcept;
+
+  // Idempotently reports combined peak memory and spill deltas to telemetry.
+  void ReportTelemetry() noexcept;
+
+  // Releases heap buffers, fallback sort cursors/spill files, and flushes final
+  // telemetry. Idempotent and safe on early termination or error.
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+
+  std::optional<int64_t> limit_opt;
+  int64_t offset_val = 0;
+  size_t heap_capacity = 0;
+  Mode mode = Mode::HEAP;
+
+  std::vector<SortOrderSpec> order_specs;
+  size_t num_keys = 0;
+  size_t num_payload = 0;
+  RowLayout layout;
+
+  // Non-movable slot pool (`unique_ptr` prevents vector reallocation from
+  // invalidating `CompactStringSlot` out-of-line pointers into `varlen_arena`).
+  std::vector<std::unique_ptr<HeapEntry>> slots;
+  std::vector<size_t> heap;
+  uint64_t next_seq = 0;
+  size_t sorted_cursor = 0;
+  size_t sorted_end = 0;
+
+  // Fallback external sort components (used directly for large/NULL `K` or on
+  // mid-stream `work_mem` spill handoff). Always constructed with
+  // `telemetry = nullptr`.
+  std::shared_ptr<SortState> fallback_sort;
+  std::unique_ptr<SortSource> fallback_source;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool finalized = false;
+  bool closed = false;
+};
+
+// Blocking TopN sink maintaining a bounded max-heap of at most `offset + limit`
+// rows (with zero-allocation fast-reject via `CompareVectorsToCompactRow`) and
+// seamless single-tracker spill handoff to `SortSink` if `work_mem` is exceeded.
+class TopNSink final : public PhysicalSink {
+ public:
+  TopNSink(std::shared_ptr<TopNState> state,
+           std::vector<BoundOrderByItem> order_by,
+           std::vector<LogicalType> schema_types,
+           const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  [[nodiscard]] std::vector<BoundOrderByItem> CloneOrderByForFallback() const;
+  [[nodiscard]] Result<SinkResult> TransitionToSpillFallback(
+      const DataChunk& chunk, size_t trigger_row);
+
+  std::shared_ptr<TopNState> state_;
+  std::vector<BoundOrderByItem> order_by_;
+  std::vector<LogicalType> schema_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::unique_ptr<SortSink> fallback_sink_;
+};
+
+// Streaming TopN source emitting `[offset .. offset + limit)` rows either from
+// the finalized in-memory heap or by slicing `fallback_source`.
+class TopNSource final : public PhysicalSource {
+ public:
+  TopNSource(std::shared_ptr<TopNState> state,
+             std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  std::shared_ptr<TopNState> state_;
+  std::vector<LogicalType> output_types_;
+  int64_t remaining_offset_ = 0;
+  std::optional<int64_t> remaining_limit_;
+  DataChunk fallback_chunk_;
+  bool fallback_chunk_init_ = false;
 };
 
 // Shared compact-row & partitioned Grace-Hash deduplication state owned jointly
