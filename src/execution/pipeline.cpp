@@ -383,6 +383,51 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::SET_OP: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: INTERSECT/EXCEPT execution requires "
+            "multi-pipeline executor");
+      }
+      if (node.children.size() != 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalSetOpNode expected 2 children");
+      }
+
+      const auto& set_op = static_cast<const PhysicalSetOpNode&>(node);
+      std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
+      auto state = std::make_shared<SetOpState>(set_op.op, out_types, exec_ctx,
+                                                telemetry, &node);
+
+      // Materialize left (`is_right = false`) then probe/partition right
+      // (`is_right = true`) into shared `SetOpState` before streaming matches.
+      for (size_t branch = 0; branch < 2; ++branch) {
+        std::unique_ptr<PhysicalSource> c_src;
+        const PhysicalPlanNode* c_src_plan = nullptr;
+        std::vector<std::unique_ptr<PhysicalOperator>> c_ops;
+        std::vector<const PhysicalPlanNode*> c_op_plans;
+        if (Status st = BuildPipelineChain(
+                *node.children[branch], txn, allow_m3, exec_ctx, telemetry,
+                pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans);
+            !st.ok()) {
+          return st;
+        }
+        pipelines->push_back(std::make_unique<Pipeline>(
+            std::move(c_src), std::move(c_ops),
+            std::make_unique<SetOpSink>(state, /*is_right=*/branch == 1,
+                                        exec_ctx),
+            c_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx));
+      }
+
+      *out_source =
+          std::make_unique<SetOpSource>(std::move(state), std::move(out_types));
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       if (filter.children.size() != 1 || filter.children[0] == nullptr ||
@@ -1125,6 +1170,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::UNION:
+    case PhysicalPlanKind::SET_OP:
     case PhysicalPlanKind::FILTER:
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::HASH_AGG:

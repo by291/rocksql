@@ -502,12 +502,19 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUnionPlan(
       (sel.output_table_index != ColumnBinding::kInvalidTableIndex)
           ? sel.output_table_index
           : AllocateTableIndex();
-  std::unique_ptr<LogicalPlanNode> cur = std::make_unique<LogicalUnion>(
-      union_schema, align_branch(std::move(left_res.value())),
-      align_branch(std::move(right_res.value())), union_table_index);
-
-  if (sel.set_op == ast::SetOpKind::UNION) {
-    cur = std::make_unique<LogicalDistinct>(std::move(cur));
+  std::unique_ptr<LogicalPlanNode> cur;
+  if (sel.set_op == ast::SetOpKind::UNION ||
+      sel.set_op == ast::SetOpKind::UNION_ALL) {
+    cur = std::make_unique<LogicalUnion>(
+        union_schema, align_branch(std::move(left_res.value())),
+        align_branch(std::move(right_res.value())), union_table_index);
+    if (sel.set_op == ast::SetOpKind::UNION) {
+      cur = std::make_unique<LogicalDistinct>(std::move(cur));
+    }
+  } else {
+    cur = std::make_unique<LogicalSetOp>(
+        sel.set_op, union_schema, align_branch(std::move(left_res.value())),
+        align_branch(std::move(right_res.value())), union_table_index);
   }
   if (!sel.order_by.empty()) {
     cur = std::make_unique<LogicalSort>(CloneOrderByItems(sel.order_by),

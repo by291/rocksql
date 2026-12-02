@@ -550,6 +550,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::LOCK_ROWS:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::INSERT:

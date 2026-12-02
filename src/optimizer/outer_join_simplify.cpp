@@ -60,6 +60,7 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::LOCK_ROWS:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
@@ -348,6 +349,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:

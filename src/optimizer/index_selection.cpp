@@ -1987,7 +1987,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::VALUES:
       return node;
 
-    case LogicalPlanKind::UNION: {
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
           std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),

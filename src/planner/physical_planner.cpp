@@ -1327,6 +1327,29 @@ Result<LoweredPlan> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::SET_OP: {
+      const auto& s = static_cast<const LogicalSetOp&>(logical);
+      if (s.children.size() < 2 || s.children[0] == nullptr ||
+          s.children[1] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Planner: LogicalSetOp expected 2 children");
+      }
+      auto left_res =
+          LowerLogicalNode(*s.children[0], OrderSpec{}, std::nullopt, lctx);
+      if (!left_res.ok()) {
+        return left_res.status();
+      }
+      auto right_res =
+          LowerLogicalNode(*s.children[1], OrderSpec{}, std::nullopt, lctx);
+      if (!right_res.ok()) {
+        return right_res.status();
+      }
+      phys = std::make_unique<PhysicalSetOpNode>(
+          s.op, s.schema, std::move(left_res.value().node),
+          std::move(right_res.value().node));
+      break;
+    }
+
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(logical);
       if (filter.children.size() != 1 || filter.children[0] == nullptr) {

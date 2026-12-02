@@ -1015,6 +1015,22 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::UNION:
       return "Append";
 
+    case PhysicalPlanKind::SET_OP: {
+      const auto& s = static_cast<const PhysicalSetOpNode&>(node);
+      switch (s.op) {
+        case ast::SetOpKind::INTERSECT:
+          return "HashSetOp [INTERSECT]";
+        case ast::SetOpKind::INTERSECT_ALL:
+          return "HashSetOp [INTERSECT ALL]";
+        case ast::SetOpKind::EXCEPT:
+          return "HashSetOp [EXCEPT]";
+        case ast::SetOpKind::EXCEPT_ALL:
+          return "HashSetOp [EXCEPT ALL]";
+        default:
+          return "HashSetOp";
+      }
+    }
+
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);
       const std::string_view tbl =

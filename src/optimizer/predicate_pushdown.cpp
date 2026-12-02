@@ -311,6 +311,7 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::LOCK_ROWS:
       return true;
 
@@ -672,7 +673,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       return WrapWithFilterIfNonEmpty(std::move(node),
                                        std::move(incoming_preds));
 
-    case LogicalPlanKind::UNION: {
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
           ch = PushDownRecursive(std::move(ch), {});

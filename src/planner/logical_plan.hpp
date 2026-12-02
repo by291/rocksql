@@ -187,6 +187,7 @@ enum class LogicalPlanKind {
   TABLE_FUNC,
   VALUES,
   UNION,
+  SET_OP,
   FILTER,
   PROJECTION,
   SUBQUERY,
@@ -374,6 +375,26 @@ struct LogicalUnion : LogicalPlanNode {
                uint64_t tbl_idx = AllocateTableIndex())
       : LogicalPlanNode(LogicalPlanKind::UNION, std::move(out_schema),
                         MakeSequentialBindings(tbl_idx, 0)),
+        table_index(tbl_idx) {
+    bindings = MakeSequentialBindings(table_index, schema.size());
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
+  }
+};
+
+// Binary set-operation operator for `INTERSECT [ALL]` and `EXCEPT [ALL]`
+// operating over type-aligned `children[0]` (left) and `children[1]` (right).
+struct LogicalSetOp : LogicalPlanNode {
+  ast::SetOpKind op = ast::SetOpKind::INTERSECT;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+
+  LogicalSetOp(ast::SetOpKind set_op, std::vector<ColumnSchema> out_schema,
+               std::unique_ptr<LogicalPlanNode> left,
+               std::unique_ptr<LogicalPlanNode> right,
+               uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::SET_OP, std::move(out_schema),
+                        MakeSequentialBindings(tbl_idx, 0)),
+        op(set_op),
         table_index(tbl_idx) {
     bindings = MakeSequentialBindings(table_index, schema.size());
     children.push_back(std::move(left));

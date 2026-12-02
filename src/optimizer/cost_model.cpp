@@ -1651,6 +1651,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::UNION:
+    case PhysicalPlanKind::SET_OP:
       return std::vector<ColumnStatSource>(node.schema.size());
 
     case PhysicalPlanKind::FILTER: {
@@ -2306,6 +2307,24 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     case LogicalPlanKind::TABLE_FUNC:
       return CostEstimate{10.0, 5.0, 0.0};
 
+    case LogicalPlanKind::SET_OP: {
+      const auto& s = static_cast<const LogicalSetOp&>(node);
+      if (s.children.size() < 2 || s.children[0] == nullptr ||
+          s.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate le = EstimateLogicalPlan(*s.children[0], catalog);
+      const CostEstimate re = EstimateLogicalPlan(*s.children[1], catalog);
+      const bool is_intersect =
+          (s.op == ast::SetOpKind::INTERSECT ||
+           s.op == ast::SetOpKind::INTERSECT_ALL);
+      const double est_rows = is_intersect ? std::min(le.rows, re.rows) * 0.5
+                                           : le.rows * 0.5;
+      const double total =
+          le.cost + re.cost + (le.rows + re.rows) * 1.5;
+      return CostEstimate{std::max(1.0, est_rows), total, total};
+    }
+
     case LogicalPlanKind::UNION: {
       double total_rows = 0.0;
       double total_cost = 0.0;
@@ -2639,6 +2658,23 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::TABLE_FUNC:
       return CostEstimate{10.0, 5.0, 0.0};
+
+    case PhysicalPlanKind::SET_OP: {
+      const auto& s = static_cast<const PhysicalSetOpNode&>(node);
+      if (s.children.size() < 2 || s.children[0] == nullptr ||
+          s.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const double lr = s.children[0]->estimated_rows;
+      const double rr = s.children[1]->estimated_rows;
+      const bool is_intersect =
+          (s.op == ast::SetOpKind::INTERSECT ||
+           s.op == ast::SetOpKind::INTERSECT_ALL);
+      const double est_rows = is_intersect ? std::min(lr, rr) * 0.5 : lr * 0.5;
+      const double total = s.children[0]->estimated_cost +
+                           s.children[1]->estimated_cost + (lr + rr) * 1.5;
+      return CostEstimate{std::max(1.0, est_rows), total, total};
+    }
 
     case PhysicalPlanKind::UNION: {
       double total_rows = 0.0;
@@ -3419,6 +3455,7 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
       return {};
 
     case LogicalPlanKind::FILTER: {

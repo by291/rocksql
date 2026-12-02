@@ -635,7 +635,11 @@ enum class TableExprKind {
 enum class SetOpKind {
   NONE,
   UNION,
-  UNION_ALL
+  UNION_ALL,
+  INTERSECT,
+  INTERSECT_ALL,
+  EXCEPT,
+  EXCEPT_ALL
 };
 
 // Base class for unbound `FROM` tree nodes (`TableRefExpr`, `SubqueryTableExpr`,

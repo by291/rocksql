@@ -821,7 +821,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::VALUES:
       return node;
 
-    case LogicalPlanKind::UNION: {
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP: {
       for (auto& child : node->children) {
         if (child == nullptr) {
           continue;

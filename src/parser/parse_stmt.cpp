@@ -3568,17 +3568,29 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
 
   if (stmt.op != PG_QUERY__SET_OPERATION__SET_OPERATION_UNDEFINED &&
       stmt.op != PG_QUERY__SET_OPERATION__SETOP_NONE) {
-    if (stmt.op != PG_QUERY__SET_OPERATION__SETOP_UNION) {
-      return Unsupported("INTERSECT / EXCEPT");
-    }
     if (!locking_nodes.empty()) {
-      return Unsupported("FOR UPDATE / FOR SHARE with UNION");
+      return Unsupported("FOR UPDATE / FOR SHARE with set operations");
     }
     if (stmt.larg == nullptr || stmt.rarg == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Parser: UNION SelectStmt missing larg or rarg");
+                           "Parser: set-operation SelectStmt missing larg or rarg");
     }
-    out->set_op = stmt.all ? ast::SetOpKind::UNION_ALL : ast::SetOpKind::UNION;
+    switch (stmt.op) {
+      case PG_QUERY__SET_OPERATION__SETOP_UNION:
+        out->set_op =
+            stmt.all ? ast::SetOpKind::UNION_ALL : ast::SetOpKind::UNION;
+        break;
+      case PG_QUERY__SET_OPERATION__SETOP_INTERSECT:
+        out->set_op = stmt.all ? ast::SetOpKind::INTERSECT_ALL
+                               : ast::SetOpKind::INTERSECT;
+        break;
+      case PG_QUERY__SET_OPERATION__SETOP_EXCEPT:
+        out->set_op =
+            stmt.all ? ast::SetOpKind::EXCEPT_ALL : ast::SetOpKind::EXCEPT;
+        break;
+      default:
+        return Unsupported("unknown set operation");
+    }
 
     auto left_res =
         ParseSelectStmtNode(*stmt.larg, /*allow_locking_clause=*/false);

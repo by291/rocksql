@@ -51,6 +51,7 @@ enum class PhysicalPlanKind {
   TABLE_FUNC,
   VALUES,
   UNION,
+  SET_OP,
   FILTER,
   PROJECTION,
   HASH_JOIN,
@@ -169,6 +170,21 @@ struct PhysicalUnionNode : PhysicalPlanNode {
                     std::unique_ptr<PhysicalPlanNode> left,
                     std::unique_ptr<PhysicalPlanNode> right)
       : PhysicalPlanNode(PhysicalPlanKind::UNION, std::move(out_schema)) {
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
+  }
+};
+
+// Spillable hash-based binary set operation (`INTERSECT`, `INTERSECT ALL`,
+// `EXCEPT`, `EXCEPT ALL`) over `children[0]` (left) and `children[1]` (right).
+struct PhysicalSetOpNode : PhysicalPlanNode {
+  ast::SetOpKind op = ast::SetOpKind::INTERSECT;
+
+  PhysicalSetOpNode(ast::SetOpKind set_op, std::vector<ColumnSchema> out_schema,
+                    std::unique_ptr<PhysicalPlanNode> left,
+                    std::unique_ptr<PhysicalPlanNode> right)
+      : PhysicalPlanNode(PhysicalPlanKind::SET_OP, std::move(out_schema)),
+        op(set_op) {
     children.push_back(std::move(left));
     children.push_back(std::move(right));
   }
@@ -566,6 +582,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::SEQ_SCAN:
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::UNION:
+    case PhysicalPlanKind::SET_OP:
     case PhysicalPlanKind::DISTINCT:
       return;
 
