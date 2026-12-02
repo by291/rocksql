@@ -340,4 +340,1052 @@ void CteScanSource::Close() noexcept {
   closed_ = true;
 }
 
+// =============================================================================
+// WorkingTableState
+// =============================================================================
+
+WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
+                                     const ExecContext* ctx,
+                                     detail::PipelineTelemetryTable* tel,
+                                     const PhysicalPlanNode* node)
+    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+      telemetry(tel),
+      plan_node(node),
+      exec_ctx(ctx),
+      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      layout(std::move(types)) {
+  in_mem_tuples = std::make_unique<TupleDataCollection>(layout, &tracker);
+}
+
+WorkingTableState::~WorkingTableState() noexcept { Cleanup(); }
+
+Status WorkingTableState::SpillResidentToDisk() {
+  if (spilled) {
+    return Status::Ok();
+  }
+
+  spill_file.Configure(spill_dir, "cte_wt");
+
+  const uint64_t resident_rows =
+      (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
+  if (resident_rows > 0) {
+    DataChunk batch;
+    batch.Initialize(layout.types(), kStandardVectorSize);
+
+    uint64_t cursor = 0;
+    while (cursor < resident_rows) {
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
+      batch.Reset();
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(kStandardVectorSize, resident_rows - cursor));
+      in_mem_tuples->GatherRangeToChunk(cursor, take, 0, layout.column_count(),
+                                        &batch);
+
+      for (size_t r = 0; r < batch.size(); ++r) {
+        if (Status st = layout.SerializeChunkRow(batch, r, &serialize_buf);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = spill_file.AppendRecord(serialize_buf); !st.ok()) {
+          return st;
+        }
+      }
+
+      cursor += take;
+    }
+  }
+
+  if (in_mem_tuples != nullptr) {
+    in_mem_tuples->Reset();
+    in_mem_tuples.reset();
+  }
+
+  spilled = true;
+  return Status::Ok();
+}
+
+Status WorkingTableState::AppendChunk(const DataChunk& chunk) {
+  const size_t row_count = chunk.size();
+  if (row_count == 0) {
+    return Status::Ok();
+  }
+
+  if (!spilled) {
+    in_mem_tuples->AppendChunk(chunk);
+    total_rows += row_count;
+    if (!spill_dir.empty() && tracker.ShouldSpill()) {
+      return SpillResidentToDisk();
+    }
+    return Status::Ok();
+  }
+
+  for (size_t r = 0; r < row_count; ++r) {
+    if (Status st = layout.SerializeChunkRow(chunk, r, &serialize_buf);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = spill_file.AppendRecord(serialize_buf); !st.ok()) {
+      return st;
+    }
+  }
+  total_rows += row_count;
+  return Status::Ok();
+}
+
+Status WorkingTableState::AppendChunkRow(const DataChunk& chunk,
+                                         size_t row_idx) {
+  if (!spilled) {
+    (void)in_mem_tuples->AppendRow(chunk, row_idx);
+    ++total_rows;
+    if (!spill_dir.empty() && tracker.ShouldSpill()) {
+      return SpillResidentToDisk();
+    }
+    return Status::Ok();
+  }
+
+  if (Status st = layout.SerializeChunkRow(chunk, row_idx, &serialize_buf);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st = spill_file.AppendRecord(serialize_buf); !st.ok()) {
+    return st;
+  }
+  ++total_rows;
+  return Status::Ok();
+}
+
+Status WorkingTableState::AppendSerializedRow(std::string_view bytes) {
+  if (!spilled) {
+    auto id_res = in_mem_tuples->AppendSerializedRow(bytes);
+    if (!id_res.ok()) {
+      return id_res.status();
+    }
+    ++total_rows;
+    if (!spill_dir.empty() && tracker.ShouldSpill()) {
+      return SpillResidentToDisk();
+    }
+    return Status::Ok();
+  }
+
+  if (Status st = spill_file.AppendRecord(bytes); !st.ok()) {
+    return st;
+  }
+  ++total_rows;
+  return Status::Ok();
+}
+
+Status WorkingTableState::FinalizeForRead() {
+  if (spilled) {
+    if (Status st = spill_file.Flush(); !st.ok()) {
+      return st;
+    }
+    tracker.RecordSpill(spill_file.TotalDiskBytes(), 1);
+  }
+  finalized = true;
+  ReportTelemetry();
+  return Status::Ok();
+}
+
+void WorkingTableState::ReportTelemetry() noexcept {
+  if (telemetry == nullptr || plan_node == nullptr) {
+    return;
+  }
+
+  const uint64_t total_spilled = tracker.spilled_bytes();
+  const uint32_t total_runs = tracker.spill_count();
+  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
+                                     ? (total_spilled - reported_spilled_bytes)
+                                     : 0;
+  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
+                                  ? (total_runs - reported_spill_runs)
+                                  : 0;
+
+  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
+                                 runs_delta);
+  }
+
+  reported_spilled_bytes = total_spilled;
+  reported_spill_runs = total_runs;
+}
+
+void WorkingTableState::Cleanup() noexcept {
+  if (in_mem_tuples != nullptr) {
+    in_mem_tuples->Reset();
+    in_mem_tuples.reset();
+  }
+  spill_file.Reset();
+  ReportTelemetry();
+}
+
+// =============================================================================
+// WorkTableScanSource
+// =============================================================================
+
+WorkTableScanSource::WorkTableScanSource(uint64_t cte_id,
+                                         std::vector<LogicalType> output_types,
+                                         const ExecContext* exec_ctx)
+    : cte_id_(cte_id),
+      output_types_(std::move(output_types)),
+      exec_ctx_(exec_ctx) {}
+
+WorkTableScanSource::~WorkTableScanSource() { Close(); }
+
+Result<SourceResult> WorkTableScanSource::GetData(DataChunk* output) {
+  if (output == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "WorkTableScanSource::GetData received null output");
+  }
+
+  if (closed_) {
+    output->Reset();
+    return SourceResult::FINISHED;
+  }
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      Close();
+      return st;
+    }
+  }
+
+  if (!initialized_) {
+    if (exec_ctx_ == nullptr || exec_ctx_->work_table_registry == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "WorkTableScanSource: missing ExecContext work_table_registry");
+    }
+
+    const auto it = exec_ctx_->work_table_registry->find(cte_id_);
+    if (it == exec_ctx_->work_table_registry->end() || it->second == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "WorkTableScanSource: working table for CTE id {} not found",
+          cte_id_);
+    }
+
+    state_ = it->second;
+    if (state_->spilled && state_->total_rows > 0) {
+      spill_reader_.emplace(state_->spill_file.NewReader());
+      if (!spill_reader_->status().ok()) {
+        Status err = spill_reader_->status();
+        Close();
+        return err;
+      }
+    }
+
+    initialized_ = true;
+  }
+
+  output->Initialize(output_types_, kStandardVectorSize);
+
+  if (state_->total_rows == 0) {
+    Close();
+    return SourceResult::FINISHED;
+  }
+
+  if (!state_->spilled) {
+    if (state_->in_mem_tuples == nullptr || cursor_ >= state_->total_rows) {
+      Close();
+      return SourceResult::FINISHED;
+    }
+
+    const size_t take = static_cast<size_t>(
+        std::min<uint64_t>(kStandardVectorSize, state_->total_rows - cursor_));
+    state_->in_mem_tuples->GatherRangeToChunk(
+        cursor_, take, 0, state_->layout.column_count(), output);
+    cursor_ += take;
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  if (!spill_reader_.has_value() || !spill_reader_->Valid()) {
+    if (spill_reader_.has_value() && !spill_reader_->status().ok()) {
+      Status err = spill_reader_->status();
+      Close();
+      return err;
+    }
+    Close();
+    return SourceResult::FINISHED;
+  }
+
+  const size_t ncols = output_types_.size();
+  size_t produced = 0;
+
+  while (produced < kStandardVectorSize && spill_reader_->Valid()) {
+    if (Status st = state_->layout.DeserializeRowToChunk(
+            spill_reader_->Payload(), 0, ncols, output, produced);
+        !st.ok()) {
+      Close();
+      return st;
+    }
+    ++produced;
+    spill_reader_->Next();
+  }
+
+  if (!spill_reader_->status().ok()) {
+    Status err = spill_reader_->status();
+    Close();
+    return err;
+  }
+
+  output->SetCardinality(produced);
+  if (produced == 0) {
+    Close();
+    return SourceResult::FINISHED;
+  }
+  return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+void WorkTableScanSource::Close() noexcept {
+  spill_reader_.reset();
+  state_.reset();
+  closed_ = true;
+}
+
+// =============================================================================
+// RecursiveUnionSource
+// =============================================================================
+
+namespace {
+
+[[nodiscard]] constexpr uint64_t RecursiveHashSeed(uint32_t depth) noexcept {
+  return static_cast<uint64_t>(depth) * 0x9e3779b97f4a7c15ULL;
+}
+
+[[nodiscard]] constexpr size_t RecursivePartitionOfHash(uint64_t hash) noexcept {
+  return static_cast<size_t>((hash >> 32) %
+                             RecursiveUnionSource::kNumPartitions);
+}
+
+}  // namespace
+
+RecursiveUnionSource::RecursiveUnionSource(
+    uint64_t cte_id, bool union_all, std::vector<LogicalType> output_types,
+    const PhysicalPlanNode* anchor_plan, const PhysicalPlanNode* recursive_plan,
+    const PhysicalPlanNode* plan_node, Transaction* txn, Catalog* catalog,
+    detail::PipelineTelemetryTable* tel, const ExecContext* exec_ctx)
+    : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
+               (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
+                                     : kDefaultWorkMemBytes),
+      cte_id_(cte_id),
+      union_all_(union_all),
+      output_types_(std::move(output_types)),
+      layout_(output_types_),
+      anchor_plan_(anchor_plan),
+      recursive_plan_(recursive_plan),
+      plan_node_(plan_node),
+      txn_(txn),
+      catalog_(catalog),
+      telemetry_(tel),
+      exec_ctx_(exec_ctx),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->spill_dir : std::string{}),
+      seen_ht_(&tracker_) {
+  if (!union_all_) {
+    in_mem_seen_ = std::make_unique<TupleDataCollection>(layout_, &tracker_);
+  }
+}
+
+RecursiveUnionSource::~RecursiveUnionSource() { Close(); }
+
+Status RecursiveUnionSource::StartAnchorExecutor() {
+  if (anchor_plan_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RecursiveUnionSource: missing anchor plan");
+  }
+
+  next_working_table_ = std::make_shared<WorkingTableState>(
+      output_types_, exec_ctx_, telemetry_, plan_node_);
+  spill_emit_start_row_ = 0;
+
+  const bool collect_tel = (telemetry_ != nullptr);
+  auto exec_res = PipelineBuilder::BuildExecutor(*anchor_plan_, txn_, catalog_,
+                                                 collect_tel, exec_ctx_);
+  if (!exec_res.ok()) {
+    return exec_res.status();
+  }
+  active_exec_ = std::move(exec_res).value();
+  return active_exec_->ExecuteDependencies();
+}
+
+Status RecursiveUnionSource::StartRecursiveExecutor() {
+  if (recursive_plan_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RecursiveUnionSource: missing recursive plan");
+  }
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+
+  next_working_table_ = std::make_shared<WorkingTableState>(
+      output_types_, exec_ctx_, telemetry_, plan_node_);
+  spill_emit_start_row_ = 0;
+
+  const bool collect_tel = (telemetry_ != nullptr);
+  auto exec_res = PipelineBuilder::BuildExecutor(
+      *recursive_plan_, txn_, catalog_, collect_tel, exec_ctx_);
+  if (!exec_res.ok()) {
+    return exec_res.status();
+  }
+  active_exec_ = std::move(exec_res).value();
+  return active_exec_->ExecuteDependencies();
+}
+
+Status RecursiveUnionSource::SpillSeenSetToDisk() {
+  if (seen_spilled_) {
+    return Status::Ok();
+  }
+
+  seen_partitions_.resize(kNumPartitions);
+  cand_partitions_.resize(kNumPartitions);
+  for (size_t p = 0; p < kNumPartitions; ++p) {
+    seen_partitions_[p].Configure(spill_dir_,
+                                  "rec_seen_" + std::to_string(p));
+    cand_partitions_[p].Configure(spill_dir_,
+                                  "rec_cand_" + std::to_string(p));
+  }
+
+  const uint64_t seen_rows =
+      (in_mem_seen_ != nullptr) ? in_mem_seen_->RowCount() : 0;
+  const uint64_t seed0 = RecursiveHashSeed(0);
+
+  for (uint64_t id = 0; id < seen_rows; ++id) {
+    if ((id & 1023u) == 0 && exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    const uint8_t* row_ptr = in_mem_seen_->RowPtr(id);
+    const uint64_t h = layout_.HashCompactRow(row_ptr, seed0, &jsonb_scratch_);
+    const size_t p = RecursivePartitionOfHash(h);
+
+    if (Status st = layout_.SerializeRow(row_ptr, &serialize_buf_); !st.ok()) {
+      return st;
+    }
+    if (Status st = seen_partitions_[p].AppendRecord(serialize_buf_);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  for (SequentialSpillFile& sf : seen_partitions_) {
+    if (sf.RecordCount() > 0) {
+      if (Status st = sf.Flush(); !st.ok()) {
+        return st;
+      }
+      tracker_.RecordSpill(sf.TotalDiskBytes(), 1);
+    }
+  }
+
+  // Drop in-memory hash table & seen tuples immediately.
+  seen_ht_.Reset();
+  if (in_mem_seen_ != nullptr) {
+    in_mem_seen_->Reset();
+    in_mem_seen_.reset();
+  }
+
+  // Rows `[0 .. spill_emit_start_row_)` were ALREADY streamed to the consumer
+  // earlier in this iteration; end-of-iteration spilled dedup will emit ONLY
+  // newly discovered rows starting at `spill_emit_start_row_`.
+  spill_emit_start_row_ =
+      (next_working_table_ != nullptr) ? next_working_table_->total_rows : 0;
+  seen_spilled_ = true;
+  ReportTelemetry();
+  return Status::Ok();
+}
+
+Status RecursiveUnionSource::ProcessChunkUnionDistinct(
+    const DataChunk& in_chunk, DataChunk* out_chunk) {
+  const size_t n = in_chunk.size();
+  const uint64_t seed0 = RecursiveHashSeed(0);
+
+  if (seen_spilled_) {
+    // Spilled mode: partition all incoming candidate rows into
+    // `cand_partitions_[0..15]`; novelty verification & emission happen once
+    // the current iteration finishes.
+    for (size_t r = 0; r < n; ++r) {
+      const uint64_t h =
+          layout_.HashChunkRow(in_chunk, r, seed0, &jsonb_scratch_);
+      const size_t p = RecursivePartitionOfHash(h);
+      if (Status st = layout_.SerializeChunkRow(in_chunk, r, &serialize_buf_);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = cand_partitions_[p].AppendRecord(serialize_buf_);
+          !st.ok()) {
+        return st;
+      }
+    }
+    out_chunk->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  // In-memory fast path: deduplicate row-by-row against `in_mem_seen_` +
+  // `seen_ht_`, collecting surviving rows to stream immediately.
+  std::vector<uint64_t> newly_inserted_seen_ids;
+  newly_inserted_seen_ids.reserve(n);
+
+  for (size_t r = 0; r < n; ++r) {
+    if (!seen_spilled_ && !spill_dir_.empty() &&
+        in_mem_seen_->RowCount() > 0 &&
+        tracker_.ShouldSpill(seen_ht_.NextGrowthBytes())) {
+      // Flush any rows accepted earlier in THIS chunk into `out_chunk` before
+      // dropping `in_mem_seen_`, then spill `in_mem_seen_` to disk and route
+      // the remaining rows `[r .. n)` into `cand_partitions_`.
+      if (!newly_inserted_seen_ids.empty()) {
+        in_mem_seen_->GatherToChunk(newly_inserted_seen_ids, 0,
+                                    layout_.column_count(), out_chunk);
+        newly_inserted_seen_ids.clear();
+      } else {
+        out_chunk->SetCardinality(0);
+      }
+
+      if (Status st = SpillSeenSetToDisk(); !st.ok()) {
+        return st;
+      }
+
+      for (size_t rem = r; rem < n; ++rem) {
+        const uint64_t h =
+            layout_.HashChunkRow(in_chunk, rem, seed0, &jsonb_scratch_);
+        const size_t p = RecursivePartitionOfHash(h);
+        if (Status st =
+                layout_.SerializeChunkRow(in_chunk, rem, &serialize_buf_);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = cand_partitions_[p].AppendRecord(serialize_buf_);
+            !st.ok()) {
+          return st;
+        }
+      }
+      return Status::Ok();
+    }
+
+    const uint64_t h =
+        layout_.HashChunkRow(in_chunk, r, seed0, &jsonb_scratch_);
+    const uint64_t* existing = seen_ht_.Find(h, [&](uint64_t row_id) {
+      return layout_.EqualCompactRowToChunk(in_mem_seen_->RowPtr(row_id),
+                                            in_chunk, r);
+    });
+    if (existing != nullptr) {
+      continue;
+    }
+
+    const uint64_t new_id = in_mem_seen_->AppendRow(in_chunk, r);
+    (void)seen_ht_.InsertUnique(h, new_id);
+    if (Status st = next_working_table_->AppendChunkRow(in_chunk, r);
+        !st.ok()) {
+      return st;
+    }
+    newly_inserted_seen_ids.push_back(new_id);
+  }
+
+  if (!newly_inserted_seen_ids.empty()) {
+    in_mem_seen_->GatherToChunk(newly_inserted_seen_ids, 0,
+                                layout_.column_count(), out_chunk);
+  } else {
+    out_chunk->SetCardinality(0);
+  }
+  return Status::Ok();
+}
+
+Status RecursiveUnionSource::DedupPartitionRecursive(
+    SequentialSpillFile* seen_file, SequentialSpillFile* cand_file,
+    SequentialSpillFile* root_seen_append, uint32_t depth) {
+  if (cand_file->RecordCount() == 0) {
+    return Status::Ok();
+  }
+
+  if (Status st = cand_file->Flush(); !st.ok()) {
+    return st;
+  }
+  if (seen_file->RecordCount() > 0) {
+    if (Status st = seen_file->Flush(); !st.ok()) {
+      return st;
+    }
+  }
+
+  const uint64_t seed = RecursiveHashSeed(depth);
+  TupleDataCollection local_seen(layout_, &tracker_);
+  LinearProbingHashTable local_ht(&tracker_);
+  bool need_repartition = false;
+
+  // 1. Load `seen_file` into `local_seen` + `local_ht`, checking `work_mem`
+  //    before exceeding budget so skewed partitions re-partition recursively.
+  if (seen_file->RecordCount() > 0) {
+    auto reader = seen_file->NewReader();
+    size_t loaded = 0;
+    while (reader.Valid()) {
+      if ((loaded & 1023u) == 0 && exec_ctx_ != nullptr) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+      if (depth < kMaxPartitionDepth && local_seen.RowCount() > 1 &&
+          tracker_.ShouldSpill(local_ht.NextGrowthBytes())) {
+        need_repartition = true;
+        break;
+      }
+
+      auto id_res = local_seen.AppendSerializedRow(reader.Payload());
+      if (!id_res.ok()) {
+        return id_res.status();
+      }
+      const uint64_t id = id_res.value();
+      const uint64_t h =
+          layout_.HashCompactRow(local_seen.RowPtr(id), seed, &jsonb_scratch_);
+      (void)local_ht.InsertUnique(h, id);
+
+      ++loaded;
+      reader.Next();
+    }
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+  }
+
+  if (need_repartition) {
+    local_ht.Reset();
+    local_seen.Reset();
+
+    const uint32_t next_depth = depth + 1;
+    const uint64_t next_seed = RecursiveHashSeed(next_depth);
+
+    std::vector<SequentialSpillFile> sub_seen(kNumPartitions);
+    std::vector<SequentialSpillFile> sub_cand(kNumPartitions);
+    for (size_t s = 0; s < kNumPartitions; ++s) {
+      sub_seen[s].Configure(
+          spill_dir_,
+          "rec_subseen_d" + std::to_string(next_depth) + "_" +
+              std::to_string(s));
+      sub_cand[s].Configure(
+          spill_dir_,
+          "rec_subcand_d" + std::to_string(next_depth) + "_" +
+              std::to_string(s));
+    }
+
+    RowLayout::RowBuffer row_buf;
+
+    // Re-partition `seen_file` into `sub_seen[0..15]`.
+    {
+      auto sr = seen_file->NewReader();
+      while (sr.Valid()) {
+        if (Status st = layout_.DeserializeRowToBuffer(sr.Payload(), &row_buf);
+            !st.ok()) {
+          return st;
+        }
+        const uint64_t h =
+            layout_.HashCompactRow(row_buf.Data(), next_seed, &jsonb_scratch_);
+        const size_t s = RecursivePartitionOfHash(h);
+        if (Status st = sub_seen[s].AppendRecord(sr.Payload()); !st.ok()) {
+          return st;
+        }
+        sr.Next();
+      }
+      if (!sr.status().ok()) {
+        return sr.status();
+      }
+    }
+
+    // Re-partition `cand_file` into `sub_cand[0..15]`.
+    {
+      auto cr = cand_file->NewReader();
+      while (cr.Valid()) {
+        if (Status st = layout_.DeserializeRowToBuffer(cr.Payload(), &row_buf);
+            !st.ok()) {
+          return st;
+        }
+        const uint64_t h =
+            layout_.HashCompactRow(row_buf.Data(), next_seed, &jsonb_scratch_);
+        const size_t s = RecursivePartitionOfHash(h);
+        if (Status st = sub_cand[s].AppendRecord(cr.Payload()); !st.ok()) {
+          return st;
+        }
+        cr.Next();
+      }
+      if (!cr.status().ok()) {
+        return cr.status();
+      }
+    }
+
+    for (size_t s = 0; s < kNumPartitions; ++s) {
+      if (sub_cand[s].RecordCount() == 0) {
+        sub_seen[s].Reset();
+        sub_cand[s].Reset();
+        continue;
+      }
+      if (Status st = DedupPartitionRecursive(&sub_seen[s], &sub_cand[s],
+                                              root_seen_append, next_depth);
+          !st.ok()) {
+        return st;
+      }
+      sub_seen[s].Reset();
+      sub_cand[s].Reset();
+    }
+    return Status::Ok();
+  }
+
+  // 2. Stream `cand_file`: probe `local_ht`, insert novel rows into `local_ht`
+  //    (deduping intra-iteration duplicates), persist them into
+  //    `root_seen_append`, and append to `next_working_table_`.
+  RowLayout::RowBuffer cand_buf;
+  auto cand_reader = cand_file->NewReader();
+  size_t probed = 0;
+
+  while (cand_reader.Valid()) {
+    if ((probed & 1023u) == 0 && exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    const std::string_view rec = cand_reader.Payload();
+    if (Status st = layout_.DeserializeRowToBuffer(rec, &cand_buf); !st.ok()) {
+      return st;
+    }
+
+    const uint64_t h =
+        layout_.HashCompactRow(cand_buf.Data(), seed, &jsonb_scratch_);
+    const uint64_t* found = local_ht.Find(h, [&](uint64_t row_id) {
+      return layout_.EqualCompactRows(local_seen.RowPtr(row_id),
+                                      cand_buf.Data());
+    });
+
+    if (found == nullptr) {
+      auto new_id_res = local_seen.AppendSerializedRow(rec);
+      if (!new_id_res.ok()) {
+        return new_id_res.status();
+      }
+      (void)local_ht.InsertUnique(h, new_id_res.value());
+
+      if (Status st = root_seen_append->AppendRecord(rec); !st.ok()) {
+        return st;
+      }
+      if (Status st = next_working_table_->AppendSerializedRow(rec); !st.ok()) {
+        return st;
+      }
+    }
+
+    ++probed;
+    cand_reader.Next();
+  }
+
+  if (!cand_reader.status().ok()) {
+    return cand_reader.status();
+  }
+  return Status::Ok();
+}
+
+Status RecursiveUnionSource::DedupSpilledIteration() {
+  for (size_t p = 0; p < kNumPartitions; ++p) {
+    if (cand_partitions_[p].RecordCount() == 0) {
+      continue;
+    }
+
+    const uint64_t before_disk_bytes = seen_partitions_[p].TotalDiskBytes();
+    if (Status st = DedupPartitionRecursive(
+            &seen_partitions_[p], &cand_partitions_[p], &seen_partitions_[p],
+            /*depth=*/0);
+        !st.ok()) {
+      return st;
+    }
+
+    // Reset consumed candidate file immediately and flush newly appended
+    // records in `seen_partitions_[p]`.
+    cand_partitions_[p].Reset();
+    cand_partitions_[p].Configure(spill_dir_, "rec_cand_" + std::to_string(p));
+
+    if (seen_partitions_[p].RecordCount() > 0) {
+      if (Status st = seen_partitions_[p].Flush(); !st.ok()) {
+        return st;
+      }
+      const uint64_t after_disk_bytes = seen_partitions_[p].TotalDiskBytes();
+      if (after_disk_bytes > before_disk_bytes) {
+        tracker_.RecordSpill(after_disk_bytes - before_disk_bytes, 1);
+      }
+    }
+  }
+
+  ReportTelemetry();
+  return Status::Ok();
+}
+
+Status RecursiveUnionSource::FinishIterationAndAdvance() {
+  // Always close the finished sub-executor and drop the dead `working_table_`
+  // BEFORE loading any spilled `seen_partitions_[p]` into RAM so old frontier
+  // memory does not compete with dedup hash tables under tight `work_mem`.
+  if (active_exec_ != nullptr) {
+    active_exec_->CloseStream();
+    active_exec_.reset();
+  }
+  if (working_table_ != nullptr) {
+    working_table_->Cleanup();
+    working_table_.reset();
+  }
+  if (exec_ctx_ != nullptr && exec_ctx_->work_table_registry != nullptr) {
+    exec_ctx_->work_table_registry->erase(cte_id_);
+  }
+
+  if (seen_spilled_) {
+    if (Status st = DedupSpilledIteration(); !st.ok()) {
+      return st;
+    }
+    if (Status st = next_working_table_->FinalizeForRead(); !st.ok()) {
+      return st;
+    }
+
+    if (next_working_table_->total_rows > spill_emit_start_row_) {
+      emit_cursor_ = spill_emit_start_row_;
+      emit_spill_reader_.reset();
+      if (next_working_table_->spilled) {
+        emit_spill_reader_.emplace(next_working_table_->spill_file.NewReader());
+        if (!emit_spill_reader_->status().ok()) {
+          return emit_spill_reader_->status();
+        }
+        for (uint64_t skip = 0;
+             skip < spill_emit_start_row_ && emit_spill_reader_->Valid();
+             ++skip) {
+          emit_spill_reader_->Next();
+        }
+        if (!emit_spill_reader_->status().ok()) {
+          return emit_spill_reader_->status();
+        }
+      }
+      phase_ = Phase::EMIT_SPILLED_NEW;
+      return Status::Ok();
+    }
+
+    // No newly discovered rows in spilled dedup: check whether any pre-spill
+    // rows existed in `next_working_table_`.
+    if (next_working_table_->total_rows == 0) {
+      phase_ = Phase::DONE;
+      return Status::Ok();
+    }
+
+    working_table_ = std::move(next_working_table_);
+    (*exec_ctx_->work_table_registry)[cte_id_] = working_table_;
+    phase_ = Phase::RECURSIVE_ITER;
+    return Status::Ok();
+  }
+
+  if (Status st = next_working_table_->FinalizeForRead(); !st.ok()) {
+    return st;
+  }
+  if (next_working_table_->total_rows == 0) {
+    phase_ = Phase::DONE;
+    return Status::Ok();
+  }
+
+  working_table_ = std::move(next_working_table_);
+  (*exec_ctx_->work_table_registry)[cte_id_] = working_table_;
+  phase_ = Phase::RECURSIVE_ITER;
+  return Status::Ok();
+}
+
+Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
+  if (output == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RecursiveUnionSource::GetData received null output");
+  }
+
+  if (closed_ || phase_ == Phase::DONE) {
+    output->Reset();
+    return SourceResult::FINISHED;
+  }
+
+  if (exec_ctx_ == nullptr || exec_ctx_->work_table_registry == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RecursiveUnionSource: missing ExecContext work_table_registry");
+  }
+
+  while (true) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      Close();
+      return st;
+    }
+
+    if (phase_ == Phase::DONE) {
+      Close();
+      output->Reset();
+      return SourceResult::FINISHED;
+    }
+
+    if (phase_ == Phase::EMIT_SPILLED_NEW) {
+      output->Initialize(output_types_, kStandardVectorSize);
+
+      if (emit_cursor_ >= next_working_table_->total_rows) {
+        emit_spill_reader_.reset();
+        if (next_working_table_->total_rows == 0) {
+          phase_ = Phase::DONE;
+          continue;
+        }
+        working_table_ = std::move(next_working_table_);
+        (*exec_ctx_->work_table_registry)[cte_id_] = working_table_;
+        phase_ = Phase::RECURSIVE_ITER;
+        continue;
+      }
+
+      if (!next_working_table_->spilled) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(
+            kStandardVectorSize, next_working_table_->total_rows - emit_cursor_));
+        next_working_table_->in_mem_tuples->GatherRangeToChunk(
+            emit_cursor_, take, 0, layout_.column_count(), output);
+        emit_cursor_ += take;
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+
+      const size_t ncols = output_types_.size();
+      size_t produced = 0;
+      while (produced < kStandardVectorSize && emit_spill_reader_.has_value() &&
+             emit_spill_reader_->Valid()) {
+        if (Status st = layout_.DeserializeRowToChunk(
+                emit_spill_reader_->Payload(), 0, ncols, output, produced);
+            !st.ok()) {
+          Close();
+          return st;
+        }
+        ++produced;
+        ++emit_cursor_;
+        emit_spill_reader_->Next();
+      }
+      if (emit_spill_reader_.has_value() && !emit_spill_reader_->status().ok()) {
+        Status err = emit_spill_reader_->status();
+        Close();
+        return err;
+      }
+
+      output->SetCardinality(produced);
+      if (produced > 0) {
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+      emit_cursor_ = next_working_table_->total_rows;
+      continue;
+    }
+
+    // `Phase::ANCHOR` or `Phase::RECURSIVE_ITER`: start sub-executor lazily if
+    // not yet running.
+    if (active_exec_ == nullptr) {
+      Status start_st = (phase_ == Phase::ANCHOR) ? StartAnchorExecutor()
+                                                  : StartRecursiveExecutor();
+      if (!start_st.ok()) {
+        Close();
+        return start_st;
+      }
+    }
+
+    auto pull_res = active_exec_->PullNextChunk(&scratch_chunk_);
+    if (!pull_res.ok()) {
+      Close();
+      return pull_res.status();
+    }
+
+    if (pull_res.value() == SourceResult::FINISHED) {
+      if (Status adv_st = FinishIterationAndAdvance(); !adv_st.ok()) {
+        Close();
+        return adv_st;
+      }
+      continue;
+    }
+
+    if (scratch_chunk_.size() == 0) {
+      continue;
+    }
+
+    if (union_all_) {
+      // `UNION ALL`: buffer chunk into `next_working_table_` and stream it
+      // immediately to the consumer without waiting for iteration completion.
+      if (Status st = next_working_table_->AppendChunk(scratch_chunk_);
+          !st.ok()) {
+        Close();
+        return st;
+      }
+      *output = std::move(scratch_chunk_);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+    // `UNION` (distinct): deduplicate against global seen set.
+    output->Initialize(output_types_, kStandardVectorSize);
+    if (Status st = ProcessChunkUnionDistinct(scratch_chunk_, output);
+        !st.ok()) {
+      Close();
+      return st;
+    }
+    if (output->size() > 0) {
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+  }
+}
+
+void RecursiveUnionSource::ReportTelemetry() noexcept {
+  if (telemetry_ == nullptr || plan_node_ == nullptr) {
+    return;
+  }
+
+  const uint64_t total_spilled = tracker_.spilled_bytes();
+  const uint32_t total_runs = tracker_.spill_count();
+  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes_)
+                                     ? (total_spilled - reported_spilled_bytes_)
+                                     : 0;
+  const uint32_t runs_delta = (total_runs >= reported_spill_runs_)
+                                  ? (total_runs - reported_spill_runs_)
+                                  : 0;
+
+  if (tracker_.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
+    telemetry_->RecordMemoryStats(plan_node_, tracker_.peak_bytes(),
+                                  spilled_delta, runs_delta);
+  }
+
+  reported_spilled_bytes_ = total_spilled;
+  reported_spill_runs_ = total_runs;
+}
+
+void RecursiveUnionSource::Close() noexcept {
+  if (closed_) {
+    return;
+  }
+
+  if (active_exec_ != nullptr) {
+    active_exec_->CloseStream();
+    active_exec_.reset();
+  }
+  emit_spill_reader_.reset();
+
+  if (working_table_ != nullptr) {
+    working_table_->Cleanup();
+    working_table_.reset();
+  }
+  if (next_working_table_ != nullptr) {
+    next_working_table_->Cleanup();
+    next_working_table_.reset();
+  }
+  if (exec_ctx_ != nullptr && exec_ctx_->work_table_registry != nullptr) {
+    exec_ctx_->work_table_registry->erase(cte_id_);
+  }
+
+  seen_ht_.Reset();
+  if (in_mem_seen_ != nullptr) {
+    in_mem_seen_->Reset();
+    in_mem_seen_.reset();
+  }
+  for (SequentialSpillFile& sf : seen_partitions_) {
+    sf.Reset();
+  }
+  seen_partitions_.clear();
+  for (SequentialSpillFile& cf : cand_partitions_) {
+    cf.Reset();
+  }
+  cand_partitions_.clear();
+
+  ReportTelemetry();
+  closed_ = true;
+}
+
 }  // namespace rocksql

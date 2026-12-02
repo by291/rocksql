@@ -502,11 +502,37 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
-    case PhysicalPlanKind::RECURSIVE_UNION:
-    case PhysicalPlanKind::WORK_TABLE_SCAN:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "feature not supported: WITH RECURSIVE execution not yet wired");
+    case PhysicalPlanKind::RECURSIVE_UNION: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: WITH RECURSIVE requires multi-pipeline "
+            "executor");
+      }
+      if (node.children.size() != 2 || node.children[0] == nullptr ||
+          node.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalRecursiveUnionNode expected 2 children");
+      }
+
+      const auto& ru = static_cast<const PhysicalRecursiveUnionNode&>(node);
+      Catalog* cat = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
+      *out_source = std::make_unique<RecursiveUnionSource>(
+          ru.cte_id, ru.union_all, ExtractSchemaTypes(ru.schema),
+          ru.children[0].get(), ru.children[1].get(), &node, txn, cat,
+          telemetry, exec_ctx);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
+    case PhysicalPlanKind::WORK_TABLE_SCAN: {
+      const auto& wt = static_cast<const PhysicalWorkTableScanNode&>(node);
+      *out_source = std::make_unique<WorkTableScanSource>(
+          wt.cte_id, ExtractSchemaTypes(wt.schema), exec_ctx);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
 
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);

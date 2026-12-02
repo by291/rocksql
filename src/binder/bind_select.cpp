@@ -17,9 +17,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -1152,11 +1154,542 @@ Result<const BoundExpr*> FindUniqueSelectAliasExpr(
 // SelectStmt Binding Phases
 // -----------------------------------------------------------------------------
 
-// Builds lexical CTE scope in definition order:
-//   - Duplicate CTE names in the same `WITH` fail with `42712`.
-//   - Each CTE body is validated immediately against `cte_visible_scope`
-//     (outer CTEs + strictly earlier CTEs in this `WITH`, never itself or
-//     later CTEs) so unreferenced invalid CTEs and forward refs fail cleanly.
+// Forward declaration so `BindRecursiveCte` can bind outer `ORDER BY` /
+// `LIMIT` / `OFFSET` attached to a top-level recursive `UNION` AST node.
+Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
+                            BoundSelect* bound);
+
+// -----------------------------------------------------------------------------
+// WITH RECURSIVE AST Dependency Scanner & WorkTable Validation Helpers
+// -----------------------------------------------------------------------------
+
+void CollectAstUnqualifiedRefsInSelect(
+    const ast::SelectStmt& sel,
+    const std::unordered_set<std::string>& shadowed,
+    std::unordered_set<std::string>* out_refs);
+
+void CollectAstUnqualifiedRefsInExpr(
+    const ast::Expr* expr, const std::unordered_set<std::string>& shadowed,
+    std::unordered_set<std::string>* out_refs) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  switch (expr->kind) {
+    case ast::ExprKind::LITERAL:
+    case ast::ExprKind::PARAM:
+    case ast::ExprKind::COLUMN_REF:
+    case ast::ExprKind::STAR:
+    case ast::ExprKind::DEFAULT_VALUE:
+      return;
+
+    case ast::ExprKind::UNARY_OP:
+      CollectAstUnqualifiedRefsInExpr(
+          static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(), shadowed,
+          out_refs);
+      return;
+
+    case ast::ExprKind::BINARY_OP: {
+      const auto& bin = static_cast<const ast::BinaryOpExpr&>(*expr);
+      CollectAstUnqualifiedRefsInExpr(bin.left.get(), shadowed, out_refs);
+      CollectAstUnqualifiedRefsInExpr(bin.right.get(), shadowed, out_refs);
+      return;
+    }
+
+    case ast::ExprKind::BOOL_OP:
+      for (const auto& a : static_cast<const ast::BoolOpExpr&>(*expr).args) {
+        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
+      }
+      return;
+
+    case ast::ExprKind::NULL_TEST:
+      CollectAstUnqualifiedRefsInExpr(
+          static_cast<const ast::NullTestExpr&>(*expr).arg.get(), shadowed,
+          out_refs);
+      return;
+
+    case ast::ExprKind::TYPE_CAST:
+      CollectAstUnqualifiedRefsInExpr(
+          static_cast<const ast::TypeCastExpr&>(*expr).arg.get(), shadowed,
+          out_refs);
+      return;
+
+    case ast::ExprKind::CASE: {
+      const auto& cs = static_cast<const ast::CaseExpr&>(*expr);
+      CollectAstUnqualifiedRefsInExpr(cs.arg.get(), shadowed, out_refs);
+      for (const ast::CaseWhen& w : cs.whens) {
+        CollectAstUnqualifiedRefsInExpr(w.cond.get(), shadowed, out_refs);
+        CollectAstUnqualifiedRefsInExpr(w.result.get(), shadowed, out_refs);
+      }
+      CollectAstUnqualifiedRefsInExpr(cs.else_expr.get(), shadowed, out_refs);
+      return;
+    }
+
+    case ast::ExprKind::COALESCE:
+      for (const auto& a : static_cast<const ast::CoalesceExpr&>(*expr).args) {
+        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
+      }
+      return;
+
+    case ast::ExprKind::FUNC_CALL: {
+      const auto& fc = static_cast<const ast::FuncCallExpr&>(*expr);
+      for (const auto& a : fc.args) {
+        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
+      }
+      CollectAstUnqualifiedRefsInExpr(fc.agg_filter.get(), shadowed, out_refs);
+      if (fc.over != nullptr) {
+        for (const auto& p : fc.over->partition_by) {
+          CollectAstUnqualifiedRefsInExpr(p.get(), shadowed, out_refs);
+        }
+        for (const ast::OrderByItem& ob : fc.over->order_by) {
+          CollectAstUnqualifiedRefsInExpr(ob.expr.get(), shadowed, out_refs);
+        }
+        if (fc.over->frame.has_value()) {
+          CollectAstUnqualifiedRefsInExpr(fc.over->frame->start.offset.get(),
+                                          shadowed, out_refs);
+          CollectAstUnqualifiedRefsInExpr(fc.over->frame->end.offset.get(),
+                                          shadowed, out_refs);
+        }
+      }
+      return;
+    }
+
+    case ast::ExprKind::GROUPING_FUNC:
+      for (const auto& a :
+           static_cast<const ast::GroupingFuncExpr&>(*expr).args) {
+        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
+      }
+      return;
+
+    case ast::ExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const ast::SubqueryExpr&>(*expr);
+      CollectAstUnqualifiedRefsInExpr(sub.test_expr.get(), shadowed, out_refs);
+      if (sub.subquery != nullptr) {
+        CollectAstUnqualifiedRefsInSelect(*sub.subquery, shadowed, out_refs);
+      }
+      return;
+    }
+  }
+}
+
+void CollectAstUnqualifiedRefsInTableExpr(
+    const ast::TableExpr* node, const std::unordered_set<std::string>& shadowed,
+    std::unordered_set<std::string>* out_refs) {
+  if (node == nullptr) {
+    return;
+  }
+
+  switch (node->kind) {
+    case ast::TableExprKind::TABLE_REF: {
+      const auto& tr = static_cast<const ast::TableRefExpr&>(*node).ref;
+      if (tr.schema_name.empty() && !tr.table_name.empty() &&
+          !shadowed.contains(tr.table_name)) {
+        out_refs->insert(tr.table_name);
+      }
+      return;
+    }
+
+    case ast::TableExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const ast::SubqueryTableExpr&>(*node);
+      if (sub.query != nullptr) {
+        CollectAstUnqualifiedRefsInSelect(*sub.query, shadowed, out_refs);
+      }
+      return;
+    }
+
+    case ast::TableExprKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const ast::TableFuncExpr&>(*node);
+      for (const auto& a : tf.args) {
+        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
+      }
+      return;
+    }
+
+    case ast::TableExprKind::JOIN: {
+      const auto& j = static_cast<const ast::JoinTableExpr&>(*node);
+      CollectAstUnqualifiedRefsInTableExpr(j.left.get(), shadowed, out_refs);
+      CollectAstUnqualifiedRefsInTableExpr(j.right.get(), shadowed, out_refs);
+      CollectAstUnqualifiedRefsInExpr(j.condition.get(), shadowed, out_refs);
+      return;
+    }
+  }
+}
+
+void CollectAstUnqualifiedRefsInSelect(
+    const ast::SelectStmt& sel,
+    const std::unordered_set<std::string>& shadowed,
+    std::unordered_set<std::string>* out_refs) {
+  // Inner `WITH` CTE definitions shadow identically named outer CTEs.
+  std::unordered_set<std::string> inner_shadowed = shadowed;
+  if (!sel.ctes.empty()) {
+    if (sel.with_recursive) {
+      for (const ast::CteDef& c : sel.ctes) {
+        inner_shadowed.insert(c.name);
+      }
+      for (const ast::CteDef& c : sel.ctes) {
+        if (c.query != nullptr) {
+          CollectAstUnqualifiedRefsInSelect(*c.query, inner_shadowed, out_refs);
+        }
+      }
+    } else {
+      for (const ast::CteDef& c : sel.ctes) {
+        if (c.query != nullptr) {
+          CollectAstUnqualifiedRefsInSelect(*c.query, inner_shadowed, out_refs);
+        }
+        inner_shadowed.insert(c.name);
+      }
+    }
+  }
+
+  if (sel.set_left != nullptr) {
+    CollectAstUnqualifiedRefsInSelect(*sel.set_left, inner_shadowed, out_refs);
+  }
+  if (sel.set_right != nullptr) {
+    CollectAstUnqualifiedRefsInSelect(*sel.set_right, inner_shadowed, out_refs);
+  }
+
+  for (const auto& row : sel.values_rows) {
+    for (const auto& cell : row) {
+      CollectAstUnqualifiedRefsInExpr(cell.get(), inner_shadowed, out_refs);
+    }
+  }
+
+  if (sel.from_expr != nullptr) {
+    CollectAstUnqualifiedRefsInTableExpr(sel.from_expr.get(), inner_shadowed,
+                                         out_refs);
+  } else if (sel.from_table.has_value() && sel.from_table->schema_name.empty() &&
+             !sel.from_table->table_name.empty() &&
+             !inner_shadowed.contains(sel.from_table->table_name)) {
+    out_refs->insert(sel.from_table->table_name);
+  }
+
+  CollectAstUnqualifiedRefsInExpr(sel.where_clause.get(), inner_shadowed,
+                                  out_refs);
+  for (const ast::TargetEntry& t : sel.targets) {
+    CollectAstUnqualifiedRefsInExpr(t.expr.get(), inner_shadowed, out_refs);
+  }
+  for (const auto& gb : sel.group_by) {
+    CollectAstUnqualifiedRefsInExpr(gb.get(), inner_shadowed, out_refs);
+  }
+  std::function<void(const ast::GroupingSetItem&)> scan_gs =
+      [&](const ast::GroupingSetItem& item) {
+        for (const auto& e : item.exprs) {
+          CollectAstUnqualifiedRefsInExpr(e.get(), inner_shadowed, out_refs);
+        }
+        for (const ast::GroupingSetItem& ch : item.children) {
+          scan_gs(ch);
+        }
+      };
+  for (const ast::GroupingSetItem& gs : sel.grouping_sets) {
+    scan_gs(gs);
+  }
+  CollectAstUnqualifiedRefsInExpr(sel.having.get(), inner_shadowed, out_refs);
+  for (const ast::WindowDef& wd : sel.window_clause) {
+    for (const auto& p : wd.partition_by) {
+      CollectAstUnqualifiedRefsInExpr(p.get(), inner_shadowed, out_refs);
+    }
+    for (const ast::OrderByItem& ob : wd.order_by) {
+      CollectAstUnqualifiedRefsInExpr(ob.expr.get(), inner_shadowed, out_refs);
+    }
+    if (wd.frame.has_value()) {
+      CollectAstUnqualifiedRefsInExpr(wd.frame->start.offset.get(),
+                                      inner_shadowed, out_refs);
+      CollectAstUnqualifiedRefsInExpr(wd.frame->end.offset.get(),
+                                      inner_shadowed, out_refs);
+    }
+  }
+  for (const ast::OrderByItem& ob : sel.order_by) {
+    CollectAstUnqualifiedRefsInExpr(ob.expr.get(), inner_shadowed, out_refs);
+  }
+  CollectAstUnqualifiedRefsInExpr(sel.limit.get(), inner_shadowed, out_refs);
+  CollectAstUnqualifiedRefsInExpr(sel.offset.get(), inner_shadowed, out_refs);
+}
+
+// Counts `BoundWorkTableRef` nodes referencing `cte_id` inside `ref`.
+size_t CountWorkTableRefs(const BoundTableRef* ref, uint64_t cte_id) noexcept {
+  if (ref == nullptr) {
+    return 0;
+  }
+  switch (ref->kind) {
+    case BoundTableRefKind::WORK_TABLE:
+      return (static_cast<const BoundWorkTableRef&>(*ref).cte_id == cte_id)
+                 ? 1u
+                 : 0u;
+    case BoundTableRefKind::JOIN: {
+      const auto& j = static_cast<const BoundJoinRef&>(*ref);
+      return CountWorkTableRefs(j.left.get(), cte_id) +
+             CountWorkTableRefs(j.right.get(), cte_id);
+    }
+    case BoundTableRefKind::BASE_TABLE:
+    case BoundTableRefKind::VIRTUAL_TABLE:
+    case BoundTableRefKind::SUBQUERY:
+    case BoundTableRefKind::TABLE_FUNC:
+    case BoundTableRefKind::CTE_SCAN:
+      return 0;
+  }
+  return 0;
+}
+
+// Binds a self-referencing recursive CTE (`WITH RECURSIVE name AS (anchor
+// UNION [ALL] recursive)`), enforcing PostgreSQL `42P19` structural rules and
+// `42804` anchor-driven type compatibility.
+Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
+    const ast::CteDef& cte, const Catalog& catalog, ParamBindState* params,
+    const std::shared_ptr<CteScope>& cte_visible_scope,
+    const BindContext* parent_ctx, uint32_t def_depth) {
+  const ast::SelectStmt& q = *cte.query;
+
+  // 1. Root of a recursive CTE must be `UNION` or `UNION ALL`.
+  if (q.set_op != ast::SetOpKind::UNION &&
+      q.set_op != ast::SetOpKind::UNION_ALL) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "recursive query \"" + cte.name +
+            "\" does not have the form non-recursive-term UNION [ALL] "
+            "recursive-term");
+  }
+  if (q.set_left == nullptr || q.set_right == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Binder: recursive UNION missing anchor or recursive branch");
+  }
+
+  // 2. Non-recursive (anchor) term MUST NOT reference the CTE itself (`42P19`).
+  std::unordered_set<std::string> anchor_refs;
+  CollectAstUnqualifiedRefsInSelect(*q.set_left, {}, &anchor_refs);
+  if (anchor_refs.contains(cte.name)) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "recursive reference to query \"" + cte.name +
+            "\" must not appear within its non-recursive term");
+  }
+
+  // 3. Recursive term cannot be a nested set operation (`UNION`/`INTERSECT`/
+  //    `EXCEPT`) containing a recursive reference (`42P19`).
+  if (q.set_right->set_op != ast::SetOpKind::NONE) {
+    std::unordered_set<std::string> rec_refs;
+    CollectAstUnqualifiedRefsInSelect(*q.set_right, {}, &rec_refs);
+    if (rec_refs.contains(cte.name)) {
+      return Status::Error(
+          SqlState::INVALID_RECURSION,
+          "recursive reference to query \"" + cte.name +
+              "\" must not appear within EXCEPT, INTERSECT, or parenthesized "
+              "UNION");
+    }
+  }
+
+  // 4. Bind the non-recursive anchor term (strictly without `cte.name` in
+  //    scope) to establish output column count, names, and anchor-driven types.
+  CteScope anchor_scope = *cte_visible_scope;
+  anchor_scope.entries.erase(cte.name);
+  auto anchor_res = BindSelectNode(*q.set_left, catalog, params, &anchor_scope,
+                                   parent_ctx);
+  if (!anchor_res.ok()) {
+    return anchor_res.status();
+  }
+  std::unique_ptr<BoundSelect> anchor_bound = std::move(anchor_res.value());
+
+  if (ViewExpandState* vs = ScopedViewExpandState::Current();
+      vs != nullptr && vs->collect_deps && vs->depth == 0) {
+    CollectViewSelectDeps(*anchor_bound, *vs, &vs->cte_dep_table_cols);
+  }
+
+  auto cols_res = BuildSubqueryOutputColumns(*anchor_bound, cte.col_aliases,
+                                             cte.name, /*is_cte=*/true);
+  if (!cols_res.ok()) {
+    return cols_res.status();
+  }
+  auto [rel_cols, col_names] = std::move(cols_res.value());
+
+  const size_t ncols = rel_cols.size();
+  std::vector<LogicalType> col_types;
+  col_types.reserve(ncols);
+  for (size_t i = 0; i < ncols; ++i) {
+    LogicalType t = rel_cols[i].type;
+    // PostgreSQL normalizes bare untyped `NULL` literals in the anchor term
+    // to `TEXT`, while leaving unresolved `$n` params as `SQL_NULL` so
+    // `BindWithParams` reports `42P18` unless hinted.
+    if (t.id == TypeId::SQL_NULL &&
+        !ContainsUnresolvedParam(*anchor_bound->select_list[i].expr)) {
+      t = LogicalType{TypeId::TEXT};
+      anchor_bound->select_list[i].expr =
+          EnsureCast(std::move(anchor_bound->select_list[i].expr), t);
+    }
+    col_types.push_back(t);
+  }
+
+  auto bound_cte = std::make_unique<BoundCteDef>();
+  bound_cte->cte_id = AllocateCteId();
+  bound_cte->name = cte.name;
+  bound_cte->materialize = cte.materialize;
+  bound_cte->col_names = std::move(col_names);
+  bound_cte->col_types = col_types;
+  bound_cte->is_recursive = true;
+  bound_cte->union_all = (q.set_op == ast::SetOpKind::UNION_ALL);
+
+  // 5. Bind the recursive term with `cte.name` registered as the active
+  //    `is_work_table` entry. `ForbidWorkTablesInScope` automatically rejects
+  //    illegal references inside subqueries, derived tables, local `WITH`, and
+  //    nullable sides of outer joins with SQLSTATE `42P19`.
+  CteScope rec_scope = *cte_visible_scope;
+  rec_scope.entries[cte.name] = CteBindingEntry{
+      &cte,
+      bound_cte.get(),
+      cte_visible_scope,
+      def_depth,
+      /*is_work_table=*/true,
+      /*work_table_forbid_msg=*/{},
+  };
+
+  auto rec_res = BindSelectNode(*q.set_right, catalog, params, &rec_scope,
+                                parent_ctx, col_types);
+  if (!rec_res.ok()) {
+    return rec_res.status();
+  }
+  std::unique_ptr<BoundSelect> rec_bound = std::move(rec_res.value());
+
+  if (ViewExpandState* vs = ScopedViewExpandState::Current();
+      vs != nullptr && vs->collect_deps && vs->depth == 0) {
+    CollectViewSelectDeps(*rec_bound, *vs, &vs->cte_dep_table_cols);
+  }
+
+  // 6. Post-bind PostgreSQL `42P19` structural checks on the recursive term.
+  if (CountWorkTableRefs(rec_bound->from_ref.get(), bound_cte->cte_id) > 1) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "recursive reference to query \"" + cte.name +
+            "\" must not appear more than once");
+  }
+  if (!rec_bound->aggregates.empty() || !rec_bound->group_by.empty() ||
+      !rec_bound->grouping_sets.empty() || rec_bound->having_expr != nullptr) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "aggregate functions, GROUP BY, and HAVING are not allowed in a "
+        "recursive query's recursive term");
+  }
+  if (!rec_bound->windows.empty()) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "window functions are not allowed in a recursive query's recursive "
+        "term");
+  }
+  if (rec_bound->is_distinct) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "DISTINCT is not allowed in a recursive query's recursive term");
+  }
+  if (!rec_bound->order_by.empty()) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "ORDER BY is not allowed in a recursive query's recursive term");
+  }
+  if (rec_bound->limit != nullptr || rec_bound->offset != nullptr) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "LIMIT and OFFSET are not allowed in a recursive query's recursive "
+        "term");
+  }
+  if (!rec_bound->row_locks.empty()) {
+    return Status::Error(
+        SqlState::INVALID_RECURSION,
+        "FOR UPDATE/SHARE is not allowed in a recursive query's recursive "
+        "term");
+  }
+
+  // 7. Column count (`42601`) and anchor-driven type compatibility (`42804`).
+  if (rec_bound->select_list.size() != ncols) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "each UNION query must have the same number of columns");
+  }
+
+  for (size_t i = 0; i < ncols; ++i) {
+    const LogicalType anchor_t = col_types[i];
+    const LogicalType rec_t = rec_bound->select_list[i].expr->return_type;
+
+    if (rec_t.id == TypeId::SQL_NULL) {
+      // Propagate anchor type into unhinted `$n` params BEFORE inserting cast
+      // so `BindWithParams` converges without failing `42P18`.
+      PropagateParamType(rec_bound->select_list[i].expr.get(), anchor_t, params,
+                         /*allow_widen=*/true);
+      rec_bound->select_list[i].expr =
+          EnsureCast(std::move(rec_bound->select_list[i].expr), anchor_t);
+      continue;
+    }
+
+    if (rec_t == anchor_t) {
+      continue;
+    }
+
+    // Special-case `NUMERIC`: `CommonSuperType(INT4, NUMERIC(10, 2))` widens
+    // precision to `NUMERIC(12, 2) != NUMERIC(10, 2)`, so accept exact integer
+    // / numeric recursive expressions via `EnsureCast(..., anchor_t)` while
+    // rejecting `FLOAT8` and non-numeric types with `42804`.
+    if (anchor_t.id == TypeId::NUMERIC) {
+      if (rec_t.id == TypeId::INT4 || rec_t.id == TypeId::INT8 ||
+          rec_t.id == TypeId::NUMERIC) {
+        rec_bound->select_list[i].expr =
+            EnsureCast(std::move(rec_bound->select_list[i].expr), anchor_t);
+        continue;
+      }
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "recursive query \"{}\" column {} has type {} in non-recursive term "
+          "but type {} overall",
+          cte.name, i + 1, anchor_t.Name(), rec_t.Name());
+    }
+
+    const LogicalType super_t = CommonSuperType(anchor_t, rec_t);
+    if (super_t == anchor_t) {
+      rec_bound->select_list[i].expr =
+          EnsureCast(std::move(rec_bound->select_list[i].expr), anchor_t);
+      continue;
+    }
+
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "recursive query \"{}\" column {} has type {} in non-recursive term "
+        "but type {} overall",
+        cte.name, i + 1, anchor_t.Name(), rec_t.Name());
+  }
+
+  // 8. Bind any outer `ORDER BY` / `LIMIT` / `OFFSET` attached directly to
+  //    the recursive `UNION` AST node (referencing `recursive_output_table_index`).
+  bound_cte->recursive_output_table_index = AllocateTableIndex();
+  if (!q.order_by.empty() || q.limit != nullptr || q.offset != nullptr) {
+    BoundSelect shell;
+    shell.output_table_index = bound_cte->recursive_output_table_index;
+    shell.select_list.reserve(ncols);
+    for (size_t i = 0; i < ncols; ++i) {
+      shell.select_list.push_back(BoundSelectItem{
+          bound_cte->col_names[i],
+          std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{shell.output_table_index, static_cast<uint32_t>(i)},
+              col_types[i], bound_cte->col_names[i]),
+      });
+    }
+
+    BindContext outer_ctx;
+    outer_ctx.params = params;
+    outer_ctx.parent = parent_ctx;
+    outer_ctx.cte_scope = cte_visible_scope.get();
+    outer_ctx.catalog = &catalog;
+
+    if (Status st = BindSetOrderAndLimit(q, outer_ctx, &shell); !st.ok()) {
+      return st;
+    }
+    bound_cte->recursive_order_by = std::move(shell.order_by);
+    bound_cte->recursive_limit = std::move(shell.limit);
+    bound_cte->recursive_offset = std::move(shell.offset);
+  }
+
+  bound_cte->contains_volatile = ContainsVolatileSelect(*anchor_bound) ||
+                                 ContainsVolatileSelect(*rec_bound);
+  bound_cte->anchor_query = std::move(anchor_bound);
+  bound_cte->recursive_query = std::move(rec_bound);
+  return bound_cte;
+}
+
 }  // namespace
 
 CteScope ForbidWorkTablesInScope(const CteScope& scope,
@@ -1193,29 +1726,125 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
     return Status::Ok();
   }
 
-  // Note: full `WITH RECURSIVE` self-reference + topological sorting is wired
-  // in Commit 2; non-recursive CTEs inside `WITH RECURSIVE` bind normally here.
-  (void)with_recursive;
-
   const uint32_t def_depth = SubqueryNestingDepth(parent_ctx);
-  std::unordered_set<std::string_view> seen_in_with;
-  seen_in_with.reserve(ctes.size());
+  const size_t n = ctes.size();
 
-  for (const ast::CteDef& cte : ctes) {
-    if (!seen_in_with.insert(cte.name).second) {
+  // 1. Reject duplicate CTE names in the same `WITH` list (`42712`) and build
+  //    a name -> index map for `WITH RECURSIVE` dependency resolution.
+  std::unordered_map<std::string_view, size_t> name_to_idx;
+  name_to_idx.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (!name_to_idx.emplace(ctes[i].name, i).second) {
       return Status::Error(
           SqlState::DUPLICATE_ALIAS,
-          "WITH query name \"" + cte.name + "\" specified more than once");
+          "WITH query name \"" + ctes[i].name + "\" specified more than once");
     }
-    if (cte.query == nullptr) {
+    if (ctes[i].query == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Binder: CteDef missing query");
     }
+  }
 
-    // For explicit `AS NOT MATERIALIZED` CTEs, the validation bind below is
-    // discarded once validated because each reference freshly inlines the AST.
-    // Snapshot and restore earlier CTEs' `ref_count` / `referenced_in_subquery`
-    // so validation does not double-count or artificially keep dead CTEs alive.
+  // 2. Determine binding order:
+  //    - Plain `WITH`: strict SQL definition order `[0 .. n-1]`.
+  //    - `WITH RECURSIVE`: scan unqualified references to local CTE names
+  //      (respecting inner `WITH` shadowing), identify self-recursive CTEs,
+  //      and run Kahn's topological sort (min-heap on index to preserve SQL
+  //      order for independent CTEs). Any remaining cycle is mutual recursion
+  //      and fails cleanly with SQLSTATE `0A000`.
+  std::vector<size_t> bind_order;
+  bind_order.reserve(n);
+  std::vector<bool> is_self_recursive(n, false);
+
+  if (!with_recursive) {
+    for (size_t i = 0; i < n; ++i) {
+      bind_order.push_back(i);
+    }
+  } else {
+    std::vector<std::vector<size_t>> adj(n);
+    std::vector<size_t> indegree(n, 0);
+
+    for (size_t i = 0; i < n; ++i) {
+      std::unordered_set<std::string> refs;
+      CollectAstUnqualifiedRefsInSelect(*ctes[i].query, {}, &refs);
+      for (const std::string& ref_name : refs) {
+        const auto it = name_to_idx.find(ref_name);
+        if (it == name_to_idx.end()) {
+          continue;
+        }
+        const size_t dep = it->second;
+        if (dep == i) {
+          is_self_recursive[i] = true;
+        } else {
+          adj[dep].push_back(i);
+          ++indegree[i];
+        }
+      }
+    }
+
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
+    for (size_t i = 0; i < n; ++i) {
+      if (indegree[i] == 0) {
+        ready.push(i);
+      }
+    }
+
+    while (!ready.empty()) {
+      const size_t u = ready.top();
+      ready.pop();
+      bind_order.push_back(u);
+      for (size_t v : adj[u]) {
+        if (--indegree[v] == 0) {
+          ready.push(v);
+        }
+      }
+    }
+
+    if (bind_order.size() < n) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "mutual recursion between WITH items is not implemented");
+    }
+  }
+
+  // 3. Bind each CTE in topological order.
+  for (size_t idx : bind_order) {
+    const ast::CteDef& cte = ctes[idx];
+
+    // Forbid referencing any enclosing recursive work table inside a nested
+    // local `WITH` CTE definition (`42P19`), while keeping outer work-table
+    // permissions intact for the enclosing query's own `FROM` clause.
+    auto cte_visible_scope = std::make_shared<CteScope>(
+        ForbidWorkTablesInScope(*out_scope, "a subquery"));
+
+    if (is_self_recursive[idx]) {
+      auto rec_res = BindRecursiveCte(cte, catalog, params, cte_visible_scope,
+                                      parent_ctx, def_depth);
+      if (!rec_res.ok()) {
+        return rec_res.status();
+      }
+      std::unique_ptr<BoundCteDef> bound_cte = std::move(rec_res.value());
+      BoundCteDef* raw_cte = bound_cte.get();
+      if (out_ctes != nullptr) {
+        out_ctes->push_back(std::move(bound_cte));
+      }
+
+      out_scope->entries[cte.name] = CteBindingEntry{
+          &cte,
+          raw_cte,
+          std::move(cte_visible_scope),
+          def_depth,
+          /*is_work_table=*/false,
+          /*work_table_forbid_msg=*/{},
+      };
+      continue;
+    }
+
+    // For explicit `AS NOT MATERIALIZED` non-recursive CTEs, the validation
+    // bind below is discarded once validated because each reference freshly
+    // inlines the AST. Snapshot and restore earlier CTEs' `ref_count` /
+    // `referenced_in_subquery` so validation does not double-count or
+    // artificially keep dead CTEs alive.
     std::vector<std::pair<uint32_t, bool>> saved_cte_usage;
     if (cte.materialize == ast::CteMaterialize::NOT_MATERIALIZED &&
         out_ctes != nullptr) {
@@ -1226,11 +1855,6 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
       }
     }
 
-    // Forbid referencing any enclosing recursive work table inside a nested
-    // local `WITH` CTE definition (`42P19`), while keeping outer work-table
-    // permissions intact for the enclosing query's own `FROM` clause.
-    auto cte_visible_scope = std::make_shared<CteScope>(
-        ForbidWorkTablesInScope(*out_scope, "a subquery"));
     auto cte_bound_res = BindSelectNode(*cte.query, catalog, params,
                                         cte_visible_scope.get(), parent_ctx);
     if (!cte_bound_res.ok()) {

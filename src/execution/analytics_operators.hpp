@@ -1556,4 +1556,181 @@ class CteScanSource final : public PhysicalSource {
   bool closed_ = false;
 };
 
+// -----------------------------------------------------------------------------
+// WITH RECURSIVE Streaming Semi-Naive Fixpoint Operators (`operators/cte.cpp`)
+// -----------------------------------------------------------------------------
+
+// Spillable single-iteration frontier buffer stored in
+// `ExecContext::work_table_registry[cte_id]` while `RecursiveUnionSource`
+// executes the recursive term (`children[1]`).
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so `in_mem_tuples` releases tracked bytes
+//   strictly before `tracker` destructs.
+struct WorkingTableState {
+  WorkingTableState(std::vector<LogicalType> types,
+                    const ExecContext* ctx = nullptr,
+                    detail::PipelineTelemetryTable* tel = nullptr,
+                    const PhysicalPlanNode* node = nullptr);
+  ~WorkingTableState() noexcept;
+
+  WorkingTableState(const WorkingTableState&) = delete;
+  WorkingTableState& operator=(const WorkingTableState&) = delete;
+
+  [[nodiscard]] Status AppendChunk(const DataChunk& chunk);
+  [[nodiscard]] Status AppendChunkRow(const DataChunk& chunk, size_t row_idx);
+  [[nodiscard]] Status AppendSerializedRow(std::string_view bytes);
+  [[nodiscard]] Status SpillResidentToDisk();
+  [[nodiscard]] Status FinalizeForRead();
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  RowLayout layout;
+  std::unique_ptr<TupleDataCollection> in_mem_tuples;
+  SequentialSpillFile spill_file;
+  std::string serialize_buf;
+  bool spilled = false;
+  uint64_t total_rows = 0;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool finalized = false;
+};
+
+// Leaf source for `PhysicalWorkTableScanNode`: lazily resolves the active
+// iteration's `WorkingTableState` from `ExecContext::work_table_registry` on
+// first `GetData()` and streams frontier rows from RAM or disk.
+class WorkTableScanSource final : public PhysicalSource {
+ public:
+  WorkTableScanSource(uint64_t cte_id, std::vector<LogicalType> output_types,
+                      const ExecContext* exec_ctx);
+  ~WorkTableScanSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  uint64_t cte_id_ = 0;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  std::shared_ptr<WorkingTableState> state_;
+  std::optional<SequentialSpillFile::Reader> spill_reader_;
+  uint64_t cursor_ = 0;
+  bool initialized_ = false;
+  bool closed_ = false;
+};
+
+class PipelineExecutor;
+
+// Lazy streaming semi-naive fixpoint source for `PhysicalRecursiveUnionNode`:
+//   - `UNION ALL`: streams anchor and recursive chunks immediately to the
+//     downstream consumer while accumulating the next working table, so outer
+//     `LIMIT` terminates infinite recursion after pulling only the needed rows.
+//   - `UNION` (distinct): deduplicates against a PG `IS NOT DISTINCT FROM`
+//     seen set (`TupleDataCollection` + `LinearProbingHashTable`) in RAM; if
+//     `work_mem` is exceeded, spills to 16 hash-partitioned `seen_partitions_`
+//     with per-iteration candidate dedup, recursive depth-4 re-partitioning
+//     for skewed partitions, exact `spill_emit_start_row_` tracking to prevent
+//     double emission on mid-iteration spill, and eager dropping of dead
+//     `working_table_` memory before loading disk partitions.
+//
+// Member Destruction Order Invariant:
+//   `tracker_` is declared FIRST so `in_mem_seen_` and `seen_ht_` release
+//   tracked bytes before `tracker_` destructs.
+class RecursiveUnionSource final : public PhysicalSource {
+ public:
+  static constexpr size_t kNumPartitions = 16;
+  static constexpr uint32_t kMaxPartitionDepth = 4;
+
+  RecursiveUnionSource(uint64_t cte_id, bool union_all,
+                       std::vector<LogicalType> output_types,
+                       const PhysicalPlanNode* anchor_plan,
+                       const PhysicalPlanNode* recursive_plan,
+                       const PhysicalPlanNode* plan_node, Transaction* txn,
+                       Catalog* catalog, detail::PipelineTelemetryTable* tel,
+                       const ExecContext* exec_ctx);
+  ~RecursiveUnionSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  enum class Phase : uint8_t {
+    ANCHOR = 0,
+    RECURSIVE_ITER = 1,
+    EMIT_SPILLED_NEW = 2,
+    DONE = 3,
+  };
+
+  [[nodiscard]] Status StartAnchorExecutor();
+  [[nodiscard]] Status StartRecursiveExecutor();
+  [[nodiscard]] Status SpillSeenSetToDisk();
+  [[nodiscard]] Status ProcessChunkUnionDistinct(const DataChunk& in_chunk,
+                                                 DataChunk* out_chunk);
+  [[nodiscard]] Status FinishIterationAndAdvance();
+  [[nodiscard]] Status DedupSpilledIteration();
+  [[nodiscard]] Status DedupPartitionRecursive(
+      SequentialSpillFile* seen_file, SequentialSpillFile* cand_file,
+      SequentialSpillFile* root_seen_append, uint32_t depth);
+  void ReportTelemetry() noexcept;
+
+  MemoryTracker tracker_;
+  uint64_t cte_id_ = 0;
+  bool union_all_ = true;
+  std::vector<LogicalType> output_types_;
+  RowLayout layout_;
+
+  const PhysicalPlanNode* anchor_plan_ = nullptr;
+  const PhysicalPlanNode* recursive_plan_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  Transaction* txn_ = nullptr;
+  Catalog* catalog_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string spill_dir_;
+
+  Phase phase_ = Phase::ANCHOR;
+  std::unique_ptr<PipelineExecutor> active_exec_;
+  std::shared_ptr<WorkingTableState> working_table_;
+  std::shared_ptr<WorkingTableState> next_working_table_;
+
+  // Global `UNION` (distinct) seen set (in-memory fast path).
+  std::unique_ptr<TupleDataCollection> in_mem_seen_;
+  LinearProbingHashTable seen_ht_;
+
+  // Spilled `UNION` (distinct) state (16 hash partitions).
+  bool seen_spilled_ = false;
+  uint64_t spill_emit_start_row_ = 0;
+  std::vector<SequentialSpillFile> seen_partitions_;
+  std::vector<SequentialSpillFile> cand_partitions_;
+
+  // Cursor streaming newly discovered rows `[spill_emit_start_row_ .. end)`
+  // out of `next_working_table_` during `Phase::EMIT_SPILLED_NEW`.
+  uint64_t emit_cursor_ = 0;
+  std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
+
+  DataChunk scratch_chunk_;
+  std::string jsonb_scratch_;
+  std::string serialize_buf_;
+
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  bool closed_ = false;
+};
+
 }  // namespace rocksql
