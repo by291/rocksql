@@ -654,11 +654,30 @@ TEST(M3JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
         "WHERE rhs.id IN (41, 43) "
         "ORDER BY rhs.id");
     ASSERT_TRUE(bushy.ok()) << bushy.status().message();
-    const auto* top_hj = static_cast<const PhysicalHashJoinNode*>(
-        FindPlanNode(bushy.value().phys.get(), PhysicalPlanKind::HASH_JOIN));
-    ASSERT_NE(top_hj, nullptr);
-    EXPECT_EQ(top_hj->children[0]->kind, PhysicalPlanKind::HASH_JOIN);
-    EXPECT_EQ(top_hj->children[1]->kind, PhysicalPlanKind::HASH_JOIN);
+    const auto is_equi_join = [](PhysicalPlanKind k) {
+      return k == PhysicalPlanKind::HASH_JOIN ||
+             k == PhysicalPlanKind::MERGE_JOIN;
+    };
+    const auto unwrap_sort = [](const PhysicalPlanNode* n) {
+      return (n != nullptr && n->kind == PhysicalPlanKind::SORT &&
+              !n->children.empty())
+                 ? n->children[0].get()
+                 : n;
+    };
+    const PhysicalPlanNode* top_join =
+        FindPlanNode(bushy.value().phys.get(), PhysicalPlanKind::MERGE_JOIN);
+    if (top_join == nullptr) {
+      top_join =
+          FindPlanNode(bushy.value().phys.get(), PhysicalPlanKind::HASH_JOIN);
+    }
+    ASSERT_NE(top_join, nullptr);
+    const PhysicalPlanNode* left_branch = unwrap_sort(top_join->children[0].get());
+    const PhysicalPlanNode* right_branch =
+        unwrap_sort(top_join->children[1].get());
+    ASSERT_NE(left_branch, nullptr);
+    ASSERT_NE(right_branch, nullptr);
+    EXPECT_TRUE(is_equi_join(left_branch->kind));
+    EXPECT_TRUE(is_equi_join(right_branch->kind));
     ASSERT_EQ(bushy.value().rows.size(), 2u);
     EXPECT_EQ(bushy.value().rows[0][0].GetInt4(), 41);
     EXPECT_EQ(bushy.value().rows[0][1].GetText(), "e41");

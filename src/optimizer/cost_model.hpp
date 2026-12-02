@@ -170,6 +170,13 @@ class CostModel {
   // (`cost - startup_cost`) by `min(fetch_rows, child.rows) / child.rows`.
   [[nodiscard]] static CostEstimate EstimateBoundedLimitCost(
       const CostEstimate& child_est, double fetch_rows) noexcept;
+
+  // Estimates streaming `MergeJoin` cost over already-ordered `left_est` and
+  // `right_est` inputs (`startup = left.startup + right.startup`, linear merge
+  // step `(l_rows + r_rows) * 0.6 + out_rows * 0.25`).
+  [[nodiscard]] static CostEstimate EstimateMergeJoinCost(
+      const CostEstimate& left_est, const CostEstimate& right_est,
+      double out_rows) noexcept;
 };
 
 }  // namespace rocksql

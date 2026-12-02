@@ -33,6 +33,7 @@
 #include "catalog/catalog.hpp"
 #include "optimizer/equivalence_class.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/physical_plan.hpp"
 
 namespace rocksql {
 
@@ -172,5 +173,23 @@ struct PhysicalProperties {
 [[nodiscard]] PhysicalProperties DeriveSortProperties(
     const PhysicalProperties& child_props,
     const std::vector<BoundOrderByItem>& order_by);
+
+// Derives output properties for a `PhysicalMergeJoinNode` over logical
+// `left_keys`, `right_keys`, and `key_order_specs`:
+//   - `INNER`: merges left & right constants/non-NULLs/ECs plus `l_k == r_k`
+//     (and marks join keys non-NULL), emitting `key_order_specs` order.
+//   - `LEFT` / `SEMI` / `ANTI`: preserves ONLY left-side constants/non-NULLs/
+//     ECs and emits `key_order_specs` order on `left_keys` (never leaking right
+//     nullability or cross-side ECs).
+//   - `RIGHT`: preserves ONLY right-side constants/non-NULLs/ECs and emits
+//     `key_order_specs` order on `right_keys`.
+//   - `FULL`: conservatively returns empty `PhysicalProperties{}` (unmatched
+//     right rows with NULL left keys interleave with matched rows).
+[[nodiscard]] PhysicalProperties PropagateMergeJoinProperties(
+    JoinType join_type, const PhysicalProperties& left_props,
+    const PhysicalProperties& right_props,
+    const std::vector<std::unique_ptr<BoundExpr>>& left_keys,
+    const std::vector<std::unique_ptr<BoundExpr>>& right_keys,
+    const std::vector<MergeKeyOrder>& key_order_specs);
 
 }  // namespace rocksql

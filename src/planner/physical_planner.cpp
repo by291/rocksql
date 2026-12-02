@@ -65,6 +65,10 @@ using SlotMap = std::unordered_map<ColumnBinding, uint32_t>;
 struct LowerContext {
   const Catalog* catalog = nullptr;
   uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+  // Caps secondary ordered child re-explorations inside nested join trees so
+  // deep 10-way joins stay strictly linear-time while 2- to 4-way joins get
+  // full MergeJoin order exploration.
+  int* merge_explore_budget = nullptr;
 };
 
 // Lowered physical subtree paired with its bottom-up `PhysicalProperties`
@@ -658,30 +662,67 @@ Result<LoweredPlan> LowerSingleChild(const LogicalPlanNode& logical,
                           enclosing_limit_rows, lctx);
 }
 
-// Lowers a `LogicalJoin` into either `PhysicalHashJoinNode` (when at least one
-// typed single-side equality conjunct can be extracted) or
-// `PhysicalNestedLoopJoinNode` (for `CROSS` and pure non-equi joins).
-Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
-    const LogicalJoin& join, const LowerContext& lctx) {
+// Returns true iff `expr` is a direct `BoundColumnRefExpr` with a valid
+// `ColumnBinding` (no cast or computed wrapper).
+const BoundColumnRefExpr* AsDirectColRef(const BoundExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::COLUMN_REF) {
+    return nullptr;
+  }
+  const auto* ref = static_cast<const BoundColumnRefExpr*>(expr);
+  return ref->binding.IsValid() ? ref : nullptr;
+}
+
+// Returns true iff `node` contains a nested `LogicalJoin` anywhere below it.
+bool SubtreeContainsJoin(const LogicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  if (node->kind == LogicalPlanKind::JOIN) {
+    return true;
+  }
+  for (const auto& ch : node->children) {
+    if (SubtreeContainsJoin(ch.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Wraps `child` in an explicit `PhysicalSortNode` over resolved `key_exprs`
+// and `key_order_specs` and annotates its CBO cost.
+std::unique_ptr<PhysicalPlanNode> WrapChildWithMergeSort(
+    std::unique_ptr<PhysicalPlanNode> child,
+    const std::vector<std::unique_ptr<BoundExpr>>& resolved_keys,
+    const std::vector<MergeKeyOrder>& key_order_specs,
+    const LowerContext& lctx) {
+  std::vector<BoundOrderByItem> sort_items;
+  sort_items.reserve(resolved_keys.size());
+  for (size_t i = 0; i < resolved_keys.size(); ++i) {
+    sort_items.push_back(BoundOrderByItem{
+        resolved_keys[i] ? resolved_keys[i]->Clone() : nullptr,
+        key_order_specs[i].is_desc, key_order_specs[i].nulls_first});
+  }
+  auto sort_node =
+      std::make_unique<PhysicalSortNode>(std::move(sort_items), std::move(child));
+  AnnotateNodeCost(sort_node.get(), lctx);
+  return sort_node;
+}
+
+// Lowers a `LogicalJoin` into the lowest-cost physical operator among:
+//   - `PhysicalNestedLoopJoinNode` (for `CROSS` and pure non-equi joins),
+//   - `PhysicalHashJoinNode` (with build/probe orientation chosen by cardinality),
+//   - Streaming `PhysicalMergeJoinNode` (eligible for all 6 join types whenever
+//     typed equi-keys exist, aligning key order with `required_order` and
+//     factoring in downstream Sort-avoidance & `enclosing_limit_rows`).
+Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
+                                  const OrderSpec& required_order,
+                                  std::optional<double> enclosing_limit_rows,
+                                  const LowerContext& lctx) {
   if (join.children.size() < 2 || join.children[0] == nullptr ||
       join.children[1] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Planner: LogicalJoin expected 2 children");
   }
-
-  auto left_res =
-      LowerLogicalNode(*join.children[0], OrderSpec{}, std::nullopt, lctx);
-  if (!left_res.ok()) {
-    return left_res.status();
-  }
-  auto right_res =
-      LowerLogicalNode(*join.children[1], OrderSpec{}, std::nullopt, lctx);
-  if (!right_res.ok()) {
-    return right_res.status();
-  }
-
-  auto left_phys = std::move(left_res.value().node);
-  auto right_phys = std::move(right_res.value().node);
 
   auto left_slots_res =
       BuildSlotMap(join.children[0]->bindings, "LogicalJoin.left");
@@ -711,11 +752,11 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
   }
   const SlotMap& combined_slots = combined_slots_res.value();
 
-  // Partition `ON` conjuncts into equi-join `(left_key, right_key)` pairs vs
-  // residual non-equi filter predicates using stable `ColumnBinding` sets.
-  std::vector<std::unique_ptr<BoundExpr>> left_keys;
-  std::vector<std::unique_ptr<BoundExpr>> right_keys;
-  std::vector<std::unique_ptr<BoundExpr>> residual;
+  // Partition `ON` conjuncts into logical equi-join `(left_key, right_key)`
+  // pairs vs residual non-equi filter predicates using stable `ColumnBinding`s.
+  std::vector<std::unique_ptr<BoundExpr>> logical_left_keys;
+  std::vector<std::unique_ptr<BoundExpr>> logical_right_keys;
+  std::vector<std::unique_ptr<BoundExpr>> logical_residual;
 
   if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
     std::vector<const BoundExpr*> conjuncts;
@@ -732,47 +773,362 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
             bin.left->return_type == bin.right->return_type) {
           if (ExprUsesOnlyBindings(bin.left.get(), left_slots) &&
               ExprUsesOnlyBindings(bin.right.get(), right_slots)) {
-            left_keys.push_back(bin.left->Clone());
-            right_keys.push_back(bin.right->Clone());
+            logical_left_keys.push_back(bin.left->Clone());
+            logical_right_keys.push_back(bin.right->Clone());
             continue;
           }
           if (ExprUsesOnlyBindings(bin.left.get(), right_slots) &&
               ExprUsesOnlyBindings(bin.right.get(), left_slots)) {
-            left_keys.push_back(bin.right->Clone());
-            right_keys.push_back(bin.left->Clone());
+            logical_left_keys.push_back(bin.right->Clone());
+            logical_right_keys.push_back(bin.left->Clone());
             continue;
           }
         }
       }
-      residual.push_back(c->Clone());
+      logical_residual.push_back(c->Clone());
     }
   }
 
-  if (left_keys.empty()) {
+  // Lower unordered baseline children once (used by NLJ, HashJoin, and fast
+  // pre-sorted checks for MergeJoin).
+  auto left_base_res =
+      LowerLogicalNode(*join.children[0], OrderSpec{}, std::nullopt, lctx);
+  if (!left_base_res.ok()) {
+    return left_base_res.status();
+  }
+  auto right_base_res =
+      LowerLogicalNode(*join.children[1], OrderSpec{}, std::nullopt, lctx);
+  if (!right_base_res.ok()) {
+    return right_base_res.status();
+  }
+
+  LoweredPlan left_base = std::move(left_base_res).value();
+  LoweredPlan right_base = std::move(right_base_res).value();
+
+  if (logical_left_keys.empty()) {
     auto nlj_cond = join.condition ? join.condition->Clone() : nullptr;
     if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots, lctx);
         !st.ok()) {
       return st;
     }
-    return std::make_unique<PhysicalNestedLoopJoinNode>(
-        join.join_type, std::move(nlj_cond), std::move(left_phys),
-        std::move(right_phys));
+    auto nlj_node = std::make_unique<PhysicalNestedLoopJoinNode>(
+        join.join_type, std::move(nlj_cond), std::move(left_base.node),
+        std::move(right_base.node));
+    AnnotateNodeCost(nlj_node.get(), lctx);
+    return LoweredPlan{std::move(nlj_node), PhysicalProperties{}};
   }
 
-  // Resolve each side's hash keys against its own child's `SlotMap`, and
-  // resolve residual predicates against `logical_left || logical_right`.
-  if (Status st = ResolvePhysicalExprList(left_keys, left_slots, lctx);
+  // Align equi-join key permutation and per-key `{is_desc, nulls_first}` specs
+  // with `required_order` when the join type preserves that side's key order.
+  const size_t n_keys = logical_left_keys.size();
+  std::vector<size_t> key_perm;
+  std::vector<MergeKeyOrder> aligned_order_specs;
+  key_perm.reserve(n_keys);
+  aligned_order_specs.reserve(n_keys);
+  std::vector<bool> key_used(n_keys, false);
+
+  const bool left_preserved =
+      (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT ||
+       join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
+  const bool right_preserved =
+      (join.join_type == JoinType::INNER || join.join_type == JoinType::RIGHT);
+
+  for (const OrderKey& req : required_order.keys) {
+    bool matched = false;
+    for (size_t i = 0; i < n_keys; ++i) {
+      if (key_used[i]) {
+        continue;
+      }
+      const auto* l_ref = AsDirectColRef(logical_left_keys[i].get());
+      const auto* r_ref = AsDirectColRef(logical_right_keys[i].get());
+      const bool hit_left =
+          left_preserved && l_ref != nullptr && l_ref->binding == req.binding;
+      const bool hit_right =
+          right_preserved && r_ref != nullptr && r_ref->binding == req.binding;
+      if (hit_left || hit_right) {
+        key_used[i] = true;
+        key_perm.push_back(i);
+        aligned_order_specs.push_back(
+            MergeKeyOrder{req.is_desc, req.nulls_first});
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      break;
+    }
+  }
+  for (size_t i = 0; i < n_keys; ++i) {
+    if (!key_used[i]) {
+      key_perm.push_back(i);
+      aligned_order_specs.push_back(
+          MergeKeyOrder{/*is_desc=*/false, /*nulls_first=*/false});
+    }
+  }
+
+  // Reorder logical keys to match `key_perm` and construct child `OrderSpec`s
+  // ONLY for pure `BoundColumnRefExpr` key lists (general expressions or casts
+  // always receive an explicit `PhysicalSortNode` for soundness).
+  std::vector<std::unique_ptr<BoundExpr>> aligned_left_logical;
+  std::vector<std::unique_ptr<BoundExpr>> aligned_right_logical;
+  aligned_left_logical.reserve(n_keys);
+  aligned_right_logical.reserve(n_keys);
+
+  OrderSpec left_merge_req;
+  OrderSpec right_merge_req;
+  bool left_all_direct_cols = true;
+  bool right_all_direct_cols = true;
+
+  for (size_t k = 0; k < n_keys; ++k) {
+    const size_t idx = key_perm[k];
+    aligned_left_logical.push_back(logical_left_keys[idx]->Clone());
+    aligned_right_logical.push_back(logical_right_keys[idx]->Clone());
+
+    if (const auto* l_ref = AsDirectColRef(aligned_left_logical.back().get())) {
+      left_merge_req.keys.push_back(OrderKey{
+          l_ref->binding, aligned_order_specs[k].is_desc,
+          aligned_order_specs[k].nulls_first});
+    } else {
+      left_all_direct_cols = false;
+    }
+    if (const auto* r_ref = AsDirectColRef(aligned_right_logical.back().get())) {
+      right_merge_req.keys.push_back(OrderKey{
+          r_ref->binding, aligned_order_specs[k].is_desc,
+          aligned_order_specs[k].nulls_first});
+    } else {
+      right_all_direct_cols = false;
+    }
+  }
+  if (!left_all_direct_cols) {
+    left_merge_req.keys.clear();
+  }
+  if (!right_all_direct_cols) {
+    right_merge_req.keys.clear();
+  }
+
+  // Resolve keys and residual predicate for both HashJoin and MergeJoin.
+  auto hash_left_keys = CloneExprList(logical_left_keys);
+  auto hash_right_keys = CloneExprList(logical_right_keys);
+  auto hash_residual = CloneExprList(logical_residual);
+  if (Status st = ResolvePhysicalExprList(hash_left_keys, left_slots, lctx);
       !st.ok()) {
     return st;
   }
-  if (Status st = ResolvePhysicalExprList(right_keys, right_slots, lctx);
+  if (Status st = ResolvePhysicalExprList(hash_right_keys, right_slots, lctx);
       !st.ok()) {
     return st;
   }
-  if (Status st = ResolvePhysicalExprList(residual, combined_slots, lctx);
+  if (Status st = ResolvePhysicalExprList(hash_residual, combined_slots, lctx);
       !st.ok()) {
     return st;
   }
+
+  // ---------------------------------------------------------------------------
+  // Candidate 1: Evaluate Streaming `PhysicalMergeJoinNode`
+  // ---------------------------------------------------------------------------
+  const bool left_base_ordered =
+      left_all_direct_cols && OrderSatisfies(left_base.props, left_merge_req);
+  const bool right_base_ordered =
+      right_all_direct_cols && OrderSatisfies(right_base.props, right_merge_req);
+
+  // Determine whether we should probe ordered child plans for MergeJoin.
+  // Leaf-only children (no nested `LogicalJoin`) are O(1) to probe; nested
+  // join children use `lctx.merge_explore_budget` to bound total work to O(N).
+  auto can_probe_ordered_child = [&](const LogicalPlanNode& child) -> bool {
+    if (!SubtreeContainsJoin(&child)) {
+      return true;
+    }
+    if (lctx.merge_explore_budget != nullptr && *lctx.merge_explore_budget > 0) {
+      --(*lctx.merge_explore_budget);
+      return true;
+    }
+    return false;
+  };
+
+  // Pre-compute baseline HashJoin cost (without consuming `left_base` /
+  // `right_base` yet) so we can decide whether to even keep or discard MergeJoin.
+  std::optional<LoweredPlan> merge_candidate;
+  double merge_eff_cost = std::numeric_limits<double>::infinity();
+
+  {
+    auto merge_left_keys = CloneExprList(aligned_left_logical);
+    auto merge_right_keys = CloneExprList(aligned_right_logical);
+    auto merge_residual = CloneExprList(logical_residual);
+    if (Status st = ResolvePhysicalExprList(merge_left_keys, left_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = ResolvePhysicalExprList(merge_right_keys, right_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st =
+            ResolvePhysicalExprList(merge_residual, combined_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
+
+    // Build ordered left & right child candidates for MergeJoin.
+    std::optional<LoweredPlan> mj_left;
+    std::optional<LoweredPlan> mj_right;
+
+    const bool probe_left =
+        !left_base_ordered && !left_merge_req.Empty() &&
+        can_probe_ordered_child(*join.children[0]);
+    const bool probe_right =
+        !right_base_ordered && !right_merge_req.Empty() &&
+        can_probe_ordered_child(*join.children[1]);
+
+    // Helper: estimate MergeJoin candidate cost cleanly even before stealing
+    // `left_base`/`right_base` ownership.
+    if (probe_left) {
+      auto l_ord = LowerLogicalNode(*join.children[0], left_merge_req,
+                                    std::nullopt, lctx);
+      if (!l_ord.ok()) {
+        return l_ord.status();
+      }
+      mj_left = std::move(l_ord).value();
+    }
+    if (probe_right) {
+      auto r_ord = LowerLogicalNode(*join.children[1], right_merge_req,
+                                    std::nullopt, lctx);
+      if (!r_ord.ok()) {
+        return r_ord.status();
+      }
+      mj_right = std::move(r_ord).value();
+    }
+
+    const PhysicalPlanNode& l_ref_node =
+        mj_left.has_value() ? *mj_left->node : *left_base.node;
+    const PhysicalProperties& l_ref_props =
+        mj_left.has_value() ? mj_left->props : left_base.props;
+    const PhysicalPlanNode& r_ref_node =
+        mj_right.has_value() ? *mj_right->node : *right_base.node;
+    const PhysicalProperties& r_ref_props =
+        mj_right.has_value() ? mj_right->props : right_base.props;
+
+    const bool l_needs_sort =
+        !left_all_direct_cols || !OrderSatisfies(l_ref_props, left_merge_req);
+    const bool r_needs_sort =
+        !right_all_direct_cols || !OrderSatisfies(r_ref_props, right_merge_req);
+
+    // Estimate HashJoin cost analytically via a real `PhysicalHashJoinNode`
+    // cost check vs MergeJoin cost (note: both share the exact same estimated
+    // `out_rows`, so we can compare `CostModel` formulas accurately before
+    // moving `left_base.node` and `right_base.node`!).
+    const CostEstimate l_base_est{left_base.node->estimated_rows,
+                                  left_base.node->estimated_cost,
+                                  left_base.node->estimated_startup_cost};
+    const CostEstimate r_base_est{right_base.node->estimated_rows,
+                                  right_base.node->estimated_cost,
+                                  right_base.node->estimated_startup_cost};
+
+    const CostEstimate l_mj_est =
+        l_needs_sort ? CostModel::EstimateSortCost(
+                           CostEstimate{l_ref_node.estimated_rows,
+                                        l_ref_node.estimated_cost,
+                                        l_ref_node.estimated_startup_cost})
+                     : CostEstimate{l_ref_node.estimated_rows,
+                                    l_ref_node.estimated_cost,
+                                    l_ref_node.estimated_startup_cost};
+    const CostEstimate r_mj_est =
+        r_needs_sort ? CostModel::EstimateSortCost(
+                           CostEstimate{r_ref_node.estimated_rows,
+                                        r_ref_node.estimated_cost,
+                                        r_ref_node.estimated_startup_cost})
+                     : CostEstimate{r_ref_node.estimated_rows,
+                                    r_ref_node.estimated_cost,
+                                    r_ref_node.estimated_startup_cost};
+
+    // Estimate join output rows via `CostModel::EstimateLogicalJoinStep` so
+    // HashJoin and MergeJoin compare on the exact same `out_rows`!
+    const auto combined_stat_map = [&]() {
+      LogicalColumnStatMap m =
+          CostModel::ResolveLogicalColumnStatMap(*join.children[0], lctx.catalog);
+      LogicalColumnStatMap rm =
+          CostModel::ResolveLogicalColumnStatMap(*join.children[1], lctx.catalog);
+      for (auto& [k, v] : rm) {
+        m.emplace(k, std::move(v));
+      }
+      return m;
+    }();
+
+    const CostEstimate hash_est = CostModel::EstimateLogicalJoinStep(
+        join.join_type, l_base_est, r_base_est, join.condition.get(),
+        combined_stat_map, /*is_hash_join=*/true);
+    const CostEstimate mj_est =
+        CostModel::EstimateMergeJoinCost(l_mj_est, r_mj_est, hash_est.rows);
+
+    const PhysicalProperties mj_props = PropagateMergeJoinProperties(
+        join.join_type, l_ref_props, r_ref_props, aligned_left_logical,
+        aligned_right_logical, aligned_order_specs);
+    const bool mj_satisfies =
+        required_order.Empty() || OrderSatisfies(mj_props, required_order);
+
+    auto effective_join_cost = [&](const CostEstimate& est,
+                                   bool satisfies) -> double {
+      if (!required_order.Empty()) {
+        if (satisfies) {
+          return enclosing_limit_rows.has_value()
+                     ? CostModel::EstimateBoundedLimitCost(
+                           est, *enclosing_limit_rows)
+                           .cost
+                     : est.cost;
+        }
+        return enclosing_limit_rows.has_value()
+                   ? CostModel::EstimateTopNHeapCost(est, *enclosing_limit_rows)
+                         .cost
+                   : CostModel::EstimateSortCost(est).cost;
+      }
+      return enclosing_limit_rows.has_value()
+                 ? CostModel::EstimateBoundedLimitCost(est,
+                                                       *enclosing_limit_rows)
+                       .cost
+                 : est.cost;
+    };
+
+    const double hash_eff_cost =
+        effective_join_cost(hash_est, /*satisfies=*/false);
+    merge_eff_cost = effective_join_cost(mj_est, mj_satisfies);
+
+    // Strictly `<` tie-breaks toward `HashJoin` when costs are equal.
+    if (merge_eff_cost < hash_eff_cost) {
+      std::unique_ptr<PhysicalPlanNode> final_left =
+          mj_left.has_value() ? std::move(mj_left->node)
+                              : std::move(left_base.node);
+      std::unique_ptr<PhysicalPlanNode> final_right =
+          mj_right.has_value() ? std::move(mj_right->node)
+                               : std::move(right_base.node);
+
+      if (l_needs_sort) {
+        final_left = WrapChildWithMergeSort(
+            std::move(final_left), merge_left_keys, aligned_order_specs, lctx);
+      }
+      if (r_needs_sort) {
+        final_right = WrapChildWithMergeSort(std::move(final_right),
+                                             merge_right_keys,
+                                             aligned_order_specs, lctx);
+      }
+
+      auto mj_node = std::make_unique<PhysicalMergeJoinNode>(
+          join.join_type, std::move(merge_left_keys),
+          std::move(merge_right_keys), std::move(aligned_order_specs),
+          CombineAndConjuncts(std::move(merge_residual)), join.schema,
+          std::move(final_left), std::move(final_right));
+      AnnotateNodeCost(mj_node.get(), lctx);
+      merge_candidate = LoweredPlan{std::move(mj_node), std::move(mj_props)};
+    }
+  }
+
+  if (merge_candidate.has_value()) {
+    return std::move(*merge_candidate);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Candidate 2: Build `PhysicalHashJoinNode` (baseline)
+  // ---------------------------------------------------------------------------
+  auto left_phys = std::move(left_base.node);
+  auto right_phys = std::move(right_base.node);
 
   const bool is_semi_anti =
       (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
@@ -795,22 +1151,24 @@ Result<std::unique_ptr<PhysicalPlanNode>> LowerJoinNode(
   if (build_is_left) {
     build_child = std::move(left_phys);
     probe_child = std::move(right_phys);
-    build_keys = std::move(left_keys);
-    probe_keys = std::move(right_keys);
+    build_keys = std::move(hash_left_keys);
+    probe_keys = std::move(hash_right_keys);
     output_build_first = true;
   } else {
     build_child = std::move(right_phys);
     probe_child = std::move(left_phys);
-    build_keys = std::move(right_keys);
-    probe_keys = std::move(left_keys);
+    build_keys = std::move(hash_right_keys);
+    probe_keys = std::move(hash_left_keys);
     phys_jt = is_semi_anti ? join.join_type : FlipOuterJoinType(join.join_type);
     output_build_first = false;
   }
 
-  return std::make_unique<PhysicalHashJoinNode>(
+  auto hj_node = std::make_unique<PhysicalHashJoinNode>(
       phys_jt, std::move(build_keys), std::move(probe_keys),
-      CombineAndConjuncts(std::move(residual)), output_build_first, join.schema,
-      std::move(build_child), std::move(probe_child));
+      CombineAndConjuncts(std::move(hash_residual)), output_build_first,
+      join.schema, std::move(build_child), std::move(probe_child));
+  AnnotateNodeCost(hj_node.get(), lctx);
+  return LoweredPlan{std::move(hj_node), PhysicalProperties{}};
 }
 
 // -----------------------------------------------------------------------------
@@ -996,13 +1354,8 @@ Result<LoweredPlan> LowerLogicalNode(
     }
 
     case LogicalPlanKind::JOIN: {
-      auto join_res =
-          LowerJoinNode(static_cast<const LogicalJoin&>(logical), lctx);
-      if (!join_res.ok()) {
-        return join_res.status();
-      }
-      phys = std::move(join_res.value());
-      break;
+      return LowerJoinNode(static_cast<const LogicalJoin&>(logical),
+                           required_order, enclosing_limit_rows, lctx);
     }
 
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
@@ -1761,9 +2114,10 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
     const LogicalPlanNode& logical, const Catalog* catalog,
     uint64_t snapshot_read_ts) {
+  int merge_explore_budget = 16;
   auto lowered_res = LowerLogicalNode(
       logical, OrderSpec{}, std::nullopt,
-      LowerContext{catalog, snapshot_read_ts});
+      LowerContext{catalog, snapshot_read_ts, &merge_explore_budget});
   if (!lowered_res.ok()) {
     return lowered_res.status();
   }

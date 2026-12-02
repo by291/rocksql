@@ -171,8 +171,7 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
     rc4, out4 = server.run_psql(explain_analyze_sql)
     assert rc4 == 0, out4
     for expected in (
-        "Limit",
-        "Sort",
+        "TopN",
         "Distinct",
         "HashAgg",
         "HashJoin",
@@ -188,8 +187,7 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
             row[0] for row in conn.execute(explain_analyze_sql).fetchall()
         )
         for expected in (
-            "Limit",
-            "Sort",
+            "TopN",
             "Distinct",
             "HashAgg",
             "HashJoin",

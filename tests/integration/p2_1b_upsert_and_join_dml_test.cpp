@@ -468,14 +468,17 @@ TEST(P21bUpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) 
            "unused_a INT, unused_b TEXT)");
 
   // 1. `EXPLAIN UPDATE big_t SET v = small_s.v FROM small_s WHERE big_t.id =
-  //    small_s.id` uses `HashJoin` and prunes `unused_a` / `unused_b` / `tag`
-  //    from `small_s` while keeping ALL `big_t` columns intact.
+  //    small_s.id` uses an equi-join (`MergeJoin` on PK-ordered scans or
+  //    `HashJoin`) and prunes `unused_a` / `unused_b` / `tag` from `small_s`
+  //    while keeping ALL `big_t` columns intact.
   const std::string upd_exp = MustExplain(
       *env.session,
       "EXPLAIN UPDATE big_t SET v = small_s.v "
       "FROM small_s WHERE big_t.id = small_s.id");
   EXPECT_NE(upd_exp.find("Update big_t"), std::string::npos) << upd_exp;
-  EXPECT_NE(upd_exp.find("HashJoin"), std::string::npos) << upd_exp;
+  EXPECT_TRUE(upd_exp.find("MergeJoin") != std::string::npos ||
+              upd_exp.find("HashJoin") != std::string::npos)
+      << upd_exp;
   EXPECT_NE(upd_exp.find("cols=[id, v]"), std::string::npos) << upd_exp;
   EXPECT_EQ(upd_exp.find("unused_a"), std::string::npos) << upd_exp;
   EXPECT_EQ(upd_exp.find("unused_b"), std::string::npos) << upd_exp;
@@ -498,7 +501,9 @@ TEST(P21bUpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) 
   EXPECT_NE(del_exp.find("Delete from big_t (returning=true)"),
             std::string::npos)
       << del_exp;
-  EXPECT_NE(del_exp.find("HashJoin"), std::string::npos) << del_exp;
+  EXPECT_TRUE(del_exp.find("MergeJoin") != std::string::npos ||
+              del_exp.find("HashJoin") != std::string::npos)
+      << del_exp;
   EXPECT_EQ(del_exp.find("unused_a"), std::string::npos) << del_exp;
 
   // 4. `WITH` CTE on `UPDATE` and `DELETE`.
@@ -508,7 +513,9 @@ TEST(P21bUpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) 
       "UPDATE big_t SET v = src.v FROM src WHERE big_t.id = src.id");
   EXPECT_NE(with_upd_exp.find("Update big_t"), std::string::npos)
       << with_upd_exp;
-  EXPECT_NE(with_upd_exp.find("HashJoin"), std::string::npos) << with_upd_exp;
+  EXPECT_TRUE(with_upd_exp.find("MergeJoin") != std::string::npos ||
+              with_upd_exp.find("HashJoin") != std::string::npos)
+      << with_upd_exp;
 
   const std::string with_del_exp = MustExplain(
       *env.session,

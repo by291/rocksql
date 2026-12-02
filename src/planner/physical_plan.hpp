@@ -54,6 +54,7 @@ enum class PhysicalPlanKind {
   FILTER,
   PROJECTION,
   HASH_JOIN,
+  MERGE_JOIN,
   NESTED_LOOP_JOIN,
   INDEX_NESTED_LOOP_JOIN,
   HASH_AGG,
@@ -242,6 +243,45 @@ struct PhysicalHashJoinNode : PhysicalPlanNode {
         output_build_first(build_first) {
     children.push_back(std::move(build_child));
     children.push_back(std::move(probe_child));
+  }
+};
+
+// Per-key ordering direction & NULL placement shared by `PhysicalMergeJoinNode`
+// and `MergeJoinSource` (both children MUST deliver their join keys in this
+// exact order).
+struct MergeKeyOrder {
+  bool is_desc = false;
+  bool nulls_first = false;
+};
+
+// Streaming sort-merge join physical source (`children[0]` = left,
+// `children[1]` = right). Supports all 6 join types (`INNER`, `LEFT`, `RIGHT`,
+// `FULL`, `SEMI`, `ANTI`) with optional `residual_condition` evaluated over
+// `left || right`. Output schema is `left || right` (or `left` only for
+// `SEMI`/`ANTI`).
+struct PhysicalMergeJoinNode : PhysicalPlanNode {
+  JoinType join_type;
+  std::vector<std::unique_ptr<BoundExpr>> left_keys;
+  std::vector<std::unique_ptr<BoundExpr>> right_keys;
+  std::vector<MergeKeyOrder> key_order_specs;
+  std::unique_ptr<BoundExpr> residual_condition;
+
+  PhysicalMergeJoinNode(JoinType jt,
+                        std::vector<std::unique_ptr<BoundExpr>> l_keys,
+                        std::vector<std::unique_ptr<BoundExpr>> r_keys,
+                        std::vector<MergeKeyOrder> order_specs,
+                        std::unique_ptr<BoundExpr> residual,
+                        std::vector<ColumnSchema> out_schema,
+                        std::unique_ptr<PhysicalPlanNode> left_child,
+                        std::unique_ptr<PhysicalPlanNode> right_child)
+      : PhysicalPlanNode(PhysicalPlanKind::MERGE_JOIN, std::move(out_schema)),
+        join_type(jt),
+        left_keys(std::move(l_keys)),
+        right_keys(std::move(r_keys)),
+        key_order_specs(std::move(order_specs)),
+        residual_condition(std::move(residual)) {
+    children.push_back(std::move(left_child));
+    children.push_back(std::move(right_child));
   }
 };
 
@@ -601,6 +641,24 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
         visit(hj.probe_keys[i].get());
       }
       visit(hj.residual_condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      const size_t pair_count =
+          std::min(mj.left_keys.size(), mj.right_keys.size());
+      for (size_t i = 0; i < pair_count; ++i) {
+        visit(mj.left_keys[i].get());
+        visit(mj.right_keys[i].get());
+      }
+      for (size_t i = pair_count; i < mj.left_keys.size(); ++i) {
+        visit(mj.left_keys[i].get());
+      }
+      for (size_t i = pair_count; i < mj.right_keys.size(); ++i) {
+        visit(mj.right_keys[i].get());
+      }
+      visit(mj.residual_condition.get());
       return;
     }
 

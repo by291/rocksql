@@ -1102,6 +1102,13 @@ void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node) {
       AssertPhysicalExprSlotsResolved(hj.residual_condition.get());
       break;
     }
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      for (const auto& k : mj.left_keys) AssertPhysicalExprSlotsResolved(k.get());
+      for (const auto& k : mj.right_keys) AssertPhysicalExprSlotsResolved(k.get());
+      AssertPhysicalExprSlotsResolved(mj.residual_condition.get());
+      break;
+    }
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
       AssertPhysicalExprSlotsResolved(
           static_cast<const PhysicalNestedLoopJoinNode&>(node).condition.get());

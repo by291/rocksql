@@ -1738,6 +1738,27 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       return out;
     }
 
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      if (mj.children.size() < 2 || mj.children[0] == nullptr ||
+          mj.children[1] == nullptr) {
+        return std::vector<ColumnStatSource>(mj.schema.size());
+      }
+      auto l_srcs = ResolvePhysicalColumnSources(*mj.children[0], catalog);
+      if (mj.join_type == JoinType::SEMI || mj.join_type == JoinType::ANTI) {
+        return l_srcs;
+      }
+      auto r_srcs = ResolvePhysicalColumnSources(*mj.children[1], catalog);
+      if (mj.join_type == JoinType::LEFT || mj.join_type == JoinType::FULL) {
+        ClearPinnedConstants(&r_srcs);
+      }
+      if (mj.join_type == JoinType::RIGHT || mj.join_type == JoinType::FULL) {
+        ClearPinnedConstants(&l_srcs);
+      }
+      l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
+      return l_srcs;
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.children.size() < 2 || nlj.children[0] == nullptr ||
@@ -2718,6 +2739,66 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       return CostEstimate{out_rows, cost, std::min(startup, cost)};
     }
 
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      if (mj.children.size() < 2 || mj.children[0] == nullptr ||
+          mj.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& left = *mj.children[0];
+      const PhysicalPlanNode& right = *mj.children[1];
+      const CostEstimate l_est{left.estimated_rows, left.estimated_cost,
+                               left.estimated_startup_cost};
+      const CostEstimate r_est{right.estimated_rows, right.estimated_cost,
+                               right.estimated_startup_cost};
+
+      auto left_srcs = ResolvePhysicalColumnSources(left, catalog);
+      auto right_srcs = ResolvePhysicalColumnSources(right, catalog);
+
+      double total_sel = 1.0;
+      const size_t n_keys = std::min(mj.left_keys.size(), mj.right_keys.size());
+      for (size_t i = 0; i < n_keys; ++i) {
+        const auto* l_ref = UnwrapCastColumnRef(mj.left_keys[i].get());
+        const auto* r_ref = UnwrapCastColumnRef(mj.right_keys[i].get());
+        const ColumnStatSource* l_src =
+            (l_ref != nullptr && l_ref->col_idx < left_srcs.size())
+                ? &left_srcs[l_ref->col_idx]
+                : nullptr;
+        const ColumnStatSource* r_src =
+            (r_ref != nullptr && r_ref->col_idx < right_srcs.size())
+                ? &right_srcs[r_ref->col_idx]
+                : nullptr;
+        total_sel *= EstimateEquiJoinPairSelectivity(l_src, r_src, l_est.rows,
+                                                     r_est.rows);
+      }
+
+      if (mj.residual_condition != nullptr) {
+        std::vector<ColumnStatSource> cond_srcs;
+        cond_srcs.reserve(left_srcs.size() + right_srcs.size());
+        cond_srcs.insert(cond_srcs.end(), left_srcs.begin(), left_srcs.end());
+        cond_srcs.insert(cond_srcs.end(), right_srcs.begin(), right_srcs.end());
+        total_sel *=
+            EstimateSelectivity(mj.residual_condition.get(), cond_srcs);
+      }
+
+      const double inner_rows = l_est.rows * r_est.rows * total_sel;
+      double out_rows = inner_rows;
+      if (mj.join_type == JoinType::LEFT) {
+        out_rows = std::max(l_est.rows, inner_rows);
+      } else if (mj.join_type == JoinType::RIGHT) {
+        out_rows = std::max(r_est.rows, inner_rows);
+      } else if (mj.join_type == JoinType::FULL) {
+        out_rows = std::max(std::max(l_est.rows, r_est.rows), inner_rows);
+      } else if (mj.join_type == JoinType::SEMI) {
+        out_rows = std::min(l_est.rows, std::max(0.0, inner_rows));
+      } else if (mj.join_type == JoinType::ANTI) {
+        out_rows = std::max(
+            0.0, l_est.rows - std::min(l_est.rows, std::max(0.0, inner_rows)));
+      }
+
+      return EstimateMergeJoinCost(l_est, r_est, out_rows);
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.children.size() < 2 || nlj.children[0] == nullptr ||
@@ -3620,6 +3701,22 @@ CostEstimate CostModel::EstimateBoundedLimitCost(
 
   return CostEstimate{clamped_fetch, child_startup + run_cost * fetch_frac,
                       child_startup};
+}
+
+CostEstimate CostModel::EstimateMergeJoinCost(const CostEstimate& left_est,
+                                              const CostEstimate& right_est,
+                                              double out_rows) noexcept {
+  const double l_rows = std::max(0.0, left_est.rows);
+  const double r_rows = std::max(0.0, right_est.rows);
+  const double clamped_out = std::max(0.0, out_rows);
+
+  const double total_cost = left_est.cost + right_est.cost +
+                            (l_rows + r_rows) * 0.6 + clamped_out * 0.25;
+  const double startup_cost =
+      std::max(0.0, left_est.startup_cost) +
+      std::max(0.0, right_est.startup_cost);
+  return CostEstimate{clamped_out, total_cost,
+                      std::min(startup_cost, total_cost)};
 }
 
 }  // namespace rocksql

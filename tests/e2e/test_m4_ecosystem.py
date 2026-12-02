@@ -321,8 +321,8 @@ def test_subqueries_ctes_and_decorrelated_explain(
 
     rc_exp, out_exp = server.run_psql(f"{semi_ea_sql};\n{anti_ea_sql};")
     assert rc_exp == 0, out_exp
-    assert "HashJoin [SEMI]" in out_exp, out_exp
-    assert "HashJoin [ANTI]" in out_exp, out_exp
+    assert "HashJoin [SEMI]" in out_exp or "MergeJoin [SEMI]" in out_exp, out_exp
+    assert "HashJoin [ANTI]" in out_exp or "MergeJoin [ANTI]" in out_exp, out_exp
     assert "actual rows=" in out_exp, out_exp
 
     # 4. Verify all M4 subquery/CTE queries & plans cleanly via psycopg3.
@@ -336,7 +336,9 @@ def test_subqueries_ctes_and_decorrelated_explain(
 
         semi_plan = "\n".join(row[0] for row in conn.execute(semi_ea_sql).fetchall())
         anti_plan = "\n".join(row[0] for row in conn.execute(anti_ea_sql).fetchall())
-        assert "HashJoin [SEMI]" in semi_plan, semi_plan
+        assert (
+            "HashJoin [SEMI]" in semi_plan or "MergeJoin [SEMI]" in semi_plan
+        ), semi_plan
         assert "actual rows=" in semi_plan, semi_plan
         assert "HashJoin [ANTI]" in anti_plan, anti_plan
         assert "actual rows=" in anti_plan, anti_plan

@@ -45,6 +45,7 @@
 namespace rocksql {
 
 struct PhysicalPlanNode;
+class Pipeline;
 
 namespace detail {
 struct PipelineTelemetryTable;
@@ -1014,6 +1015,132 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
   size_t inner_row_cursor_ = 0;
   std::vector<uint8_t> inner_filter_passed_;
   DataChunk residual_cand_chunk_;
+};
+
+// =============================================================================
+// Streaming Sort-Merge Join Source (`MergeJoinSource`)
+// =============================================================================
+//
+// Pulls two ordered child `Pipeline`s lazily via `Pipeline::PullNextChunk()`,
+// compares join keys zero-copy via `RowLayout::CompareVectorColumns`, supports
+// all 6 join types (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`), handles
+// composite NULL keys safely without skipping matches, and buffers duplicate
+// right-side key groups in a `work_mem`-bounded `TupleDataCollection` that
+// spills seamlessly to `SequentialSpillFile` when needed.
+//
+// Member Destruction Order Invariant:
+//   - `tracker_` is declared BEFORE `right_group_tuples_` and
+//     `right_matched_flags_` so all tracked allocations release cleanly before
+//     `tracker_` destructs.
+//   - `group_spill_file_` is declared BEFORE `group_spill_reader_` so any open
+//     range reader closes before `group_spill_file_` unlinks.
+class MergeJoinSource final : public PhysicalSource {
+ public:
+  MergeJoinSource(JoinType join_type,
+                  std::unique_ptr<Pipeline> left_pipe,
+                  std::unique_ptr<Pipeline> right_pipe,
+                  std::vector<LogicalType> left_types,
+                  std::vector<LogicalType> right_types,
+                  std::vector<LogicalType> output_types,
+                  std::vector<std::unique_ptr<BoundExpr>> left_keys,
+                  std::vector<std::unique_ptr<BoundExpr>> right_keys,
+                  std::vector<SortOrderSpec> key_order_specs,
+                  std::unique_ptr<BoundExpr> residual_condition,
+                  const ExecContext* exec_ctx = nullptr,
+                  detail::PipelineTelemetryTable* telemetry = nullptr,
+                  const PhysicalPlanNode* plan_node = nullptr);
+
+  ~MergeJoinSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  enum class State : uint8_t {
+    INIT = 0,
+    MERGE_ADVANCE = 1,
+    EMIT_GROUP_MATCHES = 2,
+    EMIT_UNMATCHED_RIGHT_GROUP = 3,
+    DRAIN_LEFT_TAIL = 4,
+    DRAIN_RIGHT_TAIL = 5,
+    DONE = 6,
+  };
+
+  struct StreamCursor {
+    Pipeline* pipe = nullptr;
+    std::vector<std::unique_ptr<BoundExpr>> key_exprs;
+    DataChunk data_chunk;
+    std::vector<Vector> key_vecs;
+    size_t row_idx = 0;
+    bool valid = false;
+    bool eof = false;
+
+    [[nodiscard]] Status Advance(const ExecContext* exec_ctx);
+    [[nodiscard]] bool CurrentKeyHasNull() const noexcept;
+  };
+
+  [[nodiscard]] Status LoadRightGroup();
+  void ClearRightGroup() noexcept;
+  [[nodiscard]] Status RewindRightGroupReader();
+  [[nodiscard]] Result<const uint8_t*> ReadNextGroupRightRow();
+  [[nodiscard]] Result<bool> EvaluateResidual(const uint8_t* right_row_ptr);
+  void WriteLeftCells(DataChunk* out, size_t out_row) const;
+  void WriteRightCursorCells(DataChunk* out, size_t out_row) const;
+  void WriteNullRange(DataChunk* out, size_t start_col, size_t col_count,
+                      size_t out_row) const;
+  void ReportTelemetry() noexcept;
+
+  // Declared FIRST for safe destruction order.
+  MemoryTracker tracker_;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string spill_dir_;
+
+  JoinType join_type_ = JoinType::INNER;
+  std::vector<LogicalType> left_types_;
+  std::vector<LogicalType> right_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<SortOrderSpec> key_order_specs_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+
+  RowLayout key_layout_;
+  RowLayout right_layout_;
+  RowLayout::RowBuffer group_key_buf_;
+  RowLayout::RowBuffer spill_right_row_buf_;
+
+  // `group_spill_file_` declared BEFORE `group_spill_reader_`!
+  SequentialSpillFile group_spill_file_;
+  std::optional<SequentialSpillFile::Reader> group_spill_reader_;
+  std::unique_ptr<TupleDataCollection> right_group_tuples_;
+  std::vector<uint8_t> right_matched_flags_;
+  uint64_t matched_flags_tracked_bytes_ = 0;
+  std::string spill_rec_buf_;
+
+  bool group_spilled_ = false;
+  uint64_t group_row_count_ = 0;
+  uint64_t group_scan_pos_ = 0;
+  bool left_row_matched_ = false;
+
+  std::unique_ptr<Pipeline> left_pipe_;
+  std::unique_ptr<Pipeline> right_pipe_;
+  StreamCursor left_cursor_;
+  StreamCursor right_cursor_;
+
+  // Reusable 1-row buffer for evaluating optional `residual_condition_`.
+  DataChunk eval_chunk_;
+  Vector eval_out_;
+  bool eval_chunk_init_ = false;
+
+  State state_ = State::INIT;
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  bool closed_ = false;
 };
 
 }  // namespace rocksql

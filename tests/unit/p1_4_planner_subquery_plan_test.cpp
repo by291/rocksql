@@ -149,6 +149,17 @@ void CollectPlanSubqueries(const PhysicalPlanNode& node,
       CollectSubqueryExprs(topn.offset.get(), out);
       break;
     }
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      for (const auto& k : mj.left_keys) {
+        CollectSubqueryExprs(k.get(), out);
+      }
+      for (const auto& k : mj.right_keys) {
+        CollectSubqueryExprs(k.get(), out);
+      }
+      CollectSubqueryExprs(mj.residual_condition.get(), out);
+      break;
+    }
     default:
       break;
   }

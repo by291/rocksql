@@ -108,6 +108,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg.cpp
   src/execution/operators/hash_join.cpp
+  src/execution/operators/merge_join.cpp
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/index_nested_loop_join.cpp
   src/execution/operators/union_table_func.cpp
@@ -264,6 +265,7 @@ if(BUILD_TESTING)
     tests/integration/p3_2a_cbo_ec_outerjoin_test.cpp
     tests/integration/p3_2b_sort_elim_test.cpp
     tests/integration/p3_2b_topn_test.cpp
+    tests/integration/p3_2b_merge_join_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

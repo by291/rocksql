@@ -713,6 +713,45 @@ std::string FormatNodeLine(
       return fmt::to_string(buf);
     }
 
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      const std::vector<ColumnSchema>* left_schema =
+          (mj.children.size() > 0 && mj.children[0] != nullptr)
+              ? &mj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* right_schema =
+          (mj.children.size() > 1 && mj.children[1] != nullptr)
+              ? &mj.children[1]->schema
+              : nullptr;
+
+      std::vector<std::string> key_pairs;
+      const size_t n_keys = std::min(mj.left_keys.size(), mj.right_keys.size());
+      key_pairs.reserve(n_keys);
+      for (size_t i = 0; i < n_keys; ++i) {
+        key_pairs.push_back(fmt::format(
+            "{} = {}",
+            FormatBoundExpr(mj.left_keys[i].get(), left_schema, false,
+                            subplan_labels),
+            FormatBoundExpr(mj.right_keys[i].get(), right_schema, false,
+                            subplan_labels)));
+      }
+
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "MergeJoin [{}] (keys=[{}]",
+                     JoinTypeLabel(mj.join_type), fmt::join(key_pairs, ", "));
+      if (mj.residual_condition != nullptr) {
+        const std::vector<ColumnSchema> cond_schema =
+            CombineSchemasForExplain(left_schema, right_schema);
+        fmt::format_to(
+            out, ", residual={}",
+            FormatBoundExpr(mj.residual_condition.get(), &cond_schema, false,
+                            subplan_labels));
+      }
+      fmt::format_to(out, ")");
+      return fmt::to_string(buf);
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.condition == nullptr) {

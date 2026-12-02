@@ -672,6 +672,75 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::MERGE_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 physical operator execution not yet "
+            "implemented");
+      }
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      if (mj.children.size() != 2 || mj.children[0] == nullptr ||
+          mj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalMergeJoinNode expected 2 children");
+      }
+
+      // Build left & right child pipelines (any upstream blocking stages such
+      // as `Sort` / `HashAgg` are appended to `pipelines` BEFORE the root
+      // pipeline so they execute to completion first).
+      std::unique_ptr<PhysicalSource> left_src;
+      const PhysicalPlanNode* left_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> left_ops;
+      std::vector<const PhysicalPlanNode*> left_op_plans;
+      if (Status st = BuildPipelineChain(*mj.children[0], txn, allow_m3,
+                                         exec_ctx, telemetry, pipelines,
+                                         &left_src, &left_src_plan, &left_ops,
+                                         &left_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      std::unique_ptr<PhysicalSource> right_src;
+      const PhysicalPlanNode* right_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> right_ops;
+      std::vector<const PhysicalPlanNode*> right_op_plans;
+      if (Status st = BuildPipelineChain(*mj.children[1], txn, allow_m3,
+                                         exec_ctx, telemetry, pipelines,
+                                         &right_src, &right_src_plan,
+                                         &right_ops, &right_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      auto left_pipe = std::make_unique<Pipeline>(
+          std::move(left_src), std::move(left_ops), /*sink=*/nullptr,
+          left_src_plan, std::move(left_op_plans), /*sink_plan_node=*/nullptr,
+          telemetry, exec_ctx);
+      auto right_pipe = std::make_unique<Pipeline>(
+          std::move(right_src), std::move(right_ops), /*sink=*/nullptr,
+          right_src_plan, std::move(right_op_plans), /*sink_plan_node=*/nullptr,
+          telemetry, exec_ctx);
+
+      std::vector<SortOrderSpec> order_specs;
+      order_specs.reserve(mj.key_order_specs.size());
+      for (const MergeKeyOrder& ko : mj.key_order_specs) {
+        order_specs.push_back(SortOrderSpec{ko.is_desc, ko.nulls_first});
+      }
+
+      *out_source = std::make_unique<MergeJoinSource>(
+          mj.join_type, std::move(left_pipe), std::move(right_pipe),
+          ExtractSchemaTypes(mj.children[0]->schema),
+          ExtractSchemaTypes(mj.children[1]->schema),
+          ExtractSchemaTypes(mj.schema), CloneBoundExprs(mj.left_keys),
+          CloneBoundExprs(mj.right_keys), std::move(order_specs),
+          mj.residual_condition ? mj.residual_condition->Clone() : nullptr,
+          exec_ctx, telemetry, &node);
+      *out_source_plan = &node;
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       if (!allow_m3) {
         return Status::Error(
@@ -1064,6 +1133,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::HASH_JOIN:
+    case PhysicalPlanKind::MERGE_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(

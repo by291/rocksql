@@ -839,4 +839,113 @@ PhysicalProperties DeriveSortProperties(
   return out;
 }
 
+PhysicalProperties PropagateMergeJoinProperties(
+    JoinType join_type, const PhysicalProperties& left_props,
+    const PhysicalProperties& right_props,
+    const std::vector<std::unique_ptr<BoundExpr>>& left_keys,
+    const std::vector<std::unique_ptr<BoundExpr>>& right_keys,
+    const std::vector<MergeKeyOrder>& key_order_specs) {
+  PhysicalProperties out;
+
+  // `FULL` outer join interleaves unmatched right rows (with NULL-padded left
+  // keys) into the output stream, so neither side's key order is monotonic.
+  if (join_type == JoinType::FULL || join_type == JoinType::CROSS) {
+    return out;
+  }
+
+  const size_t n_keys = std::min({left_keys.size(), right_keys.size(),
+                                  key_order_specs.size()});
+
+  if (join_type == JoinType::INNER) {
+    out.constant_bindings = left_props.constant_bindings;
+    out.constant_bindings.insert(right_props.constant_bindings.begin(),
+                                 right_props.constant_bindings.end());
+
+    out.non_null_bindings = left_props.non_null_bindings;
+    out.non_null_bindings.insert(right_props.non_null_bindings.begin(),
+                                 right_props.non_null_bindings.end());
+
+    out.eq_classes = left_props.eq_classes;
+    RemapEquivalenceClasses(
+        right_props.eq_classes, &out.eq_classes,
+        [](ColumnBinding b, std::vector<ColumnBinding>* dst) {
+          dst->push_back(b);
+        });
+
+    for (size_t i = 0; i < n_keys; ++i) {
+      const auto* l_ref = AsDirectValidColRef(left_keys[i].get());
+      const auto* r_ref = AsDirectValidColRef(right_keys[i].get());
+      if (l_ref != nullptr && r_ref != nullptr &&
+          l_ref->return_type == r_ref->return_type) {
+        out.eq_classes.AddColumnEquality(l_ref->binding, l_ref->return_type, "",
+                                         r_ref->binding, r_ref->return_type, "");
+        out.non_null_bindings.insert(l_ref->binding);
+        out.non_null_bindings.insert(r_ref->binding);
+      } else {
+        if (l_ref != nullptr) {
+          out.non_null_bindings.insert(l_ref->binding);
+        }
+        if (r_ref != nullptr) {
+          out.non_null_bindings.insert(r_ref->binding);
+        }
+      }
+    }
+
+    // Emit leading key ordering prefix (either `l_ref` or `r_ref` works since
+    // direct pairs were merged into `out.eq_classes`).
+    for (size_t i = 0; i < n_keys; ++i) {
+      const auto* l_ref = AsDirectValidColRef(left_keys[i].get());
+      const auto* r_ref = AsDirectValidColRef(right_keys[i].get());
+      if (l_ref != nullptr) {
+        out.order.keys.push_back(OrderKey{l_ref->binding,
+                                          key_order_specs[i].is_desc,
+                                          key_order_specs[i].nulls_first});
+      } else if (r_ref != nullptr) {
+        out.order.keys.push_back(OrderKey{r_ref->binding,
+                                          key_order_specs[i].is_desc,
+                                          key_order_specs[i].nulls_first});
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  if (join_type == JoinType::LEFT || join_type == JoinType::SEMI ||
+      join_type == JoinType::ANTI) {
+    // Only the preserved left side's properties survive; right side may be
+    // NULL-padded (`LEFT`) or omitted (`SEMI`/`ANTI`).
+    out.constant_bindings = left_props.constant_bindings;
+    out.non_null_bindings = left_props.non_null_bindings;
+    out.eq_classes = left_props.eq_classes;
+
+    for (size_t i = 0; i < n_keys; ++i) {
+      const auto* l_ref = AsDirectValidColRef(left_keys[i].get());
+      if (l_ref == nullptr) {
+        break;
+      }
+      out.order.keys.push_back(OrderKey{l_ref->binding,
+                                        key_order_specs[i].is_desc,
+                                        key_order_specs[i].nulls_first});
+    }
+    return out;
+  }
+
+  // `JoinType::RIGHT`: only the preserved right side's properties survive.
+  out.constant_bindings = right_props.constant_bindings;
+  out.non_null_bindings = right_props.non_null_bindings;
+  out.eq_classes = right_props.eq_classes;
+
+  for (size_t i = 0; i < n_keys; ++i) {
+    const auto* r_ref = AsDirectValidColRef(right_keys[i].get());
+    if (r_ref == nullptr) {
+      break;
+    }
+    out.order.keys.push_back(OrderKey{r_ref->binding,
+                                      key_order_specs[i].is_desc,
+                                      key_order_specs[i].nulls_first});
+  }
+  return out;
+}
+
 }  // namespace rocksql
