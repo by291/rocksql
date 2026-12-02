@@ -437,6 +437,51 @@ struct HashAggState {
     uint32_t depth = 0;
   };
 
+  // Per-aggregate spillable `(group_id, arg_0, ..., arg_{m-1})` deduplicator
+  // backing generalized `agg(DISTINCT ...)` for both global (`num_group_cols ==
+  // 0`) and grouped aggregation.
+  //
+  // Memory & Spill Contract:
+  //   - `keys` and `ht` register all allocated bytes against `HashAggState::tracker`.
+  //   - When resident memory exceeds `work_mem`, `DistinctAggTracker` freezes
+  //     its in-memory `ht` (continuing to skip already-seen tuples in O(1)) and
+  //     streams unseen `(group_id, args...)` tuples to 16 Grace-Hash spill
+  //     partitions. `FinalizeActiveGroupsToResults` drops the frozen in-memory
+  //     table and drains each spilled partition one at a time with recursive
+  //     Partition-Freeze skew splitting.
+  struct DistinctAggTracker {
+    explicit DistinctAggTracker(RowLayout key_layout, MemoryTracker* mem_tracker)
+        : layout(std::move(key_layout)),
+          keys(std::make_unique<TupleDataCollection>(layout, mem_tracker)),
+          ht(mem_tracker) {}
+
+    ~DistinctAggTracker() noexcept { Reset(); }
+
+    DistinctAggTracker(const DistinctAggTracker&) = delete;
+    DistinctAggTracker& operator=(const DistinctAggTracker&) = delete;
+
+    // Resets in-memory hash/tuple buffers and unlinks any open spill partitions.
+    void Reset() noexcept {
+      ht.Reset();
+      if (keys != nullptr) {
+        keys->Reset();
+      }
+      for (SequentialSpillFile& part : spill_partitions) {
+        part.Reset();
+      }
+      spill_partitions.clear();
+      spilled = false;
+    }
+
+    RowLayout layout;
+    std::unique_ptr<TupleDataCollection> keys;
+    LinearProbingHashTable ht;
+    std::vector<SequentialSpillFile> spill_partitions;
+    bool spilled = false;
+  };
+
+  static constexpr size_t kInvalidColOffset = static_cast<size_t>(-1);
+
   explicit HashAggState(const ExecContext* ctx = nullptr,
                         detail::PipelineTelemetryTable* tel = nullptr,
                         const PhysicalPlanNode* node = nullptr);
@@ -449,7 +494,8 @@ struct HashAggState {
   void SyncGroupVecTrackedBytes() noexcept;
 
   // Destroys every initialized aggregate state across active groups and
-  // releases over-aligned buffers, `group_ht`, and `group_keys`.
+  // releases over-aligned buffers, `group_ht`, `group_keys`, and all active
+  // `distinct_trackers`.
   void DestroyActiveGroups() noexcept;
 
   // Idempotently reports peak memory and unreported spill deltas to telemetry.
@@ -473,10 +519,12 @@ struct HashAggState {
   RowLayout group_layout;
   RowLayout spill_layout;
   std::vector<size_t> arg_col_offsets;
+  std::vector<size_t> filter_col_offsets;
 
   std::unique_ptr<TupleDataCollection> group_keys;
   LinearProbingHashTable group_ht;
   std::vector<HashAggGroupState> groups;
+  std::vector<std::unique_ptr<DistinctAggTracker>> distinct_trackers;
   uint64_t tracked_group_state_bytes = 0;
   uint64_t tracked_group_vec_bytes = 0;
 

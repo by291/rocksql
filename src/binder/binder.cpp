@@ -2302,6 +2302,7 @@ void CollectViewExprDeps(
       for (const auto& a : agg.args) {
         CollectViewExprDeps(a.get(), view_state, out_cols);
       }
+      CollectViewExprDeps(agg.filter_expr.get(), view_state, out_cols);
       return;
     }
 

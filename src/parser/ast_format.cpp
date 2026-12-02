@@ -466,6 +466,9 @@ std::string FormatExpr(const Expr& expr) {
       if (e.agg_star) {
         out += "*";
       } else {
+        if (e.agg_distinct) {
+          out += "DISTINCT ";
+        }
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i > 0) {
             out += ", ";
@@ -474,6 +477,9 @@ std::string FormatExpr(const Expr& expr) {
         }
       }
       out += ")";
+      if (e.agg_filter != nullptr) {
+        out += " FILTER (WHERE " + FormatExpr(*e.agg_filter) + ")";
+      }
       return out;
     }
 

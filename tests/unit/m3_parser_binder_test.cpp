@@ -627,8 +627,6 @@ TEST(M3ParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections
       "SELECT * FROM (ledger a JOIN ledger b ON a.id = b.id) AS j",
       "SELECT id FROM ledger ORDER BY id USING <",
       "SELECT id FROM ledger ORDER BY id FETCH FIRST 2 ROWS WITH TIES",
-      "SELECT COUNT(DISTINCT dept) FROM ledger",
-      "SELECT COUNT(*) FILTER (WHERE id > 0) FROM ledger",
       "SELECT SUM(id ORDER BY id) FROM ledger",
       "SELECT SUM(id) OVER () FROM ledger",
       "SELECT dept FROM ledger GROUP BY ROLLUP(dept)",

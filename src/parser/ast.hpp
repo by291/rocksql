@@ -307,19 +307,28 @@ struct CoalesceExpr : Expr {
 
 // Unbound scalar or aggregate function call (`ABS`, `LOWER`, `UPPER`, `LENGTH`,
 // `NULLIF`, `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+// Unbound SQL function or aggregate invocation (`fn(arg0, arg1, ...)`).
 // `func_name` is ASCII-lowercased and stripped of `pg_catalog.` schema prefix.
-// `agg_star == true` represents `*` wildcard argument (`COUNT(*)`).
+//   - `agg_star == true` represents `*` wildcard argument (`COUNT(*)`).
+//   - `agg_distinct == true` marks aggregate-level `DISTINCT` deduplication
+//     (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, `STRING_AGG(DISTINCT x, ',')`).
+//   - `agg_filter` holds the optional `FILTER (WHERE <bool_expr>)` predicate.
 struct FuncCallExpr : Expr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
   bool agg_star = false;
+  bool agg_distinct = false;
+  std::unique_ptr<Expr> agg_filter;
 
   FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
-               bool is_agg_star = false)
+               bool is_agg_star = false, bool is_agg_distinct = false,
+               std::unique_ptr<Expr> filter = nullptr)
       : Expr(ExprKind::FUNC_CALL),
         func_name(std::move(name)),
         args(std::move(arguments)),
-        agg_star(is_agg_star) {}
+        agg_star(is_agg_star),
+        agg_distinct(is_agg_distinct),
+        agg_filter(std::move(filter)) {}
 };
 
 // Unbound expression subquery (`EXISTS (SELECT ...)`, `test IN (SELECT ...)`,

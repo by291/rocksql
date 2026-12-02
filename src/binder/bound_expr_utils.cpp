@@ -610,7 +610,10 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
           (aa.func != nullptr && ab.func != nullptr &&
            aa.func->name == ab.func->name);
       if (!same_func || aa.is_star != ab.is_star ||
-          aa.args.size() != ab.args.size()) {
+          aa.is_distinct != ab.is_distinct ||
+          aa.args.size() != ab.args.size() ||
+          !NullableBoundExprEqualsImpl(aa.filter_expr.get(),
+                                       ab.filter_expr.get(), env)) {
         return false;
       }
       for (size_t i = 0; i < aa.args.size(); ++i) {

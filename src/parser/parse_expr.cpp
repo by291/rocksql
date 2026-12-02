@@ -917,15 +917,11 @@ bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
-  // Reject unsupported aggregate/window modifiers (DISTINCT, FILTER, ORDER BY,
-  // WITHIN GROUP, VARIADIC, OVER) cleanly with SQLSTATE `0A000`.
-  if (fc.agg_distinct) return Unsupported("DISTINCT in function call");
+  // Reject unsupported aggregate/window modifiers (ORDER BY inside agg,
+  // WITHIN GROUP, VARIADIC, OVER — OVER is enabled in Pillar 4) with `0A000`.
   if (fc.over != nullptr) return Unsupported("window functions (OVER)");
   if (!PbNodes(fc.agg_order, fc.n_agg_order).empty()) {
     return Unsupported("ORDER BY in function call");
-  }
-  if (fc.agg_filter != nullptr) {
-    return Unsupported("FILTER clause on function call");
   }
   if (fc.agg_within_group) return Unsupported("WITHIN GROUP in function call");
   if (fc.func_variadic) return Unsupported("VARIADIC function call");
@@ -951,6 +947,12 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
     return Unsupported(fmt::format("function '{}'", func_name));
   }
 
+  // `COUNT(DISTINCT *)` is invalid SQL syntax in PostgreSQL (`42601`).
+  if (fc.agg_star && fc.agg_distinct) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "cannot use DISTINCT with '*' in function call");
+  }
+
   const auto raw_args = PbNodes(fc.args, fc.n_args);
   std::vector<std::unique_ptr<ast::Expr>> args;
   if (!raw_args.empty()) {
@@ -966,8 +968,16 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
     }
   }
 
-  return std::make_unique<ast::FuncCallExpr>(func_name, std::move(args),
-                                             fc.agg_star != 0);
+  std::unique_ptr<ast::Expr> agg_filter;
+  if (fc.agg_filter != nullptr) {
+    auto f_res = ParseExpr(fc.agg_filter);
+    if (!f_res.ok()) return f_res.status();
+    agg_filter = std::move(f_res.value());
+  }
+
+  return std::make_unique<ast::FuncCallExpr>(
+      func_name, std::move(args), fc.agg_star != 0, fc.agg_distinct != 0,
+      std::move(agg_filter));
 }
 
 // -----------------------------------------------------------------------------
@@ -1604,7 +1614,8 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
         cloned_args.push_back(arg ? CloneExpr(*arg) : nullptr);
       }
       return std::make_unique<ast::FuncCallExpr>(
-          e.func_name, std::move(cloned_args), e.agg_star);
+          e.func_name, std::move(cloned_args), e.agg_star, e.agg_distinct,
+          e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr);
     }
     case ast::ExprKind::SUBQUERY: {
       const auto& e = static_cast<const ast::SubqueryExpr&>(expr);

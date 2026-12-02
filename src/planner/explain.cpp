@@ -406,17 +406,28 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       const std::string_view label =
           (agg.func != nullptr) ? agg.func->explain_name
                                 : std::string_view{"UNKNOWN"};
+
+      std::string out;
       if (agg.is_star) {
-        return fmt::format("{}(*)", label);
+        out = fmt::format("{}(*)", label);
+      } else {
+        std::vector<std::string> args;
+        args.reserve(agg.args.size());
+        for (const auto& arg : agg.args) {
+          args.push_back(
+              FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
+        }
+        out = fmt::format("{}({}{})", label, agg.is_distinct ? "DISTINCT " : "",
+                          fmt::join(args, ", "));
       }
 
-      std::vector<std::string> args;
-      args.reserve(agg.args.size());
-      for (const auto& arg : agg.args) {
-        args.push_back(
-            FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
+      if (agg.filter_expr != nullptr) {
+        out += fmt::format(
+            " FILTER (WHERE {})",
+            FormatBoundExpr(agg.filter_expr.get(), input_schema, false,
+                            subplan_labels));
       }
-      return fmt::format("{}({})", label, fmt::join(args, ", "));
+      return out;
     }
 
     case BoundExprKind::SUBQUERY: {

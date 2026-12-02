@@ -271,7 +271,6 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT * FROM a NATURAL JOIN b",
       "SELECT * FROM LATERAL (SELECT 1) sub",
       "SELECT 1 < ALL (SELECT 1)",
-      "SELECT COUNT(DISTINCT id) FROM t",
       "SELECT 1 INTERSECT SELECT 2",
       "GRANT SELECT ON t TO PUBLIC",
       "CREATE TABLE t (x INET)",

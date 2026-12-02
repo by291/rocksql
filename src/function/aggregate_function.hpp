@@ -58,6 +58,8 @@ struct AggregateExecSpec {
   std::vector<LogicalType> arg_types;
   LogicalType return_type{TypeId::INVALID};
   size_t state_offset = 0;
+  bool is_distinct = false;
+  bool has_filter = false;
 };
 
 // -----------------------------------------------------------------------------

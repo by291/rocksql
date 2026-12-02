@@ -493,19 +493,29 @@ struct BoundScalarFuncExpr : BoundExpr {
 // Bound aggregate invocation referencing an immutable descriptor owned by
 // `FunctionRegistry::Instance()` (e.g., `COUNT(*)`, `COUNT(x)`, `SUM(x)`,
 // `AVG(x)`, `MIN(x)`, `MAX(x)`, `STRING_AGG(x, delim)`, `BOOL_AND(x)`,
-// `BOOL_OR(x)`). When `is_star == true` (`COUNT(*)`), `args` is empty.
+// `BOOL_OR(x)`).
+//   - `is_star == true` represents `COUNT(*)` (`args` is empty).
+//   - `is_distinct == true` deduplicates `(arg_0, ..., arg_{m-1})` per group
+//     using PG `IS NOT DISTINCT FROM` equality prior to `AggregateFunction::update`.
+//   - `filter_expr` holds the optional `BOOL` predicate from `FILTER (WHERE ...)`;
+//     only rows where `filter_expr` evaluates to `TRUE` enter the aggregate.
 struct BoundAggExpr : BoundExpr {
   const AggregateFunction* func = nullptr;
   std::vector<std::unique_ptr<BoundExpr>> args;
   bool is_star = false;
+  bool is_distinct = false;
+  std::unique_ptr<BoundExpr> filter_expr;
 
   BoundAggExpr(const AggregateFunction* fn, LogicalType ret_type,
                std::vector<std::unique_ptr<BoundExpr>> operands,
-               bool star = false)
+               bool star = false, bool distinct = false,
+               std::unique_ptr<BoundExpr> filter = nullptr)
       : BoundExpr(BoundExprKind::AGGREGATE, ret_type),
         func(fn),
         args(std::move(operands)),
-        is_star(star) {}
+        is_star(star),
+        is_distinct(distinct),
+        filter_expr(std::move(filter)) {}
 
   [[nodiscard]] std::unique_ptr<BoundAggExpr> CloneAgg() const {
     std::vector<std::unique_ptr<BoundExpr>> cloned;
@@ -513,8 +523,9 @@ struct BoundAggExpr : BoundExpr {
     for (const auto& a : args) {
       cloned.push_back(a ? a->Clone() : nullptr);
     }
-    return std::make_unique<BoundAggExpr>(func, return_type, std::move(cloned),
-                                          is_star);
+    return std::make_unique<BoundAggExpr>(
+        func, return_type, std::move(cloned), is_star, is_distinct,
+        filter_expr ? filter_expr->Clone() : nullptr);
   }
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
