@@ -44,6 +44,24 @@ const BoundColumnRefExpr* AsDirectValidColRef(const BoundExpr* expr) noexcept {
   return ref->binding.IsValid() ? ref : nullptr;
 }
 
+// Returns the underlying `BoundColumnRefExpr` if `expr` is either a direct
+// column ref or a strictly order-preserving lossless widening cast
+// (`INT4 -> INT8`), which preserves `<`, `=`, and `NULL` identically.
+const BoundColumnRefExpr* AsOrderPreservingValidColRef(
+    const BoundExpr* expr) noexcept {
+  if (const auto* direct = AsDirectValidColRef(expr)) {
+    return direct;
+  }
+  if (expr != nullptr && expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.return_type.id == TypeId::INT8 && cast.arg != nullptr &&
+        cast.arg->return_type.id == TypeId::INT4) {
+      return AsDirectValidColRef(cast.arg.get());
+    }
+  }
+  return nullptr;
+}
+
 // Re-inserts every multi-member equivalence class from `src` whose members map
 // via `remap_fn` into `dst` (preserving exact `member_type`).
 template <typename RemapFn>
@@ -161,10 +179,12 @@ bool OrderSatisfies(const PhysicalProperties& provided,
       continue;
     }
 
-    // Skip constant leading/intermediate keys in the provided stream.
+    // Skip constant keys and keys EC-equivalent to an earlier matched key in
+    // the provided stream (`WHERE a = b ORDER BY a, c` on `PK(a, b, c)`).
     while (prov_idx < provided.order.keys.size() &&
-           IsBindingConstantInProps(provided,
-                                    provided.order.keys[prov_idx].binding)) {
+           (IsBindingConstantInProps(provided,
+                                     provided.order.keys[prov_idx].binding) ||
+            already_matched(provided.order.keys[prov_idx].binding))) {
       ++prov_idx;
     }
 
@@ -873,35 +893,35 @@ PhysicalProperties PropagateMergeJoinProperties(
         });
 
     for (size_t i = 0; i < n_keys; ++i) {
-      const auto* l_ref = AsDirectValidColRef(left_keys[i].get());
-      const auto* r_ref = AsDirectValidColRef(right_keys[i].get());
-      if (l_ref != nullptr && r_ref != nullptr &&
-          l_ref->return_type == r_ref->return_type) {
-        out.eq_classes.AddColumnEquality(l_ref->binding, l_ref->return_type, "",
-                                         r_ref->binding, r_ref->return_type, "");
-        out.non_null_bindings.insert(l_ref->binding);
-        out.non_null_bindings.insert(r_ref->binding);
-      } else {
-        if (l_ref != nullptr) {
-          out.non_null_bindings.insert(l_ref->binding);
-        }
-        if (r_ref != nullptr) {
-          out.non_null_bindings.insert(r_ref->binding);
-        }
+      const auto* l_direct = AsDirectValidColRef(left_keys[i].get());
+      const auto* r_direct = AsDirectValidColRef(right_keys[i].get());
+      if (l_direct != nullptr && r_direct != nullptr &&
+          l_direct->return_type == r_direct->return_type) {
+        out.eq_classes.AddColumnEquality(l_direct->binding,
+                                         l_direct->return_type, "",
+                                         r_direct->binding,
+                                         r_direct->return_type, "");
+      }
+      if (const auto* l_ord = AsOrderPreservingValidColRef(left_keys[i].get())) {
+        out.non_null_bindings.insert(l_ord->binding);
+      }
+      if (const auto* r_ord = AsOrderPreservingValidColRef(right_keys[i].get())) {
+        out.non_null_bindings.insert(r_ord->binding);
       }
     }
 
-    // Emit leading key ordering prefix (either `l_ref` or `r_ref` works since
-    // direct pairs were merged into `out.eq_classes`).
+    // Emit leading key ordering prefix (either `l_ord` or `r_ord` works for
+    // exact-type pairs via `out.eq_classes`, and lossless `INT4 -> INT8`
+    // widening casts preserve strict monotonicity on the underlying column).
     for (size_t i = 0; i < n_keys; ++i) {
-      const auto* l_ref = AsDirectValidColRef(left_keys[i].get());
-      const auto* r_ref = AsDirectValidColRef(right_keys[i].get());
-      if (l_ref != nullptr) {
-        out.order.keys.push_back(OrderKey{l_ref->binding,
+      const auto* l_ord = AsOrderPreservingValidColRef(left_keys[i].get());
+      const auto* r_ord = AsOrderPreservingValidColRef(right_keys[i].get());
+      if (l_ord != nullptr) {
+        out.order.keys.push_back(OrderKey{l_ord->binding,
                                           key_order_specs[i].is_desc,
                                           key_order_specs[i].nulls_first});
-      } else if (r_ref != nullptr) {
-        out.order.keys.push_back(OrderKey{r_ref->binding,
+      } else if (r_ord != nullptr) {
+        out.order.keys.push_back(OrderKey{r_ord->binding,
                                           key_order_specs[i].is_desc,
                                           key_order_specs[i].nulls_first});
       } else {
@@ -920,11 +940,11 @@ PhysicalProperties PropagateMergeJoinProperties(
     out.eq_classes = left_props.eq_classes;
 
     for (size_t i = 0; i < n_keys; ++i) {
-      const auto* l_ref = AsDirectValidColRef(left_keys[i].get());
-      if (l_ref == nullptr) {
+      const auto* l_ord = AsOrderPreservingValidColRef(left_keys[i].get());
+      if (l_ord == nullptr) {
         break;
       }
-      out.order.keys.push_back(OrderKey{l_ref->binding,
+      out.order.keys.push_back(OrderKey{l_ord->binding,
                                         key_order_specs[i].is_desc,
                                         key_order_specs[i].nulls_first});
     }
@@ -937,11 +957,11 @@ PhysicalProperties PropagateMergeJoinProperties(
   out.eq_classes = right_props.eq_classes;
 
   for (size_t i = 0; i < n_keys; ++i) {
-    const auto* r_ref = AsDirectValidColRef(right_keys[i].get());
-    if (r_ref == nullptr) {
+    const auto* r_ord = AsOrderPreservingValidColRef(right_keys[i].get());
+    if (r_ord == nullptr) {
       break;
     }
-    out.order.keys.push_back(OrderKey{r_ref->binding,
+    out.order.keys.push_back(OrderKey{r_ord->binding,
                                       key_order_specs[i].is_desc,
                                       key_order_specs[i].nulls_first});
   }

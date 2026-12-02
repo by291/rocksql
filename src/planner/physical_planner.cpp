@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/physical_properties.hpp"
@@ -430,13 +431,17 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
           scan_node->spec.index->key_columns.size() == 1;
 
       std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
-      variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
-      variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
       if (is_single_col_unique) {
-        variants.emplace_back(ScanDirection::FORWARD, true);
+        // Prefer `unique_nulls_first = false` (non-NULL `0x01` partition first)
+        // ahead of `true` so null-rejecting filters (`WHERE u IS NOT NULL`)
+        // never scan the `0x00` NULL partition before hitting non-NULL rows!
+        variants.emplace_back(ScanDirection::BACKWARD, false);
         variants.emplace_back(ScanDirection::FORWARD, false);
         variants.emplace_back(ScanDirection::BACKWARD, true);
-        variants.emplace_back(ScanDirection::BACKWARD, false);
+        variants.emplace_back(ScanDirection::FORWARD, true);
+      } else {
+        variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
+        variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
       }
 
       const ScanDirection orig_dir = scan_node->spec.scan_direction;
@@ -575,13 +580,17 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
         idx_opt->key_columns.size() == 1;
 
     std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
-    variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
-    variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
     if (is_single_col_unique) {
-      variants.emplace_back(ScanDirection::FORWARD, true);
+      // Prefer `unique_nulls_first = false` (`0x01` non-NULL partition first)
+      // so null-rejecting filters (`WHERE u IS NOT NULL LIMIT 5`) never scan
+      // the `0x00` NULL partition before reaching non-NULL rows.
       variants.emplace_back(ScanDirection::FORWARD, false);
-      variants.emplace_back(ScanDirection::BACKWARD, true);
       variants.emplace_back(ScanDirection::BACKWARD, false);
+      variants.emplace_back(ScanDirection::FORWARD, true);
+      variants.emplace_back(ScanDirection::BACKWARD, true);
+    } else {
+      variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
+      variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
     }
 
     for (const auto& [dir, unf] : variants) {
@@ -662,14 +671,54 @@ Result<LoweredPlan> LowerSingleChild(const LogicalPlanNode& logical,
                           enclosing_limit_rows, lctx);
 }
 
-// Returns true iff `expr` is a direct `BoundColumnRefExpr` with a valid
-// `ColumnBinding` (no cast or computed wrapper).
-const BoundColumnRefExpr* AsDirectColRef(const BoundExpr* expr) noexcept {
-  if (expr == nullptr || expr->kind != BoundExprKind::COLUMN_REF) {
+// Returns the underlying `BoundColumnRefExpr` if `expr` is either a direct
+// `BoundColumnRefExpr` with a valid `ColumnBinding` or a strictly
+// order-preserving lossless widening cast (`INT4 -> INT8`).
+const BoundColumnRefExpr* AsOrderPreservingColRef(
+    const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
     return nullptr;
   }
-  const auto* ref = static_cast<const BoundColumnRefExpr*>(expr);
-  return ref->binding.IsValid() ? ref : nullptr;
+  if (expr->kind == BoundExprKind::COLUMN_REF) {
+    const auto* ref = static_cast<const BoundColumnRefExpr*>(expr);
+    return ref->binding.IsValid() ? ref : nullptr;
+  }
+  if (expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.return_type.id == TypeId::INT8 && cast.arg != nullptr &&
+        cast.arg->return_type.id == TypeId::INT4 &&
+        cast.arg->kind == BoundExprKind::COLUMN_REF) {
+      const auto* ref = static_cast<const BoundColumnRefExpr*>(cast.arg.get());
+      return ref->binding.IsValid() ? ref : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+// Returns true iff `expr` contains a `VOLATILE` scalar function or nested
+// subquery. `MergeJoin` with an explicit child `Sort` evaluates key expressions
+// twice (once in `SortSink` and once in `MergeJoinSource`), so volatile or
+// subquery join keys MUST stay on `HashJoin` (which evaluates keys once/row).
+bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  bool unsafe = false;
+  VisitBoundExpr(*expr, [&unsafe](const BoundExpr& node) -> VisitControl {
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      if (sf.func == nullptr ||
+          sf.func->volatility == FunctionVolatility::VOLATILE) {
+        unsafe = true;
+        return VisitControl::STOP;
+      }
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      unsafe = true;
+      return VisitControl::STOP;
+    }
+    return VisitControl::CONTINUE;
+  });
+  return unsafe;
 }
 
 // Returns true iff `node` contains a nested `LogicalJoin` anywhere below it.
@@ -834,13 +883,24 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       (join.join_type == JoinType::INNER || join.join_type == JoinType::RIGHT);
 
   for (const OrderKey& req : required_order.keys) {
+    // Skip constant keys on the preserved side(s) (`WHERE a.k = 5 ORDER BY
+    // a.k ASC, a.y DESC`) instead of prematurely terminating alignment.
+    const bool req_is_const =
+        (left_preserved &&
+         IsBindingConstantInProps(left_base.props, req.binding)) ||
+        (right_preserved &&
+         IsBindingConstantInProps(right_base.props, req.binding));
+    if (req_is_const) {
+      continue;
+    }
+
     bool matched = false;
     for (size_t i = 0; i < n_keys; ++i) {
       if (key_used[i]) {
         continue;
       }
-      const auto* l_ref = AsDirectColRef(logical_left_keys[i].get());
-      const auto* r_ref = AsDirectColRef(logical_right_keys[i].get());
+      const auto* l_ref = AsOrderPreservingColRef(logical_left_keys[i].get());
+      const auto* r_ref = AsOrderPreservingColRef(logical_right_keys[i].get());
       const bool hit_left =
           left_preserved && l_ref != nullptr && l_ref->binding == req.binding;
       const bool hit_right =
@@ -867,8 +927,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   }
 
   // Reorder logical keys to match `key_perm` and construct child `OrderSpec`s
-  // ONLY for pure `BoundColumnRefExpr` key lists (general expressions or casts
-  // always receive an explicit `PhysicalSortNode` for soundness).
+  // for pure `BoundColumnRefExpr` or lossless `INT4 -> INT8` widening-cast key
+  // lists (arbitrary expressions always receive an explicit `PhysicalSortNode`).
   std::vector<std::unique_ptr<BoundExpr>> aligned_left_logical;
   std::vector<std::unique_ptr<BoundExpr>> aligned_right_logical;
   aligned_left_logical.reserve(n_keys);
@@ -878,20 +938,28 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   OrderSpec right_merge_req;
   bool left_all_direct_cols = true;
   bool right_all_direct_cols = true;
+  bool merge_keys_have_volatile = false;
 
   for (size_t k = 0; k < n_keys; ++k) {
     const size_t idx = key_perm[k];
     aligned_left_logical.push_back(logical_left_keys[idx]->Clone());
     aligned_right_logical.push_back(logical_right_keys[idx]->Clone());
 
-    if (const auto* l_ref = AsDirectColRef(aligned_left_logical.back().get())) {
+    if (ExprHasVolatileOrSubquery(aligned_left_logical.back().get()) ||
+        ExprHasVolatileOrSubquery(aligned_right_logical.back().get())) {
+      merge_keys_have_volatile = true;
+    }
+
+    if (const auto* l_ref =
+            AsOrderPreservingColRef(aligned_left_logical.back().get())) {
       left_merge_req.keys.push_back(OrderKey{
           l_ref->binding, aligned_order_specs[k].is_desc,
           aligned_order_specs[k].nulls_first});
     } else {
       left_all_direct_cols = false;
     }
-    if (const auto* r_ref = AsDirectColRef(aligned_right_logical.back().get())) {
+    if (const auto* r_ref =
+            AsOrderPreservingColRef(aligned_right_logical.back().get())) {
       right_merge_req.keys.push_back(OrderKey{
           r_ref->binding, aligned_order_specs[k].is_desc,
           aligned_order_specs[k].nulls_first});
@@ -926,6 +994,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   // ---------------------------------------------------------------------------
   // Candidate 1: Evaluate Streaming `PhysicalMergeJoinNode`
   // ---------------------------------------------------------------------------
+  // Disqualify `MergeJoin` when any join key contains a `VOLATILE` function or
+  // subquery, since `WrapChildWithMergeSort` + `MergeJoinSource` would evaluate
+  // the key expression twice per row and break sortedness / side effects.
   const bool left_base_ordered =
       left_all_direct_cols && OrderSatisfies(left_base.props, left_merge_req);
   const bool right_base_ordered =
@@ -950,7 +1021,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   std::optional<LoweredPlan> merge_candidate;
   double merge_eff_cost = std::numeric_limits<double>::infinity();
 
-  {
+  if (!merge_keys_have_volatile) {
     auto merge_left_keys = CloneExprList(aligned_left_logical);
     auto merge_right_keys = CloneExprList(aligned_right_logical);
     auto merge_residual = CloneExprList(logical_residual);
@@ -1576,15 +1647,18 @@ Result<LoweredPlan> LowerLogicalNode(
               ? std::optional<int64_t>{0}
               : CostModel::ExtractConstLimitValue(lim.offset.get());
       if (const_limit.has_value() && const_offset.has_value()) {
-        const double fetch = static_cast<double>(*const_offset) +
-                             static_cast<double>(*const_limit);
-        child_limit_rows = enclosing_limit_rows.has_value()
-                               ? std::min(*enclosing_limit_rows, fetch)
-                               : fetch;
-      } else if (lim.limit == nullptr && const_offset.has_value() &&
+        // Under an enclosing `LIMIT K`, an inner `OFFSET N LIMIT M` must still
+        // skip all `N` rows before delivering `min(K, M)` rows!
+        const double eff_limit =
+            enclosing_limit_rows.has_value()
+                ? std::min(*enclosing_limit_rows,
+                           static_cast<double>(*const_limit))
+                : static_cast<double>(*const_limit);
+        child_limit_rows = static_cast<double>(*const_offset) + eff_limit;
+      } else if (!const_limit.has_value() && const_offset.has_value() &&
                  enclosing_limit_rows.has_value()) {
         child_limit_rows =
-            *enclosing_limit_rows + static_cast<double>(*const_offset);
+            static_cast<double>(*const_offset) + *enclosing_limit_rows;
       }
 
       // Resolve `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:

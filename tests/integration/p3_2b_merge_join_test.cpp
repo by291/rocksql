@@ -435,5 +435,105 @@ TEST_F(P32bMergeJoinTest, SkewedDuplicateKeyGroupSpillsUnderWorkMemAndCleansUp) 
   sess.reset();
 }
 
+TEST_F(P32bMergeJoinTest,
+       ReviewFindingsVolatileKeyDisqualifiesMergeJoinWideningCastAndConstAlign) {
+  auto sess = std::make_unique<Session>(db_.get());
+
+  // 1. P0 #1: VOLATILE join key (`nextval`) MUST NOT choose MergeJoin (which
+  //    would evaluate the key twice per row across SortSink + MergeJoinSource!).
+  ASSERT_TRUE(sess->Execute("CREATE TABLE va (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE vb (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE SEQUENCE mj_vol_seq").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO va SELECT g FROM generate_series(1, 20) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO vb SELECT g FROM generate_series(1, 20) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE va").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE vb").ok());
+
+  {
+    const std::string sql =
+        "SELECT va.id, vb.id FROM va JOIN vb "
+        "ON (va.id * 0 + nextval('mj_vol_seq'))::int = vb.id "
+        "ORDER BY vb.id LIMIT 5";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_EQ(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    const auto rows = QueryRows(*sess, sql);
+    ASSERT_EQ(rows.size(), 5u);
+    // `nextval('mj_vol_seq')` must have advanced ONCE per `va` row (20 total,
+    // NOT 40!), so the next `nextval` is 21.
+    const auto seq_next = QueryRows(*sess, "SELECT nextval('mj_vol_seq')");
+    ASSERT_EQ(seq_next.size(), 1u);
+    EXPECT_EQ(seq_next[0][0], "21");
+  }
+
+  // 2. P2 #5: Lossless `INT4 -> INT8` widening cast across PK-ordered tables
+  //    selects `MergeJoin` with ZERO input Sorts!
+  ASSERT_TRUE(sess->Execute("CREATE TABLE t4 (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t8 (id BIGINT PRIMARY KEY, w INT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t4 SELECT g, g * 2 "
+                            "FROM generate_series(1, 50) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO t8 SELECT g, g * 3 "
+                            "FROM generate_series(1, 50) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE t4").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE t8").ok());
+
+  {
+    const std::string sql =
+        "SELECT t4.id, t8.w FROM t4 JOIN t8 ON t4.id = t8.id "
+        "ORDER BY t4.id ASC LIMIT 5";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("MergeJoin [INNER]"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+
+    const auto rows = QueryRows(*sess, sql);
+    ASSERT_EQ(rows.size(), 5u);
+    EXPECT_EQ(rows[0][0], "1");
+    EXPECT_EQ(rows[4][0], "5");
+  }
+
+  // 3. P2 #4: Leading constant `WHERE a.k = 5 ORDER BY a.k ASC, a.y DESC`
+  //    still aligns MergeJoin on `y DESC` and eliminates Sort!
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE ca (k INT NOT NULL, y INT NOT NULL, "
+                    "PRIMARY KEY (k, y))")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE cb (y INT PRIMARY KEY, w INT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO ca SELECT 5, g "
+                            "FROM generate_series(1, 40) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO cb SELECT g, g * 10 "
+                            "FROM generate_series(1, 40) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE ca").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE cb").ok());
+
+  {
+    const std::string sql =
+        "SELECT ca.k, ca.y, cb.w FROM ca JOIN cb ON ca.y = cb.y "
+        "WHERE ca.k = 5 ORDER BY ca.k ASC, ca.y DESC LIMIT 5";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("MergeJoin [INNER]"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+
+    const auto rows = QueryRows(*sess, sql);
+    ASSERT_EQ(rows.size(), 5u);
+    EXPECT_EQ(rows[0][1], "40");
+    EXPECT_EQ(rows[4][1], "36");
+  }
+
+  sess.reset();
+}
+
 }  // namespace
 }  // namespace rocksql

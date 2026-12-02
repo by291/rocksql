@@ -395,5 +395,113 @@ TEST_F(P32bSortElimTest, BackwardOrderedScanMvccRyowAndSerializableSsi) {
   s2.reset();
 }
 
+TEST_F(P32bSortElimTest,
+       ReviewFindingsUniqueNullPartitionSkipNestedLimitAndEcPrefixSkip) {
+  auto sess = std::make_unique<Session>(db_.get());
+
+  // 1. P1 #3: Nullable single-column `UNIQUE(u)` with `WHERE u IS NOT NULL`
+  //    and `ORDER BY u DESC LIMIT 3` MUST scan `0x01` non-NULL partition FIRST
+  //    (`unique_nulls_first = false`) rather than reading all 200 NULL rows!
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE sparse_u ("
+                    "id INT PRIMARY KEY, "
+                    "u INT UNIQUE, "
+                    "pad TEXT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO sparse_u "
+                    "SELECT g, CASE WHEN g <= 100 THEN NULL ELSE g END, "
+                    "'p_' || g::text "
+                    "FROM generate_series(1, 210) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE sparse_u").ok());
+
+  {
+    const std::string sql =
+        "SELECT id, u, pad FROM sparse_u WHERE u IS NOT NULL "
+        "ORDER BY u DESC LIMIT 3";
+    auto ea_res = sess->Execute("EXPLAIN ANALYZE " + sql);
+    ASSERT_TRUE(ea_res.ok()) << ea_res.status().message();
+    std::string plan;
+    for (const auto& row : ea_res.value().back().rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        plan += row[0].GetText() + "\n";
+      }
+    }
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("backward"), std::string::npos) << plan;
+    // If `0x00` (200 NULL rows) had been scanned first, `IndexScan` actual rows
+    // would be >= 203 instead of 3!
+    EXPECT_NE(plan.find("actual rows=3 "), std::string::npos) << plan;
+
+    const auto rows = QueryRows(*sess, sql);
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows[0][1], "210");
+    EXPECT_EQ(rows[2][1], "208");
+  }
+
+  // 2. P2 #4: `WHERE a = b ORDER BY a ASC, c ASC` on `PK(a, b, c)` skips
+  //    EC-equivalent provided key `b` and eliminates `Sort`!
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE tri ("
+                    "a INT NOT NULL, "
+                    "b INT NOT NULL, "
+                    "c INT NOT NULL, "
+                    "PRIMARY KEY (a, b, c))")
+          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO tri VALUES "
+                            "(1, 1, 30), (1, 1, 10), (1, 2, 5), "
+                            "(2, 2, 20), (2, 2, 40)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE tri").ok());
+
+  {
+    const std::string sql =
+        "SELECT a, b, c FROM tri WHERE a = b ORDER BY a ASC, c ASC";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+
+    const auto rows = QueryRows(*sess, sql);
+    ASSERT_EQ(rows.size(), 4u);
+    EXPECT_EQ(rows[0], (std::vector<std::string>{"1", "1", "10"}));
+    EXPECT_EQ(rows[1], (std::vector<std::string>{"1", "1", "30"}));
+    EXPECT_EQ(rows[2], (std::vector<std::string>{"2", "2", "20"}));
+    EXPECT_EQ(rows[3], (std::vector<std::string>{"2", "2", "40"}));
+  }
+
+  // 3. P1 #2: Outer `LIMIT 5` wrapping inner `OFFSET 150 LIMIT 50` must
+  //    preserve `OFFSET 150` in `child_limit_rows` (`155` rows, not `5`!).
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE big_off ("
+                    "id INT PRIMARY KEY, "
+                    "v INT NOT NULL, "
+                    "pad TEXT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_bo_v ON big_off(v)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO big_off "
+                    "SELECT g, (g * 31) % 200, 'x_' || g::text "
+                    "FROM generate_series(1, 200) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE big_off").ok());
+
+  {
+    const std::string sql =
+        "SELECT id, v, pad FROM ("
+        "  SELECT id, v, pad FROM big_off ORDER BY v ASC OFFSET 150 LIMIT 50"
+        ") sub LIMIT 5";
+    const auto rows = QueryRows(*sess, sql);
+    ASSERT_EQ(rows.size(), 5u);
+    // Verify exact result against flat query.
+    const auto ref = QueryRows(
+        *sess,
+        "SELECT id, v, pad FROM big_off ORDER BY v ASC OFFSET 150 LIMIT 5");
+    EXPECT_EQ(rows, ref);
+  }
+
+  sess.reset();
+}
+
 }  // namespace
 }  // namespace rocksql
