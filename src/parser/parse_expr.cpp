@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "function/function_registry.hpp"
+#include "function/window_function.hpp"
 
 namespace rocksql::parser_detail {
 namespace {
@@ -911,15 +912,183 @@ bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
   if (registry.LookupAggregate(func_name) != nullptr) {
     return true;
   }
+  if (LookupDedicatedWindowFunc(func_name).has_value()) {
+    return true;
+  }
 
   const ScalarFunction* fn = registry.LookupScalar(func_name);
   return fn != nullptr && !fn->is_internal;
 }
 
+// PostgreSQL `parsenodes.h` `FRAMEOPTION_*` bitmask constants emitted by
+// `libpg_query` inside `PgQuery__WindowDef::frame_options`.
+constexpr int32_t kPgFrameOptionNonDefault = 0x00001;
+constexpr int32_t kPgFrameOptionRange = 0x00002;
+constexpr int32_t kPgFrameOptionRows = 0x00004;
+constexpr int32_t kPgFrameOptionGroups = 0x00008;
+constexpr int32_t kPgFrameOptionStartUnboundedPreceding = 0x00020;
+constexpr int32_t kPgFrameOptionEndUnboundedPreceding = 0x00040;
+constexpr int32_t kPgFrameOptionStartUnboundedFollowing = 0x00080;
+constexpr int32_t kPgFrameOptionEndUnboundedFollowing = 0x00100;
+constexpr int32_t kPgFrameOptionStartCurrentRow = 0x00200;
+constexpr int32_t kPgFrameOptionEndCurrentRow = 0x00400;
+constexpr int32_t kPgFrameOptionStartOffsetPreceding = 0x00800;
+constexpr int32_t kPgFrameOptionEndOffsetPreceding = 0x01000;
+constexpr int32_t kPgFrameOptionStartOffsetFollowing = 0x02000;
+constexpr int32_t kPgFrameOptionEndOffsetFollowing = 0x04000;
+constexpr int32_t kPgFrameOptionExcludeCurrentRow = 0x08000;
+constexpr int32_t kPgFrameOptionExcludeGroup = 0x10000;
+constexpr int32_t kPgFrameOptionExcludeTies = 0x20000;
+
+}  // namespace
+
+Result<ast::WindowDef> ParseWindowDef(const PgQuery__WindowDef& wd) {
+  ast::WindowDef out;
+  if (wd.name != nullptr && wd.name[0] != '\0') {
+    out.name = wd.name;
+  }
+  if (wd.refname != nullptr && wd.refname[0] != '\0') {
+    out.ref_name = wd.refname;
+  }
+
+  // Partition expressions (`PARTITION BY ...`).
+  const auto part_nodes = PbNodes(wd.partition_clause, wd.n_partition_clause);
+  out.partition_by.reserve(part_nodes.size());
+  for (const PgQuery__Node* p_node : part_nodes) {
+    auto p_res = ParseExpr(p_node);
+    if (!p_res.ok()) return p_res.status();
+    out.partition_by.push_back(std::move(p_res.value()));
+  }
+
+  // Order expressions (`ORDER BY ...`).
+  const auto order_nodes = PbNodes(wd.order_clause, wd.n_order_clause);
+  out.order_by.reserve(order_nodes.size());
+  for (const PgQuery__Node* o_node : order_nodes) {
+    if (o_node == nullptr || o_node->node_case != PG_QUERY__NODE__NODE_SORT_BY ||
+        o_node->sort_by == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: WindowDef order_clause expected SortBy");
+    }
+    const PgQuery__SortBy& sb = *o_node->sort_by;
+    if (sb.sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_USING) {
+      return Unsupported("ORDER BY ... USING operator in window");
+    }
+    auto expr_res = ParseExpr(sb.node);
+    if (!expr_res.ok()) return expr_res.status();
+
+    ast::OrderByItem item;
+    item.expr = std::move(expr_res.value());
+    item.is_desc = (sb.sortby_dir == PG_QUERY__SORT_BY_DIR__SORTBY_DESC);
+    if (sb.sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_FIRST) {
+      item.nulls_first = true;
+    } else if (sb.sortby_nulls == PG_QUERY__SORT_BY_NULLS__SORTBY_NULLS_LAST) {
+      item.nulls_first = false;
+    }
+    out.order_by.push_back(std::move(item));
+  }
+
+  // Frame options (`ROWS` / `RANGE` / `GROUPS`, bounds, and `EXCLUDE`).
+  const int32_t fopt = wd.frame_options;
+  if ((fopt & kPgFrameOptionNonDefault) != 0) {
+    ast::WindowFrame frame;
+    frame.is_default = false;
+
+    if ((fopt & kPgFrameOptionRows) != 0) {
+      frame.mode = ast::WindowFrameMode::ROWS;
+    } else if ((fopt & kPgFrameOptionGroups) != 0) {
+      frame.mode = ast::WindowFrameMode::GROUPS;
+    } else if ((fopt & kPgFrameOptionRange) != 0) {
+      frame.mode = ast::WindowFrameMode::RANGE;
+    }
+
+    if ((fopt & kPgFrameOptionStartUnboundedPreceding) != 0) {
+      frame.start.kind = ast::WindowFrameBoundKind::UNBOUNDED_PRECEDING;
+    } else if ((fopt & kPgFrameOptionStartOffsetPreceding) != 0) {
+      frame.start.kind = ast::WindowFrameBoundKind::OFFSET_PRECEDING;
+    } else if ((fopt & kPgFrameOptionStartCurrentRow) != 0) {
+      frame.start.kind = ast::WindowFrameBoundKind::CURRENT_ROW;
+    } else if ((fopt & kPgFrameOptionStartOffsetFollowing) != 0) {
+      frame.start.kind = ast::WindowFrameBoundKind::OFFSET_FOLLOWING;
+    } else if ((fopt & kPgFrameOptionStartUnboundedFollowing) != 0) {
+      frame.start.kind = ast::WindowFrameBoundKind::UNBOUNDED_FOLLOWING;
+    }
+
+    if ((fopt & kPgFrameOptionEndUnboundedPreceding) != 0) {
+      frame.end.kind = ast::WindowFrameBoundKind::UNBOUNDED_PRECEDING;
+    } else if ((fopt & kPgFrameOptionEndOffsetPreceding) != 0) {
+      frame.end.kind = ast::WindowFrameBoundKind::OFFSET_PRECEDING;
+    } else if ((fopt & kPgFrameOptionEndCurrentRow) != 0) {
+      frame.end.kind = ast::WindowFrameBoundKind::CURRENT_ROW;
+    } else if ((fopt & kPgFrameOptionEndOffsetFollowing) != 0) {
+      frame.end.kind = ast::WindowFrameBoundKind::OFFSET_FOLLOWING;
+    } else if ((fopt & kPgFrameOptionEndUnboundedFollowing) != 0) {
+      frame.end.kind = ast::WindowFrameBoundKind::UNBOUNDED_FOLLOWING;
+    }
+
+    if (wd.start_offset != nullptr) {
+      auto s_res = ParseExpr(wd.start_offset);
+      if (!s_res.ok()) return s_res.status();
+      frame.start.offset = std::move(s_res.value());
+    }
+    if (wd.end_offset != nullptr) {
+      auto e_res = ParseExpr(wd.end_offset);
+      if (!e_res.ok()) return e_res.status();
+      frame.end.offset = std::move(e_res.value());
+    }
+
+    if ((fopt & kPgFrameOptionExcludeCurrentRow) != 0) {
+      frame.exclude = ast::WindowFrameExclude::CURRENT_ROW;
+    } else if ((fopt & kPgFrameOptionExcludeGroup) != 0) {
+      frame.exclude = ast::WindowFrameExclude::GROUP;
+    } else if ((fopt & kPgFrameOptionExcludeTies) != 0) {
+      frame.exclude = ast::WindowFrameExclude::TIES;
+    } else {
+      frame.exclude = ast::WindowFrameExclude::NO_OTHERS;
+    }
+
+    out.frame = std::move(frame);
+  }
+
+  return out;
+}
+
+namespace {
+
+ast::WindowDef CloneWindowDef(const ast::WindowDef& wd) {
+  ast::WindowDef copy;
+  copy.name = wd.name;
+  copy.ref_name = wd.ref_name;
+  copy.partition_by.reserve(wd.partition_by.size());
+  for (const auto& p : wd.partition_by) {
+    copy.partition_by.push_back(p ? CloneExpr(*p) : nullptr);
+  }
+  copy.order_by.reserve(wd.order_by.size());
+  for (const auto& ob : wd.order_by) {
+    copy.order_by.push_back(ast::OrderByItem{
+        ob.expr ? CloneExpr(*ob.expr) : nullptr,
+        ob.is_desc,
+        ob.nulls_first,
+    });
+  }
+  if (wd.frame.has_value()) {
+    ast::WindowFrame f;
+    f.mode = wd.frame->mode;
+    f.start.kind = wd.frame->start.kind;
+    f.start.offset =
+        wd.frame->start.offset ? CloneExpr(*wd.frame->start.offset) : nullptr;
+    f.end.kind = wd.frame->end.kind;
+    f.end.offset =
+        wd.frame->end.offset ? CloneExpr(*wd.frame->end.offset) : nullptr;
+    f.exclude = wd.frame->exclude;
+    f.is_default = wd.frame->is_default;
+    copy.frame = std::move(f);
+  }
+  return copy;
+}
+
 Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
-  // Reject unsupported aggregate/window modifiers (ORDER BY inside agg,
-  // WITHIN GROUP, VARIADIC, OVER — OVER is enabled in Pillar 4) with `0A000`.
-  if (fc.over != nullptr) return Unsupported("window functions (OVER)");
+  // Reject unsupported aggregate modifiers (`ORDER BY` inside agg, `WITHIN
+  // GROUP`, `VARIADIC`) cleanly with SQLSTATE `0A000`.
   if (!PbNodes(fc.agg_order, fc.n_agg_order).empty()) {
     return Unsupported("ORDER BY in function call");
   }
@@ -975,9 +1144,16 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
     agg_filter = std::move(f_res.value());
   }
 
+  std::unique_ptr<ast::WindowDef> over;
+  if (fc.over != nullptr) {
+    auto over_res = ParseWindowDef(*fc.over);
+    if (!over_res.ok()) return over_res.status();
+    over = std::make_unique<ast::WindowDef>(std::move(over_res.value()));
+  }
+
   return std::make_unique<ast::FuncCallExpr>(
       func_name, std::move(args), fc.agg_star != 0, fc.agg_distinct != 0,
-      std::move(agg_filter));
+      std::move(agg_filter), std::move(over));
 }
 
 // -----------------------------------------------------------------------------
@@ -1538,6 +1714,10 @@ std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
   }
   copy->group_by_distinct = st.group_by_distinct;
   copy->having = st.having ? CloneExpr(*st.having) : nullptr;
+  copy->window_clause.reserve(st.window_clause.size());
+  for (const auto& w : st.window_clause) {
+    copy->window_clause.push_back(CloneWindowDef(w));
+  }
   copy->order_by.reserve(st.order_by.size());
   for (const auto& ob : st.order_by) {
     copy->order_by.push_back(ast::OrderByItem{
@@ -1634,7 +1814,9 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
       }
       return std::make_unique<ast::FuncCallExpr>(
           e.func_name, std::move(cloned_args), e.agg_star, e.agg_distinct,
-          e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr);
+          e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr,
+          e.over ? std::make_unique<ast::WindowDef>(CloneWindowDef(*e.over))
+                 : nullptr);
     }
     case ast::ExprKind::GROUPING_FUNC: {
       const auto& e = static_cast<const ast::GroupingFuncExpr&>(expr);

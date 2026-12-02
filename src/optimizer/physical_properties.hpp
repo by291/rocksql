@@ -89,6 +89,39 @@ struct PhysicalProperties {
 [[nodiscard]] bool OrderSatisfies(const PhysicalProperties& provided,
                                   const OrderSpec& required) noexcept;
 
+// Returns `true` iff `provided` soundly satisfies a `LogicalWindow`'s
+// `(partition_by, order_by)` requirement without an additional `PhysicalSort`:
+//   - Constant/parameter expressions and EC-constant bindings are skipped.
+//   - Remaining distinct `partition_by` direct column bindings must appear as
+//     the leading non-constant prefix of `provided.order` in ANY permutation,
+//     ANY direction (`ASC`/`DESC`), and ANY NULL placement.
+//   - `order_by` items must then match the immediately following keys in
+//     `provided.order` in exact order, exact direction, and exact NULL order
+//     (unless provably non-NULL), skipping any key constant or already
+//     EC-equivalent to an earlier partition or order key.
+//   - Returns `false` if any non-constant `partition_by` or `order_by` item is
+//     a general computed expression (e.g. `a + 1`).
+[[nodiscard]] bool WindowOrderSatisfied(
+    const PhysicalProperties& provided,
+    const std::vector<std::unique_ptr<BoundExpr>>& partition_by,
+    const std::vector<BoundOrderByItem>& order_by) noexcept;
+
+// Builds a top-down required `OrderSpec` to push into a `LogicalWindow`'s
+// child so leaf scans (`SeqScan` / `IndexScan` / `BACKWARD` scan) can align
+// their ordering with the window and eliminate the window's `PhysicalSort`:
+//   - When both `partition_by` and `order_by` are empty (`OVER ()`), forwards
+//     `parent_req` directly if every key references a child binding (not the
+//     window's own output `table_index`).
+//   - Otherwise emits direct `partition_by` bindings (aligning permutation &
+//     direction with `parent_req` when possible, defaulting to `ASC NULLS LAST`)
+//     followed by `order_by` keys. Returns empty `OrderSpec` if any key is a
+//     computed expression.
+[[nodiscard]] OrderSpec BuildWindowRequiredOrder(
+    uint64_t window_table_index,
+    const std::vector<std::unique_ptr<BoundExpr>>& partition_by,
+    const std::vector<BoundOrderByItem>& order_by,
+    const OrderSpec& parent_req);
+
 // -----------------------------------------------------------------------------
 // Top-Down Required Order Conversion & Mapping
 // -----------------------------------------------------------------------------

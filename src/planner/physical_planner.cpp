@@ -1613,6 +1613,133 @@ Result<LoweredPlan> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const LogicalWindow&>(logical);
+      const OrderSpec child_req = BuildWindowRequiredOrder(
+          win.table_index, win.partition_by, win.order_by, required_order);
+
+      auto child = LowerSingleChild(win, "LogicalWindow", child_req,
+                                    std::nullopt, lctx);
+      if (!child.ok()) {
+        return child.status();
+      }
+
+      auto slots_res =
+          BuildSlotMap(win.children[0]->bindings, "LogicalWindow");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+      const SlotMap& child_slots = slots_res.value();
+
+      std::unique_ptr<PhysicalPlanNode> input_node =
+          std::move(child.value().node);
+      const PhysicalProperties& child_props = child.value().props;
+
+      if (WindowOrderSatisfied(child_props, win.partition_by, win.order_by)) {
+        // Child stream already groups partitions contiguously and satisfies
+        // `win.order_by`: skip `PhysicalSort` and propagate child properties
+        // verbatim (`PhysicalWindowOperator` preserves incoming row order).
+        out_props = child_props;
+      } else {
+        // Build combined logical sort keys `[partition_by..., order_by...]`,
+        // aligning `partition_by` direction/order with `required_order` prefix
+        // when possible so downstream Sorts can also be eliminated.
+        std::vector<BoundOrderByItem> logical_sort_items;
+        logical_sort_items.reserve(win.partition_by.size() +
+                                   win.order_by.size());
+
+        std::vector<bool> part_emitted(win.partition_by.size(), false);
+        for (const OrderKey& pk : required_order.keys) {
+          size_t match_idx = win.partition_by.size();
+          for (size_t i = 0; i < win.partition_by.size(); ++i) {
+            if (!part_emitted[i] && win.partition_by[i] != nullptr &&
+                win.partition_by[i]->kind == BoundExprKind::COLUMN_REF &&
+                static_cast<const BoundColumnRefExpr&>(*win.partition_by[i])
+                        .binding == pk.binding) {
+              match_idx = i;
+              break;
+            }
+          }
+          if (match_idx == win.partition_by.size()) {
+            break;
+          }
+          part_emitted[match_idx] = true;
+          logical_sort_items.push_back(BoundOrderByItem{
+              win.partition_by[match_idx]->Clone(),
+              pk.is_desc,
+              pk.nulls_first,
+          });
+        }
+        for (size_t i = 0; i < win.partition_by.size(); ++i) {
+          if (!part_emitted[i]) {
+            logical_sort_items.push_back(BoundOrderByItem{
+                win.partition_by[i]->Clone(),
+                /*is_desc=*/false,
+                /*nulls_first=*/false,
+            });
+          }
+        }
+        for (const BoundOrderByItem& ob : win.order_by) {
+          logical_sort_items.push_back(BoundOrderByItem{
+              ob.expr->Clone(),
+              ob.is_desc,
+              ob.nulls_first,
+          });
+        }
+
+        std::vector<BoundOrderByItem> phys_sort_items =
+            CloneOrderByItems(logical_sort_items);
+        for (BoundOrderByItem& item : phys_sort_items) {
+          if (Status st = ResolvePhysicalExpr(item.expr.get(), child_slots,
+                                              lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        auto sort_node = std::make_unique<PhysicalSortNode>(
+            std::move(phys_sort_items), std::move(input_node));
+        const CostEstimate sort_est =
+            CostModel::EstimatePhysicalNode(*sort_node, lctx.catalog);
+        sort_node->estimated_rows = sort_est.rows;
+        sort_node->estimated_cost = sort_est.cost;
+        sort_node->estimated_startup_cost = sort_est.startup_cost;
+
+        out_props = DeriveSortProperties(child_props, logical_sort_items);
+        input_node = std::move(sort_node);
+      }
+
+      auto phys_part = CloneExprList(win.partition_by);
+      if (Status st = ResolvePhysicalExprList(phys_part, child_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+
+      auto phys_order = CloneOrderByItems(win.order_by);
+      for (BoundOrderByItem& ob : phys_order) {
+        if (Status st = ResolvePhysicalExpr(ob.expr.get(), child_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      std::vector<std::unique_ptr<BoundWindowExpr>> phys_wins;
+      phys_wins.reserve(win.windows.size());
+      for (const auto& w : win.windows) {
+        auto wc = w->CloneWindow();
+        if (Status st = ResolvePhysicalExpr(wc.get(), child_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+        phys_wins.push_back(std::move(wc));
+      }
+
+      phys = std::make_unique<PhysicalWindowNode>(
+          std::move(phys_part), std::move(phys_order), std::move(phys_wins),
+          win.schema, std::move(input_node));
+      break;
+    }
+
     case LogicalPlanKind::SORT: {
       const auto& sort = static_cast<const LogicalSort&>(logical);
       const std::optional<OrderSpec> sort_order_opt =

@@ -27,6 +27,7 @@
 #include "common/value.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/scalar_function.hpp"
+#include "function/window_function.hpp"
 
 namespace rocksql {
 
@@ -84,6 +85,7 @@ enum class BoundExprKind {
   SCALAR_FUNC,
   AGGREGATE,
   GROUPING_FUNC,
+  WINDOW,
   SUBQUERY
 };
 
@@ -564,6 +566,106 @@ struct BoundGroupingExpr : BoundExpr {
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return CloneGrouping();
+  }
+};
+
+// Single bound `ORDER BY` sort key with resolved PostgreSQL `nulls_first`
+// default (`is_desc ? true : false`). Used by `BoundSelect::order_by`,
+// `LogicalSort`, `PhysicalSortNode`, and `BoundWindowExpr::order_by`.
+struct BoundOrderByItem {
+  std::unique_ptr<BoundExpr> expr;
+  bool is_desc = false;
+  bool nulls_first = false;
+};
+
+// Bound start or end boundary of a window frame.
+struct BoundWindowFrameBound {
+  WindowFrameBoundKind kind = WindowFrameBoundKind::UNBOUNDED_PRECEDING;
+  std::unique_ptr<BoundExpr> offset;
+
+  [[nodiscard]] BoundWindowFrameBound Clone() const {
+    return BoundWindowFrameBound{kind, offset ? offset->Clone() : nullptr};
+  }
+};
+
+// Bound window frame specification with defaults resolved (`RANGE UNBOUNDED
+// PRECEDING TO CURRENT ROW` when `order_by` is non-empty; `RANGE UNBOUNDED
+// PRECEDING TO UNBOUNDED FOLLOWING` when `order_by` is empty).
+struct BoundWindowFrame {
+  WindowFrameMode mode = WindowFrameMode::RANGE;
+  BoundWindowFrameBound start;
+  BoundWindowFrameBound end;
+  WindowFrameExclude exclude = WindowFrameExclude::NO_OTHERS;
+
+  [[nodiscard]] BoundWindowFrame Clone() const {
+    return BoundWindowFrame{mode, start.Clone(), end.Clone(), exclude};
+  }
+};
+
+// Bound window function invocation (`func(...) [FILTER (WHERE ...)] OVER (...)`).
+//   - `win_kind == AGGREGATE` delegates to `agg_func` (with optional `is_star`
+//     for `COUNT(*)` and optional `filter_expr`).
+//   - Dedicated ranking/navigation kinds leave `agg_func == nullptr` and
+//     `filter_expr == nullptr`.
+//   - `partition_by`, `order_by`, and `frame` reflect the fully resolved window
+//     definition (after expanding any named `WINDOW` inheritance chain).
+struct BoundWindowExpr : BoundExpr {
+  WindowFuncKind win_kind = WindowFuncKind::ROW_NUMBER;
+  const AggregateFunction* agg_func = nullptr;
+  bool is_star = false;
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  std::unique_ptr<BoundExpr> filter_expr;
+  std::vector<std::unique_ptr<BoundExpr>> partition_by;
+  std::vector<BoundOrderByItem> order_by;
+  BoundWindowFrame frame;
+
+  BoundWindowExpr(WindowFuncKind wk, const AggregateFunction* afn,
+                  LogicalType ret_type,
+                  std::vector<std::unique_ptr<BoundExpr>> operands,
+                  bool star, std::unique_ptr<BoundExpr> filter,
+                  std::vector<std::unique_ptr<BoundExpr>> part_by,
+                  std::vector<BoundOrderByItem> ord_by, BoundWindowFrame frm)
+      : BoundExpr(BoundExprKind::WINDOW, ret_type),
+        win_kind(wk),
+        agg_func(afn),
+        is_star(star),
+        args(std::move(operands)),
+        filter_expr(std::move(filter)),
+        partition_by(std::move(part_by)),
+        order_by(std::move(ord_by)),
+        frame(std::move(frm)) {}
+
+  [[nodiscard]] std::unique_ptr<BoundWindowExpr> CloneWindow() const {
+    std::vector<std::unique_ptr<BoundExpr>> cloned_args;
+    cloned_args.reserve(args.size());
+    for (const auto& a : args) {
+      cloned_args.push_back(a ? a->Clone() : nullptr);
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> cloned_part;
+    cloned_part.reserve(partition_by.size());
+    for (const auto& p : partition_by) {
+      cloned_part.push_back(p ? p->Clone() : nullptr);
+    }
+
+    std::vector<BoundOrderByItem> cloned_ord;
+    cloned_ord.reserve(order_by.size());
+    for (const auto& ob : order_by) {
+      cloned_ord.push_back(BoundOrderByItem{
+          ob.expr ? ob.expr->Clone() : nullptr,
+          ob.is_desc,
+          ob.nulls_first,
+      });
+    }
+
+    return std::make_unique<BoundWindowExpr>(
+        win_kind, agg_func, return_type, std::move(cloned_args), is_star,
+        filter_expr ? filter_expr->Clone() : nullptr, std::move(cloned_part),
+        std::move(cloned_ord), frame.Clone());
+  }
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    return CloneWindow();
   }
 };
 

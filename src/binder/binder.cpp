@@ -2314,6 +2314,23 @@ void CollectViewExprDeps(
       return;
     }
 
+    case BoundExprKind::WINDOW: {
+      const auto& w = static_cast<const BoundWindowExpr&>(*expr);
+      for (const auto& a : w.args) {
+        CollectViewExprDeps(a.get(), view_state, out_cols);
+      }
+      CollectViewExprDeps(w.filter_expr.get(), view_state, out_cols);
+      for (const auto& p : w.partition_by) {
+        CollectViewExprDeps(p.get(), view_state, out_cols);
+      }
+      for (const BoundOrderByItem& ob : w.order_by) {
+        CollectViewExprDeps(ob.expr.get(), view_state, out_cols);
+      }
+      CollectViewExprDeps(w.frame.start.offset.get(), view_state, out_cols);
+      CollectViewExprDeps(w.frame.end.offset.get(), view_state, out_cols);
+      return;
+    }
+
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
       CollectViewExprDeps(sub.test_expr.get(), view_state, out_cols);

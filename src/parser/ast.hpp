@@ -69,12 +69,16 @@
 #include "catalog/catalog_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "function/window_function.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql::ast {
 
 using JoinType = rocksql::JoinType;
+using WindowFrameMode = rocksql::WindowFrameMode;
+using WindowFrameBoundKind = rocksql::WindowFrameBoundKind;
+using WindowFrameExclude = rocksql::WindowFrameExclude;
 
 // Discriminator for unbound expression AST nodes.
 enum class ExprKind {
@@ -104,6 +108,7 @@ enum class SubqueryKind {
 };
 
 struct SelectStmt;
+struct WindowDef;
 
 // Unary arithmetic operators supported in M1.
 enum class UnaryOp {
@@ -308,28 +313,26 @@ struct CoalesceExpr : Expr {
 
 // Unbound scalar or aggregate function call (`ABS`, `LOWER`, `UPPER`, `LENGTH`,
 // `NULLIF`, `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
-// Unbound SQL function or aggregate invocation (`fn(arg0, arg1, ...)`).
+// Unbound SQL function, aggregate, or window invocation (`fn(arg0, ...)`).
 // `func_name` is ASCII-lowercased and stripped of `pg_catalog.` schema prefix.
 //   - `agg_star == true` represents `*` wildcard argument (`COUNT(*)`).
 //   - `agg_distinct == true` marks aggregate-level `DISTINCT` deduplication
 //     (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, `STRING_AGG(DISTINCT x, ',')`).
 //   - `agg_filter` holds the optional `FILTER (WHERE <bool_expr>)` predicate.
+//   - `over` holds the optional `OVER (...)` window specification.
 struct FuncCallExpr : Expr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
   bool agg_star = false;
   bool agg_distinct = false;
   std::unique_ptr<Expr> agg_filter;
+  std::unique_ptr<WindowDef> over;
 
   FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
                bool is_agg_star = false, bool is_agg_distinct = false,
-               std::unique_ptr<Expr> filter = nullptr)
-      : Expr(ExprKind::FUNC_CALL),
-        func_name(std::move(name)),
-        args(std::move(arguments)),
-        agg_star(is_agg_star),
-        agg_distinct(is_agg_distinct),
-        agg_filter(std::move(filter)) {}
+               std::unique_ptr<Expr> filter = nullptr,
+               std::unique_ptr<WindowDef> window_over = nullptr);
+  ~FuncCallExpr() override;
 };
 
 // Unbound SQL `GROUPING(arg0, arg1, ...)` bitmask expression returning `INT4`.
@@ -743,6 +746,31 @@ struct OrderByItem {
   std::optional<bool> nulls_first;
 };
 
+// Single start or end boundary of a window frame.
+struct WindowFrameBound {
+  WindowFrameBoundKind kind = WindowFrameBoundKind::UNBOUNDED_PRECEDING;
+  std::unique_ptr<Expr> offset;
+};
+
+// Unbound window frame specification decoded from `PgQuery__WindowDef::frame_options`.
+struct WindowFrame {
+  WindowFrameMode mode = WindowFrameMode::RANGE;
+  WindowFrameBound start;
+  WindowFrameBound end;
+  WindowFrameExclude exclude = WindowFrameExclude::NO_OTHERS;
+  bool is_default = true;
+};
+
+// Unbound window specification appearing either in `SELECT ... WINDOW w AS (...)`
+// (`name` non-empty) or inline inside `func(...) OVER (...)` (`name` empty).
+struct WindowDef {
+  std::string name;
+  std::string ref_name;
+  std::vector<std::unique_ptr<Expr>> partition_by;
+  std::vector<OrderByItem> order_by;
+  std::optional<WindowFrame> frame;
+};
+
 // Row-level locking clause attached to a top-level non-UNION `SELECT`:
 // `FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [OF rel [, ...]]
 //      [NOWAIT | SKIP LOCKED]`.
@@ -797,6 +825,7 @@ struct SelectStmt : Statement {
   std::vector<GroupingSetItem> grouping_sets;
   bool group_by_distinct = false;
   std::unique_ptr<Expr> having;
+  std::vector<WindowDef> window_clause;
   std::vector<OrderByItem> order_by;
   std::unique_ptr<Expr> limit;
   std::unique_ptr<Expr> offset;
@@ -815,6 +844,21 @@ inline SubqueryTableExpr::SubqueryTableExpr(
       col_aliases(std::move(sub_col_aliases)) {}
 
 inline SubqueryTableExpr::~SubqueryTableExpr() = default;
+
+inline FuncCallExpr::FuncCallExpr(std::string name,
+                                  std::vector<std::unique_ptr<Expr>> arguments,
+                                  bool is_agg_star, bool is_agg_distinct,
+                                  std::unique_ptr<Expr> filter,
+                                  std::unique_ptr<WindowDef> window_over)
+    : Expr(ExprKind::FUNC_CALL),
+      func_name(std::move(name)),
+      args(std::move(arguments)),
+      agg_star(is_agg_star),
+      agg_distinct(is_agg_distinct),
+      agg_filter(std::move(filter)),
+      over(std::move(window_over)) {}
+
+inline FuncCallExpr::~FuncCallExpr() = default;
 
 inline CteDef::CteDef() noexcept = default;
 

@@ -26,6 +26,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/function_registry.hpp"
+#include "function/window_function.hpp"
 
 namespace rocksql::binder_detail {
 namespace {
@@ -126,6 +127,466 @@ Result<std::unique_ptr<BoundExpr>> BindNullIf(const ast::FuncCallExpr& fc,
 
 }  // namespace
 
+void RecordUniqueWindow(const BoundWindowExpr& win,
+                        std::vector<std::unique_ptr<BoundWindowExpr>>* out) {
+  if (out == nullptr) {
+    return;
+  }
+  for (const auto& existing : *out) {
+    if (existing != nullptr && BoundExprEquals(*existing, win)) {
+      return;
+    }
+  }
+  out->push_back(win.CloneWindow());
+}
+
+[[nodiscard]] bool IsNumericTypeId(TypeId id) noexcept {
+  return id == TypeId::INT4 || id == TypeId::INT8 || id == TypeId::FLOAT8 ||
+         id == TypeId::NUMERIC;
+}
+
+// Validates and binds one window frame offset expression (`ROWS` / `GROUPS` /
+// `RANGE`).
+Result<std::unique_ptr<BoundExpr>> BindWindowFrameOffset(
+    const ast::Expr& offset_ast, WindowFrameMode mode,
+    const std::vector<BoundOrderByItem>& order_by, const BindContext& ctx) {
+  auto bound_res = BindExpr(offset_ast, ctx);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  std::unique_ptr<BoundExpr> expr = std::move(bound_res.value());
+  const TypeId off_t = expr->return_type.id;
+
+  if (mode == WindowFrameMode::ROWS || mode == WindowFrameMode::GROUPS) {
+    if (off_t == TypeId::SQL_NULL) {
+      return EnsureCast(std::move(expr), LogicalType{TypeId::INT8});
+    }
+    if (off_t != TypeId::INT4 && off_t != TypeId::INT8) {
+      return Status::Error(
+          SqlState::DATATYPE_MISMATCH,
+          "argument of ROWS/GROUPS frame offset must be integer");
+    }
+    return EnsureCast(std::move(expr), LogicalType{TypeId::INT8});
+  }
+
+  // `RANGE` with offset requires exactly one `ORDER BY` column.
+  if (order_by.size() != 1) {
+    return Status::Error(
+        SqlState::WINDOWING_ERROR,
+        "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY "
+        "column");
+  }
+
+  if (off_t == TypeId::SQL_NULL) {
+    return expr;
+  }
+
+  const TypeId ord_t = order_by[0].expr->return_type.id;
+  if (IsNumericTypeId(ord_t) && IsNumericTypeId(off_t)) {
+    return expr;
+  }
+  if (ord_t == TypeId::DATE &&
+      (off_t == TypeId::INT4 || off_t == TypeId::INT8 ||
+       off_t == TypeId::INTERVAL)) {
+    return expr;
+  }
+  if ((ord_t == TypeId::TIMESTAMP || ord_t == TypeId::TIMESTAMPTZ) &&
+      off_t == TypeId::INTERVAL) {
+    return expr;
+  }
+  if (ord_t == TypeId::INTERVAL && off_t == TypeId::INTERVAL) {
+    return expr;
+  }
+
+  return Status::Error(
+      SqlState::UNDEFINED_FUNCTION,
+      "RANGE with offset PRECEDING/FOLLOWING is not supported for this "
+      "column/offset type combination");
+}
+
+// Binds any window function invocation (`func(...) [FILTER (...)] OVER (...)`).
+Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
+                                                  const BindContext& ctx,
+                                                  LogicalType expected_type) {
+  if (ctx.inside_window) {
+    return Status::Error(SqlState::WINDOWING_ERROR,
+                         "window function calls cannot be nested");
+  }
+  if (ctx.inside_aggregate) {
+    return Status::Error(
+        SqlState::WINDOWING_ERROR,
+        "aggregate function calls cannot contain window function calls");
+  }
+  if (!ctx.allow_windows) {
+    return Status::Error(SqlState::WINDOWING_ERROR,
+                         "window functions are not allowed in this clause");
+  }
+
+  const FunctionRegistry& registry = FunctionRegistry::Instance();
+  const std::optional<WindowFuncKind> dedicated_opt =
+      LookupDedicatedWindowFunc(fc.func_name);
+  const AggregateFunction* agg_fn =
+      dedicated_opt.has_value() ? nullptr : registry.LookupAggregate(fc.func_name);
+
+  if (!dedicated_opt.has_value() && agg_fn == nullptr) {
+    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                         "function " + fc.func_name +
+                             " is not a window function");
+  }
+
+  const WindowFuncKind win_kind =
+      dedicated_opt.has_value() ? *dedicated_opt : WindowFuncKind::AGGREGATE;
+
+  if (win_kind != WindowFuncKind::AGGREGATE && fc.agg_filter != nullptr) {
+    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                         "FILTER specified, but " + fc.func_name +
+                             " is not an aggregate function");
+  }
+  if (fc.agg_distinct) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "DISTINCT is not implemented for window functions");
+  }
+  if (fc.agg_star && (win_kind != WindowFuncKind::AGGREGATE ||
+                      !agg_fn->allow_star)) {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function " + fc.func_name + "(*) does not exist");
+  }
+
+  // Merge inline `OVER (...)` with any referenced named `WINDOW` definition.
+  // Note: `libpg_query` stores bare `OVER w` in `wd.name` (with `ref_name`
+  // empty) and parenthesized `OVER (w ...)` in `wd.ref_name`.
+  const ast::WindowDef& inline_over = *fc.over;
+  const std::string& win_ref_name =
+      !inline_over.ref_name.empty() ? inline_over.ref_name : inline_over.name;
+  const ResolvedWindowSpec* base_win = nullptr;
+  if (!win_ref_name.empty()) {
+    if (ctx.named_windows == nullptr) {
+      return Status::Error(SqlState::UNDEFINED_OBJECT,
+                           "window \"" + win_ref_name + "\" does not exist");
+    }
+    auto it = ctx.named_windows->find(win_ref_name);
+    if (it == ctx.named_windows->end()) {
+      return Status::Error(SqlState::UNDEFINED_OBJECT,
+                           "window \"" + win_ref_name + "\" does not exist");
+    }
+    base_win = &it->second;
+
+    if (!inline_over.partition_by.empty()) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "cannot override PARTITION BY clause of window \"" +
+                               win_ref_name + "\"");
+    }
+    const bool base_has_order =
+        base_win->order_by != nullptr && !base_win->order_by->empty();
+    if (base_has_order && !inline_over.order_by.empty()) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "cannot override ORDER BY clause of window \"" +
+                               win_ref_name + "\"");
+    }
+    const bool base_has_frame =
+        base_win->frame != nullptr && !base_win->frame->is_default;
+    const bool inline_has_frame =
+        inline_over.frame.has_value() && !inline_over.frame->is_default;
+    if (base_has_frame &&
+        (inline_has_frame || !inline_over.order_by.empty() ||
+         !inline_over.partition_by.empty())) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "cannot copy window \"" + win_ref_name +
+                               "\" because it has a frame clause");
+    }
+  }
+
+  const std::vector<std::unique_ptr<ast::Expr>>& eff_part_ast =
+      (base_win != nullptr && base_win->partition_by != nullptr)
+          ? *base_win->partition_by
+          : inline_over.partition_by;
+  const std::vector<ast::OrderByItem>& eff_order_ast =
+      (base_win != nullptr && base_win->order_by != nullptr &&
+       !base_win->order_by->empty())
+          ? *base_win->order_by
+          : inline_over.order_by;
+  const ast::WindowFrame* eff_frame_ast =
+      (inline_over.frame.has_value() && !inline_over.frame->is_default)
+          ? &(*inline_over.frame)
+          : (base_win != nullptr && base_win->frame != nullptr
+                 ? base_win->frame
+                 : (inline_over.frame.has_value() ? &(*inline_over.frame)
+                                                  : nullptr));
+
+  // Inner context for window arguments, PARTITION BY, ORDER BY, and frame
+  // offsets: blocks nested windows while keeping outer query aggregates legal.
+  BindContext win_ctx = ctx;
+  win_ctx.inside_window = true;
+  win_ctx.allow_windows = false;
+
+  // 1. Bind window function arguments & resolve return type.
+  LogicalType ret_type{TypeId::INVALID};
+  std::vector<std::unique_ptr<BoundExpr>> bound_args;
+  bool is_star = fc.agg_star;
+
+  if (win_kind == WindowFuncKind::AGGREGATE) {
+    if (agg_fn->bind == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "AggregateFunction '" + std::string(agg_fn->name) +
+                               "' missing bind handler");
+    }
+    BindContext win_agg_ctx = win_ctx;
+    win_agg_ctx.binding_window_agg = true;
+    auto agg_res = agg_fn->bind(*agg_fn, fc, win_agg_ctx, expected_type);
+    if (!agg_res.ok()) {
+      return agg_res.status();
+    }
+    if (agg_res.value()->kind != BoundExprKind::AGGREGATE) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "AggregateFunction::bind returned non-aggregate");
+    }
+    auto& ba = static_cast<BoundAggExpr&>(*agg_res.value());
+    ret_type = ba.return_type;
+    is_star = ba.is_star;
+    bound_args = std::move(ba.args);
+  } else {
+    switch (win_kind) {
+      case WindowFuncKind::ROW_NUMBER:
+      case WindowFuncKind::RANK:
+      case WindowFuncKind::DENSE_RANK:
+        if (!fc.args.empty()) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "window function " + fc.func_name + " takes 0 arguments");
+        }
+        ret_type = LogicalType{TypeId::INT8};
+        break;
+
+      case WindowFuncKind::PERCENT_RANK:
+      case WindowFuncKind::CUME_DIST:
+        if (!fc.args.empty()) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "window function " + fc.func_name + " takes 0 arguments");
+        }
+        ret_type = LogicalType{TypeId::FLOAT8};
+        break;
+
+      case WindowFuncKind::NTILE: {
+        if (fc.args.size() != 1) {
+          return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                               "window function ntile takes 1 argument");
+        }
+        auto a0 = BindExpr(*fc.args[0], win_ctx, LogicalType{TypeId::INT4});
+        if (!a0.ok()) return a0.status();
+        const TypeId t0 = a0.value()->return_type.id;
+        if (t0 != TypeId::INT4 && t0 != TypeId::INT8 && t0 != TypeId::SQL_NULL) {
+          return Status::Error(SqlState::DATATYPE_MISMATCH,
+                               "argument of ntile must be integer");
+        }
+        bound_args.push_back(
+            EnsureCast(std::move(a0.value()), LogicalType{TypeId::INT4}));
+        ret_type = LogicalType{TypeId::INT4};
+        break;
+      }
+
+      case WindowFuncKind::LAG:
+      case WindowFuncKind::LEAD: {
+        if (fc.args.empty() || fc.args.size() > 3) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "window function " + fc.func_name + " takes 1 to 3 arguments");
+        }
+        auto val_res = BindExpr(*fc.args[0], win_ctx, expected_type);
+        if (!val_res.ok()) return val_res.status();
+        std::unique_ptr<BoundExpr> val_expr = std::move(val_res.value());
+
+        std::unique_ptr<BoundExpr> off_expr;
+        if (fc.args.size() >= 2) {
+          auto o_res = BindExpr(*fc.args[1], win_ctx, LogicalType{TypeId::INT4});
+          if (!o_res.ok()) return o_res.status();
+          const TypeId ot = o_res.value()->return_type.id;
+          if (ot != TypeId::INT4 && ot != TypeId::INT8 && ot != TypeId::SQL_NULL) {
+            return Status::Error(
+                SqlState::DATATYPE_MISMATCH,
+                "offset argument of " + fc.func_name + " must be integer");
+          }
+          off_expr = EnsureCast(std::move(o_res.value()), LogicalType{TypeId::INT4});
+        } else {
+          off_expr = std::make_unique<BoundConstantExpr>(Value::MakeInt4(1));
+        }
+
+        std::unique_ptr<BoundExpr> def_expr;
+        if (fc.args.size() == 3) {
+          auto d_res = BindExpr(*fc.args[2], win_ctx, val_expr->return_type);
+          if (!d_res.ok()) return d_res.status();
+          def_expr = std::move(d_res.value());
+          const LogicalType common =
+              CommonSuperType(val_expr->return_type, def_expr->return_type);
+          if (common.id == TypeId::INVALID) {
+            return Status::Error(
+                SqlState::DATATYPE_MISMATCH,
+                "default value type of " + fc.func_name +
+                    " is incompatible with value type");
+          }
+          ret_type = (common.id == TypeId::SQL_NULL) ? LogicalType{TypeId::TEXT}
+                                                     : common;
+          val_expr = EnsureCast(std::move(val_expr), ret_type);
+          def_expr = EnsureCast(std::move(def_expr), ret_type);
+        } else {
+          ret_type = (val_expr->return_type.id == TypeId::SQL_NULL)
+                         ? LogicalType{TypeId::TEXT}
+                         : val_expr->return_type;
+          val_expr = EnsureCast(std::move(val_expr), ret_type);
+          def_expr = std::make_unique<BoundConstantExpr>(Value::Null(ret_type));
+        }
+
+        bound_args.push_back(std::move(val_expr));
+        bound_args.push_back(std::move(off_expr));
+        bound_args.push_back(std::move(def_expr));
+        break;
+      }
+
+      case WindowFuncKind::FIRST_VALUE:
+      case WindowFuncKind::LAST_VALUE: {
+        if (fc.args.size() != 1) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "window function " + fc.func_name + " takes 1 argument");
+        }
+        auto a0 = BindExpr(*fc.args[0], win_ctx, expected_type);
+        if (!a0.ok()) return a0.status();
+        ret_type = a0.value()->return_type;
+        bound_args.push_back(std::move(a0.value()));
+        break;
+      }
+
+      case WindowFuncKind::NTH_VALUE: {
+        if (fc.args.size() != 2) {
+          return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                               "window function nth_value takes 2 arguments");
+        }
+        auto a0 = BindExpr(*fc.args[0], win_ctx, expected_type);
+        if (!a0.ok()) return a0.status();
+        auto a1 = BindExpr(*fc.args[1], win_ctx, LogicalType{TypeId::INT4});
+        if (!a1.ok()) return a1.status();
+        const TypeId t1 = a1.value()->return_type.id;
+        if (t1 != TypeId::INT4 && t1 != TypeId::INT8 && t1 != TypeId::SQL_NULL) {
+          return Status::Error(SqlState::DATATYPE_MISMATCH,
+                               "second argument of nth_value must be integer");
+        }
+        ret_type = a0.value()->return_type;
+        bound_args.push_back(std::move(a0.value()));
+        bound_args.push_back(
+            EnsureCast(std::move(a1.value()), LogicalType{TypeId::INT4}));
+        break;
+      }
+
+      case WindowFuncKind::AGGREGATE:
+        break;
+    }
+  }
+
+  // 2. Bind optional `FILTER (WHERE ...)` for window aggregates.
+  std::unique_ptr<BoundExpr> bound_filter;
+  if (fc.agg_filter != nullptr) {
+    auto f_res = BindExpr(*fc.agg_filter, win_ctx, LogicalType{TypeId::BOOLEAN});
+    if (!f_res.ok()) return f_res.status();
+    bound_filter = std::move(f_res.value());
+    if (bound_filter->return_type.id != TypeId::BOOLEAN &&
+        bound_filter->return_type.id != TypeId::SQL_NULL) {
+      return Status::Error(SqlState::DATATYPE_MISMATCH,
+                           "argument of FILTER must be type boolean");
+    }
+    bound_filter =
+        EnsureCast(std::move(bound_filter), LogicalType{TypeId::BOOLEAN});
+  }
+
+  // 3. Bind `PARTITION BY` and `ORDER BY`.
+  std::vector<std::unique_ptr<BoundExpr>> bound_part;
+  bound_part.reserve(eff_part_ast.size());
+  for (const auto& p : eff_part_ast) {
+    auto p_res = BindExpr(*p, win_ctx);
+    if (!p_res.ok()) return p_res.status();
+    bound_part.push_back(std::move(p_res.value()));
+  }
+
+  std::vector<BoundOrderByItem> bound_order;
+  bound_order.reserve(eff_order_ast.size());
+  for (const ast::OrderByItem& ob : eff_order_ast) {
+    auto o_res = BindExpr(*ob.expr, win_ctx);
+    if (!o_res.ok()) return o_res.status();
+    const bool nulls_first =
+        ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
+    bound_order.push_back(BoundOrderByItem{
+        std::move(o_res.value()),
+        ob.is_desc,
+        nulls_first,
+    });
+  }
+
+  // 4. Resolve and validate window frame specification.
+  BoundWindowFrame bound_frame;
+  if (eff_frame_ast == nullptr || eff_frame_ast->is_default) {
+    bound_frame.mode = WindowFrameMode::RANGE;
+    bound_frame.start.kind = WindowFrameBoundKind::UNBOUNDED_PRECEDING;
+    bound_frame.end.kind = bound_order.empty()
+                               ? WindowFrameBoundKind::UNBOUNDED_FOLLOWING
+                               : WindowFrameBoundKind::CURRENT_ROW;
+    bound_frame.exclude = WindowFrameExclude::NO_OTHERS;
+  } else {
+    const ast::WindowFrame& wf = *eff_frame_ast;
+    bound_frame.mode = wf.mode;
+    bound_frame.start.kind = wf.start.kind;
+    bound_frame.end.kind = wf.end.kind;
+    bound_frame.exclude = wf.exclude;
+
+    // Validate illegal frame start/end combinations (PG `42P20`).
+    if (bound_frame.start.kind == WindowFrameBoundKind::UNBOUNDED_FOLLOWING) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "frame start cannot be UNBOUNDED FOLLOWING");
+    }
+    if (bound_frame.end.kind == WindowFrameBoundKind::UNBOUNDED_PRECEDING) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "frame end cannot be UNBOUNDED PRECEDING");
+    }
+    if (bound_frame.start.kind == WindowFrameBoundKind::CURRENT_ROW &&
+        bound_frame.end.kind == WindowFrameBoundKind::OFFSET_PRECEDING) {
+      return Status::Error(
+          SqlState::WINDOWING_ERROR,
+          "frame starting from current row cannot have preceding rows");
+    }
+    if (bound_frame.start.kind == WindowFrameBoundKind::OFFSET_FOLLOWING &&
+        (bound_frame.end.kind == WindowFrameBoundKind::CURRENT_ROW ||
+         bound_frame.end.kind == WindowFrameBoundKind::OFFSET_PRECEDING)) {
+      return Status::Error(
+          SqlState::WINDOWING_ERROR,
+          "frame starting from following row cannot end with current or "
+          "preceding row");
+    }
+    if (bound_frame.mode == WindowFrameMode::GROUPS && bound_order.empty()) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "GROUPS mode requires an ORDER BY clause");
+    }
+
+    if (wf.start.offset != nullptr) {
+      auto s_off = BindWindowFrameOffset(*wf.start.offset, bound_frame.mode,
+                                         bound_order, win_ctx);
+      if (!s_off.ok()) return s_off.status();
+      bound_frame.start.offset = std::move(s_off.value());
+    }
+    if (wf.end.offset != nullptr) {
+      auto e_off = BindWindowFrameOffset(*wf.end.offset, bound_frame.mode,
+                                         bound_order, win_ctx);
+      if (!e_off.ok()) return e_off.status();
+      bound_frame.end.offset = std::move(e_off.value());
+    }
+  }
+
+  auto win_expr = std::make_unique<BoundWindowExpr>(
+      win_kind, agg_fn, ret_type, std::move(bound_args), is_star,
+      std::move(bound_filter), std::move(bound_part), std::move(bound_order),
+      std::move(bound_frame));
+
+  RecordUniqueWindow(*win_expr, ctx.collected_windows);
+  return win_expr;
+}
+
 // -----------------------------------------------------------------------------
 // Function Call Dispatch Entry Point
 // -----------------------------------------------------------------------------
@@ -133,6 +594,17 @@ Result<std::unique_ptr<BoundExpr>> BindNullIf(const ast::FuncCallExpr& fc,
 Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
                                                 const BindContext& ctx,
                                                 LogicalType expected_type) {
+  // Tier 0: Window function calls (`func(...) OVER (...)`), plus dedicated
+  // window functions called without `OVER` (`42P20`).
+  if (fc.over != nullptr) {
+    return BindWindowCall(fc, ctx, expected_type);
+  }
+  if (LookupDedicatedWindowFunc(fc.func_name).has_value()) {
+    return Status::Error(
+        SqlState::WINDOWING_ERROR,
+        "window function " + fc.func_name + " requires an OVER clause");
+  }
+
   const FunctionRegistry& registry = FunctionRegistry::Instance();
 
   // Tier 1: Built-in aggregate functions from `FunctionRegistry`.

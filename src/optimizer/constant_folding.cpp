@@ -708,6 +708,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     case BoundExprKind::OUTER_COLUMN_REF:
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::WINDOW:
     case BoundExprKind::SUBQUERY:
       return expr;
 
@@ -1043,6 +1044,43 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
               arg = FoldConstantExpr(std::move(arg));
             }
           }
+          if (a->filter_expr != nullptr) {
+            a->filter_expr = FoldConstantExpr(std::move(a->filter_expr));
+          }
+        }
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::WINDOW: {
+      auto& win = static_cast<LogicalWindow&>(*node);
+      for (auto& p : win.partition_by) {
+        p = FoldConstantExpr(std::move(p));
+      }
+      for (auto& ob : win.order_by) {
+        ob.expr = FoldConstantExpr(std::move(ob.expr));
+      }
+      for (auto& w : win.windows) {
+        if (w == nullptr) continue;
+        for (auto& arg : w->args) {
+          arg = FoldConstantExpr(std::move(arg));
+        }
+        if (w->filter_expr != nullptr) {
+          w->filter_expr = FoldConstantExpr(std::move(w->filter_expr));
+        }
+        for (auto& p : w->partition_by) {
+          p = FoldConstantExpr(std::move(p));
+        }
+        for (auto& ob : w->order_by) {
+          ob.expr = FoldConstantExpr(std::move(ob.expr));
+        }
+        if (w->frame.start.offset != nullptr) {
+          w->frame.start.offset =
+              FoldConstantExpr(std::move(w->frame.start.offset));
+        }
+        if (w->frame.end.offset != nullptr) {
+          w->frame.end.offset =
+              FoldConstantExpr(std::move(w->frame.end.offset));
         }
       }
       return node;

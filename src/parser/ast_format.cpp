@@ -480,6 +480,70 @@ std::string FormatExpr(const Expr& expr) {
       if (e.agg_filter != nullptr) {
         out += " FILTER (WHERE " + FormatExpr(*e.agg_filter) + ")";
       }
+      if (e.over != nullptr) {
+        const WindowDef& w = *e.over;
+        const std::string& wref = !w.ref_name.empty() ? w.ref_name : w.name;
+        out += " OVER (";
+        bool need_space = false;
+        if (!wref.empty()) {
+          out += FormatSqlIdentifier(wref);
+          need_space = true;
+        }
+        if (!w.partition_by.empty()) {
+          if (need_space) out += " ";
+          out += "PARTITION BY ";
+          for (size_t i = 0; i < w.partition_by.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += w.partition_by[i] ? FormatExpr(*w.partition_by[i]) : "NULL";
+          }
+          need_space = true;
+        }
+        if (!w.order_by.empty()) {
+          if (need_space) out += " ";
+          out += "ORDER BY ";
+          for (size_t i = 0; i < w.order_by.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += w.order_by[i].expr ? FormatExpr(*w.order_by[i].expr) : "NULL";
+            out += w.order_by[i].is_desc ? " DESC" : " ASC";
+            if (w.order_by[i].nulls_first.has_value()) {
+              out += *w.order_by[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+            }
+          }
+          need_space = true;
+        }
+        if (w.frame.has_value() && !w.frame->is_default) {
+          if (need_space) out += " ";
+          const WindowFrame& f = *w.frame;
+          out += (f.mode == WindowFrameMode::ROWS)
+                     ? "ROWS BETWEEN "
+                     : ((f.mode == WindowFrameMode::GROUPS) ? "GROUPS BETWEEN "
+                                                            : "RANGE BETWEEN ");
+          auto fmt_bound = [](const WindowFrameBound& b) -> std::string {
+            switch (b.kind) {
+              case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+                return "UNBOUNDED PRECEDING";
+              case WindowFrameBoundKind::OFFSET_PRECEDING:
+                return (b.offset ? FormatExpr(*b.offset) : "0") + " PRECEDING";
+              case WindowFrameBoundKind::CURRENT_ROW:
+                return "CURRENT ROW";
+              case WindowFrameBoundKind::OFFSET_FOLLOWING:
+                return (b.offset ? FormatExpr(*b.offset) : "0") + " FOLLOWING";
+              case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+                return "UNBOUNDED FOLLOWING";
+            }
+            return "CURRENT ROW";
+          };
+          out += fmt_bound(f.start) + " AND " + fmt_bound(f.end);
+          if (f.exclude == WindowFrameExclude::CURRENT_ROW) {
+            out += " EXCLUDE CURRENT ROW";
+          } else if (f.exclude == WindowFrameExclude::GROUP) {
+            out += " EXCLUDE GROUP";
+          } else if (f.exclude == WindowFrameExclude::TIES) {
+            out += " EXCLUDE TIES";
+          }
+        }
+        out += ")";
+      }
       return out;
     }
 

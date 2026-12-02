@@ -1674,6 +1674,15 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       }
       return std::vector<ColumnStatSource>(node.schema.size());
 
+    case PhysicalPlanKind::WINDOW: {
+      std::vector<ColumnStatSource> srcs;
+      if (!node.children.empty() && node.children[0] != nullptr) {
+        srcs = ResolvePhysicalColumnSources(*node.children[0], catalog);
+      }
+      srcs.resize(node.schema.size());
+      return srcs;
+    }
+
     case PhysicalPlanKind::PROJECTION: {
       const auto& proj = static_cast<const PhysicalProjectionNode&>(node);
       std::vector<ColumnStatSource> child_srcs;
@@ -1970,6 +1979,7 @@ double CostModel::EstimateSelectivity(
     case BoundExprKind::UNARY:
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::WINDOW:
       return kDefaultOtherSelectivity;
   }
 
@@ -2306,6 +2316,17 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
 
     case LogicalPlanKind::TABLE_FUNC:
       return CostEstimate{10.0, 5.0, 0.0};
+
+    case LogicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const LogicalWindow&>(node);
+      if (win.children.empty() || win.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate ce = EstimateLogicalPlan(*win.children[0], catalog);
+      const double win_cpu =
+          ce.rows * 1.2 * static_cast<double>(std::max<size_t>(1, win.windows.size()));
+      return CostEstimate{ce.rows, ce.cost + win_cpu, ce.startup_cost};
+    }
 
     case LogicalPlanKind::SET_OP: {
       const auto& s = static_cast<const LogicalSetOp&>(node);
@@ -2658,6 +2679,18 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::TABLE_FUNC:
       return CostEstimate{10.0, 5.0, 0.0};
+
+    case PhysicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const PhysicalWindowNode&>(node);
+      if (win.children.empty() || win.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const double rows = win.children[0]->estimated_rows;
+      const double win_cpu =
+          rows * 1.2 * static_cast<double>(std::max<size_t>(1, win.windows.size()));
+      return CostEstimate{rows, win.children[0]->estimated_cost + win_cpu,
+                          win.children[0]->estimated_startup_cost};
+    }
 
     case PhysicalPlanKind::SET_OP: {
       const auto& s = static_cast<const PhysicalSetOpNode&>(node);
@@ -3367,6 +3400,7 @@ double CostModel::EstimateLogicalSelectivity(
     case BoundExprKind::UNARY:
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::WINDOW:
       return kDefaultOtherSelectivity;
   }
 
@@ -3472,6 +3506,7 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::LOCK_ROWS:
+    case LogicalPlanKind::WINDOW:
       if (!node.children.empty() && node.children[0] != nullptr) {
         return ResolveLogicalColumnStatMap(*node.children[0], catalog);
       }

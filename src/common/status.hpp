@@ -34,6 +34,7 @@ enum class SqlState {
   DUPLICATE_TABLE,              // 42P07: duplicate_table
   INVALID_COLUMN_REFERENCE,     // 42P10: invalid_column_reference (ON CONFLICT arbiter mismatch)
   INVALID_TABLE_DEFINITION,     // 42P16: invalid_table_definition
+  WINDOWING_ERROR,              // 42P20: windowing_error
   DUPLICATE_COLUMN,             // 42701: duplicate_column
   AMBIGUOUS_COLUMN,             // 42702: ambiguous_column
   UNDEFINED_COLUMN,             // 42703: undefined_column
@@ -62,9 +63,12 @@ enum class SqlState {
   SEQUENCE_GENERATOR_LIMIT_EXCEEDED,  // 2200H: sequence_generator_limit_exceeded
   SUBSTRING_ERROR,              // 22011: substring_error (negative length)
   DIVISION_BY_ZERO,             // 22012: division_by_zero
+  INVALID_PRECEDING_OR_FOLLOWING_SIZE,  // 22013: invalid_preceding_or_following_size
+  INVALID_ARGUMENT_FOR_NTH_VALUE,       // 22014: invalid_argument_for_nth_value
   INVALID_REGULAR_EXPRESSION,   // 2201B: invalid_regular_expression
   INVALID_ARGUMENT_FOR_LOGARITHM,     // 2201E: invalid_argument_for_logarithm
   INVALID_ARGUMENT_FOR_POWER_FUNCTION,// 2201F: invalid_argument_for_power_function
+  INVALID_ARGUMENT_FOR_NTILE,         // 2201G: invalid_argument_for_ntile
   INVALID_PARAMETER_VALUE,      // 22023: invalid_parameter_value
   ARRAY_SUBSCRIPT_ERROR,        // 2202E: array_subscript_error / byte offset error
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
@@ -111,6 +115,8 @@ enum class SqlState {
       return "42P10";
     case SqlState::INVALID_TABLE_DEFINITION:
       return "42P16";
+    case SqlState::WINDOWING_ERROR:
+      return "42P20";
     case SqlState::DUPLICATE_COLUMN:
       return "42701";
     case SqlState::AMBIGUOUS_COLUMN:
@@ -167,12 +173,18 @@ enum class SqlState {
       return "22011";
     case SqlState::DIVISION_BY_ZERO:
       return "22012";
+    case SqlState::INVALID_PRECEDING_OR_FOLLOWING_SIZE:
+      return "22013";
+    case SqlState::INVALID_ARGUMENT_FOR_NTH_VALUE:
+      return "22014";
     case SqlState::INVALID_REGULAR_EXPRESSION:
       return "2201B";
     case SqlState::INVALID_ARGUMENT_FOR_LOGARITHM:
       return "2201E";
     case SqlState::INVALID_ARGUMENT_FOR_POWER_FUNCTION:
       return "2201F";
+    case SqlState::INVALID_ARGUMENT_FOR_NTILE:
+      return "2201G";
     case SqlState::INVALID_PARAMETER_VALUE:
       return "22023";
     case SqlState::ARRAY_SUBSCRIPT_ERROR:

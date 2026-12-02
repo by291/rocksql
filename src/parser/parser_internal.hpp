@@ -183,6 +183,11 @@ struct PgQualifiedName {
 // Cross-TU Entry Points
 // -----------------------------------------------------------------------------
 
+// Converts a PostgreSQL `WindowDef` (`OVER (...)` or `WINDOW w AS (...)`) into
+// `ast::WindowDef`, decoding `frame_options` bit flags cleanly.
+[[nodiscard]] Result<ast::WindowDef> ParseWindowDef(
+    const PgQuery__WindowDef& wd);
+
 // Converts a `PgQuery__Node` expression into `ast::Expr` via typed `node_case`
 // switch dispatch in `parse_expr.cpp`.
 [[nodiscard]] Result<std::unique_ptr<ast::Expr>> ParseExpr(

@@ -174,12 +174,27 @@ struct CteScope {
 //   - `parent`: optional enclosing `BindContext` for correlated subqueries.
 //   - `cte_scope` / `catalog`: lexical CTE and catalog context inherited by
 //     expression subqueries (`EXISTS`, `IN`, scalar).
+// Flattened non-owning view of a resolved named `WINDOW` definition from
+// `SelectStmt::window_clause`. All pointers borrow directly from the parsed
+// `ast::SelectStmt` (which outlives `BindSelectNode`), avoiding AST cloning.
+struct ResolvedWindowSpec {
+  const std::vector<std::unique_ptr<ast::Expr>>* partition_by = nullptr;
+  const std::vector<ast::OrderByItem>* order_by = nullptr;
+  const ast::WindowFrame* frame = nullptr;
+};
+
 struct BindContext {
   std::vector<TableBinding> tables;
   std::vector<OutputColumnBinding> columns;
   bool allow_aggregates = false;
   bool inside_aggregate = false;
+  bool allow_windows = false;
+  bool inside_window = false;
+  bool binding_window_agg = false;
   std::vector<std::unique_ptr<BoundAggExpr>>* collected_aggs = nullptr;
+  std::vector<std::unique_ptr<BoundWindowExpr>>* collected_windows = nullptr;
+  const std::unordered_map<std::string, ResolvedWindowSpec>* named_windows =
+      nullptr;
   ParamBindState* params = nullptr;
   const BindContext* parent = nullptr;
   const CteScope* cte_scope = nullptr;

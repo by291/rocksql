@@ -59,6 +59,7 @@ enum class PhysicalPlanKind {
   NESTED_LOOP_JOIN,
   INDEX_NESTED_LOOP_JOIN,
   HASH_AGG,
+  WINDOW,
   SORT,
   TOP_N,
   LIMIT,
@@ -428,6 +429,29 @@ struct PhysicalLimitNode : PhysicalPlanNode {
   }
 };
 
+// Streaming partition-by-partition window function physical operator.
+// Expects its input child stream to be grouped by `partition_by` and ordered
+// by `order_by` (guaranteed by either upstream index/sort order or an inserted
+// `PhysicalSortNode`), appending `windows[0..m-1]` after all pass-through
+// child columns.
+struct PhysicalWindowNode : PhysicalPlanNode {
+  std::vector<std::unique_ptr<BoundExpr>> partition_by;
+  std::vector<BoundOrderByItem> order_by;
+  std::vector<std::unique_ptr<BoundWindowExpr>> windows;
+
+  PhysicalWindowNode(std::vector<std::unique_ptr<BoundExpr>> part_by,
+                     std::vector<BoundOrderByItem> ord_by,
+                     std::vector<std::unique_ptr<BoundWindowExpr>> win_exprs,
+                     std::vector<ColumnSchema> out_schema,
+                     std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::WINDOW, std::move(out_schema)),
+        partition_by(std::move(part_by)),
+        order_by(std::move(ord_by)),
+        windows(std::move(win_exprs)) {
+    children.push_back(std::move(child));
+  }
+};
+
 // Hash-based duplicate elimination physical breaker across `children[0]->schema`.
 struct PhysicalDistinctNode : PhysicalPlanNode {
   explicit PhysicalDistinctNode(std::unique_ptr<PhysicalPlanNode> child)
@@ -707,6 +731,20 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       }
       for (const auto& a : agg.aggregates) {
         visit(a.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const PhysicalWindowNode&>(node);
+      for (const auto& p : win.partition_by) {
+        visit(p.get());
+      }
+      for (const auto& ob : win.order_by) {
+        visit(ob.expr.get());
+      }
+      for (const auto& w : win.windows) {
+        visit(w.get());
       }
       return;
     }

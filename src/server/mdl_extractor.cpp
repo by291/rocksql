@@ -908,7 +908,23 @@ class MdlCollector {
       WalkGroupingSetItem(gs, local_ctes);
     }
     WalkExpr(sel.having.get(), local_ctes);
+    for (const ast::WindowDef& wd : sel.window_clause) {
+      WalkWindowDef(wd, local_ctes);
+    }
     WalkOrderAndLimit(sel, local_ctes);
+  }
+
+  void WalkWindowDef(const ast::WindowDef& wd, const CteNameSet& active_ctes) {
+    for (const auto& p : wd.partition_by) {
+      WalkExpr(p.get(), active_ctes);
+    }
+    for (const ast::OrderByItem& ob : wd.order_by) {
+      WalkExpr(ob.expr.get(), active_ctes);
+    }
+    if (wd.frame.has_value()) {
+      WalkExpr(wd.frame->start.offset.get(), active_ctes);
+      WalkExpr(wd.frame->end.offset.get(), active_ctes);
+    }
   }
 
   void WalkGroupingSetItem(const ast::GroupingSetItem& item,
@@ -1007,6 +1023,9 @@ class MdlCollector {
           WalkExpr(arg.get(), active_ctes);
         }
         WalkExpr(f.agg_filter.get(), active_ctes);
+        if (f.over != nullptr) {
+          WalkWindowDef(*f.over, active_ctes);
+        }
         return;
       }
 

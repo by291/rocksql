@@ -98,6 +98,13 @@ bool ContainsAggregate(const BoundExpr* expr) noexcept {
          });
 }
 
+bool ContainsWindow(const BoundExpr* expr) noexcept {
+  return expr != nullptr &&
+         AnyBoundExpr(*expr, [](const BoundExpr& node) {
+           return node.kind == BoundExprKind::WINDOW;
+         });
+}
+
 // Returns true when a `LIMIT` / `OFFSET` expression illegally references local
 // `FROM` columns, enclosing outer columns, or a correlated subquery.
 // Uncorrelated scalar subqueries (e.g. `LIMIT (SELECT MAX(n) FROM cfg)`) are
@@ -1466,6 +1473,11 @@ Result<std::unique_ptr<BoundExpr>> BindSingleGroupByExpr(
             SqlState::GROUPING_ERROR,
             "aggregate functions are not allowed in GROUP BY");
       }
+      if (ContainsWindow(target_expr)) {
+        return Status::Error(
+            SqlState::WINDOWING_ERROR,
+            "window functions are not allowed in GROUP BY");
+      }
       return target_expr->Clone();
     }
   }
@@ -1486,6 +1498,11 @@ Result<std::unique_ptr<BoundExpr>> BindSingleGroupByExpr(
           return Status::Error(
               SqlState::GROUPING_ERROR,
               "aggregate functions are not allowed in GROUP BY");
+        }
+        if (ContainsWindow(alias_res.value())) {
+          return Status::Error(
+              SqlState::WINDOWING_ERROR,
+              "window functions are not allowed in GROUP BY");
         }
         return alias_res.value()->Clone();
       }
@@ -1762,6 +1779,17 @@ Status ResolveAndValidateGroupingFuncs(BoundSelect* bound) {
   for (BoundOrderByItem& ob : bound->order_by) {
     process_expr(ob.expr);
   }
+  for (std::unique_ptr<BoundWindowExpr>& w : bound->windows) {
+    if (w == nullptr || !err.ok()) {
+      continue;
+    }
+    for (auto& a : w->args) process_expr(a);
+    process_expr(w->filter_expr);
+    for (auto& p : w->partition_by) process_expr(p);
+    for (auto& ob : w->order_by) process_expr(ob.expr);
+    process_expr(w->frame.start.offset);
+    process_expr(w->frame.end.offset);
+  }
   return err;
 }
 
@@ -1996,12 +2024,12 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
                           std::vector<BoundRowLockTarget>* out_targets) {
   if (!bound.group_by.empty() || !bound.grouping_sets.empty() ||
       !bound.aggregates.empty() || !bound.grouping_funcs.empty() ||
-      bound.having_expr != nullptr || bound.is_distinct ||
-      bound.set_op != ast::SetOpKind::NONE) {
+      !bound.windows.empty() || bound.having_expr != nullptr ||
+      bound.is_distinct || bound.set_op != ast::SetOpKind::NONE) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "FOR UPDATE/SHARE is not allowed with GROUP BY, HAVING, DISTINCT, "
-        "aggregates, or UNION");
+        "aggregates, window functions, or set operations");
   }
 
   if (bound.from_ref == nullptr) {
@@ -2174,6 +2202,96 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
                            catalog, params, cte_scope, parent_ctx, out_ctx);
 }
 
+// Resolves named `WINDOW w1 AS (...), w2 AS (w1 ...)` definitions into a flat
+// non-owning lookup map, rejecting duplicate names (`42P20`), unknown
+// references (`42704`), inheritance cycles (`42P20`), and illegal overrides
+// (`42P20`).
+Result<std::unordered_map<std::string, ResolvedWindowSpec>> ResolveNamedWindows(
+    const std::vector<ast::WindowDef>& raw_windows) {
+  std::unordered_map<std::string, const ast::WindowDef*> by_name;
+  for (const ast::WindowDef& wd : raw_windows) {
+    if (wd.name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "WINDOW clause entry missing window name");
+    }
+    if (!by_name.emplace(wd.name, &wd).second) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "window \"" + wd.name + "\" is already defined");
+    }
+  }
+
+  std::unordered_map<std::string, ResolvedWindowSpec> resolved;
+  std::unordered_set<std::string> visiting;
+
+  std::function<Result<ResolvedWindowSpec>(const std::string&)> resolve_one =
+      [&](const std::string& name) -> Result<ResolvedWindowSpec> {
+    if (auto it = resolved.find(name); it != resolved.end()) {
+      return it->second;
+    }
+    auto raw_it = by_name.find(name);
+    if (raw_it == by_name.end()) {
+      return Status::Error(SqlState::UNDEFINED_OBJECT,
+                           "window \"" + name + "\" does not exist");
+    }
+    if (!visiting.insert(name).second) {
+      return Status::Error(SqlState::WINDOWING_ERROR,
+                           "cyclic window definition for window \"" + name +
+                               "\"");
+    }
+
+    const ast::WindowDef& raw = *raw_it->second;
+    ResolvedWindowSpec flat;
+
+    if (!raw.ref_name.empty()) {
+      auto parent_res = resolve_one(raw.ref_name);
+      if (!parent_res.ok()) {
+        return parent_res.status();
+      }
+      const ResolvedWindowSpec& parent = parent_res.value();
+
+      if (!raw.partition_by.empty()) {
+        return Status::Error(SqlState::WINDOWING_ERROR,
+                             "cannot override PARTITION BY clause of window \"" +
+                                 raw.ref_name + "\"");
+      }
+      if (parent.order_by != nullptr && !parent.order_by->empty() &&
+          !raw.order_by.empty()) {
+        return Status::Error(SqlState::WINDOWING_ERROR,
+                             "cannot override ORDER BY clause of window \"" +
+                                 raw.ref_name + "\"");
+      }
+      if (parent.frame != nullptr && !parent.frame->is_default) {
+        return Status::Error(SqlState::WINDOWING_ERROR,
+                             "cannot copy window \"" + raw.ref_name +
+                                 "\" because it has a frame clause");
+      }
+
+      flat.partition_by = parent.partition_by;
+      flat.order_by =
+          !raw.order_by.empty() ? &raw.order_by : parent.order_by;
+      flat.frame = (raw.frame.has_value() && !raw.frame->is_default)
+                       ? &(*raw.frame)
+                       : parent.frame;
+    } else {
+      flat.partition_by = &raw.partition_by;
+      flat.order_by = &raw.order_by;
+      flat.frame = raw.frame.has_value() ? &(*raw.frame) : nullptr;
+    }
+
+    visiting.erase(name);
+    resolved.emplace(name, flat);
+    return flat;
+  };
+
+  for (const ast::WindowDef& wd : raw_windows) {
+    auto res = resolve_one(wd.name);
+    if (!res.ok()) {
+      return res.status();
+    }
+  }
+  return resolved;
+}
+
 Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
     const CteScope* outer_cte_scope, const BindContext* parent_ctx,
@@ -2211,20 +2329,36 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     return st;
   }
 
-  // 1. Bind `WHERE` before target expressions, disallowing aggregates (42803).
+  // 1. Bind `WHERE` before target expressions, disallowing aggregates (42803)
+  //    and window functions (42P20).
   ctx.allow_aggregates = false;
+  ctx.allow_windows = false;
   ctx.collected_aggs = nullptr;
+  ctx.collected_windows = nullptr;
   auto where_res = BindBooleanPredicate(stmt.where_clause.get(), ctx, "WHERE");
   if (!where_res.ok()) {
     return where_res.status();
   }
   bound->where_expr = std::move(where_res.value());
 
+  // 1b. Resolve named `WINDOW` definitions for `SELECT` and `ORDER BY`.
+  std::unordered_map<std::string, ResolvedWindowSpec> resolved_windows;
+  if (!stmt.window_clause.empty()) {
+    auto nw_res = ResolveNamedWindows(stmt.window_clause);
+    if (!nw_res.ok()) {
+      return nw_res.status();
+    }
+    resolved_windows = std::move(nw_res.value());
+    ctx.named_windows = &resolved_windows;
+  }
+
   // 2. Bind `SELECT` target list and expand `*` / `t.*` / `s.t.*` in FROM
   //    order (excluding hidden `_rowid`, and coalescing `USING` columns in
-  //    unqualified `*`), collecting aggregates.
+  //    unqualified `*`), collecting aggregates and window functions.
   ctx.allow_aggregates = true;
+  ctx.allow_windows = true;
   ctx.collected_aggs = &bound->aggregates;
+  ctx.collected_windows = &bound->windows;
   std::vector<bool> select_has_explicit_alias;
   if (Status st = BindSelectTargets(stmt.targets, ctx, bound.get(),
                                     &select_has_explicit_alias,
@@ -2234,23 +2368,29 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   }
 
   // 3. Bind `GROUP BY` / `GROUPING SETS` / `ROLLUP` / `CUBE` (disallowing
-  //    aggregates; resolving integer ordinals and fallback output aliases).
+  //    aggregates and window functions; resolving integer ordinals and aliases).
   ctx.allow_aggregates = false;
+  ctx.allow_windows = false;
   ctx.collected_aggs = nullptr;
+  ctx.collected_windows = nullptr;
   if (Status st = BindGroupByClause(stmt, ctx, bound.get()); !st.ok()) {
     return st;
   }
 
-  // 4. Bind `HAVING` (aggregates and `GROUPING(...)` allowed and collected).
+  // 4. Bind `HAVING` (aggregates & `GROUPING(...)` allowed; windows rejected).
   ctx.allow_aggregates = true;
+  ctx.allow_windows = false;
   ctx.collected_aggs = &bound->aggregates;
+  ctx.collected_windows = nullptr;
   auto having_res = BindBooleanPredicate(stmt.having.get(), ctx, "HAVING");
   if (!having_res.ok()) {
     return having_res.status();
   }
   bound->having_expr = std::move(having_res.value());
 
-  // 5. Bind `ORDER BY`.
+  // 5. Bind `ORDER BY` (aggregates, `GROUPING(...)`, and windows allowed).
+  ctx.allow_windows = true;
+  ctx.collected_windows = &bound->windows;
   if (Status st = BindOrderByClause(stmt.order_by, ctx,
                                     select_has_explicit_alias, bound.get());
       !st.ok()) {
@@ -2268,7 +2408,12 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
     return st;
   }
 
-  // 7. Bind & validate `LIMIT` and `OFFSET` expressions (coerced to `INT8`).
+  // 7. Bind & validate `LIMIT` and `OFFSET` expressions (coerced to `INT8`;
+  //    no aggregates or windows permitted).
+  ctx.allow_aggregates = false;
+  ctx.allow_windows = false;
+  ctx.collected_aggs = nullptr;
+  ctx.collected_windows = nullptr;
   auto lim_res = BindLimitOrOffset(stmt.limit.get(), ctx, "LIMIT");
   if (!lim_res.ok()) {
     return lim_res.status();

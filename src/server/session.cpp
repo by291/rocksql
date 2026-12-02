@@ -241,7 +241,24 @@ bool IsLockFreeExpr(const ast::Expr* expr,
           return false;
         }
       }
-      return IsLockFreeExpr(fc.agg_filter.get(), ctes);
+      if (!IsLockFreeExpr(fc.agg_filter.get(), ctes)) {
+        return false;
+      }
+      if (fc.over != nullptr) {
+        for (const auto& p : fc.over->partition_by) {
+          if (!IsLockFreeExpr(p.get(), ctes)) return false;
+        }
+        for (const auto& ob : fc.over->order_by) {
+          if (!IsLockFreeExpr(ob.expr.get(), ctes)) return false;
+        }
+        if (fc.over->frame.has_value()) {
+          if (!IsLockFreeExpr(fc.over->frame->start.offset.get(), ctes) ||
+              !IsLockFreeExpr(fc.over->frame->end.offset.get(), ctes)) {
+            return false;
+          }
+        }
+      }
+      return true;
     }
 
     case ast::ExprKind::GROUPING_FUNC: {
@@ -382,6 +399,37 @@ bool IsLockFreeSelectNode(
   for (const auto& g : sel.group_by) {
     if (!IsLockFreeExpr(g.get(), ctes)) {
       return false;
+    }
+  }
+
+  std::function<bool(const ast::GroupingSetItem&)> is_lock_free_gs =
+      [&](const ast::GroupingSetItem& item) -> bool {
+    for (const auto& e : item.exprs) {
+      if (!IsLockFreeExpr(e.get(), ctes)) return false;
+    }
+    for (const auto& c : item.children) {
+      if (!is_lock_free_gs(c)) return false;
+    }
+    return true;
+  };
+  for (const auto& gs : sel.grouping_sets) {
+    if (!is_lock_free_gs(gs)) {
+      return false;
+    }
+  }
+
+  for (const auto& wd : sel.window_clause) {
+    for (const auto& p : wd.partition_by) {
+      if (!IsLockFreeExpr(p.get(), ctes)) return false;
+    }
+    for (const auto& ob : wd.order_by) {
+      if (!IsLockFreeExpr(ob.expr.get(), ctes)) return false;
+    }
+    if (wd.frame.has_value()) {
+      if (!IsLockFreeExpr(wd.frame->start.offset.get(), ctes) ||
+          !IsLockFreeExpr(wd.frame->end.offset.get(), ctes)) {
+        return false;
+      }
     }
   }
 

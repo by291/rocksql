@@ -3548,9 +3548,6 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
   // Reject unsupported SELECT clauses explicitly with `0A000` so unsupported
   // features are never silently dropped.
   if (stmt.into_clause != nullptr) return Unsupported("SELECT ... INTO");
-  if (!PbNodes(stmt.window_clause, stmt.n_window_clause).empty()) {
-    return Unsupported("WINDOW clause");
-  }
   const auto locking_nodes = PbNodes(stmt.locking_clause, stmt.n_locking_clause);
   if (!locking_nodes.empty() && !allow_locking_clause) {
     return Unsupported("FOR UPDATE / FOR SHARE in subquery, CTE, or UNION branch");
@@ -3732,6 +3729,23 @@ Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     auto having_expr = ParseExpr(stmt.having_clause);
     if (!having_expr.ok()) return having_expr.status();
     out->having = std::move(having_expr.value());
+  }
+
+  // Optional named `WINDOW w AS (...)` definitions.
+  const auto win_nodes = PbNodes(stmt.window_clause, stmt.n_window_clause);
+  if (!win_nodes.empty()) {
+    out->window_clause.reserve(win_nodes.size());
+    for (const PgQuery__Node* w_node : win_nodes) {
+      if (w_node == nullptr ||
+          w_node->node_case != PG_QUERY__NODE__NODE_WINDOW_DEF ||
+          w_node->window_def == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: window_clause expected WindowDef");
+      }
+      auto wd_res = ParseWindowDef(*w_node->window_def);
+      if (!wd_res.ok()) return wd_res.status();
+      out->window_clause.push_back(std::move(wd_res.value()));
+    }
   }
 
   // Optional `ORDER BY`, `LIMIT`, and `OFFSET`.

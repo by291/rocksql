@@ -143,6 +143,7 @@ bool IsScanInvariantIndexBound(const BoundExpr& expr) noexcept {
       case BoundExprKind::COLUMN_REF:
       case BoundExprKind::AGGREGATE:
       case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::WINDOW:
         invariant = false;
         return VisitControl::STOP;
 
@@ -1227,6 +1228,7 @@ bool IsValidInljBoundExpr(
 
       case BoundExprKind::AGGREGATE:
       case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::WINDOW:
       case BoundExprKind::SUBQUERY:
         valid = false;
         return VisitControl::STOP;
@@ -1677,6 +1679,30 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (!sort.children.empty()) {
         sort.children[0] = SelectIndexesInSubtree(
             std::move(sort.children[0]),
+            parent_needed_bindings != nullptr ? &needed : nullptr,
+            preserve_all_columns, catalog, snapshot_read_ts);
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::WINDOW: {
+      auto& win = static_cast<LogicalWindow&>(*node);
+      std::unordered_set<ColumnBinding> needed;
+      if (parent_needed_bindings != nullptr) {
+        needed = *parent_needed_bindings;
+      }
+      for (const auto& p : win.partition_by) {
+        CollectReferencedBindings(p.get(), &needed);
+      }
+      for (const auto& ob : win.order_by) {
+        CollectReferencedBindings(ob.expr.get(), &needed);
+      }
+      for (const auto& w : win.windows) {
+        CollectReferencedBindings(w.get(), &needed);
+      }
+      if (!win.children.empty() && win.children[0] != nullptr) {
+        win.children[0] = SelectIndexesInSubtree(
+            std::move(win.children[0]),
             parent_needed_bindings != nullptr ? &needed : nullptr,
             preserve_all_columns, catalog, snapshot_read_ts);
       }

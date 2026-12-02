@@ -180,6 +180,29 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
       return true;
     }
 
+    case BoundExprKind::WINDOW: {
+      const auto& w = static_cast<const BoundWindowExpr&>(expr);
+      for (const auto& arg : w.args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      if (!visit(w.filter_expr)) {
+        return false;
+      }
+      for (const auto& p : w.partition_by) {
+        if (!visit(p)) {
+          return false;
+        }
+      }
+      for (const BoundOrderByItem& ob : w.order_by) {
+        if (!visit(ob.expr)) {
+          return false;
+        }
+      }
+      return visit(w.frame.start.offset) && visit(w.frame.end.offset);
+    }
+
     case BoundExprKind::SUBQUERY:
       // Intentionally stop at `subquery` so callers control nested-scope
       // descent explicitly, while still visiting `test_expr` in this scope.
@@ -276,6 +299,29 @@ bool ForEachChildExprMut(BoundExpr& expr, Fn&& fn) {
         }
       }
       return true;
+    }
+
+    case BoundExprKind::WINDOW: {
+      auto& w = static_cast<BoundWindowExpr&>(expr);
+      for (auto& arg : w.args) {
+        if (!visit(arg)) {
+          return false;
+        }
+      }
+      if (!visit(w.filter_expr)) {
+        return false;
+      }
+      for (auto& p : w.partition_by) {
+        if (!visit(p)) {
+          return false;
+        }
+      }
+      for (BoundOrderByItem& ob : w.order_by) {
+        if (!visit(ob.expr)) {
+          return false;
+        }
+      }
+      return visit(w.frame.start.offset) && visit(w.frame.end.offset);
     }
 
     case BoundExprKind::SUBQUERY:
@@ -596,6 +642,11 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
   if (!visit(sel.having_expr)) {
     return false;
   }
+  for (const auto& w : sel.windows) {
+    if (w != nullptr && !detail::InvokeChildBool(fn, *w)) {
+      return false;
+    }
+  }
   for (const BoundOrderByItem& ob : sel.order_by) {
     if (!visit(ob.expr)) {
       return false;
@@ -682,6 +733,13 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
   }
   if (!visit(sel.having_expr)) {
     return false;
+  }
+  for (auto& w : sel.windows) {
+    if (w != nullptr) {
+      if (!ForEachChildExprMut(*w, fn)) {
+        return false;
+      }
+    }
   }
   for (BoundOrderByItem& ob : sel.order_by) {
     if (!visit(ob.expr)) {

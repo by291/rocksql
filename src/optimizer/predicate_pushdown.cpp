@@ -642,6 +642,67 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       return node;
     }
 
+    case LogicalPlanKind::WINDOW: {
+      auto& win = static_cast<LogicalWindow&>(*node);
+
+      // Push a conjunct below `LogicalWindow` ONLY when:
+      //   1. `partition_by` is non-empty (filtering whole partitions never
+      //      alters window results of surviving partitions),
+      //   2. the conjunct is non-volatile and contains no subqueries, AND
+      //   3. every column referenced by the conjunct is a direct column ref in
+      //      `partition_by` (and at least one column is referenced).
+      std::unordered_set<ColumnBinding> part_bindings;
+      for (const auto& p : win.partition_by) {
+        if (p != nullptr && p->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(*p);
+          if (ref.binding.IsValid()) {
+            part_bindings.insert(ref.binding);
+          }
+        }
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> push_down;
+      std::vector<std::unique_ptr<BoundExpr>> keep_above;
+
+      for (auto& pred : incoming_preds) {
+        bool can_push = !part_bindings.empty() && pred != nullptr &&
+                        !ExprContainsVolatileScalar(pred.get()) &&
+                        !AnyBoundExpr(*pred, [](const BoundExpr& n) {
+                          return n.kind == BoundExprKind::SUBQUERY;
+                        });
+        if (can_push) {
+          std::unordered_set<ColumnBinding> refs;
+          VisitBoundExpr(*pred, [&](const BoundExpr& n) {
+            if (n.kind == BoundExprKind::COLUMN_REF) {
+              refs.insert(static_cast<const BoundColumnRefExpr&>(n).binding);
+            }
+            return true;
+          });
+          if (refs.empty()) {
+            can_push = false;
+          } else {
+            for (const ColumnBinding& b : refs) {
+              if (!part_bindings.contains(b)) {
+                can_push = false;
+                break;
+              }
+            }
+          }
+        }
+        if (can_push) {
+          push_down.push_back(std::move(pred));
+        } else {
+          keep_above.push_back(std::move(pred));
+        }
+      }
+
+      if (!win.children.empty() && win.children[0] != nullptr) {
+        win.children[0] = PushDownRecursive(std::move(win.children[0]),
+                                            std::move(push_down));
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+    }
+
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::LOCK_ROWS: {

@@ -352,11 +352,8 @@ struct BoundTableFuncRef : BoundTableRef {
 };
 
 // Single bound `ORDER BY` sort key with resolved `is_desc` and `nulls_first`.
-struct BoundOrderByItem {
-  std::unique_ptr<BoundExpr> expr;
-  bool is_desc = false;
-  bool nulls_first = false;
-};
+// `BoundOrderByItem` is defined in `binder/bound_expr.hpp` so both
+// `BoundWindowExpr` and `BoundSelect` share it without circular includes.
 
 // Resolved base-table target for `SELECT ... FOR UPDATE / FOR SHARE`.
 // `table_index` identifies the locked `BoundBaseTableRef` scope in `from_ref`.
@@ -404,6 +401,12 @@ struct BoundSelect : BoundStatement {
   std::vector<std::unique_ptr<BoundGroupingExpr>> grouping_funcs;
 
   std::unique_ptr<BoundExpr> having_expr;
+
+  // Deduplicated window function invocations referenced across `select_list`
+  // and `order_by` (lowered into grouped `LogicalWindow` stages after
+  // `LogicalAggregate` / `HAVING` and before final `LogicalProjection`).
+  std::vector<std::unique_ptr<BoundWindowExpr>> windows;
+
   std::vector<BoundOrderByItem> order_by;
 
   // Optional `LIMIT` and `OFFSET` expressions coerced to `INT8` (or `nullptr`

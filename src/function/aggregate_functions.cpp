@@ -58,10 +58,21 @@ using binder_detail::EnsureCast;
 
 // Builds a child `BindContext` for aggregate arguments that preserves active
 // FROM/outer bindings while blocking nested aggregates (`SUM(COUNT(*))`).
+// When binding the arguments of a *window* aggregate (`ctx.binding_window_agg`),
+// regular aggregates remain permitted inside the window argument (`SUM(SUM(x))
+// OVER ()`) while still blocking nested windows and 2-level nested aggregates.
 BindContext MakeAggArgContext(const BindContext& ctx) noexcept {
   BindContext arg_ctx = ctx;
-  arg_ctx.inside_aggregate = true;
-  arg_ctx.collected_aggs = nullptr;
+  if (ctx.binding_window_agg) {
+    arg_ctx.binding_window_agg = false;
+    arg_ctx.inside_aggregate = false;
+    arg_ctx.inside_window = true;
+    arg_ctx.allow_windows = false;
+  } else {
+    arg_ctx.inside_aggregate = true;
+    arg_ctx.collected_aggs = nullptr;
+    arg_ctx.allow_windows = false;
+  }
   return arg_ctx;
 }
 

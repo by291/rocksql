@@ -248,6 +248,11 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
 
   copy->having_expr = src.having_expr ? src.having_expr->Clone() : nullptr;
 
+  copy->windows.reserve(src.windows.size());
+  for (const auto& w : src.windows) {
+    copy->windows.push_back(w ? w->CloneWindow() : nullptr);
+  }
+
   copy->order_by.reserve(src.order_by.size());
   for (const BoundOrderByItem& ob : src.order_by) {
     copy->order_by.push_back(BoundOrderByItem{
@@ -365,6 +370,7 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
       a.grouping_sets != b.grouping_sets ||
       a.aggregates.size() != b.aggregates.size() ||
       a.grouping_funcs.size() != b.grouping_funcs.size() ||
+      a.windows.size() != b.windows.size() ||
       a.order_by.size() != b.order_by.size() ||
       a.row_locks.size() != b.row_locks.size()) {
     return false;
@@ -444,6 +450,13 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
   for (size_t i = 0; i < a.grouping_funcs.size(); ++i) {
     if (!NullableBoundExprEqualsImpl(a.grouping_funcs[i].get(),
                                      b.grouping_funcs[i].get(), env)) {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < a.windows.size(); ++i) {
+    if (!NullableBoundExprEqualsImpl(a.windows[i].get(), b.windows[i].get(),
+                                     env)) {
       return false;
     }
   }
@@ -649,6 +662,52 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
       for (size_t i = 0; i < ga.args.size(); ++i) {
         if (!NullableBoundExprEqualsImpl(ga.args[i].get(), gb.args[i].get(),
                                          env)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case BoundExprKind::WINDOW: {
+      const auto& wa = static_cast<const BoundWindowExpr&>(a);
+      const auto& wb = static_cast<const BoundWindowExpr&>(b);
+      const bool same_agg =
+          (wa.agg_func == wb.agg_func) ||
+          (wa.agg_func != nullptr && wb.agg_func != nullptr &&
+           wa.agg_func->name == wb.agg_func->name);
+      if (wa.win_kind != wb.win_kind || !same_agg || wa.is_star != wb.is_star ||
+          wa.args.size() != wb.args.size() ||
+          wa.partition_by.size() != wb.partition_by.size() ||
+          wa.order_by.size() != wb.order_by.size() ||
+          wa.frame.mode != wb.frame.mode ||
+          wa.frame.start.kind != wb.frame.start.kind ||
+          wa.frame.end.kind != wb.frame.end.kind ||
+          wa.frame.exclude != wb.frame.exclude ||
+          !NullableBoundExprEqualsImpl(wa.filter_expr.get(),
+                                       wb.filter_expr.get(), env) ||
+          !NullableBoundExprEqualsImpl(wa.frame.start.offset.get(),
+                                       wb.frame.start.offset.get(), env) ||
+          !NullableBoundExprEqualsImpl(wa.frame.end.offset.get(),
+                                       wb.frame.end.offset.get(), env)) {
+        return false;
+      }
+      for (size_t i = 0; i < wa.args.size(); ++i) {
+        if (!NullableBoundExprEqualsImpl(wa.args[i].get(), wb.args[i].get(),
+                                         env)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < wa.partition_by.size(); ++i) {
+        if (!NullableBoundExprEqualsImpl(wa.partition_by[i].get(),
+                                         wb.partition_by[i].get(), env)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < wa.order_by.size(); ++i) {
+        if (wa.order_by[i].is_desc != wb.order_by[i].is_desc ||
+            wa.order_by[i].nulls_first != wb.order_by[i].nulls_first ||
+            !NullableBoundExprEqualsImpl(wa.order_by[i].expr.get(),
+                                         wb.order_by[i].expr.get(), env)) {
           return false;
         }
       }

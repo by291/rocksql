@@ -194,6 +194,7 @@ enum class LogicalPlanKind {
   JOIN,
   INDEX_NESTED_LOOP_JOIN,
   AGGREGATE,
+  WINDOW,
   SORT,
   LIMIT,
   DISTINCT,
@@ -601,6 +602,44 @@ struct LogicalAggregate : LogicalPlanNode {
         grouping_sets(std::move(gsets)),
         grouping_func_args(std::move(gfuncs)) {
     bindings = MakeSequentialBindings(table_index, schema.size());
+    children.push_back(std::move(child));
+  }
+};
+
+// Window function operator evaluating one or more `BoundWindowExpr`s sharing
+// identical `(partition_by, order_by)` specifications over `children[0]`.
+//
+// Pass-Through Invariant:
+//   `schema` is `[child->schema..., win_0..m-1]` and `bindings` is
+//   `[child->bindings..., {table_index, 0}..{table_index, m-1}]`, so every
+//   upstream column binding remains valid without remapping while window
+//   outputs receive stable bindings under `table_index`.
+struct LogicalWindow : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  std::vector<std::unique_ptr<BoundExpr>> partition_by;
+  std::vector<BoundOrderByItem> order_by;
+  std::vector<std::unique_ptr<BoundWindowExpr>> windows;
+
+  LogicalWindow(std::vector<std::unique_ptr<BoundExpr>> part_by,
+                std::vector<BoundOrderByItem> ord_by,
+                std::vector<std::unique_ptr<BoundWindowExpr>> win_exprs,
+                std::vector<ColumnSchema> win_schemas,
+                std::unique_ptr<LogicalPlanNode> child,
+                uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::WINDOW, {}, {}),
+        table_index(tbl_idx),
+        partition_by(std::move(part_by)),
+        order_by(std::move(ord_by)),
+        windows(std::move(win_exprs)) {
+    schema = child->schema;
+    bindings = child->bindings;
+    schema.reserve(schema.size() + win_schemas.size());
+    bindings.reserve(bindings.size() + win_schemas.size());
+    for (size_t i = 0; i < win_schemas.size(); ++i) {
+      schema.push_back(std::move(win_schemas[i]));
+      bindings.push_back(
+          ColumnBinding{table_index, static_cast<uint32_t>(i)});
+    }
     children.push_back(std::move(child));
   }
 };

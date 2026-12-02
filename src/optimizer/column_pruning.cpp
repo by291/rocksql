@@ -353,6 +353,44 @@ void PruneSubtree(LogicalPlanNode* node,
       return;
     }
 
+    case LogicalPlanKind::WINDOW: {
+      auto& win = static_cast<LogicalWindow&>(*node);
+      if (win.children.empty() || win.children[0] == nullptr) {
+        return;
+      }
+
+      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      for (const auto& p : win.partition_by) {
+        CollectReferencedBindings(p.get(), &child_needed);
+      }
+      for (const auto& ob : win.order_by) {
+        CollectReferencedBindings(ob.expr.get(), &child_needed);
+      }
+      for (const auto& w : win.windows) {
+        CollectReferencedBindings(w.get(), &child_needed);
+      }
+
+      PruneSubtree(win.children[0].get(), child_needed, preserve_all);
+
+      // Rebuild pass-through prefix from pruned child while preserving
+      // trailing window output columns `{win.table_index, 0..m-1}`.
+      const size_t win_count = win.windows.size();
+      const size_t old_prefix =
+          (win.schema.size() >= win_count) ? (win.schema.size() - win_count)
+                                           : 0;
+      std::vector<ColumnSchema> new_schema = win.children[0]->schema;
+      std::vector<ColumnBinding> new_bindings = win.children[0]->bindings;
+      for (size_t i = old_prefix; i < win.schema.size(); ++i) {
+        new_schema.push_back(std::move(win.schema[i]));
+      }
+      for (size_t i = old_prefix; i < win.bindings.size(); ++i) {
+        new_bindings.push_back(win.bindings[i]);
+      }
+      win.schema = std::move(new_schema);
+      win.bindings = std::move(new_bindings);
+      return;
+    }
+
     case LogicalPlanKind::SORT: {
       auto& sort = static_cast<LogicalSort&>(*node);
       if (sort.children.empty() || sort.children[0] == nullptr) {

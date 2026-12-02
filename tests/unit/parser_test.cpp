@@ -416,8 +416,6 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
       "SELECT 1 > ALL (SELECT 1)",
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 'abc' SIMILAR TO 'a%'",
-      "SELECT ROW_NUMBER() OVER ()",
-      "SELECT SUM(1) OVER ()",
       "SELECT * FROM ONLY t",
       "SELECT db.s.t.col FROM t",
       "SELECT 1 IS DOCUMENT",

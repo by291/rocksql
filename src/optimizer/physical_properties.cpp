@@ -221,6 +221,217 @@ bool OrderSatisfies(const PhysicalProperties& provided,
   return true;
 }
 
+bool WindowOrderSatisfied(
+    const PhysicalProperties& provided,
+    const std::vector<std::unique_ptr<BoundExpr>>& partition_by,
+    const std::vector<BoundOrderByItem>& order_by) noexcept {
+  if (partition_by.empty() && order_by.empty()) {
+    return true;
+  }
+
+  // Extract distinct non-constant direct column bindings from `partition_by`.
+  std::vector<ColumnBinding> remaining_part;
+  remaining_part.reserve(partition_by.size());
+  for (const auto& expr : partition_by) {
+    if (IsStrictConstantOrParam(expr.get())) {
+      continue;
+    }
+    const auto* ref = AsDirectValidColRef(expr.get());
+    if (ref == nullptr) {
+      return false;
+    }
+    if (IsBindingConstantInProps(provided, ref->binding)) {
+      continue;
+    }
+    bool dup = false;
+    for (const ColumnBinding& existing : remaining_part) {
+      if (existing == ref->binding ||
+          provided.eq_classes.AreEquivalent(existing, ref->binding)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      remaining_part.push_back(ref->binding);
+    }
+  }
+
+  // Convert `order_by` into direct column `OrderSpec` (fails on computed expr).
+  auto ord_spec = OrderSpecFromOrderByItems(order_by);
+  if (!ord_spec.has_value()) {
+    return false;
+  }
+
+  std::vector<ColumnBinding> matched_keys;
+  matched_keys.reserve(remaining_part.size() + ord_spec->keys.size());
+
+  auto already_matched = [&](ColumnBinding b) noexcept -> bool {
+    for (const ColumnBinding& prev : matched_keys) {
+      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  size_t prov_idx = 0;
+
+  // Phase A: Match every distinct non-constant partition key in ANY
+  // permutation, ANY sort direction, and ANY NULL placement.
+  while (!remaining_part.empty()) {
+    while (prov_idx < provided.order.keys.size() &&
+           (IsBindingConstantInProps(provided,
+                                     provided.order.keys[prov_idx].binding) ||
+            already_matched(provided.order.keys[prov_idx].binding))) {
+      ++prov_idx;
+    }
+    if (prov_idx >= provided.order.keys.size()) {
+      return false;
+    }
+
+    const ColumnBinding prov_b = provided.order.keys[prov_idx].binding;
+    size_t found_idx = remaining_part.size();
+    for (size_t i = 0; i < remaining_part.size(); ++i) {
+      if (remaining_part[i] == prov_b ||
+          provided.eq_classes.AreEquivalent(remaining_part[i], prov_b)) {
+        found_idx = i;
+        break;
+      }
+    }
+    if (found_idx == remaining_part.size()) {
+      return false;
+    }
+
+    matched_keys.push_back(remaining_part[found_idx]);
+    remaining_part.erase(remaining_part.begin() +
+                         static_cast<std::ptrdiff_t>(found_idx));
+    ++prov_idx;
+  }
+
+  // Phase B: Match `order_by` keys in exact order, direction, and NULL order
+  // (ignoring NULL order on provably non-NULL columns, and skipping keys
+  // already constant or fixed by `matched_keys`).
+  for (const OrderKey& req : ord_spec->keys) {
+    if (!req.binding.IsValid()) {
+      return false;
+    }
+    if (IsBindingConstantInProps(provided, req.binding) ||
+        already_matched(req.binding)) {
+      continue;
+    }
+
+    while (prov_idx < provided.order.keys.size() &&
+           (IsBindingConstantInProps(provided,
+                                     provided.order.keys[prov_idx].binding) ||
+            already_matched(provided.order.keys[prov_idx].binding))) {
+      ++prov_idx;
+    }
+    if (prov_idx >= provided.order.keys.size()) {
+      return false;
+    }
+
+    const OrderKey& prov = provided.order.keys[prov_idx];
+    const bool binding_matches =
+        (prov.binding == req.binding) ||
+        provided.eq_classes.AreEquivalent(prov.binding, req.binding);
+    if (!binding_matches || prov.is_desc != req.is_desc) {
+      return false;
+    }
+
+    const bool nulls_match =
+        (prov.nulls_first == req.nulls_first) ||
+        IsBindingNonNullInProps(provided, req.binding) ||
+        IsBindingNonNullInProps(provided, prov.binding);
+    if (!nulls_match) {
+      return false;
+    }
+
+    matched_keys.push_back(req.binding);
+    ++prov_idx;
+  }
+
+  return true;
+}
+
+OrderSpec BuildWindowRequiredOrder(
+    uint64_t window_table_index,
+    const std::vector<std::unique_ptr<BoundExpr>>& partition_by,
+    const std::vector<BoundOrderByItem>& order_by,
+    const OrderSpec& parent_req) {
+  // Unpartitioned, unordered `OVER ()` imposes no order of its own and
+  // preserves child row order verbatim, so forward `parent_req` when it
+  // references only child columns.
+  if (partition_by.empty() && order_by.empty()) {
+    for (const OrderKey& k : parent_req.keys) {
+      if (k.binding.table_index == window_table_index) {
+        return {};
+      }
+    }
+    return parent_req;
+  }
+
+  std::vector<ColumnBinding> part_bindings;
+  part_bindings.reserve(partition_by.size());
+  for (const auto& expr : partition_by) {
+    if (IsStrictConstantOrParam(expr.get())) {
+      continue;
+    }
+    const auto* ref = AsDirectValidColRef(expr.get());
+    if (ref == nullptr) {
+      return {};
+    }
+    if (std::find(part_bindings.begin(), part_bindings.end(), ref->binding) ==
+        part_bindings.end()) {
+      part_bindings.push_back(ref->binding);
+    }
+  }
+
+  auto ord_spec = OrderSpecFromOrderByItems(order_by);
+  if (!ord_spec.has_value()) {
+    return {};
+  }
+
+  OrderSpec req;
+  req.keys.reserve(part_bindings.size() + ord_spec->keys.size());
+
+  // First emit any `partition_by` keys that appear as a leading prefix of
+  // `parent_req` (preserving parent direction/NULL order for free outer Sort
+  // elimination), then emit remaining partition keys as `ASC NULLS LAST`.
+  std::vector<bool> emitted(part_bindings.size(), false);
+  for (const OrderKey& pk : parent_req.keys) {
+    auto it = std::find(part_bindings.begin(), part_bindings.end(), pk.binding);
+    if (it == part_bindings.end()) {
+      break;
+    }
+    const size_t idx = static_cast<size_t>(it - part_bindings.begin());
+    if (!emitted[idx]) {
+      emitted[idx] = true;
+      req.keys.push_back(pk);
+    }
+  }
+  for (size_t i = 0; i < part_bindings.size(); ++i) {
+    if (!emitted[i]) {
+      req.keys.push_back(OrderKey{part_bindings[i], /*is_desc=*/false,
+                                  /*nulls_first=*/false});
+    }
+  }
+
+  for (const OrderKey& ok : ord_spec->keys) {
+    bool already = false;
+    for (const OrderKey& prev : req.keys) {
+      if (prev.binding == ok.binding) {
+        already = true;
+        break;
+      }
+    }
+    if (!already) {
+      req.keys.push_back(ok);
+    }
+  }
+
+  return req;
+}
+
 // =============================================================================
 // Top-Down Required Order Conversion & Mapping
 // =============================================================================

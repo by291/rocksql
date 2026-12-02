@@ -567,6 +567,7 @@ struct PostAggStageResult {
   std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
   std::vector<ColumnSchema> proj_schema;
   std::vector<BoundOrderByItem> order_items;
+  std::vector<std::unique_ptr<BoundWindowExpr>> windows;
 };
 
 // Wraps `cur` with `LogicalAggregate` (and optional `HAVING` `LogicalFilter`)
@@ -578,6 +579,7 @@ PostAggStageResult BuildAggregateAndHaving(
   stage.proj_exprs.reserve(sel.select_list.size());
   stage.proj_schema.reserve(sel.select_list.size());
   stage.order_items.reserve(sel.order_by.size());
+  stage.windows.reserve(sel.windows.size());
 
   const bool is_agg_query = !sel.group_by.empty() ||
                             !sel.grouping_sets.empty() ||
@@ -591,6 +593,11 @@ PostAggStageResult BuildAggregateAndHaving(
       stage.proj_exprs.push_back(item.expr->Clone());
     }
     stage.order_items = CloneOrderByItems(sel.order_by);
+    for (const auto& w : sel.windows) {
+      if (w != nullptr) {
+        stage.windows.push_back(w->CloneWindow());
+      }
+    }
     stage.plan = std::move(cur);
     return stage;
   }
@@ -666,6 +673,22 @@ PostAggStageResult BuildAggregateAndHaving(
     });
   }
 
+  // Rewrite any `GROUP BY`, aggregate, or `GROUPING(...)` references embedded
+  // inside window expressions (e.g. `RANK() OVER (PARTITION BY GROUPING(a)
+  // ORDER BY SUM(b) DESC)`) onto `{agg_table_index, slot}`.
+  for (const auto& w : sel.windows) {
+    if (w == nullptr) {
+      continue;
+    }
+    std::unique_ptr<BoundExpr> rewritten = RewriteAggOutputRefs(
+        *w, agg_table_index, sel.group_by, sel.aggregates, sel.grouping_funcs,
+        agg_schema);
+    if (rewritten != nullptr && rewritten->kind == BoundExprKind::WINDOW) {
+      stage.windows.emplace_back(
+          static_cast<BoundWindowExpr*>(rewritten.release()));
+    }
+  }
+
   cur = std::make_unique<LogicalAggregate>(
       CloneExprList(sel.group_by), CloneAggList(sel.aggregates),
       std::move(agg_schema), std::move(cur), agg_table_index,
@@ -678,6 +701,157 @@ PostAggStageResult BuildAggregateAndHaving(
 
   stage.plan = std::move(cur);
   return stage;
+}
+
+// Compares two window `(partition_by, order_by)` specifications for exact
+// structural equality so compatible windows share a single `LogicalWindow`.
+bool WindowSpecMatches(const BoundWindowExpr& a, const BoundWindowExpr& b) {
+  if (a.partition_by.size() != b.partition_by.size() ||
+      a.order_by.size() != b.order_by.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.partition_by.size(); ++i) {
+    if (!BoundExprEquals(*a.partition_by[i], *b.partition_by[i])) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.order_by.size(); ++i) {
+    if (a.order_by[i].is_desc != b.order_by[i].is_desc ||
+        a.order_by[i].nulls_first != b.order_by[i].nulls_first ||
+        !BoundExprEquals(*a.order_by[i].expr, *b.order_by[i].expr)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Wraps `stage->plan` with one or more chained `LogicalWindow` operators when
+// `stage->windows` is non-empty, grouping functions by identical
+// `(partition_by, order_by)` and ordering groups to maximize Phase 3.2b Sort
+// elimination:
+//   - Empty `OVER ()` groups run first (requiring 0 sorts and preserving any
+//     incoming index order).
+//   - Non-empty groups are scheduled longest-key-list first (breaking ties by
+//     more `ORDER BY` keys first), so e.g. `(PARTITION BY a ORDER BY b DESC)`
+//     runs before `(PARTITION BY a, b)` and `(PARTITION BY a)` — enabling the
+//     downstream windows to reuse the single upstream Sort with 0 extra Sorts.
+//
+// After stacking all `LogicalWindow` nodes, rewrites every `BoundWindowExpr`
+// in `stage->proj_exprs` and `stage->order_items` onto `{win_table_index, slot}`
+// so zero `BoundWindowExpr` nodes ever escape into `Projection` or `Sort`.
+void BuildWindowStage(PostAggStageResult* stage) {
+  if (stage == nullptr || stage->windows.empty()) {
+    return;
+  }
+
+  struct WindowGroup {
+    std::vector<std::unique_ptr<BoundWindowExpr>> windows;
+    size_t part_size = 0;
+    size_t order_size = 0;
+  };
+
+  std::vector<WindowGroup> groups;
+  for (auto& w : stage->windows) {
+    if (w == nullptr) {
+      continue;
+    }
+    bool placed = false;
+    for (WindowGroup& g : groups) {
+      if (WindowSpecMatches(*g.windows[0], *w)) {
+        g.windows.push_back(std::move(w));
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      WindowGroup g;
+      g.part_size = w->partition_by.size();
+      g.order_size = w->order_by.size();
+      g.windows.push_back(std::move(w));
+      groups.push_back(std::move(g));
+    }
+  }
+  stage->windows.clear();
+
+  // Order groups for maximal prefix Sort reuse (stable sort preserves query
+  // order among ties).
+  std::stable_sort(groups.begin(), groups.end(),
+                   [](const WindowGroup& a, const WindowGroup& b) {
+                     const size_t a_tot = a.part_size + a.order_size;
+                     const size_t b_tot = b.part_size + b.order_size;
+                     if ((a_tot == 0) != (b_tot == 0)) {
+                       return a_tot == 0;
+                     }
+                     if (a_tot != b_tot) {
+                       return a_tot > b_tot;
+                     }
+                     return a.order_size > b.order_size;
+                   });
+
+  struct WindowOutputBinding {
+    std::unique_ptr<BoundWindowExpr> key_expr;
+    ColumnBinding binding;
+    LogicalType type;
+    std::string label;
+  };
+  std::vector<WindowOutputBinding> win_bindings;
+
+  for (WindowGroup& g : groups) {
+    const uint64_t win_table_index = AllocateTableIndex();
+    std::vector<std::unique_ptr<BoundExpr>> part_by =
+        CloneExprList(g.windows[0]->partition_by);
+    std::vector<BoundOrderByItem> ord_by =
+        CloneOrderByItems(g.windows[0]->order_by);
+
+    std::vector<ColumnSchema> win_schemas;
+    win_schemas.reserve(g.windows.size());
+    for (size_t i = 0; i < g.windows.size(); ++i) {
+      const BoundWindowExpr& w = *g.windows[i];
+      const std::string_view base_label =
+          (w.win_kind == WindowFuncKind::AGGREGATE && w.agg_func != nullptr)
+              ? w.agg_func->explain_name
+              : WindowFuncExplainName(w.win_kind);
+      std::string label =
+          std::string(base_label) + "_" + std::to_string(i);
+      win_schemas.push_back(ColumnSchema{label, w.return_type});
+      win_bindings.push_back(WindowOutputBinding{
+          w.CloneWindow(),
+          ColumnBinding{win_table_index, static_cast<uint32_t>(i)},
+          w.return_type,
+          label,
+      });
+    }
+
+    stage->plan = std::make_unique<LogicalWindow>(
+        std::move(part_by), std::move(ord_by), std::move(g.windows),
+        std::move(win_schemas), std::move(stage->plan), win_table_index);
+  }
+
+  auto rewrite_windows = [&](std::unique_ptr<BoundExpr>& root) {
+    if (root == nullptr) {
+      return;
+    }
+    TransformBoundExpr(root, [&](std::unique_ptr<BoundExpr>& node) {
+      if (node->kind != BoundExprKind::WINDOW) {
+        return VisitControl::CONTINUE;
+      }
+      for (const WindowOutputBinding& wb : win_bindings) {
+        if (BoundExprEquals(*node, *wb.key_expr)) {
+          node = std::make_unique<BoundColumnRefExpr>(wb.binding, wb.type,
+                                                      wb.label);
+          return VisitControl::SKIP_CHILDREN;
+        }
+      }
+      return VisitControl::SKIP_CHILDREN;
+    });
+  };
+
+  for (auto& expr : stage->proj_exprs) {
+    rewrite_windows(expr);
+  }
+  for (BoundOrderByItem& ob : stage->order_items) {
+    rewrite_windows(ob.expr);
+  }
 }
 
 // Rewrites `ORDER BY` items onto `proj_exprs` `[0 .. select_count - 1]`. For
@@ -877,6 +1051,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
 
   // 3. Apply optional `GROUP BY` / `Aggregate` + `HAVING` stage.
   PostAggStageResult stage = BuildAggregateAndHaving(sel, std::move(cur));
+
+  // 3b. Apply optional `WINDOW` stage(s) strictly after `HAVING` and before
+  //     final `Projection` / `DISTINCT` / `ORDER BY` / `LIMIT`.
+  BuildWindowStage(&stage);
   cur = std::move(stage.plan);
 
   // 4. Resolve `ORDER BY` onto projection output (appending hidden sort

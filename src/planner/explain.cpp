@@ -441,6 +441,33 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       return fmt::format("GROUPING({})", fmt::join(args, ", "));
     }
 
+    case BoundExprKind::WINDOW: {
+      const auto& w = static_cast<const BoundWindowExpr&>(*expr);
+      const std::string name(
+          (w.win_kind == WindowFuncKind::AGGREGATE && w.agg_func != nullptr)
+              ? w.agg_func->explain_name
+              : WindowFuncExplainName(w.win_kind));
+      std::string call;
+      if (w.is_star) {
+        call = fmt::format("{}(*)", name);
+      } else {
+        std::vector<std::string> args;
+        args.reserve(w.args.size());
+        for (const auto& a : w.args) {
+          args.push_back(
+              FormatBoundExpr(a.get(), input_schema, false, subplan_labels));
+        }
+        call = fmt::format("{}({})", name, fmt::join(args, ", "));
+      }
+      if (w.filter_expr != nullptr) {
+        call += fmt::format(
+            " FILTER (WHERE {})",
+            FormatBoundExpr(w.filter_expr.get(), input_schema, false,
+                            subplan_labels));
+      }
+      return call;
+    }
+
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
       std::string sub_str;
@@ -1029,6 +1056,52 @@ std::string FormatNodeLine(
         default:
           return "HashSetOp";
       }
+    }
+
+    case PhysicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const PhysicalWindowNode&>(node);
+      const std::vector<ColumnSchema>* child_schema =
+          (!win.children.empty() && win.children[0] != nullptr)
+              ? &win.children[0]->schema
+              : nullptr;
+
+      std::vector<std::string> fn_strs;
+      fn_strs.reserve(win.windows.size());
+      for (const auto& w : win.windows) {
+        fn_strs.push_back(
+            FormatBoundExpr(w.get(), child_schema, false, subplan_labels));
+      }
+
+      std::vector<std::string> clauses;
+      if (!win.partition_by.empty()) {
+        std::vector<std::string> p_strs;
+        p_strs.reserve(win.partition_by.size());
+        for (const auto& p : win.partition_by) {
+          p_strs.push_back(
+              FormatBoundExpr(p.get(), child_schema, false, subplan_labels));
+        }
+        clauses.push_back(
+            fmt::format("PARTITION BY {}", fmt::join(p_strs, ", ")));
+      }
+      if (!win.order_by.empty()) {
+        std::vector<std::string> o_strs;
+        o_strs.reserve(win.order_by.size());
+        for (const BoundOrderByItem& ob : win.order_by) {
+          o_strs.push_back(fmt::format(
+              "{} {} {}",
+              FormatBoundExpr(ob.expr.get(), child_schema, false,
+                              subplan_labels),
+              ob.is_desc ? "DESC" : "ASC",
+              ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+        }
+        clauses.push_back(fmt::format("ORDER BY {}", fmt::join(o_strs, ", ")));
+      }
+
+      if (clauses.empty()) {
+        return fmt::format("Window [{}]", fmt::join(fn_strs, ", "));
+      }
+      return fmt::format("Window [{}] ({})", fmt::join(fn_strs, ", "),
+                         fmt::join(clauses, " "));
     }
 
     case PhysicalPlanKind::INSERT: {

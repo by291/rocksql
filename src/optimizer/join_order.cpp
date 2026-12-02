@@ -949,6 +949,31 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       return node;
     }
 
+    case LogicalPlanKind::WINDOW: {
+      auto& win = static_cast<LogicalWindow&>(*node);
+      if (!win.children.empty() && win.children[0] != nullptr) {
+        win.children[0] = OptimizeNode(std::move(win.children[0]), catalog,
+                                       snapshot_read_ts);
+        // Preserve trailing window output columns while refreshing pass-through
+        // prefix `schema` and `bindings` after any join reordering below.
+        const size_t win_count = win.windows.size();
+        const size_t old_prefix =
+            (win.schema.size() >= win_count) ? (win.schema.size() - win_count)
+                                             : 0;
+        std::vector<ColumnSchema> new_schema = win.children[0]->schema;
+        std::vector<ColumnBinding> new_bindings = win.children[0]->bindings;
+        for (size_t i = old_prefix; i < win.schema.size(); ++i) {
+          new_schema.push_back(std::move(win.schema[i]));
+        }
+        for (size_t i = old_prefix; i < win.bindings.size(); ++i) {
+          new_bindings.push_back(win.bindings[i]);
+        }
+        win.schema = std::move(new_schema);
+        win.bindings = std::move(new_bindings);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::PROJECTION:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::INSERT:

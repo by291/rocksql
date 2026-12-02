@@ -112,6 +112,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/index_nested_loop_join.cpp
   src/execution/operators/set_op.cpp
+  src/execution/operators/window.cpp
   src/execution/operators/union_table_func.cpp
   src/server/cli_config.cpp
   src/server/database.cpp
@@ -216,6 +217,7 @@ if(BUILD_TESTING)
     tests/unit/p3_2a_ec_outerjoin_test.cpp
     tests/unit/p3_2b_reverse_scan_test.cpp
     tests/unit/p3_2b_physical_props_test.cpp
+    tests/unit/p3_3a_window_parser_props_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
@@ -270,6 +272,7 @@ if(BUILD_TESTING)
     tests/integration/p3_3a_agg_filter_distinct_test.cpp
     tests/integration/p3_3a_grouping_sets_test.cpp
     tests/integration/p3_3a_set_ops_test.cpp
+    tests/integration/p3_3a_window_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

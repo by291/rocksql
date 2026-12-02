@@ -1308,4 +1308,153 @@ class SetOpSource final : public PhysicalSource {
   int64_t emit_copies_remaining_ = 0;
 };
 
+// =============================================================================
+// Phase 3.3a: Streaming Partition-by-Partition Window Operator
+// =============================================================================
+
+// Streaming in-pipeline window operator (`PhysicalOperator`) evaluating one or
+// more `BoundWindowExpr`s sharing identical `(partition_by, order_by)` keys.
+//
+// Execution Architecture:
+//   - Partition-streaming: ingests rows until `partition_by` changes
+//     (PostgreSQL `IS NOT DISTINCT FROM`), evaluates the completed partition,
+//     emits output chunks via `HAVE_MORE_OUTPUT`, and frees partition memory
+//     before ingesting the next partition. Final partition flushes in `Drain`.
+//   - Window evaluators:
+//       * All 11 dedicated window functions (`ROW_NUMBER`, `RANK`,
+//         `DENSE_RANK`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `LAG`, `LEAD`,
+//         `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`).
+//       * All `AggregateFunction` window evaluators (with optional `FILTER`),
+//         dispatching to $O(N)$ whole-partition / monotonic-prefix fast paths
+//         or an iterative strict left-to-right Segment Tree over
+//         `AggregateFunction::combine` ($O(N \log N)$ with RAII `destroy`).
+//   - Complete frames: `ROWS`, `GROUPS`, and `RANGE` (numeric & temporal with
+//     strict `NULL` isolation and runtime `22013` offset validation), plus all
+//     4 `EXCLUDE` modes (`NO_OTHERS`, `CURRENT_ROW`, `GROUP`, `TIES`).
+//   - Oversized single-partition spill: flushes to `SequentialSpillFile` when
+//     `tracker_.ShouldSpill()` triggers; evaluates streaming-eligible windows
+//     in 2-pass $O(1)$-RAM streaming mode directly from disk, and deterministically
+//     unlinks all `.spill` files in `Close()` / partition transition.
+//
+// Member Destruction Order Invariant:
+//   `tracker_` is declared FIRST; `SequentialSpillFile` members are declared
+//   strictly BEFORE `SequentialSpillFile::Reader` members, and `Close()`
+//   resets readers before closing/unlinking spill files.
+class PhysicalWindowOperator final : public PhysicalOperator {
+ public:
+  PhysicalWindowOperator(
+      std::vector<std::unique_ptr<BoundExpr>> partition_by,
+      std::vector<BoundOrderByItem> order_by,
+      std::vector<std::unique_ptr<BoundWindowExpr>> windows,
+      std::vector<LogicalType> child_types,
+      std::vector<LogicalType> output_types,
+      const ExecContext* exec_ctx = nullptr,
+      detail::PipelineTelemetryTable* telemetry = nullptr,
+      const PhysicalPlanNode* plan_node = nullptr);
+  ~PhysicalWindowOperator() noexcept override;
+
+  PhysicalWindowOperator(const PhysicalWindowOperator&) = delete;
+  PhysicalWindowOperator& operator=(const PhysicalWindowOperator&) = delete;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  struct StreamingAggSlot {
+    AggregateExecSpec spec;
+    std::vector<uint8_t> buf;
+    bool initialized = false;
+
+    StreamingAggSlot() = default;
+    ~StreamingAggSlot() noexcept;
+    StreamingAggSlot(const StreamingAggSlot&) = delete;
+    StreamingAggSlot& operator=(const StreamingAggSlot&) = delete;
+    StreamingAggSlot(StreamingAggSlot&& other) noexcept;
+    StreamingAggSlot& operator=(StreamingAggSlot&& other) noexcept;
+
+    [[nodiscard]] uint8_t* StatePtr() noexcept;
+    [[nodiscard]] const uint8_t* StatePtr() const noexcept;
+    void Init(AggregateExecSpec s);
+    void Destroy() noexcept;
+  };
+
+  [[nodiscard]] Status SpillActivePartition();
+  [[nodiscard]] Status PreparePartitionForEmit();
+  [[nodiscard]] Status EvaluateInMemoryPartition();
+  [[nodiscard]] bool AllWindowsSpillStreamEligible() const noexcept;
+  [[nodiscard]] Status PrepareSpilledStreamingPartition();
+  [[nodiscard]] Status EmitNextOutputBatch(DataChunk* output);
+  [[nodiscard]] Status EmitNextSpilledStreamBatch(DataChunk* output);
+  void ResetEmitState() noexcept;
+  void ReportTelemetry() noexcept;
+
+  // Declared FIRST so every tracked collection releases memory before
+  // `tracker_` destructs.
+  MemoryTracker tracker_;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string spill_dir_;
+
+  std::vector<std::unique_ptr<BoundExpr>> partition_by_;
+  std::vector<BoundOrderByItem> order_by_;
+  std::vector<std::unique_ptr<BoundWindowExpr>> windows_;
+  std::vector<LogicalType> child_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<LogicalType> win_types_;
+
+  RowLayout child_layout_;
+  RowLayout part_layout_;
+  RowLayout order_layout_;
+  RowLayout win_layout_;
+
+  // Active accumulating partition state.
+  bool has_active_partition_ = false;
+  bool active_spilled_ = false;
+  uint64_t active_row_count_ = 0;
+  uint64_t spill_seq_ = 0;
+  RowLayout::RowBuffer active_part_key_;
+  std::unique_ptr<TupleDataCollection> active_tuples_;
+  SequentialSpillFile active_spill_file_;
+
+  // Completed partition currently being emitted (in-memory or 2-pass spilled).
+  bool emitting_partition_ = false;
+  bool emit_is_spilled_stream_ = false;
+  uint64_t emit_total_rows_ = 0;
+  uint64_t emit_cursor_ = 0;
+  std::unique_ptr<TupleDataCollection> emit_tuples_;
+  std::unique_ptr<TupleDataCollection> emit_win_tuples_;
+
+  // Spilled streaming partition state (`emit_spill_file_` declared BEFORE
+  // `emit_spill_reader_`).
+  SequentialSpillFile emit_spill_file_;
+  std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
+  std::vector<Value> stream_whole_part_values_;
+  std::vector<StreamingAggSlot> stream_running_aggs_;
+  std::vector<Value> stream_first_values_;
+  std::vector<Value> stream_last_values_;
+  RowLayout::RowBuffer stream_prev_order_key_;
+  bool stream_has_prev_order_key_ = false;
+  uint64_t stream_peer_start_ = 0;
+  uint64_t stream_peer_group_idx_ = 0;
+  // Precomputed peer-group end indices `[group_idx] -> end_row` from Pass 1
+  // for `CUME_DIST` / `RANGE` running prefix on spilled streams when needed.
+  std::vector<uint64_t> stream_peer_ends_;
+
+  // Input resumption cursor across `HAVE_MORE_OUTPUT` loops inside `Execute`.
+  size_t input_resume_row_ = 0;
+  std::string spill_serialize_buf_;
+
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  bool closed_ = false;
+};
+
 }  // namespace rocksql

@@ -471,6 +471,40 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::WINDOW: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 physical operator execution not yet "
+            "implemented");
+      }
+      const auto& win = static_cast<const PhysicalWindowNode&>(node);
+      if (win.children.size() != 1 || win.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalWindowNode expected 1 child");
+      }
+      if (Status st = BuildPipelineChain(
+              *win.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              out_source, out_source_plan, out_operators, out_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      std::vector<std::unique_ptr<BoundWindowExpr>> cloned_wins;
+      cloned_wins.reserve(win.windows.size());
+      for (const auto& w : win.windows) {
+        cloned_wins.push_back(w->CloneWindow());
+      }
+
+      out_operators->push_back(std::make_unique<PhysicalWindowOperator>(
+          CloneBoundExprs(win.partition_by), CloneOrderBy(win.order_by),
+          std::move(cloned_wins), ExtractSchemaTypes(win.children[0]->schema),
+          ExtractSchemaTypes(win.schema), exec_ctx, telemetry, &node));
+      record_op_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::LIMIT: {
       if (!allow_m3) {
         return Status::Error(
@@ -1174,6 +1208,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::FILTER:
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::HASH_AGG:
+    case PhysicalPlanKind::WINDOW:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
