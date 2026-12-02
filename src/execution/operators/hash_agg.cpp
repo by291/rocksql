@@ -864,25 +864,13 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           "HashAggSink encountered null aggregate expr or descriptor");
     }
 
-    agg_arg_vecs[j].reserve(agg->args.size());
-    agg_arg_ptrs[j].reserve(agg->args.size());
-    for (const auto& arg : agg->args) {
-      if (arg == nullptr) {
-        state_->Cleanup();
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "HashAggSink: aggregate missing argument expr");
-      }
-      agg_arg_vecs[j].emplace_back(arg->return_type, row_count);
-      if (Status st = ExpressionExecutor::Evaluate(
-              *arg, chunk, &agg_arg_vecs[j].back(), exec_ctx_);
-          !st.ok()) {
-        state_->Cleanup();
-        return st;
-      }
-    }
-    for (const Vector& v : agg_arg_vecs[j]) {
-      agg_arg_ptrs[j].push_back(&v);
-    }
+    // Evaluate optional `FILTER (WHERE ...)` FIRST so argument expressions
+    // (which may divide by zero, cast invalid text, or invoke volatile
+    // functions like `nextval`) are NEVER evaluated on rows excluded by the
+    // filter (essential for Count-Bug-free `D LEFT JOIN` NULL-padded rows!).
+    SelectionVector filter_sel;
+    size_t pass_count = row_count;
+    bool has_selective_filter = false;
 
     if (agg->filter_expr != nullptr) {
       agg_filter_vecs[j].emplace(LogicalType{TypeId::BOOLEAN}, row_count);
@@ -893,6 +881,72 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         return st;
       }
       agg_filter_ptrs[j] = &(*agg_filter_vecs[j]);
+
+      const Vector& fvec = *agg_filter_vecs[j];
+      filter_sel.reserve(row_count);
+      for (size_t r = 0; r < row_count; ++r) {
+        if (!fvec.IsNull(r) && fvec.GetBool(r)) {
+          filter_sel.indices.push_back(static_cast<uint32_t>(r));
+        }
+      }
+      pass_count = filter_sel.size();
+      has_selective_filter = (pass_count < row_count);
+    }
+
+    DataChunk filtered_chunk;
+    if (has_selective_filter && pass_count > 0) {
+      filtered_chunk.Reference(chunk);
+      filtered_chunk.Slice(filter_sel, pass_count);
+    }
+
+    agg_arg_vecs[j].reserve(agg->args.size());
+    agg_arg_ptrs[j].reserve(agg->args.size());
+    for (const auto& arg : agg->args) {
+      if (arg == nullptr) {
+        state_->Cleanup();
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "HashAggSink: aggregate missing argument expr");
+      }
+
+      if (!has_selective_filter) {
+        agg_arg_vecs[j].emplace_back(arg->return_type, row_count);
+        if (Status st = ExpressionExecutor::Evaluate(
+                *arg, chunk, &agg_arg_vecs[j].back(), exec_ctx_);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+      } else {
+        // Pre-fill excluded slots with typed NULLs so spill serialization of
+        // excluded rows never touches uninitialized slots, and evaluate `arg`
+        // strictly on the `pass_count` passing rows.
+        agg_arg_vecs[j].emplace_back(arg->return_type, row_count);
+        Vector& dst_vec = agg_arg_vecs[j].back();
+        for (size_t r = 0; r < row_count; ++r) {
+          dst_vec.SetNull(r);
+        }
+
+        if (pass_count > 0) {
+          Vector eval_vec(arg->return_type, pass_count);
+          if (Status st = ExpressionExecutor::Evaluate(
+                  *arg, filtered_chunk, &eval_vec, exec_ctx_);
+              !st.ok()) {
+            state_->Cleanup();
+            return st;
+          }
+          for (size_t idx = 0; idx < pass_count; ++idx) {
+            const size_t dst_row = filter_sel.indices[idx];
+            if (eval_vec.type().id == TypeId::SQL_NULL || eval_vec.IsNull(idx)) {
+              dst_vec.SetNull(dst_row);
+            } else {
+              dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
+            }
+          }
+        }
+      }
+    }
+    for (const Vector& v : agg_arg_vecs[j]) {
+      agg_arg_ptrs[j].push_back(&v);
     }
 
     if (agg->is_distinct) {

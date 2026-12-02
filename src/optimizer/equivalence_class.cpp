@@ -367,8 +367,14 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
   }
 
   const JoinType jt = join->join_type;
-  if (jt == JoinType::FULL) {
-    join->children[0] = ApplyEcRecursive(std::move(join->children[0]), {});
+  if (jt == JoinType::FULL || jt == JoinType::MARK || jt == JoinType::SINGLE) {
+    const ConstantBindingMap left_consts =
+        (jt == JoinType::FULL)
+            ? ConstantBindingMap{}
+            : FilterConstantsForBindings(outer_constants,
+                                         join->children[0]->bindings);
+    join->children[0] =
+        ApplyEcRecursive(std::move(join->children[0]), left_consts);
     join->children[1] = ApplyEcRecursive(std::move(join->children[1]), {});
     return join;
   }
@@ -464,6 +470,22 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
         return ProcessInnerRegion(std::move(join), outer_constants);
       }
       return ProcessOuterOrSemiJoin(std::move(join), outer_constants);
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      if (node->children.size() >= 2) {
+        if (node->children[0] != nullptr) {
+          const ConstantBindingMap left_consts = FilterConstantsForBindings(
+              outer_constants, node->children[0]->bindings);
+          node->children[0] =
+              ApplyEcRecursive(std::move(node->children[0]), left_consts);
+        }
+        if (node->children[1] != nullptr) {
+          node->children[1] =
+              ApplyEcRecursive(std::move(node->children[1]), {});
+        }
+      }
+      return node;
     }
 
     case LogicalPlanKind::FILTER: {

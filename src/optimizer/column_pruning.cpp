@@ -160,9 +160,10 @@ void PruneSubtree(LogicalPlanNode* node,
           join.children[0]->bindings.begin(), join.children[0]->bindings.end());
       const std::unordered_set<ColumnBinding> right_avail(
           join.children[1]->bindings.begin(), join.children[1]->bindings.end());
-      const bool is_semi_anti =
+      const bool is_semi_anti_mark =
           (join.join_type == JoinType::SEMI ||
-           join.join_type == JoinType::ANTI);
+           join.join_type == JoinType::ANTI ||
+           join.join_type == JoinType::MARK);
 
       std::unordered_set<ColumnBinding> left_needed;
       std::unordered_set<ColumnBinding> right_needed;
@@ -179,7 +180,7 @@ void PruneSubtree(LogicalPlanNode* node,
 
       if (preserve_all) {
         left_needed = left_avail;
-        if (!is_semi_anti) {
+        if (!is_semi_anti_mark) {
           right_needed = right_avail;
         }
       } else {
@@ -188,19 +189,81 @@ void PruneSubtree(LogicalPlanNode* node,
 
       std::unordered_set<ColumnBinding> cond_bindings;
       CollectReferencedBindings(join.condition.get(), &cond_bindings);
+      CollectReferencedBindings(join.mark_test_expr.get(), &cond_bindings);
       add_bindings(cond_bindings);
 
       PruneSubtree(join.children[0].get(), left_needed, preserve_all);
-      // Right child of SEMI/ANTI only supplies columns referenced by
-      // `join.condition`, even under `UPDATE`/`DELETE` `preserve_all`.
+      // Right child of SEMI/ANTI/MARK only supplies columns referenced by
+      // `join.condition` / `join.mark_test_expr`, even under `preserve_all`.
       PruneSubtree(join.children[1].get(), right_needed,
-                   is_semi_anti ? false : preserve_all);
+                   is_semi_anti_mark ? false : preserve_all);
 
       join.schema = LogicalJoin::JoinOutputSchema(
-          join.join_type, join.children[0]->schema, join.children[1]->schema);
+          join.join_type, join.children[0]->schema, join.children[1]->schema,
+          join.mark_col_name);
       join.bindings = LogicalJoin::JoinOutputBindings(
           join.join_type, join.children[0]->bindings,
-          join.children[1]->bindings);
+          join.children[1]->bindings, join.mark_binding);
+      return;
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(*node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return;
+      }
+
+      const std::unordered_set<ColumnBinding> left_avail(
+          dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
+      const std::unordered_set<ColumnBinding> right_avail(
+          dj.children[1]->bindings.begin(), dj.children[1]->bindings.end());
+      const bool is_semi_anti_mark =
+          (dj.join_type == JoinType::SEMI || dj.join_type == JoinType::ANTI ||
+           dj.join_type == JoinType::MARK);
+
+      std::unordered_set<ColumnBinding> left_needed;
+      std::unordered_set<ColumnBinding> right_needed;
+
+      auto add_bindings = [&](const std::unordered_set<ColumnBinding>& refs) {
+        for (const ColumnBinding& b : refs) {
+          if (left_avail.contains(b)) {
+            left_needed.insert(b);
+          } else if (right_avail.contains(b)) {
+            right_needed.insert(b);
+          }
+        }
+      };
+
+      if (preserve_all) {
+        left_needed = left_avail;
+        if (!is_semi_anti_mark) {
+          right_needed = right_avail;
+        }
+      } else {
+        add_bindings(needed_bindings);
+      }
+
+      for (const ColumnBinding& cb : dj.correlated_bindings) {
+        if (left_avail.contains(cb)) {
+          left_needed.insert(cb);
+        }
+      }
+      std::unordered_set<ColumnBinding> cond_bindings;
+      CollectReferencedBindings(dj.condition.get(), &cond_bindings);
+      CollectReferencedBindings(dj.mark_test_expr.get(), &cond_bindings);
+      add_bindings(cond_bindings);
+
+      PruneSubtree(dj.children[0].get(), left_needed, preserve_all);
+      PruneSubtree(dj.children[1].get(), right_needed,
+                   is_semi_anti_mark ? false : preserve_all);
+
+      dj.schema = LogicalJoin::JoinOutputSchema(
+          dj.join_type, dj.children[0]->schema, dj.children[1]->schema,
+          dj.mark_col_name);
+      dj.bindings = LogicalJoin::JoinOutputBindings(
+          dj.join_type, dj.children[0]->bindings, dj.children[1]->bindings,
+          dj.mark_binding);
       return;
     }
 

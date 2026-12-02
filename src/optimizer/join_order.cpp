@@ -907,10 +907,29 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       join.children[1] =
           OptimizeNode(std::move(join.children[1]), catalog, snapshot_read_ts);
       join.schema = LogicalJoin::JoinOutputSchema(
-          join.join_type, join.children[0]->schema, join.children[1]->schema);
+          join.join_type, join.children[0]->schema, join.children[1]->schema,
+          join.mark_col_name);
       join.bindings = LogicalJoin::JoinOutputBindings(
           join.join_type, join.children[0]->bindings,
-          join.children[1]->bindings);
+          join.children[1]->bindings, join.mark_binding);
+      return node;
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(*node);
+      if (dj.children.size() >= 2 && dj.children[0] != nullptr &&
+          dj.children[1] != nullptr) {
+        dj.children[0] =
+            OptimizeNode(std::move(dj.children[0]), catalog, snapshot_read_ts);
+        dj.children[1] =
+            OptimizeNode(std::move(dj.children[1]), catalog, snapshot_read_ts);
+        dj.schema = LogicalJoin::JoinOutputSchema(
+            dj.join_type, dj.children[0]->schema, dj.children[1]->schema,
+            dj.mark_col_name);
+        dj.bindings = LogicalJoin::JoinOutputBindings(
+            dj.join_type, dj.children[0]->bindings, dj.children[1]->bindings,
+            dj.mark_binding);
+      }
       return node;
     }
 

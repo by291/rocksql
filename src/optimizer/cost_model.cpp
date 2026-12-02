@@ -1739,10 +1739,15 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
         return probe_srcs;
       }
+      if (hj.join_type == JoinType::MARK) {
+        probe_srcs.emplace_back();
+        return probe_srcs;
+      }
       if (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL) {
         ClearPinnedConstants(&probe_srcs);
       }
-      if (hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL) {
+      if (hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL ||
+          hj.join_type == JoinType::SINGLE) {
         ClearPinnedConstants(&build_srcs);
       }
       std::vector<ColumnStatSource> out;
@@ -1788,12 +1793,39 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSources(
       if (nlj.join_type == JoinType::SEMI || nlj.join_type == JoinType::ANTI) {
         return l_srcs;
       }
+      if (nlj.join_type == JoinType::MARK) {
+        l_srcs.emplace_back();
+        return l_srcs;
+      }
       auto r_srcs = ResolvePhysicalColumnSources(*nlj.children[1], catalog);
-      if (nlj.join_type == JoinType::LEFT || nlj.join_type == JoinType::FULL) {
+      if (nlj.join_type == JoinType::LEFT || nlj.join_type == JoinType::FULL ||
+          nlj.join_type == JoinType::SINGLE) {
         ClearPinnedConstants(&r_srcs);
       }
       if (nlj.join_type == JoinType::RIGHT || nlj.join_type == JoinType::FULL) {
         ClearPinnedConstants(&l_srcs);
+      }
+      l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
+      return l_srcs;
+    }
+
+    case PhysicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return std::vector<ColumnStatSource>(dj.schema.size());
+      }
+      auto l_srcs = ResolvePhysicalColumnSources(*dj.children[0], catalog);
+      if (dj.join_type == JoinType::SEMI || dj.join_type == JoinType::ANTI) {
+        return l_srcs;
+      }
+      if (dj.join_type == JoinType::MARK) {
+        l_srcs.emplace_back();
+        return l_srcs;
+      }
+      auto r_srcs = ResolvePhysicalColumnSources(*dj.children[1], catalog);
+      if (dj.join_type == JoinType::LEFT || dj.join_type == JoinType::SINGLE) {
+        ClearPinnedConstants(&r_srcs);
       }
       l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
       return l_srcs;
@@ -2179,6 +2211,8 @@ CostEstimate CostModel::EstimateJoinStep(
       out_rows = (r_rows > 0.0) ? l_rows : 0.0;
     } else if (join_type == JoinType::ANTI) {
       out_rows = (r_rows > 0.0) ? 0.0 : l_rows;
+    } else if (join_type == JoinType::MARK || join_type == JoinType::SINGLE) {
+      out_rows = l_rows;
     } else {
       out_rows = l_rows * r_rows;
     }
@@ -2241,19 +2275,26 @@ CostEstimate CostModel::EstimateJoinStep(
       case JoinType::ANTI:
         out_rows = std::max(0.0, l_rows - std::min(l_rows, std::max(0.0, inner_rows)));
         break;
+      case JoinType::MARK:
+      case JoinType::SINGLE:
+        out_rows = l_rows;
+        break;
     }
   }
 
   double step_cost = 0.0;
   double startup_cost = 0.0;
   if (is_hash_join) {
-    const bool is_semi_anti =
-        (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
-    const bool left_is_build = !is_semi_anti && (l_rows <= r_rows);
+    const bool is_right_pinned =
+        (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
+         join_type == JoinType::MARK || join_type == JoinType::SINGLE);
+    const bool left_is_build = !is_right_pinned && (l_rows <= r_rows);
     const CostEstimate& build_est = left_is_build ? left_est : right_est;
     const CostEstimate& probe_est = left_is_build ? right_est : left_est;
-    const double build_rows = is_semi_anti ? r_rows : std::min(l_rows, r_rows);
-    const double probe_rows = is_semi_anti ? l_rows : std::max(l_rows, r_rows);
+    const double build_rows =
+        is_right_pinned ? r_rows : std::min(l_rows, r_rows);
+    const double probe_rows =
+        is_right_pinned ? l_rows : std::max(l_rows, r_rows);
     step_cost = left_est.cost + right_est.cost + build_rows * 1.5 +
                 probe_rows * 1.0 + out_rows * 0.2;
     // Build phase always blocks before the first probe output; build-outer
@@ -2467,7 +2508,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
             continue;
           }
           const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-          if (bin.op != BinaryOp::EQ) {
+          if (bin.op != BinaryOp::EQ &&
+              bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
             continue;
           }
           std::unordered_set<ColumnBinding> lset;
@@ -2490,9 +2532,40 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           }
         }
       }
+      if (!has_equi && join.join_type == JoinType::MARK &&
+          join.condition == nullptr && join.mark_null_aware &&
+          join.mark_test_expr != nullptr &&
+          join.mark_test_expr->kind == BoundExprKind::BINARY) {
+        const auto& bin =
+            static_cast<const BoundBinaryExpr&>(*join.mark_test_expr);
+        if (bin.op == BinaryOp::EQ) {
+          has_equi = true;
+        }
+      }
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
                                      has_equi);
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const LogicalDependentJoin&>(node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0};
+      }
+      const CostEstimate l_est = EstimateLogicalPlan(*dj.children[0], catalog);
+      const CostEstimate r_est = EstimateLogicalPlan(*dj.children[1], catalog);
+      double out_rows = l_est.rows;
+      if (dj.join_type == JoinType::INNER) {
+        out_rows = l_est.rows * std::max(1.0, r_est.rows);
+      } else if (dj.join_type == JoinType::LEFT) {
+        out_rows = std::max(l_est.rows, l_est.rows * r_est.rows);
+      } else if (dj.join_type == JoinType::SEMI ||
+                 dj.join_type == JoinType::ANTI) {
+        out_rows = l_est.rows * 0.5;
+      }
+      const double cost = l_est.cost + l_est.rows * std::max(1.0, r_est.cost);
+      return CostEstimate{out_rows, cost};
     }
 
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
@@ -2851,7 +2924,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
 
       if (hj.residual_condition != nullptr) {
-        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
+        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
+            hj.join_type == JoinType::MARK) {
           std::vector<ColumnStatSource> cond_srcs;
           cond_srcs.reserve(probe_srcs.size() + build_srcs.size());
           cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
@@ -2880,6 +2954,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       } else if (hj.join_type == JoinType::ANTI) {
         out_rows = std::max(
             0.0, p_est.rows - std::min(p_est.rows, std::max(0.0, inner_rows)));
+      } else if (hj.join_type == JoinType::MARK ||
+                 hj.join_type == JoinType::SINGLE) {
+        out_rows = p_est.rows;
       }
 
       const double cost = b_est.cost + p_est.cost + b_est.rows * 1.5 +
@@ -2969,6 +3046,29 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       combined.insert(combined.end(), r_srcs.begin(), r_srcs.end());
       return EstimateJoinStep(nlj.join_type, l_est, r_est, nlj.condition.get(),
                               combined, /*is_hash_join=*/false);
+    }
+
+    case PhysicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const double l_rows = std::max(0.0, dj.children[0]->estimated_rows);
+      const double r_rows = std::max(0.0, dj.children[1]->estimated_rows);
+      double out_rows = l_rows;
+      if (dj.join_type == JoinType::INNER) {
+        out_rows = l_rows * std::max(1.0, r_rows);
+      } else if (dj.join_type == JoinType::LEFT) {
+        out_rows = std::max(l_rows, l_rows * r_rows);
+      } else if (dj.join_type == JoinType::SEMI ||
+                 dj.join_type == JoinType::ANTI) {
+        out_rows = l_rows * 0.5;
+      }
+      const double cost = dj.children[0]->estimated_cost +
+                          l_rows * std::max(1.0, dj.children[1]->estimated_cost);
+      return CostEstimate{out_rows, cost,
+                          dj.children[0]->estimated_startup_cost};
     }
 
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
@@ -3675,17 +3775,40 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
       }
       auto out = ResolveLogicalColumnStatMap(*join.children[0], catalog);
       if (join.join_type == JoinType::SEMI ||
-          join.join_type == JoinType::ANTI) {
+          join.join_type == JoinType::ANTI ||
+          join.join_type == JoinType::MARK) {
         return out;
       }
       auto r_map = ResolveLogicalColumnStatMap(*join.children[1], catalog);
       if (join.join_type == JoinType::LEFT ||
-          join.join_type == JoinType::FULL) {
+          join.join_type == JoinType::FULL ||
+          join.join_type == JoinType::SINGLE) {
         ClearLogicalPinnedConstants(&r_map);
       }
       if (join.join_type == JoinType::RIGHT ||
           join.join_type == JoinType::FULL) {
         ClearLogicalPinnedConstants(&out);
+      }
+      for (auto& [k, v] : r_map) {
+        out.emplace(k, std::move(v));
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const LogicalDependentJoin&>(node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return {};
+      }
+      auto out = ResolveLogicalColumnStatMap(*dj.children[0], catalog);
+      if (dj.join_type == JoinType::SEMI || dj.join_type == JoinType::ANTI ||
+          dj.join_type == JoinType::MARK) {
+        return out;
+      }
+      auto r_map = ResolveLogicalColumnStatMap(*dj.children[1], catalog);
+      if (dj.join_type == JoinType::LEFT || dj.join_type == JoinType::SINGLE) {
+        ClearLogicalPinnedConstants(&r_map);
       }
       for (auto& [k, v] : r_map) {
         out.emplace(k, std::move(v));
@@ -3737,6 +3860,8 @@ CostEstimate CostModel::EstimateLogicalJoinStep(
       out_rows = (r_rows > 0.0) ? l_rows : 0.0;
     } else if (join_type == JoinType::ANTI) {
       out_rows = (r_rows > 0.0) ? 0.0 : l_rows;
+    } else if (join_type == JoinType::MARK || join_type == JoinType::SINGLE) {
+      out_rows = l_rows;
     } else {
       out_rows = l_rows * r_rows;
     }
@@ -3793,19 +3918,26 @@ CostEstimate CostModel::EstimateLogicalJoinStep(
         out_rows =
             std::max(0.0, l_rows - std::min(l_rows, std::max(0.0, inner_rows)));
         break;
+      case JoinType::MARK:
+      case JoinType::SINGLE:
+        out_rows = l_rows;
+        break;
     }
   }
 
   double step_cost = 0.0;
   double startup_cost = 0.0;
   if (is_hash_join) {
-    const bool is_semi_anti =
-        (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
-    const bool left_is_build = !is_semi_anti && (l_rows <= r_rows);
+    const bool is_right_pinned =
+        (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
+         join_type == JoinType::MARK || join_type == JoinType::SINGLE);
+    const bool left_is_build = !is_right_pinned && (l_rows <= r_rows);
     const CostEstimate& build_est = left_is_build ? left_est : right_est;
     const CostEstimate& probe_est = left_is_build ? right_est : left_est;
-    const double build_rows = is_semi_anti ? r_rows : std::min(l_rows, r_rows);
-    const double probe_rows = is_semi_anti ? l_rows : std::max(l_rows, r_rows);
+    const double build_rows =
+        is_right_pinned ? r_rows : std::min(l_rows, r_rows);
+    const double probe_rows =
+        is_right_pinned ? l_rows : std::max(l_rows, r_rows);
     step_cost = left_est.cost + right_est.cost + build_rows * 1.5 +
                 probe_rows * 1.0 + out_rows * 0.2;
     // Build phase always blocks before the first probe output; build-outer

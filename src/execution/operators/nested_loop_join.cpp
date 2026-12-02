@@ -167,13 +167,18 @@ Status NestedLoopBuildSink::Finalize() {
 
 NestedLoopProbeOp::NestedLoopProbeOp(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition, const ExecContext* exec_ctx)
+    std::unique_ptr<BoundExpr> condition, const ExecContext* exec_ctx,
+    std::unique_ptr<BoundExpr> mark_test_expr, bool mark_null_aware)
     : state_(std::move(state)),
       condition_(std::move(condition)),
+      mark_test_expr_(std::move(mark_test_expr)),
+      mark_null_aware_(mark_null_aware),
       exec_ctx_(exec_ctx) {
-  if (state_ != nullptr && condition_ != nullptr) {
+  if (state_ != nullptr &&
+      (condition_ != nullptr || mark_test_expr_ != nullptr)) {
     if (state_->join_type == JoinType::SEMI ||
-        state_->join_type == JoinType::ANTI) {
+        state_->join_type == JoinType::ANTI ||
+        state_->join_type == JoinType::MARK) {
       std::vector<LogicalType> cand_types;
       cand_types.reserve(state_->left_types.size() +
                          state_->right_types.size());
@@ -325,6 +330,288 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
   return OperatorResult::NEED_MORE_INPUT;
 }
 
+Result<OperatorResult> NestedLoopProbeOp::ExecuteMark(const DataChunk& input,
+                                                      DataChunk* output) {
+  const size_t input_count = input.size();
+  const size_t left_cols = state_->left_types.size();
+  const size_t right_cols = state_->right_types.size();
+  const uint64_t right_count =
+      (state_->right_tuples != nullptr) ? state_->right_tuples->RowCount() : 0;
+  Vector& mark_out = output->data(left_cols);
+
+  // Empty build side: SQL 2VL/3VL `EXISTS` / `IN` / `ANY` is ALWAYS `FALSE`
+  // (even if the outer test expression is NULL).
+  if (right_count == 0) {
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyChunkRowToChunk(input, r, output, r, 0);
+      mark_out.SetBool(r, false);
+    }
+    output->SetCardinality(input_count);
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Unconditional 2VL `EXISTS` against non-empty right: always `TRUE`.
+  if (condition_ == nullptr && (!mark_null_aware_ || mark_test_expr_ == nullptr)) {
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyChunkRowToChunk(input, r, output, r, 0);
+      mark_out.SetBool(r, true);
+    }
+    output->SetCardinality(input_count);
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // `mark_state[r]`: 0 = FALSE, 1 = NULL, 2 = TRUE.
+  std::vector<uint8_t> mark_state(input_count, 0);
+  size_t l_cur = 0;
+  uint64_t r_cur = 0;
+
+  while (l_cur < input_count) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        ResetInputCursor();
+        return st;
+      }
+    }
+
+    cand_left_rows_.clear();
+    cand_right_indices_.clear();
+    while (l_cur < input_count &&
+           cand_left_rows_.size() < kStandardVectorSize) {
+      if (mark_state[l_cur] == 2) {
+        ++l_cur;
+        r_cur = 0;
+        continue;
+      }
+      const uint64_t avail = right_count - r_cur;
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(
+          avail, kStandardVectorSize - cand_left_rows_.size()));
+      for (size_t i = 0; i < take; ++i) {
+        cand_left_rows_.push_back(l_cur);
+        cand_right_indices_.push_back(r_cur + i);
+      }
+      r_cur += take;
+      if (r_cur == right_count) {
+        ++l_cur;
+        r_cur = 0;
+      }
+    }
+
+    const size_t cand_count = cand_left_rows_.size();
+    if (cand_count == 0) {
+      break;
+    }
+
+    cand_chunk_.Reset();
+    for (size_t i = 0; i < cand_count; ++i) {
+      CopyChunkRowToChunk(input, cand_left_rows_[i], &cand_chunk_, i, 0);
+      if (right_cols > 0) {
+        state_->right_layout.WriteCompactRowToChunkAt(
+            state_->right_tuples->RowPtr(cand_right_indices_[i]), 0, right_cols,
+            &cand_chunk_, i, left_cols);
+      }
+    }
+    cand_chunk_.SetCardinality(cand_count);
+
+    SelectionVector sel;
+    size_t surviving = cand_count;
+    if (condition_ != nullptr) {
+      auto sel_res =
+          ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+      if (!sel_res.ok()) {
+        ResetInputCursor();
+        return sel_res.status();
+      }
+      surviving = sel_res.value();
+    } else {
+      sel.reserve(cand_count);
+      for (size_t i = 0; i < cand_count; ++i) {
+        sel.indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+
+    if (surviving == 0) {
+      continue;
+    }
+
+    if (!mark_null_aware_ || mark_test_expr_ == nullptr) {
+      for (size_t i = 0; i < surviving; ++i) {
+        mark_state[cand_left_rows_[sel.indices[i]]] = 2;
+      }
+    } else {
+      DataChunk test_chunk;
+      test_chunk.Reference(cand_chunk_);
+      if (surviving < cand_count) {
+        test_chunk.Slice(sel, surviving);
+      }
+      Vector test_vec(LogicalType{TypeId::BOOLEAN}, surviving);
+      if (Status st = ExpressionExecutor::Evaluate(*mark_test_expr_, test_chunk,
+                                                   &test_vec, exec_ctx_);
+          !st.ok()) {
+        ResetInputCursor();
+        return st;
+      }
+      for (size_t i = 0; i < surviving; ++i) {
+        const size_t l_row = cand_left_rows_[sel.indices[i]];
+        if (test_vec.type().id == TypeId::SQL_NULL || test_vec.IsNull(i)) {
+          if (mark_state[l_row] == 0) {
+            mark_state[l_row] = 1;
+          }
+        } else if (test_vec.GetBool(i)) {
+          mark_state[l_row] = 2;
+        }
+      }
+    }
+  }
+
+  for (size_t r = 0; r < input_count; ++r) {
+    CopyChunkRowToChunk(input, r, output, r, 0);
+    if (mark_state[r] == 2) {
+      mark_out.SetBool(r, true);
+    } else if (mark_state[r] == 1) {
+      mark_out.SetNull(r);
+    } else {
+      mark_out.SetBool(r, false);
+    }
+  }
+
+  output->SetCardinality(input_count);
+  ResetInputCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+Result<OperatorResult> NestedLoopProbeOp::ExecuteSingle(const DataChunk& input,
+                                                        DataChunk* output) {
+  const size_t input_count = input.size();
+  const size_t left_cols = state_->left_types.size();
+  const size_t right_cols = state_->right_types.size();
+  const uint64_t right_count =
+      (state_->right_tuples != nullptr) ? state_->right_tuples->RowCount() : 0;
+
+  // Empty build side: emit every left row NULL-padded on right columns.
+  if (right_count == 0) {
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyChunkRowToChunk(input, r, output, r, 0);
+      if (right_cols > 0) {
+        NullPadChunkCols(output, r, left_cols, right_cols);
+      }
+    }
+    output->SetCardinality(input_count);
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Unconditional scalar subquery (`condition_ == nullptr`): `right_count > 1`
+  // immediately violates cardinality since `input_count > 0`.
+  if (condition_ == nullptr) {
+    if (right_count > 1) {
+      ResetInputCursor();
+      return Status::Error(
+          SqlState::CARDINALITY_VIOLATION,
+          "more than one row returned by a subquery used as an expression");
+    }
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyChunkRowToChunk(input, r, output, r, 0);
+      if (right_cols > 0) {
+        state_->right_layout.WriteCompactRowToChunkAt(
+            state_->right_tuples->RowPtr(0), 0, right_cols, output, r,
+            left_cols);
+      }
+    }
+    output->SetCardinality(input_count);
+    ResetInputCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  constexpr uint64_t kNoMatch = std::numeric_limits<uint64_t>::max();
+  std::vector<uint64_t> matched_right(input_count, kNoMatch);
+  std::vector<uint8_t> match_count(input_count, 0);
+  size_t l_cur = 0;
+  uint64_t r_cur = 0;
+
+  while (l_cur < input_count) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        ResetInputCursor();
+        return st;
+      }
+    }
+
+    cand_left_rows_.clear();
+    cand_right_indices_.clear();
+    while (l_cur < input_count &&
+           cand_left_rows_.size() < kStandardVectorSize) {
+      const uint64_t avail = right_count - r_cur;
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(
+          avail, kStandardVectorSize - cand_left_rows_.size()));
+      for (size_t i = 0; i < take; ++i) {
+        cand_left_rows_.push_back(l_cur);
+        cand_right_indices_.push_back(r_cur + i);
+      }
+      r_cur += take;
+      if (r_cur == right_count) {
+        ++l_cur;
+        r_cur = 0;
+      }
+    }
+
+    const size_t cand_count = cand_left_rows_.size();
+    if (cand_count == 0) {
+      break;
+    }
+
+    cand_chunk_.Reset();
+    for (size_t i = 0; i < cand_count; ++i) {
+      CopyChunkRowToChunk(input, cand_left_rows_[i], &cand_chunk_, i, 0);
+      if (right_cols > 0) {
+        state_->right_layout.WriteCompactRowToChunkAt(
+            state_->right_tuples->RowPtr(cand_right_indices_[i]), 0, right_cols,
+            &cand_chunk_, i, left_cols);
+      }
+    }
+    cand_chunk_.SetCardinality(cand_count);
+
+    SelectionVector sel;
+    auto sel_res =
+        ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+    if (!sel_res.ok()) {
+      ResetInputCursor();
+      return sel_res.status();
+    }
+
+    const size_t surviving = sel_res.value();
+    for (size_t i = 0; i < surviving; ++i) {
+      const size_t cand_idx = sel.indices[i];
+      const size_t l_row = cand_left_rows_[cand_idx];
+      if (++match_count[l_row] > 1) {
+        ResetInputCursor();
+        return Status::Error(
+            SqlState::CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression");
+      }
+      matched_right[l_row] = cand_right_indices_[cand_idx];
+    }
+  }
+
+  for (size_t r = 0; r < input_count; ++r) {
+    CopyChunkRowToChunk(input, r, output, r, 0);
+    if (right_cols > 0) {
+      if (matched_right[r] != kNoMatch) {
+        state_->right_layout.WriteCompactRowToChunkAt(
+            state_->right_tuples->RowPtr(matched_right[r]), 0, right_cols,
+            output, r, left_cols);
+      } else {
+        NullPadChunkCols(output, r, left_cols, right_cols);
+      }
+    }
+  }
+
+  output->SetCardinality(input_count);
+  ResetInputCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
 Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
                                                   DataChunk* output) {
   if (output == nullptr || state_ == nullptr) {
@@ -358,6 +645,12 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
   if (state_->join_type == JoinType::SEMI ||
       state_->join_type == JoinType::ANTI) {
     return ExecuteSemiAnti(input, output);
+  }
+  if (state_->join_type == JoinType::MARK) {
+    return ExecuteMark(input, output);
+  }
+  if (state_->join_type == JoinType::SINGLE) {
+    return ExecuteSingle(input, output);
   }
 
   const size_t left_cols = state_->left_types.size();

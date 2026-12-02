@@ -153,6 +153,10 @@ const char* JoinTypeLabel(JoinType jt) noexcept {
       return "SEMI";
     case JoinType::ANTI:
       return "ANTI";
+    case JoinType::MARK:
+      return "MARK";
+    case JoinType::SINGLE:
+      return "SINGLE";
   }
   return "UNKNOWN";
 }
@@ -750,10 +754,13 @@ std::string FormatNodeLine(
       std::vector<std::string> keys;
       for (size_t i = 0;
            i < hj.build_keys.size() && i < hj.probe_keys.size(); ++i) {
+        const bool is_ndf =
+            (i < hj.null_safe_keys.size() && hj.null_safe_keys[i]);
         keys.push_back(fmt::format(
-            "{} = {}",
+            "{} {} {}",
             FormatBoundExpr(hj.build_keys[i].get(), build_schema, false,
                             subplan_labels),
+            is_ndf ? "IS NOT DISTINCT FROM" : "=",
             FormatBoundExpr(hj.probe_keys[i].get(), probe_schema, false,
                             subplan_labels)));
       }
@@ -763,8 +770,11 @@ std::string FormatNodeLine(
       fmt::format_to(out, "HashJoin [{}] (keys=[{}]",
                      JoinTypeLabel(hj.join_type), fmt::join(keys, ", "));
 
+      const bool probe_first_combined =
+          (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
+           hj.join_type == JoinType::MARK);
       if (hj.residual_condition != nullptr) {
-        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
+        if (probe_first_combined) {
           const std::vector<ColumnSchema> cond_schema =
               CombineSchemasForExplain(probe_schema, build_schema);
           fmt::format_to(
@@ -777,6 +787,14 @@ std::string FormatNodeLine(
               FormatBoundExpr(hj.residual_condition.get(), &hj.schema, false,
                               subplan_labels));
         }
+      }
+      if (hj.mark_test_expr != nullptr) {
+        const std::vector<ColumnSchema> cond_schema =
+            CombineSchemasForExplain(probe_schema, build_schema);
+        fmt::format_to(
+            out, ", mark_test={}",
+            FormatBoundExpr(hj.mark_test_expr.get(), &cond_schema, false,
+                            subplan_labels));
       }
 
       fmt::format_to(out, ", build_first={})",
@@ -825,30 +843,74 @@ std::string FormatNodeLine(
 
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
-      if (nlj.condition == nullptr) {
+      const std::vector<ColumnSchema>* left_schema =
+          (nlj.children.size() > 0 && nlj.children[0] != nullptr)
+              ? &nlj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* right_schema =
+          (nlj.children.size() > 1 && nlj.children[1] != nullptr)
+              ? &nlj.children[1]->schema
+              : nullptr;
+      const std::vector<ColumnSchema> cond_schema =
+          CombineSchemasForExplain(left_schema, right_schema);
+
+      if (nlj.condition == nullptr && nlj.mark_test_expr == nullptr) {
         return fmt::format("NestedLoopJoin [{}]", JoinTypeLabel(nlj.join_type));
       }
 
-      std::string cond_str;
-      if (nlj.join_type == JoinType::SEMI || nlj.join_type == JoinType::ANTI) {
-        const std::vector<ColumnSchema>* left_schema =
-            (nlj.children.size() > 0 && nlj.children[0] != nullptr)
-                ? &nlj.children[0]->schema
-                : nullptr;
-        const std::vector<ColumnSchema>* right_schema =
-            (nlj.children.size() > 1 && nlj.children[1] != nullptr)
-                ? &nlj.children[1]->schema
-                : nullptr;
-        const std::vector<ColumnSchema> cond_schema =
-            CombineSchemasForExplain(left_schema, right_schema);
-        cond_str = FormatBoundExpr(nlj.condition.get(), &cond_schema, false,
-                                   subplan_labels);
-      } else {
-        cond_str = FormatBoundExpr(nlj.condition.get(), &nlj.schema, false,
-                                   subplan_labels);
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "NestedLoopJoin [{}] (",
+                     JoinTypeLabel(nlj.join_type));
+      bool first = true;
+      if (nlj.condition != nullptr) {
+        fmt::format_to(out, "cond={}",
+                       FormatBoundExpr(nlj.condition.get(), &cond_schema, false,
+                                       subplan_labels));
+        first = false;
       }
-      return fmt::format("NestedLoopJoin [{}] (cond={})",
-                         JoinTypeLabel(nlj.join_type), cond_str);
+      if (nlj.mark_test_expr != nullptr) {
+        fmt::format_to(out, "{}mark_test={}", first ? "" : ", ",
+                       FormatBoundExpr(nlj.mark_test_expr.get(), &cond_schema,
+                                       false, subplan_labels));
+      }
+      fmt::format_to(out, ")");
+      return fmt::to_string(buf);
+    }
+
+    case PhysicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
+      const std::vector<ColumnSchema>* left_schema =
+          (dj.children.size() > 0 && dj.children[0] != nullptr)
+              ? &dj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* right_schema =
+          (dj.children.size() > 1 && dj.children[1] != nullptr)
+              ? &dj.children[1]->schema
+              : nullptr;
+      const std::vector<ColumnSchema> cond_schema =
+          CombineSchemasForExplain(left_schema, right_schema);
+
+      if (dj.condition == nullptr && dj.mark_test_expr == nullptr) {
+        return fmt::format("DependentJoin [{}]", JoinTypeLabel(dj.join_type));
+      }
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "DependentJoin [{}] (", JoinTypeLabel(dj.join_type));
+      bool first = true;
+      if (dj.condition != nullptr) {
+        fmt::format_to(out, "cond={}",
+                       FormatBoundExpr(dj.condition.get(), &cond_schema, false,
+                                       subplan_labels));
+        first = false;
+      }
+      if (dj.mark_test_expr != nullptr) {
+        fmt::format_to(out, "{}mark_test={}", first ? "" : ", ",
+                       FormatBoundExpr(dj.mark_test_expr.get(), &cond_schema,
+                                       false, subplan_labels));
+      }
+      fmt::format_to(out, ")");
+      return fmt::to_string(buf);
     }
 
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
@@ -1365,12 +1427,15 @@ void AppendPlanLines(
         (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1);
     const bool is_rec_term =
         (node.kind == PhysicalPlanKind::RECURSIVE_UNION && ci == 1);
+    const bool is_dep_inner =
+        (node.kind == PhysicalPlanKind::DEPENDENT_JOIN && ci == 1);
     const std::vector<ColumnSchema>* child_override_schema =
         (is_inlj_inner && node.children[0] != nullptr)
             ? &node.children[0]->schema
             : nullptr;
 
-    AppendPlanLines(*child, depth + 1, is_subplan || is_inlj_inner || is_rec_term,
+    AppendPlanLines(*child, depth + 1,
+                    is_subplan || is_inlj_inner || is_rec_term || is_dep_inner,
                     actual_stats, next_subplan_id, buf, child_override_schema);
   }
 }

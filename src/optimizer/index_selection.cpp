@@ -1765,7 +1765,9 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       const std::unordered_set<ColumnBinding> right_avail(
           join_owner->children[1]->bindings.begin(),
           join_owner->children[1]->bindings.end());
-      const bool is_semi_anti = (jt == JoinType::SEMI || jt == JoinType::ANTI);
+      const bool is_semi_anti_mark =
+          (jt == JoinType::SEMI || jt == JoinType::ANTI ||
+           jt == JoinType::MARK);
 
       std::unordered_set<ColumnBinding> left_needed;
       std::unordered_set<ColumnBinding> right_needed;
@@ -1785,6 +1787,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
       std::unordered_set<ColumnBinding> cond_refs;
       CollectReferencedBindings(join_owner->condition.get(), &cond_refs);
+      CollectReferencedBindings(join_owner->mark_test_expr.get(), &cond_refs);
       split_refs(cond_refs);
 
       // Snapshot raw inner base-table subtrees BEFORE Pass 5 independently
@@ -1804,7 +1807,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         left_snap = TrySnapshotInljInner(*join_owner->children[0]);
       }
 
-      const bool left_preserve_all = is_semi_anti && preserve_all_columns;
+      const bool left_preserve_all =
+          (is_semi_anti_mark || jt == JoinType::SINGLE) && preserve_all_columns;
       join_owner->children[0] = SelectIndexesInSubtree(
           std::move(join_owner->children[0]),
           left_preserve_all && parent_needed_bindings == nullptr ? nullptr
@@ -1852,8 +1856,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               join_owner->children[0]->bindings.end());
           const std::set<uint32_t> needed_inner_cols =
               extract_parent_inner_cols(*right_snap,
-                                        preserve_all_columns && !is_semi_anti,
-                                        is_semi_anti);
+                                        preserve_all_columns && !is_semi_anti_mark,
+                                        is_semi_anti_mark);
           auto cand = BuildBestInljCandidate(
               jt, /*output_outer_first=*/true, outer_est, outer_bindings,
               *right_snap, join_owner->condition.get(), needed_inner_cols,
@@ -1904,6 +1908,55 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
 
       return join_owner;
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(*node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return node;
+      }
+
+      const std::unordered_set<ColumnBinding> left_avail(
+          dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
+      const std::unordered_set<ColumnBinding> right_avail(
+          dj.children[1]->bindings.begin(), dj.children[1]->bindings.end());
+
+      std::unordered_set<ColumnBinding> left_needed;
+      std::unordered_set<ColumnBinding> right_needed;
+      auto split_refs = [&](const std::unordered_set<ColumnBinding>& refs) {
+        for (const ColumnBinding& b : refs) {
+          if (left_avail.contains(b)) {
+            left_needed.insert(b);
+          } else if (right_avail.contains(b)) {
+            right_needed.insert(b);
+          }
+        }
+      };
+
+      if (parent_needed_bindings != nullptr) {
+        split_refs(*parent_needed_bindings);
+      }
+      for (const ColumnBinding& cb : dj.correlated_bindings) {
+        if (left_avail.contains(cb)) {
+          left_needed.insert(cb);
+        }
+      }
+      std::unordered_set<ColumnBinding> cond_refs;
+      CollectReferencedBindings(dj.condition.get(), &cond_refs);
+      CollectReferencedBindings(dj.mark_test_expr.get(), &cond_refs);
+      split_refs(cond_refs);
+
+      dj.children[0] = SelectIndexesInSubtree(
+          std::move(dj.children[0]),
+          preserve_all_columns && parent_needed_bindings == nullptr
+              ? nullptr
+              : &left_needed,
+          preserve_all_columns, catalog, snapshot_read_ts);
+      dj.children[1] = SelectIndexesInSubtree(
+          std::move(dj.children[1]), &right_needed, false, catalog,
+          snapshot_read_ts);
+      return node;
     }
 
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {

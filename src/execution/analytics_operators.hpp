@@ -664,6 +664,21 @@ struct HashJoinState {
       std::span<const Vector> probe_payload_vecs, size_t input_count,
       DataChunk* output, uint64_t hash_seed);
 
+  [[nodiscard]] Result<OperatorResult> ProbeMarkBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed);
+
+  [[nodiscard]] Result<OperatorResult> ProbeSingleBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed);
+
+  [[nodiscard]] bool PreservesUnmatchedProbe() const noexcept {
+    return probe_outer || join_type == JoinType::ANTI ||
+           join_type == JoinType::MARK || join_type == JoinType::SINGLE;
+  }
+
   void ResetActiveProbeCursor() noexcept;
 
   // Streams the next output batch across spilled Grace Hash Join partition
@@ -694,6 +709,15 @@ struct HashJoinState {
   // Optional residual predicate owned on `HashJoinState` so both inline
   // `HashJoinProbeOp` and spilled `HashJoinUnmatchedSource` can evaluate it.
   std::unique_ptr<BoundExpr> residual_condition;
+
+  // Per-key null-safe equality flags (`true` for `IS NOT DISTINCT FROM`),
+  // plus `MARK` join metadata and global build-side NULL/empty tracking.
+  std::vector<bool> null_safe_keys;
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
+  bool mark_uncorrelated_equi = false;
+  uint64_t total_build_rows = 0;
+  bool build_has_null_key = false;
 
   // Active in-memory build hash table (used both for in-memory fast path and
   // for the currently loaded spilled Grace-Hash partition).
@@ -920,7 +944,9 @@ class NestedLoopProbeOp final : public PhysicalOperator {
  public:
   NestedLoopProbeOp(std::shared_ptr<NestedLoopJoinState> state,
                     std::unique_ptr<BoundExpr> condition,
-                    const ExecContext* exec_ctx = nullptr);
+                    const ExecContext* exec_ctx = nullptr,
+                    std::unique_ptr<BoundExpr> mark_test_expr = nullptr,
+                    bool mark_null_aware = false);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -934,10 +960,16 @@ class NestedLoopProbeOp final : public PhysicalOperator {
  private:
   [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
                                                         DataChunk* output);
+  [[nodiscard]] Result<OperatorResult> ExecuteMark(const DataChunk& input,
+                                                   DataChunk* output);
+  [[nodiscard]] Result<OperatorResult> ExecuteSingle(const DataChunk& input,
+                                                     DataChunk* output);
   void ResetInputCursor() noexcept;
 
   std::shared_ptr<NestedLoopJoinState> state_;
   std::unique_ptr<BoundExpr> condition_;
+  std::unique_ptr<BoundExpr> mark_test_expr_;
+  bool mark_null_aware_ = false;
   const ExecContext* exec_ctx_ = nullptr;
 
   bool has_active_input_ = false;
@@ -1738,6 +1770,63 @@ class RecursiveUnionSource final : public PhysicalSource {
   uint64_t reported_spilled_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
   bool closed_ = false;
+};
+
+// =============================================================================
+// Phase 3.3c: Correlated Dependent Join (Apply / LATERAL Fallback) Operator
+// =============================================================================
+
+// Streaming correlated Apply operator executing precompiled `right_plan_` once
+// per incoming outer row from `children[0]` with `ExecContext::outer_rows`
+// pushed at `outer_depth == 1`. Supports `INNER`, `LEFT`, `SEMI`, `ANTI`,
+// `SINGLE` (raising SQLSTATE `21000` on `> 1` matches), and `MARK` (2VL/3VL),
+// unbounded fan-out via `HAVE_MORE_OUTPUT`, shallow-copied CTE/work-table
+// isolation per outer row, cooperative cancellation, and eager `Close()`
+// teardown of in-flight inner pipelines.
+class DependentJoinOp final : public PhysicalOperator {
+ public:
+  DependentJoinOp(JoinType join_type, const PhysicalPlanNode* right_plan,
+                  std::unique_ptr<BoundExpr> condition,
+                  std::unique_ptr<BoundExpr> mark_test_expr,
+                  bool mark_null_aware, std::vector<LogicalType> left_types,
+                  std::vector<LogicalType> right_types,
+                  std::vector<LogicalType> output_types, Transaction* txn,
+                  Catalog* catalog, bool collect_telemetry,
+                  const ExecContext* exec_ctx);
+  ~DependentJoinOp() noexcept override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  void ResetInputCursor() noexcept;
+
+  JoinType join_type_ = JoinType::INNER;
+  const PhysicalPlanNode* right_plan_ = nullptr;
+  std::unique_ptr<BoundExpr> condition_;
+  std::unique_ptr<BoundExpr> mark_test_expr_;
+  bool mark_null_aware_ = false;
+  std::vector<LogicalType> left_types_;
+  std::vector<LogicalType> right_types_;
+  std::vector<LogicalType> output_types_;
+  Transaction* txn_ = nullptr;
+  Catalog* catalog_ = nullptr;
+  bool collect_telemetry_ = false;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t left_cursor_ = 0;
+  std::vector<std::vector<Value>> active_right_rows_;
+  size_t right_cursor_ = 0;
+  bool active_left_loaded_ = false;
+  bool active_left_matched_ = false;
+  DataChunk cand_chunk_;
 };
 
 }  // namespace rocksql

@@ -476,6 +476,10 @@ std::unique_ptr<LogicalVirtualScan> MakeVirtualTableScan(
       std::move(scan_schema), table_index);
 }
 
+Result<std::unique_ptr<LogicalPlanNode>> BuildJoinFromRef(
+    const BoundJoinRef& jref, const PlannerCteMap* cte_map,
+    const std::unordered_set<uint64_t>* locked_table_indices);
+
 // Lowers a `BoundTableRef` tree into logical scans, subqueries, table
 // functions, and joins. When `locked_table_indices` contains a keyless base
 // table's `table_index`, emits `MakeFullTableGet` so hidden `_rowid` is
@@ -620,10 +624,280 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
         tbl_idx);
   }
 
-  // Binary join node: recurse on both children and attach `ON` condition
-  // directly (expressions carry stable `ColumnBinding`s and need zero
-  // positional shifting or remapping).
-  const auto& jref = static_cast<const BoundJoinRef&>(ref);
+  return BuildJoinFromRef(static_cast<const BoundJoinRef&>(ref), cte_map,
+                          locked_table_indices);
+}
+
+// Collects `BoundOuterColRefExpr::binding` values at `target_depth` across a
+// `LogicalPlanNode` subtree (incrementing `target_depth` when descending into
+// `DEPENDENT_JOIN::children[1]` or nested `BoundSubqueryExpr::subquery`).
+void CollectLogicalPlanOuterBindings(const LogicalPlanNode& node,
+                                     uint32_t target_depth,
+                                     std::set<ColumnBinding>* out_bindings);
+
+void CollectExprOuterBindingsForLogicalPlan(
+    const BoundExpr* expr, uint32_t target_depth,
+    std::set<ColumnBinding>* out_bindings) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  VisitBoundExpr(*expr, [target_depth, out_bindings](const BoundExpr& e) {
+    if (e.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(e);
+      if (oref.outer_depth == target_depth && oref.binding.IsValid()) {
+        out_bindings->insert(oref.binding);
+      }
+    } else if (e.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(e);
+      if (sub.subquery != nullptr) {
+        bool ignored = false;
+        CollectSelectOuterBindings(*sub.subquery, target_depth + 1,
+                                   out_bindings, &ignored);
+      }
+    }
+  });
+}
+
+void CollectLogicalPlanOuterBindings(const LogicalPlanNode& node,
+                                     uint32_t target_depth,
+                                     std::set<ColumnBinding>* out_bindings) {
+  auto visit_e = [&](const BoundExpr* e) {
+    CollectExprOuterBindingsForLogicalPlan(e, target_depth, out_bindings);
+  };
+
+  switch (node.kind) {
+    case LogicalPlanKind::FILTER:
+      visit_e(static_cast<const LogicalFilter&>(node).predicate.get());
+      break;
+    case LogicalPlanKind::PROJECTION:
+      for (const auto& e :
+           static_cast<const LogicalProjection&>(node).expressions) {
+        visit_e(e.get());
+      }
+      break;
+    case LogicalPlanKind::JOIN: {
+      const auto& j = static_cast<const LogicalJoin&>(node);
+      visit_e(j.condition.get());
+      visit_e(j.mark_test_expr.get());
+      break;
+    }
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const LogicalDependentJoin&>(node);
+      visit_e(dj.condition.get());
+      visit_e(dj.mark_test_expr.get());
+      break;
+    }
+    case LogicalPlanKind::TABLE_FUNC:
+      for (const auto& a : static_cast<const LogicalTableFunc&>(node).args) {
+        visit_e(a.get());
+      }
+      break;
+    case LogicalPlanKind::VALUES:
+      for (const auto& row : static_cast<const LogicalValues&>(node).rows) {
+        for (const auto& cell : row) {
+          visit_e(cell.get());
+        }
+      }
+      break;
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(node);
+      for (const auto& g : agg.group_by) {
+        visit_e(g.get());
+      }
+      for (const auto& a : agg.aggregates) {
+        visit_e(a.get());
+      }
+      break;
+    }
+    case LogicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const LogicalWindow&>(node);
+      for (const auto& p : win.partition_by) {
+        visit_e(p.get());
+      }
+      for (const auto& ob : win.order_by) {
+        visit_e(ob.expr.get());
+      }
+      for (const auto& w : win.windows) {
+        visit_e(w.get());
+      }
+      break;
+    }
+    case LogicalPlanKind::SORT:
+      for (const auto& ob : static_cast<const LogicalSort&>(node).order_by) {
+        visit_e(ob.expr.get());
+      }
+      break;
+    case LogicalPlanKind::LIMIT: {
+      const auto& lim = static_cast<const LogicalLimit&>(node);
+      visit_e(lim.limit.get());
+      visit_e(lim.offset.get());
+      break;
+    }
+    default:
+      break;
+  }
+
+  for (size_t ci = 0; ci < node.children.size(); ++ci) {
+    if (node.children[ci] == nullptr) {
+      continue;
+    }
+    const uint32_t child_depth =
+        (node.kind == LogicalPlanKind::DEPENDENT_JOIN && ci == 1)
+            ? (target_depth + 1)
+            : target_depth;
+    CollectLogicalPlanOuterBindings(*node.children[ci], child_depth,
+                                    out_bindings);
+  }
+}
+
+// Increments `BoundOuterColRefExpr::outer_depth` by `+1` for all references
+// inside `node` that are NOT satisfied by `bound_at_depth` (i.e. refs at
+// `outer_depth > target_depth`, or at `outer_depth == target_depth` whose
+// binding is not in `bound_at_depth`). Used when splitting a flat lateral
+// sibling scope across nested parenthesized `LogicalDependentJoin` frames.
+void ShiftRemainingOuterDepthsInSelect(
+    BoundSelect* sel, uint32_t target_depth,
+    const std::unordered_set<ColumnBinding>& bound_at_depth);
+
+void ShiftRemainingOuterDepthsInExpr(
+    BoundExpr* expr, uint32_t target_depth,
+    const std::unordered_set<ColumnBinding>& bound_at_depth) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  VisitBoundExprMut(*expr, [target_depth, &bound_at_depth](BoundExpr& node) {
+    if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+      if (oref.outer_depth > target_depth ||
+          (oref.outer_depth == target_depth &&
+           !bound_at_depth.contains(oref.binding))) {
+        ++oref.outer_depth;
+      }
+    } else if (node.kind == BoundExprKind::SUBQUERY) {
+      auto& sub = static_cast<BoundSubqueryExpr&>(node);
+      if (sub.subquery != nullptr) {
+        ShiftRemainingOuterDepthsInSelect(sub.subquery.get(), target_depth + 1,
+                                          bound_at_depth);
+      }
+    }
+  });
+}
+
+void ShiftRemainingOuterDepthsInSelect(
+    BoundSelect* sel, uint32_t target_depth,
+    const std::unordered_set<ColumnBinding>& bound_at_depth) {
+  if (sel == nullptr) {
+    return;
+  }
+
+  VisitBoundSelectAtDepthMut(
+      *sel, target_depth,
+      [&bound_at_depth](std::unique_ptr<BoundExpr>& expr, uint32_t cur_depth) {
+        ShiftRemainingOuterDepthsInExpr(expr.get(), cur_depth, bound_at_depth);
+      });
+}
+
+void ShiftRemainingOuterDepthsInPlan(
+    LogicalPlanNode& node, uint32_t target_depth,
+    const std::unordered_set<ColumnBinding>& bound_at_depth) {
+  auto shift_e = [&](BoundExpr* e) {
+    ShiftRemainingOuterDepthsInExpr(e, target_depth, bound_at_depth);
+  };
+
+  switch (node.kind) {
+    case LogicalPlanKind::FILTER:
+      shift_e(static_cast<LogicalFilter&>(node).predicate.get());
+      break;
+    case LogicalPlanKind::PROJECTION:
+      for (auto& e : static_cast<LogicalProjection&>(node).expressions) {
+        shift_e(e.get());
+      }
+      break;
+    case LogicalPlanKind::JOIN: {
+      auto& j = static_cast<LogicalJoin&>(node);
+      shift_e(j.condition.get());
+      shift_e(j.mark_test_expr.get());
+      break;
+    }
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(node);
+      shift_e(dj.condition.get());
+      shift_e(dj.mark_test_expr.get());
+      break;
+    }
+    case LogicalPlanKind::TABLE_FUNC:
+      for (auto& a : static_cast<LogicalTableFunc&>(node).args) {
+        shift_e(a.get());
+      }
+      break;
+    case LogicalPlanKind::VALUES:
+      for (auto& row : static_cast<LogicalValues&>(node).rows) {
+        for (auto& cell : row) {
+          shift_e(cell.get());
+        }
+      }
+      break;
+    case LogicalPlanKind::AGGREGATE: {
+      auto& agg = static_cast<LogicalAggregate&>(node);
+      for (auto& g : agg.group_by) {
+        shift_e(g.get());
+      }
+      for (auto& a : agg.aggregates) {
+        shift_e(a.get());
+      }
+      break;
+    }
+    case LogicalPlanKind::WINDOW: {
+      auto& win = static_cast<LogicalWindow&>(node);
+      for (auto& p : win.partition_by) {
+        shift_e(p.get());
+      }
+      for (auto& ob : win.order_by) {
+        shift_e(ob.expr.get());
+      }
+      for (auto& w : win.windows) {
+        shift_e(w.get());
+      }
+      break;
+    }
+    case LogicalPlanKind::SORT:
+      for (auto& ob : static_cast<LogicalSort&>(node).order_by) {
+        shift_e(ob.expr.get());
+      }
+      break;
+    case LogicalPlanKind::LIMIT: {
+      auto& lim = static_cast<LogicalLimit&>(node);
+      shift_e(lim.limit.get());
+      shift_e(lim.offset.get());
+      break;
+    }
+    default:
+      break;
+  }
+
+  for (size_t ci = 0; ci < node.children.size(); ++ci) {
+    if (node.children[ci] == nullptr) {
+      continue;
+    }
+    const uint32_t child_depth =
+        (node.kind == LogicalPlanKind::DEPENDENT_JOIN && ci == 1)
+            ? (target_depth + 1)
+            : target_depth;
+    ShiftRemainingOuterDepthsInPlan(*node.children[ci], child_depth,
+                                    bound_at_depth);
+  }
+}
+
+// Binary join node: recurse on both children and attach `ON` condition
+// directly. If `right` contains any `LATERAL` depth-1 outer references
+// pointing to `left->bindings`, lower to `LogicalDependentJoin` (shifting any
+// still-outer lateral sibling refs by `+1` so parenthesized multi-level
+// `LATERAL` joins maintain exact `outer_depth` frames).
+Result<std::unique_ptr<LogicalPlanNode>> BuildJoinFromRef(
+    const BoundJoinRef& jref, const PlannerCteMap* cte_map,
+    const std::unordered_set<uint64_t>* locked_table_indices) {
   auto left_res = BuildFromPlan(*jref.left, cte_map, locked_table_indices);
   if (!left_res.ok()) {
     return left_res.status();
@@ -633,12 +907,42 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
     return right_res.status();
   }
 
+  std::unique_ptr<LogicalPlanNode> left_plan = std::move(left_res.value());
+  std::unique_ptr<LogicalPlanNode> right_plan = std::move(right_res.value());
   std::unique_ptr<BoundExpr> cond =
       jref.condition ? jref.condition->Clone() : nullptr;
 
+  std::unordered_set<ColumnBinding> left_binding_set(
+      left_plan->bindings.begin(), left_plan->bindings.end());
+  std::set<ColumnBinding> right_depth1_refs;
+  CollectLogicalPlanOuterBindings(*right_plan, /*target_depth=*/1,
+                                  &right_depth1_refs);
+
+  std::vector<ColumnBinding> matched_left_corr;
+  bool has_remaining_sibling_refs = false;
+  for (const ColumnBinding& b : right_depth1_refs) {
+    if (left_binding_set.contains(b)) {
+      matched_left_corr.push_back(b);
+    } else {
+      has_remaining_sibling_refs = true;
+    }
+  }
+
+  if (!matched_left_corr.empty()) {
+    if (has_remaining_sibling_refs) {
+      ShiftRemainingOuterDepthsInPlan(*right_plan, /*target_depth=*/1,
+                                      left_binding_set);
+    }
+    const JoinType dep_jt =
+        (jref.join_type == JoinType::CROSS) ? JoinType::INNER : jref.join_type;
+    return std::make_unique<LogicalDependentJoin>(
+        dep_jt, std::move(matched_left_corr), std::move(cond),
+        std::move(left_plan), std::move(right_plan));
+  }
+
   return std::make_unique<LogicalJoin>(jref.join_type, std::move(cond),
-                                       std::move(left_res.value()),
-                                       std::move(right_res.value()));
+                                       std::move(left_plan),
+                                       std::move(right_plan));
 }
 
 // -----------------------------------------------------------------------------

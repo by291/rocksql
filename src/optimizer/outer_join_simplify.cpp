@@ -83,6 +83,7 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::JOIN:
+    case LogicalPlanKind::DEPENDENT_JOIN:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
       return false;
   }
@@ -335,10 +336,30 @@ void SimplifyRecursive(LogicalPlanNode* node,
         auto right_ctx = FilterContextBySide(above_preds, right_bindings);
         SimplifyRecursive(join.children[0].get(), std::move(on_preds));
         SimplifyRecursive(join.children[1].get(), std::move(right_ctx));
+      } else if (join.join_type == JoinType::MARK ||
+                 join.join_type == JoinType::SINGLE) {
+        // NEVER downgrade `MARK` or `SINGLE` to `INNER`: `MARK` preserves all
+        // left rows with a 2VL/3VL flag and `SINGLE` enforces SQLSTATE `21000`.
+        auto left_ctx = FilterContextBySide(above_preds, left_bindings);
+        SimplifyRecursive(join.children[0].get(), std::move(left_ctx));
+        SimplifyRecursive(join.children[1].get(), {});
       } else {
         // Remaining `FULL` join: neither side's NULL-padded rows can be dropped.
         SimplifyRecursive(join.children[0].get(), {});
         SimplifyRecursive(join.children[1].get(), {});
+      }
+      return;
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(*node);
+      if (dj.children.size() >= 2 && dj.children[0] != nullptr &&
+          dj.children[1] != nullptr) {
+        const std::unordered_set<ColumnBinding> left_bindings(
+            dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
+        auto left_ctx = FilterContextBySide(above_preds, left_bindings);
+        SimplifyRecursive(dj.children[0].get(), std::move(left_ctx));
+        SimplifyRecursive(dj.children[1].get(), {});
       }
       return;
     }

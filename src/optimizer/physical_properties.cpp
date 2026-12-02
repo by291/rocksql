@@ -1143,7 +1143,8 @@ PhysicalProperties PropagateMergeJoinProperties(
   }
 
   if (join_type == JoinType::LEFT || join_type == JoinType::SEMI ||
-      join_type == JoinType::ANTI) {
+      join_type == JoinType::ANTI || join_type == JoinType::MARK ||
+      join_type == JoinType::SINGLE) {
     // Only the preserved left side's properties survive; right side may be
     // NULL-padded (`LEFT`) or omitted (`SEMI`/`ANTI`).
     out.constant_bindings = left_props.constant_bindings;

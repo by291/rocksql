@@ -479,16 +479,24 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       }
     }
   } else if (join->join_type == JoinType::SEMI ||
-             join->join_type == JoinType::ANTI) {
-    // SEMI / ANTI schema contains left columns ONLY:
-    //   - WHERE left-only predicates push safely into `left` (NEVER right).
-    //   - ON right-only predicates push safely into `right` (reducing the hash
-    //     build input before matching); left-only and cross-side ON predicates
-    //     MUST stay in `join->condition`.
+             join->join_type == JoinType::ANTI ||
+             join->join_type == JoinType::MARK ||
+             join->join_type == JoinType::SINGLE) {
+    // SEMI / ANTI / MARK / SINGLE preserve `left` rows:
+    //   - WHERE predicates referencing strictly `left` columns (never `right`
+    //     or `mark_binding`) push safely into `left`.
+    //   - ON predicates referencing strictly `right` columns filter candidate
+    //     right matches (note: `mark_test_expr` is kept untouched on `MARK`).
+    const ColumnBinding mark_b = join->mark_binding;
     for (auto& p : incoming_preds) {
+      std::unordered_set<ColumnBinding> refs;
+      CollectReferencedBindings(p.get(), &refs);
+      const bool uses_mark =
+          (join->join_type == JoinType::MARK && mark_b.IsValid() &&
+           refs.contains(mark_b));
       const auto [uses_left, uses_right] =
           ClassifySides(p.get(), left_bindings, right_bindings);
-      if (uses_left && !uses_right) {
+      if (uses_left && !uses_right && !uses_mark) {
         left_push.push_back(std::move(p));
       } else {
         stay_above.push_back(std::move(p));
@@ -520,10 +528,11 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
   join->children[1] =
       PushDownRecursive(std::move(join->children[1]), std::move(right_push));
   join->schema = LogicalJoin::JoinOutputSchema(
-      join->join_type, join->children[0]->schema, join->children[1]->schema);
+      join->join_type, join->children[0]->schema, join->children[1]->schema,
+      join->mark_col_name);
   join->bindings = LogicalJoin::JoinOutputBindings(
       join->join_type, join->children[0]->bindings,
-      join->children[1]->bindings);
+      join->children[1]->bindings, join->mark_binding);
 
   join->condition = CombineAndConjuncts(std::move(new_on_preds));
   if (join->condition == nullptr && had_on_cond &&
@@ -747,6 +756,51 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       auto join = std::unique_ptr<LogicalJoin>(
           static_cast<LogicalJoin*>(node.release()));
       return PushDownIntoJoin(std::move(join), std::move(incoming_preds));
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(*node);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return WrapWithFilterIfNonEmpty(std::move(node),
+                                         std::move(incoming_preds));
+      }
+
+      const std::unordered_set<ColumnBinding> left_bindings(
+          dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
+      const std::unordered_set<ColumnBinding> right_bindings(
+          dj.children[1]->bindings.begin(), dj.children[1]->bindings.end());
+
+      std::vector<std::unique_ptr<BoundExpr>> left_push;
+      std::vector<std::unique_ptr<BoundExpr>> stay_above;
+      for (auto& p : incoming_preds) {
+        if (p == nullptr) {
+          continue;
+        }
+        std::unordered_set<ColumnBinding> refs;
+        CollectReferencedBindings(p.get(), &refs);
+        const bool uses_mark =
+            (dj.join_type == JoinType::MARK && dj.mark_binding.IsValid() &&
+             refs.contains(dj.mark_binding));
+        const auto [uses_left, uses_right] =
+            ClassifySides(p.get(), left_bindings, right_bindings);
+        if (uses_left && !uses_right && !uses_mark) {
+          left_push.push_back(std::move(p));
+        } else {
+          stay_above.push_back(std::move(p));
+        }
+      }
+
+      dj.children[0] =
+          PushDownRecursive(std::move(dj.children[0]), std::move(left_push));
+      dj.children[1] = PushDownRecursive(std::move(dj.children[1]), {});
+      dj.schema = LogicalJoin::JoinOutputSchema(
+          dj.join_type, dj.children[0]->schema, dj.children[1]->schema,
+          dj.mark_col_name);
+      dj.bindings = LogicalJoin::JoinOutputBindings(
+          dj.join_type, dj.children[0]->bindings, dj.children[1]->bindings,
+          dj.mark_binding);
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(stay_above));
     }
 
     case LogicalPlanKind::GET:

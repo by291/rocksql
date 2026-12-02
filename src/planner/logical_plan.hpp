@@ -196,6 +196,7 @@ enum class LogicalPlanKind {
   PROJECTION,
   SUBQUERY,
   JOIN,
+  DEPENDENT_JOIN,
   INDEX_NESTED_LOOP_JOIN,
   AGGREGATE,
   WINDOW,
@@ -439,14 +440,20 @@ struct LogicalCteScan : LogicalPlanNode {
 
   LogicalCteScan(uint64_t id, std::string name, std::string scan_alias,
                  std::vector<ColumnSchema> out_schema,
-                 uint64_t tbl_idx = AllocateTableIndex())
-      : LogicalPlanNode(LogicalPlanKind::CTE_SCAN, std::move(out_schema),
-                        MakeSequentialBindings(tbl_idx, 0)),
+                 uint64_t tbl_idx = AllocateTableIndex(),
+                 std::vector<ColumnBinding> explicit_bindings = {})
+      : LogicalPlanNode(
+            LogicalPlanKind::CTE_SCAN, std::move(out_schema),
+            explicit_bindings.empty()
+                ? MakeSequentialBindings(tbl_idx, 0)
+                : std::move(explicit_bindings)),
         cte_id(id),
         cte_name(std::move(name)),
         alias(std::move(scan_alias)),
         table_index(tbl_idx) {
-    bindings = MakeSequentialBindings(table_index, schema.size());
+    if (bindings.empty() && !schema.empty()) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
   }
 };
 
@@ -520,12 +527,18 @@ struct LogicalProjection : LogicalPlanNode {
   LogicalProjection(std::vector<std::unique_ptr<BoundExpr>> exprs,
                     std::vector<ColumnSchema> out_schema,
                     std::unique_ptr<LogicalPlanNode> child,
-                    uint64_t tbl_idx = AllocateTableIndex())
-      : LogicalPlanNode(LogicalPlanKind::PROJECTION, std::move(out_schema),
-                        MakeSequentialBindings(tbl_idx, 0)),
+                    uint64_t tbl_idx = AllocateTableIndex(),
+                    std::vector<ColumnBinding> explicit_bindings = {})
+      : LogicalPlanNode(
+            LogicalPlanKind::PROJECTION, std::move(out_schema),
+            explicit_bindings.empty()
+                ? MakeSequentialBindings(tbl_idx, 0)
+                : std::move(explicit_bindings)),
         table_index(tbl_idx),
         expressions(std::move(exprs)) {
-    bindings = MakeSequentialBindings(table_index, schema.size());
+    if (bindings.empty() && !schema.empty()) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
     children.push_back(std::move(child));
   }
 };
@@ -539,33 +552,57 @@ struct LogicalSubquery : LogicalPlanNode {
 
   LogicalSubquery(std::string sub_alias, std::vector<ColumnSchema> out_schema,
                   std::unique_ptr<LogicalPlanNode> child,
-                  uint64_t tbl_idx = AllocateTableIndex())
-      : LogicalPlanNode(LogicalPlanKind::SUBQUERY, std::move(out_schema),
-                        MakeSequentialBindings(tbl_idx, 0)),
+                  uint64_t tbl_idx = AllocateTableIndex(),
+                  std::vector<ColumnBinding> explicit_bindings = {})
+      : LogicalPlanNode(
+            LogicalPlanKind::SUBQUERY, std::move(out_schema),
+            explicit_bindings.empty()
+                ? MakeSequentialBindings(tbl_idx, 0)
+                : std::move(explicit_bindings)),
         table_index(tbl_idx),
         alias(std::move(sub_alias)) {
-    bindings = MakeSequentialBindings(table_index, schema.size());
+    if (bindings.empty() && !schema.empty()) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
     children.push_back(std::move(child));
   }
 };
 
 // Binary relational join node.
-// `children[0]` is left input, `children[1]` is right input. For `SEMI` and
-// `ANTI`, output `schema` and `bindings` are `left`'s ONLY (while `condition`
-// evaluates over `left || right`). For all other join types, output is
-// `left || right`. `condition` is `nullptr` only for `JoinType::CROSS`.
+// `children[0]` is left input, `children[1]` is right input:
+//   - `SEMI` / `ANTI`: output is `left` ONLY.
+//   - `MARK`: output is `left || {mark_col_name, BOOLEAN}` bound at
+//     `mark_binding`. When `mark_null_aware == false`, evaluates 2VL `EXISTS`
+//     over `condition`; when `mark_null_aware == true`, `condition` selects
+//     the subquery partition (2VL) and `mark_test_expr` evaluates 3VL (`TRUE` /
+//     `FALSE` / `NULL`) across matching right rows (empty -> `FALSE`).
+//   - `SINGLE`: output is `left || right` (NULL-padded on 0 matches; SQLSTATE
+//     `21000` on `> 1` matches per left row).
+//   - All other join types: output is `left || right`.
 struct LogicalJoin : LogicalPlanNode {
   JoinType join_type;
   std::unique_ptr<BoundExpr> condition;
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
+  ColumnBinding mark_binding;
+  std::string mark_col_name;
 
   LogicalJoin(JoinType jt, std::unique_ptr<BoundExpr> cond,
               std::unique_ptr<LogicalPlanNode> left,
-              std::unique_ptr<LogicalPlanNode> right)
-      : LogicalPlanNode(LogicalPlanKind::JOIN,
-                        JoinOutputSchema(jt, left->schema, right->schema),
-                        JoinOutputBindings(jt, left->bindings, right->bindings)),
+              std::unique_ptr<LogicalPlanNode> right,
+              ColumnBinding m_binding = {}, std::string m_col_name = "__mark",
+              std::unique_ptr<BoundExpr> m_test = nullptr,
+              bool m_null_aware = false)
+      : LogicalPlanNode(
+            LogicalPlanKind::JOIN,
+            JoinOutputSchema(jt, left->schema, right->schema, m_col_name),
+            JoinOutputBindings(jt, left->bindings, right->bindings, m_binding)),
         join_type(jt),
-        condition(std::move(cond)) {
+        condition(std::move(cond)),
+        mark_test_expr(std::move(m_test)),
+        mark_null_aware(m_null_aware),
+        mark_binding(m_binding),
+        mark_col_name(std::move(m_col_name)) {
     children.push_back(std::move(left));
     children.push_back(std::move(right));
   }
@@ -582,24 +619,79 @@ struct LogicalJoin : LogicalPlanNode {
 
   [[nodiscard]] static std::vector<ColumnSchema> JoinOutputSchema(
       JoinType jt, const std::vector<ColumnSchema>& lhs,
-      const std::vector<ColumnSchema>& rhs) {
+      const std::vector<ColumnSchema>& rhs,
+      std::string_view mark_name = "__mark") {
     if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
       return lhs;
+    }
+    if (jt == JoinType::MARK) {
+      std::vector<ColumnSchema> out = lhs;
+      out.push_back(ColumnSchema{std::string(mark_name),
+                                 LogicalType{TypeId::BOOLEAN}});
+      return out;
     }
     return ConcatSchemas(lhs, rhs);
   }
 
   [[nodiscard]] static std::vector<ColumnBinding> JoinOutputBindings(
       JoinType jt, const std::vector<ColumnBinding>& lhs,
-      const std::vector<ColumnBinding>& rhs) {
+      const std::vector<ColumnBinding>& rhs, ColumnBinding mark_b = {}) {
     if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
       return lhs;
+    }
+    if (jt == JoinType::MARK) {
+      std::vector<ColumnBinding> out = lhs;
+      out.push_back(mark_b);
+      return out;
     }
     std::vector<ColumnBinding> out;
     out.reserve(lhs.size() + rhs.size());
     out.insert(out.end(), lhs.begin(), lhs.end());
     out.insert(out.end(), rhs.begin(), rhs.end());
     return out;
+  }
+};
+
+// Dependent Join (Neumann-Kemper Apply) node representing a correlated inner
+// plan (`children[1]`) parameterized by depth-1 `BoundOuterColRefExpr`s from
+// `children[0]` (`correlated_bindings`).
+//
+// Used both as the logical unnesting IR during Pass 2 (`subquery_decorrelate`)
+// and as the lowered `FROM ... LATERAL` representation when unnesting falls
+// back to `PhysicalDependentJoinNode` (e.g., `LATERAL` table functions or
+// dynamic `LIMIT`/`OFFSET`).
+struct LogicalDependentJoin : LogicalPlanNode {
+  JoinType join_type;
+  std::vector<ColumnBinding> correlated_bindings;
+  std::unique_ptr<BoundExpr> condition;
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
+  ColumnBinding mark_binding;
+  std::string mark_col_name;
+
+  LogicalDependentJoin(JoinType jt, std::vector<ColumnBinding> corr_bindings,
+                       std::unique_ptr<BoundExpr> cond,
+                       std::unique_ptr<LogicalPlanNode> left,
+                       std::unique_ptr<LogicalPlanNode> right,
+                       ColumnBinding m_binding = {},
+                       std::string m_col_name = "__mark",
+                       std::unique_ptr<BoundExpr> m_test = nullptr,
+                       bool m_null_aware = false)
+      : LogicalPlanNode(
+            LogicalPlanKind::DEPENDENT_JOIN,
+            LogicalJoin::JoinOutputSchema(jt, left->schema, right->schema,
+                                          m_col_name),
+            LogicalJoin::JoinOutputBindings(jt, left->bindings, right->bindings,
+                                            m_binding)),
+        join_type(jt),
+        correlated_bindings(std::move(corr_bindings)),
+        condition(std::move(cond)),
+        mark_test_expr(std::move(m_test)),
+        mark_null_aware(m_null_aware),
+        mark_binding(m_binding),
+        mark_col_name(std::move(m_col_name)) {
+    children.push_back(std::move(left));
+    children.push_back(std::move(right));
   }
 };
 
@@ -688,15 +780,21 @@ struct LogicalAggregate : LogicalPlanNode {
                    std::unique_ptr<LogicalPlanNode> child,
                    uint64_t tbl_idx = AllocateTableIndex(),
                    std::vector<std::vector<size_t>> gsets = {},
-                   std::vector<std::vector<size_t>> gfuncs = {})
-      : LogicalPlanNode(LogicalPlanKind::AGGREGATE, std::move(out_schema),
-                        MakeSequentialBindings(tbl_idx, 0)),
+                   std::vector<std::vector<size_t>> gfuncs = {},
+                   std::vector<ColumnBinding> explicit_bindings = {})
+      : LogicalPlanNode(
+            LogicalPlanKind::AGGREGATE, std::move(out_schema),
+            explicit_bindings.empty()
+                ? MakeSequentialBindings(tbl_idx, 0)
+                : std::move(explicit_bindings)),
         table_index(tbl_idx),
         group_by(std::move(gb)),
         aggregates(std::move(aggs)),
         grouping_sets(std::move(gsets)),
         grouping_func_args(std::move(gfuncs)) {
-    bindings = MakeSequentialBindings(table_index, schema.size());
+    if (bindings.empty() && !schema.empty()) {
+      bindings = MakeSequentialBindings(table_index, schema.size());
+    }
     children.push_back(std::move(child));
   }
 };

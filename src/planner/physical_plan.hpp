@@ -62,6 +62,7 @@ enum class PhysicalPlanKind {
   MERGE_JOIN,
   NESTED_LOOP_JOIN,
   INDEX_NESTED_LOOP_JOIN,
+  DEPENDENT_JOIN,
   HASH_AGG,
   WINDOW,
   SORT,
@@ -247,6 +248,13 @@ struct PhysicalHashJoinNode : PhysicalPlanNode {
   std::vector<std::unique_ptr<BoundExpr>> probe_keys;
   std::unique_ptr<BoundExpr> residual_condition;
   bool output_build_first = true;
+  // Per-key null-safe equality flag (`true` for `IS NOT DISTINCT FROM`,
+  // `false` for standard SQL `=`). Aligned 1:1 with `build_keys`/`probe_keys`.
+  std::vector<bool> null_safe_keys;
+  // Optional 3VL test expression and flags used exclusively for `JoinType::MARK`.
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
+  bool mark_uncorrelated_equi = false;
 
   PhysicalHashJoinNode(JoinType jt,
                        std::vector<std::unique_ptr<BoundExpr>> b_keys,
@@ -255,13 +263,24 @@ struct PhysicalHashJoinNode : PhysicalPlanNode {
                        bool build_first,
                        std::vector<ColumnSchema> out_schema,
                        std::unique_ptr<PhysicalPlanNode> build_child,
-                       std::unique_ptr<PhysicalPlanNode> probe_child)
+                       std::unique_ptr<PhysicalPlanNode> probe_child,
+                       std::vector<bool> null_safe = {},
+                       std::unique_ptr<BoundExpr> m_test = nullptr,
+                       bool m_null_aware = false,
+                       bool m_uncorr_equi = false)
       : PhysicalPlanNode(PhysicalPlanKind::HASH_JOIN, std::move(out_schema)),
         join_type(jt),
         build_keys(std::move(b_keys)),
         probe_keys(std::move(p_keys)),
         residual_condition(std::move(residual)),
-        output_build_first(build_first) {
+        output_build_first(build_first),
+        null_safe_keys(std::move(null_safe)),
+        mark_test_expr(std::move(m_test)),
+        mark_null_aware(m_null_aware),
+        mark_uncorrelated_equi(m_uncorr_equi) {
+    if (null_safe_keys.size() < build_keys.size()) {
+      null_safe_keys.resize(build_keys.size(), false);
+    }
     children.push_back(std::move(build_child));
     children.push_back(std::move(probe_child));
   }
@@ -308,23 +327,60 @@ struct PhysicalMergeJoinNode : PhysicalPlanNode {
 
 // Nested-loop join physical operator for `CROSS` and non-equi joins.
 // `children[0]` is `left_probe`, `children[1]` is `right_build`; `schema` is
-// `left` ONLY for `SEMI` / `ANTI` and `left || right` otherwise, while
-// `condition` ALWAYS evaluates against `left || right` (`nullptr` for
-// unconditional `CROSS JOIN`).
+// `left` ONLY for `SEMI` / `ANTI`, `left || mark:BOOLEAN` for `MARK`, and
+// `left || right` otherwise, while `condition` / `mark_test_expr` ALWAYS
+// evaluate against `left || right` (`nullptr` for unconditional `CROSS JOIN`).
 struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
   JoinType join_type;
   std::unique_ptr<BoundExpr> condition;
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
 
   PhysicalNestedLoopJoinNode(JoinType jt, std::unique_ptr<BoundExpr> cond,
                              std::unique_ptr<PhysicalPlanNode> left_probe,
-                             std::unique_ptr<PhysicalPlanNode> right_build)
-      : PhysicalPlanNode(PhysicalPlanKind::NESTED_LOOP_JOIN,
-                         LogicalJoin::JoinOutputSchema(jt, left_probe->schema,
-                                                       right_build->schema)),
+                             std::unique_ptr<PhysicalPlanNode> right_build,
+                             std::vector<ColumnSchema> out_schema = {},
+                             std::unique_ptr<BoundExpr> m_test = nullptr,
+                             bool m_null_aware = false)
+      : PhysicalPlanNode(
+            PhysicalPlanKind::NESTED_LOOP_JOIN,
+            out_schema.empty()
+                ? LogicalJoin::JoinOutputSchema(jt, left_probe->schema,
+                                                right_build->schema)
+                : std::move(out_schema)),
         join_type(jt),
-        condition(std::move(cond)) {
+        condition(std::move(cond)),
+        mark_test_expr(std::move(m_test)),
+        mark_null_aware(m_null_aware) {
     children.push_back(std::move(left_probe));
     children.push_back(std::move(right_build));
+  }
+};
+
+// Streaming correlated Dependent Join (Apply) physical operator executing
+// `children[1]` per outer row from `children[0]` with `ExecContext::outer_rows`
+// pushed for `outer_depth == 1`. Supports `INNER`, `LEFT`, `SEMI`, `ANTI`,
+// `SINGLE` (`21000`), and `MARK` (`mark_test_expr`, `mark_null_aware`).
+struct PhysicalDependentJoinNode : PhysicalPlanNode {
+  JoinType join_type;
+  std::unique_ptr<BoundExpr> condition;
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
+
+  PhysicalDependentJoinNode(JoinType jt, std::unique_ptr<BoundExpr> cond,
+                            std::vector<ColumnSchema> out_schema,
+                            std::unique_ptr<PhysicalPlanNode> left_outer,
+                            std::unique_ptr<PhysicalPlanNode> right_inner,
+                            std::unique_ptr<BoundExpr> m_test = nullptr,
+                            bool m_null_aware = false)
+      : PhysicalPlanNode(PhysicalPlanKind::DEPENDENT_JOIN,
+                         std::move(out_schema)),
+        join_type(jt),
+        condition(std::move(cond)),
+        mark_test_expr(std::move(m_test)),
+        mark_null_aware(m_null_aware) {
+    children.push_back(std::move(left_outer));
+    children.push_back(std::move(right_inner));
   }
 };
 
@@ -769,6 +825,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
         visit(hj.probe_keys[i].get());
       }
       visit(hj.residual_condition.get());
+      visit(hj.mark_test_expr.get());
       return;
     }
 
@@ -793,6 +850,14 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       visit(nlj.condition.get());
+      visit(nlj.mark_test_expr.get());
+      return;
+    }
+
+    case PhysicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
+      visit(dj.condition.get());
+      visit(dj.mark_test_expr.get());
       return;
     }
 

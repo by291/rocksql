@@ -99,7 +99,9 @@ enum class TypeId : uint8_t {
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
-// plans, and Execution operators (`SEMI` and `ANTI` emit left-only schemas).
+// plans, and Execution operators (`SEMI` and `ANTI` emit left-only schemas;
+// `MARK` emits `left || mark:BOOLEAN`; `SINGLE` emits `left || right` with a
+// SQLSTATE `21000` check when any left row matches `> 1` right row).
 enum class JoinType {
   INNER,
   LEFT,
@@ -107,7 +109,9 @@ enum class JoinType {
   FULL,
   CROSS,
   SEMI,
-  ANTI
+  ANTI,
+  MARK,
+  SINGLE
 };
 
 // Represents a SQL column or expression type together with PostgreSQL metadata

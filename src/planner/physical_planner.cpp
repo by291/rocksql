@@ -70,6 +70,13 @@ struct LowerContext {
   // deep 10-way joins stay strictly linear-time while 2- to 4-way joins get
   // full MergeJoin order exploration.
   int* merge_explore_budget = nullptr;
+
+  // Stack of enclosing `LogicalDependentJoin` left-side `SlotMap`s ordered
+  // from outermost (`index 0`) to immediate enclosing outer relation
+  // (`back()`). When lowering `DEPENDENT_JOIN::children[1]`, `outer_depth == 1`
+  // resolves against `outer_slot_stack.back()`, `outer_depth == 2` against
+  // `outer_slot_stack[size - 2]`, etc.
+  std::vector<const SlotMap*> outer_slot_stack;
 };
 
 // Lowered physical subtree paired with its bottom-up `PhysicalProperties`
@@ -238,6 +245,32 @@ Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots,
         return false;
       }
       ref.col_idx = it->second;
+    } else if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      auto& oref = static_cast<BoundOuterColRefExpr&>(node);
+      if (oref.outer_depth >= 1 &&
+          oref.outer_depth <= lctx.outer_slot_stack.size()) {
+        const SlotMap* frame =
+            lctx.outer_slot_stack[lctx.outer_slot_stack.size() -
+                                  oref.outer_depth];
+        if (frame == nullptr || !oref.binding.IsValid()) {
+          err = Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Planner::CreatePhysicalPlan: invalid outer frame/binding for '" +
+                  oref.col_name + "'");
+          return false;
+        }
+        const auto it = frame->find(oref.binding);
+        if (it == frame->end()) {
+          err = Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Planner::CreatePhysicalPlan: unresolved outer ColumnBinding (" +
+                  std::to_string(oref.binding.table_index) + ", " +
+                  std::to_string(oref.binding.column_index) + ") for '" +
+                  oref.col_name + "'");
+          return false;
+        }
+        oref.outer_col_idx = it->second;
+      }
     } else if (node.kind == BoundExprKind::SUBQUERY) {
       auto& sub = static_cast<BoundSubqueryExpr&>(node);
       if (sub.subquery == nullptr) {
@@ -248,15 +281,27 @@ Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots,
       }
 
       // 1. Resolve all outer references targeting this scope (`depth == 1` in
-      //    `sub.subquery`, `depth == 2` in nested subqueries, etc.) strictly
-      //    BEFORE compiling `sub.subquery`, so inner plans inherit finalized
-      //    `outer_col_idx` values across arbitrary nesting depths.
+      //    `sub.subquery`) AND any enclosing `DependentJoin` frames on
+      //    `lctx.outer_slot_stack` (`depth == k + 2`) strictly BEFORE compiling
+      //    `sub.subquery`.
       if (sub.is_correlated) {
         Status sub_st = ResolveSubqueryOuterSlots(
             sub.subquery.get(), /*target_depth=*/1, input_slots);
         if (!sub_st.ok()) {
           err = std::move(sub_st);
           return false;
+        }
+        for (size_t k = 0; k < lctx.outer_slot_stack.size(); ++k) {
+          const SlotMap* frame =
+              lctx.outer_slot_stack[lctx.outer_slot_stack.size() - 1 - k];
+          if (frame != nullptr) {
+            Status outer_st = ResolveSubqueryOuterSlots(
+                sub.subquery.get(), static_cast<uint32_t>(k + 2), *frame);
+            if (!outer_st.ok()) {
+              err = std::move(outer_st);
+              return false;
+            }
+          }
         }
       }
 
@@ -306,6 +351,8 @@ JoinType FlipOuterJoinType(JoinType jt) noexcept {
     case JoinType::CROSS:
     case JoinType::SEMI:
     case JoinType::ANTI:
+    case JoinType::MARK:
+    case JoinType::SINGLE:
       return jt;
   }
   return jt;
@@ -803,10 +850,14 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   const SlotMap& combined_slots = combined_slots_res.value();
 
   // Partition `ON` conjuncts into logical equi-join `(left_key, right_key)`
-  // pairs vs residual non-equi filter predicates using stable `ColumnBinding`s.
+  // pairs (`=` with `null_safe = false`, or `IS NOT DISTINCT FROM` with
+  // `null_safe = true`) vs residual non-equi filter predicates using stable
+  // `ColumnBinding`s.
   std::vector<std::unique_ptr<BoundExpr>> logical_left_keys;
   std::vector<std::unique_ptr<BoundExpr>> logical_right_keys;
+  std::vector<bool> logical_null_safe_keys;
   std::vector<std::unique_ptr<BoundExpr>> logical_residual;
+  bool mark_uncorrelated_equi = false;
 
   if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
     std::vector<const BoundExpr*> conjuncts;
@@ -818,24 +869,54 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       }
       if (c->kind == BoundExprKind::BINARY) {
         const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-        if (bin.op == BinaryOp::EQ && bin.left != nullptr &&
-            bin.right != nullptr &&
+        const bool is_eq = (bin.op == BinaryOp::EQ);
+        const bool is_ndf = (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM);
+        if ((is_eq || is_ndf) && bin.left != nullptr && bin.right != nullptr &&
             bin.left->return_type == bin.right->return_type) {
           if (ExprUsesOnlyBindings(bin.left.get(), left_slots) &&
               ExprUsesOnlyBindings(bin.right.get(), right_slots)) {
             logical_left_keys.push_back(bin.left->Clone());
             logical_right_keys.push_back(bin.right->Clone());
+            logical_null_safe_keys.push_back(is_ndf);
             continue;
           }
           if (ExprUsesOnlyBindings(bin.left.get(), right_slots) &&
               ExprUsesOnlyBindings(bin.right.get(), left_slots)) {
             logical_left_keys.push_back(bin.right->Clone());
             logical_right_keys.push_back(bin.left->Clone());
+            logical_null_safe_keys.push_back(is_ndf);
             continue;
           }
         }
       }
       logical_residual.push_back(c->Clone());
+    }
+  }
+
+  // Fast path for uncorrelated `IN` / `NOT IN` / `= ANY` `MARK` joins:
+  // when `condition == nullptr` and `mark_test_expr` is a single pure `EQ`
+  // comparison `(left_expr = right_expr)`, promote it into a `HashJoin [MARK]`
+  // key with `mark_uncorrelated_equi = true` (O(1) probe + Grace Hash spill +
+  // exact 3VL via `build_row_count` / `build_has_null_key`).
+  if (join.join_type == JoinType::MARK && join.condition == nullptr &&
+      join.mark_null_aware && join.mark_test_expr != nullptr &&
+      join.mark_test_expr->kind == BoundExprKind::BINARY) {
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*join.mark_test_expr);
+    if (bin.op == BinaryOp::EQ && bin.left != nullptr && bin.right != nullptr &&
+        bin.left->return_type == bin.right->return_type) {
+      if (ExprUsesOnlyBindings(bin.left.get(), left_slots) &&
+          ExprUsesOnlyBindings(bin.right.get(), right_slots)) {
+        logical_left_keys.push_back(bin.left->Clone());
+        logical_right_keys.push_back(bin.right->Clone());
+        logical_null_safe_keys.push_back(false);
+        mark_uncorrelated_equi = true;
+      } else if (ExprUsesOnlyBindings(bin.left.get(), right_slots) &&
+                 ExprUsesOnlyBindings(bin.right.get(), left_slots)) {
+        logical_left_keys.push_back(bin.right->Clone());
+        logical_right_keys.push_back(bin.left->Clone());
+        logical_null_safe_keys.push_back(false);
+        mark_uncorrelated_equi = true;
+      }
     }
   }
 
@@ -861,9 +942,17 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         !st.ok()) {
       return st;
     }
+    auto nlj_mark_test =
+        join.mark_test_expr ? join.mark_test_expr->Clone() : nullptr;
+    if (Status st =
+            ResolvePhysicalExpr(nlj_mark_test.get(), combined_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
     auto nlj_node = std::make_unique<PhysicalNestedLoopJoinNode>(
         join.join_type, std::move(nlj_cond), std::move(left_base.node),
-        std::move(right_base.node));
+        std::move(right_base.node), join.schema, std::move(nlj_mark_test),
+        join.mark_null_aware);
     AnnotateNodeCost(nlj_node.get(), lctx);
     return LoweredPlan{std::move(nlj_node), PhysicalProperties{}};
   }
@@ -1022,7 +1111,18 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   std::optional<LoweredPlan> merge_candidate;
   double merge_eff_cost = std::numeric_limits<double>::infinity();
 
-  if (!merge_keys_have_volatile) {
+  bool has_null_safe_key = false;
+  for (bool ns : logical_null_safe_keys) {
+    if (ns) {
+      has_null_safe_key = true;
+      break;
+    }
+  }
+  const bool merge_eligible =
+      (!merge_keys_have_volatile && !has_null_safe_key &&
+       join.join_type != JoinType::MARK && join.join_type != JoinType::SINGLE);
+
+  if (merge_eligible) {
     auto merge_left_keys = CloneExprList(aligned_left_logical);
     auto merge_right_keys = CloneExprList(aligned_right_logical);
     auto merge_residual = CloneExprList(logical_residual);
@@ -1202,16 +1302,18 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   auto left_phys = std::move(left_base.node);
   auto right_phys = std::move(right_base.node);
 
-  const bool is_semi_anti =
-      (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
+  const bool is_right_build_pinned =
+      (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI ||
+       join.join_type == JoinType::MARK || join.join_type == JoinType::SINGLE);
 
-  // For `SEMI` / `ANTI`, `children[0]` is ALWAYS Build (subquery / logical
-  // right), `children[1]` is ALWAYS Probe (outer / logical left),
-  // `output_build_first = false`, and `schema` is `probe->schema` ONLY.
+  // For `SEMI` / `ANTI` / `MARK` / `SINGLE`, `children[0]` is ALWAYS Build
+  // (subquery / logical right), `children[1]` is ALWAYS Probe (outer / logical
+  // left), and `output_build_first = false`.
   // For `INNER` / `OUTER`, choose the smaller estimated input as Build.
   const bool build_is_left =
-      is_semi_anti ? false
-                   : (left_phys->estimated_rows <= right_phys->estimated_rows);
+      is_right_build_pinned
+          ? false
+          : (left_phys->estimated_rows <= right_phys->estimated_rows);
 
   JoinType phys_jt = join.join_type;
   bool output_build_first = true;
@@ -1231,14 +1333,28 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     probe_child = std::move(left_phys);
     build_keys = std::move(hash_right_keys);
     probe_keys = std::move(hash_left_keys);
-    phys_jt = is_semi_anti ? join.join_type : FlipOuterJoinType(join.join_type);
+    phys_jt = is_right_build_pinned ? join.join_type
+                                    : FlipOuterJoinType(join.join_type);
     output_build_first = false;
+  }
+
+  std::unique_ptr<BoundExpr> hash_mark_test;
+  if (join.join_type == JoinType::MARK && !mark_uncorrelated_equi &&
+      join.mark_test_expr != nullptr) {
+    hash_mark_test = join.mark_test_expr->Clone();
+    if (Status st =
+            ResolvePhysicalExpr(hash_mark_test.get(), combined_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
   }
 
   auto hj_node = std::make_unique<PhysicalHashJoinNode>(
       phys_jt, std::move(build_keys), std::move(probe_keys),
       CombineAndConjuncts(std::move(hash_residual)), output_build_first,
-      join.schema, std::move(build_child), std::move(probe_child));
+      join.schema, std::move(build_child), std::move(probe_child),
+      std::move(logical_null_safe_keys), std::move(hash_mark_test),
+      join.mark_null_aware, mark_uncorrelated_equi);
   AnnotateNodeCost(hj_node.get(), lctx);
   return LoweredPlan{std::move(hj_node), PhysicalProperties{}};
 }
@@ -1513,6 +1629,74 @@ Result<LoweredPlan> LowerLogicalNode(
     case LogicalPlanKind::JOIN: {
       return LowerJoinNode(static_cast<const LogicalJoin&>(logical),
                            required_order, enclosing_limit_rows, lctx);
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      const auto& dj = static_cast<const LogicalDependentJoin&>(logical);
+      if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "LowerLogicalNode: LogicalDependentJoin requires 2 children");
+      }
+
+      auto left_res =
+          LowerLogicalNode(*dj.children[0], OrderSpec{}, std::nullopt, lctx);
+      if (!left_res.ok()) {
+        return left_res.status();
+      }
+      auto left_slots_res =
+          BuildSlotMap(dj.children[0]->bindings, "LogicalDependentJoin.left");
+      if (!left_slots_res.ok()) {
+        return left_slots_res.status();
+      }
+      const SlotMap& left_slots = left_slots_res.value();
+
+      // Push `left_slots` onto `outer_slot_stack` so `children[1]` resolves
+      // all `outer_depth == 1` references (including `LogicalTableFunc::args`
+      // and nested subqueries) into `left`'s physical column slots.
+      LowerContext right_lctx = lctx;
+      right_lctx.outer_slot_stack.push_back(&left_slots);
+      auto right_res = LowerLogicalNode(*dj.children[1], OrderSpec{},
+                                        std::nullopt, right_lctx);
+      if (!right_res.ok()) {
+        return right_res.status();
+      }
+
+      std::vector<ColumnBinding> combined_bindings;
+      combined_bindings.reserve(dj.children[0]->bindings.size() +
+                                dj.children[1]->bindings.size());
+      combined_bindings.insert(combined_bindings.end(),
+                               dj.children[0]->bindings.begin(),
+                               dj.children[0]->bindings.end());
+      combined_bindings.insert(combined_bindings.end(),
+                               dj.children[1]->bindings.begin(),
+                               dj.children[1]->bindings.end());
+      auto combined_slots_res =
+          BuildSlotMap(combined_bindings, "LogicalDependentJoin.combined");
+      if (!combined_slots_res.ok()) {
+        return combined_slots_res.status();
+      }
+      const SlotMap& combined_slots = combined_slots_res.value();
+
+      auto dep_cond = dj.condition ? dj.condition->Clone() : nullptr;
+      if (Status st = ResolvePhysicalExpr(dep_cond.get(), combined_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+      auto dep_mark_test =
+          dj.mark_test_expr ? dj.mark_test_expr->Clone() : nullptr;
+      if (Status st =
+              ResolvePhysicalExpr(dep_mark_test.get(), combined_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+
+      phys = std::make_unique<PhysicalDependentJoinNode>(
+          dj.join_type, std::move(dep_cond), dj.schema,
+          std::move(left_res.value().node), std::move(right_res.value().node),
+          std::move(dep_mark_test), dj.mark_null_aware);
+      break;
     }
 
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
@@ -2405,7 +2589,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
   int merge_explore_budget = 16;
   auto lowered_res = LowerLogicalNode(
       logical, OrderSpec{}, std::nullopt,
-      LowerContext{catalog, snapshot_read_ts, &merge_explore_budget});
+      LowerContext{catalog, snapshot_read_ts, &merge_explore_budget, {}});
   if (!lowered_res.ok()) {
     return lowered_res.status();
   }

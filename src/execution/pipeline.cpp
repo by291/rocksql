@@ -238,6 +238,7 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
       // anchor yields 0 rows).
       const bool skip_auto_loop =
           (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1) ||
+          (node.kind == PhysicalPlanKind::DEPENDENT_JOIN && ci == 1) ||
           (node.kind == PhysicalPlanKind::RECURSIVE_UNION);
       const bool child_inc = increment_loops && !skip_auto_loop;
       RegisterPlanTelemetry(*child, telemetry, child_inc);
@@ -259,6 +260,7 @@ void IncrementPlanLoops(const PhysicalPlanNode& node,
     const auto& child = node.children[ci];
     const bool skip_auto_loop =
         (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1) ||
+        (node.kind == PhysicalPlanKind::DEPENDENT_JOIN && ci == 1) ||
         (node.kind == PhysicalPlanKind::RECURSIVE_UNION);
     if (child != nullptr && !skip_auto_loop) {
       IncrementPlanLoops(*child, telemetry);
@@ -785,6 +787,11 @@ Status BuildPipelineChain(
       state->probe_outer =
           (hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
       state->output_build_first = hj.output_build_first;
+      state->null_safe_keys = hj.null_safe_keys;
+      state->mark_test_expr =
+          hj.mark_test_expr ? hj.mark_test_expr->Clone() : nullptr;
+      state->mark_null_aware = hj.mark_null_aware;
+      state->mark_uncorrelated_equi = hj.mark_uncorrelated_equi;
       state->build_types = ExtractSchemaTypes(hj.children[0]->schema);
       state->probe_types = ExtractSchemaTypes(hj.children[1]->schema);
       state->output_types = ExtractSchemaTypes(hj.schema);
@@ -986,9 +993,11 @@ Status BuildPipelineChain(
             !st.ok()) {
           return st;
         }
-        out_operators->push_back(
-            std::make_unique<NestedLoopProbeOp>(std::move(state),
-                                                std::move(cond), exec_ctx));
+        std::unique_ptr<BoundExpr> mark_test =
+            nlj.mark_test_expr ? nlj.mark_test_expr->Clone() : nullptr;
+        out_operators->push_back(std::make_unique<NestedLoopProbeOp>(
+            std::move(state), std::move(cond), exec_ctx, std::move(mark_test),
+            nlj.mark_null_aware));
         record_op_plan(&node);
         return Status::Ok();
       }
@@ -1012,6 +1021,42 @@ Status BuildPipelineChain(
                                                       state->output_types),
           std::move(left_src), left_src_plan, std::move(left_ops),
           std::move(left_op_plans));
+      return Status::Ok();
+    }
+
+    case PhysicalPlanKind::DEPENDENT_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: M3 physical operator execution not yet "
+            "implemented");
+      }
+      const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
+      if (dj.children.size() != 2 || dj.children[0] == nullptr ||
+          dj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalDependentJoinNode expected 2 children");
+      }
+
+      if (Status st = BuildPipelineChain(*dj.children[0], txn, allow_m3,
+                                         exec_ctx, telemetry, pipelines,
+                                         out_source, out_source_plan,
+                                         out_operators, out_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
+      out_operators->push_back(std::make_unique<DependentJoinOp>(
+          dj.join_type, dj.children[1].get(),
+          dj.condition ? dj.condition->Clone() : nullptr,
+          dj.mark_test_expr ? dj.mark_test_expr->Clone() : nullptr,
+          dj.mark_null_aware, ExtractSchemaTypes(dj.children[0]->schema),
+          ExtractSchemaTypes(dj.children[1]->schema),
+          ExtractSchemaTypes(dj.schema), txn, catalog,
+          /*collect_telemetry=*/(telemetry != nullptr), exec_ctx));
+      record_op_plan(&node);
       return Status::Ok();
     }
 
@@ -1376,6 +1421,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::MERGE_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
+    case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(
               plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,

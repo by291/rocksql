@@ -1020,6 +1020,20 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       if (join.condition != nullptr) {
         join.condition = FoldConstantExpr(std::move(join.condition));
       }
+      if (join.mark_test_expr != nullptr) {
+        join.mark_test_expr = FoldConstantExpr(std::move(join.mark_test_expr));
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::DEPENDENT_JOIN: {
+      auto& dj = static_cast<LogicalDependentJoin&>(*node);
+      if (dj.condition != nullptr) {
+        dj.condition = FoldConstantExpr(std::move(dj.condition));
+      }
+      if (dj.mark_test_expr != nullptr) {
+        dj.mark_test_expr = FoldConstantExpr(std::move(dj.mark_test_expr));
+      }
       return node;
     }
 

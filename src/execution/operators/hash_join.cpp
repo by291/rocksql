@@ -86,8 +86,16 @@ Status EvaluateKeyExpressions(
   return Status::Ok();
 }
 
-bool RowHasNullKey(std::span<const Vector> key_vecs, size_t row_idx) noexcept {
-  for (const Vector& kv : key_vecs) {
+// Returns true iff any key column `i` is NULL and NOT null-safe (`=`),
+// disqualifying the row from hash matching. Null-safe keys (`IS NOT DISTINCT
+// FROM`) participate in hashing and equality via `RowLayout` PG distinctness.
+bool RowHasDisqualifiedNullKey(std::span<const Vector> key_vecs, size_t row_idx,
+                               const std::vector<bool>& null_safe_keys) noexcept {
+  for (size_t i = 0; i < key_vecs.size(); ++i) {
+    if (i < null_safe_keys.size() && null_safe_keys[i]) {
+      continue;
+    }
+    const Vector& kv = key_vecs[i];
     if (kv.type().id == TypeId::SQL_NULL || kv.IsNull(row_idx)) {
       return true;
     }
@@ -183,10 +191,15 @@ void LinkBuildRowInHt(HashJoinState* state, uint64_t row_id, uint64_t hash,
   }
 }
 
-// Checks whether a spilled build row has any NULL join key in `[0 .. k)`.
-bool CompactBuildRowHasNullKey(const RowLayout& layout, const uint8_t* row_ptr,
-                               size_t num_keys) noexcept {
+// Checks whether a spilled build row has any disqualified NULL join key in
+// `[0 .. num_keys)` (skipping `null_safe_keys[i] == true` columns).
+bool CompactBuildRowHasDisqualifiedNullKey(
+    const RowLayout& layout, const uint8_t* row_ptr, size_t num_keys,
+    const std::vector<bool>& null_safe_keys) noexcept {
   for (size_t i = 0; i < num_keys; ++i) {
+    if (i < null_safe_keys.size() && null_safe_keys[i]) {
+      continue;
+    }
     if (layout.types()[i].id == TypeId::SQL_NULL ||
         RowLayout::IsNull(row_ptr, i)) {
       return true;
@@ -239,13 +252,16 @@ void HashJoinState::InitLayouts(std::vector<LogicalType> key_col_types) {
 }
 
 void HashJoinState::InitResidualChunk() {
-  if (residual_condition == nullptr || cand_chunk.capacity() > 0) {
+  if ((residual_condition == nullptr && mark_test_expr == nullptr) ||
+      cand_chunk.capacity() > 0) {
     return;
   }
 
-  if (join_type == JoinType::SEMI || join_type == JoinType::ANTI) {
-    // SEMI/ANTI `output_types` holds `probe_types` ONLY, whereas
-    // `residual_condition` evaluates against `[probe_cols..., build_cols...]`.
+  if (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
+      join_type == JoinType::MARK) {
+    // SEMI/ANTI/MARK `output_types` does not contain `build_types`, whereas
+    // `residual_condition` and `mark_test_expr` evaluate against
+    // `[probe_cols..., build_cols...]`.
     std::vector<LogicalType> cand_types;
     cand_types.reserve(probe_types.size() + build_types.size());
     cand_types.insert(cand_types.end(), probe_types.begin(), probe_types.end());
@@ -384,7 +400,7 @@ Status HashJoinState::PrepareSpilledPairs() {
     const bool has_build = (bf.RecordCount() > 0);
     const bool has_probe = (pf.RecordCount() > 0);
 
-    if (!has_build) {
+    if (!has_build && !(has_probe && PreservesUnmatchedProbe())) {
       bf.Reset();
       pf.Reset();
       continue;
@@ -440,7 +456,8 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
 
     for (size_t r = 0; r < input_count; ++r) {
       bool has_match = false;
-      if (!RowHasNullKey(key_vecs, r) && !build_ht.Empty()) {
+      if (!RowHasDisqualifiedNullKey(key_vecs, r, null_safe_keys) &&
+          !build_ht.Empty()) {
         const uint64_t h =
             key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
         const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
@@ -470,7 +487,7 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
   std::vector<uint64_t> heads(input_count, kNoNext);
   if (!build_ht.Empty()) {
     for (size_t r = 0; r < input_count; ++r) {
-      if (RowHasNullKey(key_vecs, r)) {
+      if (RowHasDisqualifiedNullKey(key_vecs, r, null_safe_keys)) {
         continue;
       }
       const uint64_t h =
@@ -574,6 +591,352 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
   return OperatorResult::NEED_MORE_INPUT;
 }
 
+Result<OperatorResult> HashJoinState::ProbeMarkBatch(
+    std::span<const Vector> key_vecs,
+    std::span<const Vector> probe_payload_vecs, size_t input_count,
+    DataChunk* output, uint64_t hash_seed) {
+  const size_t k = key_types.size();
+  const size_t probe_cols = probe_types.size();
+  const size_t build_cols = build_types.size();
+  Vector& mark_out = output->data(probe_cols);
+  std::string jsonb_scratch;
+
+  // Fast path: uncorrelated `x IN (SELECT y)` / `x = ANY (SELECT y)` hashed
+  // directly on `(x = y)` with global `total_build_rows` / `build_has_null_key`
+  // tracking for exact SQL 3VL (`TRUE` / `FALSE` / `NULL`).
+  if (mark_uncorrelated_equi) {
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyVectorSpanRowToChunk(probe_payload_vecs, r, output, r, 0);
+      if (total_build_rows == 0) {
+        mark_out.SetBool(r, false);
+        continue;
+      }
+      if (RowHasDisqualifiedNullKey(key_vecs, r, null_safe_keys)) {
+        mark_out.SetNull(r);
+        continue;
+      }
+      bool found = false;
+      if (!build_ht.Empty()) {
+        const uint64_t h =
+            key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
+        const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
+          const uint64_t head_id =
+              key_buckets[static_cast<size_t>(b_idx)].head;
+          return build_layout.EqualCompactRowRangeToVectors(
+              build_tuples->RowPtr(head_id), 0, key_vecs, r);
+        });
+        found = (bucket_idx != nullptr);
+      }
+      if (found) {
+        mark_out.SetBool(r, true);
+      } else if (build_has_null_key) {
+        mark_out.SetNull(r);
+      } else {
+        mark_out.SetBool(r, false);
+      }
+    }
+
+    output->SetCardinality(input_count);
+    ResetActiveProbeCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // Correlated `MARK` (2VL `EXISTS` or 3VL `IN`/`ANY` hashed on correlation
+  // keys): resolve each probe row's hash bucket head first.
+  std::vector<uint64_t> heads(input_count, kNoNext);
+  if (!build_ht.Empty()) {
+    for (size_t r = 0; r < input_count; ++r) {
+      if (RowHasDisqualifiedNullKey(key_vecs, r, null_safe_keys)) {
+        continue;
+      }
+      const uint64_t h =
+          key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
+      const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
+        const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
+        return build_layout.EqualCompactRowRangeToVectors(
+            build_tuples->RowPtr(head_id), 0, key_vecs, r);
+      });
+      if (bucket_idx != nullptr) {
+        heads[r] = key_buckets[static_cast<size_t>(*bucket_idx)].head;
+      }
+    }
+  }
+
+  // Fast 2VL `EXISTS` path with no residual filter and no `mark_test_expr`.
+  if (residual_condition == nullptr && !mark_null_aware) {
+    for (size_t r = 0; r < input_count; ++r) {
+      CopyVectorSpanRowToChunk(probe_payload_vecs, r, output, r, 0);
+      mark_out.SetBool(r, heads[r] != kNoNext);
+    }
+    output->SetCardinality(input_count);
+    ResetActiveProbeCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // General bucket-scan path: `mark_state[r]`: 0 = FALSE, 1 = NULL, 2 = TRUE.
+  std::vector<uint8_t> mark_state(input_count, 0);
+  size_t p_cursor = 0;
+  uint64_t cur_node = kNoNext;
+  bool cur_init = false;
+
+  while (p_cursor < input_count) {
+    if (exec_ctx != nullptr) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        ResetActiveProbeCursor();
+        return st;
+      }
+    }
+
+    cand_build_indices.clear();
+    cand_probe_rows.clear();
+
+    while (p_cursor < input_count &&
+           cand_build_indices.size() < kStandardVectorSize) {
+      if (mark_state[p_cursor] == 2 || heads[p_cursor] == kNoNext) {
+        ++p_cursor;
+        cur_init = false;
+        continue;
+      }
+      if (!cur_init) {
+        cur_node = heads[p_cursor];
+        cur_init = true;
+      }
+      while (cur_node != kNoNext &&
+             cand_build_indices.size() < kStandardVectorSize) {
+        cand_build_indices.push_back(cur_node);
+        cand_probe_rows.push_back(p_cursor);
+        cur_node = next_in_chain[static_cast<size_t>(cur_node)];
+      }
+      if (cur_node == kNoNext) {
+        ++p_cursor;
+        cur_init = false;
+      }
+    }
+
+    if (cand_build_indices.empty()) {
+      break;
+    }
+
+    cand_chunk.Reset();
+    const size_t cand_count = cand_build_indices.size();
+    for (size_t i = 0; i < cand_count; ++i) {
+      CopyVectorSpanRowToChunk(probe_payload_vecs, cand_probe_rows[i],
+                               &cand_chunk, i, 0);
+      if (build_cols > 0) {
+        build_layout.WriteCompactRowToChunkAt(
+            build_tuples->RowPtr(cand_build_indices[i]), k, build_cols,
+            &cand_chunk, i, probe_cols);
+      }
+    }
+    cand_chunk.SetCardinality(cand_count);
+
+    SelectionVector sel;
+    size_t surviving_count = cand_count;
+    if (residual_condition != nullptr) {
+      auto sel_res = ExpressionExecutor::Select(*residual_condition, cand_chunk,
+                                                &sel, exec_ctx);
+      if (!sel_res.ok()) {
+        ResetActiveProbeCursor();
+        return sel_res.status();
+      }
+      surviving_count = sel_res.value();
+    } else {
+      sel.reserve(cand_count);
+      for (size_t i = 0; i < cand_count; ++i) {
+        sel.indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+
+    if (surviving_count == 0) {
+      continue;
+    }
+
+    if (!mark_null_aware || mark_test_expr == nullptr) {
+      for (size_t i = 0; i < surviving_count; ++i) {
+        mark_state[cand_probe_rows[sel.indices[i]]] = 2;
+      }
+    } else {
+      DataChunk test_chunk;
+      test_chunk.Reference(cand_chunk);
+      if (surviving_count < cand_count) {
+        test_chunk.Slice(sel, surviving_count);
+      }
+      Vector test_vec(LogicalType{TypeId::BOOLEAN}, surviving_count);
+      if (Status st = ExpressionExecutor::Evaluate(*mark_test_expr, test_chunk,
+                                                   &test_vec, exec_ctx);
+          !st.ok()) {
+        ResetActiveProbeCursor();
+        return st;
+      }
+      for (size_t i = 0; i < surviving_count; ++i) {
+        const size_t p_row = cand_probe_rows[sel.indices[i]];
+        if (test_vec.type().id == TypeId::SQL_NULL || test_vec.IsNull(i)) {
+          if (mark_state[p_row] == 0) {
+            mark_state[p_row] = 1;
+          }
+        } else if (test_vec.GetBool(i)) {
+          mark_state[p_row] = 2;
+        }
+      }
+    }
+  }
+
+  for (size_t r = 0; r < input_count; ++r) {
+    CopyVectorSpanRowToChunk(probe_payload_vecs, r, output, r, 0);
+    if (mark_state[r] == 2) {
+      mark_out.SetBool(r, true);
+    } else if (mark_state[r] == 1) {
+      mark_out.SetNull(r);
+    } else {
+      mark_out.SetBool(r, false);
+    }
+  }
+
+  output->SetCardinality(input_count);
+  ResetActiveProbeCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+Result<OperatorResult> HashJoinState::ProbeSingleBatch(
+    std::span<const Vector> key_vecs,
+    std::span<const Vector> probe_payload_vecs, size_t input_count,
+    DataChunk* output, uint64_t hash_seed) {
+  const size_t k = key_types.size();
+  const size_t probe_cols = probe_types.size();
+  const size_t build_cols = build_types.size();
+  std::string jsonb_scratch;
+
+  std::vector<uint64_t> heads(input_count, kNoNext);
+  if (!build_ht.Empty()) {
+    for (size_t r = 0; r < input_count; ++r) {
+      if (RowHasDisqualifiedNullKey(key_vecs, r, null_safe_keys)) {
+        continue;
+      }
+      const uint64_t h =
+          key_layout.HashVectorTuple(key_vecs, r, hash_seed, &jsonb_scratch);
+      const uint64_t* bucket_idx = build_ht.Find(h, [&](uint64_t b_idx) {
+        const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
+        return build_layout.EqualCompactRowRangeToVectors(
+            build_tuples->RowPtr(head_id), 0, key_vecs, r);
+      });
+      if (bucket_idx != nullptr) {
+        heads[r] = key_buckets[static_cast<size_t>(*bucket_idx)].head;
+      }
+    }
+  }
+
+  std::vector<uint64_t> matched_build(input_count, kNoNext);
+
+  if (residual_condition == nullptr) {
+    for (size_t r = 0; r < input_count; ++r) {
+      if (heads[r] == kNoNext) {
+        continue;
+      }
+      if (next_in_chain[static_cast<size_t>(heads[r])] != kNoNext) {
+        ResetActiveProbeCursor();
+        return Status::Error(
+            SqlState::CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression");
+      }
+      matched_build[r] = heads[r];
+    }
+  } else {
+    std::vector<uint8_t> match_count(input_count, 0);
+    size_t p_cursor = 0;
+    uint64_t cur_node = kNoNext;
+    bool cur_init = false;
+
+    while (p_cursor < input_count) {
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          ResetActiveProbeCursor();
+          return st;
+        }
+      }
+
+      cand_build_indices.clear();
+      cand_probe_rows.clear();
+
+      while (p_cursor < input_count &&
+             cand_build_indices.size() < kStandardVectorSize) {
+        if (heads[p_cursor] == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+          continue;
+        }
+        if (!cur_init) {
+          cur_node = heads[p_cursor];
+          cur_init = true;
+        }
+        while (cur_node != kNoNext &&
+               cand_build_indices.size() < kStandardVectorSize) {
+          cand_build_indices.push_back(cur_node);
+          cand_probe_rows.push_back(p_cursor);
+          cur_node = next_in_chain[static_cast<size_t>(cur_node)];
+        }
+        if (cur_node == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+        }
+      }
+
+      if (cand_build_indices.empty()) {
+        break;
+      }
+
+      cand_chunk.Reset();
+      const size_t cand_count = cand_build_indices.size();
+      for (size_t i = 0; i < cand_count; ++i) {
+        CopyVectorSpanRowToChunk(probe_payload_vecs, cand_probe_rows[i],
+                                 &cand_chunk, i, 0);
+        if (build_cols > 0) {
+          build_layout.WriteCompactRowToChunkAt(
+              build_tuples->RowPtr(cand_build_indices[i]), k, build_cols,
+              &cand_chunk, i, probe_cols);
+        }
+      }
+      cand_chunk.SetCardinality(cand_count);
+
+      SelectionVector sel;
+      auto sel_res = ExpressionExecutor::Select(*residual_condition, cand_chunk,
+                                                &sel, exec_ctx);
+      if (!sel_res.ok()) {
+        ResetActiveProbeCursor();
+        return sel_res.status();
+      }
+      const size_t surviving = sel_res.value();
+      for (size_t i = 0; i < surviving; ++i) {
+        const size_t cand_idx = sel.indices[i];
+        const size_t p_row = cand_probe_rows[cand_idx];
+        if (++match_count[p_row] > 1) {
+          ResetActiveProbeCursor();
+          return Status::Error(
+              SqlState::CARDINALITY_VIOLATION,
+              "more than one row returned by a subquery used as an expression");
+        }
+        matched_build[p_row] = cand_build_indices[cand_idx];
+      }
+    }
+  }
+
+  for (size_t r = 0; r < input_count; ++r) {
+    CopyVectorSpanRowToChunk(probe_payload_vecs, r, output, r, 0);
+    if (build_cols > 0) {
+      if (matched_build[r] != kNoNext) {
+        build_layout.WriteCompactRowToChunkAt(
+            build_tuples->RowPtr(matched_build[r]), k, build_cols, output, r,
+            probe_cols);
+      } else {
+        NullPadChunkCols(output, r, probe_cols, build_cols);
+      }
+    }
+  }
+
+  output->SetCardinality(input_count);
+  ResetActiveProbeCursor();
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
 Result<OperatorResult> HashJoinState::ProbeBatch(
     std::span<const Vector> key_vecs,
     std::span<const Vector> probe_payload_vecs, size_t input_count,
@@ -589,6 +952,14 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
     return ProbeSemiAntiBatch(key_vecs, probe_payload_vecs, input_count, output,
                               hash_seed);
   }
+  if (join_type == JoinType::MARK) {
+    return ProbeMarkBatch(key_vecs, probe_payload_vecs, input_count, output,
+                          hash_seed);
+  }
+  if (join_type == JoinType::SINGLE) {
+    return ProbeSingleBatch(key_vecs, probe_payload_vecs, input_count, output,
+                            hash_seed);
+  }
 
   const size_t k = key_types.size();
   const size_t build_cols = build_types.size();
@@ -603,7 +974,7 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
     if (!build_ht.Empty()) {
       std::string jsonb_scratch;
       for (size_t r = 0; r < input_count; ++r) {
-        if (RowHasNullKey(key_vecs, r)) {
+        if (RowHasDisqualifiedNullKey(key_vecs, r, null_safe_keys)) {
           continue;
         }
         const uint64_t h =
@@ -888,7 +1259,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
 
         if (active_build_file.RecordCount() == 0) {
           active_build_file.Reset();
-          if (!probe_outer && join_type != JoinType::ANTI) {
+          if (!PreservesUnmatchedProbe()) {
             active_probe_file.Reset();
             break;
           }
@@ -1051,7 +1422,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                 const bool has_cp = (child_probes[c].RecordCount() > 0);
                 const bool keep =
                     (has_cb && (has_cp || build_outer)) ||
-                    (has_cp && (probe_outer || join_type == JoinType::ANTI));
+                    (has_cp && PreservesUnmatchedProbe());
                 if (!keep) {
                   child_builds[c].Reset();
                   child_probes[c].Reset();
@@ -1168,16 +1539,46 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         output->Reset();
         size_t out_row = 0;
         const bool is_anti = (join_type == JoinType::ANTI);
+        const bool is_mark = (join_type == JoinType::MARK);
+        const bool is_single = (join_type == JoinType::SINGLE);
         while (active_probe_reader.Valid() && out_row < kStandardVectorSize) {
-          if (!is_anti && build_cols > 0) {
-            NullPadChunkCols(output, out_row, build_offset, build_cols);
-          }
-          if (Status st = probe_layout.DeserializeRowToChunkAt(
-                  active_probe_reader.Payload(), k, probe_cols, output, out_row,
-                  is_anti ? 0 : probe_offset);
-              !st.ok()) {
-            Cleanup();
-            return st;
+          if (is_mark) {
+            if (Status st = probe_layout.DeserializeRowToChunkAt(
+                    active_probe_reader.Payload(), k, probe_cols, output,
+                    out_row, 0);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+            Vector& mark_out = output->data(probe_cols);
+            if (mark_uncorrelated_equi && total_build_rows > 0 &&
+                build_has_null_key) {
+              mark_out.SetNull(out_row);
+            } else {
+              mark_out.SetBool(out_row, false);
+            }
+          } else if (is_single) {
+            if (Status st = probe_layout.DeserializeRowToChunkAt(
+                    active_probe_reader.Payload(), k, probe_cols, output,
+                    out_row, 0);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+            if (build_cols > 0) {
+              NullPadChunkCols(output, out_row, probe_cols, build_cols);
+            }
+          } else {
+            if (!is_anti && build_cols > 0) {
+              NullPadChunkCols(output, out_row, build_offset, build_cols);
+            }
+            if (Status st = probe_layout.DeserializeRowToChunkAt(
+                    active_probe_reader.Payload(), k, probe_cols, output,
+                    out_row, is_anti ? 0 : probe_offset);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
           }
           ++out_row;
           active_probe_reader.Next();
@@ -1405,7 +1806,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
       return st;
     }
 
-    if (CompactBuildRowHasNullKey(build_layout, ptr, k)) {
+    if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
+                                              state_->null_safe_keys)) {
       if (state_->build_outer) {
         if (Status st = state_->null_key_build_file.AppendRecord(*spill_buf);
             !st.ok()) {
@@ -1477,9 +1879,12 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   std::string spill_buf;
 
   for (size_t r = 0; r < row_count; ++r) {
-    const bool has_null = RowHasNullKey(key_vecs, r);
+    ++state_->total_build_rows;
+    const bool has_null =
+        RowHasDisqualifiedNullKey(key_vecs, r, state_->null_safe_keys);
 
     if (has_null) {
+      state_->build_has_null_key = true;
       if (!state_->build_outer) {
         continue;
       }
@@ -1678,11 +2083,12 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
   size_t out_row = 0;
 
   for (size_t r = 0; r < input_count; ++r) {
-    const bool has_null = RowHasNullKey(key_vecs, r);
+    const bool has_null =
+        RowHasDisqualifiedNullKey(key_vecs, r, state_->null_safe_keys);
     size_t part_idx = 0;
-    bool build_empty = has_null;
+    bool build_empty = has_null || (state_->total_build_rows == 0);
 
-    if (!has_null) {
+    if (!build_empty) {
       const uint64_t h = state_->key_layout.HashVectorTuple(key_vecs, r, seed0,
                                                             &jsonb_scratch);
       part_idx = PartitionOfHash(h);
@@ -1692,6 +2098,27 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     if (build_empty) {
       if (state_->join_type == JoinType::ANTI) {
         CopyVectorSpanRowToChunk(input.columns(), r, output, out_row, 0);
+        ++out_row;
+      } else if (state_->join_type == JoinType::MARK) {
+        CopyVectorSpanRowToChunk(input.columns(), r, output, out_row, 0);
+        Vector& mark_out = output->data(probe_cols);
+        if (state_->mark_uncorrelated_equi) {
+          if (state_->total_build_rows == 0) {
+            mark_out.SetBool(out_row, false);
+          } else if (has_null || state_->build_has_null_key) {
+            mark_out.SetNull(out_row);
+          } else {
+            mark_out.SetBool(out_row, false);
+          }
+        } else {
+          mark_out.SetBool(out_row, false);
+        }
+        ++out_row;
+      } else if (state_->join_type == JoinType::SINGLE) {
+        CopyVectorSpanRowToChunk(input.columns(), r, output, out_row, 0);
+        if (build_cols > 0) {
+          NullPadChunkCols(output, out_row, probe_cols, build_cols);
+        }
         ++out_row;
       } else if (state_->probe_outer) {
         if (state_->build_outer) {
