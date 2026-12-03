@@ -410,6 +410,9 @@ bool Catalog::RelationNameExistsLocked(
   if (ResolveSequenceByNameLocked(norm_schema, name, overlay).has_value()) {
     return true;
   }
+  if (ResolveCompositeTypeByNameLocked(norm_schema, name, overlay) != nullptr) {
+    return true;
+  }
   auto idx_res = ResolveIndexLocked(norm_schema, name, overlay);
   if (idx_res.ok() && idx_res.value().has_value()) {
     return true;

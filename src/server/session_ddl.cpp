@@ -577,6 +577,109 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                                     const ast::Statement& stmt,
                                     bool force_share,
                                     std::vector<MdlLockTarget>* out_locked) {
+  // Shared transitive closure helper: given initial composite `type_id`s, adds
+  // `dep_mode` MDL targets for all dependent composite types (transitively) and
+  // all dependent views (transitively via `ExpandDependentViewsClosure`).
+  auto expand_dependent_types_and_views =
+      [&](const Catalog& cat, std::unordered_set<uint32_t> target_type_ids,
+          RowLockMode dep_mode, std::vector<MdlLockTarget>* targets) {
+        if (target_type_ids.empty()) {
+          return;
+        }
+        bool grew = true;
+        while (grew) {
+          grew = false;
+          for (const auto& ct : cat.ListCompositeTypes()) {
+            if (ct == nullptr || target_type_ids.contains(ct->type_id)) {
+              continue;
+            }
+            bool refs = false;
+            std::function<void(const LogicalType&)> scan =
+                [&](const LogicalType& t) {
+                  if (refs) return;
+                  if (t.id == TypeId::ARRAY) {
+                    scan(t.ArrayElemType());
+                  } else if (t.id == TypeId::STRUCT) {
+                    const auto* si = t.GetStructInfo();
+                    if (si != nullptr) {
+                      if (si->type_oid != 0 &&
+                          target_type_ids.contains(si->type_oid)) {
+                        refs = true;
+                        return;
+                      }
+                      for (const StructField& f : si->fields) {
+                        scan(f.type);
+                      }
+                    }
+                  }
+                };
+            for (const StructField& f : ct->fields) {
+              scan(f.type);
+            }
+            if (refs) {
+              target_type_ids.insert(ct->type_id);
+              targets->push_back(MdlLockTarget{
+                  LockResourceKind::OBJECT,
+                  ct->schema_name,
+                  ct->type_name,
+                  dep_mode,
+                  MdlObjectDomain::TYPE,
+              });
+              grew = true;
+            }
+          }
+        }
+
+        std::vector<uint32_t> dep_vids;
+        for (const auto& v : cat.ListViews()) {
+          if (v == nullptr) continue;
+          bool refs = false;
+          for (uint32_t tid : v->dep_type_ids) {
+            if (target_type_ids.contains(tid)) {
+              refs = true;
+              break;
+            }
+          }
+          if (!refs) {
+            std::function<void(const LogicalType&)> scan_col =
+                [&](const LogicalType& t) {
+                  if (refs) return;
+                  if (t.id == TypeId::ARRAY) {
+                    scan_col(t.ArrayElemType());
+                  } else if (t.id == TypeId::STRUCT) {
+                    const auto* si = t.GetStructInfo();
+                    if (si != nullptr) {
+                      if (si->type_oid != 0 &&
+                          target_type_ids.contains(si->type_oid)) {
+                        refs = true;
+                        return;
+                      }
+                      for (const StructField& f : si->fields) {
+                        scan_col(f.type);
+                      }
+                    }
+                  }
+                };
+            for (const ViewColumnDef& vc : v->columns) {
+              scan_col(vc.type);
+            }
+          }
+          if (refs) {
+            targets->push_back(MdlLockTarget{
+                LockResourceKind::RELATION,
+                v->schema_name,
+                v->view_name,
+                dep_mode,
+                MdlObjectDomain::TABLE,
+            });
+            dep_vids.push_back(v->view_id);
+          }
+        }
+        if (!dep_vids.empty()) {
+          ExpandDependentViewsClosure(cat, {}, dep_vids, dep_mode, targets);
+        }
+      };
+
   if (!force_share) {
     if (stmt.kind == ast::StmtKind::DROP_SCHEMA) {
       const auto& s = static_cast<const ast::DropSchemaStmt&>(stmt);
@@ -588,6 +691,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             std::vector<MdlLockTarget> targets;
             std::vector<uint32_t> root_tids;
             std::vector<uint32_t> root_vids;
+            std::unordered_set<uint32_t> root_type_ids;
 
             for (const std::string& sch : s.schema_names) {
               if (sch.empty() || sch == Catalog::kPgCatalogSchema) {
@@ -650,11 +754,14 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                     RowLockMode::EXCLUSIVE,
                     MdlObjectDomain::TYPE,
                 });
+                root_type_ids.insert(ct->type_id);
               }
             }
 
             ExpandDependentViewsClosure(cat, root_tids, root_vids, dep_mode,
                                         &targets);
+            expand_dependent_types_and_views(cat, std::move(root_type_ids),
+                                             dep_mode, &targets);
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
@@ -677,6 +784,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
               });
               std::vector<uint32_t> root_tids;
               std::vector<uint32_t> root_vids;
+              std::unordered_set<uint32_t> root_type_ids;
               for (const auto& tbl : cat.ListTablesInSchema(s.old_name)) {
                 targets.push_back(MdlLockTarget{
                     LockResourceKind::RELATION,
@@ -716,9 +824,12 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                     RowLockMode::EXCLUSIVE,
                     MdlObjectDomain::TYPE,
                 });
+                root_type_ids.insert(ct->type_id);
               }
               ExpandDependentViewsClosure(cat, root_tids, root_vids,
                                           RowLockMode::SHARE, &targets);
+              expand_dependent_types_and_views(cat, std::move(root_type_ids),
+                                               RowLockMode::SHARE, &targets);
             }
             if (!s.new_name.empty() && s.new_name != Catalog::kPgCatalogSchema) {
               targets.push_back(MdlLockTarget{
@@ -767,78 +878,8 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                   MdlObjectDomain::TYPE,
               });
             }
-            // Lock dependent composite types and views (transitively).
-            if (!target_type_ids.empty()) {
-              bool grew = true;
-              while (grew) {
-                grew = false;
-                for (const auto& ct : cat.ListCompositeTypes()) {
-                  if (ct == nullptr || target_type_ids.contains(ct->type_id)) {
-                    continue;
-                  }
-                  bool refs = false;
-                  std::function<void(const LogicalType&)> scan =
-                      [&](const LogicalType& t) {
-                        if (refs) return;
-                        if (t.id == TypeId::ARRAY) {
-                          scan(t.ArrayElemType());
-                        } else if (t.id == TypeId::STRUCT) {
-                          const auto* si = t.GetStructInfo();
-                          if (si != nullptr) {
-                            if (si->type_oid != 0 &&
-                                target_type_ids.contains(si->type_oid)) {
-                              refs = true;
-                              return;
-                            }
-                            for (const StructField& f : si->fields) {
-                              scan(f.type);
-                            }
-                          }
-                        }
-                      };
-                  for (const StructField& f : ct->fields) {
-                    scan(f.type);
-                  }
-                  if (refs) {
-                    target_type_ids.insert(ct->type_id);
-                    targets.push_back(MdlLockTarget{
-                        LockResourceKind::OBJECT,
-                        ct->schema_name,
-                        ct->type_name,
-                        dep_mode,
-                        MdlObjectDomain::TYPE,
-                    });
-                    grew = true;
-                  }
-                }
-              }
-
-              std::vector<uint32_t> dep_vids;
-              for (const auto& v : cat.ListViews()) {
-                if (v == nullptr) continue;
-                bool refs = false;
-                for (uint32_t tid : v->dep_type_ids) {
-                  if (target_type_ids.contains(tid)) {
-                    refs = true;
-                    break;
-                  }
-                }
-                if (refs) {
-                  targets.push_back(MdlLockTarget{
-                      LockResourceKind::RELATION,
-                      v->schema_name,
-                      v->view_name,
-                      dep_mode,
-                      MdlObjectDomain::TABLE,
-                  });
-                  dep_vids.push_back(v->view_id);
-                }
-              }
-              if (!dep_vids.empty()) {
-                ExpandDependentViewsClosure(cat, {}, dep_vids, dep_mode,
-                                            &targets);
-              }
-            }
+            expand_dependent_types_and_views(cat, std::move(target_type_ids),
+                                             dep_mode, &targets);
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
@@ -1206,6 +1247,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
         stmt.kind == ast::StmtKind::CREATE_TABLE ||
         stmt.kind == ast::StmtKind::CREATE_INDEX ||
         stmt.kind == ast::StmtKind::CREATE_SEQUENCE ||
+        stmt.kind == ast::StmtKind::CREATE_TYPE ||
         stmt.kind == ast::StmtKind::ANALYZE) {
       return AcquireClosureMdl(
           owner_id,

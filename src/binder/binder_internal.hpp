@@ -445,10 +445,12 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // target expression when no explicit `AS alias` is specified.
 [[nodiscard]] std::string InferOutputColumnName(const ast::TargetEntry& target);
 
-// Collects direct depth-0 `(table_id, col_id)` column dependencies from `sel`
-// (stopping at expanded child views in `view_state.nested_view_table_indices`).
+// Collects direct depth-0 `(table_id, col_id)` column dependencies (and
+// optional user composite `type_id`s) from `sel` (stopping at expanded child
+// views in `view_state.nested_view_table_indices`).
 void CollectViewSelectDeps(
     const BoundSelect& sel, const ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols);
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+    std::vector<uint32_t>* out_type_ids = nullptr);
 
 }  // namespace rocksql::binder_detail

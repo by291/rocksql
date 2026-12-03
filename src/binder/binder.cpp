@@ -2192,7 +2192,8 @@ Result<std::unique_ptr<BoundStatement>> BindAnalyze(
 
 void CollectViewSelectDepsImpl(
     const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols);
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+    std::vector<uint32_t>* out_type_ids);
 
 // Recursively walks a bound scalar expression tree inside a `CREATE VIEW`
 // query, recording `(table_id, col_id)` for every `BoundColumnRefExpr` or
@@ -2253,20 +2254,20 @@ void CollectViewExprDeps(
 
     case BoundExprKind::UNARY:
       CollectViewExprDeps(static_cast<const BoundUnaryExpr&>(*expr).arg.get(),
-                          view_state, out_cols);
+                          view_state, out_cols, out_type_ids);
       return;
 
     case BoundExprKind::BINARY: {
       const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
-      CollectViewExprDeps(bin.left.get(), view_state, out_cols);
-      CollectViewExprDeps(bin.right.get(), view_state, out_cols);
+      CollectViewExprDeps(bin.left.get(), view_state, out_cols, out_type_ids);
+      CollectViewExprDeps(bin.right.get(), view_state, out_cols, out_type_ids);
       return;
     }
 
     case BoundExprKind::BOOL: {
       const auto& b = static_cast<const BoundBoolExpr&>(*expr);
       for (const auto& a : b.args) {
-        CollectViewExprDeps(a.get(), view_state, out_cols);
+        CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
       return;
     }
@@ -2274,28 +2275,29 @@ void CollectViewExprDeps(
     case BoundExprKind::NULL_TEST:
       CollectViewExprDeps(
           static_cast<const BoundNullTestExpr&>(*expr).arg.get(), view_state,
-          out_cols);
+          out_cols, out_type_ids);
       return;
 
     case BoundExprKind::CAST:
       CollectViewExprDeps(static_cast<const BoundCastExpr&>(*expr).arg.get(),
-                          view_state, out_cols);
+                          view_state, out_cols, out_type_ids);
       return;
 
     case BoundExprKind::CASE: {
       const auto& c = static_cast<const BoundCaseExpr&>(*expr);
       for (const BoundCaseWhen& w : c.whens) {
-        CollectViewExprDeps(w.cond.get(), view_state, out_cols);
-        CollectViewExprDeps(w.result.get(), view_state, out_cols);
+        CollectViewExprDeps(w.cond.get(), view_state, out_cols, out_type_ids);
+        CollectViewExprDeps(w.result.get(), view_state, out_cols, out_type_ids);
       }
-      CollectViewExprDeps(c.else_expr.get(), view_state, out_cols);
+      CollectViewExprDeps(c.else_expr.get(), view_state, out_cols,
+                          out_type_ids);
       return;
     }
 
     case BoundExprKind::COALESCE: {
       const auto& c = static_cast<const BoundCoalesceExpr&>(*expr);
       for (const auto& a : c.args) {
-        CollectViewExprDeps(a.get(), view_state, out_cols);
+        CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
       return;
     }
@@ -2303,7 +2305,7 @@ void CollectViewExprDeps(
     case BoundExprKind::SCALAR_FUNC: {
       const auto& fn = static_cast<const BoundScalarFuncExpr&>(*expr);
       for (const auto& a : fn.args) {
-        CollectViewExprDeps(a.get(), view_state, out_cols);
+        CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
       return;
     }
@@ -2311,16 +2313,17 @@ void CollectViewExprDeps(
     case BoundExprKind::AGGREGATE: {
       const auto& agg = static_cast<const BoundAggExpr&>(*expr);
       for (const auto& a : agg.args) {
-        CollectViewExprDeps(a.get(), view_state, out_cols);
+        CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
-      CollectViewExprDeps(agg.filter_expr.get(), view_state, out_cols);
+      CollectViewExprDeps(agg.filter_expr.get(), view_state, out_cols,
+                          out_type_ids);
       return;
     }
 
     case BoundExprKind::GROUPING_FUNC: {
       const auto& gf = static_cast<const BoundGroupingExpr&>(*expr);
       for (const auto& a : gf.args) {
-        CollectViewExprDeps(a.get(), view_state, out_cols);
+        CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
       return;
     }
@@ -2328,25 +2331,30 @@ void CollectViewExprDeps(
     case BoundExprKind::WINDOW: {
       const auto& w = static_cast<const BoundWindowExpr&>(*expr);
       for (const auto& a : w.args) {
-        CollectViewExprDeps(a.get(), view_state, out_cols);
+        CollectViewExprDeps(a.get(), view_state, out_cols, out_type_ids);
       }
-      CollectViewExprDeps(w.filter_expr.get(), view_state, out_cols);
+      CollectViewExprDeps(w.filter_expr.get(), view_state, out_cols,
+                          out_type_ids);
       for (const auto& p : w.partition_by) {
-        CollectViewExprDeps(p.get(), view_state, out_cols);
+        CollectViewExprDeps(p.get(), view_state, out_cols, out_type_ids);
       }
       for (const BoundOrderByItem& ob : w.order_by) {
-        CollectViewExprDeps(ob.expr.get(), view_state, out_cols);
+        CollectViewExprDeps(ob.expr.get(), view_state, out_cols, out_type_ids);
       }
-      CollectViewExprDeps(w.frame.start.offset.get(), view_state, out_cols);
-      CollectViewExprDeps(w.frame.end.offset.get(), view_state, out_cols);
+      CollectViewExprDeps(w.frame.start.offset.get(), view_state, out_cols,
+                          out_type_ids);
+      CollectViewExprDeps(w.frame.end.offset.get(), view_state, out_cols,
+                          out_type_ids);
       return;
     }
 
     case BoundExprKind::SUBQUERY: {
       const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
-      CollectViewExprDeps(sub.test_expr.get(), view_state, out_cols);
+      CollectViewExprDeps(sub.test_expr.get(), view_state, out_cols,
+                          out_type_ids);
       if (sub.subquery != nullptr) {
-        CollectViewSelectDepsImpl(*sub.subquery, view_state, out_cols);
+        CollectViewSelectDepsImpl(*sub.subquery, view_state, out_cols,
+                                  out_type_ids);
       }
       return;
     }
@@ -2359,7 +2367,8 @@ void CollectViewExprDeps(
 // child view's transitive base-table columns.
 void CollectViewTableRefDeps(
     const BoundTableRef* ref, const binder_detail::ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+    std::vector<uint32_t>* out_type_ids) {
   if (ref == nullptr) {
     return;
   }
@@ -2373,9 +2382,11 @@ void CollectViewTableRefDeps(
 
     case BoundTableRefKind::JOIN: {
       const auto& j = static_cast<const BoundJoinRef&>(*ref);
-      CollectViewTableRefDeps(j.left.get(), view_state, out_cols);
-      CollectViewTableRefDeps(j.right.get(), view_state, out_cols);
-      CollectViewExprDeps(j.condition.get(), view_state, out_cols);
+      CollectViewTableRefDeps(j.left.get(), view_state, out_cols, out_type_ids);
+      CollectViewTableRefDeps(j.right.get(), view_state, out_cols,
+                              out_type_ids);
+      CollectViewExprDeps(j.condition.get(), view_state, out_cols,
+                          out_type_ids);
       return;
     }
 
@@ -2385,7 +2396,8 @@ void CollectViewTableRefDeps(
         return;
       }
       if (sub.subquery != nullptr) {
-        CollectViewSelectDepsImpl(*sub.subquery, view_state, out_cols);
+        CollectViewSelectDepsImpl(*sub.subquery, view_state, out_cols,
+                                  out_type_ids);
       }
       return;
     }
@@ -2393,7 +2405,7 @@ void CollectViewTableRefDeps(
     case BoundTableRefKind::TABLE_FUNC: {
       const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
       for (const auto& arg : tf.args) {
-        CollectViewExprDeps(arg.get(), view_state, out_cols);
+        CollectViewExprDeps(arg.get(), view_state, out_cols, out_type_ids);
       }
       return;
     }
@@ -2402,58 +2414,68 @@ void CollectViewTableRefDeps(
 
 void CollectViewSelectDepsImpl(
     const BoundSelect& sel, const binder_detail::ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+    std::vector<uint32_t>* out_type_ids) {
   for (const auto& cte : sel.ctes) {
     if (cte == nullptr) {
       continue;
     }
     if (cte->query != nullptr) {
-      CollectViewSelectDepsImpl(*cte->query, view_state, out_cols);
+      CollectViewSelectDepsImpl(*cte->query, view_state, out_cols,
+                                out_type_ids);
     }
     if (cte->anchor_query != nullptr) {
-      CollectViewSelectDepsImpl(*cte->anchor_query, view_state, out_cols);
+      CollectViewSelectDepsImpl(*cte->anchor_query, view_state, out_cols,
+                                out_type_ids);
     }
     if (cte->recursive_query != nullptr) {
-      CollectViewSelectDepsImpl(*cte->recursive_query, view_state, out_cols);
+      CollectViewSelectDepsImpl(*cte->recursive_query, view_state, out_cols,
+                                out_type_ids);
     }
     for (const BoundOrderByItem& ob : cte->recursive_order_by) {
-      CollectViewExprDeps(ob.expr.get(), view_state, out_cols);
+      CollectViewExprDeps(ob.expr.get(), view_state, out_cols, out_type_ids);
     }
-    CollectViewExprDeps(cte->recursive_limit.get(), view_state, out_cols);
-    CollectViewExprDeps(cte->recursive_offset.get(), view_state, out_cols);
+    CollectViewExprDeps(cte->recursive_limit.get(), view_state, out_cols,
+                        out_type_ids);
+    CollectViewExprDeps(cte->recursive_offset.get(), view_state, out_cols,
+                        out_type_ids);
   }
 
   if (sel.set_left != nullptr) {
-    CollectViewSelectDepsImpl(*sel.set_left, view_state, out_cols);
+    CollectViewSelectDepsImpl(*sel.set_left, view_state, out_cols,
+                              out_type_ids);
   }
   if (sel.set_right != nullptr) {
-    CollectViewSelectDepsImpl(*sel.set_right, view_state, out_cols);
+    CollectViewSelectDepsImpl(*sel.set_right, view_state, out_cols,
+                              out_type_ids);
   }
 
   for (const auto& row : sel.values_rows) {
     for (const auto& cell : row) {
-      CollectViewExprDeps(cell.get(), view_state, out_cols);
+      CollectViewExprDeps(cell.get(), view_state, out_cols, out_type_ids);
     }
   }
 
-  CollectViewTableRefDeps(sel.from_ref.get(), view_state, out_cols);
+  CollectViewTableRefDeps(sel.from_ref.get(), view_state, out_cols,
+                          out_type_ids);
 
   for (const BoundSelectItem& item : sel.select_list) {
-    CollectViewExprDeps(item.expr.get(), view_state, out_cols);
+    CollectViewExprDeps(item.expr.get(), view_state, out_cols, out_type_ids);
   }
-  CollectViewExprDeps(sel.where_expr.get(), view_state, out_cols);
+  CollectViewExprDeps(sel.where_expr.get(), view_state, out_cols, out_type_ids);
   for (const auto& gb : sel.group_by) {
-    CollectViewExprDeps(gb.get(), view_state, out_cols);
+    CollectViewExprDeps(gb.get(), view_state, out_cols, out_type_ids);
   }
   for (const auto& agg : sel.aggregates) {
-    CollectViewExprDeps(agg.get(), view_state, out_cols);
+    CollectViewExprDeps(agg.get(), view_state, out_cols, out_type_ids);
   }
-  CollectViewExprDeps(sel.having_expr.get(), view_state, out_cols);
+  CollectViewExprDeps(sel.having_expr.get(), view_state, out_cols,
+                      out_type_ids);
   for (const BoundOrderByItem& ob : sel.order_by) {
-    CollectViewExprDeps(ob.expr.get(), view_state, out_cols);
+    CollectViewExprDeps(ob.expr.get(), view_state, out_cols, out_type_ids);
   }
-  CollectViewExprDeps(sel.limit.get(), view_state, out_cols);
-  CollectViewExprDeps(sel.offset.get(), view_state, out_cols);
+  CollectViewExprDeps(sel.limit.get(), view_state, out_cols, out_type_ids);
+  CollectViewExprDeps(sel.offset.get(), view_state, out_cols, out_type_ids);
 }
 
 // Binds `CREATE SCHEMA [IF NOT EXISTS] schema_name`.
@@ -2605,20 +2627,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
 
   std::vector<std::pair<uint32_t, uint32_t>> dep_cols =
       std::move(view_state.cte_dep_table_cols);
-  binder_detail::CollectViewSelectDeps(bound_select, view_state, &dep_cols);
-  // Also collect user composite type OIDs from view output columns & query
-  // expressions so `DROP TYPE` tracks view dependencies accurately.
   std::vector<uint32_t> dep_type_ids = std::move(view_state.dep_type_ids);
+  binder_detail::CollectViewSelectDeps(bound_select, view_state, &dep_cols,
+                                       &dep_type_ids);
   for (const ViewColumnDef& vc : columns) {
     CollectTypeOidsFromType(vc.type, &dep_type_ids);
   }
-  for (const auto& item : bound_select.select_list) {
-    CollectViewExprDeps(item.expr.get(), view_state, &dep_cols, &dep_type_ids);
-  }
-  CollectViewExprDeps(bound_select.where_expr.get(), view_state, &dep_cols,
-                      &dep_type_ids);
-  CollectViewExprDeps(bound_select.having_expr.get(), view_state, &dep_cols,
-                      &dep_type_ids);
 
   auto dedup_sort = [](auto& vec) {
     std::sort(vec.begin(), vec.end());
@@ -2988,8 +3002,9 @@ namespace binder_detail {
 
 void CollectViewSelectDeps(
     const BoundSelect& sel, const ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
-  CollectViewSelectDepsImpl(sel, view_state, out_cols);
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+    std::vector<uint32_t>* out_type_ids) {
+  CollectViewSelectDepsImpl(sel, view_state, out_cols, out_type_ids);
 }
 
 }  // namespace binder_detail

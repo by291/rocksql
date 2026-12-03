@@ -678,5 +678,147 @@ TEST_F(P34bArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
   ExecOk(*s, "RESET max_parallel_workers_per_gather");
 }
 
+// -----------------------------------------------------------------------------
+// 6. Independent Review Findings Regression Suite
+// -----------------------------------------------------------------------------
+
+TEST_F(P34bArrayStructTest, ReviewFindingsRegressionSuite) {
+  auto s = MakeSession();
+
+  // Finding #1: Recursive `CollectViewExprDeps` / `CollectViewSelectDeps` must
+  // track nested cast/subquery/CTE composite type OIDs on views.
+  ExecOk(*s, "CREATE TYPE rf_addr AS (city TEXT, zip INT)");
+  ExecOk(*s, "CREATE VIEW v_rf_zip AS SELECT (ROW('NYC', 100)::rf_addr).zip AS z");
+  ExecOk(*s,
+         "CREATE VIEW v_rf_sub AS SELECT 1 AS ok "
+         "FROM (SELECT ROW('NYC', 100)::rf_addr AS a) sub");
+  ExecOk(*s,
+         "CREATE VIEW v_rf_cte AS "
+         "WITH c AS (SELECT ROW('LA', 200)::rf_addr AS a) "
+         "SELECT (a).city FROM c");
+  EXPECT_EQ(ExecError(*s, "DROP TYPE rf_addr RESTRICT"),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  ExecOk(*s, "DROP TYPE rf_addr CASCADE");
+  EXPECT_EQ(ExecError(*s, "SELECT * FROM v_rf_zip"), SqlState::UNDEFINED_TABLE);
+  EXPECT_EQ(ExecError(*s, "SELECT * FROM v_rf_sub"), SqlState::UNDEFINED_TABLE);
+  EXPECT_EQ(ExecError(*s, "SELECT * FROM v_rf_cte"), SqlState::UNDEFINED_TABLE);
+
+  // Finding #2: 4-part `ResolveColumnRef` on non-STRUCT column must error
+  // (`42804`), never silently drop `.field`.
+  ExecOk(*s, "CREATE TABLE rf_scalar (x INT)");
+  ExecOk(*s, "INSERT INTO rf_scalar VALUES (42)");
+  EXPECT_EQ(ExecError(*s, "SELECT public.rf_scalar.x.nonexistent FROM rf_scalar"),
+            SqlState::DATATYPE_MISMATCH);
+
+  // Findings #3 & #4: `ALTER SCHEMA RENAME` rejects while external view depends
+  // on a type inside it; `DROP SCHEMA CASCADE` cleans external dependent types
+  // and views with full MDL closure.
+  ExecOk(*s, "CREATE SCHEMA rf_s1");
+  ExecOk(*s, "CREATE TYPE rf_s1.inner_t AS (code INT)");
+  ExecOk(*s, "CREATE TYPE public.outer_t AS (in_f rf_s1.inner_t)");
+  ExecOk(*s,
+         "CREATE VIEW public.v_ext AS "
+         "SELECT (ROW(ROW(7)::rf_s1.inner_t)::public.outer_t).in_f AS f");
+  EXPECT_EQ(ExecError(*s, "ALTER SCHEMA rf_s1 RENAME TO rf_s2"),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  ExecOk(*s, "DROP SCHEMA rf_s1 CASCADE");
+  EXPECT_EQ(ExecError(*s, "SELECT * FROM public.v_ext"),
+            SqlState::UNDEFINED_TABLE);
+  EXPECT_EQ(ExecError(*s, "DROP TYPE public.outer_t"),
+            SqlState::UNDEFINED_OBJECT);
+
+  // Finding #5: Same-txn `ALTER SCHEMA RENAME` + `CREATE SCHEMA` + `CREATE TYPE`
+  // reusing the vacated `(schema, type_name)` commits cleanly.
+  ExecOk(*s, "CREATE SCHEMA rf_mv1");
+  ExecOk(*s, "CREATE TYPE rf_mv1.reused AS (a INT)");
+  ExecOk(*s, "BEGIN");
+  ExecOk(*s, "ALTER SCHEMA rf_mv1 RENAME TO rf_mv2");
+  ExecOk(*s, "CREATE SCHEMA rf_mv1");
+  ExecOk(*s, "CREATE TYPE rf_mv1.reused AS (b TEXT)");
+  ExecOk(*s, "COMMIT");
+  EXPECT_EQ(FormatRows(QueryOne(*s, "SELECT (ROW(5)::rf_mv2.reused).a")),
+            (std::vector<std::vector<std::string>>{{"5"}}));
+  EXPECT_EQ(FormatRows(QueryOne(*s, "SELECT (ROW('ok')::rf_mv1.reused).b")),
+            (std::vector<std::vector<std::string>>{{"ok"}}));
+
+  // Finding #6: `DROP TYPE` CHECK/DEFAULT scan must NOT false-positive on
+  // unrelated column names, string literals, or other schemas, while still
+  // catching explicit casts to the doomed type.
+  ExecOk(*s, "CREATE SCHEMA rf_iso");
+  ExecOk(*s, "CREATE TYPE rf_iso.status AS (code INT)");
+  ExecOk(*s,
+         "CREATE TABLE public.rf_orders ("
+         "  status INT CHECK (status > 0),"
+         "  note TEXT DEFAULT 'status'"
+         ")");
+  ExecOk(*s, "DROP TYPE rf_iso.status");
+
+  ExecOk(*s, "CREATE TYPE rf_iso.status2 AS (code INT)");
+  ExecOk(*s,
+         "CREATE TABLE public.rf_orders2 ("
+         "  x INT CHECK ((ROW(x)::rf_iso.status2).code > 0)"
+         ")");
+  EXPECT_EQ(ExecError(*s, "DROP TYPE rf_iso.status2 CASCADE"),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  ExecOk(*s, "DROP TABLE public.rf_orders2");
+  ExecOk(*s, "DROP TYPE rf_iso.status2");
+
+  // Finding #7: `ALTER TABLE RENAME COLUMN` / `DROP COLUMN` handles 3-part
+  // `col.f1.f2` nested composite field refs in `CHECK` constraints.
+  ExecOk(*s, "CREATE TYPE rf_in AS (v INT)");
+  ExecOk(*s, "CREATE TYPE rf_out AS (in_f rf_in)");
+  ExecOk(*s, "CREATE TABLE rf_chk (id INT, c rf_out, CHECK (c.in_f.v > 0))");
+  ExecOk(*s, "ALTER TABLE rf_chk RENAME COLUMN c TO c2");
+  ExecOk(*s, "INSERT INTO rf_chk VALUES (1, ROW(ROW(5)))");
+  EXPECT_EQ(ExecError(*s, "INSERT INTO rf_chk VALUES (2, ROW(ROW(-1)))"),
+            SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(ExecError(*s, "ALTER TABLE rf_chk DROP COLUMN c2"),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+
+  // Finding #8: Untyped `$1` inference as arg 0 of `&&`, `array_cat`,
+  // `array_append`, `array_remove`, `array_replace`.
+  auto check_untyped_param_query = [&](std::string_view sql,
+                                       std::string_view param_text,
+                                       std::string_view expected_out) {
+    const std::string stmt_name = "rf_p";
+    ASSERT_TRUE(s->Parse(stmt_name, sql, {0}).ok()) << sql;
+    ASSERT_TRUE(
+        s->Bind("rf_portal", stmt_name, {0}, {std::string(param_text)}, {})
+            .ok())
+        << sql;
+    auto exec_res = s->ExecutePortal("rf_portal", 0);
+    ASSERT_TRUE(exec_res.ok()) << sql << " -> " << exec_res.status().message();
+    ASSERT_EQ(exec_res.value().rows.size(), 1u);
+    EXPECT_EQ(exec_res.value().rows[0][0].ToPgText(), expected_out) << sql;
+    ASSERT_TRUE(s->ClosePortal("rf_portal").ok());
+    ASSERT_TRUE(s->CloseStatement(stmt_name).ok());
+    s->Sync();
+  };
+  check_untyped_param_query("SELECT $1 && ARRAY[1, 2]", "{2,3}", "t");
+  check_untyped_param_query("SELECT array_cat($1, ARRAY[3, 4])", "{1,2}",
+                            "{1,2,3,4}");
+  check_untyped_param_query("SELECT array_append($1, 9)", "{1,2}", "{1,2,9}");
+  check_untyped_param_query("SELECT array_remove($1, 2)", "{1,2,3}", "{1,3}");
+  check_untyped_param_query("SELECT array_replace($1, 2, 8)", "{1,2,3}",
+                            "{1,8,3}");
+
+  // Finding #9: Symmetric relation vs composite-type name collision (`42P07`).
+  ExecOk(*s, "CREATE TYPE rf_clash AS (a INT)");
+  EXPECT_EQ(ExecError(*s, "CREATE TABLE rf_clash (id INT)"),
+            SqlState::DUPLICATE_TABLE);
+
+  // Finding #11: `ParseArrayTextRec` preserves backslash-escaped braces/quotes
+  // in 2D arrays and escaped trailing spaces in unquoted elements.
+  EXPECT_EQ(
+      FormatRows(QueryOne(
+          *s, "SELECT ('{a\\ ,b  }'::text[])[1], ('{a\\ ,b  }'::text[])[2]")),
+      (std::vector<std::vector<std::string>>{{"a ", "b"}}));
+  EXPECT_EQ(
+      FormatRows(QueryOne(*s,
+                          "SELECT ('{{a\\}b}}'::text[][])[1][1], "
+                          "('{{a\\\"b}}'::text[][])[1][1]")),
+      (std::vector<std::vector<std::string>>{{"a}b", "a\"b"}}));
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -1724,6 +1724,12 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
           }
           continue;
         }
+        if (ch == '\\') {
+          if (pos < inner.size()) {
+            ++pos;
+          }
+          continue;
+        }
         if (ch == '"') {
           in_quotes = true;
         } else if (ch == '{') {
@@ -1779,6 +1785,8 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
       elems.push_back(std::move(parsed).value());
     } else {
       std::string token;
+      size_t trimmed_len = 0;
+      bool saw_escape = false;
       while (pos < inner.size() && inner[pos] != ',') {
         const char ch = inner[pos++];
         if (ch == '{' || ch == '}' || ch == '"') {
@@ -1793,23 +1801,25 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
                 "malformed array literal: \"" + std::string(raw) + "\"");
           }
           token.push_back(inner[pos++]);
+          trimmed_len = token.size();
+          saw_escape = true;
         } else {
           token.push_back(ch);
+          if (!(ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' ||
+                ch == '\v' || ch == '\f')) {
+            trimmed_len = token.size();
+          }
         }
       }
-      // Trim trailing unescaped ASCII whitespace on unquoted tokens.
-      while (!token.empty() &&
-             (token.back() == ' ' || token.back() == '\t' ||
-              token.back() == '\n' || token.back() == '\r' ||
-              token.back() == '\v' || token.back() == '\f')) {
-        token.pop_back();
-      }
+      // Trim only trailing UNESCAPED ASCII whitespace so `'{a\ }'` preserves
+      // its escaped space while `'{a  , b}'` strips delimiter padding.
+      token.resize(trimmed_len);
       if (token.empty()) {
         return Status::Error(
             SqlState::INVALID_TEXT_REPRESENTATION,
             "malformed array literal: \"" + std::string(raw) + "\"");
       }
-      if (EqualsIgnoreCaseAscii(token, "null")) {
+      if (!saw_escape && EqualsIgnoreCaseAscii(token, "null")) {
         elems.push_back(Value::Null(elem_type));
       } else {
         auto parsed = ParseCompositeTextRec(elem_type, token,

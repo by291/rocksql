@@ -526,6 +526,11 @@ Result<Value> KeyCodec::DecodeValueAsc(LogicalType type,
     }
 
     case TypeId::ARRAY: {
+      if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+        return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                             "KeyCodec::DecodeValueAsc: composite nesting "
+                             "depth exceeds maximum");
+      }
       const LogicalType& elem_type = type.ArrayElemType();
       std::vector<Value> elems;
       while (true) {
@@ -553,6 +558,11 @@ Result<Value> KeyCodec::DecodeValueAsc(LogicalType type,
     }
 
     case TypeId::STRUCT: {
+      if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+        return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                             "KeyCodec::DecodeValueAsc: composite nesting "
+                             "depth exceeds maximum");
+      }
       const auto& defs = type.StructFields();
       std::vector<Value> fields;
       fields.reserve(defs.size());

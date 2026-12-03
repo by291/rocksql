@@ -270,13 +270,16 @@ bool ExprReferencesColumn(const ast::Expr& expr, std::string_view table_name,
                (ref.parts[0] == col_name);
       }
       if (ref.parts.size() == 3) {
-        // Either `schema.table.col` or composite `table.col.field`.
+        // `schema.table.col`, `table.col.field`, or `col.f1.f2`.
         return (ref.parts[1] == table_name && ref.parts[2] == col_name) ||
-               (ref.parts[0] == table_name && ref.parts[1] == col_name);
+               (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
+               (ref.parts[0] == col_name);
       }
       if (ref.parts.size() == 4) {
-        // `schema.table.col.field`.
-        return ref.parts[1] == table_name && ref.parts[2] == col_name;
+        // `schema.table.col.field`, `table.col.f1.f2`, or `col.f1.f2.f3`.
+        return (ref.parts[1] == table_name && ref.parts[2] == col_name) ||
+               (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
+               (ref.parts[0] == col_name);
       }
       if (ref.column_name != col_name) {
         return false;
@@ -429,11 +432,21 @@ void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
           } else if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
             ref.parts[1] = std::string(new_col);
             changed = true;
+          } else if (ref.parts[0] == old_col) {
+            ref.parts[0] = std::string(new_col);
+            changed = true;
           }
-        } else if (ref.parts.size() == 4 && ref.parts[1] == table_name &&
-                   ref.parts[2] == old_col) {
-          ref.parts[2] = std::string(new_col);
-          changed = true;
+        } else if (ref.parts.size() == 4) {
+          if (ref.parts[1] == table_name && ref.parts[2] == old_col) {
+            ref.parts[2] = std::string(new_col);
+            changed = true;
+          } else if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
+            ref.parts[1] = std::string(new_col);
+            changed = true;
+          } else if (ref.parts[0] == old_col) {
+            ref.parts[0] = std::string(new_col);
+            changed = true;
+          }
         }
         if (changed) {
           SyncColumnRefFieldsFromParts(&ref);
@@ -561,10 +574,14 @@ void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
             ref.parts[0] = std::string(new_tbl);
             changed = true;
           }
-        } else if (ref.parts.size() == 4 && ref.parts[0] == schema_name &&
-                   ref.parts[1] == old_tbl) {
-          ref.parts[1] = std::string(new_tbl);
-          changed = true;
+        } else if (ref.parts.size() == 4) {
+          if (ref.parts[0] == schema_name && ref.parts[1] == old_tbl) {
+            ref.parts[1] = std::string(new_tbl);
+            changed = true;
+          } else if (ref.parts[0] == old_tbl) {
+            ref.parts[0] = std::string(new_tbl);
+            changed = true;
+          }
         }
         if (changed) {
           SyncColumnRefFieldsFromParts(&ref);

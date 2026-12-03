@@ -1056,9 +1056,16 @@ Status Catalog::RenameSchemaInTxn(std::string_view old_name,
     }
   }
 
-  // Reject renaming `old_name` while any surviving view depends on a table or
-  // view in `old_name` so persisted `query_sql` references never become
-  // silently dangling.
+  std::unordered_set<uint32_t> old_type_ids;
+  for (const auto& ct : ListAllCompositeTypesLocked(existing_ov)) {
+    if (ct != nullptr && ct->schema_name == old_name) {
+      old_type_ids.insert(ct->type_id);
+    }
+  }
+
+  // Reject renaming `old_name` while any surviving view depends on a table,
+  // view, or composite type in `old_name` so persisted `query_sql` references
+  // never become silently dangling.
   for (const auto& view : all_views) {
     if (view == nullptr) {
       continue;
@@ -1079,6 +1086,46 @@ Status Catalog::RenameSchemaInTxn(std::string_view old_name,
             "cannot rename schema \"{}\" because view \"{}.{}\" depends on "
             "objects in it",
             old_name, view->schema_name, view->view_name);
+      }
+    }
+    for (uint32_t dep_typid : view->dep_type_ids) {
+      if (old_type_ids.contains(dep_typid)) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot rename schema \"{}\" because view \"{}.{}\" depends on "
+            "objects in it",
+            old_name, view->schema_name, view->view_name);
+      }
+    }
+    if (!old_type_ids.empty()) {
+      for (const ViewColumnDef& vc : view->columns) {
+        std::function<bool(const LogicalType&)> refs_old_type =
+            [&](const LogicalType& t) -> bool {
+          if (t.id == TypeId::ARRAY) {
+            return refs_old_type(t.ArrayElemType());
+          }
+          if (t.id == TypeId::STRUCT) {
+            const auto* si = t.GetStructInfo();
+            if (si != nullptr) {
+              if (si->type_oid != 0 && old_type_ids.contains(si->type_oid)) {
+                return true;
+              }
+              for (const StructField& f : si->fields) {
+                if (refs_old_type(f.type)) {
+                  return true;
+                }
+              }
+            }
+          }
+          return false;
+        };
+        if (refs_old_type(vc.type)) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot rename schema \"{}\" because view \"{}.{}\" depends on "
+              "objects in it",
+              old_name, view->schema_name, view->view_name);
+        }
       }
     }
   }
@@ -1554,13 +1601,23 @@ bool LogicalTypeReferencesOid(const LogicalType& t, uint32_t target_oid) noexcep
   return false;
 }
 
-bool SqlTextMentionsTypeName(std::string_view sql,
-                             std::string_view type_name) noexcept {
-  if (sql.empty() || type_name.empty()) {
+// Schema- and string-literal-aware scan over persisted `DEFAULT`/`CHECK` SQL
+// detecting explicit type-cast references (`::[schema.]type_name` or
+// `CAST(... AS [schema.]type_name)`) to `(doomed_schema, doomed_name)`.
+// Ignores string literals, bare column names (`CHECK (status > 0)`), and casts
+// explicitly qualified to a different schema.
+bool SqlExprCastsToCompositeType(std::string_view sql,
+                                 std::string_view tbl_schema,
+                                 std::string_view doomed_schema,
+                                 std::string_view doomed_name) noexcept {
+  if (sql.empty() || doomed_name.empty()) {
     return false;
   }
-  // Case-insensitive whole-identifier scan over persisted `DEFAULT`/`CHECK` SQL
-  // to guard against dropping a type referenced inside cast expressions.
+
+  auto is_space = [](unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\v';
+  };
   auto is_ident = [](unsigned char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_';
@@ -1569,27 +1626,154 @@ bool SqlTextMentionsTypeName(std::string_view sql,
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
                                   : static_cast<char>(c);
   };
-
-  for (size_t i = 0; i + type_name.size() <= sql.size(); ++i) {
-    bool match = true;
-    for (size_t j = 0; j < type_name.size(); ++j) {
-      if (to_lower(static_cast<unsigned char>(sql[i + j])) !=
-          to_lower(static_cast<unsigned char>(type_name[j]))) {
-        match = false;
-        break;
+  auto eq_ci = [&](std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t k = 0; k < a.size(); ++k) {
+      if (to_lower(static_cast<unsigned char>(a[k])) !=
+          to_lower(static_cast<unsigned char>(b[k]))) {
+        return false;
       }
     }
-    if (!match) {
+    return true;
+  };
+
+  auto skip_ws = [&](size_t& pos) noexcept {
+    while (pos < sql.size() && is_space(static_cast<unsigned char>(sql[pos]))) {
+      ++pos;
+    }
+  };
+
+  auto read_ident = [&](size_t& pos, std::string* out) -> bool {
+    skip_ws(pos);
+    if (pos >= sql.size()) return false;
+    out->clear();
+    if (sql[pos] == '"') {
+      ++pos;
+      while (pos < sql.size()) {
+        if (sql[pos] == '"') {
+          if (pos + 1 < sql.size() && sql[pos + 1] == '"') {
+            out->push_back('"');
+            pos += 2;
+            continue;
+          }
+          ++pos;
+          return !out->empty();
+        }
+        out->push_back(sql[pos++]);
+      }
+      return false;
+    }
+    const size_t start = pos;
+    while (pos < sql.size() && is_ident(static_cast<unsigned char>(sql[pos]))) {
+      out->push_back(to_lower(static_cast<unsigned char>(sql[pos++])));
+    }
+    return pos > start;
+  };
+
+  auto check_type_target_at = [&](size_t pos) -> bool {
+    std::string first;
+    if (!read_ident(pos, &first)) {
+      return false;
+    }
+    skip_ws(pos);
+    if (pos < sql.size() && sql[pos] == '.') {
+      ++pos;
+      std::string second;
+      if (!read_ident(pos, &second)) {
+        return false;
+      }
+      return eq_ci(first, doomed_schema) && eq_ci(second, doomed_name);
+    }
+    if (!eq_ci(first, doomed_name)) {
+      return false;
+    }
+    // Unqualified cast target: matches if doomed type lives in the table's
+    // schema or `public` (standard search_path).
+    return eq_ci(doomed_schema, tbl_schema) ||
+           eq_ci(doomed_schema, Catalog::kDefaultSchema);
+  };
+
+  size_t i = 0;
+  int cast_paren_depth = 0;
+  std::vector<int> cast_depths;
+  int paren_depth = 0;
+
+  while (i < sql.size()) {
+    const char ch = sql[i];
+    if (ch == '\'') {
+      // Skip single-quoted SQL string literal.
+      ++i;
+      while (i < sql.size()) {
+        if (sql[i] == '\'') {
+          if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        ++i;
+      }
       continue;
     }
-    const bool left_ok =
-        (i == 0) || !is_ident(static_cast<unsigned char>(sql[i - 1]));
-    const bool right_ok =
-        (i + type_name.size() == sql.size()) ||
-        !is_ident(static_cast<unsigned char>(sql[i + type_name.size()]));
-    if (left_ok && right_ok) {
-      return true;
+    if (ch == '"') {
+      // Skip double-quoted identifier outside cast target.
+      ++i;
+      while (i < sql.size()) {
+        if (sql[i] == '"') {
+          if (i + 1 < sql.size() && sql[i + 1] == '"') {
+            i += 2;
+            continue;
+          }
+          ++i;
+          break;
+        }
+        ++i;
+      }
+      continue;
     }
+    if (ch == ':' && i + 1 < sql.size() && sql[i + 1] == ':') {
+      i += 2;
+      if (check_type_target_at(i)) {
+        return true;
+      }
+      continue;
+    }
+    if (ch == '(') {
+      ++paren_depth;
+      ++i;
+      continue;
+    }
+    if (ch == ')') {
+      if (!cast_depths.empty() && cast_depths.back() == paren_depth) {
+        cast_depths.pop_back();
+      }
+      if (paren_depth > 0) --paren_depth;
+      ++i;
+      continue;
+    }
+    if (is_ident(static_cast<unsigned char>(ch))) {
+      const size_t start = i;
+      while (i < sql.size() && is_ident(static_cast<unsigned char>(sql[i]))) {
+        ++i;
+      }
+      const std::string_view word = sql.substr(start, i - start);
+      if (eq_ci(word, "cast")) {
+        size_t look = i;
+        skip_ws(look);
+        if (look < sql.size() && sql[look] == '(') {
+          cast_paren_depth = paren_depth + 1;
+          cast_depths.push_back(cast_paren_depth);
+        }
+      } else if (eq_ci(word, "as") && !cast_depths.empty() &&
+                 cast_depths.back() == paren_depth) {
+        if (check_type_target_at(i)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    ++i;
   }
   return false;
 }
@@ -1987,7 +2171,9 @@ Status Catalog::DropCompositeTypeInTxn(std::string_view schema,
               doomed->type_name, tbl.schema_name, tbl.table_name, col.name);
         }
         if (col.default_expr_sql.has_value() &&
-            SqlTextMentionsTypeName(*col.default_expr_sql, doomed->type_name)) {
+            SqlExprCastsToCompositeType(*col.default_expr_sql, tbl.schema_name,
+                                        doomed->schema_name,
+                                        doomed->type_name)) {
           return Status::Errorf(
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
               "cannot drop type \"{}\" because default for table \"{}.{}\" "
@@ -1998,7 +2184,9 @@ Status Catalog::DropCompositeTypeInTxn(std::string_view schema,
     }
     for (const CheckConstraintDef& chk : tbl.check_constraints) {
       for (const auto& doomed : drop_types) {
-        if (SqlTextMentionsTypeName(chk.expr_sql, doomed->type_name)) {
+        if (SqlExprCastsToCompositeType(chk.expr_sql, tbl.schema_name,
+                                        doomed->schema_name,
+                                        doomed->type_name)) {
           return Status::Errorf(
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
               "cannot drop type \"{}\" because check constraint \"{}\" on "

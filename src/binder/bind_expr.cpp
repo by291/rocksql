@@ -2209,6 +2209,23 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
         std::move(uc.value()),
         std::span<const std::string>(parts.data() + 1, parts.size() - 1));
   }
+  // Never silently drop the trailing `.field` suffix when a non-composite
+  // column matched (`public.t.x.nonexistent` -> `42804`).
+  if (stc.ok()) {
+    return ResolveStructFieldChain(
+        std::move(stc.value()),
+        std::span<const std::string>(parts.data() + 3, parts.size() - 3));
+  }
+  if (tc.ok()) {
+    return ResolveStructFieldChain(
+        std::move(tc.value()),
+        std::span<const std::string>(parts.data() + 2, parts.size() - 2));
+  }
+  if (uc.ok()) {
+    return ResolveStructFieldChain(
+        std::move(uc.value()),
+        std::span<const std::string>(parts.data() + 1, parts.size() - 1));
+  }
   return stc;
 }
 

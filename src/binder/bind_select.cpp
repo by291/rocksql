@@ -1676,7 +1676,8 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
 
   if (ViewExpandState* vs = ScopedViewExpandState::Current();
       vs != nullptr && vs->collect_deps && vs->depth == 0) {
-    CollectViewSelectDeps(*anchor_bound, *vs, &vs->cte_dep_table_cols);
+    CollectViewSelectDeps(*anchor_bound, *vs, &vs->cte_dep_table_cols,
+                          &vs->dep_type_ids);
   }
 
   auto cols_res = BuildSubqueryOutputColumns(*anchor_bound, cte.col_aliases,
@@ -1735,7 +1736,8 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
 
   if (ViewExpandState* vs = ScopedViewExpandState::Current();
       vs != nullptr && vs->collect_deps && vs->depth == 0) {
-    CollectViewSelectDeps(*rec_bound, *vs, &vs->cte_dep_table_cols);
+    CollectViewSelectDeps(*rec_bound, *vs, &vs->cte_dep_table_cols,
+                          &vs->dep_type_ids);
   }
 
   // 6. Post-bind PostgreSQL `42P19` structural checks on the recursive term.
@@ -2061,7 +2063,8 @@ Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
     // `ALTER TABLE DROP/RENAME/TYPE COLUMN` cannot break stored CTE SQL.
     if (ViewExpandState* vs = ScopedViewExpandState::Current();
         vs != nullptr && vs->collect_deps && vs->depth == 0) {
-      CollectViewSelectDeps(*bound_query, *vs, &vs->cte_dep_table_cols);
+      CollectViewSelectDeps(*bound_query, *vs, &vs->cte_dep_table_cols,
+                            &vs->dep_type_ids);
     }
 
     auto cols_res = BuildSubqueryOutputColumns(*bound_query, cte.col_aliases,

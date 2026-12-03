@@ -163,6 +163,12 @@ std::string FormatLiteralValue(const Value& val) {
     if (val.Type().id == TypeId::SQL_NULL || val.Type().id == TypeId::INVALID) {
       return "NULL";
     }
+    if (val.Type().id == TypeId::STRUCT) {
+      const auto* info = val.Type().GetStructInfo();
+      if (info == nullptr || info->type_name.empty()) {
+        return "NULL";
+      }
+    }
     return "CAST(NULL AS " + FormatLogicalTypeSql(val.Type()) + ")";
   }
 
@@ -233,9 +239,24 @@ std::string FormatLiteralValue(const Value& val) {
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS jsonb)";
 
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS " +
              FormatLogicalTypeSql(val.Type()) + ")";
+
+    case TypeId::STRUCT: {
+      const auto* info = val.Type().GetStructInfo();
+      if (info == nullptr || info->type_name.empty()) {
+        std::string out = "ROW(";
+        const auto& fields = val.GetStruct();
+        for (size_t i = 0; i < fields.size(); ++i) {
+          if (i > 0) out += ", ";
+          out += FormatLiteralValue(fields[i]);
+        }
+        out.push_back(')');
+        return out;
+      }
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS " +
+             FormatLogicalTypeSql(val.Type()) + ")";
+    }
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

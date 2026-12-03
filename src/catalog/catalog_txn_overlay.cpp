@@ -1579,9 +1579,18 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
               SchemaObjectView{tptr->schema_name, tptr->type_name});
           hit != types_by_name_.end() && hit->second->type_id != typid &&
           !st.deleted_type_ids.contains(hit->second->type_id)) {
-        return Status::Error(
-            SqlState::DUPLICATE_OBJECT,
-            "type \"" + tptr->type_name + "\" already exists");
+        // Resolve the existing type through `st.upserted_types` so a same-txn
+        // `ALTER SCHEMA RENAME` + `CREATE TYPE` reuse never falsely conflicts.
+        const auto up_it = st.upserted_types.find(hit->second->type_id);
+        const bool still_at_same_name =
+            (up_it == st.upserted_types.end()) ||
+            (up_it->second->schema_name == tptr->schema_name &&
+             up_it->second->type_name == tptr->type_name);
+        if (still_at_same_name) {
+          return Status::Error(
+              SqlState::DUPLICATE_OBJECT,
+              "type \"" + tptr->type_name + "\" already exists");
+        }
       }
     }
 

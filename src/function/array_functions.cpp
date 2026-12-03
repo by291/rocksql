@@ -1464,6 +1464,16 @@ Result<std::unique_ptr<BoundExpr>> BindArrayAppendPrepend(
 
   const LogicalType elem_t = unified_res.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
+  if (arr_res.value()->return_type.id == TypeId::SQL_NULL &&
+      elem_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(arr_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
+  if (elem_res.value()->return_type.id == TypeId::SQL_NULL &&
+      arr_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(elem_res.value().get(), elem_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
   std::unique_ptr<BoundExpr> arr = EnsureCast(std::move(arr_res.value()), arr_t);
   std::unique_ptr<BoundExpr> elem =
       EnsureCast(std::move(elem_res.value()), elem_t);
@@ -1546,6 +1556,16 @@ Result<std::unique_ptr<BoundExpr>> BindArrayCat(
   }
 
   const LogicalType arr_t = LogicalType::Array(unified_res.value());
+  if (a_res.value()->return_type.id == TypeId::SQL_NULL &&
+      b_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(a_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
+  if (b_res.value()->return_type.id == TypeId::SQL_NULL &&
+      a_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(b_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.push_back(EnsureCast(std::move(a_res.value()), arr_t));
   args.push_back(EnsureCast(std::move(b_res.value()), arr_t));
@@ -1617,9 +1637,19 @@ Result<std::unique_ptr<BoundExpr>> BindArrayPosition(
   }
 
   const LogicalType elem_t = unified_res.value();
+  const LogicalType arr_t = LogicalType::Array(elem_t);
+  if (arr_res.value()->return_type.id == TypeId::SQL_NULL &&
+      elem_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(arr_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
+  if (elem_res.value()->return_type.id == TypeId::SQL_NULL &&
+      arr_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(elem_res.value().get(), elem_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
   std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(
-      EnsureCast(std::move(arr_res.value()), LogicalType::Array(elem_t)));
+  args.push_back(EnsureCast(std::move(arr_res.value()), arr_t));
   args.push_back(EnsureCast(std::move(elem_res.value()), elem_t));
 
   if (fc.args.size() == 3) {
@@ -1695,9 +1725,19 @@ Result<std::unique_ptr<BoundExpr>> BindArrayPositions(
   }
 
   const LogicalType elem_t = unified_res.value();
+  const LogicalType arr_t = LogicalType::Array(elem_t);
+  if (arr_res.value()->return_type.id == TypeId::SQL_NULL &&
+      elem_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(arr_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
+  if (elem_res.value()->return_type.id == TypeId::SQL_NULL &&
+      arr_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(elem_res.value().get(), elem_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
   std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(
-      EnsureCast(std::move(arr_res.value()), LogicalType::Array(elem_t)));
+  args.push_back(EnsureCast(std::move(arr_res.value()), arr_t));
   args.push_back(EnsureCast(std::move(elem_res.value()), elem_t));
   return MakeScalarFunc(self, LogicalType::Array(LogicalType{TypeId::INT4}),
                         std::move(args));
@@ -1758,6 +1798,16 @@ Result<std::unique_ptr<BoundExpr>> BindArrayRemove(
 
   const LogicalType elem_t = unified_res.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
+  if (arr_res.value()->return_type.id == TypeId::SQL_NULL &&
+      elem_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(arr_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
+  if (elem_res.value()->return_type.id == TypeId::SQL_NULL &&
+      arr_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(elem_res.value().get(), elem_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.push_back(EnsureCast(std::move(arr_res.value()), arr_t));
   args.push_back(EnsureCast(std::move(elem_res.value()), elem_t));
@@ -1827,6 +1877,24 @@ Result<std::unique_ptr<BoundExpr>> BindArrayReplace(
 
   const LogicalType elem_t = u2.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
+  const bool has_concrete =
+      (arr_res.value()->return_type.id != TypeId::SQL_NULL) ||
+      (from_res.value()->return_type.id != TypeId::SQL_NULL) ||
+      (to_res.value()->return_type.id != TypeId::SQL_NULL);
+  if (has_concrete) {
+    if (arr_res.value()->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(arr_res.value().get(), arr_t, ctx.params,
+                         /*allow_widen=*/false);
+    }
+    if (from_res.value()->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(from_res.value().get(), elem_t, ctx.params,
+                         /*allow_widen=*/false);
+    }
+    if (to_res.value()->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(to_res.value().get(), elem_t, ctx.params,
+                         /*allow_widen=*/false);
+    }
+  }
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.push_back(EnsureCast(std::move(arr_res.value()), arr_t));
   args.push_back(EnsureCast(std::move(from_res.value()), elem_t));
@@ -2039,6 +2107,16 @@ Result<std::unique_ptr<BoundExpr>> BindArraySetPredicate(
   }
 
   const LogicalType arr_t = LogicalType::Array(unified_res.value());
+  if (a_res.value()->return_type.id == TypeId::SQL_NULL &&
+      b_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(a_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
+  if (b_res.value()->return_type.id == TypeId::SQL_NULL &&
+      a_res.value()->return_type.id != TypeId::SQL_NULL) {
+    PropagateParamType(b_res.value().get(), arr_t, ctx.params,
+                       /*allow_widen=*/false);
+  }
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.push_back(EnsureCast(std::move(a_res.value()), arr_t));
   args.push_back(EnsureCast(std::move(b_res.value()), arr_t));
