@@ -24,8 +24,8 @@
 ## 二、现代优化器能力扩展总账（Master Checklist）
 
 ### 1. 优化器基础设施与上下文
-- [ ] `OptimizerContext` 与 `CostParameters`（`work_mem`、`max_parallel_workers`、代价权重、`enable_hashjoin`/`enable_mergejoin`/`enable_indexscan`/`enable_inlj`/`enable_seqscan` GUC）
-- [ ] 有界不动点迭代的 Rewrite Group 框架（替代单向静态 Pass 硬拼接）
+- [x] `OptimizerContext` 与 `CostParameters`（`work_mem`、`max_parallel_workers`、代价权重、`enable_hashjoin`/`enable_mergejoin`/`enable_indexscan`/`enable_inlj`/`enable_seqscan` GUC）
+- [x] 有界不动点迭代的 Rewrite Group 框架（替代单向静态 Pass 硬拼接）
 - [ ] `LogicalProperties` 派生与缓存（`estimated_rows`、列统计、`CTE_ANCHOR -> CTE_SCAN` 统计/约束传播、`unique_keys`、`non_null_bindings`、`functional_dependencies`）
 
 ### 2. 逻辑改写与语义优化（RBO）
@@ -224,7 +224,7 @@ flowchart TD
 
 | 阶段 | 名称 | 对应瓶颈 | 状态 | Spec / Plan 文档 | 备注 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| **4.1a** | `OptimizerContext`、`CostParameters` 与迭代式 Rewrite Group | B1, B4-a | `[~]` 设计就绪 | [Spec](2026-12-03-p4-1a-optimizer-context-and-rewrite-loop-design.md) / [Plan](../plans/2026-12-03-p4-1a-optimizer-context-and-rewrite-loop.md) | 已过独立 `pro` Builder Check |
+| **4.1a** | `OptimizerContext`、`CostParameters` 与迭代式 Rewrite Group | B1, B4-a | `[x]` 已完成 | [Spec](2026-12-03-p4-1a-optimizer-context-and-rewrite-loop-design.md) / [Plan](../plans/2026-12-03-p4-1a-optimizer-context-and-rewrite-loop.md) | 已完成全量实现、独立 `pro` 审查与回归验证（`a3f95c9`..`d3670c6`） |
 | **4.1b** | `LogicalProperties` 派生与 CTE 统计/约束传播 | B3 | `[ ]` 待启动 | — | 解决去关联 CTE 统计失明 |
 | **4.2a** | 跨边界谓词下推、EC 区间传播与 `OR`/`IN` 改写 | — | `[ ]` 待启动 | — | 可与 4.1b/4.3a 穿插 |
 | **4.2b** | 约束驱动语义优化（Join / Distinct / GroupBy / Check 消除） | — | `[ ]` 待启动 | — | 依赖 4.1b `unique_keys`/`FD` |
