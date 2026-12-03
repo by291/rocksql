@@ -24,6 +24,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql {
@@ -82,15 +83,18 @@ void CollectAndConjunctViews(const BoundExpr* expr,
 
 class Optimizer {
  public:
-  // Executes all optimization passes in order:
-  //   1. Constant folding & boolean simplification
-  //   2. Subquery decorrelation (`IN` / correlated `EXISTS` / `NOT EXISTS`
-  //      -> `SEMI` / `ANTI` joins)
-  //   3. Predicate pushdown across Projections and Joins
-  //   4. Subset DP / greedy join ordering
-  //   5. Stats-aware access-path selection (`SeqScan` vs `IndexScan`, skipping
-  //      secondary indexes with `created_commit_ts > snapshot_read_ts`)
-  //   6. Top-down multi-table column pruning & covering recomputation
+  // Executes the 4-stage logical optimizer pipeline under `ctx`:
+  //   Stage 1: Pre-rewrite normalization (`constant_folding` ->
+  //            `subquery_decorrelation`)
+  //   Stage 2: Bounded fixed-point rewrite loop (`outer_join_simplification` ->
+  //            `predicate_pushdown` -> `equivalence_classes` ->
+  //            `constant_folding`)
+  //   Stage 3: Context-aware CBO (`join_reordering` -> `index_selection`)
+  //   Stage 4: Post-optimization cleanup (`column_pruning` & covering flags)
+  [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
+      std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+
+  // Legacy convenience overload forwarding to `Optimize(plan, OptimizerContext)`.
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
       std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
@@ -120,9 +124,13 @@ class Optimizer {
     std::unique_ptr<LogicalPlanNode> plan);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
@@ -170,6 +178,7 @@ struct OrderedIndexCandidate {
 [[nodiscard]] std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     const LogicalGet& get, const BoundExpr* filter_predicate,
     const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
-    std::optional<bool> unique_nulls_first, const Catalog* catalog);
+    std::optional<bool> unique_nulls_first, const Catalog* catalog,
+    const CostParameters& cost_params = kDefaultCostParameters);
 
 }  // namespace rocksql

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -123,6 +124,263 @@ bool TopFiltersAlreadyHaveColEqConst(const LogicalPlanNode* node,
     node = filter.children.empty() ? nullptr : filter.children[0].get();
   }
   return false;
+}
+
+bool BindingsContain(const std::vector<ColumnBinding>& bindings,
+                     ColumnBinding target) noexcept {
+  for (const ColumnBinding& b : bindings) {
+    if (b == target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Checks whether `node` (or any transparent SPJ / Subquery / Projection /
+// Window / Sort / Distinct / CTE_ANCHOR subtree beneath it) already enforces
+// a conjunct structurally equal to `target`.
+bool SubtreeAlreadyHasExprConjunct(const LogicalPlanNode* node,
+                                   const BoundExpr& target) {
+  if (node == nullptr) {
+    return false;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::FILTER: {
+      const auto& filter = static_cast<const LogicalFilter&>(*node);
+      if (filter.predicate != nullptr) {
+        std::vector<const BoundExpr*> conjuncts;
+        CollectAndConjunctViews(filter.predicate.get(), &conjuncts);
+        for (const BoundExpr* c : conjuncts) {
+          if (c != nullptr && BoundExprEquals(*c, target)) {
+            return true;
+          }
+        }
+      }
+      return !filter.children.empty() &&
+             SubtreeAlreadyHasExprConjunct(filter.children[0].get(), target);
+    }
+
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::WINDOW:
+      return !node->children.empty() &&
+             SubtreeAlreadyHasExprConjunct(node->children[0].get(), target);
+
+    case LogicalPlanKind::CTE_ANCHOR:
+      return node->children.size() >= 2 &&
+             SubtreeAlreadyHasExprConjunct(node->children[1].get(), target);
+
+    case LogicalPlanKind::SUBQUERY: {
+      if (node->children.empty() || node->children[0] == nullptr) {
+        return false;
+      }
+      const LogicalPlanNode& child = *node->children[0];
+      if (node->bindings.size() != child.bindings.size() ||
+          child.schema.size() != child.bindings.size()) {
+        return false;
+      }
+      std::vector<std::unique_ptr<BoundExpr>> inner_refs;
+      inner_refs.reserve(child.bindings.size());
+      std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+      sub_map.reserve(node->bindings.size());
+      for (size_t i = 0; i < node->bindings.size(); ++i) {
+        inner_refs.push_back(std::make_unique<BoundColumnRefExpr>(
+            child.bindings[i], child.schema[i].type, child.schema[i].name));
+        sub_map.emplace(node->bindings[i], inner_refs.back().get());
+      }
+      auto remapped = optimizer_detail::SubstituteColumnBindings(
+          target.Clone(), sub_map);
+      return remapped != nullptr &&
+             SubtreeAlreadyHasExprConjunct(&child, *remapped);
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const LogicalProjection&>(*node);
+      if (proj.children.empty() || proj.children[0] == nullptr) {
+        return false;
+      }
+      std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
+      proj_map.reserve(proj.bindings.size());
+      for (size_t i = 0;
+           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+        proj_map.emplace(proj.bindings[i], proj.expressions[i].get());
+      }
+      auto folded = FoldConstantExpr(
+          optimizer_detail::SubstituteColumnBindings(target.Clone(), proj_map));
+      if (folded == nullptr) {
+        return false;
+      }
+      if (folded->kind == BoundExprKind::CONSTANT) {
+        const Value& v = static_cast<const BoundConstantExpr&>(*folded).value;
+        if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) {
+          return true;
+        }
+      }
+      return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *folded);
+    }
+
+    case LogicalPlanKind::JOIN: {
+      const auto& j = static_cast<const LogicalJoin&>(*node);
+      if (j.children.size() < 2) {
+        return false;
+      }
+      if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
+        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target) ||
+               SubtreeAlreadyHasExprConjunct(j.children[1].get(), target);
+      }
+      if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
+          j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
+          j.join_type == JoinType::SINGLE) {
+        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target);
+      }
+      if (j.join_type == JoinType::RIGHT) {
+        return SubtreeAlreadyHasExprConjunct(j.children[1].get(), target);
+      }
+      return false;
+    }
+
+    default:
+      return false;
+  }
+}
+
+// Recursively verifies whether `node` already enforces `binding = constant`
+// (including through pushed-down filters inside transparent `JOIN`, `SUBQUERY`,
+// `PROJECTION`, `WINDOW`, `SORT`, `DISTINCT`, and `CTE_ANCHOR` wrappers), so
+// repeated Stage 2 rewrite iterations never duplicate derived constant filters.
+bool SubtreeAlreadyGuaranteesColEqConst(const LogicalPlanNode* node,
+                                        ColumnBinding binding,
+                                        LogicalType col_type,
+                                        const Value& constant) {
+  if (node == nullptr) {
+    return false;
+  }
+
+  if (TopFiltersAlreadyHaveColEqConst(node, binding, constant)) {
+    return true;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::FILTER:
+      return !node->children.empty() &&
+             SubtreeAlreadyGuaranteesColEqConst(node->children[0].get(),
+                                                binding, col_type, constant);
+
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::WINDOW:
+      return !node->children.empty() &&
+             SubtreeAlreadyGuaranteesColEqConst(node->children[0].get(),
+                                                binding, col_type, constant);
+
+    case LogicalPlanKind::CTE_ANCHOR:
+      return node->children.size() >= 2 &&
+             SubtreeAlreadyGuaranteesColEqConst(node->children[1].get(),
+                                                binding, col_type, constant);
+
+    case LogicalPlanKind::SUBQUERY: {
+      if (node->children.empty() || node->children[0] == nullptr) {
+        return false;
+      }
+      const LogicalPlanNode& child = *node->children[0];
+      for (size_t i = 0; i < node->bindings.size() && i < child.bindings.size();
+           ++i) {
+        if (node->bindings[i] == binding) {
+          return SubtreeAlreadyGuaranteesColEqConst(&child, child.bindings[i],
+                                                    col_type, constant);
+        }
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const LogicalProjection&>(*node);
+      if (proj.children.empty() || proj.children[0] == nullptr) {
+        return false;
+      }
+      for (size_t i = 0;
+           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+        if (proj.bindings[i] != binding) {
+          continue;
+        }
+        const BoundExpr* expr = proj.expressions[i].get();
+        if (expr == nullptr) {
+          return false;
+        }
+        if (expr->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+          if (ref.binding.IsValid() &&
+              SameExactLogicalType(ref.return_type, col_type)) {
+            return SubtreeAlreadyGuaranteesColEqConst(
+                proj.children[0].get(), ref.binding, col_type, constant);
+          }
+        }
+        if (expr->kind == BoundExprKind::CONSTANT) {
+          const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
+          if (!v.IsNull() && SameExactLogicalType(v.Type(), constant.Type()) &&
+              EncodeCanonicalAsc(v) == EncodeCanonicalAsc(constant)) {
+            return true;
+          }
+          return false;
+        }
+        auto eq_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
+            std::make_unique<BoundConstantExpr>(constant)));
+        if (eq_expr == nullptr) {
+          return false;
+        }
+        if (eq_expr->kind == BoundExprKind::CONSTANT) {
+          const Value& v = static_cast<const BoundConstantExpr&>(*eq_expr).value;
+          if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) {
+            return true;
+          }
+        }
+        return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *eq_expr);
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::JOIN: {
+      const auto& j = static_cast<const LogicalJoin&>(*node);
+      if (j.children.size() < 2) {
+        return false;
+      }
+      if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
+        if (j.children[0] != nullptr &&
+            BindingsContain(j.children[0]->bindings, binding)) {
+          return SubtreeAlreadyGuaranteesColEqConst(j.children[0].get(),
+                                                    binding, col_type,
+                                                    constant);
+        }
+        if (j.children[1] != nullptr &&
+            BindingsContain(j.children[1]->bindings, binding)) {
+          return SubtreeAlreadyGuaranteesColEqConst(j.children[1].get(),
+                                                    binding, col_type,
+                                                    constant);
+        }
+        return false;
+      }
+      if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
+          j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
+          j.join_type == JoinType::SINGLE) {
+        return j.children[0] != nullptr &&
+               BindingsContain(j.children[0]->bindings, binding) &&
+               SubtreeAlreadyGuaranteesColEqConst(j.children[0].get(), binding,
+                                                  col_type, constant);
+      }
+      if (j.join_type == JoinType::RIGHT) {
+        return j.children[1] != nullptr &&
+               BindingsContain(j.children[1]->bindings, binding) &&
+               SubtreeAlreadyGuaranteesColEqConst(j.children[1].get(), binding,
+                                                  col_type, constant);
+      }
+      return false;
+    }
+
+    default:
+      return false;
+  }
 }
 
 // Wraps `node` with a `LogicalFilter` holding `preds` (merging into an
@@ -268,7 +526,8 @@ std::unique_ptr<LogicalPlanNode> ApplyConstantsToInnerRegionLeaves(
     if (it == region_consts.end()) {
       continue;
     }
-    if (!TopFiltersAlreadyHaveColEqConst(node.get(), b, it->second.value)) {
+    if (!SubtreeAlreadyGuaranteesColEqConst(node.get(), b, it->second.type,
+                                            it->second.value)) {
       derived.push_back(MakeColEqConstExpr(b, it->second.type, it->second.name,
                                            it->second.value));
     }
@@ -432,8 +691,9 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
     if (it == on_consts.end()) {
       continue;
     }
-    if (!TopFiltersAlreadyHaveColEqConst(join->children[inner_idx].get(), b,
-                                         it->second.value)) {
+    if (!SubtreeAlreadyGuaranteesColEqConst(join->children[inner_idx].get(), b,
+                                            it->second.type,
+                                            it->second.value)) {
       derived_for_inner.push_back(MakeColEqConstExpr(
           b, it->second.type, it->second.name, it->second.value));
     }
@@ -551,7 +811,8 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
           if (it == next_consts.end()) {
             continue;
           }
-          if (!TopFiltersAlreadyHaveColEqConst(&filter, b, it->second.value)) {
+          if (!SubtreeAlreadyGuaranteesColEqConst(&filter, b, it->second.type,
+                                                  it->second.value)) {
             derived_here.push_back(MakeColEqConstExpr(
                 b, it->second.type, it->second.name, it->second.value));
           }

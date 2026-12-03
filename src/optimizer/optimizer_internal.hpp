@@ -76,7 +76,6 @@ namespace rocksql::optimizer_detail {
     JoinType join_type, const CostEstimate& outer_est,
     const std::unordered_set<ColumnBinding>& outer_bindings,
     const LogicalPlanNode& inner_node, const BoundExpr* join_condition,
-    double estimated_out_rows, const Catalog* catalog,
-    uint64_t snapshot_read_ts);
+    double estimated_out_rows, const OptimizerContext& ctx);
 
 }  // namespace rocksql::optimizer_detail

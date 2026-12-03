@@ -641,7 +641,8 @@ void FinalizeCandidateEval(
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const Catalog* catalog) {
+    const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
+    const CostParameters& cost_params) {
   const bool all_points = eval->spec.AllPointLookups();
   eval->is_pk_point = eval->is_pk && all_points;
   eval->is_unique_point = !eval->is_pk && index.has_value() &&
@@ -685,7 +686,7 @@ void FinalizeCandidateEval(
     }
     eval->est_scan_rows = est_rows;
     eval->est_cost = CostModel::EstimateIndexScanCost(
-        est_rows, eval->no_extra_lookup, eval->spec.ranges.size());
+        est_rows, eval->no_extra_lookup, eval->spec.ranges.size(), cost_params);
   }
 }
 
@@ -698,7 +699,8 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const std::vector<std::optional<ExtractedPredicate>>& extracted,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const Catalog* catalog) {
+    const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
+    const CostParameters& cost_params) {
   const bool unique_candidate = !index.has_value() || index->is_unique;
   SingleRangeExtraction ext =
       ExtractSingleRangeForKeyCols(key_cols, unique_candidate, extracted);
@@ -716,7 +718,8 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
   eval.tie_index_id = eval.is_pk ? 0u : index->index_id;
 
   FinalizeCandidateEval(&eval, table, index, conjuncts, get,
-                        parent_needed_table_cols, tbl_stats, catalog);
+                        parent_needed_table_cols, tbl_stats, catalog,
+                        cost_params);
   return eval;
 }
 
@@ -743,7 +746,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const std::vector<std::vector<const BoundExpr*>>& branch_combos,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const Catalog* catalog) {
+    const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
+    const CostParameters& cost_params) {
   if (branch_combos.empty()) {
     return std::nullopt;
   }
@@ -862,7 +866,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
       eval.consumed[or_idx] = true;
     }
     FinalizeCandidateEval(&eval, table, index, conjuncts, get,
-                          parent_needed_table_cols, tbl_stats, catalog);
+                          parent_needed_table_cols, tbl_stats, catalog,
+                          cost_params);
     return eval;
   }
 
@@ -885,7 +890,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
       (min_eq_prefix == std::numeric_limits<size_t>::max()) ? 0 : min_eq_prefix;
 
   FinalizeCandidateEval(&eval, table, index, conjuncts, get,
-                        parent_needed_table_cols, tbl_stats, catalog);
+                        parent_needed_table_cols, tbl_stats, catalog,
+                        cost_params);
   return eval;
 }
 
@@ -947,8 +953,14 @@ std::set<uint32_t> MapBindingsToTableCols(
 std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     std::unique_ptr<LogicalFilter> filter_owner,
     const std::unordered_set<ColumnBinding>* parent_needed_bindings,
-    bool preserve_all_columns, const Catalog* catalog,
-    uint64_t snapshot_read_ts) {
+    bool preserve_all_columns, const OptimizerContext& ctx) {
+  if (!ctx.config.toggles.enable_indexscan) {
+    return filter_owner;
+  }
+  const Catalog* catalog = ctx.catalog;
+  const uint64_t snapshot_read_ts = ctx.snapshot_read_ts;
+  const CostParameters& cost_params = ctx.config.cost;
+
   auto& get = static_cast<LogicalGet&>(*filter_owner->children[0]);
   if (get.table == nullptr || filter_owner->predicate == nullptr) {
     return filter_owner;
@@ -1026,7 +1038,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     // 1. Baseline single-range candidate from top-level non-OR predicates.
     accept_if_better(EvaluateSingleRangeCandidate(
         *get.table, idx_opt, key_cols, conjuncts, extracted, get,
-        parent_needed_table_cols, tbl_stats, catalog));
+        parent_needed_table_cols, tbl_stats, catalog, cost_params));
 
     // 2. Single-OR multi-range candidates (`IN`, `NOT BETWEEN`, same-index `OR`).
     for (const TopOrInfo& info : top_ors) {
@@ -1038,7 +1050,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       accept_if_better(EvaluateMultiRangeCandidate(
           *get.table, idx_opt, key_cols, conjuncts, extracted,
           {info.conjunct_idx}, combos, get, parent_needed_table_cols,
-          tbl_stats, catalog));
+          tbl_stats, catalog, cost_params));
     }
 
     // 3. Bounded 2-OR cross-product candidates (`a IN (1, 2) AND b IN (10, 20)`
@@ -1061,7 +1073,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
           accept_if_better(EvaluateMultiRangeCandidate(
               *get.table, idx_opt, key_cols, conjuncts, extracted,
               {top_ors[i].conjunct_idx, top_ors[j].conjunct_idx}, combos, get,
-              parent_needed_table_cols, tbl_stats, catalog));
+              parent_needed_table_cols, tbl_stats, catalog, cost_params));
         }
       }
     }
@@ -1085,11 +1097,13 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   // Cost-based SeqScan vs IndexScan cutoff when TableStats is available:
-  // compare `SeqScan (N * 1.0)` vs `IndexScan (est_rows * factor + 2 * ranges)`,
+  // compare `SeqScan (N * seq_page_cost [+ disable_cost])` vs `IndexScan`,
   // while always keeping single-row PK point lookups (`est_rows <= 1`).
   if (has_stats) {
     const double seq_cost =
-        CostModel::EstimateSeqScanCost(static_cast<double>(tbl_stats->row_count));
+        CostModel::EstimateSeqScanCost(static_cast<double>(tbl_stats->row_count),
+                                       cost_params) +
+        (ctx.config.toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
     const bool always_prefer_pk =
         best->is_pk_point && best->spec.ranges.size() == 1 &&
         best->est_scan_rows <= 1.0;
@@ -1381,8 +1395,11 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     const std::unordered_set<ColumnBinding>& outer_bindings,
     const InljInnerSnapshot& inner, const BoundExpr* join_condition,
     const std::set<uint32_t>& parent_needed_inner_cols,
-    const Catalog* catalog, uint64_t snapshot_read_ts,
+    const OptimizerContext& ctx,
     std::optional<double> override_out_rows = std::nullopt) {
+  const Catalog* catalog = ctx.catalog;
+  const uint64_t snapshot_read_ts = ctx.snapshot_read_ts;
+  const CostParameters& cost_params = ctx.config.cost;
   if (inner.table == nullptr) {
     return std::nullopt;
   }
@@ -1570,7 +1587,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     const bool has_residual = !inner_res_list.empty() || !join_res_list.empty();
     const double cost = CostModel::EstimateInljCost(
         outer_est, per_probe_rows, no_extra_lookup, spec.ranges.size(),
-        out_rows, has_residual);
+        out_rows, has_residual, cost_params);
 
     if (!best.has_value() || cost < best->estimated_cost) {
       InljCandidateResult cand;
@@ -1599,6 +1616,99 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
   return best;
 }
 
+// Returns true iff `node` is a `LogicalGet` (optionally wrapped in one or more
+// `LogicalFilter`s) — i.e., a sequential base-table scan leaf.
+bool IsSeqScanLeafSubtree(const LogicalPlanNode* node) noexcept {
+  while (node != nullptr && node->kind == LogicalPlanKind::FILTER) {
+    node = node->children.empty() ? nullptr : node->children[0].get();
+  }
+  return node != nullptr && node->kind == LogicalPlanKind::GET;
+}
+
+// Computes a toggle-aware baseline join cost for INLJ comparison in
+// `SelectIndexesInSubtree`:
+//   - Under default toggles (`enable_hashjoin && enable_seqscan`), delegates
+//     directly to `CostModel::EstimateLogicalPlan(*join, ctx)`.
+//   - When `!enable_hashjoin` or `!enable_seqscan`, prices baseline join using
+//     `CostModel::EstimateLogicalJoinBaseline` (and applies `+disable_cost`
+//     symmetrically to `SeqScan` child leaves) so disabled `HashJoin`/`SeqScan`
+//     never wrongly rejects a legal, enabled `INLJ`.
+CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
+                                         const OptimizerContext& ctx,
+                                         CostEstimate* out_left_est,
+                                         CostEstimate* out_right_est) {
+  CostEstimate l_est = CostModel::EstimateLogicalPlan(*join.children[0], ctx);
+  CostEstimate r_est = CostModel::EstimateLogicalPlan(*join.children[1], ctx);
+
+  if (!ctx.config.toggles.enable_seqscan) {
+    if (IsSeqScanLeafSubtree(join.children[0].get())) {
+      l_est.cost += ctx.config.cost.disable_cost;
+    }
+    if (IsSeqScanLeafSubtree(join.children[1].get())) {
+      r_est.cost += ctx.config.cost.disable_cost;
+    }
+  }
+  if (out_left_est != nullptr) {
+    *out_left_est = l_est;
+  }
+  if (out_right_est != nullptr) {
+    *out_right_est = r_est;
+  }
+
+  if (ctx.config.toggles.enable_hashjoin && ctx.config.toggles.enable_seqscan) {
+    return CostModel::EstimateLogicalPlan(join, ctx);
+  }
+
+  auto combined_stats =
+      CostModel::ResolveLogicalColumnStatMap(*join.children[0], ctx.catalog);
+  auto r_stats =
+      CostModel::ResolveLogicalColumnStatMap(*join.children[1], ctx.catalog);
+  for (auto& [b, src] : r_stats) {
+    combined_stats.emplace(b, std::move(src));
+  }
+
+  const std::unordered_set<ColumnBinding> left_bindings(
+      join.children[0]->bindings.begin(), join.children[0]->bindings.end());
+  const std::unordered_set<ColumnBinding> right_bindings(
+      join.children[1]->bindings.begin(), join.children[1]->bindings.end());
+
+  bool has_equi = false;
+  if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
+    std::vector<const BoundExpr*> conjuncts;
+    CollectAndConjunctViews(join.condition.get(), &conjuncts);
+    for (const BoundExpr* c : conjuncts) {
+      if (c == nullptr || c->kind != BoundExprKind::BINARY) {
+        continue;
+      }
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+      if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
+        continue;
+      }
+      std::unordered_set<ColumnBinding> lset;
+      std::unordered_set<ColumnBinding> rset;
+      CollectReferencedBindings(bin.left.get(), &lset);
+      CollectReferencedBindings(bin.right.get(), &rset);
+      auto all_in = [](const std::unordered_set<ColumnBinding>& refs,
+                       const std::unordered_set<ColumnBinding>& side) {
+        return !refs.empty() &&
+               std::all_of(refs.begin(), refs.end(),
+                           [&](const ColumnBinding& b) {
+                             return side.contains(b);
+                           });
+      };
+      if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
+          (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
+        has_equi = true;
+        break;
+      }
+    }
+  }
+
+  return CostModel::EstimateLogicalJoinBaseline(
+      join.join_type, l_est, r_est, join.condition.get(), combined_stats,
+      has_equi, ctx.config);
+}
+
 // Recursively selects the cheapest access path (`LogicalIndexScan` vs
 // `LogicalGet`) for `Filter(Get)` subtrees while propagating
 // `parent_needed_bindings` down to accurately evaluate covering-index
@@ -1606,8 +1716,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
 std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     std::unique_ptr<LogicalPlanNode> node,
     const std::unordered_set<ColumnBinding>* parent_needed_bindings,
-    bool preserve_all_columns, const Catalog* catalog,
-    uint64_t snapshot_read_ts) {
+    bool preserve_all_columns, const OptimizerContext& ctx) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -1621,8 +1730,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
       if (!proj.children.empty()) {
         proj.children[0] = SelectIndexesInSubtree(
-            std::move(proj.children[0]), &needed, false, catalog,
-            snapshot_read_ts);
+            std::move(proj.children[0]), &needed, false, ctx);
       }
       return node;
     }
@@ -1640,11 +1748,10 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           }
           sub.children[0] = SelectIndexesInSubtree(
               std::move(sub.children[0]), &inner_needed, preserve_all_columns,
-              catalog, snapshot_read_ts);
+              ctx);
         } else {
           sub.children[0] = SelectIndexesInSubtree(
-              std::move(sub.children[0]), nullptr, preserve_all_columns,
-              catalog, snapshot_read_ts);
+              std::move(sub.children[0]), nullptr, preserve_all_columns, ctx);
         }
       }
       return node;
@@ -1661,8 +1768,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
       if (!agg.children.empty()) {
         agg.children[0] = SelectIndexesInSubtree(
-            std::move(agg.children[0]), &needed, false, catalog,
-            snapshot_read_ts);
+            std::move(agg.children[0]), &needed, false, ctx);
       }
       return node;
     }
@@ -1680,7 +1786,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         sort.children[0] = SelectIndexesInSubtree(
             std::move(sort.children[0]),
             parent_needed_bindings != nullptr ? &needed : nullptr,
-            preserve_all_columns, catalog, snapshot_read_ts);
+            preserve_all_columns, ctx);
       }
       return node;
     }
@@ -1704,7 +1810,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         win.children[0] = SelectIndexesInSubtree(
             std::move(win.children[0]),
             parent_needed_bindings != nullptr ? &needed : nullptr,
-            preserve_all_columns, catalog, snapshot_read_ts);
+            preserve_all_columns, ctx);
       }
       return node;
     }
@@ -1713,7 +1819,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (!node->children.empty()) {
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), parent_needed_bindings,
-            preserve_all_columns, catalog, snapshot_read_ts);
+            preserve_all_columns, ctx);
       }
       return node;
     }
@@ -1725,7 +1831,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
             node->children[0]->bindings.end());
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), &all_bindings, preserve_all_columns,
-            catalog, snapshot_read_ts);
+            ctx);
       }
       return node;
     }
@@ -1745,7 +1851,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         lr.children[0] = SelectIndexesInSubtree(
             std::move(lr.children[0]),
             parent_needed_bindings != nullptr ? &needed : nullptr,
-            preserve_all_columns, catalog, snapshot_read_ts);
+            preserve_all_columns, ctx);
       }
       return node;
     }
@@ -1790,13 +1896,14 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       CollectReferencedBindings(join_owner->mark_test_expr.get(), &cond_refs);
       split_refs(cond_refs);
 
-      // Snapshot raw inner base-table subtrees BEFORE Pass 5 independently
-      // optimizes `children[0]` and `children[1]`, so INLJ can inspect full
-      // unconsumed inner local filters while comparing fairly against the
-      // post-index-selection HashJoin/NLJ cost.
-      const bool allow_lr = (jt == JoinType::INNER || jt == JoinType::LEFT ||
-                             jt == JoinType::SEMI || jt == JoinType::ANTI);
-      const bool allow_rl = (jt == JoinType::INNER || jt == JoinType::RIGHT);
+      const bool inlj_allowed = ctx.config.toggles.enable_inlj &&
+                                ctx.config.toggles.enable_nestloop &&
+                                ctx.config.toggles.enable_indexscan;
+      const bool allow_lr =
+          inlj_allowed && (jt == JoinType::INNER || jt == JoinType::LEFT ||
+                           jt == JoinType::SEMI || jt == JoinType::ANTI);
+      const bool allow_rl =
+          inlj_allowed && (jt == JoinType::INNER || jt == JoinType::RIGHT);
 
       std::optional<InljInnerSnapshot> right_snap;
       if (allow_lr) {
@@ -1813,17 +1920,17 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           std::move(join_owner->children[0]),
           left_preserve_all && parent_needed_bindings == nullptr ? nullptr
                                                                  : &left_needed,
-          left_preserve_all, catalog, snapshot_read_ts);
+          left_preserve_all, ctx);
       join_owner->children[1] = SelectIndexesInSubtree(
-          std::move(join_owner->children[1]), &right_needed, false, catalog,
-          snapshot_read_ts);
+          std::move(join_owner->children[1]), &right_needed, false, ctx);
 
-      // Compare CBO cost of the optimized HashJoin/NLJ baseline against
-      // eligible INLJ orientations (`left=outer, right=inner` and/or
-      // `right=outer, left=inner`).
+      // Compare CBO cost of the optimized baseline join against eligible INLJ
+      // orientations (`left=outer, right=inner` and/or `right=outer, left=inner`).
       if (right_snap.has_value() || left_snap.has_value()) {
-        const CostEstimate baseline_est =
-            CostModel::EstimateLogicalPlan(*join_owner, catalog);
+        CostEstimate left_eff_est{};
+        CostEstimate right_eff_est{};
+        const CostEstimate baseline_est = EstimateJoinBaselineForInlj(
+            *join_owner, ctx, &left_eff_est, &right_eff_est);
         std::optional<InljCandidateResult> best_inlj;
         bool best_uses_left_as_outer = true;
 
@@ -1849,8 +1956,6 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         };
 
         if (right_snap.has_value()) {
-          const CostEstimate outer_est =
-              CostModel::EstimateLogicalPlan(*join_owner->children[0], catalog);
           const std::unordered_set<ColumnBinding> outer_bindings(
               join_owner->children[0]->bindings.begin(),
               join_owner->children[0]->bindings.end());
@@ -1859,9 +1964,9 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
                                         preserve_all_columns && !is_semi_anti_mark,
                                         is_semi_anti_mark);
           auto cand = BuildBestInljCandidate(
-              jt, /*output_outer_first=*/true, outer_est, outer_bindings,
-              *right_snap, join_owner->condition.get(), needed_inner_cols,
-              catalog, snapshot_read_ts, baseline_est.rows);
+              jt, /*output_outer_first=*/true, left_eff_est, outer_bindings,
+              *right_snap, join_owner->condition.get(), needed_inner_cols, ctx,
+              baseline_est.rows);
           if (cand.has_value() && cand->estimated_cost < baseline_est.cost) {
             best_inlj = std::move(cand);
             best_uses_left_as_outer = true;
@@ -1871,8 +1976,6 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         if (left_snap.has_value()) {
           const JoinType flipped_jt =
               (jt == JoinType::RIGHT) ? JoinType::LEFT : jt;
-          const CostEstimate outer_est =
-              CostModel::EstimateLogicalPlan(*join_owner->children[1], catalog);
           const std::unordered_set<ColumnBinding> outer_bindings(
               join_owner->children[1]->bindings.begin(),
               join_owner->children[1]->bindings.end());
@@ -1880,9 +1983,9 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               extract_parent_inner_cols(*left_snap, preserve_all_columns,
                                         /*zero_for_semi_anti=*/false);
           auto cand = BuildBestInljCandidate(
-              flipped_jt, /*output_outer_first=*/false, outer_est,
+              flipped_jt, /*output_outer_first=*/false, right_eff_est,
               outer_bindings, *left_snap, join_owner->condition.get(),
-              needed_inner_cols, catalog, snapshot_read_ts, baseline_est.rows);
+              needed_inner_cols, ctx, baseline_est.rows);
           if (cand.has_value() && cand->estimated_cost < baseline_est.cost &&
               (!best_inlj.has_value() ||
                cand->estimated_cost < best_inlj->estimated_cost)) {
@@ -1952,10 +2055,9 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           preserve_all_columns && parent_needed_bindings == nullptr
               ? nullptr
               : &left_needed,
-          preserve_all_columns, catalog, snapshot_read_ts);
+          preserve_all_columns, ctx);
       dj.children[1] = SelectIndexesInSubtree(
-          std::move(dj.children[1]), &right_needed, false, catalog,
-          snapshot_read_ts);
+          std::move(dj.children[1]), &right_needed, false, ctx);
       return node;
     }
 
@@ -1975,8 +2077,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               : static_cast<const LogicalDelete&>(*node).has_from_clause;
       if (!has_from) {
         node->children[0] = SelectIndexesInSubtree(
-            std::move(node->children[0]), nullptr, /*preserve_all=*/true,
-            catalog, snapshot_read_ts);
+            std::move(node->children[0]), nullptr, /*preserve_all=*/true, ctx);
         return node;
       }
 
@@ -2014,7 +2115,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
       node->children[0] = SelectIndexesInSubtree(
           std::move(node->children[0]), &child_needed, /*preserve_all=*/false,
-          catalog, snapshot_read_ts);
+          ctx);
       return node;
     }
 
@@ -2035,14 +2136,13 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         filter_owner->children[0] = SelectIndexesInSubtree(
             std::move(filter_owner->children[0]),
             parent_needed_bindings != nullptr ? &child_needed : nullptr,
-            preserve_all_columns, catalog, snapshot_read_ts);
+            preserve_all_columns, ctx);
         return filter_owner;
       }
 
       return SelectBestIndexForGetFilter(std::move(filter_owner),
                                          parent_needed_bindings,
-                                         preserve_all_columns, catalog,
-                                         snapshot_read_ts);
+                                         preserve_all_columns, ctx);
     }
 
     case LogicalPlanKind::INSERT: {
@@ -2054,7 +2154,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
             node->children[0]->bindings.end());
         node->children[0] = SelectIndexesInSubtree(
             std::move(node->children[0]), &child_all, /*preserve_all=*/false,
-            catalog, snapshot_read_ts);
+            ctx);
       }
       return node;
     }
@@ -2076,12 +2176,12 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               node->children[0]->bindings.end());
           node->children[0] = SelectIndexesInSubtree(
               std::move(node->children[0]), &prod_all, /*preserve_all=*/false,
-              catalog, snapshot_read_ts);
+              ctx);
         }
         if (node->children[1] != nullptr) {
           node->children[1] = SelectIndexesInSubtree(
               std::move(node->children[1]), parent_needed_bindings,
-              preserve_all_columns, catalog, snapshot_read_ts);
+              preserve_all_columns, ctx);
           node->schema = node->children[1]->schema;
           node->bindings = node->children[1]->bindings;
         }
@@ -2096,8 +2196,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         if (ch != nullptr) {
           std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),
                                                          ch->bindings.end());
-          ch = SelectIndexesInSubtree(std::move(ch), &all_bindings, false,
-                                      catalog, snapshot_read_ts);
+          ch = SelectIndexesInSubtree(std::move(ch), &all_bindings, false, ctx);
         }
       }
       return node;
@@ -2115,8 +2214,11 @@ std::optional<double> EstimateBestInljJoinCost(
     JoinType join_type, const CostEstimate& outer_est,
     const std::unordered_set<ColumnBinding>& outer_bindings,
     const LogicalPlanNode& inner_node, const BoundExpr* join_condition,
-    double estimated_out_rows, const Catalog* catalog,
-    uint64_t snapshot_read_ts) {
+    double estimated_out_rows, const OptimizerContext& ctx) {
+  if (!ctx.config.toggles.enable_inlj || !ctx.config.toggles.enable_nestloop ||
+      !ctx.config.toggles.enable_indexscan) {
+    return std::nullopt;
+  }
   if (join_type == JoinType::CROSS || join_type == JoinType::FULL) {
     return std::nullopt;
   }
@@ -2127,7 +2229,7 @@ std::optional<double> EstimateBestInljJoinCost(
   }
 
   // Conservatively assume all projected inner columns may be needed during
-  // Pass 4 join ordering (Pass 5 & Pass 6 refine exact covering later).
+  // join ordering (index_selection & column_pruning refine exact covering).
   std::set<uint32_t> all_inner_cols;
   if (join_type != JoinType::SEMI && join_type != JoinType::ANTI) {
     for (uint32_t c : snap->projected_col_indices) {
@@ -2139,8 +2241,7 @@ std::optional<double> EstimateBestInljJoinCost(
       (join_type == JoinType::RIGHT) ? JoinType::LEFT : join_type;
   auto cand = BuildBestInljCandidate(
       eff_jt, /*output_outer_first=*/true, outer_est, outer_bindings, *snap,
-      join_condition, all_inner_cols, catalog, snapshot_read_ts,
-      estimated_out_rows);
+      join_condition, all_inner_cols, ctx, estimated_out_rows);
   if (!cand.has_value()) {
     return std::nullopt;
   }
@@ -2150,16 +2251,24 @@ std::optional<double> EstimateBestInljJoinCost(
 }  // namespace optimizer_detail
 
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {
+  return SelectIndexesInSubtree(std::move(plan), nullptr, false, ctx);
+}
+
+std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
     uint64_t snapshot_read_ts) {
-  return SelectIndexesInSubtree(std::move(plan), nullptr, false, catalog,
-                                snapshot_read_ts);
+  OptimizerContext ctx;
+  ctx.catalog = catalog;
+  ctx.snapshot_read_ts = snapshot_read_ts;
+  return SelectIndexesInPlan(std::move(plan), ctx);
 }
 
 std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     const LogicalGet& get, const BoundExpr* filter_predicate,
     const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
-    std::optional<bool> unique_nulls_first, const Catalog* catalog) {
+    std::optional<bool> unique_nulls_first, const Catalog* catalog,
+    const CostParameters& cost_params) {
   if (get.table == nullptr) {
     return std::nullopt;
   }
@@ -2231,7 +2340,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
 
     accept_if_better(EvaluateSingleRangeCandidate(
         *get.table, index, key_cols, conjuncts, extracted, get,
-        needed_table_cols, tbl_stats, catalog));
+        needed_table_cols, tbl_stats, catalog, cost_params));
 
     for (const TopOrInfo& info : top_ors) {
       std::vector<std::vector<const BoundExpr*>> combos;
@@ -2242,7 +2351,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
       accept_if_better(EvaluateMultiRangeCandidate(
           *get.table, index, key_cols, conjuncts, extracted,
           {info.conjunct_idx}, combos, get, needed_table_cols, tbl_stats,
-          catalog));
+          catalog, cost_params));
     }
   }
 

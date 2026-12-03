@@ -367,10 +367,50 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
   }
 }
 
+// Deduplicates structurally identical non-volatile, subquery-free AND-conjuncts
+// in-place (preserving original left-to-right order). In SQL 3VL, `x AND x` is
+// identical to `x` (including runtime faults on the same rows) whenever `x` is
+// deterministic and side-effect free.
+void DeduplicateSafeConjuncts(std::vector<std::unique_ptr<BoundExpr>>* preds) {
+  if (preds == nullptr || preds->size() <= 1) {
+    return;
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> unique_preds;
+  unique_preds.reserve(preds->size());
+  for (auto& p : *preds) {
+    if (p == nullptr) {
+      continue;
+    }
+    const bool safe_to_dedup =
+        !ExprContainsVolatileScalar(p.get()) &&
+        !AnyBoundExpr(*p, [](const BoundExpr& n) {
+          return n.kind == BoundExprKind::SUBQUERY;
+        });
+    bool is_dup = false;
+    if (safe_to_dedup) {
+      for (const auto& existing : unique_preds) {
+        if (existing != nullptr && BoundExprEquals(*existing, *p)) {
+          is_dup = true;
+          break;
+        }
+      }
+    }
+    if (!is_dup) {
+      unique_preds.push_back(std::move(p));
+    }
+  }
+  *preds = std::move(unique_preds);
+}
+
 std::unique_ptr<LogicalPlanNode> WrapWithFilterIfNonEmpty(
     std::unique_ptr<LogicalPlanNode> node,
     std::vector<std::unique_ptr<BoundExpr>> preds) {
   if (preds.empty() || node == nullptr) {
+    return node;
+  }
+  DeduplicateSafeConjuncts(&preds);
+  if (preds.empty()) {
     return node;
   }
   return std::make_unique<LogicalFilter>(CombineAndConjuncts(std::move(preds)),
@@ -572,8 +612,9 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       std::vector<std::unique_ptr<BoundExpr>> merged;
       FlattenAndConjuncts(std::move(filter->predicate), &merged);
       for (auto& p : incoming_preds) {
-        merged.push_back(std::move(p));
+        FlattenAndConjuncts(std::move(p), &merged);
       }
+      DeduplicateSafeConjuncts(&merged);
       return PushDownRecursive(std::move(filter->children[0]),
                                std::move(merged));
     }
