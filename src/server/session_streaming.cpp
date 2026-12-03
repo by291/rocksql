@@ -72,12 +72,12 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
         (db_ != nullptr) ? db_->session_registry() : nullptr,
         gucs_.effective.lock_timeout_ms, &seq_state_,
         (db_ != nullptr) ? db_->memory_manager() : nullptr,
-        gucs_.effective.work_mem_bytes,
+        gucs_.effective.optimizer.work_mem_bytes,
         (db_ != nullptr) ? std::string_view(db_->spill_dir())
                          : std::string_view{},
         (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-        gucs_.effective.max_parallel_workers_per_gather,
-        gucs_.effective.enable_runtime_filter);
+        gucs_.effective.optimizer.max_parallel_workers,
+        gucs_.effective.optimizer.toggles.enable_runtime_filter);
     exec_ctx.params = bound_params;
 
     auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
@@ -240,12 +240,12 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       (db_ != nullptr) ? db_->session_registry() : nullptr,
       gucs_.effective.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.work_mem_bytes,
+      gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.max_parallel_workers_per_gather,
-      gucs_.effective.enable_runtime_filter);
+      gucs_.effective.optimizer.max_parallel_workers,
+      gucs_.effective.optimizer.toggles.enable_runtime_filter);
   temp_ctx.params = bound_params;
 
   auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
@@ -325,12 +325,12 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       (db_ != nullptr) ? db_->session_registry() : nullptr,
       gucs_.effective.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.work_mem_bytes,
+      gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.max_parallel_workers_per_gather,
-      gucs_.effective.enable_runtime_filter);
+      gucs_.effective.optimizer.max_parallel_workers,
+      gucs_.effective.optimizer.toggles.enable_runtime_filter);
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();

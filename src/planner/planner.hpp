@@ -13,6 +13,7 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/status.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
 
@@ -27,32 +28,23 @@ class Planner {
   [[nodiscard]] static Result<std::unique_ptr<LogicalPlanNode>>
   CreateLogicalPlan(const BoundStatement& stmt);
 
-  // Applies rule-based and cost-based optimizations in order:
-  //   1. Constant folding & boolean simplification (`WHERE FALSE`
-  //      short-circuits, `x AND TRUE -> x`, `x OR FALSE -> x`, preserving
-  //      runtime errors).
-  //   2. Subquery decorrelation (uncorrelated `IN` -> `SEMI`, correlated
-  //      `EXISTS` / `NOT EXISTS` -> `SEMI` / `ANTI`; preserving `NOT IN` on
-  //      three-valued `SubqueryExecutor`).
-  //   3. Predicate pushdown across Projections and Joins (respecting INNER,
-  //      CROSS->INNER upgrade, LEFT, RIGHT, FULL, SEMI, and ANTI soundness).
-  //   4. Subset DP join ordering (2..8 tables; greedy fallback > 8; outer and
-  //      SEMI/ANTI joins as optimization barriers).
-  //   5. Stats-aware access-path costing & index selection (`SeqScan` vs
-  //      `IndexScan` when `catalog` provides `TableStats`; RBO fallback when
-  //      `catalog == nullptr` or stats are absent).
-  //   6. Top-down multi-table column pruning, `col_idx` remapping, and exact
-  //      `spec.is_covering` recomputation.
+  // Applies RockSQL's 4-stage context-aware logical optimizer pipeline under
+  // `ctx` (constant folding & decorrelation, bounded fixed-point rewrite loop,
+  // join ordering & index selection, and column pruning).
+  [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
+      std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
       std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog = nullptr,
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
-  // Lowers an optimized `LogicalPlanNode` tree 1:1 into `PhysicalPlanNode`,
-  // splitting hash join equi-keys vs residual conditions, choosing the smaller
-  // input as HashJoin Build side (`children[0]`), eagerly pre-planning every
-  // remaining `BoundSubqueryExpr` into `compiled_plan` (using `catalog` and
-  // `snapshot_read_ts` for consistent inner MVCC statistics visibility), and
-  // annotating every node with `estimated_rows` and `estimated_cost`.
+  // Lowers an optimized `LogicalPlanNode` tree into `PhysicalPlanNode` under
+  // `ctx`, enforcing planner toggles (`enable_*`) and `CostParameters`,
+  // eagerly pre-planning nested `BoundSubqueryExpr`s with the same `ctx`, and
+  // annotating every node with `estimated_rows`, `estimated_cost`, and
+  // `estimated_startup_cost`.
+  [[nodiscard]] static Result<std::unique_ptr<PhysicalPlanNode>>
+  CreatePhysicalPlan(const LogicalPlanNode& logical,
+                     const OptimizerContext& ctx);
   [[nodiscard]] static Result<std::unique_ptr<PhysicalPlanNode>>
   CreatePhysicalPlan(
       const LogicalPlanNode& logical, const Catalog* catalog = nullptr,

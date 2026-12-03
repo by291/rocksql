@@ -535,17 +535,16 @@ bool AnyIndexHiddenBySnapshot(
 namespace session_detail {
 
 Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
-    const BoundStatement& bound, const Catalog* catalog,
-    uint64_t snapshot_read_ts) {
+    const BoundStatement& bound, const OptimizerContext& opt_ctx) {
   auto logical_res = Planner::CreateLogicalPlan(bound);
   if (!logical_res.ok()) {
     return logical_res.status();
   }
 
-  std::unique_ptr<LogicalPlanNode> optimized = Planner::OptimizeLogicalPlan(
-      std::move(logical_res).value(), catalog, snapshot_read_ts);
+  std::unique_ptr<LogicalPlanNode> optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical_res).value(), opt_ctx);
 
-  return Planner::CreatePhysicalPlan(*optimized, catalog, snapshot_read_ts);
+  return Planner::CreatePhysicalPlan(*optimized, opt_ctx);
 }
 
 Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
@@ -641,10 +640,11 @@ Session::Session(Database* db, SessionInitInfo init)
     reset_gucs_.idle_in_txn_timeout_ms =
         db_->config().idle_in_transaction_timeout_ms;
     reset_gucs_.lock_timeout_ms = db_->config().lock_timeout_ms;
-    reset_gucs_.work_mem_bytes = db_->config().work_mem_bytes;
-    reset_gucs_.max_parallel_workers_per_gather =
+    reset_gucs_.optimizer.work_mem_bytes = db_->config().work_mem_bytes;
+    reset_gucs_.optimizer.max_parallel_workers =
         db_->config().max_parallel_workers_per_gather;
-    reset_gucs_.enable_runtime_filter = db_->config().enable_runtime_filter;
+    reset_gucs_.optimizer.toggles.enable_runtime_filter =
+        db_->config().enable_runtime_filter;
     if (conn_id_ == 0 && db_->session_registry() != nullptr) {
       conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
     }
@@ -665,6 +665,15 @@ Session::Session(Database* db, SessionInitInfo init)
   if (db_ != nullptr && db_->session_registry() != nullptr) {
     db_->session_registry()->Register(activity_);
   }
+}
+
+OptimizerContext Session::BuildOptimizerContext(
+    const Catalog* catalog, uint64_t snapshot_read_ts) const noexcept {
+  OptimizerContext ctx;
+  ctx.catalog = catalog;
+  ctx.snapshot_read_ts = snapshot_read_ts;
+  ctx.config = gucs_.effective.optimizer;
+  return ctx;
 }
 
 Session::~Session() {
@@ -2093,8 +2102,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       }
     }
 
-    auto physical_res =
-        session_detail::BuildPhysicalPlan(*bound, catalog, txn->read_ts());
+    auto physical_res = session_detail::BuildPhysicalPlan(
+        *bound, BuildOptimizerContext(catalog, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -2104,11 +2113,13 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   }
 
   // ---------------------------------------------------------------------------
-  // PreparedStatement Plan Cache Validation (DDL Epoch, search_path, Stats)
+  // PreparedStatement Plan Cache Validation (DDL Epoch, search_path, Stats,
+  // OptimizerConfig)
   // ---------------------------------------------------------------------------
   const uint64_t cur_ddl_epoch = catalog->ddl_epoch();
   const std::vector<std::string>& cur_search_path = gucs_.effective.search_path;
   const std::string& cur_timezone = gucs_.effective.timezone;
+  const OptimizerConfig& cur_opt_config = gucs_.effective.optimizer;
   const std::vector<LogicalType> cur_param_types =
       (param_type_hints != nullptr) ? *param_type_hints
                                     : std::vector<LogicalType>{};
@@ -2132,6 +2143,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       fingerprint_valid =
           gp.ddl_epoch == cur_ddl_epoch && gp.search_path == cur_search_path &&
           gp.timezone == cur_timezone && gp.param_types == cur_param_types &&
+          gp.optimizer_config == cur_opt_config &&
           stats_versions_match(gp.table_stats_versions);
     }
     if (fingerprint_valid && plan_cache->warmup_tracked) {
@@ -2140,6 +2152,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
           plan_cache->tracked_search_path == cur_search_path &&
           plan_cache->tracked_timezone == cur_timezone &&
           plan_cache->tracked_param_types == cur_param_types &&
+          plan_cache->tracked_optimizer_config == cur_opt_config &&
           stats_versions_match(plan_cache->tracked_stats_versions);
     }
 
@@ -2151,6 +2164,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       plan_cache->tracked_timezone.clear();
       plan_cache->tracked_param_types.clear();
       plan_cache->tracked_stats_versions.clear();
+      plan_cache->tracked_optimizer_config = OptimizerConfig{};
       plan_cache->custom_plan_count = 0;
       plan_cache->total_custom_cost = 0.0;
       ++plan_cache->total_invalidations;
@@ -2202,8 +2216,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       }
     }
 
-    auto physical_res =
-        session_detail::BuildPhysicalPlan(*bound, catalog, txn->read_ts());
+    auto physical_res = session_detail::BuildPhysicalPlan(
+        *bound, BuildOptimizerContext(catalog, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -2238,8 +2252,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     const bool any_hidden =
         AnyIndexHiddenBySnapshot(bound_tables, txn->read_ts());
 
-    auto physical_res =
-        session_detail::BuildPhysicalPlan(*bound, catalog, txn->read_ts());
+    auto physical_res = session_detail::BuildPhysicalPlan(
+        *bound, BuildOptimizerContext(catalog, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -2256,6 +2270,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     entry.timezone = cur_timezone;
     entry.param_types = cur_param_types;
     entry.table_stats_versions = std::move(stats_versions);
+    entry.optimizer_config = cur_opt_config;
     entry.max_index_created_commit_ts =
         CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan);
 
@@ -2334,6 +2349,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     plan_cache->tracked_timezone = cur_timezone;
     plan_cache->tracked_param_types = cur_param_types;
     plan_cache->tracked_stats_versions = std::move(custom.stats_versions);
+    plan_cache->tracked_optimizer_config = cur_opt_config;
     ++plan_cache->custom_plan_count;
     plan_cache->total_custom_cost += custom.estimated_cost;
     ++plan_cache->total_custom_executions;
@@ -2421,12 +2437,12 @@ Result<QueryResult> Session::ExecutePlanInTxn(
       (db_ != nullptr) ? db_->session_registry() : nullptr,
       gucs_.effective.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.work_mem_bytes,
+      gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.max_parallel_workers_per_gather,
-      gucs_.effective.enable_runtime_filter);
+      gucs_.effective.optimizer.max_parallel_workers,
+      gucs_.effective.optimizer.toggles.enable_runtime_filter);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,

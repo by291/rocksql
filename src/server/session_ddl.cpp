@@ -579,8 +579,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
     ins.source_query = std::move(bound_sel);
 
-    auto physical_res =
-        session_detail::BuildPhysicalPlan(ins, catalog, txn->read_ts());
+    auto physical_res = session_detail::BuildPhysicalPlan(
+        ins, BuildOptimizerContext(catalog, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -589,12 +589,12 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         (db_ != nullptr) ? db_->session_registry() : nullptr,
         gucs_.effective.lock_timeout_ms, &seq_state_,
         (db_ != nullptr) ? db_->memory_manager() : nullptr,
-        gucs_.effective.work_mem_bytes,
+        gucs_.effective.optimizer.work_mem_bytes,
         (db_ != nullptr) ? std::string_view(db_->spill_dir())
                          : std::string_view{},
         (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-        gucs_.effective.max_parallel_workers_per_gather,
-        gucs_.effective.enable_runtime_filter);
+        gucs_.effective.optimizer.max_parallel_workers,
+        gucs_.effective.optimizer.toggles.enable_runtime_filter);
 
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
         *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
@@ -1381,7 +1381,7 @@ Result<QueryResult> Session::ExecuteAnalyze(
       (db_ != nullptr) ? db_->session_registry() : nullptr,
       gucs_.effective.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.work_mem_bytes,
+      gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{});
 
@@ -1621,7 +1621,7 @@ Result<QueryResult> Session::ExecuteExplain(
   }
 
   auto physical_res = session_detail::BuildPhysicalPlan(
-      *explain.inner, catalog, snapshot_read_ts);
+      *explain.inner, BuildOptimizerContext(catalog, snapshot_read_ts));
   if (!physical_res.ok()) {
     rollback_transient_explain_mdl();
     if (owned_txn) {
@@ -1664,12 +1664,12 @@ Result<QueryResult> Session::ExecuteExplain(
       (db_ != nullptr) ? db_->session_registry() : nullptr,
       gucs_.effective.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.work_mem_bytes,
+      gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.max_parallel_workers_per_gather,
-      gucs_.effective.enable_runtime_filter);
+      gucs_.effective.optimizer.max_parallel_workers,
+      gucs_.effective.optimizer.toggles.enable_runtime_filter);
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

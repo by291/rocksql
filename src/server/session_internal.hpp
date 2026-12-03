@@ -63,12 +63,11 @@ namespace session_detail {
 // -----------------------------------------------------------------------------
 
 // Lowers a bound DML/SELECT statement through logical optimization (using
-// persisted CBO statistics and skipping secondary indexes with
-// `created_commit_ts > snapshot_read_ts`) into a `PhysicalPlanNode` tree ready
-// for `EXPLAIN` formatting or `PipelineBuilder::BuildExecutor`.
+// persisted CBO statistics, session `OptimizerConfig` toggles/cost weights,
+// and MVCC `snapshot_read_ts`) into a `PhysicalPlanNode` tree ready for
+// `EXPLAIN` formatting or `PipelineBuilder::BuildExecutor`.
 [[nodiscard]] Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
-    const BoundStatement& bound, const Catalog* catalog,
-    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
+    const BoundStatement& bound, const OptimizerContext& opt_ctx);
 
 // Lowers `physical_plan` into a multi-pipeline `PipelineExecutor`, executes all
 // stages in topological order inside `txn`, rolls back only `stmt_write_set_`

@@ -15,6 +15,8 @@
 
 #include <fmt/format.h>
 
+#include <charconv>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <string>
@@ -252,6 +254,75 @@ Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
   return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                         "invalid value for parameter \"{}\": \"{}\"", name,
                         raw);
+}
+
+// Parses a PostgreSQL non-negative floating-point cost GUC (`seq_page_cost`,
+// `random_page_cost`) in `[0.0, kMaxCostParamValue]`:
+//   - Trims leading/trailing ASCII whitespace.
+//   - Accepts an optional single leading `'+'` strictly before a digit or `'.'`.
+//   - Rejects hexadecimal floats (`0x`/`0X`), trailing garbage, `NaN`, `Inf`,
+//     negative values, or values exceeding `kMaxCostParamValue` with `22023`.
+//   - Normalizes `-0.0` to `+0.0` so `SHOW` never prints `"-0"`.
+Result<double> ParsePgDoubleGuc(std::string_view name, std::string_view raw) {
+  auto is_space = [](char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  };
+  std::string_view sv = raw;
+  while (!sv.empty() && is_space(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_space(sv.back())) {
+    sv.remove_suffix(1);
+  }
+
+  if (sv.empty()) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"{}\": \"{}\"", name,
+                          raw);
+  }
+
+  if (sv.front() == '+') {
+    sv.remove_prefix(1);
+    if (sv.empty() || !((sv.front() >= '0' && sv.front() <= '9') ||
+                        sv.front() == '.')) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "invalid value for parameter \"{}\": \"{}\"", name,
+                            raw);
+    }
+  }
+
+  // Explicitly reject hex float literals (`0x...`, `-0x...`).
+  const std::string_view check_hex =
+      (!sv.empty() && sv.front() == '-') ? sv.substr(1) : sv;
+  if (check_hex.size() >= 2 && check_hex[0] == '0' &&
+      (check_hex[1] == 'x' || check_hex[1] == 'X')) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"{}\": \"{}\"", name,
+                          raw);
+  }
+
+  double val = 0.0;
+  const char* begin = sv.data();
+  const char* end = sv.data() + sv.size();
+  const auto [ptr, ec] =
+      std::from_chars(begin, end, val, std::chars_format::general);
+  if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"{}\": \"{}\"", name,
+                          raw);
+  }
+
+  if (val < 0.0 || val > kMaxCostParamValue) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter \"{}\" (0 .. {:g})",
+        raw, name, kMaxCostParamValue);
+  }
+
+  if (val == 0.0) {
+    val = 0.0;  // Canonicalize `-0.0` -> `+0.0`.
+  }
+  return val;
 }
 
 // Parses `max_parallel_workers_per_gather` as an integer in `[0, 64]`.
@@ -533,7 +604,7 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   }
 
   if (stmt.name == "work_mem") {
-    uint64_t new_val = reset_gucs_.work_mem_bytes;
+    uint64_t new_val = reset_gucs_.optimizer.work_mem_bytes;
     if (!stmt.is_default && !stmt.is_reset) {
       auto parsed = ParseWorkMemBytes(stmt.value_text);
       if (!parsed.ok()) {
@@ -542,16 +613,16 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       new_val = parsed.value();
     }
     if (persist_session) {
-      gucs_.session.work_mem_bytes = new_val;
+      gucs_.session.optimizer.work_mem_bytes = new_val;
     }
     if (apply_effective) {
-      gucs_.effective.work_mem_bytes = new_val;
+      gucs_.effective.optimizer.work_mem_bytes = new_val;
     }
     return QueryResult{.command_tag = tag};
   }
 
   if (stmt.name == "max_parallel_workers_per_gather") {
-    uint32_t new_val = reset_gucs_.max_parallel_workers_per_gather;
+    uint32_t new_val = reset_gucs_.optimizer.max_parallel_workers;
     if (!stmt.is_default && !stmt.is_reset) {
       auto parsed = ParseMaxParallelWorkers(stmt.value_text);
       if (!parsed.ok()) {
@@ -560,16 +631,17 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       new_val = parsed.value();
     }
     if (persist_session) {
-      gucs_.session.max_parallel_workers_per_gather = new_val;
+      gucs_.session.optimizer.max_parallel_workers = new_val;
     }
     if (apply_effective) {
-      gucs_.effective.max_parallel_workers_per_gather = new_val;
+      gucs_.effective.optimizer.max_parallel_workers = new_val;
     }
     return QueryResult{.command_tag = tag};
   }
 
-  if (stmt.name == "enable_runtime_filter") {
-    bool new_val = reset_gucs_.enable_runtime_filter;
+  auto apply_optimizer_bool_guc = [&](bool OptimizerToggles::* field)
+      -> Result<QueryResult> {
+    bool new_val = reset_gucs_.optimizer.toggles.*field;
     if (!stmt.is_default && !stmt.is_reset) {
       auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
       if (!parsed.ok()) {
@@ -578,12 +650,60 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       new_val = parsed.value();
     }
     if (persist_session) {
-      gucs_.session.enable_runtime_filter = new_val;
+      gucs_.session.optimizer.toggles.*field = new_val;
     }
     if (apply_effective) {
-      gucs_.effective.enable_runtime_filter = new_val;
+      gucs_.effective.optimizer.toggles.*field = new_val;
     }
     return QueryResult{.command_tag = tag};
+  };
+
+  if (stmt.name == "enable_runtime_filter") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_runtime_filter);
+  }
+  if (stmt.name == "enable_seqscan") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_seqscan);
+  }
+  if (stmt.name == "enable_indexscan") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_indexscan);
+  }
+  if (stmt.name == "enable_hashjoin") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_hashjoin);
+  }
+  if (stmt.name == "enable_mergejoin") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_mergejoin);
+  }
+  if (stmt.name == "enable_nestloop") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_nestloop);
+  }
+  if (stmt.name == "enable_inlj") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_inlj);
+  }
+
+  auto apply_optimizer_cost_guc = [&](double CostParameters::* field)
+      -> Result<QueryResult> {
+    double new_val = reset_gucs_.optimizer.cost.*field;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParsePgDoubleGuc(stmt.name, stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_val = parsed.value();
+    }
+    if (persist_session) {
+      gucs_.session.optimizer.cost.*field = new_val;
+    }
+    if (apply_effective) {
+      gucs_.effective.optimizer.cost.*field = new_val;
+    }
+    return QueryResult{.command_tag = tag};
+  };
+
+  if (stmt.name == "seq_page_cost") {
+    return apply_optimizer_cost_guc(&CostParameters::seq_page_cost);
+  }
+  if (stmt.name == "random_page_cost") {
+    return apply_optimizer_cost_guc(&CostParameters::random_page_cost);
   }
 
   if (stmt.name == "application_name") {
@@ -688,11 +808,28 @@ Result<QueryResult> Session::ExecuteShowGuc(
   } else if (stmt.name == "lock_timeout") {
     val = FormatPgTimeoutMs(gucs_.effective.lock_timeout_ms);
   } else if (stmt.name == "work_mem") {
-    val = FormatWorkMemBytes(gucs_.effective.work_mem_bytes);
+    val = FormatWorkMemBytes(gucs_.effective.optimizer.work_mem_bytes);
   } else if (stmt.name == "max_parallel_workers_per_gather") {
-    val = std::to_string(gucs_.effective.max_parallel_workers_per_gather);
+    val = std::to_string(gucs_.effective.optimizer.max_parallel_workers);
   } else if (stmt.name == "enable_runtime_filter") {
-    val = gucs_.effective.enable_runtime_filter ? "on" : "off";
+    val = gucs_.effective.optimizer.toggles.enable_runtime_filter ? "on"
+                                                                  : "off";
+  } else if (stmt.name == "enable_seqscan") {
+    val = gucs_.effective.optimizer.toggles.enable_seqscan ? "on" : "off";
+  } else if (stmt.name == "enable_indexscan") {
+    val = gucs_.effective.optimizer.toggles.enable_indexscan ? "on" : "off";
+  } else if (stmt.name == "enable_hashjoin") {
+    val = gucs_.effective.optimizer.toggles.enable_hashjoin ? "on" : "off";
+  } else if (stmt.name == "enable_mergejoin") {
+    val = gucs_.effective.optimizer.toggles.enable_mergejoin ? "on" : "off";
+  } else if (stmt.name == "enable_nestloop") {
+    val = gucs_.effective.optimizer.toggles.enable_nestloop ? "on" : "off";
+  } else if (stmt.name == "enable_inlj") {
+    val = gucs_.effective.optimizer.toggles.enable_inlj ? "on" : "off";
+  } else if (stmt.name == "seq_page_cost") {
+    val = fmt::format("{:g}", gucs_.effective.optimizer.cost.seq_page_cost);
+  } else if (stmt.name == "random_page_cost") {
+    val = fmt::format("{:g}", gucs_.effective.optimizer.cost.random_page_cost);
   } else if (stmt.name == "application_name") {
     val = gucs_.effective.application_name;
   } else if (stmt.name == "search_path") {

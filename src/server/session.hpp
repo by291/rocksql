@@ -79,6 +79,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/exec_context.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 #include "server/mdl_extractor.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -275,13 +276,17 @@ class Session {
     return gucs_.effective.timezone;
   }
   [[nodiscard]] uint64_t effective_work_mem_bytes() const noexcept {
-    return gucs_.effective.work_mem_bytes;
+    return gucs_.effective.optimizer.work_mem_bytes;
   }
   [[nodiscard]] uint32_t effective_max_parallel_workers() const noexcept {
-    return gucs_.effective.max_parallel_workers_per_gather;
+    return gucs_.effective.optimizer.max_parallel_workers;
   }
   [[nodiscard]] bool effective_enable_runtime_filter() const noexcept {
-    return gucs_.effective.enable_runtime_filter;
+    return gucs_.effective.optimizer.toggles.enable_runtime_filter;
+  }
+  [[nodiscard]] const OptimizerConfig& effective_optimizer_config()
+      const noexcept {
+    return gucs_.effective.optimizer;
   }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
@@ -290,14 +295,13 @@ class Session {
  private:
   // Mutable session GUC parameters managed transactionally across `BEGIN`,
   // `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `COMMIT`, and `ROLLBACK`.
+  // `optimizer` is the single source of truth for `work_mem`,
+  // `max_parallel_workers_per_gather`, `enable_*` toggles, and `CostParameters`.
   struct SessionGucs {
     uint64_t statement_timeout_ms = 0;
     uint64_t idle_in_txn_timeout_ms = 0;
     uint64_t lock_timeout_ms = 0;
-    uint64_t work_mem_bytes = kDefaultWorkMemBytes;
-    uint32_t max_parallel_workers_per_gather =
-        kDefaultMaxParallelWorkersPerGather;
-    bool enable_runtime_filter = true;
+    OptimizerConfig optimizer;
     std::string application_name;
     std::vector<std::string> search_path = {"$user", "public"};
     PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
@@ -308,10 +312,7 @@ class Session {
       return statement_timeout_ms == o.statement_timeout_ms &&
              idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
              lock_timeout_ms == o.lock_timeout_ms &&
-             work_mem_bytes == o.work_mem_bytes &&
-             max_parallel_workers_per_gather ==
-                 o.max_parallel_workers_per_gather &&
-             enable_runtime_filter == o.enable_runtime_filter &&
+             optimizer == o.optimizer &&
              application_name == o.application_name &&
              search_path == o.search_path &&
              plan_cache_mode == o.plan_cache_mode && timezone == o.timezone;
@@ -403,6 +404,7 @@ class Session {
     std::string timezone;
     std::vector<LogicalType> param_types;
     std::vector<std::pair<uint32_t, uint64_t>> table_stats_versions;
+    OptimizerConfig optimizer_config;
     uint64_t max_index_created_commit_ts = 0;
   };
 
@@ -415,13 +417,15 @@ class Session {
     std::optional<CachedGenericPlan> generic_plan;
 
     // Warmup-window invalidation fingerprint so DDL / `ANALYZE` / `search_path`
-    // / `TimeZone` changes during runs 1..5 reset warmup counters.
+    // / `TimeZone` / optimizer GUC changes during runs 1..5 reset warmup
+    // counters.
     bool warmup_tracked = false;
     uint64_t tracked_ddl_epoch = 0;
     std::vector<std::string> tracked_search_path;
     std::string tracked_timezone;
     std::vector<LogicalType> tracked_param_types;
     std::vector<std::pair<uint32_t, uint64_t>> tracked_stats_versions;
+    OptimizerConfig tracked_optimizer_config;
     uint64_t custom_plan_count = 0;
     double total_custom_cost = 0.0;
 
@@ -475,6 +479,9 @@ class Session {
     QueryResult materialized_result;
     size_t row_cursor = 0;
   };
+
+  [[nodiscard]] OptimizerContext BuildOptimizerContext(
+      const Catalog* catalog, uint64_t snapshot_read_ts) const noexcept;
 
   [[nodiscard]] static bool IsTxnEndStatement(
       const ast::Statement& stmt) noexcept;
