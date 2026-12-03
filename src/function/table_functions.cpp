@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -270,7 +271,7 @@ void RegisterTableFunctions(FunctionRegistry& registry) {
       .name = "unnest",
       .aliases = {},
       .min_args = 1,
-      .max_args = 1,
+      .max_args = std::numeric_limits<size_t>::max(),
       .bind = &BindUnnest,
       .init = &InitUnnest,
       .scan = &ScanUnnest,

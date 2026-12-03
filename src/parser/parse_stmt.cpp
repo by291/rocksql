@@ -1300,12 +1300,19 @@ Result<std::unique_ptr<ast::Statement>> ParseCompositeTypeStmt(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: CompositeTypeStmt missing typevar");
   }
-  auto rel = ParseRangeVar(*stmt.typevar, /*allow_alias=*/false);
-  if (!rel.ok()) return rel.status();
+  const PgQuery__RangeVar& rv = *stmt.typevar;
+  if (!PbStr(rv.catalogname).empty()) {
+    return Unsupported("cross-database type reference");
+  }
+  const std::string_view rel_name = PbStr(rv.relname);
+  if (rel_name.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CompositeTypeStmt missing type name");
+  }
 
   auto out = std::make_unique<ast::CreateTypeStmt>();
-  out->schema_name = std::move(rel.value().schema_name);
-  out->type_name = std::move(rel.value().table_name);
+  out->schema_name = std::string(PbStr(rv.schemaname));
+  out->type_name = std::string(rel_name);
 
   const auto cols = PbNodes(stmt.coldeflist, stmt.n_coldeflist);
   out->fields.reserve(cols.size());

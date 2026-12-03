@@ -223,6 +223,7 @@ if(BUILD_TESTING)
     tests/unit/p3_2b_reverse_scan_test.cpp
     tests/unit/p3_2b_physical_props_test.cpp
     tests/unit/p3_3a_window_parser_props_test.cpp
+    tests/unit/p3_4b_composite_type_codec_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
@@ -282,6 +283,7 @@ if(BUILD_TESTING)
     tests/integration/p3_3b_recursive_cte_test.cpp
     tests/integration/p3_3c_decorrelation_lateral_test.cpp
     tests/integration/p3_4a_parallel_runtime_filter_test.cpp
+    tests/integration/p3_4b_array_struct_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
