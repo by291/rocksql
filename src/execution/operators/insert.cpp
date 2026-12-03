@@ -2,7 +2,7 @@
 // execution/operators/insert.cpp — Constraint & Index-Aware MVCC Insert Sink
 // =============================================================================
 
-#include "execution/dml_operators.hpp"
+#include "execution/operators/dml_operators.hpp"
 
 #include <algorithm>
 #include <cassert>

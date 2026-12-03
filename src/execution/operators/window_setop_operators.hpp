@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/window_setop_operators.hpp — Set Operations & Window Operators
+// execution/operators/window_setop_operators.hpp — Set Operations & Window Operators
 // =============================================================================
 //
 // Declares analytical set-op and window operators:

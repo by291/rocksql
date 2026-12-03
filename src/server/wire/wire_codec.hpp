@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/wire_codec.hpp — Low-Level PostgreSQL Wire Framing & Socket I/O
+// server/wire/wire_codec.hpp — Low-Level PostgreSQL Wire Framing & Socket I/O
 // =============================================================================
 //
 // Private framing and binary codec primitives shared strictly inside

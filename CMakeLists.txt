@@ -136,11 +136,11 @@ add_library(rocksql_core STATIC
   src/server/session_extended.cpp
   src/server/session_guc.cpp
   src/server/stats_analyzer.cpp
-  src/server/wire_codec.cpp
-  src/server/pg_wire.cpp
-  src/server/pg_connection.cpp
-  src/server/pg_server.cpp
-  src/server/worker_pool.cpp
+  src/server/wire/wire_codec.cpp
+  src/server/wire/pg_wire.cpp
+  src/server/wire/pg_connection.cpp
+  src/server/wire/pg_server.cpp
+  src/server/wire/worker_pool.cpp
 )
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly

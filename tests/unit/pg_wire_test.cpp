@@ -18,7 +18,7 @@
 #include <variant>
 #include <vector>
 
-#include "server/pg_wire.hpp"
+#include "server/wire/pg_wire.hpp"
 
 using namespace rocksql;
 

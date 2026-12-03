@@ -1,5 +1,5 @@
 // =============================================================================
-// server/pg_server.cpp — Asio Coroutine PostgreSQL v3 TCP Server Implementation
+// server/wire/pg_server.cpp — Asio Coroutine PostgreSQL v3 TCP Server Implementation
 // =============================================================================
 //
 // Implements `PgServer` using standalone Asio + C++20 coroutines:
@@ -14,7 +14,7 @@
 //     while any coroutine is suspended on `worker_pool_`.
 // =============================================================================
 
-#include "server/pg_server.hpp"
+#include "server/wire/pg_server.hpp"
 
 #include <asio/as_tuple.hpp>
 #include <asio/awaitable.hpp>
@@ -46,10 +46,10 @@
 
 #include "common/session_activity.hpp"
 #include "server/database.hpp"
-#include "server/pg_connection.hpp"
-#include "server/pg_wire.hpp"
-#include "server/pg_wire_async.hpp"
-#include "server/worker_pool.hpp"
+#include "server/wire/pg_connection.hpp"
+#include "server/wire/pg_wire.hpp"
+#include "server/wire/pg_wire_async.hpp"
+#include "server/wire/worker_pool.hpp"
 
 namespace rocksql {
 namespace {

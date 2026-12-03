@@ -16,7 +16,7 @@
 //     deterministic `Close()` iterator cleanup.
 // =============================================================================
 
-#include "execution/join_operators.hpp"
+#include "execution/operators/join_operators.hpp"
 
 #include <chrono>
 #include <cstddef>

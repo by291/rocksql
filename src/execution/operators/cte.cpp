@@ -15,7 +15,7 @@
 //     strictly after `CteMaterializeSink::Finalize()`.
 // =============================================================================
 
-#include "execution/cte_subquery_operators.hpp"
+#include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/spill_partition_set.hpp"
 
 #include <algorithm>

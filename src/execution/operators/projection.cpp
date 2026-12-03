@@ -2,7 +2,7 @@
 // execution/operators/projection.cpp — Vectorized Projection Operator
 // =============================================================================
 
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 #include <cstddef>
 #include <utility>

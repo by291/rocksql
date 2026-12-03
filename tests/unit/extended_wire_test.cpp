@@ -37,8 +37,8 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "server/database.hpp"
-#include "server/pg_server.hpp"
-#include "server/pg_wire.hpp"
+#include "server/wire/pg_server.hpp"
+#include "server/wire/pg_wire.hpp"
 #include "server/session.hpp"
 
 using namespace rocksql;

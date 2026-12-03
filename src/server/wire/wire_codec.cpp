@@ -1,12 +1,12 @@
 // =============================================================================
-// server/wire_codec.cpp — Low-Level PostgreSQL Wire Framing & Socket I/O
+// server/wire/wire_codec.cpp — Low-Level PostgreSQL Wire Framing & Socket I/O
 // =============================================================================
 //
 // Implements exact blocking socket I/O, `PacketBuffer`, and `PayloadReader`
-// declared in `server/wire_codec.hpp`.
+// declared in `server/wire/wire_codec.hpp`.
 // =============================================================================
 
-#include "server/wire_codec.hpp"
+#include "server/wire/wire_codec.hpp"
 
 #include <arpa/inet.h>
 #include <sys/socket.h>

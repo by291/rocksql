@@ -21,7 +21,7 @@
 //     and flush delta-only telemetry on completion, early `LIMIT`, or cancel.
 // =============================================================================
 
-#include "execution/hash_agg_distinct_operators.hpp"
+#include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>

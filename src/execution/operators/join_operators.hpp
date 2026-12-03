@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/join_operators.hpp — Hash, Nested-Loop, INLJ & Merge Join Operators
+// execution/operators/join_operators.hpp — Hash, Nested-Loop, INLJ & Merge Join Operators
 // =============================================================================
 //
 // Declares join physical operators and shared state:
@@ -34,7 +34,7 @@
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/runtime_filter.hpp"
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "planner/logical_plan.hpp"
 #include "txn/spill_store.hpp"

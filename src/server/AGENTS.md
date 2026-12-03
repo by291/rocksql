@@ -4,7 +4,7 @@ Read root `AGENTS.md` first. This file covers `server`-specific invariants.
 
 ## File Ownership & Visibility
 - `session.hpp` is the public C++ session API; `session_internal.hpp` MUST NEVER be included outside `src/server/`.
-- Split by concern: `session.cpp` (txn state machine, execution), `session_guc.cpp` (GUCs/characteristics), `session_ddl.cpp` + `session_alter_table.cpp` (MDL, DDL, `ANALYZE`, `EXPLAIN`), `session_extended.cpp` (Extended Query / prepared plan cache / streaming portals), `mdl_extractor.cpp` (table/view/index MDL target extraction), `pg_connection.cpp` + `pg_server.cpp` + `pg_wire.cpp` + `wire_codec.cpp` (Asio coroutine PG v3 wire layer), `worker_pool.cpp` (priority worker pool).
+- Split by concern: `session.cpp` (txn state machine, execution), `session_streaming.cpp` (streaming portals & wire batching), `session_guc.cpp` (GUCs/characteristics), `session_mdl.cpp` + `session_ddl.cpp` + `session_alter_table.cpp` (MDL closure, DDL, `ANALYZE`, `EXPLAIN`), `session_extended.cpp` (Extended Query / prepared plan cache), `mdl_extractor.cpp` (table/view/index MDL target extraction), `wire/` (`pg_connection.cpp`, `pg_server.cpp`, `pg_wire.cpp`, `wire_codec.cpp`, `worker_pool.cpp` — Asio coroutine PG v3 wire layer & priority worker pool).
 
 ## Core Invariants
 - **PG Transaction State Machine (`IDLE` / `IN_TXN` / `FAILED_TXN`)**:

@@ -27,7 +27,7 @@
 #include "execution/vector.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/planner.hpp"
-#include "server/pg_wire.hpp"
+#include "server/wire/pg_wire.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

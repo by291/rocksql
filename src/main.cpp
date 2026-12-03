@@ -22,7 +22,7 @@
 #include "common/logging.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
-#include "server/pg_server.hpp"
+#include "server/wire/pg_server.hpp"
 
 namespace {
 

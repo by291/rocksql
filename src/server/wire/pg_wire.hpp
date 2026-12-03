@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/pg_wire.hpp — PostgreSQL v3 Wire Protocol Messages & Codec Entry Points
+// server/wire/pg_wire.hpp — PostgreSQL v3 Wire Protocol Messages & Codec Entry Points
 // =============================================================================
 //
 // Declares strongly-typed per-message structs for every PostgreSQL v3.0

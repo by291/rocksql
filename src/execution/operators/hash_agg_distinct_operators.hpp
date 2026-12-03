@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/hash_agg_distinct_operators.hpp — Spillable Distinct & HashAgg Ops
+// execution/operators/hash_agg_distinct_operators.hpp — Spillable Distinct & HashAgg Ops
 // =============================================================================
 //
 // Declares hash-based grouping and deduplication pipeline breakers:

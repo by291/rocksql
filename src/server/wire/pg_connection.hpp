@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/pg_connection.hpp — Async C++20 Coroutine PostgreSQL v3 Connection
+// server/wire/pg_connection.hpp — Async C++20 Coroutine PostgreSQL v3 Connection
 // =============================================================================
 //
 // Encapsulates the full PostgreSQL v3 startup handshake and Simple/Extended
@@ -23,9 +23,9 @@
 #include <string>
 #include <string_view>
 
-#include "server/pg_wire.hpp"
-#include "server/pg_wire_async.hpp"
-#include "server/worker_pool.hpp"
+#include "server/wire/pg_wire.hpp"
+#include "server/wire/pg_wire_async.hpp"
+#include "server/wire/worker_pool.hpp"
 
 namespace rocksql {
 

@@ -43,7 +43,7 @@
 #include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
 #include "server/database.hpp"
-#include "server/wire_codec.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 

@@ -45,7 +45,7 @@
 #include "execution/tuple_utils.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
-#include "server/wire_codec.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "txn/txn.hpp"

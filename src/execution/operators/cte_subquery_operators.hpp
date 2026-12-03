@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/cte_subquery_operators.hpp — CTE, Recursive Union & Dependent Join
+// execution/operators/cte_subquery_operators.hpp — CTE, Recursive Union & Dependent Join
 // =============================================================================
 //
 // Declares shared CTE materialization, `WITH RECURSIVE` fixpoint, and

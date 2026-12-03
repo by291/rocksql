@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/dml_operators.hpp — MVCC DML Physical Sinks & RETURNING Streaming
+// execution/operators/dml_operators.hpp — MVCC DML Physical Sinks & RETURNING Streaming
 // =============================================================================
 //
 // Declares the terminal DML pipeline sinks writing into MVCC `Transaction` and

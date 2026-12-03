@@ -16,7 +16,7 @@
 //     `IndexNestedLoopProbeOp`.
 // =============================================================================
 
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>

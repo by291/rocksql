@@ -27,7 +27,7 @@
 //      deterministically in `Close()` / exhaustion / `~NestedLoopJoinState()`.
 // =============================================================================
 
-#include "execution/join_operators.hpp"
+#include "execution/operators/join_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>

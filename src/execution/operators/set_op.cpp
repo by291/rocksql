@@ -19,7 +19,7 @@
 //     rows across `kStandardVectorSize` chunks (handling `emit_count > 1024`).
 // =============================================================================
 
-#include "execution/window_setop_operators.hpp"
+#include "execution/operators/window_setop_operators.hpp"
 #include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>

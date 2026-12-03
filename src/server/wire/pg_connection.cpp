@@ -1,9 +1,9 @@
 // =============================================================================
-// server/pg_connection.cpp — Async C++20 Coroutine PostgreSQL v3 Connection
+// server/wire/pg_connection.cpp — Async C++20 Coroutine PostgreSQL v3 Connection
 // =============================================================================
 //
 // Implements `PgConnection::Serve` and the per-message coroutine handlers
-// declared in `server/pg_connection.hpp`.
+// declared in `server/wire/pg_connection.hpp`.
 //
 // Reactor / Worker Pool Handoff:
 //   `RunOnWorkerPool(worker_pool_, priority, fn)` bridges RockSQL's custom
@@ -18,7 +18,7 @@
 //   `async_write`.
 // =============================================================================
 
-#include "server/pg_connection.hpp"
+#include "server/wire/pg_connection.hpp"
 
 #include <asio/as_tuple.hpp>
 #include <asio/async_result.hpp>

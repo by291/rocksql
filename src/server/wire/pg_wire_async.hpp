@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/pg_wire_async.hpp — Async Asio C++20 Coroutine PostgreSQL v3 Codec
+// server/wire/pg_wire_async.hpp — Async Asio C++20 Coroutine PostgreSQL v3 Codec
 // =============================================================================
 //
 // Private header shared strictly inside `src/server/` (`pg_wire.cpp`,
@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "common/status.hpp"
-#include "server/pg_wire.hpp"
+#include "server/wire/pg_wire.hpp"
 
 namespace rocksql::wire_async {
 

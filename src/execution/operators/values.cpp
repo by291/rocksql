@@ -2,7 +2,7 @@
 // execution/operators/values.cpp — Vectorized Inline Tuple Source
 // =============================================================================
 
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>

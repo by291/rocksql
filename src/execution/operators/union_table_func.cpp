@@ -2,7 +2,7 @@
 // execution/operators/union_table_func.cpp — UNION & Table-Function Operators
 // =============================================================================
 
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 #include <cstddef>
 #include <cstdint>

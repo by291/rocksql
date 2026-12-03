@@ -52,7 +52,7 @@
 //      early `LIMIT` termination or error).
 // =============================================================================
 
-#include "execution/window_setop_operators.hpp"
+#include "execution/operators/window_setop_operators.hpp"
 #include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>

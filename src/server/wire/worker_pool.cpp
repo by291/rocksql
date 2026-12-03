@@ -1,5 +1,5 @@
 // =============================================================================
-// server/worker_pool.cpp — Blocking-Aware Adaptive Worker Pool Implementation
+// server/wire/worker_pool.cpp — Blocking-Aware Adaptive Worker Pool Implementation
 // =============================================================================
 //
 // Implements `rocksql::WorkerPool` with strict lock-hierarchy discipline:
@@ -23,7 +23,7 @@
 //      remaining handle.
 // =============================================================================
 
-#include "server/worker_pool.hpp"
+#include "server/wire/worker_pool.hpp"
 
 #include <algorithm>
 #include <cassert>

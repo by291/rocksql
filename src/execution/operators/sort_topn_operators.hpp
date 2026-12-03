@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/sort_topn_operators.hpp — Spillable Sort & Bounded TopN Operators
+// execution/operators/sort_topn_operators.hpp — Spillable Sort & Bounded TopN Operators
 // =============================================================================
 //
 // Declares sorting pipeline breakers:

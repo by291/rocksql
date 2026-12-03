@@ -2,7 +2,7 @@
 // execution/operators/update.cpp — Two-Path MVCC Update Sink
 // =============================================================================
 
-#include "execution/dml_operators.hpp"
+#include "execution/operators/dml_operators.hpp"
 #include "execution/operators/update_plan_buffer.hpp"
 
 #include <algorithm>

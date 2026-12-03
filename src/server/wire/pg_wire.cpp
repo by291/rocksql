@@ -1,10 +1,10 @@
 // =============================================================================
-// server/pg_wire.cpp — PostgreSQL v3 Message Decoders & Backend Frame Encoders
+// server/wire/pg_wire.cpp — PostgreSQL v3 Message Decoders & Backend Frame Encoders
 // =============================================================================
 //
 // Implements PostgreSQL v3.0 startup negotiation, typed frontend message
 // decoding (`ReadMessage` -> `FrontendMessage` variant), and backend response
-// frame serialization on top of `server/wire_codec.hpp`.
+// frame serialization on top of `server/wire/wire_codec.hpp`.
 //
 // Both the synchronous `PgWire` fd API (used directly by unit tests) and the
 // asynchronous C++20 coroutine `wire_async` API (used by `PgConnection` and
@@ -15,8 +15,8 @@
 // include the 4 bytes of the length field itself, but exclude any 1-byte tag.
 // =============================================================================
 
-#include "server/pg_wire.hpp"
-#include "server/pg_wire_async.hpp"
+#include "server/wire/pg_wire.hpp"
+#include "server/wire/pg_wire_async.hpp"
 
 #include <arpa/inet.h>
 #include <asio/as_tuple.hpp>
@@ -40,7 +40,7 @@
 #include <vector>
 
 #include "execution/data_chunk.hpp"
-#include "server/wire_codec.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 namespace {

@@ -33,7 +33,7 @@
 //        deterministic `Close()` / destructor cleanup.
 // =============================================================================
 
-#include "execution/join_operators.hpp"
+#include "execution/operators/join_operators.hpp"
 #include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>

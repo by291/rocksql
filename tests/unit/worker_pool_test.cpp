@@ -29,7 +29,7 @@
 #include <thread>
 
 #include "common/blocking_wait_scope.hpp"
-#include "server/worker_pool.hpp"
+#include "server/wire/worker_pool.hpp"
 
 namespace rocksql {
 namespace {

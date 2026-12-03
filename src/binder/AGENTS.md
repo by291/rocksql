@@ -5,7 +5,8 @@ Read root `AGENTS.md` first. This file covers `binder`-specific invariants.
 ## File Ownership & Visibility
 - `binder.hpp` is the sole public API; `binder_internal.hpp` MUST NEVER be included outside `src/binder/`.
 - Split cleanly by responsibility:
-  - `binder.cpp`: DDL/DML/utility statements, `BindContext` scope, view dependency collection (`CollectView*Deps`), `Bind` / `BindWithParams`.
+  - `binder.cpp`: `BindContext` scope, view dependency collection (`CollectView*Deps`), `Bind` / `BindWithParams`.
+  - `bind_ddl.cpp` & `bind_dml.cpp`: DDL statements/constraints/views/types and DML (`INSERT`/`ON CONFLICT`/`RETURNING`/`UPDATE`/`DELETE`) binding.
   - `bind_select.cpp`: CTEs (non-recursive & `WITH RECURSIVE`), `FROM`/`JOIN`, set operations, `VALUES`, projection/`*` expansion, grouping, window validation, `ORDER BY`/`LIMIT`.
   - `bind_expr.cpp`: Scalar expressions, column refs, casts, `CASE`/`COALESCE`, subqueries, coercion helpers.
   - `bind_functions.cpp`: Declarative SQL / aggregate / `pg_catalog` function binding registry.

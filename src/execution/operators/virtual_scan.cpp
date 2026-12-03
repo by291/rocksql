@@ -2,7 +2,7 @@
 // execution/operators/virtual_scan.cpp — Vectorized Virtual `pg_catalog` Scan
 // =============================================================================
 
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>

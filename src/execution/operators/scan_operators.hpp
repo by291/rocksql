@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/scan_operators.hpp — Scan, Streaming, Row-Lock & Union Operators
+// execution/operators/scan_operators.hpp — Scan, Streaming, Row-Lock & Union Operators
 // =============================================================================
 //
 // Declares leaf scan sources, streaming row operators, pessimistic row-locking,

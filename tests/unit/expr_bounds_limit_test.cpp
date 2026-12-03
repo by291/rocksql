@@ -32,7 +32,7 @@
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
 #include "planner/logical_plan.hpp"

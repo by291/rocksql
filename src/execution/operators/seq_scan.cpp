@@ -2,7 +2,7 @@
 // execution/operators/seq_scan.cpp — MVCC Vectorized Sequential Table Scan
 // =============================================================================
 
-#include "execution/scan_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 #include <utility>
 
