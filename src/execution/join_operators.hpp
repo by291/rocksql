@@ -1,0 +1,713 @@
+#pragma once
+
+// =============================================================================
+// execution/join_operators.hpp — Hash, Nested-Loop, INLJ & Merge Join Operators
+// =============================================================================
+//
+// Declares join physical operators and shared state:
+//   - Hash Join:        `HashJoinProbeLocalState`, `HashJoinState`,
+//                       `HashJoinBuildSink`, `HashJoinProbeOp`,
+//                       `HashJoinProbeLocalSink`, `HashJoinProbeSink`,
+//                       `HashJoinUnmatchedSource`
+//   - Nested-Loop Join: `NestedLoopJoinState`, `NestedLoopBuildSink`,
+//                       `NestedLoopProbeOp`, `NestedLoopProbeSink`,
+//                       `NestedLoopUnmatchedSource`
+//   - Index Nested Loop:`IndexNestedLoopProbeOp`
+//   - Sort-Merge Join:  `MergeJoinSource`
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/hash_table.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/operator_base.hpp"
+#include "execution/runtime_filter.hpp"
+#include "execution/scan_operators.hpp"
+#include "execution/tuple_data_collection.hpp"
+#include "planner/logical_plan.hpp"
+#include "txn/spill_store.hpp"
+
+namespace rocksql {
+
+struct PhysicalPlanNode;
+class Pipeline;
+
+namespace detail {
+struct PipelineTelemetryTable;
+}  // namespace detail
+
+// Per-worker mutable cursor & candidate-batch buffer for lock-free parallel
+// `HashJoinProbeOp` execution against a read-only in-memory `HashJoinState`.
+struct HashJoinProbeLocalState {
+  static constexpr uint64_t kNoNext = UINT64_MAX;
+
+  DataChunk cand_chunk;
+  bool has_active_probe_input = false;
+  size_t probe_cursor = 0;
+  uint64_t chain_cursor = kNoNext;
+  std::vector<uint64_t> probe_heads;
+  std::vector<uint8_t> probe_matched;
+  std::vector<uint64_t> cand_build_indices;
+  std::vector<size_t> cand_probe_rows;
+  std::vector<size_t> direct_unmatched_probes;
+  std::vector<size_t> finished_cand_probes;
+
+  void ResetCursor() noexcept {
+    has_active_probe_input = false;
+    probe_cursor = 0;
+    chain_cursor = kNoNext;
+    probe_heads.clear();
+    probe_matched.clear();
+  }
+};
+
+// Shared compact-row & Grace Hash Join state passed across `HashJoinBuildSink`,
+// `HashJoinProbeOp` / `HashJoinProbeSink`, and `HashJoinUnmatchedSource`.
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so all collections/HTs/aux vectors release
+//   bytes before `tracker` destructs; all `SequentialSpillFile` members are
+//   declared BEFORE `SequentialSpillFile::Reader` members, and `Cleanup()`
+//   resets readers strictly before closing/unlinking spill files.
+struct HashJoinState {
+  static constexpr size_t kNumPartitions = 16;
+  static constexpr uint32_t kMaxPartitionDepth = 4;
+  static constexpr uint64_t kNoNext = UINT64_MAX;
+
+  // Flat FIFO bucket list head/tail indices inside `build_tuples`.
+  struct KeyBucket {
+    uint64_t head = kNoNext;
+    uint64_t tail = kNoNext;
+  };
+
+  struct PendingPair {
+    SequentialSpillFile build_file;
+    SequentialSpillFile probe_file;
+    uint32_t depth = 0;
+  };
+
+  explicit HashJoinState(const ExecContext* ctx = nullptr,
+                         detail::PipelineTelemetryTable* tel = nullptr,
+                         const PhysicalPlanNode* node = nullptr);
+  ~HashJoinState() noexcept;
+
+  HashJoinState(const HashJoinState&) = delete;
+  HashJoinState& operator=(const HashJoinState&) = delete;
+
+  void InitLayouts(std::vector<LogicalType> key_col_types);
+  void InitResidualChunkFor(DataChunk* target_cand_chunk) const;
+  void InitResidualChunk();
+  void SyncAuxTrackedBytes() noexcept;
+  void ReleaseInMemoryBuild() noexcept;
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  // Merges parallel worker-local build states into `*this` before `Finalize()`.
+  [[nodiscard]] Status CombineBuildStates(
+      std::vector<std::shared_ptr<HashJoinState>>* local_states);
+
+  // Prepares spilled `(build, probe)` partition pairs for streaming join
+  // draining (idempotent; called by `HashJoinProbeOp::Drain()` or
+  // `HashJoinProbeSink::Finalize()`).
+  [[nodiscard]] Status PrepareSpilledPairs();
+
+  // Shared vectorized probe core operating over `(key_vecs, probe_payload_vecs)`
+  // against the currently resident `build_tuples` / `build_ht`.
+  [[nodiscard]] Result<OperatorResult> ProbeBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed, HashJoinProbeLocalState* local,
+      std::vector<uint8_t>* build_matched_out = nullptr) const;
+
+  [[nodiscard]] Result<OperatorResult> ProbeSemiAntiBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
+
+  [[nodiscard]] Result<OperatorResult> ProbeMarkBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
+
+  [[nodiscard]] Result<OperatorResult> ProbeSingleBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
+
+  [[nodiscard]] bool PreservesUnmatchedProbe() const noexcept {
+    return probe_outer || join_type == JoinType::ANTI ||
+           join_type == JoinType::MARK || join_type == JoinType::SINGLE;
+  }
+
+  void ResetActiveProbeCursor() noexcept { spilled_probe_local.ResetCursor(); }
+
+  // Streams the next output batch across spilled Grace Hash Join partition
+  // pairs, unmatched build rows, `null_key_build_file`, and
+  // `unmatched_probe_file`.
+  [[nodiscard]] Result<SourceResult> NextSpilledOutputChunk(DataChunk* output);
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  JoinType join_type = JoinType::INNER;
+  bool build_outer = false;
+  bool probe_outer = false;
+  bool output_build_first = true;
+  std::vector<LogicalType> key_types;
+  std::vector<LogicalType> build_types;
+  std::vector<LogicalType> probe_types;
+  std::vector<LogicalType> output_types;
+
+  RowLayout key_layout;
+  RowLayout build_layout;
+  RowLayout probe_layout;
+  bool layouts_initialized = false;
+
+  std::unique_ptr<BoundExpr> residual_condition;
+
+  std::vector<bool> null_safe_keys;
+  std::unique_ptr<BoundExpr> mark_test_expr;
+  bool mark_null_aware = false;
+  bool mark_uncorrelated_equi = false;
+  uint64_t total_build_rows = 0;
+  bool build_has_null_key = false;
+
+  std::vector<RuntimeFilterBuildSpec> rf_builds;
+  std::vector<std::shared_ptr<RuntimeFilterState>> spilled_rf_states;
+
+  std::unique_ptr<TupleDataCollection> build_tuples;
+  LinearProbingHashTable build_ht;
+  std::vector<KeyBucket> key_buckets;
+  std::vector<uint64_t> next_in_chain;
+  std::vector<uint8_t> build_matched;
+  uint64_t tracked_aux_bytes = 0;
+
+  std::vector<DataChunk> probe_output_chunks;
+
+  // Spilled Grace-Hash partition files (declared BEFORE all `Reader`s).
+  std::vector<SequentialSpillFile> build_partitions;
+  std::vector<SequentialSpillFile> probe_partitions;
+  SequentialSpillFile null_key_build_file;
+  SequentialSpillFile unmatched_probe_file;
+  std::vector<PendingPair> pending_pairs;
+
+  enum class SpillPhase : uint8_t {
+    UNINITIALIZED = 0,
+    STREAM_UNMATCHED_PROBES,
+    LOAD_NEXT_PAIR,
+    STREAM_EMPTY_PROBE_BUILD,
+    STREAM_EMPTY_BUILD_PROBE,
+    PROBE_ACTIVE_PAIR,
+    EMIT_UNMATCHED_BUILD,
+    STREAM_NULL_KEY_BUILD,
+    DONE,
+  };
+
+  SpillPhase spill_phase = SpillPhase::UNINITIALIZED;
+  SequentialSpillFile active_build_file;
+  SequentialSpillFile active_probe_file;
+  uint32_t active_pair_depth = 0;
+  uint64_t active_pair_seed = 0;
+  uint64_t active_unmatched_build_cursor = 0;
+
+  SequentialSpillFile::Reader active_build_reader;
+  SequentialSpillFile::Reader active_probe_reader;
+  SequentialSpillFile::Reader null_key_build_reader;
+  SequentialSpillFile::Reader unmatched_probe_reader;
+
+  HashJoinProbeLocalState spilled_probe_local;
+  DataChunk spilled_probe_chunk;
+  bool spilled_probe_batch_active = false;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool spilled = false;
+  bool pairs_prepared = false;
+  bool build_finalized = false;
+  bool probe_finalized = false;
+  bool closed = false;
+};
+
+// Build-side pipeline sink materializing `children[0]` rows into `HashJoinState`
+// (`TupleDataCollection` + `LinearProbingHashTable`), transitioning to 16-way
+// Grace-Hash partitioning when `work_mem` is exceeded.
+class HashJoinBuildSink final : public PhysicalSink {
+ public:
+  HashJoinBuildSink(std::shared_ptr<HashJoinState> state,
+                    std::vector<std::unique_ptr<BoundExpr>> build_keys,
+                    const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+  [[nodiscard]] std::unique_ptr<HashJoinBuildSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
+  [[nodiscard]] const std::shared_ptr<HashJoinState>& state() const noexcept {
+    return state_;
+  }
+
+ private:
+  [[nodiscard]] Status TransitionBuildToSpill(std::string* jsonb_scratch,
+                                              std::string* spill_buf);
+
+  std::shared_ptr<HashJoinState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> build_keys_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Streaming hash-probe operator supporting `INNER`, `LEFT`, `RIGHT`, `FULL`,
+// `SEMI`, `ANTI`, `MARK`, and `SINGLE` semantics, `output_build_first` column
+// ordering, optional `residual_condition` filtering, unbounded fan-out via
+// `HAVE_MORE_OUTPUT`, and post-EOF Grace Hash Join draining via `Drain()`.
+class HashJoinProbeOp final : public PhysicalOperator {
+ public:
+  HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
+                  std::vector<std::unique_ptr<BoundExpr>> probe_keys,
+                  std::unique_ptr<BoundExpr> residual_condition,
+                  const ExecContext* exec_ctx = nullptr,
+                  bool owns_shared_cleanup = true,
+                  std::vector<uint8_t>* local_build_matched = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return state_->output_types;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
+  void Close() noexcept override;
+
+  [[nodiscard]] std::unique_ptr<HashJoinProbeOp> CloneForWorker(
+      std::vector<uint8_t>* local_build_matched = nullptr) const;
+
+  [[nodiscard]] bool IsSpilled() const noexcept {
+    return state_ != nullptr && state_->spilled;
+  }
+
+ private:
+  [[nodiscard]] Result<OperatorResult> PartitionSpilledProbeBatch(
+      const DataChunk& input, DataChunk* output);
+
+  std::shared_ptr<HashJoinState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> probe_keys_;
+  const ExecContext* exec_ctx_ = nullptr;
+  bool owns_shared_cleanup_ = true;
+  std::vector<uint8_t>* local_build_matched_ = nullptr;
+  HashJoinProbeLocalState probe_local_;
+  std::vector<Vector> active_key_vecs_;
+};
+
+// Worker-local probe sink used during parallel in-memory `build_outer == true`
+// (`LEFT`/`FULL`) probe stages.
+class HashJoinProbeLocalSink final : public PhysicalSink {
+ public:
+  HashJoinProbeLocalSink(std::shared_ptr<HashJoinState> state,
+                         const HashJoinProbeOp& template_probe_op);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override { return Status::Ok(); }
+
+  std::vector<DataChunk> local_probe_output_chunks;
+  std::vector<uint8_t> local_build_matched;
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  std::unique_ptr<HashJoinProbeOp> local_probe_op_;
+};
+
+// Probe-side pipeline sink used when `state_->build_outer == true` (`LEFT` or
+// `FULL` in `(Build, Probe)` orientation).
+class HashJoinProbeSink final : public PhysicalSink {
+ public:
+  HashJoinProbeSink(std::shared_ptr<HashJoinState> state,
+                    std::vector<std::unique_ptr<BoundExpr>> probe_keys,
+                    std::unique_ptr<BoundExpr> residual_condition,
+                    const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+  [[nodiscard]] bool IsSpilled() const noexcept {
+    return state_ != nullptr && state_->spilled;
+  }
+  [[nodiscard]] std::unique_ptr<HashJoinProbeLocalSink> CreateWorkerSink()
+      const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  HashJoinProbeOp probe_op_;
+  DataChunk unused_spill_out_;
+};
+
+// Downstream source paired with `HashJoinProbeSink` when `build_outer == true`.
+class HashJoinUnmatchedSource final : public PhysicalSource {
+ public:
+  HashJoinUnmatchedSource(std::shared_ptr<HashJoinState> state,
+                          std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t probe_chunk_cursor_ = 0;
+  uint64_t build_cursor_ = 0;
+};
+
+// Shared right-side compact materialization and match tracking state for
+// `PhysicalNestedLoopJoin`.
+struct NestedLoopJoinState {
+  explicit NestedLoopJoinState(const ExecContext* ctx = nullptr,
+                               detail::PipelineTelemetryTable* tel = nullptr,
+                               const PhysicalPlanNode* node = nullptr);
+  ~NestedLoopJoinState() noexcept;
+
+  NestedLoopJoinState(const NestedLoopJoinState&) = delete;
+  NestedLoopJoinState& operator=(const NestedLoopJoinState&) = delete;
+
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+
+  JoinType join_type = JoinType::INNER;
+  bool left_outer = false;
+  bool right_outer = false;
+  std::vector<LogicalType> left_types;
+  std::vector<LogicalType> right_types;
+  std::vector<LogicalType> output_types;
+
+  RowLayout right_layout;
+  std::unique_ptr<TupleDataCollection> right_tuples;
+  std::vector<uint8_t> right_matched;
+  uint64_t tracked_matched_bytes = 0;
+  std::vector<DataChunk> probe_output_chunks;
+
+  bool build_finalized = false;
+  bool probe_finalized = false;
+  bool closed = false;
+};
+
+// Right-side build sink materializing `children[1]` rows into compact
+// `TupleDataCollection` storage for nested-loop join.
+class NestedLoopBuildSink final : public PhysicalSink {
+ public:
+  explicit NestedLoopBuildSink(std::shared_ptr<NestedLoopJoinState> state,
+                               const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<NestedLoopJoinState> state_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Streaming nested-loop probe operator evaluating `CROSS`, `SEMI`, `ANTI`,
+// `MARK`, `SINGLE`, or arbitrary non-equi `condition` predicates.
+class NestedLoopProbeOp final : public PhysicalOperator {
+ public:
+  NestedLoopProbeOp(std::shared_ptr<NestedLoopJoinState> state,
+                    std::unique_ptr<BoundExpr> condition,
+                    const ExecContext* exec_ctx = nullptr,
+                    std::unique_ptr<BoundExpr> mark_test_expr = nullptr,
+                    bool mark_null_aware = false);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return state_->output_types;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  [[nodiscard]] Result<OperatorResult> ExecuteSemiAnti(const DataChunk& input,
+                                                        DataChunk* output);
+  [[nodiscard]] Result<OperatorResult> ExecuteMark(const DataChunk& input,
+                                                   DataChunk* output);
+  [[nodiscard]] Result<OperatorResult> ExecuteSingle(const DataChunk& input,
+                                                     DataChunk* output);
+  void ResetInputCursor() noexcept;
+
+  std::shared_ptr<NestedLoopJoinState> state_;
+  std::unique_ptr<BoundExpr> condition_;
+  std::unique_ptr<BoundExpr> mark_test_expr_;
+  bool mark_null_aware_ = false;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t left_cursor_ = 0;
+  uint64_t right_cursor_ = 0;
+  std::vector<uint8_t> left_matched_;
+
+  DataChunk cand_chunk_;
+  std::vector<size_t> cand_left_rows_;
+  std::vector<uint64_t> cand_right_indices_;
+  std::vector<size_t> finished_left_rows_;
+};
+
+// Probe-side sink used when `state_->right_outer == true` (`RIGHT` or `FULL`).
+class NestedLoopProbeSink final : public PhysicalSink {
+ public:
+  NestedLoopProbeSink(std::shared_ptr<NestedLoopJoinState> state,
+                      std::unique_ptr<BoundExpr> condition,
+                      const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<NestedLoopJoinState> state_;
+  NestedLoopProbeOp probe_op_;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Downstream source emitting probe-phase batches followed by unmatched right
+// build rows (NULL-padded on left columns) for `RIGHT` / `FULL` nested-loop
+// joins.
+class NestedLoopUnmatchedSource final : public PhysicalSource {
+ public:
+  NestedLoopUnmatchedSource(std::shared_ptr<NestedLoopJoinState> state,
+                            std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  std::shared_ptr<NestedLoopJoinState> state_;
+  std::vector<LogicalType> output_types_;
+  size_t probe_chunk_cursor_ = 0;
+  uint64_t right_cursor_ = 0;
+};
+
+// Streaming Index Nested Loop Join probe operator.
+class IndexNestedLoopProbeOp final : public PhysicalOperator {
+ public:
+  IndexNestedLoopProbeOp(
+      JoinType join_type, bool output_outer_first,
+      std::vector<LogicalType> outer_types,
+      std::vector<LogicalType> inner_types,
+      std::vector<LogicalType> output_types,
+      std::shared_ptr<const TableCatalogEntry> inner_table,
+      IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+      std::unique_ptr<BoundExpr> inner_residual_filter,
+      std::unique_ptr<BoundExpr> residual_condition, const Transaction* txn,
+      const ExecContext* exec_ctx = nullptr,
+      detail::PipelineTelemetryTable* telemetry = nullptr,
+      const PhysicalPlanNode* inner_plan_node = nullptr);
+
+  ~IndexNestedLoopProbeOp() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+
+  void Close() noexcept override;
+
+ private:
+  struct EvaluatedRangeVectors {
+    std::vector<Vector> eq_vecs;
+    std::optional<Vector> low_vec;
+    bool low_inclusive = true;
+    std::optional<Vector> high_vec;
+    bool high_inclusive = true;
+    bool is_point_lookup = false;
+  };
+
+  [[nodiscard]] Status EvaluateChunkRanges(const DataChunk& input);
+  [[nodiscard]] std::vector<PhysicalIndexScan::ResolvedRange>
+  SliceRowRanges(size_t outer_row) const;
+  [[nodiscard]] Status EvaluateInnerFilter();
+  [[nodiscard]] Result<bool> EvaluateJoinResidual(const DataChunk& outer_chunk,
+                                                  size_t outer_row,
+                                                  size_t inner_row);
+  void AppendMatchedRow(const DataChunk& outer_chunk, size_t outer_row,
+                        size_t inner_row, DataChunk* output,
+                        size_t out_row) const;
+  void AppendUnmatchedOuterRow(const DataChunk& outer_chunk, size_t outer_row,
+                               DataChunk* output, size_t out_row) const;
+
+  JoinType join_type_ = JoinType::INNER;
+  bool output_outer_first_ = true;
+  std::vector<LogicalType> outer_types_;
+  std::vector<LogicalType> inner_types_;
+  std::vector<LogicalType> output_types_;
+
+  IndexScanSpec lookup_spec_;
+  std::unique_ptr<BoundExpr> inner_residual_filter_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+  PhysicalIndexScan inner_scan_;
+  const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* inner_plan_node_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t outer_cursor_ = 0;
+  bool probe_active_ = false;
+  bool inner_scan_exhausted_ = false;
+  bool outer_matched_ = false;
+
+  std::vector<EvaluatedRangeVectors> chunk_range_vecs_;
+  DataChunk inner_chunk_;
+  size_t inner_row_cursor_ = 0;
+  std::vector<uint8_t> inner_filter_passed_;
+  DataChunk residual_cand_chunk_;
+};
+
+// Streaming Sort-Merge Join Source (`MergeJoinSource`).
+//
+// Member Destruction Order Invariant:
+//   - `tracker_` is declared BEFORE `right_group_tuples_` and
+//     `right_matched_flags_`.
+//   - `group_spill_file_` is declared BEFORE `group_spill_reader_`.
+class MergeJoinSource final : public PhysicalSource {
+ public:
+  MergeJoinSource(JoinType join_type,
+                  std::unique_ptr<Pipeline> left_pipe,
+                  std::unique_ptr<Pipeline> right_pipe,
+                  std::vector<LogicalType> left_types,
+                  std::vector<LogicalType> right_types,
+                  std::vector<LogicalType> output_types,
+                  std::vector<std::unique_ptr<BoundExpr>> left_keys,
+                  std::vector<std::unique_ptr<BoundExpr>> right_keys,
+                  std::vector<SortOrderSpec> key_order_specs,
+                  std::unique_ptr<BoundExpr> residual_condition,
+                  const ExecContext* exec_ctx = nullptr,
+                  detail::PipelineTelemetryTable* telemetry = nullptr,
+                  const PhysicalPlanNode* plan_node = nullptr);
+
+  ~MergeJoinSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  enum class State : uint8_t {
+    INIT = 0,
+    MERGE_ADVANCE = 1,
+    EMIT_GROUP_MATCHES = 2,
+    EMIT_UNMATCHED_RIGHT_GROUP = 3,
+    DRAIN_LEFT_TAIL = 4,
+    DRAIN_RIGHT_TAIL = 5,
+    DONE = 6,
+  };
+
+  struct StreamCursor {
+    Pipeline* pipe = nullptr;
+    std::vector<std::unique_ptr<BoundExpr>> key_exprs;
+    DataChunk data_chunk;
+    std::vector<Vector> key_vecs;
+    size_t row_idx = 0;
+    bool valid = false;
+    bool eof = false;
+
+    [[nodiscard]] Status Advance(const ExecContext* exec_ctx);
+    [[nodiscard]] bool CurrentKeyHasNull() const noexcept;
+  };
+
+  [[nodiscard]] Status LoadRightGroup();
+  void ClearRightGroup() noexcept;
+  [[nodiscard]] Status RewindRightGroupReader();
+  [[nodiscard]] Result<const uint8_t*> ReadNextGroupRightRow();
+  [[nodiscard]] Result<bool> EvaluateResidual(const uint8_t* right_row_ptr);
+  void WriteLeftCells(DataChunk* out, size_t out_row) const;
+  void WriteRightCursorCells(DataChunk* out, size_t out_row) const;
+  void WriteNullRange(DataChunk* out, size_t start_col, size_t col_count,
+                      size_t out_row) const;
+  void ReportTelemetry() noexcept;
+
+  MemoryTracker tracker_;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string spill_dir_;
+
+  JoinType join_type_ = JoinType::INNER;
+  std::vector<LogicalType> left_types_;
+  std::vector<LogicalType> right_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<SortOrderSpec> key_order_specs_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+
+  RowLayout key_layout_;
+  RowLayout right_layout_;
+  RowLayout::RowBuffer group_key_buf_;
+  RowLayout::RowBuffer spill_right_row_buf_;
+
+  // `group_spill_file_` declared BEFORE `group_spill_reader_`!
+  SequentialSpillFile group_spill_file_;
+  std::optional<SequentialSpillFile::Reader> group_spill_reader_;
+  std::unique_ptr<TupleDataCollection> right_group_tuples_;
+  std::vector<uint8_t> right_matched_flags_;
+  uint64_t matched_flags_tracked_bytes_ = 0;
+  std::string spill_rec_buf_;
+
+  bool group_spilled_ = false;
+  uint64_t group_row_count_ = 0;
+  uint64_t group_scan_pos_ = 0;
+  bool left_row_matched_ = false;
+
+  std::unique_ptr<Pipeline> left_pipe_;
+  std::unique_ptr<Pipeline> right_pipe_;
+  StreamCursor left_cursor_;
+  StreamCursor right_cursor_;
+
+  DataChunk eval_chunk_;
+  Vector eval_out_;
+  bool eval_chunk_init_ = false;
+
+  State state_ = State::INIT;
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  bool closed_ = false;
+};
+
+}  // namespace rocksql

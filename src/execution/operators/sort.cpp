@@ -23,7 +23,8 @@
 //     or error.
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/sort_topn_operators.hpp"
+#include "execution/spill_partition_set.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -116,26 +117,8 @@ SortState::SortState(const ExecContext* ctx,
 SortState::~SortState() noexcept { Cleanup(); }
 
 void SortState::ReportTelemetry() noexcept {
-  if (telemetry == nullptr || plan_node == nullptr) {
-    return;
-  }
-
-  const uint64_t total_spilled = tracker.spilled_bytes();
-  const uint32_t total_runs = tracker.spill_count();
-  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
-                                     ? (total_spilled - reported_spilled_bytes)
-                                     : 0;
-  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
-                                  ? (total_runs - reported_spill_runs)
-                                  : 0;
-
-  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
-                                 runs_delta);
-  }
-
-  reported_spilled_bytes = total_spilled;
-  reported_spill_runs = total_runs;
+  ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
+                       &reported_spill_runs);
 }
 
 SequentialSpillFile& SortState::ActiveSpillFile() {

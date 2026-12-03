@@ -1,0 +1,260 @@
+#pragma once
+
+// =============================================================================
+// execution/window_setop_operators.hpp — Set Operations & Window Operators
+// =============================================================================
+//
+// Declares analytical set-op and window operators:
+//   - Set Operations: `SetOpState`, `SetOpSink`, `SetOpSource`
+//                     (`INTERSECT [ALL]`, `EXCEPT [ALL]`)
+//   - Window:         `PhysicalWindowOperator` (partition-streaming window
+//                     frames, segment-tree aggregates & 2-pass spill)
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/hash_table.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/operator_base.hpp"
+#include "execution/tuple_data_collection.hpp"
+#include "parser/ast.hpp"
+#include "txn/spill_store.hpp"
+
+namespace rocksql {
+
+struct PhysicalPlanNode;
+
+namespace detail {
+struct PipelineTelemetryTable;
+}  // namespace detail
+
+// Shared compact-row & 16-way Grace-Hash spilled state passed from
+// `SetOpSink(left)` + `SetOpSink(right)` to `SetOpSource`.
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so `left_tuples`, `ht`, and all spill files
+//   release tracked bytes before `tracker` destructs.
+struct SetOpState {
+  static constexpr size_t kNumPartitions = 16;
+  static constexpr uint32_t kMaxPartitionDepth = 4;
+
+  struct PendingPartition {
+    SequentialSpillFile left_file;
+    SequentialSpillFile right_file;
+    uint32_t depth = 0;
+  };
+
+  SetOpState(ast::SetOpKind set_op, std::vector<LogicalType> out_types,
+             const ExecContext* ctx = nullptr,
+             detail::PipelineTelemetryTable* tel = nullptr,
+             const PhysicalPlanNode* node = nullptr);
+  ~SetOpState() noexcept;
+
+  SetOpState(const SetOpState&) = delete;
+  SetOpState& operator=(const SetOpState&) = delete;
+
+  void SyncCountVecTrackedBytes() noexcept;
+  void ResetActiveInMemory() noexcept;
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  ast::SetOpKind op = ast::SetOpKind::INTERSECT;
+  std::vector<LogicalType> output_types;
+  RowLayout row_layout;
+  RowLayout spill_layout;
+
+  std::unique_ptr<TupleDataCollection> left_tuples;
+  LinearProbingHashTable ht;
+  std::vector<int64_t> left_counts;
+  std::vector<int64_t> right_counts;
+  uint64_t tracked_count_vec_bytes = 0;
+
+  std::vector<SequentialSpillFile> left_partitions;
+  std::vector<SequentialSpillFile> right_partitions;
+  std::vector<PendingPartition> pending_partitions;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool spilled = false;
+  bool finalized = false;
+  bool closed = false;
+};
+
+// Blocking sink for left (`is_right = false`) or right (`is_right = true`)
+// branch of `PhysicalSetOpNode`.
+class SetOpSink final : public PhysicalSink {
+ public:
+  SetOpSink(std::shared_ptr<SetOpState> state, bool is_right,
+            const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<SetOpState> state_;
+  bool is_right_ = false;
+  const ExecContext* exec_ctx_ = nullptr;
+};
+
+// Streaming source emitting surviving `INTERSECT [ALL]` / `EXCEPT [ALL]` rows
+// across `kStandardVectorSize` chunks, draining spilled Grace-Hash partitions
+// one at a time with recursive skew splitting.
+class SetOpSource final : public PhysicalSource {
+ public:
+  SetOpSource(std::shared_ptr<SetOpState> state,
+              std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  [[nodiscard]] Status LoadNextPartition();
+
+  std::shared_ptr<SetOpState> state_;
+  std::vector<LogicalType> output_types_;
+  uint64_t emit_row_idx_ = 0;
+  int64_t emit_copies_remaining_ = 0;
+};
+
+// Streaming in-pipeline window operator (`PhysicalOperator`) evaluating one or
+// more `BoundWindowExpr`s sharing identical `(partition_by, order_by)` keys.
+//
+// Member Destruction Order Invariant:
+//   `tracker_` is declared FIRST; `SequentialSpillFile` members are declared
+//   strictly BEFORE `SequentialSpillFile::Reader` members, and `Close()`
+//   resets readers before closing/unlinking spill files.
+class PhysicalWindowOperator final : public PhysicalOperator {
+ public:
+  PhysicalWindowOperator(
+      std::vector<std::unique_ptr<BoundExpr>> partition_by,
+      std::vector<BoundOrderByItem> order_by,
+      std::vector<std::unique_ptr<BoundWindowExpr>> windows,
+      std::vector<LogicalType> child_types,
+      std::vector<LogicalType> output_types,
+      const ExecContext* exec_ctx = nullptr,
+      detail::PipelineTelemetryTable* telemetry = nullptr,
+      const PhysicalPlanNode* plan_node = nullptr);
+  ~PhysicalWindowOperator() noexcept override;
+
+  PhysicalWindowOperator(const PhysicalWindowOperator&) = delete;
+  PhysicalWindowOperator& operator=(const PhysicalWindowOperator&) = delete;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  struct StreamingAggSlot {
+    AggregateExecSpec spec;
+    std::vector<uint8_t> buf;
+    bool initialized = false;
+
+    StreamingAggSlot() = default;
+    ~StreamingAggSlot() noexcept;
+    StreamingAggSlot(const StreamingAggSlot&) = delete;
+    StreamingAggSlot& operator=(const StreamingAggSlot&) = delete;
+    StreamingAggSlot(StreamingAggSlot&& other) noexcept;
+    StreamingAggSlot& operator=(StreamingAggSlot&& other) noexcept;
+
+    [[nodiscard]] uint8_t* StatePtr() noexcept;
+    [[nodiscard]] const uint8_t* StatePtr() const noexcept;
+    void Init(AggregateExecSpec s);
+    void Destroy() noexcept;
+  };
+
+  [[nodiscard]] Status SpillActivePartition();
+  [[nodiscard]] Status PreparePartitionForEmit();
+  [[nodiscard]] Status EvaluateInMemoryPartition();
+  [[nodiscard]] bool AllWindowsSpillStreamEligible() const noexcept;
+  [[nodiscard]] Status PrepareSpilledStreamingPartition();
+  [[nodiscard]] Status EmitNextOutputBatch(DataChunk* output);
+  [[nodiscard]] Status EmitNextSpilledStreamBatch(DataChunk* output);
+  void ResetEmitState() noexcept;
+  void ReportTelemetry() noexcept;
+
+  MemoryTracker tracker_;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string spill_dir_;
+
+  std::vector<std::unique_ptr<BoundExpr>> partition_by_;
+  std::vector<BoundOrderByItem> order_by_;
+  std::vector<std::unique_ptr<BoundWindowExpr>> windows_;
+  std::vector<LogicalType> child_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<LogicalType> win_types_;
+
+  RowLayout child_layout_;
+  RowLayout part_layout_;
+  RowLayout order_layout_;
+  RowLayout win_layout_;
+
+  bool has_active_partition_ = false;
+  bool active_spilled_ = false;
+  uint64_t active_row_count_ = 0;
+  uint64_t spill_seq_ = 0;
+  RowLayout::RowBuffer active_part_key_;
+  std::unique_ptr<TupleDataCollection> active_tuples_;
+  SequentialSpillFile active_spill_file_;
+
+  bool emitting_partition_ = false;
+  bool emit_is_spilled_stream_ = false;
+  uint64_t emit_total_rows_ = 0;
+  uint64_t emit_cursor_ = 0;
+  std::unique_ptr<TupleDataCollection> emit_tuples_;
+  std::unique_ptr<TupleDataCollection> emit_win_tuples_;
+
+  // `emit_spill_file_` declared BEFORE `emit_spill_reader_`.
+  SequentialSpillFile emit_spill_file_;
+  std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
+  std::vector<Value> stream_whole_part_values_;
+  std::vector<StreamingAggSlot> stream_running_aggs_;
+  std::vector<Value> stream_first_values_;
+  std::vector<Value> stream_last_values_;
+  RowLayout::RowBuffer stream_prev_order_key_;
+  bool stream_has_prev_order_key_ = false;
+  uint64_t stream_peer_start_ = 0;
+  uint64_t stream_peer_group_idx_ = 0;
+  std::vector<uint64_t> stream_peer_ends_;
+  std::vector<std::unordered_map<uint64_t, Value>> stream_multi_peer_aggs_;
+
+  size_t input_resume_row_ = 0;
+  std::string spill_serialize_buf_;
+
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  bool closed_ = false;
+};
+
+}  // namespace rocksql

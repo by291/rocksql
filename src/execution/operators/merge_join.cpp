@@ -22,7 +22,8 @@
 //     a candidate group).
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/join_operators.hpp"
+#include "execution/spill_partition_set.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -262,26 +263,8 @@ MergeJoinSource::MergeJoinSource(
 MergeJoinSource::~MergeJoinSource() { Close(); }
 
 void MergeJoinSource::ReportTelemetry() noexcept {
-  if (telemetry_ == nullptr || plan_node_ == nullptr) {
-    return;
-  }
-
-  const uint64_t total_spilled = tracker_.spilled_bytes();
-  const uint32_t total_runs = tracker_.spill_count();
-  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes_)
-                                     ? (total_spilled - reported_spilled_bytes_)
-                                     : 0;
-  const uint32_t runs_delta = (total_runs >= reported_spill_runs_)
-                                  ? (total_runs - reported_spill_runs_)
-                                  : 0;
-
-  if (tracker_.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry_->RecordMemoryStats(plan_node_, tracker_.peak_bytes(),
-                                  spilled_delta, runs_delta);
-  }
-
-  reported_spilled_bytes_ = total_spilled;
-  reported_spill_runs_ = total_runs;
+  ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
+                       &reported_spilled_bytes_, &reported_spill_runs_);
 }
 
 void MergeJoinSource::ClearRightGroup() noexcept {

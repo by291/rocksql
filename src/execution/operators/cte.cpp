@@ -15,7 +15,8 @@
 //     strictly after `CteMaterializeSink::Finalize()`.
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/cte_subquery_operators.hpp"
+#include "execution/spill_partition_set.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -104,26 +105,8 @@ Status CteMaterializeState::SpillResidentToDisk() {
 }
 
 void CteMaterializeState::ReportTelemetry() noexcept {
-  if (telemetry == nullptr || plan_node == nullptr) {
-    return;
-  }
-
-  const uint64_t total_spilled = tracker.spilled_bytes();
-  const uint32_t total_runs = tracker.spill_count();
-  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
-                                     ? (total_spilled - reported_spilled_bytes)
-                                     : 0;
-  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
-                                  ? (total_runs - reported_spill_runs)
-                                  : 0;
-
-  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
-                                 runs_delta);
-  }
-
-  reported_spilled_bytes = total_spilled;
-  reported_spill_runs = total_runs;
+  ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
+                       &reported_spill_runs);
 }
 
 void CteMaterializeState::Cleanup() noexcept {
@@ -655,27 +638,11 @@ void WorkingTableState::ReportTelemetry() noexcept {
   // When sharing `RecursiveUnionSource::tracker_`, telemetry is reported once
   // by `RecursiveUnionSource::ReportTelemetry()` so deltas are never double-
   // counted and peak memory reflects the true concurrent sum.
-  if (!owns_tracker || telemetry == nullptr || plan_node == nullptr ||
-      tracker == nullptr) {
+  if (!owns_tracker || tracker == nullptr) {
     return;
   }
-
-  const uint64_t total_spilled = tracker->spilled_bytes();
-  const uint32_t total_runs = tracker->spill_count();
-  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
-                                     ? (total_spilled - reported_spilled_bytes)
-                                     : 0;
-  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
-                                  ? (total_runs - reported_spill_runs)
-                                  : 0;
-
-  if (tracker->peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker->peak_bytes(),
-                                 spilled_delta, runs_delta);
-  }
-
-  reported_spilled_bytes = total_spilled;
-  reported_spill_runs = total_runs;
+  ReportSpillTelemetry(telemetry, plan_node, *tracker, &reported_spilled_bytes,
+                       &reported_spill_runs);
 }
 
 void WorkingTableState::Cleanup() noexcept {
@@ -1488,26 +1455,8 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
 }
 
 void RecursiveUnionSource::ReportTelemetry() noexcept {
-  if (telemetry_ == nullptr || plan_node_ == nullptr) {
-    return;
-  }
-
-  const uint64_t total_spilled = tracker_.spilled_bytes();
-  const uint32_t total_runs = tracker_.spill_count();
-  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes_)
-                                     ? (total_spilled - reported_spilled_bytes_)
-                                     : 0;
-  const uint32_t runs_delta = (total_runs >= reported_spill_runs_)
-                                  ? (total_runs - reported_spill_runs_)
-                                  : 0;
-
-  if (tracker_.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry_->RecordMemoryStats(plan_node_, tracker_.peak_bytes(),
-                                  spilled_delta, runs_delta);
-  }
-
-  reported_spilled_bytes_ = total_spilled;
-  reported_spill_runs_ = total_runs;
+  ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
+                       &reported_spilled_bytes_, &reported_spill_runs_);
 }
 
 void RecursiveUnionSource::Close() noexcept {

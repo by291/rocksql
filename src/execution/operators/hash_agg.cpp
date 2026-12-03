@@ -22,7 +22,8 @@
 //     partition unlink + `Close()` cleanup.
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/hash_agg_distinct_operators.hpp"
+#include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>
 
@@ -44,7 +45,7 @@
 namespace rocksql {
 namespace {
 
-constexpr size_t kCancelCheckStride = 1024;
+constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 
 constexpr bool IsPowerOfTwo(size_t value) noexcept {
   return value != 0 && (value & (value - 1)) == 0;
@@ -55,11 +56,11 @@ constexpr size_t AlignUp(size_t offset, size_t align) noexcept {
 }
 
 [[nodiscard]] constexpr uint64_t HashSeedForDepth(uint32_t depth) noexcept {
-  return static_cast<uint64_t>(depth) * 0x9e3779b97f4a7c15ULL;
+  return SpillHashSeedForDepth(depth);
 }
 
 [[nodiscard]] constexpr size_t PartitionOfHash(uint64_t hash) noexcept {
-  return static_cast<size_t>((hash >> 32) % HashAggState::kNumPartitions);
+  return SpillPartitionOfHash(hash, HashAggState::kNumPartitions);
 }
 
 // Allocates a group's over-aligned aggregate state buffer, placement-
@@ -977,26 +978,8 @@ void HashAggState::DestroyActiveGroups() noexcept {
 }
 
 void HashAggState::ReportTelemetry() noexcept {
-  if (telemetry == nullptr || plan_node == nullptr) {
-    return;
-  }
-
-  const uint64_t total_spilled = tracker.spilled_bytes();
-  const uint32_t total_runs = tracker.spill_count();
-  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
-                                     ? (total_spilled - reported_spilled_bytes)
-                                     : 0;
-  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
-                                  ? (total_runs - reported_spill_runs)
-                                  : 0;
-
-  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
-                                 runs_delta);
-  }
-
-  reported_spilled_bytes = total_spilled;
-  reported_spill_runs = total_runs;
+  ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
+                       &reported_spill_runs);
 }
 
 void HashAggState::Cleanup() noexcept {

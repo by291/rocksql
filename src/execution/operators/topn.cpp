@@ -24,7 +24,8 @@
 //     limit)` slicing in `TopNSource::GetData()`.
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/sort_topn_operators.hpp"
+#include "execution/spill_partition_set.hpp"
 
 #include <algorithm>
 #include <cstddef>

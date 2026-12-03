@@ -52,7 +52,8 @@
 //      early `LIMIT` termination or error).
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/window_setop_operators.hpp"
+#include "execution/spill_partition_set.hpp"
 
 #include <fmt/format.h>
 
@@ -1718,25 +1719,8 @@ PhysicalWindowOperator::PhysicalWindowOperator(
 PhysicalWindowOperator::~PhysicalWindowOperator() noexcept { Close(); }
 
 void PhysicalWindowOperator::ReportTelemetry() noexcept {
-  if (telemetry_ == nullptr || plan_node_ == nullptr) {
-    return;
-  }
-
-  const uint64_t total_spilled = tracker_.spilled_bytes();
-  const uint32_t total_runs = tracker_.spill_count();
-  const uint64_t delta_bytes =
-      (total_spilled > reported_spilled_bytes_)
-          ? (total_spilled - reported_spilled_bytes_)
-          : 0;
-  const uint32_t delta_runs =
-      (total_runs > reported_spill_runs_) ? (total_runs - reported_spill_runs_)
-                                          : 0;
-  if (tracker_.peak_bytes() > 0 || delta_bytes > 0 || delta_runs > 0) {
-    telemetry_->RecordMemoryStats(plan_node_, tracker_.peak_bytes(),
-                                  delta_bytes, delta_runs);
-  }
-  reported_spilled_bytes_ = total_spilled;
-  reported_spill_runs_ = total_runs;
+  ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
+                       &reported_spilled_bytes_, &reported_spill_runs_);
 }
 
 void PhysicalWindowOperator::ResetEmitState() noexcept {

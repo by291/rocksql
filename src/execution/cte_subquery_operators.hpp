@@ -1,0 +1,352 @@
+#pragma once
+
+// =============================================================================
+// execution/cte_subquery_operators.hpp — CTE, Recursive Union & Dependent Join
+// =============================================================================
+//
+// Declares shared CTE materialization, `WITH RECURSIVE` fixpoint, and
+// correlated `DependentJoinOp` operators:
+//   - Shared CTE DAG:   `CteMaterializeState`, `CteMaterializeSink`,
+//                       `CteScanGlobalState`, `CteScanSource`
+//   - Recursive CTE:    `WorkingTableState`, `WorkTableScanSource`,
+//                       `RecursiveUnionSource`
+//   - Dependent Join:   `DependentJoinOp`
+// =============================================================================
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/hash_table.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/operator_base.hpp"
+#include "execution/tuple_data_collection.hpp"
+#include "planner/logical_plan.hpp"
+#include "txn/spill_store.hpp"
+
+namespace rocksql {
+
+class Catalog;
+class Transaction;
+struct PhysicalPlanNode;
+class PipelineExecutor;
+
+namespace detail {
+struct PipelineTelemetryTable;
+}  // namespace detail
+
+// Shared spillable row buffer owned by `CteMaterializeSink` (producer tail)
+// and stored in `ExecContext::cte_registry[cte_id]` so any number of
+// `CteScanSource` readers can scan it concurrently or repeatedly.
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so `in_mem_tuples` releases tracked bytes
+//   strictly before `tracker` destructs.
+struct CteMaterializeState {
+  CteMaterializeState(std::vector<LogicalType> types,
+                      const ExecContext* ctx = nullptr,
+                      detail::PipelineTelemetryTable* tel = nullptr,
+                      const PhysicalPlanNode* node = nullptr);
+  ~CteMaterializeState() noexcept;
+
+  CteMaterializeState(const CteMaterializeState&) = delete;
+  CteMaterializeState& operator=(const CteMaterializeState&) = delete;
+
+  [[nodiscard]] Status SpillResidentToDisk();
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  RowLayout layout;
+  std::unique_ptr<TupleDataCollection> in_mem_tuples;
+  SequentialSpillFile spill_file;
+  bool spilled = false;
+  uint64_t total_rows = 0;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool finalized = false;
+  bool closed = false;
+};
+
+// Producer sink for `PhysicalCteAnchorNode` (`children[0]`).
+class CteMaterializeSink final : public PhysicalSink {
+ public:
+  CteMaterializeSink(std::shared_ptr<CteMaterializeState> state,
+                     const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<CteMaterializeState> state_;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string serialize_buf_;
+};
+
+struct CteScanGlobalState {
+  ~CteScanGlobalState() noexcept;
+  void Close() noexcept;
+
+  std::shared_ptr<CteMaterializeState> state;
+  std::vector<LogicalType> output_types;
+  const ExecContext* exec_ctx = nullptr;
+
+  std::atomic<uint64_t> next_row{0};
+
+  std::mutex reader_mu;
+  std::optional<SequentialSpillFile::Reader> spill_reader;
+  bool reader_exhausted = false;
+};
+
+// Consumer leaf source for `PhysicalCteScanNode`.
+class CteScanSource final : public PhysicalSource {
+ public:
+  CteScanSource(uint64_t cte_id, std::vector<LogicalType> output_types,
+                const ExecContext* exec_ctx);
+  ~CteScanSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
+  void Close() noexcept override;
+
+  [[nodiscard]] Result<std::shared_ptr<CteScanGlobalState>> CreateGlobalState()
+      const;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<CteScanGlobalState> global_state) const;
+
+ private:
+  uint64_t cte_id_ = 0;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  std::shared_ptr<CteMaterializeState> state_;
+  std::optional<SequentialSpillFile::Reader> spill_reader_;
+  uint64_t cursor_ = 0;
+  bool initialized_ = false;
+  bool closed_ = false;
+};
+
+// Spillable single-iteration frontier buffer stored in
+// `ExecContext::work_table_registry[cte_id]` while `RecursiveUnionSource`
+// executes the recursive term (`children[1]`).
+struct WorkingTableState {
+  WorkingTableState(std::vector<LogicalType> types,
+                    const ExecContext* ctx = nullptr,
+                    detail::PipelineTelemetryTable* tel = nullptr,
+                    const PhysicalPlanNode* node = nullptr,
+                    MemoryTracker* external_tracker = nullptr);
+  ~WorkingTableState() noexcept;
+
+  WorkingTableState(const WorkingTableState&) = delete;
+  WorkingTableState& operator=(const WorkingTableState&) = delete;
+
+  [[nodiscard]] Status AppendChunk(const DataChunk& chunk);
+  [[nodiscard]] Status AppendChunkRow(const DataChunk& chunk, size_t row_idx);
+  [[nodiscard]] Status AppendSerializedRow(std::string_view bytes);
+  [[nodiscard]] Status SpillResidentToDisk();
+  [[nodiscard]] Status FinalizeForRead();
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  std::optional<MemoryTracker> owned_tracker;
+  MemoryTracker* tracker = nullptr;
+  bool owns_tracker = true;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  RowLayout layout;
+  std::unique_ptr<TupleDataCollection> in_mem_tuples;
+  SequentialSpillFile spill_file;
+  std::string serialize_buf;
+  bool spilled = false;
+  uint64_t total_rows = 0;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool finalized = false;
+};
+
+// Leaf source for `PhysicalWorkTableScanNode`.
+class WorkTableScanSource final : public PhysicalSource {
+ public:
+  WorkTableScanSource(uint64_t cte_id, std::vector<LogicalType> output_types,
+                      const ExecContext* exec_ctx);
+  ~WorkTableScanSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  uint64_t cte_id_ = 0;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  std::shared_ptr<WorkingTableState> state_;
+  std::optional<SequentialSpillFile::Reader> spill_reader_;
+  uint64_t cursor_ = 0;
+  bool initialized_ = false;
+  bool closed_ = false;
+};
+
+// Lazy streaming semi-naive fixpoint source for `PhysicalRecursiveUnionNode`.
+//
+// Member Destruction Order Invariant:
+//   `tracker_` is declared FIRST so `in_mem_seen_` and `seen_ht_` release
+//   tracked bytes before `tracker_` destructs.
+class RecursiveUnionSource final : public PhysicalSource {
+ public:
+  static constexpr size_t kNumPartitions = 16;
+  static constexpr uint32_t kMaxPartitionDepth = 4;
+
+  RecursiveUnionSource(uint64_t cte_id, bool union_all,
+                       std::vector<LogicalType> output_types,
+                       const PhysicalPlanNode* anchor_plan,
+                       const PhysicalPlanNode* recursive_plan,
+                       const PhysicalPlanNode* plan_node, Transaction* txn,
+                       Catalog* catalog, detail::PipelineTelemetryTable* tel,
+                       const ExecContext* exec_ctx);
+  ~RecursiveUnionSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  enum class Phase : uint8_t {
+    ANCHOR = 0,
+    RECURSIVE_ITER = 1,
+    EMIT_SPILLED_NEW = 2,
+    DONE = 3,
+  };
+
+  [[nodiscard]] Status StartAnchorExecutor();
+  [[nodiscard]] Status StartRecursiveExecutor();
+  [[nodiscard]] Status SpillSeenSetToDisk();
+  [[nodiscard]] Status ProcessChunkUnionDistinct(const DataChunk& in_chunk,
+                                                 DataChunk* out_chunk);
+  [[nodiscard]] Status FinishIterationAndAdvance();
+  [[nodiscard]] Status DedupSpilledIteration();
+  [[nodiscard]] Status DedupPartitionRecursive(
+      SequentialSpillFile* seen_file, SequentialSpillFile* cand_file,
+      SequentialSpillFile* root_seen_append, uint32_t depth);
+  void ReportTelemetry() noexcept;
+
+  MemoryTracker tracker_;
+  uint64_t cte_id_ = 0;
+  bool union_all_ = true;
+  std::vector<LogicalType> output_types_;
+  RowLayout layout_;
+
+  const PhysicalPlanNode* anchor_plan_ = nullptr;
+  const PhysicalPlanNode* recursive_plan_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  Transaction* txn_ = nullptr;
+  Catalog* catalog_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::string spill_dir_;
+
+  Phase phase_ = Phase::ANCHOR;
+  std::unique_ptr<PipelineExecutor> active_exec_;
+  std::shared_ptr<WorkingTableState> working_table_;
+  std::shared_ptr<WorkingTableState> next_working_table_;
+
+  std::unique_ptr<TupleDataCollection> in_mem_seen_;
+  LinearProbingHashTable seen_ht_;
+
+  bool seen_spilled_ = false;
+  uint64_t spill_emit_start_row_ = 0;
+  std::vector<SequentialSpillFile> seen_partitions_;
+  std::vector<SequentialSpillFile> cand_partitions_;
+
+  uint64_t emit_cursor_ = 0;
+  std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
+
+  DataChunk scratch_chunk_;
+  std::string jsonb_scratch_;
+  std::string serialize_buf_;
+
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  bool closed_ = false;
+};
+
+// Streaming correlated Apply operator executing precompiled `right_plan_` once
+// per incoming outer row from `children[0]`.
+class DependentJoinOp final : public PhysicalOperator {
+ public:
+  DependentJoinOp(JoinType join_type, const PhysicalPlanNode* right_plan,
+                  std::unique_ptr<BoundExpr> condition,
+                  std::unique_ptr<BoundExpr> mark_test_expr,
+                  bool mark_null_aware, std::vector<LogicalType> left_types,
+                  std::vector<LogicalType> right_types,
+                  std::vector<LogicalType> output_types, Transaction* txn,
+                  Catalog* catalog, bool collect_telemetry,
+                  const ExecContext* exec_ctx);
+  ~DependentJoinOp() noexcept override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  void ResetInputCursor() noexcept;
+
+  JoinType join_type_ = JoinType::INNER;
+  const PhysicalPlanNode* right_plan_ = nullptr;
+  std::unique_ptr<BoundExpr> condition_;
+  std::unique_ptr<BoundExpr> mark_test_expr_;
+  bool mark_null_aware_ = false;
+  std::vector<LogicalType> left_types_;
+  std::vector<LogicalType> right_types_;
+  std::vector<LogicalType> output_types_;
+  Transaction* txn_ = nullptr;
+  Catalog* catalog_ = nullptr;
+  bool collect_telemetry_ = false;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  bool has_active_input_ = false;
+  size_t left_cursor_ = 0;
+  std::vector<std::vector<Value>> active_right_rows_;
+  size_t right_cursor_ = 0;
+  bool active_left_loaded_ = false;
+  bool active_left_matched_ = false;
+  DataChunk cand_chunk_;
+};
+
+}  // namespace rocksql

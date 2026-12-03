@@ -19,7 +19,7 @@
 //     state deterministically in `Close()`.
 // =============================================================================
 
-#include "execution/analytics_operators.hpp"
+#include "execution/cte_subquery_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>
