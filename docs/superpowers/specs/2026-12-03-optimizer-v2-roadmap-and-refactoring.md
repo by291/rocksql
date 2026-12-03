@@ -69,7 +69,7 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 
 ## 3. Phased Delivery Roadmap (Phase 4.1 – 4.5)
 
-Each sub-phase is a self-contained engineering milestone with its own English spec in `docs/specs/` and implementation plan in `docs/plans/`.
+Each sub-phase is a self-contained engineering milestone with its own English spec in `docs/superpowers/specs/` and implementation plan in `docs/superpowers/plans/`.
 
 ### Phase 4.1: Optimizer Foundation Hardening (Resolves B1, B3, B4-a)
 - **4.1a `OptimizerContext`, `CostParameters` & Iterative Rewrite Group**
