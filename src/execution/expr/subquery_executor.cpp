@@ -159,29 +159,36 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
     }
 
     case SubqueryKind::ARRAY: {
-      std::string arr = "{";
+      const LogicalType arr_type =
+          (expected_scalar_type.id == TypeId::ARRAY)
+              ? expected_scalar_type
+              : LogicalType::Array(LogicalType{TypeId::TEXT});
+      const LogicalType elem_type = arr_type.ArrayElemType();
+
+      std::vector<Value> elems;
+      elems.reserve(rows.size());
       for (size_t i = 0; i < rows.size(); ++i) {
         if (rows[i].size() != 1) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
               "ExpressionExecutor: ARRAY subquery returned wrong column count");
         }
-        if (i > 0) {
-          arr.push_back(',');
-        }
         if (rows[i][0].IsNull()) {
-          arr += "NULL";
+          elems.push_back(Value::Null(elem_type));
           continue;
         }
-
-        auto txt_res = rows[i][0].CastTo(LogicalType{TypeId::TEXT});
-        if (!txt_res.ok()) {
-          return txt_res.status();
+        if (elem_type.id != TypeId::SQL_NULL &&
+            elem_type.id != TypeId::INVALID && rows[i][0].Type() != elem_type) {
+          auto cast_res = rows[i][0].CastTo(elem_type);
+          if (!cast_res.ok()) {
+            return cast_res.status();
+          }
+          elems.push_back(std::move(cast_res).value());
+        } else {
+          elems.push_back(rows[i][0]);
         }
-        text_utils::FormatPgArrayElement(txt_res.value().GetText(), &arr);
       }
-      arr.push_back('}');
-      res.scalar_value = Value::MakeText(std::move(arr));
+      res.scalar_value = Value::MakeArray(arr_type, std::move(elems));
       return res;
     }
   }

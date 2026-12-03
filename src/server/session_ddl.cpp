@@ -272,6 +272,8 @@ Status Session::AcquireMdlTargets(uint64_t owner_id,
         table_id = idx_res.value().table_id;
       }
       mdl_key = LockManager::EncodeIndexMdlKey(schema_sv, target.name);
+    } else if (target.domain == MdlObjectDomain::TYPE) {
+      mdl_key = LockManager::EncodeTypeMdlKey(schema_sv, target.name);
     } else {
       mdl_key = LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
     }
@@ -639,6 +641,16 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                     MdlObjectDomain::SEQUENCE,
                 });
               }
+              for (const auto& ct : cat.ListCompositeTypesInSchema(sch)) {
+                if (ct == nullptr) continue;
+                targets.push_back(MdlLockTarget{
+                    LockResourceKind::OBJECT,
+                    ct->schema_name,
+                    ct->type_name,
+                    RowLockMode::EXCLUSIVE,
+                    MdlObjectDomain::TYPE,
+                });
+              }
             }
 
             ExpandDependentViewsClosure(cat, root_tids, root_vids, dep_mode,
@@ -695,6 +707,16 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                     MdlObjectDomain::SEQUENCE,
                 });
               }
+              for (const auto& ct : cat.ListCompositeTypesInSchema(s.old_name)) {
+                if (ct == nullptr) continue;
+                targets.push_back(MdlLockTarget{
+                    LockResourceKind::OBJECT,
+                    ct->schema_name,
+                    ct->type_name,
+                    RowLockMode::EXCLUSIVE,
+                    MdlObjectDomain::TYPE,
+                });
+              }
               ExpandDependentViewsClosure(cat, root_tids, root_vids,
                                           RowLockMode::SHARE, &targets);
             }
@@ -711,6 +733,116 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             return targets;
           },
           "ALTER SCHEMA");
+    }
+
+    if (stmt.kind == ast::StmtKind::DROP_TYPE) {
+      const auto& s = static_cast<const ast::DropTypeStmt&>(stmt);
+      const RowLockMode dep_mode =
+          s.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE;
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const Catalog& cat) {
+            std::vector<MdlLockTarget> targets;
+            std::unordered_set<uint32_t> target_type_ids;
+            for (const ast::TableRef& ref : s.targets) {
+              if (ref.schema_name == Catalog::kPgCatalogSchema ||
+                  ref.table_name.empty()) {
+                continue;
+              }
+              std::string sch = ref.schema_name;
+              if (auto ct_res = cat.ResolveCompositeType(sch, ref.table_name);
+                  ct_res.ok() && ct_res.value() != nullptr) {
+                sch = ct_res.value()->schema_name;
+                target_type_ids.insert(ct_res.value()->type_id);
+              } else if (sch.empty()) {
+                auto create_res = cat.ResolveCreationSchema("");
+                sch = create_res.ok() ? create_res.value()
+                                      : std::string(Catalog::kDefaultSchema);
+              }
+              targets.push_back(MdlLockTarget{
+                  LockResourceKind::OBJECT,
+                  sch,
+                  ref.table_name,
+                  RowLockMode::EXCLUSIVE,
+                  MdlObjectDomain::TYPE,
+              });
+            }
+            // Lock dependent composite types and views (transitively).
+            if (!target_type_ids.empty()) {
+              bool grew = true;
+              while (grew) {
+                grew = false;
+                for (const auto& ct : cat.ListCompositeTypes()) {
+                  if (ct == nullptr || target_type_ids.contains(ct->type_id)) {
+                    continue;
+                  }
+                  bool refs = false;
+                  std::function<void(const LogicalType&)> scan =
+                      [&](const LogicalType& t) {
+                        if (refs) return;
+                        if (t.id == TypeId::ARRAY) {
+                          scan(t.ArrayElemType());
+                        } else if (t.id == TypeId::STRUCT) {
+                          const auto* si = t.GetStructInfo();
+                          if (si != nullptr) {
+                            if (si->type_oid != 0 &&
+                                target_type_ids.contains(si->type_oid)) {
+                              refs = true;
+                              return;
+                            }
+                            for (const StructField& f : si->fields) {
+                              scan(f.type);
+                            }
+                          }
+                        }
+                      };
+                  for (const StructField& f : ct->fields) {
+                    scan(f.type);
+                  }
+                  if (refs) {
+                    target_type_ids.insert(ct->type_id);
+                    targets.push_back(MdlLockTarget{
+                        LockResourceKind::OBJECT,
+                        ct->schema_name,
+                        ct->type_name,
+                        dep_mode,
+                        MdlObjectDomain::TYPE,
+                    });
+                    grew = true;
+                  }
+                }
+              }
+
+              std::vector<uint32_t> dep_vids;
+              for (const auto& v : cat.ListViews()) {
+                if (v == nullptr) continue;
+                bool refs = false;
+                for (uint32_t tid : v->dep_type_ids) {
+                  if (target_type_ids.contains(tid)) {
+                    refs = true;
+                    break;
+                  }
+                }
+                if (refs) {
+                  targets.push_back(MdlLockTarget{
+                      LockResourceKind::RELATION,
+                      v->schema_name,
+                      v->view_name,
+                      dep_mode,
+                      MdlObjectDomain::TABLE,
+                  });
+                  dep_vids.push_back(v->view_id);
+                }
+              }
+              if (!dep_vids.empty()) {
+                ExpandDependentViewsClosure(cat, {}, dep_vids, dep_mode,
+                                            &targets);
+              }
+            }
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "DROP TYPE");
     }
 
     if (stmt.kind == ast::StmtKind::DROP_VIEW) {
@@ -1259,6 +1391,8 @@ bool UsesUnifiedTransactionalDdl(ast::StmtKind kind) noexcept {
   return kind == ast::StmtKind::CREATE_SCHEMA ||
          kind == ast::StmtKind::DROP_SCHEMA ||
          kind == ast::StmtKind::ALTER_SCHEMA ||
+         kind == ast::StmtKind::CREATE_TYPE ||
+         kind == ast::StmtKind::DROP_TYPE ||
          kind == ast::StmtKind::CREATE_VIEW ||
          kind == ast::StmtKind::DROP_VIEW ||
          kind == ast::StmtKind::ALTER_VIEW ||
@@ -1327,6 +1461,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     std::unordered_set<uint32_t> in_tids;
     std::vector<std::shared_ptr<const ViewCatalogEntry>> seed_views;
     std::vector<SequenceCatalogEntry> in_seqs;
+    std::vector<std::shared_ptr<const CompositeTypeEntry>> in_types;
 
     for (const std::string& sch : schemas_to_drop) {
       for (const auto& tbl : catalog->ListTablesInSchema(sch)) {
@@ -1341,10 +1476,16 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
            catalog->ListSequencesInSchema(sch)) {
         in_seqs.push_back(seq);
       }
+      for (const auto& ct : catalog->ListCompositeTypesInSchema(sch)) {
+        if (ct != nullptr) {
+          in_types.push_back(ct);
+        }
+      }
     }
 
     if (!drop.cascade) {
-      if (!in_tables.empty() || !seed_views.empty() || !in_seqs.empty()) {
+      if (!in_tables.empty() || !seed_views.empty() || !in_seqs.empty() ||
+          !in_types.empty()) {
         return Status::Errorf(
             SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             "cannot drop schema \"{}\" because other objects depend on it",
@@ -1463,6 +1604,18 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     for (const std::string& sch : schemas_to_drop) {
+      for (const auto& ct : catalog->ListCompositeTypesInSchema(sch)) {
+        if (ct == nullptr) continue;
+        if (Status st = catalog->DropCompositeTypeInTxn(
+                ct->schema_name, ct->type_name, /*if_exists=*/true,
+                /*cascade=*/true, txn_id, sp_depth);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    for (const std::string& sch : schemas_to_drop) {
       if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn_id,
                                                sp_depth);
           !st.ok()) {
@@ -1471,6 +1624,43 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     return QueryResult{.command_tag = "DROP SCHEMA"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `CREATE TYPE [schema.]name AS (f1 T1, ...)`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_TYPE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create = static_cast<const BoundCreateType&>(*bound_res.value());
+    auto res = catalog->CreateCompositeTypeInTxn(create.request, txn_id,
+                                                 sp_depth);
+    if (!res.ok()) {
+      return res.status();
+    }
+    return QueryResult{.command_tag = "CREATE TYPE"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP TYPE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_TYPE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop = static_cast<const BoundDropType&>(*bound_res.value());
+    for (const auto& t : drop.targets) {
+      if (Status st = catalog->DropCompositeTypeInTxn(
+              t.schema_name, t.type_name, drop.if_exists, drop.cascade, txn_id,
+              sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+    return QueryResult{.command_tag = "DROP TYPE"};
   }
 
   // ---------------------------------------------------------------------------

@@ -2151,6 +2151,8 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     case BoundStmtKind::CREATE_SCHEMA:
     case BoundStmtKind::DROP_SCHEMA:
     case BoundStmtKind::ALTER_SCHEMA:
+    case BoundStmtKind::CREATE_TYPE:
+    case BoundStmtKind::DROP_TYPE:
     case BoundStmtKind::CREATE_VIEW:
     case BoundStmtKind::DROP_VIEW:
     case BoundStmtKind::ALTER_VIEW:

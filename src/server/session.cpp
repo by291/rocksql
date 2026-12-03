@@ -62,6 +62,10 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
       return "DROP SCHEMA";
     case ast::StmtKind::ALTER_SCHEMA:
       return "ALTER SCHEMA";
+    case ast::StmtKind::CREATE_TYPE:
+      return "CREATE TYPE";
+    case ast::StmtKind::DROP_TYPE:
+      return "DROP TYPE";
     case ast::StmtKind::CREATE_VIEW:
       return "CREATE VIEW";
     case ast::StmtKind::DROP_VIEW:
@@ -101,6 +105,8 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
   return kind == ast::StmtKind::CREATE_SCHEMA ||
          kind == ast::StmtKind::DROP_SCHEMA ||
          kind == ast::StmtKind::ALTER_SCHEMA ||
+         kind == ast::StmtKind::CREATE_TYPE ||
+         kind == ast::StmtKind::DROP_TYPE ||
          kind == ast::StmtKind::CREATE_VIEW ||
          kind == ast::StmtKind::DROP_VIEW ||
          kind == ast::StmtKind::ALTER_VIEW ||
@@ -802,6 +808,8 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
     case ast::StmtKind::CREATE_SCHEMA:
     case ast::StmtKind::DROP_SCHEMA:
     case ast::StmtKind::ALTER_SCHEMA:
+    case ast::StmtKind::CREATE_TYPE:
+    case ast::StmtKind::DROP_TYPE:
     case ast::StmtKind::CREATE_VIEW:
     case ast::StmtKind::DROP_VIEW:
     case ast::StmtKind::ALTER_VIEW:

@@ -195,18 +195,70 @@ struct ParamExpr : Expr {
       : Expr(ExprKind::PARAM), param_idx(idx) {}
 };
 
-// Column identifier with optional table/alias and schema qualifiers.
+// Unbound type reference supporting both built-in scalar/array types
+// (`resolved.has_value()`) and user-defined composite types (`schema_name`,
+// `type_name`, `array_dims`) resolved against `Catalog` in `Binder` / DDL.
+struct TypeRef {
+  std::optional<LogicalType> resolved;
+  std::string schema_name;
+  std::string type_name;
+  uint8_t array_dims = 0;
+  bool is_regclass = false;
+  bool is_regtype = false;
+
+  [[nodiscard]] bool IsResolved() const noexcept { return resolved.has_value(); }
+
+  static TypeRef FromResolved(LogicalType t, bool regclass = false,
+                              bool regtype = false) {
+    TypeRef r;
+    r.resolved = std::move(t);
+    r.is_regclass = regclass;
+    r.is_regtype = regtype;
+    return r;
+  }
+};
+
+// Column identifier with up to 4 dotted parts (`col`, `t.col`, `col.field`,
+// `s.t.col`, `t.col.field`, `s.t.col.field`). For 1..3 parts, `schema_name`,
+// `table_name`, and `column_name` mirror `parts` for legacy callers.
 struct ColumnRefExpr : Expr {
   std::string schema_name;
   std::string table_name;
   std::string column_name;
+  std::vector<std::string> parts;
 
   explicit ColumnRefExpr(std::string col, std::string tbl = {},
                          std::string sch = {})
       : Expr(ExprKind::COLUMN_REF),
         schema_name(std::move(sch)),
         table_name(std::move(tbl)),
-        column_name(std::move(col)) {}
+        column_name(std::move(col)) {
+    if (!schema_name.empty()) {
+      parts.push_back(schema_name);
+    }
+    if (!table_name.empty()) {
+      parts.push_back(table_name);
+    }
+    parts.push_back(column_name);
+  }
+
+  explicit ColumnRefExpr(std::vector<std::string> all_parts)
+      : Expr(ExprKind::COLUMN_REF), parts(std::move(all_parts)) {
+    if (parts.size() == 1) {
+      column_name = parts[0];
+    } else if (parts.size() == 2) {
+      table_name = parts[0];
+      column_name = parts[1];
+    } else if (parts.size() == 3) {
+      schema_name = parts[0];
+      table_name = parts[1];
+      column_name = parts[2];
+    } else if (parts.size() >= 4) {
+      schema_name = parts[0];
+      table_name = parts[1];
+      column_name = parts[2];
+    }
+  }
 };
 
 // Unary operator applied to a single operand expression (e.g. `+x`, `-x`).
@@ -260,6 +312,7 @@ struct NullTestExpr : Expr {
 struct TypeCastExpr : Expr {
   std::unique_ptr<Expr> arg;
   LogicalType target_type;
+  TypeRef type_ref;
   bool is_regclass = false;
   bool is_regtype = false;
 
@@ -268,19 +321,47 @@ struct TypeCastExpr : Expr {
       : Expr(ExprKind::TYPE_CAST),
         arg(std::move(expr)),
         target_type(type),
+        type_ref(TypeRef::FromResolved(type, regclass, regtype)),
         is_regclass(regclass),
         is_regtype(regtype) {}
+
+  TypeCastExpr(std::unique_ptr<Expr> expr, TypeRef ref)
+      : Expr(ExprKind::TYPE_CAST),
+        arg(std::move(expr)),
+        target_type(ref.resolved.value_or(LogicalType{TypeId::INVALID})),
+        type_ref(std::move(ref)),
+        is_regclass(type_ref.is_regclass),
+        is_regtype(type_ref.is_regtype) {}
 };
 
-// Wildcard target (`*`, `table.*`, or `schema.table.*`) expanded by Binder.
+// Wildcard target (`*`, `table.*`, `schema.table.*`, or composite `col.*` /
+// `t.col.*` / `s.t.col.*`) expanded by Binder.
 struct StarExpr : Expr {
   std::string schema_name;
   std::string table_name;
+  std::vector<std::string> parts;
 
   explicit StarExpr(std::string tbl = {}, std::string sch = {})
       : Expr(ExprKind::STAR),
         schema_name(std::move(sch)),
-        table_name(std::move(tbl)) {}
+        table_name(std::move(tbl)) {
+    if (!schema_name.empty()) {
+      parts.push_back(schema_name);
+    }
+    if (!table_name.empty()) {
+      parts.push_back(table_name);
+    }
+  }
+
+  explicit StarExpr(std::vector<std::string> qualifier_parts)
+      : Expr(ExprKind::STAR), parts(std::move(qualifier_parts)) {
+    if (parts.size() == 1) {
+      table_name = parts[0];
+    } else if (parts.size() >= 2) {
+      schema_name = parts[0];
+      table_name = parts[1];
+    }
+  }
 };
 
 // Single `WHEN cond THEN result` arm inside an unbound `CaseExpr`.
@@ -325,6 +406,7 @@ struct CoalesceExpr : Expr {
 struct FuncCallExpr : Expr {
   std::string func_name;
   std::vector<std::unique_ptr<Expr>> args;
+  std::vector<std::string> arg_names;
   bool agg_star = false;
   bool agg_distinct = false;
   std::unique_ptr<Expr> agg_filter;
@@ -333,7 +415,8 @@ struct FuncCallExpr : Expr {
   FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
                bool is_agg_star = false, bool is_agg_distinct = false,
                std::unique_ptr<Expr> filter = nullptr,
-               std::unique_ptr<WindowDef> window_over = nullptr);
+               std::unique_ptr<WindowDef> window_over = nullptr,
+               std::vector<std::string> named_args = {});
   ~FuncCallExpr() override;
 };
 
@@ -376,6 +459,8 @@ enum class StmtKind {
   CREATE_SCHEMA,
   DROP_SCHEMA,
   ALTER_SCHEMA,
+  CREATE_TYPE,
+  DROP_TYPE,
   CREATE_VIEW,
   DROP_VIEW,
   ALTER_VIEW,
@@ -502,6 +587,7 @@ struct ForeignKeySpec {
 struct ColumnSpec {
   std::string name;
   LogicalType type;
+  TypeRef type_ref;
   bool nullable = true;
   bool is_primary_key = false;
   std::string pk_constraint_name;
@@ -546,6 +632,30 @@ struct TableRef {
   std::string schema_name;
   std::string table_name;
   std::string alias;
+};
+
+// Single attribute definition inside `CREATE TYPE name AS (f1 T1, ...)`.
+struct TypeFieldSpec {
+  std::string name;
+  TypeRef type_ref;
+};
+
+// `CREATE TYPE [schema.]name AS (field1 type1, ...)`.
+struct CreateTypeStmt : Statement {
+  std::string schema_name;
+  std::string type_name;
+  std::vector<TypeFieldSpec> fields;
+
+  CreateTypeStmt() noexcept : Statement(StmtKind::CREATE_TYPE) {}
+};
+
+// `DROP TYPE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`.
+struct DropTypeStmt : Statement {
+  std::vector<TableRef> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  DropTypeStmt() noexcept : Statement(StmtKind::DROP_TYPE) {}
 };
 
 // `DROP TABLE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`.
@@ -608,6 +718,7 @@ struct AlterTableAction {
 
   // `ALTER_COLUMN_TYPE`
   LogicalType new_type;
+  TypeRef new_type_ref;
   std::unique_ptr<Expr> using_expr;
 
   // `ADD_PRIMARY_KEY`
@@ -872,10 +983,12 @@ inline FuncCallExpr::FuncCallExpr(std::string name,
                                   std::vector<std::unique_ptr<Expr>> arguments,
                                   bool is_agg_star, bool is_agg_distinct,
                                   std::unique_ptr<Expr> filter,
-                                  std::unique_ptr<WindowDef> window_over)
+                                  std::unique_ptr<WindowDef> window_over,
+                                  std::vector<std::string> named_args)
     : Expr(ExprKind::FUNC_CALL),
       func_name(std::move(name)),
       args(std::move(arguments)),
+      arg_names(std::move(named_args)),
       agg_star(is_agg_star),
       agg_distinct(is_agg_distinct),
       agg_filter(std::move(filter)),

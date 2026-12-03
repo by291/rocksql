@@ -160,6 +160,32 @@ class MdlCollector {
         return;
       }
 
+      case ast::StmtKind::CREATE_TYPE: {
+        const auto& s = static_cast<const ast::CreateTypeStmt&>(stmt);
+        const std::string target_schema = ResolveCreationSchema(s.schema_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE,
+                  target_schema, s.type_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        for (const ast::TypeFieldSpec& f : s.fields) {
+          AddTypeRefTarget(f.type_ref, RowLockMode::SHARE);
+        }
+        return;
+      }
+
+      case ast::StmtKind::DROP_TYPE: {
+        const auto& s = static_cast<const ast::DropTypeStmt&>(stmt);
+        for (const ast::TableRef& ref : s.targets) {
+          const std::string target_schema =
+              ResolveTypeLookupSchema(ref.schema_name, ref.table_name);
+          AddSchemaTarget(target_schema, RowLockMode::SHARE);
+          AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE,
+                    target_schema, ref.table_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
       case ast::StmtKind::CREATE_VIEW: {
         const auto& s = static_cast<const ast::CreateViewStmt&>(stmt);
         const std::string target_schema = ResolveCreationSchema(s.schema_name);
@@ -221,6 +247,7 @@ class MdlCollector {
                     /*check_virtual_unqualified=*/false);
         }
         for (const ast::ColumnSpec& col : s.columns) {
+          AddTypeRefTarget(col.type_ref, RowLockMode::SHARE);
           if (col.is_primary_key && !col.pk_constraint_name.empty()) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
                       target_schema, col.pk_constraint_name,
@@ -294,6 +321,7 @@ class MdlCollector {
               }
               break;
             case ast::AlterTableActionKind::ADD_COLUMN:
+              AddTypeRefTarget(act.column_spec.type_ref, RowLockMode::SHARE);
               if (act.column_spec.is_primary_key &&
                   !act.column_spec.pk_constraint_name.empty()) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
@@ -326,6 +354,7 @@ class MdlCollector {
               }
               break;
             case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
+              AddTypeRefTarget(act.new_type_ref, RowLockMode::SHARE);
               if (act.using_expr != nullptr) {
                 CteNameSet empty_ctes;
                 WalkExpr(act.using_expr.get(), empty_ctes);
@@ -738,6 +767,67 @@ class MdlCollector {
     return std::string(Catalog::kDefaultSchema);
   }
 
+  std::string ResolveTypeLookupSchema(std::string_view raw_schema,
+                                      std::string_view name) const {
+    if (!raw_schema.empty()) {
+      return std::string(raw_schema);
+    }
+    if (catalog_ != nullptr && !name.empty()) {
+      if (auto t_res = catalog_->ResolveCompositeType("", name);
+          t_res.ok() && t_res.value() != nullptr) {
+        return t_res.value()->schema_name;
+      }
+      if (auto create_res = catalog_->ResolveCreationSchema("");
+          create_res.ok()) {
+        return create_res.value();
+      }
+    }
+    return std::string(Catalog::kDefaultSchema);
+  }
+
+  void AddNestedTypeTargets(const LogicalType& t, RowLockMode mode) {
+    if (t.id == TypeId::ARRAY) {
+      AddNestedTypeTargets(t.ArrayElemType(), mode);
+      return;
+    }
+    if (t.id == TypeId::STRUCT) {
+      const auto* si = t.GetStructInfo();
+      if (si == nullptr) return;
+      if (si->type_oid != 0 && catalog_ != nullptr) {
+        auto res = catalog_->GetCompositeTypeByOid(si->type_oid);
+        if (res.ok() && res.value() != nullptr) {
+          AddSchemaTarget(res.value()->schema_name, RowLockMode::SHARE);
+          AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE,
+                    res.value()->schema_name, res.value()->type_name, mode,
+                    /*check_virtual_unqualified=*/false);
+        }
+      }
+      for (const StructField& f : si->fields) {
+        AddNestedTypeTargets(f.type, mode);
+      }
+    }
+  }
+
+  void AddTypeRefTarget(const ast::TypeRef& tref, RowLockMode mode) {
+    if (tref.IsResolved() || tref.type_name.empty()) {
+      return;
+    }
+    const std::string sch =
+        ResolveTypeLookupSchema(tref.schema_name, tref.type_name);
+    AddSchemaTarget(sch, RowLockMode::SHARE);
+    AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE, sch,
+              tref.type_name, mode, /*check_virtual_unqualified=*/false);
+    if (catalog_ != nullptr) {
+      auto t_res = catalog_->ResolveCompositeType(tref.schema_name,
+                                                  tref.type_name);
+      if (t_res.ok() && t_res.value() != nullptr) {
+        for (const StructField& f : t_res.value()->fields) {
+          AddNestedTypeTargets(f.type, RowLockMode::SHARE);
+        }
+      }
+    }
+  }
+
   void AddTarget(LockResourceKind kind, std::string_view raw_schema,
                  std::string_view name, RowLockMode mode,
                  bool check_virtual_unqualified) {
@@ -997,10 +1087,12 @@ class MdlCollector {
                  active_ctes);
         return;
 
-      case ast::ExprKind::TYPE_CAST:
-        WalkExpr(static_cast<const ast::TypeCastExpr&>(*expr).arg.get(),
-                 active_ctes);
+      case ast::ExprKind::TYPE_CAST: {
+        const auto& tc = static_cast<const ast::TypeCastExpr&>(*expr);
+        AddTypeRefTarget(tc.type_ref, RowLockMode::SHARE);
+        WalkExpr(tc.arg.get(), active_ctes);
         return;
+      }
 
       case ast::ExprKind::CASE: {
         const auto& c = static_cast<const ast::CaseExpr&>(*expr);

@@ -486,9 +486,30 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbSet(
     return target_res.status();
   }
 
-  auto path_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
+  const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
+  auto path_res = binder_detail::BindExpr(*fc.args[1], ctx, text_arr_t);
   if (!path_res.ok()) {
     return path_res.status();
+  }
+  std::unique_ptr<BoundExpr> path_expr = std::move(path_res.value());
+  if (path_expr->return_type.id == TypeId::SQL_NULL) {
+    binder_detail::PropagateParamType(path_expr.get(), text_arr_t, ctx.params,
+                                      /*allow_widen=*/false);
+    path_expr = binder_detail::EnsureCast(std::move(path_expr), text_arr_t);
+  } else if (path_expr->return_type.id == TypeId::ARRAY) {
+    const LogicalType& elem_t = path_expr->return_type.ArrayElemType();
+    if (elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "function jsonb_set(jsonb, " + path_expr->return_type.Name() +
+              ", jsonb) does not exist");
+    }
+    path_expr = binder_detail::EnsureCast(std::move(path_expr), text_arr_t);
+  } else if (path_expr->return_type.id != TypeId::TEXT) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function jsonb_set(jsonb, " + path_expr->return_type.Name() +
+            ", jsonb) does not exist");
   }
 
   auto new_val_res = BindJsonbArg(fc.func_name, *fc.args[2], ctx);
@@ -499,7 +520,7 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbSet(
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.reserve(fc.args.size());
   args.push_back(std::move(target_res.value()));
-  args.push_back(std::move(path_res.value()));
+  args.push_back(std::move(path_expr));
   args.push_back(std::move(new_val_res.value()));
 
   if (fc.args.size() == 4) {
@@ -531,9 +552,23 @@ Status EvalJsonbSetRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   std::vector<std::string> path;
-  Status path_st = ParseStrictJsonbPathArray(arg_vecs[1].GetText(in_idx), &path);
-  if (!path_st.ok()) {
-    return path_st;
+  if (arg_vecs[1].type().id == TypeId::ARRAY) {
+    const Value arr_val = arg_vecs[1].GetValue(in_idx);
+    const auto& elems = arr_val.GetArray();
+    path.reserve(elems.size());
+    for (size_t i = 0; i < elems.size(); ++i) {
+      if (elems[i].IsNull()) {
+        return Status::Errorf(SqlState::NULL_VALUE_NOT_ALLOWED,
+                              "path element at position {} is null", i + 1);
+      }
+      path.emplace_back(elems[i].GetText());
+    }
+  } else {
+    Status path_st =
+        ParseStrictJsonbPathArray(arg_vecs[1].GetText(in_idx), &path);
+    if (!path_st.ok()) {
+      return path_st;
+    }
   }
 
   auto new_val_res = jsonb::ParseJsonb(arg_vecs[2].GetJsonb(in_idx));

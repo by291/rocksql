@@ -113,6 +113,12 @@ using AggStateSerializeFn = Status (*)(const AggregateExecSpec& spec,
 using AggStateDeserializeFn = Status (*)(const AggregateExecSpec& spec,
                                          std::string_view data, uint8_t* state);
 
+// Returns estimated dynamic heap bytes currently owned by `state` outside its
+// fixed `state_size` slot (e.g. `ArrayAggState::elems` or `StringAggState`).
+// May be `nullptr` for fixed-size aggregate states.
+using AggStateDynamicBytesFn = uint64_t (*)(const AggregateExecSpec& spec,
+                                            const uint8_t* state) noexcept;
+
 // -----------------------------------------------------------------------------
 // Aggregate Function Descriptor
 // -----------------------------------------------------------------------------
@@ -162,6 +168,10 @@ struct AggregateFunction {
   // Binary partial-state serialization callbacks for spilled parallel `HashAgg`.
   AggStateSerializeFn serialize = nullptr;
   AggStateDeserializeFn deserialize = nullptr;
+
+  // Optional dynamic heap-byte estimator for `MemoryTracker` accounting and
+  // hot-group partial spill flushing in `HashAgg`.
+  AggStateDynamicBytesFn dynamic_bytes = nullptr;
 };
 
 }  // namespace rocksql

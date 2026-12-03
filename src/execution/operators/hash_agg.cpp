@@ -104,6 +104,23 @@ Status InitGroupAggBuffer(HashAggState* state, HashAggGroupState* group) {
   return !filter_vec->IsNull(r) && filter_vec->GetBool(r);
 }
 
+// Invokes `spec.func->update` and reconciles any dynamic heap growth (e.g.
+// `array_agg` / `string_agg`) with `state->tracker`.
+Status UpdateAggSlotWithTracking(HashAggState* state,
+                                 const AggregateExecSpec& spec,
+                                 const std::vector<const Vector*>& arg_ptrs,
+                                 size_t r, uint8_t* slot) {
+  const uint64_t before = (spec.func->dynamic_bytes != nullptr)
+                              ? spec.func->dynamic_bytes(spec, slot)
+                              : 0;
+  Status st = spec.func->update(spec, arg_ptrs, r, slot);
+  if (spec.func->dynamic_bytes != nullptr) {
+    const uint64_t after = spec.func->dynamic_bytes(spec, slot);
+    state->AdjustTrackedAggDynamicBytes(before, after);
+  }
+  return st;
+}
+
 // Updates a single aggregate `agg_idx` on active group `group_idx` for row `r`,
 // enforcing optional `FILTER (WHERE ...)` and spillable `DISTINCT`
 // deduplication (`DistinctAggTracker`).
@@ -126,8 +143,8 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
   HashAggGroupState& grp = state->groups[group_idx];
 
   if (!spec.is_distinct) {
-    return spec.func->update(spec, arg_ptrs, r,
-                             grp.state_buf + spec.state_offset);
+    return UpdateAggSlotWithTracking(state, spec, arg_ptrs, r,
+                                     grp.state_buf + spec.state_offset);
   }
 
   // Generalized `agg(DISTINCT ...)` path: deduplicate `(group_id, args...)`
@@ -182,8 +199,8 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
   const uint64_t new_row = dt->keys->AppendRowFromVectors(*distinct_vecs, r);
   (void)dt->ht.InsertUnique(h, new_row);
 
-  if (Status st = spec.func->update(spec, arg_ptrs, r,
-                                    grp.state_buf + spec.state_offset);
+  if (Status st = UpdateAggSlotWithTracking(state, spec, arg_ptrs, r,
+                                            grp.state_buf + spec.state_offset);
       !st.ok()) {
     return st;
   }
@@ -363,8 +380,9 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
                   "HashAgg: spilled distinct tuple references invalid group");
             }
             HashAggGroupState& grp = state->groups[gid];
-            if (Status st = spec.func->update(spec, arg_ptrs, r,
-                                              grp.state_buf + spec.state_offset);
+            if (Status st = UpdateAggSlotWithTracking(
+                    state, spec, arg_ptrs, r,
+                    grp.state_buf + spec.state_offset);
                 !st.ok()) {
               return st;
             }
@@ -558,8 +576,10 @@ Status ReadLenPrefixedBytes(std::string_view rec, size_t* offset,
   return Status::Ok();
 }
 
-// Combines every aggregate slot from `src` into `dst`.
-Status MergeGroupStates(const std::vector<AggregateExecSpec>& specs,
+// Combines every aggregate slot from `src` into `dst`, reconciling any dynamic
+// heap growth with `dst_state->tracker`.
+Status MergeGroupStates(HashAggState* dst_state,
+                        const std::vector<AggregateExecSpec>& specs,
                         const HashAggGroupState& src,
                         HashAggGroupState* dst) {
   for (size_t j = 0; j < specs.size(); ++j) {
@@ -569,9 +589,17 @@ Status MergeGroupStates(const std::vector<AggregateExecSpec>& specs,
           SqlState::INTERNAL_ERROR,
           "HashAgg: aggregate function missing combine callback");
     }
-    if (Status st = spec.func->combine(spec, src.state_buf + spec.state_offset,
-                                       dst->state_buf + spec.state_offset);
-        !st.ok()) {
+    uint8_t* dst_slot = dst->state_buf + spec.state_offset;
+    const uint64_t before = (spec.func->dynamic_bytes != nullptr)
+                                ? spec.func->dynamic_bytes(spec, dst_slot)
+                                : 0;
+    Status st =
+        spec.func->combine(spec, src.state_buf + spec.state_offset, dst_slot);
+    if (spec.func->dynamic_bytes != nullptr && dst_state != nullptr) {
+      const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
+      dst_state->AdjustTrackedAggDynamicBytes(before, after);
+    }
+    if (!st.ok()) {
       return st;
     }
   }
@@ -621,6 +649,157 @@ void EnsurePartialAggPartitions(HashAggState* state) {
     state->partial_agg_partitions.emplace_back(
         state->spill_dir, fmt::format("hashagg_pagg_d0_p{}", p));
   }
+}
+
+void EnsureGlobalPartialAggFile(HashAggState* state) {
+  if (!state->partial_agg_partitions.empty()) {
+    return;
+  }
+  state->partial_agg_partitions.emplace_back(state->spill_dir,
+                                             "hashagg_pagg_global");
+}
+
+// Serializes the single ungrouped global group (`src->groups[0]`) into
+// `dst->partial_agg_partitions[0]` so unbounded accumulators (e.g. `array_agg`)
+// stay within `work_mem` during `Consume`.
+Status SpillUngroupedGlobalToPartial(HashAggState* src, HashAggState* dst,
+                                     std::string* agg_buf,
+                                     std::string* rec_buf) {
+  if (src->groups.empty()) {
+    return Status::Ok();
+  }
+  EnsureGlobalPartialAggFile(dst);
+  rec_buf->clear();
+  for (size_t j = 0; j < src->agg_specs.size(); ++j) {
+    const AggregateExecSpec& spec = src->agg_specs[j];
+    if (spec.func == nullptr || spec.func->serialize == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "HashAgg: aggregate missing serialize callback for global spill");
+    }
+    agg_buf->clear();
+    if (Status st = spec.func->serialize(
+            spec, src->groups[0].state_buf + spec.state_offset, agg_buf);
+        !st.ok()) {
+      return st;
+    }
+    AppendLenPrefixedBytes(*agg_buf, rec_buf);
+  }
+  return dst->partial_agg_partitions[0].AppendRecord(*rec_buf);
+}
+
+// Replays all spilled global partial aggregate records from `file` into
+// `state->groups[0]` via `deserialize` + `combine`, then unlinks `file`.
+Status ReplayUngroupedPartialFile(HashAggState* state,
+                                  SequentialSpillFile* file) {
+  if (file == nullptr || file->RecordCount() == 0) {
+    if (file != nullptr) {
+      file->Reset();
+    }
+    return Status::Ok();
+  }
+  if (Status st = file->Flush(); !st.ok()) {
+    return st;
+  }
+  state->tracker.RecordSpill(file->TotalDiskBytes(), 1);
+
+  if (state->groups.empty()) {
+    state->groups.emplace_back();
+    state->SyncGroupVecTrackedBytes();
+    if (Status init_st = InitGroupAggBuffer(state, &state->groups[0]);
+        !init_st.ok()) {
+      return init_st;
+    }
+  }
+
+  struct AlignedScratchBuf {
+    uint8_t* ptr = nullptr;
+    size_t align = alignof(std::max_align_t);
+    ~AlignedScratchBuf() noexcept {
+      if (ptr != nullptr) {
+        ::operator delete(ptr, std::align_val_t{align});
+      }
+    }
+  } tmp_agg_buf;
+
+  if (state->group_state_bytes > 0) {
+    tmp_agg_buf.align = state->group_state_align;
+    tmp_agg_buf.ptr = static_cast<uint8_t*>(
+        ::operator new(state->group_state_bytes,
+                       std::align_val_t{state->group_state_align}));
+  }
+
+  {
+    SequentialSpillFile::Reader reader = file->NewReader();
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+    size_t seen = 0;
+    while (reader.Valid()) {
+      if ((seen % kCancelCheckStride) == 0 && state->exec_ctx != nullptr) {
+        if (Status st = state->exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+      const std::string_view rec = reader.Payload();
+      size_t off = 0;
+      for (size_t j = 0; j < state->agg_specs.size(); ++j) {
+        const AggregateExecSpec& spec = state->agg_specs[j];
+        std::string_view agg_bytes;
+        if (Status st = ReadLenPrefixedBytes(rec, &off, &agg_bytes); !st.ok()) {
+          return st;
+        }
+        if (spec.func == nullptr || spec.func->init == nullptr ||
+            spec.func->deserialize == nullptr ||
+            spec.func->combine == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "HashAgg: aggregate missing init/deserialize/combine");
+        }
+        uint8_t* tmp_slot = tmp_agg_buf.ptr + spec.state_offset;
+        spec.func->init(spec, tmp_slot);
+        struct SlotDestroyGuard {
+          const AggregateExecSpec* spec_ptr;
+          uint8_t* slot;
+          ~SlotDestroyGuard() noexcept {
+            if (spec_ptr->func->destroy != nullptr) {
+              spec_ptr->func->destroy(*spec_ptr, slot);
+            }
+          }
+        } destroy_guard{&spec, tmp_slot};
+
+        if (Status st = spec.func->deserialize(spec, agg_bytes, tmp_slot);
+            !st.ok()) {
+          return st;
+        }
+        uint8_t* dst_slot = state->groups[0].state_buf + spec.state_offset;
+        const uint64_t before = (spec.func->dynamic_bytes != nullptr)
+                                    ? spec.func->dynamic_bytes(spec, dst_slot)
+                                    : 0;
+        Status cst = spec.func->combine(spec, tmp_slot, dst_slot);
+        if (spec.func->dynamic_bytes != nullptr) {
+          const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
+          state->AdjustTrackedAggDynamicBytes(before, after);
+        }
+        if (!cst.ok()) {
+          return cst;
+        }
+      }
+      if (off != rec.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "HashAgg: trailing bytes in global partial agg spill record");
+      }
+      ++seen;
+      reader.Next();
+    }
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+  }
+
+  file->Reset();
+  return Status::Ok();
 }
 
 void EnsureSinkPartitions(HashAggState* state) {
@@ -740,6 +919,19 @@ void HashAggState::SyncGroupVecTrackedBytes() noexcept {
   }
 }
 
+void HashAggState::AdjustTrackedAggDynamicBytes(uint64_t before,
+                                                uint64_t after) noexcept {
+  if (after > before) {
+    const uint64_t delta = after - before;
+    tracked_agg_dynamic_bytes += delta;
+    tracker.Reserve(delta);
+  } else if (before > after) {
+    const uint64_t delta = std::min(before - after, tracked_agg_dynamic_bytes);
+    tracked_agg_dynamic_bytes -= delta;
+    tracker.Release(delta);
+  }
+}
+
 void HashAggState::DestroyActiveGroups() noexcept {
   for (HashAggGroupState& grp : groups) {
     if (grp.state_buf == nullptr) {
@@ -761,6 +953,11 @@ void HashAggState::DestroyActiveGroups() noexcept {
 
   std::vector<HashAggGroupState>{}.swap(groups);
   SyncGroupVecTrackedBytes();
+
+  if (tracked_agg_dynamic_bytes > 0) {
+    tracker.Release(tracked_agg_dynamic_bytes);
+    tracked_agg_dynamic_bytes = 0;
+  }
 
   if (tracked_group_state_bytes > 0) {
     tracker.Release(tracked_group_state_bytes);
@@ -1160,10 +1357,16 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
   std::string jsonb_scratch;
   std::string spill_buf;
+  std::string key_buf;
+  std::string agg_buf;
+  std::string rec_buf;
+  const bool has_distinct_agg = HasDistinctAgg();
 
   // 3. Ungrouped global aggregate fast path (`GROUP BY` absent and no explicit
   //    grouping sets): single group; any `agg(DISTINCT ...)` spills
-  //    independently via `DistinctAggTracker`.
+  //    independently via `DistinctAggTracker`, while unbounded variable-size
+  //    accumulators (`array_agg`, `string_agg`) flush partial states to disk
+  //    whenever `work_mem` is exceeded.
   if (!state_->has_set_id_col && state_->num_group_cols == 0) {
     if (state_->groups.empty()) {
       state_->groups.emplace_back();
@@ -1184,6 +1387,28 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           state_->Cleanup();
           return st;
         }
+      }
+
+      if (!has_distinct_agg && !state_->spill_dir.empty() &&
+          state_->tracked_agg_dynamic_bytes > 0 &&
+          state_->tracker.ShouldSpill()) {
+        if (Status st = SpillUngroupedGlobalToPartial(
+                state_.get(), state_.get(), &agg_buf, &rec_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->DestroyActiveGroups();
+        state_->groups.emplace_back();
+        state_->SyncGroupVecTrackedBytes();
+        if (Status init_st =
+                InitGroupAggBuffer(state_.get(), &state_->groups[0]);
+            !init_st.ok()) {
+          state_->Cleanup();
+          return init_st;
+        }
+        state_->spilled = true;
+        state_->resident_flushed_to_partial = true;
       }
     }
     return SinkResult::NEED_MORE_INPUT;
@@ -1238,7 +1463,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
                 ? std::max<uint64_t>(state_->groups.capacity(), 1) *
                       sizeof(HashAggGroupState)
                 : 0;
-        if (!state_->spilled && !state_->spill_dir.empty() &&
+        const bool raw_frozen =
+            state_->spilled && !state_->sink_partitions.empty();
+        if (!raw_frozen && !state_->spill_dir.empty() &&
             state_->group_keys->RowCount() > 0 &&
             state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
                                         state_->group_state_bytes +
@@ -1246,7 +1473,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           init_sink_partitions();
         }
 
-        if (state_->spilled) {
+        if (state_->spilled && !state_->sink_partitions.empty()) {
           ensure_local_spill();
           if (Status st = state_->spill_layout.SerializeVectorTuple(
                   local_spill_cols, r, &spill_buf);
@@ -1274,7 +1501,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         }
         (void)state_->group_ht.InsertUnique(h, new_gid);
 
-        if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+        if (!state_->spill_dir.empty() && state_->sink_partitions.empty() &&
+            state_->tracker.ShouldSpill()) {
           init_sink_partitions();
         }
       }
@@ -1288,8 +1516,24 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         }
       }
 
-      if (!state_->spilled && !state_->spill_dir.empty() &&
+      // Hot-group dynamic-accumulator spill guard (Builder Check C4): when
+      // unbounded accumulators (`array_agg`, `string_agg`) exceed `work_mem`,
+      // flush resident groups into `partial_agg_partitions` and reclaim RAM.
+      if (!has_distinct_agg && !state_->spill_dir.empty() &&
+          state_->tracked_agg_dynamic_bytes > 0 &&
           state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
+        if (Status st = SpillResidentGroupsToPartialPartitions(
+                state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
+                &rec_buf);
+            !st.ok()) {
+          return st;
+        }
+        state_->DestroyActiveGroups();
+        state_->spilled = true;
+        state_->resident_flushed_to_partial = true;
+      } else if (state_->sink_partitions.empty() && !state_->spill_dir.empty() &&
+                 state_->group_keys->RowCount() > 0 &&
+                 state_->tracker.ShouldSpill()) {
         init_sink_partitions();
       }
     }
@@ -1392,6 +1636,46 @@ Status HashAggSink::Finalize() {
     }
   }
 
+  // Reconcile any hot-group partial aggregate flushes before finalizing active
+  // groups so no group key is ever double-emitted across RAM and disk.
+  if (state_->resident_flushed_to_partial) {
+    std::string jsonb_scratch;
+    std::string key_buf;
+    std::string agg_buf;
+    std::string rec_buf;
+    if (!state_->has_set_id_col && state_->num_group_cols == 0) {
+      if (!state_->groups.empty()) {
+        if (Status st = SpillUngroupedGlobalToPartial(
+                state_.get(), state_.get(), &agg_buf, &rec_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->DestroyActiveGroups();
+      }
+      if (!state_->partial_agg_partitions.empty()) {
+        if (Status st = ReplayUngroupedPartialFile(
+                state_.get(), &state_->partial_agg_partitions[0]);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->partial_agg_partitions.clear();
+      }
+      state_->spilled = false;
+      state_->resident_flushed_to_partial = false;
+    } else if (!state_->groups.empty()) {
+      if (Status st = SpillResidentGroupsToPartialPartitions(
+              state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
+              &rec_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      state_->DestroyActiveGroups();
+    }
+  }
+
   if (Status st = FinalizeActiveGroupsToResults(state_.get()); !st.ok()) {
     state_->Cleanup();
     return st;
@@ -1401,7 +1685,7 @@ Status HashAggSink::Finalize() {
   // with parallel-combine `partial_agg_partitions[p]`) onto
   // `pending_partitions` so `HashAggSource` reconciles them one partition at a
   // time.
-  if (state_->spilled) {
+  if (state_->spilled || state_->resident_flushed_to_partial) {
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       const bool has_raw = (p < state_->sink_partitions.size() &&
                             state_->sink_partitions[p].RecordCount() > 0);
@@ -1510,7 +1794,7 @@ Status HashAggSink::CombineWorkerSinks(
 
   std::vector<HashAggState*> locals;
   locals.reserve(worker_sinks->size());
-  bool any_spilled = state_->spilled;
+  bool any_spilled = state_->spilled || state_->resident_flushed_to_partial;
 
   for (auto& ws : *worker_sinks) {
     auto* hs = dynamic_cast<HashAggSink*>(ws.get());
@@ -1522,7 +1806,7 @@ Status HashAggSink::CombineWorkerSinks(
     }
     HashAggState* local = hs->state_.get();
     state_->total_input_rows += local->total_input_rows;
-    if (local->spilled) {
+    if (local->spilled || local->resident_flushed_to_partial) {
       any_spilled = true;
     }
     // Fold worker peak memory into telemetry (spill bytes are accounted when
@@ -1540,6 +1824,46 @@ Status HashAggSink::CombineWorkerSinks(
   // workers saw 0 rows, leave `state_->groups` empty so `Finalize()`
   // synthesizes the single default empty-table row once (C2).
   if (!state_->has_set_id_col && state_->num_group_cols == 0) {
+    if (any_spilled) {
+      std::string agg_buf;
+      std::string rec_buf;
+      state_->spilled = true;
+      state_->resident_flushed_to_partial = true;
+      if (!state_->groups.empty()) {
+        if (Status st = SpillUngroupedGlobalToPartial(
+                state_.get(), state_.get(), &agg_buf, &rec_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->DestroyActiveGroups();
+      }
+      for (HashAggState* local : locals) {
+        if (!local->partial_agg_partitions.empty()) {
+          EnsureGlobalPartialAggFile(state_.get());
+          if (Status st = CopySpillFileRecords(
+                  &local->partial_agg_partitions[0],
+                  &state_->partial_agg_partitions[0], state_->exec_ctx);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        if (!local->groups.empty()) {
+          if (Status st = SpillUngroupedGlobalToPartial(
+                  local, state_.get(), &agg_buf, &rec_buf);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        local->Cleanup();
+      }
+      return Status::Ok();
+    }
+
     for (HashAggState* local : locals) {
       if (local->groups.empty()) {
         local->Cleanup();
@@ -1555,8 +1879,8 @@ Status HashAggSink::CombineWorkerSinks(
           return st;
         }
       }
-      if (Status st = MergeGroupStates(state_->agg_specs, local->groups[0],
-                                       &state_->groups[0]);
+      if (Status st = MergeGroupStates(state_.get(), state_->agg_specs,
+                                       local->groups[0], &state_->groups[0]);
           !st.ok()) {
         local->Cleanup();
         state_->Cleanup();
@@ -1572,14 +1896,15 @@ Status HashAggSink::CombineWorkerSinks(
   std::string agg_buf;
   std::string rec_buf;
 
-  // Case 2a: At least one worker spilled raw tuples into `sink_partitions[0..15]`.
-  // To preserve strict disjointness (a key resident in Worker A may also exist
-  // in Worker B's raw spill partition), spill EVERY worker's resident groups
-  // into `partial_agg_partitions[0..15]` and concatenate all raw spill
-  // partitions into `sink_partitions[0..15]`, leaving `state_->groups` empty
-  // so `HashAggSource::LoadNextPartition` reconciles each partition once (C1).
+  // Case 2a: At least one worker spilled raw tuples into `sink_partitions[0..15]`
+  // or flushed partial states into `partial_agg_partitions[0..15]`.
+  // To preserve strict disjointness, spill EVERY worker's resident groups into
+  // `partial_agg_partitions[0..15]` and concatenate all partial and raw spill
+  // partitions, leaving `state_->groups` empty so `HashAggSource::LoadNextPartition`
+  // reconciles each partition once (C1).
   if (any_spilled) {
     state_->spilled = true;
+    state_->resident_flushed_to_partial = true;
     if (!state_->groups.empty()) {
       if (Status st = SpillResidentGroupsToPartialPartitions(
               state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
@@ -1592,6 +1917,19 @@ Status HashAggSink::CombineWorkerSinks(
     }
 
     for (HashAggState* local : locals) {
+      if (!local->partial_agg_partitions.empty()) {
+        EnsurePartialAggPartitions(state_.get());
+        for (size_t p = 0; p < local->partial_agg_partitions.size(); ++p) {
+          if (Status st = CopySpillFileRecords(
+                  &local->partial_agg_partitions[p],
+                  &state_->partial_agg_partitions[p], state_->exec_ctx);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+      }
       if (Status st = SpillResidentGroupsToPartialPartitions(
               local, state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
               &rec_buf);
@@ -1600,7 +1938,7 @@ Status HashAggSink::CombineWorkerSinks(
         state_->Cleanup();
         return st;
       }
-      if (local->spilled) {
+      if (!local->sink_partitions.empty()) {
         EnsureSinkPartitions(state_.get());
         for (size_t p = 0; p < local->sink_partitions.size(); ++p) {
           if (Status st = CopySpillFileRecords(
@@ -1646,7 +1984,7 @@ Status HashAggSink::CombineWorkerSinks(
 
       if (found != nullptr) {
         if (Status st = MergeGroupStates(
-                state_->agg_specs, local->groups[gid],
+                state_.get(), state_->agg_specs, local->groups[gid],
                 &state_->groups[static_cast<size_t>(*found)]);
             !st.ok()) {
           local->Cleanup();
@@ -1700,7 +2038,8 @@ Status HashAggSink::CombineWorkerSinks(
         state_->Cleanup();
         return st;
       }
-      if (Status st = MergeGroupStates(state_->agg_specs, local->groups[gid],
+      if (Status st = MergeGroupStates(state_.get(), state_->agg_specs,
+                                       local->groups[gid],
                                        &state_->groups[dst_idx]);
           !st.ok()) {
         local->Cleanup();
@@ -1937,10 +2276,17 @@ Status HashAggSource::LoadNextPartition() {
                 !st.ok()) {
               return st;
             }
-            if (Status st = spec.func->combine(
-                    spec, tmp_slot, dst_grp.state_buf + spec.state_offset);
-                !st.ok()) {
-              return st;
+            uint8_t* dst_slot = dst_grp.state_buf + spec.state_offset;
+            const uint64_t before = (spec.func->dynamic_bytes != nullptr)
+                                        ? spec.func->dynamic_bytes(spec, dst_slot)
+                                        : 0;
+            Status cst = spec.func->combine(spec, tmp_slot, dst_slot);
+            if (spec.func->dynamic_bytes != nullptr) {
+              const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
+              state_->AdjustTrackedAggDynamicBytes(before, after);
+            }
+            if (!cst.ok()) {
+              return cst;
             }
           }
 

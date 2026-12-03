@@ -383,15 +383,21 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
           "\"{}\"",
           spec.name, stmt.table_name);
     }
-    if (spec.identity != IdentityKind::NONE && spec.type.id != TypeId::INT4 &&
-        spec.type.id != TypeId::INT8) {
+    auto col_type_res = Binder::ResolveTypeRef(spec.type_ref, catalog);
+    if (!col_type_res.ok()) {
+      return col_type_res.status();
+    }
+    const LogicalType col_type = std::move(col_type_res).value();
+
+    if (spec.identity != IdentityKind::NONE && col_type.id != TypeId::INT4 &&
+        col_type.id != TypeId::INT8) {
       return Status::Error(
           SqlState::DATATYPE_MISMATCH,
           "identity column type must be smallint, integer, or bigint");
     }
 
     const uint32_t idx = static_cast<uint32_t>(i);
-    ColumnDef col_def(idx, spec.name, spec.type, spec.nullable);
+    ColumnDef col_def(idx, spec.name, col_type, spec.nullable);
     if (spec.is_serial || spec.identity != IdentityKind::NONE) {
       col_def.nullable = false;
     }
@@ -402,7 +408,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       default_ctx.allow_aggregates = false;
       default_ctx.catalog = &catalog;
 
-      auto bound_def = BindExpr(*spec.default_expr, default_ctx, spec.type);
+      auto bound_def = BindExpr(*spec.default_expr, default_ctx, col_type);
       if (!bound_def.ok()) {
         return bound_def.status();
       }
@@ -418,7 +424,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
       }
 
       auto coerced_def = CoerceForAssignment(std::move(bound_def.value()),
-                                             *spec.default_expr, spec.type);
+                                             *spec.default_expr, col_type);
       if (!coerced_def.ok()) {
         return coerced_def.status();
       }
@@ -444,7 +450,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     if (spec.is_serial) {
       CreateSequenceRequest seq_req;
       seq_req.schema_name = req.schema_name;
-      seq_req.data_type = spec.type;
+      seq_req.data_type = col_type;
       req.auto_sequences.push_back(
           CreateTableAutoSeqSpec{idx, /*is_identity=*/false,
                                  std::move(seq_req)});
@@ -1264,22 +1270,19 @@ Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
                                           LogicalType src_type,
                                           bool is_bare_string_literal) {
   const LogicalType target_type = target_col.type;
-  auto is_dt_point = [](TypeId t) noexcept {
-    return t == TypeId::DATE || t == TypeId::TIMESTAMP ||
-           t == TypeId::TIMESTAMPTZ;
-  };
-  if (src_type == target_type || src_type.id == TypeId::SQL_NULL ||
-      (src_type.IsNumeric() && target_type.IsNumeric()) ||
-      (is_dt_point(src_type.id) && is_dt_point(target_type.id)) ||
-      target_type.id == TypeId::TEXT ||
+  if (binder_detail::IsAssignmentCoercible(src_type, target_type) ||
       (src_type.id == TypeId::TEXT && is_bare_string_literal)) {
     return Status::Ok();
   }
 
-  return Status::Error(
-      SqlState::UNDEFINED_FUNCTION,
-      "column \"" + target_col.name + "\" is of type " + target_type.Name() +
-          " but expression is of type " + src_type.Name());
+  const SqlState err_state =
+      (src_type.IsComposite() || target_type.IsComposite())
+          ? SqlState::DATATYPE_MISMATCH
+          : SqlState::UNDEFINED_FUNCTION;
+  return Status::Error(err_state,
+                       "column \"" + target_col.name + "\" is of type " +
+                           target_type.Name() + " but expression is of type " +
+                           src_type.Name());
 }
 
 // Binds a DML `RETURNING` target list (`*`, `alias.*`, arbitrary expressions,
@@ -1308,29 +1311,12 @@ Status BindReturningClause(const std::vector<ast::TargetEntry>& returning_ast,
                            "Binder: RETURNING target missing expression");
     }
 
-    if (target.expr->kind == ast::ExprKind::STAR) {
-      const auto& star = static_cast<const ast::StarExpr&>(*target.expr);
-      if (!star.schema_name.empty() || !star.table_name.empty()) {
-        auto b_res =
-            ResolveTableBinding(star.schema_name, star.table_name, ret_ctx);
-        if (!b_res.ok()) {
-          return b_res.status();
-        }
-
-        const TableBinding& b = *b_res.value();
-        for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
-          const binder_detail::BoundRelationColumn& col = b.columns[i];
-          out->push_back(BoundSelectItem{
-              col.name,
-              std::make_unique<BoundColumnRefExpr>(
-                  ColumnBinding{b.table_index, i}, col.type, col.name),
-          });
-        }
-      } else {
-        for (const binder_detail::OutputColumnBinding& col : ret_ctx.columns) {
-          out->push_back(BoundSelectItem{col.name, col.expr->Clone()});
-        }
-      }
+    auto expanded = binder_detail::TryExpandStarTarget(
+        target, ret_ctx, /*allow_no_tables=*/true, out);
+    if (!expanded.ok()) {
+      return expanded.status();
+    }
+    if (expanded.value()) {
       continue;
     }
 
@@ -2212,12 +2198,33 @@ void CollectViewSelectDepsImpl(
 // query, recording `(table_id, col_id)` for every `BoundColumnRefExpr` or
 // `BoundOuterColRefExpr` whose `table_index` belongs to a depth-0 base table
 // referenced directly by the view definition.
+// Recursively collects all user composite type OIDs referenced inside `t`.
+void CollectTypeOidsFromType(const LogicalType& t,
+                             std::vector<uint32_t>* out_type_ids) {
+  if (out_type_ids == nullptr) return;
+  if (t.id == TypeId::ARRAY) {
+    CollectTypeOidsFromType(t.ArrayElemType(), out_type_ids);
+  } else if (t.id == TypeId::STRUCT) {
+    const auto* si = t.GetStructInfo();
+    if (si != nullptr) {
+      if (si->type_oid != 0) {
+        out_type_ids->push_back(si->type_oid);
+      }
+      for (const StructField& f : si->fields) {
+        CollectTypeOidsFromType(f.type, out_type_ids);
+      }
+    }
+  }
+}
+
 void CollectViewExprDeps(
     const BoundExpr* expr, const binder_detail::ViewExpandState& view_state,
-    std::vector<std::pair<uint32_t, uint32_t>>* out_cols) {
+    std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
+    std::vector<uint32_t>* out_type_ids = nullptr) {
   if (expr == nullptr) {
     return;
   }
+  CollectTypeOidsFromType(expr->return_type, out_type_ids);
 
   auto record_binding = [&](const ColumnBinding& binding) {
     const auto it = view_state.direct_base_tables.find(binding.table_index);
@@ -2599,6 +2606,19 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
   std::vector<std::pair<uint32_t, uint32_t>> dep_cols =
       std::move(view_state.cte_dep_table_cols);
   binder_detail::CollectViewSelectDeps(bound_select, view_state, &dep_cols);
+  // Also collect user composite type OIDs from view output columns & query
+  // expressions so `DROP TYPE` tracks view dependencies accurately.
+  std::vector<uint32_t> dep_type_ids = std::move(view_state.dep_type_ids);
+  for (const ViewColumnDef& vc : columns) {
+    CollectTypeOidsFromType(vc.type, &dep_type_ids);
+  }
+  for (const auto& item : bound_select.select_list) {
+    CollectViewExprDeps(item.expr.get(), view_state, &dep_cols, &dep_type_ids);
+  }
+  CollectViewExprDeps(bound_select.where_expr.get(), view_state, &dep_cols,
+                      &dep_type_ids);
+  CollectViewExprDeps(bound_select.having_expr.get(), view_state, &dep_cols,
+                      &dep_type_ids);
 
   auto dedup_sort = [](auto& vec) {
     std::sort(vec.begin(), vec.end());
@@ -2607,12 +2627,14 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
   dedup_sort(view_state.direct_dep_table_ids);
   dedup_sort(view_state.direct_dep_view_ids);
   dedup_sort(dep_cols);
+  dedup_sort(dep_type_ids);
 
   CreateViewRequest req;
   req.schema_name = resolved_schema;
   req.view_name = stmt.view_name;
   req.or_replace = stmt.or_replace;
   req.query_sql = stmt.query_sql;
+  req.dep_type_ids = std::move(dep_type_ids);
   req.columns = std::move(columns);
   req.created_search_path = ScopedSearchPath::Current();
   req.dep_table_ids = std::move(view_state.direct_dep_table_ids);
@@ -2711,6 +2733,77 @@ Result<std::unique_ptr<BoundStatement>> BindAlterView(
   return std::make_unique<BoundAlterView>(std::move(resolved_schema),
                                           stmt.view_name, stmt.if_exists,
                                           stmt.new_name);
+}
+
+Result<std::unique_ptr<BoundStatement>> BindCreateType(
+    const ast::CreateTypeStmt& stmt, const Catalog& catalog) {
+  if (stmt.type_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "type name cannot be empty");
+  }
+  if (stmt.schema_name == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot create type in system schema \"pg_catalog\"");
+  }
+  auto sch_res = catalog.ResolveCreationSchema(stmt.schema_name);
+  if (!sch_res.ok()) {
+    return sch_res.status();
+  }
+
+  CreateCompositeTypeRequest req;
+  req.schema_name = std::move(sch_res).value();
+  req.type_name = stmt.type_name;
+  req.fields.reserve(stmt.fields.size());
+
+  std::unordered_set<std::string_view> seen;
+  for (const ast::TypeFieldSpec& f : stmt.fields) {
+    if (f.name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "composite type attribute name cannot be empty");
+    }
+    auto ft_res = Binder::ResolveTypeRef(f.type_ref, catalog);
+    if (!ft_res.ok()) {
+      return ft_res.status();
+    }
+    if (ft_res.value().NestingDepth() + 1 > LogicalType::kMaxNestingDepth) {
+      return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                            "composite type nesting depth exceeds maximum {}",
+                            LogicalType::kMaxNestingDepth);
+    }
+    req.fields.push_back(StructField{f.name, std::move(ft_res).value()});
+    if (!seen.insert(req.fields.back().name).second) {
+      return Status::Errorf(SqlState::DUPLICATE_COLUMN,
+                            "column \"{}\" specified more than once", f.name);
+    }
+  }
+  return std::make_unique<BoundCreateType>(std::move(req));
+}
+
+Result<std::unique_ptr<BoundStatement>> BindDropType(
+    const ast::DropTypeStmt& stmt, const Catalog& catalog) {
+  std::vector<BoundDropType::Target> targets;
+  targets.reserve(stmt.targets.size());
+  for (const ast::TableRef& ref : stmt.targets) {
+    if (ref.schema_name == "pg_catalog") {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot drop system type in schema \"pg_catalog\"");
+    }
+    std::string sch = ref.schema_name;
+    if (sch.empty()) {
+      auto resolved = catalog.ResolveCompositeType("", ref.table_name);
+      if (resolved.ok() && resolved.value() != nullptr) {
+        sch = resolved.value()->schema_name;
+      } else {
+        auto create_res = catalog.ResolveCreationSchema("");
+        sch = create_res.ok() ? create_res.value()
+                              : std::string(Catalog::kDefaultSchema);
+      }
+    }
+    targets.push_back(BoundDropType::Target{std::move(sch), ref.table_name});
+  }
+  return std::make_unique<BoundDropType>(std::move(targets), stmt.if_exists,
+                                         stmt.cascade);
 }
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(
@@ -2848,6 +2941,13 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
     case ast::StmtKind::ALTER_SCHEMA:
       return BindAlterSchema(static_cast<const ast::AlterSchemaStmt&>(stmt));
 
+    case ast::StmtKind::CREATE_TYPE:
+      return BindCreateType(static_cast<const ast::CreateTypeStmt&>(stmt),
+                            catalog);
+
+    case ast::StmtKind::DROP_TYPE:
+      return BindDropType(static_cast<const ast::DropTypeStmt&>(stmt), catalog);
+
     case ast::StmtKind::CREATE_VIEW:
       return BindCreateView(static_cast<const ast::CreateViewStmt&>(stmt),
                             catalog);
@@ -2897,6 +2997,44 @@ void CollectViewSelectDeps(
 // -----------------------------------------------------------------------------
 // Public Binder Entry Points
 // -----------------------------------------------------------------------------
+
+Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
+                                           const Catalog& catalog) {
+  if (ref.IsResolved()) {
+    if (ref.resolved->NestingDepth() > LogicalType::kMaxNestingDepth) {
+      return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                            "type nesting depth exceeds maximum {}",
+                            LogicalType::kMaxNestingDepth);
+    }
+    return *ref.resolved;
+  }
+
+  if (ref.type_name.empty()) {
+    return Status::Error(SqlState::UNDEFINED_OBJECT, "type name cannot be empty");
+  }
+
+  auto ct_res = catalog.ResolveCompositeType(ref.schema_name, ref.type_name);
+  if (!ct_res.ok() || ct_res.value() == nullptr) {
+    if (ref.schema_name.empty()) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "type \"{}\" does not exist", ref.type_name);
+    }
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "type \"{}.{}\" does not exist", ref.schema_name,
+                          ref.type_name);
+  }
+
+  LogicalType resolved = ct_res.value()->ToLogicalType();
+  for (uint8_t d = 0; d < ref.array_dims; ++d) {
+    resolved = LogicalType::Array(std::move(resolved));
+  }
+  if (resolved.NestingDepth() > LogicalType::kMaxNestingDepth) {
+    return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                          "type nesting depth exceeds maximum {}",
+                          LogicalType::kMaxNestingDepth);
+  }
+  return resolved;
+}
 
 Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
                                                      const Catalog& catalog) {

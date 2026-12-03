@@ -355,7 +355,7 @@ SELECT
 ----
 a	c	NULL	NULL	NULL	NULL	NULL	NULL	NULL
 
-query TTTTTTT nosort
+query RTTTTTT nosort
 SELECT
   ('{1.5,2.5}'::numeric[])[2],
   ('{2026-01-01}'::date[])[1],
@@ -365,7 +365,7 @@ SELECT
   ('{a,b}'::varchar[])[2],
   1 OPERATOR(PG_CATALOG.=) ANY(SELECT 1)
 ----
-2.5	2026-01-01	2026-01-01 00:00:00	users	int4	b	t
+2.500000	2026-01-01	2026-01-01 00:00:00	users	int4	b	t
 
 query TTTT nosort
 SELECT
@@ -520,7 +520,7 @@ statement error 0A000
 DROP TABLE pg_catalog.pg_class
 
 statement error 0A000
-CREATE TABLE bad_numeric_arr (a NUMERIC[])
+CREATE TABLE bad_inet_col (a INET)
 
 statement error 0A000
 ANALYZE pg_catalog.pg_class

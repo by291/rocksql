@@ -240,13 +240,15 @@ TEST(P14PlannerSubqueryPlanTest,
   ASSERT_EQ(exec_res.value()[0].rows.size(), 3u);
   EXPECT_EQ(exec_res.value()[0].rows[0][0].GetInt4(), 1);
   EXPECT_EQ(exec_res.value()[0].rows[0][1].GetInt4(), 1000);
-  EXPECT_EQ(exec_res.value()[0].rows[0][2].GetText(), "{1000}");
+  EXPECT_EQ(exec_res.value()[0].rows[0][2].Type(),
+            LogicalType::Array(LogicalType{TypeId::INT4}));
+  EXPECT_EQ(exec_res.value()[0].rows[0][2].ToPgText(), "{1000}");
   EXPECT_EQ(exec_res.value()[0].rows[1][0].GetInt4(), 2);
   EXPECT_EQ(exec_res.value()[0].rows[1][1].GetInt4(), 2000);
-  EXPECT_EQ(exec_res.value()[0].rows[1][2].GetText(), "{1000,2000}");
+  EXPECT_EQ(exec_res.value()[0].rows[1][2].ToPgText(), "{1000,2000}");
   EXPECT_EQ(exec_res.value()[0].rows[2][0].GetInt4(), 3);
   EXPECT_TRUE(exec_res.value()[0].rows[2][1].IsNull());
-  EXPECT_EQ(exec_res.value()[0].rows[2][2].GetText(), "{1000,2000}");
+  EXPECT_EQ(exec_res.value()[0].rows[2][2].ToPgText(), "{1000,2000}");
 }
 
 TEST(P14PlannerSubqueryPlanTest,

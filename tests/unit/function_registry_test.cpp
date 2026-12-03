@@ -41,9 +41,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 96 built-in scalar functions must be registered with valid metadata
+  // All 120 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 96u);
+  EXPECT_EQ(all.size(), 120u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -272,11 +272,12 @@ TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
 TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
 
-  // Internal array operator helpers must be marked internal and rejected by SQL
-  // parsing with FEATURE_NOT_SUPPORTED.
+  // Internal array & struct operator helpers must be marked internal and
+  // rejected by SQL parsing with FEATURE_NOT_SUPPORTED.
   for (std::string_view internal_name :
-       {"__array_subscript", "__array_op_any", "__array_op_all",
-        "__make_pg_array"}) {
+       {"__array_subscript", "__array_slice", "__array_op_any",
+        "__array_op_all", "__make_array", "__row_expr", "__make_struct",
+        "__struct_field_by_name", "__struct_field"}) {
     const ScalarFunction* fn = registry.LookupScalar(internal_name);
     ASSERT_NE(fn, nullptr) << internal_name;
     EXPECT_TRUE(fn->is_internal) << internal_name;
@@ -325,7 +326,7 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 92u);
+  EXPECT_EQ(user_facing_count, 111u);
 
   // Unknown functions still fail parse cleanly with FEATURE_NOT_SUPPORTED.
   auto unknown = Parser::Parse("SELECT stddev(1)");

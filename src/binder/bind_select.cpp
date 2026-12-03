@@ -2414,41 +2414,14 @@ Status BindSelectTargets(const std::vector<ast::TargetEntry>& targets,
   bool seen_star = false;
   for (size_t idx = 0; idx < targets.size(); ++idx) {
     const ast::TargetEntry& target = targets[idx];
-    if (target.expr->kind == ast::ExprKind::STAR) {
+    auto expanded = TryExpandStarTarget(
+        target, ctx, /*allow_no_tables=*/false, &bound->select_list,
+        select_has_explicit_alias);
+    if (!expanded.ok()) {
+      return expanded.status();
+    }
+    if (expanded.value()) {
       seen_star = true;
-      if (ctx.tables.empty()) {
-        return Status::Error(
-            SqlState::SYNTAX_ERROR,
-            "SELECT * with no tables specified is not valid");
-      }
-
-      const auto& star = static_cast<const ast::StarExpr&>(*target.expr);
-      if (!star.schema_name.empty() || !star.table_name.empty()) {
-        auto b_res =
-            ResolveTableBinding(star.schema_name, star.table_name, ctx);
-        if (!b_res.ok()) {
-          return b_res.status();
-        }
-        const TableBinding& b = *b_res.value();
-        for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size());
-             ++i) {
-          const BoundRelationColumn& col = b.columns[i];
-          bound->select_list.push_back(BoundSelectItem{
-              col.name,
-              std::make_unique<BoundColumnRefExpr>(
-                  ColumnBinding{b.table_index, i}, col.type, col.name),
-          });
-          select_has_explicit_alias->push_back(false);
-        }
-      } else {
-        for (const OutputColumnBinding& col : ctx.columns) {
-          bound->select_list.push_back(BoundSelectItem{
-              col.name,
-              col.expr->Clone(),
-          });
-          select_has_explicit_alias->push_back(false);
-        }
-      }
       continue;
     }
 

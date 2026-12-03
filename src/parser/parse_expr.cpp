@@ -254,8 +254,9 @@ Result<std::unique_ptr<ast::Expr>> ParseParamRef(
       static_cast<uint32_t>(param_ref.number));
 }
 
-// Converts a `ColumnRef` (`col`, `t.col`, `s.t.col`, `*`, `t.*`, `s.t.*`)
-// into `ast::ColumnRefExpr` or `ast::StarExpr`.
+// Converts a `ColumnRef` (up to 4 parts: `col`, `t.col`, `col.field`,
+// `s.t.col`, `t.col.field`, `s.t.col.field`, `*`, `t.*`, `col.*`, `s.t.*`,
+// `t.col.*`, `s.t.col.*`) into `ast::ColumnRefExpr` or `ast::StarExpr`.
 Result<std::unique_ptr<ast::Expr>> ParseColumnRef(
     const PgQuery__ColumnRef& col_ref) {
   const auto fields = PbNodes(col_ref.fields, col_ref.n_fields);
@@ -263,7 +264,7 @@ Result<std::unique_ptr<ast::Expr>> ParseColumnRef(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: ColumnRef missing fields");
   }
-  if (fields.size() > 3) {
+  if (fields.size() > 4) {
     return Unsupported("catalog-qualified column reference");
   }
 
@@ -295,25 +296,10 @@ Result<std::unique_ptr<ast::Expr>> ParseColumnRef(
   }
 
   if (ends_with_star) {
-    if (names.empty()) {
-      return std::make_unique<ast::StarExpr>();
-    }
-    if (names.size() == 1) {
-      return std::make_unique<ast::StarExpr>(std::move(names[0]));
-    }
-    return std::make_unique<ast::StarExpr>(std::move(names[1]),
-                                           std::move(names[0]));
+    return std::make_unique<ast::StarExpr>(std::move(names));
   }
 
-  if (names.size() == 1) {
-    return std::make_unique<ast::ColumnRefExpr>(std::move(names[0]));
-  }
-  if (names.size() == 2) {
-    return std::make_unique<ast::ColumnRefExpr>(std::move(names[1]),
-                                                std::move(names[0]));
-  }
-  return std::make_unique<ast::ColumnRefExpr>(
-      std::move(names[2]), std::move(names[1]), std::move(names[0]));
+  return std::make_unique<ast::ColumnRefExpr>(std::move(names));
 }
 
 // -----------------------------------------------------------------------------
@@ -633,6 +619,21 @@ Result<std::unique_ptr<ast::Expr>> ParseOpAExpr(const PgQuery__AExpr& a_expr) {
     return Unsupported(fmt::format("postfix operator '{}'", op_name));
   }
 
+  // PostgreSQL array overlap operator (`a && b`) lowers directly to
+  // `array_overlap(a, b)` without adding a new `BinaryOp` enum value.
+  if (op_name == "&&") {
+    auto lhs = ParseExpr(a_expr.lexpr);
+    if (!lhs.ok()) return lhs.status();
+    auto rhs = ParseExpr(a_expr.rexpr);
+    if (!rhs.ok()) return rhs.status();
+    std::vector<std::unique_ptr<ast::Expr>> args;
+    args.reserve(2);
+    args.push_back(std::move(lhs.value()));
+    args.push_back(std::move(rhs.value()));
+    return std::make_unique<ast::FuncCallExpr>("array_overlap",
+                                               std::move(args));
+  }
+
   const auto& op_table = GetBinaryOpTable();
   const auto op_it = op_table.find(op_name);
   if (op_it == op_table.end()) {
@@ -795,21 +796,11 @@ Result<std::unique_ptr<ast::Expr>> ParseTypeCast(
   auto arg = ParseExpr(type_cast.arg);
   if (!arg.ok()) return arg.status();
 
-  const PgQuery__TypeName& tn = *type_cast.type_name;
-  auto target_type = ParseTypeName(tn, /*allow_array=*/true);
-  if (!target_type.ok()) return target_type.status();
+  auto tref = ParseTypeRef(*type_cast.type_name);
+  if (!tref.ok()) return tref.status();
 
-  // Only scalar `::regclass` / `::regtype` casts resolve catalog OIDs;
-  // array variants (`::regclass[]`, `::regtype[]`) remain PG array TEXT.
-  const bool is_array = !PbNodes(tn.array_bounds, tn.n_array_bounds).empty();
-  auto raw_res = ExtractBaseTypeName(tn);
-  const bool is_regclass =
-      !is_array && raw_res.ok() && raw_res.value() == "regclass";
-  const bool is_regtype =
-      !is_array && raw_res.ok() && raw_res.value() == "regtype";
-
-  return std::make_unique<ast::TypeCastExpr>(
-      std::move(arg.value()), target_type.value(), is_regclass, is_regtype);
+  return std::make_unique<ast::TypeCastExpr>(std::move(arg.value()),
+                                             std::move(tref.value()));
 }
 
 Result<std::unique_ptr<ast::Expr>> ParseCaseExpr(
@@ -1124,16 +1115,46 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
 
   const auto raw_args = PbNodes(fc.args, fc.n_args);
   std::vector<std::unique_ptr<ast::Expr>> args;
+  std::vector<std::string> arg_names;
   if (!raw_args.empty()) {
     if (fc.agg_star) {
       return Status::Error(SqlState::SYNTAX_ERROR,
                            "cannot mix '*' with arguments in function call");
     }
     args.reserve(raw_args.size());
+    bool saw_named = false;
+    bool saw_positional = false;
     for (const PgQuery__Node* a_node : raw_args) {
-      auto a_res = ParseExpr(a_node);
-      if (!a_res.ok()) return a_res.status();
-      args.push_back(std::move(a_res.value()));
+      if (a_node != nullptr &&
+          a_node->node_case == PG_QUERY__NODE__NODE_NAMED_ARG_EXPR &&
+          a_node->named_arg_expr != nullptr) {
+        if (func_name != "struct_pack") {
+          return Unsupported("named function arguments");
+        }
+        saw_named = true;
+        const std::string_view aname = PbStr(a_node->named_arg_expr->name);
+        if (aname.empty()) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "struct_pack field name cannot be empty");
+        }
+        auto a_res = ParseExpr(a_node->named_arg_expr->arg);
+        if (!a_res.ok()) return a_res.status();
+        args.push_back(std::move(a_res.value()));
+        arg_names.emplace_back(aname);
+      } else {
+        saw_positional = true;
+        auto a_res = ParseExpr(a_node);
+        if (!a_res.ok()) return a_res.status();
+        args.push_back(std::move(a_res.value()));
+        arg_names.emplace_back();
+      }
+    }
+    if (!saw_named) {
+      arg_names.clear();
+    } else if (saw_positional) {
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "struct_pack cannot mix named and positional arguments");
     }
   }
 
@@ -1153,7 +1174,7 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
 
   return std::make_unique<ast::FuncCallExpr>(
       func_name, std::move(args), fc.agg_star != 0, fc.agg_distinct != 0,
-      std::move(agg_filter), std::move(over));
+      std::move(agg_filter), std::move(over), std::move(arg_names));
 }
 
 // -----------------------------------------------------------------------------
@@ -1385,8 +1406,7 @@ Result<std::unique_ptr<ast::Expr>> ParseMinMaxExpr(
 }
 
 // Translates PostgreSQL `ARRAY[e1, e2, ...]` (`A_ArrayExpr`) into an internal
-// `__make_pg_array(...)` helper producing PG array-formatted `TEXT` (`{e1,e2}`),
-// enabling `doc #> ARRAY['a', '0']` and `doc ?| ARRAY['k1', 'k2']`.
+// `__make_array(...)` constructor producing a native `ARRAY<T>`.
 Result<std::unique_ptr<ast::Expr>> ParseAArrayExpr(
     const PgQuery__AArrayExpr& arr) {
   const auto elems = PbNodes(arr.elements, arr.n_elements);
@@ -1398,12 +1418,27 @@ Result<std::unique_ptr<ast::Expr>> ParseAArrayExpr(
     args.push_back(std::move(e_res).value());
   }
 
-  return std::make_unique<ast::FuncCallExpr>("__make_pg_array",
-                                             std::move(args));
+  return std::make_unique<ast::FuncCallExpr>("__make_array", std::move(args));
 }
 
-// Converts array subscript chains (`arr[i][j]`) into nested
-// `__array_subscript` calls, rejecting array slices (`arr[1:2]`) with `0A000`.
+// Translates PostgreSQL `ROW(e1, e2, ...)` / `(e1, e2, ...)` (`RowExpr`) into
+// an internal `__row_expr(...)` node so Binder can preserve syntactic
+// `RowCompareExpr` 3VL semantics (`(1, NULL) = (1, NULL) -> NULL`) when used
+// directly in a comparison and lower to `__make_struct` everywhere else.
+Result<std::unique_ptr<ast::Expr>> ParseRowExpr(const PgQuery__RowExpr& row) {
+  const auto raw_args = PbNodes(row.args, row.n_args);
+  std::vector<std::unique_ptr<ast::Expr>> args;
+  args.reserve(raw_args.size());
+  for (const PgQuery__Node* a_node : raw_args) {
+    auto a_res = ParseExpr(a_node);
+    if (!a_res.ok()) return a_res.status();
+    args.push_back(std::move(a_res).value());
+  }
+  return std::make_unique<ast::FuncCallExpr>("__row_expr", std::move(args));
+}
+
+// Converts indirection chains (`arr[i]`, `arr[l:u]`, `(s).field`, `(s).*`, and
+// arbitrary combinations like `a[1].b[2]`) into internal helper calls.
 Result<std::unique_ptr<ast::Expr>> ParseIndirection(
     const PgQuery__AIndirection& ind) {
   const auto steps = PbNodes(ind.indirection, ind.n_indirection);
@@ -1416,28 +1451,90 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
   if (!cur_res.ok()) return cur_res.status();
   std::unique_ptr<ast::Expr> cur = std::move(cur_res.value());
 
-  for (const PgQuery__Node* step : steps) {
-    if (step == nullptr ||
-        step->node_case != PG_QUERY__NODE__NODE_A_INDICES ||
-        step->a_indices == nullptr) {
-      return Unsupported(
-          fmt::format("indirection node '{}'", PbNodeTypeName(step)));
+  for (size_t i = 0; i < steps.size(); ++i) {
+    const PgQuery__Node* step = steps[i];
+    if (step == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: null indirection step");
     }
 
-    const PgQuery__AIndices& idx = *step->a_indices;
-    if (idx.is_slice || idx.lidx != nullptr || idx.uidx == nullptr) {
-      return Unsupported("array slice subscript");
+    if (step->node_case == PG_QUERY__NODE__NODE_A_INDICES &&
+        step->a_indices != nullptr) {
+      const PgQuery__AIndices& idx = *step->a_indices;
+      if (idx.is_slice) {
+        std::unique_ptr<ast::Expr> lo;
+        if (idx.lidx != nullptr) {
+          auto l_res = ParseExpr(idx.lidx);
+          if (!l_res.ok()) return l_res.status();
+          lo = std::move(l_res.value());
+        } else {
+          lo = std::make_unique<ast::LiteralExpr>(
+              Value::Null(LogicalType{TypeId::INT4}));
+        }
+
+        std::unique_ptr<ast::Expr> hi;
+        if (idx.uidx != nullptr) {
+          auto u_res = ParseExpr(idx.uidx);
+          if (!u_res.ok()) return u_res.status();
+          hi = std::move(u_res.value());
+        } else {
+          hi = std::make_unique<ast::LiteralExpr>(
+              Value::Null(LogicalType{TypeId::INT4}));
+        }
+
+        std::vector<std::unique_ptr<ast::Expr>> args;
+        args.reserve(3);
+        args.push_back(std::move(cur));
+        args.push_back(std::move(lo));
+        args.push_back(std::move(hi));
+        cur = std::make_unique<ast::FuncCallExpr>("__array_slice",
+                                                  std::move(args));
+        continue;
+      }
+
+      if (idx.uidx == nullptr) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "missing array subscript expression");
+      }
+      auto idx_expr = ParseExpr(idx.uidx);
+      if (!idx_expr.ok()) return idx_expr.status();
+
+      std::vector<std::unique_ptr<ast::Expr>> args;
+      args.reserve(2);
+      args.push_back(std::move(cur));
+      args.push_back(std::move(idx_expr.value()));
+      cur = std::make_unique<ast::FuncCallExpr>("__array_subscript",
+                                                std::move(args));
+      continue;
     }
 
-    auto idx_expr = ParseExpr(idx.uidx);
-    if (!idx_expr.ok()) return idx_expr.status();
+    if (step->node_case == PG_QUERY__NODE__NODE_STRING &&
+        step->string != nullptr) {
+      const std::string field_name(PbStr(step->string->sval));
+      std::vector<std::unique_ptr<ast::Expr>> args;
+      args.reserve(2);
+      args.push_back(std::move(cur));
+      args.push_back(
+          std::make_unique<ast::LiteralExpr>(Value::MakeText(field_name)));
+      cur = std::make_unique<ast::FuncCallExpr>("__struct_field_by_name",
+                                                std::move(args));
+      continue;
+    }
 
-    std::vector<std::unique_ptr<ast::Expr>> args;
-    args.reserve(2);
-    args.push_back(std::move(cur));
-    args.push_back(std::move(idx_expr.value()));
-    cur = std::make_unique<ast::FuncCallExpr>("__array_subscript",
-                                              std::move(args));
+    if (step->node_case == PG_QUERY__NODE__NODE_A_STAR) {
+      if (i + 1 != steps.size()) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "improper use of '*' in field selection");
+      }
+      std::vector<std::unique_ptr<ast::Expr>> args;
+      args.push_back(std::move(cur));
+      cur = std::make_unique<ast::FuncCallExpr>("__struct_star",
+                                                std::move(args));
+      continue;
+    }
+
+    return Unsupported(
+        fmt::format("indirection node '{}'", PbNodeTypeName(step)));
   }
 
   return cur;
@@ -1490,134 +1587,194 @@ Result<std::string> ExtractBaseTypeName(const PgQuery__TypeName& type_name) {
   return ToLowerAscii(qname.value().name);
 }
 
-Result<LogicalType> ParseTypeName(const PgQuery__TypeName& type_name,
-                                  bool allow_array) {
+Result<ast::TypeRef> ParseTypeRef(const PgQuery__TypeName& type_name) {
   if (type_name.setof) return Unsupported("SETOF return type");
   if (type_name.pct_type) return Unsupported("%TYPE reference");
 
-  const bool is_array =
-      !PbNodes(type_name.array_bounds, type_name.n_array_bounds).empty();
-  if (is_array && !allow_array) {
-    return Unsupported("array types");
+  const auto arr_bounds = PbNodes(type_name.array_bounds,
+                                  type_name.n_array_bounds);
+  const size_t array_dims = arr_bounds.size();
+  if (array_dims > LogicalType::kMaxNestingDepth) {
+    return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                          "array nesting depth {} exceeds maximum {}",
+                          array_dims, LogicalType::kMaxNestingDepth);
   }
 
-  auto raw_res = ExtractBaseTypeName(type_name);
-  if (!raw_res.ok()) return raw_res.status();
-  const std::string& raw_name = raw_res.value();
+  const auto name_nodes = PbNodes(type_name.names, type_name.n_names);
+  if (name_nodes.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: TypeName missing names array");
+  }
+  auto qname_res = ExtractPgQualifiedName(
+      name_nodes, "cross-database catalog qualification in type name");
+  if (!qname_res.ok()) return qname_res.status();
+
+  const std::string& raw_schema = qname_res.value().schema;
+  const std::string& raw_type = qname_res.value().name;
+  const std::string lower_schema = ToLowerAscii(raw_schema);
+  const std::string raw_name = ToLowerAscii(raw_type);
 
   const auto typmods = PbNodes(type_name.typmods, type_name.n_typmods);
   const bool has_typmods = !typmods.empty();
 
-  auto maybe_array_type = [&](LogicalType scalar_t) -> LogicalType {
-    // RockSQL represents catalog vector/array expressions (e.g. `int2[]` in
-    // `psql` catalog queries) as PG array-formatted `TEXT`.
-    return is_array ? LogicalType{TypeId::TEXT} : scalar_t;
+  auto wrap_arrays = [&](LogicalType elem_type) -> LogicalType {
+    LogicalType t = std::move(elem_type);
+    for (size_t d = 0; d < array_dims; ++d) {
+      t = LogicalType::Array(std::move(t));
+    }
+    return t;
   };
 
-  const auto& simple_types = GetSimpleTypeTable();
-  if (const auto it = simple_types.find(raw_name); it != simple_types.end()) {
-    if (has_typmods) return Unsupported(it->second.typmod_err_msg);
-    return maybe_array_type(LogicalType{it->second.type_id});
-  }
+  const bool is_builtin_ns =
+      (lower_schema.empty() || lower_schema == "pg_catalog");
 
-  if (raw_name == "varchar" || raw_name == "bpchar" || raw_name == "char" ||
-      raw_name == "character" || raw_name == "character varying") {
-    // Map VARCHAR(n) / CHAR(n) to unbounded TEXT while validating that any
-    // supplied length modifier is a single positive integer literal.
-    if (has_typmods) {
-      if (typmods.size() != 1) {
-        return Unsupported("multi-argument character type modifier");
+  if (is_builtin_ns) {
+    // Keep `regclass[]`, `regtype[]`, etc. mapped to `ARRAY<TEXT>` so catalog
+    // queries like `('{users}'::regclass[])[1]` stay 100% compatible.
+    static const std::unordered_set<std::string_view> kRegTypes = {
+        "regclass",   "regtype",      "regproc",      "regprocedure",
+        "regoper",    "regoperator",  "regconfig",    "regdictionary",
+        "regnamespace", "regrole",    "regcollation",
+    };
+
+    const auto& simple_types = GetSimpleTypeTable();
+    if (const auto it = simple_types.find(raw_name); it != simple_types.end()) {
+      if (has_typmods) return Unsupported(it->second.typmod_err_msg);
+      const bool is_regclass = (array_dims == 0 && raw_name == "regclass");
+      const bool is_regtype = (array_dims == 0 && raw_name == "regtype");
+      const LogicalType base_t =
+          (array_dims > 0 && kRegTypes.contains(raw_name))
+              ? LogicalType{TypeId::TEXT}
+              : LogicalType{it->second.type_id};
+      return ast::TypeRef::FromResolved(wrap_arrays(base_t), is_regclass,
+                                        is_regtype);
+    }
+
+    if (raw_name == "varchar" || raw_name == "bpchar" || raw_name == "char" ||
+        raw_name == "character" || raw_name == "character varying") {
+      if (has_typmods) {
+        if (typmods.size() != 1) {
+          return Unsupported("multi-argument character type modifier");
+        }
+        auto len = ParseTypeModInt(typmods[0]);
+        if (!len.ok()) return len.status();
+        if (len.value() < 1) {
+          return Status::Errorf(SqlState::SYNTAX_ERROR,
+                                "length for type {} must be at least 1",
+                                raw_name);
+        }
       }
-      auto len = ParseTypeModInt(typmods[0]);
-      if (!len.ok()) return len.status();
-      if (len.value() < 1) {
-        return Status::Errorf(SqlState::SYNTAX_ERROR,
-                              "length for type {} must be at least 1",
-                              raw_name);
+      return ast::TypeRef::FromResolved(
+          wrap_arrays(LogicalType{TypeId::TEXT}));
+    }
+
+    if (raw_name == "numeric" || raw_name == "decimal") {
+      if (!has_typmods) {
+        return ast::TypeRef::FromResolved(wrap_arrays(LogicalType::Numeric(
+            LogicalType::kDefaultNumericPrecision,
+            LogicalType::kDefaultNumericScale)));
       }
-    }
-    return maybe_array_type(LogicalType{TypeId::TEXT});
-  }
-
-  if (raw_name == "numeric" || raw_name == "decimal") {
-    if (!has_typmods) {
-      return maybe_array_type(
-          LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
-                               LogicalType::kDefaultNumericScale));
-    }
-
-    if (typmods.size() > 2) {
-      return Status::Errorf(SqlState::SYNTAX_ERROR,
-                            "invalid type modifier for type {}", raw_name);
-    }
-
-    auto p_res = ParseTypeModInt(typmods[0]);
-    if (!p_res.ok()) return p_res.status();
-    int32_t s_val = 0;
-    if (typmods.size() == 2) {
-      auto s_res = ParseTypeModInt(typmods[1]);
-      if (!s_res.ok()) return s_res.status();
-      s_val = s_res.value();
-    }
-
-    const int32_t p_val = p_res.value();
-    if (p_val < 1 ||
-        p_val > static_cast<int32_t>(LogicalType::kMaxNumericPrecision) ||
-        s_val < 0 || s_val > p_val) {
-      return Status::Errorf(SqlState::NUMERIC_OUT_OF_RANGE,
-                            "NUMERIC precision/scale out of range: ({}, {})",
-                            p_val, s_val);
-    }
-
-    return maybe_array_type(LogicalType::Numeric(static_cast<uint8_t>(p_val),
-                                                 static_cast<uint8_t>(s_val)));
-  }
-
-  if (raw_name == "timestamp" || raw_name == "timestamptz") {
-    // PostgreSQL accepts optional fractional-second precision `(0..6)` on both
-    // `TIMESTAMP(p)` and `TIMESTAMPTZ(p)` (`TIMESTAMP(p) WITH TIME ZONE`).
-    if (has_typmods) {
-      if (typmods.size() != 1) {
+      if (typmods.size() > 2) {
         return Status::Errorf(SqlState::SYNTAX_ERROR,
                               "invalid type modifier for type {}", raw_name);
       }
-      auto prec = ParseTypeModInt(typmods[0]);
-      if (!prec.ok()) return prec.status();
-      if (prec.value() < 0 || prec.value() > 6) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "TIMESTAMP({}) precision must be between 0 and 6", prec.value());
-      }
-    }
-    return maybe_array_type(
-        LogicalType{(raw_name == "timestamptz") ? TypeId::TIMESTAMPTZ
-                                                : TypeId::TIMESTAMP});
-  }
-
-  if (raw_name == "interval") {
-    // PostgreSQL emits either `[]`, `[field_mask]` (e.g. `INTERVAL '1' DAY`),
-    // or `[field_mask, precision]` (`INTERVAL DAY TO SECOND(3)`).
-    if (has_typmods) {
-      if (typmods.size() > 2) {
-        return Status::Error(SqlState::SYNTAX_ERROR,
-                             "invalid type modifier for type interval");
-      }
-      auto mask_res = ParseTypeModInt(typmods[0]);
-      if (!mask_res.ok()) return mask_res.status();
+      auto p_res = ParseTypeModInt(typmods[0]);
+      if (!p_res.ok()) return p_res.status();
+      int32_t s_val = 0;
       if (typmods.size() == 2) {
-        auto prec = ParseTypeModInt(typmods[1]);
+        auto s_res = ParseTypeModInt(typmods[1]);
+        if (!s_res.ok()) return s_res.status();
+        s_val = s_res.value();
+      }
+      const int32_t p_val = p_res.value();
+      if (p_val < 1 ||
+          p_val > static_cast<int32_t>(LogicalType::kMaxNumericPrecision) ||
+          s_val < 0 || s_val > p_val) {
+        return Status::Errorf(SqlState::NUMERIC_OUT_OF_RANGE,
+                              "NUMERIC precision/scale out of range: ({}, {})",
+                              p_val, s_val);
+      }
+      return ast::TypeRef::FromResolved(
+          wrap_arrays(LogicalType::Numeric(static_cast<uint8_t>(p_val),
+                                           static_cast<uint8_t>(s_val))));
+    }
+
+    if (raw_name == "timestamp" || raw_name == "timestamptz") {
+      if (has_typmods) {
+        if (typmods.size() != 1) {
+          return Status::Errorf(SqlState::SYNTAX_ERROR,
+                                "invalid type modifier for type {}", raw_name);
+        }
+        auto prec = ParseTypeModInt(typmods[0]);
         if (!prec.ok()) return prec.status();
         if (prec.value() < 0 || prec.value() > 6) {
           return Status::Errorf(
               SqlState::INVALID_PARAMETER_VALUE,
-              "INTERVAL({}) precision must be between 0 and 6", prec.value());
+              "TIMESTAMP({}) precision must be between 0 and 6", prec.value());
         }
       }
+      return ast::TypeRef::FromResolved(wrap_arrays(LogicalType{
+          (raw_name == "timestamptz") ? TypeId::TIMESTAMPTZ
+                                      : TypeId::TIMESTAMP}));
     }
-    return maybe_array_type(LogicalType{TypeId::INTERVAL});
+
+    if (raw_name == "interval") {
+      if (has_typmods) {
+        if (typmods.size() > 2) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "invalid type modifier for type interval");
+        }
+        auto mask_res = ParseTypeModInt(typmods[0]);
+        if (!mask_res.ok()) return mask_res.status();
+        if (typmods.size() == 2) {
+          auto prec = ParseTypeModInt(typmods[1]);
+          if (!prec.ok()) return prec.status();
+          if (prec.value() < 0 || prec.value() > 6) {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "INTERVAL({}) precision must be between 0 and 6", prec.value());
+          }
+        }
+      }
+      return ast::TypeRef::FromResolved(
+          wrap_arrays(LogicalType{TypeId::INTERVAL}));
+    }
+
+    // Reject well-known unsupported PostgreSQL built-in types upfront with
+    // `0A000` while allowing arbitrary user-defined composite type names.
+    static const std::unordered_set<std::string_view> kUnsupportedPgBuiltins = {
+        "inet",  "cidr",    "macaddr", "macaddr8", "xml",     "money",
+        "bit",   "varbit",  "time",    "timetz",   "tsvector", "tsquery",
+        "json",  "record",
+    };
+    if (kUnsupportedPgBuiltins.contains(raw_name)) {
+      return Unsupported(fmt::format("data type '{}'", raw_name));
+    }
   }
 
-  return Unsupported(fmt::format("data type '{}'", raw_name));
+  if (has_typmods) {
+    return Unsupported(fmt::format("type modifiers on '{}'", raw_type));
+  }
+
+  ast::TypeRef ref;
+  ref.schema_name = raw_schema;
+  ref.type_name = raw_type;
+  ref.array_dims = static_cast<uint8_t>(array_dims);
+  return ref;
+}
+
+Result<LogicalType> ParseTypeName(const PgQuery__TypeName& type_name,
+                                  bool allow_array) {
+  auto ref = ParseTypeRef(type_name);
+  if (!ref.ok()) return ref.status();
+  if (!ref.value().IsResolved()) {
+    return Unsupported(fmt::format("data type '{}'", ref.value().type_name));
+  }
+  const LogicalType& t = *ref.value().resolved;
+  if (!allow_array && t.id == TypeId::ARRAY) {
+    return Unsupported("array types");
+  }
+  return t;
 }
 
 Result<ast::TableRef> ParseRangeVar(const PgQuery__RangeVar& rv,
@@ -1783,6 +1940,9 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
     }
     case ast::ExprKind::COLUMN_REF: {
       const auto& e = static_cast<const ast::ColumnRefExpr&>(expr);
+      if (!e.parts.empty()) {
+        return std::make_unique<ast::ColumnRefExpr>(e.parts);
+      }
       return std::make_unique<ast::ColumnRefExpr>(
           e.column_name, e.table_name, e.schema_name);
     }
@@ -1814,11 +1974,13 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
     case ast::ExprKind::TYPE_CAST: {
       const auto& e = static_cast<const ast::TypeCastExpr&>(expr);
       return std::make_unique<ast::TypeCastExpr>(
-          e.arg ? CloneExpr(*e.arg) : nullptr, e.target_type, e.is_regclass,
-          e.is_regtype);
+          e.arg ? CloneExpr(*e.arg) : nullptr, e.type_ref);
     }
     case ast::ExprKind::STAR: {
       const auto& e = static_cast<const ast::StarExpr&>(expr);
+      if (!e.parts.empty()) {
+        return std::make_unique<ast::StarExpr>(e.parts);
+      }
       return std::make_unique<ast::StarExpr>(e.table_name, e.schema_name);
     }
     case ast::ExprKind::CASE: {
@@ -1855,7 +2017,8 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
           e.func_name, std::move(cloned_args), e.agg_star, e.agg_distinct,
           e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr,
           e.over ? std::make_unique<ast::WindowDef>(CloneWindowDef(*e.over))
-                 : nullptr);
+                 : nullptr,
+          e.arg_names);
     }
     case ast::ExprKind::GROUPING_FUNC: {
       const auto& e = static_cast<const ast::GroupingFuncExpr&>(expr);
@@ -1966,6 +2129,13 @@ Result<std::unique_ptr<ast::Expr>> ParseExpr(const PgQuery__Node* node) {
     case PG_QUERY__NODE__NODE_A_ARRAY_EXPR:
       if (node->a_array_expr == nullptr) break;
       return ParseAArrayExpr(*node->a_array_expr);
+
+    case PG_QUERY__NODE__NODE_ROW_EXPR:
+      if (node->row_expr == nullptr) break;
+      return ParseRowExpr(*node->row_expr);
+
+    case PG_QUERY__NODE__NODE_MULTI_ASSIGN_REF:
+      return Unsupported("multi-column UPDATE SET assignment");
 
     case PG_QUERY__NODE__NODE_A_INDIRECTION:
       if (node->a_indirection == nullptr) break;

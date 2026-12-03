@@ -155,9 +155,14 @@ struct PgQualifiedName {
 [[nodiscard]] Result<std::string> ExtractBaseTypeName(
     const PgQuery__TypeName& type_name);
 
-// Normalizes a PostgreSQL `TypeName` into a RockSQL `LogicalType`.
-// When `allow_array == true` (for `TypeCast` expressions), array types such as
-// `int2[]` map to PG array-formatted `TEXT`.
+// Parses a PostgreSQL `TypeName` into an `ast::TypeRef`, resolving built-in
+// scalar/array types immediately (keeping `reg*[]` as `ARRAY<TEXT>` for
+// `pg_catalog` compatibility) and deferring user composite types to Binder.
+[[nodiscard]] Result<ast::TypeRef> ParseTypeRef(
+    const PgQuery__TypeName& type_name);
+
+// Normalizes a PostgreSQL built-in scalar `TypeName` into a `LogicalType`
+// (used by `CREATE SEQUENCE ... AS <int_type>`).
 [[nodiscard]] Result<LogicalType> ParseTypeName(
     const PgQuery__TypeName& type_name, bool allow_array = false);
 

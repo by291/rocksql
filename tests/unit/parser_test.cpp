@@ -272,7 +272,6 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT 'a' LIKE ANY (SELECT 'a')",
       "GRANT SELECT ON t TO PUBLIC",
       "CREATE TABLE t (x INET)",
-      "CREATE TABLE t (x INT[])",
       "DROP MATERIALIZED VIEW mv",
   };
 
@@ -417,7 +416,7 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
       "SELECT 1 BETWEEN SYMMETRIC 0 AND 2",
       "SELECT 'abc' SIMILAR TO 'a%'",
       "SELECT * FROM ONLY t",
-      "SELECT db.s.t.col FROM t",
+      "SELECT db.s.t.col.field FROM t",
       "SELECT 1 IS DOCUMENT",
       "CREATE TEMP TABLE tmp (id INT)",
       "DROP INDEX idx1, idx2",

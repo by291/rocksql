@@ -137,6 +137,11 @@ class LockManager {
   [[nodiscard]] static std::string EncodeSequenceMdlKey(
       std::string_view norm_schema, std::string_view seq_name);
 
+  // Encodes a canonical user-defined composite type MDL key:
+  // `"\x00mdl:typ:" + norm_schema + "\x00" + type_name`.
+  [[nodiscard]] static std::string EncodeTypeMdlKey(
+      std::string_view norm_schema, std::string_view type_name);
+
   // Encodes a canonical schema-level MDL key:
   // `"\x00mdl:sch:" + schema_name`.
   //

@@ -11,6 +11,7 @@
 
 #include "function/function_registry.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -164,6 +165,90 @@ Result<SourceResult> ScanGenerateSeries(TableFuncState* base_state,
                        : SourceResult::FINISHED;
 }
 
+// -----------------------------------------------------------------------------
+// 2. unnest(array_expr) -> 1 column (unnest: elem_type)
+// -----------------------------------------------------------------------------
+
+struct UnnestState final : TableFuncState {
+  std::vector<Value> elems;
+  size_t cursor = 0;
+};
+
+Result<TableFuncBindResult> BindUnnest(const TableFunction& self,
+                                       const ast::TableFuncExpr& tf,
+                                       const BindContext& ctx) {
+  if (tf.args.size() > 1) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "multi-argument unnest is not supported");
+  }
+  if (tf.args.empty()) {
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "function unnest() does not exist");
+  }
+
+  auto arg_res = BindExpr(*tf.args[0], ctx);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  const LogicalType& arg_t = arg->return_type;
+  if (arg_t.id != TypeId::ARRAY && arg_t.id != TypeId::SQL_NULL) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function unnest(" + arg_t.Name() + ") does not exist");
+  }
+
+  const LogicalType elem_t = (arg_t.id == TypeId::ARRAY)
+                                 ? arg_t.ArrayElemType()
+                                 : LogicalType{TypeId::TEXT};
+  if (arg_t.id == TypeId::SQL_NULL) {
+    arg = EnsureCast(std::move(arg), LogicalType::Array(elem_t));
+  }
+
+  TableFuncBindResult res;
+  res.bound_args.push_back(std::move(arg));
+  res.columns.push_back(TableFuncColumn{std::string(self.name), elem_t});
+  return res;
+}
+
+Result<std::unique_ptr<TableFuncState>> InitUnnest(
+    const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
+    const TableFuncBindData* /*bind_data*/,
+    const std::vector<LogicalType>& output_types,
+    const ExecContext* /*ctx*/) {
+  if (evaluated_args.size() != 1 || output_types.size() != 1) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "unnest: invalid argument or output column count");
+  }
+
+  auto state = std::make_unique<UnnestState>();
+  if (!evaluated_args[0].IsNull()) {
+    if (evaluated_args[0].Type().id != TypeId::ARRAY) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "unnest: expected ARRAY argument at runtime");
+    }
+    state->elems = evaluated_args[0].GetArray();
+  }
+  return state;
+}
+
+Result<SourceResult> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
+  auto* state = static_cast<UnnestState*>(base_state);
+  if (state == nullptr || state->cursor >= state->elems.size()) {
+    return SourceResult::FINISHED;
+  }
+
+  const size_t avail = state->elems.size() - state->cursor;
+  const size_t take = std::min<size_t>(kStandardVectorSize, avail);
+  Vector& dst = chunk->data(0);
+  for (size_t i = 0; i < take; ++i) {
+    dst.SetValue(i, state->elems[state->cursor + i]);
+  }
+  state->cursor += take;
+  chunk->SetCardinality(take);
+  return SourceResult::HAVE_MORE_OUTPUT;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -179,6 +264,16 @@ void RegisterTableFunctions(FunctionRegistry& registry) {
       .bind = &BindGenerateSeries,
       .init = &InitGenerateSeries,
       .scan = &ScanGenerateSeries,
+  });
+
+  registry.RegisterTable(TableFunction{
+      .name = "unnest",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .bind = &BindUnnest,
+      .init = &InitUnnest,
+      .scan = &ScanUnnest,
   });
 }
 

@@ -32,6 +32,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "function/function_registry.hpp"
 
 namespace rocksql::binder_detail {
 namespace {
@@ -565,17 +566,34 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
     case ast::BinaryOp::JSON_EXISTS_ANY:
     case ast::BinaryOp::JSON_EXISTS_ALL:
     case ast::BinaryOp::JSON_DELETE_PATH: {
+      const bool takes_text_array = (bin.op != ast::BinaryOp::JSON_EXISTS);
+      const LogicalType text_arr_t = LogicalType::Array(text_t);
       if (rhs->return_type.id == TypeId::SQL_NULL) {
-        PropagateParamType(rhs.get(), text_t, params, /*allow_widen=*/false);
+        const LogicalType infer_t = takes_text_array ? text_arr_t : text_t;
+        PropagateParamType(rhs.get(), infer_t, params, /*allow_widen=*/false);
       }
-      if (rhs->return_type.id != TypeId::TEXT &&
-          rhs->return_type.id != TypeId::SQL_NULL) {
+
+      if (takes_text_array && rhs->return_type.id == TypeId::ARRAY) {
+        const LogicalType& elem = rhs->return_type.ArrayElemType();
+        if (elem.id != TypeId::TEXT && elem.id != TypeId::SQL_NULL) {
+          return Status::Error(
+              SqlState::UNDEFINED_FUNCTION,
+              "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
+                  rhs->return_type.Name());
+        }
+        rhs = EnsureCast(std::move(rhs), text_arr_t);
+      } else if (rhs->return_type.id == TypeId::TEXT) {
+        // Legacy `TEXT` PG array literal (`'{a,b}'`) or `JSON_EXISTS` key.
+      } else if (rhs->return_type.id == TypeId::SQL_NULL) {
+        rhs = EnsureCast(std::move(rhs),
+                         takes_text_array ? text_arr_t : text_t);
+      } else {
         return Status::Error(
             SqlState::UNDEFINED_FUNCTION,
             "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
                 rhs->return_type.Name());
       }
-      rhs = EnsureCast(std::move(rhs), text_t);
+
       LogicalType res_t = LogicalType{TypeId::BOOLEAN};
       if (bin.op == ast::BinaryOp::JSON_PATH ||
           bin.op == ast::BinaryOp::JSON_DELETE_PATH) {
@@ -943,8 +961,113 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
       TranslateBinaryOp(op), common, std::move(lhs), std::move(rhs));
 }
 
+// Returns non-null `ast::FuncCallExpr*` iff `e` is a syntactic `__row_expr`.
+const ast::FuncCallExpr* AsSyntacticRowExpr(const ast::Expr* e) noexcept {
+  if (e != nullptr && e->kind == ast::ExprKind::FUNC_CALL) {
+    const auto& fc = static_cast<const ast::FuncCallExpr&>(*e);
+    if (fc.func_name == "__row_expr") {
+      return &fc;
+    }
+  }
+  return nullptr;
+}
+
+Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
+    const ast::BinaryOpExpr& bin, const BindContext& ctx);
+
+// Desugars SQL-standard syntactic `ROW(a1, ...) <cmp> ROW(b1, ...)` into exact
+// three-valued logic (`(1, NULL) = (1, NULL) -> NULL`,
+// `(1, NULL) < (2, 0) -> TRUE`), matching PostgreSQL's `RowCompareExpr`.
+Result<std::unique_ptr<BoundExpr>> BindSyntacticRowComparison(
+    ast::BinaryOp op, const ast::FuncCallExpr& l_row,
+    const ast::FuncCallExpr& r_row, const BindContext& ctx) {
+  if (l_row.args.size() != r_row.args.size()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "unequal number of entries in row expression");
+  }
+  const size_t n = l_row.args.size();
+  if (n == 0) {
+    const bool res = (op == ast::BinaryOp::EQ || op == ast::BinaryOp::LE ||
+                      op == ast::BinaryOp::GE);
+    return std::make_unique<BoundConstantExpr>(Value::MakeBool(res));
+  }
+
+  auto bind_pair = [&](ast::BinaryOp pair_op, const ast::Expr& a,
+                       const ast::Expr& b) -> Result<std::unique_ptr<BoundExpr>> {
+    if (const auto* ar = AsSyntacticRowExpr(&a); ar != nullptr) {
+      if (const auto* br = AsSyntacticRowExpr(&b); br != nullptr) {
+        return BindSyntacticRowComparison(pair_op, *ar, *br, ctx);
+      }
+    }
+    auto bl = BindExpr(a, ctx);
+    if (!bl.ok()) return bl.status();
+    auto br = BindExpr(b, ctx);
+    if (!br.ok()) return br.status();
+    return BindComparisonPair(TranslateBinaryOp(pair_op),
+                              BinaryOpSymbol(pair_op), std::move(bl.value()),
+                              std::move(br.value()), &a, &b, ctx.params);
+  };
+
+  if (op == ast::BinaryOp::EQ || op == ast::BinaryOp::NEQ) {
+    std::vector<std::unique_ptr<BoundExpr>> terms;
+    terms.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      auto t = bind_pair(op, *l_row.args[i], *r_row.args[i]);
+      if (!t.ok()) return t.status();
+      terms.push_back(std::move(t.value()));
+    }
+    if (terms.size() == 1) {
+      return std::move(terms[0]);
+    }
+    return std::make_unique<BoundBoolExpr>(
+        (op == ast::BinaryOp::EQ) ? BoolOp::AND : BoolOp::OR, std::move(terms));
+  }
+
+  // Ordering comparisons (`<`, `<=`, `>`, `>=`): fold right-to-left:
+  //   `(a0 < b0) OR ((a0 = b0) AND ((a1 < b1) OR ...))`
+  const ast::BinaryOp strict_op =
+      (op == ast::BinaryOp::LT || op == ast::BinaryOp::LE) ? ast::BinaryOp::LT
+                                                           : ast::BinaryOp::GT;
+  auto acc_res = bind_pair(op, *l_row.args[n - 1], *r_row.args[n - 1]);
+  if (!acc_res.ok()) return acc_res.status();
+  std::unique_ptr<BoundExpr> acc = std::move(acc_res.value());
+
+  for (size_t i = n - 1; i-- > 0;) {
+    auto strict_cmp = bind_pair(strict_op, *l_row.args[i], *r_row.args[i]);
+    if (!strict_cmp.ok()) return strict_cmp.status();
+    auto eq_cmp = bind_pair(ast::BinaryOp::EQ, *l_row.args[i], *r_row.args[i]);
+    if (!eq_cmp.ok()) return eq_cmp.status();
+
+    std::vector<std::unique_ptr<BoundExpr>> and_args;
+    and_args.reserve(2);
+    and_args.push_back(std::move(eq_cmp.value()));
+    and_args.push_back(std::move(acc));
+    auto tie_branch =
+        std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(and_args));
+
+    std::vector<std::unique_ptr<BoundExpr>> or_args;
+    or_args.reserve(2);
+    or_args.push_back(std::move(strict_cmp.value()));
+    or_args.push_back(std::move(tie_branch));
+    acc = std::make_unique<BoundBoolExpr>(BoolOp::OR, std::move(or_args));
+  }
+  return acc;
+}
+
 Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     const ast::BinaryOpExpr& bin, const BindContext& ctx) {
+  // Syntactic `ROW(a1, ...) <cmp> ROW(b1, ...)` 3VL desugaring (`=`, `<>`,
+  // `<`, `<=`, `>`, `>=`; NOT `IS [NOT] DISTINCT FROM`).
+  if (bin.op == ast::BinaryOp::EQ || bin.op == ast::BinaryOp::NEQ ||
+      bin.op == ast::BinaryOp::LT || bin.op == ast::BinaryOp::LE ||
+      bin.op == ast::BinaryOp::GT || bin.op == ast::BinaryOp::GE) {
+    if (const auto* lr = AsSyntacticRowExpr(bin.left.get()); lr != nullptr) {
+      if (const auto* rr = AsSyntacticRowExpr(bin.right.get()); rr != nullptr) {
+        return BindSyntacticRowComparison(bin.op, *lr, *rr, ctx);
+      }
+    }
+  }
+
   auto is_subscript_call = [](const ast::Expr* e) {
     return e != nullptr && e->kind == ast::ExprKind::FUNC_CALL &&
            static_cast<const ast::FuncCallExpr&>(*e).func_name ==
@@ -984,16 +1107,167 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
         std::move(rhs), bin.left.get(), bin.right.get(), ctx.params);
   }
 
+  if ((bin.op == ast::BinaryOp::JSON_CONTAINS ||
+       bin.op == ast::BinaryOp::JSON_CONTAINED_BY) &&
+      (lhs->return_type.id == TypeId::ARRAY ||
+       rhs->return_type.id == TypeId::ARRAY)) {
+    if (lhs->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(lhs.get(), rhs->return_type, ctx.params, false);
+    } else if (rhs->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(rhs.get(), lhs->return_type, ctx.params, false);
+    }
+    if (lhs->return_type.id == TypeId::TEXT && IsStringLiteral(*bin.left)) {
+      lhs = EnsureCast(std::move(lhs), rhs->return_type);
+    } else if (rhs->return_type.id == TypeId::TEXT &&
+               IsStringLiteral(*bin.right)) {
+      rhs = EnsureCast(std::move(rhs), lhs->return_type);
+    }
+    const LogicalType common =
+        CommonSuperType(lhs->return_type, rhs->return_type);
+    if (common.id != TypeId::ARRAY) {
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "operator does not exist: " +
+                               lhs->return_type.Name() + " " +
+                               BinaryOpSymbol(bin.op) + " " +
+                               rhs->return_type.Name());
+    }
+    lhs = EnsureCast(std::move(lhs), common);
+    rhs = EnsureCast(std::move(rhs), common);
+    return std::make_unique<BoundBinaryExpr>(
+        TranslateBinaryOp(bin.op), LogicalType{TypeId::BOOLEAN},
+        std::move(lhs), std::move(rhs));
+  }
+
   if (IsJsonbDedicatedOp(bin.op)) {
     return BindJsonbBinaryOp(bin, std::move(lhs), std::move(rhs), ctx.params);
   }
 
   if (bin.op == ast::BinaryOp::CONCAT) {
+    // Handle `ARRAY || ARRAY` -> `array_cat`, `ARRAY || elem` -> `array_append`,
+    // `elem || ARRAY` -> `array_prepend` (including non-strict `ARRAY || NULL`).
+    const TypeId lt = lhs->return_type.id;
+    const TypeId rt = rhs->return_type.id;
+    if (lt == TypeId::ARRAY || rt == TypeId::ARRAY) {
+      auto make_arr_call = [](std::string_view fn_name, LogicalType ret_t,
+                              std::unique_ptr<BoundExpr> a0,
+                              std::unique_ptr<BoundExpr> a1)
+          -> Result<std::unique_ptr<BoundExpr>> {
+        const ScalarFunction* fn =
+            FunctionRegistry::Instance().LookupScalar(fn_name);
+        if (fn == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "missing scalar function: " +
+                                   std::string(fn_name));
+        }
+        std::vector<std::unique_ptr<BoundExpr>> args;
+        args.reserve(2);
+        args.push_back(std::move(a0));
+        args.push_back(std::move(a1));
+        return std::make_unique<BoundScalarFuncExpr>(fn, std::move(ret_t),
+                                                     std::move(args));
+      };
+
+      if (lt == TypeId::ARRAY && rt == TypeId::SQL_NULL) {
+        if (bin.right->kind == ast::ExprKind::PARAM) {
+          PropagateParamType(rhs.get(), lhs->return_type, ctx.params, false);
+          rhs = EnsureCast(std::move(rhs), lhs->return_type);
+          return make_arr_call("array_cat", lhs->return_type, std::move(lhs),
+                               std::move(rhs));
+        }
+        const LogicalType elem_t = lhs->return_type.ArrayElemType();
+        rhs = EnsureCast(std::move(rhs), elem_t);
+        return make_arr_call("array_append", lhs->return_type, std::move(lhs),
+                             std::move(rhs));
+      }
+      if (lt == TypeId::SQL_NULL && rt == TypeId::ARRAY) {
+        if (bin.left->kind == ast::ExprKind::PARAM) {
+          PropagateParamType(lhs.get(), rhs->return_type, ctx.params, false);
+          lhs = EnsureCast(std::move(lhs), rhs->return_type);
+          return make_arr_call("array_cat", rhs->return_type, std::move(lhs),
+                               std::move(rhs));
+        }
+        const LogicalType elem_t = rhs->return_type.ArrayElemType();
+        lhs = EnsureCast(std::move(lhs), elem_t);
+        return make_arr_call("array_prepend", rhs->return_type, std::move(lhs),
+                             std::move(rhs));
+      }
+      if (lt == TypeId::ARRAY && rt == TypeId::ARRAY) {
+        const LogicalType common =
+            CommonSuperType(lhs->return_type, rhs->return_type);
+        if (common.id == TypeId::ARRAY) {
+          lhs = EnsureCast(std::move(lhs), common);
+          rhs = EnsureCast(std::move(rhs), common);
+          return make_arr_call("array_cat", common, std::move(lhs),
+                               std::move(rhs));
+        }
+        // Check `ARRAY<ARRAY<T>> || ARRAY<T>` (append) or reverse (prepend).
+        const LogicalType l_elem_common =
+            CommonSuperType(lhs->return_type.ArrayElemType(), rhs->return_type);
+        if (l_elem_common.id != TypeId::INVALID) {
+          const LogicalType arr_t = LogicalType::Array(l_elem_common);
+          lhs = EnsureCast(std::move(lhs), arr_t);
+          rhs = EnsureCast(std::move(rhs), l_elem_common);
+          return make_arr_call("array_append", arr_t, std::move(lhs),
+                               std::move(rhs));
+        }
+        const LogicalType r_elem_common =
+            CommonSuperType(lhs->return_type, rhs->return_type.ArrayElemType());
+        if (r_elem_common.id != TypeId::INVALID) {
+          const LogicalType arr_t = LogicalType::Array(r_elem_common);
+          lhs = EnsureCast(std::move(lhs), r_elem_common);
+          rhs = EnsureCast(std::move(rhs), arr_t);
+          return make_arr_call("array_prepend", arr_t, std::move(lhs),
+                               std::move(rhs));
+        }
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator does not exist: " +
+                                 lhs->return_type.Name() + " || " +
+                                 rhs->return_type.Name());
+      }
+      if (lt == TypeId::ARRAY) {
+        const LogicalType elem_t = lhs->return_type.ArrayElemType();
+        if (rt == TypeId::TEXT && IsStringLiteral(*bin.right) &&
+            elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
+          rhs = EnsureCast(std::move(rhs), elem_t);
+        }
+        const LogicalType common_elem =
+            CommonSuperType(elem_t, rhs->return_type);
+        if (common_elem.id == TypeId::INVALID) {
+          return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                               "operator does not exist: " +
+                                   lhs->return_type.Name() + " || " +
+                                   rhs->return_type.Name());
+        }
+        const LogicalType arr_t = LogicalType::Array(common_elem);
+        lhs = EnsureCast(std::move(lhs), arr_t);
+        rhs = EnsureCast(std::move(rhs), common_elem);
+        return make_arr_call("array_append", arr_t, std::move(lhs),
+                             std::move(rhs));
+      }
+      // `rt == TypeId::ARRAY`, `lt != TypeId::ARRAY`
+      const LogicalType elem_t = rhs->return_type.ArrayElemType();
+      if (lt == TypeId::TEXT && IsStringLiteral(*bin.left) &&
+          elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
+        lhs = EnsureCast(std::move(lhs), elem_t);
+      }
+      const LogicalType common_elem =
+          CommonSuperType(lhs->return_type, elem_t);
+      if (common_elem.id == TypeId::INVALID) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator does not exist: " +
+                                 lhs->return_type.Name() + " || " +
+                                 rhs->return_type.Name());
+      }
+      const LogicalType arr_t = LogicalType::Array(common_elem);
+      lhs = EnsureCast(std::move(lhs), common_elem);
+      rhs = EnsureCast(std::move(rhs), arr_t);
+      return make_arr_call("array_prepend", arr_t, std::move(lhs),
+                           std::move(rhs));
+    }
+
     // Preserve `TEXT || TEXT -> TEXT` for two bare string literals; dispatch
     // to `JSONB || JSONB` or `BYTEA || BYTEA` only when at least one operand
     // is already typed `JSONB` or `BYTEA`.
-    const TypeId lt = lhs->return_type.id;
-    const TypeId rt = rhs->return_type.id;
     if (lt == TypeId::JSONB || rt == TypeId::JSONB) {
       const LogicalType jsonb_t{TypeId::JSONB};
       if (lt == TypeId::SQL_NULL) {
@@ -1154,7 +1428,7 @@ Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(
       if (num_res.ok()) {
         return std::make_unique<BoundConstantExpr>(num_res.value());
       }
-      auto type_oid = LookupPgTypeOidByName(lit.value.GetText());
+      auto type_oid = LookupPgTypeOidByName(lit.value.GetText(), ctx.catalog);
       if (!type_oid.has_value()) {
         return Status::Error(
             SqlState::UNDEFINED_OBJECT,
@@ -1164,24 +1438,49 @@ Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(
     }
   }
 
+  LogicalType target_type = tc.target_type;
+  if (!tc.type_ref.IsResolved()) {
+    if (ctx.catalog == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "type \"{}\" does not exist",
+                            tc.type_ref.type_name);
+    }
+    auto resolved = Binder::ResolveTypeRef(tc.type_ref, *ctx.catalog);
+    if (!resolved.ok()) {
+      return resolved.status();
+    }
+    target_type = std::move(resolved).value();
+  }
+
+  const bool is_composite_ctor =
+      (tc.arg->kind == ast::ExprKind::FUNC_CALL &&
+       (static_cast<const ast::FuncCallExpr&>(*tc.arg).func_name ==
+            "__make_array" ||
+        static_cast<const ast::FuncCallExpr&>(*tc.arg).func_name ==
+            "__row_expr" ||
+        static_cast<const ast::FuncCallExpr&>(*tc.arg).func_name ==
+            "__make_struct"));
   const bool direct_param_target =
       (tc.arg->kind == ast::ExprKind::PARAM) ||
-      (tc.arg->kind == ast::ExprKind::UNARY_OP && tc.target_type.IsNumeric());
+      (tc.arg->kind == ast::ExprKind::UNARY_OP && target_type.IsNumeric()) ||
+      is_composite_ctor;
   const LogicalType arg_expected =
-      direct_param_target ? tc.target_type : LogicalType{TypeId::SQL_NULL};
+      direct_param_target ? target_type : LogicalType{TypeId::SQL_NULL};
   auto bound_arg = BindExpr(*tc.arg, ctx, arg_expected);
   if (!bound_arg.ok()) {
     return bound_arg.status();
   }
-  if (!IsExplicitCastSupported(bound_arg.value()->return_type,
-                               tc.target_type)) {
+  if (!IsExplicitCastSupported(bound_arg.value()->return_type, target_type)) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot cast type " + bound_arg.value()->return_type.Name() + " to " +
-            tc.target_type.Name());
+            target_type.Name());
+  }
+  if (bound_arg.value()->return_type == target_type) {
+    return std::move(bound_arg.value());
   }
   return std::make_unique<BoundCastExpr>(std::move(bound_arg.value()),
-                                         tc.target_type);
+                                         target_type);
 }
 
 Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
@@ -1349,6 +1648,14 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   }
 
   if (bound_sub->select_list.size() != 1) {
+    if (sub_ast.test_expr != nullptr &&
+        sub_ast.test_expr->kind == ast::ExprKind::FUNC_CALL &&
+        static_cast<const ast::FuncCallExpr&>(*sub_ast.test_expr).func_name ==
+            "__row_expr") {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "multi-column row-value quantified subquery is not "
+                           "supported");
+    }
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "subquery must return only one column");
   }
@@ -1361,8 +1668,12 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   }
 
   if (sub_ast.sub_kind == ast::SubqueryKind::ARRAY) {
+    LogicalType elem_type = bound_sub->select_list[0].expr->return_type;
+    if (elem_type.id == TypeId::SQL_NULL) {
+      elem_type = LogicalType{TypeId::TEXT};
+    }
     return std::make_unique<BoundSubqueryExpr>(
-        SubqueryKind::ARRAY, LogicalType{TypeId::TEXT}, nullptr,
+        SubqueryKind::ARRAY, LogicalType::Array(std::move(elem_type)), nullptr,
         std::move(bound_sub), std::move(outer_bindings), is_correlated);
   }
 
@@ -1490,13 +1801,41 @@ bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
     return false;
   }
 
-  if (src.id == TypeId::SQL_NULL || src.id == dst.id) {
+  if (src == dst || src.id == TypeId::SQL_NULL) {
     return true;
   }
 
   // Every concrete type formats to TEXT via PG text output, and TEXT parses
-  // into any concrete M1 type via `Value::ParseFromText`.
+  // into any concrete type via `Value::ParseFromText`.
   if (dst.id == TypeId::TEXT || src.id == TypeId::TEXT) {
+    return true;
+  }
+
+  if (src.id == TypeId::ARRAY) {
+    if (dst.id == TypeId::ARRAY) {
+      return IsExplicitCastSupported(src.ArrayElemType(), dst.ArrayElemType());
+    }
+    return dst.id == TypeId::JSONB;
+  }
+
+  if (src.id == TypeId::STRUCT) {
+    if (dst.id == TypeId::STRUCT) {
+      const auto& sf = src.StructFields();
+      const auto& df = dst.StructFields();
+      if (sf.size() != df.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < sf.size(); ++i) {
+        if (!IsExplicitCastSupported(sf[i].type, df[i].type)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return dst.id == TypeId::JSONB;
+  }
+
+  if (src.id == dst.id) {
     return true;
   }
 
@@ -1611,78 +1950,112 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
   }
 }
 
-Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
-    const ast::ColumnRefExpr& col_ref, const BindContext& ctx) {
-  if (!col_ref.schema_name.empty() || !col_ref.table_name.empty()) {
-    std::optional<Status> innermost_table_err;
-    const BindContext* cur = &ctx;
-    uint32_t depth = 0;
-
-    while (cur != nullptr) {
-      auto b_res =
-          ResolveTableBinding(col_ref.schema_name, col_ref.table_name, *cur);
-      if (!b_res.ok()) {
-        if (!innermost_table_err.has_value()) {
-          innermost_table_err = b_res.status();
-        }
-        // Only walk outward when no matching table existed in this scope;
-        // duplicate/ambiguous table references fail immediately.
-        if (b_res.status().sql_state() == SqlState::UNDEFINED_TABLE &&
-            cur->parent != nullptr) {
-          cur = cur->parent;
-          ++depth;
-          continue;
-        }
-        return *innermost_table_err;
-      }
-
-      // Matching table found in `cur`: column errors here MUST NOT fall back
-      // to shadowed outer tables of the same alias.
-      const TableBinding& b = *b_res.value();
-      std::optional<uint32_t> matched_idx;
-      for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
-        if (b.columns[i].name != col_ref.column_name) {
-          continue;
-        }
-        if (matched_idx.has_value()) {
-          return Status::Error(
-              SqlState::AMBIGUOUS_COLUMN,
-              "column reference \"" + col_ref.column_name + "\" is ambiguous");
-        }
-        matched_idx = i;
-      }
-      if (!matched_idx.has_value()) {
-        return Status::Error(
-            SqlState::UNDEFINED_COLUMN,
-            "column " + col_ref.table_name + "." + col_ref.column_name +
-                " does not exist");
-      }
-
-      const BoundRelationColumn& col = b.columns[*matched_idx];
-      const ColumnBinding col_binding{b.table_index, *matched_idx};
-      if (depth == 0) {
-        return std::make_unique<BoundColumnRefExpr>(col_binding, col.type,
-                                                    col.name);
-      }
-      return std::make_unique<BoundOuterColRefExpr>(depth, col_binding,
-                                                    col.type, col.name);
-    }
-
-    return *innermost_table_err;
+bool IsAssignmentCoercible(const LogicalType& src,
+                           const LogicalType& dst) noexcept {
+  if (src == dst || src.id == TypeId::SQL_NULL) {
+    return true;
   }
+  if (src.IsNumeric() && dst.IsNumeric()) {
+    return true;
+  }
+  auto is_dt_point = [](TypeId t) noexcept {
+    return t == TypeId::DATE || t == TypeId::TIMESTAMP ||
+           t == TypeId::TIMESTAMPTZ;
+  };
+  if (is_dt_point(src.id) && is_dt_point(dst.id)) {
+    return true;
+  }
+  if (dst.id == TypeId::TEXT) {
+    return true;
+  }
+  if (src.id == TypeId::ARRAY && dst.id == TypeId::ARRAY) {
+    return IsAssignmentCoercible(src.ArrayElemType(), dst.ArrayElemType());
+  }
+  if (src.id == TypeId::STRUCT && dst.id == TypeId::STRUCT) {
+    const auto* si = src.GetStructInfo();
+    const auto* di = dst.GetStructInfo();
+    if (si == nullptr || di == nullptr ||
+        si->fields.size() != di->fields.size()) {
+      return false;
+    }
+    // Two distinct named composite types require an explicit cast (`42804`).
+    if (si->type_oid != 0 && di->type_oid != 0 &&
+        si->type_oid != di->type_oid) {
+      return false;
+    }
+    for (size_t i = 0; i < si->fields.size(); ++i) {
+      if (!IsAssignmentCoercible(si->fields[i].type, di->fields[i].type)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
 
+Result<std::unique_ptr<BoundExpr>> MakeStructFieldExpr(
+    std::unique_ptr<BoundExpr> base, uint32_t field_idx,
+    LogicalType field_type) {
+  const ScalarFunction* fn =
+      FunctionRegistry::Instance().LookupScalar("__struct_field");
+  if (fn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Binder: missing internal __struct_field function");
+  }
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.reserve(2);
+  args.push_back(std::move(base));
+  args.push_back(std::make_unique<BoundConstantExpr>(
+      Value::MakeInt4(static_cast<int32_t>(field_idx))));
+  return std::make_unique<BoundScalarFuncExpr>(fn, std::move(field_type),
+                                               std::move(args));
+}
+
+namespace {
+
+Result<std::unique_ptr<BoundExpr>> ResolveStructFieldChain(
+    std::unique_ptr<BoundExpr> base, std::span<const std::string> field_names) {
+  for (const std::string& fname : field_names) {
+    if (base->return_type.id != TypeId::STRUCT) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "cannot select field \"{}\" from non-composite type {}", fname,
+          base->return_type.Name());
+    }
+    const auto& fields = base->return_type.StructFields();
+    std::optional<uint32_t> idx;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(fields.size()); ++i) {
+      if (fields[i].name == fname) {
+        idx = i;
+        break;
+      }
+    }
+    if (!idx.has_value()) {
+      return Status::Errorf(SqlState::UNDEFINED_COLUMN,
+                            "column \"{}\" not found in data type {}", fname,
+                            base->return_type.Name());
+    }
+    auto step = MakeStructFieldExpr(std::move(base), *idx, fields[*idx].type);
+    if (!step.ok()) return step.status();
+    base = std::move(step.value());
+  }
+  return base;
+}
+
+Result<std::unique_ptr<BoundExpr>> ResolveUnqualifiedColumn(
+    std::string_view col_name, const BindContext& ctx) {
   const BindContext* cur = &ctx;
   uint32_t depth = 0;
   while (cur != nullptr) {
     const OutputColumnBinding* matched_col = nullptr;
     for (const OutputColumnBinding& col : cur->columns) {
-      if (col.name != col_ref.column_name) {
+      if (col.name != col_name) {
         continue;
       }
       if (matched_col != nullptr) {
         return Status::Error(
             SqlState::AMBIGUOUS_COLUMN,
-            "column reference \"" + col_ref.column_name + "\" is ambiguous");
+            "column reference \"" + std::string(col_name) + "\" is ambiguous");
       }
       matched_col = &col;
     }
@@ -1700,7 +2073,262 @@ Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
 
   return Status::Error(
       SqlState::UNDEFINED_COLUMN,
-      "column \"" + col_ref.column_name + "\" does not exist");
+      "column \"" + std::string(col_name) + "\" does not exist");
+}
+
+Result<std::unique_ptr<BoundExpr>> ResolveTableQualifiedColumn(
+    std::string_view schema_name, std::string_view table_name,
+    std::string_view column_name, const BindContext& ctx) {
+  std::optional<Status> innermost_table_err;
+  const BindContext* cur = &ctx;
+  uint32_t depth = 0;
+
+  while (cur != nullptr) {
+    auto b_res = ResolveTableBinding(schema_name, table_name, *cur);
+    if (!b_res.ok()) {
+      if (!innermost_table_err.has_value()) {
+        innermost_table_err = b_res.status();
+      }
+      if (b_res.status().sql_state() == SqlState::UNDEFINED_TABLE &&
+          cur->parent != nullptr) {
+        cur = cur->parent;
+        ++depth;
+        continue;
+      }
+      return *innermost_table_err;
+    }
+
+    const TableBinding& b = *b_res.value();
+    std::optional<uint32_t> matched_idx;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
+      if (b.columns[i].name != column_name) {
+        continue;
+      }
+      if (matched_idx.has_value()) {
+        return Status::Error(
+            SqlState::AMBIGUOUS_COLUMN,
+            "column reference \"" + std::string(column_name) +
+                "\" is ambiguous");
+      }
+      matched_idx = i;
+    }
+    if (!matched_idx.has_value()) {
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "column " + std::string(table_name) + "." +
+                               std::string(column_name) + " does not exist");
+    }
+
+    const BoundRelationColumn& col = b.columns[*matched_idx];
+    const ColumnBinding col_binding{b.table_index, *matched_idx};
+    if (depth == 0) {
+      return std::make_unique<BoundColumnRefExpr>(col_binding, col.type,
+                                                  col.name);
+    }
+    return std::make_unique<BoundOuterColRefExpr>(depth, col_binding, col.type,
+                                                  col.name);
+  }
+
+  return *innermost_table_err;
+}
+
+}  // namespace
+
+Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
+    const ast::ColumnRefExpr& col_ref, const BindContext& ctx) {
+  std::vector<std::string> parts = col_ref.parts;
+  if (parts.empty()) {
+    if (!col_ref.schema_name.empty()) parts.push_back(col_ref.schema_name);
+    if (!col_ref.table_name.empty()) parts.push_back(col_ref.table_name);
+    parts.push_back(col_ref.column_name);
+  }
+
+  if (parts.size() == 1) {
+    return ResolveUnqualifiedColumn(parts[0], ctx);
+  }
+
+  if (parts.size() == 2) {
+    auto res = ResolveTableQualifiedColumn("", parts[0], parts[1], ctx);
+    if (res.ok() || res.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+      return res;
+    }
+    auto col_res = ResolveUnqualifiedColumn(parts[0], ctx);
+    if (col_res.ok() && col_res.value()->return_type.id == TypeId::STRUCT) {
+      return ResolveStructFieldChain(
+          std::move(col_res.value()),
+          std::span<const std::string>(parts.data() + 1, 1));
+    }
+    return res;
+  }
+
+  if (parts.size() == 3) {
+    auto res = ResolveTableQualifiedColumn(parts[0], parts[1], parts[2], ctx);
+    if (res.ok() || res.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+      return res;
+    }
+    auto tbl_col = ResolveTableQualifiedColumn("", parts[0], parts[1], ctx);
+    if (tbl_col.ok() && tbl_col.value()->return_type.id == TypeId::STRUCT) {
+      return ResolveStructFieldChain(
+          std::move(tbl_col.value()),
+          std::span<const std::string>(parts.data() + 2, 1));
+    }
+    if (!tbl_col.ok() &&
+        tbl_col.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+      return tbl_col;
+    }
+    auto col_res = ResolveUnqualifiedColumn(parts[0], ctx);
+    if (col_res.ok() && col_res.value()->return_type.id == TypeId::STRUCT) {
+      return ResolveStructFieldChain(
+          std::move(col_res.value()),
+          std::span<const std::string>(parts.data() + 1, 2));
+    }
+    return res;
+  }
+
+  // 4 parts: `schema.table.col.field` / `table.col.f1.f2` / `col.f1.f2.f3`.
+  auto stc = ResolveTableQualifiedColumn(parts[0], parts[1], parts[2], ctx);
+  if (stc.ok() && stc.value()->return_type.id == TypeId::STRUCT) {
+    return ResolveStructFieldChain(
+        std::move(stc.value()),
+        std::span<const std::string>(parts.data() + 3, parts.size() - 3));
+  }
+  if (!stc.ok() && stc.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+    return stc;
+  }
+  auto tc = ResolveTableQualifiedColumn("", parts[0], parts[1], ctx);
+  if (tc.ok() && tc.value()->return_type.id == TypeId::STRUCT) {
+    return ResolveStructFieldChain(
+        std::move(tc.value()),
+        std::span<const std::string>(parts.data() + 2, parts.size() - 2));
+  }
+  if (!tc.ok() && tc.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+    return tc;
+  }
+  auto uc = ResolveUnqualifiedColumn(parts[0], ctx);
+  if (uc.ok() && uc.value()->return_type.id == TypeId::STRUCT) {
+    return ResolveStructFieldChain(
+        std::move(uc.value()),
+        std::span<const std::string>(parts.data() + 1, parts.size() - 1));
+  }
+  return stc;
+}
+
+Result<bool> TryExpandStarTarget(
+    const ast::TargetEntry& target, const BindContext& ctx,
+    bool allow_no_tables, std::vector<BoundSelectItem>* out_items,
+    std::vector<bool>* out_explicit_aliases) {
+  auto expand_struct_expr =
+      [&](std::unique_ptr<BoundExpr> base) -> Status {
+    if (base->return_type.id != TypeId::STRUCT) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "column notation .*(...) applied to type {}, which is not a "
+          "composite type",
+          base->return_type.Name());
+    }
+    const auto& fields = base->return_type.StructFields();
+    for (uint32_t i = 0; i < static_cast<uint32_t>(fields.size()); ++i) {
+      auto field_expr = MakeStructFieldExpr(
+          (i + 1 == fields.size()) ? std::move(base) : base->Clone(), i,
+          fields[i].type);
+      if (!field_expr.ok()) return field_expr.status();
+      out_items->push_back(BoundSelectItem{
+          fields[i].name,
+          std::move(field_expr.value()),
+      });
+      if (out_explicit_aliases != nullptr) {
+        out_explicit_aliases->push_back(false);
+      }
+    }
+    return Status::Ok();
+  };
+
+  if (target.expr->kind == ast::ExprKind::FUNC_CALL) {
+    const auto& fc = static_cast<const ast::FuncCallExpr&>(*target.expr);
+    if (fc.func_name == "__struct_star") {
+      if (fc.args.size() != 1 || fc.args[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Binder: malformed __struct_star target");
+      }
+      auto base_res = BindExpr(*fc.args[0], ctx);
+      if (!base_res.ok()) return base_res.status();
+      if (Status st = expand_struct_expr(std::move(base_res.value()));
+          !st.ok()) {
+        return st;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (target.expr->kind != ast::ExprKind::STAR) {
+    return false;
+  }
+
+  const auto& star = static_cast<const ast::StarExpr&>(*target.expr);
+  std::vector<std::string> parts = star.parts;
+  if (parts.empty()) {
+    if (!star.schema_name.empty()) parts.push_back(star.schema_name);
+    if (!star.table_name.empty()) parts.push_back(star.table_name);
+  }
+
+  if (parts.empty()) {
+    if (ctx.tables.empty() && !allow_no_tables) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "SELECT * with no tables specified is not valid");
+    }
+    for (const OutputColumnBinding& col : ctx.columns) {
+      out_items->push_back(BoundSelectItem{col.name, col.expr->Clone()});
+      if (out_explicit_aliases != nullptr) {
+        out_explicit_aliases->push_back(false);
+      }
+    }
+    return true;
+  }
+
+  if (parts.size() == 1 || parts.size() == 2) {
+    const std::string_view sch =
+        (parts.size() == 2) ? std::string_view(parts[0]) : std::string_view{};
+    const std::string_view tbl = (parts.size() == 2) ? parts[1] : parts[0];
+    auto b_res = ResolveTableBinding(sch, tbl, ctx);
+    if (b_res.ok()) {
+      const TableBinding& b = *b_res.value();
+      for (uint32_t i = 0; i < static_cast<uint32_t>(b.columns.size()); ++i) {
+        const BoundRelationColumn& col = b.columns[i];
+        out_items->push_back(BoundSelectItem{
+            col.name,
+            std::make_unique<BoundColumnRefExpr>(
+                ColumnBinding{b.table_index, i}, col.type, col.name),
+        });
+        if (out_explicit_aliases != nullptr) {
+          out_explicit_aliases->push_back(false);
+        }
+      }
+      return true;
+    }
+    if (b_res.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+      return b_res.status();
+    }
+  }
+
+  // Not a table qualifier: try resolving `parts` as a composite column ref
+  // (`col.*`, `t.col.*`, `s.t.col.*`) and expanding its struct fields.
+  ast::ColumnRefExpr col_ast(parts);
+  auto col_res = ResolveColumnRef(col_ast, ctx);
+  if (col_res.ok()) {
+    if (Status st = expand_struct_expr(std::move(col_res.value())); !st.ok()) {
+      return st;
+    }
+    return true;
+  }
+
+  if (parts.size() == 1 || parts.size() == 2) {
+    const std::string_view sch =
+        (parts.size() == 2) ? std::string_view(parts[0]) : std::string_view{};
+    const std::string_view tbl = (parts.size() == 2) ? parts[1] : parts[0];
+    auto b_res = ResolveTableBinding(sch, tbl, ctx);
+    return b_res.status();
+  }
+  return col_res.status();
 }
 
 Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
@@ -1790,7 +2418,11 @@ Result<LogicalType> ResolveCommonBranchType(
     }
   }
 
-  if (common.id == TypeId::SQL_NULL && saw_string_literal) {
+  if (common.id == TypeId::SQL_NULL && saw_string_literal &&
+      fallback_expected.id != TypeId::SQL_NULL &&
+      fallback_expected.id != TypeId::INVALID) {
+    common = fallback_expected;
+  } else if (common.id == TypeId::SQL_NULL && saw_string_literal) {
     common = LogicalType{TypeId::TEXT};
   }
   if (common.id == TypeId::SQL_NULL &&
@@ -1822,41 +2454,23 @@ Result<std::unique_ptr<BoundExpr>> CoerceForAssignment(
     return expr;
   }
 
-  // Untyped SQL NULL adapts to any concrete column type.
-  if (src_type.id == TypeId::SQL_NULL) {
-    return EnsureCast(std::move(expr), target_type);
-  }
-
-  // Numeric types assign across INT4 <-> INT8 <-> NUMERIC <-> FLOAT8 (checked
-  // at runtime / constant-folding time for narrowing range violations -> 22003).
-  if (src_type.IsNumeric() && target_type.IsNumeric()) {
-    return EnsureCast(std::move(expr), target_type);
-  }
-
-  // DATE <-> TIMESTAMP <-> TIMESTAMPTZ assignment coercion (matches PG rules).
-  auto is_dt_point = [](TypeId t) noexcept {
-    return t == TypeId::DATE || t == TypeId::TIMESTAMP ||
-           t == TypeId::TIMESTAMPTZ;
-  };
-  if (is_dt_point(src_type.id) && is_dt_point(target_type.id)) {
-    return EnsureCast(std::move(expr), target_type);
-  }
-
-  // Every concrete type can be formatted to TEXT on assignment in PostgreSQL.
-  if (target_type.id == TypeId::TEXT) {
+  if (IsAssignmentCoercible(src_type, target_type)) {
     return EnsureCast(std::move(expr), target_type);
   }
 
   // Bare string literals behave like PostgreSQL `unknown` constants and coerce
-  // to target scalar types via PG text input parsing (`22P02` / `22003`).
+  // to target scalar or composite types via PG text input parsing (`22P02`).
   if (src_type.id == TypeId::TEXT && IsStringLiteral(ast_expr)) {
     return EnsureCast(std::move(expr), target_type);
   }
 
-  return Status::Error(
-      SqlState::UNDEFINED_FUNCTION,
-      "column is of type " + target_type.Name() +
-          " but expression is of type " + src_type.Name());
+  const SqlState err_state =
+      (src_type.IsComposite() || target_type.IsComposite())
+          ? SqlState::DATATYPE_MISMATCH
+          : SqlState::UNDEFINED_FUNCTION;
+  return Status::Error(err_state,
+                       "column is of type " + target_type.Name() +
+                           " but expression is of type " + src_type.Name());
 }
 
 Result<std::unique_ptr<BoundExpr>> BindBooleanPredicate(

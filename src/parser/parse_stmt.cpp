@@ -1173,12 +1173,14 @@ Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
   if (!serial_res.ok()) return serial_res.status();
   if (serial_res.value().has_value()) {
     spec.type = *serial_res.value();
+    spec.type_ref = ast::TypeRef::FromResolved(*serial_res.value());
     spec.is_serial = true;
     spec.nullable = false;
   } else {
-    auto col_type = ParseTypeName(*col_def.type_name);
-    if (!col_type.ok()) return col_type.status();
-    spec.type = col_type.value();
+    auto col_tref = ParseTypeRef(*col_def.type_name);
+    if (!col_tref.ok()) return col_tref.status();
+    spec.type_ref = std::move(col_tref.value());
+    spec.type = spec.type_ref.resolved.value_or(LogicalType{TypeId::INVALID});
     spec.nullable = !col_def.is_not_null;
   }
 
@@ -1292,13 +1294,55 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
   return out;
 }
 
+Result<std::unique_ptr<ast::Statement>> ParseCompositeTypeStmt(
+    const PgQuery__CompositeTypeStmt& stmt) {
+  if (stmt.typevar == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: CompositeTypeStmt missing typevar");
+  }
+  auto rel = ParseRangeVar(*stmt.typevar, /*allow_alias=*/false);
+  if (!rel.ok()) return rel.status();
+
+  auto out = std::make_unique<ast::CreateTypeStmt>();
+  out->schema_name = std::move(rel.value().schema_name);
+  out->type_name = std::move(rel.value().table_name);
+
+  const auto cols = PbNodes(stmt.coldeflist, stmt.n_coldeflist);
+  out->fields.reserve(cols.size());
+  for (const PgQuery__Node* c_node : cols) {
+    if (c_node == nullptr ||
+        c_node->node_case != PG_QUERY__NODE__NODE_COLUMN_DEF ||
+        c_node->column_def == nullptr) {
+      return Unsupported("unexpected attribute node in CREATE TYPE");
+    }
+    const PgQuery__ColumnDef& cdef = *c_node->column_def;
+    if (cdef.coll_clause != nullptr) {
+      return Unsupported("COLLATE on composite type attribute");
+    }
+    if (!PbNodes(cdef.constraints, cdef.n_constraints).empty()) {
+      return Unsupported("constraints on composite type attribute");
+    }
+    const std::string_view fname = PbStr(cdef.colname);
+    if (fname.empty() || cdef.type_name == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: CREATE TYPE attribute missing name/type");
+    }
+    auto tref = ParseTypeRef(*cdef.type_name);
+    if (!tref.ok()) return tref.status();
+    out->fields.push_back(
+        ast::TypeFieldSpec{std::string(fname), std::move(tref.value())});
+  }
+  return out;
+}
+
 Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     const PgQuery__DropStmt& stmt) {
   if (stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_INDEX &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA &&
-      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE) {
     return Unsupported(fmt::format(
         "DROP {}",
         PbEnumName(pg_query__object_type__descriptor, stmt.remove_type)));
@@ -1327,8 +1371,41 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
   if (objects.size() != 1 &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA &&
-      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE) {
     return Unsupported("dropping multiple objects in one DROP statement");
+  }
+
+  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_TYPE) {
+    auto out = std::make_unique<ast::DropTypeStmt>();
+    out->if_exists = (stmt.missing_ok != 0);
+    out->cascade = is_cascade;
+    out->targets.reserve(objects.size());
+
+    for (const PgQuery__Node* target : objects) {
+      if (target == nullptr ||
+          target->node_case != PG_QUERY__NODE__NODE_TYPE_NAME ||
+          target->type_name == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: expected TypeName in DROP TYPE");
+      }
+      const PgQuery__TypeName& tn = *target->type_name;
+      if (!PbNodes(tn.array_bounds, tn.n_array_bounds).empty() ||
+          !PbNodes(tn.typmods, tn.n_typmods).empty()) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "cannot drop array or modified type directly");
+      }
+      const auto items = PbNodes(tn.names, tn.n_names);
+      auto qname = ExtractPgQualifiedName(
+          items, "cross-database catalog qualification in DROP TYPE");
+      if (!qname.ok()) return qname.status();
+      out->targets.push_back(ast::TableRef{
+          std::move(qname.value().schema),
+          std::move(qname.value().name),
+          {},
+      });
+    }
+    return out;
   }
 
   if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA) {
@@ -1567,12 +1644,14 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
         if (cdef.coll_clause != nullptr) {
           return Unsupported("COLLATE in ALTER COLUMN TYPE");
         }
-        auto new_type = ParseTypeName(*cdef.type_name);
-        if (!new_type.ok()) return new_type.status();
+        auto new_tref = ParseTypeRef(*cdef.type_name);
+        if (!new_tref.ok()) return new_tref.status();
 
         action.kind = ast::AlterTableActionKind::ALTER_COLUMN_TYPE;
         action.col_name = std::string(PbStr(cmd.name));
-        action.new_type = new_type.value();
+        action.new_type_ref = std::move(new_tref.value());
+        action.new_type =
+            action.new_type_ref.resolved.value_or(LogicalType{TypeId::INVALID});
         if (cdef.raw_default != nullptr) {
           auto using_res = ParseExpr(cdef.raw_default);
           if (!using_res.ok()) return using_res.status();
@@ -3321,6 +3400,10 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
     case PG_QUERY__NODE__NODE_VIEW_STMT:
       if (node->view_stmt == nullptr) break;
       return ParseViewStmt(*node->view_stmt);
+
+    case PG_QUERY__NODE__NODE_COMPOSITE_TYPE_STMT:
+      if (node->composite_type_stmt == nullptr) break;
+      return ParseCompositeTypeStmt(*node->composite_type_stmt);
 
     default:
       return Unsupported(fmt::format("statement '{}'", PbNodeTypeName(node)));

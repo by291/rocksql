@@ -235,13 +235,49 @@ std::string FormatSerialNextvalSql(std::string_view schema,
 // AST Column Reference Inspection & Rename Rewriting (for CHECK Constraints)
 // =============================================================================
 
-// Returns true iff `expr` references column `col_name` (unqualified or
-// qualified with `table_name`).
+// Re-syncs legacy `(schema_name, table_name, column_name)` fields after
+// mutating `ref->parts`.
+void SyncColumnRefFieldsFromParts(ast::ColumnRefExpr* ref) {
+  ref->schema_name.clear();
+  ref->table_name.clear();
+  ref->column_name.clear();
+  if (ref->parts.size() == 1) {
+    ref->column_name = ref->parts[0];
+  } else if (ref->parts.size() == 2) {
+    ref->table_name = ref->parts[0];
+    ref->column_name = ref->parts[1];
+  } else if (ref->parts.size() >= 3) {
+    ref->schema_name = ref->parts[0];
+    ref->table_name = ref->parts[1];
+    ref->column_name = ref->parts[2];
+  }
+}
+
+// Returns true iff `expr` references column `col_name` (unqualified, qualified
+// with `table_name`, or accessed via composite field notation `col.field` /
+// `tbl.col.field` / `sch.tbl.col.field`).
 bool ExprReferencesColumn(const ast::Expr& expr, std::string_view table_name,
                           std::string_view col_name) {
   switch (expr.kind) {
     case ast::ExprKind::COLUMN_REF: {
       const auto& ref = static_cast<const ast::ColumnRefExpr&>(expr);
+      if (ref.parts.size() == 1) {
+        return ref.parts[0] == col_name;
+      }
+      if (ref.parts.size() == 2) {
+        // Either `table.col` or composite `col.field`.
+        return (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
+               (ref.parts[0] == col_name);
+      }
+      if (ref.parts.size() == 3) {
+        // Either `schema.table.col` or composite `table.col.field`.
+        return (ref.parts[1] == table_name && ref.parts[2] == col_name) ||
+               (ref.parts[0] == table_name && ref.parts[1] == col_name);
+      }
+      if (ref.parts.size() == 4) {
+        // `schema.table.col.field`.
+        return ref.parts[1] == table_name && ref.parts[2] == col_name;
+      }
       if (ref.column_name != col_name) {
         return false;
       }
@@ -373,6 +409,37 @@ void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
   switch (expr->kind) {
     case ast::ExprKind::COLUMN_REF: {
       auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
+      if (!ref.parts.empty()) {
+        bool changed = false;
+        if (ref.parts.size() == 1 && ref.parts[0] == old_col) {
+          ref.parts[0] = std::string(new_col);
+          changed = true;
+        } else if (ref.parts.size() == 2) {
+          if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
+            ref.parts[1] = std::string(new_col);
+            changed = true;
+          } else if (ref.parts[0] == old_col) {
+            ref.parts[0] = std::string(new_col);
+            changed = true;
+          }
+        } else if (ref.parts.size() == 3) {
+          if (ref.parts[1] == table_name && ref.parts[2] == old_col) {
+            ref.parts[2] = std::string(new_col);
+            changed = true;
+          } else if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
+            ref.parts[1] = std::string(new_col);
+            changed = true;
+          }
+        } else if (ref.parts.size() == 4 && ref.parts[1] == table_name &&
+                   ref.parts[2] == old_col) {
+          ref.parts[2] = std::string(new_col);
+          changed = true;
+        }
+        if (changed) {
+          SyncColumnRefFieldsFromParts(&ref);
+        }
+        return;
+      }
       if (ref.column_name == old_col &&
           (ref.table_name.empty() || ref.table_name == table_name)) {
         ref.column_name = std::string(new_col);
@@ -481,6 +548,29 @@ void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
   switch (expr->kind) {
     case ast::ExprKind::COLUMN_REF: {
       auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
+      if (!ref.parts.empty()) {
+        bool changed = false;
+        if (ref.parts.size() == 2 && ref.parts[0] == old_tbl) {
+          ref.parts[0] = std::string(new_tbl);
+          changed = true;
+        } else if (ref.parts.size() == 3) {
+          if (ref.parts[0] == schema_name && ref.parts[1] == old_tbl) {
+            ref.parts[1] = std::string(new_tbl);
+            changed = true;
+          } else if (ref.parts[0] == old_tbl) {
+            ref.parts[0] = std::string(new_tbl);
+            changed = true;
+          }
+        } else if (ref.parts.size() == 4 && ref.parts[0] == schema_name &&
+                   ref.parts[1] == old_tbl) {
+          ref.parts[1] = std::string(new_tbl);
+          changed = true;
+        }
+        if (changed) {
+          SyncColumnRefFieldsFromParts(&ref);
+        }
+        return;
+      }
       if (ref.table_name == old_tbl &&
           (ref.schema_name.empty() || ref.schema_name == schema_name)) {
         ref.table_name = std::string(new_tbl);
@@ -1816,8 +1906,14 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                           cur.table_name);
   }
 
+  auto resolved_type_res = Binder::ResolveTypeRef(spec.type_ref, *catalog);
+  if (!resolved_type_res.ok()) {
+    return resolved_type_res.status();
+  }
+  const LogicalType col_type = std::move(resolved_type_res).value();
+
   if ((spec.is_serial || spec.identity != IdentityKind::NONE) &&
-      spec.type.id != TypeId::INT4 && spec.type.id != TypeId::INT8) {
+      col_type.id != TypeId::INT4 && col_type.id != TypeId::INT8) {
     return Status::Errorf(
         SqlState::DATATYPE_MISMATCH,
         "identity or serial column \"{}\" must have integer or bigint type",
@@ -1854,7 +1950,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   if (spec.is_serial || spec.identity != IdentityKind::NONE) {
     CreateSequenceRequest sreq;
     sreq.schema_name = cur.schema_name;
-    sreq.data_type = spec.type;
+    sreq.data_type = col_type;
     sreq.seq_name = PickAutoName(
         {}, cur.table_name + "_" + spec.name + "_seq",
         /*check_relation_ns=*/true, *catalog, cur.schema_name);
@@ -1891,7 +1987,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         return expr_res.status();
       }
       auto bind_res =
-          Binder::BindColumnDefaultExpr(*expr_res.value(), spec.type, *catalog);
+          Binder::BindColumnDefaultExpr(*expr_res.value(), col_type, *catalog);
       if (!bind_res.ok()) {
         return bind_res.status();
       }
@@ -1899,7 +1995,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     }
   } else if (spec.default_expr != nullptr) {
     auto bind_res =
-        Binder::BindColumnDefaultExpr(*spec.default_expr, spec.type, *catalog);
+        Binder::BindColumnDefaultExpr(*spec.default_expr, col_type, *catalog);
     if (!bind_res.ok()) {
       return bind_res.status();
     }
@@ -1912,7 +2008,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   const uint32_t insert_pos = static_cast<uint32_t>(old_user_cnt);
 
   TableCatalogEntry updated = cur;
-  ColumnDef new_col(updated.next_col_id++, spec.name, spec.type,
+  ColumnDef new_col(updated.next_col_id++, spec.name, col_type,
                     spec.nullable && !spec.is_primary_key && !spec.is_serial &&
                         spec.identity == IdentityKind::NONE);
   new_col.identity = spec.identity;
@@ -2481,9 +2577,16 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
         act.col_name, cur.table_name, dep_views.front()->view_name);
   }
 
+  auto resolved_new_type_res =
+      Binder::ResolveTypeRef(act.new_type_ref, *catalog);
+  if (!resolved_new_type_res.ok()) {
+    return resolved_new_type_res.status();
+  }
+  const LogicalType new_type = std::move(resolved_new_type_res).value();
+
   // Identity columns must remain integer (`INT4` or `INT8`).
   if (old_col.identity != IdentityKind::NONE &&
-      act.new_type.id != TypeId::INT4 && act.new_type.id != TypeId::INT8) {
+      new_type.id != TypeId::INT4 && new_type.id != TypeId::INT8) {
     return Status::Errorf(
         SqlState::DATATYPE_MISMATCH,
         "identity column \"{}\" must have integer or bigint type",
@@ -2491,7 +2594,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   }
 
   // No-op short-circuit when type is identical and no explicit `USING` expr.
-  if (old_col.type == act.new_type && act.using_expr == nullptr) {
+  if (old_col.type == new_type && act.using_expr == nullptr) {
     return Status::Ok();
   }
 
@@ -2506,7 +2609,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       if (fk.ref_table_id == cur.table_id) {
         const auto pidx = cur.FindColumnIndexById(fk.ref_col_ids[i]);
         parent_type = (fk.ref_col_ids[i] == col_id)
-                          ? act.new_type
+                          ? new_type
                           : cur.columns[*pidx].type;
       } else {
         auto p_res = catalog->GetTableById(fk.ref_table_id);
@@ -2516,12 +2619,12 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
         const auto pidx = p_res.value()->FindColumnIndexById(fk.ref_col_ids[i]);
         parent_type = p_res.value()->columns[*pidx].type;
       }
-      if (CommonSuperType(act.new_type, parent_type).id == TypeId::INVALID) {
+      if (CommonSuperType(new_type, parent_type).id == TypeId::INVALID) {
         return Status::Errorf(
             SqlState::DATATYPE_MISMATCH,
             "foreign key constraint \"{}\" cannot be implemented: incompatible "
             "types {} and {}",
-            fk.name, act.new_type.Name(), parent_type.Name());
+            fk.name, new_type.Name(), parent_type.Name());
       }
     }
   }
@@ -2538,14 +2641,14 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       const auto cidx = child_tbl->FindColumnIndexById(fk.col_ids[i]);
       const LogicalType child_type =
           (child_tbl->table_id == cur.table_id && fk.col_ids[i] == col_id)
-              ? act.new_type
+              ? new_type
               : child_tbl->columns[*cidx].type;
-      if (CommonSuperType(child_type, act.new_type).id == TypeId::INVALID) {
+      if (CommonSuperType(child_type, new_type).id == TypeId::INVALID) {
         return Status::Errorf(
             SqlState::DATATYPE_MISMATCH,
             "foreign key constraint \"{}\" cannot be implemented: incompatible "
             "types {} and {}",
-            fk.name, child_type.Name(), act.new_type.Name());
+            fk.name, child_type.Name(), new_type.Name());
       }
       incoming_fks_touching_col.emplace_back(child_tbl, fk);
       break;
@@ -2554,7 +2657,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
 
   // Bind conversion expression (`USING <expr>` or implicit cast `col::new_type`).
   auto conv_expr_res = Binder::BindAlterColumnUsingExpr(
-      cur, col_idx, act.new_type, act.using_expr.get(), *catalog);
+      cur, col_idx, new_type, act.using_expr.get(), *catalog);
   if (!conv_expr_res.ok()) {
     return conv_expr_res.status();
   }
@@ -2562,7 +2665,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   // Build candidate updated schema and revalidate column `DEFAULT` and all
   // table `CHECK` constraints against the new column type.
   TableCatalogEntry updated = cur;
-  updated.columns[col_idx].type = act.new_type;
+  updated.columns[col_idx].type = new_type;
 
   if (updated.columns[col_idx].default_expr_sql.has_value()) {
     auto def_ast = Parser::ParseExpr(*updated.columns[col_idx].default_expr_sql);
@@ -2570,12 +2673,12 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       return def_ast.status();
     }
     auto def_bind =
-        Binder::BindColumnDefaultExpr(*def_ast.value(), act.new_type, *catalog);
+        Binder::BindColumnDefaultExpr(*def_ast.value(), new_type, *catalog);
     if (!def_bind.ok()) {
       return Status::Errorf(
           SqlState::DATATYPE_MISMATCH,
           "default for column \"{}\" cannot be cast automatically to type {}",
-          old_col.name, act.new_type.Name());
+          old_col.name, new_type.Name());
     }
   }
 
@@ -2665,7 +2768,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
 
   // Sync owned identity sequence data type (`INT4 <-> INT8`) if applicable.
   if (old_col.identity != IdentityKind::NONE && old_col.identity_seq_id != 0 &&
-      old_col.type != act.new_type) {
+      old_col.type != new_type) {
     auto seq_res = catalog->GetSequenceById(old_col.identity_seq_id);
     if (!seq_res.ok()) {
       return seq_res.status();
@@ -2673,7 +2776,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     AlterSequenceRequest sreq;
     sreq.schema_name = seq_res.value().schema_name;
     sreq.seq_name = seq_res.value().seq_name;
-    sreq.data_type = act.new_type;
+    sreq.data_type = new_type;
     if (Status st = catalog->AlterSequenceInTxn(sreq, txn->txn_id(), sp_depth);
         !st.ok()) {
       return st;

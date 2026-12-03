@@ -45,6 +45,7 @@
 #include "execution/tuple_utils.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql::function_detail {
 namespace {
@@ -280,10 +281,12 @@ Status SerializeNonNullValue(const Value& val, std::string* out) {
       AppendBytes(out, val.GetJsonb());
       return Status::Ok();
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "SerializeNonNullValue: composite aggregate spill not yet enabled");
+    case TypeId::STRUCT: {
+      std::string encoded;
+      RowCodec::EncodeCompositeCell(val, &encoded);
+      AppendBytes(out, encoded);
+      return Status::Ok();
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -293,7 +296,8 @@ Status SerializeNonNullValue(const Value& val, std::string* out) {
                        "SerializeNonNullValue: unknown TypeId");
 }
 
-Result<Value> DeserializeNonNullValue(std::string_view* sv) {
+Result<Value> DeserializeNonNullValue(std::string_view* sv,
+                                      const LogicalType& expected_type) {
   uint8_t tid_raw = 0;
   uint8_t prec = 0;
   uint8_t scale = 0;
@@ -395,10 +399,18 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv) {
       return Value::MakeJsonb(std::move(s));
     }
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "DeserializeNonNullValue: composite aggregate spill not yet enabled");
+    case TypeId::STRUCT: {
+      std::string encoded;
+      if (!ReadBytes(sv, &encoded)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "DeserializeNonNullValue: truncated composite");
+      }
+      if (expected_type.id != tid) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "DeserializeNonNullValue: composite type mismatch");
+      }
+      return RowCodec::DecodeCompositeCell(expected_type, encoded);
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1160,7 +1172,7 @@ Status SerializeMinMaxState(const AggregateExecSpec& /*spec*/,
   return Status::Ok();
 }
 
-Status DeserializeMinMaxState(const AggregateExecSpec& /*spec*/,
+Status DeserializeMinMaxState(const AggregateExecSpec& spec,
                               std::string_view data, uint8_t* state) {
   auto* st = reinterpret_cast<MinMaxState*>(state);
   uint8_t has_val = 0;
@@ -1172,7 +1184,7 @@ Status DeserializeMinMaxState(const AggregateExecSpec& /*spec*/,
     st->val.reset();
     return Status::Ok();
   }
-  auto val_res = DeserializeNonNullValue(&data);
+  auto val_res = DeserializeNonNullValue(&data, spec.return_type);
   if (!val_res.ok()) {
     return val_res.status();
   }
@@ -1345,6 +1357,12 @@ Status DeserializeStringAggState(const AggregateExecSpec& /*spec*/,
   return Status::Ok();
 }
 
+uint64_t DynamicBytesStringAggState(const AggregateExecSpec& /*spec*/,
+                                    const uint8_t* state) noexcept {
+  const auto* st = reinterpret_cast<const StringAggState*>(state);
+  return static_cast<uint64_t>(st->acc.capacity() + st->first_delim.capacity());
+}
+
 // -----------------------------------------------------------------------------
 // 6. BOOL_AND (alias EVERY) & BOOL_OR
 // -----------------------------------------------------------------------------
@@ -1455,6 +1473,207 @@ Status DeserializeBoolAggState(const AggregateExecSpec& /*spec*/,
   st->has_value = (flags & 1u) != 0;
   st->acc = (flags & 2u) != 0;
   return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// 7. ARRAY_AGG(expr) (Collects All Elements Including NULLs; Empty -> SQL NULL)
+// -----------------------------------------------------------------------------
+
+uint64_t EstimateValueHeapBytes(const Value& val) noexcept {
+  if (val.IsNull()) {
+    return 0;
+  }
+  switch (val.Type().id) {
+    case TypeId::TEXT:
+      return static_cast<uint64_t>(val.GetText().size());
+    case TypeId::BYTEA:
+      return static_cast<uint64_t>(val.GetBytea().size());
+    case TypeId::JSONB:
+      return static_cast<uint64_t>(val.GetJsonb().size());
+    case TypeId::ARRAY: {
+      const auto& elems = val.GetArray();
+      uint64_t total = static_cast<uint64_t>(elems.capacity()) * sizeof(Value);
+      for (const Value& e : elems) {
+        total += EstimateValueHeapBytes(e);
+      }
+      return total;
+    }
+    case TypeId::STRUCT: {
+      const auto& fields = val.GetStruct();
+      uint64_t total = static_cast<uint64_t>(fields.capacity()) * sizeof(Value);
+      for (const Value& f : fields) {
+        total += EstimateValueHeapBytes(f);
+      }
+      return total;
+    }
+    default:
+      return 0;
+  }
+}
+
+struct ArrayAggState {
+  std::vector<Value> elems;
+  uint64_t payload_bytes = 0;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindArrayAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType expected_type) {
+  const LogicalType elem_hint =
+      (expected_type.id == TypeId::ARRAY) ? expected_type.ArrayElemType()
+                                          : LogicalType{TypeId::INVALID};
+  auto arg_res = BindUnaryAggArg(fc, ctx, elem_hint);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  LogicalType elem_type = arg->return_type;
+  if (elem_type.id == TypeId::INVALID) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function array_agg(" + elem_type.Name() + ") does not exist");
+  }
+
+  if (elem_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::move(arg));
+    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
+  }
+
+  if (elem_type.id == TypeId::SQL_NULL) {
+    elem_type = (elem_hint.id != TypeId::INVALID &&
+                 elem_hint.id != TypeId::SQL_NULL)
+                    ? elem_hint
+                    : LogicalType{TypeId::TEXT};
+    arg = EnsureCast(std::move(arg), elem_type);
+  }
+
+  const LogicalType ret_type = LogicalType::Array(elem_type);
+  if (ret_type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+    return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                          "array nesting depth {} exceeds maximum {}",
+                          ret_type.NestingDepth(),
+                          LogicalType::kMaxNestingDepth);
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg));
+  return MakeBoundAgg(self, ret_type, std::move(args));
+}
+
+void InitArrayAggState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) ArrayAggState{};
+}
+
+void DestroyArrayAggState(const AggregateExecSpec& /*spec*/,
+                          uint8_t* state) noexcept {
+  reinterpret_cast<ArrayAggState*>(state)->~ArrayAggState();
+}
+
+Status UpdateArrayAggState(const AggregateExecSpec& spec,
+                           const std::vector<const Vector*>& arg_vecs,
+                           size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ARRAY_AGG aggregate missing argument vector");
+  }
+  auto* st = reinterpret_cast<ArrayAggState*>(state);
+  const LogicalType elem_type = (spec.return_type.id == TypeId::ARRAY)
+                                    ? spec.return_type.ArrayElemType()
+                                    : LogicalType{TypeId::TEXT};
+
+  // PostgreSQL `array_agg` collects EVERY input row including SQL NULLs.
+  if (arg_vecs[0]->IsNull(row_idx)) {
+    st->elems.push_back(Value::Null(elem_type));
+  } else {
+    Value v = arg_vecs[0]->GetValue(row_idx);
+    st->payload_bytes += EstimateValueHeapBytes(v);
+    st->elems.push_back(std::move(v));
+  }
+  return Status::Ok();
+}
+
+Status CombineArrayAggState(const AggregateExecSpec& /*spec*/,
+                            const uint8_t* src_state, uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const ArrayAggState*>(src_state);
+  auto* dst = reinterpret_cast<ArrayAggState*>(dst_state);
+  if (src->elems.empty()) {
+    return Status::Ok();
+  }
+  dst->elems.reserve(dst->elems.size() + src->elems.size());
+  dst->elems.insert(dst->elems.end(), src->elems.begin(), src->elems.end());
+  dst->payload_bytes += src->payload_bytes;
+  return Status::Ok();
+}
+
+Result<Value> FinalizeArrayAggState(const AggregateExecSpec& spec,
+                                    const uint8_t* state) {
+  const auto* st = reinterpret_cast<const ArrayAggState*>(state);
+  if (st->elems.empty()) {
+    return Value::Null(spec.return_type);
+  }
+  return Value::MakeArray(spec.return_type, st->elems);
+}
+
+Status SerializeArrayAggState(const AggregateExecSpec& /*spec*/,
+                              const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const ArrayAggState*>(state);
+  const uint32_t count = static_cast<uint32_t>(st->elems.size());
+  AppendPod(out, count);
+  for (const Value& elem : st->elems) {
+    const uint8_t is_null = elem.IsNull() ? 1u : 0u;
+    AppendPod(out, is_null);
+    if (!elem.IsNull()) {
+      if (Status st_ser = SerializeNonNullValue(elem, out); !st_ser.ok()) {
+        return st_ser;
+      }
+    }
+  }
+  return Status::Ok();
+}
+
+Status DeserializeArrayAggState(const AggregateExecSpec& spec,
+                                std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<ArrayAggState*>(state);
+  uint32_t count = 0;
+  if (!ReadPod(&data, &count)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeArrayAggState: truncated count");
+  }
+  const LogicalType elem_type = (spec.return_type.id == TypeId::ARRAY)
+                                    ? spec.return_type.ArrayElemType()
+                                    : LogicalType{TypeId::TEXT};
+
+  st->elems.clear();
+  st->elems.reserve(count);
+  st->payload_bytes = 0;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    uint8_t is_null = 0;
+    if (!ReadPod(&data, &is_null)) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "DeserializeArrayAggState: truncated null flag");
+    }
+    if (is_null != 0) {
+      st->elems.push_back(Value::Null(elem_type));
+      continue;
+    }
+    auto elem_res = DeserializeNonNullValue(&data, elem_type);
+    if (!elem_res.ok()) {
+      return elem_res.status();
+    }
+    st->payload_bytes += EstimateValueHeapBytes(elem_res.value());
+    st->elems.push_back(std::move(elem_res).value());
+  }
+  return Status::Ok();
+}
+
+uint64_t DynamicBytesArrayAggState(const AggregateExecSpec& /*spec*/,
+                                   const uint8_t* state) noexcept {
+  const auto* st = reinterpret_cast<const ArrayAggState*>(state);
+  return static_cast<uint64_t>(st->elems.capacity()) * sizeof(Value) +
+         st->payload_bytes;
 }
 
 }  // namespace
@@ -1576,6 +1795,7 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = &DestroyStringAggState,
       .serialize = &SerializeStringAggState,
       .deserialize = &DeserializeStringAggState,
+      .dynamic_bytes = &DynamicBytesStringAggState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1614,6 +1834,26 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = nullptr,
       .serialize = &SerializeBoolAggState,
       .deserialize = &DeserializeBoolAggState,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "array_agg",
+      .explain_name = "ARRAY_AGG",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(ArrayAggState),
+      .state_align = alignof(ArrayAggState),
+      .bind = &BindArrayAgg,
+      .init = &InitArrayAggState,
+      .update = &UpdateArrayAggState,
+      .combine = &CombineArrayAggState,
+      .finalize = &FinalizeArrayAggState,
+      .destroy = &DestroyArrayAggState,
+      .serialize = &SerializeArrayAggState,
+      .deserialize = &DeserializeArrayAggState,
+      .dynamic_bytes = &DynamicBytesArrayAggState,
   });
 }
 

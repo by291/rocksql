@@ -55,6 +55,12 @@ class Binder {
       const std::vector<LogicalType>& param_type_hints,
       std::vector<LogicalType>* out_param_types);
 
+  // Resolves an unbound `ast::TypeRef` (built-in scalar/array or user-defined
+  // composite type via `Catalog::ResolveCompositeType`), enforcing
+  // `LogicalType::kMaxNestingDepth`.
+  [[nodiscard]] static Result<LogicalType> ResolveTypeRef(
+      const ast::TypeRef& ref, const Catalog& catalog);
+
   // Validates an unbound `ast::ForeignKeySpec` against an existing child table
   // `child_table` (used by `ALTER TABLE ADD FOREIGN KEY`) and returns a ready-
   // to-persist `ForeignKeyConstraintDef` with resolved `col_ids`,

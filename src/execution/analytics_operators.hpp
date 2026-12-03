@@ -521,6 +521,11 @@ struct HashAggState {
   // Syncs `groups.capacity() * sizeof(HashAggGroupState)` with `tracker`.
   void SyncGroupVecTrackedBytes() noexcept;
 
+  // Adjusts tracked dynamic aggregate heap bytes (`after - before`) against
+  // `tracker` (used by variable-sized accumulators such as `array_agg` and
+  // `string_agg`).
+  void AdjustTrackedAggDynamicBytes(uint64_t before, uint64_t after) noexcept;
+
   // Destroys every initialized aggregate state across active groups and
   // releases over-aligned buffers, `group_ht`, `group_keys`, and all active
   // `distinct_trackers`.
@@ -567,6 +572,7 @@ struct HashAggState {
   std::vector<std::unique_ptr<DistinctAggTracker>> distinct_trackers;
   uint64_t tracked_group_state_bytes = 0;
   uint64_t tracked_group_vec_bytes = 0;
+  uint64_t tracked_agg_dynamic_bytes = 0;
 
   std::unique_ptr<TupleDataCollection> active_results;
   std::vector<SequentialSpillFile> sink_partitions;
@@ -576,6 +582,7 @@ struct HashAggState {
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool spilled = false;
+  bool resident_flushed_to_partial = false;
   bool finalized = false;
   bool closed = false;
 };

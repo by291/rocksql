@@ -127,6 +127,20 @@ std::string LockManager::EncodeSequenceMdlKey(std::string_view norm_schema,
   return key;
 }
 
+std::string LockManager::EncodeTypeMdlKey(std::string_view norm_schema,
+                                          std::string_view type_name) {
+  // Distinct `"mdl:typ:"` prefix keeps composite type MDL keys disjoint from
+  // tables, indexes, sequences, schemas, and KV data keys.
+  std::string key;
+  key.reserve(1 + 8 + norm_schema.size() + 1 + type_name.size());
+  key.push_back('\0');
+  key.append("mdl:typ:");
+  key.append(norm_schema);
+  key.push_back('\0');
+  key.append(type_name);
+  return key;
+}
+
 std::string LockManager::EncodeSchemaMdlKey(std::string_view schema_name) {
   // Distinct `"mdl:sch:"` prefix keeps schema MDL keys disjoint from tables,
   // indexes, sequences, and KV data keys.

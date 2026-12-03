@@ -326,6 +326,14 @@ std::string FormatExpr(const Expr& expr) {
 
     case ExprKind::COLUMN_REF: {
       const auto& e = static_cast<const ColumnRefExpr&>(expr);
+      if (!e.parts.empty()) {
+        std::string out;
+        for (size_t i = 0; i < e.parts.size(); ++i) {
+          if (i > 0) out.push_back('.');
+          out += FormatSqlIdentifier(e.parts[i]);
+        }
+        return out;
+      }
       std::string out;
       if (!e.schema_name.empty()) {
         out += FormatSqlIdentifier(e.schema_name) + ".";
@@ -387,13 +395,31 @@ std::string FormatExpr(const Expr& expr) {
       if (e.is_regtype) {
         return "(" + inner + ")::regtype";
       }
-      return "CAST(" + inner + " AS " + FormatLogicalTypeSql(e.target_type) +
-             ")";
+      std::string type_sql;
+      if (e.type_ref.IsResolved()) {
+        type_sql = FormatLogicalTypeSql(*e.type_ref.resolved);
+      } else {
+        if (!e.type_ref.schema_name.empty()) {
+          type_sql += FormatSqlIdentifier(e.type_ref.schema_name) + ".";
+        }
+        type_sql += FormatSqlIdentifier(e.type_ref.type_name);
+        for (uint8_t d = 0; d < e.type_ref.array_dims; ++d) {
+          type_sql += "[]";
+        }
+      }
+      return "CAST(" + inner + " AS " + type_sql + ")";
     }
 
     case ExprKind::STAR: {
       const auto& e = static_cast<const StarExpr&>(expr);
       std::string out;
+      if (!e.parts.empty()) {
+        for (const std::string& p : e.parts) {
+          out += FormatSqlIdentifier(p) + ".";
+        }
+        out += "*";
+        return out;
+      }
       if (!e.schema_name.empty()) {
         out += FormatSqlIdentifier(e.schema_name) + ".";
       }
@@ -451,15 +477,67 @@ std::string FormatExpr(const Expr& expr) {
         return "(" + base + ")[" + idx + "]";
       }
 
-      if (e.func_name == "__make_pg_array") {
+      if (e.func_name == "__array_slice" && e.args.size() == 3 &&
+          e.args[0] != nullptr) {
+        const std::string base = FormatExpr(*e.args[0]);
+        const bool lo_omitted =
+            (e.args[1] == nullptr) ||
+            (e.args[1]->kind == ExprKind::LITERAL &&
+             static_cast<const LiteralExpr&>(*e.args[1]).value.IsNull());
+        const bool hi_omitted =
+            (e.args[2] == nullptr) ||
+            (e.args[2]->kind == ExprKind::LITERAL &&
+             static_cast<const LiteralExpr&>(*e.args[2]).value.IsNull());
+        const std::string lo = lo_omitted ? "" : FormatExpr(*e.args[1]);
+        const std::string hi = hi_omitted ? "" : FormatExpr(*e.args[2]);
+        if (e.args[0]->kind == ExprKind::COLUMN_REF) {
+          return base + "[" + lo + ":" + hi + "]";
+        }
+        return "(" + base + ")[" + lo + ":" + hi + "]";
+      }
+
+      if (e.func_name == "__struct_field_by_name" && e.args.size() == 2 &&
+          e.args[0] != nullptr && e.args[1] != nullptr &&
+          e.args[1]->kind == ExprKind::LITERAL) {
+        const auto& fld = static_cast<const LiteralExpr&>(*e.args[1]);
+        if (!fld.value.IsNull() && fld.value.Type().id == TypeId::TEXT) {
+          return "(" + FormatExpr(*e.args[0]) + ")." +
+                 FormatSqlIdentifier(fld.value.GetText());
+        }
+      }
+
+      if (e.func_name == "__struct_star" && e.args.size() == 1 &&
+          e.args[0] != nullptr) {
+        return "(" + FormatExpr(*e.args[0]) + ").*";
+      }
+
+      if (e.func_name == "__make_array" || e.func_name == "__make_pg_array") {
         std::string out = "ARRAY[";
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i > 0) {
             out += ", ";
           }
+          if (i < e.arg_names.size() && !e.arg_names[i].empty()) {
+            out += FormatSqlIdentifier(e.arg_names[i]) + " := ";
+          }
           out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
         }
         out += "]";
+        return out;
+      }
+
+      if (e.func_name == "__row_expr" || e.func_name == "__make_struct") {
+        std::string out = "ROW(";
+        for (size_t i = 0; i < e.args.size(); ++i) {
+          if (i > 0) {
+            out += ", ";
+          }
+          if (i < e.arg_names.size() && !e.arg_names[i].empty()) {
+            out += FormatSqlIdentifier(e.arg_names[i]) + " := ";
+          }
+          out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
+        }
+        out += ")";
         return out;
       }
 
@@ -486,6 +564,9 @@ std::string FormatExpr(const Expr& expr) {
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i > 0) {
             out += ", ";
+          }
+          if (i < e.arg_names.size() && !e.arg_names[i].empty()) {
+            out += FormatSqlIdentifier(e.arg_names[i]) + " := ";
           }
           out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
         }

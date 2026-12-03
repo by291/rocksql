@@ -333,9 +333,9 @@ TEST(P13AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
   const FunctionRegistry& reg = FunctionRegistry::Instance();
   const auto& all = reg.AllAggregates();
 
-  // All 8 built-in aggregates: count, sum, avg, min, max, string_agg,
-  // bool_and (alias every), bool_or.
-  ASSERT_EQ(all.size(), 8u);
+  // All 9 built-in aggregates: count, sum, avg, min, max, string_agg,
+  // bool_and (alias every), bool_or, array_agg.
+  ASSERT_EQ(all.size(), 9u);
 
   std::unordered_set<std::string_view> seen;
   for (const auto& fn : all) {

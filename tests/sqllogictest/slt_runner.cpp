@@ -179,7 +179,11 @@ bool MatchesColTypeLetter(char letter, TypeId type_id) noexcept {
       return type_id == TypeId::FLOAT8 || type_id == TypeId::NUMERIC;
     case 'T':
       return type_id == TypeId::TEXT || type_id == TypeId::BOOLEAN ||
-             type_id == TypeId::DATE || type_id == TypeId::TIMESTAMP;
+             type_id == TypeId::DATE || type_id == TypeId::TIMESTAMP ||
+             type_id == TypeId::TIMESTAMPTZ || type_id == TypeId::INTERVAL ||
+             type_id == TypeId::UUID || type_id == TypeId::BYTEA ||
+             type_id == TypeId::JSONB || type_id == TypeId::ARRAY ||
+             type_id == TypeId::STRUCT;
     default:
       return false;
   }

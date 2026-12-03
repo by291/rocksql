@@ -30,6 +30,8 @@ enum class BoundStmtKind {
   CREATE_SCHEMA,
   DROP_SCHEMA,
   ALTER_SCHEMA,
+  CREATE_TYPE,
+  DROP_TYPE,
   CREATE_VIEW,
   DROP_VIEW,
   ALTER_VIEW,
@@ -115,6 +117,31 @@ struct BoundAlterSchema : BoundStatement {
       : BoundStatement(BoundStmtKind::ALTER_SCHEMA),
         old_name(std::move(old_n)),
         new_name(std::move(new_n)) {}
+};
+
+// Bound `CREATE TYPE [schema.]name AS (f1 T1, ...)`.
+struct BoundCreateType : BoundStatement {
+  CreateCompositeTypeRequest request;
+
+  explicit BoundCreateType(CreateCompositeTypeRequest req)
+      : BoundStatement(BoundStmtKind::CREATE_TYPE), request(std::move(req)) {}
+};
+
+// Bound `DROP TYPE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`.
+struct BoundDropType : BoundStatement {
+  struct Target {
+    std::string schema_name;
+    std::string type_name;
+  };
+  std::vector<Target> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  BoundDropType(std::vector<Target> t, bool ie, bool casc)
+      : BoundStatement(BoundStmtKind::DROP_TYPE),
+        targets(std::move(t)),
+        if_exists(ie),
+        cascade(casc) {}
 };
 
 // Bound `CREATE [OR REPLACE] VIEW`: carries a fully bound and dependency-audited

@@ -242,6 +242,7 @@ struct ViewExpandState {
       direct_base_tables;
   std::vector<uint32_t> direct_dep_table_ids;
   std::vector<uint32_t> direct_dep_view_ids;
+  std::vector<uint32_t> dep_type_ids;
   std::unordered_set<uint64_t> nested_view_table_indices;
   // Direct base-table `(table_id, col_id)` references collected from `WITH`
   // CTE definitions during `BuildLocalCteScope` (ensuring unreferenced CTEs
@@ -319,6 +320,27 @@ class ScopedViewExpandState {
 // implemented by `Value::CastTo`.
 [[nodiscard]] bool IsExplicitCastSupported(LogicalType src,
                                            LogicalType dst) noexcept;
+
+// Checks whether a value of type `src` can be implicitly assigned into a
+// column/variable of type `dst` (matching PostgreSQL assignment coercion rules,
+// rejecting distinct named composite OIDs unless explicitly cast).
+[[nodiscard]] bool IsAssignmentCoercible(const LogicalType& src,
+                                         const LogicalType& dst) noexcept;
+
+// Builds a bound `__struct_field(base, field_idx)` scalar function call for
+// extracting field `field_idx` of type `field_type` from a `STRUCT` expression.
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> MakeStructFieldExpr(
+    std::unique_ptr<BoundExpr> base, uint32_t field_idx,
+    LogicalType field_type);
+
+// Shared `*`, `table.*`, `col.*`, `t.col.*`, and `(expr).*` target expansion
+// used by BOTH `BindSelectTargets` and `BindReturningClause`. Returns `true`
+// if `target` was a star/struct-star expansion (appending expanded items to
+// `*out_items`), or `false` if `target` is a normal expression.
+[[nodiscard]] Result<bool> TryExpandStarTarget(
+    const ast::TargetEntry& target, const BindContext& ctx,
+    bool allow_no_tables, std::vector<BoundSelectItem>* out_items,
+    std::vector<bool>* out_explicit_aliases = nullptr);
 
 // Wraps `expr` in a `BoundCastExpr` if its `return_type` differs from
 // `target_type` (and `target_type` is not `SQL_NULL`).
