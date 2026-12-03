@@ -109,4 +109,4 @@
   2. [x] **CBO 与物理属性**：等深直方图 + MCV + `AUTO-ANALYZE`；`PhysicalProperties`（Interesting Orders 消除 Sort、`TopN` 堆排序、`Backward Index Scan`、`Merge Join`）；等价类推导与 Outer Join 化简。
   3. [x] **高级分析 SQL**：窗口函数、`WITH RECURSIVE`、CTE 共享物化（DAG Plan）、`INTERSECT / EXCEPT`、`GROUPING SETS / ROLLUP / CUBE`、通用子查询去关联（Dependent Join / Mark Join / Single Join / `ANY`/`ALL` / `LATERAL`）。
   4a. [x] **R4 终极形态 (Phase 3.4a)**：`ParallelExecutor` + `GlobalState / LocalState` Morsel-Driven 单查询并行执行 + Blocked Bloom / Min-Max `Runtime Filter` 下推（含多 SST 区间分片、MemTable/RYOW 批次并行、并行 `HashAgg` 部分状态+原始分片对账、`Sort`/`TopN`/`Distinct`/`HashJoin` 并行合并、会话 TLS 透传与 SSI/GUC 完整兼容）。
-  4b. [ ] **R5 终极形态 (Phase 3.4b)**：`LogicalType::ExtraTypeInfo` 与一等公民 `ARRAY<T> / STRUCT` 复合类型体系。
+  4b. [x] **R5 终极形态 (Phase 3.4b)**：`LogicalType::ExtraTypeInfo` 与一等公民递归 `ARRAY<T> / STRUCT (RECORD)` 复合类型体系（嵌套列式 `Vector`/深拷贝 CoW/零拷贝 `ProjectStructField`、`RowCodec`/`KeyCodec`/`RowLayout` 递归规范哈希与落盘、事务化 `CREATE/DROP TYPE` 与 `pg_type`/MDL 闭环、语法级 3VL `RowCompareExpr`、4 段列字段解析与 `(s).*` 展开、全套数组/结构体函数、可落盘/并行 `array_agg` 与复合 `MIN`/`MAX`、`unnest`/`LATERAL unnest` 及 `psycopg` 原生数组线协议往返）。

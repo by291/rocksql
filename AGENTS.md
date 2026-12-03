@@ -107,5 +107,6 @@ Living roadmap: `docs/specs/2026-11-29-sql-module-roadmap-and-refactoring.md`
   - **Phase 3.3b**: Spillable shared CTE DAG (`MATERIALIZED`/`NOT MATERIALIZED`/PG 12+ auto-policy) and lazy streaming `WITH RECURSIVE` with spillable `UNION` fixpoint dedup.
   - **Phase 3.3c**: General Subquery Decorrelation (Neumann-Kemper Dependent Join, `IS NOT DISTINCT FROM` hash keys, 2VL/3VL `MARK` & `SINGLE` joins, filter-first Count-Bug-free `HashAgg`, `ANY`/`ALL`, `LATERAL` derived tables & table functions).
   - **Phase 3.4a**: `ParallelExecutor` intra-query pool, Blocked Bloom + Min/Max Runtime Filter pushdown (with `IndexScan` range tightening & spilled build support), and `GlobalState`/`LocalState` Morsel-Driven parallel pipelines + `Combine` across `SeqScan`/`CteScan`/`HashJoin`/`HashAgg`/`Sort`/`TopN`/`Distinct`/`QueryResultSink`.
-- **Next Up**:
-  - **Phase 3.4b**: Native `ARRAY<T>` / `STRUCT` composite types via `LogicalType::ExtraTypeInfo`.
+  - **Phase 3.4b**: `LogicalType::ExtraTypeInfo` & first-class recursive `ARRAY<T>` / `STRUCT` (`RECORD`) composite types (nested columnar `Vector` + deep CoW + `ProjectStructField`, canonical recursive `RowCodec`/`KeyCodec`/`RowLayout` hashing & spill, transactional `CREATE/DROP TYPE` + `pg_type` + MDL closures, syntactic 3VL `RowCompareExpr`, 4-part column/field refs & `(s).*` expansion, full array/struct scalar functions, spillable/parallel `array_agg` & composite `MIN`/`MAX`, `unnest`/`LATERAL unnest`, and native `psycopg` array wire round-trips).
+- **Roadmap Status**:
+  - **Phases 1–3 Complete** (all core R1–R6 refactors, OLTP production suite, and OLAP execution/parallelism/composite-type milestones shipped).
