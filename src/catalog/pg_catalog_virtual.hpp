@@ -261,13 +261,15 @@ class VirtualCatalogRegistry {
 // PostgreSQL Metadata & DDL Formatting Helpers (`pg_formatters.cpp`)
 // -----------------------------------------------------------------------------
 
-// Formats PostgreSQL's `format_type(type_oid, typmod)` string representation.
-[[nodiscard]] std::string FormatPgTypeName(int64_t type_oid, int32_t typmod);
+// Formats PostgreSQL's `format_type(type_oid, typmod)` string representation
+// (consulting `catalog` for user-defined composite OIDs when provided).
+[[nodiscard]] std::string FormatPgTypeName(
+    int64_t type_oid, int32_t typmod, const Catalog* catalog = nullptr);
 
-// Maps PostgreSQL type name strings (with optional `pg_catalog.` prefix) into
-// `pg_type.oid` values for `'name'::regtype` literal casts.
+// Maps PostgreSQL type name strings (with optional `pg_catalog.` prefix or
+// `[]` array suffix) into `pg_type.oid` values for `'name'::regtype` casts.
 [[nodiscard]] std::optional<int64_t> LookupPgTypeOidByName(
-    std::string_view raw_name);
+    std::string_view raw_name, const Catalog* catalog = nullptr);
 
 // Reconstructs a PostgreSQL index DDL definition (when `colno == 0`) or single
 // key column expression (when `colno > 0`) for `pg_get_indexdef(oid, col, ...)`.

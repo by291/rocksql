@@ -99,7 +99,7 @@ bool DivU256ByU128(UInt256 num, UInt128 divisor, UInt128* out_q,
 // Sign / Modifier Normalization Helpers
 // -----------------------------------------------------------------------------
 
-constexpr LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
+LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
   if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
     return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
                                 LogicalType::kDefaultNumericScale);

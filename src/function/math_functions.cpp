@@ -53,7 +53,7 @@ constexpr std::array<UInt128, 39> BuildPow10Table() noexcept {
 
 inline constexpr std::array<UInt128, 39> kPow10 = BuildPow10Table();
 
-constexpr LogicalType NormalizeNumeric(LogicalType t) noexcept {
+LogicalType NormalizeNumeric(LogicalType t) noexcept {
   if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
     return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
                                 LogicalType::kDefaultNumericScale);
@@ -313,6 +313,8 @@ Status EvalAbsRow(const BoundScalarFuncExpr& /*sf*/,
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,

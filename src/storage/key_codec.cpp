@@ -310,6 +310,29 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       jsonb::EncodeJsonbAsc(val.GetJsonb(), out);
       return;
 
+    case TypeId::ARRAY: {
+      // MemComparable prefix-free array encoding:
+      //   for each elem: `[0x01][EncodeValueAsc(elem)]`, terminated by `[0x00]`.
+      // Because `0x00 < 0x01`, shorter prefix arrays sort before longer arrays,
+      // and inside each element `EncodeValueAsc` places non-null (`0x00`)
+      // before NULL (`0x01`), matching PostgreSQL `array_cmp` 100%.
+      for (const Value& elem : val.GetArray()) {
+        out->push_back('\x01');
+        EncodeValueAsc(elem, out);
+      }
+      out->push_back('\x00');
+      return;
+    }
+
+    case TypeId::STRUCT: {
+      // Fixed-arity tuple encoding matching PostgreSQL `record_cmp`
+      // lexicographical field-by-field order with NULL fields sorting last.
+      for (const Value& f : val.GetStruct()) {
+        EncodeValueAsc(f, out);
+      }
+      return;
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       assert(false && "Non-null Value cannot have SQL_NULL or INVALID TypeId");
@@ -502,6 +525,47 @@ Result<Value> KeyCodec::DecodeValueAsc(LogicalType type,
       return Value::MakeJsonb(std::move(canon).value());
     }
 
+    case TypeId::ARRAY: {
+      const LogicalType& elem_type = type.ArrayElemType();
+      std::vector<Value> elems;
+      while (true) {
+        if (cursor->empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "KeyCodec::DecodeValueAsc: truncated ARRAY");
+        }
+        const uint8_t tag = static_cast<uint8_t>((*cursor)[0]);
+        cursor->remove_prefix(1);
+        if (tag == 0x00) {
+          break;
+        }
+        if (tag != 0x01) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "KeyCodec::DecodeValueAsc: invalid ARRAY element marker");
+        }
+        auto elem = DecodeValueAsc(elem_type, cursor);
+        if (!elem.ok()) {
+          return elem.status();
+        }
+        elems.push_back(std::move(elem).value());
+      }
+      return Value::MakeArray(type, std::move(elems));
+    }
+
+    case TypeId::STRUCT: {
+      const auto& defs = type.StructFields();
+      std::vector<Value> fields;
+      fields.reserve(defs.size());
+      for (const StructField& f : defs) {
+        auto fv = DecodeValueAsc(f.type, cursor);
+        if (!fv.ok()) {
+          return fv.status();
+        }
+        fields.push_back(std::move(fv).value());
+      }
+      return Value::MakeStruct(type, std::move(fields));
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(
@@ -552,6 +616,57 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "KeyCodec::DecodeValueDesc: invalid nullability prefix byte");
+  }
+
+  // Handle recursive composite DESC values inline without pre-scanning:
+  // under bitwise inversion, ARRAY continuation `0x01` becomes `0xFE` and
+  // terminator `0x00` becomes `0xFF`, and each nested element/field is itself
+  // a valid bitwise-inverted `DecodeValueDesc` payload (Builder Check I1).
+  if (type.id == TypeId::ARRAY || type.id == TypeId::STRUCT) {
+    if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+      return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                           "KeyCodec::DecodeValueDesc: composite exceeds max "
+                           "nesting depth");
+    }
+    cursor->remove_prefix(1);  // consume inverted non-null marker `0xFF`
+    if (type.id == TypeId::ARRAY) {
+      const LogicalType& elem_type = type.ArrayElemType();
+      std::vector<Value> elems;
+      while (true) {
+        if (cursor->empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "KeyCodec::DecodeValueDesc: truncated ARRAY");
+        }
+        const uint8_t inv_tag = static_cast<uint8_t>((*cursor)[0]);
+        cursor->remove_prefix(1);
+        if (inv_tag == static_cast<uint8_t>(~static_cast<uint8_t>(0x00))) {
+          break;
+        }
+        if (inv_tag != static_cast<uint8_t>(~static_cast<uint8_t>(0x01))) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "KeyCodec::DecodeValueDesc: invalid inverted ARRAY marker");
+        }
+        auto elem = DecodeValueDesc(elem_type, cursor);
+        if (!elem.ok()) {
+          return elem.status();
+        }
+        elems.push_back(std::move(elem).value());
+      }
+      return Value::MakeArray(type, std::move(elems));
+    }
+
+    const auto& defs = type.StructFields();
+    std::vector<Value> fields;
+    fields.reserve(defs.size());
+    for (const StructField& f : defs) {
+      auto fv = DecodeValueDesc(f.type, cursor);
+      if (!fv.ok()) {
+        return fv.status();
+      }
+      fields.push_back(std::move(fv).value());
+    }
+    return Value::MakeStruct(type, std::move(fields));
   }
 
   // Determine the exact encoded byte length of this single column so composite
@@ -614,6 +729,11 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
       encoded_len = 1 + span_res.value();
       break;
     }
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      // Handled recursively above before the fixed-length un-inversion switch.
+      break;
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

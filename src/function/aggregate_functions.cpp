@@ -117,7 +117,7 @@ constexpr std::array<UInt128, 39> BuildPow10Table() noexcept {
 
 inline constexpr std::array<UInt128, 39> kPow10 = BuildPow10Table();
 
-constexpr LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
+LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
   if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
     return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
                                 LogicalType::kDefaultNumericScale);
@@ -279,6 +279,11 @@ Status SerializeNonNullValue(const Value& val, std::string* out) {
     case TypeId::JSONB:
       AppendBytes(out, val.GetJsonb());
       return Status::Ok();
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "SerializeNonNullValue: composite aggregate spill not yet enabled");
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -389,6 +394,11 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv) {
       }
       return Value::MakeJsonb(std::move(s));
     }
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "DeserializeNonNullValue: composite aggregate spill not yet enabled");
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,

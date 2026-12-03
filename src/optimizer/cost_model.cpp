@@ -83,6 +83,8 @@ std::optional<double> NumericLikeToDouble(const Value& v) noexcept {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return std::nullopt;

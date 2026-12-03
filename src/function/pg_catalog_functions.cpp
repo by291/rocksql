@@ -196,7 +196,7 @@ Result<std::unique_ptr<BoundExpr>> BindFormatType(
 Status EvalFormatTypeRow(const BoundScalarFuncExpr& /*sf*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
-                         const ExecContext* /*ctx*/) {
+                         const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -205,7 +205,8 @@ Status EvalFormatTypeRow(const BoundScalarFuncExpr& /*sf*/,
   const int64_t type_oid = arg_vecs[0].GetInt8(in_idx);
   const int32_t typmod =
       arg_vecs[1].IsNull(in_idx) ? -1 : arg_vecs[1].GetInt4(in_idx);
-  dst->SetText(out_idx, FormatPgTypeName(type_oid, typmod));
+  const Catalog* catalog = (ctx != nullptr) ? ctx->catalog : nullptr;
+  dst->SetText(out_idx, FormatPgTypeName(type_oid, typmod, catalog));
   return Status::Ok();
 }
 
@@ -871,7 +872,7 @@ void RegisterPgCatalogFunctions(FunctionRegistry& registry) {
       .aliases = {},
       .min_args = 2,
       .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .bind = &BindFormatType,
       .eval = &RunScalarRowLoop<&EvalFormatTypeRow>,
   });

@@ -157,6 +157,17 @@ uint32_t Catalog::ComputeMonotonicNextViewIdToPersist(
   return std::max(cur, min_val);
 }
 
+uint32_t Catalog::ComputeMonotonicNextTypeIdToPersist(
+    uint32_t min_val) noexcept {
+  uint32_t cur = persisted_next_type_id_.load(std::memory_order_acquire);
+  while (cur < min_val &&
+         !persisted_next_type_id_.compare_exchange_weak(
+             cur, min_val, std::memory_order_acq_rel,
+             std::memory_order_acquire)) {
+  }
+  return std::max(cur, min_val);
+}
+
 // =============================================================================
 // Private Locked Schema & View Overlay Resolution Helpers
 // =============================================================================
@@ -953,6 +964,15 @@ Status Catalog::DropSchemaInTxn(std::string_view schema_name, bool if_exists,
     }
   }
 
+  for (const auto& tptr : ListAllCompositeTypesLocked(existing_ov)) {
+    if (tptr != nullptr && tptr->schema_name == schema_name) {
+      return Status::Errorf(
+          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+          "cannot drop schema \"{}\" because type \"{}\" depends on it",
+          schema_name, tptr->type_name);
+    }
+  }
+
   auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
   if (!ov_res.ok()) {
     return ov_res.status();
@@ -1209,6 +1229,21 @@ Status Catalog::RenameSchemaInTxn(std::string_view old_name,
         std::make_shared<const ViewCatalogEntry>(std::move(moved));
   }
 
+  // 5. Stage moved composite types.
+  for (const auto& type_ptr : ListAllCompositeTypesLocked(existing_ov)) {
+    if (type_ptr == nullptr || type_ptr->schema_name != old_name) {
+      continue;
+    }
+    CompositeTypeEntry moved = *type_ptr;
+    st.type_name_overrides[SchemaObjectKey{moved.schema_name,
+                                           moved.type_name}] = std::nullopt;
+    moved.schema_name = std::string(new_name);
+    st.type_name_overrides[SchemaObjectKey{moved.schema_name,
+                                           moved.type_name}] = moved.type_id;
+    st.upserted_types[moved.type_id] =
+        std::make_shared<const CompositeTypeEntry>(std::move(moved));
+  }
+
   return Status::Ok();
 }
 
@@ -1332,9 +1367,11 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::CreateViewInTxn(
   entry.dep_table_ids = req.dep_table_ids;
   entry.dep_view_ids = req.dep_view_ids;
   entry.dep_table_cols = req.dep_table_cols;
+  entry.dep_type_ids = req.dep_type_ids;
   DeduplicateAndSort(entry.dep_table_ids);
   DeduplicateAndSort(entry.dep_view_ids);
   DeduplicateAndSort(entry.dep_table_cols);
+  DeduplicateAndSort(entry.dep_type_ids);
 
   if (auto check_json = catalog_detail::SerializeViewJson(entry);
       !check_json.ok()) {
@@ -1487,6 +1524,597 @@ Status Catalog::RenameViewInTxn(std::string_view schema,
                                          renamed.view_name}] = renamed.view_id;
   st.upserted_views[renamed.view_id] =
       std::make_shared<const ViewCatalogEntry>(std::move(renamed));
+  return Status::Ok();
+}
+
+// =============================================================================
+// Composite Type Lookup & Transactional DDL (`CREATE TYPE` / `DROP TYPE`)
+// =============================================================================
+
+namespace {
+
+bool LogicalTypeReferencesOid(const LogicalType& t, uint32_t target_oid) noexcept {
+  if (t.id == TypeId::ARRAY && t.extra_info != nullptr) {
+    return LogicalTypeReferencesOid(t.ArrayElemType(), target_oid);
+  }
+  if (t.id == TypeId::STRUCT) {
+    const StructTypeInfo* si = t.GetStructInfo();
+    if (si == nullptr) {
+      return false;
+    }
+    if (si->type_oid == target_oid) {
+      return true;
+    }
+    for (const StructField& f : si->fields) {
+      if (LogicalTypeReferencesOid(f.type, target_oid)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool SqlTextMentionsTypeName(std::string_view sql,
+                             std::string_view type_name) noexcept {
+  if (sql.empty() || type_name.empty()) {
+    return false;
+  }
+  // Case-insensitive whole-identifier scan over persisted `DEFAULT`/`CHECK` SQL
+  // to guard against dropping a type referenced inside cast expressions.
+  auto is_ident = [](unsigned char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+  };
+  auto to_lower = [](unsigned char c) noexcept -> char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                  : static_cast<char>(c);
+  };
+
+  for (size_t i = 0; i + type_name.size() <= sql.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0; j < type_name.size(); ++j) {
+      if (to_lower(static_cast<unsigned char>(sql[i + j])) !=
+          to_lower(static_cast<unsigned char>(type_name[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (!match) {
+      continue;
+    }
+    const bool left_ok =
+        (i == 0) || !is_ident(static_cast<unsigned char>(sql[i - 1]));
+    const bool right_ok =
+        (i + type_name.size() == sql.size()) ||
+        !is_ident(static_cast<unsigned char>(sql[i + type_name.size()]));
+    if (left_ok && right_ok) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ValidateCompositeFieldType(const LogicalType& t) noexcept {
+  if (t.NestingDepth() > LogicalType::kMaxNestingDepth) {
+    return false;
+  }
+  switch (t.id) {
+    case TypeId::BOOLEAN:
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TEXT:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      return true;
+    case TypeId::NUMERIC:
+      return LogicalType::IsValidNumericSpec(t.precision, t.scale);
+    case TypeId::ARRAY:
+      return t.extra_info != nullptr &&
+             ValidateCompositeFieldType(t.ArrayElemType());
+    case TypeId::STRUCT: {
+      const StructTypeInfo* si = t.GetStructInfo();
+      if (si == nullptr || si->fields.empty()) {
+        return false;
+      }
+      for (const StructField& f : si->fields) {
+        if (f.name.empty() || !ValidateCompositeFieldType(f.type)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeId::INVALID:
+    case TypeId::SQL_NULL:
+      return false;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::shared_ptr<const CompositeTypeEntry>
+Catalog::ResolveCompositeTypeByIdLocked(
+    uint32_t type_id, const TxnCatalogOverlay* overlay) const {
+  if (overlay != nullptr) {
+    const auto& st = overlay->state;
+    if (st.deleted_type_ids.contains(type_id)) {
+      return nullptr;
+    }
+    if (const auto it = st.upserted_types.find(type_id);
+        it != st.upserted_types.end()) {
+      return it->second;
+    }
+  }
+  const auto it = types_by_id_.find(type_id);
+  return (it != types_by_id_.end()) ? it->second : nullptr;
+}
+
+std::shared_ptr<const CompositeTypeEntry>
+Catalog::ResolveCompositeTypeByNameLocked(
+    std::string_view norm_schema, std::string_view type_name,
+    const TxnCatalogOverlay* overlay) const {
+  if (overlay != nullptr) {
+    const auto& st = overlay->state;
+    if (const auto ov_it = st.type_name_overrides.find(
+            SchemaObjectView{norm_schema, type_name});
+        ov_it != st.type_name_overrides.end()) {
+      if (!ov_it->second.has_value()) {
+        return nullptr;
+      }
+      return ResolveCompositeTypeByIdLocked(*ov_it->second, overlay);
+    }
+  }
+  const auto it =
+      types_by_name_.find(SchemaObjectView{norm_schema, type_name});
+  if (it == types_by_name_.end()) {
+    return nullptr;
+  }
+  return ResolveCompositeTypeByIdLocked(it->second->type_id, overlay);
+}
+
+std::vector<std::shared_ptr<const CompositeTypeEntry>>
+Catalog::ListAllCompositeTypesLocked(const TxnCatalogOverlay* overlay) const {
+  std::vector<std::shared_ptr<const CompositeTypeEntry>> result;
+  if (overlay == nullptr) {
+    result.reserve(types_by_id_.size());
+    for (const auto& [tid, tptr] : types_by_id_) {
+      (void)tid;
+      result.push_back(tptr);
+    }
+  } else {
+    const auto& st = overlay->state;
+    result.reserve(types_by_id_.size() + st.upserted_types.size());
+    for (const auto& [tid, tptr] : types_by_id_) {
+      if (st.deleted_type_ids.contains(tid)) {
+        continue;
+      }
+      if (const auto up_it = st.upserted_types.find(tid);
+          up_it != st.upserted_types.end()) {
+        result.push_back(up_it->second);
+      } else {
+        result.push_back(tptr);
+      }
+    }
+    for (const auto& [tid, tptr] : st.upserted_types) {
+      if (!st.deleted_type_ids.contains(tid) && !types_by_id_.contains(tid)) {
+        result.push_back(tptr);
+      }
+    }
+  }
+  std::sort(result.begin(), result.end(),
+            [](const std::shared_ptr<const CompositeTypeEntry>& a,
+               const std::shared_ptr<const CompositeTypeEntry>& b) noexcept {
+              return a->type_id < b->type_id;
+            });
+  return result;
+}
+
+Result<std::shared_ptr<const CompositeTypeEntry>>
+Catalog::ResolveCompositeType(std::string_view explicit_schema,
+                              std::string_view type_name) const {
+  if (type_name.empty()) {
+    return Status::Error(SqlState::UNDEFINED_OBJECT,
+                         "type \"\" does not exist");
+  }
+
+  std::shared_lock<std::shared_mutex> lk(cache_mu_);
+  const TxnCatalogOverlay* ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+
+  if (!explicit_schema.empty()) {
+    if (explicit_schema != kPgCatalogSchema &&
+        !ResolveSchemaByNameLocked(explicit_schema, ov).has_value()) {
+      return Status::Errorf(SqlState::INVALID_SCHEMA_NAME,
+                            "schema \"{}\" does not exist", explicit_schema);
+    }
+    auto hit = ResolveCompositeTypeByNameLocked(explicit_schema, type_name, ov);
+    if (hit == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "type \"{}.{}\" does not exist", explicit_schema,
+                            type_name);
+    }
+    return hit;
+  }
+
+  const auto sp = ResolveEffectiveSearchPathLocked(
+      /*prepend_implicit_pg_catalog=*/false, ov);
+  for (const std::string& schema : sp) {
+    if (schema == kPgCatalogSchema) {
+      continue;
+    }
+    if (auto hit = ResolveCompositeTypeByNameLocked(schema, type_name, ov);
+        hit != nullptr) {
+      return hit;
+    }
+  }
+
+  return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                        "type \"{}\" does not exist", type_name);
+}
+
+Result<std::shared_ptr<const CompositeTypeEntry>> Catalog::GetCompositeType(
+    std::string_view schema, std::string_view type_name) const {
+  const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
+  std::shared_lock<std::shared_mutex> lk(cache_mu_);
+  const TxnCatalogOverlay* ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  auto hit = ResolveCompositeTypeByNameLocked(norm_schema, type_name, ov);
+  if (hit == nullptr) {
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "type \"{}.{}\" does not exist", norm_schema,
+                          type_name);
+  }
+  return hit;
+}
+
+Result<std::shared_ptr<const CompositeTypeEntry>>
+Catalog::GetCompositeTypeByOid(uint32_t type_id) const {
+  std::shared_lock<std::shared_mutex> lk(cache_mu_);
+  const TxnCatalogOverlay* ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  auto hit = ResolveCompositeTypeByIdLocked(type_id, ov);
+  if (hit == nullptr) {
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "type OID {} does not exist", type_id);
+  }
+  return hit;
+}
+
+std::vector<std::shared_ptr<const CompositeTypeEntry>>
+Catalog::ListCompositeTypes() const {
+  std::shared_lock<std::shared_mutex> lk(cache_mu_);
+  const TxnCatalogOverlay* ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  return ListAllCompositeTypesLocked(ov);
+}
+
+std::vector<std::shared_ptr<const CompositeTypeEntry>>
+Catalog::ListCompositeTypesInSchema(std::string_view schema) const {
+  const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
+  std::shared_lock<std::shared_mutex> lk(cache_mu_);
+  const TxnCatalogOverlay* ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  std::vector<std::shared_ptr<const CompositeTypeEntry>> out;
+  for (const auto& tptr : ListAllCompositeTypesLocked(ov)) {
+    if (tptr != nullptr && tptr->schema_name == norm_schema) {
+      out.push_back(tptr);
+    }
+  }
+  return out;
+}
+
+Result<std::shared_ptr<const CompositeTypeEntry>>
+Catalog::CreateCompositeTypeInTxn(const CreateCompositeTypeRequest& req,
+                                  uint64_t txn_id, size_t savepoint_depth) {
+  if (req.type_name.empty()) {
+    return Status::Error(SqlState::SYNTAX_ERROR, "type name cannot be empty");
+  }
+  if (req.fields.empty()) {
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "composite type \"" + req.type_name +
+            "\" must specify at least one attribute");
+  }
+
+  std::unordered_set<std::string> seen_fields;
+  for (const StructField& f : req.fields) {
+    if (f.name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "composite type attribute name cannot be empty");
+    }
+    if (!seen_fields.insert(f.name).second) {
+      return Status::Errorf(SqlState::DUPLICATE_COLUMN,
+                            "column \"{}\" specified more than once", f.name);
+    }
+    if (!ValidateCompositeFieldType(f.type)) {
+      return Status::Errorf(
+          SqlState::INVALID_TABLE_DEFINITION,
+          "invalid attribute type {} for composite type \"{}\"", f.type.Name(),
+          req.type_name);
+    }
+    // Check total depth after wrapping in this new STRUCT (+1).
+    if (static_cast<int>(f.type.NestingDepth()) + 1 >
+        static_cast<int>(LogicalType::kMaxNestingDepth)) {
+      return Status::Errorf(
+          SqlState::PROGRAM_LIMIT_EXCEEDED,
+          "composite type \"{}\" exceeds maximum nesting depth ({})",
+          req.type_name, LogicalType::kMaxNestingDepth);
+    }
+  }
+
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
+  if (norm_schema == kPgCatalogSchema || IsReservedSchemaName(norm_schema)) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot create type in system schema \"" + std::string(norm_schema) +
+            "\"");
+  }
+
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  if (!ResolveSchemaByNameLocked(norm_schema, existing_ov).has_value()) {
+    return Status::Errorf(SqlState::INVALID_SCHEMA_NAME,
+                          "schema \"{}\" does not exist", norm_schema);
+  }
+  if (ResolveCompositeTypeByNameLocked(norm_schema, req.type_name,
+                                       existing_ov) != nullptr) {
+    return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                          "type \"{}\" already exists", req.type_name);
+  }
+  if (RelationNameExistsLocked(norm_schema, req.type_name, existing_ov)) {
+    return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                          "type \"{}\" already exists", req.type_name);
+  }
+  if (next_type_id_ == std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::CreateCompositeTypeInTxn exhausted uint32_t type IDs");
+  }
+
+  CompositeTypeEntry entry;
+  entry.type_id = next_type_id_;
+  entry.schema_name = std::string(norm_schema);
+  entry.type_name = req.type_name;
+  entry.fields = req.fields;
+
+  if (auto check_json = catalog_detail::SerializeCompositeTypeJson(entry);
+      !check_json.ok()) {
+    return check_json.status();
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  next_type_id_ = entry.type_id + 1;
+  ov->min_next_type_id = std::max(ov->min_next_type_id, next_type_id_);
+
+  auto entry_ptr =
+      std::make_shared<const CompositeTypeEntry>(std::move(entry));
+  auto& st = ov->state;
+  st.upserted_types[entry_ptr->type_id] = entry_ptr;
+  st.type_name_overrides[SchemaObjectKey{entry_ptr->schema_name,
+                                         entry_ptr->type_name}] =
+      entry_ptr->type_id;
+  st.created_type_ids.insert(entry_ptr->type_id);
+  return entry_ptr;
+}
+
+Status Catalog::DropCompositeTypeInTxn(std::string_view schema,
+                                       std::string_view type_name,
+                                       bool if_exists, bool cascade,
+                                       uint64_t txn_id,
+                                       size_t savepoint_depth) {
+  const std::string_view norm_schema = catalog_detail::NormalizeSchema(schema);
+  if (norm_schema == kPgCatalogSchema || IsReservedSchemaName(norm_schema)) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot drop type in system schema \"" + std::string(norm_schema) +
+            "\"");
+  }
+
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  auto target =
+      ResolveCompositeTypeByNameLocked(norm_schema, type_name, existing_ov);
+  if (target == nullptr) {
+    if (if_exists) {
+      return Status::Ok();
+    }
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "type \"{}\" does not exist", type_name);
+  }
+
+  // Compute transitive closure of composite types to drop (root + any
+  // dependent composite types under `CASCADE`).
+  const auto all_types = ListAllCompositeTypesLocked(existing_ov);
+  std::unordered_set<uint32_t> drop_type_ids{target->type_id};
+  std::vector<std::shared_ptr<const CompositeTypeEntry>> drop_types{target};
+
+  bool grew = true;
+  while (grew) {
+    grew = false;
+    for (const auto& tptr : all_types) {
+      if (tptr == nullptr || drop_type_ids.contains(tptr->type_id)) {
+        continue;
+      }
+      bool depends = false;
+      for (const StructField& f : tptr->fields) {
+        for (uint32_t doomed : drop_type_ids) {
+          if (LogicalTypeReferencesOid(f.type, doomed)) {
+            depends = true;
+            break;
+          }
+        }
+        if (depends) {
+          break;
+        }
+      }
+      if (depends) {
+        if (!cascade) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop type \"{}\" because type \"{}.{}\" depends on it",
+              type_name, tptr->schema_name, tptr->type_name);
+        }
+        drop_type_ids.insert(tptr->type_id);
+        drop_types.push_back(tptr);
+        grew = true;
+      }
+    }
+  }
+
+  // Check all live base tables (column types + `DEFAULT`/`CHECK` SQL).
+  auto check_table_deps = [&](const TableCatalogEntry& tbl) -> Status {
+    for (const ColumnDef& col : tbl.columns) {
+      for (const auto& doomed : drop_types) {
+        if (LogicalTypeReferencesOid(col.type, doomed->type_id)) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop type \"{}\" because table \"{}.{}\" column \"{}\" "
+              "depends on it",
+              doomed->type_name, tbl.schema_name, tbl.table_name, col.name);
+        }
+        if (col.default_expr_sql.has_value() &&
+            SqlTextMentionsTypeName(*col.default_expr_sql, doomed->type_name)) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop type \"{}\" because default for table \"{}.{}\" "
+              "column \"{}\" depends on it",
+              doomed->type_name, tbl.schema_name, tbl.table_name, col.name);
+        }
+      }
+    }
+    for (const CheckConstraintDef& chk : tbl.check_constraints) {
+      for (const auto& doomed : drop_types) {
+        if (SqlTextMentionsTypeName(chk.expr_sql, doomed->type_name)) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop type \"{}\" because check constraint \"{}\" on "
+              "table \"{}.{}\" depends on it",
+              doomed->type_name, chk.name, tbl.schema_name, tbl.table_name);
+        }
+      }
+    }
+    return Status::Ok();
+  };
+
+  for (const auto& [tid, tbl] : tables_by_id_) {
+    (void)tbl;
+    auto resolved = ResolveTableByIdLocked(tid, existing_ov);
+    if (resolved != nullptr) {
+      if (Status st = check_table_deps(*resolved); !st.ok()) {
+        return st;
+      }
+    }
+  }
+  if (existing_ov != nullptr) {
+    for (const auto& [tid, tbl] : existing_ov->state.upserted_tables) {
+      if (existing_ov->state.deleted_table_ids.contains(tid) ||
+          tables_by_id_.contains(tid) || tbl == nullptr) {
+        continue;
+      }
+      if (Status st = check_table_deps(*tbl); !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  // Collect dependent views (direct via `dep_type_ids` / column types, plus
+  // transitive view-on-view dependents under `CASCADE`).
+  const auto all_views = ListAllViewsLocked(existing_ov);
+  std::unordered_set<uint32_t> drop_view_ids;
+  std::vector<std::shared_ptr<const ViewCatalogEntry>> drop_views;
+
+  for (const auto& vptr : all_views) {
+    if (vptr == nullptr) {
+      continue;
+    }
+    bool depends = false;
+    for (uint32_t dep_tid : vptr->dep_type_ids) {
+      if (drop_type_ids.contains(dep_tid)) {
+        depends = true;
+        break;
+      }
+    }
+    if (!depends) {
+      for (const ViewColumnDef& vc : vptr->columns) {
+        for (uint32_t doomed : drop_type_ids) {
+          if (LogicalTypeReferencesOid(vc.type, doomed)) {
+            depends = true;
+            break;
+          }
+        }
+        if (depends) {
+          break;
+        }
+      }
+    }
+    if (depends) {
+      if (!cascade) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop type \"{}\" because view \"{}.{}\" depends on it",
+            type_name, vptr->schema_name, vptr->view_name);
+      }
+      drop_view_ids.insert(vptr->view_id);
+      drop_views.push_back(vptr);
+    }
+  }
+
+  // Expand transitive view-on-view dependents when cascading.
+  if (cascade && !drop_view_ids.empty()) {
+    bool v_grew = true;
+    while (v_grew) {
+      v_grew = false;
+      for (const auto& vptr : all_views) {
+        if (vptr == nullptr || drop_view_ids.contains(vptr->view_id)) {
+          continue;
+        }
+        for (uint32_t dep_vid : vptr->dep_view_ids) {
+          if (drop_view_ids.contains(dep_vid)) {
+            drop_view_ids.insert(vptr->view_id);
+            drop_views.push_back(vptr);
+            v_grew = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+  auto& st = ov->state;
+
+  for (const auto& vptr : drop_views) {
+    st.deleted_view_ids.insert(vptr->view_id);
+    st.upserted_views.erase(vptr->view_id);
+    st.view_name_overrides[SchemaObjectKey{vptr->schema_name,
+                                           vptr->view_name}] = std::nullopt;
+  }
+
+  for (const auto& tptr : drop_types) {
+    st.deleted_type_ids.insert(tptr->type_id);
+    st.upserted_types.erase(tptr->type_id);
+    st.type_name_overrides[SchemaObjectKey{tptr->schema_name,
+                                           tptr->type_name}] = std::nullopt;
+  }
+
   return Status::Ok();
 }
 

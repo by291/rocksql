@@ -371,6 +371,8 @@ Value ReadCompactValue(const RowLayout& layout, const uint8_t* row,
       return Value::MakeInterval(layout.GetInterval(row, col));
     case TypeId::UUID:
       return Value::MakeUuid(layout.GetUuid(row, col));
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null(t);

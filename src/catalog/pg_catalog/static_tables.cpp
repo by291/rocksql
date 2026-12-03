@@ -33,89 +33,11 @@ double EstimateFixedRows(const Catalog* /*catalog*/) noexcept {
 }
 
 // =============================================================================
-// 1. pg_type
+// 1. pg_am
+// =============================================================================
 // =============================================================================
 
-constexpr VirtualColumnDef kPgTypeCols[] = {
-    {"oid", LogicalType{TypeId::INT8}},
-    {"typname", LogicalType{TypeId::TEXT}},
-    {"typnamespace", LogicalType{TypeId::INT8}},
-    {"typowner", LogicalType{TypeId::INT8}},
-    {"typlen", LogicalType{TypeId::INT4}},
-    {"typbyval", LogicalType{TypeId::BOOLEAN}},
-    {"typtype", LogicalType{TypeId::TEXT}},
-    {"typcategory", LogicalType{TypeId::TEXT}},
-    {"typispreferred", LogicalType{TypeId::BOOLEAN}},
-    {"typisdefined", LogicalType{TypeId::BOOLEAN}},
-    {"typdelim", LogicalType{TypeId::TEXT}},
-    {"typrelid", LogicalType{TypeId::INT8}},
-    {"typelem", LogicalType{TypeId::INT8}},
-    {"typarray", LogicalType{TypeId::INT8}},
-    {"typcollation", LogicalType{TypeId::INT8}},
-};
-
-std::vector<std::vector<Value>> MaterializePgType(
-    const Catalog* /*catalog*/,
-    std::span<const uint32_t> projected_col_indices) {
-  struct PgTypeSeed {
-    int64_t oid;
-    const char* name;
-    int32_t len;
-    bool byval;
-    const char* category;
-    bool preferred;
-    int64_t collation;
-  };
-
-  static constexpr PgTypeSeed kTypes[] = {
-      {16, "bool", 1, true, "B", true, 0},
-      {17, "bytea", -1, false, "U", false, 0},
-      {18, "char", 1, true, "Z", false, 0},
-      {19, "name", 64, false, "S", false, kDefaultCollationOid},
-      {20, "int8", 8, true, "N", false, 0},
-      {23, "int4", 4, true, "N", false, 0},
-      {25, "text", -1, false, "S", true, kDefaultCollationOid},
-      {26, "oid", 4, true, "N", true, 0},
-      {701, "float8", 8, true, "N", true, 0},
-      {1082, "date", 4, true, "D", false, 0},
-      {1114, "timestamp", 8, true, "D", false, 0},
-      {1184, "timestamptz", 8, true, "D", true, 0},
-      {1186, "interval", 16, false, "T", true, 0},
-      {1700, "numeric", -1, false, "N", false, 0},
-      {2950, "uuid", 16, false, "U", false, 0},
-      {3802, "jsonb", -1, false, "U", false, 0},
-  };
-
-  std::vector<std::vector<Value>> rows;
-  rows.reserve(std::size(kTypes));
-  for (const PgTypeSeed& t : kTypes) {
-    const std::vector<Value> full_row = {
-        Value::MakeInt8(t.oid),
-        Value::MakeText(t.name),
-        Value::MakeInt8(kPgCatalogNsOid),
-        Value::MakeInt8(kDefaultOwnerOid),
-        Value::MakeInt4(t.len),
-        Value::MakeBool(t.byval),
-        Value::MakeText("b"),
-        Value::MakeText(t.category),
-        Value::MakeBool(t.preferred),
-        Value::MakeBool(true),
-        Value::MakeText(","),
-        Value::MakeInt8(0),
-        Value::MakeInt8(0),
-        Value::MakeInt8(0),
-        Value::MakeInt8(t.collation),
-    };
-    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
-  }
-  return rows;
-}
-
-// =============================================================================
-// 3. pg_am
-// =============================================================================
-
-constexpr VirtualColumnDef kPgAmCols[] = {
+const VirtualColumnDef kPgAmCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"amname", LogicalType{TypeId::TEXT}},
     {"amhandler", LogicalType{TypeId::INT8}},
@@ -143,7 +65,7 @@ std::vector<std::vector<Value>> MaterializePgAm(
 // 4. pg_collation
 // =============================================================================
 
-constexpr VirtualColumnDef kPgCollationCols[] = {
+const VirtualColumnDef kPgCollationCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"collname", LogicalType{TypeId::TEXT}},
     {"collnamespace", LogicalType{TypeId::INT8}},
@@ -178,7 +100,7 @@ std::vector<std::vector<Value>> MaterializePgCollation(
 // 5. pg_roles
 // =============================================================================
 
-constexpr VirtualColumnDef kPgRolesCols[] = {
+const VirtualColumnDef kPgRolesCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"rolname", LogicalType{TypeId::TEXT}},
     {"rolsuper", LogicalType{TypeId::BOOLEAN}},
@@ -218,13 +140,6 @@ std::vector<std::vector<Value>> MaterializePgRoles(
 // -----------------------------------------------------------------------------
 
 void RegisterStaticPgCatalogTables(VirtualCatalogRegistry& registry) {
-  registry.RegisterTable(VirtualTable{
-      .name = "pg_type",
-      .columns = kPgTypeCols,
-      .estimate_rows = &EstimateFixedRows<16>,
-      .materialize = &MaterializePgType,
-  });
-
   registry.RegisterTable(VirtualTable{
       .name = "pg_am",
       .columns = kPgAmCols,

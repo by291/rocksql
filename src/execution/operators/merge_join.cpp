@@ -52,6 +52,8 @@ void CopyVectorCell(const Vector& src, size_t src_row, Vector* dst,
   }
 
   switch (tid) {
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       dst->SetNull(dst_row);

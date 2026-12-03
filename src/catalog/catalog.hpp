@@ -204,6 +204,7 @@ struct CatalogCommitPlan {
   uint32_t min_next_seq_id = 0;
   uint32_t min_next_schema_id = 0;
   uint32_t min_next_view_id = 0;
+  uint32_t min_next_type_id = 0;
 
   // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`, `seq_def:<id>`,
   // `seq_val:<id>`) and deletes (`table:<id>`, `stats:<id>`, `seq:rowid:<id>`,
@@ -231,6 +232,7 @@ class Catalog {
   static constexpr const char* kSeqValKeyPrefix = "seq_val:";
   static constexpr const char* kSchemaKeyPrefix = "schema:";
   static constexpr const char* kViewKeyPrefix = "view:";
+  static constexpr const char* kTypeKeyPrefix = "type:";
   static constexpr const char* kSchemasInitializedKey =
       "meta:schemas_initialized";
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
@@ -238,6 +240,7 @@ class Catalog {
   static constexpr const char* kNextSeqIdKey = "seq:next_seq_id";
   static constexpr const char* kNextSchemaIdKey = "seq:next_schema_id";
   static constexpr const char* kNextViewIdKey = "seq:next_view_id";
+  static constexpr const char* kNextTypeIdKey = "seq:next_type_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
   static constexpr const char* kDefaultSchema = "public";
@@ -245,6 +248,7 @@ class Catalog {
   static constexpr const char* kCurrentUserSchema = "rocksql";
   static constexpr const char* kHiddenRowIdColumnName = "_rowid";
   static constexpr uint32_t kPublicSchemaId = 1;
+  static constexpr uint32_t kFirstUserTypeId = 20000;
 
   ~Catalog();
 
@@ -383,6 +387,8 @@ class Catalog {
   [[nodiscard]] uint32_t ComputeMonotonicNextSchemaIdToPersist(
       uint32_t min_val) noexcept;
   [[nodiscard]] uint32_t ComputeMonotonicNextViewIdToPersist(
+      uint32_t min_val) noexcept;
+  [[nodiscard]] uint32_t ComputeMonotonicNextTypeIdToPersist(
       uint32_t min_val) noexcept;
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
@@ -532,6 +538,29 @@ class Catalog {
                                        std::string_view new_name,
                                        uint64_t txn_id,
                                        size_t savepoint_depth);
+
+  // --- Transactional Composite Type DDL (`CREATE TYPE` / `DROP TYPE`) ------
+
+  // Creates a user-defined composite (`STRUCT`) type inside
+  // `txn_overlays_[txn_id]`. Validates target schema existence (`3F000`),
+  // non-empty unique field names (`42601`/`42701`), max nesting depth
+  // (`54001`), and namespace uniqueness (`42710`).
+  [[nodiscard]] Result<std::shared_ptr<const CompositeTypeEntry>>
+  CreateCompositeTypeInTxn(const CreateCompositeTypeRequest& req,
+                           uint64_t txn_id, size_t savepoint_depth);
+
+  // Drops composite type `(schema, type_name)` inside `txn_overlays_[txn_id]`.
+  // Missing without `if_exists` returns `42704`. Under `cascade == false`
+  // (`RESTRICT`), rejects (`2BP01`) if any live table column, table
+  // `DEFAULT`/`CHECK`, view, or other composite type references `type_id`.
+  // Under `cascade == true`, drops dependent views and dependent composite
+  // types in reverse dependency order, still rejecting (`2BP01`) if any live
+  // base table column or `DEFAULT`/`CHECK` references the type.
+  [[nodiscard]] Status DropCompositeTypeInTxn(std::string_view schema,
+                                              std::string_view type_name,
+                                              bool if_exists, bool cascade,
+                                              uint64_t txn_id,
+                                              size_t savepoint_depth);
 
   // Checks RocksDB `cf_data` for any committed MVCC entry in `table_id`'s key
   // range with `commit_ts > txn.read_ts()` (mirroring `CreateIndexInTxn`'s
@@ -771,6 +800,19 @@ class Catalog {
   [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
   ListViewsDependingOnSchema(std::string_view schema) const;
 
+  // Composite type lookups (`search_path`-aware and direct OID / listings).
+  [[nodiscard]] Result<std::shared_ptr<const CompositeTypeEntry>>
+  ResolveCompositeType(std::string_view explicit_schema,
+                       std::string_view type_name) const;
+  [[nodiscard]] Result<std::shared_ptr<const CompositeTypeEntry>>
+  GetCompositeType(std::string_view schema, std::string_view type_name) const;
+  [[nodiscard]] Result<std::shared_ptr<const CompositeTypeEntry>>
+  GetCompositeTypeByOid(uint32_t type_id) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const CompositeTypeEntry>>
+  ListCompositeTypes() const;
+  [[nodiscard]] std::vector<std::shared_ptr<const CompositeTypeEntry>>
+  ListCompositeTypesInSchema(std::string_view schema) const;
+
   // Advances sequence `seq_id` atomically and returns the next value:
   //   - For committed sequences not created/altered in the active transaction's
   //     overlay, advances committed `SequenceRuntimeState` non-transactionally
@@ -895,20 +937,29 @@ class Catalog {
       std::map<SchemaObjectKey, std::optional<uint32_t>, SchemaObjectLess>
           view_name_overrides;
       std::unordered_set<uint32_t> created_view_ids;
+
+      // Rollbackable composite type mutations (`CREATE/DROP TYPE`, `ALTER SCHEMA`).
+      std::unordered_map<uint32_t, std::shared_ptr<const CompositeTypeEntry>>
+          upserted_types;
+      std::unordered_set<uint32_t> deleted_type_ids;
+      std::map<SchemaObjectKey, std::optional<uint32_t>, SchemaObjectLess>
+          type_name_overrides;
+      std::unordered_set<uint32_t> created_type_ids;
     };
 
     uint64_t txn_id = 0;
     OverlayState state;
 
     // Minimum monotonic ID watermarks (`next_table_id_`, `next_index_id_`,
-    // `next_seq_id_`, `next_schema_id_`, `next_view_id_`) observed when this
-    // transaction allocated object IDs, plus non-rollbackable `_rowid` and
-    // ever-created trackers surviving `ROLLBACK TO SAVEPOINT`.
+    // `next_seq_id_`, `next_schema_id_`, `next_view_id_`, `next_type_id_`)
+    // observed when this transaction allocated object IDs, plus non-rollbackable
+    // `_rowid` and ever-created trackers surviving `ROLLBACK TO SAVEPOINT`.
     uint32_t min_next_table_id = 0;
     uint32_t min_next_index_id = 0;
     uint32_t min_next_seq_id = 0;
     uint32_t min_next_schema_id = 0;
     uint32_t min_next_view_id = 0;
+    uint32_t min_next_type_id = 0;
     std::unordered_map<uint32_t, int64_t> staged_rowid_next;
     std::unordered_set<uint32_t> all_ever_created_table_ids;
     std::unordered_set<uint64_t> all_ever_created_index_keys;
@@ -958,6 +1009,18 @@ class Catalog {
   [[nodiscard]] std::shared_ptr<const ViewCatalogEntry> ResolveViewByNameLocked(
       std::string_view norm_schema, std::string_view view_name,
       const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::shared_ptr<const CompositeTypeEntry>
+  ResolveCompositeTypeByIdLocked(uint32_t type_id,
+                                 const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::shared_ptr<const CompositeTypeEntry>
+  ResolveCompositeTypeByNameLocked(std::string_view norm_schema,
+                                   std::string_view type_name,
+                                   const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::vector<std::shared_ptr<const CompositeTypeEntry>>
+  ListAllCompositeTypesLocked(const TxnCatalogOverlay* overlay) const;
 
   [[nodiscard]] std::vector<std::string> ResolveEffectiveSearchPathLocked(
       bool prepend_implicit_pg_catalog, const TxnCatalogOverlay* overlay) const;
@@ -1033,6 +1096,11 @@ class Catalog {
       views_by_name_;
   std::unordered_map<uint32_t, std::shared_ptr<const ViewCatalogEntry>>
       views_by_id_;
+  std::map<SchemaObjectKey, std::shared_ptr<const CompositeTypeEntry>,
+           SchemaObjectLess>
+      types_by_name_;
+  std::unordered_map<uint32_t, std::shared_ptr<const CompositeTypeEntry>>
+      types_by_id_;
   std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
   std::unordered_map<uint32_t, uint64_t> stats_versions_;
   uint64_t next_stats_version_ = 1;
@@ -1043,6 +1111,7 @@ class Catalog {
   uint32_t next_seq_id_ = 1;
   uint32_t next_schema_id_ = 2;
   uint32_t next_view_id_ = 1;
+  uint32_t next_type_id_ = kFirstUserTypeId;
   std::unordered_map<uint64_t, std::unique_ptr<TxnCatalogOverlay>>
       txn_overlays_;
   std::map<uint64_t, DeferredDropEntry> pending_drops_;
@@ -1055,6 +1124,7 @@ class Catalog {
   std::atomic<uint32_t> persisted_next_seq_id_{1};
   std::atomic<uint32_t> persisted_next_schema_id_{2};
   std::atomic<uint32_t> persisted_next_view_id_{1};
+  std::atomic<uint32_t> persisted_next_type_id_{kFirstUserTypeId};
   std::atomic<uint64_t> next_gc_drop_id_{1};
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +

@@ -33,6 +33,8 @@ VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
       return std::vector<PgInterval>(capacity);
     case TypeId::UUID:
       return std::vector<PgUuid>(capacity);
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return std::monostate{};
@@ -273,6 +275,8 @@ void Vector::Flatten(size_t count) {
             flat_buf->string_heap.AddString(sv);
         break;
       }
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         flat_buf->validity.SetInvalid(i);
@@ -345,6 +349,8 @@ Value Vector::GetValue(size_t idx) const {
           std::get<std::vector<std::string_view>>(buffer_->data)[phys];
       return Value::MakeJsonb(std::string(sv));
     }
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null(type_);
@@ -406,6 +412,8 @@ void Vector::SetValue(size_t idx, const Value& v) {
     case TypeId::JSONB:
       SetJsonb(phys, v.GetJsonb());
       break;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       buffer_->validity.SetInvalid(phys);
@@ -658,6 +666,8 @@ void Vector::DetachForWrite() {
             cloned->string_heap.AddString(sv);
         break;
       }
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         cloned->validity.SetInvalid(i);

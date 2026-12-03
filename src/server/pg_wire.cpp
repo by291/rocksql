@@ -64,7 +64,7 @@ constexpr size_t kFlushThresholdBytes = 64u * 1024u;
 // -----------------------------------------------------------------------------
 
 // Maps RockSQL LogicalType to PostgreSQL `pg_type.typlen` for RowDescription.
-constexpr int16_t PgTypeSize(LogicalType type) noexcept {
+int16_t PgTypeSize(const LogicalType& type) noexcept {
   switch (type.id) {
     case TypeId::BOOLEAN:
       return 1;
@@ -83,6 +83,8 @@ constexpr int16_t PgTypeSize(LogicalType type) noexcept {
     case TypeId::NUMERIC:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return -1;
@@ -615,6 +617,8 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
         case TypeId::INTERVAL:
         case TypeId::UUID:
         case TypeId::BYTEA:
+        case TypeId::ARRAY:
+        case TypeId::STRUCT:
         case TypeId::SQL_NULL:
         case TypeId::INVALID: {
           const std::string text = vec.GetValue(r).ToPgText(tz);

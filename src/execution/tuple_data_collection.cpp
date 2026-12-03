@@ -208,6 +208,10 @@ void WriteCompactCellToVector(const RowLayout& layout, const uint8_t* row,
     case TypeId::JSONB:
       dst_vec->SetJsonb(dst_row, layout.GetStringView(row, col));
       return;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      dst_vec->SetNull(dst_row);
+      return;
   }
 }
 
@@ -284,6 +288,8 @@ size_t RowLayout::FixedColumnSize(TypeId id) noexcept {
     case TypeId::TEXT:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
       return CompactStringSlot::kSlotBytes;
   }
   return 0;
@@ -461,6 +467,11 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
       cmp = jsonb::CompareJsonbText(GetStringView(lhs, col),
                                     GetStringView(rhs, col));
       break;
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      cmp = 0;
+      break;
   }
 
   return is_desc ? -cmp : cmp;
@@ -575,6 +586,10 @@ int RowLayout::CompareVectorsToCompactRow(
         cmp = jsonb::CompareJsonbText(v.GetJsonb(row_idx),
                                       GetStringView(compact_row, c));
         break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        cmp = 0;
+        break;
     }
 
     if (cmp != 0) {
@@ -676,6 +691,10 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
       cmp = jsonb::CompareJsonbText(lhs.GetJsonb(lhs_row),
                                     rhs.GetJsonb(rhs_row));
       break;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      cmp = 0;
+      break;
   }
 
   return is_desc ? -cmp : cmp;
@@ -729,6 +748,8 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
     switch (tid) {
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
         break;
       case TypeId::BOOLEAN:
         WritePod<uint8_t>(cell, vec.GetBool(row_idx) ? uint8_t{1} : uint8_t{0});
@@ -852,6 +873,9 @@ uint64_t RowLayout::HashChunkRowRange(const DataChunk& chunk, size_t row_idx,
       case TypeId::JSONB:
         MixJsonb(&h, vec.GetJsonb(row_idx), jsonb_scratch);
         break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        break;
     }
   }
 
@@ -917,6 +941,9 @@ uint64_t RowLayout::HashVectorTuple(std::span<const Vector> vecs,
       case TypeId::JSONB:
         MixJsonb(&h, vec.GetJsonb(row_idx), jsonb_scratch);
         break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        break;
     }
   }
 
@@ -977,6 +1004,9 @@ uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
         break;
       case TypeId::JSONB:
         MixJsonb(&h, GetStringView(row, col), jsonb_scratch);
+        break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
         break;
     }
   }
@@ -1098,6 +1128,9 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
           return false;
         }
         break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        break;
     }
   }
 
@@ -1205,6 +1238,9 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
           return false;
         }
         break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        break;
     }
   }
 
@@ -1298,6 +1334,8 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
     switch (tid) {
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
         break;
       case TypeId::BOOLEAN: {
         const uint8_t b = vec.GetBool(row_idx) ? 1 : 0;
@@ -1740,6 +1778,8 @@ void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
   switch (tid) {
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
       RowLayout::SetNull(row_ptr, col);
       return;
     case TypeId::BOOLEAN:

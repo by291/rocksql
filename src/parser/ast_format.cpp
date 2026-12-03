@@ -142,6 +142,15 @@ std::string FormatLogicalTypeSql(LogicalType t) {
       return "bytea";
     case TypeId::JSONB:
       return "jsonb";
+    case TypeId::ARRAY:
+      return FormatLogicalTypeSql(t.ArrayElemType()) + "[]";
+    case TypeId::STRUCT: {
+      const auto* info = t.GetStructInfo();
+      if (info != nullptr && !info->type_name.empty()) {
+        return FormatSqlIdentifier(info->type_name);
+      }
+      return "record";
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return "text";
@@ -222,6 +231,11 @@ std::string FormatLiteralValue(const Value& val) {
 
     case TypeId::JSONB:
       return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS jsonb)";
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return "CAST(" + FormatSqlStringLiteral(val.ToPgText()) + " AS " +
+             FormatLogicalTypeSql(val.Type()) + ")";
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

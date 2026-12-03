@@ -275,20 +275,11 @@ Status ValidateStatNonNullValueType(const ColumnDef& col,
         "Catalog: unexpected NULL value in '" + std::string(field_name) +
             "' for column '" + col.name + "'");
   }
-  if (val.Type().id != col.type.id) {
+  if (!(val.Type() == col.type)) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog: " + std::string(field_name) + " type mismatch for column '" +
             col.name + "'");
-  }
-  if (col.type.id == TypeId::NUMERIC &&
-      (val.Type().precision != col.type.precision ||
-       val.Type().scale != col.type.scale)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: " + std::string(field_name) +
-            " NUMERIC(precision, scale) mismatch for column '" + col.name +
-            "'");
   }
   return Status::Ok();
 }
@@ -475,6 +466,10 @@ std::string_view TypeToCatalogString(TypeId id) noexcept {
       return "BYTEA";
     case TypeId::JSONB:
       return "JSONB";
+    case TypeId::ARRAY:
+      return "ARRAY";
+    case TypeId::STRUCT:
+      return "STRUCT";
     case TypeId::INVALID:
     case TypeId::SQL_NULL:
       return "INVALID";
@@ -522,10 +517,148 @@ Result<LogicalType> TypeFromCatalogString(std::string_view s) {
   if (s == "JSONB") {
     return LogicalType{TypeId::JSONB};
   }
+  if (s == "ARRAY") {
+    return LogicalType{TypeId::ARRAY};
+  }
+  if (s == "STRUCT") {
+    return LogicalType{TypeId::STRUCT};
+  }
   return Status::Error(
       SqlState::INTERNAL_ERROR,
       "Catalog: unsupported or corrupt column type '" + std::string(s) + "'");
 }
+
+namespace {
+
+// Recursively serializes `type` into a JSON object while remaining 100%
+// backward-compatible with pre-Phase-3.4b flat scalar column objects.
+void WriteLogicalTypeJsonFields(const LogicalType& type, nlohmann::json* obj) {
+  (*obj)["type"] = TypeToCatalogString(type.id);
+  if (type.id == TypeId::NUMERIC) {
+    (*obj)["precision"] = type.precision;
+    (*obj)["scale"] = type.scale;
+  } else if (type.id == TypeId::ARRAY) {
+    nlohmann::json elem_obj = nlohmann::json::object();
+    WriteLogicalTypeJsonFields(type.ArrayElemType(), &elem_obj);
+    (*obj)["elem_type"] = std::move(elem_obj);
+  } else if (type.id == TypeId::STRUCT) {
+    const StructTypeInfo* si = type.GetStructInfo();
+    if (si != nullptr) {
+      if (!si->type_name.empty()) {
+        (*obj)["type_name"] = si->type_name;
+      }
+      if (si->type_oid != 0) {
+        (*obj)["type_oid"] = si->type_oid;
+      }
+      nlohmann::json fields_arr = nlohmann::json::array();
+      for (const StructField& f : si->fields) {
+        nlohmann::json f_obj = {{"name", f.name}};
+        WriteLogicalTypeJsonFields(f.type, &f_obj);
+        fields_arr.push_back(std::move(f_obj));
+      }
+      (*obj)["fields"] = std::move(fields_arr);
+    }
+  }
+}
+
+Result<LogicalType> ReadLogicalTypeJsonFields(const nlohmann::json& obj,
+                                              uint8_t depth = 0) {
+  if (depth > LogicalType::kMaxNestingDepth) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: persisted type exceeds max nesting depth");
+  }
+  if (!obj.is_object() || !obj.contains("type") || !obj["type"].is_string()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: malformed type object in JSON metadata");
+  }
+  auto base_res = TypeFromCatalogString(obj["type"].get<std::string>());
+  if (!base_res.ok()) {
+    return base_res.status();
+  }
+  LogicalType resolved = base_res.value();
+
+  if (resolved.id == TypeId::NUMERIC) {
+    if (!obj.contains("precision") || !obj.contains("scale")) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: NUMERIC type missing precision/scale in JSON metadata");
+    }
+    auto p_res = ReadJsonUintField<uint8_t>(obj, "precision", 0u, 255u);
+    if (!p_res.ok()) {
+      return p_res.status();
+    }
+    auto s_res = ReadJsonUintField<uint8_t>(obj, "scale", 0u, 255u);
+    if (!s_res.ok()) {
+      return s_res.status();
+    }
+    const uint8_t precision = p_res.value();
+    const uint8_t scale = s_res.value();
+    if (!LogicalType::IsValidNumericSpec(precision, scale)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid NUMERIC precision/scale in JSON metadata");
+    }
+    resolved.precision = precision;
+    resolved.scale = scale;
+    return resolved;
+  }
+
+  if (resolved.id == TypeId::ARRAY) {
+    if (!obj.contains("elem_type") || !obj["elem_type"].is_object()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: ARRAY type missing elem_type in JSON");
+    }
+    auto elem = ReadLogicalTypeJsonFields(obj["elem_type"],
+                                          static_cast<uint8_t>(depth + 1));
+    if (!elem.ok()) {
+      return elem.status();
+    }
+    return LogicalType::Array(std::move(elem).value());
+  }
+
+  if (resolved.id == TypeId::STRUCT) {
+    if (!obj.contains("fields") || !obj["fields"].is_array()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: STRUCT type missing fields in JSON");
+    }
+    std::string type_name;
+    if (obj.contains("type_name") && obj["type_name"].is_string()) {
+      type_name = obj["type_name"].get<std::string>();
+    }
+    uint32_t type_oid = 0;
+    if (obj.contains("type_oid")) {
+      auto oid_res = ReadJsonUintField<uint32_t>(
+          obj, "type_oid", 0u, std::numeric_limits<uint32_t>::max());
+      if (!oid_res.ok()) {
+        return oid_res.status();
+      }
+      type_oid = oid_res.value();
+    }
+
+    std::vector<StructField> fields;
+    fields.reserve(obj["fields"].size());
+    for (const auto& f_json : obj["fields"]) {
+      if (!f_json.is_object() || !f_json.contains("name") ||
+          !f_json["name"].is_string()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: malformed STRUCT field in JSON");
+      }
+      auto f_type =
+          ReadLogicalTypeJsonFields(f_json, static_cast<uint8_t>(depth + 1));
+      if (!f_type.ok()) {
+        return f_type.status();
+      }
+      fields.push_back(StructField{f_json["name"].get<std::string>(),
+                                   std::move(f_type).value()});
+    }
+    return LogicalType::Struct(std::move(fields), std::move(type_name),
+                               type_oid);
+  }
+
+  return resolved;
+}
+
+}  // namespace
 
 // -----------------------------------------------------------------------------
 // Table Schema JSON Serialization & Deserialization
@@ -538,13 +671,9 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
       nlohmann::json col_obj = {
           {"col_id", col.col_id},
           {"name", col.name},
-          {"type", TypeToCatalogString(col.type.id)},
           {"nullable", col.nullable},
       };
-      if (col.type.id == TypeId::NUMERIC) {
-        col_obj["precision"] = col.type.precision;
-        col_obj["scale"] = col.type.scale;
-      }
+      WriteLogicalTypeJsonFields(col.type, &col_obj);
       if (col.default_expr_sql.has_value()) {
         col_obj["default_expr_sql"] = *col.default_expr_sql;
       }
@@ -717,47 +846,15 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
         return col_id.status();
       }
 
-      auto col_type =
-          TypeFromCatalogString(col_json["type"].get<std::string>());
+      auto col_type = ReadLogicalTypeJsonFields(col_json);
       if (!col_type.ok()) {
         return col_type.status();
-      }
-
-      // Backward-compatible optional precision/scale fields (default 0 for
-      // M1/M2 JSON payloads; NUMERIC requires 1 <= precision <= 38, scale <=
-      // precision).
-      uint8_t precision = 0;
-      uint8_t scale = 0;
-      if (col_json.contains("precision")) {
-        auto p_res = ReadJsonUintField<uint8_t>(col_json, "precision", 0u, 255u);
-        if (!p_res.ok()) {
-          return p_res.status();
-        }
-        precision = p_res.value();
-      }
-      if (col_json.contains("scale")) {
-        auto s_res = ReadJsonUintField<uint8_t>(col_json, "scale", 0u, 255u);
-        if (!s_res.ok()) {
-          return s_res.status();
-        }
-        scale = s_res.value();
-      }
-
-      LogicalType resolved_type = col_type.value();
-      if (resolved_type.id == TypeId::NUMERIC) {
-        if (!LogicalType::IsValidNumericSpec(precision, scale)) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid NUMERIC precision/scale in JSON table metadata");
-        }
-        resolved_type.precision = precision;
-        resolved_type.scale = scale;
       }
 
       ColumnDef col{
           col_id.value(),
           col_json["name"].get<std::string>(),
-          resolved_type,
+          std::move(col_type).value(),
           col_json["nullable"].get<bool>(),
       };
       if (col.name.empty()) {
@@ -1876,12 +1973,8 @@ Result<std::string> SerializeViewJson(const ViewCatalogEntry& entry) {
     for (const ViewColumnDef& col : entry.columns) {
       nlohmann::json col_obj = {
           {"name", col.name},
-          {"type", TypeToCatalogString(col.type.id)},
       };
-      if (col.type.id == TypeId::NUMERIC) {
-        col_obj["precision"] = col.type.precision;
-        col_obj["scale"] = col.type.scale;
-      }
+      WriteLogicalTypeJsonFields(col.type, &col_obj);
       cols.push_back(std::move(col_obj));
     }
 
@@ -1900,6 +1993,7 @@ Result<std::string> SerializeViewJson(const ViewCatalogEntry& entry) {
         {"dep_table_ids", entry.dep_table_ids},
         {"dep_view_ids", entry.dep_view_ids},
         {"dep_table_cols", std::move(dep_cols)},
+        {"dep_type_ids", entry.dep_type_ids},
     };
     return doc.dump();
   } catch (const nlohmann::json::exception& e) {
@@ -1970,31 +2064,13 @@ Result<ViewCatalogEntry> DeserializeViewJson(std::string_view raw_json,
             "Catalog: malformed column definition in JSON view metadata");
       }
 
-      auto col_type =
-          TypeFromCatalogString(col_json["type"].get<std::string>());
+      auto col_type = ReadLogicalTypeJsonFields(col_json);
       if (!col_type.ok()) {
         return col_type.status();
       }
-      LogicalType resolved_type = col_type.value();
-      if (resolved_type.id == TypeId::NUMERIC) {
-        auto p_res = ReadJsonUintField<uint8_t>(col_json, "precision", 0u, 255u);
-        if (!p_res.ok()) {
-          return p_res.status();
-        }
-        auto s_res = ReadJsonUintField<uint8_t>(col_json, "scale", 0u, 255u);
-        if (!s_res.ok()) {
-          return s_res.status();
-        }
-        if (!LogicalType::IsValidNumericSpec(p_res.value(), s_res.value())) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid NUMERIC precision/scale in JSON view metadata");
-        }
-        resolved_type.precision = p_res.value();
-        resolved_type.scale = s_res.value();
-      }
 
-      ViewColumnDef col{col_json["name"].get<std::string>(), resolved_type};
+      ViewColumnDef col{col_json["name"].get<std::string>(),
+                        std::move(col_type).value()};
       if (col.name.empty()) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "Catalog: persisted view column has empty name");
@@ -2057,6 +2133,13 @@ Result<ViewCatalogEntry> DeserializeViewJson(std::string_view raw_json,
       if (!cid.ok()) return cid.status();
       entry.dep_table_cols.emplace_back(tid.value(), cid.value());
     }
+    if (doc.contains("dep_type_ids") && doc["dep_type_ids"].is_array()) {
+      for (const auto& el : doc["dep_type_ids"]) {
+        auto tid = read_uint32_elem(el, "dep_type_ids");
+        if (!tid.ok()) return tid.status();
+        entry.dep_type_ids.push_back(tid.value());
+      }
+    }
 
     return entry;
   } catch (const nlohmann::json::exception& e) {
@@ -2067,6 +2150,109 @@ Result<ViewCatalogEntry> DeserializeViewJson(std::string_view raw_json,
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         std::string("Catalog: unexpected error parsing view JSON: ") +
+            e.what());
+  }
+}
+
+Result<std::string> SerializeCompositeTypeJson(
+    const CompositeTypeEntry& entry) {
+  if (entry.type_id == 0 || entry.schema_name.empty() ||
+      entry.type_name.empty() || entry.fields.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: composite type requires valid type_id, names, and fields");
+  }
+  try {
+    nlohmann::json fields_arr = nlohmann::json::array();
+    for (const StructField& f : entry.fields) {
+      nlohmann::json f_obj = {{"name", f.name}};
+      WriteLogicalTypeJsonFields(f.type, &f_obj);
+      fields_arr.push_back(std::move(f_obj));
+    }
+    nlohmann::json doc = {
+        {"type_id", entry.type_id},
+        {"schema_name", entry.schema_name},
+        {"type_name", entry.type_name},
+        {"fields", std::move(fields_arr)},
+    };
+    return doc.dump();
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: composite type JSON serialization failed: ") +
+            e.what());
+  }
+}
+
+Result<CompositeTypeEntry> DeserializeCompositeTypeJson(
+    std::string_view raw_json, uint32_t expected_type_id) {
+  try {
+    const nlohmann::json doc =
+        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
+                              /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object() ||
+        !doc.contains("schema_name") || !doc["schema_name"].is_string() ||
+        !doc.contains("type_name") || !doc["type_name"].is_string() ||
+        !doc.contains("fields") || !doc["fields"].is_array()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: corrupt JSON composite type metadata for type_id " +
+              std::to_string(expected_type_id));
+    }
+
+    auto tid = ReadJsonUintField<uint32_t>(
+        doc, "type_id", 1u, std::numeric_limits<uint32_t>::max());
+    if (!tid.ok()) {
+      return tid.status();
+    }
+    if (tid.value() != expected_type_id) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: type_id mismatch between cf_meta key and JSON payload");
+    }
+
+    CompositeTypeEntry entry;
+    entry.type_id = tid.value();
+    entry.schema_name = doc["schema_name"].get<std::string>();
+    entry.type_name = doc["type_name"].get<std::string>();
+    if (entry.schema_name.empty() || entry.type_name.empty() ||
+        doc["fields"].empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: persisted composite type has empty name or zero fields");
+    }
+
+    entry.fields.reserve(doc["fields"].size());
+    std::unordered_set<std::string> seen_fields;
+    for (const auto& f_json : doc["fields"]) {
+      if (!f_json.is_object() || !f_json.contains("name") ||
+          !f_json["name"].is_string()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed field in JSON composite type metadata");
+      }
+      auto f_type = ReadLogicalTypeJsonFields(f_json);
+      if (!f_type.ok()) {
+        return f_type.status();
+      }
+      std::string fname = f_json["name"].get<std::string>();
+      if (fname.empty() || !seen_fields.insert(fname).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: empty or duplicate field in persisted composite type");
+      }
+      entry.fields.push_back(
+          StructField{std::move(fname), std::move(f_type).value()});
+    }
+    return entry;
+  } catch (const nlohmann::json::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: composite type JSON parse failure: ") + e.what());
+  } catch (const std::exception& e) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        std::string("Catalog: unexpected error parsing composite type JSON: ") +
             e.what());
   }
 }

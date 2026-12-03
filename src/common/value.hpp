@@ -14,10 +14,12 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -44,8 +46,19 @@ class TimeZoneSpec;
 class Value {
  public:
   using Int128 = rocksql::Int128;
-  using Variant = std::variant<std::monostate, bool, int32_t, int64_t, double,
-                               std::string, Int128, PgInterval, PgUuid>;
+
+  // Indirect immutable container for recursive `ARRAY` elements and `STRUCT`
+  // fields, keeping `sizeof(Value)` compact while providing deep structural
+  // equality (`operator==`).
+  struct CompositeValues {
+    std::shared_ptr<const std::vector<Value>> elements;
+
+    [[nodiscard]] bool operator==(const CompositeValues& other) const noexcept;
+  };
+
+  using Variant =
+      std::variant<std::monostate, bool, int32_t, int64_t, double, std::string,
+                   Int128, PgInterval, PgUuid, CompositeValues>;
 
   // Default Value is an untyped SQL_NULL.
   Value() = default;
@@ -115,6 +128,16 @@ class Value {
     return Value(LogicalType{TypeId::JSONB}, std::move(canonical_json));
   }
 
+  // Constructs a non-null `ARRAY<T>` value, normalizing untyped `SQL_NULL`
+  // elements to typed `Value::Null(array_type.ArrayElemType())`.
+  [[nodiscard]] static Value MakeArray(LogicalType array_type,
+                                       std::vector<Value> elems);
+
+  // Constructs a non-null `STRUCT` value, normalizing untyped `SQL_NULL`
+  // fields to typed `Value::Null(fields[i].type)`.
+  [[nodiscard]] static Value MakeStruct(LogicalType struct_type,
+                                        std::vector<Value> fields);
+
   // --- Inspection & Typed Accessors ------------------------------------------
 
   [[nodiscard]] bool IsNull() const noexcept {
@@ -175,6 +198,9 @@ class Value {
     return Expect<std::string>(TypeId::JSONB);
   }
 
+  [[nodiscard]] const std::vector<Value>& GetArray() const;
+  [[nodiscard]] const std::vector<Value>& GetStruct() const;
+
   // --- PostgreSQL Text Formatting, Parsing & Checked Casting -----------------
 
   // Formats the value in PostgreSQL wire text format (`"t"` / `"f"` for
@@ -218,7 +244,7 @@ class Value {
 
  private:
   Value(LogicalType type, Variant data)
-      : type_(type), data_(std::move(data)) {}
+      : type_(std::move(type)), data_(std::move(data)) {}
 
   template <typename T>
   const T& Expect(TypeId expected_type) const {

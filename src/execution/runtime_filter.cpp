@@ -93,6 +93,8 @@ Value ReadCompactValue(const RowLayout& layout, const uint8_t* ptr,
       const std::string_view sv = layout.GetStringView(ptr, col);
       return Value::MakeJsonb(std::string(sv));
     }
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null();
@@ -156,6 +158,8 @@ inline bool VectorRowInMinMaxRange(const Vector& vec, size_t row,
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID: {
       const Value val = vec.GetValue(row);
@@ -360,6 +364,8 @@ bool RuntimeFilterState::SupportsMinMax(LogicalType type) noexcept {
     case TypeId::BYTEA:
       return true;
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return false;

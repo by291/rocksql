@@ -3,19 +3,24 @@
 // =============================================================================
 //
 // Defines the live `pg_catalog` relations synthesized on demand from
-// `Catalog::ListTables()`, `Catalog::GetTableStats()`,
-// `Catalog::session_registry()`, `Catalog::lock_manager()`, and
-// `Catalog::ssi_manager()`:
+// `Catalog::ListTables()`, `Catalog::ListCompositeTypes()`,
+// `Catalog::GetTableStats()`, `Catalog::session_registry()`,
+// `Catalog::lock_manager()`, and `Catalog::ssi_manager()`:
 //
+//   0. `pg_namespace`     — live schemas
+//   0b.`pg_type`          — built-in scalar/array/record + user composite types
 //   1. `pg_class`         — user tables, primary-key indexes, secondary indexes
 //   2. `pg_attribute`     — user-visible columns and PostgreSQL type flags
 //   3. `pg_index`         — primary-key and secondary index key metadata
 //   4. `pg_stat_activity` — live session states, timestamps, XIDs, and queries
 //   5. `pg_locks`         — live row-level locks & SSI `SIReadLock` predicates
+//   6. `pg_attrdef`       — column default expressions
+//   7. `pg_constraint`    — PK, UNIQUE, CHECK, FK constraints
+//   8. `pg_views`         — user views
 //
-// Each relation keeps its `constexpr` column schema, row-count estimator, and
-// row synthesizer immediately adjacent so column alignment can be verified at
-// a single glance.
+// Each relation keeps its column schema, row-count estimator, and row
+// synthesizer immediately adjacent so column alignment can be verified at a
+// single glance.
 // =============================================================================
 
 #include "catalog/pg_catalog_virtual.hpp"
@@ -62,7 +67,7 @@ int64_t ResolveNamespaceOid(const Catalog& catalog,
 // 0. pg_namespace (live catalog-backed schemas)
 // =============================================================================
 
-constexpr VirtualColumnDef kPgNamespaceCols[] = {
+const VirtualColumnDef kPgNamespaceCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"nspname", LogicalType{TypeId::TEXT}},
     {"nspowner", LogicalType{TypeId::INT8}},
@@ -106,10 +111,146 @@ std::vector<std::vector<Value>> MaterializePgNamespace(
 }
 
 // =============================================================================
+// 0b. pg_type (built-in scalar/array/record + live user composite types)
+// =============================================================================
+
+const VirtualColumnDef kPgTypeCols[] = {
+    {"oid", LogicalType{TypeId::INT8}},
+    {"typname", LogicalType{TypeId::TEXT}},
+    {"typnamespace", LogicalType{TypeId::INT8}},
+    {"typowner", LogicalType{TypeId::INT8}},
+    {"typlen", LogicalType{TypeId::INT4}},
+    {"typbyval", LogicalType{TypeId::BOOLEAN}},
+    {"typtype", LogicalType{TypeId::TEXT}},
+    {"typcategory", LogicalType{TypeId::TEXT}},
+    {"typispreferred", LogicalType{TypeId::BOOLEAN}},
+    {"typisdefined", LogicalType{TypeId::BOOLEAN}},
+    {"typdelim", LogicalType{TypeId::TEXT}},
+    {"typrelid", LogicalType{TypeId::INT8}},
+    {"typelem", LogicalType{TypeId::INT8}},
+    {"typarray", LogicalType{TypeId::INT8}},
+    {"typcollation", LogicalType{TypeId::INT8}},
+};
+
+struct PgTypeSeed {
+  int64_t oid;
+  const char* name;
+  int32_t len;
+  bool byval;
+  const char* typtype;
+  const char* category;
+  bool preferred;
+  int64_t typelem;
+  int64_t typarray;
+  int64_t collation;
+};
+
+constexpr PgTypeSeed kBuiltinPgTypes[] = {
+    // 16 built-in scalar types.
+    {16, "bool", 1, true, "b", "B", true, 0, 1000, 0},
+    {17, "bytea", -1, false, "b", "U", false, 0, 1001, 0},
+    {18, "char", 1, true, "b", "Z", false, 0, 0, 0},
+    {19, "name", 64, false, "b", "S", false, 0, 0, kDefaultCollationOid},
+    {20, "int8", 8, true, "b", "N", false, 0, 1016, 0},
+    {23, "int4", 4, true, "b", "N", false, 0, 1007, 0},
+    {25, "text", -1, false, "b", "S", true, 0, 1009, kDefaultCollationOid},
+    {26, "oid", 4, true, "b", "N", true, 0, 0, 0},
+    {701, "float8", 8, true, "b", "N", true, 0, 1022, 0},
+    {1082, "date", 4, true, "b", "D", false, 0, 1182, 0},
+    {1114, "timestamp", 8, true, "b", "D", false, 0, 1115, 0},
+    {1184, "timestamptz", 8, true, "b", "D", true, 0, 1185, 0},
+    {1186, "interval", 16, false, "b", "T", true, 0, 1187, 0},
+    {1700, "numeric", -1, false, "b", "N", false, 0, 1231, 0},
+    {2950, "uuid", 16, false, "b", "U", false, 0, 2951, 0},
+    {3802, "jsonb", -1, false, "b", "U", false, 0, 3807, 0},
+    // 13 built-in array types.
+    {1000, "_bool", -1, false, "b", "A", false, 16, 0, 0},
+    {1001, "_bytea", -1, false, "b", "A", false, 17, 0, 0},
+    {1007, "_int4", -1, false, "b", "A", false, 23, 0, 0},
+    {1009, "_text", -1, false, "b", "A", false, 25, 0, kDefaultCollationOid},
+    {1016, "_int8", -1, false, "b", "A", false, 20, 0, 0},
+    {1022, "_float8", -1, false, "b", "A", false, 701, 0, 0},
+    {1115, "_timestamp", -1, false, "b", "A", false, 1114, 0, 0},
+    {1182, "_date", -1, false, "b", "A", false, 1082, 0, 0},
+    {1185, "_timestamptz", -1, false, "b", "A", false, 1184, 0, 0},
+    {1187, "_interval", -1, false, "b", "A", false, 1186, 0, 0},
+    {1231, "_numeric", -1, false, "b", "A", false, 1700, 0, 0},
+    {2951, "_uuid", -1, false, "b", "A", false, 2950, 0, 0},
+    {3807, "_jsonb", -1, false, "b", "A", false, 3802, 0, 0},
+    // 2 built-in record pseudo-types.
+    {2249, "record", -1, false, "p", "P", false, 0, 2287, 0},
+    {2287, "_record", -1, false, "p", "P", false, 2249, 0, 0},
+};
+
+double EstimatePgTypeRows(const Catalog* catalog) noexcept {
+  const size_t base = std::size(kBuiltinPgTypes);
+  if (catalog == nullptr) {
+    return static_cast<double>(base);
+  }
+  return static_cast<double>(base + catalog->ListCompositeTypes().size());
+}
+
+std::vector<std::vector<Value>> MaterializePgType(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  rows.reserve(std::size(kBuiltinPgTypes));
+
+  for (const PgTypeSeed& t : kBuiltinPgTypes) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt8(t.oid),
+        Value::MakeText(t.name),
+        Value::MakeInt8(kPgCatalogNsOid),
+        Value::MakeInt8(kDefaultOwnerOid),
+        Value::MakeInt4(t.len),
+        Value::MakeBool(t.byval),
+        Value::MakeText(t.typtype),
+        Value::MakeText(t.category),
+        Value::MakeBool(t.preferred),
+        Value::MakeBool(true),
+        Value::MakeText(","),
+        Value::MakeInt8(0),
+        Value::MakeInt8(t.typelem),
+        Value::MakeInt8(t.typarray),
+        Value::MakeInt8(t.collation),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  if (catalog != nullptr) {
+    for (const auto& entry : catalog->ListCompositeTypes()) {
+      if (entry == nullptr) {
+        continue;
+      }
+      const int64_t ns_oid = ResolveNamespaceOid(*catalog, entry->schema_name);
+      const std::vector<Value> full_row = {
+          Value::MakeInt8(static_cast<int64_t>(entry->type_id)),
+          Value::MakeText(entry->type_name),
+          Value::MakeInt8(ns_oid),
+          Value::MakeInt8(kDefaultOwnerOid),
+          Value::MakeInt4(-1),
+          Value::MakeBool(false),
+          Value::MakeText("c"),
+          Value::MakeText("C"),
+          Value::MakeBool(false),
+          Value::MakeBool(true),
+          Value::MakeText(","),
+          Value::MakeInt8(0),
+          Value::MakeInt8(0),
+          Value::MakeInt8(0),
+          Value::MakeInt8(0),
+      };
+      rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
+// =============================================================================
 // 1. pg_class
 // =============================================================================
 
-constexpr VirtualColumnDef kPgClassCols[] = {
+const VirtualColumnDef kPgClassCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"relname", LogicalType{TypeId::TEXT}},
     {"relnamespace", LogicalType{TypeId::INT8}},
@@ -264,7 +405,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
 // 2. pg_attribute
 // =============================================================================
 
-constexpr VirtualColumnDef kPgAttributeCols[] = {
+const VirtualColumnDef kPgAttributeCols[] = {
     {"attrelid", LogicalType{TypeId::INT8}},
     {"attname", LogicalType{TypeId::TEXT}},
     {"atttypid", LogicalType{TypeId::INT8}},
@@ -358,11 +499,28 @@ PgAttributeMeta BuildPgAttributeMeta(const LogicalType& type) noexcept {
       meta.atttypmod = EncodeNumericTypmod(p, s);
       break;
     }
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      meta.attlen = -1;
+      meta.attbyval = false;
+      meta.attalign = "d";
+      meta.attstorage = "x";
+      break;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       break;
   }
   return meta;
+}
+
+int32_t ComputeArrayDims(const LogicalType& type) noexcept {
+  int32_t dims = 0;
+  const LogicalType* cur = &type;
+  while (cur->id == TypeId::ARRAY) {
+    ++dims;
+    cur = &cur->ArrayElemType();
+  }
+  return dims;
 }
 
 std::vector<std::vector<Value>> MaterializePgAttribute(
@@ -399,7 +557,7 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeInt4(-1),                            // attstattarget
           Value::MakeInt4(meta.attlen),
           Value::MakeInt4(static_cast<int32_t>(i + 1)),   // 1-based attnum
-          Value::MakeInt4(0),                             // attndims
+          Value::MakeInt4(ComputeArrayDims(col.type)),    // attndims
           Value::MakeInt4(-1),                            // attcacheoff
           Value::MakeInt4(meta.atttypmod),
           Value::MakeBool(meta.attbyval),
@@ -437,7 +595,7 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeInt4(-1),                            // attstattarget
           Value::MakeInt4(meta.attlen),
           Value::MakeInt4(static_cast<int32_t>(i + 1)),   // 1-based attnum
-          Value::MakeInt4(0),                             // attndims
+          Value::MakeInt4(ComputeArrayDims(col.type)),    // attndims
           Value::MakeInt4(-1),                            // attcacheoff
           Value::MakeInt4(meta.atttypmod),
           Value::MakeBool(meta.attbyval),
@@ -465,7 +623,7 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
 // 3. pg_index
 // =============================================================================
 
-constexpr VirtualColumnDef kPgIndexCols[] = {
+const VirtualColumnDef kPgIndexCols[] = {
     {"indexrelid", LogicalType{TypeId::INT8}},
     {"indrelid", LogicalType{TypeId::INT8}},
     {"indnatts", LogicalType{TypeId::INT4}},
@@ -584,7 +742,7 @@ std::vector<std::vector<Value>> MaterializePgIndex(
 // 4. pg_stat_activity
 // =============================================================================
 
-constexpr VirtualColumnDef kPgStatActivityCols[] = {
+const VirtualColumnDef kPgStatActivityCols[] = {
     {"datid", LogicalType{TypeId::INT8}},
     {"datname", LogicalType{TypeId::TEXT}},
     {"pid", LogicalType{TypeId::INT4}},
@@ -654,7 +812,7 @@ std::vector<std::vector<Value>> MaterializePgStatActivity(
 // 5. pg_locks
 // =============================================================================
 
-constexpr VirtualColumnDef kPgLocksCols[] = {
+const VirtualColumnDef kPgLocksCols[] = {
     {"locktype", LogicalType{TypeId::TEXT}},
     {"database", LogicalType{TypeId::INT8}},
     {"relation", LogicalType{TypeId::INT8}},
@@ -777,7 +935,7 @@ std::vector<std::vector<Value>> MaterializePgLocks(
 // 6. pg_attrdef
 // =============================================================================
 
-constexpr VirtualColumnDef kPgAttrdefCols[] = {
+const VirtualColumnDef kPgAttrdefCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"adrelid", LogicalType{TypeId::INT8}},
     {"adnum", LogicalType{TypeId::INT4}},
@@ -823,7 +981,7 @@ std::vector<std::vector<Value>> MaterializePgAttrdef(
 // 7. pg_constraint
 // =============================================================================
 
-constexpr VirtualColumnDef kPgConstraintCols[] = {
+const VirtualColumnDef kPgConstraintCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"conname", LogicalType{TypeId::TEXT}},
     {"connamespace", LogicalType{TypeId::INT8}},
@@ -1044,7 +1202,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
 // 8. pg_views
 // =============================================================================
 
-constexpr VirtualColumnDef kPgViewsCols[] = {
+const VirtualColumnDef kPgViewsCols[] = {
     {"schemaname", LogicalType{TypeId::TEXT}},
     {"viewname", LogicalType{TypeId::TEXT}},
     {"viewowner", LogicalType{TypeId::TEXT}},
@@ -1097,6 +1255,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgNamespaceCols,
       .estimate_rows = &EstimatePgNamespaceRows,
       .materialize = &MaterializePgNamespace,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_type",
+      .columns = kPgTypeCols,
+      .estimate_rows = &EstimatePgTypeRows,
+      .materialize = &MaterializePgType,
   });
 
   registry.RegisterTable(VirtualTable{

@@ -37,17 +37,17 @@ using namespace rocksql;
 
 namespace {
 
-constexpr VirtualColumnDef kSampleCols[] = {
+const VirtualColumnDef kSampleCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"name", LogicalType{TypeId::TEXT}},
 };
 
-constexpr VirtualColumnDef kDupCols[] = {
+const VirtualColumnDef kDupCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"oid", LogicalType{TypeId::TEXT}},
 };
 
-constexpr VirtualColumnDef kEmptyNameCol[] = {
+const VirtualColumnDef kEmptyNameCol[] = {
     {"", LogicalType{TypeId::INT8}},
 };
 
@@ -143,7 +143,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       1.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_type"), nullptr),
-      16.0);
+      31.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_roles"), nullptr),
       1.0);

@@ -23,6 +23,7 @@ add_library(rocksql_core STATIC
   src/common/session_activity.cpp
   src/common/text_utils.cpp
   src/common/timezone.cpp
+  src/common/type.cpp
   src/common/value.cpp
   src/storage/rocks_engine.cpp
   src/storage/key_codec.cpp

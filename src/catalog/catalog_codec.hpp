@@ -114,4 +114,13 @@ namespace rocksql::catalog_detail {
 [[nodiscard]] Result<ViewCatalogEntry> DeserializeViewJson(
     std::string_view raw_json, uint32_t expected_view_id);
 
+// Serializes `entry` to compact JSON for `cf_meta["type:<type_id>"]`.
+[[nodiscard]] Result<std::string> SerializeCompositeTypeJson(
+    const CompositeTypeEntry& entry);
+
+// Parses and validates a `CompositeTypeEntry` JSON document loaded from
+// `cf_meta`, verifying `type_id == expected_type_id`.
+[[nodiscard]] Result<CompositeTypeEntry> DeserializeCompositeTypeJson(
+    std::string_view raw_json, uint32_t expected_type_id);
+
 }  // namespace rocksql::catalog_detail

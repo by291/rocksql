@@ -57,6 +57,17 @@ class RowCodec {
       std::span<const LogicalType> schema,
       std::span<const uint32_t> projected_col_indices);
 
+  // Encodes a non-null `ARRAY` or `STRUCT` `Value` into RockSQL's self-
+  // contained recursive binary cell format (`[count:u32][null_bitmap]
+  // [end_offsets...][payloads...]`). Shared by `RowCodec` (storage) and
+  // `RowLayout` `CompactStringSlot` (`TupleDataCollection` / spill files).
+  static void EncodeCompositeCell(const Value& val, std::string* out);
+
+  // Decodes a binary composite cell payload produced by `EncodeCompositeCell`
+  // back into a typed `Value` matching `type` (`ARRAY` or `STRUCT`).
+  [[nodiscard]] static Result<Value> DecodeCompositeCell(
+      LogicalType type, std::string_view cell);
+
   // Zero-allocation visitor decoding projected columns from a live row payload
   // without boxing `Value`s or allocating `std::vector<Value>` / `std::string`.
   // Validates the row header (`kLiveTag`, `col_count == schema.size()`,

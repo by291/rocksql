@@ -31,7 +31,8 @@ namespace rocksql {
 // Type OID <-> SQL Type Name Conversions
 // -----------------------------------------------------------------------------
 
-std::string FormatPgTypeName(int64_t type_oid, int32_t typmod) {
+std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
+                             const Catalog* catalog) {
   switch (type_oid) {
     case 16:
       return "boolean";
@@ -72,12 +73,51 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod) {
       return "uuid";
     case 3802:
       return "jsonb";
+    case 1000:
+      return "boolean[]";
+    case 1001:
+      return "bytea[]";
+    case 1007:
+      return "integer[]";
+    case 1009:
+      return "text[]";
+    case 1016:
+      return "bigint[]";
+    case 1022:
+      return "double precision[]";
+    case 1115:
+      return "timestamp without time zone[]";
+    case 1182:
+      return "date[]";
+    case 1185:
+      return "timestamp with time zone[]";
+    case 1187:
+      return "interval[]";
+    case 1231:
+      return "numeric[]";
+    case 2951:
+      return "uuid[]";
+    case 3807:
+      return "jsonb[]";
+    case 2249:
+      return "record";
+    case 2287:
+      return "record[]";
     default:
+      if (catalog != nullptr && type_oid >= Catalog::kFirstUserTypeId &&
+          type_oid <= std::numeric_limits<uint32_t>::max()) {
+        auto res = catalog->GetCompositeTypeByOid(
+            static_cast<uint32_t>(type_oid));
+        if (res.ok() && res.value() != nullptr) {
+          return res.value()->type_name;
+        }
+      }
       return "???";
   }
 }
 
-std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name) {
+std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
+                                             const Catalog* catalog) {
   std::string lower;
   lower.reserve(raw_name.size());
   for (char ch : raw_name) {
@@ -89,37 +129,65 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name) {
     lower.erase(0, kPgCatalogPrefix.size());
   }
 
-  if (lower == "bool" || lower == "boolean") return int64_t{16};
-  if (lower == "bytea") return int64_t{17};
-  if (lower == "char" || lower == "\"char\"") return int64_t{18};
-  if (lower == "name") return int64_t{19};
-  if (lower == "int8" || lower == "bigint") return int64_t{20};
+  bool is_array = false;
+  while (lower.ends_with("[]")) {
+    lower.resize(lower.size() - 2);
+    is_array = true;
+  }
+
+  auto finish = [&](int64_t base_oid, int64_t arr_oid) -> std::optional<int64_t> {
+    if (is_array) {
+      return (arr_oid != 0) ? std::optional<int64_t>{arr_oid} : std::nullopt;
+    }
+    return base_oid;
+  };
+
+  if (lower == "bool" || lower == "boolean") return finish(16, 1000);
+  if (lower == "bytea") return finish(17, 1001);
+  if (lower == "char" || lower == "\"char\"") return finish(18, 0);
+  if (lower == "name") return finish(19, 0);
+  if (lower == "int8" || lower == "bigint") return finish(20, 1016);
   if (lower == "int4" || lower == "int" || lower == "integer" ||
       lower == "int2" || lower == "smallint") {
-    return int64_t{23};
+    return finish(23, 1007);
   }
   if (lower == "text" || lower == "varchar" || lower == "character varying" ||
       lower == "bpchar" || lower == "character") {
-    return int64_t{25};
+    return finish(25, 1009);
   }
   if (lower == "oid" || lower == "regclass" || lower == "regtype") {
-    return int64_t{26};
+    return finish(26, 0);
   }
   if (lower == "float8" || lower == "float" || lower == "double precision" ||
       lower == "float4" || lower == "real") {
-    return int64_t{701};
+    return finish(701, 1022);
   }
-  if (lower == "date") return int64_t{1082};
+  if (lower == "date") return finish(1082, 1182);
   if (lower == "timestamp" || lower == "timestamp without time zone") {
-    return int64_t{1114};
+    return finish(1114, 1115);
   }
   if (lower == "timestamptz" || lower == "timestamp with time zone") {
-    return int64_t{1184};
+    return finish(1184, 1185);
   }
-  if (lower == "interval") return int64_t{1186};
-  if (lower == "numeric" || lower == "decimal") return int64_t{1700};
-  if (lower == "uuid") return int64_t{2950};
-  if (lower == "jsonb") return int64_t{3802};
+  if (lower == "interval") return finish(1186, 1187);
+  if (lower == "numeric" || lower == "decimal") return finish(1700, 1231);
+  if (lower == "uuid") return finish(2950, 2951);
+  if (lower == "jsonb") return finish(3802, 3807);
+  if (lower == "record") return finish(2249, 2287);
+
+  if (catalog != nullptr) {
+    std::string_view sch;
+    std::string_view tname = lower;
+    if (const size_t dot = lower.find('.'); dot != std::string::npos) {
+      sch = std::string_view(lower).substr(0, dot);
+      tname = std::string_view(lower).substr(dot + 1);
+    }
+    auto ct = catalog->ResolveCompositeType(sch, tname);
+    if (ct.ok() && ct.value() != nullptr) {
+      return is_array ? int64_t{2287}
+                      : static_cast<int64_t>(ct.value()->type_id);
+    }
+  }
   return std::nullopt;
 }
 

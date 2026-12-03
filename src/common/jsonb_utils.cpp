@@ -1940,6 +1940,39 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val) {
     case TypeId::BYTEA:
       return JsonbNode::MakeString(val.ToPgText());
 
+    case TypeId::ARRAY: {
+      const auto& elems = val.GetArray();
+      std::vector<JsonbNode> items;
+      items.reserve(elems.size());
+      for (const Value& e : elems) {
+        auto child = ValueToJsonbNode(e);
+        if (!child.ok()) {
+          return child.status();
+        }
+        items.push_back(std::move(child).value());
+      }
+      return JsonbNode::MakeArray(std::move(items));
+    }
+
+    case TypeId::STRUCT: {
+      const auto& fields = val.GetStruct();
+      const auto& defs = val.Type().StructFields();
+      std::vector<std::pair<std::string, JsonbNode>> members;
+      members.reserve(fields.size());
+      for (size_t i = 0; i < fields.size(); ++i) {
+        std::string key =
+            (i < defs.size() && !defs[i].name.empty())
+                ? defs[i].name
+                : ("f" + std::to_string(i + 1));
+        auto child = ValueToJsonbNode(fields[i]);
+        if (!child.ok()) {
+          return child.status();
+        }
+        members.emplace_back(std::move(key), std::move(child).value());
+      }
+      return JsonbNode::MakeObject(std::move(members));
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return JsonbNode::MakeNull();

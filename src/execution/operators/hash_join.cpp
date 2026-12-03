@@ -118,6 +118,8 @@ void CopyVectorSpanRowToChunk(std::span<const Vector> src_vecs, size_t src_row,
     }
 
     switch (src.type().id) {
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         out.SetNull(dst_row);
@@ -1852,6 +1854,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
       case TypeId::JSONB:
         return Value::MakeJsonb(
             std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         return Value::Null();
@@ -2248,6 +2252,8 @@ Status HashJoinState::CombineBuildStates(
       case TypeId::JSONB:
         return Value::MakeJsonb(
             std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         return Value::Null();

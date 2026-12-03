@@ -539,6 +539,7 @@ struct ViewCatalogEntry {
   std::vector<uint32_t> dep_table_ids;
   std::vector<uint32_t> dep_view_ids;
   std::vector<std::pair<uint32_t, uint32_t>> dep_table_cols;
+  std::vector<uint32_t> dep_type_ids;
 
   bool operator==(const ViewCatalogEntry&) const = default;
 };
@@ -555,6 +556,36 @@ struct CreateViewRequest {
   std::vector<uint32_t> dep_table_ids;
   std::vector<uint32_t> dep_view_ids;
   std::vector<std::pair<uint32_t, uint32_t>> dep_table_cols;
+  std::vector<uint32_t> dep_type_ids;
+};
+
+// Persistent catalog metadata for a user-defined composite (`STRUCT`) type
+// created via `CREATE TYPE [schema.]name AS (field1 type1, ...)` and stored
+// under `cf_meta["type:<type_id>"]`.
+//
+// `type_id` is allocated monotonically starting at `Catalog::kFirstUserTypeId`
+// (`20000`) so user composite OIDs never collide with built-in PostgreSQL
+// `pg_type.oid` entries (`<= 10000`).
+struct CompositeTypeEntry {
+  uint32_t type_id = 0;
+  std::string schema_name = "public";
+  std::string type_name;
+  std::vector<StructField> fields;
+
+  // Returns the canonical `LogicalType::Struct(...)` corresponding to this
+  // persisted composite type.
+  [[nodiscard]] LogicalType ToLogicalType() const {
+    return LogicalType::Struct(fields, type_name, type_id);
+  }
+
+  bool operator==(const CompositeTypeEntry&) const = default;
+};
+
+// Validated input passed to `Catalog::CreateCompositeTypeInTxn`.
+struct CreateCompositeTypeRequest {
+  std::string schema_name;
+  std::string type_name;
+  std::vector<StructField> fields;
 };
 
 // Outcome kind for unified `search_path`-aware relation resolution via

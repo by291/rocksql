@@ -132,6 +132,11 @@ void AppendColumnPayload(const Value& val, std::string* out) {
       out->append(val.GetJsonb());
       return;
 
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      RowCodec::EncodeCompositeCell(val, out);
+      return;
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       assert(false && "Non-null column cannot have SQL_NULL or INVALID TypeId");
@@ -241,6 +246,10 @@ Result<Value> DecodeColumnPayload(LogicalType type, std::string_view cell) {
     case TypeId::JSONB:
       return Value::MakeJsonb(std::string(cell));
 
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return RowCodec::DecodeCompositeCell(std::move(type), cell);
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(
@@ -252,7 +261,131 @@ Result<Value> DecodeColumnPayload(LogicalType type, std::string_view cell) {
                        "RowCodec: unknown column TypeId");
 }
 
+Result<Value> DecodeCompositeCellRec(const LogicalType& type,
+                                     std::string_view cell, uint8_t depth) {
+  if (depth > LogicalType::kMaxNestingDepth) {
+    return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                         "RowCodec: composite payload exceeds max depth");
+  }
+  if (cell.size() < 4u) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RowCodec: truncated composite cell header");
+  }
+
+  const uint32_t count = ReadUint32LE(cell.data());
+  if (type.id == TypeId::STRUCT && count != type.StructFields().size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RowCodec: composite STRUCT field count does not match schema");
+  }
+
+  const size_t bitmap_bytes = (static_cast<size_t>(count) + 7u) / 8u;
+  const size_t offsets_pos = 4u + bitmap_bytes;
+  const size_t header_size = offsets_pos + static_cast<size_t>(count) * 4u;
+  if (cell.size() < header_size) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RowCodec: truncated composite cell directory");
+  }
+
+  const size_t payload_size = cell.size() - header_size;
+  std::vector<Value> items;
+  items.reserve(count);
+
+  const LogicalType* arr_elem =
+      (type.id == TypeId::ARRAY) ? &type.ArrayElemType() : nullptr;
+  const auto* struct_fields =
+      (type.id == TypeId::STRUCT) ? &type.StructFields() : nullptr;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const LogicalType& item_type =
+        (arr_elem != nullptr) ? *arr_elem : (*struct_fields)[i].type;
+
+    const uint8_t b = static_cast<uint8_t>(cell[4u + (i / 8u)]);
+    if ((b & (1u << (i % 8u))) != 0) {
+      items.push_back(Value::Null(item_type));
+      continue;
+    }
+
+    const uint32_t start_off =
+        (i == 0) ? 0u
+                 : ReadUint32LE(cell.data() + offsets_pos +
+                                static_cast<size_t>(i - 1u) * 4u);
+    const uint32_t end_off =
+        ReadUint32LE(cell.data() + offsets_pos + static_cast<size_t>(i) * 4u);
+    if (start_off > end_off || end_off > payload_size) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RowCodec: corrupt composite item offsets");
+    }
+
+    const std::string_view item_bytes =
+        cell.substr(header_size + start_off, end_off - start_off);
+    Result<Value> decoded =
+        item_type.IsComposite()
+            ? DecodeCompositeCellRec(item_type, item_bytes,
+                                     static_cast<uint8_t>(depth + 1))
+            : DecodeColumnPayload(item_type, item_bytes);
+    if (!decoded.ok()) {
+      return decoded.status();
+    }
+    items.push_back(std::move(decoded).value());
+  }
+
+  if (type.id == TypeId::ARRAY) {
+    return Value::MakeArray(type, std::move(items));
+  }
+  return Value::MakeStruct(type, std::move(items));
+}
+
 }  // namespace
+
+void RowCodec::EncodeCompositeCell(const Value& val, std::string* out) {
+  assert(out != nullptr);
+  assert(!val.IsNull() && val.Type().IsComposite());
+
+  const std::vector<Value>& items =
+      (val.Type().id == TypeId::ARRAY) ? val.GetArray() : val.GetStruct();
+  const uint32_t count = static_cast<uint32_t>(items.size());
+  const size_t bitmap_bytes = (items.size() + 7u) / 8u;
+
+  const size_t base_pos = out->size();
+  AppendUint32LE(count, out);
+
+  const size_t bitmap_pos = out->size();
+  out->append(bitmap_bytes, '\0');
+
+  const size_t offsets_pos = out->size();
+  out->append(items.size() * 4u, '\0');
+
+  const size_t payload_start = out->size();
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (items[i].IsNull()) {
+      (*out)[bitmap_pos + (i / 8u)] = static_cast<char>(
+          static_cast<uint8_t>((*out)[bitmap_pos + (i / 8u)]) |
+          static_cast<uint8_t>(1u << (i % 8u)));
+    } else {
+      AppendColumnPayload(items[i], out);
+    }
+
+    const uint32_t end_off =
+        static_cast<uint32_t>(out->size() - payload_start);
+    const size_t off_idx = offsets_pos + i * 4u;
+    (*out)[off_idx] = static_cast<char>(end_off & 0xFFu);
+    (*out)[off_idx + 1] = static_cast<char>((end_off >> 8) & 0xFFu);
+    (*out)[off_idx + 2] = static_cast<char>((end_off >> 16) & 0xFFu);
+    (*out)[off_idx + 3] = static_cast<char>((end_off >> 24) & 0xFFu);
+  }
+  (void)base_pos;
+}
+
+Result<Value> RowCodec::DecodeCompositeCell(LogicalType type,
+                                            std::string_view cell) {
+  if (!type.IsComposite()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RowCodec::DecodeCompositeCell called with non-composite type");
+  }
+  return DecodeCompositeCellRec(type, cell, /*depth=*/0);
+}
 
 std::string RowCodec::EncodeTombstone() {
   return std::string(1, static_cast<char>(kTombstoneTag));

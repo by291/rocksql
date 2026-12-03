@@ -125,6 +125,8 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
     case TypeId::JSONB:
       return jsonb::CompareJsonbText(a.GetJsonb(), b.GetJsonb());
 
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return 0;
@@ -465,6 +467,12 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
           case TypeId::JSONB:
             vec.SetJsonb(dst_row, cell);
             return Status::Ok();
+
+          case TypeId::ARRAY:
+          case TypeId::STRUCT:
+            return Status::Error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "DecodeLiveRowToChunk: composite vector not yet enabled");
 
           case TypeId::SQL_NULL:
           case TypeId::INVALID:

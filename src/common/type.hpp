@@ -1,21 +1,32 @@
 #pragma once
 
 // =============================================================================
-// common/type.hpp — Logical SQL Type System & PostgreSQL OID Mappings
+// common/type.hpp — Logical SQL Type System, ExtraTypeInfo & PG OID Mappings
 // =============================================================================
 //
-// Separates the compact TypeId tag (used in variant dispatch, key encoding, and
-// vector storage layouts) from LogicalType, which carries fixed-point
-// precision/scale modifiers for NUMERIC(p, s) while preserving M1/M2 aggregate
-// initialization syntax (`LogicalType{TypeId::INT4}`, `{TypeId::TEXT}`).
+// Separates the compact `TypeId` tag (used in variant dispatch, key encoding,
+// and vector storage layouts) from `LogicalType`, which carries:
+//   - Fixed-point `precision`/`scale` modifiers for `NUMERIC(p, s)`
+//   - Recursive `std::shared_ptr<const ExtraTypeInfo> extra_info` for
+//     first-class composite types (`ARRAY<T>` and `STRUCT<f1: T1, ...>`)
+// while preserving M1/M2 aggregate initialization syntax
+// (`LogicalType{TypeId::INT4}`, `{TypeId::TEXT}`, `LogicalType{TypeId::NUMERIC, p, s}`).
+//
+// Storage-Class Distinction (CRITICAL):
+//   - `IsVarLenBytes()` is STRICTLY `TEXT | BYTEA | JSONB` (backed by
+//     `VectorBuffer`'s `StringHeap` and `std::vector<std::string_view>`).
+//   - `UsesCompactSlot()` is `IsVarLenBytes() || ARRAY || STRUCT` (stored in
+//     16-byte `CompactStringSlot` inside `RowLayout` / `TupleDataCollection`).
 // =============================================================================
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace rocksql {
 
@@ -78,8 +89,11 @@ struct PgUuid {
 }
 
 // Compact enum identifying each built-in SQL data type supported by RockSQL.
-// - INVALID: sentinel for unresolved expressions or incompatible type pairs.
+// - INVALID:  sentinel for unresolved expressions or incompatible type pairs.
 // - SQL_NULL: untyped SQL `NULL` literal before contextual coercion in Binder.
+// - ARRAY:    first-class recursive `ARRAY<T>` backed by `ArrayTypeInfo`.
+// - STRUCT:   first-class `STRUCT<f1: T1, ...>` (`RECORD` / composite) backed
+//             by `StructTypeInfo`.
 enum class TypeId : uint8_t {
   INVALID = 0,
   SQL_NULL,
@@ -95,7 +109,9 @@ enum class TypeId : uint8_t {
   INTERVAL,
   UUID,
   BYTEA,
-  JSONB
+  JSONB,
+  ARRAY,
+  STRUCT
 };
 
 // Relational join kinds shared across Parser AST, Binder IR, Logical/Physical
@@ -114,27 +130,62 @@ enum class JoinType {
   SINGLE
 };
 
-// Represents a SQL column or expression type together with PostgreSQL metadata
-// and optional fixed-point modifiers (`precision`, `scale` for `NUMERIC`).
+// Discriminator for immutable recursive metadata attached to `LogicalType`.
+enum class ExtraTypeInfoKind : uint8_t {
+  ARRAY = 1,
+  STRUCT = 2
+};
+
+// Base class for immutable recursive metadata attached to composite
+// `LogicalType` instances via `std::shared_ptr<const ExtraTypeInfo>`.
+struct ExtraTypeInfo {
+  ExtraTypeInfoKind kind;
+
+  explicit ExtraTypeInfo(ExtraTypeInfoKind k) noexcept : kind(k) {}
+  virtual ~ExtraTypeInfo() = default;
+
+  [[nodiscard]] virtual bool Equals(const ExtraTypeInfo& other) const noexcept =
+      0;
+};
+
+struct ArrayTypeInfo;
+struct StructField;
+struct StructTypeInfo;
+
+// Represents a SQL column or expression type together with PostgreSQL metadata,
+// optional fixed-point modifiers (`precision`, `scale` for `NUMERIC`), and
+// optional recursive `ExtraTypeInfo` for `ARRAY` / `STRUCT`.
+//
 // Aggregate initialization `LogicalType{TypeId::INT4}` and `{TypeId::INT4}` is
 // intentionally preserved by keeping no user-declared constructors and
-// defaulting `precision` / `scale` after `id`.
+// defaulting `precision`, `scale`, and `extra_info` after `id`.
 struct LogicalType {
   static constexpr uint8_t kMaxNumericPrecision = 38;
   static constexpr uint8_t kDefaultNumericPrecision = 18;
   static constexpr uint8_t kDefaultNumericScale = 6;
+  static constexpr uint8_t kMaxNestingDepth = 16;
 
   TypeId id = TypeId::INVALID;
   uint8_t precision = 0;
   uint8_t scale = 0;
+  std::shared_ptr<const ExtraTypeInfo> extra_info = nullptr;
 
   // Factory for parameterized fixed-point `NUMERIC(p, s)`. Bare `NUMERIC` in
   // SQL defaults to `(18, 6)` per RockSQL specification §6.1.
-  [[nodiscard]] static constexpr LogicalType Numeric(
+  [[nodiscard]] static LogicalType Numeric(
       uint8_t p = kDefaultNumericPrecision,
       uint8_t s = kDefaultNumericScale) noexcept {
-    return LogicalType{TypeId::NUMERIC, p, s};
+    return LogicalType{TypeId::NUMERIC, p, s, nullptr};
   }
+
+  // Factory for first-class recursive `ARRAY<elem_type>`.
+  [[nodiscard]] static LogicalType Array(LogicalType elem_type);
+
+  // Factory for first-class `STRUCT` (`RECORD` when `type_oid == 0`, or a
+  // named catalog composite type when `type_oid != 0`).
+  [[nodiscard]] static LogicalType Struct(std::vector<StructField> fields,
+                                          std::string type_name = {},
+                                          uint32_t type_oid = 0);
 
   // Validates fixed-point bounds: `1 <= p <= 38` (all values < 10^38 fit inside
   // signed 128-bit integers since 2^127 - 1 ≈ 1.70e38) and `0 <= s <= p`.
@@ -143,243 +194,125 @@ struct LogicalType {
     return p >= 1 && p <= kMaxNumericPrecision && s <= p;
   }
 
-  // Returns the PostgreSQL `pg_type.oid` sent in RowDescription ('T') messages
-  // so clients (`psql`, `libpq`, `psycopg`) interpret text-encoded DataRow
-  // payloads cleanly:
-  //   BOOL=16, BYTEA=17, INT8=20, INT4=23, TEXT=25, FLOAT8=701, UNKNOWN=705,
-  //   DATE=1082, TIMESTAMP=1114, TIMESTAMPTZ=1184, INTERVAL=1186, NUMERIC=1700,
-  //   UUID=2950, JSONB=3802.
-  [[nodiscard]] constexpr uint32_t PgOid() const noexcept {
-    switch (id) {
-      case TypeId::BOOLEAN:
-        return 16;
-      case TypeId::BYTEA:
-        return 17;
-      case TypeId::INT8:
-        return 20;
-      case TypeId::INT4:
-        return 23;
-      case TypeId::TEXT:
-        return 25;
-      case TypeId::FLOAT8:
-        return 701;
-      case TypeId::SQL_NULL:
-        return 705;  // PG UNKNOWNOID for untyped NULL/unknown constants
-      case TypeId::DATE:
-        return 1082;
-      case TypeId::TIMESTAMP:
-        return 1114;
-      case TypeId::TIMESTAMPTZ:
-        return 1184;
-      case TypeId::INTERVAL:
-        return 1186;
-      case TypeId::NUMERIC:
-        return 1700;
-      case TypeId::UUID:
-        return 2950;
-      case TypeId::JSONB:
-        return 3802;
-      case TypeId::INVALID:
-        return 0;  // PG InvalidOid
-    }
-    return 0;
-  }
+  // Composite metadata accessors (return valid references / pointers when
+  // `id == TypeId::ARRAY` or `TypeId::STRUCT`, respectively).
+  [[nodiscard]] const LogicalType& ArrayElemType() const;
+  [[nodiscard]] const std::vector<StructField>& StructFields() const;
+  [[nodiscard]] const StructTypeInfo* GetStructInfo() const noexcept;
 
-  // Inverse mapping from PostgreSQL `pg_type.oid` (received in Extended Query
-  // `Parse` parameter type hints) to RockSQL `LogicalType`.
-  //   - `0` -> `SQL_NULL` (unspecified parameter type hint; inferred by Binder)
-  //   - `17` -> `BYTEA`
-  //   - `20`, `26` (`oid`) -> `INT8` (Ruling M4-1: unsigned 32-bit PG OIDs fit
-  //     losslessly in signed 64-bit `INT8`)
-  //   - `21` (`int2`), `23` (`int4`) -> `INT4`
-  //   - `18` (`char`), `19` (`name`), `25` (`text`), `1042` (`bpchar`),
-  //     `1043` (`varchar`) -> `TEXT`
-  //   - `700` (`float4`), `701` (`float8`) -> `FLOAT8`
-  //   - `1082` -> `DATE`, `1114` -> `TIMESTAMP`, `1184` -> `TIMESTAMPTZ`,
-  //     `1186` -> `INTERVAL`, `1700` -> `NUMERIC(18, 6)`, `2950` -> `UUID`,
-  //     `114` (`json`) / `3802` (`jsonb`) -> `JSONB`
-  //   - Any unsupported OID -> `INVALID`
-  [[nodiscard]] static constexpr LogicalType FromPgOid(uint32_t oid) noexcept {
-    switch (oid) {
-      case 0:
-        return LogicalType{TypeId::SQL_NULL};
-      case 16:
-        return LogicalType{TypeId::BOOLEAN};
-      case 17:
-        return LogicalType{TypeId::BYTEA};
-      case 20:
-      case 26:
-        return LogicalType{TypeId::INT8};
-      case 21:
-      case 23:
-        return LogicalType{TypeId::INT4};
-      case 18:
-      case 19:
-      case 25:
-      case 1042:
-      case 1043:
-        return LogicalType{TypeId::TEXT};
-      case 114:
-      case 3802:
-        return LogicalType{TypeId::JSONB};
-      case 700:
-      case 701:
-        return LogicalType{TypeId::FLOAT8};
-      case 1082:
-        return LogicalType{TypeId::DATE};
-      case 1114:
-        return LogicalType{TypeId::TIMESTAMP};
-      case 1184:
-        return LogicalType{TypeId::TIMESTAMPTZ};
-      case 1186:
-        return LogicalType{TypeId::INTERVAL};
-      case 1700:
-        return Numeric();
-      case 2950:
-        return LogicalType{TypeId::UUID};
-      default:
-        return LogicalType{TypeId::INVALID};
-    }
-  }
+  // Returns composite nesting depth (`0` for scalar types, `1` for 1D array or
+  // flat struct, `1 + max(child)` recursively).
+  [[nodiscard]] uint8_t NestingDepth() const noexcept;
+
+  // Returns the PostgreSQL `pg_type.oid` sent in RowDescription ('T') messages:
+  //   - Scalars: BOOL=16, BYTEA=17, INT8=20, INT4=23, TEXT=25, FLOAT8=701,
+  //     UNKNOWN=705, DATE=1082, TIMESTAMP=1114, TIMESTAMPTZ=1184,
+  //     INTERVAL=1186, NUMERIC=1700, UUID=2950, JSONB=3802.
+  //   - Built-in arrays: _bool=1000, _bytea=1001, _int4=1007, _text=1009,
+  //     _int8=1016, _float8=1022, _timestamp=1115, _date=1182,
+  //     _timestamptz=1185, _interval=1187, _numeric=1231, _uuid=2951,
+  //     _jsonb=3807, _record=2287, anyarray=2277.
+  //     Nested `T[][]` returns the innermost element type's PG array OID.
+  //   - Structs: `type_oid` for named composite types, `2249` (`record`) for
+  //     anonymous structs.
+  [[nodiscard]] uint32_t PgOid() const noexcept;
+
+  // Inverse mapping from built-in PostgreSQL `pg_type.oid` (scalar and array
+  // OIDs) to RockSQL `LogicalType`. Returns `INVALID` for unknown or user
+  // composite OIDs (resolve user composite OIDs via `Catalog`).
+  [[nodiscard]] static LogicalType FromPgOid(uint32_t oid);
 
   // Canonical human-readable type name for diagnostics, EXPLAIN, and logs.
-  [[nodiscard]] std::string Name() const {
-    switch (id) {
-      case TypeId::INVALID:
-        return "INVALID";
-      case TypeId::SQL_NULL:
-        return "NULL";
-      case TypeId::BOOLEAN:
-        return "BOOLEAN";
-      case TypeId::INT4:
-        return "INT4";
-      case TypeId::INT8:
-        return "INT8";
-      case TypeId::FLOAT8:
-        return "FLOAT8";
-      case TypeId::TEXT:
-        return "TEXT";
-      case TypeId::NUMERIC:
-        if (precision == 0) {
-          return "NUMERIC";
-        }
-        return "NUMERIC(" + std::to_string(precision) + "," +
-               std::to_string(scale) + ")";
-      case TypeId::DATE:
-        return "DATE";
-      case TypeId::TIMESTAMP:
-        return "TIMESTAMP";
-      case TypeId::TIMESTAMPTZ:
-        return "TIMESTAMPTZ";
-      case TypeId::INTERVAL:
-        return "INTERVAL";
-      case TypeId::UUID:
-        return "UUID";
-      case TypeId::BYTEA:
-        return "BYTEA";
-      case TypeId::JSONB:
-        return "JSONB";
-    }
-    return "INVALID";
-  }
+  [[nodiscard]] std::string Name() const;
 
   // True for arithmetic numeric types (INT4, INT8, NUMERIC, FLOAT8).
-  [[nodiscard]] constexpr bool IsNumeric() const noexcept {
+  [[nodiscard]] bool IsNumeric() const noexcept {
     return id == TypeId::INT4 || id == TypeId::INT8 ||
            id == TypeId::NUMERIC || id == TypeId::FLOAT8;
   }
 
-  // True for variable-length string/binary/JSONB types backed by `StringHeap`.
-  [[nodiscard]] constexpr bool IsVarLenBytes() const noexcept {
+  // True strictly for `StringHeap`-backed variable-length byte/text types
+  // (`TEXT`, `BYTEA`, `JSONB`). NEVER includes `ARRAY` or `STRUCT`.
+  [[nodiscard]] bool IsVarLenBytes() const noexcept {
     return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB;
   }
 
-  constexpr bool operator==(const LogicalType& other) const noexcept = default;
+  // True for recursive composite types (`ARRAY` or `STRUCT`).
+  [[nodiscard]] bool IsComposite() const noexcept {
+    return id == TypeId::ARRAY || id == TypeId::STRUCT;
+  }
+
+  // True for types stored inside 16-byte `CompactStringSlot` entries in
+  // `RowLayout` / `TupleDataCollection` (`TEXT`, `BYTEA`, `JSONB`, `ARRAY`,
+  // `STRUCT`).
+  [[nodiscard]] bool UsesCompactSlot() const noexcept {
+    return IsVarLenBytes() || IsComposite();
+  }
+
+  // Returns true iff this type (or any recursively nested element/field type)
+  // has `id == target` (e.g., `TypeContains(TypeId::TIMESTAMPTZ)` for
+  // timezone-sensitive constant-folding guards).
+  [[nodiscard]] bool TypeContains(TypeId target) const noexcept;
+
+  // Deep structural equality (compares `id`, `precision`, `scale`, and
+  // recursive `extra_info->Equals(*other.extra_info)`).
+  [[nodiscard]] bool operator==(const LogicalType& other) const noexcept;
 };
 
-// Computes the narrowest implicit supertype shared by two operand types in
-// binary operations (comparisons, arithmetic, CASE branches):
-//   - SQL_NULL + T -> T  (untyped NULL adopts its peer's concrete type)
-//   - Numeric lattice: INT4 -> INT8 -> NUMERIC(p,s) -> FLOAT8
-//       * INT4 promotes as NUMERIC(10, 0) when combined with NUMERIC(p, s)
-//       * INT8 promotes as NUMERIC(19, 0) when combined with NUMERIC(p, s)
-//       * NUMERIC(p1, s1) + NUMERIC(p2, s2) ->
-//           NUMERIC(min(38, max(p1 - s1, p2 - s2) + max(s1, s2)), max(s1, s2))
-//   - Temporal promotion:
-//       * DATE + TIMESTAMP -> TIMESTAMP
-//       * DATE + TIMESTAMPTZ -> TIMESTAMPTZ
-//       * TIMESTAMP + TIMESTAMPTZ -> TIMESTAMPTZ
-//   - Incompatible pairs (e.g. BOOLEAN + INT4, DATE + INT4) -> INVALID.
-[[nodiscard]] constexpr LogicalType CommonSuperType(LogicalType a,
-                                                    LogicalType b) noexcept {
-  if (a.id == TypeId::INVALID || b.id == TypeId::INVALID) {
-    return LogicalType{TypeId::INVALID};
+// Concrete `ExtraTypeInfo` payload for `TypeId::ARRAY`.
+struct ArrayTypeInfo final : ExtraTypeInfo {
+  LogicalType elem_type;
+
+  explicit ArrayTypeInfo(LogicalType elem) noexcept
+      : ExtraTypeInfo(ExtraTypeInfoKind::ARRAY),
+        elem_type(std::move(elem)) {}
+
+  [[nodiscard]] bool Equals(const ExtraTypeInfo& other) const noexcept override;
+};
+
+// Single named field inside a `StructTypeInfo`.
+struct StructField {
+  std::string name;
+  LogicalType type;
+
+  [[nodiscard]] bool operator==(const StructField& other) const noexcept {
+    return name == other.name && type == other.type;
   }
+};
 
-  if (a.id == TypeId::SQL_NULL) {
-    return b;
-  }
-  if (b.id == TypeId::SQL_NULL) {
-    return a;
-  }
+// Concrete `ExtraTypeInfo` payload for `TypeId::STRUCT` (`RECORD` / named
+// composite type).
+struct StructTypeInfo final : ExtraTypeInfo {
+  std::string type_name;
+  uint32_t type_oid = 0;
+  std::vector<StructField> fields;
 
-  if (a.id == b.id) {
-    if (a.id != TypeId::NUMERIC || a == b) {
-      return a;
-    }
-  }
+  StructTypeInfo(std::vector<StructField> field_list, std::string name = {},
+                 uint32_t oid = 0) noexcept
+      : ExtraTypeInfo(ExtraTypeInfoKind::STRUCT),
+        type_name(std::move(name)),
+        type_oid(oid),
+        fields(std::move(field_list)) {}
 
-  // Temporal promotion lattice: DATE -> TIMESTAMP -> TIMESTAMPTZ.
-  if ((a.id == TypeId::TIMESTAMPTZ &&
-       (b.id == TypeId::DATE || b.id == TypeId::TIMESTAMP)) ||
-      (b.id == TypeId::TIMESTAMPTZ &&
-       (a.id == TypeId::DATE || a.id == TypeId::TIMESTAMP))) {
-    return LogicalType{TypeId::TIMESTAMPTZ};
-  }
-  if ((a.id == TypeId::DATE && b.id == TypeId::TIMESTAMP) ||
-      (a.id == TypeId::TIMESTAMP && b.id == TypeId::DATE)) {
-    return LogicalType{TypeId::TIMESTAMP};
-  }
+  [[nodiscard]] bool Equals(const ExtraTypeInfo& other) const noexcept override;
+};
 
-  // Widening numeric promotion lattice: INT4 -> INT8 -> NUMERIC -> FLOAT8.
-  if (a.IsNumeric() && b.IsNumeric()) {
-    if (a.id == TypeId::FLOAT8 || b.id == TypeId::FLOAT8) {
-      return LogicalType{TypeId::FLOAT8};
-    }
-
-    if (a.id == TypeId::NUMERIC || b.id == TypeId::NUMERIC) {
-      auto effective_ps = [](LogicalType t) noexcept -> std::pair<uint8_t, uint8_t> {
-        if (t.id == TypeId::INT4) {
-          return {10, 0};
-        }
-        if (t.id == TypeId::INT8) {
-          return {19, 0};
-        }
-        if (t.precision == 0) {
-          return {LogicalType::kDefaultNumericPrecision,
-                  LogicalType::kDefaultNumericScale};
-        }
-        return {t.precision, t.scale};
-      };
-
-      const auto [p1, s1] = effective_ps(a);
-      const auto [p2, s2] = effective_ps(b);
-      const uint8_t int1 = (p1 >= s1) ? static_cast<uint8_t>(p1 - s1) : 0;
-      const uint8_t int2 = (p2 >= s2) ? static_cast<uint8_t>(p2 - s2) : 0;
-      const uint8_t out_s = std::max(s1, s2);
-      const int raw_p = static_cast<int>(std::max(int1, int2)) + out_s;
-      const uint8_t out_p = static_cast<uint8_t>(
-          std::min<int>(raw_p, LogicalType::kMaxNumericPrecision));
-      return LogicalType::Numeric(out_p, out_s);
-    }
-
-    if (a.id == TypeId::INT8 || b.id == TypeId::INT8) {
-      return LogicalType{TypeId::INT8};
-    }
-    return LogicalType{TypeId::INT4};
-  }
-
-  return LogicalType{TypeId::INVALID};
-}
+// Computes the strictly commutative narrowest implicit supertype shared by two
+// operand types in binary operations, `CASE`, `COALESCE`, `UNION`, and
+// `ARRAY[...]` element unification:
+//   - `SQL_NULL + T -> T`
+//   - Numeric lattice: `INT4 -> INT8 -> NUMERIC(p, s) -> FLOAT8`
+//   - Temporal lattice: `DATE -> TIMESTAMP -> TIMESTAMPTZ`
+//   - `ARRAY<A> + ARRAY<B> -> ARRAY<CommonSuperType(A, B)>`
+//   - `STRUCT + STRUCT` (equal arity):
+//       * Two distinct named OIDs -> `INVALID` (explicit cast required)
+//       * Same named OID -> that named type
+//       * One named + one anonymous -> adopts named type iff every field
+//         unifies cleanly into the named field type; otherwise anonymous
+//         `STRUCT` with widened field types and canonical `"f1".."fk"` names
+//       * Two anonymous -> preserves shared field names if identical, else
+//         canonical `"f1".."fk"` names
+//   - Incompatible pairs -> `INVALID`.
+[[nodiscard]] LogicalType CommonSuperType(LogicalType a, LogicalType b);
 
 }  // namespace rocksql

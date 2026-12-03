@@ -17,20 +17,20 @@
 namespace rocksql::pg_catalog_detail {
 namespace {
 
-constexpr VirtualColumnDef kPgInheritsCols[] = {
+const VirtualColumnDef kPgInheritsCols[] = {
     {"inhrelid", LogicalType{TypeId::INT8}},
     {"inhparent", LogicalType{TypeId::INT8}},
     {"inhseqno", LogicalType{TypeId::INT4}},
     {"inhdetachpending", LogicalType{TypeId::BOOLEAN}},
 };
 
-constexpr VirtualColumnDef kPgTablespaceCols[] = {
+const VirtualColumnDef kPgTablespaceCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"spcname", LogicalType{TypeId::TEXT}},
     {"spcowner", LogicalType{TypeId::INT8}},
 };
 
-constexpr VirtualColumnDef kPgStatisticExtCols[] = {
+const VirtualColumnDef kPgStatisticExtCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"stxrelid", LogicalType{TypeId::INT8}},
     {"stxname", LogicalType{TypeId::TEXT}},
@@ -41,7 +41,7 @@ constexpr VirtualColumnDef kPgStatisticExtCols[] = {
     {"stxkeys", LogicalType{TypeId::TEXT}},
 };
 
-constexpr VirtualColumnDef kPgPublicationCols[] = {
+const VirtualColumnDef kPgPublicationCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"pubname", LogicalType{TypeId::TEXT}},
     {"pubowner", LogicalType{TypeId::INT8}},
@@ -53,13 +53,13 @@ constexpr VirtualColumnDef kPgPublicationCols[] = {
     {"pubviaroot", LogicalType{TypeId::BOOLEAN}},
 };
 
-constexpr VirtualColumnDef kPgPublicationNamespaceCols[] = {
+const VirtualColumnDef kPgPublicationNamespaceCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"pnpubid", LogicalType{TypeId::INT8}},
     {"pnnspid", LogicalType{TypeId::INT8}},
 };
 
-constexpr VirtualColumnDef kPgPublicationRelCols[] = {
+const VirtualColumnDef kPgPublicationRelCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"prpubid", LogicalType{TypeId::INT8}},
     {"prrelid", LogicalType{TypeId::INT8}},
@@ -67,7 +67,7 @@ constexpr VirtualColumnDef kPgPublicationRelCols[] = {
     {"prattrs", LogicalType{TypeId::TEXT}},
 };
 
-constexpr VirtualColumnDef kPgPolicyCols[] = {
+const VirtualColumnDef kPgPolicyCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"polname", LogicalType{TypeId::TEXT}},
     {"polrelid", LogicalType{TypeId::INT8}},
@@ -78,7 +78,7 @@ constexpr VirtualColumnDef kPgPolicyCols[] = {
     {"polwithcheck", LogicalType{TypeId::TEXT}},
 };
 
-constexpr VirtualColumnDef kPgRewriteCols[] = {
+const VirtualColumnDef kPgRewriteCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"rulename", LogicalType{TypeId::TEXT}},
     {"ev_class", LogicalType{TypeId::INT8}},
@@ -89,7 +89,7 @@ constexpr VirtualColumnDef kPgRewriteCols[] = {
     {"ev_action", LogicalType{TypeId::TEXT}},
 };
 
-constexpr VirtualColumnDef kPgTriggerCols[] = {
+const VirtualColumnDef kPgTriggerCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"tgrelid", LogicalType{TypeId::INT8}},
     {"tgparentid", LogicalType{TypeId::INT8}},
@@ -100,7 +100,7 @@ constexpr VirtualColumnDef kPgTriggerCols[] = {
     {"tgisinternal", LogicalType{TypeId::BOOLEAN}},
 };
 
-constexpr VirtualColumnDef kPgRulesCols[] = {
+const VirtualColumnDef kPgRulesCols[] = {
     {"schemaname", LogicalType{TypeId::TEXT}},
     {"tablename", LogicalType{TypeId::TEXT}},
     {"rulename", LogicalType{TypeId::TEXT}},

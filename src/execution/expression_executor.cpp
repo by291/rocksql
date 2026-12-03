@@ -775,6 +775,12 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       return Status::Ok();
     }
 
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "EvalBinaryNonNullRow: composite operators not yet enabled");
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -854,6 +860,11 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
       eq = jsonb::CompareJsonbText(left_vec.GetJsonb(row_idx),
                                    right_vec.GetJsonb(row_idx)) == 0;
       break;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "EvalDistinctRow: composite distinct not yet enabled");
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -914,6 +925,8 @@ void CopyVectorElement(const Vector& src, size_t src_idx, Vector* dst,
     case TypeId::JSONB:
       dst->SetJsonb(dst_idx, src.GetJsonb(src_idx));
       return;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       dst->SetNull(dst_idx);
@@ -953,6 +966,8 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
       case TypeId::UUID:
       case TypeId::BYTEA:
       case TypeId::JSONB:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         return Status::Error(SqlState::UNDEFINED_FUNCTION,
@@ -1012,6 +1027,8 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::UNDEFINED_FUNCTION,

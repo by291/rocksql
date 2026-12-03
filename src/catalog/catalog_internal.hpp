@@ -71,6 +71,10 @@ namespace rocksql::catalog_detail {
   return std::string(Catalog::kViewKeyPrefix) + std::to_string(view_id);
 }
 
+[[nodiscard]] inline std::string TypeMetaKey(uint32_t type_id) {
+  return std::string(Catalog::kTypeKeyPrefix) + std::to_string(type_id);
+}
+
 // Formats a PostgreSQL SQL identifier with double-quoting when needed (`"` ->
 // `""`), and escapes single quotes (`'` -> `''`) for SQL string literals.
 // Shared between `catalog_sequence.cpp` (`SERIAL` default synthesis) and

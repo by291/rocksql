@@ -88,6 +88,9 @@ bool ParseNonNegativeInt64(std::string_view sv, int64_t* out) noexcept {
 }
 
 bool IsValidColumnStorageType(LogicalType type) noexcept {
+  if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+    return false;
+  }
   switch (type.id) {
     case TypeId::BOOLEAN:
     case TypeId::INT4:
@@ -104,6 +107,23 @@ bool IsValidColumnStorageType(LogicalType type) noexcept {
       return true;
     case TypeId::NUMERIC:
       return LogicalType::IsValidNumericSpec(type.precision, type.scale);
+    case TypeId::ARRAY:
+      if (type.extra_info == nullptr) {
+        return false;
+      }
+      return IsValidColumnStorageType(type.ArrayElemType());
+    case TypeId::STRUCT: {
+      const StructTypeInfo* si = type.GetStructInfo();
+      if (si == nullptr || si->fields.empty()) {
+        return false;
+      }
+      for (const StructField& f : si->fields) {
+        if (f.name.empty() || !IsValidColumnStorageType(f.type)) {
+          return false;
+        }
+      }
+      return true;
+    }
     case TypeId::INVALID:
     case TypeId::SQL_NULL:
       return false;
@@ -1047,6 +1067,78 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   }
   catalog->next_view_id_ = static_cast<uint32_t>(next_vid);
   catalog->persisted_next_view_id_.store(catalog->next_view_id_,
+                                         std::memory_order_relaxed);
+
+  // 10. Load persisted composite `TYPE` definitions under `"type:"` and recover
+  //     monotonic `seq:next_type_id` (>= `kFirstUserTypeId`).
+  uint64_t max_type_id = static_cast<uint64_t>(kFirstUserTypeId) - 1;
+  const std::string_view type_prefix(kTypeKeyPrefix);
+  for (meta_iter->Seek(rocksdb::Slice(type_prefix.data(), type_prefix.size()));
+       meta_iter->Valid(); meta_iter->Next()) {
+    const rocksdb::Slice key_slice = meta_iter->key();
+    const std::string_view key(key_slice.data(), key_slice.size());
+    if (!key.starts_with(type_prefix)) {
+      break;
+    }
+
+    uint64_t parsed_tid = 0;
+    if (!ParseExactUint64(key.substr(type_prefix.size()), &parsed_tid) ||
+        parsed_tid < kFirstUserTypeId ||
+        parsed_tid > std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered invalid type key '" + std::string(key) +
+              "'");
+    }
+
+    const uint32_t tid = static_cast<uint32_t>(parsed_tid);
+    const rocksdb::Slice val_slice = meta_iter->value();
+    auto parsed_type = catalog_detail::DeserializeCompositeTypeJson(
+        std::string_view(val_slice.data(), val_slice.size()), tid);
+    if (!parsed_type.ok()) {
+      return parsed_type.status();
+    }
+
+    auto type_ptr = std::make_shared<const CompositeTypeEntry>(
+        std::move(parsed_type).value());
+    const SchemaObjectKey name_key{type_ptr->schema_name, type_ptr->type_name};
+    if (!catalog->types_by_name_.emplace(name_key, type_ptr).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load detected duplicate composite type '" +
+              type_ptr->schema_name + "." + type_ptr->type_name + "'");
+    }
+    catalog->types_by_id_.emplace(tid, std::move(type_ptr));
+    max_type_id = std::max<uint64_t>(max_type_id, tid);
+  }
+  if (!meta_iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog::Load failed scanning composite type metadata: " +
+            meta_iter->status().ToString());
+  }
+
+  uint64_t next_typid = max_type_id + 1;
+  auto next_typid_meta = engine->GetMeta(kNextTypeIdKey);
+  if (!next_typid_meta.ok()) {
+    return next_typid_meta.status();
+  }
+  if (next_typid_meta.value().has_value()) {
+    uint64_t persisted_next_typid = 0;
+    if (!ParseExactUint64(*next_typid_meta.value(), &persisted_next_typid) ||
+        persisted_next_typid < kFirstUserTypeId) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered corrupt seq:next_type_id value");
+    }
+    next_typid = std::max(next_typid, persisted_next_typid);
+  }
+  if (next_typid > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::Load: next_type_id exceeds uint32_t");
+  }
+  catalog->next_type_id_ = static_cast<uint32_t>(next_typid);
+  catalog->persisted_next_type_id_.store(catalog->next_type_id_,
                                          std::memory_order_relaxed);
 
   return catalog;

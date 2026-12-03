@@ -88,7 +88,7 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
        {"pg_get_indexdef", "pg_relation_is_publishable",
         "pg_get_constraintdef", "pg_get_serial_sequence",
         "pg_get_viewdef", "current_schema", "current_schemas",
-        "pg_table_is_visible"}) {
+        "pg_table_is_visible", "format_type"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::CATALOG_DEPENDENT) << name;
@@ -100,7 +100,7 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
        {"abs", "lower", "upper", "length", "array_upper", "array_to_string",
         "__array_subscript", "__array_op_any", "__array_op_all",
         "current_database", "version", "pg_get_userbyid",
-        "format_type", "pg_get_expr",
+        "pg_get_expr",
         "pg_partition_ancestors", "pg_get_statisticsobjdef_columns"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;

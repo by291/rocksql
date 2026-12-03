@@ -80,13 +80,28 @@ ORDER BY oid
 25	text
 26	oid
 701	float8
+1000	_bool
+1001	_bytea
+1007	_int4
+1009	_text
+1016	_int8
+1022	_float8
 1082	date
 1114	timestamp
+1115	_timestamp
+1182	_date
 1184	timestamptz
+1185	_timestamptz
 1186	interval
+1187	_interval
+1231	_numeric
 1700	numeric
+2249	record
+2287	_record
 2950	uuid
+2951	_uuid
 3802	jsonb
+3807	_jsonb
 
 query IIII nosort
 SELECT

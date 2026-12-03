@@ -1546,6 +1546,56 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     }
   }
 
+  // 4d. Composite types: emit `cf_meta` deletes for dropped pre-existing types
+  //     and `type:<tid>` puts for surviving created/moved types.
+  for (uint32_t typid : st.deleted_type_ids) {
+    if (types_by_id_.find(typid) != types_by_id_.end()) {
+      plan.meta_deletes.push_back(catalog_detail::TypeMetaKey(typid));
+    }
+  }
+
+  std::vector<uint32_t> surviving_typids;
+  surviving_typids.reserve(st.upserted_types.size());
+  for (const auto& [typid, tptr] : st.upserted_types) {
+    (void)tptr;
+    if (!st.deleted_type_ids.contains(typid)) {
+      surviving_typids.push_back(typid);
+    }
+  }
+  std::sort(surviving_typids.begin(), surviving_typids.end());
+
+  bool has_surviving_created_type = false;
+  for (uint32_t typid : surviving_typids) {
+    const std::shared_ptr<const CompositeTypeEntry>& tptr =
+        st.upserted_types.at(typid);
+    const auto prev_it = types_by_id_.find(typid);
+    const bool is_created = st.created_type_ids.contains(typid);
+    const bool is_moved =
+        !is_created && prev_it != types_by_id_.end() &&
+        (prev_it->second->schema_name != tptr->schema_name ||
+         prev_it->second->type_name != tptr->type_name);
+    if (is_created || is_moved) {
+      if (const auto hit = types_by_name_.find(
+              SchemaObjectView{tptr->schema_name, tptr->type_name});
+          hit != types_by_name_.end() && hit->second->type_id != typid &&
+          !st.deleted_type_ids.contains(hit->second->type_id)) {
+        return Status::Error(
+            SqlState::DUPLICATE_OBJECT,
+            "type \"" + tptr->type_name + "\" already exists");
+      }
+    }
+
+    auto type_json = catalog_detail::SerializeCompositeTypeJson(*tptr);
+    if (!type_json.ok()) {
+      return type_json.status();
+    }
+    plan.meta_puts.emplace_back(catalog_detail::TypeMetaKey(typid),
+                                std::move(type_json).value());
+    if (is_created) {
+      has_surviving_created_type = true;
+    }
+  }
+
   // 5. Record minimum monotonic sequence watermarks to enforce inside
   //    `ExecuteBarrierDdlCommit` so concurrent out-of-order commits never
   //    regress persisted `seq:next_*_id` counters on disk.
@@ -1563,6 +1613,9 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   }
   if (has_surviving_created_view) {
     plan.min_next_view_id = ov.min_next_view_id;
+  }
+  if (has_surviving_created_type) {
+    plan.min_next_type_id = ov.min_next_type_id;
   }
 
   plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
@@ -1669,6 +1722,19 @@ void Catalog::ApplyTxnOverlayCommit(
       }
     }
 
+    for (uint32_t typid : st.deleted_type_ids) {
+      if (const auto tit = types_by_id_.find(typid);
+          tit != types_by_id_.end()) {
+        const auto name_it = types_by_name_.find(SchemaObjectView{
+            tit->second->schema_name, tit->second->type_name});
+        if (name_it != types_by_name_.end() &&
+            name_it->second->type_id == typid) {
+          types_by_name_.erase(name_it);
+        }
+        types_by_id_.erase(tit);
+      }
+    }
+
     // 2. Remove dropped pre-existing index names on surviving tables before
     //    applying recreated same-name indexes.
     for (uint64_t idx_key : st.dropped_index_keys) {
@@ -1770,6 +1836,23 @@ void Catalog::ApplyTxnOverlayCommit(
         if (old_name_it != schemas_by_name_.end() &&
             old_name_it->second == sch_id) {
           schemas_by_name_.erase(old_name_it);
+        }
+      }
+    }
+
+    for (const auto& [typid, tptr] : st.upserted_types) {
+      if (st.deleted_type_ids.contains(typid)) {
+        continue;
+      }
+      if (const auto prev_it = types_by_id_.find(typid);
+          prev_it != types_by_id_.end() &&
+          (prev_it->second->schema_name != tptr->schema_name ||
+           prev_it->second->type_name != tptr->type_name)) {
+        const auto old_name_it = types_by_name_.find(SchemaObjectView{
+            prev_it->second->schema_name, prev_it->second->type_name});
+        if (old_name_it != types_by_name_.end() &&
+            old_name_it->second->type_id == typid) {
+          types_by_name_.erase(old_name_it);
         }
       }
     }
@@ -1895,6 +1978,14 @@ void Catalog::ApplyTxnOverlayCommit(
       views_by_name_[SchemaObjectKey{vptr->schema_name, vptr->view_name}] =
           vptr;
     }
+    for (const auto& [typid, tptr] : st.upserted_types) {
+      if (st.deleted_type_ids.contains(typid)) {
+        continue;
+      }
+      types_by_id_[typid] = tptr;
+      types_by_name_[SchemaObjectKey{tptr->schema_name, tptr->type_name}] =
+          tptr;
+    }
 
     // 4. Register any committed deferred physical drop entry so `VACUUM` /
     //    background GC reclaims its ranges once `safe_gc_ts >= drop_ts`.
@@ -1909,15 +2000,17 @@ void Catalog::ApplyTxnOverlayCommit(
     next_seq_id_ = std::max(next_seq_id_, ov->min_next_seq_id);
     next_schema_id_ = std::max(next_schema_id_, ov->min_next_schema_id);
     next_view_id_ = std::max(next_view_id_, ov->min_next_view_id);
+    next_type_id_ = std::max(next_type_id_, ov->min_next_type_id);
 
     // Advance `ddl_epoch_` strictly when this committed overlay altered any
-    // schema, table, index, view, or sequence catalog metadata.
+    // schema, table, index, view, type, or sequence catalog metadata.
     const bool any_ddl_mutation =
         !st.upserted_tables.empty() || !st.deleted_table_ids.empty() ||
         !st.created_index_keys.empty() || !st.dropped_index_keys.empty() ||
         !st.upserted_sequences.empty() || !st.deleted_seq_ids.empty() ||
         !st.upserted_schemas.empty() || !st.deleted_schema_ids.empty() ||
-        !st.upserted_views.empty() || !st.deleted_view_ids.empty();
+        !st.upserted_views.empty() || !st.deleted_view_ids.empty() ||
+        !st.upserted_types.empty() || !st.deleted_type_ids.empty();
     if (any_ddl_mutation) {
       ddl_epoch_.fetch_add(1, std::memory_order_release);
     }

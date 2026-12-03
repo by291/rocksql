@@ -1534,6 +1534,8 @@ bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
     case TypeId::UUID:
     case TypeId::BYTEA:
     case TypeId::TEXT:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return false;

@@ -366,7 +366,7 @@ Result<double> ParseFloat8Text(std::string_view raw) {
 
 // Normalizes unparameterized `LogicalType{TypeId::NUMERIC}` (precision == 0)
 // to the default `NUMERIC(18, 6)` specification.
-constexpr LogicalType NormalizeNumericType(LogicalType t) noexcept {
+LogicalType NormalizeNumericType(LogicalType t) noexcept {
   if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
     return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
                                 LogicalType::kDefaultNumericScale);
@@ -1542,7 +1542,502 @@ Result<Value> ParseByteaText(std::string_view raw) {
   return Value::MakeBytea(std::move(out));
 }
 
+// Formats a non-null `ARRAY<T>` value in PostgreSQL `{...}` wire text syntax.
+std::string FormatArrayPgText(const std::vector<Value>& elems,
+                              const TimeZoneSpec* tz) {
+  std::string out;
+  out.push_back('{');
+  for (size_t i = 0; i < elems.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const Value& elem = elems[i];
+    if (elem.IsNull()) {
+      out.append("NULL");
+      continue;
+    }
+    if (elem.Type().id == TypeId::ARRAY) {
+      // Nested sub-arrays emit unquoted `{...}` per PostgreSQL `array_out`.
+      out.append(elem.ToPgText(tz));
+      continue;
+    }
+
+    const std::string raw = elem.ToPgText(tz);
+    bool needs_quote = raw.empty() || EqualsIgnoreCaseAscii(raw, "null");
+    if (!needs_quote) {
+      for (unsigned char ch : raw) {
+        if (ch <= ' ' || ch == '{' || ch == '}' || ch == ',' || ch == '"' ||
+            ch == '\\' || ch == '(' || ch == ')') {
+          needs_quote = true;
+          break;
+        }
+      }
+    }
+
+    if (!needs_quote) {
+      out.append(raw);
+    } else {
+      out.push_back('"');
+      for (char ch : raw) {
+        if (ch == '"' || ch == '\\') {
+          out.push_back('\\');
+        }
+        out.push_back(ch);
+      }
+      out.push_back('"');
+    }
+  }
+  out.push_back('}');
+  return out;
+}
+
+// Formats a non-null `STRUCT` (`RECORD`) value in PostgreSQL `(...)` syntax.
+std::string FormatStructPgText(const std::vector<Value>& fields,
+                               const TimeZoneSpec* tz) {
+  std::string out;
+  out.push_back('(');
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const Value& f = fields[i];
+    if (f.IsNull()) {
+      // PostgreSQL `record_out` represents NULL fields as empty between commas.
+      continue;
+    }
+
+    const std::string raw = f.ToPgText(tz);
+    bool needs_quote = raw.empty();
+    if (!needs_quote) {
+      for (unsigned char ch : raw) {
+        if (ch <= ' ' || ch == '(' || ch == ')' || ch == ',' || ch == '"' ||
+            ch == '\\') {
+          needs_quote = true;
+          break;
+        }
+      }
+    }
+
+    if (!needs_quote) {
+      out.append(raw);
+    } else {
+      out.push_back('"');
+      for (char ch : raw) {
+        if (ch == '"') {
+          out.append("\"\"");
+        } else if (ch == '\\') {
+          out.append("\\\\");
+        } else {
+          out.push_back(ch);
+        }
+      }
+      out.push_back('"');
+    }
+  }
+  out.push_back(')');
+  return out;
+}
+
+// Forward declaration for mutual recursion between array and struct parsers.
+Result<Value> ParseCompositeTextRec(const LogicalType& type,
+                                    std::string_view text, uint8_t depth);
+
+Result<Value> ParseArrayTextRec(const LogicalType& array_type,
+                                std::string_view raw, uint8_t depth) {
+  if (depth > LogicalType::kMaxNestingDepth) {
+    return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                         "array literal exceeds maximum nesting depth");
+  }
+  std::string_view s = TrimAsciiWhitespace(raw);
+
+  // Skip optional PostgreSQL explicit dimension header `[lo:hi]...=`.
+  if (!s.empty() && s.front() == '[') {
+    size_t pos = 0;
+    while (pos < s.size() && s[pos] == '[') {
+      const size_t close = s.find(']', pos + 1);
+      if (close == std::string_view::npos) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed array literal: \"" + std::string(raw) + "\"");
+      }
+      pos = close + 1;
+    }
+    if (pos >= s.size() || s[pos] != '=') {
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "malformed array literal: \"" + std::string(raw) + "\"");
+    }
+    s = TrimAsciiWhitespace(s.substr(pos + 1));
+  }
+
+  if (s.size() < 2 || s.front() != '{' || s.back() != '}') {
+    return Status::Error(
+        SqlState::INVALID_TEXT_REPRESENTATION,
+        "malformed array literal: \"" + std::string(raw) + "\"");
+  }
+
+  const LogicalType& elem_type = array_type.ArrayElemType();
+  const std::string_view inner = s.substr(1, s.size() - 2);
+  size_t pos = 0;
+  auto skip_ws = [&]() {
+    while (pos < inner.size() &&
+           (inner[pos] == ' ' || inner[pos] == '\t' || inner[pos] == '\n' ||
+            inner[pos] == '\r' || inner[pos] == '\v' || inner[pos] == '\f')) {
+      ++pos;
+    }
+  };
+
+  skip_ws();
+  std::vector<Value> elems;
+  if (pos == inner.size()) {
+    return Value::MakeArray(array_type, std::move(elems));
+  }
+
+  while (true) {
+    skip_ws();
+    if (pos >= inner.size() || inner[pos] == ',') {
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "malformed array literal: \"" + std::string(raw) + "\"");
+    }
+
+    if (inner[pos] == '{') {
+      if (elem_type.id != TypeId::ARRAY) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed array literal: unexpected nested '{' for " +
+                array_type.Name());
+      }
+      const size_t start = pos;
+      int brace_depth = 0;
+      bool in_quotes = false;
+      bool escaped = false;
+      while (pos < inner.size()) {
+        const char ch = inner[pos++];
+        if (in_quotes) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch == '\\') {
+            escaped = true;
+          } else if (ch == '"') {
+            in_quotes = false;
+          }
+          continue;
+        }
+        if (ch == '"') {
+          in_quotes = true;
+        } else if (ch == '{') {
+          ++brace_depth;
+        } else if (ch == '}') {
+          --brace_depth;
+          if (brace_depth == 0) {
+            break;
+          }
+        }
+      }
+      if (brace_depth != 0 || in_quotes) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed array literal: \"" + std::string(raw) + "\"");
+      }
+      auto sub = ParseArrayTextRec(elem_type, inner.substr(start, pos - start),
+                                   static_cast<uint8_t>(depth + 1));
+      if (!sub.ok()) {
+        return sub.status();
+      }
+      elems.push_back(std::move(sub).value());
+    } else if (inner[pos] == '"') {
+      ++pos;
+      std::string unescaped;
+      bool closed = false;
+      while (pos < inner.size()) {
+        const char ch = inner[pos++];
+        if (ch == '\\') {
+          if (pos >= inner.size()) {
+            return Status::Error(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                "malformed array literal: \"" + std::string(raw) + "\"");
+          }
+          unescaped.push_back(inner[pos++]);
+        } else if (ch == '"') {
+          closed = true;
+          break;
+        } else {
+          unescaped.push_back(ch);
+        }
+      }
+      if (!closed) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed array literal: \"" + std::string(raw) + "\"");
+      }
+      auto parsed = ParseCompositeTextRec(elem_type, unescaped,
+                                          static_cast<uint8_t>(depth + 1));
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      elems.push_back(std::move(parsed).value());
+    } else {
+      std::string token;
+      while (pos < inner.size() && inner[pos] != ',') {
+        const char ch = inner[pos++];
+        if (ch == '{' || ch == '}' || ch == '"') {
+          return Status::Error(
+              SqlState::INVALID_TEXT_REPRESENTATION,
+              "malformed array literal: \"" + std::string(raw) + "\"");
+        }
+        if (ch == '\\') {
+          if (pos >= inner.size()) {
+            return Status::Error(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                "malformed array literal: \"" + std::string(raw) + "\"");
+          }
+          token.push_back(inner[pos++]);
+        } else {
+          token.push_back(ch);
+        }
+      }
+      // Trim trailing unescaped ASCII whitespace on unquoted tokens.
+      while (!token.empty() &&
+             (token.back() == ' ' || token.back() == '\t' ||
+              token.back() == '\n' || token.back() == '\r' ||
+              token.back() == '\v' || token.back() == '\f')) {
+        token.pop_back();
+      }
+      if (token.empty()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed array literal: \"" + std::string(raw) + "\"");
+      }
+      if (EqualsIgnoreCaseAscii(token, "null")) {
+        elems.push_back(Value::Null(elem_type));
+      } else {
+        auto parsed = ParseCompositeTextRec(elem_type, token,
+                                            static_cast<uint8_t>(depth + 1));
+        if (!parsed.ok()) {
+          return parsed.status();
+        }
+        elems.push_back(std::move(parsed).value());
+      }
+    }
+
+    skip_ws();
+    if (pos == inner.size()) {
+      break;
+    }
+    if (inner[pos] != ',') {
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "malformed array literal: \"" + std::string(raw) + "\"");
+    }
+    ++pos;
+  }
+
+  return Value::MakeArray(array_type, std::move(elems));
+}
+
+Result<Value> ParseStructTextRec(const LogicalType& struct_type,
+                                 std::string_view raw, uint8_t depth) {
+  if (depth > LogicalType::kMaxNestingDepth) {
+    return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                         "composite literal exceeds maximum nesting depth");
+  }
+  const std::string_view s = TrimAsciiWhitespace(raw);
+  if (s.size() < 2 || s.front() != '(' || s.back() != ')') {
+    return Status::Error(
+        SqlState::INVALID_TEXT_REPRESENTATION,
+        "malformed record literal: \"" + std::string(raw) + "\"");
+  }
+
+  const auto& field_defs = struct_type.StructFields();
+  const std::string_view inner = s.substr(1, s.size() - 2);
+  if (field_defs.empty()) {
+    if (!inner.empty()) {
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "malformed record literal: too many columns in \"" +
+              std::string(raw) + "\"");
+    }
+    return Value::MakeStruct(struct_type, {});
+  }
+
+  std::vector<Value> values;
+  values.reserve(field_defs.size());
+  size_t pos = 0;
+
+  for (size_t idx = 0; idx < field_defs.size(); ++idx) {
+    const LogicalType& ftype = field_defs[idx].type;
+
+    if (pos == inner.size()) {
+      // Trailing empty field after final comma, e.g. `(1,)` -> field 1 is NULL.
+      values.push_back(Value::Null(ftype));
+      if (idx + 1 != field_defs.size()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed record literal: too few columns in \"" +
+                std::string(raw) + "\"");
+      }
+      break;
+    }
+
+    if (inner[pos] == ',') {
+      // Unquoted empty token -> SQL NULL.
+      values.push_back(Value::Null(ftype));
+      if (idx + 1 == field_defs.size()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed record literal: too many columns in \"" +
+                std::string(raw) + "\"");
+      }
+      ++pos;
+      continue;
+    }
+
+    bool was_quoted = false;
+    std::string token;
+    if (inner[pos] == '"') {
+      was_quoted = true;
+      ++pos;
+      bool closed = false;
+      while (pos < inner.size()) {
+        const char ch = inner[pos++];
+        if (ch == '"') {
+          if (pos < inner.size() && inner[pos] == '"') {
+            token.push_back('"');
+            ++pos;
+          } else {
+            closed = true;
+            break;
+          }
+        } else if (ch == '\\') {
+          if (pos >= inner.size()) {
+            return Status::Error(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                "malformed record literal: \"" + std::string(raw) + "\"");
+          }
+          token.push_back(inner[pos++]);
+        } else {
+          token.push_back(ch);
+        }
+      }
+      if (!closed) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed record literal: \"" + std::string(raw) + "\"");
+      }
+    } else {
+      while (pos < inner.size() && inner[pos] != ',') {
+        const char ch = inner[pos++];
+        if (ch == '\\') {
+          if (pos >= inner.size()) {
+            return Status::Error(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                "malformed record literal: \"" + std::string(raw) + "\"");
+          }
+          token.push_back(inner[pos++]);
+        } else {
+          token.push_back(ch);
+        }
+      }
+    }
+
+    if (!was_quoted && token.empty()) {
+      values.push_back(Value::Null(ftype));
+    } else {
+      auto parsed =
+          ParseCompositeTextRec(ftype, token, static_cast<uint8_t>(depth + 1));
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      values.push_back(std::move(parsed).value());
+    }
+
+    if (idx + 1 < field_defs.size()) {
+      if (pos >= inner.size() || inner[pos] != ',') {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed record literal: too few columns in \"" +
+                std::string(raw) + "\"");
+      }
+      ++pos;
+    } else {
+      if (pos != inner.size()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "malformed record literal: too many columns in \"" +
+                std::string(raw) + "\"");
+      }
+    }
+  }
+
+  return Value::MakeStruct(struct_type, std::move(values));
+}
+
+Result<Value> ParseCompositeTextRec(const LogicalType& type,
+                                    std::string_view text, uint8_t depth) {
+  if (type.id == TypeId::ARRAY) {
+    return ParseArrayTextRec(type, text, depth);
+  }
+  if (type.id == TypeId::STRUCT) {
+    return ParseStructTextRec(type, text, depth);
+  }
+  return Value::ParseFromText(type, text);
+}
+
 }  // namespace
+
+bool Value::CompositeValues::operator==(
+    const CompositeValues& other) const noexcept {
+  if (elements == other.elements) {
+    return true;
+  }
+  if (elements == nullptr || other.elements == nullptr) {
+    return false;
+  }
+  return *elements == *other.elements;
+}
+
+Value Value::MakeArray(LogicalType array_type, std::vector<Value> elems) {
+  assert(array_type.id == TypeId::ARRAY &&
+         "Value::MakeArray requires TypeId::ARRAY");
+  const LogicalType& elem_type = array_type.ArrayElemType();
+  for (Value& e : elems) {
+    if (e.IsNull()) {
+      if (!(e.Type() == elem_type)) {
+        e = Value::Null(elem_type);
+      }
+    }
+  }
+  auto ptr = std::make_shared<std::vector<Value>>(std::move(elems));
+  return Value(std::move(array_type), CompositeValues{std::move(ptr)});
+}
+
+Value Value::MakeStruct(LogicalType struct_type, std::vector<Value> fields) {
+  assert(struct_type.id == TypeId::STRUCT &&
+         "Value::MakeStruct requires TypeId::STRUCT");
+  const auto& defs = struct_type.StructFields();
+  assert(fields.size() == defs.size() &&
+         "Value::MakeStruct field count mismatch");
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (fields[i].IsNull() && !(fields[i].Type() == defs[i].type)) {
+      fields[i] = Value::Null(defs[i].type);
+    }
+  }
+  auto ptr = std::make_shared<std::vector<Value>>(std::move(fields));
+  return Value(std::move(struct_type), CompositeValues{std::move(ptr)});
+}
+
+const std::vector<Value>& Value::GetArray() const {
+  static const std::vector<Value> kEmpty;
+  const CompositeValues& cv = Expect<CompositeValues>(TypeId::ARRAY);
+  return (cv.elements != nullptr) ? *cv.elements : kEmpty;
+}
+
+const std::vector<Value>& Value::GetStruct() const {
+  static const std::vector<Value> kEmpty;
+  const CompositeValues& cv = Expect<CompositeValues>(TypeId::STRUCT);
+  return (cv.elements != nullptr) ? *cv.elements : kEmpty;
+}
 
 std::string Value::ToPgText(const TimeZoneSpec* tz) const {
   if (IsNull()) {
@@ -1639,6 +2134,12 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
     case TypeId::JSONB:
       return GetJsonb();
 
+    case TypeId::ARRAY:
+      return FormatArrayPgText(GetArray(), tz);
+
+    case TypeId::STRUCT:
+      return FormatStructPgText(GetStruct(), tz);
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return "NULL";
@@ -1723,6 +2224,12 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
       }
       return Value::MakeJsonb(std::move(canon).value());
     }
+
+    case TypeId::ARRAY:
+      return ParseArrayTextRec(type, text, /*depth=*/0);
+
+    case TypeId::STRUCT:
+      return ParseStructTextRec(type, text, /*depth=*/0);
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -2036,6 +2543,61 @@ Result<Value> Value::CastTo(LogicalType target) const {
       break;
     }
 
+    case TypeId::ARRAY: {
+      if (target.id == TypeId::ARRAY) {
+        const LogicalType& dst_elem = target.ArrayElemType();
+        const auto& src_elems = GetArray();
+        std::vector<Value> out_elems;
+        out_elems.reserve(src_elems.size());
+        for (const Value& e : src_elems) {
+          auto casted = e.CastTo(dst_elem);
+          if (!casted.ok()) {
+            return casted.status();
+          }
+          out_elems.push_back(std::move(casted).value());
+        }
+        return Value::MakeArray(target, std::move(out_elems));
+      }
+      if (target.id == TypeId::JSONB) {
+        auto node = jsonb::ValueToJsonbNode(*this);
+        if (!node.ok()) {
+          return node.status();
+        }
+        return Value::MakeJsonb(jsonb::SerializeJsonb(node.value()));
+      }
+      break;
+    }
+
+    case TypeId::STRUCT: {
+      if (target.id == TypeId::STRUCT) {
+        const auto& src_fields = GetStruct();
+        const auto& dst_defs = target.StructFields();
+        if (src_fields.size() != dst_defs.size()) {
+          return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                                "cannot cast type {} to {}", type_.Name(),
+                                target.Name());
+        }
+        std::vector<Value> out_fields;
+        out_fields.reserve(dst_defs.size());
+        for (size_t i = 0; i < dst_defs.size(); ++i) {
+          auto casted = src_fields[i].CastTo(dst_defs[i].type);
+          if (!casted.ok()) {
+            return casted.status();
+          }
+          out_fields.push_back(std::move(casted).value());
+        }
+        return Value::MakeStruct(target, std::move(out_fields));
+      }
+      if (target.id == TypeId::JSONB) {
+        auto node = jsonb::ValueToJsonbNode(*this);
+        if (!node.ok()) {
+          return node.status();
+        }
+        return Value::MakeJsonb(jsonb::SerializeJsonb(node.value()));
+      }
+      break;
+    }
+
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
@@ -2274,6 +2836,7 @@ Result<PgInterval> DivideInterval(const PgInterval& iv, double divisor) {
   }
   return ScaleInterval(iv, 1.0 / divisor);
 }
+
 
 }  // namespace datetime_utils
 
