@@ -108,4 +108,5 @@
   1. [x] **R3 内存治理与高性能存储**：`TupleDataCollection` 紧凑行存储 + 向量化开放寻址 HashTable + `RowCodec` 直写 `DataChunk` + `MemoryManager (work_mem)` + `Sort / HashJoin / HashAgg / Distinct` 落盘。
   2. [x] **CBO 与物理属性**：等深直方图 + MCV + `AUTO-ANALYZE`；`PhysicalProperties`（Interesting Orders 消除 Sort、`TopN` 堆排序、`Backward Index Scan`、`Merge Join`）；等价类推导与 Outer Join 化简。
   3. [x] **高级分析 SQL**：窗口函数、`WITH RECURSIVE`、CTE 共享物化（DAG Plan）、`INTERSECT / EXCEPT`、`GROUPING SETS / ROLLUP / CUBE`、通用子查询去关联（Dependent Join / Mark Join / Single Join / `ANY`/`ALL` / `LATERAL`）。
-  4. [ ] **R4 & R5 终极形态**：`GlobalState / LocalState` 重构 + `Morsel-Driven` 单查询并行执行 + `Runtime Filter` 下推；`LogicalType::ExtraTypeInfo` 与一等公民 `ARRAY<T> / STRUCT`。
+  4a. [x] **R4 终极形态 (Phase 3.4a)**：`ParallelExecutor` + `GlobalState / LocalState` Morsel-Driven 单查询并行执行 + Blocked Bloom / Min-Max `Runtime Filter` 下推（含多 SST 区间分片、MemTable/RYOW 批次并行、并行 `HashAgg` 部分状态+原始分片对账、`Sort`/`TopN`/`Distinct`/`HashJoin` 并行合并、会话 TLS 透传与 SSI/GUC 完整兼容）。
+  4b. [ ] **R5 终极形态 (Phase 3.4b)**：`LogicalType::ExtraTypeInfo` 与一等公民 `ARRAY<T> / STRUCT` 复合类型体系。
