@@ -31,10 +31,18 @@ Read root `AGENTS.md` first. This file covers `optimizer`-specific invariants.
 - **Outer/Semi/Anti/CTE barriers**:
   - Do not push predicates across `OUTER` join boundaries in ways that change NULL-extended rows, or fuse filters into `CTE_SCAN`/`WORK_TABLE_SCAN` in `equivalence_class.cpp` without preserving semantics.
   - Respect `snapshot_read_ts`: skip any secondary index with `created_commit_ts > snapshot_read_ts`.
+- **LogicalProperties & CTE Propagation (`logical_properties.{hpp,cpp}`, `cost_model.{hpp,cpp}`)**:
+  - `LogicalPropertyDeriver` is a non-intrusive, scoped O(N) memoizer keyed by `const LogicalPlanNode*` — **NEVER** store mutable `LogicalProperties` on `LogicalPlanNode` itself, and **ALWAYS** construct a fresh `LogicalPropertyDeriver` after mutating a subtree in place (e.g., `intra_leaf_preds` pushdown in `join_order.cpp`).
+  - Keep `logical_properties.hpp` lightweight: never include `selectivity_estimator.hpp`, `outer_join_simplify.hpp`, or `optimizer_internal.hpp` from the header.
+  - Enforce PG `NULLS DISTINCT` uniqueness (`UniqueKey::nulls_distinct`) vs strict `IS NOT DISTINCT FROM` uniqueness; gate all unique index constraints by `created_commit_ts <= snapshot_read_ts`.
+  - Keep `IsExactFdType(LogicalType)` strict: never derive equality/computed FDs over `FLOAT8`, `INTERVAL`, `JSONB`, or composites containing them (values comparing SQL-equal can have distinct representations).
+  - Never conflate statistical `TableStats::row_count == 0` with semantic `known_empty == true` (only provably empty trees like `LogicalValues{}`, `Filter(FALSE)`, `LIMIT 0`, etc. set `known_empty`).
+  - Maintain strict separation between `cte_producers` (`CTE_ANCHOR -> CTE_SCAN`) and `work_table_producers` (`RECURSIVE_UNION -> WORK_TABLE_SCAN`) since materialized recursive CTEs share the same `cte_id`.
+  - In `PhysicalPlanner::CompileSubqueryPhysicalPlan`, always clear `stats = nullptr` and `logical_props = nullptr` on the child `OptimizerContext` (each subquery is freshly re-optimized and must never collide with outer memo addresses) while retaining `cte_props` and `physical_cte_stats` for enclosing CTE visibility.
 - **Cost model & physical properties sync**:
-  - Keep all 4 switches in `cost_model.cpp` exhaustive for every `LogicalPlanKind`.
+  - Keep all switches in `cost_model.cpp` and `logical_properties.cpp` exhaustive for every `LogicalPlanKind` / `PhysicalPlanKind`.
   - Keep `physical_properties.{hpp,cpp}` aligned with `physical_planner.cpp` for sort elimination (`MergeJoin`, `Window`, `ORDER BY`, `Backward Index Scan`).
   - Keep `param_substitution.cpp` exhaustive for every `BoundExprKind`/`LogicalPlanKind`.
 
 ## Targeted Tests
-`ctest --test-dir build -R "OptimizerContextRewriteLoopTest|OptimizerGucTest|ReviewFindingsRegressionSuite|StatsCostTest|JoinOrder|IndexSelection|Equiv|OuterJoin|Decorrelat|Pruning|Property" -j 4 --output-on-failure`
+`ctest --test-dir build -R "LogicalPropertiesTest|CteStatsPropagationTest|OptimizerContextRewriteLoopTest|OptimizerGucTest|ReviewFindingsRegressionSuite|StatsCostTest|JoinOrder|IndexSelection|Equiv|OuterJoin|Decorrelat|Pruning|Property" -j 4 --output-on-failure`

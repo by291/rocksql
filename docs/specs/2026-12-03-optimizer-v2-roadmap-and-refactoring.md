@@ -26,7 +26,7 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 ### 1. Optimizer Infrastructure & Context
 - [x] `OptimizerContext` & `CostParameters` (`work_mem`, `max_parallel_workers`, cost weights, `enable_hashjoin`/`enable_mergejoin`/`enable_indexscan`/`enable_inlj`/`enable_seqscan`/`enable_nestloop`/`enable_runtime_filter` GUCs)
 - [x] Bounded fixed-point Rewrite Group loop (replacing static 1-shot pass array)
-- [ ] `LogicalProperties` derivation & cache (`estimated_rows`, column stats, `CTE_ANCHOR -> CTE_SCAN` stats/constraint propagation, `unique_keys`, `non_null_bindings`, `functional_dependencies`)
+- [x] `LogicalProperties` derivation & cache (`estimated_rows`, column stats, `CTE_ANCHOR -> CTE_SCAN` stats/constraint propagation, `unique_keys`, `non_null_bindings`, `functional_dependencies`)
 
 ### 2. Logical Rewrites & Semantic Optimization (RBO)
 - [ ] Cross-`LogicalAggregate` predicate pushdown (`HAVING`/outer filters referencing only the intersection of all `GROUPING SETS`)
@@ -139,7 +139,7 @@ flowchart TD
 | Phase | Milestone | Bottleneck | Status | Spec / Plan | Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | **4.1a** | `OptimizerContext`, `CostParameters` & Iterative Rewrite Group | B1, B4-a | `[x]` Done | [Spec](2026-12-03-p4-1a-optimizer-context-and-rewrite-loop-design.md) / [Plan](../plans/2026-12-03-p4-1a-optimizer-context-and-rewrite-loop.md) | Shipped & verified (`a3f95c9`..`5e57caa`, 613+77 tests) |
-| **4.1b** | `LogicalProperties` Derivation Cache & CTE Stats/Constraint Propagation | B3 | `[~]` Design Ready | [Spec](2026-12-04-p4-1b-logical-properties-and-cte-propagation-design.md) / [Plan](../plans/2026-12-04-p4-1b-logical-properties-and-cte-propagation.md) | Passed independent `pro` Builder Check (C1–C6, I1–I6, M1–M6) |
+| **4.1b** | `LogicalProperties` Derivation Cache & CTE Stats/Constraint Propagation | B3 | `[x]` Done | [Spec](2026-12-04-p4-1b-logical-properties-and-cte-propagation-design.md) / [Plan](../plans/2026-12-04-p4-1b-logical-properties-and-cte-propagation.md) | Shipped (`4eb7c3e`..`b028ca0`; passed independent `pro` Builder Check & Code Review) |
 | **4.2a** | Cross-Boundary Predicate Pushdown, EC Ranges & `OR`/`IN` Rewrites | — | `[ ]` Pending | — | Can interleave with 4.1b/4.3a |
 | **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[ ]` Pending | — | Depends on 4.1b `unique_keys`/FD |
 | **4.3a** | Extended Multi-Column Statistics | — | `[ ]` Pending | — | Independent |
