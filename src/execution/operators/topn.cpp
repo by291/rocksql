@@ -246,10 +246,70 @@ std::vector<BoundOrderByItem> TopNSink::CloneOrderByForFallback() const {
   return cloned;
 }
 
+Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
+  if (dst_sort == nullptr || src_topn == nullptr || src_topn->heap.empty()) {
+    return Status::Ok();
+  }
+
+  // Filter out any slots already moved into a parent heap during mid-combine
+  // spill transitions so we never dereference a null `HeapEntry`.
+  std::vector<size_t> live_heap;
+  live_heap.reserve(src_topn->heap.size());
+  for (size_t idx : src_topn->heap) {
+    if (idx < src_topn->slots.size() && src_topn->slots[idx] != nullptr) {
+      live_heap.push_back(idx);
+    }
+  }
+  if (live_heap.empty()) {
+    return Status::Ok();
+  }
+
+  const TopNAscendingLess asc_comp{
+      &src_topn->layout, src_topn->order_specs, &src_topn->slots};
+  std::sort(live_heap.begin(), live_heap.end(), asc_comp);
+
+  SequentialSpillFile& sf = dst_sort->ActiveSpillFile();
+  const uint64_t start_offset = sf.CurrentWriteOffset();
+  std::string rec_buf;
+  rec_buf.reserve(src_topn->layout.row_width() + 64);
+
+  for (size_t i = 0; i < live_heap.size(); ++i) {
+    if ((i % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    const size_t slot_idx = live_heap[i];
+    if (Status st = src_topn->layout.SerializeRow(
+            src_topn->slots[slot_idx]->row.Data(), &rec_buf);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = sf.AppendRecord(rec_buf); !st.ok()) {
+      return st;
+    }
+  }
+
+  if (Status st = sf.Flush(); !st.ok()) {
+    return st;
+  }
+
+  const uint64_t end_offset = sf.CurrentWriteOffset();
+  dst_sort->runs.push_back(SortState::SortRun{
+      .file_idx = 0,
+      .start_offset = start_offset,
+      .end_offset = end_offset,
+      .row_count = static_cast<uint64_t>(live_heap.size()),
+      .run_id = dst_sort->next_run_id++,
+  });
+  dst_sort->tracker.RecordSpill(end_offset - start_offset, 1);
+  return Status::Ok();
+}
+
 Result<SinkResult> TopNSink::TransitionToSpillFallback(const DataChunk& chunk,
                                                        size_t trigger_row) {
   // 1. Construct internal `SortState` (`telemetry = nullptr`) + `SortSink`
-  //    (zero resident memory allocated yet; configures `spill_file`).
+  //    (zero resident memory allocated yet).
   state_->fallback_sort = std::make_shared<SortState>(
       exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
   fallback_sink_ = std::make_unique<SortSink>(
@@ -257,51 +317,11 @@ Result<SinkResult> TopNSink::TransitionToSpillFallback(const DataChunk& chunk,
       exec_ctx_);
 
   // 2. Sort the currently buffered heap entries ascending by `(key, seq)` and
-  //    flush them directly into `fallback_sort->spill_file` as `SortRun 0`
-  //    (`run_id = 0`, `next_run_id = 1`). Every subsequent row consumed by
-  //    `fallback_sink_` will carry `run_id >= 1`, preserving exact arrival
-  //    stability across the handoff!
-  if (!state_->heap.empty()) {
-    const TopNAscendingLess asc_comp{
-        &state_->layout, state_->order_specs, &state_->slots};
-    std::sort(state_->heap.begin(), state_->heap.end(), asc_comp);
-
-    const uint64_t start_offset =
-        state_->fallback_sort->spill_file.CurrentWriteOffset();
-    std::string rec_buf;
-    rec_buf.reserve(state_->layout.row_width() + 64);
-
-    for (size_t i = 0; i < state_->heap.size(); ++i) {
-      if ((i % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
-        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-          return st;
-        }
-      }
-      const size_t slot_idx = state_->heap[i];
-      if (Status st = state_->layout.SerializeRow(
-              state_->slots[slot_idx]->row.Data(), &rec_buf);
-          !st.ok()) {
-        return st;
-      }
-      if (Status st = state_->fallback_sort->spill_file.AppendRecord(rec_buf);
-          !st.ok()) {
-        return st;
-      }
-    }
-
-    if (Status st = state_->fallback_sort->spill_file.Flush(); !st.ok()) {
-      return st;
-    }
-
-    const uint64_t end_offset =
-        state_->fallback_sort->spill_file.CurrentWriteOffset();
-    state_->fallback_sort->runs.push_back(SortState::SortRun{
-        .start_offset = start_offset,
-        .end_offset = end_offset,
-        .row_count = static_cast<uint64_t>(state_->heap.size()),
-        .run_id = state_->fallback_sort->next_run_id++,
-    });
-    state_->fallback_sort->tracker.RecordSpill(end_offset - start_offset, 1);
+  //    flush them directly into `fallback_sort->ActiveSpillFile()` as
+  //    `SortRun 0` (`run_id = 0`, `next_run_id = 1`).
+  if (Status st = FlushHeapToSortRun(state_->fallback_sort.get(), state_.get());
+      !st.ok()) {
+    return st;
   }
 
   // 3. Free ALL TopN heap memory BEFORE feeding remaining rows to
@@ -496,6 +516,225 @@ Status TopNSink::Finalize() {
 
   state_->finalized = true;
   state_->ReportTelemetry();
+  return Status::Ok();
+}
+
+std::unique_ptr<TopNSink> TopNSink::CreateWorkerSink() const {
+  auto local_state = std::make_shared<TopNState>(
+      state_->limit_opt,
+      (state_->offset_val > 0) ? std::optional<int64_t>(state_->offset_val)
+                               : std::nullopt,
+      exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  return std::make_unique<TopNSink>(
+      std::move(local_state), CloneOrderByForFallback(), schema_types_,
+      exec_ctx_);
+}
+
+Status TopNSink::CombineWorkerSinks(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
+  if (state_ == nullptr || worker_sinks == nullptr ||
+      state_->mode == TopNState::Mode::ZERO_LIMIT) {
+    return Status::Ok();
+  }
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      for (auto& s : *worker_sinks) {
+        if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
+          if (w->state_) {
+            w->state_->Cleanup();
+          }
+        }
+      }
+      state_->Cleanup();
+      return st;
+    }
+  }
+
+  bool any_fallback = (state_->mode == TopNState::Mode::FALLBACK_SORT);
+  for (auto& s : *worker_sinks) {
+    if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
+      if (w->state_ != nullptr &&
+          w->state_->mode == TopNState::Mode::FALLBACK_SORT) {
+        any_fallback = true;
+        break;
+      }
+    }
+  }
+
+  auto ensure_fallback_ready = [&]() -> Status {
+    if (state_->mode == TopNState::Mode::FALLBACK_SORT) {
+      return Status::Ok();
+    }
+    state_->fallback_sort = std::make_shared<SortState>(
+        exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+    fallback_sink_ = std::make_unique<SortSink>(
+        state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
+        exec_ctx_);
+    if (!state_->heap.empty()) {
+      if (Status st =
+              FlushHeapToSortRun(state_->fallback_sort.get(), state_.get());
+          !st.ok()) {
+        return st;
+      }
+    }
+    state_->ReleaseHeapMemory();
+    state_->mode = TopNState::Mode::FALLBACK_SORT;
+    return Status::Ok();
+  };
+
+  auto merge_worker_into_fallback = [&](TopNSink* w) -> Status {
+    if (w == nullptr || w->state_ == nullptr) {
+      return Status::Ok();
+    }
+    if (Status st = ensure_fallback_ready(); !st.ok()) {
+      return st;
+    }
+
+    if (w->state_->mode == TopNState::Mode::HEAP) {
+      if (!w->state_->heap.empty()) {
+        if (Status st = FlushHeapToSortRun(state_->fallback_sort.get(),
+                                           w->state_.get());
+            !st.ok()) {
+          return st;
+        }
+      }
+      w->state_->Cleanup();
+      return Status::Ok();
+    }
+
+    // Worker ran in `FALLBACK_SORT`: delegate directly to `SortSink::Combine`!
+    std::vector<std::unique_ptr<PhysicalSink>> single_sort;
+    single_sort.push_back(std::move(w->fallback_sink_));
+    Status st = fallback_sink_->CombineWorkerSinks(&single_sort);
+    w->state_->Cleanup();
+    return st;
+  };
+
+  if (any_fallback) {
+    for (auto& s : *worker_sinks) {
+      if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
+        if (Status st = merge_worker_into_fallback(w); !st.ok()) {
+          for (auto& rem : *worker_sinks) {
+            if (auto* rw = dynamic_cast<TopNSink*>(rem.get())) {
+              if (rw->state_) {
+                rw->state_->Cleanup();
+              }
+            }
+          }
+          state_->Cleanup();
+          return st;
+        }
+      }
+    }
+    return Status::Ok();
+  }
+
+  // All workers stayed in `Mode::HEAP`: merge each worker's <= K entries into
+  // global bounded heap (falling back to `FALLBACK_SORT` cleanly if global
+  // `work_mem` is exceeded on wide rows).
+  const TopNMaxHeapLess heap_comp{&state_->layout, state_->order_specs,
+                                  &state_->slots};
+  const bool can_spill =
+      (exec_ctx_ != nullptr && !exec_ctx_->spill_dir.empty());
+
+  for (auto& s : *worker_sinks) {
+    auto* w = dynamic_cast<TopNSink*>(s.get());
+    if (w == nullptr || w->state_ == nullptr) {
+      continue;
+    }
+    if (state_->mode == TopNState::Mode::FALLBACK_SORT) {
+      if (Status st = merge_worker_into_fallback(w); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      continue;
+    }
+
+    // Sort worker's bounded heap ascending by `(key, seq)` before merging so
+    // ties within a worker preserve exact original arrival order AND we can
+    // early-break as soon as `cmp >= 0` against the full global heap.
+    if (!w->state_->heap.empty()) {
+      const TopNAscendingLess w_asc{
+          &w->state_->layout, w->state_->order_specs, &w->state_->slots};
+      std::sort(w->state_->heap.begin(), w->state_->heap.end(), w_asc);
+    }
+
+    for (size_t i = 0; i < w->state_->heap.size(); ++i) {
+      const size_t w_slot = w->state_->heap[i];
+      auto& src_entry = w->state_->slots[w_slot];
+      if (!src_entry) {
+        continue;
+      }
+
+      const uint64_t need_bytes = src_entry->tracked_bytes;
+      if (state_->slots.size() < state_->heap_capacity) {
+        if (can_spill && state_->tracker.ShouldSpill(need_bytes)) {
+          if (Status st = ensure_fallback_ready(); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          // Remaining entries of `w` (including `i`..end) flush via fallback!
+          if (Status st = FlushHeapToSortRun(state_->fallback_sort.get(),
+                                             w->state_.get());
+              !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          break;
+        }
+        state_->tracker.Reserve(need_bytes);
+        w->state_->tracker.Release(need_bytes);
+        src_entry->seq = state_->next_seq++;
+        const size_t dst_slot = state_->slots.size();
+        state_->slots.push_back(std::move(src_entry));
+        state_->heap.push_back(dst_slot);
+        std::push_heap(state_->heap.begin(), state_->heap.end(), heap_comp);
+        continue;
+      }
+
+      const size_t worst_slot = state_->heap.front();
+      const int cmp = state_->layout.CompareRows(
+          src_entry->row.Data(), state_->slots[worst_slot]->row.Data(),
+          state_->order_specs);
+      if (cmp >= 0) {
+        break;
+      }
+
+      const uint64_t old_bytes = state_->slots[worst_slot]->tracked_bytes;
+      if (need_bytes > old_bytes) {
+        const uint64_t delta = need_bytes - old_bytes;
+        if (can_spill && state_->tracker.ShouldSpill(delta)) {
+          if (Status st = ensure_fallback_ready(); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          if (Status st = FlushHeapToSortRun(state_->fallback_sort.get(),
+                                             w->state_.get());
+              !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          break;
+        }
+        state_->tracker.Reserve(delta);
+      } else if (old_bytes > need_bytes) {
+        state_->tracker.Release(old_bytes - need_bytes);
+      }
+      w->state_->tracker.Release(need_bytes);
+      src_entry->seq = state_->next_seq++;
+      std::pop_heap(state_->heap.begin(), state_->heap.end(), heap_comp);
+      state_->slots[worst_slot] = std::move(src_entry);
+      std::push_heap(state_->heap.begin(), state_->heap.end(), heap_comp);
+    }
+
+    w->state_->Cleanup();
+  }
+
   return Status::Ok();
 }
 

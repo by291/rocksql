@@ -13,9 +13,11 @@
 //   - Union Breaker:   `UnionState`, `UnionSink`, `UnionSource`
 // =============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -41,6 +43,8 @@ class Catalog;
 class Transaction;
 class TxnIterator;
 
+struct SeqScanGlobalState;
+
 // Sequential MVCC table scan decoding only the column indices retained after
 // Planner column pruning directly from `TxnIterator` into columnar `Vector`s.
 class PhysicalSeqScan final : public PhysicalSource {
@@ -63,12 +67,23 @@ class PhysicalSeqScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
- private:
+  // Initializes shared parallel morsel state on the coordinator thread
+  // (checking Runtime Filter empty short-circuit, registering SSI read range
+  // ONCE via `RecordSsiReadRange`, and selecting Mode A multi-SST interior
+  // splits vs Mode B value-only batched morsels).
+  [[nodiscard]] Result<std::shared_ptr<SeqScanGlobalState>> CreateGlobalState(
+      uint32_t num_workers) const;
+
+  // Spawns a worker-local source drawing morsels from `global_state`.
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<SeqScanGlobalState> global_state) const;
+
   struct ActiveRuntimeFilter {
     std::shared_ptr<const RuntimeFilterState> state;
     uint32_t probe_col_idx = 0;
   };
 
+ private:
   void ResolveRuntimeFilters();
 
   std::shared_ptr<const TableCatalogEntry> table_;
@@ -89,6 +104,45 @@ class PhysicalSeqScan final : public PhysicalSource {
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
+};
+
+// Shared morsel coordinator for parallel `PhysicalSeqScan` stages:
+//   - Mode A (`use_range_morsels == true`): multi-SST interior key-range
+//     morsels claimed lock-free via `next_range_idx` and read via
+//     `txn->ScanRangeNoSsi`.
+//   - Mode B (`use_range_morsels == false`): MemTable / single-SST fallback
+//     where one `TxnIterator` under `iter_mu` hands out value-only raw batches
+//     (`<= 1024` rows) decoded and Runtime-Filtered in parallel across workers.
+struct SeqScanGlobalState {
+  struct KeyRange {
+    std::string start_key;
+    std::string end_key;
+  };
+
+  ~SeqScanGlobalState() noexcept;
+  void Close() noexcept;
+
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::vector<uint32_t> projected_col_indices;
+  std::vector<LogicalType> full_schema_types;
+  std::vector<LogicalType> output_types;
+  const Transaction* txn = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+
+  std::vector<PhysicalSeqScan::ActiveRuntimeFilter> active_rfs;
+  bool short_circuited = false;
+
+  // Mode A: disjoint `[start_key, end_key)` morsels from SST interior splits.
+  bool use_range_morsels = false;
+  std::vector<KeyRange> key_ranges;
+  std::atomic<size_t> next_range_idx{0};
+
+  // Mode B: shared iterator handing out raw value-only batches under `iter_mu`.
+  std::mutex iter_mu;
+  std::unique_ptr<TxnIterator> shared_iter;
+  bool iter_exhausted = false;
 };
 
 // Materializes live `pg_catalog` metadata rows from `Catalog*` on demand in
@@ -273,6 +327,11 @@ class PhysicalFilter final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
 
+  [[nodiscard]] std::unique_ptr<PhysicalFilter> CloneForWorker() const {
+    return std::make_unique<PhysicalFilter>(
+        predicate_ ? predicate_->Clone() : nullptr, output_types_, exec_ctx_);
+  }
+
  private:
   std::unique_ptr<BoundExpr> predicate_;
   std::vector<LogicalType> output_types_;
@@ -294,6 +353,16 @@ class PhysicalProjection final : public PhysicalOperator {
 
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
+
+  [[nodiscard]] std::unique_ptr<PhysicalProjection> CloneForWorker() const {
+    std::vector<std::unique_ptr<BoundExpr>> cloned;
+    cloned.reserve(expressions_.size());
+    for (const auto& e : expressions_) {
+      cloned.push_back(e ? e->Clone() : nullptr);
+    }
+    return std::make_unique<PhysicalProjection>(std::move(cloned),
+                                                output_types_, exec_ctx_);
+  }
 
  private:
   std::vector<std::unique_ptr<BoundExpr>> expressions_;

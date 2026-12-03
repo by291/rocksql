@@ -305,6 +305,238 @@ Status DistinctSink::Finalize() {
   return Status::Ok();
 }
 
+std::unique_ptr<DistinctSink> DistinctSink::CreateWorkerSink() const {
+  auto local_state = std::make_shared<DistinctState>(exec_ctx_, /*tel=*/nullptr,
+                                                     /*node=*/nullptr);
+  return std::make_unique<DistinctSink>(std::move(local_state), schema_types_,
+                                        exec_ctx_);
+}
+
+Status DistinctSink::CombineWorkerSinks(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
+  if (state_ == nullptr || worker_sinks == nullptr) {
+    return Status::Ok();
+  }
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      for (auto& s : *worker_sinks) {
+        if (auto* w = dynamic_cast<DistinctSink*>(s.get())) {
+          if (w->state_) {
+            w->state_->Cleanup();
+          }
+        }
+      }
+      state_->Cleanup();
+      return st;
+    }
+  }
+
+  bool any_spilled = state_->spilled;
+  for (auto& s : *worker_sinks) {
+    if (auto* w = dynamic_cast<DistinctSink*>(s.get())) {
+      if (w->state_ != nullptr && w->state_->spilled) {
+        any_spilled = true;
+        break;
+      }
+    }
+  }
+
+  const RowLayout& layout = state_->layout;
+  const uint64_t seed0 = HashSeedForDepth(0);
+  std::string jsonb_scratch;
+  std::string spill_buf;
+
+  auto ensure_spilled = [&]() -> Status {
+    if (state_->spilled) {
+      return Status::Ok();
+    }
+    return TransitionToSpill(&jsonb_scratch, &spill_buf);
+  };
+
+  auto spill_local_into_global = [&](DistinctState* local) -> Status {
+    if (Status st = ensure_spilled(); !st.ok()) {
+      return st;
+    }
+    if (local->spilled) {
+      // Concatenate matching partition `[0..15]` files into ONE single global
+      // `sink_partitions[p]` per partition (C3) and immediately unlink locals.
+      for (size_t p = 0; p < local->sink_partitions.size() &&
+                         p < state_->sink_partitions.size();
+           ++p) {
+        SequentialSpillFile& src_part = local->sink_partitions[p];
+        if (src_part.RecordCount() == 0) {
+          src_part.Reset();
+          continue;
+        }
+        if (Status st = src_part.Flush(); !st.ok()) {
+          return st;
+        }
+        SequentialSpillFile::Reader reader = src_part.NewReader();
+        while (reader.Valid()) {
+          if (Status st =
+                  state_->sink_partitions[p].AppendRecord(reader.Payload());
+              !st.ok()) {
+            return st;
+          }
+          reader.Next();
+        }
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
+        reader = SequentialSpillFile::Reader{};
+        src_part.Reset();
+      }
+      return Status::Ok();
+    }
+
+    if (local->tuples != nullptr) {
+      const uint64_t lcount = local->tuples->RowCount();
+      for (uint64_t row_id = 0; row_id < lcount; ++row_id) {
+        if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+        const uint8_t* ptr = local->tuples->RowPtr(row_id);
+        const uint64_t h = layout.HashCompactRow(ptr, seed0, &jsonb_scratch);
+        if (Status st = layout.SerializeRow(ptr, &spill_buf); !st.ok()) {
+          return st;
+        }
+        if (Status st =
+                state_->sink_partitions[PartitionOfHash(h)].AppendRecord(
+                    spill_buf);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+    return Status::Ok();
+  };
+
+  if (any_spilled) {
+    for (auto& s : *worker_sinks) {
+      auto* w = dynamic_cast<DistinctSink*>(s.get());
+      if (w == nullptr || w->state_ == nullptr) {
+        continue;
+      }
+      Status st = spill_local_into_global(w->state_.get());
+      w->state_->Cleanup();
+      if (!st.ok()) {
+        for (auto& rem : *worker_sinks) {
+          if (auto* rw = dynamic_cast<DistinctSink*>(rem.get())) {
+            if (rw->state_) {
+              rw->state_->Cleanup();
+            }
+          }
+        }
+        state_->Cleanup();
+        return st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  // In-memory HT merge (transitioning seamlessly to 16-way spill if combined
+  // unique rows cross `work_mem`).
+  for (auto& s : *worker_sinks) {
+    auto* w = dynamic_cast<DistinctSink*>(s.get());
+    if (w == nullptr || w->state_ == nullptr) {
+      continue;
+    }
+    if (state_->spilled) {
+      Status st = spill_local_into_global(w->state_.get());
+      w->state_->Cleanup();
+      if (!st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      continue;
+    }
+
+    if (w->state_->tuples != nullptr) {
+      const uint64_t lcount = w->state_->tuples->RowCount();
+      for (uint64_t row_id = 0; row_id < lcount; ++row_id) {
+        if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        const uint8_t* ptr = w->state_->tuples->RowPtr(row_id);
+        const uint64_t h = layout.HashCompactRow(ptr, seed0, &jsonb_scratch);
+
+        if (state_->spilled) {
+          if (Status st = layout.SerializeRow(ptr, &spill_buf); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          if (Status st =
+                  state_->sink_partitions[PartitionOfHash(h)].AppendRecord(
+                      spill_buf);
+              !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          continue;
+        }
+
+        const uint64_t* found = state_->ht.Find(h, [&](uint64_t existing_id) {
+          return layout.EqualCompactRows(state_->tuples->RowPtr(existing_id),
+                                         ptr);
+        });
+        if (found != nullptr) {
+          continue;
+        }
+
+        const uint64_t growth_bytes = state_->ht.NextGrowthBytes();
+        if (!state_->spill_dir.empty() && state_->tuples->RowCount() > 0 &&
+            state_->tracker.ShouldSpill(growth_bytes)) {
+          if (Status st = TransitionToSpill(&jsonb_scratch, &spill_buf);
+              !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          if (Status st = layout.SerializeRow(ptr, &spill_buf); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          if (Status st =
+                  state_->sink_partitions[PartitionOfHash(h)].AppendRecord(
+                      spill_buf);
+              !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+          continue;
+        }
+
+        const uint64_t new_id = state_->tuples->AppendCompactRow(ptr);
+        (void)state_->ht.InsertUnique(h, new_id);
+
+        if (!state_->spill_dir.empty() && state_->tuples->RowCount() > 0 &&
+            state_->tracker.ShouldSpill()) {
+          if (Status st = TransitionToSpill(&jsonb_scratch, &spill_buf);
+              !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+      }
+    }
+    w->state_->Cleanup();
+  }
+
+  return Status::Ok();
+}
+
 // =============================================================================
 // DistinctSource
 // =============================================================================

@@ -138,12 +138,22 @@ void SortState::ReportTelemetry() noexcept {
   reported_spill_runs = total_runs;
 }
 
+SequentialSpillFile& SortState::ActiveSpillFile() {
+  if (spill_files.empty()) {
+    spill_files.emplace_back(spill_dir, "sort_runs");
+  }
+  return spill_files[0];
+}
+
 void SortState::Cleanup() noexcept {
   // Always destroy merge cursors holding raw fd references strictly BEFORE
-  // closing and unlinking `spill_file`.
+  // closing and unlinking `spill_files` (I6).
   merge_heap.clear();
   merge_cursors.clear();
-  spill_file.Reset();
+  for (SequentialSpillFile& sf : spill_files) {
+    sf.Reset();
+  }
+  spill_files.clear();
   runs.clear();
   std::vector<uint64_t>().swap(sorted_perm);
 
@@ -194,10 +204,6 @@ SortSink::SortSink(std::shared_ptr<SortState> state,
   state_->layout = RowLayout(std::move(combined_types));
   state_->in_mem_tuples =
       std::make_unique<TupleDataCollection>(state_->layout, &state_->tracker);
-
-  if (!state_->spill_dir.empty()) {
-    state_->spill_file.Configure(state_->spill_dir, "sort_runs");
-  }
 }
 
 Status SortSink::FlushInMemoryRun() {
@@ -226,7 +232,8 @@ Status SortSink::FlushInMemoryRun() {
     }
   }
 
-  const uint64_t start_offset = state_->spill_file.CurrentWriteOffset();
+  SequentialSpillFile& sf = state_->ActiveSpillFile();
+  const uint64_t start_offset = sf.CurrentWriteOffset();
   std::string rec_buf;
   rec_buf.reserve(layout.row_width() + 64);
 
@@ -241,17 +248,18 @@ Status SortSink::FlushInMemoryRun() {
         !st.ok()) {
       return st;
     }
-    if (Status st = state_->spill_file.AppendRecord(rec_buf); !st.ok()) {
+    if (Status st = sf.AppendRecord(rec_buf); !st.ok()) {
       return st;
     }
   }
 
-  if (Status st = state_->spill_file.Flush(); !st.ok()) {
+  if (Status st = sf.Flush(); !st.ok()) {
     return st;
   }
 
-  const uint64_t end_offset = state_->spill_file.CurrentWriteOffset();
+  const uint64_t end_offset = sf.CurrentWriteOffset();
   state_->runs.push_back(SortState::SortRun{
+      .file_idx = 0,
       .start_offset = start_offset,
       .end_offset = end_offset,
       .row_count = n,
@@ -300,7 +308,8 @@ Status SortSink::CompactRunsIfNeeded() {
 
       for (size_t i = group_start; i < group_end; ++i) {
         auto cursor = std::make_unique<SortState::MergeCursor>();
-        auto init_res = InitMergeCursor(&state_->spill_file, state_->runs[i],
+        const SortState::SortRun& run = state_->runs[i];
+        auto init_res = InitMergeCursor(&state_->spill_files[run.file_idx], run,
                                         layout, cursor.get());
         if (!init_res.ok()) {
           return init_res.status();
@@ -356,6 +365,7 @@ Status SortSink::CompactRunsIfNeeded() {
 
       const uint64_t end_offset = replacement.CurrentWriteOffset();
       next_runs.push_back(SortState::SortRun{
+          .file_idx = 0,
           .start_offset = start_offset,
           .end_offset = end_offset,
           .row_count = merged_rows,
@@ -364,8 +374,13 @@ Status SortSink::CompactRunsIfNeeded() {
       state_->tracker.RecordSpill(end_offset - start_offset, 1);
     }
 
-    // All `group_cursors` have exited scope cleanly; safe to swap & unlink.
-    state_->spill_file = std::move(replacement);
+    // All `group_cursors` have exited scope cleanly; safe to replace & unlink
+    // all superseded spill files.
+    for (SequentialSpillFile& sf : state_->spill_files) {
+      sf.Reset();
+    }
+    state_->spill_files.clear();
+    state_->spill_files.push_back(std::move(replacement));
     state_->runs = std::move(next_runs);
     state_->next_run_id = next_id;
   }
@@ -498,8 +513,8 @@ Status SortSink::Finalize() {
   const MergeHeapGreater comp{&layout, specs, &state_->merge_cursors};
   for (const SortState::SortRun& run : state_->runs) {
     auto cursor = std::make_unique<SortState::MergeCursor>();
-    auto init_res =
-        InitMergeCursor(&state_->spill_file, run, layout, cursor.get());
+    auto init_res = InitMergeCursor(&state_->spill_files[run.file_idx], run,
+                                    layout, cursor.get());
     if (!init_res.ok()) {
       return init_res.status();
     }
@@ -514,6 +529,159 @@ Status SortSink::Finalize() {
 
   state_->ReportTelemetry();
   state_->finalized = true;
+  return Status::Ok();
+}
+
+std::unique_ptr<SortSink> SortSink::CreateWorkerSink() const {
+  auto local_state = std::make_shared<SortState>(exec_ctx_, /*tel=*/nullptr,
+                                                 /*node=*/nullptr);
+  std::vector<BoundOrderByItem> cloned_ob;
+  cloned_ob.reserve(order_by_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    cloned_ob.push_back(BoundOrderByItem{
+        ob.expr ? ob.expr->Clone() : nullptr, ob.is_desc, ob.nulls_first});
+  }
+  return std::make_unique<SortSink>(std::move(local_state),
+                                    std::move(cloned_ob), schema_types_,
+                                    exec_ctx_);
+}
+
+Status SortSink::CombineWorkerSinks(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
+  if (state_ == nullptr || worker_sinks == nullptr) {
+    return Status::Ok();
+  }
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      for (auto& s : *worker_sinks) {
+        if (auto* w = dynamic_cast<SortSink*>(s.get())) {
+          if (w->state_) {
+            w->state_->Cleanup();
+          }
+        }
+      }
+      state_->Cleanup();
+      return st;
+    }
+  }
+
+  bool any_spilled = !state_->runs.empty();
+  for (auto& s : *worker_sinks) {
+    if (auto* w = dynamic_cast<SortSink*>(s.get())) {
+      if (w->state_ != nullptr && !w->state_->runs.empty()) {
+        any_spilled = true;
+        break;
+      }
+    }
+  }
+
+  auto absorb_spilled_worker = [&](SortSink* w) -> Status {
+    if (w == nullptr || w->state_ == nullptr) {
+      return Status::Ok();
+    }
+    if (w->state_->in_mem_tuples != nullptr &&
+        w->state_->in_mem_tuples->RowCount() > 0) {
+      if (Status st = w->FlushInMemoryRun(); !st.ok()) {
+        return st;
+      }
+    }
+    if (w->state_->runs.empty()) {
+      w->state_->Cleanup();
+      return Status::Ok();
+    }
+
+    const size_t file_offset = state_->spill_files.size();
+    for (SequentialSpillFile& sf : w->state_->spill_files) {
+      state_->spill_files.push_back(std::move(sf));
+    }
+    w->state_->spill_files.clear();
+
+    for (SortState::SortRun& run : w->state_->runs) {
+      run.file_idx += file_offset;
+      run.run_id = state_->next_run_id++;
+      state_->runs.push_back(run);
+    }
+    state_->tracker.RecordSpill(w->state_->tracker.spilled_bytes(),
+                                w->state_->tracker.spill_count());
+    w->state_->runs.clear();
+    w->state_->Cleanup();
+    return Status::Ok();
+  };
+
+  if (any_spilled) {
+    if (state_->in_mem_tuples != nullptr &&
+        state_->in_mem_tuples->RowCount() > 0) {
+      if (Status st = FlushInMemoryRun(); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+    }
+    for (auto& s : *worker_sinks) {
+      if (exec_ctx_ != nullptr) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+      }
+      if (auto* w = dynamic_cast<SortSink*>(s.get())) {
+        if (Status st = absorb_spilled_worker(w); !st.ok()) {
+          for (auto& rem : *worker_sinks) {
+            if (auto* rw = dynamic_cast<SortSink*>(rem.get())) {
+              if (rw->state_) {
+                rw->state_->Cleanup();
+              }
+            }
+          }
+          state_->Cleanup();
+          return st;
+        }
+      }
+    }
+    return Status::Ok();
+  }
+
+  // In-memory merge path (seamlessly spills mid-combine if combined bytes
+  // exceed `work_mem`).
+  for (auto& s : *worker_sinks) {
+    auto* w = dynamic_cast<SortSink*>(s.get());
+    if (w == nullptr || w->state_ == nullptr) {
+      continue;
+    }
+
+    if (!state_->runs.empty()) {
+      if (Status st = absorb_spilled_worker(w); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      continue;
+    }
+
+    if (w->state_->in_mem_tuples != nullptr) {
+      const uint64_t lcount = w->state_->in_mem_tuples->RowCount();
+      for (uint64_t r = 0; r < lcount; ++r) {
+        if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        (void)state_->in_mem_tuples->AppendCompactRow(
+            w->state_->in_mem_tuples->RowPtr(r));
+        if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill() &&
+            state_->in_mem_tuples->RowCount() > 0) {
+          if (Status st = FlushInMemoryRun(); !st.ok()) {
+            w->state_->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+      }
+    }
+    w->state_->Cleanup();
+  }
+
   return Status::Ok();
 }
 

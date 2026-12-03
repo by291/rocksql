@@ -64,6 +64,7 @@ struct SortState {
   static constexpr size_t kMaxMergeFanIn = 32;
 
   struct SortRun {
+    size_t file_idx = 0;
     uint64_t start_offset = 0;
     uint64_t end_offset = 0;
     uint64_t row_count = 0;
@@ -89,9 +90,12 @@ struct SortState {
   // `EXPLAIN ANALYZE` telemetry (safe across `Finalize`, exhaustion, `Close`).
   void ReportTelemetry() noexcept;
 
-  // Releases merge cursors, unlinks the spill file, frees in-memory blocks,
+  // Releases merge cursors, unlinks spill files, frees in-memory blocks,
   // and flushes final telemetry. Idempotent and safe on early `LIMIT` or error.
   void Cleanup() noexcept;
+
+  // Returns the primary writable spill file (lazily creating slot 0).
+  [[nodiscard]] SequentialSpillFile& ActiveSpillFile();
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -106,7 +110,9 @@ struct SortState {
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
   std::vector<uint64_t> sorted_perm;
 
-  SequentialSpillFile spill_file;
+  // Declared STRICTLY BEFORE `merge_cursors` so all open readers destruct
+  // before any spill file closes/unlinks (I6).
+  std::vector<SequentialSpillFile> spill_files;
   std::vector<SortRun> runs;
   uint32_t next_run_id = 0;
 
@@ -133,8 +139,15 @@ class SortSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
- private:
   [[nodiscard]] Status FlushInMemoryRun();
+  [[nodiscard]] std::unique_ptr<SortSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+  [[nodiscard]] const std::shared_ptr<SortState>& state() const noexcept {
+    return state_;
+  }
+
+ private:
   [[nodiscard]] Status CompactRunsIfNeeded();
 
   std::shared_ptr<SortState> state_;
@@ -266,8 +279,17 @@ class TopNSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
+  [[nodiscard]] bool IsZeroLimit() const noexcept {
+    return state_ != nullptr && state_->mode == TopNState::Mode::ZERO_LIMIT;
+  }
+  [[nodiscard]] std::unique_ptr<TopNSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
  private:
   [[nodiscard]] std::vector<BoundOrderByItem> CloneOrderByForFallback() const;
+  [[nodiscard]] Status FlushHeapToSortRun(SortState* dst_sort,
+                                          TopNState* src_topn);
   [[nodiscard]] Result<SinkResult> TransitionToSpillFallback(
       const DataChunk& chunk, size_t trigger_row);
 
@@ -362,6 +384,10 @@ class DistinctSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
+  [[nodiscard]] std::unique_ptr<DistinctSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
  private:
   [[nodiscard]] Status TransitionToSpill(std::string* jsonb_scratch,
                                          std::string* spill_buf);
@@ -435,6 +461,7 @@ struct HashAggState {
 
   struct PendingPartition {
     SequentialSpillFile file;
+    SequentialSpillFile partial_agg_file;
     uint32_t depth = 0;
   };
 
@@ -543,6 +570,7 @@ struct HashAggState {
 
   std::unique_ptr<TupleDataCollection> active_results;
   std::vector<SequentialSpillFile> sink_partitions;
+  std::vector<SequentialSpillFile> partial_agg_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;
@@ -567,10 +595,17 @@ class HashAggSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
+  [[nodiscard]] bool HasDistinctAgg() const noexcept;
+  [[nodiscard]] std::unique_ptr<HashAggSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
  private:
   std::shared_ptr<HashAggState> state_;
   std::vector<std::unique_ptr<BoundExpr>> group_by_;
   std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
+  std::vector<std::vector<size_t>> grouping_sets_orig_;
+  std::vector<std::vector<size_t>> grouping_func_args_orig_;
   const ExecContext* exec_ctx_ = nullptr;
   Status layout_status_ = Status::Ok();
 };
@@ -615,6 +650,31 @@ class HashAggSource final : public PhysicalSource {
 //   bytes before `tracker` destructs; all `SequentialSpillFile` members are
 //   declared BEFORE `SequentialSpillFile::Reader` members, and `Cleanup()`
 //   resets readers strictly before closing/unlinking spill files.
+// Per-worker mutable cursor & candidate-batch buffer for lock-free parallel
+// `HashJoinProbeOp` execution against a read-only in-memory `HashJoinState`.
+struct HashJoinProbeLocalState {
+  static constexpr uint64_t kNoNext = UINT64_MAX;
+
+  DataChunk cand_chunk;
+  bool has_active_probe_input = false;
+  size_t probe_cursor = 0;
+  uint64_t chain_cursor = kNoNext;
+  std::vector<uint64_t> probe_heads;
+  std::vector<uint8_t> probe_matched;
+  std::vector<uint64_t> cand_build_indices;
+  std::vector<size_t> cand_probe_rows;
+  std::vector<size_t> direct_unmatched_probes;
+  std::vector<size_t> finished_cand_probes;
+
+  void ResetCursor() noexcept {
+    has_active_probe_input = false;
+    probe_cursor = 0;
+    chain_cursor = kNoNext;
+    probe_heads.clear();
+    probe_matched.clear();
+  }
+};
+
 struct HashJoinState {
   static constexpr size_t kNumPartitions = 16;
   static constexpr uint32_t kMaxPartitionDepth = 4;
@@ -641,11 +701,19 @@ struct HashJoinState {
   HashJoinState& operator=(const HashJoinState&) = delete;
 
   void InitLayouts(std::vector<LogicalType> key_col_types);
+  void InitResidualChunkFor(DataChunk* target_cand_chunk) const;
   void InitResidualChunk();
   void SyncAuxTrackedBytes() noexcept;
   void ReleaseInMemoryBuild() noexcept;
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
+
+  // Merges parallel worker-local build states into `*this` before `Finalize()`
+  // (aggregates `total_build_rows`/`build_has_null_key`, merges in-memory
+  // `build_tuples` + resizes `build_matched`, or concatenates 16-way spilled
+  // `build_partitions` + `null_key_build_file` + `spilled_rf_states`).
+  [[nodiscard]] Status CombineBuildStates(
+      std::vector<std::shared_ptr<HashJoinState>>* local_states);
 
   // Prepares spilled `(build, probe)` partition pairs for streaming join
   // draining (idempotent; called by `HashJoinProbeOp::Drain()` or
@@ -653,34 +721,39 @@ struct HashJoinState {
   [[nodiscard]] Status PrepareSpilledPairs();
 
   // Shared vectorized probe core operating over `(key_vecs, probe_payload_vecs)`
-  // against the currently resident `build_tuples` / `build_ht` (used by both
-  // in-memory `HashJoinProbeOp::Execute` and spilled partition draining).
+  // against the currently resident `build_tuples` / `build_ht`. Strictly `const`
+  // on `HashJoinState` so parallel workers probe lock-free using their own
+  // `local` cursor state and optional `build_matched_out` bitmap!
   [[nodiscard]] Result<OperatorResult> ProbeBatch(
       std::span<const Vector> key_vecs,
       std::span<const Vector> probe_payload_vecs, size_t input_count,
-      DataChunk* output, uint64_t hash_seed);
+      DataChunk* output, uint64_t hash_seed, HashJoinProbeLocalState* local,
+      std::vector<uint8_t>* build_matched_out = nullptr) const;
 
   [[nodiscard]] Result<OperatorResult> ProbeSemiAntiBatch(
       std::span<const Vector> key_vecs,
       std::span<const Vector> probe_payload_vecs, size_t input_count,
-      DataChunk* output, uint64_t hash_seed);
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
 
   [[nodiscard]] Result<OperatorResult> ProbeMarkBatch(
       std::span<const Vector> key_vecs,
       std::span<const Vector> probe_payload_vecs, size_t input_count,
-      DataChunk* output, uint64_t hash_seed);
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
 
   [[nodiscard]] Result<OperatorResult> ProbeSingleBatch(
       std::span<const Vector> key_vecs,
       std::span<const Vector> probe_payload_vecs, size_t input_count,
-      DataChunk* output, uint64_t hash_seed);
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
 
   [[nodiscard]] bool PreservesUnmatchedProbe() const noexcept {
     return probe_outer || join_type == JoinType::ANTI ||
            join_type == JoinType::MARK || join_type == JoinType::SINGLE;
   }
 
-  void ResetActiveProbeCursor() noexcept;
+  void ResetActiveProbeCursor() noexcept { spilled_probe_local.ResetCursor(); }
 
   // Streams the next output batch across spilled Grace Hash Join partition
   // pairs, unmatched build rows, `null_key_build_file`, and
@@ -769,20 +842,11 @@ struct HashJoinState {
   SequentialSpillFile::Reader null_key_build_reader;
   SequentialSpillFile::Reader unmatched_probe_reader;
 
-  // Reusable batch and fan-out probe state shared across in-memory and spilled
-  // probing.
-  DataChunk cand_chunk;
+  // Reusable batch and fan-out probe state used strictly by sequential spilled
+  // partition draining (`NextSpilledOutputChunk`).
+  HashJoinProbeLocalState spilled_probe_local;
   DataChunk spilled_probe_chunk;
   bool spilled_probe_batch_active = false;
-  bool has_active_probe_input = false;
-  size_t probe_cursor = 0;
-  uint64_t chain_cursor = kNoNext;
-  std::vector<uint64_t> probe_heads;
-  std::vector<uint8_t> probe_matched;
-  std::vector<uint64_t> cand_build_indices;
-  std::vector<size_t> cand_probe_rows;
-  std::vector<size_t> direct_unmatched_probes;
-  std::vector<size_t> finished_cand_probes;
 
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
@@ -805,6 +869,16 @@ class HashJoinBuildSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
+  // Parallel worker support: spawns an independent worker-local build sink
+  // (`telemetry = nullptr`) and merges all worker states before `Finalize()`.
+  [[nodiscard]] std::unique_ptr<HashJoinBuildSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
+  [[nodiscard]] const std::shared_ptr<HashJoinState>& state() const noexcept {
+    return state_;
+  }
+
  private:
   [[nodiscard]] Status TransitionBuildToSpill(std::string* jsonb_scratch,
                                               std::string* spill_buf);
@@ -823,7 +897,9 @@ class HashJoinProbeOp final : public PhysicalOperator {
   HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
                   std::vector<std::unique_ptr<BoundExpr>> probe_keys,
                   std::unique_ptr<BoundExpr> residual_condition,
-                  const ExecContext* exec_ctx = nullptr);
+                  const ExecContext* exec_ctx = nullptr,
+                  bool owns_shared_cleanup = true,
+                  std::vector<uint8_t>* local_build_matched = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -835,6 +911,15 @@ class HashJoinProbeOp final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
   void Close() noexcept override;
 
+  // Clones a lock-free worker-local `HashJoinProbeOp` (`owns_shared_cleanup =
+  // false`) sharing read-only `state_`. Only valid when `!state_->spilled`.
+  [[nodiscard]] std::unique_ptr<HashJoinProbeOp> CloneForWorker(
+      std::vector<uint8_t>* local_build_matched = nullptr) const;
+
+  [[nodiscard]] bool IsSpilled() const noexcept {
+    return state_ != nullptr && state_->spilled;
+  }
+
  private:
   [[nodiscard]] Result<OperatorResult> PartitionSpilledProbeBatch(
       const DataChunk& input, DataChunk* output);
@@ -842,7 +927,29 @@ class HashJoinProbeOp final : public PhysicalOperator {
   std::shared_ptr<HashJoinState> state_;
   std::vector<std::unique_ptr<BoundExpr>> probe_keys_;
   const ExecContext* exec_ctx_ = nullptr;
+  bool owns_shared_cleanup_ = true;
+  std::vector<uint8_t>* local_build_matched_ = nullptr;
+  HashJoinProbeLocalState probe_local_;
   std::vector<Vector> active_key_vecs_;
+};
+
+// Worker-local probe sink used during parallel in-memory `build_outer == true`
+// (`LEFT`/`FULL`) probe stages. Accumulates worker-private output chunks and
+// `local_build_matched` flags lock-free, merged in `HashJoinProbeSink::Combine`.
+class HashJoinProbeLocalSink final : public PhysicalSink {
+ public:
+  HashJoinProbeLocalSink(std::shared_ptr<HashJoinState> state,
+                         const HashJoinProbeOp& template_probe_op);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override { return Status::Ok(); }
+
+  std::vector<DataChunk> local_probe_output_chunks;
+  std::vector<uint8_t> local_build_matched;
+
+ private:
+  std::shared_ptr<HashJoinState> state_;
+  std::unique_ptr<HashJoinProbeOp> local_probe_op_;
 };
 
 // Probe-side pipeline sink used when `state_->build_outer == true` (`LEFT` or
@@ -858,6 +965,14 @@ class HashJoinProbeSink final : public PhysicalSink {
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
+
+  [[nodiscard]] bool IsSpilled() const noexcept {
+    return state_ != nullptr && state_->spilled;
+  }
+  [[nodiscard]] std::unique_ptr<HashJoinProbeLocalSink> CreateWorkerSink()
+      const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
 
  private:
   std::shared_ptr<HashJoinState> state_;
@@ -1565,6 +1680,23 @@ class CteMaterializeSink final : public PhysicalSink {
   std::string serialize_buf_;
 };
 
+struct CteScanGlobalState {
+  ~CteScanGlobalState() noexcept;
+  void Close() noexcept;
+
+  std::shared_ptr<CteMaterializeState> state;
+  std::vector<LogicalType> output_types;
+  const ExecContext* exec_ctx = nullptr;
+
+  // In-memory lock-free atomic cursor.
+  std::atomic<uint64_t> next_row{0};
+
+  // Spilled batched reader guarded by short mutex.
+  std::mutex reader_mu;
+  std::optional<SequentialSpillFile::Reader> spill_reader;
+  bool reader_exhausted = false;
+};
+
 // Consumer leaf source for `PhysicalCteScanNode`: lazily resolves `cte_id`
 // from `ExecContext::cte_registry` on first `GetData()` (strictly after the
 // anchor producer's `Finalize()`) and streams chunks from either RAM or an
@@ -1581,6 +1713,11 @@ class CteScanSource final : public PhysicalSource {
   }
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
   void Close() noexcept override;
+
+  [[nodiscard]] Result<std::shared_ptr<CteScanGlobalState>> CreateGlobalState()
+      const;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<CteScanGlobalState> global_state) const;
 
  private:
   uint64_t cte_id_ = 0;

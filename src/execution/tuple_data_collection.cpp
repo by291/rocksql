@@ -1823,6 +1823,31 @@ void TupleDataCollection::AppendChunk(const DataChunk& chunk) {
   }
 }
 
+uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
+  const uint64_t row_id = row_count_;
+  uint8_t* dst = AllocateRowSlot();
+  std::memcpy(dst, src_row, layout_.row_width());
+
+  if (layout_.has_varlen()) {
+    for (size_t c = 0; c < layout_.column_count(); ++c) {
+      const TypeId tid = layout_.types()[c].id;
+      if ((tid == TypeId::TEXT || tid == TypeId::BYTEA ||
+           tid == TypeId::JSONB) &&
+          !RowLayout::IsNull(src_row, c)) {
+        const std::string_view sv = layout_.GetStringView(src_row, c);
+        if (sv.size() > CompactStringSlot::kInlineMaxBytes) {
+          const char* heap_ptr = CopyVarLenToArena(sv);
+          CompactStringSlot::WriteOutOfLine(dst + layout_.column_offset(c), sv,
+                                            heap_ptr);
+        }
+      }
+    }
+  }
+
+  ++row_count_;
+  return row_id;
+}
+
 Result<uint64_t> TupleDataCollection::AppendSerializedRow(
     std::string_view bytes) {
   const size_t bitmap_bytes = layout_.bitmap_bytes();

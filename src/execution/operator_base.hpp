@@ -152,6 +152,12 @@ class QueryResultSink final : public PhysicalSink {
     return rows_;
   }
 
+  // Parallel worker support: spawns an independent worker-local row sink and
+  // appends worker buffers in deterministic `worker_id` order.
+  [[nodiscard]] std::unique_ptr<QueryResultSink> CreateWorkerSink() const;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+
  private:
   std::vector<std::vector<Value>> rows_;
 };

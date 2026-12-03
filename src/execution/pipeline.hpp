@@ -161,6 +161,8 @@ class Pipeline {
                                             const DataChunk& input,
                                             std::vector<DataChunk>* op_chunks,
                                             size_t* finished_cutoff);
+  [[nodiscard]] bool CanParallelizePipeline() const noexcept;
+  [[nodiscard]] Status ExecuteParallel(uint32_t num_workers);
 
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
   // `ExecContext` throughout construction and destruction.

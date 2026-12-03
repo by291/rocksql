@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -101,6 +102,17 @@ using AggStateCombineFn = Status (*)(const AggregateExecSpec& spec,
 using AggStateFinalizeFn = Result<Value> (*)(const AggregateExecSpec& spec,
                                              const uint8_t* state);
 
+// Appends a self-contained binary representation of an initialized aggregate
+// accumulator state `state` into `*out` (used by spilled parallel `HashAgg`
+// partial-state partitioning).
+using AggStateSerializeFn = Status (*)(const AggregateExecSpec& spec,
+                                       const uint8_t* state, std::string* out);
+
+// Reconstructs an aggregate accumulator state from `data` into an ALREADY
+// `init`-ed `state` buffer (paired with `AggStateSerializeFn`).
+using AggStateDeserializeFn = Status (*)(const AggregateExecSpec& spec,
+                                         std::string_view data, uint8_t* state);
+
 // -----------------------------------------------------------------------------
 // Aggregate Function Descriptor
 // -----------------------------------------------------------------------------
@@ -146,6 +158,10 @@ struct AggregateFunction {
   // Optional destructor callback for non-trivially-destructible states
   // (e.g. states holding `std::string` or `std::optional<Value>`).
   AggStateDestroyFn destroy = nullptr;
+
+  // Binary partial-state serialization callbacks for spilled parallel `HashAgg`.
+  AggStateSerializeFn serialize = nullptr;
+  AggStateDeserializeFn deserialize = nullptr;
 };
 
 }  // namespace rocksql

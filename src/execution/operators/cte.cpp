@@ -341,6 +341,156 @@ void CteScanSource::Close() noexcept {
 }
 
 // =============================================================================
+// Parallel CteScan (`CteScanGlobalState` & `CteScanWorkerSource`)
+// =============================================================================
+
+CteScanGlobalState::~CteScanGlobalState() noexcept { Close(); }
+
+void CteScanGlobalState::Close() noexcept {
+  std::lock_guard<std::mutex> lk(reader_mu);
+  spill_reader.reset();
+  reader_exhausted = true;
+}
+
+namespace {
+
+class CteScanWorkerSource final : public PhysicalSource {
+ public:
+  explicit CteScanWorkerSource(std::shared_ptr<CteScanGlobalState> global)
+      : global_(std::move(global)) {}
+
+  ~CteScanWorkerSource() override { Close(); }
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return global_->output_types;
+  }
+
+  void Close() noexcept override { raw_records_.clear(); }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override {
+    if (output == nullptr || global_ == nullptr || global_->state == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "CteScanWorkerSource::GetData null argument");
+    }
+
+    if (global_->exec_ctx != nullptr) {
+      if (Status st = global_->exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    output->Initialize(global_->output_types, kStandardVectorSize);
+    const auto& st_ref = *global_->state;
+    if (st_ref.total_rows == 0) {
+      return SourceResult::FINISHED;
+    }
+
+    if (!st_ref.spilled) {
+      if (st_ref.in_mem_tuples == nullptr) {
+        return SourceResult::FINISHED;
+      }
+      const uint64_t start = global_->next_row.fetch_add(
+          kStandardVectorSize, std::memory_order_acq_rel);
+      if (start >= st_ref.total_rows) {
+        return SourceResult::FINISHED;
+      }
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(kStandardVectorSize, st_ref.total_rows - start));
+      st_ref.in_mem_tuples->GatherRangeToChunk(
+          start, take, 0, st_ref.layout.column_count(), output);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+    // Spilled CTE: claim up to 1024 raw serialized records under a short mutex,
+    // then deserialize in parallel across workers.
+    raw_records_.clear();
+    {
+      std::lock_guard<std::mutex> lk(global_->reader_mu);
+      if (!global_->reader_exhausted && global_->spill_reader.has_value()) {
+        auto& reader = *global_->spill_reader;
+        if (!reader.status().ok()) {
+          Status err = reader.status();
+          global_->spill_reader.reset();
+          global_->reader_exhausted = true;
+          return err;
+        }
+        raw_records_.reserve(kStandardVectorSize);
+        while (raw_records_.size() < kStandardVectorSize && reader.Valid()) {
+          const std::string_view p = reader.Payload();
+          raw_records_.emplace_back(p.data(), p.size());
+          reader.Next();
+        }
+        if (!reader.status().ok()) {
+          Status err = reader.status();
+          global_->spill_reader.reset();
+          global_->reader_exhausted = true;
+          return err;
+        }
+        if (!reader.Valid()) {
+          global_->spill_reader.reset();
+          global_->reader_exhausted = true;
+        }
+      }
+    }
+
+    if (raw_records_.empty()) {
+      return SourceResult::FINISHED;
+    }
+
+    const size_t ncols = global_->output_types.size();
+    for (size_t i = 0; i < raw_records_.size(); ++i) {
+      if (Status st = st_ref.layout.DeserializeRowToChunk(
+              raw_records_[i], 0, ncols, output, i);
+          !st.ok()) {
+        return st;
+      }
+    }
+    output->SetCardinality(raw_records_.size());
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::shared_ptr<CteScanGlobalState> global_;
+  std::vector<std::string> raw_records_;
+};
+
+}  // namespace
+
+Result<std::shared_ptr<CteScanGlobalState>> CteScanSource::CreateGlobalState()
+    const {
+  if (exec_ctx_ == nullptr || exec_ctx_->cte_registry == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CteScanSource::CreateGlobalState missing ExecContext cte_registry");
+  }
+  const auto it = exec_ctx_->cte_registry->find(cte_id_);
+  if (it == exec_ctx_->cte_registry->end() || it->second == nullptr) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "CteScanSource: materialized CTE id {} not found in registry", cte_id_);
+  }
+
+  auto global = std::make_shared<CteScanGlobalState>();
+  global->state = it->second;
+  global->output_types = output_types_;
+  global->exec_ctx = exec_ctx_;
+
+  if (global->state->spilled && global->state->total_rows > 0) {
+    global->spill_reader.emplace(global->state->spill_file.NewReader());
+    if (!global->spill_reader->status().ok()) {
+      return global->spill_reader->status();
+    }
+  }
+  return global;
+}
+
+std::unique_ptr<PhysicalSource> CteScanSource::CreateWorkerSource(
+    std::shared_ptr<CteScanGlobalState> global_state) const {
+  return std::make_unique<CteScanWorkerSource>(std::move(global_state));
+}
+
+// =============================================================================
 // WorkingTableState
 // =============================================================================
 

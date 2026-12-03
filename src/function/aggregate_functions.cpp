@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -195,6 +196,209 @@ Status CheckedAddFloat8(double cur, double delta, double* out) {
 }
 
 // -----------------------------------------------------------------------------
+// Compact Binary Serialization Helpers for Spilled Parallel Aggregate States
+// -----------------------------------------------------------------------------
+
+template <typename T>
+void AppendPod(std::string* out, const T& val) {
+  const char* ptr = reinterpret_cast<const char*>(&val);
+  out->append(ptr, sizeof(T));
+}
+
+template <typename T>
+bool ReadPod(std::string_view* sv, T* out) noexcept {
+  if (sv->size() < sizeof(T)) {
+    return false;
+  }
+  std::memcpy(out, sv->data(), sizeof(T));
+  sv->remove_prefix(sizeof(T));
+  return true;
+}
+
+void AppendBytes(std::string* out, std::string_view bytes) {
+  const uint32_t len = static_cast<uint32_t>(bytes.size());
+  AppendPod(out, len);
+  out->append(bytes.data(), bytes.size());
+}
+
+bool ReadBytes(std::string_view* sv, std::string* out) {
+  uint32_t len = 0;
+  if (!ReadPod(sv, &len) || sv->size() < len) {
+    return false;
+  }
+  out->assign(sv->data(), len);
+  sv->remove_prefix(len);
+  return true;
+}
+
+Status SerializeNonNullValue(const Value& val, std::string* out) {
+  const LogicalType t = val.Type();
+  AppendPod(out, static_cast<uint8_t>(t.id));
+  AppendPod(out, t.precision);
+  AppendPod(out, t.scale);
+
+  switch (t.id) {
+    case TypeId::BOOLEAN: {
+      const uint8_t b = val.GetBool() ? 1 : 0;
+      AppendPod(out, b);
+      return Status::Ok();
+    }
+    case TypeId::INT4:
+      AppendPod(out, val.GetInt4());
+      return Status::Ok();
+    case TypeId::DATE:
+      AppendPod(out, val.GetDate());
+      return Status::Ok();
+    case TypeId::INT8:
+      AppendPod(out, val.GetInt8());
+      return Status::Ok();
+    case TypeId::TIMESTAMP:
+      AppendPod(out, val.GetTimestamp());
+      return Status::Ok();
+    case TypeId::TIMESTAMPTZ:
+      AppendPod(out, val.GetTimestampTz());
+      return Status::Ok();
+    case TypeId::FLOAT8:
+      AppendPod(out, val.GetFloat8());
+      return Status::Ok();
+    case TypeId::NUMERIC:
+      AppendPod(out, val.GetNumeric());
+      return Status::Ok();
+    case TypeId::INTERVAL:
+      AppendPod(out, val.GetInterval());
+      return Status::Ok();
+    case TypeId::UUID:
+      AppendPod(out, val.GetUuid());
+      return Status::Ok();
+    case TypeId::TEXT:
+      AppendBytes(out, val.GetText());
+      return Status::Ok();
+    case TypeId::BYTEA:
+      AppendBytes(out, val.GetBytea());
+      return Status::Ok();
+    case TypeId::JSONB:
+      AppendBytes(out, val.GetJsonb());
+      return Status::Ok();
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "SerializeNonNullValue: unsupported NULL/INVALID");
+  }
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "SerializeNonNullValue: unknown TypeId");
+}
+
+Result<Value> DeserializeNonNullValue(std::string_view* sv) {
+  uint8_t tid_raw = 0;
+  uint8_t prec = 0;
+  uint8_t scale = 0;
+  if (!ReadPod(sv, &tid_raw) || !ReadPod(sv, &prec) || !ReadPod(sv, &scale)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeNonNullValue: truncated header");
+  }
+  const TypeId tid = static_cast<TypeId>(tid_raw);
+  switch (tid) {
+    case TypeId::BOOLEAN: {
+      uint8_t b = 0;
+      if (!ReadPod(sv, &b)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated BOOLEAN");
+      }
+      return Value::MakeBool(b != 0);
+    }
+    case TypeId::INT4: {
+      int32_t v = 0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated INT4");
+      }
+      return Value::MakeInt4(v);
+    }
+    case TypeId::DATE: {
+      int32_t v = 0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated DATE");
+      }
+      return Value::MakeDate(v);
+    }
+    case TypeId::INT8: {
+      int64_t v = 0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated INT8");
+      }
+      return Value::MakeInt8(v);
+    }
+    case TypeId::TIMESTAMP: {
+      int64_t v = 0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated TIMESTAMP");
+      }
+      return Value::MakeTimestamp(v);
+    }
+    case TypeId::TIMESTAMPTZ: {
+      int64_t v = 0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated TIMESTAMPTZ");
+      }
+      return Value::MakeTimestampTz(v);
+    }
+    case TypeId::FLOAT8: {
+      double v = 0.0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated FLOAT8");
+      }
+      return Value::MakeFloat8(v);
+    }
+    case TypeId::NUMERIC: {
+      Int128 v = 0;
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated NUMERIC");
+      }
+      return Value::MakeNumeric(v, prec, scale);
+    }
+    case TypeId::INTERVAL: {
+      PgInterval v{};
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated INTERVAL");
+      }
+      return Value::MakeInterval(v);
+    }
+    case TypeId::UUID: {
+      PgUuid v{};
+      if (!ReadPod(sv, &v)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated UUID");
+      }
+      return Value::MakeUuid(v);
+    }
+    case TypeId::TEXT: {
+      std::string s;
+      if (!ReadBytes(sv, &s)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated TEXT");
+      }
+      return Value::MakeText(std::move(s));
+    }
+    case TypeId::BYTEA: {
+      std::string s;
+      if (!ReadBytes(sv, &s)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated BYTEA");
+      }
+      return Value::MakeBytea(std::move(s));
+    }
+    case TypeId::JSONB: {
+      std::string s;
+      if (!ReadBytes(sv, &s)) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "truncated JSONB");
+      }
+      return Value::MakeJsonb(std::move(s));
+    }
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "DeserializeNonNullValue: unexpected NULL/INVALID");
+  }
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "DeserializeNonNullValue: unknown TypeId");
+}
+
+// -----------------------------------------------------------------------------
 // 1. COUNT (`COUNT(*)` and `COUNT(expr)`)
 // -----------------------------------------------------------------------------
 
@@ -261,6 +465,22 @@ Status CombineCountState(const AggregateExecSpec& /*spec*/,
 Result<Value> FinalizeCountState(const AggregateExecSpec& /*spec*/,
                                  const uint8_t* state) {
   return Value::MakeInt8(reinterpret_cast<const CountState*>(state)->count);
+}
+
+Status SerializeCountState(const AggregateExecSpec& /*spec*/,
+                           const uint8_t* state, std::string* out) {
+  AppendPod(out, reinterpret_cast<const CountState*>(state)->count);
+  return Status::Ok();
+}
+
+Status DeserializeCountState(const AggregateExecSpec& /*spec*/,
+                             std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<CountState*>(state);
+  if (!ReadPod(&data, &st->count)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeCountState: truncated payload");
+  }
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -477,6 +697,34 @@ Result<Value> FinalizeSumState(const AggregateExecSpec& spec,
   }
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "SUM::Finalize unexpected return type");
+}
+
+Status SerializeSumState(const AggregateExecSpec& /*spec*/,
+                         const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const SumState*>(state);
+  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
+                                             (st->num_neg ? 2u : 0u));
+  AppendPod(out, flags);
+  AppendPod(out, st->int_sum);
+  AppendPod(out, st->float_sum);
+  AppendPod(out, st->num_mag);
+  AppendPod(out, st->iv_sum);
+  return Status::Ok();
+}
+
+Status DeserializeSumState(const AggregateExecSpec& /*spec*/,
+                           std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<SumState*>(state);
+  uint8_t flags = 0;
+  if (!ReadPod(&data, &flags) || !ReadPod(&data, &st->int_sum) ||
+      !ReadPod(&data, &st->float_sum) || !ReadPod(&data, &st->num_mag) ||
+      !ReadPod(&data, &st->iv_sum)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeSumState: truncated payload");
+  }
+  st->has_value = (flags & 1u) != 0;
+  st->num_neg = (flags & 2u) != 0;
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -767,6 +1015,37 @@ Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
                        "AVG::Finalize unexpected argument type");
 }
 
+Status SerializeAvgState(const AggregateExecSpec& /*spec*/,
+                         const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const AvgState*>(state);
+  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
+                                             (st->num_neg ? 2u : 0u));
+  AppendPod(out, st->count);
+  AppendPod(out, flags);
+  AppendPod(out, st->int128_sum);
+  AppendPod(out, st->float_sum);
+  AppendPod(out, st->num_mag_hi);
+  AppendPod(out, st->num_mag_lo);
+  AppendPod(out, st->iv_sum);
+  return Status::Ok();
+}
+
+Status DeserializeAvgState(const AggregateExecSpec& /*spec*/,
+                           std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<AvgState*>(state);
+  uint8_t flags = 0;
+  if (!ReadPod(&data, &st->count) || !ReadPod(&data, &flags) ||
+      !ReadPod(&data, &st->int128_sum) || !ReadPod(&data, &st->float_sum) ||
+      !ReadPod(&data, &st->num_mag_hi) || !ReadPod(&data, &st->num_mag_lo) ||
+      !ReadPod(&data, &st->iv_sum)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeAvgState: truncated payload");
+  }
+  st->has_value = (flags & 1u) != 0;
+  st->num_neg = (flags & 2u) != 0;
+  return Status::Ok();
+}
+
 // -----------------------------------------------------------------------------
 // 4. MIN & MAX (All Ordered SQL Scalar Types, Non-Trivial State with Destroy)
 // -----------------------------------------------------------------------------
@@ -858,6 +1137,37 @@ Result<Value> FinalizeMinMaxState(const AggregateExecSpec& spec,
     return Value::Null(spec.return_type);
   }
   return *st->val;
+}
+
+Status SerializeMinMaxState(const AggregateExecSpec& /*spec*/,
+                            const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const MinMaxState*>(state);
+  const uint8_t has_val = st->val.has_value() ? 1 : 0;
+  AppendPod(out, has_val);
+  if (st->val.has_value()) {
+    return SerializeNonNullValue(*st->val, out);
+  }
+  return Status::Ok();
+}
+
+Status DeserializeMinMaxState(const AggregateExecSpec& /*spec*/,
+                              std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<MinMaxState*>(state);
+  uint8_t has_val = 0;
+  if (!ReadPod(&data, &has_val)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeMinMaxState: truncated payload");
+  }
+  if (has_val == 0) {
+    st->val.reset();
+    return Status::Ok();
+  }
+  auto val_res = DeserializeNonNullValue(&data);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  st->val = std::move(val_res).value();
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -980,6 +1290,51 @@ Result<Value> FinalizeStringAggState(const AggregateExecSpec& spec,
   return Value::MakeText(st->acc);
 }
 
+Status SerializeStringAggState(const AggregateExecSpec& /*spec*/,
+                               const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const StringAggState*>(state);
+  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
+                                             (st->has_first_delim ? 2u : 0u));
+  AppendPod(out, flags);
+  if (st->has_value) {
+    if (st->has_first_delim) {
+      AppendBytes(out, st->first_delim);
+    }
+    AppendBytes(out, st->acc);
+  }
+  return Status::Ok();
+}
+
+Status DeserializeStringAggState(const AggregateExecSpec& /*spec*/,
+                                 std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<StringAggState*>(state);
+  uint8_t flags = 0;
+  if (!ReadPod(&data, &flags)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeStringAggState: truncated flags");
+  }
+  st->has_value = (flags & 1u) != 0;
+  st->has_first_delim = (flags & 2u) != 0;
+  if (!st->has_value) {
+    st->first_delim.clear();
+    st->acc.clear();
+    return Status::Ok();
+  }
+  if (st->has_first_delim) {
+    if (!ReadBytes(&data, &st->first_delim)) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "DeserializeStringAggState: truncated first_delim");
+    }
+  } else {
+    st->first_delim.clear();
+  }
+  if (!ReadBytes(&data, &st->acc)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeStringAggState: truncated acc");
+  }
+  return Status::Ok();
+}
+
 // -----------------------------------------------------------------------------
 // 6. BOOL_AND (alias EVERY) & BOOL_OR
 // -----------------------------------------------------------------------------
@@ -1070,6 +1425,28 @@ Result<Value> FinalizeBoolAggState(const AggregateExecSpec& spec,
   return Value::MakeBool(st->acc);
 }
 
+Status SerializeBoolAggState(const AggregateExecSpec& /*spec*/,
+                             const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const BoolAggState*>(state);
+  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
+                                             (st->acc ? 2u : 0u));
+  AppendPod(out, flags);
+  return Status::Ok();
+}
+
+Status DeserializeBoolAggState(const AggregateExecSpec& /*spec*/,
+                               std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<BoolAggState*>(state);
+  uint8_t flags = 0;
+  if (!ReadPod(&data, &flags)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeBoolAggState: truncated payload");
+  }
+  st->has_value = (flags & 1u) != 0;
+  st->acc = (flags & 2u) != 0;
+  return Status::Ok();
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1092,6 +1469,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineCountState,
       .finalize = &FinalizeCountState,
       .destroy = nullptr,
+      .serialize = &SerializeCountState,
+      .deserialize = &DeserializeCountState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1109,6 +1488,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineSumState,
       .finalize = &FinalizeSumState,
       .destroy = nullptr,
+      .serialize = &SerializeSumState,
+      .deserialize = &DeserializeSumState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1126,6 +1507,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineAvgState,
       .finalize = &FinalizeAvgState,
       .destroy = nullptr,
+      .serialize = &SerializeAvgState,
+      .deserialize = &DeserializeAvgState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1143,6 +1526,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineMinMaxState</*IsMin=*/true>,
       .finalize = &FinalizeMinMaxState,
       .destroy = &DestroyMinMaxState,
+      .serialize = &SerializeMinMaxState,
+      .deserialize = &DeserializeMinMaxState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1160,6 +1545,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineMinMaxState</*IsMin=*/false>,
       .finalize = &FinalizeMinMaxState,
       .destroy = &DestroyMinMaxState,
+      .serialize = &SerializeMinMaxState,
+      .deserialize = &DeserializeMinMaxState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1177,6 +1564,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineStringAggState,
       .finalize = &FinalizeStringAggState,
       .destroy = &DestroyStringAggState,
+      .serialize = &SerializeStringAggState,
+      .deserialize = &DeserializeStringAggState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1194,6 +1583,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineBoolAggState</*IsAnd=*/true>,
       .finalize = &FinalizeBoolAggState,
       .destroy = nullptr,
+      .serialize = &SerializeBoolAggState,
+      .deserialize = &DeserializeBoolAggState,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1211,6 +1602,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .combine = &CombineBoolAggState</*IsAnd=*/false>,
       .finalize = &FinalizeBoolAggState,
       .destroy = nullptr,
+      .serialize = &SerializeBoolAggState,
+      .deserialize = &DeserializeBoolAggState,
   });
 }
 

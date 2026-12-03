@@ -318,6 +318,10 @@ class TupleDataCollection {
   // Appends all rows `[0 .. chunk.size())` of `chunk`.
   void AppendChunk(const DataChunk& chunk);
 
+  // Appends a compact row sharing the identical `RowLayout` (copying fixed
+  // bytes + out-of-line varlen arena slices with zero `Value` boxing).
+  [[nodiscard]] uint64_t AppendCompactRow(const uint8_t* src_row);
+
   // Decodes a binary spill record produced by `RowLayout::SerializeRow` or
   // `SerializeChunkRow` directly into the collection and returns its `row_id`.
   [[nodiscard]] Result<uint64_t> AppendSerializedRow(std::string_view bytes);
