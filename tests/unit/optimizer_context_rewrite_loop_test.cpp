@@ -1,0 +1,501 @@
+// =============================================================================
+// tests/unit/optimizer_context_rewrite_loop_test.cpp — OptimizerContext,
+// CostParameters, Toggles & Bounded Fixed-Point Rewrite Loop Unit Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "binder/binder.hpp"
+#include "catalog/catalog.hpp"
+#include "optimizer/cost_model.hpp"
+#include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_context.hpp"
+#include "parser/parser.hpp"
+#include "planner/explain.hpp"
+#include "planner/logical_plan.hpp"
+#include "planner/physical_plan.hpp"
+#include "planner/planner.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+
+using namespace rocksql;
+
+namespace {
+
+std::filesystem::path FreshTestDir(const char* name) {
+  auto dir = std::filesystem::temp_directory_path() / name;
+  std::filesystem::remove_all(dir);
+  return dir;
+}
+
+void ExecOk(Session& sess, std::string_view sql) {
+  auto res = sess.Execute(sql);
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  Error: "
+                        << res.status().message();
+}
+
+std::unique_ptr<LogicalPlanNode> OptimizeSql(
+    Database& db, std::string_view sql, const OptimizerContext& ctx) {
+  auto parsed = Parser::Parse(sql);
+  EXPECT_TRUE(parsed.ok()) << parsed.status().message();
+  auto bound = Binder::Bind(*parsed.value()[0], *db.catalog());
+  EXPECT_TRUE(bound.ok()) << bound.status().message();
+  auto logical = Planner::CreateLogicalPlan(*bound.value());
+  EXPECT_TRUE(logical.ok()) << logical.status().message();
+  return Planner::OptimizeLogicalPlan(std::move(logical).value(), ctx);
+}
+
+std::string ExplainSqlWithCtx(Database& db, std::string_view sql,
+                              const OptimizerContext& ctx) {
+  auto opt = OptimizeSql(db, sql, ctx);
+  EXPECT_NE(opt, nullptr);
+  auto phys = Planner::CreatePhysicalPlan(*opt, ctx);
+  EXPECT_TRUE(phys.ok()) << phys.status().message();
+  return Planner::FormatExplain(*phys.value());
+}
+
+bool LogicalPlanHasJoinType(const LogicalPlanNode* node, JoinType jt) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (node->kind == LogicalPlanKind::JOIN &&
+      static_cast<const LogicalJoin&>(*node).join_type == jt) {
+    return true;
+  }
+  if (node->kind == LogicalPlanKind::INDEX_NESTED_LOOP_JOIN &&
+      static_cast<const LogicalIndexNestedLoopJoin&>(*node).join_type == jt) {
+    return true;
+  }
+  for (const auto& ch : node->children) {
+    if (LogicalPlanHasJoinType(ch.get(), jt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t CountTotalFilterConjuncts(const LogicalPlanNode* node) {
+  if (node == nullptr) {
+    return 0;
+  }
+  size_t count = 0;
+  if (node->kind == LogicalPlanKind::FILTER) {
+    const auto& f = static_cast<const LogicalFilter&>(*node);
+    std::vector<const BoundExpr*> views;
+    CollectAndConjunctViews(f.predicate.get(), &views);
+    count += views.size();
+  }
+  for (const auto& ch : node->children) {
+    count += CountTotalFilterConjuncts(ch.get());
+  }
+  return count;
+}
+
+TEST(OptimizerContextRewriteLoopTest,
+     DefaultCostParametersMatchBaselineFormulasBitIdentically) {
+  const CostParameters def;
+  EXPECT_DOUBLE_EQ(CostModel::EstimateSeqScanCost(500.0, def), 500.0);
+  EXPECT_DOUBLE_EQ(CostModel::EstimateIndexScanCost(25.0, true, 1, def),
+                   25.0 * 1.2 + 2.0);
+  EXPECT_DOUBLE_EQ(CostModel::EstimateIndexScanCost(25.0, false, 3, def),
+                   25.0 * 4.0 + 6.0);
+
+  const CostEstimate outer{10.0, 20.0, 2.0};
+  EXPECT_DOUBLE_EQ(
+      CostModel::EstimateInljCost(outer, 2.0, false, 1, 20.0, true, def),
+      20.0 + 10.0 * (2.0 * (4.0 + 0.5) + 10.0) + 20.0 * 0.2);
+
+  const CostEstimate l{100.0, 100.0, 0.0};
+  const CostEstimate r{200.0, 200.0, 0.0};
+  const CostEstimate mj = CostModel::EstimateMergeJoinCost(l, r, 50.0, def);
+  EXPECT_DOUBLE_EQ(mj.cost, 300.0 + 300.0 * 0.6 + 50.0 * 0.25);
+
+  const CostEstimate s = CostModel::EstimateSortCost(l, def);
+  EXPECT_DOUBLE_EQ(s.cost, 100.0 + 100.0 * std::log2(100.0) * 0.5);
+
+  const CostEstimate topn = CostModel::EstimateTopNHeapCost(l, 10.0, def);
+  EXPECT_DOUBLE_EQ(topn.cost, 100.0 + 100.0 * std::log2(10.0) * 0.35);
+
+  // Non-default cost parameters scale costs directly.
+  CostParameters custom = def;
+  custom.seq_page_cost = 5.0;
+  custom.random_page_cost = 20.0;
+  custom.index_seek_cost = 7.0;
+  EXPECT_DOUBLE_EQ(CostModel::EstimateSeqScanCost(100.0, custom), 500.0);
+  EXPECT_DOUBLE_EQ(CostModel::EstimateIndexScanCost(10.0, false, 2, custom),
+                   10.0 * 20.0 + 14.0);
+}
+
+TEST(OptimizerContextRewriteLoopTest,
+     CostParametersAndScanTogglesControlAccessPaths) {
+  auto dir = FreshTestDir("rocksql_opt_ctx_scan_toggles");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok());
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE items (id INT PRIMARY KEY, grp INT, payload TEXT)");
+  ExecOk(*sess, "CREATE INDEX idx_items_grp ON items(grp)");
+  // 200 rows: grp in 1..20 (~10 rows per grp -> 5% selectivity).
+  // Non-covering secondary index scan costs ~10 * 4.0 + 2.0 = 42 vs SeqScan 200.
+  ExecOk(*sess,
+         "INSERT INTO items SELECT g, (g % 20) + 1, 'payload_' || g::TEXT "
+         "FROM generate_series(1, 200) AS g");
+  ExecOk(*sess, "ANALYZE items");
+
+  const std::string q_sec = "SELECT id, payload FROM items WHERE grp = 5";
+
+  // 1. Default stats: secondary IndexScan beats SeqScan (42 < 200).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    const std::string plan = ExplainSqlWithCtx(*db, q_sec, ctx);
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+  }
+
+  // 2. Raising `random_page_cost` flips non-covering secondary IndexScan ->
+  //    SeqScan (10 * 50.0 + 2.0 = 502 > 200).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.cost.random_page_cost = 50.0;
+    const std::string plan = ExplainSqlWithCtx(*db, q_sec, ctx);
+    EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("IndexScan"), std::string::npos) << plan;
+  }
+
+  // 3. Broad range predicate (`grp >= 1` -> ~100% rows): default picks SeqScan;
+  //    raising `seq_page_cost` OR `enable_seqscan = false` forces IndexScan.
+  const std::string q_wide = "SELECT id, payload FROM items WHERE grp >= 1";
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    const std::string plan = ExplainSqlWithCtx(*db, q_wide, ctx);
+    EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
+  }
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.cost.seq_page_cost = 20.0;
+    const std::string plan = ExplainSqlWithCtx(*db, q_wide, ctx);
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+  }
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_seqscan = false;
+    const std::string plan = ExplainSqlWithCtx(*db, q_wide, ctx);
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+  }
+
+  // 4. `enable_seqscan = false` on `ORDER BY id` (PK) must not short-circuit
+  //    to `SeqScan` (I5 regression).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_seqscan = false;
+    const std::string plan =
+        ExplainSqlWithCtx(*db, "SELECT id, payload FROM items ORDER BY id", ctx);
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("SeqScan"), std::string::npos) << plan;
+  }
+
+  // 5. `enable_indexscan = false` forces `SeqScan` even for PK point lookup
+  //    (`WHERE id = 1`), both with stats and on an un-analyzed table (RBO).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_indexscan = false;
+    const std::string plan =
+        ExplainSqlWithCtx(*db, "SELECT id, payload FROM items WHERE id = 1", ctx);
+    EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("IndexScan"), std::string::npos) << plan;
+  }
+
+  ExecOk(*sess, "CREATE TABLE unanalyzed (id INT PRIMARY KEY, v INT)");
+  ExecOk(*sess, "INSERT INTO unanalyzed VALUES (1, 10), (2, 20)");
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_indexscan = false;
+    const std::string plan =
+        ExplainSqlWithCtx(*db, "SELECT * FROM unanalyzed WHERE id = 1", ctx);
+    EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("IndexScan"), std::string::npos) << plan;
+  }
+}
+
+TEST(OptimizerContextRewriteLoopTest,
+     JoinTogglesEnforceThreeWayDisableCostAndInljBaseline) {
+  auto dir = FreshTestDir("rocksql_opt_ctx_join_toggles");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok());
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE a (id INT PRIMARY KEY, k INT, pad TEXT)");
+  ExecOk(*sess, "CREATE TABLE b (id INT PRIMARY KEY, k INT, pad TEXT)");
+  ExecOk(*sess, "CREATE INDEX idx_b_k ON b(k)");
+  ExecOk(*sess,
+         "INSERT INTO a SELECT g, g, 'a_' || g::TEXT "
+         "FROM generate_series(1, 400) AS g");
+  ExecOk(*sess,
+         "INSERT INTO b SELECT g, g, 'b_' || g::TEXT "
+         "FROM generate_series(1, 400) AS g");
+  ExecOk(*sess, "ANALYZE a");
+  ExecOk(*sess, "ANALYZE b");
+
+  const std::string q_join =
+      "SELECT a.id, b.pad FROM a INNER JOIN b ON a.k = b.k";
+
+  // 1. Default: HashJoin (400 x 400 non-covering idx_b_k favors HashJoin).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+  }
+
+  // 2. `enable_hashjoin = false, enable_inlj = false` -> MergeJoin wins.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_hashjoin = false;
+    ctx.config.toggles.enable_inlj = false;
+    const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("HashJoin"), std::string::npos) << plan;
+  }
+
+  // 3. C2 regression: `enable_hashjoin = false, enable_mergejoin = false,
+  //    enable_inlj = false` -> NestedLoopJoin wins (never disabled MergeJoin!).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_hashjoin = false;
+    ctx.config.toggles.enable_mergejoin = false;
+    ctx.config.toggles.enable_inlj = false;
+    const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
+    EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("HashJoin"), std::string::npos) << plan;
+  }
+
+  // 4. I1 regression: `enable_hashjoin = false, enable_mergejoin = false`
+  //    (with `enable_inlj = true`) -> INLJ beats NLJ on 400 x 400!
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_hashjoin = false;
+    ctx.config.toggles.enable_mergejoin = false;
+    const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
+    EXPECT_NE(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+  }
+
+  // 5. All join toggles disabled simultaneously -> query still plans cleanly.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_hashjoin = false;
+    ctx.config.toggles.enable_mergejoin = false;
+    ctx.config.toggles.enable_nestloop = false;
+    ctx.config.toggles.enable_inlj = false;
+    const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
+    EXPECT_FALSE(plan.empty());
+  }
+
+  // 6. `enable_mergejoin = false` suppresses MergeJoin even on pre-sorted PK
+  //    equi-join (`a.id = b.id ORDER BY a.id`).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_mergejoin = false;
+    ctx.config.toggles.enable_inlj = false;
+    const std::string plan = ExplainSqlWithCtx(
+        *db, "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id ORDER BY a.id",
+        ctx);
+    EXPECT_EQ(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+  }
+
+  // 7. `enable_hashjoin = false` on `NOT IN` (3VL `MARK` join, where
+  //    `merge_eligible == false`) cleanly falls back to `NestedLoopJoin`.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_hashjoin = false;
+    const std::string plan = ExplainSqlWithCtx(
+        *db, "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)", ctx);
+    EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("HashJoin"), std::string::npos) << plan;
+  }
+}
+
+TEST(OptimizerContextRewriteLoopTest,
+     BoundedRewriteLoopUnlocksMultiPassOuterJoinSimplificationAndConverges) {
+  auto dir = FreshTestDir("rocksql_opt_ctx_rewrite_loop");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok());
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, v INT)");
+  ExecOk(*sess, "CREATE TABLE t2 (id INT PRIMARY KEY, k INT, v INT)");
+  ExecOk(*sess, "CREATE TABLE t3 (id INT PRIMARY KEY, k INT, v INT)");
+
+  // 1. Cross-subquery EC -> Outer Join Simplification -> Pushdown cascade:
+  //    Iteration 1's `outer_join_simplification` cannot map the cross-table
+  //    join predicate `t1.k = sub.v3` into `sub`, so `t2 LEFT JOIN t3` stays
+  //    `LEFT`. Iteration 1's `equivalence_classes` derives `sub.v3 = 5` above
+  //    `sub`. Iteration 2's `outer_join_simplification` then maps `sub.v3 = 5`
+  //    -> `t3.v = 5` inside `sub`, downgrading `LEFT` -> `INNER`!
+  {
+    const std::string sql =
+        "SELECT t1.id, sub.id2, sub.v3 "
+        "FROM t1 "
+        "INNER JOIN ("
+        "  SELECT t2.id AS id2, t3.v AS v3 "
+        "  FROM t2 LEFT JOIN t3 ON t2.id = t3.id"
+        ") sub ON t1.k = sub.v3 "
+        "WHERE t1.k = 5";
+
+    // With single-pass cap (`max_rewrite_iterations = 1`), LEFT JOIN remains
+    // because EC derived `sub.v3 = 5` after `outer_join_simplification` ran.
+    OptimizerStats stats_1{};
+    OptimizerContext ctx_1;
+    ctx_1.catalog = db->catalog();
+    ctx_1.config.max_rewrite_iterations = 1;
+    ctx_1.stats = &stats_1;
+    auto opt_1 = OptimizeSql(*db, sql, ctx_1);
+    EXPECT_TRUE(LogicalPlanHasJoinType(opt_1.get(), JoinType::LEFT));
+    EXPECT_EQ(stats_1.rewrite_iterations, 1u);
+
+    // With default fixed-point loop (`max_rewrite_iterations = 4`), Iteration 2
+    // downgrades LEFT -> INNER and converges cleanly!
+    OptimizerStats stats_n{};
+    OptimizerContext ctx_n;
+    ctx_n.catalog = db->catalog();
+    ctx_n.stats = &stats_n;
+    auto opt_n = OptimizeSql(*db, sql, ctx_n);
+    EXPECT_FALSE(LogicalPlanHasJoinType(opt_n.get(), JoinType::LEFT));
+    EXPECT_TRUE(LogicalPlanHasJoinType(opt_n.get(), JoinType::INNER));
+    EXPECT_GE(stats_n.rewrite_iterations, 2u);
+    EXPECT_TRUE(stats_n.rewrite_converged);
+  }
+
+  // 2. EC-derived null rejection: `t1 LEFT JOIN t2 ON t1.id = t2.id
+  //    INNER JOIN t3 ON t2.k = t3.k WHERE t3.k = 5`:
+  //    Iteration 1 derives `t2.k = 5`; Iteration 2 simplifies LEFT -> INNER.
+  {
+    const std::string sql =
+        "SELECT t1.id, t2.k, t3.k "
+        "FROM (t1 LEFT JOIN t2 ON t1.id = t2.id) "
+        "INNER JOIN t3 ON t2.k = t3.k "
+        "WHERE t3.k = 5";
+    OptimizerStats stats{};
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.stats = &stats;
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::LEFT));
+    EXPECT_TRUE(LogicalPlanHasJoinType(opt.get(), JoinType::INNER));
+    EXPECT_TRUE(stats.rewrite_converged);
+  }
+}
+
+TEST(OptimizerContextRewriteLoopTest,
+     RewriteLoopIdempotencyAcrossExpressionCastConstantProjectionsAndWindows) {
+  auto dir = FreshTestDir("rocksql_opt_ctx_idempotency");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok());
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE a (id INT PRIMARY KEY, k INT, k8 BIGINT)");
+  ExecOk(*sess, "CREATE TABLE b (id INT PRIMARY KEY, k INT)");
+  ExecOk(*sess, "CREATE TABLE c (id INT PRIMARY KEY, k INT)");
+
+  // C1 regression suite: none of these queries may duplicate conjuncts or fail
+  // to converge across Stage 2 rewrite iterations.
+  const std::vector<std::string> queries = {
+      // Expression projection `k + 1 AS k1` inside derived table under EC:
+      "SELECT a.id, s.id FROM a INNER JOIN "
+      "  (SELECT id, k + 1 AS k1 FROM b) s ON a.k = s.k1 "
+      "WHERE a.k = 10",
+
+      // Constant projection `5 AS c` inside derived table under EC:
+      "SELECT a.id, s.id FROM a INNER JOIN "
+      "  (SELECT id, 5 AS c FROM b) s ON a.k = s.c "
+      "WHERE a.k = 5",
+
+      // Cast projection `CAST(k AS BIGINT) AS k8` inside derived table under EC:
+      "SELECT a.id, s.id FROM a INNER JOIN "
+      "  (SELECT id, CAST(k AS BIGINT) AS k8 FROM b) s ON a.k8 = s.k8 "
+      "WHERE a.k8 = 42",
+
+      // Non-partition-key predicate over LogicalWindow inside LEFT JOIN inner:
+      "SELECT a.id, s.rn FROM a LEFT JOIN "
+      "  (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM b) s "
+      "  ON a.id = s.id "
+      "WHERE a.id = 7",
+
+      // Outer join over multi-table inner join (`ProcessOuterOrSemiJoin`):
+      "SELECT a.id, b.id, c.id FROM a LEFT JOIN "
+      "  (b INNER JOIN c ON b.k = c.k) ON a.k = b.k "
+      "WHERE a.k = 10",
+  };
+
+  for (const std::string& sql : queries) {
+    OptimizerStats stats_2{};
+    OptimizerContext ctx_2;
+    ctx_2.catalog = db->catalog();
+    ctx_2.config.max_rewrite_iterations = 4;
+    ctx_2.stats = &stats_2;
+    auto opt_default = OptimizeSql(*db, sql, ctx_2);
+    ASSERT_NE(opt_default, nullptr) << "SQL: " << sql;
+    EXPECT_TRUE(stats_2.rewrite_converged) << "Failed to converge: " << sql;
+    EXPECT_LE(stats_2.rewrite_iterations, 3u) << "SQL: " << sql;
+
+    // Running with higher iteration budget must produce identical conjunct
+    // count (zero predicate accumulation across rounds).
+    OptimizerStats stats_8{};
+    OptimizerContext ctx_8;
+    ctx_8.catalog = db->catalog();
+    ctx_8.config.max_rewrite_iterations = 8;
+    ctx_8.stats = &stats_8;
+    auto opt_8 = OptimizeSql(*db, sql, ctx_8);
+    EXPECT_TRUE(stats_8.rewrite_converged) << "SQL: " << sql;
+    EXPECT_EQ(CountTotalFilterConjuncts(opt_default.get()),
+              CountTotalFilterConjuncts(opt_8.get()))
+        << "Conjunct duplication detected on SQL: " << sql;
+  }
+}
+
+}  // namespace

@@ -220,6 +220,7 @@ if(BUILD_TESTING)
     tests/unit/stats_analyze_test.cpp
     tests/unit/planner_explain_test.cpp
     tests/unit/optimizer_test.cpp
+    tests/unit/optimizer_context_rewrite_loop_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp
@@ -292,6 +293,7 @@ if(BUILD_TESTING)
     tests/integration/decorrelation_lateral_test.cpp
     tests/integration/parallel_runtime_filter_test.cpp
     tests/integration/array_struct_test.cpp
+    tests/integration/optimizer_guc_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
