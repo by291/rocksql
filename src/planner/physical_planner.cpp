@@ -47,6 +47,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "planner/planner_internal.hpp"
@@ -100,10 +101,13 @@ Result<std::shared_ptr<const PhysicalPlanNode>> CompileSubqueryPhysicalPlan(
     return logical_res.status();
   }
 
-  // Inherit outer `OptimizerContext` toggles & cost params while clearing
-  // `stats` so inner expression subqueries never clobber outer rewrite metrics.
+  // Inherit outer `OptimizerContext` toggles, cost params, and active CTE
+  // scopes while clearing `stats` and `logical_props` (the subquery builds a
+  // brand-new `LogicalPlanNode` tree whose node pointers must not share the
+  // outer tree's property cache).
   OptimizerContext sub_ctx = lctx.opt_ctx;
   sub_ctx.stats = nullptr;
+  sub_ctx.logical_props = nullptr;
 
   std::unique_ptr<LogicalPlanNode> opt_logical =
       Planner::OptimizeLogicalPlan(std::move(logical_res).value(), sub_ctx);
@@ -1126,9 +1130,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 
   const auto combined_stat_map = [&]() {
     LogicalColumnStatMap m = CostModel::ResolveLogicalColumnStatMap(
-        *join.children[0], lctx.opt_ctx.catalog);
+        *join.children[0], lctx.opt_ctx);
     LogicalColumnStatMap rm = CostModel::ResolveLogicalColumnStatMap(
-        *join.children[1], lctx.opt_ctx.catalog);
+        *join.children[1], lctx.opt_ctx);
     for (auto& [k, v] : rm) {
       m.emplace(k, std::move(v));
     }
@@ -1611,8 +1615,35 @@ Result<LoweredPlan> LowerLogicalNode(
       if (!prod_res.ok()) {
         return prod_res.status();
       }
+
+      // Propagate both physical and logical producer summaries into the
+      // consumer scope so `PhysicalCteScanNode` and any nested expression
+      // subqueries referencing `anc.cte_id` see real cardinality and stats.
+      PhysicalCteStatsMap scoped_phys_ctes;
+      if (lctx.opt_ctx.physical_cte_stats != nullptr) {
+        scoped_phys_ctes = *lctx.opt_ctx.physical_cte_stats;
+      }
+      scoped_phys_ctes.cte_producers[anc.cte_id] = PhysicalCteStats{
+          prod_res.value().node->estimated_rows,
+          CostModel::ResolvePhysicalColumnSources(*prod_res.value().node,
+                                                  lctx.opt_ctx)};
+
+      CteLogicalPropertiesMap scoped_logical_ctes;
+      if (lctx.opt_ctx.cte_props != nullptr) {
+        scoped_logical_ctes = *lctx.opt_ctx.cte_props;
+      }
+      if (lctx.opt_ctx.logical_props != nullptr) {
+        scoped_logical_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
+            lctx.opt_ctx.logical_props->Derive(*anc.children[0]),
+            anc.children[0]->bindings};
+      }
+
+      LowerContext cons_lctx = lctx;
+      cons_lctx.opt_ctx.physical_cte_stats = &scoped_phys_ctes;
+      cons_lctx.opt_ctx.cte_props = &scoped_logical_ctes;
+
       auto cons_res = LowerLogicalNode(*anc.children[1], required_order,
-                                       enclosing_limit_rows, lctx);
+                                       enclosing_limit_rows, cons_lctx);
       if (!cons_res.ok()) {
         return cons_res.status();
       }
@@ -1643,8 +1674,43 @@ Result<LoweredPlan> LowerLogicalNode(
       if (!anc_res.ok()) {
         return anc_res.status();
       }
-      auto rec_res =
-          LowerLogicalNode(*ru.children[1], OrderSpec{}, std::nullopt, lctx);
+
+      PhysicalCteStatsMap scoped_phys_ctes;
+      if (lctx.opt_ctx.physical_cte_stats != nullptr) {
+        scoped_phys_ctes = *lctx.opt_ctx.physical_cte_stats;
+      }
+      auto anc_phys_srcs = CostModel::ResolvePhysicalColumnSources(
+          *anc_res.value().node, lctx.opt_ctx);
+      for (ColumnStatSource& src : anc_phys_srcs) {
+        src.pinned_constant.reset();
+      }
+      scoped_phys_ctes.work_table_producers[ru.cte_id] = PhysicalCteStats{
+          anc_res.value().node->estimated_rows, std::move(anc_phys_srcs)};
+
+      CteLogicalPropertiesMap scoped_logical_ctes;
+      if (lctx.opt_ctx.cte_props != nullptr) {
+        scoped_logical_ctes = *lctx.opt_ctx.cte_props;
+      }
+      if (lctx.opt_ctx.logical_props != nullptr) {
+        const LogicalProperties& anc_lp =
+            lctx.opt_ctx.logical_props->Derive(*ru.children[0]);
+        LogicalProperties wt_lp;
+        wt_lp.estimated_rows = anc_lp.estimated_rows;
+        wt_lp.known_empty = anc_lp.known_empty;
+        wt_lp.column_stats = anc_lp.column_stats;
+        for (auto& [_, src] : wt_lp.column_stats) {
+          src.pinned_constant.reset();
+        }
+        scoped_logical_ctes.work_table_producers[ru.cte_id] =
+            CteProducerProperties{std::move(wt_lp), ru.children[0]->bindings};
+      }
+
+      LowerContext rec_lctx = lctx;
+      rec_lctx.opt_ctx.physical_cte_stats = &scoped_phys_ctes;
+      rec_lctx.opt_ctx.cte_props = &scoped_logical_ctes;
+
+      auto rec_res = LowerLogicalNode(*ru.children[1], OrderSpec{},
+                                      std::nullopt, rec_lctx);
       if (!rec_res.ok()) {
         return rec_res.status();
       }
@@ -2699,6 +2765,36 @@ Result<LoweredPlan> LowerLogicalNode(
   }
 
   AnnotateNodeCost(phys.get(), lctx);
+
+  // Align 1:1 physical row estimates with pre-warmed `LogicalProperties` for
+  // already-unique `DISTINCT` and `known_empty` `HASH_AGG`/`SET_OP`/
+  // `RECURSIVE_UNION` so `LowerJoinNode` Build/Probe decisions match
+  // `JoinOrder`.
+  if (lctx.opt_ctx.logical_props != nullptr) {
+    const LogicalProperties& lp = lctx.opt_ctx.logical_props->Derive(logical);
+    if (phys->kind == PhysicalPlanKind::DISTINCT && !phys->children.empty() &&
+        phys->children[0] != nullptr) {
+      if (lp.known_empty) {
+        phys->estimated_rows = 0.0;
+      } else if (logical.children.size() == 1 &&
+                 logical.children[0] != nullptr) {
+        const LogicalProperties& child_lp =
+            lctx.opt_ctx.logical_props->Derive(*logical.children[0]);
+        const std::unordered_set<ColumnBinding> all_cols(
+            logical.bindings.begin(), logical.bindings.end());
+        if (child_lp.max_one_row ||
+            child_lp.HasUniqueKeySubsetOf(all_cols, /*require_strict=*/true)) {
+          phys->estimated_rows = phys->children[0]->estimated_rows;
+        }
+      }
+    } else if (lp.known_empty &&
+               (phys->kind == PhysicalPlanKind::HASH_AGG ||
+                phys->kind == PhysicalPlanKind::SET_OP ||
+                phys->kind == PhysicalPlanKind::RECURSIVE_UNION)) {
+      phys->estimated_rows = lp.estimated_rows;
+    }
+  }
+
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
 
@@ -2930,10 +3026,19 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
     const LogicalPlanNode& logical, const OptimizerContext& ctx) {
+  // Pre-warm one scoped O(N) `LogicalPropertyDeriver` over the immutable
+  // logical tree so all `ResolveLogicalColumnStatMap` and row-parity queries
+  // during lowering are O(1) cache hits with full CTE propagation.
+  LogicalPropertyDeriver root_deriver(ctx.catalog, ctx.snapshot_read_ts,
+                                      ctx.cte_props);
+  (void)root_deriver.Derive(logical);
+  OptimizerContext lower_opt_ctx = ctx;
+  lower_opt_ctx.logical_props = &root_deriver;
+
   int merge_explore_budget = 16;
   auto lowered_res = LowerLogicalNode(
       logical, OrderSpec{}, std::nullopt,
-      LowerContext{ctx, &merge_explore_budget, {}});
+      LowerContext{lower_opt_ctx, &merge_explore_budget, {}});
   if (!lowered_res.ok()) {
     return lowered_res.status();
   }
