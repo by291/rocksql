@@ -1,8 +1,8 @@
 // Unit tests for RockSQL SQL Parser (`libpg-query` JSON -> Internal AST):
-//   - Multi-statement parsing for M1 DDL/DML/SELECT statements
+//   - Multi-statement parsing for DDL/DML/SELECT statements
 //   - Protobuf-JSON omitted default fields (0, "", false) in A_Const & nodes
 //   - Large integer (INT8), FLOAT8, unary minus/plus, and boundary literals
-//   - All M1 type aliases (INT/INTEGER/INT4, BIGINT/INT8, DOUBLE PRECISION/
+//   - All type aliases (INT/INTEGER/INT4, BIGINT/INT8, DOUBLE PRECISION/
 //     FLOAT/FLOAT8, BOOL/BOOLEAN, TEXT/VARCHAR/CHAR) and TypeCastExpr
 //   - Column-level and table-level PRIMARY KEY, NOT NULL, NULL, IF NOT EXISTS
 //   - DROP TABLE [IF EXISTS] [schema.]table
@@ -20,7 +20,7 @@
 
 using namespace rocksql;
 
-TEST(ParserTest, ParsesM1StatementsAndMultiStatements) {
+TEST(ParserTest, ParsesCoreStatementsAndMultiStatements) {
   auto r = Parser::Parse(
       "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE PRECISION);"
       "INSERT INTO t VALUES (1, 'alice', 9.5), (2, 'bob', NULL);"
@@ -362,7 +362,7 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
   EXPECT_EQ(static_cast<ast::NullTestExpr*>(not_expr->args[0].get())->test_kind,
             ast::NullTestKind::IS_NULL);
 
-  // All M1 type aliases
+  // All type aliases
   auto* create = static_cast<ast::CreateTableStmt*>(r.value()[1].get());
   ASSERT_EQ(create->columns.size(), 16u);
   EXPECT_EQ(create->columns[0].type, LogicalType{TypeId::INT4});
@@ -672,7 +672,7 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
     EXPECT_TRUE(di.cascade);
   }
 
-  // 4. Unsupported P2.2b modifiers -> `0A000`.
+  // 4. Unsupported modifiers -> `0A000`.
   const char* unsup_22b[] = {
       "CREATE TABLE c (id INT REFERENCES p(id) MATCH FULL)",
       "CREATE TABLE c (id INT REFERENCES p(id) DEFERRABLE)",
@@ -785,7 +785,7 @@ TEST(ParserTest, Phase22cSchemaViewAndSearchPathStatements) {
     EXPECT_EQ(s5.name, "search_path");
   }
 
-  // 4. Unsupported P2.2c modifiers -> `0A000`.
+  // 4. Unsupported modifiers -> `0A000`.
   const char* unsup_22c[] = {
       "CREATE SCHEMA s AUTHORIZATION rocksql",
       "CREATE SCHEMA s CREATE TABLE t (id INT)",

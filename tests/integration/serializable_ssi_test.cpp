@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/serializable_ssi_test.cpp — Phase 2.2 SERIALIZABLE SSI Tests
+// tests/integration/serializable_ssi_test.cpp — SERIALIZABLE SSI Tests
 // =============================================================================
 //
-// Embedded end-to-end integration tests for Phase 2.2 `SERIALIZABLE` Isolation
+// Embedded end-to-end integration tests for `SERIALIZABLE` Isolation
 // Level (Serializable Snapshot Isolation — SSI):
 //
 //   1. Area 1 — Classic Write Skew (Doctor-on-Call):
@@ -711,7 +711,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     EXPECT_TRUE(s_def->Execute("COMMIT").ok());
   }
 
-  // 2. Unsafe-commit retry (Review Focus #3):
+  // 2. Unsafe-commit retry:
   //    `T3` commits `id = 2` (`100 -> 200`) at `ts = N+1` while `T2` (`read_ts
   //    = N`) already read `id = 2` (`T2 --rw--> T3`). `T_def` starts at `S =
   //    N+1` and waits on `T2`. `T2` updates `id = 1` (`125 -> 150`) and commits
@@ -762,7 +762,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
   }
 
   // 3. Interruptibility (`statement_timeout` & `pg_cancel_backend` -> `57014`)
-  //    AND lock-free admin bypass (Review Focus #4).
+  //    AND lock-free admin bypass.
   {
     MustExecOne(s_rw.get(), "BEGIN ISOLATION LEVEL SERIALIZABLE");
     EXPECT_EQ(
@@ -810,7 +810,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     EXPECT_EQ(s_def->TransactionStatusChar(), 'E');
     MustExecOne(s_def.get(), "ROLLBACK");
 
-    // 3c. Lock-free admin bypass (Review Focus #4): session-default
+    // 3c. Lock-free admin bypass: session-default
     //     `SERIALIZABLE, READ ONLY, DEFERRABLE` must NOT block on autocommit
     //     `pg_catalog.pg_locks` / `pg_stat_activity`, while user-table
     //     autocommit SELECT still waits behind `s_rw`.
@@ -907,7 +907,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     MustExecOne(s_def.get(), "ROLLBACK");
   }
 
-  // 5. End-to-end Review Focus #2 (`READ ONLY -> READ WRITE` pre-query upgrade
+  // 5. End-to-end `READ ONLY -> READ WRITE` pre-query upgrade
   //    inside `SERIALIZABLE` refreshes `read_ts_` so a txn skipped by a
   //    concurrent `DEFERRABLE` reader's `wait_set` cannot carry a stale
   //    snapshot), plus `EXPLAIN ANALYZE` blocking under `DEFERRABLE` and

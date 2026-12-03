@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/large_txn_spill_test.cpp — Phase 3.4 Spill Integration Tests
+// tests/integration/large_txn_spill_test.cpp — Spill Integration Tests
 // =============================================================================
 //
-// Embedded Tier-1b verification for Phase 3.4 Large-Transaction Memory
+// Embedded Tier-1b verification for Large-Transaction Memory
 // Governance & Spill-to-Disk across TxnWriteBuffer, PhysicalUpdate, Catalog
 // index backfill, Savepoints, SQLSTATE 53400 hard caps, crash-recovery
 // cleanup, and Group Commit `force_solo` isolation:
@@ -359,7 +359,7 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
   const DbConfig cfg =
       MakeSpillDbConfig(tmp.path, /*spill_bytes=*/8192, /*max_write_bytes=*/0);
 
-  // Phase 1: Seed 120 committed rows, then open an explicit transaction, stage
+  // Seed 120 committed rows, then open an explicit transaction, stage
   // and commit-statement another 120 rows (spilling `committed_`), and run a
   // self-inserting `PhysicalSeqScan -> PhysicalProjection -> PhysicalInsert`
   // pipeline (`INSERT INTO t SELECT id + 1000, grp, val FROM t`) that scans
@@ -479,7 +479,7 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
     EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
 
-    // Phase 2: In a Session explicit transaction, spill another bulk INSERT
+    // In a Session explicit transaction, spill another bulk INSERT
     // (`2001..2160`) and execute transactional `CREATE INDEX` backfill across
     // both RocksDB rows and spilled `committed_` runs.
     auto s = db->CreateSession();
@@ -511,7 +511,7 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
   }
 
-  // Phase 3: Reopen Database and confirm all 640 rows, the index, and index
+  // Reopen Database and confirm all 640 rows, the index, and index
   // scan results survived restart cleanly with zero leftover `.spill` files.
   {
     auto db_res = Database::Open(cfg);

@@ -2,7 +2,7 @@
 // tests/unit/ssi_manager_test.cpp — SsiManager Unit Tests
 // =============================================================================
 //
-// Exercises all Phase 2.2 Serializable Snapshot Isolation (SSI) primitives:
+// Exercises all Serializable Snapshot Isolation (SSI) primitives:
 //   1. Key table-ID decoding, point & half-open byte-range SIRead locks,
 //      empty-lookup phantom detection, disjoint-key non-conflict, full-table
 //      prefix escalation (`IsFullTablePrefixRange`), and threshold escalation.
@@ -871,7 +871,7 @@ TEST(SsiManagerTest, AcquireSafeSnapshotZeroPollingWaitRetryAndInterrupts) {
   }
 
   // 4. Retries with a fresh snapshot `S` when a waited-on RW txn commits with
-  //    `min_committed_out_ts <= S` (Review Focus #3).
+  //    `min_committed_out_ts <= S`.
   {
     SsiManager ssi;
     const std::string k1 = MakeRowKey(10, 1);
@@ -1193,7 +1193,7 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
   }
 
-  // 4. Review Focus #3: Doomed SERIALIZABLE pure-DDL transaction (zero cf_data
+  // 4. Doomed SERIALIZABLE pure-DDL transaction (zero cf_data
   //    writes) fails ValidateCommit with 40001 BEFORE writing cf_meta, and
   //    non-doomed DROP TABLE transaction fails Pattern A BEFORE DeleteRange!
   {

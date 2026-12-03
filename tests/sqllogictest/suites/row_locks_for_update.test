@@ -2,7 +2,7 @@
 # row_locks_for_update.test — FOR UPDATE/SHARE, NOWAIT, SKIP LOCKED, GUC, pg_locks
 # =============================================================================
 #
-# Exercises Phase 2.1 SQL surface, binder validation, optimizer plans, single-
+# Exercises FOR UPDATE/SHARE SQL surface, binder validation, optimizer plans, single-
 # thread multi-connection locking conflicts, and observability:
 #   1. `READ ONLY` transactions rejecting `FOR UPDATE` / `FOR NO KEY UPDATE` /
 #      `FOR SHARE` / `FOR KEY SHARE` with `25006` (while allowing plain

@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/transactional_ddl_test.cpp — Phase 2.3 Transactional DDL
+// tests/integration/transactional_ddl_test.cpp — Transactional DDL
 // =============================================================================
 //
-// Embedded end-to-end integration tests for Phase 2.3 Transactional DDL
+// Embedded end-to-end integration tests for Transactional DDL
 // (`CREATE/DROP TABLE`, `CREATE/DROP [UNIQUE] INDEX` inside `BEGIN ... COMMIT`):
 //
 //   1. Area 1 — Atomic Commit & Restart Durability:
@@ -639,7 +639,7 @@ TEST(TransactionalDdlTest,
     EXPECT_EQ(
         QueryInt4Scalar(s.get(), "SELECT id FROM other_tbl WHERE x = 22"), 1);
 
-    // 3. Review Focus #4: Same-txn create-then-drop (`ephemeral`) AND
+    // 3. Same-txn create-then-drop (`ephemeral`) AND
     //    insert-then-drop (`victim`) must leave ZERO orphan `cf_data` keys!
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(
@@ -1250,7 +1250,7 @@ TEST(TransactionalDdlTest,
                 SqlState::UNDEFINED_TABLE);
     }
 
-    // 3. Review Focus #1: `REPEATABLE READ` and `SERIALIZABLE` `CREATE INDEX`
+    // 3. `REPEATABLE READ` and `SERIALIZABLE` `CREATE INDEX`
     //    must reject concurrent post-snapshot DML on pre-existing tables with
     //    `40001`, while `READ COMMITTED` refreshes its snapshot and indexes all
     //    committed rows.
@@ -1303,7 +1303,7 @@ TEST(TransactionalDdlTest,
       }
     }
 
-    // 4. Review Focus #3: `SERIALIZABLE` `DROP TABLE` conflicting with a
+    // 4. `SERIALIZABLE` `DROP TABLE` conflicting with a
     //    retained committed `SERIALIZABLE` reader (`T3 -> T_ro -> T1(DROP
     //    TABLE)` -> `40001`, table remains intact!).
     {
@@ -1346,7 +1346,7 @@ TEST(TransactionalDdlTest,
           10);
     }
 
-    // 5. Review Focus #2: `SERIALIZABLE READ ONLY DEFERRABLE` + concurrent
+    // 5. `SERIALIZABLE READ ONLY DEFERRABLE` + concurrent
     //    `SERIALIZABLE` DDL both succeed with ZERO deadlock (`40P01`)!
     {
       ASSERT_TRUE(
@@ -1435,7 +1435,7 @@ TEST(TransactionalDdlTest,
       ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
     }
 
-    // 8. Review Focus #3 (Doomed pure-DDL commit): prepare a `SERIALIZABLE`
+    // 8. Doomed pure-DDL commit: prepare a `SERIALIZABLE`
     //    Pattern C doomed pure-DDL transaction (`CREATE TABLE doomed_t`) and
     //    verify `COMMIT` returns `40001` BEFORE writing `cf_meta`, leaving zero
     //    metadata residue across DB close & reopen.

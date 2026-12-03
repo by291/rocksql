@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/row_locks_deadlock_test.cpp — Phase 2.1 Embedded Tests
+// tests/integration/row_locks_deadlock_test.cpp — Embedded Tests
 // =============================================================================
 //
-// Embedded end-to-end integration tests for Phase 2.1 Row-Level Locking,
+// Embedded end-to-end integration tests for Row-Level Locking,
 // `SELECT ... FOR UPDATE / FOR SHARE`, EvalPlanQual (EPQ), Wait-For-Graph
 // Deadlock Detection, Savepoint Lock Scoping, `lock_timeout`, and `pg_locks`:
 //

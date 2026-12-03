@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_serializable_ssi.py — Phase 2.2 SERIALIZABLE SSI Live TCP E2E
+# tests/e2e/test_serializable_ssi.py — SERIALIZABLE SSI Live TCP E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):

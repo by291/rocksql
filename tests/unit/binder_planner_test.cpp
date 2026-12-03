@@ -82,7 +82,7 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
   auto physical = Planner::CreatePhysicalPlan(*logical);
   ASSERT_TRUE(physical.ok()) << physical.status().message();
 
-  // Verify constant folding (1 + 2 -> 3) AND M2 PK point-lookup IndexScan
+  // Verify constant folding (1 + 2 -> 3) AND PK point-lookup IndexScan
   // elimination of the redundant Filter.
   ASSERT_EQ(physical.value()->kind, PhysicalPlanKind::PROJECTION);
   ASSERT_EQ(physical.value()->children.size(), 1u);

@@ -2,7 +2,7 @@
 // tests/unit/column_binding_test.cpp — ColumnBinding IR, Binder & Lowering Tests
 // =============================================================================
 //
-// Verifies the P1.1 (R1) stable `ColumnBinding` architecture across:
+// Verifies the stable `ColumnBinding` architecture across:
 //   - `ColumnBinding` primitive, `AllocateTableIndex()`, and `std::hash`
 //   - Fail-fast `kInvalidSlot` guard when un-lowered logical column refs hit
 //     `ExpressionExecutor`
@@ -410,7 +410,7 @@ TEST(ColumnBindingTest, BinderRepeatedSubqueryAlphaEquivalence) {
   EXPECT_EQ(mismatch_res.status().sql_state(), SqlState::GROUPING_ERROR);
 }
 
-// Recursively checks the global P1.1 LogicalPlanNode invariants:
+// Recursively checks the global LogicalPlanNode invariants:
 //   1. `node.bindings.size() == node.schema.size()`
 //   2. Every `ColumnBinding` in `node.bindings` is valid.
 //   3. Every local `BoundColumnRefExpr` referenced by an operator exists in its

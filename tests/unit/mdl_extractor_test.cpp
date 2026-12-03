@@ -597,7 +597,7 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
     EXPECT_EQ(ExtractMdlTargets(*av), exp_av);
   }
 
-  // 4. Finding #2: Unqualified `ALTER TABLE t RENAME TO t2` and `ADD CONSTRAINT
+  // 4. Unqualified `ALTER TABLE t RENAME TO t2` and `ADD CONSTRAINT
   //    uq UNIQUE (id)` resolve `t` via `ScopedSearchPath` and lock `t2` / `uq`
   //    in `t`'s actual schema (`public`), NOT in the first creation schema `s1`.
   {

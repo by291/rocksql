@@ -78,7 +78,7 @@ TEST(StorageCodecTest, IntAndFloatMemComparableOrder) {
     EXPECT_EQ(dec.value().GetBool(), true);
   }
 
-  // Review Focus #1: -Inf < -1.0 < -0.0 == +0.0 < +1.0 < +Inf < NaN < NULL
+  // -Inf < -1.0 < -0.0 == +0.0 < +1.0 < +Inf < NaN < NULL
   std::vector<double> floats = {
       -std::numeric_limits<double>::infinity(),
       -1e100,
@@ -136,7 +136,7 @@ TEST(StorageCodecTest, IntAndFloatMemComparableOrder) {
 TEST(StorageCodecTest, TextEmbeddedNullsAndPrefixCompositeKeys) {
   using namespace std::string_literals;
 
-  // Verify exact order isomorphism over all pairs of the Review Focus #1 strings
+  // Verify exact order isomorphism over all pairs of special-byte strings
   // (including embedded '\0' and 8-byte chunk boundaries). Note that in ASCII/UTF-8
   // binary collation, "aaaaaaaa" < "aaaaaaaa\0" < "ab" because 'a' < 'b' at byte 1.
   std::vector<std::string> raw_strs = {

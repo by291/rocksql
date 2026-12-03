@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_transactional_ddl.py — Phase 2.3 Transactional DDL Live E2E
+# tests/e2e/test_transactional_ddl.py — Transactional DDL Live E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):

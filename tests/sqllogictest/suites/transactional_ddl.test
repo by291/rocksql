@@ -1,5 +1,5 @@
 # =============================================================================
-# transactional_ddl.test — Phase 2.3 Transactional DDL SQLLogicTest Suite
+# transactional_ddl.test — Transactional DDL SQLLogicTest Suite
 # =============================================================================
 #
 # Exercises PostgreSQL-compatible transactional DDL inside explicit BEGIN blocks:

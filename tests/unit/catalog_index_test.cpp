@@ -6,7 +6,7 @@
 //   - Hidden _rowid tables (backfill succeeds, indexing _rowid directly fails)
 //   - Validation errors (42P01, 42710, 42704, 42703, 42601) & IF [NOT] EXISTS
 //   - DropIndex and DropTable purging cf_data index ranges & never reusing IDs
-//   - Backward-compatible M1 table JSON deserialization without "indexes"
+//   - Backward-compatible table JSON deserialization without "indexes"
 //   - TxnManager::CommitExternalBatch failure/success timestamp atomicity
 
 #include <gtest/gtest.h>

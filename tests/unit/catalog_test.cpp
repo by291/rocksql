@@ -3,7 +3,7 @@
 //   - Hidden _rowid synthesis when pk_column_names is empty
 //   - Explicit composite PRIMARY KEY validation & implicit NOT NULL enforcement
 //   - Input validation errors (empty columns, duplicates, unknown PK columns)
-//   - Chunked _rowid high-water mark persistence across restarts (Review Focus #3)
+//   - Chunked _rowid high-water mark persistence across restarts
 //   - Atomic DropTable purging cf_data range + cf_meta catalog/sequence entries
 //   - Concurrent table MDL locks + thread-safe AllocateRowId without deadlock
 
@@ -887,7 +887,7 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
   ireq.is_unique = true;
   ireq.key_columns = {{1, false}};
 
-  // Review Focus #1: Both REPEATABLE READ and SERIALIZABLE MUST fail 40001.
+  // Both REPEATABLE READ and SERIALIZABLE MUST fail 40001.
   {
     auto rr_res = cat->CreateIndexInTxn(ireq, rr_txn.get(), 0);
     EXPECT_FALSE(rr_res.ok());
@@ -961,7 +961,7 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
   CreateIndexRequest ir3{"public", "idx_keep", "t_keep", false, false, {{1, false}}};
   const uint32_t keep_iid = cat->CreateIndex(ir3, &mgr).value().index_id;
 
-  // Review Focus #4: Buffer row & index writes for `t_drop`, for an ephemeral
+  // Buffer row & index writes for `t_drop`, for an ephemeral
   // created-then-dropped table `t_ephem`, and for `t_keep` (both `idx_drop`
   // and `idx_keep`), then drop `t_drop`, `t_ephem`, and `idx_drop` before
   // COMMIT.

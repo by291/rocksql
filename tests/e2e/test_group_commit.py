@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_group_commit.py — Phase 3.1 Group Commit Live TCP E2E
+# tests/e2e/test_group_commit.py — Group Commit Live TCP E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):

@@ -39,8 +39,8 @@ ctest --test-dir build -LE e2e --timeout 30 --output-on-failure
 
 Run a single module or test case:
 ```bash
-.venv/bin/pytest -v tests/e2e/test_m1_lifecycle.py
-.venv/bin/pytest -v tests/e2e/test_m1_lifecycle.py -k ssl
+.venv/bin/pytest -v tests/e2e/test_core_lifecycle.py
+.venv/bin/pytest -v tests/e2e/test_core_lifecycle.py -k ssl
 ```
 
 Lint and format-check all E2E Python files:

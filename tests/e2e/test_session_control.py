@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_session_control.py — Phase 1.3 Timeouts, Cancel & Activity E2E
+# tests/e2e/test_session_control.py — Timeouts, Cancel & Activity E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):

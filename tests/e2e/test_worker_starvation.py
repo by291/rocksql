@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_worker_starvation.py — Phase 3.2 Worker-Pool Starvation E2E
+# tests/e2e/test_worker_starvation.py — Worker-Pool Starvation E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3)

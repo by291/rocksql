@@ -1,8 +1,8 @@
 // Unit tests for Milestone 2 Task 1:
-//   - M2 SQLSTATE mappings (25P02, 25001, 42704, 42710)
+//   - SQLSTATE mappings (25P02, 25001, 42704, 42710)
 //   - KeyCodec DESC encoding/decoding (NULLS FIRST across all scalar types & multi-chunk TEXT)
 //   - Secondary/unique index key & value codecs, PG NULL semantics, DecodeTablePkValues
-//   - EncodeIndexSearchPrefix (Ruling M2-1)
+//   - EncodeIndexSearchPrefix
 //   - Transaction::ScanRange half-open [start_key, end_key) MVCC merge semantics
 
 #include <gtest/gtest.h>
@@ -296,7 +296,7 @@ TEST(IndexCodecRangeTest, NonUniqueIndexSearchPrefixAndDecodeTablePk) {
   EXPECT_EQ(dec.value().pk_vals[0].GetText(), "p2");
   EXPECT_EQ(dec.value().pk_vals[1].GetInt4(), 2);
 
-  // Ruling M2-1: EncodeIndexSearchPrefix for non-unique (no 0x01 discriminator)
+  // EncodeIndexSearchPrefix for non-unique (no 0x01 discriminator)
   // vs unique non-NULL (with 0x01 discriminator)
   auto nonuniq_search_1 = KeyCodec::EncodeIndexSearchPrefix(
       5, 22, false, std::vector<Value>{Value::MakeInt4(50)}, desc);

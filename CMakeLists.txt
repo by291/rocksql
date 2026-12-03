@@ -190,52 +190,52 @@ if(BUILD_TESTING)
     tests/unit/common_test.cpp
     tests/unit/session_activity_test.cpp
     tests/unit/logging_cli_test.cpp
-    tests/unit/m3_types_codec_test.cpp
-    tests/unit/m3_expressions_test.cpp
+    tests/unit/types_codec_test.cpp
+    tests/unit/expressions_test.cpp
     tests/unit/function_registry_test.cpp
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
     tests/unit/commit_watermark_tracker_test.cpp
     tests/unit/spill_store_test.cpp
     tests/unit/txn_write_buffer_test.cpp
-    tests/unit/txn_m1_test.cpp
+    tests/unit/txn_mvcc_test.cpp
     tests/unit/lock_manager_test.cpp
     tests/unit/ssi_manager_test.cpp
     tests/unit/mvcc_gc_test.cpp
     tests/unit/catalog_test.cpp
     tests/unit/catalog_index_test.cpp
-    tests/unit/p2_2a_catalog_sequence_test.cpp
-    tests/unit/p2_2b_catalog_fk_overlay_test.cpp
-    tests/unit/p2_2c_schema_view_overlay_test.cpp
+    tests/unit/catalog_sequence_test.cpp
+    tests/unit/catalog_fk_overlay_test.cpp
+    tests/unit/schema_view_overlay_test.cpp
     tests/unit/virtual_catalog_test.cpp
     tests/unit/parser_test.cpp
     tests/unit/column_binding_test.cpp
-    tests/unit/p1_2_expr_bounds_limit_test.cpp
-    tests/unit/p1_3_agg_table_registry_test.cpp
-    tests/unit/p1_4_planner_subquery_plan_test.cpp
+    tests/unit/expr_bounds_limit_test.cpp
+    tests/unit/agg_table_registry_test.cpp
+    tests/unit/planner_subquery_plan_test.cpp
     tests/unit/binder_planner_test.cpp
-    tests/unit/m2_parser_binder_test.cpp
-    tests/unit/m3_parser_binder_test.cpp
-    tests/unit/m4_params_test.cpp
-    tests/unit/m3_stats_analyze_test.cpp
-    tests/unit/m2_planner_explain_test.cpp
-    tests/unit/m3_optimizer_test.cpp
-    tests/unit/p2_3_multirange_like_test.cpp
-    tests/unit/p2_3_inlj_test.cpp
-    tests/unit/p2_4a_streaming_pipeline_test.cpp
-    tests/unit/p2_4b_types_and_functions_test.cpp
-    tests/unit/p3_1a_r3_memory_sort_distinct_test.cpp
-    tests/unit/p3_1b_r3_agg_join_test.cpp
-    tests/unit/p3_2a_stats_cost_test.cpp
-    tests/unit/p3_2a_ec_outerjoin_test.cpp
-    tests/unit/p3_2b_reverse_scan_test.cpp
-    tests/unit/p3_2b_physical_props_test.cpp
-    tests/unit/p3_3a_window_parser_props_test.cpp
-    tests/unit/p3_4b_composite_type_codec_test.cpp
+    tests/unit/dml_index_parser_binder_test.cpp
+    tests/unit/analytics_parser_binder_test.cpp
+    tests/unit/params_binding_test.cpp
+    tests/unit/stats_analyze_test.cpp
+    tests/unit/planner_explain_test.cpp
+    tests/unit/optimizer_test.cpp
+    tests/unit/multirange_like_test.cpp
+    tests/unit/inlj_test.cpp
+    tests/unit/streaming_pipeline_test.cpp
+    tests/unit/extended_types_functions_test.cpp
+    tests/unit/memory_sort_distinct_test.cpp
+    tests/unit/compact_agg_join_test.cpp
+    tests/unit/stats_cost_test.cpp
+    tests/unit/ec_outerjoin_test.cpp
+    tests/unit/reverse_scan_test.cpp
+    tests/unit/physical_props_test.cpp
+    tests/unit/window_parser_props_test.cpp
+    tests/unit/composite_type_codec_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
-    tests/unit/m4_extended_wire_test.cpp
+    tests/unit/extended_wire_test.cpp
     tests/unit/asio_server_test.cpp
     tests/unit/worker_pool_test.cpp
   )
@@ -251,47 +251,47 @@ if(BUILD_TESTING)
   # Tier 1b: Consolidated Embedded Integration Tests (`rocksql_integration_tests`)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_integration_tests
-    tests/integration/embedded_m1_test.cpp
-    tests/integration/m2_dml_index_test.cpp
-    tests/integration/m2_txn_concurrency_test.cpp
+    tests/integration/embedded_core_test.cpp
+    tests/integration/dml_index_test.cpp
+    tests/integration/txn_concurrency_test.cpp
     tests/integration/txn_savepoint_readonly_test.cpp
     tests/integration/row_locks_deadlock_test.cpp
     tests/integration/serializable_ssi_test.cpp
     tests/integration/session_timeouts_activity_test.cpp
-    tests/integration/m3_agg_sort_limit_test.cpp
-    tests/integration/m3_join_exec_test.cpp
-    tests/integration/m4_cte_derived_test.cpp
-    tests/integration/m4_subquery_exec_test.cpp
-    tests/integration/m4_decorrelate_test.cpp
-    tests/integration/m4_pg_catalog_test.cpp
+    tests/integration/agg_sort_limit_test.cpp
+    tests/integration/join_exec_test.cpp
+    tests/integration/cte_derived_test.cpp
+    tests/integration/subquery_exec_test.cpp
+    tests/integration/subquery_decorrelate_basic_test.cpp
+    tests/integration/pg_catalog_test.cpp
     tests/integration/transactional_ddl_test.cpp
     tests/integration/group_commit_test.cpp
     tests/integration/table_mdl_deferred_drop_test.cpp
     tests/integration/large_txn_spill_test.cpp
-    tests/integration/p2_1a_insert_select_returning_test.cpp
-    tests/integration/p2_1b_upsert_and_join_dml_test.cpp
-    tests/integration/p2_2a_sequences_defaults_check_unique_test.cpp
-    tests/integration/p2_2b_alter_truncate_ctas_fk_test.cpp
-    tests/integration/p2_2c_view_schema_search_path_test.cpp
-    tests/integration/p2_3_plan_cache_test.cpp
-    tests/integration/p2_4a_streaming_portal_test.cpp
-    tests/integration/p2_4b_types_and_functions_test.cpp
-    tests/integration/p3_1a_r3_sort_distinct_spill_test.cpp
-    tests/integration/p3_1b_r3_agg_join_spill_test.cpp
-    tests/integration/p3_2a_auto_analyze_test.cpp
-    tests/integration/p3_2a_cbo_ec_outerjoin_test.cpp
-    tests/integration/p3_2b_sort_elim_test.cpp
-    tests/integration/p3_2b_topn_test.cpp
-    tests/integration/p3_2b_merge_join_test.cpp
-    tests/integration/p3_3a_agg_filter_distinct_test.cpp
-    tests/integration/p3_3a_grouping_sets_test.cpp
-    tests/integration/p3_3a_set_ops_test.cpp
-    tests/integration/p3_3a_window_test.cpp
-    tests/integration/p3_3b_cte_dag_test.cpp
-    tests/integration/p3_3b_recursive_cte_test.cpp
-    tests/integration/p3_3c_decorrelation_lateral_test.cpp
-    tests/integration/p3_4a_parallel_runtime_filter_test.cpp
-    tests/integration/p3_4b_array_struct_test.cpp
+    tests/integration/insert_select_returning_test.cpp
+    tests/integration/upsert_and_join_dml_test.cpp
+    tests/integration/sequences_defaults_check_unique_test.cpp
+    tests/integration/alter_truncate_ctas_fk_test.cpp
+    tests/integration/view_schema_search_path_test.cpp
+    tests/integration/plan_cache_test.cpp
+    tests/integration/streaming_portal_test.cpp
+    tests/integration/extended_types_functions_test.cpp
+    tests/integration/sort_distinct_spill_test.cpp
+    tests/integration/agg_join_spill_test.cpp
+    tests/integration/auto_analyze_test.cpp
+    tests/integration/cbo_ec_outerjoin_test.cpp
+    tests/integration/sort_elim_test.cpp
+    tests/integration/topn_test.cpp
+    tests/integration/merge_join_test.cpp
+    tests/integration/agg_filter_distinct_test.cpp
+    tests/integration/grouping_sets_test.cpp
+    tests/integration/set_ops_test.cpp
+    tests/integration/window_test.cpp
+    tests/integration/cte_dag_test.cpp
+    tests/integration/recursive_cte_test.cpp
+    tests/integration/decorrelation_lateral_test.cpp
+    tests/integration/parallel_runtime_filter_test.cpp
+    tests/integration/array_struct_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

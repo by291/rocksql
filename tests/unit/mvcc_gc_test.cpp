@@ -799,7 +799,7 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
   const std::string v2 = MakeRowVal(20);
   const std::string v3 = MakeRowVal(30);
 
-  // Phase 1: Committing with no active readers advances `live_safe_gc_ts`
+  // Committing with no active readers advances `live_safe_gc_ts`
   // immediately to `commit_ts == 1`.
   {
     auto t = mgr->Begin();
@@ -809,7 +809,7 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
   }
   EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
 
-  // Phase 2: Pinning a REPEATABLE_READ snapshot at `read_ts == 1` keeps
+  // Pinning a REPEATABLE_READ snapshot at `read_ts == 1` keeps
   // `live_safe_gc_ts` pinned at `1` across subsequent commits (`ts=2`, `ts=3`),
   // protecting `v1` for the active reader until it finishes.
   {
@@ -832,12 +832,12 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
     }
     EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 1u);
 
-    // Phase 3: Letting `pinned` go out of scope triggers `~Transaction()` RAII
+    // Letting `pinned` go out of scope triggers `~Transaction()` RAII
     // unregistration, advancing `live_safe_gc_ts` atomically to `3`.
   }
   EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), 3u);
 
-  // Phase 4: Verify READ_COMMITTED `BeginStatement()` advances `live_safe_gc_ts`
+  // Verify READ_COMMITTED `BeginStatement()` advances `live_safe_gc_ts`
   // once the sole active reader moves to a newer statement snapshot.
   {
     auto rc = mgr->Begin(IsolationLevel::READ_COMMITTED);
@@ -858,7 +858,7 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
     ASSERT_TRUE(mgr->Commit(rc.get()).ok());
   }
 
-  // Phase 5: Verify `SetTransactionCharacteristics()` advances `live_safe_gc_ts`
+  // Verify `SetTransactionCharacteristics()` advances `live_safe_gc_ts`
   // only when isolation level is specified (refreshing `read_ts_`), not when
   // changing `AccessMode` alone.
   {
@@ -889,7 +889,7 @@ TEST(MvccGcTest, LiveWatermarkUpdatesAutomaticallyAndDrivesNaturalCompaction) {
     mgr->Abort(txn.get());
   }
 
-  // Phase 6: Without ever invoking `MvccGc::RunOnce()`, `override_safe_gc_ts`
+  // Without ever invoking `MvccGc::RunOnce()`, `override_safe_gc_ts`
   // remains `kNoOverride`, so a direct RocksDB compaction on `cf_data` reads
   // `live_safe_gc_ts` automatically and reclaims `v1` and `v2` while keeping
   // `v3` intact.
@@ -1110,11 +1110,11 @@ TEST(MvccGcTest,
     return false;
   };
 
-  // Phase 1: Idle empty DB must execute strictly zero background compactions.
+  // Idle empty DB must execute strictly zero background compactions.
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire), 0u);
 
-  // Phase 2: Create a table, insert a row, and update it; verify background GC
+  // Create a table, insert a row, and update it; verify background GC
   // wakes up, compacts at least once, and reclaims the obsolete row version.
   auto sess = db->CreateSession();
   ASSERT_TRUE(
@@ -1147,7 +1147,7 @@ TEST(MvccGcTest,
   EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
             compactions_after_dml);
 
-  // Phase 3: Open a pinned snapshot, execute another UPDATE, verify one
+  // Open a pinned snapshot, execute another UPDATE, verify one
   // background sweep runs for the new `global_ts_` (retaining the pinned older
   // version), and verify zero repeated spinning while the snapshot stays open.
   auto pinned = db->txn_manager()->Begin();
@@ -1168,7 +1168,7 @@ TEST(MvccGcTest,
   EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
             compactions_while_pinned);
 
-  // Phase 4: Releasing the pinned snapshot advances `OldestActiveReadTs()`
+  // Releasing the pinned snapshot advances `OldestActiveReadTs()`
   // without any new writes; background GC must wake immediately and reclaim
   // the newly unpinned obsolete version.
   const uint64_t deleted_before_release =
@@ -1186,7 +1186,7 @@ TEST(MvccGcTest,
       },
       std::chrono::seconds(2)));
 
-  // Phase 5: Executing `DROP TABLE t` writes DDL `DeleteRange` tombstones
+  // Executing `DROP TABLE t` writes DDL `DeleteRange` tombstones
   // directly into `cf_data` without advancing `global_ts_`; verify
   // `ddl_delete_gen` increments and wakes background GC to compact away the
   // dropped table's range.

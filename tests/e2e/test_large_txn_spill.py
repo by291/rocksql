@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_large_txn_spill.py — Phase 3.4 Large-Txn Spill & 53400 E2E
+# tests/e2e/test_large_txn_spill.py — Large-Txn Spill & 53400 E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):

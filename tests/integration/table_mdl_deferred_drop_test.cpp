@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/table_mdl_deferred_drop_test.cpp — Phase 3.3 Integration
+// tests/integration/table_mdl_deferred_drop_test.cpp — Integration
 // =============================================================================
 //
-// Dedicated embedded integration tests for Phase 3.3 Table-Level Metadata
+// Dedicated embedded integration tests for Table-Level Metadata
 // Locking (MDL), Per-Transaction Catalog Overlays, Index Visibility
 // (`created_commit_ts`), and Persistent Deferred Physical Drop Cleanup:
 //

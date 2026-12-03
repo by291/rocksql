@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/session_timeouts_activity_test.cpp — Phase 1.3 Tests
+// tests/integration/session_timeouts_activity_test.cpp — Tests
 // =============================================================================
 //
-// Embedded integration tests for Phase 1.3 Task 3:
+// Embedded integration tests for Task 3:
 //   1. Transactional GUCs (`SET`/`SET LOCAL`/`SHOW`/`RESET`/`RESET ALL`),
 //      savepoint rollback/release, startup `DbConfig` + `SessionInitInfo`
 //      baselines, read-only GUC rejections (`0A000`), unknown GUCs (`42704`),

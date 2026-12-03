@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/group_commit_test.cpp — Phase 3.1 Group Commit Integration
+// tests/integration/group_commit_test.cpp — Group Commit Integration
 // =============================================================================
 //
-// Embedded multi-session integration tests for Phase 3.1 Commit Watermark
+// Embedded multi-session integration tests for Commit Watermark
 // Tracker & Leader-Follower Group Commit:
 //
 //   1. SyncWalConcurrentSessionsCoalesceAndRecoverOnReopen:
@@ -133,7 +133,7 @@ TEST(GroupCommitIntegrationTest,
 
   uint64_t ts_before_close = 0;
 
-  // Phase 1: Open Database with strict `sync_wal = true` and a 2ms Leader
+  // Open Database with strict `sync_wal = true` and a 2ms Leader
   // coalescing window. All 8 sessions synchronize on `commit_barrier` right
   // before `COMMIT` each round so their disjoint INSERT + UPDATE transactions
   // consistently coalesce into multi-txn WAL WriteBatches.
@@ -246,7 +246,7 @@ TEST(GroupCommitIntegrationTest,
     }
   }
 
-  // Phase 2: Reopen on the same `data_dir` and verify `meta:last_commit_ts`
+  // Reopen on the same `data_dir` and verify `meta:last_commit_ts`
   // (`CurrentTimestamp()`) and every durable row survived WAL recovery.
   {
     auto reopened_res = Database::Open(cfg);

@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_table_mdl.py — Phase 3.3 Table-Level MDL & Deferred Drop E2E
+# tests/e2e/test_table_mdl.py — Table-Level MDL & Deferred Drop E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):

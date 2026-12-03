@@ -1,13 +1,13 @@
 // =============================================================================
-// tests/integration/txn_savepoint_readonly_test.cpp — Phase 1.1 Session Tests
+// tests/integration/txn_savepoint_readonly_test.cpp — Session Tests
 // =============================================================================
 //
-// Integration tests for Phase 1.1 Session Transaction Control:
-//   1. SavepointRecoveryAndShadowing (Review Focus #2)
-//   2. ReadCommittedSavepointGcWatermarkAndConflict (Review Focus #1)
-//   3. ReadOnlyAndSetTransactionSemantics (Review Focus #4)
-//   4. CommitAndRollbackAndChain (Review Focus #5)
-//   5. ExtendedQuerySavepointRecoveryAndPortals (Review Focus #3)
+// Integration tests for Session Transaction Control:
+//   1. SavepointRecoveryAndShadowing
+//   2. ReadCommittedSavepointGcWatermarkAndConflict
+//   3. ReadOnlyAndSetTransactionSemantics
+//   4. CommitAndRollbackAndChain
+//   5. ExtendedQuerySavepointRecoveryAndPortals
 // =============================================================================
 
 #include <gtest/gtest.h>

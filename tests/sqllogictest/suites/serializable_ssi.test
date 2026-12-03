@@ -1,8 +1,8 @@
 # =============================================================================
-# serializable_ssi.test — Phase 2.2 SERIALIZABLE SSI, DEFERRABLE & pg_locks
+# serializable_ssi.test — SERIALIZABLE SSI, DEFERRABLE & pg_locks
 # =============================================================================
 #
-# Exercises Phase 2.2 SQL syntax, transaction GUCs, multi-connection SSI
+# Exercises SERIALIZABLE SQL syntax, transaction GUCs, multi-connection SSI
 # serialization anomalies (40001), disjoint fine-grained concurrency, savepoint
 # SIRead lock retention, and live pg_catalog.pg_locks SIReadLock visibility:
 #   1. Classic Write Skew (40001) & Doctor-on-Call invariant preservation.

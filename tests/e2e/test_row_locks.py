@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_row_locks.py — Phase 2.1 Row Locking, Deadlock & pg_locks E2E
+# tests/e2e/test_row_locks.py — Row Locking, Deadlock & pg_locks E2E
 # =============================================================================
 #
 # Live TCP E2E verification against `rocksql-server` via `psycopg` (psycopg3):
