@@ -50,7 +50,7 @@
 namespace rocksql {
 
 // =============================================================================
-// Streaming Query & Portal Lifecycle Helpers (Phase 2.4a)
+// Streaming Query & Portal Lifecycle Helpers
 // =============================================================================
 
 Result<std::unique_ptr<Session::StreamingQueryState>>

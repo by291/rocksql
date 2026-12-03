@@ -4,7 +4,7 @@
 // txn/spill_store.hpp — POSIX Spill-to-Disk Primitives
 // =============================================================================
 //
-// Self-contained, lock-free temporary-file storage primitives backing Phase 3.4
+// Self-contained, lock-free temporary-file storage primitives backing spillable
 // large-transaction memory governance and spillable `PhysicalUpdate` slow paths:
 //
 //   1. `CleanupStaleSpillFiles`: startup sweep removing orphaned `.spill` files

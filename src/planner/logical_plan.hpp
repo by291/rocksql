@@ -8,7 +8,7 @@
 // and transformed by rule-based and cost-based optimizer passes
 // (`OptimizeLogicalPlan`) before 1:1 lowering into `PhysicalPlanNode`.
 //
-// Logical Plan Shapes (M1–M3):
+// Logical Plan Shapes:
 //   - `SELECT ... FROM t_or_join [WHERE p] [GROUP BY ...] [HAVING ...]
 //                [ORDER BY ...] [LIMIT/OFFSET ...]`:
 //       `Scan/Join -> [Filter(WHERE)] -> [Aggregate] -> [Filter(HAVING)]
@@ -124,7 +124,7 @@ struct IndexScanSpec {
   bool is_covering = false;
 
   // Direction in which RocksDB / `TxnWriteBuffer` keys are scanned (`FORWARD`
-  // ascending vs `BACKWARD` descending). Used by Phase 3.2b order-driven index
+  // ascending vs `BACKWARD` descending). Used by order-driven index
   // selection (`ORDER BY col DESC LIMIT N` without `Sort`).
   ScanDirection scan_direction = ScanDirection::FORWARD;
 
@@ -179,7 +179,7 @@ struct IndexScanSpec {
   }
 };
 
-// Discriminator for logical plan operators across M1–M4.
+// Discriminator for logical plan operators.
 enum class LogicalPlanKind {
   GET,
   VIRTUAL_SCAN,
@@ -211,7 +211,7 @@ enum class LogicalPlanKind {
 
 // Base class for all relational logical plan nodes.
 //
-// Global P1.1 Invariant:
+// Global ColumnBinding Invariant:
 //   `bindings.size() == schema.size()` on every logical plan node, where
 //   `bindings[i]` is the globally unique `ColumnBinding { table_index,
 //   column_index }` of output column `i` (both empty for DML sinks and

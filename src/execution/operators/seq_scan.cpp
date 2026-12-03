@@ -315,7 +315,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
         }
       } else {
         // Mode B: claim a raw value-only batch (`<= 1024` rows) under a short
-        // mutex, then decode + Runtime Filter completely in parallel (M2).
+        // mutex, then decode + Runtime Filter completely in parallel.
         raw_batch_.clear();
         {
           std::lock_guard<std::mutex> lk(global_->iter_mu);
@@ -462,7 +462,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
       KeyCodec::EncodeTablePrefix(table_->table_id);
   const std::string table_end = KeyCodec::PrefixUpperBound(table_prefix);
 
-  // Register full-table SIRead range ONCE on coordinator (I4); workers use
+  // Register full-table SIRead range ONCE on coordinator; workers use
   // lock-free `ScanRangeNoSsi`.
   if (Status st = txn_->RecordSsiReadRange(table_prefix, table_end); !st.ok()) {
     return st;

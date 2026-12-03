@@ -161,8 +161,8 @@ class PhysicalInsert final : public PhysicalSink {
 //        once resident memory reaches `txn_buffer_spill_bytes`).
 //     2. `Finalize()` validates intra-statement uniqueness via linear K-Way
 //        merge before locking destination PKs, checks external uniqueness for
-//        non-vacated targets, emits vacated tombstones (C1) then updated puts
-//        (C2), and unlinks all temporary spill files.
+//        non-vacated targets, emits vacated tombstones then updated puts,
+//        and unlinks all temporary spill files.
 class PhysicalUpdate final : public PhysicalSink {
  public:
   PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,

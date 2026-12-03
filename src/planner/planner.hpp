@@ -27,7 +27,7 @@ class Planner {
   [[nodiscard]] static Result<std::unique_ptr<LogicalPlanNode>>
   CreateLogicalPlan(const BoundStatement& stmt);
 
-  // Applies M1–M4 rule-based and cost-based optimizations in order:
+  // Applies rule-based and cost-based optimizations in order:
   //   1. Constant folding & boolean simplification (`WHERE FALSE`
   //      short-circuits, `x AND TRUE -> x`, `x OR FALSE -> x`, preserving
   //      runtime errors).
@@ -39,7 +39,7 @@ class Planner {
   //   4. Subset DP join ordering (2..8 tables; greedy fallback > 8; outer and
   //      SEMI/ANTI joins as optimization barriers).
   //   5. Stats-aware access-path costing & index selection (`SeqScan` vs
-  //      `IndexScan` when `catalog` provides `TableStats`; M2 RBO fallback when
+  //      `IndexScan` when `catalog` provides `TableStats`; RBO fallback when
   //      `catalog == nullptr` or stats are absent).
   //   6. Top-down multi-table column pruning, `col_idx` remapping, and exact
   //      `spec.is_covering` recomputation.

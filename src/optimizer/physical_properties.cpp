@@ -4,7 +4,7 @@
 //
 // Implements sound ordering satisfaction (`OrderSatisfies`), top-down required
 // order mapping across relational operators, and bottom-up `PhysicalProperties`
-// derivation/propagation for Phase 3.2b Sort elimination, Backward Index Scan
+// derivation/propagation for Sort elimination, Backward Index Scan
 // selection, and MergeJoin ordering alignment.
 // =============================================================================
 

@@ -345,7 +345,7 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
     // fan-out loops in downstream operators while draining that final batch.
     size_t downstream_cutoff = 0;
 
-    // Critical Multi-Batch Invariant (Review Focus #4):
+    // Critical Multi-Batch Invariant:
     // A selective operator (`PhysicalFilter`) or `LIMIT 0` can return with
     // `out_chunk.size() == 0`. Skip downstream operators and `sink_->Consume()`
     // for empty chunks.
@@ -877,7 +877,7 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
 
   // Release shared scan iterators/readers and original pipeline operators
   // (`HashJoinProbeOp` with `owns_shared_cleanup_ == true`) NOW, strictly after
-  // all workers have unwound and BEFORE `CombineWorkerSinks` / `Finalize` (C4).
+  // all workers have unwound and BEFORE `CombineWorkerSinks` / `Finalize`.
   if (seq_global != nullptr) {
     seq_global->Close();
   }

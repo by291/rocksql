@@ -95,7 +95,7 @@ struct SortState {
   std::vector<uint64_t> sorted_perm;
 
   // Declared STRICTLY BEFORE `merge_cursors` so all open readers destruct
-  // before any spill file closes/unlinks (I6).
+  // before any spill file closes/unlinks.
   std::vector<SequentialSpillFile> spill_files;
   std::vector<SortRun> runs;
   uint32_t next_run_id = 0;

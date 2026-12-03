@@ -17,7 +17,7 @@
 //     `SeqScan` cutoff) using `CostModel::EstimateAndConjunctsSelectivity` and
 //     `CostModel::EstimateIndexScanCost`, while always preferring single-row
 //     PK point lookups (`est_rows <= 1`). Without stats, falls back
-//     deterministically to M2 RBO priority rules.
+//     deterministically to RBO priority rules.
 //   - Tracks `parent_needed_positions` top-down so covering-index detection
 //     (`no_extra_lookup`) sees only columns actually needed above the scan plus
 //     any unconsumed residual filter columns.

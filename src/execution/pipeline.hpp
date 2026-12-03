@@ -22,8 +22,8 @@
 //       across both Sink and Source ends of pipeline breakers.
 //
 //   - `PipelineBuilder`:
-//       `Build(...)` constructs single-pipeline M1/M2 plans (`SELECT`/`DML`).
-//       `BuildExecutor(...)` lowers multi-pipeline M3 physical plan trees into
+//       `Build(...)` constructs single-pipeline plans (`SELECT`/`DML`).
+//       `BuildExecutor(...)` lowers multi-pipeline physical plan trees into
 //       an executable `PipelineExecutor` DAG.
 // =============================================================================
 
@@ -74,7 +74,7 @@ struct PipelineTelemetryTable {
 // Single linear vectorized execution pipeline (`Source -> [Op...] -> Sink`).
 class Pipeline {
  public:
-  // Constructs a standalone M1/M2 pipeline without telemetry instrumentation.
+  // Constructs a standalone pipeline without telemetry instrumentation.
   Pipeline(std::unique_ptr<PhysicalSource> source,
            std::vector<std::unique_ptr<PhysicalOperator>> operators,
            std::unique_ptr<PhysicalSink> sink);
@@ -182,7 +182,7 @@ class Pipeline {
   StreamState stream_;
 };
 
-// Executes a topologically ordered multi-pipeline DAG for M1-M3 queries/DML.
+// Executes a topologically ordered multi-pipeline DAG for queries and DML.
 class PipelineExecutor {
  public:
   PipelineExecutor(
@@ -272,13 +272,13 @@ class PipelineExecutor {
 // `PipelineExecutor` objects bound to `Transaction` and `Catalog`.
 class PipelineBuilder {
  public:
-  // Builds a single linear M1/M2 `Pipeline` for `plan`. Multi-pipeline M3
+  // Builds a single linear `Pipeline` for `plan`. Multi-pipeline
   // plans return `FEATURE_NOT_SUPPORTED` (`0A000`); use `BuildExecutor` instead.
   [[nodiscard]] static Result<std::unique_ptr<Pipeline>> Build(
       const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
       const ExecContext* exec_ctx = nullptr);
 
-  // Lowers an M1/M2/M3 `PhysicalPlanNode` tree into a topologically ordered
+  // Lowers any `PhysicalPlanNode` tree into a topologically ordered
   // `PipelineExecutor` DAG, optionally enabling `OperatorTelemetry` timing
   // and row counting (`collect_telemetry == true` for `EXPLAIN ANALYZE`).
   [[nodiscard]] static Result<std::unique_ptr<PipelineExecutor>> BuildExecutor(

@@ -2173,7 +2173,7 @@ Status HashJoinState::CombineBuildStates(
     return Status::Ok();
   }
 
-  // Always check cancellation before starting the combine phase (M4).
+  // Always check cancellation before starting the combine phase.
   if (exec_ctx != nullptr) {
     if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
       for (auto& l : *local_states) {
@@ -2329,7 +2329,7 @@ Status HashJoinState::CombineBuildStates(
 
     if (local->spilled) {
       // Concatenate each matching partition `[0..15]` into the single global
-      // `build_partitions[p]` (C3) and immediately unlink the local file.
+      // `build_partitions[p]` and immediately unlink the local file.
       for (size_t p = 0; p < local->build_partitions.size() &&
                          p < build_partitions.size();
            ++p) {
@@ -2602,7 +2602,7 @@ HashJoinProbeOp::HashJoinProbeOp(
       local_build_matched_(local_build_matched) {
   if (state_ != nullptr) {
     // Only the primary owner initializes shared state fields; parallel worker
-    // clones (`!owns_shared_cleanup_`) never mutate `state_` (C4).
+    // clones (`!owns_shared_cleanup_`) never mutate `state_`.
     if (owns_shared_cleanup_) {
       if (state_->exec_ctx == nullptr && exec_ctx_ != nullptr) {
         state_->exec_ctx = exec_ctx_;
@@ -2831,7 +2831,7 @@ void HashJoinProbeOp::Close() noexcept {
   // shared `HashJoinState` on `!build_outer`; parallel workers keep
   // `owns_shared_cleanup_ == false` so the first finishing worker never
   // destroys `build_ht`/`build_tuples` while sibling workers are still probing
-  // (C4).
+  // cleanup is handled by the coordinator after workers join.
   if (owns_shared_cleanup_ && state_ != nullptr && !state_->build_outer) {
     state_->Cleanup();
   }

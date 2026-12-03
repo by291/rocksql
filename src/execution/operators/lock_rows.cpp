@@ -159,7 +159,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
   }
 
   if (!allow_single_table_epq) {
-    // Documented Phase 2.1 Non-Goal: multi-table join EPQ is deferred, so
+    // Multi-table join EPQ is not supported, so
     // concurrent live updates to join rows serialize cleanly via 40001.
     return Status::Error(
         SqlState::SERIALIZATION_FAILURE,

@@ -941,7 +941,7 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
       entry.pk_col_indices.push_back(idx);
     }
 
-    // M1 table JSONs omit `"indexes"` completely; treat missing `"indexes"` as
+    // Legacy table JSONs omit `"indexes"` completely; treat missing `"indexes"` as
     // an empty index list while rejecting a present non-array `"indexes"`.
     if (const auto indexes_it = doc.find("indexes"); indexes_it != doc.end()) {
       if (!indexes_it->is_array()) {

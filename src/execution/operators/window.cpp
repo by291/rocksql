@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Implements `PhysicalWindowOperator` (a streaming `PhysicalOperator` wired
-// directly into pipelines via `Execute` + `Drain` + `Close`) for Phase 3.3a:
+// directly into pipelines via `Execute` + `Drain` + `Close`):
 //
 //   1. Partition-by-Partition Streaming:
 //      Ingests upstream rows until `partition_by` changes under PostgreSQL

@@ -1499,7 +1499,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         }
       }
 
-      // Hot-group dynamic-accumulator spill guard (Builder Check C4): when
+      // Hot-group dynamic-accumulator spill guard: when
       // unbounded accumulators (`array_agg`, `string_agg`) exceed `work_mem`,
       // flush resident groups into `partial_agg_partitions` and reclaim RAM.
       if (!has_distinct_agg && !state_->spill_dir.empty() &&
@@ -1805,7 +1805,7 @@ Status HashAggSink::CombineWorkerSinks(
   // Case 1: Ungrouped global aggregate (no `GROUP BY`, no explicit grouping
   // sets). Merge non-empty worker accumulators into `state_->groups[0]`; if all
   // workers saw 0 rows, leave `state_->groups` empty so `Finalize()`
-  // synthesizes the single default empty-table row once (C2).
+  // synthesizes the single default empty-table row once.
   if (!state_->has_set_id_col && state_->num_group_cols == 0) {
     if (any_spilled) {
       std::string agg_buf;
@@ -1884,7 +1884,7 @@ Status HashAggSink::CombineWorkerSinks(
   // To preserve strict disjointness, spill EVERY worker's resident groups into
   // `partial_agg_partitions[0..15]` and concatenate all partial and raw spill
   // partitions, leaving `state_->groups` empty so `HashAggSource::LoadNextPartition`
-  // reconciles each partition once (C1).
+  // reconciles each partition once.
   if (any_spilled) {
     state_->spilled = true;
     state_->resident_flushed_to_partial = true;

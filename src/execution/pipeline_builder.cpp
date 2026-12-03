@@ -65,7 +65,7 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->max_parallel_workers = caller_ctx->max_parallel_workers;
     effective->enable_runtime_filter = caller_ctx->enable_runtime_filter;
     // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
-    // own isolated `RuntimeFilterRegistry` (populated in Pillar 2) so nested
+    // own isolated `RuntimeFilterRegistry` so nested
     // `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations never
     // collide on `filter_id = 0, 1, ...`.
   }
@@ -88,7 +88,7 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
   }
   // Always allocate a fresh `RuntimeFilterRegistry` per plan execution so
   // nested `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations
-  // never collide on `filter_id = 0, 1, ...` (C5).
+  // never collide on `filter_id = 0, 1, ...`.
   effective->runtime_filters = std::make_shared<RuntimeFilterRegistry>();
   return effective;
 }
@@ -278,8 +278,8 @@ void IncrementPlanLoops(const PhysicalPlanNode& node,
 }
 
 // Unified recursive plan-to-pipeline lowering helper:
-//   - When `allow_m3 == false` (single-pipeline M1/M2 `PipelineBuilder::Build`),
-//     any M3 operator returns `FEATURE_NOT_SUPPORTED` (`0A000`).
+//   - When `allow_m3 == false` (single-pipeline `PipelineBuilder::Build`),
+//     any multi-pipeline operator returns `FEATURE_NOT_SUPPORTED` (`0A000`).
 //   - When `allow_m3 == true` (`PipelineBuilder::BuildExecutor`), pipeline
 //     breakers (`HASH_AGG`, `SORT`, `DISTINCT`) build and append their child
 //     producer pipeline (ending in `*Sink` tagged with `&node`) into
@@ -593,8 +593,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
       if (win.children.size() != 1 || win.children[0] == nullptr) {
@@ -627,8 +627,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& lim = static_cast<const PhysicalLimitNode&>(node);
       if (lim.children.size() != 1 || lim.children[0] == nullptr) {
@@ -671,8 +671,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       if (node.children.size() != 1 || node.children[0] == nullptr) {
         return Status::Error(
@@ -764,8 +764,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
       if (hj.children.size() != 2 || hj.children[0] == nullptr ||
@@ -880,8 +880,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
       if (mj.children.size() != 2 || mj.children[0] == nullptr ||
@@ -949,8 +949,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.children.size() != 2 || nlj.children[0] == nullptr ||
@@ -1039,8 +1039,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
       if (dj.children.size() != 2 || dj.children[0] == nullptr ||
@@ -1075,8 +1075,8 @@ Status BuildPipelineChain(
       if (!allow_m3) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: M3 physical operator execution not yet "
-            "implemented");
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
       }
       const auto& inlj =
           static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);

@@ -130,7 +130,7 @@ SequentialSpillFile& SortState::ActiveSpillFile() {
 
 void SortState::Cleanup() noexcept {
   // Always destroy merge cursors holding raw fd references strictly BEFORE
-  // closing and unlinking `spill_files` (I6).
+  // closing and unlinking `spill_files`.
   merge_heap.clear();
   merge_cursors.clear();
   for (SequentialSpillFile& sf : spill_files) {

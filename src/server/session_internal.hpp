@@ -62,7 +62,7 @@ namespace session_detail {
 // Shared Physical Planning & Execution Helpers (defined in session.cpp)
 // -----------------------------------------------------------------------------
 
-// Lowers a bound DML/SELECT statement through M1-M3 logical optimization (using
+// Lowers a bound DML/SELECT statement through logical optimization (using
 // persisted CBO statistics and skipping secondary indexes with
 // `created_commit_ts > snapshot_read_ts`) into a `PhysicalPlanNode` tree ready
 // for `EXPLAIN` formatting or `PipelineBuilder::BuildExecutor`.

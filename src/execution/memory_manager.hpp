@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Provides two-tier memory governance for buffering/blocking query operators
-// (`Sort`, `Distinct`, and in Phase 3.1b `HashAgg`, `HashJoin`, `NestedLoopJoin`):
+// (`Sort`, `TopN`, `Distinct`, `HashAgg`, `HashJoin`, `NestedLoopJoin`, etc.):
 //
 //   1. `MemoryManager` (Database-wide):
 //      Lock-free atomic accounting of total resident operator memory across all

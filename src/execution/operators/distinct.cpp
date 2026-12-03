@@ -343,7 +343,7 @@ Status DistinctSink::CombineWorkerSinks(
     }
     if (local->spilled) {
       // Concatenate matching partition `[0..15]` files into ONE single global
-      // `sink_partitions[p]` per partition (C3) and immediately unlink locals.
+      // `sink_partitions[p]` per partition and immediately unlink locals.
       for (size_t p = 0; p < local->sink_partitions.size() &&
                          p < state_->sink_partitions.size();
            ++p) {

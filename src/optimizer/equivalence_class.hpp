@@ -4,8 +4,8 @@
 // optimizer/equivalence_class.hpp — Column Equivalence Classes & Closure Pass
 // =============================================================================
 //
-// Provides two pieces shared across Phase 3.2a (logical optimization & join
-// ordering) and Phase 3.2b (`PhysicalProperties` / Interesting Orders):
+// Provides two pieces shared across logical optimization (join ordering &
+// predicate pushdown) and physical planning (`PhysicalProperties` / Interesting Orders):
 //
 //   1. `EquivalenceClassSet`:
 //      Scope-local Union-Find over `ColumnBinding`s connected by direct,

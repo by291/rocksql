@@ -25,7 +25,7 @@
 
 namespace rocksql {
 
-// Discriminator for bound SQL statements across M1, M2, M3, and Phase 1.1.
+// Discriminator for bound SQL statements across queries, DML, DDL, and txns.
 enum class BoundStmtKind {
   CREATE_SCHEMA,
   DROP_SCHEMA,
@@ -507,7 +507,7 @@ struct BoundRowLockTarget {
 // Compatibility & Invariants:
 //   - When the query omits `FROM`, `table` and `from_ref` are both `nullptr`.
 //   - When `from_ref` is a single `BoundBaseTableRef`, `table` is ALSO set to
-//     that table so M1/M2 single-table planners and tests keep working cleanly.
+//     that table so single-table planners and tests keep working cleanly.
 //   - When `from_ref` is a `BoundJoinRef` or `BoundSubqueryTableRef`, `table`
 //     is `nullptr`.
 //   - `aggregates` contains the deduplicated set of all `BoundAggExpr` nodes

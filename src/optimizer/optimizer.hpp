@@ -151,7 +151,7 @@ void PruneColumnsInPlan(LogicalPlanNode* root);
 void FinalizeCoveringFlags(LogicalPlanNode* node);
 
 // -----------------------------------------------------------------------------
-// Order-Driven Index Scan Candidate Synthesis (Phase 3.2b Physical Planner)
+// Order-Driven Index Scan Candidate Synthesis (Physical Planner)
 // -----------------------------------------------------------------------------
 
 // Result of synthesizing an index scan targeting one specific index (or Primary

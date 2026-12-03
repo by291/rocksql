@@ -9,13 +9,13 @@
 // and `Planner`) consume only these types and never depend on `<pg_query.h>` or
 // raw PostgreSQL parse-tree node names.
 //
-// M1 Statement Coverage:
+// Core Statement Coverage:
 //   - CREATE TABLE [IF NOT EXISTS] [schema.]table (...)
 //   - DROP TABLE [IF EXISTS] [schema.]table
 //   - INSERT INTO [schema.]table [(col, ...)] VALUES (...), ...
 //   - SELECT target_list [FROM [schema.]table [AS alias]] [WHERE expr]
 //
-// M2 Statement Coverage:
+// DML, Index & Utility Statement Coverage:
 //   - BEGIN / START TRANSACTION [ISOLATION LEVEL REPEATABLE READ | READ COMMITTED]
 //   - COMMIT / ROLLBACK
 //   - CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON [schema.]table (col [ASC|DESC], ...)
@@ -25,7 +25,7 @@
 //   - EXPLAIN <SELECT | INSERT | UPDATE | DELETE>
 //   - VACUUM
 //
-// M1/M2 Expression Coverage:
+// Core Expression Coverage:
 //   - Literals (`NULL`, `BOOLEAN`, `INT4`, `INT8`, `FLOAT8`, `TEXT`)
 //   - Unqualified and qualified column references (`col`, `t.col`, `s.t.col`)
 //   - Star projections (`*`, `t.*`, `s.t.*`)
@@ -33,7 +33,7 @@
 //   - Boolean logic (`AND`, `OR`, `NOT`), null predicates (`IS [NOT] NULL`)
 //   - Explicit casts (`expr::type`, `CAST(expr AS type)`)
 //   - Desugared `BETWEEN` / `NOT BETWEEN` and `IN` / `NOT IN` predicates
-// M3 Expression & Relational Statement Coverage:
+// Analytical Expression & Relational Statement Coverage:
 //   - `NUMERIC`/`DECIMAL[(p[,s])]`, `DATE`, `TIMESTAMP` type names
 //   - `LIKE` / `NOT LIKE` / `ILIKE` / `NOT ILIKE`
 //   - `IS DISTINCT FROM` / `IS NOT DISTINCT FROM`
@@ -46,13 +46,13 @@
 //   - `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`
 //   - `ANALYZE [table]` and `EXPLAIN [ANALYZE] <stmt>`
 //
-// M4 Statement & Subquery Coverage:
+// CTE & Subquery Coverage:
 //   - Positional query parameters (`$1`, `$2`, ...)
 //   - Derived tables (`FROM (SELECT ...) AS alias [(col_aliases...)]`)
 //   - Non-recursive CTEs (`WITH name [(col_aliases...)] AS (SELECT ...)`)
 //   - Expression subqueries (`EXISTS`, `IN`, scalar `(SELECT ...)`)
 //
-// Phase 1.1 Transaction Control Coverage:
+// Transaction Control Coverage:
 //   - `BEGIN` / `START TRANSACTION` with optional `ISOLATION LEVEL` and
 //     `READ ONLY | READ WRITE` (inheriting session defaults when omitted)
 //   - `COMMIT [AND [NO] CHAIN]` / `ROLLBACK [AND [NO] CHAIN]`
@@ -112,7 +112,7 @@ enum class SubqueryKind {
 struct SelectStmt;
 struct WindowDef;
 
-// Unary arithmetic operators supported in M1.
+// Unary arithmetic operators.
 enum class UnaryOp {
   PLUS,
   MINUS
@@ -938,7 +938,7 @@ struct GroupingSetItem {
 //                 [GROUP BY [DISTINCT] ...] [HAVING ...] [ORDER BY ...]
 //                 [LIMIT ...] [OFFSET ...] [FOR UPDATE/SHARE ...]`.
 // `from_table` remains populated when `from_expr` is a single plain `TableRef`
-// for M1/M2 compatibility.
+// for simple single-table scan compatibility.
 // When `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUP BY ()`, or `GROUP BY DISTINCT`
 // is used, `grouping_sets` holds the structured `GROUP BY` items (while plain
 // `GROUP BY a, b` continues populating `group_by`).

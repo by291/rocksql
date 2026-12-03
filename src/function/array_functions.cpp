@@ -665,7 +665,7 @@ Result<std::unique_ptr<BoundExpr>> BindStructFieldByIdx(
   return MakeScalarFunc(self, field_type, std::move(args));
 }
 
-// Builder Check C3: Zero-copy columnar field projection via
+// Zero-copy columnar field projection via
 // `Vector::ProjectStructField`, preserving parent struct NULLs.
 Status EvalStructField(const BoundScalarFuncExpr& /*sf*/,
                        const std::vector<Vector>& arg_vecs, bool all_const,

@@ -1417,7 +1417,7 @@ bool WindowSpecMatches(const BoundWindowExpr& a, const BoundWindowExpr& b) {
 
 // Wraps `stage->plan` with one or more chained `LogicalWindow` operators when
 // `stage->windows` is non-empty, grouping functions by identical
-// `(partition_by, order_by)` and ordering groups to maximize Phase 3.2b Sort
+// `(partition_by, order_by)` and ordering groups to maximize Sort
 // elimination:
 //   - Empty `OVER ()` groups run first (requiring 0 sorts and preserving any
 //     incoming index order).
@@ -1836,7 +1836,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildSelectPlan(
 // Because the DML node exposes its affected user-visible columns under the
 // target `table_index`, every `RETURNING` expression (including `*`, `alias.*`,
 // arithmetic, casts, and scalar/correlated subqueries) lowers through the
-// standard `LogicalProjection -> PhysicalProjection` and P1.4 subquery
+// standard `LogicalProjection -> PhysicalProjection` and planner-time subquery
 // pre-planning pipeline with zero bespoke DML expression code.
 std::unique_ptr<LogicalPlanNode> WrapDmlReturning(
     std::unique_ptr<LogicalPlanNode> dml,

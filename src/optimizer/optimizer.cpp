@@ -103,7 +103,7 @@ std::unique_ptr<LogicalPlanNode> RunColumnPruningPass(
   return plan;
 }
 
-// Authoritative Phase 3.2a logical optimization pass sequence; order is
+// Authoritative logical optimization pass sequence; order is
 // load-bearing.
 constexpr std::array<OptimizerPass, 8> kOptimizerPipeline = {{
     {"constant_folding", &RunConstantFoldingPass},

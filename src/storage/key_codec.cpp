@@ -631,7 +631,7 @@ Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
   // Handle recursive composite DESC values inline without pre-scanning:
   // under bitwise inversion, ARRAY continuation `0x01` becomes `0xFE` and
   // terminator `0x00` becomes `0xFF`, and each nested element/field is itself
-  // a valid bitwise-inverted `DecodeValueDesc` payload (Builder Check I1).
+  // a valid bitwise-inverted `DecodeValueDesc` payload.
   if (type.id == TypeId::ARRAY || type.id == TypeId::STRUCT) {
     if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
       return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,

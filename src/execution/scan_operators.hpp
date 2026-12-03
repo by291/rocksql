@@ -176,7 +176,7 @@ class PhysicalVirtualScan final : public PhysicalSource {
 // columns are decoded straight from `(index_key, index_val)` without reading
 // the base table row.
 //
-// Multi-Range & Runtime Bound Evaluation (P1.2 + P2.3):
+// Multi-Range & Runtime Bound Evaluation:
 //   - On the first `GetData()` call, `EnsureBoundsEvaluated()` evaluates every
 //     `IndexScanRange` in `spec_.ranges` independently against a 1-row,
 //     0-column synthetic `DataChunk` using `exec_ctx_`.

@@ -11,7 +11,7 @@
 //   - Empty or semicolon-only inputs return an empty vector with Status::Ok().
 //   - Lexical / grammar errors from PostgreSQL return `SqlState::SYNTAX_ERROR`
 //     (`42601`).
-//   - Valid PostgreSQL constructs outside M1 scope (e.g. JOIN, GROUP BY, ORDER
+//   - Unsupported PostgreSQL constructs (e.g. `MERGE INTO`, `MATERIALIZED VIEW`,
 //     BY, LIMIT, views, subqueries, unsupported types/constraints) return
 //     `SqlState::FEATURE_NOT_SUPPORTED` (`0A000`).
 // =============================================================================

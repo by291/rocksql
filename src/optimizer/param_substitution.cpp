@@ -4,7 +4,7 @@
 // =============================================================================
 //
 // Implements two complementary bound-IR passes backing `Session`'s PostgreSQL-
-// style `PreparedStatement` plan cache (Phase 2.3 Pillar 4):
+// style `PreparedStatement` plan cache:
 //
 //   1. `SubstituteParamsInBoundStatement(stmt, params)`:
 //      Walks every expression and nested `BoundSelect` slot in `stmt` and

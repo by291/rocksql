@@ -9,7 +9,7 @@
 //   - Fixed-point `precision`/`scale` modifiers for `NUMERIC(p, s)`
 //   - Recursive `std::shared_ptr<const ExtraTypeInfo> extra_info` for
 //     first-class composite types (`ARRAY<T>` and `STRUCT<f1: T1, ...>`)
-// while preserving M1/M2 aggregate initialization syntax
+// while preserving aggregate initialization syntax
 // (`LogicalType{TypeId::INT4}`, `{TypeId::TEXT}`, `LogicalType{TypeId::NUMERIC, p, s}`).
 //
 // Storage-Class Distinction (CRITICAL):
@@ -30,7 +30,7 @@
 
 namespace rocksql {
 
-// Ruling M3-1: Wrap GCC/Clang 128-bit integer extensions with `__extension__`
+// Wrap GCC/Clang 128-bit integer extensions with `__extension__`
 // so `-Wpedantic` under ISO C++20 emits zero diagnostics across Apple Clang
 // and GCC. All engine modules MUST use `Int128` / `UInt128` rather than bare
 // `__int128`.

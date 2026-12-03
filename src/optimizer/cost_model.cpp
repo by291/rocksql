@@ -1463,7 +1463,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 }
 
 // -----------------------------------------------------------------------------
-// Position-Independent Logical Column-Binding Cost Estimation (P1.1)
+// Position-Independent Logical Column-Binding Cost Estimation
 // -----------------------------------------------------------------------------
 
 

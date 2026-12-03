@@ -18,7 +18,7 @@
 //     `QueryResultSink`) receiving non-empty transformed batches until `FINISHED`
 //     and finalizing after all source chunks are exhausted.
 //
-// Zero-Row Filtered Chunk Invariant (Review Focus #4):
+// Zero-Row Filtered Chunk Invariant:
 //   A `PhysicalFilter` may reject 100% of rows in an intermediate batch, setting
 //   `output->size() == 0` while returning `OperatorResult::NEED_MORE_INPUT`.
 //   `Pipeline::Execute()` MUST skip downstream operators and `Consume()` for

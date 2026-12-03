@@ -2048,7 +2048,7 @@ void Catalog::AbortTxnOverlay(uint64_t txn_id) {
 }
 
 // =============================================================================
-// Phase 2.2b Transactional Alter / Cascade Overlay Primitives
+// Transactional Alter / Cascade Overlay Primitives
 // =============================================================================
 
 Result<uint32_t> Catalog::AllocateIndexIdInTxn(uint64_t txn_id,

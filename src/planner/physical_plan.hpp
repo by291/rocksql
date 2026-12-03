@@ -45,7 +45,7 @@ struct OperatorTelemetry {
   uint64_t rf_filtered_rows = 0;
 };
 
-// Discriminator for physical plan nodes across M1–M4.
+// Discriminator for physical plan nodes.
 enum class PhysicalPlanKind {
   SEQ_SCAN,
   VIRTUAL_SCAN,

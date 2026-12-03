@@ -1198,7 +1198,7 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
   }
   if (proj_has_d1) {
     // Only `INNER`/`CROSS` can safely re-apply a correlated projection above
-    // the join; `LEFT`/`SINGLE` would break NULL-padding (I2).
+    // the join; `LEFT`/`SINGLE` would break NULL-padding.
     if (jt != JoinType::INNER && jt != JoinType::CROSS) {
       return false;
     }
@@ -1736,7 +1736,7 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
       std::move(dj->mark_test_expr), dj->mark_null_aware);
 
   // Strip `d_bindings` for joins that expose right-side columns so output
-  // schema & bindings match `LogicalDependentJoin` identically (C1).
+  // schema & bindings match `LogicalDependentJoin` identically.
   if (final_jt == JoinType::INNER || final_jt == JoinType::LEFT ||
       final_jt == JoinType::SINGLE) {
     std::vector<ColumnSchema> keep_schema = t1_schema;
@@ -1762,7 +1762,7 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
 std::unique_ptr<LogicalPlanNode> DecorrelateBottomUp(
     std::unique_ptr<LogicalPlanNode> plan);
 
-// Pre-pass (M2): pushes pure `left`-only `WHERE` conjuncts into
+// Pre-pass: pushes pure `left`-only `WHERE` conjuncts into
 // `LogicalDependentJoin::children[0]` BEFORE bottom-up unnesting so
 // `__decorr_outer` materializes only filtered rows.
 std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
@@ -2483,7 +2483,7 @@ std::unique_ptr<LogicalPlanNode> ExtractFilterSubqueries(
 
   // Process subquery conjuncts strictly left-to-right, wrapping each
   // non-direct conjunct's `LogicalFilter` immediately above its join(s) so
-  // filtered rows never reach subsequent joins (C7).
+  // filtered rows never reach subsequent joins.
   for (auto& conj : sub_conjs) {
     if (TryLowerDirectFilterConjunct(conj, &current, has_prior_filter)) {
       has_prior_filter = true;
