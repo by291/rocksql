@@ -1,0 +1,156 @@
+#pragma once
+
+// =============================================================================
+// optimizer/correl_analysis.hpp — Subquery Correlation Analysis & Rewrite Utils
+// =============================================================================
+//
+// Private to `src/optimizer/`. Houses depth-aware outer-reference inspection,
+// outer-binding rewriting, fault-safety & at-most-one-row cardinality proofs,
+// and binding-preserving plan construction helpers shared by
+// `subquery_decorrelate.cpp`.
+// =============================================================================
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "binder/bound_expr.hpp"
+#include "binder/bound_expr_visitor.hpp"
+#include "binder/bound_stmt.hpp"
+#include "common/type.hpp"
+#include "planner/logical_plan.hpp"
+
+namespace rocksql::optimizer_detail {
+
+struct ColumnRefTemplate {
+  ColumnBinding binding;
+  LogicalType type;
+  std::string name;
+};
+
+using OuterBindingMap = std::unordered_map<ColumnBinding, ColumnRefTemplate>;
+
+// Negates a SQL comparison operator for De Morgan's law on `ALL`:
+//   `x op ALL (S)`  <=>  `NOT (x neg_op ANY (S))`
+[[nodiscard]] BinaryOp NegateComparisonOp(BinaryOp op) noexcept;
+
+[[nodiscard]] bool ContainsSubqueryExpr(const BoundExpr* expr) noexcept;
+
+// Visits every `BoundOuterColRefExpr` inside `expr` (including inside nested
+// `BoundSubqueryExpr::subquery` trees, incrementing depth across subquery and
+// `LATERAL` boundaries) and invokes `fn(oref, relative_depth)` where
+// `relative_depth == oref.outer_depth - depth_offset`.
+template <typename Fn>
+void VisitOuterRefsInExpr(const BoundExpr* expr, uint32_t depth_offset,
+                          Fn&& fn) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  VisitBoundExpr(*expr, [&](const BoundExpr& node) -> VisitControl {
+    if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+      const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+      if (oref.outer_depth > depth_offset) {
+        fn(oref, oref.outer_depth - depth_offset);
+      }
+      return VisitControl::CONTINUE;
+    }
+
+    if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      if (sub.subquery != nullptr) {
+        VisitBoundSelectAtDepth(
+            *sub.subquery, depth_offset + 1,
+            [&](const BoundExpr& inner_e, uint32_t cur_offset) {
+              VisitBoundExpr(
+                  inner_e, [&](const BoundExpr& inner_node) -> VisitControl {
+                    if (inner_node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+                      const auto& oref =
+                          static_cast<const BoundOuterColRefExpr&>(inner_node);
+                      if (oref.outer_depth > cur_offset) {
+                        fn(oref, oref.outer_depth - cur_offset);
+                      }
+                      return VisitControl::CONTINUE;
+                    }
+                    if (inner_node.kind == BoundExprKind::SUBQUERY) {
+                      const auto& nested =
+                          static_cast<const BoundSubqueryExpr&>(inner_node);
+                      if (nested.test_expr != nullptr) {
+                        VisitOuterRefsInExpr(nested.test_expr.get(), cur_offset,
+                                             fn);
+                      }
+                      return VisitControl::SKIP_CHILDREN;
+                    }
+                    return VisitControl::CONTINUE;
+                  });
+            });
+      }
+      if (sub.test_expr != nullptr) {
+        VisitOuterRefsInExpr(sub.test_expr.get(), depth_offset, fn);
+      }
+      return VisitControl::SKIP_CHILDREN;
+    }
+
+    return VisitControl::CONTINUE;
+  });
+}
+
+[[nodiscard]] bool ExprHasOuterRefAtDepth(const BoundExpr* expr,
+                                          uint32_t target_depth) noexcept;
+
+[[nodiscard]] bool ExprHasOuterRefAtMinDepth(const BoundExpr* expr,
+                                             uint32_t min_depth) noexcept;
+
+[[nodiscard]] std::vector<ColumnBinding> CollectOrderedOuterBindingsAtDepth(
+    const LogicalPlanNode* node, uint32_t target_depth);
+
+[[nodiscard]] bool PlanHasOuterRefAtDepth(const LogicalPlanNode* node,
+                                          uint32_t target_depth);
+
+void RewriteOuterRefsInExprImpl(std::unique_ptr<BoundExpr>& expr,
+                                uint32_t target_depth,
+                                const OuterBindingMap* corr_map,
+                                bool decrement_deeper);
+
+void RewriteOuterRefsInExpr(std::unique_ptr<BoundExpr>& expr,
+                            const OuterBindingMap& corr_map,
+                            bool decrement_deeper = true);
+
+void DecrementOuterDepthsInPlan(LogicalPlanNode* node, uint32_t min_depth);
+
+void RewriteLocalColumnRefs(
+    std::unique_ptr<BoundExpr>& expr,
+    const std::unordered_map<ColumnBinding, ColumnRefTemplate>& local_map);
+
+[[nodiscard]] std::optional<int64_t> ExtractConstantNonNegativeLimit(
+    const BoundExpr* expr) noexcept;
+
+[[nodiscard]] bool TableRefHasTableFunc(const BoundTableRef* ref) noexcept;
+
+[[nodiscard]] bool SubqueryMayRaiseRuntimeError(const BoundSelect& sel);
+
+[[nodiscard]] bool IsGuaranteedAtMostOneRow(const BoundSelect& sel) noexcept;
+
+[[nodiscard]] bool IsGuaranteedAtMostOneRowPlan(
+    const LogicalPlanNode* node) noexcept;
+
+[[nodiscard]] bool IsUnsafeToSubstituteExpr(const BoundExpr* expr) noexcept;
+
+[[nodiscard]] std::unique_ptr<BoundExpr> BuildNotDistinctJoinCondition(
+    const std::vector<ColumnBinding>& lhs_bindings,
+    const std::vector<ColumnSchema>& lhs_schema,
+    const std::vector<ColumnBinding>& rhs_bindings,
+    const std::vector<ColumnSchema>& rhs_schema);
+
+[[nodiscard]] std::unique_ptr<BoundExpr> CombineTwoPredicates(
+    std::unique_ptr<BoundExpr> a, std::unique_ptr<BoundExpr> b);
+
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> MakeSelectBindingsProjection(
+    std::unique_ptr<LogicalPlanNode> child,
+    const std::vector<ColumnSchema>& out_schema,
+    const std::vector<ColumnBinding>& out_bindings);
+
+}  // namespace rocksql::optimizer_detail

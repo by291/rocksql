@@ -884,273 +884,58 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     child = FoldConstantsAndSimplifyPlan(std::move(child));
   }
 
-  switch (node->kind) {
-    case LogicalPlanKind::GET:
-    case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::UNION:
-    case LogicalPlanKind::SET_OP:
-    case LogicalPlanKind::CTE_ANCHOR:
-    case LogicalPlanKind::CTE_SCAN:
-    case LogicalPlanKind::RECURSIVE_UNION:
-    case LogicalPlanKind::WORK_TABLE_SCAN:
-    case LogicalPlanKind::SUBQUERY:
-    case LogicalPlanKind::DISTINCT:
-      return node;
+  ForEachLogicalNodeExprMut(*node, [](std::unique_ptr<BoundExpr>& slot) {
+    slot = FoldConstantExpr(std::move(slot));
+  });
 
-    case LogicalPlanKind::INSERT: {
-      auto& ins = static_cast<LogicalInsert&>(*node);
-      if (ins.on_conflict.has_value()) {
-        for (BoundUpdateAssignment& assign : ins.on_conflict->assignments) {
-          assign.value = FoldConstantExpr(std::move(assign.value));
-        }
-        if (ins.on_conflict->where_expr != nullptr) {
-          ins.on_conflict->where_expr =
-              FoldConstantExpr(std::move(ins.on_conflict->where_expr));
-        }
+  if (node->kind == LogicalPlanKind::LIMIT) {
+    auto& lim = static_cast<LogicalLimit&>(*node);
+    // Normalize a folded constant `NULL` to `nullptr` (unlimited / zero offset).
+    auto normalize_null_limit = [](std::unique_ptr<BoundExpr>& slot) {
+      if (slot != nullptr && slot->kind == BoundExprKind::CONSTANT &&
+          static_cast<const BoundConstantExpr&>(*slot).value.IsNull()) {
+        slot.reset();
       }
-      for (BoundCheckConstraint& chk : ins.check_constraints) {
-        if (chk.expr != nullptr) {
-          chk.expr = FoldConstantExpr(std::move(chk.expr));
-        }
-      }
-      return node;
+    };
+    normalize_null_limit(lim.limit);
+    normalize_null_limit(lim.offset);
+
+    // Eliminate vacuous `LogicalLimit(nullptr, nullptr)` when compound constant
+    // expressions fold away both clauses, avoiding empty `Limit ()` in EXPLAIN.
+    if (lim.limit == nullptr && lim.offset == nullptr &&
+        !lim.children.empty() && lim.children[0] != nullptr) {
+      return std::move(lim.children[0]);
     }
+    return node;
+  }
 
-    case LogicalPlanKind::INDEX_SCAN: {
-      auto& scan = static_cast<LogicalIndexScan&>(*node);
-      for (IndexScanRange& rng : scan.spec.ranges) {
-        for (auto& expr : rng.eq_prefix_exprs) {
-          expr = FoldConstantExpr(std::move(expr));
-        }
-        if (rng.range_low.has_value() && rng.range_low->expr != nullptr) {
-          rng.range_low->expr =
-              FoldConstantExpr(std::move(rng.range_low->expr));
-        }
-        if (rng.range_high.has_value() && rng.range_high->expr != nullptr) {
-          rng.range_high->expr =
-              FoldConstantExpr(std::move(rng.range_high->expr));
-        }
+  if (node->kind == LogicalPlanKind::FILTER) {
+    auto filter = std::unique_ptr<LogicalFilter>(
+        static_cast<LogicalFilter*>(node.release()));
+    if (filter->predicate != nullptr &&
+        filter->predicate->kind == BoundExprKind::CONSTANT &&
+        !filter->children.empty() && filter->children[0] != nullptr) {
+      const Value& v =
+          static_cast<const BoundConstantExpr&>(*filter->predicate).value;
+      // `WHERE FALSE` short-circuits immediately to an empty 0-row
+      // LogicalValues preserving the child's exact output schema AND
+      // `ColumnBinding` vector so upstream projections, joins, and aggregates
+      // still resolve every column binding during physical lowering.
+      if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && !v.GetBool()) {
+        return std::make_unique<LogicalValues>(
+            filter->children[0]->schema,
+            std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+            AllocateTableIndex(), filter->children[0]->bindings);
       }
-      return node;
+      // Eliminate redundant `Filter(TRUE)` over scans/joins/etc. (keeping
+      // `Filter(TRUE)` directly over `LogicalValues` so existing table-less
+      // `SELECT ... WHERE TRUE` tests remain unchanged).
+      if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool() &&
+          filter->children[0]->kind != LogicalPlanKind::VALUES) {
+        return std::move(filter->children[0]);
+      }
     }
-
-    case LogicalPlanKind::LIMIT: {
-      auto& lim = static_cast<LogicalLimit&>(*node);
-
-      // Fold scalar expressions inside `LIMIT` / `OFFSET` and normalize a
-      // folded constant `NULL` to `nullptr` (unlimited / zero offset).
-      auto fold_limit_slot = [](std::unique_ptr<BoundExpr>& slot) {
-        if (slot == nullptr) {
-          return;
-        }
-        slot = FoldConstantExpr(std::move(slot));
-        if (slot != nullptr && slot->kind == BoundExprKind::CONSTANT &&
-            static_cast<const BoundConstantExpr&>(*slot).value.IsNull()) {
-          slot.reset();
-        }
-      };
-
-      fold_limit_slot(lim.limit);
-      fold_limit_slot(lim.offset);
-
-      // Eliminate vacuous `LogicalLimit(nullptr, nullptr)` when compound
-      // constant expressions (e.g. `LIMIT COALESCE(NULL::INT8, NULL::INT8)`)
-      // fold away both clauses, avoiding empty `Limit ()` nodes in `EXPLAIN`.
-      if (lim.limit == nullptr && lim.offset == nullptr &&
-          !lim.children.empty() && lim.children[0] != nullptr) {
-        return std::move(lim.children[0]);
-      }
-
-      return node;
-    }
-
-    case LogicalPlanKind::LOCK_ROWS: {
-      auto& lr = static_cast<LogicalLockRows&>(*node);
-      if (lr.epq_filter_predicate != nullptr) {
-        lr.epq_filter_predicate =
-            FoldConstantExpr(std::move(lr.epq_filter_predicate));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::DELETE: {
-      auto& del = static_cast<LogicalDelete&>(*node);
-      if (del.where_predicate != nullptr) {
-        del.where_predicate = FoldConstantExpr(std::move(del.where_predicate));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::TABLE_FUNC: {
-      auto& tf = static_cast<LogicalTableFunc&>(*node);
-      for (auto& a : tf.args) {
-        a = FoldConstantExpr(std::move(a));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::VALUES: {
-      auto& vals = static_cast<LogicalValues&>(*node);
-      for (auto& row : vals.rows) {
-        for (auto& cell : row) {
-          cell = FoldConstantExpr(std::move(cell));
-        }
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::FILTER: {
-      auto filter = std::unique_ptr<LogicalFilter>(
-          static_cast<LogicalFilter*>(node.release()));
-      filter->predicate = FoldConstantExpr(std::move(filter->predicate));
-
-      if (filter->predicate != nullptr &&
-          filter->predicate->kind == BoundExprKind::CONSTANT &&
-          !filter->children.empty() && filter->children[0] != nullptr) {
-        const Value& v =
-            static_cast<const BoundConstantExpr&>(*filter->predicate).value;
-        // `WHERE FALSE` short-circuits immediately to an empty 0-row
-        // LogicalValues preserving the child's exact output schema AND
-        // `ColumnBinding` vector so upstream projections, joins, and
-        // aggregates still resolve every column binding during physical
-        // lowering.
-        if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && !v.GetBool()) {
-          return std::make_unique<LogicalValues>(
-              filter->children[0]->schema,
-              std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
-              AllocateTableIndex(), filter->children[0]->bindings);
-        }
-        // Eliminate redundant `Filter(TRUE)` over scans/joins/etc. (keeping
-        // `Filter(TRUE)` directly over `LogicalValues` so existing table-less
-        // `SELECT ... WHERE TRUE` tests remain unchanged).
-        if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool() &&
-            filter->children[0]->kind != LogicalPlanKind::VALUES) {
-          return std::move(filter->children[0]);
-        }
-      }
-      return filter;
-    }
-
-    case LogicalPlanKind::PROJECTION: {
-      auto& proj = static_cast<LogicalProjection&>(*node);
-      for (auto& expr : proj.expressions) {
-        expr = FoldConstantExpr(std::move(expr));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::JOIN: {
-      auto& join = static_cast<LogicalJoin&>(*node);
-      if (join.condition != nullptr) {
-        join.condition = FoldConstantExpr(std::move(join.condition));
-      }
-      if (join.mark_test_expr != nullptr) {
-        join.mark_test_expr = FoldConstantExpr(std::move(join.mark_test_expr));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::DEPENDENT_JOIN: {
-      auto& dj = static_cast<LogicalDependentJoin&>(*node);
-      if (dj.condition != nullptr) {
-        dj.condition = FoldConstantExpr(std::move(dj.condition));
-      }
-      if (dj.mark_test_expr != nullptr) {
-        dj.mark_test_expr = FoldConstantExpr(std::move(dj.mark_test_expr));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
-      if (inlj.inner_residual_filter != nullptr) {
-        inlj.inner_residual_filter =
-            FoldConstantExpr(std::move(inlj.inner_residual_filter));
-      }
-      if (inlj.residual_condition != nullptr) {
-        inlj.residual_condition =
-            FoldConstantExpr(std::move(inlj.residual_condition));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::AGGREGATE: {
-      auto& agg = static_cast<LogicalAggregate&>(*node);
-      for (auto& gb : agg.group_by) {
-        gb = FoldConstantExpr(std::move(gb));
-      }
-      for (auto& a : agg.aggregates) {
-        if (a != nullptr) {
-          for (auto& arg : a->args) {
-            if (arg != nullptr) {
-              arg = FoldConstantExpr(std::move(arg));
-            }
-          }
-          if (a->filter_expr != nullptr) {
-            a->filter_expr = FoldConstantExpr(std::move(a->filter_expr));
-          }
-        }
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::WINDOW: {
-      auto& win = static_cast<LogicalWindow&>(*node);
-      for (auto& p : win.partition_by) {
-        p = FoldConstantExpr(std::move(p));
-      }
-      for (auto& ob : win.order_by) {
-        ob.expr = FoldConstantExpr(std::move(ob.expr));
-      }
-      for (auto& w : win.windows) {
-        if (w == nullptr) continue;
-        for (auto& arg : w->args) {
-          arg = FoldConstantExpr(std::move(arg));
-        }
-        if (w->filter_expr != nullptr) {
-          w->filter_expr = FoldConstantExpr(std::move(w->filter_expr));
-        }
-        for (auto& p : w->partition_by) {
-          p = FoldConstantExpr(std::move(p));
-        }
-        for (auto& ob : w->order_by) {
-          ob.expr = FoldConstantExpr(std::move(ob.expr));
-        }
-        if (w->frame.start.offset != nullptr) {
-          w->frame.start.offset =
-              FoldConstantExpr(std::move(w->frame.start.offset));
-        }
-        if (w->frame.end.offset != nullptr) {
-          w->frame.end.offset =
-              FoldConstantExpr(std::move(w->frame.end.offset));
-        }
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::SORT: {
-      auto& sort = static_cast<LogicalSort&>(*node);
-      for (auto& ob : sort.order_by) {
-        ob.expr = FoldConstantExpr(std::move(ob.expr));
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::UPDATE: {
-      auto& upd = static_cast<LogicalUpdate&>(*node);
-      for (BoundUpdateAssignment& assign : upd.assignments) {
-        assign.value = FoldConstantExpr(std::move(assign.value));
-      }
-      if (upd.where_predicate != nullptr) {
-        upd.where_predicate = FoldConstantExpr(std::move(upd.where_predicate));
-      }
-      for (BoundCheckConstraint& chk : upd.check_constraints) {
-        if (chk.expr != nullptr) {
-          chk.expr = FoldConstantExpr(std::move(chk.expr));
-        }
-      }
-      return node;
-    }
+    return filter;
   }
 
   return node;

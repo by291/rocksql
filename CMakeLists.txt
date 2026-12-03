@@ -78,9 +78,11 @@ add_library(rocksql_core STATIC
   src/optimizer/index_selection.cpp
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
+  src/optimizer/selectivity_estimator.cpp
   src/optimizer/physical_properties.cpp
   src/optimizer/join_order.cpp
   src/optimizer/param_substitution.cpp
+  src/optimizer/correl_analysis.cpp
   src/optimizer/subquery_decorrelate.cpp
   src/execution/vector.cpp
   src/execution/data_chunk.cpp
