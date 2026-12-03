@@ -35,6 +35,9 @@
 namespace rocksql {
 
 class Catalog;
+class LogicalPropertyDeriver;
+struct CteLogicalPropertiesMap;
+struct PhysicalCteStatsMap;
 
 // Valid GUC bounds for floating-point cost weights (`seq_page_cost`,
 // `random_page_cost`): finite values in `[0.0, 1.0e9]`.
@@ -115,6 +118,20 @@ struct OptimizerContext {
   uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
   OptimizerConfig config;
   OptimizerStats* stats = nullptr;  // Optional non-owning observer.
+
+  // Optional non-owning CTE logical property scope (populated on `CTE_ANCHOR`
+  // / `RECURSIVE_UNION` descent so `CTE_SCAN` / `WORK_TABLE_SCAN` leaves
+  // inherit producer cardinality, column stats, unique keys, and non-nulls).
+  const CteLogicalPropertiesMap* cte_props = nullptr;
+
+  // Optional non-owning memoized `LogicalPropertyDeriver` scoped to the
+  // current immutable logical plan tree. Never shared across in-place tree
+  // mutations or into newly built expression subquery trees.
+  LogicalPropertyDeriver* logical_props = nullptr;
+
+  // Optional non-owning physical CTE stats scope (used by
+  // `CostModel::EstimatePhysicalNode` and `ResolvePhysicalColumnSources`).
+  const PhysicalCteStatsMap* physical_cte_stats = nullptr;
 };
 
 }  // namespace rocksql

@@ -41,6 +41,8 @@
 #include "common/text_utils.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/logical_properties.hpp"
+#include "optimizer/selectivity_estimator.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -1629,10 +1631,16 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
                                          const OptimizerContext& ctx,
                                          CostEstimate* out_left_est,
                                          CostEstimate* out_right_est) {
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
+                                 ctx.cte_props);
+  (void)deriver.Derive(join);
+  OptimizerContext eval_ctx = ctx;
+  eval_ctx.logical_props = &deriver;
+
   const CostEstimate l_est =
-      CostModel::EstimateLogicalPlan(*join.children[0], ctx);
+      CostModel::EstimateLogicalPlan(*join.children[0], eval_ctx);
   const CostEstimate r_est =
-      CostModel::EstimateLogicalPlan(*join.children[1], ctx);
+      CostModel::EstimateLogicalPlan(*join.children[1], eval_ctx);
 
   if (out_left_est != nullptr) {
     *out_left_est = l_est;
@@ -1641,16 +1649,16 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
     *out_right_est = r_est;
   }
 
-  if (ctx.config.toggles.enable_hashjoin) {
-    return CostModel::EstimateLogicalPlan(join, ctx);
+  if (eval_ctx.config.toggles.enable_hashjoin) {
+    return CostModel::EstimateLogicalPlan(join, eval_ctx);
   }
 
-  auto combined_stats =
-      CostModel::ResolveLogicalColumnStatMap(*join.children[0], ctx.catalog);
-  auto r_stats =
-      CostModel::ResolveLogicalColumnStatMap(*join.children[1], ctx.catalog);
-  for (auto& [b, src] : r_stats) {
-    combined_stats.emplace(b, std::move(src));
+  LogicalColumnStatMap combined_stats =
+      deriver.Derive(*join.children[0]).column_stats;
+  const LogicalColumnStatMap& r_stats =
+      deriver.Derive(*join.children[1]).column_stats;
+  for (const auto& [b, src] : r_stats) {
+    combined_stats.emplace(b, src);
   }
 
   const std::unordered_set<ColumnBinding> left_bindings(
@@ -2158,21 +2166,36 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       return node;
 
     case LogicalPlanKind::CTE_ANCHOR: {
-      if (node->children.size() >= 2) {
-        if (node->children[0] != nullptr) {
+      auto& anc = static_cast<LogicalCteAnchor&>(*node);
+      if (anc.children.size() >= 2) {
+        if (anc.children[0] != nullptr) {
           std::unordered_set<ColumnBinding> prod_all(
-              node->children[0]->bindings.begin(),
-              node->children[0]->bindings.end());
-          node->children[0] = SelectIndexesInSubtree(
-              std::move(node->children[0]), &prod_all, /*preserve_all=*/false,
+              anc.children[0]->bindings.begin(),
+              anc.children[0]->bindings.end());
+          anc.children[0] = SelectIndexesInSubtree(
+              std::move(anc.children[0]), &prod_all, /*preserve_all=*/false,
               ctx);
         }
-        if (node->children[1] != nullptr) {
-          node->children[1] = SelectIndexesInSubtree(
-              std::move(node->children[1]), parent_needed_bindings,
-              preserve_all_columns, ctx);
-          node->schema = node->children[1]->schema;
-          node->bindings = node->children[1]->bindings;
+        if (anc.children[1] != nullptr) {
+          CteLogicalPropertiesMap scoped_ctes;
+          if (ctx.cte_props != nullptr) {
+            scoped_ctes = *ctx.cte_props;
+          }
+          if (anc.children[0] != nullptr) {
+            LogicalPropertyDeriver prod_deriver(
+                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props);
+            scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
+                prod_deriver.Derive(*anc.children[0]),
+                anc.children[0]->bindings};
+          }
+          OptimizerContext cons_ctx = ctx;
+          cons_ctx.cte_props = &scoped_ctes;
+          cons_ctx.logical_props = nullptr;
+          anc.children[1] = SelectIndexesInSubtree(
+              std::move(anc.children[1]), parent_needed_bindings,
+              preserve_all_columns, cons_ctx);
+          anc.schema = anc.children[1]->schema;
+          anc.bindings = anc.children[1]->bindings;
         }
       }
       return node;
@@ -2181,11 +2204,35 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::RECURSIVE_UNION: {
-      for (auto& ch : node->children) {
+      CteLogicalPropertiesMap scoped_rec_ctes;
+      OptimizerContext branch_ctx = ctx;
+      for (size_t idx = 0; idx < node->children.size(); ++idx) {
+        auto& ch = node->children[idx];
         if (ch != nullptr) {
           std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),
                                                          ch->bindings.end());
-          ch = SelectIndexesInSubtree(std::move(ch), &all_bindings, false, ctx);
+          ch = SelectIndexesInSubtree(std::move(ch), &all_bindings, false,
+                                      branch_ctx);
+          if (node->kind == LogicalPlanKind::RECURSIVE_UNION && idx == 0 &&
+              ch != nullptr) {
+            const auto& ru = static_cast<const LogicalRecursiveUnion&>(*node);
+            if (ctx.cte_props != nullptr) {
+              scoped_rec_ctes = *ctx.cte_props;
+            }
+            LogicalPropertyDeriver anc_deriver(
+                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props);
+            const LogicalProperties& anc_props = anc_deriver.Derive(*ch);
+            LogicalProperties wt_props;
+            wt_props.estimated_rows = anc_props.estimated_rows;
+            wt_props.known_empty = anc_props.known_empty;
+            wt_props.column_stats = anc_props.column_stats;
+            optimizer_detail::ClearPinnedConstantsLogical(
+                &wt_props.column_stats);
+            scoped_rec_ctes.work_table_producers[ru.cte_id] =
+                CteProducerProperties{std::move(wt_props), ch->bindings};
+            branch_ctx.cte_props = &scoped_rec_ctes;
+            branch_ctx.logical_props = nullptr;
+          }
         }
       }
       return node;

@@ -55,6 +55,21 @@ struct ColumnStatSource {
 // `ColumnBinding` (used by logical optimizer passes before physical lowering).
 using LogicalColumnStatMap = std::unordered_map<ColumnBinding, ColumnStatSource>;
 
+// Physical CTE producer statistics summary propagated from
+// `PhysicalCteAnchorNode` / `PhysicalRecursiveUnionNode` to downstream
+// `PhysicalCteScanNode` / `PhysicalWorkTableScanNode` operators.
+struct PhysicalCteStats {
+  double estimated_rows = 100.0;
+  std::vector<ColumnStatSource> col_sources;
+};
+
+// Strictly separated physical CTE and recursive working-table stats maps so
+// materialized recursive CTEs sharing `cte_id` never collide.
+struct PhysicalCteStatsMap {
+  std::unordered_map<uint64_t, PhysicalCteStats> cte_producers;
+  std::unordered_map<uint64_t, PhysicalCteStats> work_table_producers;
+};
+
 class CostModel {
  public:
   static constexpr double kDefaultTableRows = 1000.0;
@@ -142,9 +157,19 @@ class CostModel {
       const LogicalColumnStatMap& col_sources);
 
   // Resolves logical column statistics keyed by `ColumnBinding` for any
-  // `LogicalPlanNode` subtree.
+  // `LogicalPlanNode` subtree (reusing `ctx.logical_props` when attached and
+  // propagating `ctx.cte_props` across CTE scans).
+  [[nodiscard]] static LogicalColumnStatMap ResolveLogicalColumnStatMap(
+      const LogicalPlanNode& node, const OptimizerContext& ctx);
   [[nodiscard]] static LogicalColumnStatMap ResolveLogicalColumnStatMap(
       const LogicalPlanNode& node, const Catalog* catalog);
+
+  // Resolves positional physical column statistics for `node`, propagating
+  // producer statistics across `PhysicalCteAnchorNode` / `PhysicalCteScanNode`
+  // via `ctx.physical_cte_stats`.
+  [[nodiscard]] static std::vector<ColumnStatSource>
+  ResolvePhysicalColumnSources(const PhysicalPlanNode& node,
+                               const OptimizerContext& ctx);
 
   // Estimates logical join output cardinality and step cost using
   // `ColumnBinding`-keyed `LogicalColumnStatMap`.

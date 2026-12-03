@@ -37,7 +37,9 @@
 
 #include "optimizer/cost_model.hpp"
 #include "optimizer/equivalence_class.hpp"
+#include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/selectivity_estimator.hpp"
 
 namespace rocksql {
 namespace {
@@ -255,9 +257,13 @@ void CollectInnerJoinRegion(
   }
 
   LeafEntry entry;
-  entry.est = CostModel::EstimateLogicalPlan(*opt_leaf, ctx);
-  entry.stat_map =
-      CostModel::ResolveLogicalColumnStatMap(*opt_leaf, ctx.catalog);
+  LogicalPropertyDeriver leaf_deriver(ctx.catalog, ctx.snapshot_read_ts,
+                                      ctx.cte_props);
+  (void)leaf_deriver.Derive(*opt_leaf);
+  OptimizerContext leaf_ctx = ctx;
+  leaf_ctx.logical_props = &leaf_deriver;
+  entry.est = CostModel::EstimateLogicalPlan(*opt_leaf, leaf_ctx);
+  entry.stat_map = leaf_deriver.Derive(*opt_leaf).column_stats;
   entry.node = std::move(opt_leaf);
   leaves->push_back(std::move(entry));
 }
@@ -585,9 +591,15 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
             CombineAndConjuncts(std::move(intra_leaf_preds[lid])),
             std::move(leaves[lid].node));
       }
-      leaves[lid].est = CostModel::EstimateLogicalPlan(*leaves[lid].node, ctx);
-      leaves[lid].stat_map =
-          CostModel::ResolveLogicalColumnStatMap(*leaves[lid].node, ctx.catalog);
+      // Leaf was mutated in place: construct a fresh uncached deriver (preserving
+      // `ctx.cte_props`) so neither cost nor column stats read stale entries.
+      LogicalPropertyDeriver fresh_deriver(ctx.catalog, ctx.snapshot_read_ts,
+                                           ctx.cte_props);
+      (void)fresh_deriver.Derive(*leaves[lid].node);
+      OptimizerContext fresh_ctx = ctx;
+      fresh_ctx.logical_props = &fresh_deriver;
+      leaves[lid].est = CostModel::EstimateLogicalPlan(*leaves[lid].node, fresh_ctx);
+      leaves[lid].stat_map = fresh_deriver.Derive(*leaves[lid].node).column_stats;
     }
   }
 
@@ -835,15 +847,16 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       return node;
 
     case LogicalPlanKind::CTE_ANCHOR: {
-      if (node->children.size() >= 2) {
-        if (node->children[0] != nullptr) {
+      auto& anc = static_cast<LogicalCteAnchor&>(*node);
+      if (anc.children.size() >= 2) {
+        if (anc.children[0] != nullptr) {
           const std::vector<ColumnBinding> orig_bindings =
-              node->children[0]->bindings;
+              anc.children[0]->bindings;
           const std::vector<ColumnSchema> orig_schema =
-              node->children[0]->schema;
-          node->children[0] = OptimizeNode(std::move(node->children[0]), ctx);
-          if (node->children[0] != nullptr &&
-              node->children[0]->bindings != orig_bindings &&
+              anc.children[0]->schema;
+          anc.children[0] = OptimizeNode(std::move(anc.children[0]), ctx);
+          if (anc.children[0] != nullptr &&
+              anc.children[0]->bindings != orig_bindings &&
               orig_bindings.size() == orig_schema.size()) {
             std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
             proj_exprs.reserve(orig_bindings.size());
@@ -851,15 +864,29 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
               proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
                   orig_bindings[i], orig_schema[i].type, orig_schema[i].name));
             }
-            node->children[0] = std::make_unique<LogicalProjection>(
+            anc.children[0] = std::make_unique<LogicalProjection>(
                 std::move(proj_exprs), orig_schema,
-                std::move(node->children[0]), AllocateTableIndex());
+                std::move(anc.children[0]), AllocateTableIndex());
           }
         }
-        if (node->children[1] != nullptr) {
-          node->children[1] = OptimizeNode(std::move(node->children[1]), ctx);
-          node->schema = node->children[1]->schema;
-          node->bindings = node->children[1]->bindings;
+        if (anc.children[1] != nullptr) {
+          CteLogicalPropertiesMap scoped_ctes;
+          if (ctx.cte_props != nullptr) {
+            scoped_ctes = *ctx.cte_props;
+          }
+          if (anc.children[0] != nullptr) {
+            LogicalPropertyDeriver prod_deriver(
+                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props);
+            scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
+                prod_deriver.Derive(*anc.children[0]),
+                anc.children[0]->bindings};
+          }
+          OptimizerContext cons_ctx = ctx;
+          cons_ctx.cte_props = &scoped_ctes;
+          cons_ctx.logical_props = nullptr;
+          anc.children[1] = OptimizeNode(std::move(anc.children[1]), cons_ctx);
+          anc.schema = anc.children[1]->schema;
+          anc.bindings = anc.children[1]->bindings;
         }
       }
       return node;
@@ -868,7 +895,11 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::RECURSIVE_UNION: {
-      for (auto& child : node->children) {
+      CteLogicalPropertiesMap scoped_rec_ctes;
+      OptimizerContext branch_ctx = ctx;
+
+      for (size_t idx = 0; idx < node->children.size(); ++idx) {
+        auto& child = node->children[idx];
         if (child == nullptr) {
           continue;
         }
@@ -881,7 +912,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
         const std::vector<ColumnBinding> orig_bindings = child->bindings;
         const std::vector<ColumnSchema> orig_schema = child->schema;
 
-        child = OptimizeNode(std::move(child), ctx);
+        child = OptimizeNode(std::move(child), branch_ctx);
 
         if (child != nullptr && child->bindings != orig_bindings &&
             orig_bindings.size() == node->schema.size() &&
@@ -895,6 +926,28 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
           child = std::make_unique<LogicalProjection>(
               std::move(proj_exprs), node->schema, std::move(child),
               AllocateTableIndex());
+        }
+
+        // After finalizing the anchor term (`idx == 0`) of `RECURSIVE_UNION`,
+        // expose its working-table properties to the recursive term (`idx == 1`).
+        if (node->kind == LogicalPlanKind::RECURSIVE_UNION && idx == 0 &&
+            child != nullptr) {
+          const auto& ru = static_cast<const LogicalRecursiveUnion&>(*node);
+          if (ctx.cte_props != nullptr) {
+            scoped_rec_ctes = *ctx.cte_props;
+          }
+          LogicalPropertyDeriver anc_deriver(ctx.catalog, ctx.snapshot_read_ts,
+                                             ctx.cte_props);
+          const LogicalProperties& anc_props = anc_deriver.Derive(*child);
+          LogicalProperties wt_props;
+          wt_props.estimated_rows = anc_props.estimated_rows;
+          wt_props.known_empty = anc_props.known_empty;
+          wt_props.column_stats = anc_props.column_stats;
+          optimizer_detail::ClearPinnedConstantsLogical(&wt_props.column_stats);
+          scoped_rec_ctes.work_table_producers[ru.cte_id] =
+              CteProducerProperties{std::move(wt_props), child->bindings};
+          branch_ctx.cte_props = &scoped_rec_ctes;
+          branch_ctx.logical_props = nullptr;
         }
       }
       return node;
