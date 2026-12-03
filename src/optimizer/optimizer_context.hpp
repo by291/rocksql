@@ -1,0 +1,120 @@
+#pragma once
+
+// =============================================================================
+// optimizer/optimizer_context.hpp — Optimizer Config, Cost Params & Context
+// =============================================================================
+//
+// Lightweight, acyclic carrier for per-statement optimizer configuration and
+// runtime session parameters threaded through `Optimizer::Optimize`,
+// `CostModel`, and `Planner::CreatePhysicalPlan`:
+//   - `CostParameters`: calibrated operator cost coefficients (exact defaults
+//     matching RockSQL's baseline CBO formulas) plus PostgreSQL-style
+//     `disable_cost` soft penalty.
+//   - `OptimizerToggles`: PostgreSQL-compatible boolean planner toggles
+//     (`enable_seqscan`, `enable_indexscan`, `enable_hashjoin`,
+//     `enable_mergejoin`, `enable_nestloop`, `enable_inlj`,
+//     `enable_runtime_filter`).
+//   - `OptimizerConfig`: immutable value-comparable configuration snapshot
+//     embedded in `SessionGucs` and `PreparedStatement` Plan Cache
+//     invalidation fingerprints.
+//   - `OptimizerStats`: optional rewrite-loop convergence diagnostics.
+//   - `OptimizerContext`: authoritative context passed to optimizer passes and
+//     physical lowering.
+//
+// Invariant: Keeps minimal includes (`<cstdint>`, `<limits>`,
+// `common/config.hpp`) and forward-declares `Catalog` so `session.hpp`,
+// `planner.hpp`, `cost_model.hpp`, and `optimizer.hpp` can include it cleanly
+// without circular header dependencies.
+// =============================================================================
+
+#include <cstdint>
+#include <limits>
+
+#include "common/config.hpp"
+
+namespace rocksql {
+
+class Catalog;
+
+// Valid GUC bounds for floating-point cost weights (`seq_page_cost`,
+// `random_page_cost`): finite values in `[0.0, 1.0e9]`.
+inline constexpr double kMaxCostParamValue = 1.0e9;
+
+// Default and hard upper bounds on Stage 2 fixed-point rewrite loop iterations.
+inline constexpr uint32_t kDefaultMaxRewriteIterations = 4;
+inline constexpr uint32_t kMaxRewriteIterationsLimit = 16;
+
+// Calibrated operator cost weights.
+// INVARIANT: Default field values match RockSQL's baseline `CostModel`
+// coefficients so default plans and existing CBO tests exhibit zero drift.
+struct CostParameters {
+  // User-tunable PostgreSQL-compatible I/O weights:
+  double seq_page_cost = 1.0;     // SeqScan per-row cost
+  double random_page_cost = 4.0;  // Non-covering secondary IndexScan / INLJ cost
+
+  // Calibrated internal operator coefficients:
+  double index_covering_row_cost = 1.2;  // PK & covering secondary IndexScan/INLJ
+  double index_seek_cost = 2.0;          // Per-range seek overhead & startup
+  double inlj_probe_setup_cost = 10.0;   // Per-probe INLJ seek setup overhead
+  double inlj_residual_row_cost = 0.5;   // Per-inner-row INLJ residual filter cost
+  double hash_build_row_cost = 1.5;
+  double hash_probe_row_cost = 1.0;
+  double join_output_row_cost = 0.2;
+  double nlj_pair_cost = 0.5;
+  double merge_join_input_row_cost = 0.6;
+  double merge_join_output_row_cost = 0.25;
+  double sort_comparison_cost = 0.5;
+  double topn_heap_comparison_cost = 0.35;
+
+  // PostgreSQL-style soft penalty added to disabled operators so queries still
+  // succeed when no alternative operator is legal (e.g. `enable_seqscan = off`
+  // on an unindexed table, or all join operators disabled simultaneously).
+  double disable_cost = 1.0e10;
+
+  bool operator==(const CostParameters&) const = default;
+};
+
+inline constexpr CostParameters kDefaultCostParameters{};
+
+// Boolean planner toggles (PostgreSQL-compatible names + RockSQL INLJ / RF).
+struct OptimizerToggles {
+  bool enable_seqscan = true;
+  bool enable_indexscan = true;
+  bool enable_hashjoin = true;
+  bool enable_mergejoin = true;
+  bool enable_nestloop = true;
+  bool enable_inlj = true;
+  bool enable_runtime_filter = true;
+
+  bool operator==(const OptimizerToggles&) const = default;
+};
+
+// Immutable per-statement optimizer configuration snapshot (value-comparable
+// for `PreparedStatement` Generic Plan Cache invalidation).
+struct OptimizerConfig {
+  OptimizerToggles toggles;
+  CostParameters cost;
+  uint64_t work_mem_bytes = kDefaultWorkMemBytes;
+  uint32_t max_parallel_workers = kDefaultMaxParallelWorkersPerGather;
+  uint32_t max_rewrite_iterations = kDefaultMaxRewriteIterations;
+
+  bool operator==(const OptimizerConfig&) const = default;
+};
+
+// Optional lightweight diagnostics populated by `Optimizer::Optimize` when
+// `OptimizerContext::stats != nullptr`.
+struct OptimizerStats {
+  uint32_t rewrite_iterations = 0;
+  bool rewrite_converged = true;
+};
+
+// Authoritative context passed to optimizer passes, `CostModel`, and physical
+// lowering (`Planner::CreatePhysicalPlan`).
+struct OptimizerContext {
+  const Catalog* catalog = nullptr;
+  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+  OptimizerConfig config;
+  OptimizerStats* stats = nullptr;  // Optional non-owning observer.
+};
+
+}  // namespace rocksql

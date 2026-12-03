@@ -53,12 +53,14 @@ namespace rocksql::optimizer_detail {
 [[nodiscard]] CostEstimate EstimateJoinStepPhysical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
-    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join);
+    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+    const CostParameters& params = kDefaultCostParameters);
 
 [[nodiscard]] CostEstimate EstimateJoinStepLogical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
-    const LogicalColumnStatMap& combined_sources, bool is_hash_join);
+    const LogicalColumnStatMap& combined_sources, bool is_hash_join,
+    const CostParameters& params = kDefaultCostParameters);
 
 [[nodiscard]] std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,

@@ -1396,7 +1396,8 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
                                const CostEstimate& right_est,
                                const BoundExpr* condition,
                                const typename Traits::Map& combined_sources,
-                               bool is_hash_join) {
+                               bool is_hash_join,
+                               const CostParameters& params) {
   const double l_rows = std::max(0.0, left_est.rows);
   const double r_rows = std::max(0.0, right_est.rows);
 
@@ -1486,18 +1487,22 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
         is_right_pinned ? r_rows : std::min(l_rows, r_rows);
     const double probe_rows =
         is_right_pinned ? l_rows : std::max(l_rows, r_rows);
-    step_cost = left_est.cost + right_est.cost + build_rows * 1.5 +
-                probe_rows * 1.0 + out_rows * 0.2;
+    step_cost = left_est.cost + right_est.cost +
+                build_rows * params.hash_build_row_cost +
+                probe_rows * params.hash_probe_row_cost +
+                out_rows * params.join_output_row_cost;
     const bool build_outer =
         (join_type == JoinType::FULL) ||
         (join_type == JoinType::LEFT && left_is_build) ||
         (join_type == JoinType::RIGHT && !left_is_build);
-    startup_cost = build_outer
-                       ? step_cost
-                       : (build_est.cost + build_rows * 1.5 +
-                          probe_est.startup_cost);
+    startup_cost =
+        build_outer ? step_cost
+                    : (build_est.cost +
+                       build_rows * params.hash_build_row_cost +
+                       probe_est.startup_cost);
   } else {
-    step_cost = left_est.cost + right_est.cost + l_rows * r_rows * 0.5;
+    step_cost = left_est.cost + right_est.cost +
+                l_rows * r_rows * params.nlj_pair_cost;
     const bool right_outer =
         (join_type == JoinType::RIGHT || join_type == JoinType::FULL);
     startup_cost =
@@ -1975,19 +1980,21 @@ double EstimateAndConjunctsSelectivityLogical(
 CostEstimate EstimateJoinStepPhysical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
-    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join) {
+    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+    const CostParameters& params) {
   return EstimateJoinStepT<PhysicalColLookup>(
-      join_type, left_est, right_est, condition, combined_sources,
-      is_hash_join);
+      join_type, left_est, right_est, condition, combined_sources, is_hash_join,
+      params);
 }
 
 CostEstimate EstimateJoinStepLogical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
-    const LogicalColumnStatMap& combined_sources, bool is_hash_join) {
+    const LogicalColumnStatMap& combined_sources, bool is_hash_join,
+    const CostParameters& params) {
   return EstimateJoinStepT<LogicalColLookup>(
-      join_type, left_est, right_est, condition, combined_sources,
-      is_hash_join);
+      join_type, left_est, right_est, condition, combined_sources, is_hash_join,
+      params);
 }
 
 void ApplyFilterPinnedConstantsPhysical(

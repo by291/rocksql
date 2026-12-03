@@ -393,15 +393,19 @@ double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
   return kDefaultTableRows;
 }
 
-double CostModel::EstimateSeqScanCost(double table_rows) noexcept {
-  return std::max(0.0, table_rows) * 1.0;
+double CostModel::EstimateSeqScanCost(double table_rows,
+                                      const CostParameters& params) noexcept {
+  return std::max(0.0, table_rows) * params.seq_page_cost;
 }
 
-double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
-                                        size_t range_count) noexcept {
+double CostModel::EstimateIndexScanCost(
+    double est_rows, bool no_extra_lookup, size_t range_count,
+    const CostParameters& params) noexcept {
   const double clamped = std::max(0.0, est_rows);
   const double seeks = static_cast<double>(std::max<size_t>(1, range_count));
-  return clamped * (no_extra_lookup ? 1.2 : 4.0) + 2.0 * seeks;
+  const double row_cost = no_extra_lookup ? params.index_covering_row_cost
+                                          : params.random_page_cost;
+  return clamped * row_cost + params.index_seek_cost * seeks;
 }
 
 double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
@@ -489,50 +493,62 @@ double CostModel::EstimateInljCost(const CostEstimate& outer_est,
                                    double per_probe_inner_rows,
                                    bool inner_no_extra_lookup,
                                    size_t inner_range_count, double out_rows,
-                                   bool has_residual_filter) noexcept {
+                                   bool has_residual_filter,
+                                   const CostParameters& params) noexcept {
   const double outer_rows = std::max(0.0, outer_est.rows);
   const double clamped_inner = std::max(0.0, per_probe_inner_rows);
   const double seeks =
       static_cast<double>(std::max<size_t>(1, inner_range_count));
   const double row_factor =
-      (inner_no_extra_lookup ? 1.2 : 4.0) + (has_residual_filter ? 0.5 : 0.0);
+      (inner_no_extra_lookup ? params.index_covering_row_cost
+                             : params.random_page_cost) +
+      (has_residual_filter ? params.inlj_residual_row_cost : 0.0);
   const double per_probe_cost =
-      clamped_inner * row_factor + kInljProbeSetupCost * seeks;
+      clamped_inner * row_factor + params.inlj_probe_setup_cost * seeks;
   return outer_est.cost + outer_rows * per_probe_cost +
-         std::max(0.0, out_rows) * 0.2;
+         std::max(0.0, out_rows) * params.join_output_row_cost;
 }
-
-
 
 CostEstimate CostModel::EstimateJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
-    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join) {
+    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+    const CostParameters& params) {
   return optimizer_detail::EstimateJoinStepPhysical(
-      join_type, left_est, right_est, condition, combined_sources,
-      is_hash_join);
+      join_type, left_est, right_est, condition, combined_sources, is_hash_join,
+      params);
 }
 
 CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                                             const Catalog* catalog) {
+  OptimizerContext default_ctx;
+  default_ctx.catalog = catalog;
+  return EstimateLogicalPlan(node, default_ctx);
+}
+
+CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
+                                            const OptimizerContext& ctx) {
+  const Catalog* catalog = ctx.catalog;
+  const CostParameters& params = ctx.config.cost;
+
   switch (node.kind) {
     case LogicalPlanKind::GET: {
       const auto& get = static_cast<const LogicalGet&>(node);
       const double rows =
           get.table ? EstimateSeqScanRows(*get.table, catalog) : kDefaultTableRows;
-      return CostEstimate{rows, EstimateSeqScanCost(rows)};
+      return CostEstimate{rows, EstimateSeqScanCost(rows, params)};
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN: {
       const auto& vs = static_cast<const LogicalVirtualScan&>(node);
       const double rows = EstimateVirtualTableRows(vs.virtual_table, catalog);
-      return CostEstimate{rows, EstimateSeqScanCost(rows)};
+      return CostEstimate{rows, EstimateSeqScanCost(rows, params)};
     }
 
     case LogicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const LogicalIndexScan&>(node);
       if (scan.table == nullptr) {
-        return CostEstimate{1.0, 2.0};
+        return CostEstimate{1.0, params.index_seek_cost};
       }
       const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
       const double sel =
@@ -544,10 +560,10 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const bool no_extra =
           !scan.spec.index.has_value() || scan.spec.is_covering;
-      const double total_cost =
-          EstimateIndexScanCost(est_rows, no_extra, scan.spec.ranges.size());
+      const double total_cost = EstimateIndexScanCost(
+          est_rows, no_extra, scan.spec.ranges.size(), params);
       const double startup =
-          2.0 *
+          params.index_seek_cost *
           static_cast<double>(std::max<size_t>(1, scan.spec.ranges.size()));
       return CostEstimate{est_rows, total_cost, std::min(startup, total_cost)};
     }
@@ -570,8 +586,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           node.children[1] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const CostEstimate pe = EstimateLogicalPlan(*node.children[0], catalog);
-      const CostEstimate ce = EstimateLogicalPlan(*node.children[1], catalog);
+      const CostEstimate pe = EstimateLogicalPlan(*node.children[0], ctx);
+      const CostEstimate ce = EstimateLogicalPlan(*node.children[1], ctx);
       return CostEstimate{ce.rows, pe.cost + ce.cost,
                           pe.cost + ce.startup_cost};
     }
@@ -581,8 +597,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           node.children[1] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const CostEstimate ae = EstimateLogicalPlan(*node.children[0], catalog);
-      const CostEstimate re = EstimateLogicalPlan(*node.children[1], catalog);
+      const CostEstimate ae = EstimateLogicalPlan(*node.children[0], ctx);
+      const CostEstimate re = EstimateLogicalPlan(*node.children[1], ctx);
       const double est_rows = std::max(1.0, ae.rows * 10.0);
       return CostEstimate{est_rows, ae.cost + re.cost * 10.0, ae.startup_cost};
     }
@@ -592,7 +608,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       if (win.children.empty() || win.children[0] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const CostEstimate ce = EstimateLogicalPlan(*win.children[0], catalog);
+      const CostEstimate ce = EstimateLogicalPlan(*win.children[0], ctx);
       const double win_cpu =
           ce.rows * 1.2 * static_cast<double>(std::max<size_t>(1, win.windows.size()));
       return CostEstimate{ce.rows, ce.cost + win_cpu, ce.startup_cost};
@@ -604,8 +620,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           s.children[1] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const CostEstimate le = EstimateLogicalPlan(*s.children[0], catalog);
-      const CostEstimate re = EstimateLogicalPlan(*s.children[1], catalog);
+      const CostEstimate le = EstimateLogicalPlan(*s.children[0], ctx);
+      const CostEstimate re = EstimateLogicalPlan(*s.children[1], ctx);
       const bool is_intersect =
           (s.op == ast::SetOpKind::INTERSECT ||
            s.op == ast::SetOpKind::INTERSECT_ALL);
@@ -623,7 +639,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       bool saw_child = false;
       for (const auto& ch : node.children) {
         if (ch != nullptr) {
-          const CostEstimate ce = EstimateLogicalPlan(*ch, catalog);
+          const CostEstimate ce = EstimateLogicalPlan(*ch, ctx);
           if (!saw_child) {
             first_startup = ce.startup_cost;
             saw_child = true;
@@ -642,7 +658,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*filter.children[0], catalog);
+          EstimateLogicalPlan(*filter.children[0], ctx);
       const auto stat_map =
           ResolveLogicalColumnStatMap(*filter.children[0], catalog);
       const double sel =
@@ -658,7 +674,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*proj.children[0], catalog);
+          EstimateLogicalPlan(*proj.children[0], ctx);
       return CostEstimate{child_est.rows,
                           child_est.cost + child_est.rows * 0.05,
                           child_est.startup_cost};
@@ -668,7 +684,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       if (node.children.empty() || node.children[0] == nullptr) {
         return CostEstimate{0.0, 0.0};
       }
-      return EstimateLogicalPlan(*node.children[0], catalog);
+      return EstimateLogicalPlan(*node.children[0], ctx);
     }
 
     case LogicalPlanKind::JOIN: {
@@ -677,8 +693,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           join.children[1] == nullptr) {
         return CostEstimate{0.0, 0.0};
       }
-      const CostEstimate l_est = EstimateLogicalPlan(*join.children[0], catalog);
-      const CostEstimate r_est = EstimateLogicalPlan(*join.children[1], catalog);
+      const CostEstimate l_est = EstimateLogicalPlan(*join.children[0], ctx);
+      const CostEstimate r_est = EstimateLogicalPlan(*join.children[1], ctx);
       auto combined_stats =
           ResolveLogicalColumnStatMap(*join.children[0], catalog);
       auto r_stats = ResolveLogicalColumnStatMap(*join.children[1], catalog);
@@ -738,7 +754,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
-                                     has_equi);
+                                     has_equi, params);
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
@@ -747,8 +763,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           dj.children[1] == nullptr) {
         return CostEstimate{0.0, 0.0};
       }
-      const CostEstimate l_est = EstimateLogicalPlan(*dj.children[0], catalog);
-      const CostEstimate r_est = EstimateLogicalPlan(*dj.children[1], catalog);
+      const CostEstimate l_est = EstimateLogicalPlan(*dj.children[0], ctx);
+      const CostEstimate r_est = EstimateLogicalPlan(*dj.children[1], ctx);
       double out_rows = l_est.rows;
       if (dj.join_type == JoinType::INNER) {
         out_rows = l_est.rows * std::max(1.0, r_est.rows);
@@ -771,7 +787,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
 
       const CostEstimate outer_est =
-          EstimateLogicalPlan(*inlj.children[0], catalog);
+          EstimateLogicalPlan(*inlj.children[0], ctx);
       const auto& inner_scan =
           static_cast<const LogicalIndexScan&>(*inlj.children[1]);
       if (inner_scan.table == nullptr) {
@@ -817,7 +833,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                                 inlj.residual_condition != nullptr;
       const double cost = EstimateInljCost(
           outer_est, per_probe_rows, no_extra, inner_scan.spec.ranges.size(),
-          out_rows, has_residual);
+          out_rows, has_residual, params);
       return CostEstimate{out_rows, cost, outer_est.startup_cost};
     }
 
@@ -827,7 +843,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{1.0, 1.0, 1.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*agg.children[0], catalog);
+          EstimateLogicalPlan(*agg.children[0], ctx);
       const size_t set_count =
           agg.grouping_sets.empty() ? 1 : agg.grouping_sets.size();
       const double total =
@@ -878,11 +894,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*sort.children[0], catalog);
-      const double sort_cost =
-          child_est.rows * std::log2(std::max(2.0, child_est.rows)) * 0.5;
-      const double total = child_est.cost + sort_cost;
-      return CostEstimate{child_est.rows, total, total};
+          EstimateLogicalPlan(*sort.children[0], ctx);
+      return EstimateSortCost(child_est, params);
     }
 
     case LogicalPlanKind::LIMIT: {
@@ -891,7 +904,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*lim.children[0], catalog);
+          EstimateLogicalPlan(*lim.children[0], ctx);
       return EstimateLimitCost(child_est, lim.limit.get(), lim.offset.get());
     }
 
@@ -901,7 +914,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*dist.children[0], catalog);
+          EstimateLogicalPlan(*dist.children[0], ctx);
       const double total = child_est.cost + child_est.rows * 1.2;
       return CostEstimate{child_est.rows * 0.7, total, total};
     }
@@ -911,7 +924,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*node.children[0], catalog);
+          EstimateLogicalPlan(*node.children[0], ctx);
       return CostEstimate{child_est.rows,
                           child_est.cost + child_est.rows * 0.25,
                           child_est.startup_cost};
@@ -924,7 +937,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0};
       }
       const CostEstimate child_est =
-          EstimateLogicalPlan(*node.children[0], catalog);
+          EstimateLogicalPlan(*node.children[0], ctx);
       return CostEstimate{child_est.rows,
                           child_est.cost + child_est.rows * 2.0};
     }
@@ -935,25 +948,35 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
 
 CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                              const Catalog* catalog) {
+  OptimizerContext default_ctx;
+  default_ctx.catalog = catalog;
+  return EstimatePhysicalNode(node, default_ctx);
+}
+
+CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
+                                             const OptimizerContext& ctx) {
+  const Catalog* catalog = ctx.catalog;
+  const CostParameters& params = ctx.config.cost;
+
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
       const double rows =
           scan.table ? EstimateSeqScanRows(*scan.table, catalog)
                      : kDefaultTableRows;
-      return CostEstimate{rows, EstimateSeqScanCost(rows)};
+      return CostEstimate{rows, EstimateSeqScanCost(rows, params)};
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
       const auto& vs = static_cast<const PhysicalVirtualScanNode&>(node);
       const double rows = EstimateVirtualTableRows(vs.virtual_table, catalog);
-      return CostEstimate{rows, EstimateSeqScanCost(rows)};
+      return CostEstimate{rows, EstimateSeqScanCost(rows, params)};
     }
 
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
       if (scan.table == nullptr) {
-        return CostEstimate{1.0, 2.0};
+        return CostEstimate{1.0, params.index_seek_cost};
       }
       const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
       const double sel =
@@ -965,10 +988,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
       const bool no_extra =
           !scan.spec.index.has_value() || scan.spec.is_covering;
-      const double total_cost =
-          EstimateIndexScanCost(est_rows, no_extra, scan.spec.ranges.size());
+      const double total_cost = EstimateIndexScanCost(
+          est_rows, no_extra, scan.spec.ranges.size(), params);
       const double startup =
-          2.0 *
+          params.index_seek_cost *
           static_cast<double>(std::max<size_t>(1, scan.spec.ranges.size()));
       return CostEstimate{est_rows, total_cost, std::min(startup, total_cost)};
     }
@@ -1153,13 +1176,17 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         out_rows = p_est.rows;
       }
 
-      const double cost = b_est.cost + p_est.cost + b_est.rows * 1.5 +
-                          p_est.rows * 1.0 + out_rows * 0.2;
+      const double cost = b_est.cost + p_est.cost +
+                          b_est.rows * params.hash_build_row_cost +
+                          p_est.rows * params.hash_probe_row_cost +
+                          out_rows * params.join_output_row_cost;
       const bool build_outer =
           (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL);
       const double startup =
-          build_outer ? cost
-                      : (b_est.cost + b_est.rows * 1.5 + p_est.startup_cost);
+          build_outer
+              ? cost
+              : (b_est.cost + b_est.rows * params.hash_build_row_cost +
+                 p_est.startup_cost);
       return CostEstimate{out_rows, cost, std::min(startup, cost)};
     }
 
@@ -1220,7 +1247,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
             0.0, l_est.rows - std::min(l_est.rows, std::max(0.0, inner_rows)));
       }
 
-      return EstimateMergeJoinCost(l_est, r_est, out_rows);
+      return EstimateMergeJoinCost(l_est, r_est, out_rows, params);
     }
 
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
@@ -1239,7 +1266,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       auto r_srcs = ResolvePhysicalColumnSources(*nlj.children[1], catalog);
       combined.insert(combined.end(), r_srcs.begin(), r_srcs.end());
       return EstimateJoinStep(nlj.join_type, l_est, r_est, nlj.condition.get(),
-                              combined, /*is_hash_join=*/false);
+                              combined, /*is_hash_join=*/false, params);
     }
 
     case PhysicalPlanKind::DEPENDENT_JOIN: {
@@ -1319,7 +1346,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                 inlj.residual_condition != nullptr;
       const double cost = EstimateInljCost(
           outer_est, per_probe_rows, no_extra, inner_scan.spec.ranges.size(),
-          out_rows, has_residual);
+          out_rows, has_residual, params);
       return CostEstimate{out_rows, cost, outer_est.startup_cost};
     }
 
@@ -1376,10 +1403,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const PhysicalPlanNode& ch = *node.children[0];
-      const double sort_cost =
-          ch.estimated_rows * std::log2(std::max(2.0, ch.estimated_rows)) * 0.5;
-      const double total = ch.estimated_cost + sort_cost;
-      return CostEstimate{ch.estimated_rows, total, total};
+      return EstimateSortCost(
+          CostEstimate{ch.estimated_rows, ch.estimated_cost,
+                       ch.estimated_startup_cost},
+          params);
     }
 
     case PhysicalPlanKind::TOP_N: {
@@ -1402,7 +1429,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         }
         const double fetch_k = static_cast<double>(*const_offset) +
                                static_cast<double>(*const_limit);
-        const CostEstimate heap_est = EstimateTopNHeapCost(ch_est, fetch_k);
+        const CostEstimate heap_est =
+            EstimateTopNHeapCost(ch_est, fetch_k, params);
         const double out_rows = std::min(
             static_cast<double>(*const_limit),
             std::max(0.0, ch_est.rows - static_cast<double>(*const_offset)));
@@ -1411,7 +1439,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
       // Dynamic `LIMIT` / `OFFSET`: conservatively price as full Sort with
       // clamped row estimate.
-      const CostEstimate sort_est = EstimateSortCost(ch_est);
+      const CostEstimate sort_est = EstimateSortCost(ch_est, params);
       const double out_rows = EstimateLimitRows(ch_est.rows, topn.limit.get(),
                                                 topn.offset.get());
       return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
@@ -1685,10 +1713,69 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
 CostEstimate CostModel::EstimateLogicalJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
-    const LogicalColumnStatMap& combined_sources, bool is_hash_join) {
+    const LogicalColumnStatMap& combined_sources, bool is_hash_join,
+    const CostParameters& params) {
   return optimizer_detail::EstimateJoinStepLogical(
+      join_type, left_est, right_est, condition, combined_sources, is_hash_join,
+      params);
+}
+
+CostEstimate CostModel::EstimateLogicalJoinBaseline(
+    JoinType join_type, const CostEstimate& left_est,
+    const CostEstimate& right_est, const BoundExpr* condition,
+    const LogicalColumnStatMap& combined_sources, bool has_equi,
+    const OptimizerConfig& cfg) {
+  const CostParameters& params = cfg.cost;
+  if (!has_equi) {
+    CostEstimate nlj_est = EstimateLogicalJoinStep(
+        join_type, left_est, right_est, condition, combined_sources,
+        /*is_hash_join=*/false, params);
+    if (!cfg.toggles.enable_nestloop) {
+      nlj_est.cost += params.disable_cost;
+    }
+    return nlj_est;
+  }
+
+  CostEstimate hash_est = EstimateLogicalJoinStep(
       join_type, left_est, right_est, condition, combined_sources,
-      is_hash_join);
+      /*is_hash_join=*/true, params);
+  if (cfg.toggles.enable_hashjoin) {
+    return hash_est;
+  }
+
+  // HashJoin is disabled: price the cheapest enabled alternative (`MergeJoin`
+  // or `NestedLoopJoin`) against penalized `HashJoin` so DP join ordering and
+  // INLJ selection compare against the real fallback operator rather than a
+  // disabled unpenalized `HashJoin`.
+  CostEstimate best = hash_est;
+  best.cost += params.disable_cost;
+
+  CostEstimate nlj_est = EstimateLogicalJoinStep(
+      join_type, left_est, right_est, condition, combined_sources,
+      /*is_hash_join=*/false, params);
+  const double nlj_penalized =
+      nlj_est.cost + (cfg.toggles.enable_nestloop ? 0.0 : params.disable_cost);
+  if (nlj_penalized < best.cost) {
+    best = nlj_est;
+    best.cost = nlj_penalized;
+  }
+
+  const bool merge_allowed_kind =
+      (join_type != JoinType::MARK && join_type != JoinType::SINGLE);
+  if (merge_allowed_kind) {
+    const CostEstimate l_sorted = EstimateSortCost(left_est, params);
+    const CostEstimate r_sorted = EstimateSortCost(right_est, params);
+    CostEstimate mj_est =
+        EstimateMergeJoinCost(l_sorted, r_sorted, hash_est.rows, params);
+    const double mj_penalized =
+        mj_est.cost + (cfg.toggles.enable_mergejoin ? 0.0 : params.disable_cost);
+    if (mj_penalized < best.cost) {
+      best = mj_est;
+      best.cost = mj_penalized;
+    }
+  }
+
+  return best;
 }
 
 std::optional<int64_t> CostModel::ExtractConstLimitValue(
@@ -1712,27 +1799,30 @@ std::optional<int64_t> CostModel::ExtractConstLimitValue(
 }
 
 CostEstimate CostModel::EstimateSortCost(
-    const CostEstimate& child_est) noexcept {
+    const CostEstimate& child_est, const CostParameters& params) noexcept {
   const double rows = std::max(0.0, child_est.rows);
-  const double sort_cost = rows * std::log2(std::max(2.0, rows)) * 0.5;
+  const double sort_cost =
+      rows * std::log2(std::max(2.0, rows)) * params.sort_comparison_cost;
   const double total = child_est.cost + sort_cost;
   return CostEstimate{rows, total, total};
 }
 
-CostEstimate CostModel::EstimateTopNHeapCost(const CostEstimate& child_est,
-                                             double fetch_rows) noexcept {
+CostEstimate CostModel::EstimateTopNHeapCost(
+    const CostEstimate& child_est, double fetch_rows,
+    const CostParameters& params) noexcept {
   const double rows = std::max(0.0, child_est.rows);
   const double k = std::max(1.0, fetch_rows);
 
   if (k < rows) {
-    const double heap_cost = rows * std::log2(std::max(2.0, k)) * 0.35;
+    const double heap_cost =
+        rows * std::log2(std::max(2.0, k)) * params.topn_heap_comparison_cost;
     const double total = child_est.cost + heap_cost;
     return CostEstimate{std::min(rows, k), total, total};
   }
 
   // When `K >= child_est.rows`, a bounded heap inspects every row and provides
   // no asymptotic reduction over a full sort.
-  const CostEstimate sort_est = EstimateSortCost(child_est);
+  const CostEstimate sort_est = EstimateSortCost(child_est, params);
   return CostEstimate{std::min(rows, std::max(0.0, fetch_rows)), sort_est.cost,
                       sort_est.startup_cost};
 }
@@ -1751,15 +1841,17 @@ CostEstimate CostModel::EstimateBoundedLimitCost(
                       child_startup};
 }
 
-CostEstimate CostModel::EstimateMergeJoinCost(const CostEstimate& left_est,
-                                              const CostEstimate& right_est,
-                                              double out_rows) noexcept {
+CostEstimate CostModel::EstimateMergeJoinCost(
+    const CostEstimate& left_est, const CostEstimate& right_est,
+    double out_rows, const CostParameters& params) noexcept {
   const double l_rows = std::max(0.0, left_est.rows);
   const double r_rows = std::max(0.0, right_est.rows);
   const double clamped_out = std::max(0.0, out_rows);
 
-  const double total_cost = left_est.cost + right_est.cost +
-                            (l_rows + r_rows) * 0.6 + clamped_out * 0.25;
+  const double total_cost =
+      left_est.cost + right_est.cost +
+      (l_rows + r_rows) * params.merge_join_input_row_cost +
+      clamped_out * params.merge_join_output_row_cost;
   const double startup_cost =
       std::max(0.0, left_est.startup_cost) +
       std::max(0.0, right_est.startup_cost);

@@ -23,6 +23,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
 
@@ -63,7 +64,8 @@ class CostModel {
   static constexpr double kDefaultOtherSelectivity = 0.5;
   // Per-probe RocksDB seek / point-Get setup overhead for Index Nested Loop
   // Join (`INLJ`), reflecting random seek cost vs sequential table scan.
-  static constexpr double kInljProbeSetupCost = 10.0;
+  static constexpr double kInljProbeSetupCost =
+      kDefaultCostParameters.inlj_probe_setup_cost;
 
   // Estimates selectivity in `[0.0, 1.0]` for `predicate` evaluated against
   // input columns described by `col_sources`.
@@ -84,9 +86,12 @@ class CostModel {
   // charges per-range RocksDB seek overhead (`2.0 * max(1, range_count)`).
   [[nodiscard]] static double EstimateSeqScanRows(const TableCatalogEntry& table,
                                                   const Catalog* catalog);
-  [[nodiscard]] static double EstimateSeqScanCost(double table_rows) noexcept;
+  [[nodiscard]] static double EstimateSeqScanCost(
+      double table_rows,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
   [[nodiscard]] static double EstimateIndexScanCost(
-      double est_rows, bool no_extra_lookup, size_t range_count = 1) noexcept;
+      double est_rows, bool no_extra_lookup, size_t range_count = 1,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
 
   // Estimates combined selectivity across all `IndexScanRange`s in `spec`
   // (using inclusion-exclusion independence across ranges and prefix-length
@@ -96,12 +101,14 @@ class CostModel {
       const Catalog* catalog);
 
   // Estimates total INLJ cost (`outer_est.cost + outer_rows * per_probe_cost +
-  // out_rows * 0.2`) given outer cardinality/cost, per-probe inner rows, and
-  // whether probed inner rows undergo per-row residual filter evaluation.
+  // out_rows * join_output_row_cost`) given outer cardinality/cost, per-probe
+  // inner rows, and whether probed inner rows undergo per-row residual filter
+  // evaluation.
   [[nodiscard]] static double EstimateInljCost(
       const CostEstimate& outer_est, double per_probe_inner_rows,
       bool inner_no_extra_lookup, size_t inner_range_count, double out_rows,
-      bool has_residual_filter = false) noexcept;
+      bool has_residual_filter = false,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
 
   // Estimates per-probe inner row count for an INLJ lookup spec on `table`.
   [[nodiscard]] static double EstimateInljPerProbeRows(
@@ -111,6 +118,8 @@ class CostModel {
   // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
   // and `PhysicalPlanNode` annotation).
   [[nodiscard]] static CostEstimate EstimateLogicalPlan(
+      const LogicalPlanNode& node, const OptimizerContext& ctx);
+  [[nodiscard]] static CostEstimate EstimateLogicalPlan(
       const LogicalPlanNode& node, const Catalog* catalog);
 
   // Estimates join output cardinality and step cost given already-estimated
@@ -118,8 +127,8 @@ class CostModel {
   [[nodiscard]] static CostEstimate EstimateJoinStep(
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
-      const std::vector<ColumnStatSource>& combined_sources,
-      bool is_hash_join);
+      const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+      const CostParameters& params = kDefaultCostParameters);
 
   // Estimates selectivity in `[0.0, 1.0]` for a logical predicate evaluated
   // against `LogicalColumnStatMap` (keyed by `ColumnBinding`).
@@ -142,9 +151,22 @@ class CostModel {
   [[nodiscard]] static CostEstimate EstimateLogicalJoinStep(
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
-      const LogicalColumnStatMap& combined_sources, bool is_hash_join);
+      const LogicalColumnStatMap& combined_sources, bool is_hash_join,
+      const CostParameters& params = kDefaultCostParameters);
+
+  // Toggle-aware logical join baseline cost for candidate comparisons in
+  // `join_order` and `index_selection` (when `enable_hashjoin == false`, prices
+  // against enabled `MergeJoin`/`NestedLoopJoin` alternatives rather than the
+  // unpenalized disabled `HashJoin`).
+  [[nodiscard]] static CostEstimate EstimateLogicalJoinBaseline(
+      JoinType join_type, const CostEstimate& left_est,
+      const CostEstimate& right_est, const BoundExpr* condition,
+      const LogicalColumnStatMap& combined_sources, bool has_equi,
+      const OptimizerConfig& cfg);
 
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
+  [[nodiscard]] static CostEstimate EstimatePhysicalNode(
+      const PhysicalPlanNode& node, const OptimizerContext& ctx);
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(
       const PhysicalPlanNode& node, const Catalog* catalog);
 
@@ -154,16 +176,19 @@ class CostModel {
   [[nodiscard]] static std::optional<int64_t> ExtractConstLimitValue(
       const BoundExpr* expr) noexcept;
 
-  // Estimates full `Sort` cost (`rows * log2(max(2, rows)) * 0.5`) above a
-  // child subtree, charging 100% of total cost as `startup_cost` (pipeline
-  // breaker).
+  // Estimates full `Sort` cost (`rows * log2(max(2, rows)) *
+  // sort_comparison_cost`) above a child subtree, charging 100% of total cost
+  // as `startup_cost` (pipeline breaker).
   [[nodiscard]] static CostEstimate EstimateSortCost(
-      const CostEstimate& child_est) noexcept;
+      const CostEstimate& child_est,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
 
-  // Estimates bounded `TopN` heap cost (`rows * log2(max(2, fetch_rows)) * 0.35`
-  // when `fetch_rows < child_est.rows`, falling back to `EstimateSortCost`).
+  // Estimates bounded `TopN` heap cost (`rows * log2(max(2, fetch_rows)) *
+  // topn_heap_comparison_cost` when `fetch_rows < child_est.rows`, falling back
+  // to `EstimateSortCost`).
   [[nodiscard]] static CostEstimate EstimateTopNHeapCost(
-      const CostEstimate& child_est, double fetch_rows) noexcept;
+      const CostEstimate& child_est, double fetch_rows,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
 
   // Estimates effective cost of pulling at most `fetch_rows` from a child
   // subtree, preserving full `startup_cost` and prorating streaming run cost
@@ -173,10 +198,12 @@ class CostModel {
 
   // Estimates streaming `MergeJoin` cost over already-ordered `left_est` and
   // `right_est` inputs (`startup = left.startup + right.startup`, linear merge
-  // step `(l_rows + r_rows) * 0.6 + out_rows * 0.25`).
+  // step `(l_rows + r_rows) * merge_join_input_row_cost + out_rows *
+  // merge_join_output_row_cost`).
   [[nodiscard]] static CostEstimate EstimateMergeJoinCost(
       const CostEstimate& left_est, const CostEstimate& right_est,
-      double out_rows) noexcept;
+      double out_rows,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
 };
 
 }  // namespace rocksql
