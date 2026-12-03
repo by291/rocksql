@@ -422,6 +422,9 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.spill_dir = ctx->spill_dir;
       uncorr_ctx.cte_registry = ctx->cte_registry;
       uncorr_ctx.work_table_registry = ctx->work_table_registry;
+      uncorr_ctx.parallel_executor = ctx->parallel_executor;
+      uncorr_ctx.max_parallel_workers = ctx->max_parallel_workers;
+      uncorr_ctx.enable_runtime_filter = ctx->enable_runtime_filter;
 
       auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -519,6 +522,11 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   row_ctx.spill_dir = ctx->spill_dir;
   row_ctx.cte_registry = ctx->cte_registry;
   row_ctx.work_table_registry = ctx->work_table_registry;
+  row_ctx.parallel_executor = ctx->parallel_executor;
+  // Disable inner parallelism inside per-row correlated loops to prevent
+  // thread-dispatch churn on tiny inner subplans.
+  row_ctx.max_parallel_workers = 0;
+  row_ctx.enable_runtime_filter = ctx->enable_runtime_filter;
 
   out->Reset(count);
   std::string scratch_key;

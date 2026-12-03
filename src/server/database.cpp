@@ -15,6 +15,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/memory_manager.hpp"
+#include "execution/parallel_executor.hpp"
 #include "server/session.hpp"
 #include "server/stats_analyzer.hpp"
 #include "storage/rocks_engine.hpp"
@@ -31,24 +32,29 @@ constexpr uint64_t kMaxGcWaitIntervalMs = uint64_t{365} * 24 * 3600 * 1000;
 
 }  // namespace
 
-Database::Database(DbConfig config, std::string spill_dir,
-                   std::unique_ptr<RocksEngine> engine,
-                   std::unique_ptr<MemoryManager> memory_manager,
-                   std::unique_ptr<TxnManager> txn_manager,
-                   std::unique_ptr<SessionRegistry> session_registry,
-                   std::unique_ptr<Catalog> catalog) noexcept
+Database::Database(
+    DbConfig config, std::string spill_dir, std::unique_ptr<RocksEngine> engine,
+    std::unique_ptr<MemoryManager> memory_manager,
+    std::unique_ptr<TxnManager> txn_manager,
+    std::unique_ptr<SessionRegistry> session_registry,
+    std::unique_ptr<Catalog> catalog,
+    std::unique_ptr<ParallelExecutor> parallel_executor) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
       engine_(std::move(engine)),
       memory_manager_(std::move(memory_manager)),
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
-      catalog_(std::move(catalog)) {}
+      catalog_(std::move(catalog)),
+      parallel_executor_(std::move(parallel_executor)) {}
 
 Database::~Database() {
-  // Explicitly join background workers and detach post-commit mutation hooks
-  // BEFORE `catalog_`, `session_registry_`, `txn_manager_`, and `engine_`
-  // member destructors run.
+  // Explicitly stop the intra-query parallel pool and join background workers
+  // BEFORE `catalog_`, `session_registry_`, `txn_manager_`, `memory_manager_`,
+  // and `engine_` member destructors run.
+  if (parallel_executor_ != nullptr) {
+    parallel_executor_->Stop();
+  }
   StopAutoAnalyzeThread();
   StopGcThread();
   if (txn_manager_ != nullptr) {
@@ -73,6 +79,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       64ULL * 1024ULL * 1024ULL * 1024ULL;
   normalized.max_query_memory_bytes =
       std::min(normalized.max_query_memory_bytes, kMaxQueryMemoryCeiling);
+  normalized.max_parallel_workers_per_gather = std::min(
+      normalized.max_parallel_workers_per_gather, kMaxParallelWorkersPerGather);
 
   // Normalize `AUTO-ANALYZE` knobs to safe bounded ranges.
   constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
@@ -146,13 +154,16 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
   auto memory_manager =
       std::make_unique<MemoryManager>(normalized.max_query_memory_bytes);
+  auto parallel_executor =
+      std::make_unique<ParallelExecutor>(normalized.parallel_query_threads);
 
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
       normalized, spill_dir, std::move(engine), std::move(memory_manager),
-      std::move(txn_manager), std::move(session_registry), std::move(catalog)));
+      std::move(txn_manager), std::move(session_registry), std::move(catalog),
+      std::move(parallel_executor)));
 
   // Launch background workers only after all owned subsystems are constructed.
   db->StartGcThread();

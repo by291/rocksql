@@ -128,6 +128,10 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
     row_ctx.txn = txn_;
     row_ctx.catalog = catalog_;
     row_ctx.outer_rows = &outer_stack;
+    // Disable inner parallelism inside per-row correlated LATERAL loops and
+    // isolate runtime filters per inner execution.
+    row_ctx.max_parallel_workers = 0;
+    row_ctx.runtime_filters.reset();
 
     // Shallow-copy `cte_registry` and `work_table_registry` so enclosing CTEs
     // remain visible while local CTEs inside `right_plan_` are isolated per

@@ -89,7 +89,10 @@ namespace session_detail {
     SessionSequenceState* seq_state = nullptr,
     MemoryManager* memory_manager = nullptr,
     uint64_t work_mem_bytes = kDefaultWorkMemBytes,
-    std::string_view spill_dir = {}) {
+    std::string_view spill_dir = {},
+    ParallelExecutor* parallel_executor = nullptr,
+    uint32_t max_parallel_workers = 0,
+    bool enable_runtime_filter = true) {
   ExecContext effective_ctx;
   if (base_ctx != nullptr) {
     effective_ctx = *base_ctx;
@@ -109,10 +112,16 @@ namespace session_detail {
   if (effective_ctx.spill_dir.empty() && !spill_dir.empty()) {
     effective_ctx.spill_dir = std::string(spill_dir);
   }
-  // Thread the session's active `lock_timeout` and `work_mem` GUCs into
-  // row-locking and buffering/spillable operators.
+  if (effective_ctx.parallel_executor == nullptr) {
+    effective_ctx.parallel_executor = parallel_executor;
+  }
+  // Thread the session's active `lock_timeout`, `work_mem`,
+  // `max_parallel_workers_per_gather`, and `enable_runtime_filter` GUCs into
+  // execution operators and pipelines.
   effective_ctx.lock_timeout_ms = lock_timeout_ms;
   effective_ctx.work_mem_bytes = work_mem_bytes;
+  effective_ctx.max_parallel_workers = max_parallel_workers;
+  effective_ctx.enable_runtime_filter = enable_runtime_filter;
   return effective_ctx;
 }
 

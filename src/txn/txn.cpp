@@ -362,23 +362,34 @@ Result<std::optional<std::string>> Transaction::Get(
       std::string(val_view.data(), val_view.size())};
 }
 
+Status Transaction::RecordSsiReadRange(std::string_view start_key,
+                                       std::string_view end_key) const {
+  if (engine_ != nullptr &&
+      isolation_level_ == IsolationLevel::SERIALIZABLE &&
+      !safe_snapshot_exempt_ && ssi_manager_) {
+    return ssi_manager_->OnReadRange(txn_id_, start_key, end_key);
+  }
+  return Status::Ok();
+}
+
+std::unique_ptr<TxnIterator> Transaction::ScanRangeNoSsi(
+    std::string_view start_key, std::string_view end_key,
+    ScanDirection dir) const {
+  return std::make_unique<TxnIterator>(
+      engine_, write_buffer_.NewCommittedIterator(start_key, end_key, dir),
+      read_ts_, start_key, end_key, dir);
+}
+
 std::unique_ptr<TxnIterator> Transaction::ScanRange(
     std::string_view start_key, std::string_view end_key,
     ScanDirection dir) const {
   // Register the identical half-open `[start_key, end_key)` SIRead range lock
   // regardless of scan direction so SSI conflict detection is direction-invariant.
-  if (engine_ != nullptr &&
-      isolation_level_ == IsolationLevel::SERIALIZABLE &&
-      !safe_snapshot_exempt_ && ssi_manager_) {
-    if (Status st = ssi_manager_->OnReadRange(txn_id_, start_key, end_key);
-        !st.ok()) {
-      return TxnIterator::FromError(std::move(st));
-    }
+  if (Status st = RecordSsiReadRange(start_key, end_key); !st.ok()) {
+    return TxnIterator::FromError(std::move(st));
   }
 
-  return std::make_unique<TxnIterator>(
-      engine_, write_buffer_.NewCommittedIterator(start_key, end_key, dir),
-      read_ts_, start_key, end_key, dir);
+  return ScanRangeNoSsi(start_key, end_key, dir);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanPrefix(

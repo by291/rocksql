@@ -1402,6 +1402,15 @@ void AppendPlanLines(
                        FormatTelemetryBytes(tel->peak_memory_bytes));
       }
     }
+
+    // Append parallel worker count and Runtime Filter pruning count strictly
+    // when active so existing sequential EXPLAIN ANALYZE output stays unchanged.
+    if (!never_executed && tel->workers_used > 1) {
+      fmt::format_to(out, " (workers={})", tel->workers_used);
+    }
+    if (!never_executed && tel->rf_filtered_rows > 0) {
+      fmt::format_to(out, " (rf_filtered={})", tel->rf_filtered_rows);
+    }
   }
 
   // Emit each attached `InitPlan N` / `SubPlan N` tree directly beneath its

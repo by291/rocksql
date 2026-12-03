@@ -88,6 +88,7 @@ add_library(rocksql_core STATIC
   src/execution/expr/subquery_executor.cpp
   src/execution/fk_enforcer.cpp
   src/execution/memory_manager.cpp
+  src/execution/parallel_executor.cpp
   src/execution/pipeline.cpp
   src/execution/tuple_data_collection.cpp
   src/execution/tuple_utils.cpp

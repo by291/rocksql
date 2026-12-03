@@ -89,6 +89,7 @@ class Transaction {
     return TxnCharacteristics{isolation_level_, access_mode_, deferrable_};
   }
   [[nodiscard]] State state() const noexcept { return state_; }
+  [[nodiscard]] RocksEngine* engine() const noexcept { return engine_; }
 
   // Tracks whether any snapshot-consuming query or DML statement has executed
   // in this transaction (`SET TRANSACTION` rejects characteristic changes once
@@ -237,6 +238,20 @@ class Transaction {
   // `CommitStatement()` or `RollbackToSavepoint()` while the iterator is
   // active.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanRange(
+      std::string_view start_key, std::string_view end_key,
+      ScanDirection dir = ScanDirection::FORWARD) const;
+
+  // Registers a single half-open `[start_key, end_key)` SIRead range lock for
+  // `SERIALIZABLE` transactions (`!safe_snapshot_exempt_`) without opening an
+  // iterator. Used by parallel scan coordinators so the full table prefix is
+  // registered once before dispatching lock-free worker sub-range iterators.
+  [[nodiscard]] Status RecordSsiReadRange(std::string_view start_key,
+                                          std::string_view end_key) const;
+
+  // Identical to `ScanRange` except that SSI range-lock registration is skipped
+  // because the caller has already registered an enclosing SIRead range via
+  // `RecordSsiReadRange`. Thread-safe for concurrent read-only workers.
+  [[nodiscard]] std::unique_ptr<TxnIterator> ScanRangeNoSsi(
       std::string_view start_key, std::string_view end_key,
       ScanDirection dir = ScanDirection::FORWARD) const;
 

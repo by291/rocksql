@@ -1714,7 +1714,10 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         (db_ != nullptr) ? db_->memory_manager() : nullptr,
         gucs_.effective.work_mem_bytes,
         (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                         : std::string_view{});
+                         : std::string_view{},
+        (db_ != nullptr) ? db_->parallel_executor() : nullptr,
+        gucs_.effective.max_parallel_workers_per_gather,
+        gucs_.effective.enable_runtime_filter);
 
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
         *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
@@ -2786,7 +2789,10 @@ Result<QueryResult> Session::ExecuteExplain(
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
       gucs_.effective.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{});
+                       : std::string_view{},
+      (db_ != nullptr) ? db_->parallel_executor() : nullptr,
+      gucs_.effective.max_parallel_workers_per_gather,
+      gucs_.effective.enable_runtime_filter);
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

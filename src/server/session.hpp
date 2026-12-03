@@ -277,6 +277,12 @@ class Session {
   [[nodiscard]] uint64_t effective_work_mem_bytes() const noexcept {
     return gucs_.effective.work_mem_bytes;
   }
+  [[nodiscard]] uint32_t effective_max_parallel_workers() const noexcept {
+    return gucs_.effective.max_parallel_workers_per_gather;
+  }
+  [[nodiscard]] bool effective_enable_runtime_filter() const noexcept {
+    return gucs_.effective.enable_runtime_filter;
+  }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
@@ -289,6 +295,9 @@ class Session {
     uint64_t idle_in_txn_timeout_ms = 0;
     uint64_t lock_timeout_ms = 0;
     uint64_t work_mem_bytes = kDefaultWorkMemBytes;
+    uint32_t max_parallel_workers_per_gather =
+        kDefaultMaxParallelWorkersPerGather;
+    bool enable_runtime_filter = true;
     std::string application_name;
     std::vector<std::string> search_path = {"$user", "public"};
     PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
@@ -300,6 +309,9 @@ class Session {
              idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
              lock_timeout_ms == o.lock_timeout_ms &&
              work_mem_bytes == o.work_mem_bytes &&
+             max_parallel_workers_per_gather ==
+                 o.max_parallel_workers_per_gather &&
+             enable_runtime_filter == o.enable_runtime_filter &&
              application_name == o.application_name &&
              search_path == o.search_path &&
              plan_cache_mode == o.plan_cache_mode && timezone == o.timezone;

@@ -38,6 +38,7 @@ namespace rocksql {
 
 class Catalog;
 class MemoryManager;
+class ParallelExecutor;
 class RocksEngine;
 class Session;
 class TxnManager;
@@ -104,6 +105,9 @@ class Database {
   [[nodiscard]] MemoryManager* memory_manager() const noexcept {
     return memory_manager_.get();
   }
+  [[nodiscard]] ParallelExecutor* parallel_executor() const noexcept {
+    return parallel_executor_.get();
+  }
   [[nodiscard]] const std::string& spill_dir() const noexcept {
     return spill_dir_;
   }
@@ -115,7 +119,8 @@ class Database {
            std::unique_ptr<MemoryManager> memory_manager,
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
-           std::unique_ptr<Catalog> catalog) noexcept;
+           std::unique_ptr<Catalog> catalog,
+           std::unique_ptr<ParallelExecutor> parallel_executor) noexcept;
 
   [[nodiscard]] Result<GcStats> RunVacuumInternal(std::string_view trigger);
   [[nodiscard]] Result<AutoAnalyzeStats> RunAutoAnalyzeInternal(
@@ -133,13 +138,16 @@ class Database {
   std::string spill_dir_;
 
   // Declaration order ensures `memory_manager_` outlives all session/operator
-  // trackers, `catalog_` is destroyed before `session_registry_`, and both
-  // `catalog_` and `txn_manager_` are destroyed before `engine_`.
+  // trackers, `catalog_` is destroyed before `session_registry_`, both
+  // `catalog_` and `txn_manager_` are destroyed before `engine_`, and
+  // `parallel_executor_` is declared AFTER all subsystems so its worker
+  // threads are stopped before any storage/txn/catalog object destructs.
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<MemoryManager> memory_manager_;
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;
+  std::unique_ptr<ParallelExecutor> parallel_executor_;
 
   // Protects `gc_stop_` and wakes `gc_cv_` immediately on shutdown so
   // `~Database()` never stalls waiting out `config_.gc_interval_ms`.

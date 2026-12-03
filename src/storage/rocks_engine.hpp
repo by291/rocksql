@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <rocksdb/db.h>
 #include <rocksdb/iterator.h>
@@ -108,6 +109,14 @@ class RocksEngine {
   // Creates a RocksDB iterator over `cf_data` using the caller's ReadOptions.
   [[nodiscard]] std::unique_ptr<rocksdb::Iterator> NewDataIterator(
       const rocksdb::ReadOptions& opts = {}) const;
+
+  // Inspects `cf_data` SST metadata to collect up to `max_splits - 1` sorted,
+  // deduplicated **interior** logical split keys strictly inside the table's
+  // `(global_min_key, global_max_key)` span for parallel range morsels.
+  // Returns an empty vector when the table lives only in MemTable or a single
+  // SST (allowing callers to switch cleanly to batched morsel scanning).
+  [[nodiscard]] std::vector<std::string> CollectTableSplitKeys(
+      uint32_t table_id, size_t max_splits) const;
 
  private:
   RocksEngine(std::string data_dir,

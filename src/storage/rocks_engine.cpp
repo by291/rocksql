@@ -4,6 +4,7 @@
 
 #include "storage/rocks_engine.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <system_error>
 #include <utility>
@@ -11,6 +12,7 @@
 
 #include <rocksdb/metadata.h>
 
+#include "storage/key_codec.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
@@ -237,6 +239,76 @@ Status RocksEngine::WriteBatch(rocksdb::WriteBatch* batch, bool sync_wal) {
 std::unique_ptr<rocksdb::Iterator> RocksEngine::NewDataIterator(
     const rocksdb::ReadOptions& opts) const {
   return std::unique_ptr<rocksdb::Iterator>(db_->NewIterator(opts, cf_data_));
+}
+
+std::vector<std::string> RocksEngine::CollectTableSplitKeys(
+    uint32_t table_id, size_t max_splits) const {
+  if (db_ == nullptr || cf_data_ == nullptr || max_splits <= 1) {
+    return {};
+  }
+
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(table_id);
+  rocksdb::ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(cf_data_, &meta);
+
+  std::vector<std::string> endpoints;
+  for (const rocksdb::LevelMetaData& level : meta.levels) {
+    for (const rocksdb::SstFileMetaData& sst : level.files) {
+      auto consider = [&](const std::string& raw_key) {
+        std::string_view lk;
+        uint64_t ts = 0;
+        if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &ts)) {
+          return;
+        }
+        // Strictly verify table prefix membership and non-empty PK suffix so
+        // adjacent-table keys or bare prefixes never leak into split points.
+        if (lk.size() > table_prefix.size() && lk.starts_with(table_prefix)) {
+          endpoints.emplace_back(lk.data(), lk.size());
+        }
+      };
+      consider(sst.smallestkey);
+      consider(sst.largestkey);
+    }
+  }
+
+  if (endpoints.size() < 3) {
+    // At most one SST covers this table (<= 2 endpoints): no interior split.
+    return {};
+  }
+
+  std::sort(endpoints.begin(), endpoints.end());
+  endpoints.erase(std::unique(endpoints.begin(), endpoints.end()),
+                  endpoints.end());
+  if (endpoints.size() < 3) {
+    return {};
+  }
+
+  // Emit ONLY interior split keys strictly inside `(global_min, global_max)`
+  // so single-SST tables produce 0 splits and cleanly use batched morsels.
+  const std::string global_min = endpoints.front();
+  const std::string global_max = endpoints.back();
+  std::vector<std::string> interior;
+  interior.reserve(endpoints.size() - 2);
+  for (size_t i = 1; i + 1 < endpoints.size(); ++i) {
+    if (endpoints[i] > global_min && endpoints[i] < global_max) {
+      interior.push_back(std::move(endpoints[i]));
+    }
+  }
+
+  const size_t max_keys = max_splits - 1;
+  if (interior.size() <= max_keys) {
+    return interior;
+  }
+
+  // Evenly downsample interior split keys to `max_splits - 1`.
+  std::vector<std::string> sampled;
+  sampled.reserve(max_keys);
+  for (size_t i = 0; i < max_keys; ++i) {
+    const size_t idx = ((i + 1) * interior.size()) / (max_keys + 1);
+    sampled.push_back(interior[std::min(idx, interior.size() - 1)]);
+  }
+  sampled.erase(std::unique(sampled.begin(), sampled.end()), sampled.end());
+  return sampled;
 }
 
 }  // namespace rocksql

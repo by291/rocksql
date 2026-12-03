@@ -63,6 +63,13 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->spill_dir = caller_ctx->spill_dir;
     effective->cte_registry = caller_ctx->cte_registry;
     effective->work_table_registry = caller_ctx->work_table_registry;
+    effective->parallel_executor = caller_ctx->parallel_executor;
+    effective->max_parallel_workers = caller_ctx->max_parallel_workers;
+    effective->enable_runtime_filter = caller_ctx->enable_runtime_filter;
+    // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
+    // own isolated `RuntimeFilterRegistry` (populated in Pillar 2) so nested
+    // `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations never
+    // collide on `filter_id = 0, 1, ...`.
   }
 
   effective->txn =
@@ -1450,20 +1457,28 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
 
 namespace detail {
 
-size_t PipelineTelemetryTable::Register(const PhysicalPlanNode* node) {
+size_t PipelineTelemetryTable::RegisterLocked(const PhysicalPlanNode* node) {
   assert(node != nullptr);
   auto [it, inserted] = index_by_node.emplace(node, records.size());
   if (inserted) {
-    records.push_back(OperatorTelemetry{node, 0, 0.0, 0});
+    OperatorTelemetry tel;
+    tel.plan_node = node;
+    records.push_back(tel);
   }
   return it->second;
+}
+
+size_t PipelineTelemetryTable::Register(const PhysicalPlanNode* node) {
+  std::lock_guard<std::mutex> lk(mu);
+  return RegisterLocked(node);
 }
 
 void PipelineTelemetryTable::IncrementLoops(const PhysicalPlanNode* node) {
   if (node == nullptr) {
     return;
   }
-  const size_t idx = Register(node);
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
   ++records[idx].loops;
 }
 
@@ -1472,7 +1487,8 @@ void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node, uint64_t row
   if (node == nullptr) {
     return;
   }
-  const size_t idx = Register(node);
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
   records[idx].actual_rows += rows;
   records[idx].elapsed_ms += elapsed_ms;
 }
@@ -1485,11 +1501,32 @@ void PipelineTelemetryTable::RecordMemoryStats(const PhysicalPlanNode* node,
     return;
   }
 
-  const size_t idx = Register(node);
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
   records[idx].peak_memory_bytes =
       std::max(records[idx].peak_memory_bytes, peak_memory_bytes);
   records[idx].spilled_bytes += spilled_bytes_delta;
   records[idx].spill_runs += spill_runs_delta;
+}
+
+void PipelineTelemetryTable::RecordWorkersUsed(const PhysicalPlanNode* node,
+                                               uint32_t workers) {
+  if (node == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].workers_used = std::max(records[idx].workers_used, workers);
+}
+
+void PipelineTelemetryTable::AddRfFilteredRows(const PhysicalPlanNode* node,
+                                               uint64_t rows) {
+  if (node == nullptr || rows == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].rf_filtered_rows += rows;
 }
 
 }  // namespace detail

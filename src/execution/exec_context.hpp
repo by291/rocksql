@@ -33,9 +33,11 @@ namespace rocksql {
 
 class Catalog;
 class MemoryManager;
+class ParallelExecutor;
 class Transaction;
 
 struct CteMaterializeState;
+struct RuntimeFilterRegistry;
 struct WorkingTableState;
 
 // Statement-scoped registries mapping `cte_id` -> materialized CTE buffer
@@ -167,6 +169,17 @@ struct ExecContext {
   // `WORK_TABLE_SCAN`), lazily initialized by `PipelineBuilder`.
   std::shared_ptr<CteExecRegistry> cte_registry;
   std::shared_ptr<WorkTableRegistry> work_table_registry;
+
+  // Intra-query morsel-driven parallel worker pool (`nullptr` in standalone
+  // unit tests without a `Database`), session `max_parallel_workers_per_gather`
+  // GUC (0 disables parallelism), `enable_runtime_filter` GUC, and per-plan
+  // `RuntimeFilterRegistry` (always freshly allocated per `PipelineBuilder`
+  // invocation so nested `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion`
+  // executions never collide on `filter_id = 0, 1, ...`).
+  ParallelExecutor* parallel_executor = nullptr;
+  uint32_t max_parallel_workers = 0;
+  bool enable_runtime_filter = true;
+  std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).

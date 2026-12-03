@@ -21,6 +21,11 @@ inline constexpr uint64_t kMinWorkMemBytes = 64ULL * 1024ULL;
 inline constexpr uint64_t kDefaultWorkMemBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxWorkMemBytes = 1024ULL * 1024ULL * 1024ULL;
 
+// PostgreSQL-compatible `max_parallel_workers_per_gather` GUC bounds:
+// default 2, range [0, 64] (0 disables intra-query parallelism).
+inline constexpr uint32_t kDefaultMaxParallelWorkersPerGather = 2;
+inline constexpr uint32_t kMaxParallelWorkersPerGather = 64;
+
 // Configuration knobs controlling `TxnManager`'s Leader-Follower group-commit
 // WAL batch coalescing pipeline.
 struct GroupCommitConfig {
@@ -157,6 +162,16 @@ struct DbConfig {
   uint64_t auto_analyze_interval_ms = 0;
   uint64_t auto_analyze_threshold = 50;
   double auto_analyze_scale_factor = 0.1;
+
+  // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
+  //   - `parallel_query_threads`: fixed background thread count owned by
+  //     `Database::parallel_executor()` (`0` = auto `clamp(hw, 2, 8)`).
+  //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.
+  //   - `enable_runtime_filter`: session GUC default (`on`/`off`).
+  uint32_t parallel_query_threads = 0;
+  uint32_t max_parallel_workers_per_gather =
+      kDefaultMaxParallelWorkersPerGather;
+  bool enable_runtime_filter = true;
 };
 
 }  // namespace rocksql

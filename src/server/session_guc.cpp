@@ -220,6 +220,101 @@ std::string FormatWorkMemBytes(uint64_t bytes) {
   return fmt::format("{}B", bytes);
 }
 
+// Parses a PostgreSQL boolean GUC literal (`on`/`off`/`true`/`false`/`yes`/`no`/`1`/`0`).
+Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
+  auto is_space = [](char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  };
+  std::string_view sv = raw;
+  while (!sv.empty() && is_space(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_space(sv.back())) {
+    sv.remove_suffix(1);
+  }
+
+  std::string lowered;
+  lowered.reserve(sv.size());
+  for (char ch : sv) {
+    lowered.push_back((ch >= 'A' && ch <= 'Z')
+                          ? static_cast<char>(ch - 'A' + 'a')
+                          : ch);
+  }
+
+  if (lowered == "on" || lowered == "true" || lowered == "t" ||
+      lowered == "yes" || lowered == "y" || lowered == "1") {
+    return true;
+  }
+  if (lowered == "off" || lowered == "false" || lowered == "f" ||
+      lowered == "no" || lowered == "n" || lowered == "0") {
+    return false;
+  }
+  return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                        "invalid value for parameter \"{}\": \"{}\"", name,
+                        raw);
+}
+
+// Parses `max_parallel_workers_per_gather` as an integer in `[0, 64]`.
+Result<uint32_t> ParseMaxParallelWorkers(std::string_view raw) {
+  auto is_space = [](char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  };
+  std::string_view sv = raw;
+  while (!sv.empty() && is_space(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_space(sv.back())) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid value for parameter \"max_parallel_workers_per_gather\": "
+        "\"{}\"",
+        raw);
+  }
+
+  bool negative = false;
+  if (sv.front() == '-') {
+    negative = true;
+    sv.remove_prefix(1);
+  } else if (sv.front() == '+') {
+    sv.remove_prefix(1);
+  }
+
+  if (sv.empty()) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid value for parameter \"max_parallel_workers_per_gather\": "
+        "\"{}\"",
+        raw);
+  }
+
+  uint64_t val = 0;
+  for (char ch : sv) {
+    if (ch < '0' || ch > '9') {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid value for parameter \"max_parallel_workers_per_gather\": "
+          "\"{}\"",
+          raw);
+    }
+    if (val <= 1000) {
+      val = val * 10 + static_cast<uint64_t>(ch - '0');
+    }
+  }
+
+  if (negative || val > kMaxParallelWorkersPerGather) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter "
+        "\"max_parallel_workers_per_gather\" (0 .. {})",
+        raw, kMaxParallelWorkersPerGather);
+  }
+
+  return static_cast<uint32_t>(val);
+}
+
 bool IsReadOnlyGuc(std::string_view name) noexcept {
   return name == "server_version" || name == "transaction_isolation" ||
          name == "transaction_read_only" || name == "transaction_deferrable" ||
@@ -455,6 +550,42 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     return QueryResult{.command_tag = tag};
   }
 
+  if (stmt.name == "max_parallel_workers_per_gather") {
+    uint32_t new_val = reset_gucs_.max_parallel_workers_per_gather;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParseMaxParallelWorkers(stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_val = parsed.value();
+    }
+    if (persist_session) {
+      gucs_.session.max_parallel_workers_per_gather = new_val;
+    }
+    if (apply_effective) {
+      gucs_.effective.max_parallel_workers_per_gather = new_val;
+    }
+    return QueryResult{.command_tag = tag};
+  }
+
+  if (stmt.name == "enable_runtime_filter") {
+    bool new_val = reset_gucs_.enable_runtime_filter;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_val = parsed.value();
+    }
+    if (persist_session) {
+      gucs_.session.enable_runtime_filter = new_val;
+    }
+    if (apply_effective) {
+      gucs_.effective.enable_runtime_filter = new_val;
+    }
+    return QueryResult{.command_tag = tag};
+  }
+
   if (stmt.name == "application_name") {
     const std::string new_val =
         (stmt.is_default || stmt.is_reset) ? reset_gucs_.application_name
@@ -558,6 +689,10 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = FormatPgTimeoutMs(gucs_.effective.lock_timeout_ms);
   } else if (stmt.name == "work_mem") {
     val = FormatWorkMemBytes(gucs_.effective.work_mem_bytes);
+  } else if (stmt.name == "max_parallel_workers_per_gather") {
+    val = std::to_string(gucs_.effective.max_parallel_workers_per_gather);
+  } else if (stmt.name == "enable_runtime_filter") {
+    val = gucs_.effective.enable_runtime_filter ? "on" : "off";
   } else if (stmt.name == "application_name") {
     val = gucs_.effective.application_name;
   } else if (stmt.name == "search_path") {

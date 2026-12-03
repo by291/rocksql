@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -50,6 +51,7 @@ namespace detail {
 // Preserves deterministic insertion order in `records` so `EXPLAIN ANALYZE`
 // receives stable per-node entries even when zero rows flow through a stage.
 struct PipelineTelemetryTable {
+  mutable std::mutex mu;
   std::vector<OperatorTelemetry> records;
   std::unordered_map<const PhysicalPlanNode*, size_t> index_by_node;
 
@@ -60,6 +62,11 @@ struct PipelineTelemetryTable {
                          uint64_t peak_memory_bytes,
                          uint64_t spilled_bytes_delta,
                          uint32_t spill_runs_delta);
+  void RecordWorkersUsed(const PhysicalPlanNode* node, uint32_t workers);
+  void AddRfFilteredRows(const PhysicalPlanNode* node, uint64_t rows);
+
+ private:
+  size_t RegisterLocked(const PhysicalPlanNode* node);
 };
 
 }  // namespace detail
