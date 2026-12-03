@@ -391,6 +391,7 @@ TEST(OptimizerContextRewriteLoopTest,
     auto opt_1 = OptimizeSql(*db, sql, ctx_1);
     EXPECT_TRUE(LogicalPlanHasJoinType(opt_1.get(), JoinType::LEFT));
     EXPECT_EQ(stats_1.rewrite_iterations, 1u);
+    EXPECT_FALSE(stats_1.rewrite_converged);
 
     // With default fixed-point loop (`max_rewrite_iterations = 4`), Iteration 2
     // downgrades LEFT -> INNER and converges cleanly!
@@ -495,6 +496,115 @@ TEST(OptimizerContextRewriteLoopTest,
     EXPECT_EQ(CountTotalFilterConjuncts(opt_default.get()),
               CountTotalFilterConjuncts(opt_8.get()))
         << "Conjunct duplication detected on SQL: " << sql;
+  }
+}
+
+TEST(ReviewFindingsRegressionSuite,
+     DisableSeqScanEnforcedInLogicalCostModelAndMergeJoinProbing) {
+  auto dir = FreshTestDir("rocksql_opt_review_seqscan_join");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok());
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE a (id INT PRIMARY KEY, k INT, pad TEXT)");
+  ExecOk(*sess, "CREATE TABLE b (id INT PRIMARY KEY, k INT, pad TEXT)");
+  ExecOk(*sess, "CREATE INDEX idx_a_k ON a(k)");
+  ExecOk(*sess, "CREATE INDEX idx_b_k ON b(k)");
+  ExecOk(*sess,
+         "INSERT INTO a SELECT g, g % 50, 'a_' || g::TEXT "
+         "FROM generate_series(1, 400) AS g");
+  ExecOk(*sess,
+         "INSERT INTO b SELECT g, g % 50, 'b_' || g::TEXT "
+         "FROM generate_series(1, 400) AS g");
+  ExecOk(*sess, "ANALYZE a");
+  ExecOk(*sess, "ANALYZE b");
+
+  // 1. `CostModel::EstimateLogicalPlan(LogicalGet, ctx)` adds `disable_cost`
+  //    when `enable_seqscan == false`, while `PhysicalPlanNode::estimated_cost`
+  //    remains unpenalized for clean `EXPLAIN` output.
+  {
+    auto tbl_a_res = db->catalog()->GetTable("public", "a");
+    ASSERT_TRUE(tbl_a_res.ok());
+    LogicalGet get_a(tbl_a_res.value(), {0, 1, 2},
+                     {{"id", LogicalType{TypeId::INT4}},
+                      {"k", LogicalType{TypeId::INT4}},
+                      {"pad", LogicalType{TypeId::TEXT}}});
+
+    OptimizerContext ctx_on;
+    ctx_on.catalog = db->catalog();
+    OptimizerContext ctx_off = ctx_on;
+    ctx_off.config.toggles.enable_seqscan = false;
+
+    const CostEstimate est_on = CostModel::EstimateLogicalPlan(get_a, ctx_on);
+    const CostEstimate est_off = CostModel::EstimateLogicalPlan(get_a, ctx_off);
+    EXPECT_DOUBLE_EQ(est_off.cost,
+                     est_on.cost + ctx_off.config.cost.disable_cost);
+
+    auto phys_off = Planner::CreatePhysicalPlan(get_a, ctx_off);
+    ASSERT_TRUE(phys_off.ok());
+    EXPECT_LT(phys_off.value()->estimated_cost,
+              ctx_off.config.cost.disable_cost * 0.5);
+  }
+
+  // 2. Secondary-index equi-join with `enable_seqscan = off, enable_inlj = off`
+  //    must choose `MergeJoin(IndexScan(idx_a_k), IndexScan(idx_b_k))` rather
+  //    than `HashJoin(SeqScan, SeqScan)`.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_seqscan = false;
+    ctx.config.toggles.enable_inlj = false;
+    const std::string plan = ExplainSqlWithCtx(
+        *db, "SELECT a.pad, b.pad FROM a INNER JOIN b ON a.k = b.k", ctx);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("idx_a_k"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("idx_b_k"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("SeqScan"), std::string::npos) << plan;
+  }
+
+  // 3. PK equi-join with `enable_seqscan = off, enable_inlj = off` must probe
+  //    PK `IndexScan`s for `MergeJoin` rather than reusing PK-ordered `SeqScan`.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_seqscan = false;
+    ctx.config.toggles.enable_inlj = false;
+    const std::string plan = ExplainSqlWithCtx(
+        *db, "SELECT a.pad, b.pad FROM a INNER JOIN b ON a.id = b.id", ctx);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("SeqScan"), std::string::npos) << plan;
+  }
+
+  // 4. Null-safe (`IS NOT DISTINCT FROM`) equi-join baseline with
+  //    `enable_hashjoin = off` must NOT use `MergeJoin` fallback pricing.
+  {
+    OptimizerConfig opt_cfg;
+    opt_cfg.toggles.enable_hashjoin = false;
+    const CostEstimate l_est{500.0, 500.0};
+    const CostEstimate r_est{500.0, 500.0};
+    const LogicalColumnStatMap empty_stats;
+
+    const CostEstimate eq_base = CostModel::EstimateLogicalJoinBaseline(
+        JoinType::INNER, l_est, r_est, nullptr, empty_stats, /*has_equi=*/true,
+        opt_cfg, /*has_null_safe_equi=*/false);
+    const CostEstimate ns_base = CostModel::EstimateLogicalJoinBaseline(
+        JoinType::INNER, l_est, r_est, nullptr, empty_stats, /*has_equi=*/true,
+        opt_cfg, /*has_null_safe_equi=*/true);
+    const CostEstimate nlj_direct = CostModel::EstimateLogicalJoinStep(
+        JoinType::INNER, l_est, r_est, nullptr, empty_stats,
+        /*is_hash_join=*/false, opt_cfg.cost);
+
+    // Regular `=` picks cheaper `MergeJoin`, whereas `IS NOT DISTINCT FROM`
+    // disqualifies `MergeJoin` and matches `NLJ` pricing.
+    EXPECT_LT(eq_base.cost, nlj_direct.cost);
+    EXPECT_DOUBLE_EQ(ns_base.cost, nlj_direct.cost);
   }
 }
 

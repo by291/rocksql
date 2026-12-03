@@ -302,9 +302,148 @@ class SignatureHasher {
         for (const ColumnBinding& b : sub.outer_col_bindings) {
           MixBinding(b);
         }
+        MixBoundSelect(sub.subquery.get());
         return;
       }
     }
+  }
+
+  void MixBoundTableRef(const BoundTableRef* ref) {
+    if (ref == nullptr) {
+      MixU64(0xdeadbeefULL);
+      return;
+    }
+    MixU64(static_cast<uint64_t>(ref->kind));
+    switch (ref->kind) {
+      case BoundTableRefKind::BASE_TABLE: {
+        const auto& bt = static_cast<const BoundBaseTableRef&>(*ref);
+        MixU64(bt.table != nullptr ? bt.table->table_id : 0ULL);
+        MixU64(bt.table_index);
+        break;
+      }
+      case BoundTableRefKind::VIRTUAL_TABLE: {
+        const auto& vt = static_cast<const BoundVirtualTableRef&>(*ref);
+        MixBytes(vt.table_name);
+        MixU64(vt.table_index);
+        break;
+      }
+      case BoundTableRefKind::SUBQUERY: {
+        const auto& sq = static_cast<const BoundSubqueryTableRef&>(*ref);
+        MixU64(sq.table_index);
+        MixBool(sq.is_lateral);
+        MixU64(sq.lateral_outer_bindings.size());
+        for (const ColumnBinding& b : sq.lateral_outer_bindings) {
+          MixBinding(b);
+        }
+        MixBoundSelect(sq.subquery.get());
+        break;
+      }
+      case BoundTableRefKind::JOIN: {
+        const auto& j = static_cast<const BoundJoinRef&>(*ref);
+        MixU64(static_cast<uint64_t>(j.join_type));
+        MixBoundTableRef(j.left.get());
+        MixBoundTableRef(j.right.get());
+        MixExpr(j.condition.get());
+        break;
+      }
+      case BoundTableRefKind::TABLE_FUNC: {
+        const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
+        MixBytes(tf.func != nullptr ? tf.func->name : std::string_view{});
+        MixU64(tf.table_index);
+        MixBool(tf.is_lateral);
+        MixU64(tf.args.size());
+        for (const auto& a : tf.args) {
+          MixExpr(a.get());
+        }
+        MixU64(tf.lateral_outer_bindings.size());
+        for (const ColumnBinding& b : tf.lateral_outer_bindings) {
+          MixBinding(b);
+        }
+        break;
+      }
+      case BoundTableRefKind::CTE_SCAN: {
+        const auto& cs = static_cast<const BoundCteScanRef&>(*ref);
+        MixU64(cs.cte_id);
+        MixU64(cs.table_index);
+        break;
+      }
+      case BoundTableRefKind::WORK_TABLE: {
+        const auto& wt = static_cast<const BoundWorkTableRef&>(*ref);
+        MixU64(wt.cte_id);
+        MixU64(wt.table_index);
+        break;
+      }
+    }
+  }
+
+  void MixBoundSelect(const BoundSelect* sel) {
+    if (sel == nullptr) {
+      MixU64(0xfeedfaceULL);
+      return;
+    }
+    MixU64(static_cast<uint64_t>(sel->set_op));
+    MixBool(sel->is_distinct);
+    MixU64(sel->output_table_index);
+    MixU64(sel->ctes.size());
+    for (const auto& cte : sel->ctes) {
+      if (cte == nullptr) {
+        MixU64(0ULL);
+        continue;
+      }
+      MixU64(cte->cte_id);
+      MixU64(static_cast<uint64_t>(cte->materialize));
+      MixBool(cte->is_recursive);
+      MixBool(cte->union_all);
+      MixBoundSelect(cte->query.get());
+      MixBoundSelect(cte->anchor_query.get());
+      MixBoundSelect(cte->recursive_query.get());
+      for (const auto& ob : cte->recursive_order_by) {
+        MixOrderByItem(ob);
+      }
+      MixExpr(cte->recursive_limit.get());
+      MixExpr(cte->recursive_offset.get());
+    }
+    MixBoundSelect(sel->set_left.get());
+    MixBoundSelect(sel->set_right.get());
+    MixU64(sel->values_rows.size());
+    for (const auto& row : sel->values_rows) {
+      MixU64(row.size());
+      for (const auto& e : row) {
+        MixExpr(e.get());
+      }
+    }
+    MixBoundTableRef(sel->from_ref.get());
+    MixU64(sel->select_list.size());
+    for (const auto& item : sel->select_list) {
+      MixExpr(item.expr.get());
+    }
+    MixExpr(sel->where_expr.get());
+    MixU64(sel->group_by.size());
+    for (const auto& g : sel->group_by) {
+      MixExpr(g.get());
+    }
+    MixU64(sel->grouping_sets.size());
+    for (const auto& gs : sel->grouping_sets) {
+      MixU64(gs.size());
+      for (size_t idx : gs) {
+        MixU64(idx);
+      }
+    }
+    MixU64(sel->aggregates.size());
+    for (const auto& a : sel->aggregates) {
+      MixExpr(a.get());
+    }
+    MixExpr(sel->having_expr.get());
+    MixU64(sel->windows.size());
+    for (const auto& w : sel->windows) {
+      MixExpr(w.get());
+    }
+    MixU64(sel->order_by.size());
+    for (const auto& ob : sel->order_by) {
+      MixOrderByItem(ob);
+    }
+    MixExpr(sel->limit.get());
+    MixExpr(sel->offset.get());
   }
 
   void MixPlanNode(const LogicalPlanNode* node) {
@@ -319,6 +458,10 @@ class SignatureHasher {
     MixU64(node->bindings.size());
     for (const ColumnBinding& b : node->bindings) {
       MixBinding(b);
+    }
+    MixU64(node->schema.size());
+    for (const ColumnSchema& col : node->schema) {
+      MixType(col.type);
     }
 
     // Mix all non-expression node metadata via exhaustive switch.
@@ -355,6 +498,10 @@ class SignatureHasher {
         }
         MixBool(scan.spec.is_covering);
         MixU64(static_cast<uint64_t>(scan.spec.scan_direction));
+        MixBool(scan.spec.unique_nulls_first.has_value());
+        if (scan.spec.unique_nulls_first.has_value()) {
+          MixBool(*scan.spec.unique_nulls_first);
+        }
         MixU64(scan.spec.ranges.size());
         for (const IndexScanRange& r : scan.spec.ranges) {
           MixU64(r.eq_prefix_exprs.size());
@@ -462,10 +609,14 @@ class SignatureHasher {
             MixU64(idx);
           }
         }
-        MixU64(agg.aggregates.size());
-        for (const auto& a : agg.aggregates) {
-          MixExpr(a.get());
+        MixU64(agg.grouping_func_args.size());
+        for (const auto& gf : agg.grouping_func_args) {
+          MixU64(gf.size());
+          for (size_t idx : gf) {
+            MixU64(idx);
+          }
         }
+        MixU64(agg.aggregates.size());
         break;
       }
 
@@ -477,9 +628,6 @@ class SignatureHasher {
           MixBool(ob.nulls_first);
         }
         MixU64(win.windows.size());
-        for (const auto& w : win.windows) {
-          MixExpr(w.get());
-        }
         break;
       }
 
@@ -521,6 +669,9 @@ class SignatureHasher {
         MixBool(ins.on_conflict.has_value());
         if (ins.on_conflict.has_value()) {
           MixU64(static_cast<uint64_t>(ins.on_conflict->action));
+          MixU64(static_cast<uint64_t>(ins.on_conflict->arbiter_kind));
+          MixU64(ins.on_conflict->arbiter_index_id);
+          MixU64(ins.on_conflict->excluded_table_index);
           for (const BoundUpdateAssignment& a : ins.on_conflict->assignments) {
             MixU64(a.col_idx);
           }
@@ -531,6 +682,7 @@ class SignatureHasher {
       case LogicalPlanKind::UPDATE: {
         const auto& upd = static_cast<const LogicalUpdate&>(*node);
         MixU64(upd.table != nullptr ? upd.table->table_id : 0ULL);
+        MixU64(upd.table_index);
         MixBool(upd.has_returning);
         MixBool(upd.has_from_clause);
         MixU64(upd.assignments.size());
@@ -543,6 +695,7 @@ class SignatureHasher {
       case LogicalPlanKind::DELETE: {
         const auto& del = static_cast<const LogicalDelete&>(*node);
         MixU64(del.table != nullptr ? del.table->table_id : 0ULL);
+        MixU64(del.table_index);
         MixBool(del.has_returning);
         MixBool(del.has_from_clause);
         break;

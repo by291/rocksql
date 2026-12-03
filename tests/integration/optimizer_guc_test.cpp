@@ -320,4 +320,90 @@ TEST(OptimizerGucTest, PreparedStatementPlanCacheInvalidatesOnOptimizerGucs) {
   EXPECT_EQ(st->cache_invalidations, 3u);
 }
 
+TEST(ReviewFindingsRegressionSuite,
+     DisableSeqScanJoinParitySingleJoinAndSetLocalEdgeCases) {
+  auto dir = FreshTestDir("rocksql_opt_review_guc_regression");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE a (id INT PRIMARY KEY, k INT, pad TEXT)");
+  ExecOk(*sess, "CREATE TABLE b (id INT PRIMARY KEY, k INT, pad TEXT)");
+  ExecOk(*sess, "CREATE INDEX idx_a_k ON a(k)");
+  ExecOk(*sess, "CREATE INDEX idx_b_k ON b(k)");
+  ExecOk(*sess,
+         "INSERT INTO a SELECT g, g % 25, 'a_' || g::TEXT "
+         "FROM generate_series(1, 200) AS g");
+  ExecOk(*sess,
+         "INSERT INTO b SELECT g, g % 25, 'b_' || g::TEXT "
+         "FROM generate_series(1, 200) AS g");
+  ExecOk(*sess, "ANALYZE a");
+  ExecOk(*sess, "ANALYZE b");
+
+  // 1. `enable_seqscan = off` + `enable_inlj = off` on secondary-index and PK
+  //    equi-joins: switches from `SeqScan` to `MergeJoin(IndexScan, IndexScan)`
+  //    with 100% result parity.
+  for (const std::string& sql : {
+           std::string(
+               "SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k "
+               "WHERE a.id <= 30"),
+           std::string("SELECT a.pad, b.pad FROM a INNER JOIN b ON a.k = b.k"),
+           std::string(
+               "SELECT a.pad, b.pad FROM a INNER JOIN b ON a.id = b.id"),
+       }) {
+    ExecOk(*sess, "RESET ALL");
+    const auto baseline = FormatSortedRows(ExecOk(*sess, sql));
+
+    ExecOk(*sess, "SET enable_seqscan = off");
+    ExecOk(*sess, "SET enable_inlj = off");
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << sql << "\n" << plan;
+    EXPECT_EQ(plan.find("SeqScan"), std::string::npos) << sql << "\n" << plan;
+    EXPECT_EQ(FormatSortedRows(ExecOk(*sess, sql)), baseline) << sql;
+  }
+
+  // 2. Correlated scalar subquery (`JoinType::SINGLE`) parity AND SQLSTATE
+  //    `21000` cardinality-violation preservation under `enable_hashjoin = off`.
+  ExecOk(*sess, "RESET ALL");
+  ExecOk(*sess, "CREATE TABLE s_outer (id INT PRIMARY KEY, k INT)");
+  ExecOk(*sess, "CREATE TABLE s_inner (id INT PRIMARY KEY, k INT, v INT)");
+  ExecOk(*sess, "INSERT INTO s_outer VALUES (1, 10), (2, 20), (3, 30)");
+  ExecOk(*sess, "INSERT INTO s_inner VALUES (1, 10, 100), (2, 20, 200)");
+  {
+    const std::string single_sql =
+        "SELECT o.id, (SELECT i.v FROM s_inner i WHERE i.k = o.k) "
+        "FROM s_outer o ORDER BY o.id";
+    const auto baseline = FormatSortedRows(ExecOk(*sess, single_sql));
+
+    ExecOk(*sess, "SET enable_hashjoin = off");
+    ExecOk(*sess, "SET enable_inlj = off");
+    const std::string plan = ExplainText(*sess, single_sql);
+    EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_EQ(FormatSortedRows(ExecOk(*sess, single_sql)), baseline);
+
+    // Insert a duplicate match for k = 10 -> must still raise 21000!
+    ExecOk(*sess, "INSERT INTO s_inner VALUES (3, 10, 101)");
+    ExpectSqlState(*sess, single_sql, SqlState::CARDINALITY_VIOLATION);
+  }
+
+  // 3. `SET LOCAL` outside a transaction block does not persist; `SET` inside
+  //    a failed transaction block returns `25P02`.
+  ExecOk(*sess, "RESET ALL");
+  ExecOk(*sess, "SET LOCAL enable_hashjoin = off");
+  EXPECT_EQ(ShowGuc(*sess, "enable_hashjoin"), "on");
+
+  ExecOk(*sess, "BEGIN");
+  auto div0 = sess->Execute("SELECT 1 / 0");
+  EXPECT_FALSE(div0.ok());
+  ExpectSqlState(*sess, "SET enable_hashjoin = off",
+                 SqlState::IN_FAILED_SQL_TRANSACTION);
+  ExecOk(*sess, "ROLLBACK");
+  EXPECT_EQ(ShowGuc(*sess, "enable_hashjoin"), "on");
+}
+
 }  // namespace

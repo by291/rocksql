@@ -801,6 +801,20 @@ bool SubtreeContainsJoin(const LogicalPlanNode* node) noexcept {
   return false;
 }
 
+// Counts `PhysicalSeqScanNode` leaves under `node` so join-operator competition
+// can charge `disable_cost` per disabled sequential scan without mutating
+// `PhysicalPlanNode::estimated_cost` (keeping `EXPLAIN` and Plan Cache clean).
+size_t CountPhysicalSeqScans(const PhysicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return 0;
+  }
+  size_t count = (node->kind == PhysicalPlanKind::SEQ_SCAN) ? 1 : 0;
+  for (const auto& ch : node->children) {
+    count += CountPhysicalSeqScans(ch.get());
+  }
+  return count;
+}
+
 // Wraps `child` in an explicit `PhysicalSortNode` over resolved `key_exprs`
 // and `key_order_specs` and annotates its CBO cost.
 std::unique_ptr<PhysicalPlanNode> WrapChildWithMergeSort(
@@ -1143,11 +1157,23 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
                : est.cost;
   };
 
+  auto seqscan_penalty = [&](const PhysicalPlanNode* node) noexcept -> double {
+    if (toggles.enable_seqscan || node == nullptr) {
+      return 0.0;
+    }
+    return static_cast<double>(CountPhysicalSeqScans(node)) *
+           cost_params.disable_cost;
+  };
+  const double base_seqscan_penalty =
+      seqscan_penalty(left_base.node.get()) +
+      seqscan_penalty(right_base.node.get());
+
   const CostEstimate hash_est = CostModel::EstimateLogicalJoinStep(
       join.join_type, l_base_est, r_base_est, join.condition.get(),
       combined_stat_map, /*is_hash_join=*/true, cost_params);
   const double hash_eff_cost =
       effective_join_cost(hash_est, /*satisfies=*/false) +
+      base_seqscan_penalty +
       (toggles.enable_hashjoin ? 0.0 : cost_params.disable_cost);
 
   // ---------------------------------------------------------------------------
@@ -1227,12 +1253,19 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     std::optional<LoweredPlan> mj_left;
     std::optional<LoweredPlan> mj_right;
 
+    const bool force_probe_left =
+        !toggles.enable_seqscan && toggles.enable_indexscan &&
+        CountPhysicalSeqScans(left_base.node.get()) > 0;
+    const bool force_probe_right =
+        !toggles.enable_seqscan && toggles.enable_indexscan &&
+        CountPhysicalSeqScans(right_base.node.get()) > 0;
+
     const bool probe_left =
-        !left_base_ordered && !left_merge_req.Empty() &&
+        (!left_base_ordered || force_probe_left) && !left_merge_req.Empty() &&
         can_probe_ordered_child(*join.children[0]);
     const bool probe_right =
-        !right_base_ordered && !right_merge_req.Empty() &&
-        can_probe_ordered_child(*join.children[1]);
+        (!right_base_ordered || force_probe_right) &&
+        !right_merge_req.Empty() && can_probe_ordered_child(*join.children[1]);
 
     if (probe_left) {
       auto l_ord = LowerLogicalNode(*join.children[0], left_merge_req,
@@ -1294,6 +1327,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 
     const double merge_eff_cost =
         effective_join_cost(mj_est, mj_satisfies) +
+        seqscan_penalty(&l_ref_node) + seqscan_penalty(&r_ref_node) +
         (toggles.enable_mergejoin ? 0.0 : cost_params.disable_cost);
 
     merge_state.emplace(MergeCandidateState{
@@ -1313,6 +1347,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         combined_stat_map, /*is_hash_join=*/false, cost_params);
     nlj_eff_cost =
         effective_join_cost(nlj_est, /*satisfies=*/false) +
+        base_seqscan_penalty +
         (toggles.enable_nestloop ? 0.0 : cost_params.disable_cost);
   }
 

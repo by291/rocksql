@@ -157,12 +157,14 @@ class CostModel {
   // Toggle-aware logical join baseline cost for candidate comparisons in
   // `join_order` and `index_selection` (when `enable_hashjoin == false`, prices
   // against enabled `MergeJoin`/`NestedLoopJoin` alternatives rather than the
-  // unpenalized disabled `HashJoin`).
+  // unpenalized disabled `HashJoin`). `has_null_safe_equi` disqualifies
+  // `MergeJoin` fallback pricing because `MergeJoin` does not handle
+  // `IS NOT DISTINCT FROM` keys.
   [[nodiscard]] static CostEstimate EstimateLogicalJoinBaseline(
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
       const LogicalColumnStatMap& combined_sources, bool has_equi,
-      const OptimizerConfig& cfg);
+      const OptimizerConfig& cfg, bool has_null_safe_equi = false);
 
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(

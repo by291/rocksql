@@ -536,7 +536,11 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const auto& get = static_cast<const LogicalGet&>(node);
       const double rows =
           get.table ? EstimateSeqScanRows(*get.table, catalog) : kDefaultTableRows;
-      return CostEstimate{rows, EstimateSeqScanCost(rows, params)};
+      double cost = EstimateSeqScanCost(rows, params);
+      if (!ctx.config.toggles.enable_seqscan) {
+        cost += params.disable_cost;
+      }
+      return CostEstimate{rows, cost};
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN: {
@@ -1724,7 +1728,7 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool has_equi,
-    const OptimizerConfig& cfg) {
+    const OptimizerConfig& cfg, bool has_null_safe_equi) {
   const CostParameters& params = cfg.cost;
   if (!has_equi) {
     CostEstimate nlj_est = EstimateLogicalJoinStep(
@@ -1761,6 +1765,7 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
   }
 
   const bool merge_allowed_kind =
+      !has_null_safe_equi &&
       (join_type != JoinType::MARK && join_type != JoinType::SINGLE);
   if (merge_allowed_kind) {
     const CostEstimate l_sorted = EstimateSortCost(left_est, params);

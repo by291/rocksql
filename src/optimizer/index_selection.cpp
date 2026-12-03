@@ -1616,38 +1616,24 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
   return best;
 }
 
-// Returns true iff `node` is a `LogicalGet` (optionally wrapped in one or more
-// `LogicalFilter`s) — i.e., a sequential base-table scan leaf.
-bool IsSeqScanLeafSubtree(const LogicalPlanNode* node) noexcept {
-  while (node != nullptr && node->kind == LogicalPlanKind::FILTER) {
-    node = node->children.empty() ? nullptr : node->children[0].get();
-  }
-  return node != nullptr && node->kind == LogicalPlanKind::GET;
-}
-
 // Computes a toggle-aware baseline join cost for INLJ comparison in
 // `SelectIndexesInSubtree`:
-//   - Under default toggles (`enable_hashjoin && enable_seqscan`), delegates
-//     directly to `CostModel::EstimateLogicalPlan(*join, ctx)`.
-//   - When `!enable_hashjoin` or `!enable_seqscan`, prices baseline join using
-//     `CostModel::EstimateLogicalJoinBaseline` (and applies `+disable_cost`
-//     symmetrically to `SeqScan` child leaves) so disabled `HashJoin`/`SeqScan`
-//     never wrongly rejects a legal, enabled `INLJ`.
+//   - `CostModel::EstimateLogicalPlan(*join.children[i], ctx)` already charges
+//     `+disable_cost` on any `LogicalGet` leaf when `!enable_seqscan`.
+//   - When `enable_hashjoin == true`, delegates directly to
+//     `CostModel::EstimateLogicalPlan(join, ctx)`.
+//   - When `!enable_hashjoin`, prices baseline join via
+//     `CostModel::EstimateLogicalJoinBaseline` so a disabled `HashJoin` never
+//     wrongly rejects a legal, enabled `INLJ`.
 CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
                                          const OptimizerContext& ctx,
                                          CostEstimate* out_left_est,
                                          CostEstimate* out_right_est) {
-  CostEstimate l_est = CostModel::EstimateLogicalPlan(*join.children[0], ctx);
-  CostEstimate r_est = CostModel::EstimateLogicalPlan(*join.children[1], ctx);
+  const CostEstimate l_est =
+      CostModel::EstimateLogicalPlan(*join.children[0], ctx);
+  const CostEstimate r_est =
+      CostModel::EstimateLogicalPlan(*join.children[1], ctx);
 
-  if (!ctx.config.toggles.enable_seqscan) {
-    if (IsSeqScanLeafSubtree(join.children[0].get())) {
-      l_est.cost += ctx.config.cost.disable_cost;
-    }
-    if (IsSeqScanLeafSubtree(join.children[1].get())) {
-      r_est.cost += ctx.config.cost.disable_cost;
-    }
-  }
   if (out_left_est != nullptr) {
     *out_left_est = l_est;
   }
@@ -1655,7 +1641,7 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
     *out_right_est = r_est;
   }
 
-  if (ctx.config.toggles.enable_hashjoin && ctx.config.toggles.enable_seqscan) {
+  if (ctx.config.toggles.enable_hashjoin) {
     return CostModel::EstimateLogicalPlan(join, ctx);
   }
 
@@ -1673,6 +1659,7 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
       join.children[1]->bindings.begin(), join.children[1]->bindings.end());
 
   bool has_equi = false;
+  bool has_null_safe_equi = false;
   if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
     std::vector<const BoundExpr*> conjuncts;
     CollectAndConjunctViews(join.condition.get(), &conjuncts);
@@ -1699,14 +1686,16 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
       if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
           (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
         has_equi = true;
-        break;
+        if (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
+          has_null_safe_equi = true;
+        }
       }
     }
   }
 
   return CostModel::EstimateLogicalJoinBaseline(
       join.join_type, l_est, r_est, join.condition.get(), combined_stats,
-      has_equi, ctx.config);
+      has_equi, ctx.config, has_null_safe_equi);
 }
 
 // Recursively selects the cheapest access path (`LogicalIndexScan` vs

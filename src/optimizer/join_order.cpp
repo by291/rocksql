@@ -293,6 +293,7 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
 
   std::vector<std::unique_ptr<BoundExpr>> cond_exprs;
   bool any_equi = false;
+  bool any_null_safe_equi = false;
   bool touches_both = false;
 
   // 1. Collect all non-EC join edges newly spanned by `(left, right)`.
@@ -321,6 +322,11 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
     touches_both = true;
     if (edge.is_equi) {
       any_equi = true;
+      if (edge.expr != nullptr && edge.expr->kind == BoundExprKind::BINARY &&
+          static_cast<const BoundBinaryExpr&>(*edge.expr).op ==
+              BinaryOp::IS_NOT_DISTINCT_FROM) {
+        any_null_safe_equi = true;
+      }
     }
     cond_exprs.push_back(edge.expr->Clone());
   }
@@ -340,7 +346,7 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
   CostEstimate best_est = CostModel::EstimateLogicalJoinBaseline(
       JoinType::INNER, left.est, right.est, combined_cond.get(), combined_stats,
-      any_equi, ctx.config);
+      any_equi, ctx.config, any_null_safe_equi);
 
   const bool inlj_allowed = ctx.config.toggles.enable_inlj &&
                             ctx.config.toggles.enable_nestloop &&
