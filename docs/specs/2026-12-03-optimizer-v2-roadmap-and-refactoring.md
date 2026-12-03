@@ -224,7 +224,7 @@ flowchart TD
 
 | 阶段 | 名称 | 对应瓶颈 | 状态 | Spec / Plan 文档 | 备注 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| **4.1a** | `OptimizerContext`、`CostParameters` 与迭代式 Rewrite Group | B1, B4-a | `[ ]` 待启动 | — | 最高杠杆前置底座 |
+| **4.1a** | `OptimizerContext`、`CostParameters` 与迭代式 Rewrite Group | B1, B4-a | `[~]` 设计就绪 | [Spec](2026-12-03-p4-1a-optimizer-context-and-rewrite-loop-design.md) / [Plan](../plans/2026-12-03-p4-1a-optimizer-context-and-rewrite-loop.md) | 已过独立 `pro` Builder Check |
 | **4.1b** | `LogicalProperties` 派生与 CTE 统计/约束传播 | B3 | `[ ]` 待启动 | — | 解决去关联 CTE 统计失明 |
 | **4.2a** | 跨边界谓词下推、EC 区间传播与 `OR`/`IN` 改写 | — | `[ ]` 待启动 | — | 可与 4.1b/4.3a 穿插 |
 | **4.2b** | 约束驱动语义优化（Join / Distinct / GroupBy / Check 消除） | — | `[ ]` 待启动 | — | 依赖 4.1b `unique_keys`/`FD` |
