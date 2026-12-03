@@ -35,6 +35,7 @@
 
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -52,11 +53,13 @@ void CopyVectorCell(const Vector& src, size_t src_row, Vector* dst,
   }
 
   switch (tid) {
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       dst->SetNull(dst_row);
+      return;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      dst->CopySlotFrom(dst_row, src, src_row);
       return;
     case TypeId::BOOLEAN:
       dst->SetBool(dst_row, src.GetBool(src_row));
@@ -110,17 +113,25 @@ uint64_t EstimateRightRowBytes(const RowLayout& layout, const DataChunk& chunk,
   }
 
   for (size_t c = 0; c < layout.column_count(); ++c) {
-    if (!layout.types()[c].IsVarLenBytes() || chunk.data(c).IsNull(row_idx)) {
+    if (!layout.types()[c].UsesCompactSlot() || chunk.data(c).IsNull(row_idx)) {
       continue;
     }
     const TypeId tid = layout.types()[c].id;
-    const std::string_view sv =
-        (tid == TypeId::TEXT)
-            ? chunk.data(c).GetText(row_idx)
-            : ((tid == TypeId::BYTEA) ? chunk.data(c).GetBytea(row_idx)
-                                      : chunk.data(c).GetJsonb(row_idx));
-    if (sv.size() > CompactStringSlot::kInlineMaxBytes) {
-      bytes += static_cast<uint64_t>(sv.size());
+    size_t sz = 0;
+    if (layout.types()[c].IsComposite()) {
+      std::string encoded;
+      RowCodec::EncodeCompositeCell(chunk.data(c).GetValue(row_idx), &encoded);
+      sz = encoded.size();
+    } else {
+      const std::string_view sv =
+          (tid == TypeId::TEXT)
+              ? chunk.data(c).GetText(row_idx)
+              : ((tid == TypeId::BYTEA) ? chunk.data(c).GetBytea(row_idx)
+                                        : chunk.data(c).GetJsonb(row_idx));
+      sz = sv.size();
+    }
+    if (sz > CompactStringSlot::kInlineMaxBytes) {
+      bytes += static_cast<uint64_t>(sz);
     }
   }
   return bytes;

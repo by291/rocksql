@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "execution/tuple_utils.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -94,7 +95,10 @@ Value ReadCompactValue(const RowLayout& layout, const uint8_t* ptr,
       return Value::MakeJsonb(std::string(sv));
     }
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
+    case TypeId::STRUCT: {
+      auto res = RowCodec::DecodeCompositeCell(t, layout.GetStringView(ptr, col));
+      return res.ok() ? std::move(res).value() : Value::Null(t);
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null();

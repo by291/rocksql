@@ -122,6 +122,18 @@ Status ValidateWireFormatCodes(
   return Status::Ok();
 }
 
+LogicalType ResolvePgParamOid(const Catalog* catalog, uint32_t oid) {
+  LogicalType t = LogicalType::FromPgOid(oid);
+  if (t.id == TypeId::INVALID && catalog != nullptr &&
+      oid >= Catalog::kFirstUserTypeId) {
+    auto res = catalog->GetCompositeTypeByOid(oid);
+    if (res.ok() && res.value() != nullptr) {
+      return res.value()->ToLogicalType();
+    }
+  }
+  return t;
+}
+
 template <typename Fn>
 struct ScopeExit {
   Fn fn;
@@ -220,7 +232,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   std::vector<LogicalType> param_hints;
   param_hints.reserve(param_oids.size());
   for (size_t i = 0; i < param_oids.size(); ++i) {
-    const LogicalType t = LogicalType::FromPgOid(param_oids[i]);
+    const LogicalType t = ResolvePgParamOid(db_->catalog(), param_oids[i]);
     if (t.id == TypeId::INVALID) {
       return fail(FailInTxn(Status::Errorf(
           SqlState::FEATURE_NOT_SUPPORTED,

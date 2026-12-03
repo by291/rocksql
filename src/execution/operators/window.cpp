@@ -71,6 +71,7 @@
 #include "common/value.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -372,7 +373,10 @@ Value ReadCompactValue(const RowLayout& layout, const uint8_t* row,
     case TypeId::UUID:
       return Value::MakeUuid(layout.GetUuid(row, col));
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
+    case TypeId::STRUCT: {
+      auto res = RowCodec::DecodeCompositeCell(t, layout.GetStringView(row, col));
+      return res.ok() ? std::move(res).value() : Value::Null(t);
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null(t);

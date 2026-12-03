@@ -29,6 +29,7 @@
 #include "common/jsonb_utils.hpp"
 #include "common/text_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 namespace {
@@ -251,6 +252,71 @@ bool ExtractPgTextArrayStrings(std::string_view raw,
   return true;
 }
 
+// Extracts string elements from either a native `ARRAY<TEXT>` vector slot or a
+// legacy `TEXT` PostgreSQL array literal (`'{a,b}'`) for JSONB path/key ops.
+bool ExtractTextArrayStringsFromVec(const Vector& vec, size_t row_idx,
+                                    std::vector<std::string>* out,
+                                    bool* has_null) {
+  out->clear();
+  *has_null = false;
+  if (vec.type().id == TypeId::ARRAY &&
+      vec.type().ArrayElemType().id == TypeId::TEXT) {
+    const ListEntry le = vec.GetListEntry(row_idx);
+    const Vector& child = vec.ListChild();
+    out->reserve(le.length);
+    for (uint32_t k = 0; k < le.length; ++k) {
+      if (child.IsNull(le.offset + k)) {
+        *has_null = true;
+      } else {
+        out->emplace_back(child.GetText(le.offset + k));
+      }
+    }
+    return true;
+  }
+  return ExtractPgTextArrayStrings(vec.GetText(row_idx), out, has_null);
+}
+
+// Returns true iff `src` and `dst` have identical structure up to `NUMERIC`
+// precision/scale differences (recursing through `ARRAY` and `STRUCT`).
+bool NeedsRecursiveNumericRescale(const LogicalType& src,
+                                  const LogicalType& dst) noexcept {
+  if (src == dst) {
+    return false;
+  }
+  if (src.id == TypeId::NUMERIC && dst.id == TypeId::NUMERIC) {
+    return true;
+  }
+  if (src.id == TypeId::ARRAY && dst.id == TypeId::ARRAY) {
+    return NeedsRecursiveNumericRescale(src.ArrayElemType(),
+                                        dst.ArrayElemType());
+  }
+  if (src.id == TypeId::STRUCT && dst.id == TypeId::STRUCT) {
+    const auto* si = src.GetStructInfo();
+    const auto* di = dst.GetStructInfo();
+    if (si == nullptr || di == nullptr ||
+        si->fields.size() != di->fields.size()) {
+      return false;
+    }
+    if (si->type_oid != 0 && di->type_oid != 0 &&
+        si->type_oid != di->type_oid) {
+      return false;
+    }
+    bool any_diff = false;
+    for (size_t i = 0; i < si->fields.size(); ++i) {
+      if (si->fields[i].type == di->fields[i].type) {
+        continue;
+      }
+      if (!NeedsRecursiveNumericRescale(si->fields[i].type,
+                                        di->fields[i].type)) {
+        return false;
+      }
+      any_diff = true;
+    }
+    return any_diff;
+  }
+  return false;
+}
+
 // Evaluates row `row_idx` of a binary expression once both inputs are known
 // non-NULL, writing into `out` at `out_idx`.
 Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
@@ -305,8 +371,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     if (op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT) {
       std::vector<std::string> path;
       bool has_null = false;
-      if (!ExtractPgTextArrayStrings(right_vec.GetText(row_idx), &path,
-                                     &has_null)) {
+      if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &path,
+                                          &has_null)) {
         return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                              "malformed array literal for jsonb path");
       }
@@ -353,8 +419,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     if (op == BinaryOp::JSON_EXISTS_ANY || op == BinaryOp::JSON_EXISTS_ALL) {
       std::vector<std::string> keys;
       bool has_null = false;
-      if (!ExtractPgTextArrayStrings(right_vec.GetText(row_idx), &keys,
-                                     &has_null)) {
+      if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &keys,
+                                          &has_null)) {
         return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                              "malformed array literal for jsonb key list");
       }
@@ -383,8 +449,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     if (op == BinaryOp::JSON_DELETE_PATH) {
       std::vector<std::string> path;
       bool has_null = false;
-      if (!ExtractPgTextArrayStrings(right_vec.GetText(row_idx), &path,
-                                     &has_null)) {
+      if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &path,
+                                          &has_null)) {
         return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                              "malformed array literal for jsonb path");
       }
@@ -775,11 +841,65 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       return Status::Ok();
     }
 
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "EvalBinaryNonNullRow: composite operators not yet enabled");
+    case TypeId::ARRAY: {
+      const Value lv = left_vec.GetValue(row_idx);
+      const Value rv = right_vec.GetValue(row_idx);
+      if (op == BinaryOp::CONCAT) {
+        const auto& le = lv.GetArray();
+        const auto& re = rv.GetArray();
+        std::vector<Value> combined;
+        combined.reserve(le.size() + re.size());
+        combined.insert(combined.end(), le.begin(), le.end());
+        combined.insert(combined.end(), re.begin(), re.end());
+        out->SetArray(out_idx, combined);
+        return Status::Ok();
+      }
+      if (op == BinaryOp::JSON_CONTAINS || op == BinaryOp::JSON_CONTAINED_BY) {
+        const auto& container =
+            (op == BinaryOp::JSON_CONTAINS) ? lv.GetArray() : rv.GetArray();
+        const auto& probe =
+            (op == BinaryOp::JSON_CONTAINS) ? rv.GetArray() : lv.GetArray();
+        bool contains_all = true;
+        for (const Value& pe : probe) {
+          if (pe.IsNull()) {
+            // PG array_contain_compare: NULL elements never match in `@>`/`<@`.
+            contains_all = false;
+            break;
+          }
+          bool found = false;
+          for (const Value& ce : container) {
+            if (!ce.IsNull() && CompareNonNullPgValues(ce, pe) == 0) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            contains_all = false;
+            break;
+          }
+        }
+        out->SetBool(out_idx, contains_all);
+        return Status::Ok();
+      }
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator is not valid for ARRAY");
+      }
+      const int cmp = CompareNonNullPgValues(lv, rv);
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, cmp, 0));
+      return Status::Ok();
+    }
+
+    case TypeId::STRUCT: {
+      if (!expr_detail::IsComparisonOp(op)) {
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator is not valid for composite type");
+      }
+      const int cmp = CompareNonNullPgValues(left_vec.GetValue(row_idx),
+                                             right_vec.GetValue(row_idx));
+      out->SetBool(out_idx, expr_detail::ApplyComparison(op, cmp, 0));
+      return Status::Ok();
+    }
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -862,9 +982,9 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
       break;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "EvalDistinctRow: composite distinct not yet enabled");
+      eq = CompareNonNullPgValues(left_vec.GetValue(row_idx),
+                                  right_vec.GetValue(row_idx)) == 0;
+      break;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -927,6 +1047,8 @@ void CopyVectorElement(const Vector& src, size_t src_idx, Vector* dst,
       return;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
+      dst->CopySlotFrom(dst_idx, src, src_idx);
+      return;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       dst->SetNull(dst_idx);
@@ -1059,8 +1181,7 @@ Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
 
   const Value& val = (*ctx->params)[param.param_idx - 1];
   if (!val.IsNull() && val.Type() != param.return_type) {
-    if (val.Type().id == TypeId::NUMERIC &&
-        param.return_type.id == TypeId::NUMERIC) {
+    if (NeedsRecursiveNumericRescale(val.Type(), param.return_type)) {
       auto rescaled = val.CastTo(param.return_type);
       if (!rescaled.ok()) {
         return rescaled.status();

@@ -50,6 +50,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -118,11 +119,13 @@ void CopyVectorSpanRowToChunk(std::span<const Vector> src_vecs, size_t src_row,
     }
 
     switch (src.type().id) {
-      case TypeId::ARRAY:
-      case TypeId::STRUCT:
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         out.SetNull(dst_row);
+        break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        out.CopySlotFrom(dst_row, src, src_row);
         break;
       case TypeId::BOOLEAN:
         out.SetBool(dst_row, src.GetBool(src_row));
@@ -1855,7 +1858,11 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
         return Value::MakeJsonb(
             std::string(build_layout.GetStringView(ptr, col)));
       case TypeId::ARRAY:
-      case TypeId::STRUCT:
+      case TypeId::STRUCT: {
+        auto res = RowCodec::DecodeCompositeCell(
+            t, build_layout.GetStringView(ptr, col));
+        return res.ok() ? std::move(res).value() : Value::Null(t);
+      }
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         return Value::Null();
@@ -2253,7 +2260,11 @@ Status HashJoinState::CombineBuildStates(
         return Value::MakeJsonb(
             std::string(build_layout.GetStringView(ptr, col)));
       case TypeId::ARRAY:
-      case TypeId::STRUCT:
+      case TypeId::STRUCT: {
+        auto res = RowCodec::DecodeCompositeCell(
+            t, build_layout.GetStringView(ptr, col));
+        return res.ok() ? std::move(res).value() : Value::Null(t);
+      }
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         return Value::Null();

@@ -61,6 +61,9 @@ bool IsEligibleForValueSummary(const Value& val) noexcept {
       return val.GetBytea().size() <= kMaxStatStringBytes;
     case TypeId::JSONB:
       return val.GetJsonb().size() <= kMaxStatStringBytes;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return false;
     default:
       return true;
   }

@@ -869,9 +869,7 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
       r_src->pinned_constant.has_value()) {
     const Value& lc = *l_src->pinned_constant;
     const Value& rc = *r_src->pinned_constant;
-    if (lc.Type().id == rc.Type().id &&
-        (lc.Type().id != TypeId::NUMERIC ||
-         lc.Type().scale == rc.Type().scale)) {
+    if (lc.Type() == rc.Type()) {
       return (CompareCanonicalAsc(lc, rc) == 0) ? 1.0 : 0.0;
     }
     const CoercedStatComparison coerced =
@@ -902,9 +900,7 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
       (!l_cs->mcv.empty() || !r_cs->mcv.empty())) {
     const LogicalType l_type = InferStatColumnType(*l_src);
     const LogicalType r_type = InferStatColumnType(*r_src);
-    const bool same_enc =
-        (l_type.id != TypeId::INVALID && l_type.id == r_type.id &&
-         (l_type.id != TypeId::NUMERIC || l_type.scale == r_type.scale));
+    const bool same_enc = (l_type.id != TypeId::INVALID && l_type == r_type);
 
     if (same_enc) {
       const double l_non_null = std::clamp(1.0 - l_nf, 0.0, 1.0);

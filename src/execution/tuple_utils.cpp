@@ -125,8 +125,52 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
     case TypeId::JSONB:
       return jsonb::CompareJsonbText(a.GetJsonb(), b.GetJsonb());
 
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
+    case TypeId::ARRAY: {
+      const auto& la = a.GetArray();
+      const auto& lb = b.GetArray();
+      const size_t n = std::min(la.size(), lb.size());
+      for (size_t i = 0; i < n; ++i) {
+        if (la[i].IsNull() && lb[i].IsNull()) {
+          continue;
+        }
+        // PG array_cmp orders NULL elements greater than non-NULL elements.
+        if (la[i].IsNull()) {
+          return 1;
+        }
+        if (lb[i].IsNull()) {
+          return -1;
+        }
+        const int cmp = CompareNonNullPgValues(la[i], lb[i]);
+        if (cmp != 0) {
+          return cmp;
+        }
+      }
+      return (la.size() < lb.size()) ? -1 : ((la.size() > lb.size()) ? 1 : 0);
+    }
+
+    case TypeId::STRUCT: {
+      const auto& fa = a.GetStruct();
+      const auto& fb = b.GetStruct();
+      const size_t n = std::min(fa.size(), fb.size());
+      for (size_t i = 0; i < n; ++i) {
+        if (fa[i].IsNull() && fb[i].IsNull()) {
+          continue;
+        }
+        // PG record_cmp orders NULL fields greater than non-NULL fields.
+        if (fa[i].IsNull()) {
+          return 1;
+        }
+        if (fb[i].IsNull()) {
+          return -1;
+        }
+        const int cmp = CompareNonNullPgValues(fa[i], fb[i]);
+        if (cmp != 0) {
+          return cmp;
+        }
+      }
+      return (fa.size() < fb.size()) ? -1 : ((fa.size() > fb.size()) ? 1 : 0);
+    }
+
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return 0;
@@ -469,10 +513,14 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
             return Status::Ok();
 
           case TypeId::ARRAY:
-          case TypeId::STRUCT:
-            return Status::Error(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "DecodeLiveRowToChunk: composite vector not yet enabled");
+          case TypeId::STRUCT: {
+            auto decoded = RowCodec::DecodeCompositeCell(col_type, cell);
+            if (!decoded.ok()) {
+              return decoded.status();
+            }
+            vec.SetValue(dst_row, decoded.value());
+            return Status::Ok();
+          }
 
           case TypeId::SQL_NULL:
           case TypeId::INVALID:

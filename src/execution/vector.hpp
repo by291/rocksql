@@ -105,8 +105,24 @@ enum class VectorType {
   DICTIONARY
 };
 
+// Offset + length descriptor into a parent `ARRAY` vector's flat `list_child`.
+struct ListEntry {
+  uint32_t offset = 0;
+  uint32_t length = 0;
+};
+
+class Vector;
+
 // Shared reference-counted backing storage for a `Vector`'s values, NULL
-// bitmask, and `TEXT` string arena.
+// bitmask, `TEXT` string arena, and nested columnar children (`ARRAY`/`STRUCT`).
+//
+// Invariants:
+//   - For `TypeId::ARRAY`: `data` holds `std::vector<ListEntry>`, `list_child`
+//     is ALWAYS `VectorType::FLAT` with `type == type.ArrayElemType()`, and
+//     `list_child_size <= list_child_capacity <= list_child->capacity()`.
+//   - For `TypeId::STRUCT`: `data` is `std::monostate`, `struct_children.size()
+//     == type.StructFields().size()`, and every `struct_children[i]` is ALWAYS
+//     `VectorType::FLAT` with `capacity() >= capacity`.
 struct VectorBuffer {
   using PayloadStorage = std::variant<
       std::monostate,
@@ -117,18 +133,28 @@ struct VectorBuffer {
       std::vector<std::string_view>,
       std::vector<Int128>,
       std::vector<PgInterval>,
-      std::vector<PgUuid>>;
+      std::vector<PgUuid>,
+      std::vector<ListEntry>>;
 
   VectorBuffer(LogicalType col_type, size_t cap);
+  ~VectorBuffer();
 
   void Reset(size_t new_capacity);
   void EnsureCapacity(size_t required_capacity);
+  void EnsureListChildCapacity(size_t required_size);
 
   LogicalType type{TypeId::INVALID};
   size_t capacity = 0;
   ValidityMask validity;
   StringHeap string_heap;
   PayloadStorage data;
+
+  // Nested columnar storage for `ARRAY` (`list_child`) and `STRUCT`
+  // (`struct_children`).
+  std::shared_ptr<Vector> list_child;
+  size_t list_child_size = 0;
+  size_t list_child_capacity = 0;
+  std::vector<std::shared_ptr<Vector>> struct_children;
 };
 
 // Typed columnar batch container holding up to `capacity` logical elements.
@@ -189,6 +215,13 @@ class Vector {
   // Restores this vector to a clean all-valid `FLAT` vector with at least
   // `new_capacity` slots, detaching from any shared `VectorBuffer` if needed.
   void Reset(size_t new_capacity);
+
+  // Grows the underlying `FLAT` buffer (and any nested `STRUCT` child buffers)
+  // to hold at least `required_capacity` slots, preserving existing elements.
+  void EnsureCapacity(size_t required_capacity);
+
+  // Returns true if this vector's buffer or any nested child buffer is shared.
+  [[nodiscard]] bool HasSharedBuffer() const noexcept;
 
   // Zero-copy slice in place:
   //   - `FLAT`       -> transitions to `DICTIONARY` holding `sel[0..count-1]`
@@ -268,6 +301,27 @@ class Vector {
   void SetUuid(size_t idx, PgUuid val);
   void SetBytea(size_t idx, std::string_view val);
   void SetJsonb(size_t idx, std::string_view val);
+
+  // Copies a single logical slot `src[src_idx]` into `this[dst_idx]` without
+  // boxing through `Value` (works for all scalar and nested composite types).
+  void CopySlotFrom(size_t dst_idx, const Vector& src, size_t src_idx);
+
+  // Projects `field_idx` from a `STRUCT` vector `struct_vec` across `count`
+  // logical rows, preserving `CONSTANT`/`DICTIONARY` layout when no whole-
+  // struct NULLs exist and never mutating `struct_vec`'s child vector in place.
+  void ProjectStructField(const Vector& struct_vec, size_t field_idx,
+                          size_t count);
+
+  // Nested composite accessors (`ARRAY` and `STRUCT`).
+  [[nodiscard]] ListEntry GetListEntry(size_t idx) const noexcept;
+  [[nodiscard]] const Vector& ListChild() const noexcept;
+  [[nodiscard]] size_t ListChildSize() const noexcept;
+  [[nodiscard]] const std::vector<std::shared_ptr<Vector>>& StructChildren()
+      const noexcept;
+  [[nodiscard]] const Vector& StructChild(size_t field_idx) const noexcept;
+
+  void SetArray(size_t idx, const std::vector<Value>& elems);
+  void SetStruct(size_t idx, const std::vector<Value>& fields);
 
   // Copies `val` into the underlying `StringHeap` for manual `GetData` writes.
   [[nodiscard]] std::string_view AddString(std::string_view val);

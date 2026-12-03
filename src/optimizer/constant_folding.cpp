@@ -778,19 +778,15 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
       if (c.arg != nullptr && c.arg->kind == BoundExprKind::CONSTANT) {
         const Value& src =
             static_cast<const BoundConstantExpr&>(*c.arg).value;
-        // Do NOT constant-fold casts involving `TIMESTAMPTZ` <-> (`TEXT`,
-        // `DATE`, `TIMESTAMP`) because parsing/formatting/zone conversion
-        // depends on the active session `TimeZone` GUC.
-        const TypeId st = src.Type().id;
-        const TypeId dt = c.return_type.id;
+        // Do NOT constant-fold casts involving `TIMESTAMPTZ` anywhere in the
+        // source or target type (including `TIMESTAMPTZ[]` or composite fields)
+        // because parsing/formatting/zone conversion depends on `TimeZone`.
+        const bool src_has_tz = src.Type().TypeContains(TypeId::TIMESTAMPTZ);
+        const bool dst_has_tz = c.return_type.TypeContains(TypeId::TIMESTAMPTZ);
         const bool tz_sensitive =
             !src.IsNull() &&
-            ((st == TypeId::TIMESTAMPTZ &&
-              (dt == TypeId::TEXT || dt == TypeId::DATE ||
-               dt == TypeId::TIMESTAMP)) ||
-             (dt == TypeId::TIMESTAMPTZ &&
-              (st == TypeId::TEXT || st == TypeId::DATE ||
-               st == TypeId::TIMESTAMP)));
+            ((src_has_tz && c.return_type != src.Type()) ||
+             (dst_has_tz && src.Type() != c.return_type));
         if (tz_sensitive) {
           return expr;
         }

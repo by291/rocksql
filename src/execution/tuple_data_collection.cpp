@@ -12,6 +12,8 @@
 #include <utility>
 
 #include "common/jsonb_utils.hpp"
+#include "execution/tuple_utils.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -143,6 +145,81 @@ inline void MixJsonb(uint64_t* h, std::string_view canonical_jsonb,
   MixBytes(h, *target);
 }
 
+// Recursively hashes a non-null `ARRAY` or `STRUCT` value using PostgreSQL
+// canonical `IS NOT DISTINCT FROM` semantics so `HashVectorTuple` and
+// `HashCompactRow` produce bit-for-bit identical 64-bit hashes.
+void MixCompositeValue(uint64_t* h, const Value& val,
+                       std::string* jsonb_scratch) {
+  const std::vector<Value>& items =
+      (val.Type().id == TypeId::ARRAY) ? val.GetArray() : val.GetStruct();
+  MixU64(h, static_cast<uint64_t>(items.size()));
+
+  for (size_t i = 0; i < items.size(); ++i) {
+    const Value& elem = items[i];
+    if (elem.IsNull()) {
+      MixNull(h, i);
+      continue;
+    }
+
+    MixU64(h, kNonNullMixTag);
+    switch (elem.Type().id) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        MixU64(h, elem.GetBool() ? 1ULL : 0ULL);
+        break;
+      case TypeId::INT4:
+        MixU64(h, static_cast<uint64_t>(static_cast<uint32_t>(elem.GetInt4())));
+        break;
+      case TypeId::DATE:
+        MixU64(h, static_cast<uint64_t>(static_cast<uint32_t>(elem.GetDate())));
+        break;
+      case TypeId::INT8:
+        MixU64(h, static_cast<uint64_t>(elem.GetInt8()));
+        break;
+      case TypeId::TIMESTAMP:
+        MixU64(h, static_cast<uint64_t>(elem.GetTimestamp()));
+        break;
+      case TypeId::TIMESTAMPTZ:
+        MixU64(h, static_cast<uint64_t>(elem.GetTimestampTz()));
+        break;
+      case TypeId::FLOAT8:
+        MixFloat8(h, elem.GetFloat8());
+        break;
+      case TypeId::NUMERIC:
+        MixInt128(h, elem.GetNumeric());
+        break;
+      case TypeId::INTERVAL:
+        MixInterval(h, elem.GetInterval());
+        break;
+      case TypeId::UUID:
+        MixUuid(h, elem.GetUuid());
+        break;
+      case TypeId::TEXT:
+        MixBytes(h, elem.GetText());
+        break;
+      case TypeId::BYTEA:
+        MixBytes(h, elem.GetBytea());
+        break;
+      case TypeId::JSONB:
+        MixJsonb(h, elem.GetJsonb(), jsonb_scratch);
+        break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+        MixCompositeValue(h, elem, jsonb_scratch);
+        break;
+    }
+  }
+}
+
+[[nodiscard]] Value DecodeCompactComposite(const LogicalType& type,
+                                           std::string_view bytes) {
+  auto res = RowCodec::DecodeCompositeCell(type, bytes);
+  assert(res.ok() && "Corrupt composite cell in compact row");
+  return res.ok() ? std::move(res).value() : Value::Null(type);
+}
+
 [[nodiscard]] inline int CompareUnsignedBytes(std::string_view a,
                                               std::string_view b) noexcept {
   const size_t min_len = std::min(a.size(), b.size());
@@ -209,9 +286,12 @@ void WriteCompactCellToVector(const RowLayout& layout, const uint8_t* row,
       dst_vec->SetJsonb(dst_row, layout.GetStringView(row, col));
       return;
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      dst_vec->SetNull(dst_row);
+    case TypeId::STRUCT: {
+      const Value decoded = DecodeCompactComposite(
+          layout.types()[col], layout.GetStringView(row, col));
+      dst_vec->SetValue(dst_row, decoded);
       return;
+    }
   }
 }
 
@@ -304,7 +384,7 @@ RowLayout::RowLayout(std::vector<LogicalType> types)
   for (size_t c = 0; c < types_.size(); ++c) {
     col_offsets_[c] = offset;
     offset += FixedColumnSize(types_[c].id);
-    if (types_[c].IsVarLenBytes()) {
+    if (types_[c].UsesCompactSlot()) {
       has_varlen_ = true;
     }
   }
@@ -469,9 +549,18 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
       break;
 
     case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      cmp = 0;
+    case TypeId::STRUCT: {
+      const std::string_view lhs_sv = GetStringView(lhs, col);
+      const std::string_view rhs_sv = GetStringView(rhs, col);
+      if (lhs_sv == rhs_sv) {
+        cmp = 0;
+      } else {
+        const Value a = DecodeCompactComposite(types_[col], lhs_sv);
+        const Value b = DecodeCompactComposite(types_[col], rhs_sv);
+        cmp = CompareNonNullPgValues(a, b);
+      }
       break;
+    }
   }
 
   return is_desc ? -cmp : cmp;
@@ -587,9 +676,13 @@ int RowLayout::CompareVectorsToCompactRow(
                                       GetStringView(compact_row, c));
         break;
       case TypeId::ARRAY:
-      case TypeId::STRUCT:
-        cmp = 0;
+      case TypeId::STRUCT: {
+        const Value a = v.GetValue(row_idx);
+        const Value b =
+            DecodeCompactComposite(types_[c], GetStringView(compact_row, c));
+        cmp = CompareNonNullPgValues(a, b);
         break;
+      }
     }
 
     if (cmp != 0) {
@@ -693,7 +786,8 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
       break;
     case TypeId::ARRAY:
     case TypeId::STRUCT:
-      cmp = 0;
+      cmp = CompareNonNullPgValues(lhs.GetValue(lhs_row),
+                                   rhs.GetValue(rhs_row));
       break;
   }
 
@@ -711,19 +805,31 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
   // Pass 1: measure total out-of-line varlen bytes so `varlen_arena` allocates
   // once without reallocation invalidating `CompactStringSlot` pointers.
   size_t total_varlen_bytes = 0;
+  std::vector<std::string> composite_bufs;
   if (has_varlen_) {
     for (size_t c = 0; c < types_.size(); ++c) {
-      if (!types_[c].IsVarLenBytes() || vecs[c].IsNull(row_idx)) {
+      if (!types_[c].UsesCompactSlot() || vecs[c].IsNull(row_idx)) {
         continue;
       }
       const TypeId tid = types_[c].id;
-      const std::string_view sv =
-          (tid == TypeId::TEXT)
-              ? vecs[c].GetText(row_idx)
-              : ((tid == TypeId::BYTEA) ? vecs[c].GetBytea(row_idx)
-                                        : vecs[c].GetJsonb(row_idx));
-      if (sv.size() > CompactStringSlot::kInlineMaxBytes) {
-        total_varlen_bytes += sv.size();
+      size_t sz = 0;
+      if (types_[c].IsComposite()) {
+        if (composite_bufs.empty()) {
+          composite_bufs.resize(types_.size());
+        }
+        RowCodec::EncodeCompositeCell(vecs[c].GetValue(row_idx),
+                                      &composite_bufs[c]);
+        sz = composite_bufs[c].size();
+      } else {
+        const std::string_view sv =
+            (tid == TypeId::TEXT)
+                ? vecs[c].GetText(row_idx)
+                : ((tid == TypeId::BYTEA) ? vecs[c].GetBytea(row_idx)
+                                          : vecs[c].GetJsonb(row_idx));
+        sz = sv.size();
+      }
+      if (sz > CompactStringSlot::kInlineMaxBytes) {
+        total_varlen_bytes += sz;
       }
     }
     if (total_varlen_bytes > 0) {
@@ -732,7 +838,7 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
   }
 
   // Pass 2: populate null bitmap, fixed-width cells, and inline/out-of-line
-  // varlen slots.
+  // varlen/composite slots.
   uint8_t* row = dst->fixed_slot.data();
   size_t arena_offset = 0;
 
@@ -748,8 +854,6 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
     switch (tid) {
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
-      case TypeId::ARRAY:
-      case TypeId::STRUCT:
         break;
       case TypeId::BOOLEAN:
         WritePod<uint8_t>(cell, vec.GetBool(row_idx) ? uint8_t{1} : uint8_t{0});
@@ -783,12 +887,16 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
         break;
       case TypeId::TEXT:
       case TypeId::BYTEA:
-      case TypeId::JSONB: {
+      case TypeId::JSONB:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
         const std::string_view sv =
-            (tid == TypeId::TEXT)
-                ? vec.GetText(row_idx)
-                : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
-                                          : vec.GetJsonb(row_idx));
+            types_[c].IsComposite()
+                ? std::string_view(composite_bufs[c])
+                : ((tid == TypeId::TEXT)
+                       ? vec.GetText(row_idx)
+                       : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
+                                                 : vec.GetJsonb(row_idx)));
         if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
           CompactStringSlot::WriteInline(cell, sv);
         } else {
@@ -875,6 +983,7 @@ uint64_t RowLayout::HashChunkRowRange(const DataChunk& chunk, size_t row_idx,
         break;
       case TypeId::ARRAY:
       case TypeId::STRUCT:
+        MixCompositeValue(&h, vec.GetValue(row_idx), jsonb_scratch);
         break;
     }
   }
@@ -943,6 +1052,7 @@ uint64_t RowLayout::HashVectorTuple(std::span<const Vector> vecs,
         break;
       case TypeId::ARRAY:
       case TypeId::STRUCT:
+        MixCompositeValue(&h, vec.GetValue(row_idx), jsonb_scratch);
         break;
     }
   }
@@ -1006,8 +1116,12 @@ uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
         MixJsonb(&h, GetStringView(row, col), jsonb_scratch);
         break;
       case TypeId::ARRAY:
-      case TypeId::STRUCT:
+      case TypeId::STRUCT: {
+        const Value decoded =
+            DecodeCompactComposite(types_[col], GetStringView(row, col));
+        MixCompositeValue(&h, decoded, jsonb_scratch);
         break;
+      }
     }
   }
 
@@ -1129,8 +1243,15 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
         }
         break;
       case TypeId::ARRAY:
-      case TypeId::STRUCT:
+      case TypeId::STRUCT: {
+        const Value a =
+            DecodeCompactComposite(types_[c], GetStringView(compact_row, c));
+        const Value b = vec.GetValue(vec_row);
+        if (CompareNonNullPgValues(a, b) != 0) {
+          return false;
+        }
         break;
+      }
     }
   }
 
@@ -1239,8 +1360,18 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
         }
         break;
       case TypeId::ARRAY:
-      case TypeId::STRUCT:
+      case TypeId::STRUCT: {
+        const std::string_view lhs_sv = GetStringView(lhs, c);
+        const std::string_view rhs_sv = GetStringView(rhs, c);
+        if (lhs_sv != rhs_sv) {
+          const Value a = DecodeCompactComposite(types_[c], lhs_sv);
+          const Value b = DecodeCompactComposite(types_[c], rhs_sv);
+          if (CompareNonNullPgValues(a, b) != 0) {
+            return false;
+          }
+        }
         break;
+      }
     }
   }
 
@@ -1282,7 +1413,7 @@ Status RowLayout::SerializeRow(const uint8_t* row, std::string* out) const {
     }
 
     const TypeId tid = types_[c].id;
-    if (types_[c].IsVarLenBytes()) {
+    if (types_[c].UsesCompactSlot()) {
       const std::string_view sv = GetStringView(row, c);
       if (sv.size() > std::numeric_limits<uint32_t>::max()) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1334,8 +1465,6 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
     switch (tid) {
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
-      case TypeId::ARRAY:
-      case TypeId::STRUCT:
         break;
       case TypeId::BOOLEAN: {
         const uint8_t b = vec.GetBool(row_idx) ? 1 : 0;
@@ -1389,12 +1518,20 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
       }
       case TypeId::TEXT:
       case TypeId::BYTEA:
-      case TypeId::JSONB: {
-        const std::string_view sv =
-            (tid == TypeId::TEXT)
-                ? vec.GetText(row_idx)
-                : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
-                                          : vec.GetJsonb(row_idx));
+      case TypeId::JSONB:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
+        std::string composite_buf;
+        std::string_view sv;
+        if (types_[c].IsComposite()) {
+          RowCodec::EncodeCompositeCell(vec.GetValue(row_idx), &composite_buf);
+          sv = composite_buf;
+        } else {
+          sv = (tid == TypeId::TEXT)
+                   ? vec.GetText(row_idx)
+                   : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
+                                             : vec.GetJsonb(row_idx));
+        }
         if (sv.size() > std::numeric_limits<uint32_t>::max()) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
@@ -1436,7 +1573,7 @@ Status RowLayout::DeserializeRowToBuffer(std::string_view bytes,
       continue;
     }
 
-    if (types_[c].IsVarLenBytes()) {
+    if (types_[c].UsesCompactSlot()) {
       if (bytes.size() - pos < 4) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated varlen header");
@@ -1488,7 +1625,7 @@ Status RowLayout::DeserializeRowToBuffer(std::string_view bytes,
       continue;
     }
 
-    if (types_[c].IsVarLenBytes()) {
+    if (types_[c].UsesCompactSlot()) {
       const uint32_t len = ReadU32Le(base + pos);
       pos += 4;
       const std::string_view sv(reinterpret_cast<const char*>(base + pos), len);
@@ -1552,7 +1689,7 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
       continue;
     }
 
-    if (types_[c].IsVarLenBytes()) {
+    if (types_[c].UsesCompactSlot()) {
       if (bytes.size() - pos < 4) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated varlen header");
@@ -1572,8 +1709,14 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
           dst->data(out_c).SetText(dst_row, sv);
         } else if (tid == TypeId::BYTEA) {
           dst->data(out_c).SetBytea(dst_row, sv);
-        } else {
+        } else if (tid == TypeId::JSONB) {
           dst->data(out_c).SetJsonb(dst_row, sv);
+        } else {
+          auto decoded = RowCodec::DecodeCompositeCell(types_[c], sv);
+          if (!decoded.ok()) {
+            return decoded.status();
+          }
+          dst->data(out_c).SetValue(dst_row, decoded.value());
         }
       }
       pos += len;
@@ -1778,8 +1921,6 @@ void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
   switch (tid) {
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
       RowLayout::SetNull(row_ptr, col);
       return;
     case TypeId::BOOLEAN:
@@ -1814,12 +1955,20 @@ void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
       return;
     case TypeId::TEXT:
     case TypeId::BYTEA:
-    case TypeId::JSONB: {
-      const std::string_view sv =
-          (tid == TypeId::TEXT)
-              ? vec.GetText(row_idx)
-              : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
-                                        : vec.GetJsonb(row_idx));
+    case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT: {
+      std::string composite_buf;
+      std::string_view sv;
+      if (layout_.types()[col].IsComposite()) {
+        RowCodec::EncodeCompositeCell(vec.GetValue(row_idx), &composite_buf);
+        sv = composite_buf;
+      } else {
+        sv = (tid == TypeId::TEXT)
+                 ? vec.GetText(row_idx)
+                 : ((tid == TypeId::BYTEA) ? vec.GetBytea(row_idx)
+                                           : vec.GetJsonb(row_idx));
+      }
       if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
         CompactStringSlot::WriteInline(col_ptr, sv);
       } else {
@@ -1870,9 +2019,7 @@ uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
 
   if (layout_.has_varlen()) {
     for (size_t c = 0; c < layout_.column_count(); ++c) {
-      const TypeId tid = layout_.types()[c].id;
-      if ((tid == TypeId::TEXT || tid == TypeId::BYTEA ||
-           tid == TypeId::JSONB) &&
+      if (layout_.types()[c].UsesCompactSlot() &&
           !RowLayout::IsNull(src_row, c)) {
         const std::string_view sv = layout_.GetStringView(src_row, c);
         if (sv.size() > CompactStringSlot::kInlineMaxBytes) {
@@ -1907,7 +2054,7 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
       continue;
     }
 
-    if (layout_.types()[c].IsVarLenBytes()) {
+    if (layout_.types()[c].UsesCompactSlot()) {
       if (bytes.size() - pos < 4) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated varlen header");
@@ -1952,7 +2099,7 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
     }
 
     uint8_t* col_dst = slot + layout_.column_offset(c);
-    if (layout_.types()[c].IsVarLenBytes()) {
+    if (layout_.types()[c].UsesCompactSlot()) {
       const uint32_t len = ReadU32Le(base + pos);
       pos += 4;
       const std::string_view sv(reinterpret_cast<const char*>(base + pos), len);

@@ -34,6 +34,7 @@ VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
     case TypeId::UUID:
       return std::vector<PgUuid>(capacity);
     case TypeId::ARRAY:
+      return std::vector<ListEntry>(capacity);
     case TypeId::STRUCT:
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -93,10 +94,24 @@ void StringHeap::Reset() noexcept {
 // -----------------------------------------------------------------------------
 
 VectorBuffer::VectorBuffer(LogicalType col_type, size_t cap)
-    : type(col_type),
+    : type(std::move(col_type)),
       capacity(cap),
       validity(cap),
-      data(MakeStorage(col_type, cap)) {}
+      data(MakeStorage(type, cap)) {
+  if (type.id == TypeId::ARRAY) {
+    list_child = std::make_shared<Vector>(type.ArrayElemType(), 0);
+    list_child_size = 0;
+    list_child_capacity = 0;
+  } else if (type.id == TypeId::STRUCT) {
+    const auto& fields = type.StructFields();
+    struct_children.reserve(fields.size());
+    for (const StructField& f : fields) {
+      struct_children.push_back(std::make_shared<Vector>(f.type, cap));
+    }
+  }
+}
+
+VectorBuffer::~VectorBuffer() = default;
 
 void VectorBuffer::Reset(size_t new_capacity) {
   if (new_capacity > capacity) {
@@ -108,9 +123,45 @@ void VectorBuffer::Reset(size_t new_capacity) {
     // `DetachForWrite()` could dereference freed slices at unused valid slots.
     auto& strings = std::get<std::vector<std::string_view>>(data);
     std::fill(strings.begin(), strings.end(), std::string_view{});
+  } else if (type.id == TypeId::ARRAY) {
+    auto& entries = std::get<std::vector<ListEntry>>(data);
+    std::fill(entries.begin(), entries.end(), ListEntry{});
   }
   validity.Reset(capacity);
   string_heap.Reset();
+
+  if (type.id == TypeId::ARRAY) {
+    list_child_size = 0;
+    const size_t retain_cap =
+        (list_child_capacity > kStandardVectorSize * 4) ? 0
+                                                        : list_child_capacity;
+    if (!list_child || list_child.use_count() > 1 ||
+        list_child->HasSharedBuffer() || retain_cap == 0) {
+      list_child = std::make_shared<Vector>(type.ArrayElemType(), retain_cap);
+      list_child_capacity = retain_cap;
+    } else {
+      list_child->Reset(retain_cap);
+    }
+  } else if (type.id == TypeId::STRUCT) {
+    const auto& fields = type.StructFields();
+    if (struct_children.size() != fields.size()) {
+      struct_children.clear();
+      struct_children.reserve(fields.size());
+      for (const StructField& f : fields) {
+        struct_children.push_back(std::make_shared<Vector>(f.type, capacity));
+      }
+    } else {
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (!struct_children[i] || struct_children[i].use_count() > 1 ||
+            struct_children[i]->HasSharedBuffer()) {
+          struct_children[i] =
+              std::make_shared<Vector>(fields[i].type, capacity);
+        } else {
+          struct_children[i]->Reset(capacity);
+        }
+      }
+    }
+  }
 }
 
 void VectorBuffer::EnsureCapacity(size_t required_capacity) {
@@ -129,6 +180,42 @@ void VectorBuffer::EnsureCapacity(size_t required_capacity) {
 
   validity.Resize(required_capacity);
   capacity = required_capacity;
+
+  if (type.id == TypeId::STRUCT) {
+    const auto& fields = type.StructFields();
+    for (size_t i = 0; i < struct_children.size(); ++i) {
+      if (struct_children[i].use_count() > 1) {
+        auto fresh = std::make_shared<Vector>(fields[i].type, required_capacity);
+        const size_t copy_n = struct_children[i]->capacity();
+        for (size_t r = 0; r < copy_n; ++r) {
+          fresh->CopySlotFrom(r, *struct_children[i], r);
+        }
+        struct_children[i] = std::move(fresh);
+      } else {
+        struct_children[i]->EnsureCapacity(required_capacity);
+      }
+    }
+  }
+}
+
+void VectorBuffer::EnsureListChildCapacity(size_t required_size) {
+  if (required_size <= list_child_capacity) {
+    return;
+  }
+  const size_t new_cap =
+      std::max(required_size, std::max<size_t>(16, list_child_capacity * 2));
+  if (!list_child) {
+    list_child = std::make_shared<Vector>(type.ArrayElemType(), new_cap);
+  } else if (list_child.use_count() > 1) {
+    auto fresh = std::make_shared<Vector>(type.ArrayElemType(), new_cap);
+    for (size_t k = 0; k < list_child_size; ++k) {
+      fresh->CopySlotFrom(k, *list_child, k);
+    }
+    list_child = std::move(fresh);
+  } else {
+    list_child->EnsureCapacity(new_cap);
+  }
+  list_child_capacity = new_cap;
 }
 
 // -----------------------------------------------------------------------------
@@ -153,9 +240,10 @@ void Vector::Reset() {
 }
 
 void Vector::Reset(size_t new_capacity) {
-  // Detach via copy-on-write whenever another Vector (e.g. a DICTIONARY slice)
-  // still holds a reference to `buffer_`.
-  if (!buffer_ || buffer_.use_count() > 1 || buffer_->type != type_) {
+  // Detach via copy-on-write whenever another Vector (e.g. a DICTIONARY slice
+  // or projected struct field) still holds a reference to `buffer_` or any
+  // nested child buffer.
+  if (!buffer_ || HasSharedBuffer() || buffer_->type != type_) {
     buffer_ = std::make_shared<VectorBuffer>(type_, new_capacity);
   } else {
     buffer_->Reset(new_capacity);
@@ -163,6 +251,38 @@ void Vector::Reset(size_t new_capacity) {
 
   vector_type_ = VectorType::FLAT;
   sel_.clear();
+}
+
+void Vector::EnsureCapacity(size_t required_capacity) {
+  assert(vector_type_ != VectorType::DICTIONARY);
+  if (required_capacity <= buffer_->capacity) {
+    return;
+  }
+  DetachForWrite();
+  buffer_->EnsureCapacity(required_capacity);
+}
+
+bool Vector::HasSharedBuffer() const noexcept {
+  if (!buffer_) {
+    return false;
+  }
+  if (buffer_.use_count() > 1) {
+    return true;
+  }
+  if (type_.id == TypeId::ARRAY && buffer_->list_child != nullptr) {
+    if (buffer_->list_child.use_count() > 1 ||
+        buffer_->list_child->HasSharedBuffer()) {
+      return true;
+    }
+  } else if (type_.id == TypeId::STRUCT) {
+    for (const auto& child : buffer_->struct_children) {
+      if (child != nullptr &&
+          (child.use_count() > 1 || child->HasSharedBuffer())) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void Vector::Slice(const SelectionVector& sel, size_t count) {
@@ -205,7 +325,7 @@ void Vector::ReferenceAndSlice(const Vector& other, const SelectionVector& sel,
 
 void Vector::SetConstant(const Value& val) {
   type_ = val.Type();
-  if (!buffer_ || buffer_.use_count() > 1 || buffer_->type != type_ ||
+  if (!buffer_ || HasSharedBuffer() || buffer_->type != type_ ||
       buffer_->capacity != 1) {
     // Always enforce a 1-element backing buffer so stale `string_view`s at
     // indices >= 1 can never exist if the vector is later CoW-cloned.
@@ -225,66 +345,13 @@ void Vector::Flatten(size_t count) {
   }
 
   const size_t target_cap = std::max<size_t>(count, 1);
-  auto flat_buf = std::make_shared<VectorBuffer>(type_, target_cap);
+  Vector flat(type_, target_cap);
 
   for (size_t i = 0; i < count; ++i) {
-    if (IsNull(i)) {
-      flat_buf->validity.SetInvalid(i);
-      continue;
-    }
-
-    const size_t phys = PhysicalIndex(i);
-    switch (type_.id) {
-      case TypeId::BOOLEAN:
-        std::get<std::vector<uint8_t>>(flat_buf->data)[i] =
-            std::get<std::vector<uint8_t>>(buffer_->data)[phys];
-        break;
-      case TypeId::INT4:
-      case TypeId::DATE:
-        std::get<std::vector<int32_t>>(flat_buf->data)[i] =
-            std::get<std::vector<int32_t>>(buffer_->data)[phys];
-        break;
-      case TypeId::INT8:
-      case TypeId::TIMESTAMP:
-      case TypeId::TIMESTAMPTZ:
-        std::get<std::vector<int64_t>>(flat_buf->data)[i] =
-            std::get<std::vector<int64_t>>(buffer_->data)[phys];
-        break;
-      case TypeId::FLOAT8:
-        std::get<std::vector<double>>(flat_buf->data)[i] =
-            std::get<std::vector<double>>(buffer_->data)[phys];
-        break;
-      case TypeId::NUMERIC:
-        std::get<std::vector<Int128>>(flat_buf->data)[i] =
-            std::get<std::vector<Int128>>(buffer_->data)[phys];
-        break;
-      case TypeId::INTERVAL:
-        std::get<std::vector<PgInterval>>(flat_buf->data)[i] =
-            std::get<std::vector<PgInterval>>(buffer_->data)[phys];
-        break;
-      case TypeId::UUID:
-        std::get<std::vector<PgUuid>>(flat_buf->data)[i] =
-            std::get<std::vector<PgUuid>>(buffer_->data)[phys];
-        break;
-      case TypeId::TEXT:
-      case TypeId::BYTEA:
-      case TypeId::JSONB: {
-        const std::string_view sv =
-            std::get<std::vector<std::string_view>>(buffer_->data)[phys];
-        std::get<std::vector<std::string_view>>(flat_buf->data)[i] =
-            flat_buf->string_heap.AddString(sv);
-        break;
-      }
-      case TypeId::ARRAY:
-      case TypeId::STRUCT:
-      case TypeId::SQL_NULL:
-      case TypeId::INVALID:
-        flat_buf->validity.SetInvalid(i);
-        break;
-    }
+    flat.CopySlotFrom(i, *this, i);
   }
 
-  buffer_ = std::move(flat_buf);
+  buffer_ = std::move(flat.buffer_);
   vector_type_ = VectorType::FLAT;
   sel_.clear();
 }
@@ -349,8 +416,24 @@ Value Vector::GetValue(size_t idx) const {
           std::get<std::vector<std::string_view>>(buffer_->data)[phys];
       return Value::MakeJsonb(std::string(sv));
     }
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
+    case TypeId::ARRAY: {
+      const ListEntry le = std::get<std::vector<ListEntry>>(buffer_->data)[phys];
+      std::vector<Value> elems;
+      elems.reserve(le.length);
+      for (uint32_t k = 0; k < le.length; ++k) {
+        elems.push_back(buffer_->list_child->GetValue(le.offset + k));
+      }
+      return Value::MakeArray(type_, std::move(elems));
+    }
+    case TypeId::STRUCT: {
+      const size_t nfields = buffer_->struct_children.size();
+      std::vector<Value> fields;
+      fields.reserve(nfields);
+      for (size_t f = 0; f < nfields; ++f) {
+        fields.push_back(buffer_->struct_children[f]->GetValue(phys));
+      }
+      return Value::MakeStruct(type_, std::move(fields));
+    }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       return Value::Null(type_);
@@ -413,7 +496,11 @@ void Vector::SetValue(size_t idx, const Value& v) {
       SetJsonb(phys, v.GetJsonb());
       break;
     case TypeId::ARRAY:
+      SetArray(phys, v.GetArray());
+      break;
     case TypeId::STRUCT:
+      SetStruct(phys, v.GetStruct());
+      break;
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
       buffer_->validity.SetInvalid(phys);
@@ -606,18 +693,197 @@ void Vector::SetJsonb(size_t idx, std::string_view val) {
       buffer_->string_heap.AddString(val);
 }
 
+ListEntry Vector::GetListEntry(size_t idx) const noexcept {
+  assert(type_.id == TypeId::ARRAY);
+  return std::get<std::vector<ListEntry>>(buffer_->data)[PhysicalIndex(idx)];
+}
+
+const Vector& Vector::ListChild() const noexcept {
+  assert(type_.id == TypeId::ARRAY && buffer_->list_child != nullptr);
+  return *buffer_->list_child;
+}
+
+size_t Vector::ListChildSize() const noexcept {
+  assert(type_.id == TypeId::ARRAY);
+  return buffer_->list_child_size;
+}
+
+const std::vector<std::shared_ptr<Vector>>& Vector::StructChildren()
+    const noexcept {
+  assert(type_.id == TypeId::STRUCT);
+  return buffer_->struct_children;
+}
+
+const Vector& Vector::StructChild(size_t field_idx) const noexcept {
+  assert(type_.id == TypeId::STRUCT &&
+         field_idx < buffer_->struct_children.size());
+  return *buffer_->struct_children[field_idx];
+}
+
+void Vector::SetArray(size_t idx, const std::vector<Value>& elems) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::ARRAY);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  const size_t offset = buffer_->list_child_size;
+  const size_t len = elems.size();
+  buffer_->EnsureListChildCapacity(offset + len);
+  for (size_t k = 0; k < len; ++k) {
+    buffer_->list_child->SetValue(offset + k, elems[k]);
+  }
+  buffer_->list_child_size = offset + len;
+  std::get<std::vector<ListEntry>>(buffer_->data)[phys] = ListEntry{
+      static_cast<uint32_t>(offset),
+      static_cast<uint32_t>(len),
+  };
+  buffer_->validity.SetValid(phys);
+}
+
+void Vector::SetStruct(size_t idx, const std::vector<Value>& fields) {
+  assert(vector_type_ != VectorType::DICTIONARY && type_.id == TypeId::STRUCT);
+  DetachForWrite();
+  const size_t phys = PhysicalIndex(idx);
+  assert(fields.size() == buffer_->struct_children.size());
+  for (size_t f = 0; f < fields.size(); ++f) {
+    buffer_->struct_children[f]->SetValue(phys, fields[f]);
+  }
+  buffer_->validity.SetValid(phys);
+}
+
+void Vector::CopySlotFrom(size_t dst_idx, const Vector& src, size_t src_idx) {
+  assert(vector_type_ != VectorType::DICTIONARY);
+  if (src.IsNull(src_idx)) {
+    SetNull(dst_idx);
+    return;
+  }
+
+  DetachForWrite();
+  const size_t dst_phys = PhysicalIndex(dst_idx);
+  const size_t src_phys = src.PhysicalIndex(src_idx);
+
+  switch (type_.id) {
+    case TypeId::BOOLEAN:
+      SetBool(dst_phys, src.GetBool(src_idx));
+      break;
+    case TypeId::INT4:
+      SetInt4(dst_phys, src.GetInt4(src_idx));
+      break;
+    case TypeId::INT8:
+      SetInt8(dst_phys, src.GetInt8(src_idx));
+      break;
+    case TypeId::FLOAT8:
+      SetFloat8(dst_phys, src.GetFloat8(src_idx));
+      break;
+    case TypeId::TEXT:
+      SetText(dst_phys, src.GetText(src_idx));
+      break;
+    case TypeId::NUMERIC:
+      SetNumeric(dst_phys, src.GetNumeric(src_idx));
+      break;
+    case TypeId::DATE:
+      SetDate(dst_phys, src.GetDate(src_idx));
+      break;
+    case TypeId::TIMESTAMP:
+      SetTimestamp(dst_phys, src.GetTimestamp(src_idx));
+      break;
+    case TypeId::TIMESTAMPTZ:
+      SetTimestampTz(dst_phys, src.GetTimestampTz(src_idx));
+      break;
+    case TypeId::INTERVAL:
+      SetInterval(dst_phys, src.GetInterval(src_idx));
+      break;
+    case TypeId::UUID:
+      SetUuid(dst_phys, src.GetUuid(src_idx));
+      break;
+    case TypeId::BYTEA:
+      SetBytea(dst_phys, src.GetBytea(src_idx));
+      break;
+    case TypeId::JSONB:
+      SetJsonb(dst_phys, src.GetJsonb(src_idx));
+      break;
+    case TypeId::ARRAY: {
+      const ListEntry le = src.GetListEntry(src_idx);
+      const size_t offset = buffer_->list_child_size;
+      buffer_->EnsureListChildCapacity(offset + le.length);
+      const Vector& src_child = src.ListChild();
+      for (uint32_t k = 0; k < le.length; ++k) {
+        buffer_->list_child->CopySlotFrom(offset + k, src_child,
+                                          le.offset + k);
+      }
+      buffer_->list_child_size = offset + le.length;
+      std::get<std::vector<ListEntry>>(buffer_->data)[dst_phys] = ListEntry{
+          static_cast<uint32_t>(offset),
+          le.length,
+      };
+      buffer_->validity.SetValid(dst_phys);
+      break;
+    }
+    case TypeId::STRUCT: {
+      const size_t nfields = buffer_->struct_children.size();
+      assert(nfields == src.StructChildren().size());
+      for (size_t f = 0; f < nfields; ++f) {
+        buffer_->struct_children[f]->CopySlotFrom(dst_phys, src.StructChild(f),
+                                                  src_phys);
+      }
+      buffer_->validity.SetValid(dst_phys);
+      break;
+    }
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      buffer_->validity.SetInvalid(dst_phys);
+      break;
+  }
+}
+
+void Vector::ProjectStructField(const Vector& struct_vec, size_t field_idx,
+                                size_t count) {
+  assert(struct_vec.type().id == TypeId::STRUCT);
+  const Vector& child = struct_vec.StructChild(field_idx);
+
+  if (struct_vec.vector_type() == VectorType::CONSTANT) {
+    if (struct_vec.IsNull(0)) {
+      SetConstant(Value::Null(child.type()));
+    } else {
+      SetConstant(child.GetValue(0));
+    }
+    return;
+  }
+
+  // Zero-copy path when `struct_vec` has no whole-struct NULLs: share `child`
+  // directly and mirror `DICTIONARY` selection without mutating `child`.
+  if (struct_vec.validity().AllValid()) {
+    Reference(child);
+    if (struct_vec.vector_type() == VectorType::DICTIONARY) {
+      Slice(struct_vec.selection(), count);
+    }
+    return;
+  }
+
+  // When `struct_vec` contains whole-struct NULLs, materialize a detached FLAT
+  // vector with merged validity (`struct_vec.IsNull(r) || child.IsNull(phys)`).
+  type_ = child.type();
+  Reset(std::max<size_t>(count, 1));
+  for (size_t r = 0; r < count; ++r) {
+    if (struct_vec.IsNull(r)) {
+      SetNull(r);
+    } else {
+      CopySlotFrom(r, child, struct_vec.PhysicalIndex(r));
+    }
+  }
+}
+
 std::string_view Vector::AddString(std::string_view val) {
   DetachForWrite();
   return buffer_->string_heap.AddString(val);
 }
 
 void Vector::DetachForWrite() {
-  if (buffer_.use_count() <= 1) {
+  if (!HasSharedBuffer()) {
     return;
   }
 
-  // Copy-on-write clone when `buffer_` is shared by another `Vector` (e.g. a
-  // `DICTIONARY` slice or shallow `Reference` copy) so mutations stay isolated.
+  // Deep copy-on-write clone whenever `buffer_` or any nested child buffer is
+  // shared by another `Vector` (e.g., a `DICTIONARY` slice, shallow
+  // `Reference`, or projected struct field) so mutations stay isolated.
   const size_t cap = buffer_->capacity;
   auto cloned = std::make_shared<VectorBuffer>(type_, cap);
   for (size_t i = 0; i < cap; ++i) {
@@ -666,8 +932,30 @@ void Vector::DetachForWrite() {
             cloned->string_heap.AddString(sv);
         break;
       }
-      case TypeId::ARRAY:
-      case TypeId::STRUCT:
+      case TypeId::ARRAY: {
+        const ListEntry src_le =
+            std::get<std::vector<ListEntry>>(buffer_->data)[i];
+        const size_t new_off = cloned->list_child_size;
+        cloned->EnsureListChildCapacity(new_off + src_le.length);
+        for (uint32_t k = 0; k < src_le.length; ++k) {
+          cloned->list_child->CopySlotFrom(new_off + k, *buffer_->list_child,
+                                           src_le.offset + k);
+        }
+        cloned->list_child_size = new_off + src_le.length;
+        std::get<std::vector<ListEntry>>(cloned->data)[i] = ListEntry{
+            static_cast<uint32_t>(new_off),
+            src_le.length,
+        };
+        break;
+      }
+      case TypeId::STRUCT: {
+        const size_t nfields = cloned->struct_children.size();
+        for (size_t f = 0; f < nfields; ++f) {
+          cloned->struct_children[f]->CopySlotFrom(
+              i, *buffer_->struct_children[f], i);
+        }
+        break;
+      }
       case TypeId::SQL_NULL:
       case TypeId::INVALID:
         cloned->validity.SetInvalid(i);
