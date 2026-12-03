@@ -36,6 +36,7 @@ RockSQL is a single-node PostgreSQL-compatible relational database in **C++20** 
   - Keep internal headers (`*_internal.hpp`) private to their own module directory.
 
 ### Code Style & Documentation
+- **English-only repository docs & comments**: All repository files—including `AGENTS.md`, `docs/specs/`, `docs/plans/`, commit messages, and source/header comments—MUST be written in **English** (regardless of the language used in chat).
 - **Logical blank lines**: Separate distinct conceptual steps inside functions and class definitions with clean blank lines; avoid dense, unbroken walls of code.
 - **High-signal comments**:
   - Every source/header file begins with a module banner stating its role and key invariants.
