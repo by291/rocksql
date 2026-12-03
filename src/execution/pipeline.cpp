@@ -28,6 +28,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
@@ -88,6 +89,10 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
   if (effective->work_table_registry == nullptr) {
     effective->work_table_registry = std::make_shared<WorkTableRegistry>();
   }
+  // Always allocate a fresh `RuntimeFilterRegistry` per plan execution so
+  // nested `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations
+  // never collide on `filter_id = 0, 1, ...` (C5).
+  effective->runtime_filters = std::make_shared<RuntimeFilterRegistry>();
   return effective;
 }
 
@@ -325,7 +330,8 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
       *out_source = std::make_unique<PhysicalSeqScan>(
-          scan.table, scan.projected_col_indices, txn);
+          scan.table, scan.projected_col_indices, txn, scan.rf_probes, exec_ctx,
+          telemetry, &node);
       record_source_plan(&node);
       return Status::Ok();
     }
@@ -343,7 +349,7 @@ Status BuildPipelineChain(
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
       *out_source = std::make_unique<PhysicalIndexScan>(
           scan.table, scan.spec.Clone(), scan.projected_col_indices, txn,
-          exec_ctx);
+          exec_ctx, scan.rf_probes, telemetry, &node);
       record_source_plan(&node);
       return Status::Ok();
     }
@@ -802,6 +808,7 @@ Status BuildPipelineChain(
       state->build_types = ExtractSchemaTypes(hj.children[0]->schema);
       state->probe_types = ExtractSchemaTypes(hj.children[1]->schema);
       state->output_types = ExtractSchemaTypes(hj.schema);
+      state->rf_builds = hj.rf_builds;
 
       // 1. Lower `children[0]` (Build) completely first so its hash-table
       //    pipeline finishes executing before any probe stage starts.

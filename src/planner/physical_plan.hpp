@@ -98,10 +98,28 @@ struct PhysicalPlanNode {
   PhysicalPlanNode& operator=(PhysicalPlanNode&&) = delete;
 };
 
+// Static immutable descriptor attached to a `PhysicalHashJoinNode` instructing
+// `HashJoinBuildSink` to populate a Runtime Filter (Blocked Bloom + Min/Max)
+// for `build_keys[build_key_idx]` under `filter_id`.
+struct RuntimeFilterBuildSpec {
+  uint32_t filter_id = 0;
+  size_t build_key_idx = 0;
+};
+
+// Static immutable descriptor attached to a Probe-side `PhysicalSeqScanNode` or
+// `PhysicalIndexScanNode` instructing it to prune rows/ranges using `filter_id`
+// on output column `probe_col_idx` (base table column `table_col_idx`).
+struct RuntimeFilterProbeSpec {
+  uint32_t filter_id = 0;
+  uint32_t probe_col_idx = 0;
+  uint32_t table_col_idx = 0;
+};
+
 // Sequential table scan decoding only `projected_col_indices` from `RowCodec`.
 struct PhysicalSeqScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> projected_col_indices;
+  std::vector<RuntimeFilterProbeSpec> rf_probes;
 
   PhysicalSeqScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                       std::vector<uint32_t> col_indices,
@@ -133,6 +151,7 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   IndexScanSpec spec;
   std::vector<uint32_t> projected_col_indices;
+  std::vector<RuntimeFilterProbeSpec> rf_probes;
 
   PhysicalIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                         IndexScanSpec scan_spec,
@@ -257,6 +276,7 @@ struct PhysicalHashJoinNode : PhysicalPlanNode {
   std::unique_ptr<BoundExpr> mark_test_expr;
   bool mark_null_aware = false;
   bool mark_uncorrelated_equi = false;
+  std::vector<RuntimeFilterBuildSpec> rf_builds;
 
   PhysicalHashJoinNode(JoinType jt,
                        std::vector<std::unique_ptr<BoundExpr>> b_keys,

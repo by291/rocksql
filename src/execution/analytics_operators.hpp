@@ -37,6 +37,7 @@
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/runtime_filter.hpp"
 #include "execution/scan_operators.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "planner/logical_plan.hpp"
@@ -718,6 +719,11 @@ struct HashJoinState {
   bool mark_uncorrelated_equi = false;
   uint64_t total_build_rows = 0;
   bool build_has_null_key = false;
+
+  // Static build-side Runtime Filter descriptors and optional incremental
+  // states populated when the build side transitions to Grace-Hash spill.
+  std::vector<RuntimeFilterBuildSpec> rf_builds;
+  std::vector<std::shared_ptr<RuntimeFilterState>> spilled_rf_states;
 
   // Active in-memory build hash table (used both for in-memory fast path and
   // for the currently loaded spilled Grace-Hash partition).

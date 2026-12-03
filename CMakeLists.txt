@@ -90,6 +90,7 @@ add_library(rocksql_core STATIC
   src/execution/memory_manager.cpp
   src/execution/parallel_executor.cpp
   src/execution/pipeline.cpp
+  src/execution/runtime_filter.cpp
   src/execution/tuple_data_collection.cpp
   src/execution/tuple_utils.cpp
   src/execution/operators/seq_scan.cpp

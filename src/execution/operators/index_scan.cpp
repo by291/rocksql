@@ -30,6 +30,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
@@ -160,12 +161,17 @@ bool UpperBoundLess(const std::string& a, const std::string& b) noexcept {
 PhysicalIndexScan::PhysicalIndexScan(
     std::shared_ptr<const TableCatalogEntry> table, IndexScanSpec spec,
     std::vector<uint32_t> projected_col_indices, const Transaction* txn,
-    const ExecContext* exec_ctx)
+    const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
+    detail::PipelineTelemetryTable* telemetry,
+    const PhysicalPlanNode* plan_node)
     : table_(std::move(table)),
       spec_(std::move(spec)),
       projected_col_indices_(std::move(projected_col_indices)),
       txn_(txn),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      rf_probes_(std::move(rf_probes)),
+      telemetry_(telemetry),
+      plan_node_(plan_node) {
   if (table_ == nullptr) {
     return;
   }
@@ -347,8 +353,152 @@ Status PhysicalIndexScan::EnsureBoundsEvaluated() {
     resolved_ranges_.push_back(std::move(resolved));
   }
 
+  ApplyRuntimeFiltersToResolvedRanges();
   bounds_evaluated_ = true;
   return Status::Ok();
+}
+
+void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
+  active_rfs_.clear();
+  if (rf_probes_.empty() || exec_ctx_ == nullptr ||
+      !exec_ctx_->enable_runtime_filter ||
+      exec_ctx_->runtime_filters == nullptr || table_ == nullptr) {
+    return;
+  }
+
+  for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
+    if (spec.probe_col_idx >= output_types_.size()) {
+      continue;
+    }
+    auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
+    if (state == nullptr || !state->published) {
+      continue;
+    }
+    if (state->IsAlwaysFalse()) {
+      // Empty or all-NULL build side: short-circuit with 0 RocksDB seeks!
+      resolved_ranges_.clear();
+      active_rfs_.clear();
+      return;
+    }
+    active_rfs_.push_back(ActiveRuntimeFilter{std::move(state),
+                                              spec.probe_col_idx,
+                                              spec.table_col_idx});
+  }
+
+  if (active_rfs_.empty() || resolved_ranges_.empty()) {
+    return;
+  }
+
+  // Extract ordered index key column table indices (PK or secondary index).
+  std::vector<uint32_t> key_cols;
+  if (!spec_.index.has_value()) {
+    key_cols = table_->pk_col_indices;
+  } else {
+    key_cols.reserve(spec_.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec_.index->key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+  }
+
+  std::vector<ResolvedRange> surviving;
+  surviving.reserve(resolved_ranges_.size());
+
+  for (ResolvedRange& rng : resolved_ranges_) {
+    bool pruned = false;
+
+    // 1. Prune every equality-prefix column against matching Runtime Filters
+    //    (Min/Max + Blocked Bloom).
+    for (size_t i = 0; i < rng.eq_prefix.size() && i < key_cols.size(); ++i) {
+      const uint32_t kcol = key_cols[i];
+      for (const ActiveRuntimeFilter& rf : active_rfs_) {
+        if (rf.table_col_idx == kcol &&
+            !rf.state->MayContainValue(rng.eq_prefix[i], &rf_jsonb_scratch_)) {
+          pruned = true;
+          break;
+        }
+      }
+      if (pruned) {
+        break;
+      }
+    }
+    if (pruned) {
+      continue;
+    }
+
+    // 2. Tighten the leading range column's `[range_low, range_high]` bounds
+    //    using exact Min/Max (strictly preserving `inclusive = false` on ties).
+    if (!rng.is_point_lookup && rng.eq_prefix.size() < key_cols.size()) {
+      const uint32_t rcol = key_cols[rng.eq_prefix.size()];
+      for (const ActiveRuntimeFilter& rf : active_rfs_) {
+        if (rf.table_col_idx != rcol || !rf.state->min_max_valid) {
+          continue;
+        }
+        if (!rng.range_low.has_value() ||
+            CompareNonNullPgValues(rf.state->min_val, rng.range_low->value) >
+                0) {
+          rng.range_low =
+              ResolvedRangeBound{rf.state->min_val, /*inclusive=*/true};
+        }
+        if (!rng.range_high.has_value() ||
+            CompareNonNullPgValues(rf.state->max_val, rng.range_high->value) <
+                0) {
+          rng.range_high =
+              ResolvedRangeBound{rf.state->max_val, /*inclusive=*/true};
+        }
+      }
+
+      if (rng.range_low.has_value() && rng.range_high.has_value()) {
+        const int cmp = CompareNonNullPgValues(rng.range_low->value,
+                                               rng.range_high->value);
+        if (cmp > 0 || (cmp == 0 && (!rng.range_low->inclusive ||
+                                     !rng.range_high->inclusive))) {
+          continue;
+        }
+      }
+    }
+
+    surviving.push_back(std::move(rng));
+  }
+
+  resolved_ranges_ = std::move(surviving);
+}
+
+bool PhysicalIndexScan::FilterOutputChunkByRuntimeFilters(DataChunk* chunk) {
+  if (active_rfs_.empty() || chunk->size() == 0) {
+    return chunk->size() > 0;
+  }
+
+  const size_t row_count = chunk->size();
+  SelectionVector sel_a;
+  SelectionVector sel_b;
+  const SelectionVector* cur_sel = nullptr;
+  size_t cur_count = row_count;
+  bool use_b = false;
+
+  for (const ActiveRuntimeFilter& rf : active_rfs_) {
+    SelectionVector* dst = use_b ? &sel_b : &sel_a;
+    cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
+                                      cur_count, dst, &rf_jsonb_scratch_);
+    cur_sel = dst;
+    use_b = !use_b;
+    if (cur_count == 0) {
+      break;
+    }
+  }
+
+  const uint64_t filtered_out = static_cast<uint64_t>(row_count - cur_count);
+  if (filtered_out > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
+    telemetry_->AddRfFilteredRows(plan_node_, filtered_out);
+  }
+
+  if (cur_count == 0) {
+    chunk->Reset();
+    return false;
+  }
+  if (cur_count < row_count && cur_sel != nullptr) {
+    chunk->Slice(*cur_sel, cur_count);
+  }
+  return true;
 }
 
 Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
@@ -395,9 +545,27 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   }
 
   if (AllResolvedPointLookups()) {
-    return GetDataPointLookup(chunk);
+    while (true) {
+      chunk->Reset();
+      auto res = GetDataPointLookup(chunk);
+      if (!res.ok() || res.value() == SourceResult::FINISHED) {
+        return res;
+      }
+      if (FilterOutputChunkByRuntimeFilters(chunk)) {
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+    }
   }
-  return GetDataRangeScan(chunk);
+  while (true) {
+    chunk->Reset();
+    auto res = GetDataRangeScan(chunk);
+    if (!res.ok() || res.value() == SourceResult::FINISHED) {
+      return res;
+    }
+    if (FilterOutputChunkByRuntimeFilters(chunk)) {
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+  }
 }
 
 Status PhysicalIndexScan::InitPointLookups() {

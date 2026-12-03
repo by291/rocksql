@@ -1,0 +1,190 @@
+#pragma once
+
+// =============================================================================
+// execution/runtime_filter.hpp — Hash Join Runtime Filters (Bloom + Min/Max)
+// =============================================================================
+//
+// Implements build-side Runtime Filters populated by `HashJoinBuildSink` and
+// evaluated on Probe-side `PhysicalSeqScan` / `PhysicalIndexScan` operators:
+//   - Empty / all-NULL build instant short-circuit (0 RocksDB seeks).
+//   - Exact Min/Max range pruning using PostgreSQL canonical total order
+//     (`CompareNonNullPgValues`, automatically disabled on `FLOAT8 NaN` or
+//     `JSONB`), tightening `PhysicalIndexScan` bounds inside
+//     `EnsureBoundsEvaluated()`.
+//   - Cache-line-aligned `BlockedBloomFilter` (64-byte blocks, 4 bit probes)
+//     keyed by `RowLayout::HashVectorTuple` / `HashCompactRowRange` so
+//     `-0.0 == +0.0`, canonical `INTERVAL`/`JSONB`, and `NUMERIC` match
+//     `HashJoin` bit-for-bit with zero false negatives.
+//
+// Member Destruction Order Invariant:
+//   `RuntimeFilterState::tracker` is declared FIRST (before `bloom`) so all
+//   tracked Bloom bytes are released before `tracker` destructs.
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "common/config.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/tuple_data_collection.hpp"
+
+namespace rocksql {
+
+// 64-byte cache-line-aligned Blocked Bloom Filter using 4 bit probes per
+// 64-bit canonical hash. All memory is reserved through `MemoryTracker` via
+// `TryReserve` so global `max_query_memory_bytes` caps degrade gracefully to
+// Min/Max without aborting queries.
+class BlockedBloomFilter {
+ public:
+  struct alignas(64) Block {
+    uint64_t words[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  };
+
+  BlockedBloomFilter() = default;
+  ~BlockedBloomFilter() noexcept { Reset(); }
+
+  BlockedBloomFilter(const BlockedBloomFilter&) = delete;
+  BlockedBloomFilter& operator=(const BlockedBloomFilter&) = delete;
+  BlockedBloomFilter(BlockedBloomFilter&& other) noexcept;
+  BlockedBloomFilter& operator=(BlockedBloomFilter&& other) noexcept;
+
+  // Initializes a power-of-2 block array sized for `expected_keys` (~12 bits
+  // per key, capped at `max_bytes`). On `TryReserve` failure, halves the block
+  // count down to 1 block or disables the Bloom filter cleanly.
+  void Init(size_t expected_keys, MemoryTracker* tracker,
+            size_t max_bytes = 256ULL * 1024ULL);
+
+  // Releases tracked bytes and disables the Bloom filter.
+  void Reset() noexcept;
+
+  // Inserts a canonical 64-bit hash into one cache-line block.
+  void InsertHash(uint64_t hash) noexcept;
+
+  // Returns false iff `hash` is guaranteed absent; returns true if the filter
+  // is disabled or all 4 probe bits are set (zero false negatives).
+  [[nodiscard]] bool MayContainHash(uint64_t hash) const noexcept;
+
+  // Disables the Bloom filter if inserted key count saturates the bit array
+  // (`inserted_count > bit_count / 2`), preserving zero false negatives while
+  // letting exact Min/Max bounds remain active.
+  void CheckSaturation() noexcept;
+
+  // Bitwise-OR merges `other` into `*this`. Disables Bloom if shapes differ or
+  // either side is disabled.
+  void MergeFrom(const BlockedBloomFilter& other) noexcept;
+
+  [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+  [[nodiscard]] size_t num_blocks() const noexcept { return num_blocks_; }
+  [[nodiscard]] uint64_t inserted_count() const noexcept {
+    return inserted_count_;
+  }
+
+ private:
+  MemoryTracker* tracker_ = nullptr;
+  std::vector<Block> blocks_;
+  size_t num_blocks_ = 0;
+  uint64_t reserved_bytes_ = 0;
+  uint64_t inserted_count_ = 0;
+  bool enabled_ = false;
+};
+
+// Runtime state for a single HashJoin build key pushed down to one or more
+// Probe-side scan nodes. Immutable and lock-free to read once `published == true`.
+//
+// Member Destruction Order: `tracker` MUST be declared FIRST before `bloom`.
+struct RuntimeFilterState {
+  explicit RuntimeFilterState(uint32_t id, LogicalType type,
+                              MemoryManager* mem_mgr = nullptr,
+                              uint64_t work_mem_bytes = kDefaultWorkMemBytes);
+
+  RuntimeFilterState(const RuntimeFilterState&) = delete;
+  RuntimeFilterState& operator=(const RuntimeFilterState&) = delete;
+
+  // Returns true iff `type` supports exact Min/Max pruning via
+  // `CompareNonNullPgValues`.
+  [[nodiscard]] static bool SupportsMinMax(LogicalType type) noexcept;
+
+  // Updates Min/Max bounds for a non-NULL build key value (disables Min/Max on
+  // `FLOAT8 NaN`).
+  void RecordNonNullValue(const Value& val);
+
+  // Two-pass optimal build from an in-memory `HashJoinState::build_tuples`
+  // collection, skipping any build row that has a disqualified NULL join key.
+  void BuildFromInMemoryBuild(const RowLayout& build_layout,
+                              const TupleDataCollection& build_tuples,
+                              size_t key_col_idx, uint64_t total_rows,
+                              size_t distinct_key_estimate,
+                              const std::vector<bool>& null_safe_keys,
+                              size_t num_join_keys, uint64_t work_mem_bytes);
+
+  // Initializes incremental Min/Max + saturation-guarded Bloom tracking for
+  // spilled Grace Hash Join builds.
+  void BeginIncrementalSpilled(uint64_t work_mem_bytes);
+
+  // Feeds one non-NULL build key value + precomputed canonical hash into an
+  // incremental spilled runtime filter.
+  void AddIncrementalKey(const Value& val, uint64_t canonical_hash);
+
+  // Merges a parallel worker-local runtime filter state into `*this`.
+  void MergeFrom(const RuntimeFilterState& other);
+
+  // Returns true iff this filter proves zero probe rows can possibly match
+  // (empty build side or every build row had a disqualified NULL join key).
+  [[nodiscard]] bool IsAlwaysFalse() const noexcept {
+    return published && (total_build_rows == 0 || !has_non_null_key);
+  }
+
+  // Scalar membership test for `PhysicalIndexScan::EnsureBoundsEvaluated()`
+  // equality prefix pruning.
+  [[nodiscard]] bool MayContainValue(
+      const Value& val, std::string* jsonb_scratch = nullptr) const;
+
+  // Vectorized chunk filter over column `col_idx`, writing surviving row
+  // indices into `out_sel` and returning surviving count.
+  [[nodiscard]] size_t FilterChunk(const DataChunk& chunk, uint32_t col_idx,
+                                   const SelectionVector* in_sel,
+                                   size_t in_count, SelectionVector* out_sel,
+                                   std::string* jsonb_scratch) const;
+
+  // `tracker` MUST be declared FIRST so `bloom` releases tracked bytes before
+  // `tracker` destructs.
+  MemoryTracker tracker;
+
+  uint32_t filter_id = 0;
+  LogicalType key_type;
+  RowLayout single_key_layout;
+
+  uint64_t total_build_rows = 0;
+  bool has_non_null_key = false;
+  bool min_max_valid = false;
+  bool min_max_disabled = false;
+  Value min_val;
+  Value max_val;
+
+  BlockedBloomFilter bloom;
+  bool published = false;
+};
+
+// Per-plan-execution registry mapping `filter_id -> RuntimeFilterState`.
+// Allocated freshly by `MakeEffectiveExecContext` for every `PipelineBuilder`
+// invocation so nested subplans never collide on `filter_id`.
+struct RuntimeFilterRegistry {
+  void Publish(uint32_t filter_id, std::shared_ptr<RuntimeFilterState> state);
+
+  [[nodiscard]] std::shared_ptr<const RuntimeFilterState> Find(
+      uint32_t filter_id) const;
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<uint32_t, std::shared_ptr<RuntimeFilterState>> filters_;
+};
+
+}  // namespace rocksql

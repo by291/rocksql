@@ -134,6 +134,31 @@ void MemoryTracker::Reserve(uint64_t bytes) noexcept {
   }
 }
 
+bool MemoryTracker::TryReserve(uint64_t bytes) noexcept {
+  if (bytes == 0) {
+    return true;
+  }
+
+  if (bytes > std::numeric_limits<uint64_t>::max() - used_bytes_) {
+    return false;
+  }
+
+  if (work_mem_bytes_ > 0 && (used_bytes_ > work_mem_bytes_ ||
+                              bytes > (work_mem_bytes_ - used_bytes_))) {
+    return false;
+  }
+
+  if (manager_ != nullptr && !manager_->TryReserve(bytes)) {
+    return false;
+  }
+
+  used_bytes_ += bytes;
+  if (used_bytes_ > peak_bytes_) {
+    peak_bytes_ = used_bytes_;
+  }
+  return true;
+}
+
 void MemoryTracker::Release(uint64_t bytes) noexcept {
   if (bytes == 0 || used_bytes_ == 0) {
     return;

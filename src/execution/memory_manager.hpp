@@ -107,6 +107,11 @@ class MemoryTracker {
   // and propagates the reservation to the parent `MemoryManager` (if any).
   void Reserve(uint64_t bytes) noexcept;
 
+  // Attempts to reserve `bytes` respecting both `work_mem_bytes_` (when
+  // non-zero) and `MemoryManager::TryReserve` (when non-null). Returns `false`
+  // with zero state mutation if the reservation would exceed either limit.
+  [[nodiscard]] bool TryReserve(uint64_t bytes) noexcept;
+
   // Releases `bytes` of freed resident memory (clamped to `used_bytes_`) and
   // returns them to the parent `MemoryManager`.
   void Release(uint64_t bytes) noexcept;

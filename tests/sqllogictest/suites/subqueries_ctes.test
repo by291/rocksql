@@ -446,9 +446,9 @@ ORDER BY a.id
 ----
 Sort (keys=[id ASC NULLS LAST]) (cost=9732.89 rows=1000)
   -> Projection (id, name) (cost=4750.00 rows=1000)
-    -> HashJoin [SEMI] (keys=[cust_id = id], build_first=false) (cost=4700.00 rows=1000)
+    -> HashJoin [SEMI] (keys=[cust_id = id], build_first=false, rf_build=[rf#0]) (cost=4700.00 rows=1000)
       -> SeqScan on orders (cols=[cust_id]) (cost=1000.00 rows=1000)
-      -> SeqScan on accounts (cols=[id, name]) (cost=1000.00 rows=1000)
+      -> SeqScan on accounts (cols=[id, name], rf=[rf#0(id)]) (cost=1000.00 rows=1000)
 
 query IT nosort
 SELECT a.id, a.name

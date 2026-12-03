@@ -357,6 +357,7 @@ void HashJoinState::Cleanup() noexcept {
     pair.probe_file.Reset();
   }
   pending_pairs.clear();
+  spilled_rf_states.clear();
 
   ReleaseInMemoryBuild();
   probe_output_chunks.clear();
@@ -1794,6 +1795,63 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
   const size_t k = state_->key_types.size();
   const uint64_t seed0 = HashSeedForDepth(0);
 
+  // When Runtime Filters are enabled on this join, initialize incremental
+  // Min/Max + saturation-guarded Bloom filters before discarding `build_tuples`
+  // so rows already buffered in RAM are captured alongside subsequent spilled
+  // batches.
+  const bool track_spilled_rf =
+      (exec_ctx_ != nullptr && exec_ctx_->enable_runtime_filter &&
+       exec_ctx_->runtime_filters != nullptr && !state_->rf_builds.empty());
+  if (track_spilled_rf && state_->spilled_rf_states.empty()) {
+    state_->spilled_rf_states.reserve(state_->rf_builds.size());
+    for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+      auto rf = std::make_shared<RuntimeFilterState>(
+          spec.filter_id, state_->key_types[spec.build_key_idx],
+          exec_ctx_->memory_manager, state_->tracker.work_mem_bytes());
+      rf->BeginIncrementalSpilled(state_->tracker.work_mem_bytes());
+      state_->spilled_rf_states.push_back(std::move(rf));
+    }
+  }
+
+  auto read_compact_key = [&](const uint8_t* ptr, size_t col) -> Value {
+    const LogicalType t = build_layout.types()[col];
+    switch (t.id) {
+      case TypeId::BOOLEAN:
+        return Value::MakeBool(build_layout.GetBool(ptr, col));
+      case TypeId::INT4:
+        return Value::MakeInt4(build_layout.GetInt4(ptr, col));
+      case TypeId::INT8:
+        return Value::MakeInt8(build_layout.GetInt8(ptr, col));
+      case TypeId::FLOAT8:
+        return Value::MakeFloat8(build_layout.GetFloat8(ptr, col));
+      case TypeId::NUMERIC:
+        return Value::MakeNumeric(build_layout.GetNumeric(ptr, col),
+                                  t.precision, t.scale);
+      case TypeId::DATE:
+        return Value::MakeDate(build_layout.GetDate(ptr, col));
+      case TypeId::TIMESTAMP:
+        return Value::MakeTimestamp(build_layout.GetTimestamp(ptr, col));
+      case TypeId::TIMESTAMPTZ:
+        return Value::MakeTimestampTz(build_layout.GetTimestampTz(ptr, col));
+      case TypeId::INTERVAL:
+        return Value::MakeInterval(build_layout.GetInterval(ptr, col));
+      case TypeId::UUID:
+        return Value::MakeUuid(build_layout.GetUuid(ptr, col));
+      case TypeId::TEXT:
+        return Value::MakeText(std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::BYTEA:
+        return Value::MakeBytea(
+            std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::JSONB:
+        return Value::MakeJsonb(
+            std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        return Value::Null();
+    }
+    return Value::Null();
+  };
+
   for (uint64_t row_id = 0; row_id < tuples.RowCount(); ++row_id) {
     if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -1815,6 +1873,18 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
         }
       }
       continue;
+    }
+
+    if (!state_->spilled_rf_states.empty()) {
+      for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
+        const size_t kcol = state_->rf_builds[idx].build_key_idx;
+        if (!RowLayout::IsNull(ptr, kcol)) {
+          const uint64_t kh = build_layout.HashCompactRowRange(
+              ptr, kcol, 1, /*seed=*/0, jsonb_scratch);
+          state_->spilled_rf_states[idx]->AddIncrementalKey(
+              read_compact_key(ptr, kcol), kh);
+        }
+      }
     }
 
     const uint64_t h =
@@ -1922,7 +1992,26 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     const uint64_t h =
         state_->key_layout.HashVectorTuple(key_vecs, r, seed0, &jsonb_scratch);
 
+    auto feed_spilled_rfs = [&](size_t row) {
+      if (state_->spilled_rf_states.empty()) {
+        return;
+      }
+      for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
+        const size_t kcol = state_->rf_builds[idx].build_key_idx;
+        const Vector& kv = key_vecs[kcol];
+        if (kv.type().id != TypeId::SQL_NULL && !kv.IsNull(row)) {
+          const std::span<const Vector> sp(&kv, 1);
+          const uint64_t kh =
+              state_->spilled_rf_states[idx]->single_key_layout.HashVectorTuple(
+                  sp, row, /*seed=*/0, &jsonb_scratch);
+          state_->spilled_rf_states[idx]->AddIncrementalKey(kv.GetValue(row),
+                                                            kh);
+        }
+      }
+    };
+
     if (state_->spilled) {
+      feed_spilled_rfs(r);
       if (Status st = state_->build_layout.SerializeVectorTuple(
               combined_cols, r, &spill_buf);
           !st.ok()) {
@@ -1947,6 +2036,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
         state_->Cleanup();
         return st;
       }
+      feed_spilled_rfs(r);
       if (Status st = state_->build_layout.SerializeVectorTuple(
               combined_cols, r, &spill_buf);
           !st.ok()) {
@@ -2011,6 +2101,39 @@ Status HashJoinBuildSink::Finalize() {
       }
       state_->tracker.RecordSpill(state_->null_key_build_file.TotalDiskBytes(),
                                   1);
+    }
+  }
+
+  if (exec_ctx_ != nullptr && exec_ctx_->enable_runtime_filter &&
+      exec_ctx_->runtime_filters != nullptr && !state_->rf_builds.empty()) {
+    if (state_->spilled) {
+      for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
+        std::shared_ptr<RuntimeFilterState> rf;
+        if (idx < state_->spilled_rf_states.size() &&
+            state_->spilled_rf_states[idx] != nullptr) {
+          rf = state_->spilled_rf_states[idx];
+        } else {
+          rf = std::make_shared<RuntimeFilterState>(
+              state_->rf_builds[idx].filter_id,
+              state_->key_types[state_->rf_builds[idx].build_key_idx],
+              exec_ctx_->memory_manager, state_->tracker.work_mem_bytes());
+        }
+        rf->total_build_rows = state_->total_build_rows;
+        rf->published = true;
+        exec_ctx_->runtime_filters->Publish(rf->filter_id, std::move(rf));
+      }
+    } else if (state_->build_tuples != nullptr) {
+      for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+        auto rf = std::make_shared<RuntimeFilterState>(
+            spec.filter_id, state_->key_types[spec.build_key_idx],
+            exec_ctx_->memory_manager, state_->tracker.work_mem_bytes());
+        rf->BuildFromInMemoryBuild(
+            state_->build_layout, *state_->build_tuples, spec.build_key_idx,
+            state_->total_build_rows, state_->key_buckets.size(),
+            state_->null_safe_keys, state_->key_types.size(),
+            state_->tracker.work_mem_bytes());
+        exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(rf));
+      }
     }
   }
 

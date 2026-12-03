@@ -658,10 +658,30 @@ std::string FormatNodeLine(
       const std::string_view tbl =
           scan.table ? std::string_view(scan.table->table_name)
                      : std::string_view("<unknown>");
+      if (scan.rf_probes.empty()) {
+        return fmt::format(
+            "SeqScan on {} (cols={})", tbl,
+            FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                             scan.schema));
+      }
+      std::vector<std::string> rf_items;
+      rf_items.reserve(scan.rf_probes.size());
+      for (const RuntimeFilterProbeSpec& rf : scan.rf_probes) {
+        std::string_view col_name = "?";
+        if (rf.probe_col_idx < scan.schema.size() &&
+            !scan.schema[rf.probe_col_idx].name.empty()) {
+          col_name = scan.schema[rf.probe_col_idx].name;
+        } else if (scan.table != nullptr &&
+                   rf.table_col_idx < scan.table->columns.size()) {
+          col_name = scan.table->columns[rf.table_col_idx].name;
+        }
+        rf_items.push_back(fmt::format("rf#{}({})", rf.filter_id, col_name));
+      }
       return fmt::format(
-          "SeqScan on {} (cols={})", tbl,
+          "SeqScan on {} (cols={}, rf=[{}])", tbl,
           FormatColumnList(scan.table.get(), scan.projected_col_indices,
-                           scan.schema));
+                           scan.schema),
+          fmt::join(rf_items, ", "));
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
@@ -705,13 +725,37 @@ std::string FormatNodeLine(
           (scan.spec.scan_direction == ScanDirection::BACKWARD) ? ", backward"
                                                                 : "";
 
+      if (scan.rf_probes.empty()) {
+        return fmt::format(
+            "IndexScan on {} using {} ({}, covering={}{}, cond={}, cols={})",
+            tbl, idx_name, mode, covering, dir_suffix,
+            FormatIndexConditions(scan.table.get(), scan.spec, subplan_labels,
+                                  override_input_schema),
+            FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                             scan.schema));
+      }
+      std::vector<std::string> rf_items;
+      rf_items.reserve(scan.rf_probes.size());
+      for (const RuntimeFilterProbeSpec& rf : scan.rf_probes) {
+        std::string_view col_name = "?";
+        if (rf.probe_col_idx < scan.schema.size() &&
+            !scan.schema[rf.probe_col_idx].name.empty()) {
+          col_name = scan.schema[rf.probe_col_idx].name;
+        } else if (scan.table != nullptr &&
+                   rf.table_col_idx < scan.table->columns.size()) {
+          col_name = scan.table->columns[rf.table_col_idx].name;
+        }
+        rf_items.push_back(fmt::format("rf#{}({})", rf.filter_id, col_name));
+      }
       return fmt::format(
-          "IndexScan on {} using {} ({}, covering={}{}, cond={}, cols={})", tbl,
-          idx_name, mode, covering, dir_suffix,
+          "IndexScan on {} using {} ({}, covering={}{}, cond={}, cols={}, "
+          "rf=[{}])",
+          tbl, idx_name, mode, covering, dir_suffix,
           FormatIndexConditions(scan.table.get(), scan.spec, subplan_labels,
                                 override_input_schema),
           FormatColumnList(scan.table.get(), scan.projected_col_indices,
-                           scan.schema));
+                           scan.schema),
+          fmt::join(rf_items, ", "));
     }
 
     case PhysicalPlanKind::FILTER: {
@@ -797,8 +841,17 @@ std::string FormatNodeLine(
                             subplan_labels));
       }
 
-      fmt::format_to(out, ", build_first={})",
+      fmt::format_to(out, ", build_first={}",
                      hj.output_build_first ? "true" : "false");
+      if (!hj.rf_builds.empty()) {
+        std::vector<std::string> rf_ids;
+        rf_ids.reserve(hj.rf_builds.size());
+        for (const RuntimeFilterBuildSpec& rf : hj.rf_builds) {
+          rf_ids.push_back(fmt::format("rf#{}", rf.filter_id));
+        }
+        fmt::format_to(out, ", rf_build=[{}]", fmt::join(rf_ids, ", "));
+      }
+      fmt::format_to(out, ")");
       return fmt::to_string(buf);
     }
 

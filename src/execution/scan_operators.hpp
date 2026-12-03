@@ -30,8 +30,10 @@
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/runtime_filter.hpp"
 #include "function/table_function.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/physical_plan.hpp"
 
 namespace rocksql {
 
@@ -45,7 +47,11 @@ class PhysicalSeqScan final : public PhysicalSource {
  public:
   PhysicalSeqScan(std::shared_ptr<const TableCatalogEntry> table,
                   std::vector<uint32_t> projected_col_indices,
-                  const Transaction* txn);
+                  const Transaction* txn,
+                  std::vector<RuntimeFilterProbeSpec> rf_probes = {},
+                  const ExecContext* exec_ctx = nullptr,
+                  detail::PipelineTelemetryTable* telemetry = nullptr,
+                  const PhysicalPlanNode* plan_node = nullptr);
 
   ~PhysicalSeqScan() override;
 
@@ -58,11 +64,26 @@ class PhysicalSeqScan final : public PhysicalSource {
   void Close() noexcept override;
 
  private:
+  struct ActiveRuntimeFilter {
+    std::shared_ptr<const RuntimeFilterState> state;
+    uint32_t probe_col_idx = 0;
+  };
+
+  void ResolveRuntimeFilters();
+
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<uint32_t> projected_col_indices_;
   std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> output_types_;
   const Transaction* txn_ = nullptr;
+  std::vector<RuntimeFilterProbeSpec> rf_probes_;
+  const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+
+  std::vector<ActiveRuntimeFilter> active_rfs_;
+  bool rf_short_circuited_ = false;
+  std::string rf_jsonb_scratch_;
 
   // Initialized lazily on the first `GetData()` call so constructor remains
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
@@ -122,7 +143,10 @@ class PhysicalIndexScan final : public PhysicalSource {
                     IndexScanSpec spec,
                     std::vector<uint32_t> projected_col_indices,
                     const Transaction* txn,
-                    const ExecContext* exec_ctx = nullptr);
+                    const ExecContext* exec_ctx = nullptr,
+                    std::vector<RuntimeFilterProbeSpec> rf_probes = {},
+                    detail::PipelineTelemetryTable* telemetry = nullptr,
+                    const PhysicalPlanNode* plan_node = nullptr);
 
   ~PhysicalIndexScan() override;
 
@@ -164,7 +188,15 @@ class PhysicalIndexScan final : public PhysicalSource {
     std::string end_key;
   };
 
+  struct ActiveRuntimeFilter {
+    std::shared_ptr<const RuntimeFilterState> state;
+    uint32_t probe_col_idx = 0;
+    uint32_t table_col_idx = 0;
+  };
+
   [[nodiscard]] Status EnsureBoundsEvaluated();
+  void ApplyRuntimeFiltersToResolvedRanges();
+  [[nodiscard]] bool FilterOutputChunkByRuntimeFilters(DataChunk* chunk);
   [[nodiscard]] bool AllResolvedPointLookups() const noexcept;
   [[nodiscard]] Status InitPointLookups();
   [[nodiscard]] Result<SourceResult> GetDataPointLookup(DataChunk* chunk);
@@ -183,6 +215,11 @@ class PhysicalIndexScan final : public PhysicalSource {
   std::vector<CoveringSlot> covering_slots_;
   const Transaction* txn_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
+  std::vector<RuntimeFilterProbeSpec> rf_probes_;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  std::vector<ActiveRuntimeFilter> active_rfs_;
+  std::string rf_jsonb_scratch_;
 
   std::vector<ResolvedRange> resolved_ranges_;
   bool bounds_evaluated_ = false;
