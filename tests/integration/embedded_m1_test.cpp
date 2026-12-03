@@ -78,10 +78,18 @@ TEST(EmbeddedM1Test, MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence) 
     ASSERT_TRUE(seq_res.ok()) << seq_res.status().message();
     ASSERT_EQ(seq_res.value().size(), 1u);
     ASSERT_EQ(seq_res.value()[0].rows.size(), 1476u);
-    EXPECT_EQ(seq_res.value()[0].rows.front()[0].GetInt4(), 0);
-    EXPECT_EQ(seq_res.value()[0].rows[1023][0].GetInt4(), 1023);
-    EXPECT_EQ(seq_res.value()[0].rows[1024][0].GetInt4(), 2048);
-    EXPECT_EQ(seq_res.value()[0].rows.back()[0].GetInt4(), 2499);
+    // Unordered SeqScan may execute via parallel morsels; sort returned keys
+    // before checking exact boundary values `[0..1023] U [2048..2499]`.
+    std::vector<int32_t> seq_keys;
+    seq_keys.reserve(seq_res.value()[0].rows.size());
+    for (const auto& row : seq_res.value()[0].rows) {
+      seq_keys.push_back(row[0].GetInt4());
+    }
+    std::sort(seq_keys.begin(), seq_keys.end());
+    EXPECT_EQ(seq_keys.front(), 0);
+    EXPECT_EQ(seq_keys[1023], 1023);
+    EXPECT_EQ(seq_keys[1024], 2048);
+    EXPECT_EQ(seq_keys.back(), 2499);
 
     // Constraint checks: NOT NULL -> 23502, Duplicate PK -> 23505
     auto nn = sess->Execute("INSERT INTO nums VALUES (9999, NULL, 'x')");
