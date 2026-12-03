@@ -206,4 +206,33 @@ struct PgQualifiedName {
 [[nodiscard]] Result<std::unique_ptr<ast::SelectStmt>> ParseSelectStmtNode(
     const PgQuery__SelectStmt& stmt, bool allow_locking_clause = true);
 
+// -----------------------------------------------------------------------------
+// DDL Statement Converters (defined in parse_ddl.cpp)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCreateSeqStmt(
+    const PgQuery__CreateSeqStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseAlterSeqStmt(
+    const PgQuery__AlterSeqStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
+    const PgQuery__CreateStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCompositeTypeStmt(
+    const PgQuery__CompositeTypeStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
+    const PgQuery__DropStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
+    const PgQuery__AlterTableStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCreateSchemaStmt(
+    const PgQuery__CreateSchemaStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseViewStmt(
+    const PgQuery__ViewStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
+    const PgQuery__RenameStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseTruncateStmt(
+    const PgQuery__TruncateStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCreateTableAsStmt(
+    const PgQuery__CreateTableAsStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
+    const PgQuery__IndexStmt& stmt);
+
 }  // namespace rocksql::parser_detail

@@ -448,9 +448,84 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // Collects direct depth-0 `(table_id, col_id)` column dependencies (and
 // optional user composite `type_id`s) from `sel` (stopping at expanded child
 // views in `view_state.nested_view_table_indices`).
+void CollectTypeOidsFromType(const LogicalType& t,
+                             std::vector<uint32_t>* out_type_ids);
 void CollectViewSelectDeps(
     const BoundSelect& sel, const ViewExpandState& view_state,
     std::vector<std::pair<uint32_t, uint32_t>>* out_cols,
     std::vector<uint32_t>* out_type_ids = nullptr);
+
+// -----------------------------------------------------------------------------
+// Shared Relation/Constraint Helpers (defined in `binder.cpp`)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string NormalizeSchemaName(std::string_view schema);
+[[nodiscard]] std::vector<BoundRelationColumn> MakeBaseTableColumns(
+    const TableCatalogEntry& table);
+[[nodiscard]] Status RejectVirtualCatalogWrite(const Catalog& catalog,
+                                               std::string_view schema,
+                                               std::string_view table_name,
+                                               std::string_view action);
+[[nodiscard]] bool ExprContainsSubquery(const BoundExpr& expr) noexcept;
+[[nodiscard]] bool ExprContainsParam(const BoundExpr& expr) noexcept;
+[[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>>
+ResolveDmlTargetTable(const Catalog& catalog, std::string_view schema,
+                      std::string_view table_name, std::string_view action);
+[[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
+    const ColumnDef& col, const Catalog& catalog);
+[[nodiscard]] Result<std::vector<BoundCheckConstraint>>
+BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
+                          const Catalog& catalog);
+
+// -----------------------------------------------------------------------------
+// DDL Statement Binders (`src/binder/bind_ddl.cpp`)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateTable(
+    const ast::CreateTableStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropTable(
+    const ast::DropTableStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindTruncate(
+    const ast::TruncateStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
+    const ast::CreateSequenceStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
+    const ast::AlterSequenceStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropSequence(
+    const ast::DropSequenceStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
+    const ast::CreateIndexStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropIndex(
+    const ast::DropIndexStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateSchema(
+    const ast::CreateSchemaStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropSchema(
+    const ast::DropSchemaStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterSchema(
+    const ast::AlterSchemaStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateView(
+    const ast::CreateViewStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropView(
+    const ast::DropViewStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterView(
+    const ast::AlterViewStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateType(
+    const ast::CreateTypeStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropType(
+    const ast::DropTypeStmt& stmt, const Catalog& catalog);
+
+// -----------------------------------------------------------------------------
+// DML Statement Binders (`src/binder/bind_dml.cpp`)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindInsert(
+    const ast::InsertStmt& stmt, const Catalog& catalog,
+    ParamBindState* params);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindUpdate(
+    const ast::UpdateStmt& stmt, const Catalog& catalog,
+    ParamBindState* params);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDelete(
+    const ast::DeleteStmt& stmt, const Catalog& catalog,
+    ParamBindState* params);
 
 }  // namespace rocksql::binder_detail

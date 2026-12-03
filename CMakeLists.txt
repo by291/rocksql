@@ -49,9 +49,12 @@ add_library(rocksql_core STATIC
   src/catalog/pg_catalog/empty_views.cpp
   src/catalog/pg_catalog/pg_formatters.cpp
   src/parser/parse_expr.cpp
+  src/parser/parse_ddl.cpp
   src/parser/parse_stmt.cpp
   src/parser/ast_format.cpp
   src/binder/binder.cpp
+  src/binder/bind_ddl.cpp
+  src/binder/bind_dml.cpp
   src/binder/bind_expr.cpp
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp
@@ -126,8 +129,10 @@ add_library(rocksql_core STATIC
   src/server/database.cpp
   src/server/mdl_extractor.cpp
   src/server/session.cpp
+  src/server/session_streaming.cpp
   src/server/session_alter_table.cpp
   src/server/session_ddl.cpp
+  src/server/session_mdl.cpp
   src/server/session_extended.cpp
   src/server/session_guc.cpp
   src/server/stats_analyzer.cpp
