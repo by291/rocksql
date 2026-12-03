@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -1138,7 +1139,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
             const bool seen = std::any_of(
                 distinct_non_nulls.begin(), distinct_non_nulls.end(),
                 [&](const Value& prev) {
-                  return prev.Type() == v.Type() && prev == v;
+                  return prev.Type() == v.Type() &&
+                         CompareNonNullSqlValues(prev, v) == 0;
                 });
             if (!seen) {
               distinct_non_nulls.push_back(v);
@@ -1338,9 +1340,10 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
 
       const size_t n = std::min(proj.expressions.size(), proj.bindings.size());
       // Track direct pass-through mappings (first output alias per child
-      // binding) and injective mappings for unique-key preservation.
+      // binding) and all injective output aliases for unique-key preservation.
       std::unordered_map<ColumnBinding, ColumnBinding> direct_map;
-      std::unordered_map<ColumnBinding, ColumnBinding> injective_map;
+      std::unordered_map<ColumnBinding, std::vector<ColumnBinding>>
+          all_injective;
       std::unordered_map<ColumnBinding, std::vector<ColumnBinding>> all_direct;
 
       for (size_t i = 0; i < n; ++i) {
@@ -1372,29 +1375,60 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         // Record direct pass-through and lossless injective mappings.
         if (const auto* dref = AsDirectColRef(e)) {
           direct_map.try_emplace(dref->binding, out_b);
-          injective_map.try_emplace(dref->binding, out_b);
+          all_injective[dref->binding].push_back(out_b);
           all_direct[dref->binding].push_back(out_b);
         } else if (const auto* iref = UnwrapInjectiveColumnRef(e)) {
-          injective_map.try_emplace(iref->binding, out_b);
+          all_injective[iref->binding].push_back(out_b);
         }
       }
 
       // Unique keys: preserve any child key whose columns all survive via
-      // direct pass-through or lossless injective cast.
+      // direct pass-through or lossless injective cast. Expand multi-alias
+      // combinations (e.g., `SELECT id AS id1, id AS id2`) up to a small bound
+      // so downstream `DISTINCT` / `JOIN` see uniqueness on every alias.
+      constexpr size_t kMaxAliasVariantsPerKey = 8;
       for (const UniqueKey& key : child.unique_keys) {
-        UniqueKey mapped;
-        mapped.nulls_distinct = key.nulls_distinct;
-        bool all_ok = !key.columns.empty();
+        if (key.columns.empty()) {
+          continue;
+        }
+        std::vector<const std::vector<ColumnBinding>*> col_aliases;
+        col_aliases.reserve(key.columns.size());
+        bool all_ok = true;
         for (const ColumnBinding& b : key.columns) {
-          const auto it = injective_map.find(b);
-          if (it == injective_map.end()) {
+          const auto it = all_injective.find(b);
+          if (it == all_injective.end() || it->second.empty()) {
             all_ok = false;
             break;
           }
-          mapped.columns.push_back(it->second);
+          col_aliases.push_back(&it->second);
         }
-        if (all_ok) {
-          out.unique_keys.push_back(std::move(mapped));
+        if (!all_ok) {
+          continue;
+        }
+
+        std::vector<std::vector<ColumnBinding>> variants(1);
+        for (const auto* aliases : col_aliases) {
+          std::vector<std::vector<ColumnBinding>> next;
+          next.reserve(
+              std::min(kMaxAliasVariantsPerKey, variants.size() * aliases->size()));
+          for (const auto& prefix : variants) {
+            for (const ColumnBinding& alias_b : *aliases) {
+              if (next.size() >= kMaxAliasVariantsPerKey) {
+                break;
+              }
+              std::vector<ColumnBinding> extended = prefix;
+              extended.push_back(alias_b);
+              next.push_back(std::move(extended));
+            }
+            if (next.size() >= kMaxAliasVariantsPerKey) {
+              break;
+            }
+          }
+          variants = std::move(next);
+        }
+        for (auto& cols : variants) {
+          out.unique_keys.push_back(
+              UniqueKey{std::move(cols), key.nulls_distinct});
         }
       }
 
@@ -2038,22 +2072,18 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       for (size_t i = 0; i < agg.group_by.size() && i < agg.bindings.size();
            ++i) {
         const bool in_all_sets = common_gb_indices.contains(i);
-        if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
-          if (const auto it = child.column_stats.find(ref->binding);
-              it != child.column_stats.end()) {
-            ColumnStatSource src =
-                ProjectColumnStatSource(agg.group_by[i].get(), it->second);
-            if (!in_all_sets) {
-              src.pinned_constant.reset();
-            }
-            if (in_all_sets || agg.grouping_sets.empty()) {
+        if (in_all_sets) {
+          if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
+            if (const auto it = child.column_stats.find(ref->binding);
+                it != child.column_stats.end()) {
+              ColumnStatSource src =
+                  ProjectColumnStatSource(agg.group_by[i].get(), it->second);
               out.column_stats.emplace(agg.bindings[i], std::move(src));
             }
           }
-        }
-        if (in_all_sets &&
-            IsNonNullExpr(agg.group_by[i].get(), child.non_null_bindings)) {
-          out.non_null_bindings.insert(agg.bindings[i]);
+          if (IsNonNullExpr(agg.group_by[i].get(), child.non_null_bindings)) {
+            out.non_null_bindings.insert(agg.bindings[i]);
+          }
         }
       }
 
@@ -2262,7 +2292,10 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
           } else if (!first_pin.has_value()) {
             first_pin = src.pinned_constant;
           } else if (!(first_pin->Type() == src.pinned_constant->Type() &&
-                       *first_pin == *src.pinned_constant)) {
+                       !first_pin->IsNull() &&
+                       !src.pinned_constant->IsNull() &&
+                       CompareNonNullSqlValues(*first_pin,
+                                               *src.pinned_constant) == 0)) {
             all_same_pin = false;
           }
 
@@ -2291,9 +2324,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
             cs.null_frac = (total_rows > 0.0)
                                ? std::clamp(weighted_nulls / total_rows, 0.0, 1.0)
                                : 0.0;
-            const uint64_t row_cap =
-                static_cast<uint64_t>(std::max(1.0, out.estimated_rows));
-            cs.ndv = std::min(sum_ndv, row_cap);
+            const double row_cap_d = std::max(1.0, out.estimated_rows);
+            const double sum_ndv_d = static_cast<double>(sum_ndv);
+            constexpr double kMaxU64Safe = 18446744073709549568.0;  // 2^64 - 2048
+            const double capped_ndv =
+                std::min({sum_ndv_d, row_cap_d, kMaxU64Safe});
+            cs.ndv = (capped_ndv >= kMaxU64Safe)
+                         ? std::numeric_limits<uint64_t>::max()
+                         : static_cast<uint64_t>(capped_ndv);
             merged.col_stats = std::move(cs);
           }
           if (all_same_pin && first_pin.has_value()) {

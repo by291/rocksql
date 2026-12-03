@@ -910,7 +910,11 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const CostEstimate child_est =
           EstimateLogicalPlan(*lim.children[0], ctx);
-      return EstimateLimitCost(child_est, lim.limit.get(), lim.offset.get());
+      CostEstimate est =
+          EstimateLimitCost(child_est, lim.limit.get(), lim.offset.get());
+      const LogicalProperties& self_props = deriver.Derive(node);
+      est.rows = self_props.estimated_rows;
+      return est;
     }
 
     case LogicalPlanKind::DISTINCT: {
@@ -1532,8 +1536,6 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 // Position-Independent Logical Column-Binding Cost Estimation
 // -----------------------------------------------------------------------------
 
-
-
 double CostModel::EstimateLogicalSelectivity(
     const BoundExpr* predicate, const LogicalColumnStatMap& col_sources) {
   return optimizer_detail::EstimateSelectivityLogical(predicate, col_sources);
@@ -1568,8 +1570,6 @@ std::vector<ColumnStatSource> CostModel::ResolvePhysicalColumnSources(
   return ResolvePhysicalColumnSourcesImpl(node, ctx.catalog,
                                           ctx.physical_cte_stats);
 }
-
-
 
 CostEstimate CostModel::EstimateLogicalJoinStep(
     JoinType join_type, const CostEstimate& left_est,

@@ -2365,6 +2365,10 @@ Result<LoweredPlan> LowerLogicalNode(
                 std::move(limit_expr), std::move(offset_expr),
                 std::move(lim_child));
             AnnotateNodeCost(lim_node.get(), lctx);
+            if (lctx.opt_ctx.logical_props != nullptr &&
+                lctx.opt_ctx.logical_props->Derive(logical).known_empty) {
+              lim_node->estimated_rows = 0.0;
+            }
             return LoweredPlan{std::move(lim_node), std::move(lim_props)};
           }
 
@@ -2392,6 +2396,12 @@ Result<LoweredPlan> LowerLogicalNode(
               std::move(order_by), std::move(limit_expr),
               std::move(offset_expr), std::move(sort_child.node));
           AnnotateNodeCost(topn_node.get(), lctx);
+          const bool limit_known_empty =
+              lctx.opt_ctx.logical_props != nullptr &&
+              lctx.opt_ctx.logical_props->Derive(logical).known_empty;
+          if (limit_known_empty) {
+            topn_node->estimated_rows = 0.0;
+          }
 
           if (strip_proj != nullptr) {
             auto proj_slots_res =
@@ -2410,6 +2420,9 @@ Result<LoweredPlan> LowerLogicalNode(
             auto proj_node = std::make_unique<PhysicalProjectionNode>(
                 std::move(exprs), strip_proj->schema, std::move(topn_node));
             AnnotateNodeCost(proj_node.get(), lctx);
+            if (limit_known_empty) {
+              proj_node->estimated_rows = 0.0;
+            }
             return LoweredPlan{std::move(proj_node), std::move(proj_props)};
           }
 
@@ -2790,7 +2803,8 @@ Result<LoweredPlan> LowerLogicalNode(
     } else if (lp.known_empty &&
                (phys->kind == PhysicalPlanKind::HASH_AGG ||
                 phys->kind == PhysicalPlanKind::SET_OP ||
-                phys->kind == PhysicalPlanKind::RECURSIVE_UNION)) {
+                phys->kind == PhysicalPlanKind::RECURSIVE_UNION ||
+                phys->kind == PhysicalPlanKind::LIMIT)) {
       phys->estimated_rows = lp.estimated_rows;
     }
   }

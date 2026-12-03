@@ -1695,6 +1695,24 @@ double EstimateSingleRangeSelectivity(
     return 1.0;
   }
 
+  // Any SQL NULL constant in an equality prefix or range bound can never match
+  // a B-tree key under SQL 3VL comparisons, yielding 0.0 selectivity even when
+  // table statistics are absent.
+  auto is_null_const = [](const BoundExpr* e) noexcept {
+    return e != nullptr && e->kind == BoundExprKind::CONSTANT &&
+           static_cast<const BoundConstantExpr&>(*e).value.IsNull();
+  };
+  for (const auto& eq_expr : rng.eq_prefix_exprs) {
+    if (is_null_const(eq_expr.get())) {
+      return 0.0;
+    }
+  }
+  if ((rng.range_low.has_value() && is_null_const(rng.range_low->expr.get())) ||
+      (rng.range_high.has_value() &&
+       is_null_const(rng.range_high->expr.get()))) {
+    return 0.0;
+  }
+
   if (!tbl_stats.has_value() || tbl_stats->row_count == 0) {
     if (rng.is_point_lookup) {
       return 0.01;
