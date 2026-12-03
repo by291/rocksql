@@ -335,9 +335,15 @@ Status DistinctSink::CombineWorkerSinks(
   bool any_spilled = state_->spilled;
   for (auto& s : *worker_sinks) {
     if (auto* w = dynamic_cast<DistinctSink*>(s.get())) {
-      if (w->state_ != nullptr && w->state_->spilled) {
-        any_spilled = true;
-        break;
+      if (w->state_ != nullptr) {
+        if (w->state_->spilled) {
+          any_spilled = true;
+        }
+        if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+            w->state_->tracker.peak_bytes() > 0) {
+          state_->telemetry->RecordMemoryStats(
+              state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
+        }
       }
     }
   }

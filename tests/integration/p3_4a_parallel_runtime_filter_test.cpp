@@ -891,5 +891,119 @@ TEST_F(P34aParallelRuntimeFilterTest,
   }
 }
 
+// -----------------------------------------------------------------------------
+// 6. Independent Review Findings Regression Suite
+// -----------------------------------------------------------------------------
+
+TEST_F(P34aParallelRuntimeFilterTest, ReviewFindingsRegressionSuite) {
+  auto sess = MakeSession();
+
+  // Setup multi-SST table (4000 rows across 4 flushed SSTs) so Mode A parallel
+  // workers (worker_id 0..3) are guaranteed to execute concurrently.
+  ExecOk(*sess,
+         "CREATE TABLE tz_events ("
+         "  id INT PRIMARY KEY,"
+         "  ts TIMESTAMPTZ,"
+         "  val INT,"
+         "  pad TEXT"
+         ")");
+  for (int b = 0; b < 4; ++b) {
+    const int lo = b * 1000 + 1;
+    const int hi = (b + 1) * 1000;
+    ExecOk(*sess,
+           "INSERT INTO tz_events "
+           "SELECT g, TIMESTAMPTZ '2026-06-01 02:30:00+00', (g * 19) % 1000, "
+           "  repeat('M', 120) "
+           "FROM generate_series(" +
+               std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
+    FlushDataCf();
+  }
+  ExecOk(*sess, "ANALYZE tz_events");
+
+  // Finding 1 (Critical): Session `TimeZone` (`ScopedTimeZone` TLS) MUST
+  // propagate to every `ParallelExecutor` helper thread so `TIMESTAMPTZ` casts,
+  // `EXTRACT`, and predicates produce uniform session-timezone results across
+  // all morsels (never falling back to UTC on helper threads).
+  {
+    ExecOk(*sess, "SET TIME ZONE 'America/New_York'");
+    ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
+
+    const std::string grp_sql =
+        "SELECT EXTRACT(HOUR FROM ts)::int, ts::date, COUNT(*) "
+        "FROM tz_events GROUP BY 1, 2 ORDER BY 1, 2";
+    const std::string plan = ExplainText(*sess, grp_sql, /*analyze=*/true);
+    EXPECT_NE(plan.find("workers="), std::string::npos) << plan;
+
+    // 2026-06-01 02:30:00 UTC in America/New_York (EDT, UTC-4) is
+    // 2026-05-31 22:30:00 -> ALL 4000 rows MUST land in (22, 2026-05-31).
+    EXPECT_EQ(FormatRows(ExecOk(*sess, grp_sql)),
+              (std::vector<std::vector<std::string>>{
+                  {"22", "2026-05-31", "4000"}}));
+    AssertParallelMatchesSequential(*sess, grp_sql);
+
+    const std::string filt_sql =
+        "SELECT COUNT(*) FROM tz_events WHERE ts::date = DATE '2026-05-31'";
+    EXPECT_EQ(FormatRows(ExecOk(*sess, filt_sql)),
+              (std::vector<std::vector<std::string>>{{"4000"}}));
+    AssertParallelMatchesSequential(*sess, filt_sql);
+
+    ExecOk(*sess, "SET TIME ZONE 'UTC'");
+  }
+
+  // Finding 2 (Important): Session `search_path` (`ScopedSearchPath`) and
+  // uncommitted catalog overlay (`ScopedCatalogTxnView`) TLS MUST propagate to
+  // every `ParallelExecutor` helper thread.
+  {
+    ExecOk(*sess, "CREATE SCHEMA par_s1");
+    ExecOk(*sess, "SET search_path = par_s1, public");
+    ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
+
+    const std::string sp_sql =
+        "SELECT current_schema(), COUNT(*) FROM tz_events GROUP BY 1";
+    EXPECT_EQ(FormatRows(ExecOk(*sess, sp_sql)),
+              (std::vector<std::vector<std::string>>{{"par_s1", "4000"}}));
+    AssertParallelMatchesSequential(*sess, sp_sql);
+
+    ExecOk(*sess, "BEGIN");
+    ExecOk(*sess, "CREATE VIEW par_s1.uncommitted_v AS SELECT 42 AS answer");
+    const QueryResult oid_res = ExecOk(
+        *sess,
+        "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'uncommitted_v'");
+    ASSERT_EQ(oid_res.rows.size(), 1u);
+    const std::string view_oid = oid_res.rows[0][0].ToPgText();
+
+    const std::string view_sql =
+        "SELECT pg_get_viewdef(" + view_oid +
+        "), COUNT(*) FROM tz_events GROUP BY 1";
+    ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
+    const auto par_rows = FormatRows(ExecOk(*sess, view_sql));
+    ASSERT_EQ(par_rows.size(), 1u);
+    EXPECT_NE(par_rows[0][0], "<NULL>");
+    EXPECT_EQ(par_rows[0][1], "4000");
+    AssertParallelMatchesSequential(*sess, view_sql);
+
+    ExecOk(*sess, "ROLLBACK");
+    ExecOk(*sess, "RESET search_path");
+  }
+
+  // Finding 3 (Minor): Parallel worker `peak_bytes()` telemetry MUST be
+  // reported on spilled `Sort` / `TopN` / `Distinct` / `HashJoin` nodes in
+  // `EXPLAIN ANALYZE` rather than dropping to `0B`.
+  {
+    ExecOk(*sess, "SET work_mem = '64kB'");
+    ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
+    const std::string sort_plan = ExplainText(
+        *sess,
+        "SELECT id, val, pad FROM tz_events ORDER BY val DESC, id ASC",
+        /*analyze=*/true);
+    EXPECT_NE(sort_plan.find("workers="), std::string::npos) << sort_plan;
+    EXPECT_NE(sort_plan.find("memory="), std::string::npos) << sort_plan;
+    EXPECT_EQ(sort_plan.find("memory=0B"), std::string::npos) << sort_plan;
+    EXPECT_NE(sort_plan.find("spill="), std::string::npos) << sort_plan;
+    ExecOk(*sess, "RESET work_mem");
+    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

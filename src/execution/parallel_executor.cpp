@@ -10,8 +10,12 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "catalog/catalog.hpp"
+#include "common/timezone.hpp"
 #include "execution/exec_context.hpp"
 
 namespace rocksql {
@@ -40,6 +44,15 @@ struct TaskGroup {
   const std::function<Status(uint32_t)>* worker_fn = nullptr;
   const ExecContext* exec_ctx = nullptr;
   uint32_t total_workers = 0;
+
+  // Coordinator thread-local execution context propagated to helper threads
+  // so timezone-sensitive functions/casts, `search_path` lookups, and
+  // uncommitted per-transaction catalog overlays behave identically across all
+  // morsels. Safe because `RunParallel()` waits for all helpers via `done_cv`
+  // before returning to the coordinator's RAII scope guards.
+  const TimeZoneSpec* timezone = nullptr;
+  uint64_t catalog_txn_id = 0;
+  std::vector<std::string> search_path;
 
   std::atomic<uint32_t> next_worker_id{1};
   std::atomic<bool> failed{false};
@@ -155,6 +168,9 @@ Status ParallelExecutor::RunParallel(
   group->worker_fn = &worker_fn;
   group->exec_ctx = exec_ctx;
   group->total_workers = requested_workers;
+  group->timezone = CurrentTimeZone();
+  group->catalog_txn_id = ScopedCatalogTxnView::CurrentTxnId();
+  group->search_path = ScopedSearchPath::Current();
   const uint32_t helper_count = requested_workers - 1;
   group->remaining_tasks = helper_count;
 
@@ -165,6 +181,9 @@ Status ParallelExecutor::RunParallel(
       for (uint32_t i = 0; i < helper_count; ++i) {
         queue_.emplace_back([group]() {
           ScopedParallelWorkerGuard guard;
+          ScopedTimeZone tz_guard(group->timezone);
+          ScopedCatalogTxnView cat_guard(group->catalog_txn_id);
+          ScopedSearchPath sp_guard(group->search_path);
           const uint32_t wid =
               group->next_worker_id.fetch_add(1, std::memory_order_acq_rel);
           if (wid < group->total_workers) {

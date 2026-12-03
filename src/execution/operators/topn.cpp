@@ -554,10 +554,21 @@ Status TopNSink::CombineWorkerSinks(
   bool any_fallback = (state_->mode == TopNState::Mode::FALLBACK_SORT);
   for (auto& s : *worker_sinks) {
     if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
-      if (w->state_ != nullptr &&
-          w->state_->mode == TopNState::Mode::FALLBACK_SORT) {
-        any_fallback = true;
-        break;
+      if (w->state_ != nullptr) {
+        if (w->state_->mode == TopNState::Mode::FALLBACK_SORT) {
+          any_fallback = true;
+        }
+        if (state_->telemetry != nullptr && state_->plan_node != nullptr) {
+          uint64_t worker_peak = w->state_->tracker.peak_bytes();
+          if (w->state_->fallback_sort != nullptr) {
+            worker_peak = std::max(worker_peak,
+                                   w->state_->fallback_sort->tracker.peak_bytes());
+          }
+          if (worker_peak > 0) {
+            state_->telemetry->RecordMemoryStats(state_->plan_node, worker_peak,
+                                                 0, 0);
+          }
+        }
       }
     }
   }

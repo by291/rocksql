@@ -2200,6 +2200,11 @@ Status HashJoinState::CombineBuildStates(
     total_build_rows += local->total_build_rows;
     build_has_null_key = build_has_null_key || local->build_has_null_key;
     any_spilled = any_spilled || local->spilled;
+    if (telemetry != nullptr && plan_node != nullptr &&
+        local->tracker.peak_bytes() > 0) {
+      telemetry->RecordMemoryStats(plan_node, local->tracker.peak_bytes(), 0,
+                                   0);
+    }
   }
 
   const size_t k = key_types.size();
