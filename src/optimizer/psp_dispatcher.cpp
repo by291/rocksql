@@ -230,14 +230,17 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
 
     const BoundColumnRefExpr* col_ref = nullptr;
     const BoundParamExpr* param_expr = nullptr;
+    const BoundExpr* col_side = nullptr;
     BinaryOp norm_op = bin.op;
     LogicalType cmp_type{TypeId::INVALID};
 
     if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
         (param_expr = UnwrapCastParamExpr(bin.right.get())) != nullptr) {
+      col_side = bin.left.get();
       cmp_type = bin.right->return_type;
     } else if ((param_expr = UnwrapCastParamExpr(bin.left.get())) != nullptr &&
                (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
+      col_side = bin.right.get();
       norm_op = FlipCmpOp(bin.op);
       cmp_type = bin.left->return_type;
     } else {
@@ -273,8 +276,13 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
       continue;
     }
 
+    // A type-changing cast on the column (e.g. `int_col::TEXT = $1`) disables
+    // B-tree index usage and cannot be coerced reliably for index selection.
+    const bool col_had_type_cast =
+        (col_side != nullptr && col_side->return_type != col_def.type);
     const bool has_plan_impact =
-        IsLeadingIndexedColumn(table, col_idx, snapshot_read_ts) ||
+        (!col_had_type_cast &&
+         IsLeadingIndexedColumn(table, col_idx, snapshot_read_ts)) ||
         scope.base_table_count >= 2;
     if (!has_plan_impact) {
       continue;
@@ -372,6 +380,11 @@ void AnalyzeBoundSelect(const BoundSelect& sel, const Catalog& catalog,
 
   ScopeContext scope;
   CollectScopeBaseTables(sel.from_ref.get(), &scope);
+  if (sel.from_ref == nullptr && sel.table != nullptr &&
+      sel.output_table_index != ColumnBinding::kInvalidTableIndex) {
+    scope.base_tables[sel.output_table_index] = sel.table.get();
+    ++scope.base_table_count;
+  }
 
   AnalyzeTableRefTree(sel.from_ref.get(), scope, catalog, snapshot_read_ts,
                       out_candidates);

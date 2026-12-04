@@ -659,14 +659,17 @@ bool IsMaterializedBreakerChain(const PhysicalPlanNode& node) noexcept {
   return false;
 }
 
-// Returns true iff `node` contains DML or row-locking operators that must not
-// be deferred or reordered by `AdaptiveHashJoinSource`.
+// Returns true iff `node` contains DML, row-locking, dependent-join, or
+// recursive-union operators that must not be deferred or reordered onto the
+// hash-build side by `AdaptiveHashJoinSource`.
 bool SubtreeHasForbiddenAdaptiveChild(const PhysicalPlanNode& node) noexcept {
   switch (node.kind) {
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:
     case PhysicalPlanKind::DELETE:
     case PhysicalPlanKind::LOCK_ROWS:
+    case PhysicalPlanKind::DEPENDENT_JOIN:
+    case PhysicalPlanKind::RECURSIVE_UNION:
       return true;
     default:
       break;
@@ -777,7 +780,7 @@ bool IsAdaptiveInljEligible(
       }
     }
   } else {
-    if (num_keys > table.pk_col_indices.size()) {
+    if (table.has_hidden_rowid || num_keys > table.pk_col_indices.size()) {
       return false;
     }
     for (size_t i = 0; i < num_keys; ++i) {
@@ -2024,9 +2027,11 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* child_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> child_ops;
       std::vector<const PhysicalPlanNode*> child_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> child_guards;
       if (Status st = BuildPipelineChain(
               *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &child_src, &child_src_plan, &child_ops, &child_op_plans);
+              &child_src, &child_src_plan, &child_ops, &child_op_plans,
+              nullptr, &child_guards);
           !st.ok()) {
         return st;
       }
@@ -2086,7 +2091,7 @@ Status BuildPipelineChain(
       emit_breaker(std::move(dml_sink),
                    std::make_unique<DmlReturningSource>(std::move(ret_state)),
                    std::move(child_src), child_src_plan, std::move(child_ops),
-                   std::move(child_op_plans));
+                   std::move(child_op_plans), std::move(child_guards));
       return Status::Ok();
     }
   }
@@ -2126,7 +2131,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       }
       if (Status st = BuildPipelineChain(
               *ins.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &out->source, &out->source_plan, &out->ops, &out->op_plans);
+              &out->source, &out->source_plan, &out->ops, &out->op_plans,
+              nullptr, &out->empty_build_guards);
           !st.ok()) {
         return st;
       }
@@ -2157,7 +2163,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       }
       if (Status st = BuildPipelineChain(
               *upd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &out->source, &out->source_plan, &out->ops, &out->op_plans);
+              &out->source, &out->source_plan, &out->ops, &out->op_plans,
+              nullptr, &out->empty_build_guards);
           !st.ok()) {
         return st;
       }
@@ -2194,7 +2201,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       }
       if (Status st = BuildPipelineChain(
               *del.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &out->source, &out->source_plan, &out->ops, &out->op_plans);
+              &out->source, &out->source_plan, &out->ops, &out->op_plans,
+              nullptr, &out->empty_build_guards);
           !st.ok()) {
         return st;
       }

@@ -287,7 +287,6 @@ struct TopNState {
   std::shared_ptr<SortState> fallback_sort;
   std::unique_ptr<SortSource> fallback_source;
 
-  uint64_t total_rows = 0;
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
@@ -458,7 +457,6 @@ struct PartitionedTopNState {
   // External spill fallback sort state (`telemetry = nullptr`).
   std::shared_ptr<SortState> fallback_sort;
 
-  uint64_t total_rows = 0;
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;

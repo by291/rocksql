@@ -2230,15 +2230,21 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     bool any_index_hidden_by_snapshot = false;
   };
 
-  auto build_custom_plan = [&]() -> Result<BuiltCustomPlan> {
-    auto bound_res =
-        (param_type_hints != nullptr)
-            ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
-            : Binder::Bind(stmt, *catalog);
-    if (!bound_res.ok()) {
-      return bound_res.status();
+  auto build_custom_plan =
+      [&](std::unique_ptr<BoundStatement> prebound = nullptr)
+      -> Result<BuiltCustomPlan> {
+    std::unique_ptr<BoundStatement> bound = std::move(prebound);
+    if (bound == nullptr) {
+      auto bound_res =
+          (param_type_hints != nullptr)
+              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+                                       nullptr)
+              : Binder::Bind(stmt, *catalog);
+      if (!bound_res.ok()) {
+        return bound_res.status();
+      }
+      bound = std::move(bound_res).value();
     }
-    std::unique_ptr<BoundStatement> bound = std::move(bound_res).value();
 
     if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound);
         !seq_mdl_st.ok()) {
@@ -2395,9 +2401,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   //    - Non-sensitive statements (or `enable_psp_cache = off`): fall through
   //      identically to the 5-run Custom Plan warmup + single Generic Plan
   //      heuristic.
+  std::unique_ptr<BoundStatement> first_bound;
   if (gucs_.effective.enable_psp_cache && exec_ctx != nullptr &&
       exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
-    std::unique_ptr<BoundStatement> first_bound;
     PspStatementProfile local_profile;
     const PspStatementProfile* active_profile = nullptr;
     if (plan_cache->psp_profile_computed) {
@@ -2491,7 +2497,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   //    - Runs 6+: evaluate Generic Plan cost vs `avg_custom_cost`; adopt the
   //      Generic Plan iff `generic_cost <= avg_custom_cost + 1e-9`.
   if (plan_cache->custom_plan_count < PlanCacheState::kCustomPlanWarmupCount) {
-    auto custom_res = build_custom_plan();
+    auto custom_res = build_custom_plan(std::move(first_bound));
     if (!custom_res.ok()) {
       return custom_res.status();
     }

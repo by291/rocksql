@@ -290,36 +290,42 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
 
   // Execute one-shot internal Build pipeline over `inner_table_`.
   // Disable parallelism when `inner_residual_filter_` is attached because it
-  // has no backing `PhysicalFilterNode` in `op_plan_nodes_`.
+  // has no backing `PhysicalFilterNode` in `op_plan_nodes_`. Keep `hj_state_`
+  // pinned to caller-owned `exec_ctx_` after `build_pipe.Execute()` so a
+  // stack-local `build_ctx` can never dangle when `exec_ctx_ == nullptr` (I1).
   ExecContext build_ctx;
-  if (exec_ctx_ != nullptr) {
-    build_ctx = *exec_ctx_;
-  }
+  const ExecContext* active_build_ctx = exec_ctx_;
   if (inner_residual_filter_ != nullptr) {
+    if (exec_ctx_ != nullptr) {
+      build_ctx = *exec_ctx_;
+    }
     build_ctx.max_parallel_workers = 0;
+    active_build_ctx = &build_ctx;
   }
 
   std::unique_ptr<PhysicalSource> build_src = std::make_unique<PhysicalSeqScan>(
       inner_table_, inner_scan_cols, txn_, std::vector<RuntimeFilterProbeSpec>{},
-      &build_ctx, nullptr, nullptr);
+      active_build_ctx, nullptr, nullptr);
   std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
   std::vector<const PhysicalPlanNode*> build_op_plans;
   if (inner_residual_filter_ != nullptr) {
     build_ops.push_back(std::make_unique<PhysicalFilter>(
-        inner_residual_filter_->Clone(), inner_scan_types, &build_ctx));
+        inner_residual_filter_->Clone(), inner_scan_types, active_build_ctx));
     build_op_plans.push_back(nullptr);
   }
   auto build_sink = std::make_unique<HashJoinBuildSink>(
-      hj_state_, std::move(build_keys), &build_ctx);
+      hj_state_, std::move(build_keys), active_build_ctx);
 
   Pipeline build_pipe(std::move(build_src), std::move(build_ops),
                       std::move(build_sink), nullptr, std::move(build_op_plans),
-                      nullptr, nullptr, &build_ctx);
+                      nullptr, nullptr, active_build_ctx);
   if (Status st = build_pipe.Execute(); !st.ok()) {
+    hj_state_->exec_ctx = exec_ctx_;
     hj_state_->Cleanup();
     hj_state_.reset();
     return st;
   }
+  hj_state_->exec_ctx = exec_ctx_;
 
   hj_probe_op_ = std::make_unique<HashJoinProbeOp>(
       hj_state_, std::move(probe_keys),
@@ -608,19 +614,37 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
   hj_state_->probe_outer = (hj_state_->join_type == JoinType::RIGHT ||
                             hj_state_->join_type == JoinType::FULL);
 
-  // 1. Run Build pipeline to completion (attribute build elapsed time to
-  //    `hj_node_` with rows=0, matching standard `HashJoinBuildSink` telemetry).
+  // 1. Run Build pipeline to completion. Pass `nullptr` for `sink_plan_node`
+  //    because the outer pipeline already attributes the full wall-clock time
+  //    of `AdaptiveHashJoinSource::GetData()` (including `EnsureInitialized()`)
+  //    to `hj_node_` (I2 — avoids double-counting build-sink elapsed_ms).
   Pipeline build_pipe(
       std::move(build_side.source), std::move(build_side.ops),
       std::make_unique<HashJoinBuildSink>(hj_state_, std::move(build_keys),
                                           exec_ctx_),
-      build_side.source_plan, std::move(build_side.op_plans), hj_node_,
-      telemetry_, exec_ctx_);
+      build_side.source_plan, std::move(build_side.op_plans),
+      /*sink_plan_node=*/nullptr, telemetry_, exec_ctx_);
   for (auto& g : build_guards) {
     build_pipe.AddEmptyBuildGuard(std::move(g.state), g.plan_node);
   }
   if (Status st = build_pipe.Execute(); !st.ok()) {
     return st;
+  }
+
+  // Empty-build short-circuit after build finalization (I4): catches builds
+  // whose rows were all NULL on non-null-safe join keys (`build_ht.Empty()`)
+  // before lowering or executing unmaterialized probe dependency pipelines.
+  if (!do_swap && (exec_ctx_ == nullptr || exec_ctx_->enable_aqe) &&
+      empty_build_skip_safe_ && hj_state_->build_finalized &&
+      !hj_state_->spilled &&
+      (hj_state_->total_build_rows == 0 || hj_state_->build_ht.Empty())) {
+    if (telemetry_ != nullptr) {
+      telemetry_->RecordAqeAction(
+          hj_node_, static_cast<uint8_t>(AqeActionFlags::EMPTY_BUILD_SKIP));
+    }
+    finished_ = true;
+    Close();
+    return Status::Ok();
   }
 
   if (!do_swap) {

@@ -290,6 +290,17 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
         AnalyzePspSensitivity(*bound, *db->catalog(), /*snapshot_read_ts=*/0);
     EXPECT_FALSE(old_prof.is_sensitive);
   }
+
+  // 9. Review hardening (M4): type-changing cast on an indexed column
+  //    (`ts::TEXT >= $1`) disables B-tree index usage and must NOT trigger
+  //    false-positive single-table PSP sensitivity.
+  {
+    auto bound = BindSql(*db, "SELECT id FROM orders WHERE ts::TEXT >= $1",
+                         {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(bound, nullptr);
+    EXPECT_FALSE(
+        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts).is_sensitive);
+  }
 }
 
 // =============================================================================

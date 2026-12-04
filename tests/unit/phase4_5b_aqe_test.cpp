@@ -569,6 +569,52 @@ TEST(Phase45bAqeTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) {
     EXPECT_EQ(qr.rows.size(), 7u);
   }
 
+  // 7. Review hardening (I4): materialized build with non-zero rows whose join
+  //    keys are ALL NULL (`build_ht.Empty() == true`) triggers
+  //    `aqe=[empty-build-skip]` inside `AdaptiveHashJoinSource`.
+  {
+    const std::string null_build_sql =
+        "WITH b AS MATERIALIZED ("
+        "  SELECT id, NULL::INT AS k FROM aqe3_build WHERE id <= 5"
+        ") "
+        "SELECT COUNT(*) FROM b JOIN aqe3_probe p ON b.k = p.k";
+    const std::string plan = ExplainText(sess, null_build_sql, /*analyze=*/true);
+    EXPECT_NE(plan.find("aqe=[empty-build-skip]"), std::string::npos) << plan;
+    auto qr = ExecQuery(sess, null_build_sql);
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
+  }
+
+  // 8. Review hardening (I3): `RECURSIVE_UNION` on probe side is excluded from
+  //    `AdaptiveHashJoinSource` (`SubtreeHasForbiddenAdaptiveChild`).
+  {
+    const std::string rec_sql =
+        "WITH RECURSIVE r(n) AS ("
+        "  SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10"
+        "), b AS MATERIALIZED (SELECT id, k FROM aqe3_build) "
+        "SELECT COUNT(*) FROM b JOIN r ON b.k = r.n";
+    const std::string plan = ExplainText(sess, rec_sql, /*analyze=*/true);
+    EXPECT_EQ(plan.find("build-probe-swap"), std::string::npos) << plan;
+    auto qr = ExecQuery(sess, rec_sql);
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_GT(qr.rows[0][0].GetInt8(), 0);
+  }
+
+  // 9. Review hardening (M3): `INSERT ... SELECT` root pipeline attaches
+  //    `EmptyBuildGuard` and skips probe scan cleanly on empty build.
+  {
+    ExecOk(sess, "CREATE TABLE aqe3_ins_dst (id INT PRIMARY KEY)");
+    const std::string ins_sql =
+        "INSERT INTO aqe3_ins_dst "
+        "SELECT p.id FROM aqe3_build b JOIN aqe3_probe p ON b.k = p.k "
+        "WHERE b.v = -999";
+    const std::string plan = ExplainText(sess, ins_sql, /*analyze=*/true);
+    EXPECT_NE(plan.find("aqe=[empty-build-skip]"), std::string::npos) << plan;
+    auto qr = ExecQuery(sess, "SELECT COUNT(*) FROM aqe3_ins_dst");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
+  }
+
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
