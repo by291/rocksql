@@ -1709,9 +1709,14 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
     }
   }
 
+  JoinCostContext join_ctx;
+  join_ctx.catalog = ctx.catalog;
+  join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
+  join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
+  join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
   return CostModel::EstimateLogicalJoinBaseline(
       join.join_type, l_est, r_est, join.condition.get(), combined_stats,
-      has_equi, ctx.config, has_null_safe_equi);
+      has_equi, ctx.config, has_null_safe_equi, &join_ctx);
 }
 
 // Recursively selects the cheapest access path (`LogicalIndexScan` vs

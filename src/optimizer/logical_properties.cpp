@@ -1694,11 +1694,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       } else {
         const CostEstimate l_est{left.estimated_rows, left.estimated_rows};
         const CostEstimate r_est{right.estimated_rows, right.estimated_rows};
+        JoinCostContext join_ctx;
+        join_ctx.catalog = catalog_;
+        join_ctx.snapshot_read_ts = snapshot_read_ts_;
         out.estimated_rows =
             EstimateJoinStepLogical(join.join_type, l_est, r_est,
                                     join.condition.get(), combined_for_est,
                                     /*is_hash_join=*/true,
-                                    kDefaultCostParameters, sel_cfg_)
+                                    kDefaultCostParameters, sel_cfg_, &join_ctx)
                 .rows;
       }
 

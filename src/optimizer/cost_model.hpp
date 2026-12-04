@@ -64,6 +64,21 @@ struct ColumnStatSource {
 // `ColumnBinding` (used by logical optimizer passes before physical lowering).
 using LogicalColumnStatMap = std::unordered_map<ColumnBinding, ColumnStatSource>;
 
+// Per-join metadata passed into `EstimateJoinStep*` and
+// `EstimateLogicalJoinBaseline` to support MVCC-safe FK-PK join cardinality
+// estimation, width-aware build-side orientation, `work_mem` spill cliffs, and
+// parallel DOP/`Combine` cost modeling across both logical and physical plans.
+struct JoinCostContext {
+  const Catalog* catalog = nullptr;
+  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+  uint64_t work_mem_bytes = kDefaultWorkMemBytes;
+  uint32_t max_parallel_workers = 1;
+  double left_width_bytes = 64.0;
+  double right_width_bytes = 64.0;
+  bool left_parallel_eligible = false;
+  bool right_parallel_eligible = false;
+};
+
 // Physical CTE producer statistics summary propagated from
 // `PhysicalCteAnchorNode` / `PhysicalRecursiveUnionNode` to downstream
 // `PhysicalCteScanNode` / `PhysicalWorkTableScanNode` operators.
@@ -155,7 +170,8 @@ class CostModel {
       const CostEstimate& right_est, const BoundExpr* condition,
       const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
       const CostParameters& params = kDefaultCostParameters,
-      SelectivityConfig sel_cfg = {});
+      SelectivityConfig sel_cfg = {},
+      const JoinCostContext* join_ctx = nullptr);
 
   // Estimates selectivity in `[0.0, 1.0]` for a logical predicate evaluated
   // against `LogicalColumnStatMap` (keyed by `ColumnBinding`).
@@ -192,7 +208,8 @@ class CostModel {
       const CostEstimate& right_est, const BoundExpr* condition,
       const LogicalColumnStatMap& combined_sources, bool is_hash_join,
       const CostParameters& params = kDefaultCostParameters,
-      SelectivityConfig sel_cfg = {});
+      SelectivityConfig sel_cfg = {},
+      const JoinCostContext* join_ctx = nullptr);
 
   // Toggle-aware logical join baseline cost for candidate comparisons in
   // `join_order` and `index_selection` (when `enable_hashjoin == false`, prices
@@ -204,7 +221,8 @@ class CostModel {
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
       const LogicalColumnStatMap& combined_sources, bool has_equi,
-      const OptimizerConfig& cfg, bool has_null_safe_equi = false);
+      const OptimizerConfig& cfg, bool has_null_safe_equi = false,
+      const JoinCostContext* join_ctx = nullptr);
 
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(

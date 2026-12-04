@@ -2402,7 +2402,8 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
                                const typename Traits::Map& combined_sources,
                                bool is_hash_join,
                                const CostParameters& params,
-                               SelectivityConfig sel_cfg = {}) {
+                               SelectivityConfig sel_cfg = {},
+                               const JoinCostContext* join_ctx = nullptr) {
   const double l_rows = std::max(0.0, left_est.rows);
   const double r_rows = std::max(0.0, right_est.rows);
 
@@ -2422,7 +2423,9 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
     CollectAndConjunctViews(condition, &conjuncts);
 
     double total_sel = 1.0;
+    std::vector<EquiJoinPairSpec> equi_pairs;
     std::vector<const BoundExpr*> residual_conjuncts;
+    equi_pairs.reserve(conjuncts.size());
     residual_conjuncts.reserve(conjuncts.size());
 
     for (const BoundExpr* c : conjuncts) {
@@ -2431,7 +2434,8 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
       }
       if (c->kind == BoundExprKind::BINARY) {
         const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-        if (bin.op == BinaryOp::EQ) {
+        if (bin.op == BinaryOp::EQ ||
+            bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
           const auto* l_ref = UnwrapCastColumnRef(bin.left.get());
           const auto* r_ref = UnwrapCastColumnRef(bin.right.get());
           typename Traits::Key l_key{};
@@ -2443,14 +2447,30 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
                 Traits::Find(l_key, combined_sources);
             const ColumnStatSource* r_src =
                 Traits::Find(r_key, combined_sources);
-            total_sel *=
-                EstimateEquiJoinPairSelectivity(l_src, r_src, l_rows, r_rows);
+            const bool fk_cast_safe =
+                (UnwrapLosslessJoinColRef(bin.left.get()) != nullptr &&
+                 UnwrapLosslessJoinColRef(bin.right.get()) != nullptr);
+            equi_pairs.push_back(EquiJoinPairSpec{
+                l_src,
+                r_src,
+                bin.op == BinaryOp::IS_NOT_DISTINCT_FROM,
+                fk_cast_safe,
+            });
             continue;
           }
         }
       }
 
       residual_conjuncts.push_back(c);
+    }
+
+    if (!equi_pairs.empty()) {
+      const Catalog* catalog = (join_ctx != nullptr) ? join_ctx->catalog : nullptr;
+      const uint64_t snapshot_ts =
+          (join_ctx != nullptr) ? join_ctx->snapshot_read_ts
+                                : std::numeric_limits<uint64_t>::max();
+      total_sel *= EstimateEquiJoinPairsSelectivity(
+          equi_pairs, l_rows, r_rows, catalog, snapshot_ts);
     }
 
     // Evaluate all non-equijoin `ON` conjuncts together through
@@ -2574,6 +2594,34 @@ void ApplyFilterPinnedConstantsT(const BoundExpr* predicate,
 }
 
 }  // namespace
+
+const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
+    const BoundExpr* expr) noexcept {
+  while (expr != nullptr) {
+    if (expr->kind == BoundExprKind::COLUMN_REF) {
+      return static_cast<const BoundColumnRefExpr*>(expr);
+    }
+    if (expr->kind == BoundExprKind::CAST) {
+      const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+      if (cast.arg == nullptr) {
+        return nullptr;
+      }
+      const LogicalType& from = cast.arg->return_type;
+      const LogicalType& to = cast.return_type;
+      // Allow identity casts and lossless `INT4 -> INT8` widening only; reject
+      // narrowing/lossy casts (e.g. `INT8 -> INT4`, `TIMESTAMP -> DATE`).
+      const bool lossless =
+          (from == to) || (from.id == TypeId::INT4 && to.id == TypeId::INT8);
+      if (!lossless) {
+        return nullptr;
+      }
+      expr = cast.arg.get();
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
 
 const ColumnStats* FindColumnStats(const TableStats& tbl_stats,
                                    uint32_t col_id) noexcept {
@@ -3082,20 +3130,254 @@ CostEstimate EstimateJoinStepPhysical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
-    const CostParameters& params, SelectivityConfig sel_cfg) {
+    const CostParameters& params, SelectivityConfig sel_cfg,
+    const JoinCostContext* join_ctx) {
   return EstimateJoinStepT<PhysicalColLookup>(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
-      params, sel_cfg);
+      params, sel_cfg, join_ctx);
 }
 
 CostEstimate EstimateJoinStepLogical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool is_hash_join,
-    const CostParameters& params, SelectivityConfig sel_cfg) {
+    const CostParameters& params, SelectivityConfig sel_cfg,
+    const JoinCostContext* join_ctx) {
   return EstimateJoinStepT<LogicalColLookup>(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
-      params, sel_cfg);
+      params, sel_cfg, join_ctx);
+}
+
+double EstimateEquiJoinPairsSelectivity(
+    const std::vector<EquiJoinPairSpec>& pairs, double left_rows,
+    double right_rows, const Catalog* catalog, uint64_t snapshot_read_ts) {
+  if (pairs.empty()) {
+    return 1.0;
+  }
+
+  const size_t n = pairs.size();
+  std::vector<bool> consumed(n, false);
+  double total_sel = 1.0;
+
+  // ---------------------------------------------------------------------------
+  // Stage 1: Both-sides-pinned constant fast-path & contradiction check.
+  // ---------------------------------------------------------------------------
+  // Must execute BEFORE FK-PK matching so contradictory constants (`o.a = 1
+  // AND p.a = 2`) always yield `0.0` and EC-pushed composite FK prefixes
+  // (`o.a = 1 AND p.a = 1`) do not over-divide by full base `N_parent`.
+  for (size_t i = 0; i < n; ++i) {
+    const ColumnStatSource* l_src = pairs[i].left_src;
+    const ColumnStatSource* r_src = pairs[i].right_src;
+    if (l_src != nullptr && r_src != nullptr &&
+        l_src->pinned_constant.has_value() &&
+        r_src->pinned_constant.has_value()) {
+      const double sel = EstimateEquiJoinPairSelectivity(l_src, r_src,
+                                                         left_rows, right_rows);
+      if (sel <= 0.0) {
+        return 0.0;
+      }
+      total_sel *= sel;
+      consumed[i] = true;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 2: MVCC-safe single & composite FK-PK referential-integrity matching.
+  // ---------------------------------------------------------------------------
+  if (catalog != nullptr) {
+    // Memoize `Catalog::GetTableById` per call so multi-column FKs look up
+    // each child table at most once.
+    std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
+        table_cache;
+    auto get_table = [&](uint32_t tid) -> const TableCatalogEntry* {
+      auto [it, inserted] = table_cache.try_emplace(tid, nullptr);
+      if (inserted) {
+        if (auto res = catalog->GetTableById(tid); res.ok()) {
+          it->second = std::move(res).value();
+        }
+      }
+      return it->second.get();
+    };
+
+    struct FkCandidateMatch {
+      std::vector<size_t> pair_indices;
+      uint32_t fk_id = 0;
+      double selectivity = 1.0;
+    };
+
+    // Greedily consume the largest-arity matching FK constraint (tie-broken by
+    // lowest `fk_id`) until no unconsumed non-null-safe FK group remains.
+    while (true) {
+      std::optional<FkCandidateMatch> best_match;
+
+      // Examine both directed orientations (`dir == 0`: left=child, right=parent;
+      // `dir == 1`: right=child, left=parent).
+      struct DirectedKey {
+        uint64_t child_scan = 0;
+        uint32_t child_tid = 0;
+        uint64_t parent_scan = 0;
+        uint32_t parent_tid = 0;
+
+        bool operator<(const DirectedKey& o) const noexcept {
+          if (child_scan != o.child_scan) return child_scan < o.child_scan;
+          if (child_tid != o.child_tid) return child_tid < o.child_tid;
+          if (parent_scan != o.parent_scan) return parent_scan < o.parent_scan;
+          return parent_tid < o.parent_tid;
+        }
+      };
+
+      struct DirectedPair {
+        size_t pair_idx = 0;
+        const ColumnStatSource* child_src = nullptr;
+        const ColumnStatSource* parent_src = nullptr;
+      };
+
+      std::map<DirectedKey, std::vector<DirectedPair>> groups;
+      for (size_t i = 0; i < n; ++i) {
+        if (consumed[i] || pairs[i].null_safe || !pairs[i].fk_cast_safe) {
+          continue;
+        }
+        const ColumnStatSource* l_src = pairs[i].left_src;
+        const ColumnStatSource* r_src = pairs[i].right_src;
+        if (l_src == nullptr || r_src == nullptr ||
+            l_src->scan_instance_id == 0 || r_src->scan_instance_id == 0 ||
+            l_src->table_id == 0 || r_src->table_id == 0 ||
+            l_src->scan_instance_id == r_src->scan_instance_id) {
+          continue;
+        }
+
+        groups[DirectedKey{l_src->scan_instance_id, l_src->table_id,
+                           r_src->scan_instance_id, r_src->table_id}]
+            .push_back(DirectedPair{i, l_src, r_src});
+        groups[DirectedKey{r_src->scan_instance_id, r_src->table_id,
+                           l_src->scan_instance_id, l_src->table_id}]
+            .push_back(DirectedPair{i, r_src, l_src});
+      }
+
+      for (const auto& [gkey, gpairs] : groups) {
+        const TableCatalogEntry* child_table = get_table(gkey.child_tid);
+        if (child_table == nullptr || child_table->foreign_keys.empty()) {
+          continue;
+        }
+
+        for (const ForeignKeyConstraintDef& fk : child_table->foreign_keys) {
+          if (fk.created_commit_ts > snapshot_read_ts ||
+              fk.ref_table_id != gkey.parent_tid || fk.col_ids.empty() ||
+              fk.col_ids.size() != fk.ref_col_ids.size() ||
+              fk.col_ids.size() > gpairs.size()) {
+            continue;
+          }
+
+          std::vector<size_t> matched_indices;
+          matched_indices.reserve(fk.col_ids.size());
+          double child_non_null = 1.0;
+          const TableStats* parent_tbl_stats = nullptr;
+          bool all_matched = true;
+
+          for (size_t k = 0; k < fk.col_ids.size(); ++k) {
+            const DirectedPair* hit = nullptr;
+            for (const DirectedPair& dp : gpairs) {
+              if (dp.child_src->col_id == fk.col_ids[k] &&
+                  dp.parent_src->col_id == fk.ref_col_ids[k]) {
+                hit = &dp;
+                break;
+              }
+            }
+            if (hit == nullptr) {
+              all_matched = false;
+              break;
+            }
+            matched_indices.push_back(hit->pair_idx);
+
+            // PostgreSQL `MATCH SIMPLE`: a child row joins only if every FK
+            // column is non-NULL (a column pinned to a non-NULL constant has
+            // effective null_frac = 0).
+            if (!hit->child_src->pinned_constant.has_value() &&
+                hit->child_src->col_stats.has_value()) {
+              child_non_null *=
+                  (1.0 - std::clamp(hit->child_src->col_stats->null_frac, 0.0,
+                                    1.0));
+            }
+            if (parent_tbl_stats == nullptr &&
+                hit->parent_src->table_stats.has_value()) {
+              parent_tbl_stats = &(*hit->parent_src->table_stats);
+            }
+          }
+
+          if (!all_matched) {
+            continue;
+          }
+
+          // Prefer zero-copy `parent_src->table_stats`; only consult `catalog`
+          // if absent on the `ColumnStatSource`.
+          std::optional<TableStats> fallback_parent_stats;
+          if (parent_tbl_stats == nullptr) {
+            fallback_parent_stats = catalog->GetTableStats(gkey.parent_tid);
+            if (fallback_parent_stats.has_value()) {
+              parent_tbl_stats = &(*fallback_parent_stats);
+            }
+          }
+          if (parent_tbl_stats == nullptr) {
+            continue;
+          }
+
+          const double sel_fk =
+              (parent_tbl_stats->row_count == 0)
+                  ? 0.0
+                  : std::clamp(
+                        child_non_null /
+                            static_cast<double>(parent_tbl_stats->row_count),
+                        0.0, 1.0);
+
+          const bool better =
+              !best_match.has_value() ||
+              matched_indices.size() > best_match->pair_indices.size() ||
+              (matched_indices.size() == best_match->pair_indices.size() &&
+               fk.fk_id < best_match->fk_id);
+          if (better) {
+            best_match = FkCandidateMatch{std::move(matched_indices), fk.fk_id,
+                                          sel_fk};
+          }
+        }
+      }
+
+      if (!best_match.has_value()) {
+        break;
+      }
+
+      total_sel *= best_match->selectivity;
+      for (size_t idx : best_match->pair_indices) {
+        consumed[idx] = true;
+      }
+      if (total_sel <= 0.0) {
+        return 0.0;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 3: Remaining unconsumed equi-join pairs via standard MCV / NDV model.
+  // ---------------------------------------------------------------------------
+  for (size_t i = 0; i < n; ++i) {
+    if (consumed[i]) {
+      continue;
+    }
+    double pair_sel = EstimateEquiJoinPairSelectivity(
+        pairs[i].left_src, pairs[i].right_src, left_rows, right_rows);
+    if (pairs[i].null_safe && pairs[i].left_src != nullptr &&
+        pairs[i].right_src != nullptr &&
+        pairs[i].left_src->col_stats.has_value() &&
+        pairs[i].right_src->col_stats.has_value()) {
+      const double l_nf =
+          std::clamp(pairs[i].left_src->col_stats->null_frac, 0.0, 1.0);
+      const double r_nf =
+          std::clamp(pairs[i].right_src->col_stats->null_frac, 0.0, 1.0);
+      pair_sel = std::clamp(pair_sel + l_nf * r_nf, 0.0, 1.0);
+    }
+    total_sel *= pair_sel;
+  }
+
+  return std::clamp(total_sel, 0.0, 1.0);
 }
 
 void ApplyFilterPinnedConstantsPhysical(

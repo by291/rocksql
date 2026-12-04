@@ -1175,9 +1175,15 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       seqscan_penalty(right_base.node.get());
 
   const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx.config);
+  JoinCostContext join_ctx;
+  join_ctx.catalog = lctx.opt_ctx.catalog;
+  join_ctx.snapshot_read_ts = lctx.opt_ctx.snapshot_read_ts;
+  join_ctx.work_mem_bytes = lctx.opt_ctx.config.work_mem_bytes;
+  join_ctx.max_parallel_workers = lctx.opt_ctx.config.max_parallel_workers;
   const CostEstimate hash_est = CostModel::EstimateLogicalJoinStep(
       join.join_type, l_base_est, r_base_est, join.condition.get(),
-      combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg);
+      combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg,
+      &join_ctx);
   const double hash_eff_cost =
       effective_join_cost(hash_est, /*satisfies=*/false) +
       base_seqscan_penalty +
@@ -1351,7 +1357,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   if (!toggles.enable_hashjoin) {
     const CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
         join.join_type, l_base_est, r_base_est, join.condition.get(),
-        combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg);
+        combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg,
+        &join_ctx);
     nlj_eff_cost =
         effective_join_cost(nlj_est, /*satisfies=*/false) +
         base_seqscan_penalty +

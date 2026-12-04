@@ -343,17 +343,24 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   AppendSpanningEcEdges(ec_info, left.leaf_set, right.leaf_set, &cond_exprs,
                         &any_equi, &touches_both);
 
+  JoinCostContext join_ctx;
+  join_ctx.catalog = ctx.catalog;
+  join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
+  join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
+  join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
+
   *out_connected = touches_both;
   if (!touches_both) {
     return CostModel::EstimateLogicalJoinBaseline(
         JoinType::CROSS, left.est, right.est, nullptr, combined_stats,
-        /*has_equi=*/false, ctx.config);
+        /*has_equi=*/false, ctx.config, /*has_null_safe_equi=*/false,
+        &join_ctx);
   }
 
   auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
   CostEstimate best_est = CostModel::EstimateLogicalJoinBaseline(
       JoinType::INNER, left.est, right.est, combined_cond.get(), combined_stats,
-      any_equi, ctx.config, any_null_safe_equi);
+      any_equi, ctx.config, any_null_safe_equi, &join_ctx);
 
   const bool inlj_allowed = ctx.config.toggles.enable_inlj &&
                             ctx.config.toggles.enable_nestloop &&

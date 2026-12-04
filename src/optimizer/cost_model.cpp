@@ -628,10 +628,11 @@ CostEstimate CostModel::EstimateJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
-    const CostParameters& params, SelectivityConfig sel_cfg) {
+    const CostParameters& params, SelectivityConfig sel_cfg,
+    const JoinCostContext* join_ctx) {
   return optimizer_detail::EstimateJoinStepPhysical(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
-      params, sel_cfg);
+      params, sel_cfg, join_ctx);
 }
 
 CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
@@ -898,10 +899,16 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           has_equi = true;
         }
       }
+      JoinCostContext join_ctx;
+      join_ctx.catalog = catalog;
+      join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
+      join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
+      join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
                                      has_equi, params,
-                                     SelectivityConfigFrom(ctx.config));
+                                     SelectivityConfigFrom(ctx.config),
+                                     &join_ctx);
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
@@ -1233,6 +1240,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
       double total_sel = 1.0;
       const size_t n_keys = std::min(hj.build_keys.size(), hj.probe_keys.size());
+      std::vector<EquiJoinPairSpec> equi_pairs;
+      equi_pairs.reserve(n_keys);
       for (size_t i = 0; i < n_keys; ++i) {
         const auto* b_ref = UnwrapCastColumnRef(hj.build_keys[i].get());
         const auto* p_ref = UnwrapCastColumnRef(hj.probe_keys[i].get());
@@ -1244,8 +1253,17 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
             (p_ref != nullptr && p_ref->col_idx < probe_srcs.size())
                 ? &probe_srcs[p_ref->col_idx]
                 : nullptr;
-        total_sel *= EstimateEquiJoinPairSelectivity(b_src, p_src, b_est.rows,
-                                                     p_est.rows);
+        const bool null_safe =
+            (i < hj.null_safe_keys.size() && hj.null_safe_keys[i]);
+        const bool fk_cast_safe =
+            (UnwrapLosslessJoinColRef(hj.build_keys[i].get()) != nullptr &&
+             UnwrapLosslessJoinColRef(hj.probe_keys[i].get()) != nullptr);
+        equi_pairs.push_back(
+            EquiJoinPairSpec{b_src, p_src, null_safe, fk_cast_safe});
+      }
+      if (!equi_pairs.empty()) {
+        total_sel *= EstimateEquiJoinPairsSelectivity(
+            equi_pairs, b_est.rows, p_est.rows, catalog, ctx.snapshot_read_ts);
       }
 
       if (hj.residual_condition != nullptr) {
@@ -1323,6 +1341,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
       double total_sel = 1.0;
       const size_t n_keys = std::min(mj.left_keys.size(), mj.right_keys.size());
+      std::vector<EquiJoinPairSpec> equi_pairs;
+      equi_pairs.reserve(n_keys);
       for (size_t i = 0; i < n_keys; ++i) {
         const auto* l_ref = UnwrapCastColumnRef(mj.left_keys[i].get());
         const auto* r_ref = UnwrapCastColumnRef(mj.right_keys[i].get());
@@ -1334,8 +1354,15 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
             (r_ref != nullptr && r_ref->col_idx < right_srcs.size())
                 ? &right_srcs[r_ref->col_idx]
                 : nullptr;
-        total_sel *= EstimateEquiJoinPairSelectivity(l_src, r_src, l_est.rows,
-                                                     r_est.rows);
+        const bool fk_cast_safe =
+            (UnwrapLosslessJoinColRef(mj.left_keys[i].get()) != nullptr &&
+             UnwrapLosslessJoinColRef(mj.right_keys[i].get()) != nullptr);
+        equi_pairs.push_back(
+            EquiJoinPairSpec{l_src, r_src, /*null_safe=*/false, fk_cast_safe});
+      }
+      if (!equi_pairs.empty()) {
+        total_sel *= EstimateEquiJoinPairsSelectivity(
+            equi_pairs, l_est.rows, r_est.rows, catalog, ctx.snapshot_read_ts);
       }
 
       if (mj.residual_condition != nullptr) {
@@ -1383,9 +1410,14 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       auto r_srcs = ResolvePhysicalColumnSourcesImpl(
           *nlj.children[1], catalog, ctx.physical_cte_stats, &next_scan_id);
       combined.insert(combined.end(), r_srcs.begin(), r_srcs.end());
+      JoinCostContext join_ctx;
+      join_ctx.catalog = catalog;
+      join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
+      join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
+      join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
       return EstimateJoinStep(nlj.join_type, l_est, r_est, nlj.condition.get(),
                               combined, /*is_hash_join=*/false, params,
-                              sel_cfg);
+                              sel_cfg, &join_ctx);
     }
 
     case PhysicalPlanKind::DEPENDENT_JOIN: {
@@ -1666,23 +1698,25 @@ CostEstimate CostModel::EstimateLogicalJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool is_hash_join,
-    const CostParameters& params, SelectivityConfig sel_cfg) {
+    const CostParameters& params, SelectivityConfig sel_cfg,
+    const JoinCostContext* join_ctx) {
   return optimizer_detail::EstimateJoinStepLogical(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
-      params, sel_cfg);
+      params, sel_cfg, join_ctx);
 }
 
 CostEstimate CostModel::EstimateLogicalJoinBaseline(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool has_equi,
-    const OptimizerConfig& cfg, bool has_null_safe_equi) {
+    const OptimizerConfig& cfg, bool has_null_safe_equi,
+    const JoinCostContext* join_ctx) {
   const CostParameters& params = cfg.cost;
   const SelectivityConfig sel_cfg = SelectivityConfigFrom(cfg);
   if (!has_equi) {
     CostEstimate nlj_est = EstimateLogicalJoinStep(
         join_type, left_est, right_est, condition, combined_sources,
-        /*is_hash_join=*/false, params, sel_cfg);
+        /*is_hash_join=*/false, params, sel_cfg, join_ctx);
     if (!cfg.toggles.enable_nestloop) {
       nlj_est.cost += params.disable_cost;
     }
@@ -1691,7 +1725,7 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
 
   CostEstimate hash_est = EstimateLogicalJoinStep(
       join_type, left_est, right_est, condition, combined_sources,
-      /*is_hash_join=*/true, params, sel_cfg);
+      /*is_hash_join=*/true, params, sel_cfg, join_ctx);
   if (cfg.toggles.enable_hashjoin) {
     return hash_est;
   }
@@ -1705,7 +1739,7 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
 
   CostEstimate nlj_est = EstimateLogicalJoinStep(
       join_type, left_est, right_est, condition, combined_sources,
-      /*is_hash_join=*/false, params, sel_cfg);
+      /*is_hash_join=*/false, params, sel_cfg, join_ctx);
   const double nlj_penalized =
       nlj_est.cost + (cfg.toggles.enable_nestloop ? 0.0 : params.disable_cost);
   if (nlj_penalized < best.cost) {

@@ -52,23 +52,48 @@ using SelectivityConfig = rocksql::SelectivityConfig;
     const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
     double base_rows, SelectivityConfig sel_cfg = {});
 
+// Describes one equi-join key pair `(left_src, right_src)` for unified
+// FK-PK referential-integrity + MCV/NDV join selectivity estimation.
+struct EquiJoinPairSpec {
+  const ColumnStatSource* left_src = nullptr;
+  const ColumnStatSource* right_src = nullptr;
+  bool null_safe = false;     // `true` for `IS NOT DISTINCT FROM` (no FK-PK)
+  bool fk_cast_safe = true;   // `false` if wrapped in a lossy narrowing cast
+};
+
+// Unwraps a direct `BoundColumnRefExpr` or lossless identity / integer-widening
+// cast (`INT4 -> INT8`) safe for FK-PK join key matching. Returns `nullptr` for
+// lossy narrowing casts (`INT8 -> INT4`, `TIMESTAMP -> DATE`, etc.).
+[[nodiscard]] const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
+    const BoundExpr* expr) noexcept;
+
 [[nodiscard]] double EstimateEquiJoinPairSelectivity(
     const ColumnStatSource* l_src, const ColumnStatSource* r_src,
     double l_rows, double r_rows);
+
+// Estimates combined selectivity for a list of equi-join key pairs, applying
+// pinned-constant short-circuiting first, then MVCC-safe single/composite FK-PK
+// referential-integrity matching, then per-pair MCV/NDV estimation.
+[[nodiscard]] double EstimateEquiJoinPairsSelectivity(
+    const std::vector<EquiJoinPairSpec>& pairs, double left_rows,
+    double right_rows, const Catalog* catalog = nullptr,
+    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 [[nodiscard]] CostEstimate EstimateJoinStepPhysical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
     const CostParameters& params = kDefaultCostParameters,
-    SelectivityConfig sel_cfg = {});
+    SelectivityConfig sel_cfg = {},
+    const JoinCostContext* join_ctx = nullptr);
 
 [[nodiscard]] CostEstimate EstimateJoinStepLogical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool is_hash_join,
     const CostParameters& params = kDefaultCostParameters,
-    SelectivityConfig sel_cfg = {});
+    SelectivityConfig sel_cfg = {},
+    const JoinCostContext* join_ctx = nullptr);
 
 [[nodiscard]] std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,
