@@ -100,6 +100,9 @@ struct OptimizerConfig {
   uint64_t work_mem_bytes = kDefaultWorkMemBytes;
   uint32_t max_parallel_workers = kDefaultMaxParallelWorkersPerGather;
   uint32_t max_rewrite_iterations = kDefaultMaxRewriteIterations;
+  // Minimum deduplicated constant count for rewriting an un-indexed or
+  // oversized `IN` / `NOT IN` predicate into `HashJoin(SEMI/ANTI, Values)`.
+  uint32_t large_in_hash_join_threshold = 64;
 
   bool operator==(const OptimizerConfig&) const = default;
 };

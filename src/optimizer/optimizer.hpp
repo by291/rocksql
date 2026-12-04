@@ -135,6 +135,12 @@ class Optimizer {
     std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
+// Stage 3 post-index rewrite upgrading remaining large homogeneous constant
+// `IN (...)` (`OR` of `=`) and `NOT IN (...)` (`AND` of `<>`) chains into
+// `LogicalJoin(SEMI/ANTI, ..., LogicalValues)` when `enable_hashjoin` is on.
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> RewriteLargeInListsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+
 // -----------------------------------------------------------------------------
 // PreparedStatement Custom-Plan Parameter Substitution & Dependency Collection
 // -----------------------------------------------------------------------------

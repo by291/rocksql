@@ -794,4 +794,222 @@ TEST(Phase42aRewritesTest,
   }
 }
 
+TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
+  auto dir = FreshTestDir("rocksql_p42a_large_in");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE t (id INT PRIMARY KEY, u INT, v INT)");
+  ExecOk(*sess,
+         "INSERT INTO t SELECT g, "
+         "CASE WHEN g % 50 = 0 THEN NULL ELSE g END, g "
+         "FROM generate_series(1, 1500) AS g");
+  ExecOk(*sess, "ANALYZE t");
+
+  auto make_int_list = [](int start, int end, bool add_null = false) {
+    std::string s;
+    for (int i = start; i <= end; ++i) {
+      if (!s.empty()) s += ", ";
+      s += std::to_string(i);
+    }
+    if (add_null) {
+      s += ", NULL";
+    }
+    return s;
+  };
+
+  auto has_join_type = [](const LogicalPlanNode* root, JoinType target) {
+    bool found = false;
+    std::function<void(const LogicalPlanNode*)> walk =
+        [&](const LogicalPlanNode* n) {
+          if (n == nullptr || found) return;
+          if (n->kind == LogicalPlanKind::JOIN &&
+              static_cast<const LogicalJoin&>(*n).join_type == target) {
+            found = true;
+            return;
+          }
+          for (const auto& ch : n->children) walk(ch.get());
+        };
+    walk(root);
+    return found;
+  };
+
+  // 1. Unindexed `u IN (1..100)` (`>= 64`) rewrites to `LogicalJoin(SEMI)`
+  //    over `LogicalValues`, and matches exact rows (excluding `u IS NULL`).
+  {
+    const std::string sql =
+        "SELECT id FROM t WHERE u IN (" + make_int_list(1, 100) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_TRUE(has_join_type(opt.get(), JoinType::SEMI));
+    EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::VALUES), nullptr);
+
+    auto res = ExecOk(*sess, sql);
+    // 1..100 has 50 and 100 set to NULL -> 98 matching rows.
+    EXPECT_EQ(res.rows.size(), 98u);
+  }
+
+  // 2. Indexed PK `id IN (1..100)` (`<= 1024`) stays multi-range `IndexScan`
+  //    (NOT rewritten to `SEMI` join!).
+  {
+    const std::string sql =
+        "SELECT id FROM t WHERE id IN (" + make_int_list(1, 100) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
+    EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::INDEX_SCAN), nullptr);
+  }
+
+  // 3. Oversized PK `id IN (1..1200)` (`> 1024`) rewrites to `SEMI` join over
+  //    `LogicalValues(1200)` and returns exact 1200 rows.
+  {
+    const std::string sql =
+        "SELECT COUNT(*) FROM t WHERE id IN (" + make_int_list(1, 1200) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_TRUE(has_join_type(opt.get(), JoinType::SEMI));
+
+    auto res = ExecOk(*sess, sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt8(), 1200);
+  }
+
+  // 4. Duplicate constants (`u IN (1, 1, ..., 1)` x 100) deduplicate to 1 (<64)
+  //    and do NOT rewrite to `SEMI` join.
+  {
+    std::string dups;
+    for (int i = 0; i < 100; ++i) {
+      if (i > 0) dups += ", ";
+      dups += "1";
+    }
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, "SELECT id FROM t WHERE u IN (" + dups + ")",
+                           ctx);
+    EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
+  }
+
+  // 5. `enable_hashjoin = false` disables `SEMI`/`ANTI` rewrite completely.
+  {
+    const std::string sql =
+        "SELECT id FROM t WHERE u IN (" + make_int_list(1, 100) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.config.toggles.enable_hashjoin = false;
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
+  }
+
+  // 6. `IN` with `NULL`: `u IN (1..80, NULL)` rewrites to `SEMI` over 80
+  //    non-NULL values; `u IS NULL` rows are rejected (50 is NULL -> 79 rows).
+  {
+    const std::string sql =
+        "SELECT COUNT(*) FROM t WHERE u IN (" +
+        make_int_list(1, 80, /*add_null=*/true) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_TRUE(has_join_type(opt.get(), JoinType::SEMI));
+
+    auto res = ExecOk(*sess, sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt8(), 79);
+  }
+
+  // 7. `NOT IN` without `NULL`: `u NOT IN (1..80)` rewrites to `ANTI` join
+  //    with `u IS NOT NULL` guard and strictly excludes all 30 `u IS NULL` rows!
+  {
+    const std::string sql =
+        "SELECT COUNT(*) FROM t WHERE u NOT IN (" + make_int_list(1, 80) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, sql, ctx);
+    EXPECT_TRUE(has_join_type(opt.get(), JoinType::ANTI));
+
+    auto res = ExecOk(*sess, sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    // 1500 total - 30 NULLs (multiples of 50) - 79 matched non-NULLs = 1391.
+    EXPECT_EQ(res.rows[0][0].GetInt8(), 1391);
+  }
+
+  // 8. `NOT IN` with `NULL`:
+  //    (a) Pure `u NOT IN (1..80, NULL)` folds to empty `LogicalValues` (0 rows).
+  //    (b) With unsafe sibling `u NOT IN (1, NULL) AND 10 / v > 1` on `(u=2,v=0)`
+  //        MUST NOT fold to `FALSE` (still raises `22012`!).
+  {
+    const std::string sql =
+        "SELECT id FROM t WHERE u NOT IN (" +
+        make_int_list(1, 80, /*add_null=*/true) + ")";
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(*db, sql, ctx);
+    const auto* vals = static_cast<const LogicalValues*>(
+        FindFirstNode(opt.get(), LogicalPlanKind::VALUES));
+    ASSERT_NE(vals, nullptr);
+    EXPECT_TRUE(vals->rows.empty());
+
+    auto res = ExecOk(*sess, sql);
+    EXPECT_TRUE(res.rows.empty());
+
+    ExecOk(*sess, "CREATE TABLE ni_fault (id INT PRIMARY KEY, u INT, v INT)");
+    ExecOk(*sess, "INSERT INTO ni_fault VALUES (1, 2, 0)");
+    auto err = sess->Execute(
+        "SELECT id FROM ni_fault WHERE u NOT IN (1, NULL) AND 10 / v > 1");
+    ASSERT_FALSE(err.ok());
+    EXPECT_EQ(err.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  }
+
+  // 9. Faulting LHS + guard ordering (Review Focus #5):
+  //    - `x <> 0 AND (10 / x) IN (1..80)` MUST NOT rewrite faulting LHS and
+  //      must NOT throw `22012` on `x = 0`.
+  //    - `10 / x > 1 AND u IN (1..80)` MUST keep `10 / x > 1` below `SEMI`
+  //      so `(x = 0, u = 999)` still raises `22012`!
+  {
+    ExecOk(*sess, "CREATE TABLE lhs_guard (id INT PRIMARY KEY, x INT, u INT)");
+    ExecOk(*sess, "INSERT INTO lhs_guard VALUES (1, 0, 999), (2, 2, 5)");
+
+    const std::string list80 = make_int_list(1, 80);
+    auto ok_res = ExecOk(
+        *sess,
+        "SELECT id FROM lhs_guard WHERE x <> 0 AND (10 / x) IN (" + list80 +
+            ")");
+    ASSERT_EQ(ok_res.rows.size(), 1u);
+    EXPECT_EQ(ok_res.rows[0][0].GetInt4(), 2);
+
+    auto err_res = sess->Execute(
+        "SELECT id FROM lhs_guard WHERE 10 / x > 1 AND u IN (" + list80 + ")");
+    ASSERT_FALSE(err_res.ok());
+    EXPECT_EQ(err_res.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  }
+
+  // 10. Sort-elimination preservation (Review Focus #5):
+  //     `SELECT id, u FROM t WHERE u IN (1..80) ORDER BY id LIMIT 5` keeps
+  //     PK-ordered streaming `Limit` (NO `TopN` or `Sort` in `EXPLAIN`!).
+  {
+    const std::string sql =
+        "SELECT id, u FROM t WHERE u IN (" + make_int_list(1, 80) +
+        ") ORDER BY id LIMIT 5";
+    auto exp_res = ExecOk(*sess, "EXPLAIN " + sql);
+    std::string explain;
+    for (const auto& r : exp_res.rows) {
+      explain += r[0].GetText() + "\n";
+    }
+    EXPECT_EQ(explain.find("TopN"), std::string::npos) << explain;
+    EXPECT_EQ(explain.find("Sort"), std::string::npos) << explain;
+
+    auto res = ExecOk(*sess, sql);
+    ASSERT_EQ(res.rows.size(), 5u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[4][0].GetInt4(), 5);
+  }
+}
+
 }  // namespace

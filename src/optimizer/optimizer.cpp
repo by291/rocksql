@@ -815,6 +815,11 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     return nullptr;
   }
 
+  plan = RewriteLargeInListsInPlan(std::move(plan), ctx);
+  if (plan == nullptr) {
+    return nullptr;
+  }
+
   // Stage 4: Top-down column pruning & covering-index finalization.
   PruneColumnsInPlan(plan.get());
   FinalizeCoveringFlags(plan.get());

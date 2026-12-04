@@ -79,6 +79,7 @@ add_library(rocksql_core STATIC
   src/optimizer/predicate_pushdown.cpp
   src/optimizer/equivalence_class.cpp
   src/optimizer/index_selection.cpp
+  src/optimizer/in_list_rewrite.cpp
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
   src/optimizer/logical_properties.cpp
