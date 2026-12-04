@@ -131,6 +131,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/merge_join.cpp
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/index_nested_loop_join.cpp
+  src/execution/operators/adaptive_join.cpp
   src/execution/operators/dependent_join.cpp
   src/execution/operators/set_op.cpp
   src/execution/operators/window.cpp

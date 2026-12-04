@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -278,6 +279,294 @@ TEST(Phase45bAqeTest, DynamicDopDowngradesSmallMaterializedCteAndScalesLarge) {
     auto qr = ExecQuery(sess, large_cte);
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 22500);
+  }
+
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+}
+
+// =============================================================================
+// Task 2: AQE-2 Adaptive `INLJ -> HashJoin` Fallback (`AdaptiveInljProbeOp`)
+// =============================================================================
+
+static std::vector<std::vector<std::string>> NormalizeRows(
+    const QueryResult& qr) {
+  std::vector<std::vector<std::string>> out;
+  out.reserve(qr.rows.size());
+  for (const auto& r : qr.rows) {
+    std::vector<std::string> row;
+    row.reserve(r.size());
+    for (const auto& v : r) {
+      row.push_back(v.IsNull() ? "<NULL>" : v.ToPgText());
+    }
+    out.push_back(std::move(row));
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+TEST(Phase45bAqeTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
+  auto db = OpenFreshDb("rocksql_p45b_aqe2");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE aqe2_outer (id INT PRIMARY KEY, k INT NOT NULL, "
+         "a INT NOT NULL)");
+  ExecOk(sess,
+         "CREATE TABLE aqe2_inner (k INT PRIMARY KEY, payload TEXT NOT NULL, "
+         "extra INT NOT NULL)");
+
+  // Seed 1 row in outer + 150 rows in inner and ANALYZE so optimizer sees
+  // tiny outer (est=1) vs indexed inner (est=150) and selects INLJ.
+  ExecOk(sess, "INSERT INTO aqe2_outer VALUES (1, 1, 10)");
+  ExecOk(sess,
+         "INSERT INTO aqe2_inner "
+         "SELECT g, 'val_' || g::TEXT || '_' || repeat('x', 80), (g * 3) % 50 "
+         "FROM generate_series(1, 150) AS g");
+  ExecOk(sess, "ANALYZE aqe2_outer");
+  ExecOk(sess, "ANALYZE aqe2_inner");
+
+  // Grow outer table to 600 rows WITHOUT re-running ANALYZE (includes keys >
+  // 150 that have no match in `aqe2_inner` to exercise LEFT/SEMI/ANTI!).
+  ExecOk(sess,
+         "INSERT INTO aqe2_outer "
+         "SELECT g, (g % 200) + 1, g % 40 FROM generate_series(2, 600) AS g");
+  ExecOk(sess, "SET enable_mergejoin = off");
+
+  auto verify_switch_and_parity = [&](std::string_view label,
+                                      std::string_view sql,
+                                      bool expect_switch) {
+    ExecOk(sess, "SET enable_aqe = on");
+    const std::string plan_on = ExplainText(sess, sql, /*analyze=*/true);
+    if (expect_switch) {
+      EXPECT_NE(plan_on.find("IndexNestedLoopJoin"), std::string::npos)
+          << label << ":\n" << plan_on;
+      EXPECT_NE(plan_on.find("aqe=[inlj-to-hashjoin]"), std::string::npos)
+          << label << ":\n" << plan_on;
+    } else {
+      EXPECT_EQ(plan_on.find("inlj-to-hashjoin"), std::string::npos)
+          << label << ":\n" << plan_on;
+    }
+    const auto rows_on = NormalizeRows(ExecQuery(sess, sql));
+
+    ExecOk(sess, "SET enable_aqe = off");
+    const std::string plan_off = ExplainText(sess, sql, /*analyze=*/true);
+    EXPECT_EQ(plan_off.find("inlj-to-hashjoin"), std::string::npos)
+        << label << ":\n" << plan_off;
+    const auto rows_off = NormalizeRows(ExecQuery(sess, sql));
+    ExecOk(sess, "SET enable_aqe = on");
+
+    EXPECT_EQ(rows_on, rows_off) << label;
+  };
+
+  // 1. INNER JOIN with pruned inner key column (`i.k` not projected!) +
+  //    residual predicate.
+  verify_switch_and_parity(
+      "INNER pruned key + residual",
+      "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+      "SELECT o.id, i.payload FROM o JOIN aqe2_inner i "
+      "ON o.k = i.k AND i.extra > o.a",
+      /*expect_switch=*/true);
+
+  // 2. LEFT JOIN with unmatched outer keys + residual predicate.
+  verify_switch_and_parity(
+      "LEFT unmatched + residual",
+      "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+      "SELECT o.id, i.payload FROM o LEFT JOIN aqe2_inner i "
+      "ON o.k = i.k AND i.extra > o.a",
+      /*expect_switch=*/true);
+
+  // 3. RIGHT JOIN (`output_outer_first == false` remap path).
+  verify_switch_and_parity(
+      "RIGHT output_outer_first=false",
+      "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+      "SELECT i.payload, o.id FROM aqe2_inner i RIGHT JOIN o "
+      "ON i.k = o.k AND i.extra > o.a",
+      /*expect_switch=*/true);
+
+  // 4. SEMI JOIN (`EXISTS` with residual predicate).
+  verify_switch_and_parity(
+      "SEMI EXISTS",
+      "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+      "SELECT o.id FROM o WHERE EXISTS ("
+      "  SELECT 1 FROM aqe2_inner i WHERE i.k = o.k AND i.extra > o.a"
+      ")",
+      /*expect_switch=*/true);
+
+  // 5. ANTI JOIN (`NOT EXISTS` with residual predicate).
+  verify_switch_and_parity(
+      "ANTI NOT EXISTS",
+      "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+      "SELECT o.id FROM o WHERE NOT EXISTS ("
+      "  SELECT 1 FROM aqe2_inner i WHERE i.k = o.k AND i.extra > o.a"
+      ")",
+      /*expect_switch=*/true);
+
+  // 6. Tight `work_mem = '64kB'` (Grace-Hash spill inside switched HashJoin)
+  //    + early `LIMIT 5` cleanup must match exactly and leak 0 bytes.
+  {
+    ExecOk(sess, "SET work_mem = '64kB'");
+    verify_switch_and_parity(
+        "INNER tight work_mem spill",
+        "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+        "SELECT o.id, i.payload FROM o JOIN aqe2_inner i ON o.k = i.k",
+        /*expect_switch=*/true);
+
+    // Early LIMIT termination while draining/probing switched HashJoin.
+    auto qr_lim = ExecQuery(
+        sess,
+        "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+        "SELECT o.id, i.payload FROM o JOIN aqe2_inner i ON o.k = i.k LIMIT 5");
+    EXPECT_EQ(qr_lim.rows.size(), 5u);
+    ExecOk(sess, "RESET work_mem");
+  }
+
+  // 7. GUC guard: `enable_hashjoin = off` blocks AQE-2 switch.
+  {
+    ExecOk(sess, "SET enable_hashjoin = off");
+    verify_switch_and_parity(
+        "enable_hashjoin=off guard",
+        "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+        "SELECT o.id, i.payload FROM o JOIN aqe2_inner i ON o.k = i.k",
+        /*expect_switch=*/false);
+    ExecOk(sess, "RESET enable_hashjoin");
+  }
+
+  // 8. `inner_residual_filter` + `enable_seqscan = off` guard:
+  //    (a) Pure comparison (`i.extra >= 25`) switches to HashJoin and applies
+  //        `inner_residual_filter` inside the build pipeline cleanly.
+  //    (b) `SET enable_seqscan = off` blocks switching `INLJ` to a
+  //        `SeqScan`-built HashJoin (`inlj-to-hashjoin` absent).
+  verify_switch_and_parity(
+      "INNER with pure inner_residual_filter",
+      "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+      "SELECT o.id, i.payload FROM o JOIN aqe2_inner i "
+      "ON o.k = i.k WHERE i.extra >= 25",
+      /*expect_switch=*/true);
+
+  {
+    ExecOk(sess, "SET enable_seqscan = off");
+    verify_switch_and_parity(
+        "enable_seqscan=off guard",
+        "WITH o AS MATERIALIZED (SELECT id, k, a FROM aqe2_outer) "
+        "SELECT o.id, i.payload FROM o JOIN aqe2_inner i ON o.k = i.k",
+        /*expect_switch=*/false);
+    ExecOk(sess, "RESET enable_seqscan");
+  }
+
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+}
+
+// =============================================================================
+// Task 2: AQE-3 Adaptive `HashJoin` Build/Probe Swap (`AdaptiveHashJoinSource`)
+// =============================================================================
+
+TEST(Phase45bAqeTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) {
+  auto db = OpenFreshDb("rocksql_p45b_aqe3");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE aqe3_build (id INT PRIMARY KEY, k INT NOT NULL, "
+         "v INT NOT NULL)");
+  ExecOk(sess,
+         "CREATE TABLE aqe3_probe (id INT PRIMARY KEY, k INT NOT NULL, "
+         "w INT NOT NULL)");
+
+  // Seed 5 rows in `aqe3_build` and 100 rows in `aqe3_probe`, then ANALYZE so
+  // the optimizer puts `aqe3_build` (est=5) on Build and `aqe3_probe` (est=100)
+  // on Probe.
+  ExecOk(sess,
+         "INSERT INTO aqe3_build "
+         "SELECT g, g, g * 2 FROM generate_series(1, 5) AS g");
+  ExecOk(sess,
+         "INSERT INTO aqe3_probe "
+         "SELECT g, (g % 80) + 1, g % 30 FROM generate_series(1, 100) AS g");
+  ExecOk(sess, "ANALYZE aqe3_build");
+  ExecOk(sess, "ANALYZE aqe3_probe");
+
+  // Inflate `aqe3_build` to 1000 rows WITHOUT re-running ANALYZE (keys span
+  // 1..120 so both sides have matched AND unmatched rows!).
+  ExecOk(sess,
+         "INSERT INTO aqe3_build "
+         "SELECT g, (g % 120) + 1, g % 40 FROM generate_series(6, 1000) AS g");
+
+  ExecOk(sess, "SET enable_inlj = off");
+  ExecOk(sess, "SET enable_mergejoin = off");
+
+  auto verify_swap_and_parity = [&](std::string_view label,
+                                    std::string_view sql,
+                                    bool expect_swap) {
+    ExecOk(sess, "SET enable_aqe = on");
+    const std::string plan_on = ExplainText(sess, sql, /*analyze=*/true);
+    if (expect_swap) {
+      EXPECT_NE(plan_on.find("aqe=[build-probe-swap]"), std::string::npos)
+          << label << ":\n" << plan_on;
+    } else {
+      EXPECT_EQ(plan_on.find("build-probe-swap"), std::string::npos)
+          << label << ":\n" << plan_on;
+    }
+    const auto rows_on = NormalizeRows(ExecQuery(sess, sql));
+
+    ExecOk(sess, "SET enable_aqe = off");
+    const std::string plan_off = ExplainText(sess, sql, /*analyze=*/true);
+    EXPECT_EQ(plan_off.find("build-probe-swap"), std::string::npos)
+        << label << ":\n" << plan_off;
+    const auto rows_off = NormalizeRows(ExecQuery(sess, sql));
+    ExecOk(sess, "SET enable_aqe = on");
+
+    EXPECT_EQ(rows_on, rows_off) << label;
+  };
+
+  // 1. INNER JOIN with residual condition.
+  verify_swap_and_parity(
+      "INNER swap + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+      "SELECT b.id, p.id, b.v + p.w FROM b JOIN aqe3_probe p "
+      "ON b.k = p.k AND b.v + p.w > 20",
+      /*expect_swap=*/true);
+
+  // 2. LEFT JOIN with unmatched build rows + residual condition.
+  verify_swap_and_parity(
+      "LEFT swap + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+      "SELECT b.id, p.id FROM b LEFT JOIN aqe3_probe p "
+      "ON b.k = p.k AND b.v > p.w",
+      /*expect_swap=*/true);
+
+  // 3. RIGHT JOIN with unmatched probe rows + residual condition.
+  verify_swap_and_parity(
+      "RIGHT swap + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+      "SELECT b.id, p.id FROM b RIGHT JOIN aqe3_probe p "
+      "ON b.k = p.k AND b.v > p.w",
+      /*expect_swap=*/true);
+
+  // 4. FULL OUTER JOIN with unmatched rows on BOTH sides + residual condition.
+  verify_swap_and_parity(
+      "FULL swap + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+      "SELECT b.id, p.id FROM b FULL JOIN aqe3_probe p "
+      "ON b.k = p.k AND b.v > p.w",
+      /*expect_swap=*/true);
+
+  // 5. Nested probe subplan (`HashAgg` on `aqe3_probe`, both sides
+  //    materialized!) must swap cleanly and match exact results.
+  verify_swap_and_parity(
+      "INNER both-sides materialized",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+      "SELECT b.id, p.sw FROM b JOIN ("
+      "  SELECT k, SUM(w) AS sw FROM aqe3_probe GROUP BY k"
+      ") p ON b.k = p.k",
+      /*expect_swap=*/true);
+
+  // 6. Early LIMIT on swapped HashJoin must release all memory cleanly.
+  {
+    auto qr = ExecQuery(
+        sess,
+        "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+        "SELECT b.id, p.id FROM b JOIN aqe3_probe p ON b.k = p.k LIMIT 7");
+    EXPECT_EQ(qr.rows.size(), 7u);
   }
 
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);

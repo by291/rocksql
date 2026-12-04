@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -595,6 +596,136 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
   size_t inner_row_cursor_ = 0;
   std::vector<uint8_t> inner_filter_passed_;
   DataChunk residual_cand_chunk_;
+};
+
+// Callback probing the exact finalized output row count of an upstream
+// materialized breaker stage (`std::nullopt` when spilled/streaming count is
+// not known upfront).
+using MaterializedRowCountFn = std::function<std::optional<uint64_t>()>;
+
+// Stage-boundary AQE-2 operator wrapping `IndexNestedLoopProbeOp`:
+// before probing the first outer chunk, compares the exact materialized outer
+// row count against the optimizer estimate and switches to an in-place
+// streaming `HashJoin` (built on the inner table via `PhysicalSeqScan`) when
+// outer cardinality exploded (`>= 256` rows, `>= 4x` underestimate, and
+// `hj_cost < inlj_cost * 0.80`).
+class AdaptiveInljProbeOp final : public PhysicalOperator {
+ public:
+  AdaptiveInljProbeOp(
+      JoinType join_type, bool output_outer_first,
+      std::vector<LogicalType> outer_types,
+      std::vector<LogicalType> inner_types,
+      std::vector<LogicalType> output_types,
+      std::shared_ptr<const TableCatalogEntry> inner_table,
+      IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+      std::unique_ptr<BoundExpr> inner_residual_filter,
+      std::unique_ptr<BoundExpr> residual_condition,
+      double estimated_outer_rows, MaterializedRowCountFn outer_row_count_fn,
+      Transaction* txn, const ExecContext* exec_ctx,
+      detail::PipelineTelemetryTable* telemetry,
+      const PhysicalPlanNode* inlj_plan_node,
+      const PhysicalPlanNode* inner_plan_node);
+
+  ~AdaptiveInljProbeOp() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  [[nodiscard]] Status EnsureModeDecided();
+  void RemapHashJoinOutput(const DataChunk& hj_chunk, DataChunk* output) const;
+
+  JoinType join_type_ = JoinType::INNER;
+  bool output_outer_first_ = true;
+  std::vector<LogicalType> outer_types_;
+  std::vector<LogicalType> inner_types_;
+  std::vector<LogicalType> output_types_;
+
+  std::shared_ptr<const TableCatalogEntry> inner_table_;
+  IndexScanSpec inner_spec_;
+  std::vector<uint32_t> inner_projected_cols_;
+  std::unique_ptr<BoundExpr> inner_residual_filter_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+  double estimated_outer_rows_ = 1.0;
+  MaterializedRowCountFn outer_row_count_fn_;
+
+  Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* inlj_plan_node_ = nullptr;
+  const PhysicalPlanNode* inner_plan_node_ = nullptr;
+
+  bool decided_ = false;
+  bool switched_to_hash_join_ = false;
+  bool needs_output_remap_ = false;
+  bool closed_ = false;
+
+  std::unique_ptr<IndexNestedLoopProbeOp> inlj_op_;
+  std::shared_ptr<HashJoinState> hj_state_;
+  std::unique_ptr<HashJoinProbeOp> hj_probe_op_;
+  DataChunk hj_out_chunk_;
+};
+
+// Stage-boundary AQE-3 adaptive `HashJoin` source for joins (`INNER`/`LEFT`/
+// `RIGHT`/`FULL`) whose planned Build side (`children[0]`) is already
+// materialized by an upstream breaker stage. On first `GetData()`, inspects
+// exact materialized rows and flips Build/Probe orientation before building
+// the hash table when `actual_build_rows >= 256 && actual_build_rows >
+// probe_rows * 4.0`.
+class AdaptiveHashJoinSource final : public PhysicalSource {
+ public:
+  struct PreLoweredSide {
+    std::unique_ptr<PhysicalSource> source;
+    const PhysicalPlanNode* source_plan = nullptr;
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    std::vector<const PhysicalPlanNode*> op_plans;
+    MaterializedRowCountFn row_count_fn;
+  };
+
+  AdaptiveHashJoinSource(const PhysicalHashJoinNode* hj_node,
+                         PreLoweredSide left_side,
+                         std::optional<PreLoweredSide> right_side,
+                         bool empty_build_skip_safe, Transaction* txn,
+                         const ExecContext* exec_ctx,
+                         detail::PipelineTelemetryTable* telemetry);
+
+  ~AdaptiveHashJoinSource() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  [[nodiscard]] Status EnsureInitialized();
+
+  const PhysicalHashJoinNode* hj_node_ = nullptr;
+  std::vector<LogicalType> output_types_;
+  PreLoweredSide left_side_;
+  std::optional<PreLoweredSide> right_side_;
+  bool empty_build_skip_safe_ = false;
+
+  Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+
+  bool initialized_ = false;
+  bool finished_ = false;
+  bool closed_ = false;
+
+  std::shared_ptr<HashJoinState> hj_state_;
+  std::unique_ptr<Pipeline> probe_pipeline_;
+  std::unique_ptr<HashJoinUnmatchedSource> unmatched_source_;
 };
 
 // Streaming Sort-Merge Join Source (`MergeJoinSource`).

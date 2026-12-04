@@ -305,6 +305,20 @@ class PipelineBuilder {
   [[nodiscard]] static Result<std::unique_ptr<PipelineExecutor>> BuildExecutor(
       const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
       bool collect_telemetry = false, const ExecContext* exec_ctx = nullptr);
+
+  // Lowers a child `PhysicalPlanNode` into its prerequisite dependency
+  // pipelines plus its open `(source, operators)` chain, sharing the caller's
+  // `exec_ctx` (preserving `runtime_filters`) and `telemetry` (without
+  // double-incrementing `loops`). Used by `AdaptiveHashJoinSource`.
+  [[nodiscard]] static Status BuildSubplanChain(
+      const PhysicalPlanNode& node, Transaction* txn,
+      const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+      std::vector<std::unique_ptr<Pipeline>>* dep_pipelines,
+      std::unique_ptr<PhysicalSource>* out_source,
+      const PhysicalPlanNode** out_source_plan,
+      std::vector<std::unique_ptr<PhysicalOperator>>* out_operators,
+      std::vector<const PhysicalPlanNode*>* out_op_plans,
+      std::vector<Pipeline::EmptyBuildGuard>* out_guards = nullptr);
 };
 
 }  // namespace rocksql
