@@ -1676,6 +1676,150 @@ uint64_t DynamicBytesArrayAggState(const AggregateExecSpec& /*spec*/,
          st->payload_bytes;
 }
 
+// -----------------------------------------------------------------------------
+// 9. ANY_VALUE (`anyelement -> anyelement`, PostgreSQL 16 standard)
+// -----------------------------------------------------------------------------
+//
+// Captures the first non-NULL input value observed per group in O(1) with zero
+// value comparisons, skipping all subsequent inputs once `has_value == true`.
+// Supports every RockSQL `LogicalType` (scalars, `NUMERIC`, `TEXT`, `JSONB`,
+// `ARRAY`, `STRUCT`), parallel `Combine`, and `work_mem` HashAgg spill.
+// Also serves as the zero-comparison carrier for Phase 4.2b `GROUP BY`
+// functional-dependency key pruning.
+
+struct AnyValueState {
+  bool has_value = false;
+  Value val;
+  uint64_t payload_bytes = 0;
+};
+
+Result<std::unique_ptr<BoundExpr>> BindAnyValueAgg(
+    const AggregateFunction& self, const ast::FuncCallExpr& fc,
+    const BindContext& ctx, LogicalType expected_type) {
+  auto arg_res = BindUnaryAggArg(fc, ctx, expected_type);
+  if (!arg_res.ok()) {
+    return arg_res.status();
+  }
+
+  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
+  LogicalType ret_type = arg->return_type;
+  if (ret_type.id == TypeId::INVALID) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function any_value(" + ret_type.Name() + ") does not exist");
+  }
+
+  if (ret_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::move(arg));
+    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
+  }
+
+  if (ret_type.id == TypeId::SQL_NULL) {
+    ret_type = (expected_type.id != TypeId::INVALID &&
+                expected_type.id != TypeId::SQL_NULL)
+                   ? expected_type
+                   : LogicalType{TypeId::TEXT};
+    arg = EnsureCast(std::move(arg), ret_type);
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  args.push_back(std::move(arg));
+  return MakeBoundAgg(self, ret_type, std::move(args));
+}
+
+void InitAnyValueState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
+  ::new (static_cast<void*>(state)) AnyValueState{};
+}
+
+void DestroyAnyValueState(const AggregateExecSpec& /*spec*/,
+                          uint8_t* state) noexcept {
+  reinterpret_cast<AnyValueState*>(state)->~AnyValueState();
+}
+
+Status UpdateAnyValueState(const AggregateExecSpec& /*spec*/,
+                           const std::vector<const Vector*>& arg_vecs,
+                           size_t row_idx, uint8_t* state) {
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ANY_VALUE aggregate missing argument vector");
+  }
+
+  auto* st = reinterpret_cast<AnyValueState*>(state);
+  if (st->has_value || arg_vecs[0]->IsNull(row_idx)) {
+    return Status::Ok();
+  }
+
+  st->val = arg_vecs[0]->GetValue(row_idx);
+  st->payload_bytes = EstimateValueHeapBytes(st->val);
+  st->has_value = true;
+  return Status::Ok();
+}
+
+Status CombineAnyValueState(const AggregateExecSpec& /*spec*/,
+                            const uint8_t* src_state, uint8_t* dst_state) {
+  const auto* src = reinterpret_cast<const AnyValueState*>(src_state);
+  auto* dst = reinterpret_cast<AnyValueState*>(dst_state);
+  if (!dst->has_value && src->has_value) {
+    dst->val = src->val;
+    dst->payload_bytes = src->payload_bytes;
+    dst->has_value = true;
+  }
+  return Status::Ok();
+}
+
+Result<Value> FinalizeAnyValueState(const AggregateExecSpec& spec,
+                                    const uint8_t* state) {
+  const auto* st = reinterpret_cast<const AnyValueState*>(state);
+  if (!st->has_value) {
+    return Value::Null(spec.return_type);
+  }
+  return st->val;
+}
+
+Status SerializeAnyValueState(const AggregateExecSpec& /*spec*/,
+                              const uint8_t* state, std::string* out) {
+  const auto* st = reinterpret_cast<const AnyValueState*>(state);
+  const uint8_t present = st->has_value ? 1u : 0u;
+  AppendPod(out, present);
+  if (st->has_value) {
+    return SerializeNonNullValue(st->val, out);
+  }
+  return Status::Ok();
+}
+
+Status DeserializeAnyValueState(const AggregateExecSpec& spec,
+                                std::string_view data, uint8_t* state) {
+  auto* st = reinterpret_cast<AnyValueState*>(state);
+  uint8_t present = 0;
+  if (!ReadPod(&data, &present)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DeserializeAnyValueState: truncated presence flag");
+  }
+
+  if (present == 0) {
+    st->has_value = false;
+    st->val = Value::Null(spec.return_type);
+    st->payload_bytes = 0;
+    return Status::Ok();
+  }
+
+  auto val_res = DeserializeNonNullValue(&data, spec.return_type);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  st->val = std::move(val_res).value();
+  st->payload_bytes = EstimateValueHeapBytes(st->val);
+  st->has_value = true;
+  return Status::Ok();
+}
+
+uint64_t DynamicBytesAnyValueState(const AggregateExecSpec& /*spec*/,
+                                   const uint8_t* state) noexcept {
+  const auto* st = reinterpret_cast<const AnyValueState*>(state);
+  return st->has_value ? st->payload_bytes : 0;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1854,6 +1998,26 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .serialize = &SerializeArrayAggState,
       .deserialize = &DeserializeArrayAggState,
       .dynamic_bytes = &DynamicBytesArrayAggState,
+  });
+
+  registry.RegisterAggregate(AggregateFunction{
+      .name = "any_value",
+      .explain_name = "ANY_VALUE",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .allow_star = false,
+      .state_size = sizeof(AnyValueState),
+      .state_align = alignof(AnyValueState),
+      .bind = &BindAnyValueAgg,
+      .init = &InitAnyValueState,
+      .update = &UpdateAnyValueState,
+      .combine = &CombineAnyValueState,
+      .finalize = &FinalizeAnyValueState,
+      .destroy = &DestroyAnyValueState,
+      .serialize = &SerializeAnyValueState,
+      .deserialize = &DeserializeAnyValueState,
+      .dynamic_bytes = &DynamicBytesAnyValueState,
   });
 }
 

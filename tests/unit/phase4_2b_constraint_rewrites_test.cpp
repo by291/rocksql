@@ -202,5 +202,133 @@ TEST(Phase42bConstraintRewritesTest,
   }
 }
 
+// =============================================================================
+// Task 2: PG-16 Polymorphic `any_value(x)` Aggregate
+// =============================================================================
+
+TEST(Phase42bConstraintRewritesTest,
+     AnyValueAggregateAllTypesNullsParallelAndSpill) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("any_value_agg");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TYPE av_pair AS (k INT, tag TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE av_t ("
+         "  id INT PRIMARY KEY, "
+         "  g INT, "
+         "  i4 INT, "
+         "  i8 BIGINT, "
+         "  f8 DOUBLE PRECISION, "
+         "  num NUMERIC(10, 2), "
+         "  txt TEXT, "
+         "  b BOOLEAN, "
+         "  d DATE, "
+         "  ts TIMESTAMP, "
+         "  iv INTERVAL, "
+         "  js JSONB, "
+         "  arr INT[], "
+         "  st av_pair"
+         ")");
+
+  // 1. Empty table -> 1 row of NULLs (matches PG 16 global aggregate).
+  {
+    auto empty_res = ExecOk(
+        *sess,
+        "SELECT any_value(i4), any_value(txt), any_value(arr), any_value(st) "
+        "FROM av_t");
+    ASSERT_EQ(empty_res.rows.size(), 1u);
+    for (size_t c = 0; c < 4; ++c) {
+      EXPECT_TRUE(empty_res.rows[0][c].IsNull());
+    }
+  }
+
+  // 2. Leading NULLs skipped, all-NULL group yields NULL, and all 12 RockSQL
+  //    types preserve exact values.
+  ExecOk(*sess,
+         "INSERT INTO av_t VALUES "
+         "(1, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, "
+         " NULL, NULL), "
+         "(2, 1, 42, 9000000000, 3.25, 12.34, 'hello', TRUE, "
+         " DATE '2026-12-04', TIMESTAMP '2026-12-04 10:20:30', "
+         " INTERVAL '2 days', '{\"a\":1}'::jsonb, ARRAY[7, 8], "
+         " ROW(5, 'ok')::av_pair), "
+         "(3, 2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, "
+         " NULL, NULL)");
+
+  {
+    auto res = ExecOk(
+        *sess,
+        "SELECT g, any_value(i4), any_value(i8), any_value(f8), "
+        "       any_value(num), any_value(txt), any_value(b), any_value(d), "
+        "       any_value(ts), any_value(iv), any_value(js), any_value(arr), "
+        "       any_value(st) "
+        "FROM av_t GROUP BY g ORDER BY g");
+    ASSERT_EQ(res.rows.size(), 2u);
+
+    // Group 1: captured exact non-NULL values from row 2.
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 42);
+    EXPECT_EQ(res.rows[0][2].GetInt8(), 9000000000LL);
+    EXPECT_DOUBLE_EQ(res.rows[0][3].GetFloat8(), 3.25);
+    EXPECT_EQ(res.rows[0][4].ToPgText(), "12.34");
+    EXPECT_EQ(res.rows[0][5].GetText(), "hello");
+    EXPECT_TRUE(res.rows[0][6].GetBool());
+    EXPECT_EQ(res.rows[0][7].ToPgText(), "2026-12-04");
+    EXPECT_EQ(res.rows[0][8].ToPgText(), "2026-12-04 10:20:30");
+    EXPECT_FALSE(res.rows[0][9].IsNull());
+    EXPECT_EQ(res.rows[0][10].ToPgText(), "{\"a\": 1}");
+    EXPECT_EQ(res.rows[0][11].ToPgText(), "{7,8}");
+    EXPECT_EQ(res.rows[0][12].ToPgText(), "(5,ok)");
+
+    // Group 2: all NULL inputs -> NULL outputs.
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    for (size_t c = 1; c < 13; ++c) {
+      EXPECT_TRUE(res.rows[1][c].IsNull()) << "col " << c;
+    }
+  }
+
+  // 3. Parallel `Combine` + low-`work_mem` HashAgg spill round-trip across
+  //    hundreds of groups with variable-length TEXT / ARRAY / JSONB / STRUCT.
+  ExecOk(*sess,
+         "CREATE TABLE av_big (id INT PRIMARY KEY, g INT, txt TEXT, "
+         "arr INT[], js JSONB, st av_pair)");
+  for (int i = 0; i < 400; ++i) {
+    const int g = i % 120;
+    const std::string pad(128, static_cast<char>('a' + (g % 26)));
+    ExecOk(*sess,
+           "INSERT INTO av_big VALUES (" + std::to_string(i) + ", " +
+               std::to_string(g) + ", '" + pad + "', ARRAY[" +
+               std::to_string(g) + ", " + std::to_string(g + 1) +
+               "], '{\"g\":" + std::to_string(g) + "}'::jsonb, ROW(" +
+               std::to_string(g) + ", 'tag')::av_pair)");
+  }
+
+  ExecOk(*sess, "SET work_mem = '64kB'");
+  ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
+  auto spill_res = ExecOk(
+      *sess,
+      "SELECT g, any_value(txt), any_value(arr), any_value(js), any_value(st) "
+      "FROM av_big GROUP BY g ORDER BY g");
+  ASSERT_EQ(spill_res.rows.size(), 120u);
+  for (int g = 0; g < 120; ++g) {
+    const std::string expected_pad(128, static_cast<char>('a' + (g % 26)));
+    EXPECT_EQ(spill_res.rows[g][0].GetInt4(), g);
+    EXPECT_EQ(spill_res.rows[g][1].GetText(), expected_pad);
+    EXPECT_EQ(spill_res.rows[g][2].ToPgText(),
+              "{" + std::to_string(g) + "," + std::to_string(g + 1) + "}");
+    EXPECT_EQ(spill_res.rows[g][3].ToPgText(),
+              "{\"g\": " + std::to_string(g) + "}");
+    EXPECT_EQ(spill_res.rows[g][4].ToPgText(),
+              "(" + std::to_string(g) + ",tag)");
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
