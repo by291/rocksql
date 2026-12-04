@@ -431,10 +431,12 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   }
 
   // 1. Load every persisted table JSON entry under prefix `"table:"` and
-  // index all attached secondary/unique indexes into `indexes_by_name_`.
+  // index all attached secondary/unique indexes and extended statistics.
   uint64_t max_table_id = 0;
   uint64_t max_index_id = 0;
+  uint64_t max_stat_id = 0;
   std::unordered_set<uint32_t> seen_index_ids;
+  std::unordered_set<uint32_t> seen_stat_ids;
 
   const std::string_view table_prefix(kTableKeyPrefix);
   for (meta_iter->Seek(rocksdb::Slice(table_prefix.data(), table_prefix.size()));
@@ -483,6 +485,25 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
                 "." + idx.index_name + "'");
       }
       max_index_id = std::max<uint64_t>(max_index_id, idx.index_id);
+    }
+
+    for (const ExtendedStatDef& ext : entry_ptr->extended_stats) {
+      if (!seen_stat_ids.insert(ext.stat_id).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog::Load detected duplicate extended stat_id " +
+                std::to_string(ext.stat_id));
+      }
+      const SchemaObjectKey ext_name_key{ext.schema_name, ext.stat_name};
+      if (!catalog->ext_stats_by_name_
+               .emplace(ext_name_key, ExtStatLocation{table_id, ext.stat_id})
+               .second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog::Load detected duplicate extended statistics name '" +
+                ext.schema_name + "." + ext.stat_name + "'");
+      }
+      max_stat_id = std::max<uint64_t>(max_stat_id, ext.stat_id);
     }
 
     const SchemaObjectKey name_key{entry_ptr->schema_name,
@@ -559,6 +580,32 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   catalog->next_index_id_ = static_cast<uint32_t>(next_idx_id);
   catalog->persisted_next_index_id_.store(catalog->next_index_id_,
                                           std::memory_order_relaxed);
+
+  // 3b. Recover `seq:next_stat_id` as `max(max_loaded_stat_id + 1,
+  // persisted_next_stat_id)` so dropped extended statistics IDs are never
+  // reused across restarts.
+  uint64_t next_stat_id = max_stat_id + 1;
+  auto next_stat_meta = engine->GetMeta(kNextStatIdKey);
+  if (!next_stat_meta.ok()) {
+    return next_stat_meta.status();
+  }
+  if (next_stat_meta.value().has_value()) {
+    uint64_t persisted_next_stat = 0;
+    if (!ParseExactUint64(*next_stat_meta.value(), &persisted_next_stat) ||
+        persisted_next_stat == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load encountered corrupt seq:next_stat_id value");
+    }
+    next_stat_id = std::max(next_stat_id, persisted_next_stat);
+  }
+  if (next_stat_id > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog::Load: next_stat_id exceeds uint32_t");
+  }
+  catalog->next_stat_id_ = static_cast<uint32_t>(next_stat_id);
+  catalog->persisted_next_stat_id_.store(catalog->next_stat_id_,
+                                         std::memory_order_relaxed);
 
   // 4. Recover per-table `_rowid` high-water marks under `"seq:rowid:"`.
   // On recovery, `next_id` starts at `persisted_hwm + 1` so previously issued
@@ -1426,6 +1473,15 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
         indexes_by_name_.erase(idx_it);
       }
     }
+    for (const ExtendedStatDef& ext : entry->extended_stats) {
+      const auto ext_it = ext_stats_by_name_.find(
+          SchemaObjectView{ext.schema_name, ext.stat_name});
+      if (ext_it != ext_stats_by_name_.end() &&
+          ext_it->second.table_id == entry->table_id &&
+          ext_it->second.stat_id == ext.stat_id) {
+        ext_stats_by_name_.erase(ext_it);
+      }
+    }
     for (const SequenceCatalogEntry& seq : owned_seqs) {
       sequences_by_name_.erase(SchemaObjectKey{seq.schema_name, seq.seq_name});
       sequences_by_id_.erase(seq.seq_id);
@@ -2056,7 +2112,8 @@ std::optional<TableStats> Catalog::GetTableStats(uint32_t table_id) const {
       viewer_ov != nullptr) {
     const auto& st = viewer_ov->state;
     if (st.deleted_table_ids.contains(table_id) ||
-        st.created_table_ids.contains(table_id)) {
+        st.created_table_ids.contains(table_id) ||
+        st.cleared_stats_table_ids.contains(table_id)) {
       return std::nullopt;
     }
   }
@@ -2086,6 +2143,92 @@ Result<IndexCatalogEntry> Catalog::GetIndex(std::string_view schema,
             "\" does not exist");
   }
   return *resolved.value();
+}
+
+Result<ResolvedExtendedStat> Catalog::GetExtendedStat(
+    std::string_view schema_name, std::string_view stat_name) const {
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(schema_name);
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* viewer_ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+
+  auto resolved = ResolveExtStatLocked(norm_schema, stat_name, viewer_ov);
+  if (!resolved.has_value()) {
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "statistics object \"{}.{}\" does not exist",
+                          norm_schema, stat_name);
+  }
+  return *resolved;
+}
+
+Result<ResolvedExtendedStat> Catalog::ResolveExtendedStat(
+    std::string_view schema_name, std::string_view stat_name) const {
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* viewer_ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+
+  if (!schema_name.empty()) {
+    const std::string_view norm_schema =
+        catalog_detail::NormalizeSchema(schema_name);
+    auto resolved = ResolveExtStatLocked(norm_schema, stat_name, viewer_ov);
+    if (!resolved.has_value()) {
+      return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                            "statistics object \"{}.{}\" does not exist",
+                            norm_schema, stat_name);
+    }
+    return *resolved;
+  }
+
+  for (const std::string& sch :
+       ResolveEffectiveSearchPathLocked(/*prepend_implicit_pg_catalog=*/false,
+                                        viewer_ov)) {
+    if (auto resolved = ResolveExtStatLocked(sch, stat_name, viewer_ov);
+        resolved.has_value()) {
+      return *resolved;
+    }
+  }
+
+  return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                        "statistics object \"{}\" does not exist", stat_name);
+}
+
+std::vector<ResolvedExtendedStat> Catalog::ListExtendedStats() const {
+  std::vector<ResolvedExtendedStat> out;
+  const auto tables = ListTables();
+  for (const auto& tbl : tables) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const ExtendedStatDef& def : tbl->extended_stats) {
+      out.push_back(ResolvedExtendedStat{tbl->table_id, def});
+    }
+  }
+  std::sort(out.begin(), out.end(),
+            [](const ResolvedExtendedStat& a, const ResolvedExtendedStat& b) {
+              return a.def.stat_id < b.def.stat_id;
+            });
+  return out;
+}
+
+std::vector<std::shared_ptr<const TableCatalogEntry>>
+Catalog::ListTablesWithExtendedStatsInSchema(
+    std::string_view schema_name) const {
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(schema_name);
+  std::vector<std::shared_ptr<const TableCatalogEntry>> out;
+  for (const auto& tbl : ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const ExtendedStatDef& def : tbl->extended_stats) {
+      if (def.schema_name == norm_schema) {
+        out.push_back(tbl);
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {

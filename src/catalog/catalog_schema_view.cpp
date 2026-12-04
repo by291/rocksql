@@ -903,16 +903,28 @@ Status Catalog::DropSchemaInTxn(std::string_view schema_name, bool if_exists,
   }
 
   // Defense-in-depth `RESTRICT` check: reject dropping a schema that still
-  // contains any visible table, view, or sequence (callers executing `CASCADE`
-  // drop contained objects before calling `DropSchemaInTxn`).
+  // contains any visible table, view, sequence, type, or extended statistics
+  // object (including cross-schema statistics attached to tables in other
+  // schemas). Callers executing `CASCADE` drop contained objects first.
   for (const auto& [tid, tbl] : tables_by_id_) {
     (void)tbl;
     const auto resolved = ResolveTableByIdLocked(tid, existing_ov);
-    if (resolved != nullptr && resolved->schema_name == schema_name) {
-      return Status::Errorf(
-          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-          "cannot drop schema \"{}\" because table \"{}\" depends on it",
-          schema_name, resolved->table_name);
+    if (resolved != nullptr) {
+      if (resolved->schema_name == schema_name) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop schema \"{}\" because table \"{}\" depends on it",
+            schema_name, resolved->table_name);
+      }
+      for (const ExtendedStatDef& ext : resolved->extended_stats) {
+        if (ext.schema_name == schema_name) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop schema \"{}\" because statistics object \"{}\" "
+              "depends on it",
+              schema_name, ext.stat_name);
+        }
+      }
     }
   }
   if (existing_ov != nullptr) {
@@ -921,11 +933,22 @@ Status Catalog::DropSchemaInTxn(std::string_view schema_name, bool if_exists,
           tables_by_id_.contains(tid)) {
         continue;
       }
-      if (tbl != nullptr && tbl->schema_name == schema_name) {
-        return Status::Errorf(
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-            "cannot drop schema \"{}\" because table \"{}\" depends on it",
-            schema_name, tbl->table_name);
+      if (tbl != nullptr) {
+        if (tbl->schema_name == schema_name) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop schema \"{}\" because table \"{}\" depends on it",
+              schema_name, tbl->table_name);
+        }
+        for (const ExtendedStatDef& ext : tbl->extended_stats) {
+          if (ext.schema_name == schema_name) {
+            return Status::Errorf(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop schema \"{}\" because statistics object \"{}\" "
+                "depends on it",
+                schema_name, ext.stat_name);
+          }
+        }
       }
     }
   }
@@ -1260,8 +1283,69 @@ Status Catalog::RenameSchemaInTxn(std::string_view old_name,
           IndexLocation{moved.table_id, idx.index_id};
     }
 
+    for (ExtendedStatDef& ext : moved.extended_stats) {
+      if (ext.schema_name == old_name) {
+        st.ext_stat_name_overrides[SchemaObjectKey{ext.schema_name,
+                                                   ext.stat_name}] =
+            std::nullopt;
+        ext.schema_name = std::string(new_name);
+        st.ext_stat_name_overrides[SchemaObjectKey{ext.schema_name,
+                                                   ext.stat_name}] =
+            ExtStatLocation{moved.table_id, ext.stat_id};
+      }
+    }
+
     st.upserted_tables[moved.table_id] =
         std::make_shared<const TableCatalogEntry>(std::move(moved));
+  }
+
+  // 3b. Rewrite cross-schema extended statistics belonging to `old_name` that
+  //     live on tables outside `old_name`. Snapshot candidates first so we
+  //     never mutate `st.upserted_tables` while iterating over it.
+  std::unordered_set<uint32_t> already_moved_tids;
+  for (const auto& tbl_ptr : tables_to_move) {
+    already_moved_tids.insert(tbl_ptr->table_id);
+  }
+  std::vector<std::shared_ptr<const TableCatalogEntry>> external_ext_tables;
+  auto collect_external_ext_table =
+      [&](const std::shared_ptr<const TableCatalogEntry>& tbl_ptr) {
+        if (tbl_ptr == nullptr ||
+            already_moved_tids.contains(tbl_ptr->table_id)) {
+          return;
+        }
+        for (const ExtendedStatDef& ext : tbl_ptr->extended_stats) {
+          if (ext.schema_name == old_name) {
+            already_moved_tids.insert(tbl_ptr->table_id);
+            external_ext_tables.push_back(tbl_ptr);
+            return;
+          }
+        }
+      };
+
+  for (const auto& [tid, tbl] : tables_by_id_) {
+    (void)tbl;
+    collect_external_ext_table(ResolveTableByIdLocked(tid, ov));
+  }
+  for (const auto& [tid, tbl] : st.upserted_tables) {
+    if (!st.deleted_table_ids.contains(tid)) {
+      collect_external_ext_table(tbl);
+    }
+  }
+  for (const auto& tbl_ptr : external_ext_tables) {
+    TableCatalogEntry updated = *tbl_ptr;
+    for (ExtendedStatDef& ext : updated.extended_stats) {
+      if (ext.schema_name == old_name) {
+        st.ext_stat_name_overrides[SchemaObjectKey{ext.schema_name,
+                                                   ext.stat_name}] =
+            std::nullopt;
+        ext.schema_name = std::string(new_name);
+        st.ext_stat_name_overrides[SchemaObjectKey{ext.schema_name,
+                                                   ext.stat_name}] =
+            ExtStatLocation{updated.table_id, ext.stat_id};
+      }
+    }
+    st.upserted_tables[updated.table_id] =
+        std::make_shared<const TableCatalogEntry>(std::move(updated));
   }
 
   // 4. Stage moved views.

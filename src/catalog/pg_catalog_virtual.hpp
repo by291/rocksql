@@ -107,6 +107,10 @@ inline constexpr int64_t kDefaultCollationOid = 100;
   return 1'000'000'000LL + static_cast<int64_t>(index_id);
 }
 
+[[nodiscard]] constexpr int64_t PgStatisticExtOid(uint32_t stat_id) noexcept {
+  return 1'500'000'000LL + static_cast<int64_t>(stat_id);
+}
+
 // Non-overlapping 64-bit virtual OID ranges for `pg_attrdef` and
 // `pg_constraint` (`p`/`u`/`c`) using wide disjoint bit prefixes so `table_id`
 // values can grow past millions without ever colliding across ranges.

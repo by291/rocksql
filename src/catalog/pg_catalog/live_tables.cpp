@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <utility>
@@ -1243,6 +1244,297 @@ std::vector<std::vector<Value>> MaterializePgViews(
   return rows;
 }
 
+// =============================================================================
+// 9. pg_statistic_ext & pg_stats_ext (live multi-column extended statistics)
+// =============================================================================
+
+const VirtualColumnDef kPgStatisticExtCols[] = {
+    {"oid", LogicalType{TypeId::INT8}},
+    {"stxrelid", LogicalType{TypeId::INT8}},
+    {"stxname", LogicalType{TypeId::TEXT}},
+    {"stxnamespace", LogicalType{TypeId::INT8}},
+    {"stxowner", LogicalType{TypeId::INT8}},
+    {"stxstattarget", LogicalType{TypeId::INT4}},
+    {"stxkind", LogicalType{TypeId::TEXT}},
+    {"stxkeys", LogicalType{TypeId::TEXT}},
+};
+
+const VirtualColumnDef kPgStatsExtCols[] = {
+    {"schemaname", LogicalType{TypeId::TEXT}},
+    {"tablename", LogicalType{TypeId::TEXT}},
+    {"statistics_schemaname", LogicalType{TypeId::TEXT}},
+    {"statistics_name", LogicalType{TypeId::TEXT}},
+    {"attnames", LogicalType{TypeId::TEXT}},
+    {"kinds", LogicalType{TypeId::TEXT}},
+    {"n_distinct", LogicalType{TypeId::TEXT}},
+    {"dependencies", LogicalType{TypeId::TEXT}},
+    {"most_common_vals", LogicalType{TypeId::TEXT}},
+    {"most_common_freqs", LogicalType{TypeId::TEXT}},
+    {"most_common_base_freqs", LogicalType{TypeId::TEXT}},
+};
+
+double EstimatePgStatisticExtRows(const Catalog* catalog) noexcept {
+  if (catalog == nullptr) {
+    return 1.0;
+  }
+  return std::max(1.0,
+                  static_cast<double>(catalog->ListExtendedStats().size()));
+}
+
+std::string FormatExtStatKindCodes(uint8_t kinds) {
+  std::string out = "{";
+  bool first = true;
+  auto push = [&](char code) {
+    if (!first) {
+      out.push_back(',');
+    }
+    out.push_back(code);
+    first = false;
+  };
+  if ((kinds & kExtStatNdistinct) != 0) {
+    push('d');
+  }
+  if ((kinds & kExtStatDependencies) != 0) {
+    push('f');
+  }
+  if ((kinds & kExtStatMcv) != 0) {
+    push('m');
+  }
+  out.push_back('}');
+  return out;
+}
+
+std::string FormatExtStatKindNames(uint8_t kinds) {
+  std::string out = "{";
+  bool first = true;
+  auto push = [&](std::string_view name) {
+    if (!first) {
+      out.push_back(',');
+    }
+    out.append(name);
+    first = false;
+  };
+  if ((kinds & kExtStatNdistinct) != 0) {
+    push("ndistinct");
+  }
+  if ((kinds & kExtStatDependencies) != 0) {
+    push("dependencies");
+  }
+  if ((kinds & kExtStatMcv) != 0) {
+    push("mcv");
+  }
+  out.push_back('}');
+  return out;
+}
+
+std::string FormatFloat6(double v) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.6f", v);
+  return std::string(buf);
+}
+
+std::vector<std::vector<Value>> MaterializePgStatisticExt(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr || tbl->extended_stats.empty()) {
+      continue;
+    }
+    for (const ExtendedStatDef& def : tbl->extended_stats) {
+      std::vector<uint32_t> attnums;
+      attnums.reserve(def.col_ids.size());
+      for (uint32_t cid : def.col_ids) {
+        if (auto idx = tbl->FindColumnIndexById(cid); idx.has_value()) {
+          attnums.push_back(*idx + 1);
+        }
+      }
+      std::sort(attnums.begin(), attnums.end());
+
+      std::string keys_str;
+      for (size_t i = 0; i < attnums.size(); ++i) {
+        if (i > 0) {
+          keys_str.push_back(' ');
+        }
+        keys_str += std::to_string(attnums[i]);
+      }
+
+      const std::vector<Value> row = {
+          Value::MakeInt8(PgStatisticExtOid(def.stat_id)),
+          Value::MakeInt8(PgTableOid(tbl->table_id)),
+          Value::MakeText(def.stat_name),
+          Value::MakeInt8(ResolveNamespaceOid(*catalog, def.schema_name)),
+          Value::MakeInt8(kDefaultOwnerOid),
+          Value::MakeInt4(-1),
+          Value::MakeText(FormatExtStatKindCodes(def.kinds)),
+          Value::MakeText(std::move(keys_str)),
+      };
+      rows.push_back(ProjectVirtualRow(row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
+std::vector<std::vector<Value>> MaterializePgStatsExt(
+    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (catalog == nullptr) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog->ListTables()) {
+    if (tbl == nullptr || tbl->extended_stats.empty()) {
+      continue;
+    }
+    const auto tbl_stats = catalog->GetTableStats(tbl->table_id);
+
+    for (const ExtendedStatDef& def : tbl->extended_stats) {
+      std::vector<std::pair<uint32_t, std::string>> cols;
+      cols.reserve(def.col_ids.size());
+      for (uint32_t cid : def.col_ids) {
+        if (auto idx = tbl->FindColumnIndexById(cid); idx.has_value()) {
+          cols.emplace_back(*idx + 1, tbl->columns[*idx].name);
+        }
+      }
+      std::sort(cols.begin(), cols.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+
+      std::string attnames = "{";
+      for (size_t i = 0; i < cols.size(); ++i) {
+        if (i > 0) {
+          attnames.push_back(',');
+        }
+        attnames += cols[i].second;
+      }
+      attnames.push_back('}');
+
+      const ExtendedStatData* ext_data = nullptr;
+      if (tbl_stats.has_value()) {
+        for (const ExtendedStatData& d : tbl_stats->extended_stats) {
+          if (d.stat_id == def.stat_id) {
+            ext_data = &d;
+            break;
+          }
+        }
+      }
+
+      auto attnum_of = [&](uint32_t cid) -> uint32_t {
+        if (auto idx = tbl->FindColumnIndexById(cid); idx.has_value()) {
+          return *idx + 1;
+        }
+        return 0;
+      };
+
+      Value nd_val = Value::Null(LogicalType{TypeId::TEXT});
+      Value dep_val = Value::Null(LogicalType{TypeId::TEXT});
+      Value mcv_vals = Value::Null(LogicalType{TypeId::TEXT});
+      Value mcv_freqs = Value::Null(LogicalType{TypeId::TEXT});
+      Value mcv_base_freqs = Value::Null(LogicalType{TypeId::TEXT});
+
+      if (ext_data != nullptr) {
+        if (!ext_data->ndistinct.empty()) {
+          std::string s = "{";
+          for (size_t i = 0; i < ext_data->ndistinct.size(); ++i) {
+            if (i > 0) {
+              s += ", ";
+            }
+            s.push_back('"');
+            for (size_t j = 0; j < ext_data->ndistinct[i].col_ids.size(); ++j) {
+              if (j > 0) {
+                s += ", ";
+              }
+              s += std::to_string(attnum_of(ext_data->ndistinct[i].col_ids[j]));
+            }
+            s += "\": ";
+            s += std::to_string(ext_data->ndistinct[i].ndv);
+          }
+          s.push_back('}');
+          nd_val = Value::MakeText(std::move(s));
+        }
+
+        if (!ext_data->dependencies.empty()) {
+          std::string s = "{";
+          for (size_t i = 0; i < ext_data->dependencies.size(); ++i) {
+            if (i > 0) {
+              s += ", ";
+            }
+            s.push_back('"');
+            for (size_t j = 0;
+                 j < ext_data->dependencies[i].det_col_ids.size(); ++j) {
+              if (j > 0) {
+                s += ", ";
+              }
+              s += std::to_string(
+                  attnum_of(ext_data->dependencies[i].det_col_ids[j]));
+            }
+            s += " => ";
+            s +=
+                std::to_string(attnum_of(ext_data->dependencies[i].dep_col_id));
+            s += "\": ";
+            s += FormatFloat6(ext_data->dependencies[i].degree);
+          }
+          s.push_back('}');
+          dep_val = Value::MakeText(std::move(s));
+        }
+
+        if (!ext_data->mcv.empty()) {
+          std::string vs = "{";
+          std::string fs = "{";
+          std::string bfs = "{";
+          for (size_t i = 0; i < ext_data->mcv.size(); ++i) {
+            if (i > 0) {
+              vs.push_back(',');
+              fs.push_back(',');
+              bfs.push_back(',');
+            }
+            vs.push_back('{');
+            for (size_t j = 0; j < ext_data->mcv[i].values.size(); ++j) {
+              if (j > 0) {
+                vs.push_back(',');
+              }
+              if (ext_data->mcv[i].values[j].IsNull()) {
+                vs += "NULL";
+              } else {
+                vs += ext_data->mcv[i].values[j].ToPgText();
+              }
+            }
+            vs.push_back('}');
+            fs += FormatFloat6(ext_data->mcv[i].freq);
+            bfs += FormatFloat6(ext_data->mcv[i].base_freq);
+          }
+          vs.push_back('}');
+          fs.push_back('}');
+          bfs.push_back('}');
+          mcv_vals = Value::MakeText(std::move(vs));
+          mcv_freqs = Value::MakeText(std::move(fs));
+          mcv_base_freqs = Value::MakeText(std::move(bfs));
+        }
+      }
+
+      const std::vector<Value> row = {
+          Value::MakeText(tbl->schema_name),
+          Value::MakeText(tbl->table_name),
+          Value::MakeText(def.schema_name),
+          Value::MakeText(def.stat_name),
+          Value::MakeText(std::move(attnames)),
+          Value::MakeText(FormatExtStatKindNames(def.kinds)),
+          std::move(nd_val),
+          std::move(dep_val),
+          std::move(mcv_vals),
+          std::move(mcv_freqs),
+          std::move(mcv_base_freqs),
+      };
+      rows.push_back(ProjectVirtualRow(row, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1318,6 +1610,20 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgViewsCols,
       .estimate_rows = &EstimatePgViewsRows,
       .materialize = &MaterializePgViews,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_statistic_ext",
+      .columns = kPgStatisticExtCols,
+      .estimate_rows = &EstimatePgStatisticExtRows,
+      .materialize = &MaterializePgStatisticExt,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_stats_ext",
+      .columns = kPgStatsExtCols,
+      .estimate_rows = &EstimatePgStatisticExtRows,
+      .materialize = &MaterializePgStatsExt,
   });
 }
 

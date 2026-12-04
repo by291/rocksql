@@ -30,17 +30,6 @@ const VirtualColumnDef kPgTablespaceCols[] = {
     {"spcowner", LogicalType{TypeId::INT8}},
 };
 
-const VirtualColumnDef kPgStatisticExtCols[] = {
-    {"oid", LogicalType{TypeId::INT8}},
-    {"stxrelid", LogicalType{TypeId::INT8}},
-    {"stxname", LogicalType{TypeId::TEXT}},
-    {"stxnamespace", LogicalType{TypeId::INT8}},
-    {"stxowner", LogicalType{TypeId::INT8}},
-    {"stxstattarget", LogicalType{TypeId::INT4}},
-    {"stxkind", LogicalType{TypeId::TEXT}},
-    {"stxkeys", LogicalType{TypeId::TEXT}},
-};
-
 const VirtualColumnDef kPgPublicationCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"pubname", LogicalType{TypeId::TEXT}},
@@ -116,7 +105,6 @@ const VirtualColumnDef kPgRulesCols[] = {
 void RegisterEmptyPgCatalogViews(VirtualCatalogRegistry& registry) {
   registry.RegisterTable(VirtualTable{"pg_inherits", kPgInheritsCols});
   registry.RegisterTable(VirtualTable{"pg_tablespace", kPgTablespaceCols});
-  registry.RegisterTable(VirtualTable{"pg_statistic_ext", kPgStatisticExtCols});
   registry.RegisterTable(VirtualTable{"pg_publication", kPgPublicationCols});
   registry.RegisterTable(
       VirtualTable{"pg_publication_namespace", kPgPublicationNamespaceCols});

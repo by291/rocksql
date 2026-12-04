@@ -256,6 +256,57 @@ struct IndexCatalogEntry {
   bool operator==(const IndexCatalogEntry&) const = default;
 };
 
+// Hard limits and thresholds for PostgreSQL-compatible extended multi-column
+// statistics (`CREATE STATISTICS`).
+inline constexpr size_t kMaxExtendedStatColumns = 8;
+inline constexpr size_t kMaxMultiColMcvEntries = 100;
+inline constexpr size_t kMaxDependencyDeterminantCols = 4;
+inline constexpr size_t kMaxDependencyEntries = 256;
+inline constexpr double kMinDependencyDegree = 0.01;
+
+// Bitmask of collected multi-column statistic kinds requested on an
+// `ExtendedStatDef`.
+enum ExtendedStatKind : uint8_t {
+  kExtStatNone = 0,
+  kExtStatNdistinct = 1 << 0,
+  kExtStatDependencies = 1 << 1,
+  kExtStatMcv = 1 << 2,
+  kExtStatAll = kExtStatNdistinct | kExtStatDependencies | kExtStatMcv,
+};
+
+// Persistent definition of one multi-column extended statistics object
+// (`CREATE STATISTICS [schema.]stat_name [(kinds)] ON c1, c2 ... FROM tbl`).
+struct ExtendedStatDef {
+  uint32_t stat_id = 0;
+  std::string schema_name = "public";
+  std::string stat_name;
+
+  // Sorted ascending persistent `ColumnDef::col_id` values (`2..8` columns).
+  std::vector<uint32_t> col_ids;
+  uint8_t kinds = kExtStatAll;
+
+  bool operator==(const ExtendedStatDef&) const = default;
+};
+
+// Input parameters for `Catalog::CreateExtendedStatInTxn`.
+struct CreateExtendedStatRequest {
+  std::string schema_name = "public";
+  std::string stat_name;
+  uint32_t table_id = 0;
+  std::vector<uint32_t> col_ids;
+  uint8_t kinds = kExtStatAll;
+  bool if_not_exists = false;
+  bool require_schema_exists = false;
+};
+
+// Lookup result pairing an `ExtendedStatDef` with its owning `table_id`.
+struct ResolvedExtendedStat {
+  uint32_t table_id = 0;
+  ExtendedStatDef def;
+
+  bool operator==(const ResolvedExtendedStat&) const = default;
+};
+
 // Persistent catalog metadata for a first-class PostgreSQL-compatible SEQUENCE
 // object (standalone, `SERIAL`-backed, or `GENERATED AS IDENTITY`-backed).
 struct SequenceCatalogEntry {
@@ -376,6 +427,12 @@ struct TableCatalogEntry {
   std::vector<IndexCatalogEntry> indexes;
   std::vector<CheckConstraintDef> check_constraints;
   std::vector<ForeignKeyConstraintDef> foreign_keys;
+
+  // Multi-column extended statistics definitions (`CREATE STATISTICS`) owned by
+  // this table. Each entry holds a globally unique monotonic `stat_id`, a
+  // schema-unique `(schema_name, stat_name)`, sorted persistent `col_ids`, and
+  // the requested `ExtendedStatKind` bitmask.
+  std::vector<ExtendedStatDef> extended_stats = {};
 
   bool operator==(const TableCatalogEntry&) const = default;
 
@@ -508,11 +565,53 @@ struct ColumnStats {
   bool operator==(const ColumnStats&) const = default;
 };
 
+// One multi-column distinct-value count entry (`ndistinct`) for a subset `S`
+// (`|S| >= 2`) of an `ExtendedStatDef`'s columns.
+struct NdistinctEntry {
+  std::vector<uint32_t> col_ids;
+  uint64_t ndv = 0;
+
+  bool operator==(const NdistinctEntry&) const = default;
+};
+
+// One functional-dependency strength entry (`dependencies`): `det_col_ids =>
+// dep_col_id` with strength `degree` in `(0.0, 1.0]`.
+struct DependencyEntry {
+  std::vector<uint32_t> det_col_ids;
+  uint32_t dep_col_id = 0;
+  double degree = 0.0;
+
+  bool operator==(const DependencyEntry&) const = default;
+};
+
+// One multi-column Most-Common-Value tuple (`mcv`) aligned 1-to-1 with
+// `ExtendedStatData::col_ids` (preserving SQL NULLs).
+struct MultiColMcvEntry {
+  std::vector<Value> values;
+  double freq = 0.0;
+  double base_freq = 0.0;
+
+  bool operator==(const MultiColMcvEntry&) const = default;
+};
+
+// Collected multi-column statistics payload for one `ExtendedStatDef`,
+// persisted alongside per-column `ColumnStats` in `cf_meta["stats:<tid>"]`.
+struct ExtendedStatData {
+  uint32_t stat_id = 0;
+  std::vector<uint32_t> col_ids;
+  std::vector<NdistinctEntry> ndistinct;
+  std::vector<DependencyEntry> dependencies;
+  std::vector<MultiColMcvEntry> mcv;
+
+  bool operator==(const ExtendedStatData&) const = default;
+};
+
 // Persistent table- and column-level optimizer statistics for one relation.
 struct TableStats {
   uint32_t table_id = 0;
   uint64_t row_count = 0;
-  std::vector<ColumnStats> column_stats;
+  std::vector<ColumnStats> column_stats = {};
+  std::vector<ExtendedStatData> extended_stats = {};
 
   bool operator==(const TableStats&) const = default;
 };

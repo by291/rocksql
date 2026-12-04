@@ -227,6 +227,7 @@ if(BUILD_TESTING)
     tests/unit/logical_properties_test.cpp
     tests/unit/phase4_2a_rewrites_test.cpp
     tests/unit/phase4_2b_constraint_rewrites_test.cpp
+    tests/unit/phase4_3a_extended_stats_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

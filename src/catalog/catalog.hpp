@@ -214,6 +214,7 @@ struct CatalogCommitPlan {
   uint32_t min_next_schema_id = 0;
   uint32_t min_next_view_id = 0;
   uint32_t min_next_type_id = 0;
+  uint32_t min_next_stat_id = 0;
 
   // `cf_meta` puts (`table:<id>`, `seq:rowid:<id>`, `seq_def:<id>`,
   // `seq_val:<id>`) and deletes (`table:<id>`, `stats:<id>`, `seq:rowid:<id>`,
@@ -250,6 +251,7 @@ class Catalog {
   static constexpr const char* kNextSchemaIdKey = "seq:next_schema_id";
   static constexpr const char* kNextViewIdKey = "seq:next_view_id";
   static constexpr const char* kNextTypeIdKey = "seq:next_type_id";
+  static constexpr const char* kNextStatIdKey = "seq:next_stat_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
   static constexpr const char* kDefaultSchema = "public";
@@ -397,6 +399,8 @@ class Catalog {
       uint32_t min_val) noexcept;
   [[nodiscard]] uint32_t ComputeMonotonicNextTypeIdToPersist(
       uint32_t min_val) noexcept;
+  [[nodiscard]] uint32_t ComputeMonotonicNextStatIdToPersist(
+      uint32_t min_val) noexcept;
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
   // engine_->WriteBatch)` across `Catalog::CreateTable` and
@@ -494,6 +498,47 @@ class Catalog {
   // row-rewriting `ALTER TABLE`).
   [[nodiscard]] Status ClearTableStatsInTxn(uint32_t table_id, uint64_t txn_id,
                                             size_t savepoint_depth);
+
+  // --- Transactional Extended Statistics DDL Staging (`TxnCatalogOverlay`) ---
+
+  // Creates a multi-column extended statistics definition on `req.table_id`
+  // inside `txn_overlays_[txn_id]`. Validates schema existence (`3F000`),
+  // schema-unique `(schema_name, stat_name)` (`42710` unless `if_not_exists`),
+  // column count (`2..8`), and persistent `col_id` membership. Returns the
+  // assigned (or existing under `if_not_exists`) monotonic `stat_id`.
+  [[nodiscard]] Result<uint32_t> CreateExtendedStatInTxn(
+      const CreateExtendedStatRequest& req, uint64_t txn_id,
+      size_t savepoint_depth);
+
+  // Drops `(schema_name, stat_name)` extended statistics object inside
+  // `txn_overlays_[txn_id]`. Returns `42704` (`UNDEFINED_OBJECT`) if absent
+  // and `!if_exists`. On commit, `ApplyTxnOverlayCommit` prunes any orphaned
+  // `ExtendedStatData` in-memory and advances `stats_versions_[table_id]`.
+  [[nodiscard]] Status DropExtendedStatInTxn(std::string_view schema_name,
+                                             std::string_view stat_name,
+                                             bool if_exists, uint64_t txn_id,
+                                             size_t savepoint_depth);
+
+  // Looks up an extended statistics object by explicit `(schema_name,
+  // stat_name)` (empty `schema_name` defaults to `"public"`). Overlay-aware.
+  [[nodiscard]] Result<ResolvedExtendedStat> GetExtendedStat(
+      std::string_view schema_name, std::string_view stat_name) const;
+
+  // Resolves an extended statistics object by optional `schema_name` and
+  // `stat_name` (honoring `search_path` when `schema_name` is empty).
+  // Overlay-aware; returns `42704` if not found.
+  [[nodiscard]] Result<ResolvedExtendedStat> ResolveExtendedStat(
+      std::string_view schema_name, std::string_view stat_name) const;
+
+  // Returns all visible extended statistics objects sorted deterministically
+  // by `stat_id`. Overlay-aware (used by `pg_statistic_ext` & `pg_stats_ext`).
+  [[nodiscard]] std::vector<ResolvedExtendedStat> ListExtendedStats() const;
+
+  // Returns all visible tables (in ANY schema) owning at least one
+  // `ExtendedStatDef` whose `schema_name == norm_schema` (used by `DROP SCHEMA`
+  // and `ALTER SCHEMA` for cross-schema extended statistics lifecycle).
+  [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
+  ListTablesWithExtendedStatsInSchema(std::string_view schema_name) const;
 
   // --- Transactional Schema & View DDL Staging (`TxnCatalogOverlay`) --------
 
@@ -878,6 +923,11 @@ class Catalog {
     uint32_t index_id = 0;
   };
 
+  struct ExtStatLocation {
+    uint32_t table_id = 0;
+    uint32_t stat_id = 0;
+  };
+
   // Tracks in-memory chunk progress for one table's `_rowid` sequence.
   // Invariant: `next_id <= persisted_hwm + 1`; whenever `next_id > persisted_hwm`
   // a new chunk up to `persisted_hwm + kRowIdChunkSize` is flushed to `cf_meta`
@@ -915,6 +965,8 @@ class Catalog {
           name_overrides;
       std::map<SchemaObjectKey, std::optional<IndexLocation>, SchemaObjectLess>
           index_name_overrides;
+      std::map<SchemaObjectKey, std::optional<ExtStatLocation>, SchemaObjectLess>
+          ext_stat_name_overrides;
       std::unordered_set<uint32_t> created_table_ids;
       std::unordered_set<uint64_t> created_index_keys;
       std::unordered_set<uint64_t> dropped_index_keys;
@@ -972,6 +1024,7 @@ class Catalog {
     uint32_t min_next_schema_id = 0;
     uint32_t min_next_view_id = 0;
     uint32_t min_next_type_id = 0;
+    uint32_t min_next_stat_id = 0;
     std::unordered_map<uint32_t, int64_t> staged_rowid_next;
     std::unordered_set<uint32_t> all_ever_created_table_ids;
     std::unordered_set<uint64_t> all_ever_created_index_keys;
@@ -1000,6 +1053,10 @@ class Catalog {
 
   [[nodiscard]] Result<std::optional<IndexCatalogEntry>> ResolveIndexLocked(
       std::string_view norm_schema, std::string_view index_name,
+      const TxnCatalogOverlay* overlay) const;
+
+  [[nodiscard]] std::optional<ResolvedExtendedStat> ResolveExtStatLocked(
+      std::string_view norm_schema, std::string_view stat_name,
       const TxnCatalogOverlay* overlay) const;
 
   [[nodiscard]] std::optional<SequenceCatalogEntry> ResolveSequenceByIdLocked(
@@ -1099,6 +1156,8 @@ class Catalog {
   std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
       tables_by_id_;
   std::map<SchemaObjectKey, IndexLocation, SchemaObjectLess> indexes_by_name_;
+  std::map<SchemaObjectKey, ExtStatLocation, SchemaObjectLess>
+      ext_stats_by_name_;
   std::map<SchemaObjectKey, uint32_t, SchemaObjectLess> sequences_by_name_;
   std::unordered_map<uint32_t, SequenceCatalogEntry> sequences_by_id_;
   std::map<std::string, uint32_t, std::less<>> schemas_by_name_;
@@ -1124,6 +1183,7 @@ class Catalog {
   uint32_t next_schema_id_ = 2;
   uint32_t next_view_id_ = 1;
   uint32_t next_type_id_ = kFirstUserTypeId;
+  uint32_t next_stat_id_ = 1;
   std::unordered_map<uint64_t, std::unique_ptr<TxnCatalogOverlay>>
       txn_overlays_;
   std::map<uint64_t, DeferredDropEntry> pending_drops_;
@@ -1137,6 +1197,7 @@ class Catalog {
   std::atomic<uint32_t> persisted_next_schema_id_{2};
   std::atomic<uint32_t> persisted_next_view_id_{1};
   std::atomic<uint32_t> persisted_next_type_id_{kFirstUserTypeId};
+  std::atomic<uint32_t> persisted_next_stat_id_{1};
   std::atomic<uint64_t> next_gc_drop_id_{1};
 
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +

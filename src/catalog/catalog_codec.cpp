@@ -769,6 +769,20 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
     if (!fks.empty()) {
       doc["foreign_keys"] = std::move(fks);
     }
+
+    if (!entry.extended_stats.empty()) {
+      nlohmann::json ext_stats = nlohmann::json::array();
+      for (const ExtendedStatDef& st : entry.extended_stats) {
+        ext_stats.push_back({
+            {"stat_id", st.stat_id},
+            {"schema", st.schema_name},
+            {"name", st.stat_name},
+            {"col_ids", st.col_ids},
+            {"kinds", st.kinds},
+        });
+      }
+      doc["extended_stats"] = std::move(ext_stats);
+    }
     return doc.dump();
   } catch (const nlohmann::json::exception& e) {
     return Status::Error(
@@ -1201,6 +1215,103 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
       entry.next_fk_id = std::max(entry.next_fk_id, parsed.value());
     }
 
+    // Backward-compatible optional `"extended_stats"` array (absent in
+    // pre-Phase-4.3a table metadata).
+    if (const auto ext_it = doc.find("extended_stats"); ext_it != doc.end()) {
+      if (!ext_it->is_array()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed 'extended_stats' field in JSON table metadata");
+      }
+
+      entry.extended_stats.reserve(ext_it->size());
+      std::unordered_set<uint32_t> seen_stat_ids;
+      for (const auto& st_json : *ext_it) {
+        if (!st_json.is_object()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed extended_stats element in table JSON");
+        }
+
+        auto sid = ReadJsonUintField<uint32_t>(
+            st_json, "stat_id", 1u, std::numeric_limits<uint32_t>::max());
+        if (!sid.ok()) {
+          return sid.status();
+        }
+        if (!seen_stat_ids.insert(sid.value()).second) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: duplicate stat_id in table JSON extended_stats");
+        }
+
+        if (!st_json.contains("schema") || !st_json["schema"].is_string() ||
+            !st_json.contains("name") || !st_json["name"].is_string()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: missing schema/name in table JSON extended_stats");
+        }
+
+        ExtendedStatDef def;
+        def.stat_id = sid.value();
+        def.schema_name = st_json["schema"].get<std::string>();
+        def.stat_name = st_json["name"].get<std::string>();
+        if (def.schema_name.empty() || def.stat_name.empty()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: empty schema/name in table JSON extended_stats");
+        }
+
+        auto kinds = ReadJsonUintField<uint8_t>(st_json, "kinds", 1u,
+                                                kExtStatAll);
+        if (!kinds.ok() || (kinds.value() & ~kExtStatAll) != 0) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid kinds bitmask in table JSON extended_stats");
+        }
+        def.kinds = kinds.value();
+
+        if (!st_json.contains("col_ids") || !st_json["col_ids"].is_array()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed col_ids in table JSON extended_stats");
+        }
+        const auto& cids = st_json["col_ids"];
+        if (cids.size() < 2 || cids.size() > kMaxExtendedStatColumns) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid col_ids count in table JSON extended_stats");
+        }
+        def.col_ids.reserve(cids.size());
+        for (size_t i = 0; i < cids.size(); ++i) {
+          if (!cids[i].is_number_unsigned()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: non-integer col_id in table JSON extended_stats");
+          }
+          const uint64_t raw_cid = cids[i].get<uint64_t>();
+          if (raw_cid > std::numeric_limits<uint32_t>::max()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: out-of-range col_id in table JSON extended_stats");
+          }
+          const uint32_t cid = static_cast<uint32_t>(raw_cid);
+          if (i > 0 && cid <= def.col_ids.back()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: col_ids must be strictly sorted in extended_stats");
+          }
+          if (!entry.FindColumnIndexById(cid).has_value()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: extended_stats references unknown col_id");
+          }
+          def.col_ids.push_back(cid);
+        }
+
+        entry.extended_stats.push_back(std::move(def));
+      }
+    }
+
     return entry;
   } catch (const nlohmann::json::exception& e) {
     return Status::Error(
@@ -1376,6 +1487,142 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     normalized.column_stats.push_back(std::move(clean_cs));
   }
 
+  // Validate and normalize optional multi-column `extended_stats` payloads.
+  // Orphan `stat_id` entries (from a committed `DROP STATISTICS` whose pure
+  // in-memory prune skipped disk I/O) or entries whose `col_ids` no longer
+  // match the live `ExtendedStatDef` are silently discarded rather than
+  // failing `Catalog::Load()`.
+  std::unordered_map<uint32_t, const ExtendedStatDef*> live_ext_defs;
+  live_ext_defs.reserve(table.extended_stats.size());
+  for (const ExtendedStatDef& def : table.extended_stats) {
+    live_ext_defs.emplace(def.stat_id, &def);
+  }
+
+  std::unordered_set<uint32_t> seen_ext_stat_ids;
+  for (const ExtendedStatData& ext : stats.extended_stats) {
+    const auto def_it = live_ext_defs.find(ext.stat_id);
+    if (def_it == live_ext_defs.end() ||
+        def_it->second->col_ids != ext.col_ids) {
+      continue;
+    }
+    if (!seen_ext_stat_ids.insert(ext.stat_id).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate extended stat_id in TableStats");
+    }
+
+    const ExtendedStatDef& def = *def_it->second;
+    std::unordered_set<uint32_t> allowed_cids(def.col_ids.begin(),
+                                              def.col_ids.end());
+
+    ExtendedStatData clean_ext;
+    clean_ext.stat_id = ext.stat_id;
+    clean_ext.col_ids = def.col_ids;
+
+    // 1. Validate `ndistinct` entries (subset of `def.col_ids`, `|S| >= 2`).
+    for (const NdistinctEntry& nd : ext.ndistinct) {
+      if (nd.col_ids.size() < 2 || nd.col_ids.size() > def.col_ids.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid col_ids size in extended ndistinct entry");
+      }
+      for (size_t i = 0; i < nd.col_ids.size(); ++i) {
+        if (!allowed_cids.contains(nd.col_ids[i]) ||
+            (i > 0 && nd.col_ids[i] <= nd.col_ids[i - 1])) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid or unsorted col_ids in extended ndistinct");
+        }
+      }
+      NdistinctEntry clean_nd = nd;
+      if (normalized.row_count > 0 && clean_nd.ndv > normalized.row_count) {
+        clean_nd.ndv = normalized.row_count;
+      }
+      clean_ext.ndistinct.push_back(std::move(clean_nd));
+    }
+
+    // 2. Validate `dependencies` entries (`1 <= |det| <= kMaxDependencyDeterminantCols`,
+    //    `dep` outside `det`, `degree` finite in `[0.0, 1.0]`).
+    if (ext.dependencies.size() > kMaxDependencyEntries) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: extended dependencies entry count exceeds limit");
+    }
+    for (const DependencyEntry& dep : ext.dependencies) {
+      if (dep.det_col_ids.empty() ||
+          dep.det_col_ids.size() > kMaxDependencyDeterminantCols ||
+          !allowed_cids.contains(dep.dep_col_id)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid columns in extended dependency entry");
+      }
+      for (size_t i = 0; i < dep.det_col_ids.size(); ++i) {
+        if (!allowed_cids.contains(dep.det_col_ids[i]) ||
+            dep.det_col_ids[i] == dep.dep_col_id ||
+            (i > 0 && dep.det_col_ids[i] <= dep.det_col_ids[i - 1])) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: invalid determinant in extended dependency entry");
+        }
+      }
+      if (!std::isfinite(dep.degree) || dep.degree < 0.0 || dep.degree > 1.0) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: out-of-range degree in extended dependency entry");
+      }
+      clean_ext.dependencies.push_back(dep);
+    }
+
+    // 3. Validate `mcv` tuples (aligned 1-to-1 with `def.col_ids`, allowing
+    //    SQL NULLs, finite frequencies in `(0.0, 1.0]`, sum(freq) <= 1.0).
+    if (ext.mcv.size() > kMaxMultiColMcvEntries) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: extended MCV entry count exceeds limit");
+    }
+    double mcv_sum = 0.0;
+    for (const MultiColMcvEntry& m : ext.mcv) {
+      if (m.values.size() != def.col_ids.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: extended MCV tuple arity mismatch");
+      }
+      if (!std::isfinite(m.freq) || m.freq <= 0.0 || m.freq > 1.0 ||
+          !std::isfinite(m.base_freq) || m.base_freq < 0.0 ||
+          m.base_freq > 1.0) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: out-of-range frequency in extended MCV entry");
+      }
+      for (size_t i = 0; i < def.col_ids.size(); ++i) {
+        if (m.values[i].IsNull()) {
+          continue;
+        }
+        const ColumnDef* col = FindColumnById(table, def.col_ids[i]);
+        if (col == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: extended MCV references unknown col_id");
+        }
+        if (Status st = ValidateStatNonNullValueType(*col, "extended_mcv",
+                                                     m.values[i]);
+            !st.ok()) {
+          return st;
+        }
+      }
+      mcv_sum += m.freq;
+      clean_ext.mcv.push_back(m);
+    }
+    if (mcv_sum > 1.0 && mcv_sum > 0.0) {
+      const double scale = 1.0 / mcv_sum;
+      for (MultiColMcvEntry& m : clean_ext.mcv) {
+        m.freq *= scale;
+      }
+    }
+
+    normalized.extended_stats.push_back(std::move(clean_ext));
+  }
+
   *out_normalized = std::move(normalized);
   return Status::Ok();
 }
@@ -1419,6 +1666,60 @@ Result<std::string> SerializeTableStatsJson(const TableStats& stats) {
         {"row_count", stats.row_count},
         {"column_stats", std::move(cols_json)},
     };
+
+    if (!stats.extended_stats.empty()) {
+      nlohmann::json ext_arr = nlohmann::json::array();
+      for (const ExtendedStatData& ext : stats.extended_stats) {
+        nlohmann::json ext_obj = {
+            {"stat_id", ext.stat_id},
+            {"col_ids", ext.col_ids},
+        };
+
+        if (!ext.ndistinct.empty()) {
+          nlohmann::json nd_arr = nlohmann::json::array();
+          for (const NdistinctEntry& nd : ext.ndistinct) {
+            nd_arr.push_back({{"cols", nd.col_ids}, {"ndv", nd.ndv}});
+          }
+          ext_obj["ndistinct"] = std::move(nd_arr);
+        }
+
+        if (!ext.dependencies.empty()) {
+          nlohmann::json dep_arr = nlohmann::json::array();
+          for (const DependencyEntry& dep : ext.dependencies) {
+            dep_arr.push_back({
+                {"det", dep.det_col_ids},
+                {"dep", dep.dep_col_id},
+                {"deg", dep.degree},
+            });
+          }
+          ext_obj["dependencies"] = std::move(dep_arr);
+        }
+
+        if (!ext.mcv.empty()) {
+          nlohmann::json mcv_arr = nlohmann::json::array();
+          for (const MultiColMcvEntry& m : ext.mcv) {
+            nlohmann::json vals_arr = nlohmann::json::array();
+            for (const Value& v : m.values) {
+              if (v.IsNull()) {
+                vals_arr.push_back(nullptr);
+              } else {
+                vals_arr.push_back(SerializeStatNonNullValue(v));
+              }
+            }
+            mcv_arr.push_back({
+                {"vals", std::move(vals_arr)},
+                {"freq", m.freq},
+                {"base_freq", m.base_freq},
+            });
+          }
+          ext_obj["mcv"] = std::move(mcv_arr);
+        }
+
+        ext_arr.push_back(std::move(ext_obj));
+      }
+      doc["extended_stats"] = std::move(ext_arr);
+    }
+
     return doc.dump();
   } catch (const nlohmann::json::exception& e) {
     return Status::Error(
@@ -1581,6 +1882,198 @@ Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
           std::move(mcv),
           std::move(histogram_bounds),
       });
+    }
+
+    // Optional `"extended_stats"` array (absent in pre-Phase-4.3a stats).
+    if (const auto ext_it = doc.find("extended_stats");
+        ext_it != doc.end() && !ext_it->is_null()) {
+      if (!ext_it->is_array()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: persisted 'extended_stats' field must be an array");
+      }
+
+      std::unordered_map<uint32_t, const ExtendedStatDef*> live_defs;
+      for (const ExtendedStatDef& def : table.extended_stats) {
+        live_defs.emplace(def.stat_id, &def);
+      }
+
+      stats.extended_stats.reserve(ext_it->size());
+      for (const auto& ext_json : *ext_it) {
+        if (!ext_json.is_object()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed extended_stats element in persisted stats");
+        }
+
+        auto sid = ReadJsonUintField<uint32_t>(
+            ext_json, "stat_id", 1u, std::numeric_limits<uint32_t>::max());
+        if (!sid.ok()) {
+          return sid.status();
+        }
+
+        // Lazily skip orphan `stat_id` entries dropped prior to restart.
+        const auto def_it = live_defs.find(sid.value());
+        if (def_it == live_defs.end()) {
+          continue;
+        }
+        const ExtendedStatDef& def = *def_it->second;
+
+        if (!ext_json.contains("col_ids") || !ext_json["col_ids"].is_array()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: malformed col_ids in persisted extended_stats");
+        }
+        std::vector<uint32_t> ext_cids;
+        ext_cids.reserve(ext_json["col_ids"].size());
+        for (const auto& cid_j : ext_json["col_ids"]) {
+          if (!cid_j.is_number_unsigned()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: non-integer col_id in persisted extended_stats");
+          }
+          const uint64_t raw = cid_j.get<uint64_t>();
+          if (raw > std::numeric_limits<uint32_t>::max()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: out-of-range col_id in persisted extended_stats");
+          }
+          ext_cids.push_back(static_cast<uint32_t>(raw));
+        }
+        if (ext_cids != def.col_ids) {
+          continue;
+        }
+
+        ExtendedStatData ext_data;
+        ext_data.stat_id = sid.value();
+        ext_data.col_ids = std::move(ext_cids);
+
+        if (const auto nd_it = ext_json.find("ndistinct");
+            nd_it != ext_json.end() && !nd_it->is_null()) {
+          if (!nd_it->is_array()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: malformed ndistinct array in persisted stats");
+          }
+          ext_data.ndistinct.reserve(nd_it->size());
+          for (const auto& nd_j : *nd_it) {
+            if (!nd_j.is_object() || !nd_j.contains("cols") ||
+                !nd_j["cols"].is_array()) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "Catalog: malformed ndistinct element in persisted stats");
+            }
+            auto ndv = ReadJsonUintField<uint64_t>(
+                nd_j, "ndv", 0u, std::numeric_limits<uint64_t>::max());
+            if (!ndv.ok()) {
+              return ndv.status();
+            }
+            std::vector<uint32_t> cols;
+            cols.reserve(nd_j["cols"].size());
+            for (const auto& cj : nd_j["cols"]) {
+              if (!cj.is_number_unsigned() ||
+                  cj.get<uint64_t>() > std::numeric_limits<uint32_t>::max()) {
+                return Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Catalog: invalid col_id in persisted ndistinct");
+              }
+              cols.push_back(static_cast<uint32_t>(cj.get<uint64_t>()));
+            }
+            ext_data.ndistinct.push_back(
+                NdistinctEntry{std::move(cols), ndv.value()});
+          }
+        }
+
+        if (const auto dep_it = ext_json.find("dependencies");
+            dep_it != ext_json.end() && !dep_it->is_null()) {
+          if (!dep_it->is_array()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: malformed dependencies array in persisted stats");
+          }
+          ext_data.dependencies.reserve(dep_it->size());
+          for (const auto& dep_j : *dep_it) {
+            if (!dep_j.is_object() || !dep_j.contains("det") ||
+                !dep_j["det"].is_array() || !dep_j.contains("deg") ||
+                !dep_j["deg"].is_number()) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "Catalog: malformed dependency element in persisted stats");
+            }
+            auto dep_cid = ReadJsonUintField<uint32_t>(
+                dep_j, "dep", 0u, std::numeric_limits<uint32_t>::max());
+            if (!dep_cid.ok()) {
+              return dep_cid.status();
+            }
+            std::vector<uint32_t> det;
+            det.reserve(dep_j["det"].size());
+            for (const auto& dj : dep_j["det"]) {
+              if (!dj.is_number_unsigned() ||
+                  dj.get<uint64_t>() > std::numeric_limits<uint32_t>::max()) {
+                return Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Catalog: invalid det col_id in persisted dependency");
+              }
+              det.push_back(static_cast<uint32_t>(dj.get<uint64_t>()));
+            }
+            ext_data.dependencies.push_back(DependencyEntry{
+                std::move(det), dep_cid.value(), dep_j["deg"].get<double>()});
+          }
+        }
+
+        if (const auto mcv_it = ext_json.find("mcv");
+            mcv_it != ext_json.end() && !mcv_it->is_null()) {
+          if (!mcv_it->is_array()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Catalog: malformed extended mcv array in persisted stats");
+          }
+          ext_data.mcv.reserve(mcv_it->size());
+          for (const auto& m_j : *mcv_it) {
+            if (!m_j.is_object() || !m_j.contains("vals") ||
+                !m_j["vals"].is_array() || !m_j.contains("freq") ||
+                !m_j["freq"].is_number() || !m_j.contains("base_freq") ||
+                !m_j["base_freq"].is_number()) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "Catalog: malformed extended mcv element in persisted stats");
+            }
+            const auto& vals_j = m_j["vals"];
+            if (vals_j.size() != ext_data.col_ids.size()) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "Catalog: extended mcv tuple size mismatch in persisted stats");
+            }
+            std::vector<Value> tuple_vals;
+            tuple_vals.reserve(vals_j.size());
+            for (size_t i = 0; i < vals_j.size(); ++i) {
+              const ColumnDef* col = FindColumnById(table, ext_data.col_ids[i]);
+              if (col == nullptr) {
+                return Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Catalog: extended mcv col_id missing from table");
+              }
+              if (vals_j[i].is_null()) {
+                tuple_vals.push_back(Value::Null(col->type));
+              } else {
+                auto pv =
+                    DeserializeStatNonNullValue(vals_j[i], "extended_mcv", *col);
+                if (!pv.ok()) {
+                  return pv.status();
+                }
+                tuple_vals.push_back(std::move(pv).value());
+              }
+            }
+            ext_data.mcv.push_back(MultiColMcvEntry{
+                std::move(tuple_vals),
+                m_j["freq"].get<double>(),
+                m_j["base_freq"].get<double>(),
+            });
+          }
+        }
+
+        stats.extended_stats.push_back(std::move(ext_data));
+      }
     }
 
     TableStats validated;

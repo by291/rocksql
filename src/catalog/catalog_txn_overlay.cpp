@@ -172,6 +172,17 @@ uint32_t Catalog::ComputeMonotonicNextIndexIdToPersist(
   return std::max(cur, min_val);
 }
 
+uint32_t Catalog::ComputeMonotonicNextStatIdToPersist(
+    uint32_t min_val) noexcept {
+  uint32_t cur = persisted_next_stat_id_.load(std::memory_order_acquire);
+  while (cur < min_val &&
+         !persisted_next_stat_id_.compare_exchange_weak(
+             cur, min_val, std::memory_order_acq_rel,
+             std::memory_order_acquire)) {
+  }
+  return std::max(cur, min_val);
+}
+
 Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
   if (engine_ == nullptr) {
     return Status::Error(
@@ -592,6 +603,10 @@ Status Catalog::DropTableInTxn(std::string_view schema, std::string_view name,
         std::nullopt;
     st.dropped_index_keys.insert(
         EncodeIndexKeyId(entry->table_id, idx.index_id));
+  }
+  for (const ExtendedStatDef& ext : entry->extended_stats) {
+    st.ext_stat_name_overrides[SchemaObjectKey{ext.schema_name,
+                                               ext.stat_name}] = std::nullopt;
   }
 
   // Cascade-drop all visible sequences owned by this table (`SERIAL`,
@@ -1683,6 +1698,9 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   if (has_surviving_created_type) {
     plan.min_next_type_id = ov.min_next_type_id;
   }
+  if (ov.min_next_stat_id > 0) {
+    plan.min_next_stat_id = ov.min_next_stat_id;
+  }
 
   plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
                          !plan.meta_puts.empty() || !plan.meta_deletes.empty() ||
@@ -1728,6 +1746,15 @@ void Catalog::ApplyTxnOverlayCommit(
               idx_it->second.table_id == tid &&
               idx_it->second.index_id == idx.index_id) {
             indexes_by_name_.erase(idx_it);
+          }
+        }
+        for (const ExtendedStatDef& ext : git->second->extended_stats) {
+          const auto ext_it = ext_stats_by_name_.find(
+              SchemaObjectView{ext.schema_name, ext.stat_name});
+          if (ext_it != ext_stats_by_name_.end() &&
+              ext_it->second.table_id == tid &&
+              ext_it->second.stat_id == ext.stat_id) {
+            ext_stats_by_name_.erase(ext_it);
           }
         }
         const auto tbl_it = tables_by_name_.find(SchemaObjectView{
@@ -1851,6 +1878,15 @@ void Catalog::ApplyTxnOverlayCommit(
                 old_idx_it->second.index_id == old_idx.index_id) {
               indexes_by_name_.erase(old_idx_it);
             }
+          }
+        }
+        for (const ExtendedStatDef& old_ext : git->second->extended_stats) {
+          const auto old_ext_it = ext_stats_by_name_.find(
+              SchemaObjectView{old_ext.schema_name, old_ext.stat_name});
+          if (old_ext_it != ext_stats_by_name_.end() &&
+              old_ext_it->second.table_id == tid &&
+              old_ext_it->second.stat_id == old_ext.stat_id) {
+            ext_stats_by_name_.erase(old_ext_it);
           }
         }
       }
@@ -2018,6 +2054,29 @@ void Catalog::ApplyTxnOverlayCommit(
             IndexLocation{tid, idx.index_id};
       }
 
+      std::unordered_set<uint32_t> surviving_stat_ids;
+      surviving_stat_ids.reserve(promoted->extended_stats.size());
+      for (const ExtendedStatDef& ext : promoted->extended_stats) {
+        ext_stats_by_name_[SchemaObjectKey{ext.schema_name, ext.stat_name}] =
+            ExtStatLocation{tid, ext.stat_id};
+        surviving_stat_ids.insert(ext.stat_id);
+      }
+
+      // Pure in-memory pruning of orphaned `ExtendedStatData` on commit
+      // (zero disk I/O inside `ApplyTxnOverlayCommit`; persisted orphans are
+      // lazily dropped by `ValidateAndNormalizeTableStats` on restart/ANALYZE).
+      if (const auto stat_it = stats_by_table_id_.find(tid);
+          stat_it != stats_by_table_id_.end()) {
+        auto& ext_vec = stat_it->second.extended_stats;
+        const size_t before_cnt = ext_vec.size();
+        std::erase_if(ext_vec, [&](const ExtendedStatData& d) {
+          return !surviving_stat_ids.contains(d.stat_id);
+        });
+        if (ext_vec.size() != before_cnt) {
+          stats_versions_[tid] = next_stats_version_++;
+        }
+      }
+
       if (st.created_table_ids.contains(tid)) {
         std::lock_guard<std::mutex> seq_lock(seq_mu_);
         if (const auto seq_it = ov->staged_rowid_next.find(tid);
@@ -2102,6 +2161,7 @@ void Catalog::ApplyTxnOverlayCommit(
     next_schema_id_ = std::max(next_schema_id_, ov->min_next_schema_id);
     next_view_id_ = std::max(next_view_id_, ov->min_next_view_id);
     next_type_id_ = std::max(next_type_id_, ov->min_next_type_id);
+    next_stat_id_ = std::max(next_stat_id_, ov->min_next_stat_id);
 
     // Advance `ddl_epoch_` strictly when this committed overlay altered any
     // schema, table, index, view, type, or sequence catalog metadata.
@@ -2286,6 +2346,21 @@ Status Catalog::StageTableMutationInTxn(
         IndexLocation{tid, idx.index_id};
   }
 
+  // 5b. Keep extended statistics name overrides synchronized across table
+  //     mutations (e.g., `ALTER TABLE DROP COLUMN` auto-dropping dependent
+  //     extended statistics or `DROP SCHEMA CASCADE` stripping cross-schema
+  //     extended statistics).
+  for (const ExtendedStatDef& old_ext : cur->extended_stats) {
+    st.ext_stat_name_overrides[SchemaObjectKey{old_ext.schema_name,
+                                               old_ext.stat_name}] =
+        std::nullopt;
+  }
+  for (const ExtendedStatDef& ext : updated->extended_stats) {
+    st.ext_stat_name_overrides[SchemaObjectKey{ext.schema_name,
+                                               ext.stat_name}] =
+        ExtStatLocation{tid, ext.stat_id};
+  }
+
   if (flags.row_layout_rewritten) {
     st.rewritten_table_ids.insert(tid);
   }
@@ -2415,6 +2490,209 @@ Result<bool> Catalog::HasPostSnapshotCommittedWrites(
             db_iter->status().ToString());
   }
   return false;
+}
+
+// =============================================================================
+// Transactional Extended Statistics DDL Staging (`TxnCatalogOverlay`)
+// =============================================================================
+
+std::optional<ResolvedExtendedStat> Catalog::ResolveExtStatLocked(
+    std::string_view norm_schema, std::string_view stat_name,
+    const TxnCatalogOverlay* overlay) const {
+  std::optional<ExtStatLocation> loc;
+  if (overlay != nullptr) {
+    const auto& overrides = overlay->state.ext_stat_name_overrides;
+    if (const auto ov_it =
+            overrides.find(SchemaObjectView{norm_schema, stat_name});
+        ov_it != overrides.end()) {
+      if (!ov_it->second.has_value()) {
+        return std::nullopt;
+      }
+      loc = *ov_it->second;
+    }
+  }
+
+  if (!loc.has_value()) {
+    const auto it =
+        ext_stats_by_name_.find(SchemaObjectView{norm_schema, stat_name});
+    if (it == ext_stats_by_name_.end()) {
+      return std::nullopt;
+    }
+    loc = it->second;
+  }
+
+  const auto tbl = ResolveTableByIdLocked(loc->table_id, overlay);
+  if (tbl == nullptr) {
+    return std::nullopt;
+  }
+
+  for (const ExtendedStatDef& def : tbl->extended_stats) {
+    if (def.stat_id == loc->stat_id) {
+      return ResolvedExtendedStat{tbl->table_id, def};
+    }
+  }
+  return std::nullopt;
+}
+
+Result<uint32_t> Catalog::CreateExtendedStatInTxn(
+    const CreateExtendedStatRequest& req, uint64_t txn_id,
+    size_t savepoint_depth) {
+  if (req.stat_name.empty()) {
+    return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
+                         "extended statistics name must not be empty");
+  }
+  if (req.col_ids.size() < 2 || req.col_ids.size() > kMaxExtendedStatColumns) {
+    return Status::Errorf(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        "extended statistics require between 2 and {} columns",
+        kMaxExtendedStatColumns);
+  }
+  if (req.kinds == kExtStatNone || (req.kinds & ~kExtStatAll) != 0) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "invalid extended statistics kinds bitmask");
+  }
+
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(req.schema_name);
+  if (norm_schema == kPgCatalogSchema || norm_schema.starts_with("pg_")) {
+    return Status::Error(
+        SqlState::RESERVED_NAME,
+        "permission denied to create statistics in system schema");
+  }
+
+  std::vector<uint32_t> sorted_cids = req.col_ids;
+  std::sort(sorted_cids.begin(), sorted_cids.end());
+  for (size_t i = 1; i < sorted_cids.size(); ++i) {
+    if (sorted_cids[i] == sorted_cids[i - 1]) {
+      return Status::Error(SqlState::DUPLICATE_COLUMN,
+                           "duplicate column in extended statistics");
+    }
+  }
+
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  if (req.require_schema_exists &&
+      !ResolveSchemaByNameLocked(norm_schema, existing_ov).has_value()) {
+    return Status::Errorf(SqlState::INVALID_SCHEMA_NAME,
+                          "schema \"{}\" does not exist", norm_schema);
+  }
+
+  // Enforce schema-unique statistics object name (`42710` unless
+  // `IF NOT EXISTS`).
+  if (auto existing =
+          ResolveExtStatLocked(norm_schema, req.stat_name, existing_ov);
+      existing.has_value()) {
+    if (req.if_not_exists) {
+      return existing->def.stat_id;
+    }
+    return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                          "statistics object \"{}.{}\" already exists",
+                          norm_schema, req.stat_name);
+  }
+
+  const auto cur_tbl = ResolveTableByIdLocked(req.table_id, existing_ov);
+  if (cur_tbl == nullptr) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "target table for extended statistics does not exist");
+  }
+
+  const size_t user_col_cnt =
+      (cur_tbl->has_hidden_rowid && !cur_tbl->columns.empty())
+          ? (cur_tbl->columns.size() - 1)
+          : cur_tbl->columns.size();
+  for (uint32_t cid : sorted_cids) {
+    const auto idx_opt = cur_tbl->FindColumnIndexById(cid);
+    if (!idx_opt.has_value() || *idx_opt >= user_col_cnt) {
+      return Status::Error(
+          SqlState::UNDEFINED_COLUMN,
+          "extended statistics column does not exist on target table");
+    }
+  }
+
+  if (next_stat_id_ == std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: extended statistics ID space exhausted");
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  const uint32_t assigned_stat_id = next_stat_id_++;
+  ov->min_next_stat_id = std::max(ov->min_next_stat_id, next_stat_id_);
+
+  ExtendedStatDef def;
+  def.stat_id = assigned_stat_id;
+  def.schema_name = std::string(norm_schema);
+  def.stat_name = req.stat_name;
+  def.col_ids = std::move(sorted_cids);
+  def.kinds = req.kinds;
+
+  TableCatalogEntry updated = *cur_tbl;
+  updated.extended_stats.push_back(std::move(def));
+
+  auto& st = ov->state;
+  st.ext_stat_name_overrides[SchemaObjectKey{std::string(norm_schema),
+                                             req.stat_name}] =
+      ExtStatLocation{cur_tbl->table_id, assigned_stat_id};
+  st.upserted_tables[cur_tbl->table_id] =
+      std::make_shared<const TableCatalogEntry>(std::move(updated));
+
+  return assigned_stat_id;
+}
+
+Status Catalog::DropExtendedStatInTxn(std::string_view schema_name,
+                                      std::string_view stat_name,
+                                      bool if_exists, uint64_t txn_id,
+                                      size_t savepoint_depth) {
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(schema_name);
+
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* existing_ov = FindOverlayLocked(txn_id);
+
+  auto existing = ResolveExtStatLocked(norm_schema, stat_name, existing_ov);
+  if (!existing.has_value()) {
+    if (if_exists) {
+      return Status::Ok();
+    }
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "statistics object \"{}.{}\" does not exist",
+                          norm_schema, stat_name);
+  }
+
+  const auto cur_tbl = ResolveTableByIdLocked(existing->table_id, existing_ov);
+  if (cur_tbl == nullptr) {
+    if (if_exists) {
+      return Status::Ok();
+    }
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "statistics object \"{}.{}\" does not exist",
+                          norm_schema, stat_name);
+  }
+
+  auto ov_res = EnsureTxnOverlayLocked(txn_id, savepoint_depth);
+  if (!ov_res.ok()) {
+    return ov_res.status();
+  }
+  TxnCatalogOverlay* ov = ov_res.value();
+
+  TableCatalogEntry updated = *cur_tbl;
+  std::erase_if(updated.extended_stats, [&](const ExtendedStatDef& def) {
+    return def.stat_id == existing->def.stat_id;
+  });
+
+  auto& st = ov->state;
+  st.ext_stat_name_overrides[SchemaObjectKey{existing->def.schema_name,
+                                             existing->def.stat_name}] =
+      std::nullopt;
+  st.upserted_tables[cur_tbl->table_id] =
+      std::make_shared<const TableCatalogEntry>(std::move(updated));
+
+  return Status::Ok();
 }
 
 }  // namespace rocksql
