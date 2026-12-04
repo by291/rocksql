@@ -66,11 +66,13 @@ enum class PhysicalPlanKind {
   INDEX_NESTED_LOOP_JOIN,
   DEPENDENT_JOIN,
   HASH_AGG,
+  STREAM_AGG,
   WINDOW,
   SORT,
   TOP_N,
   LIMIT,
   DISTINCT,
+  SORTED_DISTINCT,
   LOCK_ROWS,
   INSERT,
   UPDATE,
@@ -465,6 +467,32 @@ struct PhysicalHashAggNode : PhysicalPlanNode {
   }
 };
 
+// Streaming ordered grouping & aggregation physical operator (zero pipeline
+// breaker, O(1) memory per group). Expects `children[0]` to deliver input rows
+// ordered by a permutation of `group_by` (`key_order_perm` / `key_order_specs`)
+// and emits `[group_by..., aggregates...]` on-the-fly at each group boundary
+// plus the final open group in `Drain()`.
+struct PhysicalStreamAggNode : PhysicalPlanNode {
+  std::vector<std::unique_ptr<BoundExpr>> group_by;
+  std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+  std::vector<size_t> key_order_perm;
+  std::vector<MergeKeyOrder> key_order_specs;
+
+  PhysicalStreamAggNode(std::vector<std::unique_ptr<BoundExpr>> gb,
+                        std::vector<std::unique_ptr<BoundAggExpr>> aggs,
+                        std::vector<ColumnSchema> out_schema,
+                        std::unique_ptr<PhysicalPlanNode> child,
+                        std::vector<size_t> order_perm = {},
+                        std::vector<MergeKeyOrder> order_specs = {})
+      : PhysicalPlanNode(PhysicalPlanKind::STREAM_AGG, std::move(out_schema)),
+        group_by(std::move(gb)),
+        aggregates(std::move(aggs)),
+        key_order_perm(std::move(order_perm)),
+        key_order_specs(std::move(order_specs)) {
+    children.push_back(std::move(child));
+  }
+};
+
 // Blocking sort physical breaker (`order_by` keys evaluate against
 // `children[0]->schema`).
 struct PhysicalSortNode : PhysicalPlanNode {
@@ -541,6 +569,17 @@ struct PhysicalWindowNode : PhysicalPlanNode {
 struct PhysicalDistinctNode : PhysicalPlanNode {
   explicit PhysicalDistinctNode(std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::DISTINCT, child->schema) {
+    children.push_back(std::move(child));
+  }
+};
+
+// Streaming ordered duplicate elimination physical operator (zero pipeline
+// breaker, O(1) memory). Expects `children[0]` to deliver rows ordered by a
+// permutation of all output columns and emits the first row of each distinct
+// run zero-copy while preserving input ordering.
+struct PhysicalSortedDistinctNode : PhysicalPlanNode {
+  explicit PhysicalSortedDistinctNode(std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::SORTED_DISTINCT, child->schema) {
     children.push_back(std::move(child));
   }
 };
@@ -769,6 +808,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::RECURSIVE_UNION:
     case PhysicalPlanKind::WORK_TABLE_SCAN:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SORTED_DISTINCT:
       return;
 
     case PhysicalPlanKind::INSERT: {
@@ -896,6 +936,17 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::HASH_AGG: {
       const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
+      for (const auto& g : agg.group_by) {
+        visit(g.get());
+      }
+      for (const auto& a : agg.aggregates) {
+        visit(a.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::STREAM_AGG: {
+      const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
       for (const auto& g : agg.group_by) {
         visit(g.get());
       }

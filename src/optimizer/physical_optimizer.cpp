@@ -2557,8 +2557,9 @@ Result<LoweredPlan> LowerLogicalNode(
   // `JoinOrder`.
   if (lctx.opt_ctx.logical_props != nullptr) {
     const LogicalProperties& lp = lctx.opt_ctx.logical_props->Derive(logical);
-    if (phys->kind == PhysicalPlanKind::DISTINCT && !phys->children.empty() &&
-        phys->children[0] != nullptr) {
+    if ((phys->kind == PhysicalPlanKind::DISTINCT ||
+         phys->kind == PhysicalPlanKind::SORTED_DISTINCT) &&
+        !phys->children.empty() && phys->children[0] != nullptr) {
       if (lp.known_empty) {
         phys->estimated_rows = 0.0;
       } else if (logical.children.size() == 1 &&
@@ -2574,6 +2575,7 @@ Result<LoweredPlan> LowerLogicalNode(
       }
     } else if (lp.known_empty &&
                (phys->kind == PhysicalPlanKind::HASH_AGG ||
+                phys->kind == PhysicalPlanKind::STREAM_AGG ||
                 phys->kind == PhysicalPlanKind::SET_OP ||
                 phys->kind == PhysicalPlanKind::RECURSIVE_UNION ||
                 phys->kind == PhysicalPlanKind::LIMIT)) {

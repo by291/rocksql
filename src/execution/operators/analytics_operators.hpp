@@ -20,4 +20,5 @@
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
+#include "execution/operators/stream_agg_distinct_operators.hpp"
 #include "execution/operators/window_setop_operators.hpp"

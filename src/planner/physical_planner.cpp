@@ -329,6 +329,7 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SORTED_DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
       if (!node->children.empty() && node->children[0] != nullptr &&
           node->children[0]->estimated_row_width_bytes > 0.0) {

@@ -314,6 +314,20 @@ class CostModel {
       bool child_parallel_eligible,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates zero-breaker streaming `StreamAgg` cost over an already-ordered
+  // `child_est` (`startup = child_est.startup_cost`, linear streaming CPU
+  // `child_rows * stream_agg_row_cost`).
+  [[nodiscard]] static CostEstimate EstimateStreamAggCost(
+      const CostEstimate& child_est, double out_rows,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
+  // Estimates zero-breaker streaming `SortedDistinct` cost over an
+  // already-ordered `child_est` (`startup = child_est.startup_cost`, linear
+  // streaming CPU `child_rows * sorted_distinct_row_cost`).
+  [[nodiscard]] static CostEstimate EstimateSortedDistinctCost(
+      const CostEstimate& child_est, double out_rows,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
   // Maximum bounded heap rows matching `TopNState::kMaxTopNHeapRows` in
   // `src/execution/operators/sort_topn_operators.hpp` (beyond which `TopNSink`
   // switches unconditionally to `Mode::FALLBACK_SORT`).

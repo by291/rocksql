@@ -86,6 +86,10 @@ struct CostParameters {
   double parallel_efficiency = 0.75;       // Amdahl efficiency per extra worker
   double min_parallel_rows = 4096.0;       // Min rows before parallel speedup
 
+  // Calibrated Phase 4.4a streaming ordered operator weights:
+  double stream_agg_row_cost = 0.6;        // Streaming ordered GROUP BY CPU/row
+  double sorted_distinct_row_cost = 0.4;   // Streaming ordered DISTINCT CPU/row
+
   bool operator==(const CostParameters&) const = default;
 };
 

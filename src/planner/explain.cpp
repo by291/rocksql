@@ -1038,6 +1038,26 @@ std::string FormatNodeLine(
                          fmt::join(group_keys, ", "), fmt::join(aggs, ", "));
     }
 
+    case PhysicalPlanKind::STREAM_AGG: {
+      const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
+      std::vector<std::string> group_keys;
+      group_keys.reserve(agg.group_by.size());
+      for (const auto& g : agg.group_by) {
+        group_keys.push_back(
+            FormatBoundExpr(g.get(), child_schema, false, subplan_labels));
+      }
+
+      std::vector<std::string> aggs;
+      aggs.reserve(agg.aggregates.size());
+      for (const auto& a : agg.aggregates) {
+        aggs.push_back(
+            FormatBoundExpr(a.get(), child_schema, false, subplan_labels));
+      }
+
+      return fmt::format("StreamAgg (group_by=[{}], aggs=[{}])",
+                         fmt::join(group_keys, ", "), fmt::join(aggs, ", "));
+    }
+
     case PhysicalPlanKind::SORT: {
       const auto& sort = static_cast<const PhysicalSortNode&>(node);
       std::vector<std::string> keys;
@@ -1098,6 +1118,9 @@ std::string FormatNodeLine(
 
     case PhysicalPlanKind::DISTINCT:
       return "Distinct";
+
+    case PhysicalPlanKind::SORTED_DISTINCT:
+      return "SortedDistinct";
 
     case PhysicalPlanKind::LOCK_ROWS: {
       const auto& lr = static_cast<const PhysicalLockRowsNode&>(node);

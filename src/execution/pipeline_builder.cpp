@@ -623,6 +623,63 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::STREAM_AGG: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
+      }
+      const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
+      if (agg.children.size() != 1 || agg.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalStreamAggNode expected 1 child");
+      }
+      if (Status st = BuildPipelineChain(
+              *agg.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              out_source, out_source_plan, out_operators, out_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      // `PhysicalStreamAgg` is a zero-breaker streaming operator: append it
+      // directly onto the current pipeline rather than materializing a sink.
+      out_operators->push_back(std::make_unique<PhysicalStreamAgg>(
+          CloneBoundExprs(agg.group_by), CloneBoundAggs(agg.aggregates),
+          ExtractSchemaTypes(agg.schema), exec_ctx, telemetry, &node));
+      record_op_plan(&node);
+      return Status::Ok();
+    }
+
+    case PhysicalPlanKind::SORTED_DISTINCT: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
+      }
+      const auto& sd = static_cast<const PhysicalSortedDistinctNode&>(node);
+      if (sd.children.size() != 1 || sd.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalSortedDistinctNode expected 1 child");
+      }
+      if (Status st = BuildPipelineChain(
+              *sd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              out_source, out_source_plan, out_operators, out_op_plans);
+          !st.ok()) {
+        return st;
+      }
+
+      // `PhysicalSortedDistinct` is a zero-breaker streaming operator that
+      // slices unique rows in place without a blocking sink.
+      out_operators->push_back(std::make_unique<PhysicalSortedDistinct>(
+          ExtractSchemaTypes(sd.schema), exec_ctx));
+      record_op_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::LIMIT: {
       if (!allow_m3) {
         return Status::Error(
@@ -1423,11 +1480,13 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::FILTER:
     case PhysicalPlanKind::PROJECTION:
     case PhysicalPlanKind::HASH_AGG:
+    case PhysicalPlanKind::STREAM_AGG:
     case PhysicalPlanKind::WINDOW:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SORTED_DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::MERGE_JOIN:

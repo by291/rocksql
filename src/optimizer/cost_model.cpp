@@ -204,6 +204,23 @@ std::vector<ColumnStatSource> ProjectHashAggColumnSources(
   return out;
 }
 
+// Projects `PhysicalStreamAggNode` output column stat sources from already
+// resolved `child_srcs` (every `group_by` slot projects directly).
+std::vector<ColumnStatSource> ProjectStreamAggColumnSources(
+    const PhysicalStreamAggNode& agg,
+    const std::vector<ColumnStatSource>& child_srcs) {
+  std::vector<ColumnStatSource> out(agg.schema.size());
+  for (size_t i = 0; i < agg.group_by.size() && i < out.size(); ++i) {
+    if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
+      if (ref->col_idx < child_srcs.size()) {
+        out[i] = ProjectColumnStatSource(agg.group_by[i].get(),
+                                         child_srcs[ref->col_idx]);
+      }
+    }
+  }
+  return out;
+}
+
 // Computes effective parallel worker degree (DOP) for an operator processing
 // `work_rows` under `max_parallel_workers`, matching the `min_parallel_rows`
 // threshold before parallel speedup engages.
@@ -410,6 +427,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SORTED_DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
       if (!node.children.empty() && node.children[0] != nullptr) {
         return ResolvePhysicalColumnSourcesImpl(*node.children[0], catalog,
@@ -454,6 +472,16 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
             *agg.children[0], catalog, cte_stats, next_scan_id);
       }
       return ProjectHashAggColumnSources(agg, child_srcs);
+    }
+
+    case PhysicalPlanKind::STREAM_AGG: {
+      const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
+      std::vector<ColumnStatSource> child_srcs;
+      if (!agg.children.empty() && agg.children[0] != nullptr) {
+        child_srcs = ResolvePhysicalColumnSourcesImpl(
+            *agg.children[0], catalog, cte_stats, next_scan_id);
+      }
+      return ProjectStreamAggColumnSources(agg, child_srcs);
     }
 
     case PhysicalPlanKind::HASH_JOIN: {
@@ -1945,6 +1973,31 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           ctx.config.max_parallel_workers, child_par, params);
     }
 
+    case PhysicalPlanKind::STREAM_AGG: {
+      const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
+      if (agg.children.empty() || agg.children[0] == nullptr) {
+        return CostEstimate{1.0, 1.0, 0.0};
+      }
+      const PhysicalPlanNode& ch = *agg.children[0];
+      const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
+                                ch.estimated_startup_cost};
+      if (agg.group_by.empty()) {
+        return EstimateStreamAggCost(ch_est, 1.0, params);
+      }
+
+      const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
+          ch, catalog, ctx.physical_cte_stats);
+      std::vector<const BoundExpr*> active_exprs;
+      active_exprs.reserve(agg.group_by.size());
+      for (const auto& gb : agg.group_by) {
+        active_exprs.push_back(gb.get());
+      }
+      const double out_rows = EstimateMultiColDistinctRowsPhysical(
+          active_exprs, ch_srcs, ch.estimated_rows,
+          sel_cfg.enable_extended_stats, /*unknown_col_default_ndv=*/10.0);
+      return EstimateStreamAggCost(ch_est, std::max(1.0, out_rows), params);
+    }
+
     case PhysicalPlanKind::SORT: {
       const auto& sort = static_cast<const PhysicalSortNode&>(node);
       if (sort.children.empty() || sort.children[0] == nullptr) {
@@ -2040,6 +2093,26 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                   ctx.config.work_mem_bytes,
                                   ctx.config.max_parallel_workers, child_par,
                                   params);
+    }
+
+    case PhysicalPlanKind::SORTED_DISTINCT: {
+      if (node.children.empty() || node.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& ch = *node.children[0];
+      const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
+                                ch.estimated_startup_cost};
+      const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
+          ch, catalog, ctx.physical_cte_stats);
+      double out_rows = ch.estimated_rows * 0.7;
+      if (sel_cfg.enable_extended_stats && ch.estimated_rows > 0.0) {
+        if (const auto ext_rows = EstimateDistinctNodeRowsPhysical(
+                ch_srcs, ch.estimated_rows, sel_cfg.enable_extended_stats);
+            ext_rows.has_value()) {
+          out_rows = *ext_rows;
+        }
+      }
+      return EstimateSortedDistinctCost(ch_est, out_rows, params);
     }
 
     case PhysicalPlanKind::LOCK_ROWS: {
@@ -2540,6 +2613,25 @@ CostEstimate CostModel::EstimateDistinctCost(
   return CostEstimate{clamped_out, total, total};
 }
 
+CostEstimate CostModel::EstimateStreamAggCost(
+    const CostEstimate& child_est, double out_rows,
+    const CostParameters& params) noexcept {
+  const double child_rows = std::max(0.0, child_est.rows);
+  const double clamped_out = std::max(0.0, out_rows);
+  const double total = child_est.cost + child_rows * params.stream_agg_row_cost;
+  return CostEstimate{clamped_out, total, child_est.startup_cost};
+}
+
+CostEstimate CostModel::EstimateSortedDistinctCost(
+    const CostEstimate& child_est, double out_rows,
+    const CostParameters& params) noexcept {
+  const double child_rows = std::max(0.0, child_est.rows);
+  const double clamped_out = std::max(0.0, out_rows);
+  const double total =
+      child_est.cost + child_rows * params.sorted_distinct_row_cost;
+  return CostEstimate{clamped_out, total, child_est.startup_cost};
+}
+
 bool CostModel::ExprHasUnsafeParallel(const BoundExpr* expr) {
   return HasUnsafeParallelExpr(expr);
 }
@@ -2736,10 +2828,12 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case PhysicalPlanKind::HASH_AGG:
+    case PhysicalPlanKind::STREAM_AGG:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:
     case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SORTED_DISTINCT:
     case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::INSERT:
     case PhysicalPlanKind::UPDATE:

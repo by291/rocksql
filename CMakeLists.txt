@@ -120,6 +120,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/topn.cpp
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg.cpp
+  src/execution/operators/stream_agg.cpp
   src/execution/operators/hash_join.cpp
   src/execution/operators/merge_join.cpp
   src/execution/operators/nested_loop_join.cpp
@@ -230,6 +231,7 @@ if(BUILD_TESTING)
     tests/unit/phase4_2b_constraint_rewrites_test.cpp
     tests/unit/phase4_3a_extended_stats_test.cpp
     tests/unit/phase4_3b_cost_and_fk_test.cpp
+    tests/unit/phase4_4a_physical_opt_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp
