@@ -697,5 +697,168 @@ TEST(Phase43bCostAndFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
   EXPECT_DOUBLE_EQ(phys.value()->estimated_startup_cost, 0.0);
 }
 
+TEST(Phase43bCostAndFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
+  const auto dir = MakeFreshDir("task4_table_func_set_op");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  auto derive_and_plan = [&](const std::string& sql, LogicalProperties* out_lp,
+                             std::unique_ptr<PhysicalPlanNode>* out_phys) {
+    auto parsed = Parser::Parse(sql);
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto lp = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(lp.ok()) << lp.status().message();
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto opt = Planner::OptimizeLogicalPlan(std::move(lp).value(), octx);
+    LogicalPropertyDeriver deriver(db->catalog());
+    if (out_lp != nullptr) {
+      *out_lp = deriver.Derive(*opt);
+    }
+    auto phys = Planner::CreatePhysicalPlan(*opt, octx);
+    ASSERT_TRUE(phys.ok()) << phys.status().message();
+    if (out_phys != nullptr) {
+      *out_phys = std::move(phys).value();
+    }
+  };
+
+  // 1. `generate_series(1, 10000)`: exact row count, UniqueKey, non-NULL,
+  //    ColumnStats, and downstream `WHERE g > 9000` parity in logical & physical.
+  {
+    LogicalProperties props;
+    std::unique_ptr<PhysicalPlanNode> phys;
+    derive_and_plan("SELECT g FROM generate_series(1, 10000) AS g", &props,
+                    &phys);
+    EXPECT_NEAR(props.estimated_rows, 10000.0, 1e-6);
+    EXPECT_FALSE(props.known_empty);
+    EXPECT_FALSE(props.max_one_row);
+    EXPECT_FALSE(props.unique_keys.empty());
+    EXPECT_FALSE(props.non_null_bindings.empty());
+    EXPECT_NEAR(phys->estimated_rows, 10000.0, 1e-6);
+
+    LogicalProperties filt_props;
+    std::unique_ptr<PhysicalPlanNode> filt_phys;
+    derive_and_plan(
+        "SELECT g FROM generate_series(1, 10000) AS g WHERE g > 9000",
+        &filt_props, &filt_phys);
+    EXPECT_NEAR(filt_props.estimated_rows, 1000.0, 50.0);
+    EXPECT_NEAR(filt_phys->estimated_rows, filt_props.estimated_rows, 1e-3);
+  }
+
+  // 2. Stepped & reversed & empty & NULL & step=0 `generate_series` cases.
+  {
+    LogicalProperties p_step;
+    std::unique_ptr<PhysicalPlanNode> phys_step;
+    derive_and_plan("SELECT g FROM generate_series(1, 5, 2) AS g", &p_step,
+                    &phys_step);
+    EXPECT_NEAR(p_step.estimated_rows, 3.0, 1e-6);
+    EXPECT_NEAR(phys_step->estimated_rows, 3.0, 1e-6);
+
+    LogicalProperties p_neg;
+    derive_and_plan("SELECT g FROM generate_series(10, 1, -3) AS g", &p_neg,
+                    nullptr);
+    EXPECT_NEAR(p_neg.estimated_rows, 4.0, 1e-6);
+
+    LogicalProperties p_empty;
+    derive_and_plan("SELECT g FROM generate_series(10, 1) AS g", &p_empty,
+                    nullptr);
+    EXPECT_DOUBLE_EQ(p_empty.estimated_rows, 0.0);
+    EXPECT_TRUE(p_empty.known_empty);
+    EXPECT_TRUE(p_empty.max_one_row);
+
+    LogicalProperties p_null;
+    derive_and_plan("SELECT g FROM generate_series(1, NULL) AS g", &p_null,
+                    nullptr);
+    EXPECT_DOUBLE_EQ(p_null.estimated_rows, 0.0);
+    EXPECT_TRUE(p_null.known_empty);
+
+    // `step = 0` must NOT be marked `known_empty` (must preserve runtime error).
+    LogicalProperties p_zero;
+    derive_and_plan("SELECT g FROM generate_series(1, 5, 0) AS g", &p_zero,
+                    nullptr);
+    EXPECT_FALSE(p_zero.known_empty);
+    EXPECT_FALSE(sess->Execute("SELECT g FROM generate_series(1, 5, 0) AS g")
+                     .ok());
+  }
+
+  // 3. `unnest` constant array, NULL array, and fault-bearing `__make_array`.
+  {
+    LogicalProperties p_arr;
+    std::unique_ptr<PhysicalPlanNode> phys_arr;
+    derive_and_plan("SELECT x FROM unnest(ARRAY[10, 20, 30, 40]) AS x", &p_arr,
+                    &phys_arr);
+    EXPECT_NEAR(p_arr.estimated_rows, 4.0, 1e-6);
+    EXPECT_NEAR(phys_arr->estimated_rows, 4.0, 1e-6);
+    EXPECT_FALSE(p_arr.non_null_bindings.empty());
+
+    LogicalProperties p_null_arr;
+    derive_and_plan("SELECT x FROM unnest(NULL::INT[]) AS x", &p_null_arr,
+                    nullptr);
+    EXPECT_DOUBLE_EQ(p_null_arr.estimated_rows, 0.0);
+    EXPECT_TRUE(p_null_arr.known_empty);
+
+    // Non-folded `__make_array` with a division-by-zero element must still
+    // execute and raise `22012`.
+    EXPECT_EQ(
+        sess->Execute("SELECT x FROM unnest(ARRAY[1, 1 / 0]) AS x")
+            .status()
+            .sql_state(),
+        SqlState::DIVISION_BY_ZERO);
+  }
+
+  // 4. `SET_OP` (`INTERSECT` / `INTERSECT ALL` / `EXCEPT` / `EXCEPT ALL`)
+  //    stats-driven calibration + logical/physical parity + sub-1.0 clamp safety.
+  ExecOk(*sess, "CREATE TABLE set_big (k INT NOT NULL)");
+  ExecOk(*sess, "CREATE TABLE set_small (k INT NOT NULL)");
+  ExecOk(*sess,
+         "INSERT INTO set_big SELECT g % 1000 FROM generate_series(1, 4000) g");
+  ExecOk(*sess,
+         "INSERT INTO set_small SELECT g % 20 FROM generate_series(1, 400) g");
+  ExecOk(*sess, "ANALYZE set_big");
+  ExecOk(*sess, "ANALYZE set_small");
+
+  {
+    // `INTERSECT` on `ndv_L = 1000`, `ndv_R = 20`: capped strictly at `<= 20`
+    // (old naive `min(4000, 400) * 0.5 = 200` overestimated by 10x!).
+    LogicalProperties lp_int;
+    std::unique_ptr<PhysicalPlanNode> phys_int;
+    derive_and_plan(
+        "SELECT k FROM set_big INTERSECT SELECT k FROM set_small", &lp_int,
+        &phys_int);
+    EXPECT_LE(lp_int.estimated_rows, 20.0);
+    EXPECT_GE(lp_int.estimated_rows, 1.0);
+    EXPECT_NEAR(phys_int->estimated_rows, lp_int.estimated_rows, 1e-3);
+
+    // `EXCEPT` (`ndv_L = 1000`, `ndv_R = 20`): `elim_frac = 20 / 1000 = 0.02`,
+    // so ~980 distinct keys survive (old naive `4000 * 0.5 = 2000` exceeded NDV!).
+    LogicalProperties lp_exc;
+    std::unique_ptr<PhysicalPlanNode> phys_exc;
+    derive_and_plan(
+        "SELECT k FROM set_big EXCEPT SELECT k FROM set_small", &lp_exc,
+        &phys_exc);
+    EXPECT_GT(lp_exc.estimated_rows, 900.0);
+    EXPECT_LE(lp_exc.estimated_rows, 1000.0);
+    EXPECT_NEAR(phys_exc->estimated_rows, lp_exc.estimated_rows, 1e-3);
+
+    // Sub-1.0 filtered branch: `SafeClampRows` must NEVER invoke UB (`lo > hi`)
+    // and must keep output bounded in `[0, cap]`.
+    LogicalProperties lp_tiny;
+    std::unique_ptr<PhysicalPlanNode> phys_tiny;
+    derive_and_plan(
+        "SELECT k FROM set_small WHERE k = 1 AND k = 2 "
+        "INTERSECT SELECT k FROM set_big",
+        &lp_tiny, &phys_tiny);
+    EXPECT_DOUBLE_EQ(lp_tiny.estimated_rows, 0.0);
+    EXPECT_DOUBLE_EQ(phys_tiny->estimated_rows, 0.0);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

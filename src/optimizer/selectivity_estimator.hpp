@@ -18,7 +18,9 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "function/table_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "parser/ast.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql::optimizer_detail {
@@ -144,6 +146,32 @@ void ClearPinnedConstantsLogical(LogicalColumnStatMap* col_sources) noexcept;
 
 [[nodiscard]] std::optional<double> EstimateDistinctNodeRowsPhysical(
     const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats = true);
+
+// Calibrated cardinality, empty/uniqueness/non-null properties, and synthetic
+// `ColumnStatSource` metadata for `TABLE_FUNC` (`generate_series`, `unnest`),
+// shared identically across logical and physical plans.
+struct TableFuncEstimate {
+  double estimated_rows = 10.0;
+  bool known_empty = false;
+  bool max_one_row = false;
+  bool col0_non_null = false;
+  bool col0_unique = false;
+  std::vector<ColumnStatSource> col_sources;
+};
+
+[[nodiscard]] TableFuncEstimate EstimateTableFuncProperties(
+    const TableFunction* func,
+    const std::vector<std::unique_ptr<BoundExpr>>& args,
+    const std::vector<ColumnSchema>& schema);
+
+// Stats-driven cardinality calibration for `SET_OP` (`INTERSECT [ALL]` and
+// `EXCEPT [ALL]`), shared identically across `LogicalPropertyDeriver` and
+// `CostModel::EstimatePhysicalNode`.
+[[nodiscard]] double EstimateSetOpRows(
+    ast::SetOpKind op, double left_rows, double right_rows,
+    const std::vector<const ColumnStatSource*>& left_srcs,
+    const std::vector<const ColumnStatSource*>& right_srcs,
     bool enable_extended_stats = true);
 
 }  // namespace rocksql::optimizer_detail

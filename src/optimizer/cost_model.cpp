@@ -152,9 +152,14 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
 
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::VIRTUAL_SCAN:
-    case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::UNION:
       return std::vector<ColumnStatSource>(node.schema.size());
+
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      return EstimateTableFuncProperties(tf.func, tf.args, tf.schema)
+          .col_sources;
+    }
 
     case PhysicalPlanKind::SET_OP: {
       if (!node.children.empty() && node.children[0] != nullptr) {
@@ -843,8 +848,11 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       return CostEstimate{props.estimated_rows, props.estimated_rows * 0.5, 0.0};
     }
 
-    case LogicalPlanKind::TABLE_FUNC:
-      return CostEstimate{10.0, 5.0, 0.0};
+    case LogicalPlanKind::TABLE_FUNC: {
+      const LogicalProperties& props = deriver.Derive(node);
+      return CostEstimate{props.estimated_rows, props.estimated_rows * 0.5,
+                          0.0};
+    }
 
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN: {
@@ -1320,8 +1328,12 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       return CostEstimate{rows, rows * 0.5, 0.0};
     }
 
-    case PhysicalPlanKind::TABLE_FUNC:
-      return CostEstimate{10.0, 5.0, 0.0};
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      const TableFuncEstimate est =
+          EstimateTableFuncProperties(tf.func, tf.args, tf.schema);
+      return CostEstimate{est.estimated_rows, est.estimated_rows * 0.5, 0.0};
+    }
 
     case PhysicalPlanKind::CTE_SCAN: {
       const auto& cs = static_cast<const PhysicalCteScanNode&>(node);
@@ -1392,13 +1404,25 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
       const double lr = s.children[0]->estimated_rows;
       const double rr = s.children[1]->estimated_rows;
-      const bool is_intersect =
-          (s.op == ast::SetOpKind::INTERSECT ||
-           s.op == ast::SetOpKind::INTERSECT_ALL);
-      const double est_rows = is_intersect ? std::min(lr, rr) * 0.5 : lr * 0.5;
+      const auto l_src_vec = ResolvePhysicalColumnSourcesRoot(
+          *s.children[0], catalog, ctx.physical_cte_stats);
+      const auto r_src_vec = ResolvePhysicalColumnSourcesRoot(
+          *s.children[1], catalog, ctx.physical_cte_stats);
+      std::vector<const ColumnStatSource*> l_ptrs;
+      l_ptrs.reserve(l_src_vec.size());
+      for (const ColumnStatSource& src : l_src_vec) {
+        l_ptrs.push_back(&src);
+      }
+      std::vector<const ColumnStatSource*> r_ptrs;
+      r_ptrs.reserve(r_src_vec.size());
+      for (const ColumnStatSource& src : r_src_vec) {
+        r_ptrs.push_back(&src);
+      }
+      const double est_rows = EstimateSetOpRows(
+          s.op, lr, rr, l_ptrs, r_ptrs, sel_cfg.enable_extended_stats);
       const double total = s.children[0]->estimated_cost +
                            s.children[1]->estimated_cost + (lr + rr) * 1.5;
-      return CostEstimate{std::max(1.0, est_rows), total, total};
+      return CostEstimate{est_rows, total, total};
     }
 
     case PhysicalPlanKind::UNION: {

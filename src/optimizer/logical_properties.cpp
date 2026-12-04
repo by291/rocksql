@@ -1243,8 +1243,31 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
     }
 
     case LogicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const LogicalTableFunc&>(node);
+      const optimizer_detail::TableFuncEstimate est =
+          optimizer_detail::EstimateTableFuncProperties(tf.func, tf.args,
+                                                        tf.schema);
+
       LogicalProperties props;
-      props.estimated_rows = 10.0;
+      props.estimated_rows = est.estimated_rows;
+      props.known_empty = est.known_empty;
+      props.max_one_row = est.max_one_row;
+
+      const size_t n = std::min(tf.bindings.size(), est.col_sources.size());
+      for (size_t i = 0; i < n; ++i) {
+        if (est.col_sources[i].col_stats.has_value()) {
+          props.column_stats[tf.bindings[i]] = est.col_sources[i];
+        }
+      }
+      if (!tf.bindings.empty()) {
+        if (est.col0_non_null) {
+          props.non_null_bindings.insert(tf.bindings[0]);
+        }
+        if (est.col0_unique) {
+          props.unique_keys.push_back(
+              UniqueKey{{tf.bindings[0]}, /*nulls_distinct=*/false});
+        }
+      }
       return props;
     }
 
@@ -2506,11 +2529,25 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       if (out.known_empty) {
         out.estimated_rows = 0.0;
       } else {
-        const double raw =
-            is_intersect
-                ? std::min(left.estimated_rows, right.estimated_rows) * 0.5
-                : left.estimated_rows * 0.5;
-        out.estimated_rows = std::max(1.0, raw);
+        std::vector<const ColumnStatSource*> left_srcs;
+        left_srcs.reserve(s.children[0]->bindings.size());
+        for (const ColumnBinding& b : s.children[0]->bindings) {
+          const auto it = left.column_stats.find(b);
+          left_srcs.push_back(
+              (it != left.column_stats.end()) ? &it->second : nullptr);
+        }
+
+        std::vector<const ColumnStatSource*> right_srcs;
+        right_srcs.reserve(s.children[1]->bindings.size());
+        for (const ColumnBinding& b : s.children[1]->bindings) {
+          const auto it = right.column_stats.find(b);
+          right_srcs.push_back(
+              (it != right.column_stats.end()) ? &it->second : nullptr);
+        }
+
+        out.estimated_rows = optimizer_detail::EstimateSetOpRows(
+            s.op, left.estimated_rows, right.estimated_rows, left_srcs,
+            right_srcs, sel_cfg_.enable_extended_stats);
       }
 
       if (is_dedup && !s.bindings.empty()) {

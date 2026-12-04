@@ -27,7 +27,9 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
+#include "function/scalar_function.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql::optimizer_detail {
@@ -3699,6 +3701,473 @@ std::optional<double> EstimateDistinctNodeRowsPhysical(
     return std::nullopt;
   }
   return (child_rows >= 1.0) ? std::max(1.0, est) : est;
+}
+
+namespace {
+
+// Unwraps lossless integer widening (`INT4 -> INT8`), identity, or `SQL_NULL`
+// casts inserted by `BindGenerateSeries` / `BindUnnest` before inspecting a
+// constant literal.
+const BoundExpr* UnwrapLosslessTableFuncArgCast(const BoundExpr* expr) noexcept {
+  while (expr != nullptr && expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.arg == nullptr) {
+      return expr;
+    }
+    const TypeId from_id = cast.arg->return_type.id;
+    const TypeId to_id = cast.return_type.id;
+    const bool same_type = (cast.arg->return_type == cast.return_type);
+    const bool int_widen = (from_id == TypeId::INT4 && to_id == TypeId::INT8);
+    const bool null_cast = (from_id == TypeId::SQL_NULL);
+    if (same_type || int_widen || null_cast) {
+      expr = cast.arg.get();
+      continue;
+    }
+    break;
+  }
+  return expr;
+}
+
+struct ConstIntArg {
+  bool is_const = false;
+  bool is_null = false;
+  int64_t value = 0;
+};
+
+ConstIntArg ExtractConstIntArg(const BoundExpr* expr) noexcept {
+  const BoundExpr* unwrapped = UnwrapLosslessTableFuncArgCast(expr);
+  if (unwrapped == nullptr || unwrapped->kind != BoundExprKind::CONSTANT) {
+    return {};
+  }
+  const Value& v = static_cast<const BoundConstantExpr&>(*unwrapped).value;
+  if (v.IsNull()) {
+    return ConstIntArg{/*is_const=*/true, /*is_null=*/true, 0};
+  }
+  if (v.Type().id == TypeId::INT4) {
+    return ConstIntArg{/*is_const=*/true, /*is_null=*/false,
+                       static_cast<int64_t>(v.GetInt4())};
+  }
+  if (v.Type().id == TypeId::INT8) {
+    return ConstIntArg{/*is_const=*/true, /*is_null=*/false, v.GetInt8()};
+  }
+  return {};
+}
+
+// Estimates the non-NULL serialized byte width of a constant `Value` (matching
+// `stats_analyzer.cpp` `avg_width` conventions).
+int32_t EstimateConstValueWidth(const Value& v) noexcept {
+  if (v.IsNull()) {
+    return 0;
+  }
+  switch (v.Type().id) {
+    case TypeId::TEXT:
+      return static_cast<int32_t>(
+          std::min<size_t>(v.GetText().size(), 1u << 20));
+    case TypeId::BYTEA:
+      return static_cast<int32_t>(
+          std::min<size_t>(v.GetBytea().size(), 1u << 20));
+    case TypeId::JSONB:
+      return static_cast<int32_t>(
+          std::min<size_t>(v.GetJsonb().size(), 1u << 20));
+    default:
+      return CostModel::DefaultTypeWidthBytes(v.Type());
+  }
+}
+
+bool IsSortableScalarType(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::BOOLEAN:
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::UUID:
+      return true;
+    case TypeId::INTERVAL:
+    case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return false;
+  }
+  return false;
+}
+
+// Populates `TableFuncEstimate` statistics for a constant array element list
+// (used for both folded `TypeId::ARRAY` constants and constant `__make_array`).
+void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
+                                      const std::vector<ColumnSchema>& schema,
+                                      TableFuncEstimate* out) {
+  const size_t n = elems.size();
+  out->estimated_rows = static_cast<double>(n);
+  out->known_empty = (n == 0);
+  out->max_one_row = (n <= 1);
+
+  size_t null_count = 0;
+  uint64_t total_width = 0;
+  std::vector<const Value*> distinct_non_nulls;
+  const Value* min_v = nullptr;
+  const Value* max_v = nullptr;
+
+  const LogicalType col_type =
+      schema.empty() ? LogicalType{TypeId::INVALID} : schema[0].type;
+  const bool sortable = IsSortableScalarType(col_type.id);
+
+  for (const Value& elem : elems) {
+    if (elem.IsNull()) {
+      ++null_count;
+      continue;
+    }
+    total_width += static_cast<uint64_t>(std::max(1, EstimateConstValueWidth(elem)));
+    bool seen = false;
+    for (const Value* prev : distinct_non_nulls) {
+      if (*prev == elem) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      distinct_non_nulls.push_back(&elem);
+    }
+    if (sortable && elem.Type() == col_type) {
+      if (min_v == nullptr || CompareCanonicalAsc(elem, *min_v) < 0) {
+        min_v = &elem;
+      }
+      if (max_v == nullptr || CompareCanonicalAsc(elem, *max_v) > 0) {
+        max_v = &elem;
+      }
+    }
+  }
+
+  out->col0_non_null = (null_count == 0);
+  out->col0_unique =
+      (n > 0 && null_count == 0 && distinct_non_nulls.size() == n);
+
+  if (!schema.empty()) {
+    ColumnStatSource src;
+    src.col_type = col_type;
+    if (n > 0) {
+      const size_t non_null_count = n - null_count;
+      ColumnStats cs;
+      cs.col_id = 0;
+      cs.null_frac = static_cast<double>(null_count) / static_cast<double>(n);
+      cs.ndv = static_cast<uint64_t>(distinct_non_nulls.size());
+      if (min_v != nullptr) {
+        cs.min_val = *min_v;
+      }
+      if (max_v != nullptr) {
+        cs.max_val = *max_v;
+      }
+      cs.avg_width =
+          (non_null_count > 0)
+              ? static_cast<int32_t>(std::clamp<uint64_t>(
+                    (total_width + non_null_count / 2) / non_null_count, 1u,
+                    1u << 20))
+              : CostModel::DefaultTypeWidthBytes(col_type);
+      TableStats ts;
+      ts.row_count = static_cast<uint64_t>(n);
+      ts.column_stats.push_back(cs);
+      src.table_stats = std::move(ts);
+      src.col_stats = std::move(cs);
+    }
+    out->col_sources[0] = std::move(src);
+  }
+}
+
+// Clamps a row estimate safely into `[0, cap]` (or `[1, cap]` when `cap >= 1`),
+// guaranteeing `lo <= hi` so `std::clamp` can NEVER exhibit undefined behavior
+// when an upstream filter reduces a branch below `1.0` rows.
+double SafeClampRows(double est, double cap) noexcept {
+  if (cap <= 0.0) {
+    return 0.0;
+  }
+  if (cap < 1.0) {
+    return std::clamp(est, 0.0, cap);
+  }
+  return std::clamp(est, 1.0, cap);
+}
+
+}  // namespace
+
+TableFuncEstimate EstimateTableFuncProperties(
+    const TableFunction* func,
+    const std::vector<std::unique_ptr<BoundExpr>>& args,
+    const std::vector<ColumnSchema>& schema) {
+  TableFuncEstimate out;
+  out.col_sources.resize(schema.size());
+  for (size_t i = 0; i < schema.size(); ++i) {
+    out.col_sources[i].col_type = schema[i].type;
+  }
+
+  if (func == nullptr) {
+    return out;
+  }
+
+  if (func->name == "generate_series") {
+    // Default calibrated row count for dynamic `generate_series` arguments
+    // (matching PostgreSQL's 1000-row SRF estimate).
+    out.estimated_rows = 1000.0;
+
+    if (args.size() < 2 || args.size() > 3) {
+      return out;
+    }
+
+    const ConstIntArg start_arg = ExtractConstIntArg(args[0].get());
+    const ConstIntArg stop_arg = ExtractConstIntArg(args[1].get());
+    const ConstIntArg step_arg =
+        (args.size() >= 3)
+            ? ExtractConstIntArg(args[2].get())
+            : ConstIntArg{/*is_const=*/true, /*is_null=*/false, 1};
+
+    // Preserve runtime errors in any sibling argument before marking empty.
+    const bool any_arg_fault =
+        std::any_of(args.begin(), args.end(), [](const auto& a) {
+          return MayRaiseRuntimeError(a.get());
+        });
+
+    if ((start_arg.is_const && start_arg.is_null) ||
+        (stop_arg.is_const && stop_arg.is_null) ||
+        (step_arg.is_const && step_arg.is_null)) {
+      if (!any_arg_fault) {
+        out.estimated_rows = 0.0;
+        out.known_empty = true;
+        out.max_one_row = true;
+      }
+      return out;
+    }
+
+    if (!start_arg.is_const || !stop_arg.is_const || !step_arg.is_const) {
+      return out;
+    }
+
+    // `step == 0` raises a runtime error (`22023` / `22003`): NEVER mark
+    // `known_empty = true` so empty-input pruning cannot swallow the error.
+    if (step_arg.value == 0) {
+      out.estimated_rows = 1.0;
+      out.known_empty = false;
+      out.max_one_row = false;
+      return out;
+    }
+
+    if ((step_arg.value > 0 && start_arg.value > stop_arg.value) ||
+        (step_arg.value < 0 && start_arg.value < stop_arg.value)) {
+      out.estimated_rows = 0.0;
+      out.known_empty = true;
+      out.max_one_row = true;
+      return out;
+    }
+
+    // Compute exact row count and endpoints in 128-bit arithmetic to avoid
+    // signed 64-bit overflow on `[INT64_MIN, INT64_MAX]`.
+    const __int128 s128 = static_cast<__int128>(start_arg.value);
+    const __int128 e128 = static_cast<__int128>(stop_arg.value);
+    const __int128 st128 = static_cast<__int128>(step_arg.value);
+    const __int128 diff = (st128 > 0) ? (e128 - s128) : (s128 - e128);
+    const __int128 abs_step = (st128 > 0) ? st128 : -st128;
+    const __int128 cnt = diff / abs_step + 1;
+    const __int128 last = s128 + (cnt - 1) * st128;
+    const int64_t min_i64 = static_cast<int64_t>(std::min(s128, last));
+    const int64_t max_i64 = static_cast<int64_t>(std::max(s128, last));
+
+    out.estimated_rows = static_cast<double>(cnt);
+    out.known_empty = false;
+    out.max_one_row = (cnt <= 1);
+    out.col0_non_null = true;
+    out.col0_unique = true;
+
+    if (!schema.empty()) {
+      const LogicalType col_type = schema[0].type;
+      const uint64_t ucnt =
+          (cnt > static_cast<__int128>(std::numeric_limits<uint64_t>::max()))
+              ? std::numeric_limits<uint64_t>::max()
+              : static_cast<uint64_t>(cnt);
+      ColumnStats cs;
+      cs.col_id = 0;
+      cs.null_frac = 0.0;
+      cs.ndv = ucnt;
+      if (col_type.id == TypeId::INT4) {
+        cs.min_val = Value::MakeInt4(static_cast<int32_t>(min_i64));
+        cs.max_val = Value::MakeInt4(static_cast<int32_t>(max_i64));
+        cs.avg_width = 4;
+      } else {
+        cs.min_val = Value::MakeInt8(min_i64);
+        cs.max_val = Value::MakeInt8(max_i64);
+        cs.avg_width = 8;
+      }
+      TableStats ts;
+      ts.row_count = ucnt;
+      ts.column_stats.push_back(cs);
+      out.col_sources[0].col_type = col_type;
+      out.col_sources[0].table_stats = std::move(ts);
+      out.col_sources[0].col_stats = std::move(cs);
+    }
+    return out;
+  }
+
+  if (func->name == "unnest") {
+    out.estimated_rows = 10.0;
+    if (args.empty() || args[0] == nullptr) {
+      return out;
+    }
+
+    const BoundExpr* unwrapped = UnwrapLosslessTableFuncArgCast(args[0].get());
+    if (unwrapped == nullptr) {
+      return out;
+    }
+
+    if (unwrapped->kind == BoundExprKind::CONSTANT) {
+      const Value& v = static_cast<const BoundConstantExpr&>(*unwrapped).value;
+      if (v.IsNull()) {
+        out.estimated_rows = 0.0;
+        out.known_empty = true;
+        out.max_one_row = true;
+        return out;
+      }
+      if (v.Type().id == TypeId::ARRAY) {
+        PopulateUnnestConstElementsStats(v.GetArray(), schema, &out);
+      }
+      return out;
+    }
+
+    // Handle unfolded `ARRAY[e1, e2, ...]` (`BoundScalarFuncExpr` with
+    // `func->name == "__make_array"`). Check `MayRaiseRuntimeError` per
+    // element (never on `__make_array` itself, which is conservatively marked
+    // potentially faulting) so fault-bearing elements like `1 / 0` are never
+    // pruned away.
+    if (unwrapped->kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(*unwrapped);
+      if (sf.func != nullptr && sf.func->name == "__make_array") {
+        const size_t n = sf.args.size();
+        const bool any_elem_fault = std::any_of(
+            sf.args.begin(), sf.args.end(),
+            [](const auto& a) { return MayRaiseRuntimeError(a.get()); });
+
+        if (!any_elem_fault) {
+          bool all_const = true;
+          std::vector<Value> elems;
+          elems.reserve(n);
+          for (const auto& a : sf.args) {
+            const BoundExpr* ea = UnwrapLosslessTableFuncArgCast(a.get());
+            if (ea == nullptr || ea->kind != BoundExprKind::CONSTANT) {
+              all_const = false;
+              break;
+            }
+            elems.push_back(static_cast<const BoundConstantExpr&>(*ea).value);
+          }
+          if (all_const) {
+            PopulateUnnestConstElementsStats(elems, schema, &out);
+            return out;
+          }
+        }
+
+        out.estimated_rows = static_cast<double>(n);
+        out.known_empty = (n == 0) && !any_elem_fault;
+        out.max_one_row = (n <= 1);
+      }
+    }
+    return out;
+  }
+
+  return out;
+}
+
+double EstimateSetOpRows(
+    ast::SetOpKind op, double left_rows, double right_rows,
+    const std::vector<const ColumnStatSource*>& left_srcs,
+    const std::vector<const ColumnStatSource*>& right_srcs,
+    bool enable_extended_stats) {
+  const double l = std::max(0.0, left_rows);
+  const double r = std::max(0.0, right_rows);
+  const bool is_intersect =
+      (op == ast::SetOpKind::INTERSECT || op == ast::SetOpKind::INTERSECT_ALL);
+  const bool is_dedup =
+      (op == ast::SetOpKind::INTERSECT || op == ast::SetOpKind::EXCEPT);
+
+  // Short-circuit provably empty branches first.
+  if (l <= 0.0) {
+    return 0.0;
+  }
+  if (is_intersect && r <= 0.0) {
+    return 0.0;
+  }
+
+  auto try_estimate_distinct =
+      [&](const std::vector<const ColumnStatSource*>& srcs,
+          double rows) -> std::optional<double> {
+    if (srcs.empty() || rows <= 0.0) {
+      return std::nullopt;
+    }
+    for (const ColumnStatSource* src : srcs) {
+      if (src == nullptr || !src->col_stats.has_value()) {
+        return std::nullopt;
+      }
+    }
+    return EstimateDistinctFromSources(srcs, /*unknown_expr_count=*/0, rows,
+                                       enable_extended_stats,
+                                       /*unknown_col_default_ndv=*/10.0,
+                                       nullptr);
+  };
+
+  const std::optional<double> d_left_opt = try_estimate_distinct(left_srcs, l);
+  if (!is_intersect && r <= 0.0) {
+    return (is_dedup && d_left_opt.has_value())
+               ? SafeClampRows(*d_left_opt, std::min(l, *d_left_opt))
+               : l;
+  }
+
+  const std::optional<double> d_right_opt =
+      try_estimate_distinct(right_srcs, r);
+
+  if (d_left_opt.has_value() && d_right_opt.has_value() && *d_left_opt > 0.0 &&
+      *d_right_opt > 0.0) {
+    const double d_left = *d_left_opt;
+    const double d_right = *d_right_opt;
+    const double overlap_ratio =
+        std::clamp(std::min(d_left, d_right) / std::max(d_left, d_right), 0.0,
+                   1.0);
+
+    switch (op) {
+      case ast::SetOpKind::INTERSECT: {
+        const double cap = std::min({l, r, d_left, d_right});
+        const double est = std::min(d_left, d_right) * std::sqrt(overlap_ratio);
+        return SafeClampRows(est, cap);
+      }
+      case ast::SetOpKind::INTERSECT_ALL: {
+        const double cap = std::min(l, r);
+        const double est =
+            cap * std::clamp(std::sqrt(overlap_ratio), 0.05, 1.0);
+        return SafeClampRows(est, cap);
+      }
+      case ast::SetOpKind::EXCEPT: {
+        const double elim_frac =
+            std::clamp(d_right / std::max(d_left, d_right), 0.0, 0.9);
+        const double cap = std::min(l, d_left);
+        const double est = d_left * (1.0 - elim_frac);
+        return SafeClampRows(est, cap);
+      }
+      case ast::SetOpKind::EXCEPT_ALL: {
+        const double elim_frac =
+            std::clamp(r / std::max(1.0, l + r), 0.0, 0.9);
+        const double est = l * (1.0 - elim_frac);
+        return SafeClampRows(est, l);
+      }
+      case ast::SetOpKind::UNION:
+      case ast::SetOpKind::UNION_ALL:
+      case ast::SetOpKind::NONE:
+        break;
+    }
+  }
+
+  // Fallback when column statistics are unavailable on either branch.
+  const double cap = is_intersect ? std::min(l, r) : l;
+  const double raw = is_intersect ? (std::min(l, r) * 0.5) : (l * 0.5);
+  return SafeClampRows(raw, cap);
 }
 
 }  // namespace rocksql::optimizer_detail
