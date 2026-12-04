@@ -141,6 +141,20 @@ std::string LockManager::EncodeTypeMdlKey(std::string_view norm_schema,
   return key;
 }
 
+std::string LockManager::EncodeStatisticMdlKey(std::string_view norm_schema,
+                                               std::string_view stat_name) {
+  // Distinct `"mdl:stx:"` prefix keeps extended statistics MDL keys disjoint
+  // from tables, indexes, sequences, types, schemas, and KV data keys.
+  std::string key;
+  key.reserve(1 + 8 + norm_schema.size() + 1 + stat_name.size());
+  key.push_back('\0');
+  key.append("mdl:stx:");
+  key.append(norm_schema);
+  key.push_back('\0');
+  key.append(stat_name);
+  return key;
+}
+
 std::string LockManager::EncodeSchemaMdlKey(std::string_view schema_name) {
   // Distinct `"mdl:sch:"` prefix keeps schema MDL keys disjoint from tables,
   // indexes, sequences, and KV data keys.

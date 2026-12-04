@@ -142,6 +142,9 @@ class LockManager {
   [[nodiscard]] static std::string EncodeTypeMdlKey(
       std::string_view norm_schema, std::string_view type_name);
 
+  [[nodiscard]] static std::string EncodeStatisticMdlKey(
+      std::string_view norm_schema, std::string_view stat_name);
+
   // Encodes a canonical schema-level MDL key:
   // `"\x00mdl:sch:" + schema_name`.
   //

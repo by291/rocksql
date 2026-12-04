@@ -200,6 +200,61 @@ class MdlCollector {
         return;
       }
 
+      case ast::StmtKind::CREATE_STATISTICS: {
+        const auto& s = static_cast<const ast::CreateStatisticsStmt&>(stmt);
+        const std::string tbl_schema =
+            ResolveLookupSchema(s.table_schema, s.table_name);
+        AddSchemaTarget(tbl_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  tbl_schema, s.table_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+
+        if (!s.stat_name.empty()) {
+          const std::string stat_schema = ResolveCreationSchema(s.schema_name);
+          AddSchemaTarget(stat_schema, RowLockMode::SHARE);
+          AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::STATISTIC,
+                    stat_schema, s.stat_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
+      case ast::StmtKind::DROP_STATISTICS: {
+        const auto& s = static_cast<const ast::DropStatisticsStmt&>(stmt);
+        for (const ast::TableRef& ref : s.targets) {
+          if (ref.schema_name == Catalog::kPgCatalogSchema ||
+              ref.table_name.empty()) {
+            continue;
+          }
+          std::string stat_schema = ref.schema_name;
+          if (catalog_ != nullptr) {
+            if (auto resolved =
+                    catalog_->ResolveExtendedStat(stat_schema, ref.table_name);
+                resolved.ok()) {
+              stat_schema = resolved.value().def.schema_name;
+              if (auto tbl_res =
+                      catalog_->GetTableById(resolved.value().table_id);
+                  tbl_res.ok() && tbl_res.value() != nullptr) {
+                AddSchemaTarget(tbl_res.value()->schema_name,
+                                RowLockMode::SHARE);
+                AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                          tbl_res.value()->schema_name,
+                          tbl_res.value()->table_name, RowLockMode::EXCLUSIVE,
+                          /*check_virtual_unqualified=*/false);
+              }
+            }
+          }
+          if (stat_schema.empty()) {
+            stat_schema = ResolveCreationSchema("");
+          }
+          AddSchemaTarget(stat_schema, RowLockMode::SHARE);
+          AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::STATISTIC,
+                    stat_schema, ref.table_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
       case ast::StmtKind::DROP_VIEW: {
         const auto& s = static_cast<const ast::DropViewStmt&>(stmt);
         for (const ast::TableRef& ref : s.targets) {

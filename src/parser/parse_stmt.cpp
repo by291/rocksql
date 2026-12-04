@@ -1646,6 +1646,10 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
       if (node->drop_stmt == nullptr) break;
       return ParseDropStmt(*node->drop_stmt);
 
+    case PG_QUERY__NODE__NODE_CREATE_STATS_STMT:
+      if (node->create_stats_stmt == nullptr) break;
+      return ParseCreateStatsStmt(*node->create_stats_stmt);
+
     case PG_QUERY__NODE__NODE_TRANSACTION_STMT:
       if (node->transaction_stmt == nullptr) break;
       return ParseTransactionStmt(*node->transaction_stmt);

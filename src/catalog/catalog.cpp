@@ -2231,6 +2231,48 @@ Catalog::ListTablesWithExtendedStatsInSchema(
   return out;
 }
 
+std::string Catalog::SynthesizeAnonymousStatName(
+    std::string_view schema_name, std::string_view table_name,
+    const std::vector<std::string>& col_names) const {
+  constexpr size_t kMaxPgIdentBytes = 63;
+  const std::string_view norm_schema =
+      catalog_detail::NormalizeSchema(schema_name);
+
+  // Build base `<table_name>_<c1>_<c2>...` without `_stat` suffix, then trim
+  // so `base + "_stat"` (and `_<n>` suffix when colliding) fits in 63 bytes.
+  std::string stem(table_name);
+  for (const std::string& col : col_names) {
+    stem.push_back('_');
+    stem.append(col);
+  }
+  const std::string suffix = "_stat";
+
+  auto make_candidate = [&](uint32_t seq) -> std::string {
+    std::string tail = suffix;
+    if (seq > 0) {
+      tail.push_back('_');
+      tail += std::to_string(seq);
+    }
+    const size_t max_stem =
+        (kMaxPgIdentBytes > tail.size()) ? (kMaxPgIdentBytes - tail.size()) : 1;
+    std::string cand = stem.substr(0, max_stem);
+    cand += tail;
+    return cand;
+  };
+
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* viewer_ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+
+  for (uint32_t seq = 0; seq < 1000000; ++seq) {
+    std::string cand = make_candidate(seq);
+    if (!ResolveExtStatLocked(norm_schema, cand, viewer_ov).has_value()) {
+      return cand;
+    }
+  }
+  return make_candidate(0);
+}
+
 Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,

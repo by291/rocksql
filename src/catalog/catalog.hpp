@@ -540,6 +540,15 @@ class Catalog {
   [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
   ListTablesWithExtendedStatsInSchema(std::string_view schema_name) const;
 
+  // Generates a deterministic collision-free anonymous extended statistics name
+  // (`<table>_<c1>_<c2>[_...]_stat`, suffixing `_1`, `_2`, ... truncated cleanly
+  // to `<= 63` bytes) against all currently visible extended statistics in
+  // `schema_name`. Overlay-aware; used identically by `AcquireClosureMdl` and
+  // `BindCreateStatistics`.
+  [[nodiscard]] std::string SynthesizeAnonymousStatName(
+      std::string_view schema_name, std::string_view table_name,
+      const std::vector<std::string>& col_names) const;
+
   // --- Transactional Schema & View DDL Staging (`TxnCatalogOverlay`) --------
 
   // Creates a user schema inside `txn_overlays_[txn_id]`. Rejects reserved

@@ -72,6 +72,10 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
       return "DROP VIEW";
     case ast::StmtKind::ALTER_VIEW:
       return "ALTER VIEW";
+    case ast::StmtKind::CREATE_STATISTICS:
+      return "CREATE STATISTICS";
+    case ast::StmtKind::DROP_STATISTICS:
+      return "DROP STATISTICS";
     case ast::StmtKind::CREATE_TABLE:
       return "CREATE TABLE";
     case ast::StmtKind::CREATE_TABLE_AS:
@@ -119,7 +123,9 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
          kind == ast::StmtKind::DROP_INDEX ||
          kind == ast::StmtKind::CREATE_SEQUENCE ||
          kind == ast::StmtKind::ALTER_SEQUENCE ||
-         kind == ast::StmtKind::DROP_SEQUENCE;
+         kind == ast::StmtKind::DROP_SEQUENCE ||
+         kind == ast::StmtKind::CREATE_STATISTICS ||
+         kind == ast::StmtKind::DROP_STATISTICS;
 }
 
 // -----------------------------------------------------------------------------
@@ -849,6 +855,8 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
     case ast::StmtKind::CREATE_SEQUENCE:
     case ast::StmtKind::ALTER_SEQUENCE:
     case ast::StmtKind::DROP_SEQUENCE:
+    case ast::StmtKind::CREATE_STATISTICS:
+    case ast::StmtKind::DROP_STATISTICS:
       return Status::Errorf(
           SqlState::READ_ONLY_SQL_TRANSACTION,
           "cannot execute {} in a read-only transaction",

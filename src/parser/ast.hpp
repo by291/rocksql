@@ -490,7 +490,9 @@ enum class StmtKind {
   DELETE,
   EXPLAIN,
   VACUUM,
-  ANALYZE
+  ANALYZE,
+  CREATE_STATISTICS,
+  DROP_STATISTICS
 };
 
 // Base class for all top-level SQL statements produced by `Parser::Parse`.
@@ -1248,6 +1250,29 @@ struct AlterViewStmt : Statement {
   std::string new_name;
 
   AlterViewStmt() noexcept : Statement(StmtKind::ALTER_VIEW) {}
+};
+
+// `CREATE STATISTICS [IF NOT EXISTS] [[schema.]stat_name] [(kind, ...)]
+//  ON col1, col2 [, ...] FROM [schema.]table_name`.
+struct CreateStatisticsStmt : Statement {
+  std::string schema_name;
+  std::string stat_name;  // Empty when anonymous (`CREATE STATISTICS ON ...`).
+  bool if_not_exists = false;
+  std::vector<std::string> stat_types;  // Lowercased kind names; empty => all.
+  std::vector<std::string> column_names;
+  std::string table_schema;
+  std::string table_name;
+
+  CreateStatisticsStmt() noexcept : Statement(StmtKind::CREATE_STATISTICS) {}
+};
+
+// `DROP STATISTICS [IF EXISTS] [schema.]s1 [, s2 ...] [RESTRICT | CASCADE]`.
+struct DropStatisticsStmt : Statement {
+  std::vector<TableRef> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  DropStatisticsStmt() noexcept : Statement(StmtKind::DROP_STATISTICS) {}
 };
 
 // Single `col = value` assignment inside `UPDATE ... SET` or

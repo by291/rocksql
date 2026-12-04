@@ -314,5 +314,160 @@ TEST(Phase43aExtendedStatsTest,
   }
 }
 
+// =============================================================================
+// Task 2: SQL CREATE/DROP STATISTICS Parser/Binder, MDL & Cascade Lifecycle
+// =============================================================================
+
+TEST(Phase43aExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("ddl_lifecycle");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE SCHEMA s1");
+  ExecOk(*sess, "CREATE SCHEMA s2");
+  ExecOk(*sess,
+         "CREATE TABLE s1.t ("
+         "  id INT PRIMARY KEY, "
+         "  a INT, b INT, c INT, d INT, e INT, f INT, g INT, h INT, i INT"
+         ")");
+  ExecOk(*sess, "CREATE VIEW s1.v AS SELECT id, a, b FROM s1.t");
+
+  // 1. Named creation (all default kinds + explicit kind subset + IF NOT EXISTS).
+  {
+    auto r = ExecOk(*sess, "CREATE STATISTICS st_ab ON b, a FROM s1.t");
+    EXPECT_EQ(r.command_tag, "CREATE STATISTICS");
+
+    auto r_ine = ExecOk(
+        *sess,
+        "CREATE STATISTICS IF NOT EXISTS st_ab (ndistinct) ON a, b FROM s1.t");
+    EXPECT_EQ(r_ine.command_tag, "CREATE STATISTICS");
+
+    auto got = db->catalog()->GetExtendedStat("public", "st_ab");
+    ASSERT_TRUE(got.ok());
+    EXPECT_EQ(got.value().def.kinds, kExtStatAll);
+    ASSERT_EQ(got.value().def.col_ids.size(), 2u);
+    EXPECT_LT(got.value().def.col_ids[0], got.value().def.col_ids[1]);
+
+    // Explicit kinds (including duplicate kind silently deduplicated).
+    ExecOk(*sess,
+           "CREATE STATISTICS s1.st_ac (ndistinct, mcv, ndistinct) "
+           "ON a, c FROM s1.t");
+    auto got_ac = db->catalog()->GetExtendedStat("s1", "st_ac");
+    ASSERT_TRUE(got_ac.ok());
+    EXPECT_EQ(got_ac.value().def.kinds, kExtStatNdistinct | kExtStatMcv);
+  }
+
+  // 2. Anonymous creation (`CREATE STATISTICS ON a, b FROM s1.t`) places the
+  //    object in `s1` with auto-generated name and `_1` suffix on collision.
+  {
+    ExecOk(*sess, "CREATE STATISTICS ON a, b FROM s1.t");
+    ExecOk(*sess, "CREATE STATISTICS ON a, b FROM s1.t");
+    auto g0 = db->catalog()->GetExtendedStat("s1", "t_a_b_stat");
+    auto g1 = db->catalog()->GetExtendedStat("s1", "t_a_b_stat_1");
+    ASSERT_TRUE(g0.ok()) << g0.status().message();
+    ASSERT_TRUE(g1.ok()) << g1.status().message();
+
+    // Multi-target DROP STATISTICS + IF EXISTS.
+    auto dr = ExecOk(
+        *sess,
+        "DROP STATISTICS IF EXISTS s1.t_a_b_stat, s1.t_a_b_stat_1, s1.missing");
+    EXPECT_EQ(dr.command_tag, "DROP STATISTICS");
+    EXPECT_FALSE(db->catalog()->GetExtendedStat("s1", "t_a_b_stat").ok());
+    EXPECT_FALSE(db->catalog()->GetExtendedStat("s1", "t_a_b_stat_1").ok());
+  }
+
+  // 3. Validation error matrix.
+  auto expect_err = [&](const std::string& sql, SqlState expected_state) {
+    auto res = sess->Execute(sql);
+    ASSERT_FALSE(res.ok()) << "Expected failure for SQL: " << sql;
+    EXPECT_EQ(res.status().sql_state(), expected_state)
+        << "SQL: " << sql << "\n  Msg: " << res.status().message();
+  };
+
+  expect_err("CREATE STATISTICS bad_1col ON a FROM s1.t",
+             SqlState::INVALID_TABLE_DEFINITION);
+  expect_err("CREATE STATISTICS bad_9col ON a, b, c, d, e, f, g, h, i FROM s1.t",
+             SqlState::PROGRAM_LIMIT_EXCEEDED);
+  expect_err("CREATE STATISTICS bad_dupcol ON a, a FROM s1.t",
+             SqlState::DUPLICATE_COLUMN);
+  expect_err("CREATE STATISTICS bad_expr ON (a + 1), b FROM s1.t",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE STATISTICS bad_missing ON a, zzz FROM s1.t",
+             SqlState::UNDEFINED_COLUMN);
+  expect_err("CREATE STATISTICS bad_kind (bogus) ON a, b FROM s1.t",
+             SqlState::INVALID_PARAMETER_VALUE);
+  expect_err("CREATE STATISTICS bad_view ON a, b FROM s1.v",
+             SqlState::WRONG_OBJECT_TYPE);
+  expect_err("CREATE STATISTICS pg_catalog.bad_sys ON a, b FROM s1.t",
+             SqlState::RESERVED_NAME);
+  expect_err("CREATE STATISTICS no_such_schema.st ON a, b FROM s1.t",
+             SqlState::INVALID_SCHEMA_NAME);
+  expect_err("CREATE STATISTICS st_ab ON a, b FROM s1.t",
+             SqlState::DUPLICATE_OBJECT);
+  expect_err("DROP STATISTICS no_such_stat", SqlState::UNDEFINED_OBJECT);
+
+  // 4. Cross-schema extended statistics lifecycle (Review Focus #3):
+  //    `s2.st_cross` attached to `s1.t`.
+  {
+    ExecOk(*sess, "CREATE STATISTICS s2.st_cross ON a, b FROM s1.t");
+
+    // `DROP SCHEMA s2 RESTRICT` MUST fail (`2BP01`).
+    expect_err("DROP SCHEMA s2 RESTRICT",
+               SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+
+    // `ALTER SCHEMA s2 RENAME TO s3` rewrites `st_cross.schema_name` to `s3`.
+    ExecOk(*sess, "ALTER SCHEMA s2 RENAME TO s3");
+    EXPECT_FALSE(db->catalog()->GetExtendedStat("s2", "st_cross").ok());
+    ASSERT_TRUE(db->catalog()->GetExtendedStat("s3", "st_cross").ok());
+
+    // `DROP SCHEMA s3 CASCADE` strips `s3.st_cross` from `s1.t` without
+    // dropping `s1.t`.
+    ExecOk(*sess, "DROP SCHEMA s3 CASCADE");
+    EXPECT_FALSE(db->catalog()->GetExtendedStat("s3", "st_cross").ok());
+    EXPECT_TRUE(db->catalog()->GetTable("s1", "t").ok());
+  }
+
+  // 5. `ALTER TABLE DROP COLUMN` auto-drops dependent extended stats (even
+  //    under RESTRICT) while preserving untouched stats; `ALTER COLUMN TYPE`
+  //    preserves `ExtendedStatDef` and hides stale `TableStats` in-txn (RYOW,
+  //    Review Focus #1).
+  {
+    // Drop view first so `DROP COLUMN b` is allowed.
+    ExecOk(*sess, "DROP VIEW s1.v");
+    ExecOk(*sess, "ANALYZE s1.t");
+    const uint32_t tid = db->catalog()->GetTable("s1", "t").value()->table_id;
+    ASSERT_TRUE(db->catalog()->GetTableStats(tid).has_value());
+
+    // Uncommitted `ALTER COLUMN c TYPE BIGINT` hides stale `TableStats` RYOW.
+    ExecOk(*sess, "BEGIN");
+    ExecOk(*sess, "ALTER TABLE s1.t ALTER COLUMN c TYPE BIGINT");
+    {
+      auto r_ryow = ExecOk(
+          *sess,
+          "SELECT n_distinct FROM pg_catalog.pg_stats_ext "
+          "WHERE statistics_name = 'st_ac'");
+      ASSERT_EQ(r_ryow.rows.size(), 1u);
+      EXPECT_TRUE(r_ryow.rows[0][0].IsNull());
+    }
+    ExecOk(*sess, "COMMIT");
+    ASSERT_TRUE(db->catalog()->GetExtendedStat("s1", "st_ac").ok());
+
+    // `DROP COLUMN b` auto-drops `public.st_ab` while keeping `s1.st_ac`.
+    ExecOk(*sess, "ALTER TABLE s1.t DROP COLUMN b");
+    EXPECT_FALSE(db->catalog()->GetExtendedStat("public", "st_ab").ok());
+    EXPECT_TRUE(db->catalog()->GetExtendedStat("s1", "st_ac").ok());
+
+    // `DROP TABLE s1.t` frees remaining `s1.st_ac`.
+    ExecOk(*sess, "DROP TABLE s1.t");
+    EXPECT_FALSE(db->catalog()->GetExtendedStat("s1", "st_ac").ok());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

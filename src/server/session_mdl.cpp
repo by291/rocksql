@@ -236,6 +236,8 @@ Status Session::AcquireMdlTargets(uint64_t owner_id,
       mdl_key = LockManager::EncodeIndexMdlKey(schema_sv, target.name);
     } else if (target.domain == MdlObjectDomain::TYPE) {
       mdl_key = LockManager::EncodeTypeMdlKey(schema_sv, target.name);
+    } else if (target.domain == MdlObjectDomain::STATISTIC) {
+      mdl_key = LockManager::EncodeStatisticMdlKey(schema_sv, target.name);
     } else {
       mdl_key = LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
     }
@@ -419,6 +421,15 @@ Status Session::AcquireDropTableMdl(uint64_t owner_id,
                   seq.seq_name,
                   RowLockMode::EXCLUSIVE,
                   MdlObjectDomain::SEQUENCE,
+              });
+            }
+            for (const ExtendedStatDef& ext : tbl_res.value()->extended_stats) {
+              targets.push_back(MdlLockTarget{
+                  LockResourceKind::OBJECT,
+                  ext.schema_name,
+                  ext.stat_name,
+                  RowLockMode::EXCLUSIVE,
+                  MdlObjectDomain::STATISTIC,
               });
             }
             for (const auto& [child_tbl, fk] :
@@ -718,6 +729,30 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                 });
                 root_type_ids.insert(ct->type_id);
               }
+              // Lock any cross-schema tables owning extended statistics in
+              // `sch` plus those statistics objects in canonical order.
+              for (const auto& ext_tbl :
+                   cat.ListTablesWithExtendedStatsInSchema(sch)) {
+                if (ext_tbl == nullptr) continue;
+                targets.push_back(MdlLockTarget{
+                    LockResourceKind::RELATION,
+                    ext_tbl->schema_name,
+                    ext_tbl->table_name,
+                    dep_mode,
+                    MdlObjectDomain::TABLE,
+                });
+                for (const ExtendedStatDef& ext : ext_tbl->extended_stats) {
+                  if (ext.schema_name == sch) {
+                    targets.push_back(MdlLockTarget{
+                        LockResourceKind::OBJECT,
+                        ext.schema_name,
+                        ext.stat_name,
+                        RowLockMode::EXCLUSIVE,
+                        MdlObjectDomain::STATISTIC,
+                    });
+                  }
+                }
+              }
             }
 
             ExpandDependentViewsClosure(cat, root_tids, root_vids, dep_mode,
@@ -787,6 +822,38 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                     MdlObjectDomain::TYPE,
                 });
                 root_type_ids.insert(ct->type_id);
+              }
+              for (const auto& ext_tbl :
+                   cat.ListTablesWithExtendedStatsInSchema(s.old_name)) {
+                if (ext_tbl == nullptr) continue;
+                targets.push_back(MdlLockTarget{
+                    LockResourceKind::RELATION,
+                    ext_tbl->schema_name,
+                    ext_tbl->table_name,
+                    RowLockMode::EXCLUSIVE,
+                    MdlObjectDomain::TABLE,
+                });
+                for (const ExtendedStatDef& ext : ext_tbl->extended_stats) {
+                  if (ext.schema_name == s.old_name) {
+                    targets.push_back(MdlLockTarget{
+                        LockResourceKind::OBJECT,
+                        ext.schema_name,
+                        ext.stat_name,
+                        RowLockMode::EXCLUSIVE,
+                        MdlObjectDomain::STATISTIC,
+                    });
+                    if (!s.new_name.empty() &&
+                        s.new_name != Catalog::kPgCatalogSchema) {
+                      targets.push_back(MdlLockTarget{
+                          LockResourceKind::OBJECT,
+                          s.new_name,
+                          ext.stat_name,
+                          RowLockMode::EXCLUSIVE,
+                          MdlObjectDomain::STATISTIC,
+                      });
+                    }
+                  }
+                }
               }
               ExpandDependentViewsClosure(cat, root_tids, root_vids,
                                           RowLockMode::SHARE, &targets);
@@ -924,6 +991,120 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
     if (stmt.kind == ast::StmtKind::DROP_INDEX) {
       return AcquireDropIndexMdl(
           owner_id, static_cast<const ast::DropIndexStmt&>(stmt));
+    }
+
+    if (stmt.kind == ast::StmtKind::CREATE_STATISTICS) {
+      const auto& s = static_cast<const ast::CreateStatisticsStmt&>(stmt);
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const Catalog& cat) {
+            std::vector<MdlLockTarget> targets;
+            std::string tbl_schema = s.table_schema;
+            if (tbl_schema.empty()) {
+              if (auto rel_r = cat.ResolveRelation("", s.table_name);
+                  rel_r.ok() &&
+                  rel_r.value().kind != ResolvedRelationKind::NONE &&
+                  rel_r.value().schema_name != Catalog::kPgCatalogSchema) {
+                tbl_schema = rel_r.value().schema_name;
+              } else if (auto cr = cat.ResolveCreationSchema(""); cr.ok()) {
+                tbl_schema = cr.value();
+              } else {
+                tbl_schema = Catalog::kDefaultSchema;
+              }
+            }
+
+            if (tbl_schema != Catalog::kPgCatalogSchema &&
+                !s.table_name.empty()) {
+              targets.push_back(MdlLockTarget{
+                  LockResourceKind::RELATION,
+                  tbl_schema,
+                  s.table_name,
+                  RowLockMode::EXCLUSIVE,
+                  MdlObjectDomain::TABLE,
+              });
+            }
+
+            // For anonymous `CREATE STATISTICS ON c1, c2 FROM t`, synthesize
+            // the first unused name inside the peek-lock-verify closure so
+            // `(SCHEMA SHARE) < (TABLE EX) < (STATISTIC EX)` is acquired
+            // atomically without TOCTOU or Catalog-internal locking.
+            std::string stat_schema = s.schema_name;
+            std::string stat_name = s.stat_name;
+            if (stat_name.empty()) {
+              stat_schema = tbl_schema;
+              stat_name = cat.SynthesizeAnonymousStatName(
+                  stat_schema, s.table_name, s.column_names);
+            } else if (stat_schema.empty()) {
+              if (auto cr = cat.ResolveCreationSchema(""); cr.ok()) {
+                stat_schema = cr.value();
+              } else {
+                stat_schema = Catalog::kDefaultSchema;
+              }
+            }
+
+            if (stat_schema != Catalog::kPgCatalogSchema &&
+                !stat_name.empty()) {
+              targets.push_back(MdlLockTarget{
+                  LockResourceKind::OBJECT,
+                  stat_schema,
+                  stat_name,
+                  RowLockMode::EXCLUSIVE,
+                  MdlObjectDomain::STATISTIC,
+              });
+            }
+
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "CREATE STATISTICS");
+    }
+
+    if (stmt.kind == ast::StmtKind::DROP_STATISTICS) {
+      const auto& s = static_cast<const ast::DropStatisticsStmt&>(stmt);
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const Catalog& cat) {
+            std::vector<MdlLockTarget> targets;
+            for (const ast::TableRef& ref : s.targets) {
+              if (ref.schema_name == Catalog::kPgCatalogSchema ||
+                  ref.table_name.empty()) {
+                continue;
+              }
+              std::string resolved_schema = ref.schema_name;
+              if (auto res =
+                      cat.ResolveExtendedStat(ref.schema_name, ref.table_name);
+                  res.ok()) {
+                resolved_schema = res.value().def.schema_name;
+                if (auto tbl_r = cat.GetTableById(res.value().table_id);
+                    tbl_r.ok() && tbl_r.value() != nullptr) {
+                  targets.push_back(MdlLockTarget{
+                      LockResourceKind::RELATION,
+                      tbl_r.value()->schema_name,
+                      tbl_r.value()->table_name,
+                      RowLockMode::EXCLUSIVE,
+                      MdlObjectDomain::TABLE,
+                  });
+                }
+              } else if (resolved_schema.empty()) {
+                if (auto cr = cat.ResolveCreationSchema(""); cr.ok()) {
+                  resolved_schema = cr.value();
+                } else {
+                  resolved_schema = Catalog::kDefaultSchema;
+                }
+              }
+
+              targets.push_back(MdlLockTarget{
+                  LockResourceKind::OBJECT,
+                  resolved_schema,
+                  ref.table_name,
+                  RowLockMode::EXCLUSIVE,
+                  MdlObjectDomain::STATISTIC,
+              });
+            }
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "DROP STATISTICS");
     }
     if (stmt.kind == ast::StmtKind::DROP_TABLE) {
       return AcquireDropTableMdl(

@@ -46,6 +46,7 @@ enum class MdlObjectDomain : uint8_t {
   INDEX = 2,
   SEQUENCE = 3,
   TYPE = 4,
+  STATISTIC = 5,
 };
 
 // One metadata lock target extracted from an unbound SQL AST.

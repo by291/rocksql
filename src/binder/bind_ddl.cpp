@@ -1157,6 +1157,177 @@ Result<std::unique_ptr<BoundStatement>> BindDropView(
                                          stmt.cascade);
 }
 
+// Binds `CREATE STATISTICS [IF NOT EXISTS] [[schema.]stat_name] [(kinds)] ON
+// col1, col2 [, ...] FROM [schema.]table_name`.
+Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
+    const ast::CreateStatisticsStmt& stmt, const Catalog& catalog) {
+  // 1. Validate statistics kind list (default: all three kinds when omitted).
+  uint8_t kinds = kExtStatNone;
+  if (stmt.stat_types.empty()) {
+    kinds = kExtStatAll;
+  } else {
+    for (const std::string& k : stmt.stat_types) {
+      if (k == "ndistinct") {
+        kinds |= kExtStatNdistinct;
+      } else if (k == "dependencies") {
+        kinds |= kExtStatDependencies;
+      } else if (k == "mcv") {
+        kinds |= kExtStatMcv;
+      } else {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "unrecognized statistics kind \"{}\"", k);
+      }
+    }
+  }
+
+  // 2. Validate column count (`2..8`, exact PG `STATS_MAX_DIMENSIONS`).
+  if (stmt.column_names.size() < 2) {
+    return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
+                         "extended statistics require at least 2 columns");
+  }
+  if (stmt.column_names.size() > kMaxExtendedStatColumns) {
+    return Status::Errorf(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        "cannot have more than {} columns in statistics",
+        kMaxExtendedStatColumns);
+  }
+
+  // 3. Resolve target table (reject `pg_catalog`, views, sequences, missing).
+  if (stmt.table_schema == Catalog::kPgCatalogSchema) {
+    return Status::Error(
+        SqlState::RESERVED_NAME,
+        "cannot create statistics on system catalog relation");
+  }
+  auto rel_res = catalog.ResolveRelation(stmt.table_schema, stmt.table_name);
+  if (!rel_res.ok()) {
+    return rel_res.status();
+  }
+  const ResolvedRelation& rel = rel_res.value();
+  if (rel.kind == ResolvedRelationKind::NONE) {
+    return Status::Errorf(SqlState::UNDEFINED_TABLE,
+                          "relation \"{}\" does not exist", stmt.table_name);
+  }
+  if (rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+    return Status::Error(
+        SqlState::RESERVED_NAME,
+        "cannot create statistics on system catalog relation");
+  }
+  if (rel.kind != ResolvedRelationKind::TABLE || rel.table == nullptr) {
+    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
+                          "\"{}\" is not a table", stmt.table_name);
+  }
+  const TableCatalogEntry& tbl = *rel.table;
+
+  // 4. Resolve statistics schema & name (or synthesize anonymous name in the
+  //    target table's schema under the held `TABLE EX` + `STATISTIC EX` MDL).
+  std::string target_schema;
+  std::string target_name = stmt.stat_name;
+  if (target_name.empty()) {
+    target_schema = tbl.schema_name;
+    target_name = catalog.SynthesizeAnonymousStatName(
+        target_schema, tbl.table_name, stmt.column_names);
+  } else {
+    if (stmt.schema_name == Catalog::kPgCatalogSchema ||
+        stmt.schema_name.starts_with("pg_")) {
+      return Status::Error(
+          SqlState::RESERVED_NAME,
+          "permission denied to create statistics in system schema");
+    }
+    auto sch_res = catalog.ResolveCreationSchema(stmt.schema_name);
+    if (!sch_res.ok()) {
+      return sch_res.status();
+    }
+    target_schema = std::move(sch_res).value();
+    if (target_schema == Catalog::kPgCatalogSchema ||
+        target_schema.starts_with("pg_")) {
+      return Status::Error(
+          SqlState::RESERVED_NAME,
+          "permission denied to create statistics in system schema");
+    }
+  }
+
+  // 5. Validate column existence, reject hidden `_rowid` and duplicates, and
+  //    canonicalize `col_ids` in ascending `ColumnDef::col_id` order.
+  const size_t user_col_cnt =
+      (tbl.has_hidden_rowid && !tbl.columns.empty())
+          ? (tbl.columns.size() - 1)
+          : tbl.columns.size();
+
+  std::vector<uint32_t> col_ids;
+  col_ids.reserve(stmt.column_names.size());
+  std::unordered_set<uint32_t> seen_cids;
+
+  for (const std::string& col_name : stmt.column_names) {
+    if (col_name == Catalog::kHiddenRowIdColumnName) {
+      return Status::Errorf(SqlState::UNDEFINED_COLUMN,
+                            "column \"{}\" of relation \"{}\" does not exist",
+                            col_name, tbl.table_name);
+    }
+    const auto idx_opt = tbl.FindColumnIndex(col_name);
+    if (!idx_opt.has_value() || *idx_opt >= user_col_cnt) {
+      return Status::Errorf(SqlState::UNDEFINED_COLUMN,
+                            "column \"{}\" of relation \"{}\" does not exist",
+                            col_name, tbl.table_name);
+    }
+    const uint32_t cid = tbl.columns[*idx_opt].col_id;
+    if (!seen_cids.insert(cid).second) {
+      return Status::Errorf(SqlState::DUPLICATE_COLUMN,
+                            "duplicate column name \"{}\" in statistics",
+                            col_name);
+    }
+    col_ids.push_back(cid);
+  }
+  std::sort(col_ids.begin(), col_ids.end());
+
+  CreateExtendedStatRequest req;
+  req.schema_name = std::move(target_schema);
+  req.stat_name = std::move(target_name);
+  req.table_id = tbl.table_id;
+  req.col_ids = std::move(col_ids);
+  req.kinds = kinds;
+  req.if_not_exists = stmt.if_not_exists;
+  req.require_schema_exists = true;
+
+  return std::make_unique<BoundCreateStatistics>(std::move(req));
+}
+
+// Binds `DROP STATISTICS [IF EXISTS] [schema.]s1 [, s2 ...] [RESTRICT|CASCADE]`.
+Result<std::unique_ptr<BoundStatement>> BindDropStatistics(
+    const ast::DropStatisticsStmt& stmt, const Catalog& catalog) {
+  std::vector<std::pair<std::string, std::string>> targets;
+  targets.reserve(stmt.targets.size());
+
+  for (const ast::TableRef& ref : stmt.targets) {
+    if (ref.table_name.empty()) {
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "statistics object name cannot be empty");
+    }
+    if (ref.schema_name == Catalog::kPgCatalogSchema) {
+      return Status::Error(
+          SqlState::RESERVED_NAME,
+          "permission denied to drop statistics in \"pg_catalog\"");
+    }
+
+    auto resolved = catalog.ResolveExtendedStat(ref.schema_name, ref.table_name);
+    if (!resolved.ok()) {
+      if (stmt.if_exists) {
+        std::string fallback_sch =
+            ref.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                                    : ref.schema_name;
+        targets.emplace_back(std::move(fallback_sch), ref.table_name);
+        continue;
+      }
+      return resolved.status();
+    }
+
+    targets.emplace_back(resolved.value().def.schema_name,
+                         resolved.value().def.stat_name);
+  }
+
+  return std::make_unique<BoundDropStatistics>(std::move(targets),
+                                               stmt.if_exists, stmt.cascade);
+}
+
 // Binds `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`.
 Result<std::unique_ptr<BoundStatement>> BindAlterView(
     const ast::AlterViewStmt& stmt, const Catalog& catalog) {

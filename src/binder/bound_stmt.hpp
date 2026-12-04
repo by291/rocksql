@@ -58,7 +58,9 @@ enum class BoundStmtKind {
   DELETE,
   EXPLAIN,
   VACUUM,
-  ANALYZE
+  ANALYZE,
+  CREATE_STATISTICS,
+  DROP_STATISTICS
 };
 
 // Base class for all bound statements.
@@ -181,6 +183,31 @@ struct BoundAlterView : BoundStatement {
         view_name(std::move(vname)),
         if_exists(ie),
         new_name(std::move(new_n)) {}
+};
+
+// Bound `CREATE STATISTICS [IF NOT EXISTS] [[schema.]name] [(kinds)] ON c1, c2
+// FROM tbl`: carries a fully validated `CreateExtendedStatRequest`.
+struct BoundCreateStatistics : BoundStatement {
+  CreateExtendedStatRequest request;
+
+  explicit BoundCreateStatistics(CreateExtendedStatRequest req)
+      : BoundStatement(BoundStmtKind::CREATE_STATISTICS),
+        request(std::move(req)) {}
+};
+
+// Bound `DROP STATISTICS [IF EXISTS] [schema.]s1 [, s2 ...] [RESTRICT | CASCADE]`.
+struct BoundDropStatistics : BoundStatement {
+  std::vector<std::pair<std::string, std::string>> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  BoundDropStatistics(
+      std::vector<std::pair<std::string, std::string>> target_list, bool ie,
+      bool casc)
+      : BoundStatement(BoundStmtKind::DROP_STATISTICS),
+        targets(std::move(target_list)),
+        if_exists(ie),
+        cascade(casc) {}
 };
 
 // Bound `DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`.

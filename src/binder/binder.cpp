@@ -803,6 +803,12 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 
     case ast::StmtKind::DROP_VIEW:
       return BindDropView(static_cast<const ast::DropViewStmt&>(stmt), catalog);
+    case ast::StmtKind::CREATE_STATISTICS:
+      return BindCreateStatistics(
+          static_cast<const ast::CreateStatisticsStmt&>(stmt), catalog);
+    case ast::StmtKind::DROP_STATISTICS:
+      return BindDropStatistics(
+          static_cast<const ast::DropStatisticsStmt&>(stmt), catalog);
 
     case ast::StmtKind::ALTER_VIEW:
       return BindAlterView(static_cast<const ast::AlterViewStmt&>(stmt),

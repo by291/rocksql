@@ -220,6 +220,8 @@ struct PgQualifiedName {
     const PgQuery__CompositeTypeStmt& stmt);
 [[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     const PgQuery__DropStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCreateStatsStmt(
+    const PgQuery__CreateStatsStmt& stmt);
 [[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
     const PgQuery__AlterTableStmt& stmt);
 [[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseCreateSchemaStmt(

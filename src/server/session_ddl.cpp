@@ -87,7 +87,9 @@ bool UsesUnifiedTransactionalDdl(ast::StmtKind kind) noexcept {
          kind == ast::StmtKind::DROP_INDEX ||
          kind == ast::StmtKind::TRUNCATE ||
          kind == ast::StmtKind::CREATE_TABLE_AS ||
-         kind == ast::StmtKind::ALTER_TABLE;
+         kind == ast::StmtKind::ALTER_TABLE ||
+         kind == ast::StmtKind::CREATE_STATISTICS ||
+         kind == ast::StmtKind::DROP_STATISTICS;
 }
 
 }  // namespace
@@ -149,6 +151,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     std::vector<std::shared_ptr<const ViewCatalogEntry>> seed_views;
     std::vector<SequenceCatalogEntry> in_seqs;
     std::vector<std::shared_ptr<const CompositeTypeEntry>> in_types;
+    std::vector<std::shared_ptr<const TableCatalogEntry>> ext_stat_tables;
+    std::unordered_set<uint32_t> ext_stat_tids;
 
     for (const std::string& sch : schemas_to_drop) {
       for (const auto& tbl : catalog->ListTablesInSchema(sch)) {
@@ -168,11 +172,18 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
           in_types.push_back(ct);
         }
       }
+      for (const auto& ext_tbl :
+           catalog->ListTablesWithExtendedStatsInSchema(sch)) {
+        if (ext_tbl != nullptr &&
+            ext_stat_tids.insert(ext_tbl->table_id).second) {
+          ext_stat_tables.push_back(ext_tbl);
+        }
+      }
     }
 
     if (!drop.cascade) {
       if (!in_tables.empty() || !seed_views.empty() || !in_seqs.empty() ||
-          !in_types.empty()) {
+          !in_types.empty() || !ext_stat_tables.empty()) {
         return Status::Errorf(
             SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             "cannot drop schema \"{}\" because other objects depend on it",
@@ -186,6 +197,28 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         }
       }
       return QueryResult{.command_tag = "DROP SCHEMA"};
+    }
+
+    // Strip cross-schema extended statistics belonging to any dropped schema
+    // from surviving external tables before dropping tables/schemas.
+    for (const auto& ext_tbl : ext_stat_tables) {
+      if (in_tids.contains(ext_tbl->table_id)) {
+        continue;
+      }
+      auto cur_r = catalog->GetTableById(ext_tbl->table_id);
+      if (!cur_r.ok() || cur_r.value() == nullptr) {
+        continue;
+      }
+      TableCatalogEntry updated = *cur_r.value();
+      std::erase_if(updated.extended_stats, [&](const ExtendedStatDef& def) {
+        return drop_schema_set.contains(def.schema_name);
+      });
+      if (Status st = catalog->StageTableMutationInTxn(
+              txn_id, sp_depth,
+              std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+          !st.ok()) {
+        return st;
+      }
     }
 
     // `DROP SCHEMA ... CASCADE` teardown order:
@@ -382,6 +415,44 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       return view_res.status();
     }
     return QueryResult{.command_tag = "CREATE VIEW"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `CREATE STATISTICS [IF NOT EXISTS] [[schema.]name] [(kinds)] ON ...`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_STATISTICS) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create =
+        static_cast<const BoundCreateStatistics&>(*bound_res.value());
+    auto id_res =
+        catalog->CreateExtendedStatInTxn(create.request, txn_id, sp_depth);
+    if (!id_res.ok()) {
+      return id_res.status();
+    }
+    return QueryResult{.command_tag = "CREATE STATISTICS"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP STATISTICS [IF EXISTS] [schema.]s1 [, s2 ...] [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_STATISTICS) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop =
+        static_cast<const BoundDropStatistics&>(*bound_res.value());
+    for (const auto& [sch, sname] : drop.targets) {
+      if (Status st = catalog->DropExtendedStatInTxn(
+              sch, sname, drop.if_exists, txn_id, sp_depth);
+          !st.ok()) {
+        return st;
+      }
+    }
+    return QueryResult{.command_tag = "DROP STATISTICS"};
   }
 
   // ---------------------------------------------------------------------------

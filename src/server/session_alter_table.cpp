@@ -2544,6 +2544,14 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   }
   updated.indexes = std::move(surviving_indexes);
 
+  // Auto-drop any extended statistics object referencing `drop_col_id`
+  // (matching PostgreSQL `DEPENDENCY_AUTO` semantics: succeeds under both
+  // `RESTRICT` and `CASCADE`).
+  std::erase_if(updated.extended_stats, [&](const ExtendedStatDef& def) {
+    return std::find(def.col_ids.begin(), def.col_ids.end(), drop_col_id) !=
+           def.col_ids.end();
+  });
+
   // Remove column from `updated.columns`.
   updated.columns.erase(updated.columns.begin() +
                         static_cast<std::ptrdiff_t>(drop_idx));

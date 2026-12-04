@@ -507,6 +507,10 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
     const ast::CreateViewStmt& stmt, const Catalog& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropView(
     const ast::DropViewStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
+    const ast::CreateStatisticsStmt& stmt, const Catalog& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropStatistics(
+    const ast::DropStatisticsStmt& stmt, const Catalog& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterView(
     const ast::AlterViewStmt& stmt, const Catalog& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateType(

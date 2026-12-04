@@ -2174,6 +2174,8 @@ Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
     case BoundStmtKind::CREATE_VIEW:
     case BoundStmtKind::DROP_VIEW:
     case BoundStmtKind::ALTER_VIEW:
+    case BoundStmtKind::CREATE_STATISTICS:
+    case BoundStmtKind::DROP_STATISTICS:
     case BoundStmtKind::CREATE_TABLE:
     case BoundStmtKind::CREATE_TABLE_AS:
     case BoundStmtKind::DROP_TABLE:

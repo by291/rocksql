@@ -896,7 +896,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW &&
-      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE) {
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_STATISTIC_EXT) {
     return Unsupported(fmt::format(
         "DROP {}",
         PbEnumName(pg_query__object_type__descriptor, stmt.remove_type)));
@@ -926,7 +927,8 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SCHEMA &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_VIEW &&
-      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE) {
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TYPE &&
+      stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_STATISTIC_EXT) {
     return Unsupported("dropping multiple objects in one DROP statement");
   }
 
@@ -978,6 +980,38 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
                              "schema name cannot be empty");
       }
       out->schema_names.push_back(std::move(sname.value()));
+    }
+    return out;
+  }
+
+  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_STATISTIC_EXT) {
+    auto out = std::make_unique<ast::DropStatisticsStmt>();
+    out->if_exists = (stmt.missing_ok != 0);
+    out->cascade = is_cascade;
+    out->targets.reserve(objects.size());
+
+    for (const PgQuery__Node* target : objects) {
+      if (target == nullptr || target->node_case != PG_QUERY__NODE__NODE_LIST ||
+          target->list == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Parser: expected List in DROP STATISTICS objects");
+      }
+      const auto items = PbNodes(target->list->items, target->list->n_items);
+      if (items.empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: empty object name list in DROP STATISTICS");
+      }
+      auto qname = ExtractPgQualifiedName(
+          items, "cross-database catalog qualification in DROP STATISTICS");
+      if (!qname.ok()) {
+        return qname.status();
+      }
+      out->targets.push_back(ast::TableRef{
+          std::move(qname.value().schema),
+          std::move(qname.value().name),
+          {},
+      });
     }
     return out;
   }
@@ -1745,6 +1779,80 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     out->columns.push_back(
         ast::IndexColumnSpec{std::string(col_name), is_desc});
   }
+
+  return out;
+}
+
+Result<std::unique_ptr<ast::Statement>> ParseCreateStatsStmt(
+    const PgQuery__CreateStatsStmt& stmt) {
+  auto out = std::make_unique<ast::CreateStatisticsStmt>();
+  out->if_not_exists = (stmt.if_not_exists != 0);
+
+  // Optional `[schema.]stat_name` (empty for anonymous `CREATE STATISTICS ON
+  // col1, col2 FROM tbl`).
+  const auto defnames = PbNodes(stmt.defnames, stmt.n_defnames);
+  if (!defnames.empty()) {
+    auto qname = ExtractPgQualifiedName(
+        defnames, "cross-database catalog qualification in CREATE STATISTICS");
+    if (!qname.ok()) {
+      return qname.status();
+    }
+    out->schema_name = std::move(qname.value().schema);
+    out->stat_name = std::move(qname.value().name);
+  }
+
+  // Optional statistics kind list `(ndistinct, dependencies, mcv)`.
+  const auto stat_types = PbNodes(stmt.stat_types, stmt.n_stat_types);
+  out->stat_types.reserve(stat_types.size());
+  for (const PgQuery__Node* kind_node : stat_types) {
+    auto kind_str = ExtractPgStringNode(kind_node);
+    if (!kind_str.ok()) {
+      return kind_str.status();
+    }
+    std::string lower = std::move(kind_str).value();
+    for (char& ch : lower) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+    out->stat_types.push_back(std::move(lower));
+  }
+
+  // Target column list (`StatsElem`: simple column names only; expressions are
+  // cleanly rejected with `0A000 FEATURE_NOT_SUPPORTED`).
+  const auto exprs = PbNodes(stmt.exprs, stmt.n_exprs);
+  out->column_names.reserve(exprs.size());
+  for (const PgQuery__Node* elem_node : exprs) {
+    if (elem_node == nullptr ||
+        elem_node->node_case != PG_QUERY__NODE__NODE_STATS_ELEM ||
+        elem_node->stats_elem == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: expected StatsElem in CREATE STATISTICS");
+    }
+    const PgQuery__StatsElem& se = *elem_node->stats_elem;
+    if (se.expr != nullptr) {
+      return Unsupported("extended statistics on expressions");
+    }
+    const std::string_view col_name = PbStr(se.name);
+    if (col_name.empty()) {
+      return Unsupported("extended statistics on expressions");
+    }
+    out->column_names.emplace_back(col_name);
+  }
+
+  // Single target relation (`FROM [schema.]table_name`).
+  const auto rels = PbNodes(stmt.relations, stmt.n_relations);
+  if (rels.size() != 1 || rels[0] == nullptr ||
+      rels[0]->node_case != PG_QUERY__NODE__NODE_RANGE_VAR ||
+      rels[0]->range_var == nullptr) {
+    return Unsupported("CREATE STATISTICS on multiple or non-table relations");
+  }
+  auto rel_ref = ParseRangeVar(*rels[0]->range_var, /*allow_alias=*/false);
+  if (!rel_ref.ok()) {
+    return rel_ref.status();
+  }
+  out->table_schema = std::move(rel_ref.value().schema_name);
+  out->table_name = std::move(rel_ref.value().table_name);
 
   return out;
 }
