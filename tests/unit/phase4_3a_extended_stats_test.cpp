@@ -469,5 +469,232 @@ TEST(Phase43aExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
   }
 }
 
+// =============================================================================
+// Task 3: Row-Level Reservoir Collection in `AnalyzeSingleTable`
+// =============================================================================
+
+TEST(Phase43aExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("analyze_collect");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // 1. Exact FD (`city -> prov`), partial FD (`p_city -> p_prov` at 80%),
+  //    independent low-cardinality (`ind_a`, `ind_b`), independent unique
+  //    columns (`u1`, `u2`), skewed MCV with NULL tuple, and oversized TEXT.
+  ExecOk(*sess,
+         "CREATE TABLE geo ("
+         "  id INT PRIMARY KEY, "
+         "  city TEXT, "
+         "  prov TEXT, "
+         "  p_city INT, "
+         "  p_prov INT, "
+         "  ind_a INT, "
+         "  ind_b INT, "
+         "  u1 INT, "
+         "  u2 INT, "
+         "  big_txt TEXT"
+         ")");
+
+  // Insert 500 rows cleanly in batches.
+  {
+    std::string sql = "INSERT INTO geo VALUES ";
+    for (int i = 0; i < 500; ++i) {
+      if (i > 0) sql += ",";
+      // Skewed `(city, prov)` with exact FD `city -> prov`:
+      //   40% ('Shanghai', 'Shanghai'), 30% ('Beijing', 'Beijing'),
+      //   10% (NULL, NULL), 20% spread over 10 cities ('c0'..'c9' -> 'p0'..'p4').
+      std::string city_sql;
+      std::string prov_sql;
+      if (i < 200) {
+        city_sql = "'Shanghai'";
+        prov_sql = "'Shanghai'";
+      } else if (i < 350) {
+        city_sql = "'Beijing'";
+        prov_sql = "'Beijing'";
+      } else if (i < 400) {
+        city_sql = "NULL";
+        prov_sql = "NULL";
+      } else {
+        const int c = (i - 400) % 10;
+        city_sql = "'c" + std::to_string(c) + "'";
+        prov_sql = "'p" + std::to_string(c / 2) + "'";
+      }
+
+      // Partial FD: `p_city` in 0..9 (50 rows each).
+      //   8 of 10 cities (80% of rows) map uniquely to `p_prov = p_city / 2`;
+      //   2 of 10 cities (`p_city` 8, 9 — 20% of rows) split across 2 provinces.
+      const int pc = i % 10;
+      const int pp = (pc < 8) ? (pc / 2) : ((i / 10) % 2);
+
+      // Independent low-cardinality (`ind_a` in 0..4, `ind_b` in 0..1 — exact
+      // Cartesian grid: every `ind_a` has 50/50 `ind_b`, every `ind_b` has
+      // all 5 `ind_a`).
+      const int ia = i % 5;
+      const int ib = (i / 5) % 2;
+
+      // Independent unique columns (`u1 = i`, `u2 = (i * 7) % 500`).
+      const int u1 = i;
+      const int u2 = (i * 7) % 500;
+
+      // Oversized text (> 1024B) on 5 rows to test safe exclusion.
+      std::string big_sql =
+          (i < 5) ? ("'" + std::string(1200, 'x') + "'") : "'ok'";
+
+      sql += "(" + std::to_string(i) + "," + city_sql + "," + prov_sql + "," +
+             std::to_string(pc) + "," + std::to_string(pp) + "," +
+             std::to_string(ia) + "," + std::to_string(ib) + "," +
+             std::to_string(u1) + "," + std::to_string(u2) + "," + big_sql +
+             ")";
+    }
+    ExecOk(*sess, sql);
+  }
+
+  ExecOk(*sess, "CREATE STATISTICS st_geo ON city, prov FROM geo");
+  ExecOk(*sess, "CREATE STATISTICS st_partial (dependencies) ON p_city, p_prov FROM geo");
+  ExecOk(*sess, "CREATE STATISTICS st_indep ON ind_a, ind_b FROM geo");
+  ExecOk(*sess, "CREATE STATISTICS st_uniq (dependencies) ON u1, u2 FROM geo");
+  ExecOk(*sess, "CREATE STATISTICS st_nd_only (ndistinct) ON ind_a, ind_b FROM geo");
+  ExecOk(*sess, "CREATE STATISTICS st_big ON big_txt, ind_a FROM geo");
+
+  ExecOk(*sess, "ANALYZE geo");
+
+  auto tbl = db->catalog()->GetTable("public", "geo").value();
+  auto stats_opt = db->catalog()->GetTableStats(tbl->table_id);
+  ASSERT_TRUE(stats_opt.has_value());
+  const TableStats& ts = *stats_opt;
+
+  auto find_ext = [&](std::string_view name) -> const ExtendedStatData* {
+    auto r = db->catalog()->GetExtendedStat("public", name);
+    if (!r.ok()) return nullptr;
+    for (const ExtendedStatData& d : ts.extended_stats) {
+      if (d.stat_id == r.value().def.stat_id) {
+        return &d;
+      }
+    }
+    return nullptr;
+  };
+
+  // (a) `st_geo`: exact `ndistinct = 12` (Shanghai, Beijing, c0..c9 — NULLs
+  //     excluded), exact FD `city => prov` with degree 1.0, and MCV capturing
+  //     Shanghai (0.40), Beijing (0.30), and (NULL, NULL) (0.10).
+  {
+    const ExtendedStatData* d = find_ext("st_geo");
+    ASSERT_NE(d, nullptr);
+    ASSERT_EQ(d->ndistinct.size(), 1u);
+    EXPECT_EQ(d->ndistinct[0].ndv, 12u);
+
+    const uint32_t city_cid = tbl->columns[1].col_id;
+    const uint32_t prov_cid = tbl->columns[2].col_id;
+    bool found_city_to_prov = false;
+    bool found_prov_to_city = false;
+    for (const DependencyEntry& dep : d->dependencies) {
+      if (dep.det_col_ids == std::vector<uint32_t>{city_cid} &&
+          dep.dep_col_id == prov_cid) {
+        found_city_to_prov = true;
+        EXPECT_NEAR(dep.degree, 1.0, 1e-6);
+      }
+      if (dep.det_col_ids == std::vector<uint32_t>{prov_cid} &&
+          dep.dep_col_id == city_cid) {
+        found_prov_to_city = true;
+      }
+    }
+    EXPECT_TRUE(found_city_to_prov);
+    // Note: Shanghai & Beijing each map 1:1 back (`prov -> city` holds on 350/450
+    // non-null rows, i.e., ~0.778), while p0..p4 have 2 cities each.
+    EXPECT_TRUE(found_prov_to_city);
+
+    ASSERT_GE(d->mcv.size(), 3u);
+    EXPECT_EQ(d->mcv[0].values[0].GetText(), "Shanghai");
+    EXPECT_EQ(d->mcv[0].values[1].GetText(), "Shanghai");
+    EXPECT_NEAR(d->mcv[0].freq, 0.40, 1e-6);
+    EXPECT_NEAR(d->mcv[0].base_freq, 0.40 * 0.40, 1e-6);
+
+    EXPECT_EQ(d->mcv[1].values[0].GetText(), "Beijing");
+    EXPECT_NEAR(d->mcv[1].freq, 0.30, 1e-6);
+
+    bool found_null_tuple = false;
+    for (const MultiColMcvEntry& m : d->mcv) {
+      if (m.values[0].IsNull() && m.values[1].IsNull()) {
+        found_null_tuple = true;
+        EXPECT_NEAR(m.freq, 0.10, 1e-6);
+        EXPECT_NEAR(m.base_freq, 0.10 * 0.10, 1e-6);
+      }
+    }
+    EXPECT_TRUE(found_null_tuple);
+  }
+
+  // (b) `st_partial`: `p_city -> p_prov` degree == 0.80, no `ndistinct`/`mcv`.
+  {
+    const ExtendedStatData* d = find_ext("st_partial");
+    ASSERT_NE(d, nullptr);
+    EXPECT_TRUE(d->ndistinct.empty());
+    EXPECT_TRUE(d->mcv.empty());
+    ASSERT_EQ(d->dependencies.size(), 1u);
+    EXPECT_EQ(d->dependencies[0].det_col_ids,
+              std::vector<uint32_t>{tbl->columns[3].col_id});
+    EXPECT_EQ(d->dependencies[0].dep_col_id, tbl->columns[4].col_id);
+    EXPECT_NEAR(d->dependencies[0].degree, 0.80, 1e-6);
+  }
+
+  // (c) Independent low-cardinality (`ind_a`, `ind_b`) AND independent unique
+  //     columns (`u1`, `u2`) MUST emit ZERO dependencies (Review Focus #5).
+  {
+    const ExtendedStatData* d_ind = find_ext("st_indep");
+    ASSERT_NE(d_ind, nullptr);
+    EXPECT_TRUE(d_ind->dependencies.empty());
+    ASSERT_EQ(d_ind->ndistinct.size(), 1u);
+    EXPECT_EQ(d_ind->ndistinct[0].ndv, 10u);
+
+    const ExtendedStatData* d_uniq = find_ext("st_uniq");
+    ASSERT_NE(d_uniq, nullptr);
+    EXPECT_TRUE(d_uniq->dependencies.empty());
+
+    const ExtendedStatData* d_nd = find_ext("st_nd_only");
+    ASSERT_NE(d_nd, nullptr);
+    ASSERT_EQ(d_nd->ndistinct.size(), 1u);
+    EXPECT_EQ(d_nd->ndistinct[0].ndv, 10u);
+    EXPECT_TRUE(d_nd->dependencies.empty());
+    EXPECT_TRUE(d_nd->mcv.empty());
+  }
+
+  // (d) Oversized `TEXT` (> 1024B) safely excluded from `st_big` without crash.
+  {
+    const ExtendedStatData* d_big = find_ext("st_big");
+    ASSERT_NE(d_big, nullptr);
+    ASSERT_EQ(d_big->ndistinct.size(), 1u);
+    EXPECT_EQ(d_big->ndistinct[0].ndv, 5u);
+  }
+
+  // 2. Sampled Haas-Stokes/Chao `ndistinct` estimator when `row_count >
+  //    kAnalyzeSampleRows (30,000)`: 35,000 rows over 200 distinct `(a, b)`.
+  {
+    ExecOk(*sess, "CREATE TABLE big_nd (id INT PRIMARY KEY, a INT, b INT)");
+    ExecOk(*sess,
+           "INSERT INTO big_nd "
+           "SELECT g, g % 200, (g % 200) / 4 "
+           "FROM generate_series(1, 35000) AS g");
+    ExecOk(*sess, "CREATE STATISTICS st_big_nd (ndistinct, dependencies) "
+                  "ON a, b FROM big_nd");
+    ExecOk(*sess, "ANALYZE big_nd");
+
+    auto big_tbl = db->catalog()->GetTable("public", "big_nd").value();
+    auto big_stats = db->catalog()->GetTableStats(big_tbl->table_id);
+    ASSERT_TRUE(big_stats.has_value());
+    EXPECT_EQ(big_stats->row_count, 35000u);
+    ASSERT_EQ(big_stats->extended_stats.size(), 1u);
+    ASSERT_EQ(big_stats->extended_stats[0].ndistinct.size(), 1u);
+    EXPECT_GE(big_stats->extended_stats[0].ndistinct[0].ndv, 170u);
+    EXPECT_LE(big_stats->extended_stats[0].ndistinct[0].ndv, 230u);
+    ASSERT_GE(big_stats->extended_stats[0].dependencies.size(), 1u);
+    EXPECT_NEAR(big_stats->extended_stats[0].dependencies[0].degree, 1.0, 1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

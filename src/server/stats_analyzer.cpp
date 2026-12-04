@@ -269,6 +269,402 @@ void BuildMcvAndHistogram(const std::vector<Value>& sample, double non_null_frac
   }
 }
 
+// =============================================================================
+// Extended Multi-Column Statistics Builders (`ndistinct`, `dependencies`, `mcv`)
+// =============================================================================
+
+struct RowReservoirEntry {
+  // Projected values aligned 1-to-1 with `ext_col_indices` (NULLs preserved).
+  std::vector<Value> values;
+  // `1` if the value is NULL or satisfies `IsEligibleForValueSummary`; `0` for
+  // oversized varlens (> `kMaxStatStringBytes`) or composite/array values.
+  std::vector<uint8_t> eligible;
+};
+
+// Computes single-column marginal frequency for one element of an MCV tuple so
+// `MultiColMcvEntry::base_freq` matches the independent-column baseline.
+double SingleColumnMarginalFreq(const ColumnStats& cs,
+                                const std::string& enc_key,
+                                bool is_null) {
+  const double nf = std::clamp(cs.null_frac, 0.0, 1.0);
+  if (is_null) {
+    return nf;
+  }
+
+  double mcv_sum = 0.0;
+  std::string m_key;
+  for (const McvEntry& m : cs.mcv) {
+    m_key.clear();
+    KeyCodec::EncodeValueAsc(m.value, &m_key);
+    if (m_key == enc_key) {
+      return std::clamp(m.freq, 0.0, 1.0);
+    }
+    mcv_sum += m.freq;
+  }
+
+  const double rem_prob = std::max(0.0, (1.0 - nf) - mcv_sum);
+  const uint64_t rem_ndv =
+      (cs.ndv > cs.mcv.size()) ? (cs.ndv - cs.mcv.size()) : 1u;
+  return std::clamp(rem_prob / static_cast<double>(rem_ndv), 0.0, 1.0);
+}
+
+// Builds `ExtendedStatData::ndistinct` across all subsets `S` (`2 <= |S| <= k`)
+// using exact counts when the full table fits in the reservoir, or PostgreSQL's
+// Haas-Stokes / Chao estimator (`src/backend/statistics/mvdistinct.c`) when
+// sampled.
+void BuildMultiColNdistinct(
+    const std::vector<uint32_t>& stat_col_ids,
+    const std::vector<size_t>& stat_slots,
+    const std::vector<RowReservoirEntry>& row_sample,
+    const std::vector<std::vector<std::string>>& encoded_sample,
+    uint64_t total_row_count, std::vector<NdistinctEntry>* out) {
+  const size_t k = stat_col_ids.size();
+  const size_t sample_n = row_sample.size();
+  if (k < 2 || sample_n == 0 || total_row_count == 0) {
+    return;
+  }
+
+  const uint32_t max_mask = (uint32_t{1} << k);
+  std::vector<std::pair<size_t, uint32_t>> masks;
+  for (uint32_t mask = 1; mask < max_mask; ++mask) {
+    const size_t bits = static_cast<size_t>(__builtin_popcount(mask));
+    if (bits >= 2) {
+      masks.emplace_back(bits, mask);
+    }
+  }
+  std::sort(masks.begin(), masks.end(),
+            [](const auto& a, const auto& b) {
+              if (a.first != b.first) return a.first < b.first;
+              return a.second < b.second;
+            });
+
+  std::string tuple_key;
+  for (const auto& [bits, mask] : masks) {
+    (void)bits;
+    std::vector<uint32_t> sub_cids;
+    std::vector<size_t> sub_slots;
+    for (size_t j = 0; j < k; ++j) {
+      if ((mask & (uint32_t{1} << j)) != 0) {
+        sub_cids.push_back(stat_col_ids[j]);
+        sub_slots.push_back(stat_slots[j]);
+      }
+    }
+
+    std::unordered_map<std::string, uint64_t> counts;
+    counts.reserve(std::min<size_t>(sample_n, 4096));
+    uint64_t non_null_sample = 0;
+
+    for (size_t r = 0; r < sample_n; ++r) {
+      const RowReservoirEntry& row = row_sample[r];
+      bool ok = true;
+      for (size_t slot : sub_slots) {
+        if (row.eligible[slot] == 0 || row.values[slot].IsNull()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+
+      ++non_null_sample;
+      tuple_key.clear();
+      for (size_t slot : sub_slots) {
+        tuple_key.append(encoded_sample[r][slot]);
+      }
+      ++counts[tuple_key];
+    }
+
+    if (non_null_sample == 0 || counts.empty()) {
+      continue;
+    }
+
+    const uint64_t d = static_cast<uint64_t>(counts.size());
+    uint64_t ndv = d;
+
+    if (sample_n < total_row_count) {
+      // PostgreSQL Haas-Stokes / Chao estimator:
+      //   ndv = d * N / (N - f1 + f1 * (N / n)), clamped to [d, N].
+      uint64_t f1 = 0;
+      for (const auto& [key, cnt] : counts) {
+        (void)key;
+        if (cnt == 1) {
+          ++f1;
+        }
+      }
+      const double n_d = static_cast<double>(non_null_sample);
+      const double N_d = std::max(
+          n_d, std::round(static_cast<double>(total_row_count) *
+                          (n_d / static_cast<double>(sample_n))));
+      const double f1_d = static_cast<double>(f1);
+      const double denom = N_d - f1_d + f1_d * (N_d / n_d);
+      const double est =
+          (denom > 0.0) ? (static_cast<double>(d) * N_d / denom)
+                        : static_cast<double>(d);
+      const uint64_t N_u = static_cast<uint64_t>(N_d);
+      const uint64_t est_u =
+          (est >= N_d) ? N_u : static_cast<uint64_t>(std::llround(est));
+      ndv = std::clamp(est_u, d, N_u);
+    }
+
+    out->push_back(NdistinctEntry{std::move(sub_cids), ndv});
+  }
+}
+
+// Builds `ExtendedStatData::dependencies` using PostgreSQL's `dependency_degree`
+// algorithm (`src/backend/statistics/dependencies.c`): groups of determinant
+// `A` with size `< 2` contribute 0 supporting rows (preventing spurious FDs on
+// independent unique columns), and groups of size `>= 2` contribute their group
+// size iff every row in the group shares the identical dependent value `b`.
+void BuildMultiColDependencies(
+    const std::vector<uint32_t>& stat_col_ids,
+    const std::vector<size_t>& stat_slots,
+    const std::vector<RowReservoirEntry>& row_sample,
+    const std::vector<std::vector<std::string>>& encoded_sample,
+    std::vector<DependencyEntry>* out) {
+  const size_t k = stat_col_ids.size();
+  const size_t sample_n = row_sample.size();
+  if (k < 2 || sample_n < 2) {
+    return;
+  }
+
+  const size_t max_det = std::min(k - 1, kMaxDependencyDeterminantCols);
+  const uint32_t max_mask = (uint32_t{1} << k);
+  std::string det_key;
+
+  struct DepGroupState {
+    uint64_t count = 0;
+    std::string_view first_dep;
+    bool consistent = true;
+  };
+
+  for (uint32_t det_mask = 1; det_mask < max_mask; ++det_mask) {
+    const size_t det_bits = static_cast<size_t>(__builtin_popcount(det_mask));
+    if (det_bits == 0 || det_bits > max_det) {
+      continue;
+    }
+
+    std::vector<uint32_t> det_cids;
+    std::vector<size_t> det_slots;
+    det_cids.reserve(det_bits);
+    det_slots.reserve(det_bits);
+    for (size_t j = 0; j < k; ++j) {
+      if ((det_mask & (uint32_t{1} << j)) != 0) {
+        det_cids.push_back(stat_col_ids[j]);
+        det_slots.push_back(stat_slots[j]);
+      }
+    }
+
+    for (size_t dep_idx = 0; dep_idx < k; ++dep_idx) {
+      if ((det_mask & (uint32_t{1} << dep_idx)) != 0) {
+        continue;
+      }
+      const size_t dep_slot = stat_slots[dep_idx];
+
+      std::unordered_map<std::string, DepGroupState> groups;
+      groups.reserve(std::min<size_t>(sample_n, 4096));
+      uint64_t n_valid = 0;
+
+      for (size_t r = 0; r < sample_n; ++r) {
+        const RowReservoirEntry& row = row_sample[r];
+        if (row.eligible[dep_slot] == 0 || row.values[dep_slot].IsNull()) {
+          continue;
+        }
+        bool ok = true;
+        for (size_t slot : det_slots) {
+          if (row.eligible[slot] == 0 || row.values[slot].IsNull()) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
+          continue;
+        }
+
+        ++n_valid;
+        det_key.clear();
+        for (size_t slot : det_slots) {
+          det_key.append(encoded_sample[r][slot]);
+        }
+
+        const std::string_view dep_val = encoded_sample[r][dep_slot];
+        auto [it, inserted] =
+            groups.emplace(det_key, DepGroupState{1, dep_val, true});
+        if (!inserted) {
+          ++it->second.count;
+          if (it->second.consistent && it->second.first_dep != dep_val) {
+            it->second.consistent = false;
+          }
+        }
+      }
+
+      if (n_valid < 2) {
+        continue;
+      }
+
+      uint64_t n_supporting = 0;
+      for (const auto& [key, gs] : groups) {
+        (void)key;
+        if (gs.count >= 2 && gs.consistent) {
+          n_supporting += gs.count;
+        }
+      }
+
+      const double degree =
+          static_cast<double>(n_supporting) / static_cast<double>(n_valid);
+      if (degree >= kMinDependencyDegree) {
+        out->push_back(DependencyEntry{det_cids, stat_col_ids[dep_idx],
+                                       std::clamp(degree, 0.0, 1.0)});
+      }
+    }
+  }
+
+  std::sort(out->begin(), out->end(),
+            [](const DependencyEntry& a, const DependencyEntry& b) {
+              if (a.degree != b.degree) return a.degree > b.degree;
+              if (a.det_col_ids.size() != b.det_col_ids.size()) {
+                return a.det_col_ids.size() < b.det_col_ids.size();
+              }
+              if (a.det_col_ids != b.det_col_ids) {
+                return a.det_col_ids < b.det_col_ids;
+              }
+              return a.dep_col_id < b.dep_col_id;
+            });
+  if (out->size() > kMaxDependencyEntries) {
+    out->resize(kMaxDependencyEntries);
+  }
+}
+
+// Builds `ExtendedStatData::mcv` (top-`kMaxMultiColMcvEntries` correlated
+// tuples, preserving SQL NULLs via canonical `KeyCodec::EncodeValueAsc`
+// nullability prefixes) with both observed `freq` and independent `base_freq`.
+void BuildMultiColMcv(
+    const std::vector<size_t>& stat_slots,
+    const std::vector<const ColumnStats*>& stat_col_stats,
+    const std::vector<RowReservoirEntry>& row_sample,
+    const std::vector<std::vector<std::string>>& encoded_sample,
+    std::vector<MultiColMcvEntry>* out) {
+  const size_t k = stat_slots.size();
+  const size_t sample_n = row_sample.size();
+  if (k < 2 || sample_n == 0) {
+    return;
+  }
+
+  struct TupleGroup {
+    std::string key;
+    size_t sample_row_idx = 0;
+    uint64_t count = 0;
+  };
+
+  std::unordered_map<std::string, size_t> key_to_idx;
+  key_to_idx.reserve(std::min<size_t>(sample_n, 4096));
+  std::vector<TupleGroup> grouped;
+  std::string tuple_key;
+  uint64_t eligible_rows = 0;
+
+  for (size_t r = 0; r < sample_n; ++r) {
+    const RowReservoirEntry& row = row_sample[r];
+    bool ok = true;
+    for (size_t slot : stat_slots) {
+      if (row.eligible[slot] == 0) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) {
+      continue;
+    }
+
+    ++eligible_rows;
+    tuple_key.clear();
+    for (size_t slot : stat_slots) {
+      tuple_key.append(encoded_sample[r][slot]);
+    }
+
+    auto [it, inserted] = key_to_idx.emplace(tuple_key, grouped.size());
+    if (inserted) {
+      grouped.push_back(TupleGroup{tuple_key, r, 1});
+    } else {
+      ++grouped[it->second].count;
+    }
+  }
+
+  if (eligible_rows == 0 || grouped.empty()) {
+    return;
+  }
+
+  bool any_duplicate = false;
+  for (const TupleGroup& g : grouped) {
+    if (g.count >= 2) {
+      any_duplicate = true;
+      break;
+    }
+  }
+  if (!any_duplicate) {
+    return;
+  }
+
+  std::sort(grouped.begin(), grouped.end(),
+            [](const TupleGroup& a, const TupleGroup& b) {
+              if (a.count != b.count) return a.count > b.count;
+              return a.key < b.key;
+            });
+
+  const double elig_d = static_cast<double>(eligible_rows);
+  const double avg_count =
+      elig_d / static_cast<double>(std::max<size_t>(1, grouped.size()));
+  const bool keep_all_discrete = (grouped.size() <= kMaxMultiColMcvEntries);
+
+  double freq_sum = 0.0;
+  for (const TupleGroup& g : grouped) {
+    if (out->size() >= kMaxMultiColMcvEntries) {
+      break;
+    }
+    if (!keep_all_discrete) {
+      if (g.count < 2 ||
+          static_cast<double>(g.count) <= kMcvSkewMultiplier * avg_count) {
+        break;
+      }
+    }
+
+    const double freq = static_cast<double>(g.count) / elig_d;
+    if (freq <= 0.0) {
+      continue;
+    }
+
+    const size_t r = g.sample_row_idx;
+    std::vector<Value> vals;
+    vals.reserve(k);
+    double base_freq = 1.0;
+
+    for (size_t j = 0; j < k; ++j) {
+      const size_t slot = stat_slots[j];
+      const Value& v = row_sample[r].values[slot];
+      vals.push_back(v);
+      if (stat_col_stats[j] != nullptr) {
+        base_freq *= SingleColumnMarginalFreq(
+            *stat_col_stats[j], encoded_sample[r][slot], v.IsNull());
+      } else {
+        base_freq *= 0.1;
+      }
+    }
+
+    out->push_back(MultiColMcvEntry{
+        std::move(vals),
+        std::clamp(freq, 0.0, 1.0),
+        std::clamp(base_freq, 0.0, 1.0),
+    });
+    freq_sum += freq;
+  }
+
+  if (freq_sum > 1.0 && freq_sum > 0.0) {
+    const double scale = 1.0 / freq_sum;
+    for (MultiColMcvEntry& m : *out) {
+      m.freq *= scale;
+    }
+  }
+}
+
 }  // namespace
 
 Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
@@ -312,6 +708,34 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   // identical snapshots produce reproducible MCV / histogram boundaries.
   std::mt19937_64 rng(0x9e3779b97f4a7c15ULL ^
                       static_cast<uint64_t>(table.table_id));
+
+  // Optional row-level Vitter Algorithm R reservoir populated ONLY when the
+  // table defines at least one `ExtendedStatDef` (zero overhead otherwise).
+  std::vector<uint32_t> ext_col_indices;
+  std::unordered_map<uint32_t, size_t> col_idx_to_ext_slot;
+  if (!table.extended_stats.empty()) {
+    std::unordered_set<uint32_t> ext_idx_set;
+    for (const ExtendedStatDef& def : table.extended_stats) {
+      for (uint32_t cid : def.col_ids) {
+        if (auto cidx = table.FindColumnIndexById(cid);
+            cidx.has_value() && *cidx < user_col_count) {
+          ext_idx_set.insert(*cidx);
+        }
+      }
+    }
+    ext_col_indices.assign(ext_idx_set.begin(), ext_idx_set.end());
+    std::sort(ext_col_indices.begin(), ext_col_indices.end());
+    for (size_t i = 0; i < ext_col_indices.size(); ++i) {
+      col_idx_to_ext_slot.emplace(ext_col_indices[i], i);
+    }
+  }
+
+  std::vector<RowReservoirEntry> row_sample;
+  std::mt19937_64 ext_rng(0x4558545354415453ULL ^
+                          static_cast<uint64_t>(table.table_id));
+  if (!ext_col_indices.empty()) {
+    row_sample.reserve(1024);
+  }
 
   for (; iter->Valid(); iter->Next()) {
     if ((row_count % kAnalyzeCancelCheckStride) == 0) {
@@ -386,6 +810,40 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
         }
       }
     }
+
+    // Feed aligned row projection into the row-level reservoir when extended
+    // statistics are defined on `table`.
+    if (!ext_col_indices.empty()) {
+      auto make_row_entry = [&]() {
+        RowReservoirEntry entry;
+        entry.values.reserve(ext_col_indices.size());
+        entry.eligible.reserve(ext_col_indices.size());
+        for (uint32_t cidx : ext_col_indices) {
+          const Value& v = row_vals[cidx];
+          if (v.IsNull()) {
+            entry.values.push_back(v);
+            entry.eligible.push_back(1);
+          } else if (IsEligibleForValueSummary(v)) {
+            entry.values.push_back(v);
+            entry.eligible.push_back(1);
+          } else {
+            entry.values.push_back(Value::Null(table.columns[cidx].type));
+            entry.eligible.push_back(0);
+          }
+        }
+        return entry;
+      };
+
+      if (row_sample.size() < kAnalyzeSampleRows) {
+        row_sample.push_back(make_row_entry());
+      } else {
+        std::uniform_int_distribution<uint64_t> dist(0, row_count - 1);
+        const uint64_t slot = dist(ext_rng);
+        if (slot < kAnalyzeSampleRows) {
+          row_sample[static_cast<size_t>(slot)] = make_row_entry();
+        }
+      }
+    }
   }
   if (!iter->status().ok()) {
     return iter->status();
@@ -428,6 +886,77 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
     BuildMcvAndHistogram(acc.sample, non_null_frac, cs.ndv, &cs);
 
     stats.column_stats.push_back(std::move(cs));
+  }
+
+  // Compute multi-column extended statistics (`ndistinct`, `dependencies`,
+  // `mcv`) over the row-level reservoir sample, pre-encoding each sampled
+  // `(row, ext_slot)` once via canonical `KeyCodec::EncodeValueAsc`.
+  if (!table.extended_stats.empty() && !row_sample.empty() &&
+      !ext_col_indices.empty()) {
+    std::vector<std::vector<std::string>> encoded_sample(
+        row_sample.size(), std::vector<std::string>(ext_col_indices.size()));
+    for (size_t r = 0; r < row_sample.size(); ++r) {
+      for (size_t s = 0; s < ext_col_indices.size(); ++s) {
+        if (row_sample[r].eligible[s] != 0) {
+          KeyCodec::EncodeValueAsc(row_sample[r].values[s],
+                                   &encoded_sample[r][s]);
+        }
+      }
+    }
+
+    std::unordered_map<uint32_t, const ColumnStats*> col_stats_by_id;
+    col_stats_by_id.reserve(stats.column_stats.size());
+    for (const ColumnStats& cs : stats.column_stats) {
+      col_stats_by_id.emplace(cs.col_id, &cs);
+    }
+
+    stats.extended_stats.reserve(table.extended_stats.size());
+    for (const ExtendedStatDef& def : table.extended_stats) {
+      std::vector<size_t> stat_slots;
+      std::vector<const ColumnStats*> stat_cs;
+      stat_slots.reserve(def.col_ids.size());
+      stat_cs.reserve(def.col_ids.size());
+
+      bool all_mapped = true;
+      for (uint32_t cid : def.col_ids) {
+        auto cidx = table.FindColumnIndexById(cid);
+        if (!cidx.has_value()) {
+          all_mapped = false;
+          break;
+        }
+        auto slot_it = col_idx_to_ext_slot.find(*cidx);
+        if (slot_it == col_idx_to_ext_slot.end()) {
+          all_mapped = false;
+          break;
+        }
+        stat_slots.push_back(slot_it->second);
+        auto cs_it = col_stats_by_id.find(cid);
+        stat_cs.push_back((cs_it != col_stats_by_id.end()) ? cs_it->second
+                                                           : nullptr);
+      }
+      if (!all_mapped || stat_slots.size() < 2) {
+        continue;
+      }
+
+      ExtendedStatData ext_data;
+      ext_data.stat_id = def.stat_id;
+      ext_data.col_ids = def.col_ids;
+
+      if ((def.kinds & kExtStatNdistinct) != 0) {
+        BuildMultiColNdistinct(def.col_ids, stat_slots, row_sample,
+                               encoded_sample, row_count, &ext_data.ndistinct);
+      }
+      if ((def.kinds & kExtStatDependencies) != 0) {
+        BuildMultiColDependencies(def.col_ids, stat_slots, row_sample,
+                                  encoded_sample, &ext_data.dependencies);
+      }
+      if ((def.kinds & kExtStatMcv) != 0) {
+        BuildMultiColMcv(stat_slots, stat_cs, row_sample, encoded_sample,
+                         &ext_data.mcv);
+      }
+
+      stats.extended_stats.push_back(std::move(ext_data));
+    }
   }
 
   return stats;
