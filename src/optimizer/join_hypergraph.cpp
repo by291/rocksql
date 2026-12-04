@@ -619,6 +619,165 @@ struct HypergraphBuilder {
         hg.ec_groups.push_back(std::move(grp));
       }
     }
+
+    // Attach intra-leaf EC equalities (`>= 2` columns of the same leaf in one
+    // equivalence class) directly onto their leaf so single-edge-per-class
+    // emission never drops `a.x = b.x AND a.y = b.x`, and split remaining
+    // pure conflict-free `INNER` residual predicates into per-conjunct free
+    // hyperedges (2+ leaves) or leaf filters (1 leaf) so multi-leaf pure inner
+    // residuals (e.g. `a.x + b.x = c.x`) fire under any join tree order.
+    std::vector<std::vector<std::unique_ptr<BoundExpr>>> leaf_extra_preds(
+        hg.leaves.size());
+    for (const InnerEcGroup& grp : hg.ec_groups) {
+      for (size_t cid : grp.ec_set.ActiveClassIds()) {
+        const EquivalenceClass* cls = grp.ec_set.GetClass(cid);
+        if (cls == nullptr || cls->members.size() < 2) {
+          continue;
+        }
+        std::unordered_map<size_t, std::vector<ColumnBinding>> by_leaf;
+        for (const ColumnBinding& b : cls->members) {
+          if (const auto it = grp.binding_to_leaf.find(b);
+              it != grp.binding_to_leaf.end()) {
+            by_leaf[it->second].push_back(b);
+          }
+        }
+        for (const auto& [lid, cols] : by_leaf) {
+          if (cols.size() < 2) {
+            continue;
+          }
+          std::string first_name;
+          if (const auto nit = cls->member_names.find(cols[0]);
+              nit != cls->member_names.end()) {
+            first_name = nit->second;
+          }
+          for (size_t j = 1; j < cols.size(); ++j) {
+            std::string j_name;
+            if (const auto nit = cls->member_names.find(cols[j]);
+                nit != cls->member_names.end()) {
+              j_name = nit->second;
+            }
+            leaf_extra_preds[lid].push_back(std::make_unique<BoundBinaryExpr>(
+                BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+                std::make_unique<BoundColumnRefExpr>(cols[0], cls->member_type,
+                                                     first_name),
+                std::make_unique<BoundColumnRefExpr>(cols[j], cls->member_type,
+                                                     std::move(j_name))));
+          }
+        }
+      }
+    }
+
+    std::vector<HyperEdge> split_free_edges;
+    for (size_t eid : pure_edges) {
+      HyperEdge& e = hg.edges[eid];
+      bool produced_free_edge = false;
+      std::vector<std::unique_ptr<BoundExpr>> pinned_const_preds;
+      for (auto& pred : e.predicates) {
+        if (pred == nullptr) {
+          continue;
+        }
+        std::unordered_set<ColumnBinding> refs;
+        CollectReferencedBindings(pred.get(), &refs);
+        NodeSet p_mask = 0;
+        bool unmapped = false;
+        for (const ColumnBinding& b : refs) {
+          const auto it = hg.binding_to_leaf.find(b);
+          if (it != hg.binding_to_leaf.end()) {
+            p_mask |= SingleBit(it->second);
+          } else {
+            unmapped = true;
+          }
+        }
+        const size_t pc = PopCount(p_mask);
+        if (!unmapped && pc >= 2) {
+          HyperEdge free_e;
+          free_e.join_type = JoinType::INNER;
+          free_e.left_subtree = p_mask;
+          free_e.right_subtree = p_mask;
+          free_e.ses = p_mask;
+          free_e.tes = p_mask;
+          free_e.left_endpoint = p_mask;
+          free_e.right_endpoint = p_mask;
+          free_e.is_pure_inner_free = true;
+          free_e.predicates.push_back(std::move(pred));
+          split_free_edges.push_back(std::move(free_e));
+          produced_free_edge = true;
+        } else if (!unmapped && pc == 1) {
+          leaf_extra_preds[MinBitIndex(p_mask)].push_back(std::move(pred));
+        } else {
+          pinned_const_preds.push_back(std::move(pred));
+        }
+      }
+      e.predicates = std::move(pinned_const_preds);
+      if (e.predicates.empty()) {
+        if (e.inner_ec_group_id >= 0 || produced_free_edge) {
+          // Every conjunct moved into `ec_groups` or `split_free_edges`; mark
+          // as empty free edge so `FindApplicableEdges` skips it.
+          e.is_pure_inner_free = true;
+        } else {
+          // Only single-leaf conjuncts existed; retain a `CROSS` connectivity
+          // edge between `left_subtree` and `right_subtree`.
+          e.join_type = JoinType::CROSS;
+          e.tes = 0;
+          e.left_endpoint = e.left_subtree;
+          e.right_endpoint = e.right_subtree;
+          e.is_pure_inner_free = false;
+        }
+      } else {
+        // Keep constant/unmapped conjuncts pinned to the original subtree.
+        e.tes = e.left_subtree | e.right_subtree;
+        e.left_endpoint = e.left_subtree;
+        e.right_endpoint = e.right_subtree;
+        e.is_pure_inner_free = false;
+      }
+    }
+
+    for (HyperEdge& fe : split_free_edges) {
+      fe.id = hg.edges.size();
+      hg.edges.push_back(std::move(fe));
+    }
+
+    for (size_t lid = 0; lid < hg.leaves.size(); ++lid) {
+      if (leaf_extra_preds[lid].empty() || hg.leaves[lid].node == nullptr) {
+        continue;
+      }
+      if (hg.leaves[lid].node->kind == LogicalPlanKind::FILTER) {
+        auto& existing = static_cast<LogicalFilter&>(*hg.leaves[lid].node);
+        std::vector<std::unique_ptr<BoundExpr>> merged;
+        if (existing.predicate != nullptr) {
+          merged.push_back(std::move(existing.predicate));
+        }
+        for (auto& p : leaf_extra_preds[lid]) {
+          merged.push_back(std::move(p));
+        }
+        existing.predicate = CombineAndConjuncts(std::move(merged));
+      } else {
+        hg.leaves[lid].node = std::make_unique<LogicalFilter>(
+            CombineAndConjuncts(std::move(leaf_extra_preds[lid])),
+            std::move(hg.leaves[lid].node));
+      }
+
+      // Refresh mutated leaf properties and costs cleanly without stale cache.
+      LogicalPropertyDeriver fresh_deriver(ctx.catalog, ctx.snapshot_read_ts,
+                                           ctx.cte_props,
+                                           SelectivityConfigFrom(ctx.config));
+      (void)fresh_deriver.Derive(*hg.leaves[lid].node);
+      OptimizerContext fresh_ctx = ctx;
+      fresh_ctx.logical_props = &fresh_deriver;
+      hg.leaves[lid].est =
+          CostModel::EstimateLogicalPlan(*hg.leaves[lid].node, fresh_ctx);
+      hg.leaves[lid].base_scan_cost = hg.leaves[lid].est.cost;
+      hg.leaves[lid].rf_eligible =
+          IsRfEligibleBaseLeaf(hg.leaves[lid].node.get());
+      hg.leaves[lid].stat_map =
+          fresh_deriver.Derive(*hg.leaves[lid].node).column_stats;
+      hg.leaves[lid].row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
+          hg.leaves[lid].node->schema, hg.leaves[lid].node->bindings,
+          hg.leaves[lid].stat_map);
+      hg.leaves[lid].parallel_eligible =
+          CostModel::LogicalSubtreeHasParallelSource(*hg.leaves[lid].node,
+                                                     &fresh_ctx);
+    }
   }
 };
 
@@ -785,6 +944,16 @@ ApplicableSplit JoinHypergraph::FindApplicableEdges(NodeSet s1,
   std::vector<size_t> non_inner_edges;
 
   for (const HyperEdge& e : edges) {
+    if (e.is_pure_inner_free) {
+      if (e.predicates.empty()) {
+        continue;
+      }
+      if (IsSubset(e.tes, u) && (e.tes & s1) != 0 && (e.tes & s2) != 0) {
+        inner_edges.push_back(e.id);
+      }
+      continue;
+    }
+
     const bool forward_spans =
         IsSubset(e.left_endpoint, s1) && IsSubset(e.right_endpoint, s2);
     const bool reverse_spans =
@@ -883,6 +1052,12 @@ std::vector<NodeSet> JoinHypergraph::ConnectedComponents() const {
   };
 
   for (const HyperEdge& e : edges) {
+    if (e.is_pure_inner_free) {
+      if (!e.predicates.empty()) {
+        link_sets(e.tes, 0);
+      }
+      continue;
+    }
     link_sets(e.left_endpoint, e.right_endpoint);
   }
   for (const InnerEcGroup& grp : ec_groups) {
@@ -935,6 +1110,18 @@ NodeSet JoinHypergraph::Neighborhood(NodeSet s, NodeSet excluded) const {
   NodeSet nbr = 0;
 
   for (const HyperEdge& e : edges) {
+    if (e.is_pure_inner_free) {
+      if (e.predicates.empty()) {
+        continue;
+      }
+      if ((e.tes & s) != 0 && (e.tes & excluded) == 0) {
+        const NodeSet rem = e.tes & ~s;
+        if (rem != 0) {
+          nbr |= SingleBit(MinBitIndex(rem));
+        }
+      }
+      continue;
+    }
     if (IsSubset(e.left_endpoint, s) && (e.right_endpoint & forbidden) == 0) {
       nbr |= SingleBit(MinBitIndex(e.right_endpoint));
     }

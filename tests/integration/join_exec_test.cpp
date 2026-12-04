@@ -645,15 +645,17 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     EXPECT_EQ(nested_right_outer.value().rows[1][0].GetInt4(), 43);
     EXPECT_EQ(nested_right_outer.value().rows[1][1].GetInt4(), 43);
 
-    // Project `e2.tag` so Phase 4.2b's redundant `LEFT JOIN` elimination does
-    // not legally drop `e2` (whose PK `e2.id` would otherwise be unused),
-    // keeping both join branches intact for bushy execution testing.
+    // Project `e2.tag` (preventing Phase 4.2b redundant `LEFT JOIN`
+    // elimination) and reference both nullable and preserved sides in the top
+    // equi-join predicate (`COALESCE(lhs.k, rhs.id) = COALESCE(e2.id, e1.id)`)
+    // so Phase 4.4b's DPhyp outer-join reordering cannot legally flatten the
+    // two outer joins, guaranteeing a genuine bushy execution tree.
     auto bushy = RunJoinQuery(
         db.get(),
         "SELECT rhs.id, e1.tag, e2.tag "
         "FROM (lhs RIGHT JOIN rhs ON lhs.k = rhs.k) "
         "JOIN (extra e1 LEFT JOIN extra e2 ON e1.id = e2.id AND e2.id > 100) "
-        "  ON rhs.id = e1.id "
+        "  ON COALESCE(lhs.k, rhs.id) = COALESCE(e2.id, e1.id) "
         "WHERE rhs.id IN (41, 43) "
         "ORDER BY rhs.id");
     ASSERT_TRUE(bushy.ok()) << bushy.status().message();
@@ -667,12 +669,27 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
                  ? n->children[0].get()
                  : n;
     };
+    // Find the topmost equi-join node (whether HashJoin or MergeJoin) rather
+    // than preferring a deeper MergeJoin child over a root HashJoin.
+    std::function<const PhysicalPlanNode*(const PhysicalPlanNode*)>
+        find_top_equi_join =
+            [&](const PhysicalPlanNode* n) -> const PhysicalPlanNode* {
+      if (n == nullptr) {
+        return nullptr;
+      }
+      if (is_equi_join(n->kind)) {
+        return n;
+      }
+      for (const auto& ch : n->children) {
+        if (const PhysicalPlanNode* found = find_top_equi_join(ch.get());
+            found != nullptr) {
+          return found;
+        }
+      }
+      return nullptr;
+    };
     const PhysicalPlanNode* top_join =
-        FindPlanNode(bushy.value().phys.get(), PhysicalPlanKind::MERGE_JOIN);
-    if (top_join == nullptr) {
-      top_join =
-          FindPlanNode(bushy.value().phys.get(), PhysicalPlanKind::HASH_JOIN);
-    }
+        find_top_equi_join(bushy.value().phys.get());
     ASSERT_NE(top_join, nullptr);
     const PhysicalPlanNode* left_branch = unwrap_sort(top_join->children[0].get());
     const PhysicalPlanNode* right_branch =

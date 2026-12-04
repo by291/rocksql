@@ -184,6 +184,11 @@ struct HyperEdge {
   bool has_unsafe_expr = false;
   bool has_unsafe_descendant = false;
   bool has_non_inner_descendant = false;
+  // True for pure, conflict-free `INNER` edges whose non-EC residual conjuncts
+  // may fire symmetrically across any split `(s1, s2)` uniting `tes` (and
+  // whose empty-predicate originals are skipped once represented by `ec_groups`
+  // or split per-conjunct edges).
+  bool is_pure_inner_free = false;
   int inner_ec_group_id = -1;
 };
 

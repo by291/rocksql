@@ -17,19 +17,28 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "optimizer/join_hypergraph.hpp"
+#include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/planner.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
 
 namespace rocksql {
 namespace {
@@ -275,6 +284,437 @@ TEST(Phase44bDphypAndParetoTest,
     EXPECT_TRUE(ba.valid);
     EXPECT_TRUE(ba.originally_right_join);
     EXPECT_FALSE(hg.FindApplicableEdges(SingleBit(1), SingleBit(0)).valid);
+  }
+}
+
+// =============================================================================
+// Helper SQL Environment for End-to-End Optimizer + Execution Unit Tests
+// =============================================================================
+
+class Phase44bDb {
+ public:
+  explicit Phase44bDb(std::string_view tag) {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    dir_ = std::filesystem::temp_directory_path() /
+           ("rocksql_p44b_" + std::string(tag) + "_" + std::to_string(ts));
+    std::filesystem::remove_all(dir_);
+
+    DbConfig cfg;
+    cfg.data_dir = dir_.string();
+    auto open_res = Database::Open(cfg);
+    EXPECT_TRUE(open_res.ok()) << open_res.status().message();
+    db_ = std::move(open_res).value();
+    sess_ = db_->CreateSession();
+  }
+
+  ~Phase44bDb() {
+    sess_.reset();
+    db_.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  QueryResult MustExec(std::string_view sql) {
+    auto res = sess_->Execute(sql);
+    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
+                          << res.status().message();
+    if (!res.ok() || res.value().empty()) {
+      return {};
+    }
+    return std::move(res.value().back());
+  }
+
+  std::string MustExplain(std::string_view sql, bool analyze = false) {
+    const std::string prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
+    QueryResult res = MustExec(prefix + std::string(sql));
+    std::string out;
+    for (const auto& row : res.rows) {
+      if (!row.empty()) {
+        out += row[0].GetText();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  }
+
+  // Runs the full logical optimization pipeline on `sql` with custom
+  // `OptimizerConfig` and returns `(optimized_plan, stats, elapsed_ms)`.
+  struct OptResult {
+    std::unique_ptr<LogicalPlanNode> plan;
+    OptimizerStats stats;
+    double elapsed_ms = 0.0;
+  };
+
+  OptResult OptimizeSql(std::string_view sql, const OptimizerConfig& cfg) {
+    auto parsed = Parser::Parse(std::string(sql));
+    EXPECT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], *db_->catalog());
+    EXPECT_TRUE(bound.ok()) << bound.status().message();
+    auto planned = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(planned.ok()) << planned.status().message();
+
+    OptimizerStats stats;
+    OptimizerContext ctx;
+    ctx.catalog = db_->catalog();
+    ctx.config = cfg;
+    ctx.stats = &stats;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto opt = Planner::OptimizeLogicalPlan(std::move(planned).value(), ctx);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    OptResult out;
+    out.plan = std::move(opt);
+    out.stats = stats;
+    out.elapsed_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out;
+  }
+
+  std::filesystem::path dir_;
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<Session> sess_;
+};
+
+// =============================================================================
+// Task 2: True DPhyp Enumeration, Cross-Outer/Semi/Anti Reordering & Fallback
+// =============================================================================
+
+TEST(Phase44bDphypAndParetoTest, CrossOuterSemiAntiReorderingAndSqlEquivalence) {
+  Phase44bDb env("task2_outer");
+
+  env.MustExec("CREATE TABLE a (k INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE b (k INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE c (k INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE d (k INT PRIMARY KEY, v INT)");
+
+  // Populate `a` (1..300), `b` (even keys 2..300 so odd keys NULL-pad in
+  // `a LEFT JOIN b`), `c` (1..300, with `v = 7` ONLY on keys 1, 2, 3), and
+  // `d` (keys 2, 4, 6).
+  env.MustExec(
+      "INSERT INTO a SELECT g, g FROM generate_series(1, 300) AS g");
+  env.MustExec(
+      "INSERT INTO b SELECT g * 2, g * 20 FROM generate_series(1, 150) AS g");
+  env.MustExec(
+      "INSERT INTO c SELECT g, CASE WHEN g <= 3 THEN 7 ELSE 0 END "
+      "FROM generate_series(1, 300) AS g");
+  env.MustExec("INSERT INTO d VALUES (2, 200), (4, 400), (6, 600)");
+  env.MustExec("ANALYZE a");
+  env.MustExec("ANALYZE b");
+  env.MustExec("ANALYZE c");
+  env.MustExec("ANALYZE d");
+
+  // 1. `(a LEFT JOIN b ON a.k = b.k) INNER JOIN c ON a.k = c.k WHERE c.v = 7`
+  //    DPhyp reorders to `(a INNER JOIN c) LEFT JOIN b` so the selective
+  //    `c.v = 7` filter (3 rows) executes BEFORE joining `b` (150 rows), while
+  //    preserving exact NULL-padded rows for odd keys `1` and `3`!
+  {
+    const std::string sql =
+        "SELECT a.k, b.v, c.v "
+        "FROM (a LEFT JOIN b ON a.k = b.k) "
+        "INNER JOIN c ON a.k = c.k "
+        "WHERE c.v = 7 "
+        "ORDER BY a.k";
+    const std::string plan = env.MustExplain(sql);
+    const size_t pos_left = plan.find("[LEFT]");
+    const size_t pos_inner = plan.find("[INNER]");
+    ASSERT_NE(pos_left, std::string::npos) << plan;
+    ASSERT_NE(pos_inner, std::string::npos) << plan;
+    // Outer `LEFT` join must sit ABOVE the selective `INNER` join!
+    EXPECT_LT(pos_left, pos_inner) << "Expected (a INNER c) LEFT b:\n" << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 3u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_TRUE(res.rows[0][1].IsNull());
+    EXPECT_EQ(res.rows[0][2].GetInt4(), 7);
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[1][1].GetInt4(), 20);
+    EXPECT_EQ(res.rows[1][2].GetInt4(), 7);
+    EXPECT_EQ(res.rows[2][0].GetInt4(), 3);
+    EXPECT_TRUE(res.rows[2][1].IsNull());
+    EXPECT_EQ(res.rows[2][2].GetInt4(), 7);
+  }
+
+  // 2. `(a INNER JOIN b) SEMI c` (`EXISTS`) — exact SQL equivalence!
+  {
+    const std::string sql =
+        "SELECT a.k, b.v "
+        "FROM a INNER JOIN b ON a.k = b.k "
+        "WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.k AND c.v = 7) "
+        "ORDER BY a.k";
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 20);
+  }
+
+  // 3. `(a LEFT JOIN b) ANTI d` (`NOT EXISTS`) — NULL-padded rows preserved!
+  {
+    const std::string sql =
+        "SELECT a.k, b.v "
+        "FROM a LEFT JOIN b ON a.k = b.k "
+        "WHERE a.k <= 5 "
+        "  AND NOT EXISTS (SELECT 1 FROM d WHERE d.k = a.k) "
+        "ORDER BY a.k";
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 3u);  // keys 1, 3, 5 (2 and 4 excluded by d)
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_TRUE(res.rows[0][1].IsNull());
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 3);
+    EXPECT_TRUE(res.rows[1][1].IsNull());
+    EXPECT_EQ(res.rows[2][0].GetInt4(), 5);
+    EXPECT_TRUE(res.rows[2][1].IsNull());
+  }
+
+  // 4. `FULL OUTER JOIN` counterexample guard:
+  //    `(a LEFT JOIN b ON a.k = b.k) FULL OUTER JOIN d ON b.k = d.k` where
+  //    `a = {1, 2}`, `b = {2}`, `d = {2, 4, 6}`:
+  //    - `(1, NULL)` from `a LEFT b` does NOT match `d` -> stays `(1, NULL, NULL)`
+  //    - `(2, 20)` matches `d(2)` -> `(2, 20, 200)`
+  //    - `d(4)` and `d(6)` unmatched -> `(NULL, NULL, 400)` and `(NULL, NULL, 600)`
+  //    Reassociating to `a LEFT (b FULL d)` would illegally DROP `d(4)` and `d(6)`!
+  {
+    const std::string sql =
+        "SELECT sub.ak, sub.bv, d.k "
+        "FROM (SELECT a.k AS ak, b.k AS bk, b.v AS bv "
+        "      FROM a LEFT JOIN b ON a.k = b.k "
+        "      WHERE a.k <= 2) AS sub "
+        "FULL OUTER JOIN d ON sub.bk = d.k "
+        "ORDER BY COALESCE(sub.ak, 999), COALESCE(d.k, 999)";
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 4u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_TRUE(res.rows[0][1].IsNull());
+    EXPECT_TRUE(res.rows[0][2].IsNull());
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[1][1].GetInt4(), 20);
+    EXPECT_EQ(res.rows[1][2].GetInt4(), 2);
+    EXPECT_TRUE(res.rows[2][0].IsNull());
+    EXPECT_EQ(res.rows[2][2].GetInt4(), 4);
+    EXPECT_TRUE(res.rows[3][0].IsNull());
+    EXPECT_EQ(res.rows[3][2].GetInt4(), 6);
+  }
+
+  // 5. Non-null-rejecting `LEFT` join (`COALESCE(b.k, -1) = d.k`) MUST NOT
+  //    falsely reassociate with `a LEFT JOIN b`!
+  {
+    env.MustExec("INSERT INTO d VALUES (-1, -100)");
+    const std::string sql =
+        "SELECT a.k, b.v, d.v "
+        "FROM (a LEFT JOIN b ON a.k = b.k) "
+        "LEFT JOIN d ON COALESCE(b.k, -1) = d.k "
+        "WHERE a.k IN (1, 2) "
+        "ORDER BY a.k";
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 2u);
+    // For a.k = 1: b.k is NULL -> COALESCE(NULL, -1) = -1 matches d(-1, -100)!
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_TRUE(res.rows[0][1].IsNull());
+    EXPECT_EQ(res.rows[0][2].GetInt4(), -100);
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[1][1].GetInt4(), 20);
+    EXPECT_EQ(res.rows[1][2].GetInt4(), 200);
+  }
+
+  // 6. Degenerate `LEFT JOIN ... ON 1 = 2` preserves all left rows with NULLs.
+  {
+    const std::string sql =
+        "SELECT a.k, b.v FROM a LEFT JOIN b ON 1 = 2 "
+        "WHERE a.k <= 2 ORDER BY a.k";
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 2u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_TRUE(res.rows[0][1].IsNull());
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    EXPECT_TRUE(res.rows[1][1].IsNull());
+  }
+}
+
+TEST(Phase44bDphypAndParetoTest, DphypScalabilityTwelveAndSixteenTableJoins) {
+  Phase44bDb env("task2_scale");
+
+  for (int i = 0; i < 16; ++i) {
+    const std::string t = "t" + std::to_string(i);
+    env.MustExec("CREATE TABLE " + t + " (k INT PRIMARY KEY, v INT)");
+    env.MustExec("INSERT INTO " + t + " VALUES (1, " + std::to_string(i) +
+                 "), (2, " + std::to_string(i + 100) + ")");
+    env.MustExec("ANALYZE " + t);
+  }
+
+  // 1. 10-table true star join (fact hub with 9 distinct FK columns joined to
+  //    `t1..t9`; `(n-1) * 2^(n-2) = 2304` csg-cmp pairs) AND 12-table snowflake
+  //    join (`t0` hub + 5 level-1 dims + 6 level-2 sub-dims): exact DPhyp!
+  {
+    env.MustExec(
+        "CREATE TABLE fact_star ("
+        "k INT PRIMARY KEY, f1 INT, f2 INT, f3 INT, f4 INT, "
+        "f5 INT, f6 INT, f7 INT, f8 INT, f9 INT)");
+    env.MustExec(
+        "INSERT INTO fact_star VALUES (1, 1, 1, 1, 1, 1, 1, 1, 1, 1)");
+    env.MustExec("ANALYZE fact_star");
+
+    std::string sql = "SELECT fact_star.k, t9.v FROM fact_star";
+    for (int i = 1; i <= 9; ++i) {
+      const std::string ti = "t" + std::to_string(i);
+      sql += " INNER JOIN " + ti + " ON fact_star.f" + std::to_string(i) +
+             " = " + ti + ".k";
+    }
+
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(sql, cfg);
+    EXPECT_FALSE(opt.stats.join_dp_used_fallback);
+    EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
+    EXPECT_LT(opt.elapsed_ms, 500.0);
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 9);
+  }
+  {
+    // 12-table snowflake: `fact_star` joined to `t1..t5`, and `t6..t11` chained
+    // off `t1..t5` via distinct non-EC expressions (`+ 0` keeps distinct keys).
+    std::string sql =
+        "SELECT fact_star.k, t11.v FROM fact_star "
+        "INNER JOIN t1 ON fact_star.f1 = t1.k "
+        "INNER JOIN t2 ON fact_star.f2 = t2.k "
+        "INNER JOIN t3 ON fact_star.f3 = t3.k "
+        "INNER JOIN t4 ON fact_star.f4 = t4.k "
+        "INNER JOIN t5 ON fact_star.f5 = t5.k "
+        "INNER JOIN t6 ON t1.v + 5 = t6.v "
+        "INNER JOIN t7 ON t2.v + 5 = t7.v "
+        "INNER JOIN t8 ON t3.v + 5 = t8.v "
+        "INNER JOIN t9 ON t4.v + 5 = t9.v "
+        "INNER JOIN t10 ON t5.v + 5 = t10.v "
+        "INNER JOIN t11 ON t10.v + 1 = t11.v";
+
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(sql, cfg);
+    EXPECT_FALSE(opt.stats.join_dp_used_fallback);
+    EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
+    EXPECT_LT(opt.elapsed_ms, 500.0);
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 11);
+  }
+
+  // 2. 16-table chain join (`t0 - t1 - ... - t15`): exact DPhyp!
+  //    (Avoid EC clique explosion by joining on `t_{i-1}.v + 1 = t_i.v` so the
+  //    hypergraph is a genuine 16-node sparse chain with O(n^3) csg-cmp pairs!)
+  {
+    std::string sql = "SELECT t0.k, t15.v FROM t0";
+    for (int i = 1; i < 16; ++i) {
+      const std::string prev = "t" + std::to_string(i - 1);
+      const std::string cur = "t" + std::to_string(i);
+      sql += " INNER JOIN " + cur + " ON " + prev + ".v + 1 = " + cur + ".v";
+    }
+    sql += " WHERE t0.k = 1";
+
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(sql, cfg);
+    EXPECT_FALSE(opt.stats.join_dp_used_fallback);
+    EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
+    EXPECT_LT(opt.elapsed_ms, 500.0);
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 15);
+  }
+}
+
+TEST(Phase44bDphypAndParetoTest,
+     GooAndLinearizedDpFallbackOnLargeAndBudgetExhaustedQueries) {
+  Phase44bDb env("task2_fallback");
+
+  for (int i = 0; i < 22; ++i) {
+    const std::string t = "s" + std::to_string(i);
+    env.MustExec("CREATE TABLE " + t + " (k INT PRIMARY KEY, v INT)");
+    env.MustExec("INSERT INTO " + t + " VALUES (1, " + std::to_string(i) + ")");
+    if (i % 2 == 0) {
+      env.MustExec("INSERT INTO " + t + " VALUES (2, " +
+                   std::to_string(i + 50) + ")");
+    }
+    env.MustExec("ANALYZE " + t);
+  }
+
+  // 1. 22-table chain (`n = 22 > kMaxDphypNodes = 20`) -> GOO + Linearized DP!
+  {
+    std::string sql = "SELECT s0.k, s21.v FROM s0";
+    for (int i = 1; i < 22; ++i) {
+      const std::string prev = "s" + std::to_string(i - 1);
+      const std::string cur = "s" + std::to_string(i);
+      sql += " INNER JOIN " + cur + " ON " + prev + ".v + 1 = " + cur + ".v";
+    }
+
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(sql, cfg);
+    EXPECT_TRUE(opt.stats.join_dp_used_fallback);
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 21);
+  }
+
+  // 2. Budget-exhausted 10-table mixed `INNER` + `LEFT` join
+  //    (`max_dphyp_csg_cmp_pairs = 5`) -> GOO + Linearized DP produces a
+  //    conflict-legal plan matching exact SQL results!
+  {
+    std::string sql =
+        "SELECT s0.k, s1.v, s2.v, s3.v, s9.v "
+        "FROM s0 "
+        "LEFT JOIN s1 ON s0.k = s1.k "
+        "INNER JOIN s2 ON s0.k = s2.k "
+        "LEFT JOIN s3 ON s2.k = s3.k "
+        "INNER JOIN s4 ON s2.k = s4.k "
+        "LEFT JOIN s5 ON s4.k = s5.k "
+        "INNER JOIN s6 ON s4.k = s6.k "
+        "LEFT JOIN s7 ON s6.k = s7.k "
+        "INNER JOIN s8 ON s6.k = s8.k "
+        "LEFT JOIN s9 ON s8.k = s9.k "
+        "ORDER BY s0.k";
+
+    OptimizerConfig tight_cfg;
+    tight_cfg.max_dphyp_csg_cmp_pairs = 5;
+    auto opt_tight = env.OptimizeSql(sql, tight_cfg);
+    EXPECT_TRUE(opt_tight.stats.join_dp_used_fallback);
+    ASSERT_NE(opt_tight.plan, nullptr);
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 2u);
+    // Key 1 matches all tables; Key 2 matches even tables only (odd NULL-pad).
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][4].GetInt4(), 9);
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    EXPECT_TRUE(res.rows[1][1].IsNull());
+    EXPECT_EQ(res.rows[1][2].GetInt4(), 52);
+    EXPECT_TRUE(res.rows[1][3].IsNull());
+    EXPECT_TRUE(res.rows[1][4].IsNull());
+  }
+
+  // 3. Dense 12-table equivalence-class clique (`s0.k = s1.k = ... = s11.k`,
+  //    K_12 = 261,625 pairs > default 10,000 budget) cleanly triggers GOO +
+  //    Linearized DP fallback without stalling and returns exact SQL rows.
+  {
+    std::string sql = "SELECT s0.k, s11.v FROM s0";
+    for (int i = 1; i < 12; ++i) {
+      const std::string si = "s" + std::to_string(i);
+      sql += " INNER JOIN " + si + " ON s0.k = " + si + ".k";
+    }
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(sql, cfg);
+    EXPECT_TRUE(opt.stats.join_dp_used_fallback);
+    EXPECT_LT(opt.elapsed_ms, 500.0);
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 11);
   }
 }
 

@@ -1,20 +1,27 @@
 // =============================================================================
-// optimizer/join_order.cpp — Selinger Subset DP & Greedy Join Ordering
+// optimizer/join_order.cpp — DPhyp Hypergraph Join Ordering & GOO+Linearized DP
 // =============================================================================
 //
-// Optimizes maximal connected subtrees of `INNER` / `CROSS` `LogicalJoin`
-// operators while preserving outer joins (`LEFT`, `RIGHT`, `FULL`) and
-// semi/anti joins (`SEMI`, `ANTI`) as strict optimization barriers (optimizing
-// their left and right subtrees independently):
+// Optimizes maximal join hypergraph regions spanning `INNER`, `CROSS`, `LEFT`,
+// `RIGHT` (internally normalized to flipped `LEFT` with lossless `RIGHT`
+// reconstruction), `FULL`, `SEMI`, and `ANTI` joins using Moerkotte–Neumann
+// CD-C conflict rules (`src/optimizer/join_hypergraph.{hpp,cpp}`):
 //
-//   - For `2 <= n <= 8` leaf relations: runs subset DP over bitmasks
-//     `mask in [1 .. (1 << n) - 1]`. Every split `mask = sub | (mask ^ sub)`
-//     combines two sub-plans using `CostModel::EstimateLogicalJoinStep` over
-//     all join edges spanned by `(sub, other)`. Connected splits are strictly
-//     preferred over Cartesian cross-product splits unless no connected split
-//     exists for `mask`.
-//   - For `n > 8` leaf relations: runs deterministic greedy pair-merging with
-//     the same connectivity preference and cost function.
+//   - Partition leaves into connected components using ALL hyperedges
+//     (including `CROSS` and degenerate edges so `(A CROSS C) FULL B` stays one
+//     connected component). Truly disconnected components are combined in
+//     ascending estimated cardinality order via `CROSS JOIN`.
+//   - For each component with `n <= kMaxDphypNodes (20)`: runs exact DPhyp
+//     over sparse `std::unordered_map<NodeSet, std::vector<size_t>>` DP tables
+//     (`EmitCsg`, `EmitCsgCmp`, `EnumerateCsgRec`, `EnumerateCmpRec`), recursing
+//     on `S | D` even when intermediate subsets are conflict-blocked and
+//     gating only `EmitCsg`/`EmitCsgCmp` on non-empty DP states.
+//   - For `n > kMaxDphypNodes` or when `csg_cmp_count` exceeds
+//     `ctx.config.max_dphyp_csg_cmp_pairs` (default 10,000): cleanly clears
+//     non-leaf DP entries, records `ctx.stats->join_dp_used_fallback = true`,
+//     and runs GOO (Greedy Operator Ordering) + Linearized DP (`O(n^3)`) over
+//     contiguous leaf intervals (falling back to AST leaf order if GOO encounters
+//     a conflict deadlock, guaranteeing a conflict-legal plan).
 //   - Stable `ColumnBinding` Identity: because every logical expression refers
 //     to columns by `(table_index, column_index)` rather than tuple position,
 //     reordering leaves requires ZERO coordinate encoding, ZERO edge decoding,
@@ -25,18 +32,19 @@
 #include "optimizer/optimizer.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <set>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "optimizer/cost_model.hpp"
-#include "optimizer/equivalence_class.hpp"
+#include "optimizer/join_hypergraph.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/selectivity_estimator.hpp"
@@ -44,317 +52,111 @@
 namespace rocksql {
 namespace {
 
-constexpr size_t kMaxDpRelations = 8;
+using optimizer_detail::ApplicableSplit;
+using optimizer_detail::HyperLeaf;
+using optimizer_detail::IsHypergraphJoinType;
+using optimizer_detail::IsSubset;
+using optimizer_detail::JoinHypergraph;
+using optimizer_detail::LowerBitsInclusive;
+using optimizer_detail::MinBitIndex;
+using optimizer_detail::NodeSet;
+using optimizer_detail::PopCount;
+using optimizer_detail::SingleBit;
 
-struct JoinEdge {
-  std::unique_ptr<BoundExpr> expr;
-  std::set<size_t> touched_leaves;
-  bool is_equi = false;
-};
+constexpr size_t kMaxDphypNodes = 20;
 
-// Direct same-type cross-leaf equality edge managed by `region_ec` so DP and
-// Greedy emit at most ONE canonical equi-join edge per equivalence class per
-// split (preventing selectivity squaring and redundant hash-join keys while
-// unlocking transitive join edges like `a.k = c.k` from `a.k = b.k, b.k = c.k`).
-struct EcOriginalEdge {
-  size_t class_id = 0;
-  size_t leaf_a = 0;
-  size_t leaf_b = 0;
-  std::unique_ptr<BoundExpr> expr;
-};
-
-struct RegionEcInfo {
-  EquivalenceClassSet ec_set;
-  std::vector<EcOriginalEdge> original_edges;
-  std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
-};
-
-// Synthesizes (or clones a preferred original) canonical `col_l = col_r` edge
-// for every equivalence class in `ec_info` that spans both `left_leaves` and
-// `right_leaves`, emitting AT MOST ONE edge per class.
-void AppendSpanningEcEdges(const RegionEcInfo& ec_info,
-                           const std::set<size_t>& left_leaves,
-                           const std::set<size_t>& right_leaves,
-                           std::vector<std::unique_ptr<BoundExpr>>* out_conds,
-                           bool* out_any_equi, bool* out_touches_both) {
-  for (size_t cid : ec_info.ec_set.ActiveClassIds()) {
-    const EquivalenceClass* cls = ec_info.ec_set.GetClass(cid);
-    if (cls == nullptr || cls->members.size() < 2) {
-      continue;
-    }
-
-    // Locate deterministic representative members on `left_leaves` and
-    // `right_leaves`.
-    std::optional<ColumnBinding> left_rep;
-    std::optional<ColumnBinding> right_rep;
-    for (const ColumnBinding& b : cls->members) {
-      const auto lit = ec_info.binding_to_leaf.find(b);
-      if (lit == ec_info.binding_to_leaf.end()) {
-        continue;
-      }
-      if (!left_rep.has_value() && left_leaves.contains(lit->second)) {
-        left_rep = b;
-      } else if (!right_rep.has_value() && right_leaves.contains(lit->second)) {
-        right_rep = b;
-      }
-    }
-
-    if (!left_rep.has_value() || !right_rep.has_value()) {
-      continue;
-    }
-
-    *out_touches_both = true;
-    *out_any_equi = true;
-
-    // Prefer an original user-written equality edge spanning `(left, right)`
-    // if one exists for this class; otherwise synthesize the transitive edge.
-    const BoundExpr* chosen_orig = nullptr;
-    for (const EcOriginalEdge& oe : ec_info.original_edges) {
-      if (oe.class_id != cid || oe.expr == nullptr) {
-        continue;
-      }
-      const bool spans =
-          (left_leaves.contains(oe.leaf_a) &&
-           right_leaves.contains(oe.leaf_b)) ||
-          (left_leaves.contains(oe.leaf_b) && right_leaves.contains(oe.leaf_a));
-      if (spans) {
-        chosen_orig = oe.expr.get();
-        break;
-      }
-    }
-
-    if (chosen_orig != nullptr) {
-      out_conds->push_back(chosen_orig->Clone());
-    } else {
-      std::string l_name;
-      std::string r_name;
-      if (const auto it = cls->member_names.find(*left_rep);
-          it != cls->member_names.end()) {
-        l_name = it->second;
-      }
-      if (const auto it = cls->member_names.find(*right_rep);
-          it != cls->member_names.end()) {
-        r_name = it->second;
-      }
-      out_conds->push_back(std::make_unique<BoundBinaryExpr>(
-          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(*left_rep, cls->member_type,
-                                               std::move(l_name)),
-          std::make_unique<BoundColumnRefExpr>(*right_rep, cls->member_type,
-                                               std::move(r_name))));
-    }
-  }
+inline bool IsInnerOrCrossJoin(JoinType jt) noexcept {
+  return jt == JoinType::INNER || jt == JoinType::CROSS;
 }
 
-struct LeafEntry {
-  std::unique_ptr<LogicalPlanNode> node;
-  CostEstimate est;
-  LogicalColumnStatMap stat_map;
-  double row_width_bytes = 64.0;
-  bool parallel_eligible = false;
-};
-
-struct PlanTreeShape {
-  bool is_leaf = true;
-  bool is_connected = true;
-  size_t leaf_id = 0;
-  int left_idx = -1;
-  int right_idx = -1;
-  std::vector<size_t> leaf_order;
-  std::set<size_t> leaf_set;
-  CostEstimate est;
-  double row_width_bytes = 64.0;
-  bool parallel_eligible = false;
-};
+inline bool IsSymmetricJoin(JoinType jt) noexcept {
+  return jt == JoinType::INNER || jt == JoinType::CROSS || jt == JoinType::FULL;
+}
 
 // Forward declaration for mutual recursion across optimization barriers.
 std::unique_ptr<LogicalPlanNode> OptimizeNode(
     std::unique_ptr<LogicalPlanNode> node, const OptimizerContext& ctx);
 
-// Returns true when `expr` is an equality comparison `lhs = rhs` whose LHS and
-// RHS reference non-empty, disjoint sets of leaf relations inside the current
-// `INNER` / `CROSS` join region.
-bool IsEquiJoinEdge(
-    const BoundExpr& expr,
-    const std::unordered_map<ColumnBinding, size_t>& binding_to_leaf) noexcept {
-  if (expr.kind != BoundExprKind::BINARY) {
-    return false;
-  }
+// =============================================================================
+// DP State Representation (Pool-Indexed Sparse Frontier)
+// =============================================================================
 
-  const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
-  if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
-    return false;
-  }
+struct DpPlanEntry {
+  NodeSet mask = 0;
+  // Leaves whose columns survive in the output schema of this subplan (`SEMI`
+  // and `ANTI` drop the RHS leaves so downstream cardinality, row width, and
+  // `LogicalColumnStatMap` never see discarded columns).
+  NodeSet visible_leaves = 0;
 
-  std::unordered_set<ColumnBinding> l_bindings;
-  std::unordered_set<ColumnBinding> r_bindings;
-  CollectReferencedBindings(bin.left.get(), &l_bindings);
-  CollectReferencedBindings(bin.right.get(), &r_bindings);
-  if (l_bindings.empty() || r_bindings.empty()) {
-    return false;
-  }
+  bool is_leaf = true;
+  size_t leaf_id = 0;
 
-  auto resolve_leaves = [&](const std::unordered_set<ColumnBinding>& bindings,
-                            std::set<size_t>* out_leaves) -> bool {
-    for (const ColumnBinding& b : bindings) {
-      const auto it = binding_to_leaf.find(b);
-      if (it == binding_to_leaf.end()) {
-        return false;
-      }
-      out_leaves->insert(it->second);
+  int left_idx = -1;
+  int right_idx = -1;
+  JoinType join_type = JoinType::INNER;
+  bool originally_right_join = false;
+  // True for symmetric `INNER`/`CROSS` joins when width-aware HashJoin build
+  // selection or INLJ prefers placing `right_idx` on `children[0]`.
+  bool flip_children = false;
+  ApplicableSplit split;
+
+  CostEstimate est;
+  double row_width_bytes = 64.0;
+  bool parallel_eligible = false;
+};
+
+struct EvaluatedSplit {
+  CostEstimate est;
+  bool flip_children = false;
+  bool parallel_eligible = false;
+};
+
+// Collects `LogicalColumnStatMap` strictly over `visible_leaves`.
+LogicalColumnStatMap CollectVisibleStats(const JoinHypergraph& hg,
+                                         NodeSet visible_leaves) {
+  LogicalColumnStatMap stats;
+  NodeSet m = visible_leaves;
+  while (m != 0) {
+    const size_t lid = MinBitIndex(m);
+    for (const auto& [b, src] : hg.leaves[lid].stat_map) {
+      stats.emplace(b, src);
     }
-    return !out_leaves->empty();
-  };
-
-  std::set<size_t> l_leaves;
-  std::set<size_t> r_leaves;
-  if (!resolve_leaves(l_bindings, &l_leaves) ||
-      !resolve_leaves(r_bindings, &r_leaves)) {
-    return false;
+    m &= (m - 1);
   }
-
-  // Disjoint leaf sets on LHS and RHS mean each side evaluates cleanly on one
-  // join input when separated across a hash join.
-  for (size_t lid : l_leaves) {
-    if (r_leaves.contains(lid)) {
-      return false;
-    }
-  }
-  return true;
+  return stats;
 }
 
-// Recursively flattens a maximal contiguous tree of `INNER` / `CROSS` joins
-// into `leaves` and `raw_edges`, indexing each leaf's output `ColumnBinding`s
-// directly in `binding_to_leaf`.
-void CollectInnerJoinRegion(
-    std::unique_ptr<LogicalPlanNode> node, std::vector<LeafEntry>* leaves,
-    std::vector<std::unique_ptr<BoundExpr>>* raw_edges,
-    std::unordered_map<ColumnBinding, size_t>* binding_to_leaf,
-    const OptimizerContext& ctx) {
-  if (node->kind == LogicalPlanKind::JOIN) {
-    auto join = std::unique_ptr<LogicalJoin>(
-        static_cast<LogicalJoin*>(node.release()));
-    if (join->join_type == JoinType::INNER ||
-        join->join_type == JoinType::CROSS) {
-      CollectInnerJoinRegion(std::move(join->children[0]), leaves, raw_edges,
-                             binding_to_leaf, ctx);
-      CollectInnerJoinRegion(std::move(join->children[1]), leaves, raw_edges,
-                             binding_to_leaf, ctx);
-
-      if (join->condition != nullptr) {
-        FlattenAndConjuncts(std::move(join->condition), raw_edges);
-      }
-      return;
-    }
-
-    // Outer and semi/anti joins act as optimization barriers: optimize their
-    // subtrees independently and register the barrier as one opaque leaf.
-    node = std::move(join);
+std::unordered_set<ColumnBinding> CollectVisibleBindings(
+    const JoinHypergraph& hg, NodeSet visible_leaves) {
+  std::unordered_set<ColumnBinding> out;
+  NodeSet m = visible_leaves;
+  while (m != 0) {
+    const size_t lid = MinBitIndex(m);
+    const auto& leaf_bindings = hg.leaves[lid].bindings;
+    out.insert(leaf_bindings.begin(), leaf_bindings.end());
+    m &= (m - 1);
   }
-
-  std::unique_ptr<LogicalPlanNode> opt_leaf =
-      OptimizeNode(std::move(node), ctx);
-  const size_t leaf_id = leaves->size();
-
-  for (const ColumnBinding& b : opt_leaf->bindings) {
-    (*binding_to_leaf)[b] = leaf_id;
-  }
-
-  LeafEntry entry;
-  LogicalPropertyDeriver leaf_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                      ctx.cte_props,
-                                      SelectivityConfigFrom(ctx.config));
-  (void)leaf_deriver.Derive(*opt_leaf);
-  OptimizerContext leaf_ctx = ctx;
-  leaf_ctx.logical_props = &leaf_deriver;
-  entry.est = CostModel::EstimateLogicalPlan(*opt_leaf, leaf_ctx);
-  entry.stat_map = leaf_deriver.Derive(*opt_leaf).column_stats;
-  entry.row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
-      opt_leaf->schema, opt_leaf->bindings, entry.stat_map);
-  entry.parallel_eligible =
-      CostModel::LogicalSubtreeHasParallelSource(*opt_leaf, &leaf_ctx);
-  entry.node = std::move(opt_leaf);
-  leaves->push_back(std::move(entry));
+  return out;
 }
 
-// Computes the best join cost (minimum of baseline HashJoin/MergeJoin/NLJ and
-// INLJ when enabled and either side is a single indexable base-table leaf) for
-// joining `left` and `right` across all newly satisfied join edges. Sets
-// `*out_flip_children = true` when width-aware HashJoin build-side orientation
-// or INLJ prefers placing `right` on `children[0]`, and reports whether the
-// resulting join node's probe pipeline remains parallel-eligible.
-CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
-                               const PlanTreeShape& right,
-                               const std::vector<LeafEntry>& leaves,
-                               const std::vector<JoinEdge>& edges,
-                               const RegionEcInfo& ec_info,
-                               const OptimizerContext& ctx, bool* out_connected,
-                               bool* out_flip_children,
-                               bool* out_parallel_eligible) {
-  *out_flip_children = false;
-  if (out_parallel_eligible != nullptr) {
-    *out_parallel_eligible = false;
-  }
+// Evaluates the lowest-cost join plan (HashJoin / MergeJoin / NLJ / INLJ) for
+// joining `left` and `right` across `split`.
+EvaluatedSplit EvaluateHyperJoinSplit(const JoinHypergraph& hg,
+                                      const DpPlanEntry& left,
+                                      const DpPlanEntry& right,
+                                      const ApplicableSplit& split,
+                                      const OptimizerContext& ctx) {
+  EvaluatedSplit out;
 
-  std::set<size_t> union_leaves = left.leaf_set;
-  union_leaves.insert(right.leaf_set.begin(), right.leaf_set.end());
-
-  LogicalColumnStatMap combined_stats;
-  for (size_t lid : left.leaf_order) {
-    for (const auto& [b, src] : leaves[lid].stat_map) {
-      combined_stats.emplace(b, src);
-    }
-  }
-  for (size_t lid : right.leaf_order) {
-    for (const auto& [b, src] : leaves[lid].stat_map) {
-      combined_stats.emplace(b, src);
-    }
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> cond_exprs;
   bool any_equi = false;
   bool any_null_safe_equi = false;
-  bool touches_both = false;
+  auto cond_exprs = hg.CollectSplitPredicates(
+      split, left.mask, right.mask, left.visible_leaves, right.visible_leaves,
+      &any_equi, &any_null_safe_equi);
+  auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
 
-  // 1. Collect all non-EC join edges newly spanned by `(left, right)`.
-  for (const JoinEdge& edge : edges) {
-    if (edge.touched_leaves.empty()) {
-      continue;
-    }
-
-    const bool in_union = std::all_of(
-        edge.touched_leaves.begin(), edge.touched_leaves.end(),
-        [&](size_t lid) { return union_leaves.contains(lid); });
-    if (!in_union) {
-      continue;
-    }
-
-    const bool all_left = std::all_of(
-        edge.touched_leaves.begin(), edge.touched_leaves.end(),
-        [&](size_t lid) { return left.leaf_set.contains(lid); });
-    const bool all_right = std::all_of(
-        edge.touched_leaves.begin(), edge.touched_leaves.end(),
-        [&](size_t lid) { return right.leaf_set.contains(lid); });
-    if (all_left || all_right) {
-      continue;
-    }
-
-    touches_both = true;
-    if (edge.is_equi) {
-      any_equi = true;
-      if (edge.expr != nullptr && edge.expr->kind == BoundExprKind::BINARY &&
-          static_cast<const BoundBinaryExpr&>(*edge.expr).op ==
-              BinaryOp::IS_NOT_DISTINCT_FROM) {
-        any_null_safe_equi = true;
-      }
-    }
-    cond_exprs.push_back(edge.expr->Clone());
-  }
-
-  // 2. Append at most ONE canonical equi-join edge per equivalence class
-  //    spanning `(left, right)`.
-  AppendSpanningEcEdges(ec_info, left.leaf_set, right.leaf_set, &cond_exprs,
-                        &any_equi, &touches_both);
+  const LogicalColumnStatMap combined_stats =
+      CollectVisibleStats(hg, left.visible_leaves | right.visible_leaves);
 
   JoinCostContext join_ctx;
   join_ctx.catalog = ctx.catalog;
@@ -366,550 +168,722 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   join_ctx.left_parallel_eligible = left.parallel_eligible;
   join_ctx.right_parallel_eligible = right.parallel_eligible;
 
-  *out_connected = touches_both;
-  if (!touches_both) {
-    return CostModel::EstimateLogicalJoinBaseline(
-        JoinType::CROSS, left.est, right.est, nullptr, combined_stats,
-        /*has_equi=*/false, ctx.config, /*has_null_safe_equi=*/false,
-        &join_ctx);
-  }
-
-  auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
   const bool unsafe_cond =
       CostModel::ExprHasUnsafeParallel(combined_cond.get());
   if (unsafe_cond) {
     join_ctx.left_parallel_eligible = false;
     join_ctx.right_parallel_eligible = false;
   }
-  CostEstimate best_est = CostModel::EstimateLogicalJoinBaseline(
-      JoinType::INNER, left.est, right.est, combined_cond.get(), combined_stats,
+
+  out.est = CostModel::EstimateLogicalJoinBaseline(
+      split.join_type, left.est, right.est, combined_cond.get(), combined_stats,
       any_equi, ctx.config, any_null_safe_equi, &join_ctx);
 
-  // Align logical child orientation and downstream probe-pipeline parallelism
-  // with width-/spill-aware HashJoin build selection.
-  if (any_equi && ctx.config.toggles.enable_hashjoin) {
+  // Align logical child orientation (for symmetric `INNER` joins) and
+  // downstream probe-pipeline parallelism with width-/spill-aware HashJoin
+  // build selection.
+  if (any_equi && ctx.config.toggles.enable_hashjoin &&
+      split.join_type != JoinType::CROSS) {
     bool left_is_build = true;
     bool spilled = false;
+    std::optional<bool> forced_build;
+    if (split.join_type == JoinType::SEMI ||
+        split.join_type == JoinType::ANTI) {
+      forced_build = false;  // Right side is always Build for SEMI/ANTI.
+    }
     (void)CostModel::EstimateHashJoinStepCost(
-        JoinType::INNER, left.est, right.est, best_est.rows, ctx.config.cost,
-        &join_ctx, std::nullopt, &left_is_build, &spilled);
-    *out_flip_children = !left_is_build;
-    if (out_parallel_eligible != nullptr) {
-      const bool probe_par =
-          left_is_build ? right.parallel_eligible : left.parallel_eligible;
-      *out_parallel_eligible = !unsafe_cond && !spilled && probe_par;
+        split.join_type, left.est, right.est, out.est.rows, ctx.config.cost,
+        &join_ctx, forced_build, &left_is_build, &spilled);
+    if (IsInnerOrCrossJoin(split.join_type)) {
+      out.flip_children = !left_is_build;
     }
+    const bool probe_par =
+        left_is_build ? right.parallel_eligible : left.parallel_eligible;
+    out.parallel_eligible = !unsafe_cond && !spilled && probe_par;
   }
 
-  const bool inlj_allowed = ctx.config.toggles.enable_inlj &&
-                            ctx.config.toggles.enable_nestloop &&
-                            ctx.config.toggles.enable_indexscan;
+  const bool inlj_allowed =
+      ctx.config.toggles.enable_inlj && ctx.config.toggles.enable_nestloop &&
+      ctx.config.toggles.enable_indexscan &&
+      (split.join_type == JoinType::INNER ||
+       split.join_type == JoinType::LEFT ||
+       split.join_type == JoinType::SEMI ||
+       split.join_type == JoinType::ANTI);
   if (!inlj_allowed) {
-    return best_est;
+    return out;
   }
 
-  // Evaluate INLJ when either side is a single base-table leaf so Subset DP
-  // and Greedy naturally choose selective-anchor -> indexed-FK/PK join chains.
-  auto collect_shape_bindings = [&](const PlanTreeShape& shape) {
-    std::unordered_set<ColumnBinding> bindings;
-    for (size_t lid : shape.leaf_order) {
-      for (const ColumnBinding& b : leaves[lid].node->bindings) {
-        bindings.insert(b);
-      }
-    }
-    return bindings;
-  };
-
-  if (right.is_leaf && leaves[right.leaf_id].node != nullptr) {
-    const auto outer_bindings = collect_shape_bindings(left);
+  // Evaluate INLJ when the inner side is a single base-table leaf (and for
+  // symmetric `INNER` joins, also when the left side is a single leaf).
+  if (right.is_leaf && hg.leaves[right.leaf_id].node != nullptr) {
+    const auto outer_bindings =
+        CollectVisibleBindings(hg, left.visible_leaves);
     if (auto inlj_cost = optimizer_detail::EstimateBestInljJoinCost(
-            JoinType::INNER, left.est, outer_bindings,
-            *leaves[right.leaf_id].node, combined_cond.get(), best_est.rows,
+            split.join_type, left.est, outer_bindings,
+            *hg.leaves[right.leaf_id].node, combined_cond.get(), out.est.rows,
             ctx);
-        inlj_cost.has_value() && *inlj_cost < best_est.cost) {
-      best_est.cost = *inlj_cost;
-      *out_flip_children = false;
-      if (out_parallel_eligible != nullptr) {
-        *out_parallel_eligible = false;
-      }
+        inlj_cost.has_value() && *inlj_cost < out.est.cost) {
+      out.est.cost = *inlj_cost;
+      out.flip_children = false;
+      out.parallel_eligible = false;
     }
   }
 
-  if (left.is_leaf && leaves[left.leaf_id].node != nullptr) {
-    const auto outer_bindings = collect_shape_bindings(right);
+  if (split.join_type == JoinType::INNER && left.is_leaf &&
+      hg.leaves[left.leaf_id].node != nullptr) {
+    const auto outer_bindings =
+        CollectVisibleBindings(hg, right.visible_leaves);
     if (auto inlj_cost = optimizer_detail::EstimateBestInljJoinCost(
             JoinType::INNER, right.est, outer_bindings,
-            *leaves[left.leaf_id].node, combined_cond.get(), best_est.rows,
+            *hg.leaves[left.leaf_id].node, combined_cond.get(), out.est.rows,
             ctx);
-        inlj_cost.has_value() && *inlj_cost < best_est.cost) {
-      best_est.cost = *inlj_cost;
-      *out_flip_children = true;
-      if (out_parallel_eligible != nullptr) {
-        *out_parallel_eligible = false;
+        inlj_cost.has_value() && *inlj_cost < out.est.cost) {
+      out.est.cost = *inlj_cost;
+      out.flip_children = true;
+      out.parallel_eligible = false;
+    }
+  }
+
+  return out;
+}
+
+// =============================================================================
+// Component Solver: Exact DPhyp + GOO & Linearized DP (`O(n^3)`) Fallback
+// =============================================================================
+
+struct HypergraphDpSolver {
+  const JoinHypergraph& hg;
+  const OptimizerContext& ctx;
+
+  std::vector<DpPlanEntry> pool;
+  std::unordered_map<NodeSet, std::vector<size_t>> dp;
+
+  uint32_t csg_cmp_count = 0;
+  uint64_t subset_visit_count = 0;
+  uint64_t max_subset_visits = 0;
+  bool budget_exceeded = false;
+  bool used_fallback = false;
+
+  void SeedLeaves() {
+    pool.reserve(hg.leaves.size() * 4);
+    for (size_t i = 0; i < hg.leaves.size(); ++i) {
+      DpPlanEntry leaf_e;
+      leaf_e.mask = SingleBit(i);
+      leaf_e.visible_leaves = SingleBit(i);
+      leaf_e.is_leaf = true;
+      leaf_e.leaf_id = i;
+      leaf_e.est = hg.leaves[i].est;
+      leaf_e.row_width_bytes = hg.leaves[i].row_width_bytes;
+      leaf_e.parallel_eligible = hg.leaves[i].parallel_eligible;
+      const size_t idx = pool.size();
+      pool.push_back(std::move(leaf_e));
+      dp[SingleBit(i)].push_back(idx);
+    }
+  }
+
+  // Inserts `cand` into `dp[cand.mask]`, retaining the strictly cheapest entry.
+  void InsertPlan(DpPlanEntry cand) {
+    auto& bucket = dp[cand.mask];
+    if (bucket.empty()) {
+      const size_t idx = pool.size();
+      pool.push_back(std::move(cand));
+      bucket.push_back(idx);
+      return;
+    }
+    const size_t cur_idx = bucket[0];
+    if (cand.est.cost < pool[cur_idx].est.cost) {
+      const size_t idx = pool.size();
+      pool.push_back(std::move(cand));
+      bucket[0] = idx;
+    }
+  }
+
+  // Evaluates a single directed orientation `(s1, s2)` under `split` and
+  // inserts any improving candidate into `dp[s1 | s2]`.
+  void ApplySplitOrientation(NodeSet s1, NodeSet s2,
+                             const ApplicableSplit& split) {
+    const auto it1 = dp.find(s1);
+    const auto it2 = dp.find(s2);
+    if (it1 == dp.end() || it2 == dp.end() || it1->second.empty() ||
+        it2->second.empty()) {
+      return;
+    }
+
+    const size_t l_idx = it1->second[0];
+    const size_t r_idx = it2->second[0];
+    const DpPlanEntry& left = pool[l_idx];
+    const DpPlanEntry& right = pool[r_idx];
+
+    const EvaluatedSplit ev =
+        EvaluateHyperJoinSplit(hg, left, right, split, ctx);
+
+    DpPlanEntry combined;
+    combined.mask = s1 | s2;
+    combined.is_leaf = false;
+    combined.left_idx = static_cast<int>(l_idx);
+    combined.right_idx = static_cast<int>(r_idx);
+    combined.join_type = split.join_type;
+    combined.originally_right_join = split.originally_right_join;
+    combined.flip_children = ev.flip_children;
+    combined.split = split;
+    combined.est = ev.est;
+    combined.parallel_eligible = ev.parallel_eligible;
+
+    if (split.join_type == JoinType::SEMI ||
+        split.join_type == JoinType::ANTI) {
+      combined.visible_leaves = left.visible_leaves;
+      combined.row_width_bytes = left.row_width_bytes;
+    } else {
+      combined.visible_leaves = left.visible_leaves | right.visible_leaves;
+      combined.row_width_bytes = std::max(
+          CostModel::kTupleHeaderOverheadBytes,
+          left.row_width_bytes + right.row_width_bytes -
+              CostModel::kTupleHeaderOverheadBytes);
+    }
+
+    InsertPlan(std::move(combined));
+  }
+
+  // Tests `(s1, s2)` (and `(s2, s1)` when `(s1, s2)` is not a valid symmetric
+  // split) against CD-C conflict rules and populates `dp[s1 | s2]`.
+  void TryJoinSubsets(NodeSet s1, NodeSet s2) {
+    const ApplicableSplit fwd = hg.FindApplicableEdges(s1, s2);
+    if (fwd.valid) {
+      ApplySplitOrientation(s1, s2, fwd);
+      if (IsSymmetricJoin(fwd.join_type)) {
+        return;
+      }
+    }
+    const ApplicableSplit rev = hg.FindApplicableEdges(s2, s1);
+    if (rev.valid) {
+      ApplySplitOrientation(s2, s1, rev);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Exact DPhyp Enumeration (Moerkotte & Neumann 2008)
+  // ---------------------------------------------------------------------------
+
+  void EmitCsgCmp(NodeSet s1, NodeSet s2) {
+    if (budget_exceeded) {
+      return;
+    }
+    ++csg_cmp_count;
+    if (csg_cmp_count > ctx.config.max_dphyp_csg_cmp_pairs) {
+      budget_exceeded = true;
+      return;
+    }
+    TryJoinSubsets(s1, s2);
+  }
+
+  void EnumerateCmpRec(NodeSet s1, NodeSet s2, NodeSet excluded) {
+    if (budget_exceeded) {
+      return;
+    }
+    const NodeSet n_mask = hg.Neighborhood(s2, excluded);
+    if (n_mask == 0) {
+      return;
+    }
+
+    // Phase 1: emit every valid `(s1, s2 | D)` in ascending subset order.
+    {
+      NodeSet d = 0;
+      do {
+        d = (d - n_mask) & n_mask;
+        if (d == 0) {
+          break;
+        }
+        if (++subset_visit_count > max_subset_visits) {
+          budget_exceeded = true;
+          return;
+        }
+        const NodeSet s2_ext = s2 | d;
+        const auto it = dp.find(s2_ext);
+        if (it != dp.end() && !it->second.empty()) {
+          EmitCsgCmp(s1, s2_ext);
+          if (budget_exceeded) {
+            return;
+          }
+        }
+      } while (d != n_mask);
+    }
+
+    // Phase 2: ALWAYS recurse on `s2 | D` even when `dp[s2 | D]` is empty,
+    // because CD-C conflict rules can block an intermediate subset while its
+    // superset is conflict-legal!
+    const NodeSet next_excluded = excluded | n_mask;
+    {
+      NodeSet d = 0;
+      do {
+        d = (d - n_mask) & n_mask;
+        if (d == 0) {
+          break;
+        }
+        if (++subset_visit_count > max_subset_visits) {
+          budget_exceeded = true;
+          return;
+        }
+        EnumerateCmpRec(s1, s2 | d, next_excluded);
+        if (budget_exceeded) {
+          return;
+        }
+      } while (d != n_mask);
+    }
+  }
+
+  void EmitCsg(NodeSet s1, NodeSet comp_mask, NodeSet outside_comp) {
+    if (budget_exceeded) {
+      return;
+    }
+    const auto it1 = dp.find(s1);
+    if (it1 == dp.end() || it1->second.empty()) {
+      return;
+    }
+
+    const size_t min_v = MinBitIndex(s1);
+    const NodeSet x =
+        outside_comp | s1 | (LowerBitsInclusive(min_v) & comp_mask);
+    const NodeSet n_mask = hg.Neighborhood(s1, x);
+    if (n_mask == 0) {
+      return;
+    }
+
+    // Collect neighbor bits and iterate in descending vertex index order per
+    // DPhyp's canonical partition invariant.
+    std::vector<size_t> nbr_bits;
+    NodeSet tmp = n_mask;
+    while (tmp != 0) {
+      nbr_bits.push_back(MinBitIndex(tmp));
+      tmp &= (tmp - 1);
+    }
+
+    for (auto rit = nbr_bits.rbegin(); rit != nbr_bits.rend(); ++rit) {
+      const size_t v = *rit;
+      const NodeSet s2 = SingleBit(v);
+      const auto it2 = dp.find(s2);
+      if (it2 != dp.end() && !it2->second.empty()) {
+        EmitCsgCmp(s1, s2);
+        if (budget_exceeded) {
+          return;
+        }
+      }
+      const NodeSet rec_x = x | (LowerBitsInclusive(v) & n_mask);
+      EnumerateCmpRec(s1, s2, rec_x);
+      if (budget_exceeded) {
+        return;
       }
     }
   }
 
-  return best_est;
-}
-
-// Reconstructs the concrete `LogicalJoin` tree from the chosen `PlanTreeShape`
-// pool, attaching each satisfied non-EC join edge and exactly one canonical
-// edge per spanning equivalence class directly without coordinate decoding.
-std::unique_ptr<LogicalPlanNode> BuildLogicalJoinFromShape(
-    size_t shape_idx, const std::vector<PlanTreeShape>& shapes,
-    std::vector<LeafEntry>* leaves, std::vector<JoinEdge>* edges,
-    std::vector<bool>* edge_used, const RegionEcInfo& ec_info) {
-  const PlanTreeShape& s = shapes[shape_idx];
-  if (s.is_leaf) {
-    return std::move((*leaves)[s.leaf_id].node);
-  }
-
-  auto left_node = BuildLogicalJoinFromShape(
-      static_cast<size_t>(s.left_idx), shapes, leaves, edges, edge_used,
-      ec_info);
-  auto right_node = BuildLogicalJoinFromShape(
-      static_cast<size_t>(s.right_idx), shapes, leaves, edges, edge_used,
-      ec_info);
-
-  const PlanTreeShape& left_shape = shapes[static_cast<size_t>(s.left_idx)];
-  const PlanTreeShape& right_shape = shapes[static_cast<size_t>(s.right_idx)];
-
-  std::set<size_t> union_leaves = left_shape.leaf_set;
-  union_leaves.insert(right_shape.leaf_set.begin(),
-                      right_shape.leaf_set.end());
-
-  std::vector<std::unique_ptr<BoundExpr>> conds;
-  for (size_t ei = 0; ei < edges->size(); ++ei) {
-    if ((*edge_used)[ei] || (*edges)[ei].touched_leaves.empty()) {
-      continue;
+  void EnumerateCsgRec(NodeSet s1, NodeSet excluded, NodeSet comp_mask,
+                       NodeSet outside_comp) {
+    if (budget_exceeded) {
+      return;
+    }
+    const NodeSet n_mask = hg.Neighborhood(s1, excluded);
+    if (n_mask == 0) {
+      return;
     }
 
-    const bool covered = std::all_of(
-        (*edges)[ei].touched_leaves.begin(), (*edges)[ei].touched_leaves.end(),
-        [&](size_t lid) { return union_leaves.contains(lid); });
-    if (covered) {
-      (*edge_used)[ei] = true;
-      conds.push_back(std::move((*edges)[ei].expr));
+    // Phase 1: emit `S1 | D` whenever `dp[S1 | D]` is populated, in ascending
+    // subset order.
+    {
+      NodeSet d = 0;
+      do {
+        d = (d - n_mask) & n_mask;
+        if (d == 0) {
+          break;
+        }
+        if (++subset_visit_count > max_subset_visits) {
+          budget_exceeded = true;
+          return;
+        }
+        const NodeSet s1_ext = s1 | d;
+        const auto it = dp.find(s1_ext);
+        if (it != dp.end() && !it->second.empty()) {
+          EmitCsg(s1_ext, comp_mask, outside_comp);
+          if (budget_exceeded) {
+            return;
+          }
+        }
+      } while (d != n_mask);
+    }
+
+    // Phase 2: ALWAYS recurse on `S1 | D` even when `dp[S1 | D]` is empty!
+    const NodeSet next_excluded = excluded | n_mask;
+    {
+      NodeSet d = 0;
+      do {
+        d = (d - n_mask) & n_mask;
+        if (d == 0) {
+          break;
+        }
+        if (++subset_visit_count > max_subset_visits) {
+          budget_exceeded = true;
+          return;
+        }
+        EnumerateCsgRec(s1 | d, next_excluded, comp_mask, outside_comp);
+        if (budget_exceeded) {
+          return;
+        }
+      } while (d != n_mask);
     }
   }
 
-  bool ec_equi = false;
-  bool ec_bridges = false;
-  AppendSpanningEcEdges(ec_info, left_shape.leaf_set, right_shape.leaf_set,
-                        &conds, &ec_equi, &ec_bridges);
+  // ---------------------------------------------------------------------------
+  // Graceful Fallback: GOO + Linearized DP (`O(n^3)`)
+  // ---------------------------------------------------------------------------
 
-  const JoinType jt = conds.empty() ? JoinType::CROSS : JoinType::INNER;
-  auto cond_expr = CombineAndConjuncts(std::move(conds));
-  return std::make_unique<LogicalJoin>(jt, std::move(cond_expr),
+  void ClearNonLeafDpForComponent(NodeSet comp_mask) {
+    for (auto it = dp.begin(); it != dp.end();) {
+      if (IsSubset(it->first, comp_mask) && PopCount(it->first) > 1) {
+        it = dp.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  std::vector<size_t> BuildGooLeafOrder(NodeSet comp_mask) {
+    struct ActiveNode {
+      NodeSet mask = 0;
+      size_t plan_idx = 0;
+      std::vector<size_t> leaf_order;
+    };
+
+    std::vector<ActiveNode> active;
+    NodeSet tmp = comp_mask;
+    while (tmp != 0) {
+      const size_t lid = MinBitIndex(tmp);
+      const NodeSet bit = SingleBit(lid);
+      active.push_back(ActiveNode{bit, dp[bit][0], {lid}});
+      tmp &= (tmp - 1);
+    }
+
+    bool deadlock = false;
+    while (active.size() > 1) {
+      double best_cost = std::numeric_limits<double>::infinity();
+      size_t best_i = 0;
+      size_t best_j = 0;
+      bool best_rev = false;
+      ApplicableSplit best_split;
+      EvaluatedSplit best_ev;
+      bool found = false;
+
+      for (size_t i = 0; i < active.size(); ++i) {
+        for (size_t j = i + 1; j < active.size(); ++j) {
+          const NodeSet si = active[i].mask;
+          const NodeSet sj = active[j].mask;
+
+          const ApplicableSplit fwd = hg.FindApplicableEdges(si, sj);
+          if (fwd.valid) {
+            const EvaluatedSplit ev = EvaluateHyperJoinSplit(
+                hg, pool[active[i].plan_idx], pool[active[j].plan_idx], fwd,
+                ctx);
+            if (ev.est.cost < best_cost) {
+              best_cost = ev.est.cost;
+              best_i = i;
+              best_j = j;
+              best_rev = false;
+              best_split = fwd;
+              best_ev = ev;
+              found = true;
+            }
+          }
+
+          if (!fwd.valid || !IsSymmetricJoin(fwd.join_type)) {
+            const ApplicableSplit rev = hg.FindApplicableEdges(sj, si);
+            if (rev.valid) {
+              const EvaluatedSplit ev = EvaluateHyperJoinSplit(
+                  hg, pool[active[j].plan_idx], pool[active[i].plan_idx], rev,
+                  ctx);
+              if (ev.est.cost < best_cost) {
+                best_cost = ev.est.cost;
+                best_i = i;
+                best_j = j;
+                best_rev = true;
+                best_split = rev;
+                best_ev = ev;
+                found = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!found) {
+        deadlock = true;
+        break;
+      }
+
+      const size_t l_pos = best_rev ? best_j : best_i;
+      const size_t r_pos = best_rev ? best_i : best_j;
+      const DpPlanEntry& l_plan = pool[active[l_pos].plan_idx];
+      const DpPlanEntry& r_plan = pool[active[r_pos].plan_idx];
+
+      DpPlanEntry combined;
+      combined.mask = active[l_pos].mask | active[r_pos].mask;
+      combined.is_leaf = false;
+      combined.left_idx = static_cast<int>(active[l_pos].plan_idx);
+      combined.right_idx = static_cast<int>(active[r_pos].plan_idx);
+      combined.join_type = best_split.join_type;
+      combined.originally_right_join = best_split.originally_right_join;
+      combined.flip_children = best_ev.flip_children;
+      combined.split = best_split;
+      combined.est = best_ev.est;
+      combined.parallel_eligible = best_ev.parallel_eligible;
+      if (best_split.join_type == JoinType::SEMI ||
+          best_split.join_type == JoinType::ANTI) {
+        combined.visible_leaves = l_plan.visible_leaves;
+        combined.row_width_bytes = l_plan.row_width_bytes;
+      } else {
+        combined.visible_leaves =
+            l_plan.visible_leaves | r_plan.visible_leaves;
+        combined.row_width_bytes = std::max(
+            CostModel::kTupleHeaderOverheadBytes,
+            l_plan.row_width_bytes + r_plan.row_width_bytes -
+                CostModel::kTupleHeaderOverheadBytes);
+      }
+
+      const size_t new_idx = pool.size();
+      pool.push_back(std::move(combined));
+
+      ActiveNode merged;
+      merged.mask = active[l_pos].mask | active[r_pos].mask;
+      merged.plan_idx = new_idx;
+      merged.leaf_order = active[l_pos].leaf_order;
+      merged.leaf_order.insert(merged.leaf_order.end(),
+                               active[r_pos].leaf_order.begin(),
+                               active[r_pos].leaf_order.end());
+
+      // Erase higher index first so lower index remains valid.
+      active.erase(active.begin() + static_cast<ptrdiff_t>(best_j));
+      active.erase(active.begin() + static_cast<ptrdiff_t>(best_i));
+      active.push_back(std::move(merged));
+    }
+
+    if (!deadlock && active.size() == 1) {
+      return active[0].leaf_order;
+    }
+
+    // Fall back to the original AST in-order leaf sequence restricted to this
+    // component, which is mathematically guaranteed to admit at least one
+    // conflict-legal contiguous interval parenthesization.
+    std::vector<size_t> ast_order;
+    for (size_t lid : hg.ast_leaf_order) {
+      if ((comp_mask & SingleBit(lid)) != 0) {
+        ast_order.push_back(lid);
+      }
+    }
+    return ast_order;
+  }
+
+  void RunLinearizedDp(const std::vector<size_t>& order, NodeSet comp_mask) {
+    ClearNonLeafDpForComponent(comp_mask);
+    const size_t k = order.size();
+    if (k <= 1) {
+      return;
+    }
+
+    // Precompute `interval_mask[lo][hi]` for `0 <= lo <= hi < k`.
+    std::vector<std::vector<NodeSet>> interval_mask(
+        k, std::vector<NodeSet>(k, 0));
+    for (size_t lo = 0; lo < k; ++lo) {
+      NodeSet acc = 0;
+      for (size_t hi = lo; hi < k; ++hi) {
+        acc |= SingleBit(order[hi]);
+        interval_mask[lo][hi] = acc;
+      }
+    }
+
+    for (size_t len = 2; len <= k; ++len) {
+      for (size_t lo = 0; lo + len <= k; ++lo) {
+        const size_t hi = lo + len - 1;
+        for (size_t mid = lo; mid < hi; ++mid) {
+          const NodeSet s1 = interval_mask[lo][mid];
+          const NodeSet s2 = interval_mask[mid + 1][hi];
+          const auto it1 = dp.find(s1);
+          const auto it2 = dp.find(s2);
+          if (it1 == dp.end() || it2 == dp.end() || it1->second.empty() ||
+              it2->second.empty()) {
+            continue;
+          }
+          TryJoinSubsets(s1, s2);
+        }
+      }
+    }
+  }
+
+  size_t SolveComponent(NodeSet comp_mask) {
+    const size_t k = PopCount(comp_mask);
+    assert(k >= 1);
+    if (k == 1) {
+      return dp[comp_mask][0];
+    }
+
+    if (k <= kMaxDphypNodes) {
+      budget_exceeded = false;
+      subset_visit_count = 0;
+      max_subset_visits =
+          std::max<uint64_t>(256, uint64_t{ctx.config.max_dphyp_csg_cmp_pairs} * 16);
+
+      std::vector<size_t> comp_nodes;
+      comp_nodes.reserve(k);
+      NodeSet tmp = comp_mask;
+      while (tmp != 0) {
+        comp_nodes.push_back(MinBitIndex(tmp));
+        tmp &= (tmp - 1);
+      }
+
+      const NodeSet outside_comp = ~comp_mask;
+      for (size_t rev_p = k; rev_p > 0 && !budget_exceeded; --rev_p) {
+        const size_t v = comp_nodes[rev_p - 1];
+        const NodeSet s1 = SingleBit(v);
+        const NodeSet b_v = outside_comp | (LowerBitsInclusive(v) & comp_mask);
+        EmitCsg(s1, comp_mask, outside_comp);
+        if (!budget_exceeded) {
+          EnumerateCsgRec(s1, b_v, comp_mask, outside_comp);
+        }
+      }
+
+      if (!budget_exceeded) {
+        const auto it = dp.find(comp_mask);
+        if (it != dp.end() && !it->second.empty()) {
+          return it->second[0];
+        }
+      }
+    }
+
+    // Fallback: GOO + Linearized DP (`O(n^3)`).
+    used_fallback = true;
+    ClearNonLeafDpForComponent(comp_mask);
+    const std::vector<size_t> goo_order = BuildGooLeafOrder(comp_mask);
+    RunLinearizedDp(goo_order, comp_mask);
+
+    auto it = dp.find(comp_mask);
+    if (it == dp.end() || it->second.empty()) {
+      // Final mathematical safety guarantee: AST in-order leaf sequence.
+      std::vector<size_t> ast_order;
+      for (size_t lid : hg.ast_leaf_order) {
+        if ((comp_mask & SingleBit(lid)) != 0) {
+          ast_order.push_back(lid);
+        }
+      }
+      RunLinearizedDp(ast_order, comp_mask);
+      it = dp.find(comp_mask);
+    }
+
+    assert(it != dp.end() && !it->second.empty());
+    return it->second[0];
+  }
+};
+
+// =============================================================================
+// LogicalPlan Reconstruction from Selected DP Tree
+// =============================================================================
+
+std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
+    size_t plan_idx, const std::vector<DpPlanEntry>& pool,
+    JoinHypergraph* hg) {
+  const DpPlanEntry& e = pool[plan_idx];
+  if (e.is_leaf) {
+    return std::move(hg->leaves[e.leaf_id].node);
+  }
+
+  const DpPlanEntry& l_entry = pool[static_cast<size_t>(e.left_idx)];
+  const DpPlanEntry& r_entry = pool[static_cast<size_t>(e.right_idx)];
+
+  bool any_equi = false;
+  bool any_null_safe = false;
+  auto cond_exprs = hg->CollectSplitPredicates(
+      e.split, l_entry.mask, r_entry.mask, l_entry.visible_leaves,
+      r_entry.visible_leaves, &any_equi, &any_null_safe);
+  auto cond = CombineAndConjuncts(std::move(cond_exprs));
+
+  auto left_node =
+      BuildLogicalPlanFromDp(static_cast<size_t>(e.left_idx), pool, hg);
+  auto right_node =
+      BuildLogicalPlanFromDp(static_cast<size_t>(e.right_idx), pool, hg);
+
+  // Lossless `RIGHT JOIN` reconstruction: flip back to `JoinType::RIGHT` so
+  // downstream `SelectIndexesInPlan` / `PhysicalOptimizer` preserve expected
+  // `MergeJoin [RIGHT]` and `IndexNestedLoopJoin [LEFT] (outer_first=false)`
+  // shapes.
+  if (e.originally_right_join && e.join_type == JoinType::LEFT) {
+    return std::make_unique<LogicalJoin>(JoinType::RIGHT, std::move(cond),
+                                         std::move(right_node),
+                                         std::move(left_node));
+  }
+
+  if (e.flip_children && IsInnerOrCrossJoin(e.join_type)) {
+    return std::make_unique<LogicalJoin>(e.join_type, std::move(cond),
+                                         std::move(right_node),
+                                         std::move(left_node));
+  }
+
+  return std::make_unique<LogicalJoin>(e.join_type, std::move(cond),
                                        std::move(left_node),
                                        std::move(right_node));
 }
 
-std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
+std::unique_ptr<LogicalPlanNode> OptimizeJoinHypergraphRegion(
     std::unique_ptr<LogicalPlanNode> root, const OptimizerContext& ctx) {
-  std::vector<LeafEntry> leaves;
-  std::vector<std::unique_ptr<BoundExpr>> raw_edges;
-  std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
+  const optimizer_detail::OptimizeBarrierFn barrier_fn =
+      [&ctx](std::unique_ptr<LogicalPlanNode> sub) {
+        return OptimizeNode(std::move(sub), ctx);
+      };
 
-  CollectInnerJoinRegion(std::move(root), &leaves, &raw_edges, &binding_to_leaf,
-                         ctx);
-
-  // Partition `raw_edges` into:
-  //   1. Direct same-type cross-leaf column equalities -> `ec_info` (enabling
-  //      transitive DP edges like `a.k = c.k` without selectivity squaring);
-  //   2. All other edges (`a.x + 1 = b.y`, `CAST(a.x AS INT8) = b.y`,
-  //      non-equality residuals, 0-leaf constants) -> `edges` verbatim.
-  RegionEcInfo ec_info;
-  ec_info.binding_to_leaf = binding_to_leaf;
-
-  struct PendingEcEdge {
-    ColumnBinding a;
-    size_t leaf_a = 0;
-    size_t leaf_b = 0;
-    std::unique_ptr<BoundExpr> expr;
-  };
-  std::vector<PendingEcEdge> pending_ec_edges;
-
-  const size_t n = leaves.size();
-  std::vector<JoinEdge> edges;
-  edges.reserve(raw_edges.size());
-  for (auto& e : raw_edges) {
-    if (e != nullptr && e->kind == BoundExprKind::BINARY) {
-      const auto& bin = static_cast<const BoundBinaryExpr&>(*e);
-      if (bin.op == BinaryOp::EQ && bin.left != nullptr &&
-          bin.right != nullptr &&
-          bin.left->kind == BoundExprKind::COLUMN_REF &&
-          bin.right->kind == BoundExprKind::COLUMN_REF) {
-        const auto& l = static_cast<const BoundColumnRefExpr&>(*bin.left);
-        const auto& r = static_cast<const BoundColumnRefExpr&>(*bin.right);
-        const auto lit = binding_to_leaf.find(l.binding);
-        const auto rit = binding_to_leaf.find(r.binding);
-        if (lit != binding_to_leaf.end() && rit != binding_to_leaf.end() &&
-            lit->second != rit->second &&
-            ec_info.ec_set.AddColumnEquality(l.binding, l.return_type,
-                                             l.col_name, r.binding,
-                                             r.return_type, r.col_name)) {
-          pending_ec_edges.push_back(PendingEcEdge{
-              l.binding, lit->second, rit->second, std::move(e)});
-          continue;
-        }
-      }
-    }
-
-    std::unordered_set<ColumnBinding> refs;
-    CollectReferencedBindings(e.get(), &refs);
-
-    JoinEdge edge;
-    for (const ColumnBinding& b : refs) {
-      const auto it = binding_to_leaf.find(b);
-      if (it != binding_to_leaf.end()) {
-        edge.touched_leaves.insert(it->second);
-      }
-    }
-    edge.is_equi = IsEquiJoinEdge(*e, binding_to_leaf);
-    edge.expr = std::move(e);
-    edges.push_back(std::move(edge));
+  JoinHypergraph hg = JoinHypergraph::Build(std::move(root), barrier_fn, ctx);
+  if (hg.leaves.empty()) {
+    return nullptr;
+  }
+  if (hg.leaves.size() == 1) {
+    return std::move(hg.leaves[0].node);
   }
 
-  // Finalize root class IDs on `original_edges` now that all Union-Find merges
-  // are complete.
-  ec_info.original_edges.reserve(pending_ec_edges.size());
-  for (PendingEcEdge& pe : pending_ec_edges) {
-    const auto cid = ec_info.ec_set.FindClassId(pe.a);
-    if (cid.has_value()) {
-      ec_info.original_edges.push_back(
-          EcOriginalEdge{*cid, pe.leaf_a, pe.leaf_b, std::move(pe.expr)});
-    }
+  HypergraphDpSolver solver{hg, ctx, {}, {}, 0, 0, 0, false, false};
+  solver.SeedLeaves();
+
+  const std::vector<NodeSet> components = hg.ConnectedComponents();
+  std::vector<size_t> comp_roots;
+  comp_roots.reserve(components.size());
+  for (NodeSet comp_mask : components) {
+    comp_roots.push_back(solver.SolveComponent(comp_mask));
   }
 
-  // Induction base-case invariant: if an equivalence class has `>= 2` distinct
-  // column members belonging to the SAME leaf `L` (e.g. `a.x = b.x AND
-  // a.y = b.x`), attach `m_0 = m_j` directly onto `leaves[L]` so all members
-  // of `cid ∩ L` are guaranteed equal before emitting a single cross-leaf edge.
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> intra_leaf_preds(n);
-  for (size_t cid : ec_info.ec_set.ActiveClassIds()) {
-    const EquivalenceClass* cls = ec_info.ec_set.GetClass(cid);
-    if (cls == nullptr || cls->members.size() < 2) {
-      continue;
-    }
-    std::unordered_map<size_t, std::vector<ColumnBinding>> by_leaf;
-    for (const ColumnBinding& b : cls->members) {
-      if (const auto it = binding_to_leaf.find(b);
-          it != binding_to_leaf.end()) {
-        by_leaf[it->second].push_back(b);
-      }
-    }
-    for (const auto& [lid, cols] : by_leaf) {
-      if (cols.size() < 2) {
-        continue;
-      }
-      std::string first_name;
-      if (const auto nit = cls->member_names.find(cols[0]);
-          nit != cls->member_names.end()) {
-        first_name = nit->second;
-      }
-      for (size_t j = 1; j < cols.size(); ++j) {
-        std::string j_name;
-        if (const auto nit = cls->member_names.find(cols[j]);
-            nit != cls->member_names.end()) {
-          j_name = nit->second;
-        }
-        intra_leaf_preds[lid].push_back(std::make_unique<BoundBinaryExpr>(
-            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundColumnRefExpr>(cols[0], cls->member_type,
-                                                 first_name),
-            std::make_unique<BoundColumnRefExpr>(cols[j], cls->member_type,
-                                                 std::move(j_name))));
-      }
-    }
-  }
-  for (size_t lid = 0; lid < n; ++lid) {
-    if (!intra_leaf_preds[lid].empty()) {
-      // Merge into an existing leaf `LogicalFilter` rather than stacking
-      // `LogicalFilter(LogicalFilter(...))` so downstream passes see a clean
-      // canonical single-filter shape.
-      if (leaves[lid].node->kind == LogicalPlanKind::FILTER) {
-        auto& existing = static_cast<LogicalFilter&>(*leaves[lid].node);
-        std::vector<std::unique_ptr<BoundExpr>> merged;
-        if (existing.predicate != nullptr) {
-          merged.push_back(std::move(existing.predicate));
-        }
-        for (auto& p : intra_leaf_preds[lid]) {
-          merged.push_back(std::move(p));
-        }
-        existing.predicate = CombineAndConjuncts(std::move(merged));
-      } else {
-        leaves[lid].node = std::make_unique<LogicalFilter>(
-            CombineAndConjuncts(std::move(intra_leaf_preds[lid])),
-            std::move(leaves[lid].node));
-      }
-      // Leaf was mutated in place: construct a fresh uncached deriver (preserving
-      // `ctx.cte_props`) so neither cost nor column stats read stale entries.
-      LogicalPropertyDeriver fresh_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                           ctx.cte_props,
-                                           SelectivityConfigFrom(ctx.config));
-      (void)fresh_deriver.Derive(*leaves[lid].node);
-      OptimizerContext fresh_ctx = ctx;
-      fresh_ctx.logical_props = &fresh_deriver;
-      leaves[lid].est = CostModel::EstimateLogicalPlan(*leaves[lid].node, fresh_ctx);
-      leaves[lid].stat_map = fresh_deriver.Derive(*leaves[lid].node).column_stats;
-      leaves[lid].row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
-          leaves[lid].node->schema, leaves[lid].node->bindings,
-          leaves[lid].stat_map);
-      leaves[lid].parallel_eligible =
-          CostModel::LogicalSubtreeHasParallelSource(*leaves[lid].node,
-                                                     &fresh_ctx);
-    }
+  if (ctx.stats != nullptr) {
+    ctx.stats->join_dp_csg_cmp_pairs += solver.csg_cmp_count;
+    ctx.stats->join_dp_used_fallback =
+        ctx.stats->join_dp_used_fallback || solver.used_fallback;
   }
 
-  std::vector<PlanTreeShape> shapes;
-  size_t root_shape_idx = 0;
-
-  if (n <= kMaxDpRelations) {
-    // -------------------------------------------------------------------------
-    // Subset DP over bitmasks `1 .. (1 << n) - 1`
-    // -------------------------------------------------------------------------
-    const uint32_t full_mask = (1u << n) - 1u;
-    std::vector<int> dp_shape(full_mask + 1u, -1);
-
-    for (size_t i = 0; i < n; ++i) {
-      PlanTreeShape leaf_s;
-      leaf_s.is_leaf = true;
-      leaf_s.leaf_id = i;
-      leaf_s.leaf_order = {i};
-      leaf_s.leaf_set = {i};
-      leaf_s.est = leaves[i].est;
-      leaf_s.row_width_bytes = leaves[i].row_width_bytes;
-      leaf_s.parallel_eligible = leaves[i].parallel_eligible;
-      shapes.push_back(std::move(leaf_s));
-      dp_shape[1u << i] = static_cast<int>(shapes.size() - 1);
-    }
-
-    for (uint32_t mask = 1; mask <= full_mask; ++mask) {
-      if ((mask & (mask - 1u)) == 0) {
-        continue;  // Single-relation base case.
-      }
-
-      // First pass: evaluate connected splits where BOTH sub-plans are already
-      // connected and at least one join edge spans `(left, right)`.
-      // Second pass (fallback only if `mask` has no fully connected split):
-      // minimize total cost across all splits, avoiding premature cross
-      // products inside an otherwise connected join tree.
-      for (int pass = 0; pass < 2 && dp_shape[mask] < 0; ++pass) {
-        const bool require_connected = (pass == 0);
-        double best_cost = std::numeric_limits<double>::infinity();
-        int best_left = -1;
-        int best_right = -1;
-        bool best_connected = false;
-        bool best_parallel_eligible = false;
-        CostEstimate best_est{};
-
-        for (uint32_t sub = (mask - 1u) & mask; sub > 0;
-             sub = (sub - 1u) & mask) {
-          const uint32_t other = mask ^ sub;
-          if (sub > other) {
-            continue;  // Deduplicate commutative pairs.
-          }
-          if (dp_shape[sub] < 0 || dp_shape[other] < 0) {
-            continue;
-          }
-
-          int l_idx = dp_shape[sub];
-          int r_idx = dp_shape[other];
-          // Canonical tie-break ordering before evaluating both build
-          // orientations inside `EvaluateJoinSplit`.
-          if (shapes[static_cast<size_t>(r_idx)].est.rows <
-              shapes[static_cast<size_t>(l_idx)].est.rows) {
-            std::swap(l_idx, r_idx);
-          }
-
-          const PlanTreeShape& l_shape = shapes[static_cast<size_t>(l_idx)];
-          const PlanTreeShape& r_shape = shapes[static_cast<size_t>(r_idx)];
-          bool edge_bridges = false;
-          bool flip_children = false;
-          bool split_par = false;
-          const CostEstimate join_est = EvaluateJoinSplit(
-              l_shape, r_shape, leaves, edges, ec_info, ctx, &edge_bridges,
-              &flip_children, &split_par);
-          const bool split_connected =
-              l_shape.is_connected && r_shape.is_connected && edge_bridges;
-          if (require_connected && !split_connected) {
-            continue;
-          }
-
-          if (join_est.cost < best_cost) {
-            best_cost = join_est.cost;
-            best_left = flip_children ? r_idx : l_idx;
-            best_right = flip_children ? l_idx : r_idx;
-            best_connected = split_connected;
-            best_parallel_eligible = split_par;
-            best_est = join_est;
-          }
-        }
-
-        if (best_left >= 0 && best_right >= 0) {
-          const PlanTreeShape& bl = shapes[static_cast<size_t>(best_left)];
-          const PlanTreeShape& br = shapes[static_cast<size_t>(best_right)];
-          PlanTreeShape combined;
-          combined.is_leaf = false;
-          combined.is_connected = best_connected;
-          combined.left_idx = best_left;
-          combined.right_idx = best_right;
-          combined.est = best_est;
-          combined.row_width_bytes = std::max(
-              CostModel::kTupleHeaderOverheadBytes,
-              bl.row_width_bytes + br.row_width_bytes -
-                  CostModel::kTupleHeaderOverheadBytes);
-          combined.parallel_eligible = best_parallel_eligible;
-          combined.leaf_order = bl.leaf_order;
-          combined.leaf_order.insert(combined.leaf_order.end(),
-                                     br.leaf_order.begin(),
-                                     br.leaf_order.end());
-          combined.leaf_set = bl.leaf_set;
-          combined.leaf_set.insert(br.leaf_set.begin(), br.leaf_set.end());
-          shapes.push_back(std::move(combined));
-          dp_shape[mask] = static_cast<int>(shapes.size() - 1);
-        }
-      }
-    }
-
-    root_shape_idx = static_cast<size_t>(dp_shape[full_mask]);
-  } else {
-    // -------------------------------------------------------------------------
-    // Greedy Fallback for `n > 8` Relations
-    // -------------------------------------------------------------------------
-    std::vector<size_t> active;
-    active.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-      PlanTreeShape leaf_s;
-      leaf_s.is_leaf = true;
-      leaf_s.leaf_id = i;
-      leaf_s.leaf_order = {i};
-      leaf_s.leaf_set = {i};
-      leaf_s.est = leaves[i].est;
-      leaf_s.row_width_bytes = leaves[i].row_width_bytes;
-      leaf_s.parallel_eligible = leaves[i].parallel_eligible;
-      shapes.push_back(std::move(leaf_s));
-      active.push_back(shapes.size() - 1);
-    }
-
-    while (active.size() > 1) {
-      double best_connected_cost = std::numeric_limits<double>::infinity();
-      double best_any_cost = std::numeric_limits<double>::infinity();
-      size_t best_ci = 0;
-      size_t best_cj = 0;
-      size_t best_ai = 0;
-      size_t best_aj = 0;
-      size_t best_c_left = 0;
-      size_t best_c_right = 0;
-      size_t best_a_left = 0;
-      size_t best_a_right = 0;
-      bool best_c_par = false;
-      bool best_a_par = false;
-      bool found_connected = false;
-      CostEstimate best_c_est{};
-      CostEstimate best_a_est{};
-
-      for (size_t i = 0; i < active.size(); ++i) {
-        for (size_t j = i + 1; j < active.size(); ++j) {
-          size_t li = active[i];
-          size_t rj = active[j];
-          if (shapes[rj].est.rows < shapes[li].est.rows) {
-            std::swap(li, rj);
-          }
-
-          bool edge_bridges = false;
-          bool flip_children = false;
-          bool split_par = false;
-          const CostEstimate je = EvaluateJoinSplit(
-              shapes[li], shapes[rj], leaves, edges, ec_info, ctx,
-              &edge_bridges, &flip_children, &split_par);
-          const size_t oriented_left = flip_children ? rj : li;
-          const size_t oriented_right = flip_children ? li : rj;
-          const bool split_connected =
-              shapes[li].is_connected && shapes[rj].is_connected && edge_bridges;
-
-          if (split_connected && je.cost < best_connected_cost) {
-            found_connected = true;
-            best_connected_cost = je.cost;
-            best_ci = i;
-            best_cj = j;
-            best_c_left = oriented_left;
-            best_c_right = oriented_right;
-            best_c_par = split_par;
-            best_c_est = je;
-          }
-          if (je.cost < best_any_cost) {
-            best_any_cost = je.cost;
-            best_ai = i;
-            best_aj = j;
-            best_a_left = oriented_left;
-            best_a_right = oriented_right;
-            best_a_par = split_par;
-            best_a_est = je;
-          }
-        }
-      }
-
-      const size_t pick_i = found_connected ? best_ci : best_ai;
-      const size_t pick_j = found_connected ? best_cj : best_aj;
-      const CostEstimate pick_est = found_connected ? best_c_est : best_a_est;
-
-      // Preserve the exact driver/inner orientation chosen by
-      // `EvaluateJoinSplit` (avoiding a post-selection row-count swap that
-      // would clobber width-aware HashJoin or INLJ orientation).
-      const size_t li = found_connected ? best_c_left : best_a_left;
-      const size_t rj = found_connected ? best_c_right : best_a_right;
-
-      PlanTreeShape combined;
-      combined.is_leaf = false;
-      combined.is_connected = found_connected;
-      combined.left_idx = static_cast<int>(li);
-      combined.right_idx = static_cast<int>(rj);
-      combined.est = pick_est;
-      combined.row_width_bytes = std::max(
-          CostModel::kTupleHeaderOverheadBytes,
-          shapes[li].row_width_bytes + shapes[rj].row_width_bytes -
-              CostModel::kTupleHeaderOverheadBytes);
-      combined.parallel_eligible = found_connected ? best_c_par : best_a_par;
-      combined.leaf_order = shapes[li].leaf_order;
-      combined.leaf_order.insert(combined.leaf_order.end(),
-                                 shapes[rj].leaf_order.begin(),
-                                 shapes[rj].leaf_order.end());
-      combined.leaf_set = shapes[li].leaf_set;
-      combined.leaf_set.insert(shapes[rj].leaf_set.begin(),
-                               shapes[rj].leaf_set.end());
-      shapes.push_back(std::move(combined));
-
-      active.erase(active.begin() + static_cast<ptrdiff_t>(pick_j));
-      active.erase(active.begin() + static_cast<ptrdiff_t>(pick_i));
-      active.push_back(shapes.size() - 1);
-    }
-
-    root_shape_idx = active[0];
+  if (comp_roots.size() == 1) {
+    return BuildLogicalPlanFromDp(comp_roots[0], solver.pool, &hg);
   }
 
-  std::vector<bool> edge_used(edges.size(), false);
-  auto new_root = BuildLogicalJoinFromShape(root_shape_idx, shapes, &leaves,
-                                            &edges, &edge_used, ec_info);
-
-  // Any 0-leaf constant conjuncts (e.g. `1 = 1` or `1 / 0 = 1`) not attached to
-  // an internal join edge stay directly above the join region in a LogicalFilter.
-  std::vector<std::unique_ptr<BoundExpr>> leftover_const_preds;
-  for (size_t ei = 0; ei < edges.size(); ++ei) {
-    if (!edge_used[ei] && edges[ei].expr != nullptr) {
-      leftover_const_preds.push_back(std::move(edges[ei].expr));
+  // Combine genuinely disconnected components via smallest-first `CROSS JOIN`.
+  std::sort(comp_roots.begin(), comp_roots.end(), [&](size_t a, size_t b) {
+    const double ra = solver.pool[a].est.rows;
+    const double rb = solver.pool[b].est.rows;
+    if (ra != rb) {
+      return ra < rb;
     }
-  }
-  if (!leftover_const_preds.empty()) {
-    new_root = std::make_unique<LogicalFilter>(
-        CombineAndConjuncts(std::move(leftover_const_preds)),
-        std::move(new_root));
-  }
+    return solver.pool[a].mask < solver.pool[b].mask;
+  });
 
-  return new_root;
+  auto combined_plan = BuildLogicalPlanFromDp(comp_roots[0], solver.pool, &hg);
+  for (size_t i = 1; i < comp_roots.size(); ++i) {
+    auto next_plan = BuildLogicalPlanFromDp(comp_roots[i], solver.pool, &hg);
+    combined_plan = std::make_unique<LogicalJoin>(
+        JoinType::CROSS, nullptr, std::move(combined_plan),
+        std::move(next_plan));
+  }
+  return combined_plan;
 }
+
+// =============================================================================
+// Top-Down Plan Tree Traversal
+// =============================================================================
 
 std::unique_ptr<LogicalPlanNode> OptimizeNode(
     std::unique_ptr<LogicalPlanNode> node, const OptimizerContext& ctx) {
@@ -1038,14 +1012,13 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
 
     case LogicalPlanKind::JOIN: {
       auto& join = static_cast<LogicalJoin&>(*node);
-      if (join.join_type == JoinType::INNER ||
-          join.join_type == JoinType::CROSS) {
-        return OptimizeInnerJoinRegion(std::move(node), ctx);
+      if (IsHypergraphJoinType(join.join_type)) {
+        return OptimizeJoinHypergraphRegion(std::move(node), ctx);
       }
 
-      // Outer joins (`LEFT`, `RIGHT`, `FULL`) and semi/anti joins (`SEMI`,
-      // `ANTI`) are optimization barriers: optimize left and right subtrees
-      // independently and refresh output schema + bindings.
+      // Non-hypergraph joins (e.g. `MARK`) act as strict barriers: optimize
+      // left and right subtrees independently and refresh output schema +
+      // bindings.
       join.children[0] = OptimizeNode(std::move(join.children[0]), ctx);
       join.children[1] = OptimizeNode(std::move(join.children[1]), ctx);
       join.schema = LogicalJoin::JoinOutputSchema(
