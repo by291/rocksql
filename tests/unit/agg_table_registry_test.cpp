@@ -333,9 +333,9 @@ TEST(AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
   const FunctionRegistry& reg = FunctionRegistry::Instance();
   const auto& all = reg.AllAggregates();
 
-  // All 9 built-in aggregates: count, sum, avg, min, max, string_agg,
-  // bool_and (alias every), bool_or, array_agg.
-  ASSERT_EQ(all.size(), 9u);
+  // All 10 built-in aggregates: count, sum, avg, min, max, string_agg,
+  // bool_and (alias every), bool_or, array_agg, any_value.
+  ASSERT_EQ(all.size(), 10u);
 
   std::unordered_set<std::string_view> seen;
   for (const auto& fn : all) {
@@ -369,6 +369,10 @@ TEST(AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
   const AggregateFunction* count_fn = reg.LookupAggregate("count");
   ASSERT_NE(count_fn, nullptr);
   EXPECT_TRUE(count_fn->allow_star);
+
+  const AggregateFunction* any_value_fn = reg.LookupAggregate("any_value");
+  ASSERT_NE(any_value_fn, nullptr);
+  EXPECT_EQ(any_value_fn->explain_name, "ANY_VALUE");
 }
 
 TEST(AggTableRegistryTest, BuiltinAggregateCombineAssociativity) {

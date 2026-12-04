@@ -243,15 +243,42 @@ bool AggExprIsNonOverflowingAndPure(const BoundAggExpr* agg) noexcept {
 
 // Returns true iff dropping `node` (the nullable side of a `LEFT`/`RIGHT`
 // join) cannot suppress any runtime error (`22012`, `22003`, `21000`, invalid
-// cast) or alter `VOLATILE` side-effect invocation counts (`nextval()`).
-bool SubtreeIsPureAndFaultFreeForJoinElim(const LogicalPlanNode* node) noexcept {
+// cast, or MVCC schema-rewrite `40001 SERIALIZATION_FAILURE`) or alter
+// `VOLATILE` side-effect invocation counts (`nextval()`).
+bool SubtreeIsPureAndFaultFreeForJoinElim(
+    const LogicalPlanNode* node, uint64_t snapshot_read_ts) noexcept {
   if (node == nullptr) {
     return false;
   }
 
   switch (node->kind) {
-    case LogicalPlanKind::GET:
-    case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::GET: {
+      const auto& get = static_cast<const LogicalGet&>(*node);
+
+      // Eliminating a base-table scan removes the execution-time
+      // `Catalog::CheckTableSnapshotCompatible` check. Refuse elimination when
+      // a post-snapshot schema rewrite exists so `40001` is never bypassed.
+      if (get.table == nullptr ||
+          get.table->min_compatible_read_ts > snapshot_read_ts) {
+        return false;
+      }
+      break;
+    }
+
+    case LogicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalIndexScan&>(*node);
+
+      if (scan.table == nullptr ||
+          scan.table->min_compatible_read_ts > snapshot_read_ts) {
+        return false;
+      }
+      if (scan.spec.index.has_value() &&
+          scan.spec.index->created_commit_ts > snapshot_read_ts) {
+        return false;
+      }
+      break;
+    }
+
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::FILTER:
     case LogicalPlanKind::PROJECTION:
@@ -277,7 +304,8 @@ bool SubtreeIsPureAndFaultFreeForJoinElim(const LogicalPlanNode* node) noexcept 
         }
       }
       for (const auto& ch : agg.children) {
-        if (!SubtreeIsPureAndFaultFreeForJoinElim(ch.get())) {
+        if (!SubtreeIsPureAndFaultFreeForJoinElim(ch.get(),
+                                                  snapshot_read_ts)) {
           return false;
         }
       }
@@ -311,7 +339,7 @@ bool SubtreeIsPureAndFaultFreeForJoinElim(const LogicalPlanNode* node) noexcept 
   }
 
   for (const auto& ch : node->children) {
-    if (!SubtreeIsPureAndFaultFreeForJoinElim(ch.get())) {
+    if (!SubtreeIsPureAndFaultFreeForJoinElim(ch.get(), snapshot_read_ts)) {
       return false;
     }
   }
@@ -349,9 +377,9 @@ std::unique_ptr<LogicalPlanNode> TryEliminateOuterJoin(
   }
 
   // Precondition 2: Join condition and nullable subtree are completely pure,
-  // non-volatile, subquery-free, and fault-free.
+  // non-volatile, subquery-free, fault-free, and snapshot-compatible.
   if (!ExprIsPureAndFaultFree(join.condition.get()) ||
-      !SubtreeIsPureAndFaultFreeForJoinElim(nullable)) {
+      !SubtreeIsPureAndFaultFreeForJoinElim(nullable, ctx.snapshot_read_ts)) {
     return node;
   }
 

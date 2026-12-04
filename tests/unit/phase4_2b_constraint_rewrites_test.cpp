@@ -1066,5 +1066,103 @@ TEST(Phase42bConstraintRewritesTest,
   }
 }
 
+TEST(Phase42bConstraintRewritesTest,
+     OuterJoinAndPkPropertiesRespectMinCompatibleReadTs) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("outer_join_pk_min_compat");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE l_mvcc (id INT PRIMARY KEY)");
+  ExecOk(*sess, "CREATE TABLE r_mvcc (id INT PRIMARY KEY)");
+  ExecOk(*sess, "CREATE TABLE r_nopk (id INT NOT NULL)");
+  ExecOk(*sess, "INSERT INTO l_mvcc VALUES (1)");
+  ExecOk(*sess, "INSERT INTO r_mvcc VALUES (1)");
+  ExecOk(*sess, "INSERT INTO r_nopk VALUES (1)");
+
+  // Run DDL that stamps `min_compatible_read_ts`:
+  //   - `r_mvcc`: `ADD COLUMN` on an existing PK table.
+  //   - `r_nopk`: `ADD PRIMARY KEY` on a formerly keyless `NOT NULL` table.
+  ExecOk(*sess, "ALTER TABLE r_mvcc ADD COLUMN extra INT DEFAULT 0");
+  ExecOk(*sess, "ALTER TABLE r_nopk ADD PRIMARY KEY (id)");
+
+  auto r_mvcc_res = db->catalog()->GetTable("public", "r_mvcc");
+  auto r_nopk_res = db->catalog()->GetTable("public", "r_nopk");
+  ASSERT_TRUE(r_mvcc_res.ok());
+  ASSERT_TRUE(r_nopk_res.ok());
+  auto r_mvcc = r_mvcc_res.value();
+  auto r_nopk = r_nopk_res.value();
+  ASSERT_GT(r_mvcc->min_compatible_read_ts, 0u);
+  ASSERT_GT(r_nopk->min_compatible_read_ts, 0u);
+
+  const uint64_t ts_before_ddl =
+      std::min(r_mvcc->min_compatible_read_ts, r_nopk->min_compatible_read_ts) -
+      1;
+  const uint64_t ts_after_ddl = std::numeric_limits<uint64_t>::max();
+
+  // 1. `LogicalPropertyDeriver`: explicit PK added via `ADD PRIMARY KEY`
+  //    (where `id` already had `not_null_commit_ts == 0`) MUST NOT be emitted
+  //    as a `UniqueKey` for snapshots older than `min_compatible_read_ts`.
+  {
+    auto get_old = std::make_unique<LogicalGet>(
+        r_nopk, std::vector<uint32_t>{0},
+        std::vector<ColumnSchema>{{"id", LogicalType(TypeId::INT4)}}, 1u);
+
+    LogicalPropertyDeriver old_deriver(db->catalog(), ts_before_ddl);
+    const LogicalProperties& old_props = old_deriver.Derive(*get_old);
+    EXPECT_TRUE(old_props.unique_keys.empty());
+
+    LogicalPropertyDeriver new_deriver(db->catalog(), ts_after_ddl);
+    const LogicalProperties& new_props = new_deriver.Derive(*get_old);
+    ASSERT_EQ(new_props.unique_keys.size(), 1u);
+    EXPECT_FALSE(new_props.unique_keys[0].nulls_distinct);
+  }
+
+  // 2. Rewrite 1 (`TryEliminateOuterJoin`): MUST NOT drop `r_mvcc` or
+  //    `r_nopk` under `ts_before_ddl` (dropping the scan would bypass
+  //    `Catalog::CheckTableSnapshotCompatible` `40001` at execution time),
+  //    while it DOES eliminate both under `ts_after_ddl`.
+  OptimizerContext old_ctx;
+  old_ctx.catalog = db->catalog();
+  old_ctx.snapshot_read_ts = ts_before_ddl;
+
+  OptimizerContext new_ctx;
+  new_ctx.catalog = db->catalog();
+  new_ctx.snapshot_read_ts = ts_after_ddl;
+
+  {
+    auto old_plan = OptimizeSql(
+        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_mvcc ON l_mvcc.id = r_mvcc.id",
+        old_ctx);
+    ASSERT_NE(old_plan, nullptr);
+    EXPECT_NE(FindFirstNode(old_plan.get(), LogicalPlanKind::JOIN), nullptr);
+
+    auto new_plan = OptimizeSql(
+        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_mvcc ON l_mvcc.id = r_mvcc.id",
+        new_ctx);
+    ASSERT_NE(new_plan, nullptr);
+    EXPECT_EQ(FindFirstNode(new_plan.get(), LogicalPlanKind::JOIN), nullptr);
+  }
+
+  {
+    auto old_plan = OptimizeSql(
+        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_nopk ON l_mvcc.id = r_nopk.id",
+        old_ctx);
+    ASSERT_NE(old_plan, nullptr);
+    EXPECT_NE(FindFirstNode(old_plan.get(), LogicalPlanKind::JOIN), nullptr);
+
+    auto new_plan = OptimizeSql(
+        *db, "SELECT l_mvcc.id FROM l_mvcc LEFT JOIN r_nopk ON l_mvcc.id = r_nopk.id",
+        new_ctx);
+    ASSERT_NE(new_plan, nullptr);
+    EXPECT_EQ(FindFirstNode(new_plan.get(), LogicalPlanKind::JOIN), nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

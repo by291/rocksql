@@ -388,6 +388,45 @@ TEST(Phase42bIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIsolation) {
   ASSERT_FALSE(exec_res.ok());
   EXPECT_EQ(exec_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
   ExecOk(*s_pc, "ROLLBACK");
+
+  // (e) Rewrite 1 (`LEFT JOIN` elimination) + post-snapshot `ADD COLUMN`:
+  //     Dropping the nullable side would skip `CheckTableSnapshotCompatible`
+  //     and silently return `(1)` instead of `40001 SERIALIZATION_FAILURE`.
+  ExecOk(*s_setup, "CREATE TABLE lj_l (id INT PRIMARY KEY)");
+  ExecOk(*s_setup, "CREATE TABLE lj_r (id INT PRIMARY KEY)");
+  ExecOk(*s_setup, "INSERT INTO lj_l VALUES (1)");
+  ExecOk(*s_setup, "INSERT INTO lj_r VALUES (1)");
+
+  auto s_lj_old = db->CreateSession();
+  ExecOk(*s_lj_old, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  ExecOk(*s_lj_old, "SELECT * FROM lj_l");
+
+  ExecOk(*s_ddl, "ALTER TABLE lj_r ADD COLUMN extra INT DEFAULT 0");
+
+  auto lj_err = s_lj_old->Execute(
+      "SELECT lj_l.id FROM lj_l LEFT JOIN lj_r ON lj_l.id = lj_r.id");
+  ASSERT_FALSE(lj_err.ok());
+  EXPECT_EQ(lj_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ExecOk(*s_lj_old, "ROLLBACK");
+
+  // (f) Rewrite 1 + post-snapshot `ADD PRIMARY KEY` on a previously keyless
+  //     `NOT NULL` table with duplicates: MUST fail with `40001` instead of
+  //     falsely assuming uniqueness and dropping `lj_r_nopk`.
+  ExecOk(*s_setup, "CREATE TABLE lj_r_nopk (id INT NOT NULL)");
+  ExecOk(*s_setup, "INSERT INTO lj_r_nopk VALUES (1), (1)");
+
+  ExecOk(*s_lj_old, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  ExecOk(*s_lj_old, "SELECT * FROM lj_l");
+
+  ExecOk(*s_ddl, "DELETE FROM lj_r_nopk");
+  ExecOk(*s_ddl, "INSERT INTO lj_r_nopk VALUES (1)");
+  ExecOk(*s_ddl, "ALTER TABLE lj_r_nopk ADD PRIMARY KEY (id)");
+
+  auto pk_err = s_lj_old->Execute(
+      "SELECT lj_l.id FROM lj_l LEFT JOIN lj_r_nopk ON lj_l.id = lj_r_nopk.id");
+  ASSERT_FALSE(pk_err.ok());
+  EXPECT_EQ(pk_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ExecOk(*s_lj_old, "ROLLBACK");
 }
 
 }  // namespace

@@ -669,7 +669,18 @@ void PopulateBaseTableConstraints(
   }
 
   // Primary key (explicit PK or projected hidden `_rowid`).
-  if (!table.pk_col_indices.empty()) {
+  //
+  // Explicit PKs added by `ALTER TABLE ... ADD PRIMARY KEY` stamp
+  // `table.min_compatible_read_ts = commit_ts` (even when the key columns were
+  // already `NOT NULL` with `not_null_commit_ts == 0`), so an explicit PK is
+  // only snapshot-visible when `table.min_compatible_read_ts <=
+  // snapshot_read_ts`. Hidden `_rowid` PKs are unconditionally row-unique
+  // across all schema versions.
+  const bool pk_snapshot_visible =
+      table.has_hidden_rowid ||
+      table.min_compatible_read_ts <= snapshot_read_ts;
+
+  if (!table.pk_col_indices.empty() && pk_snapshot_visible) {
     UniqueKey pk_key;
     pk_key.nulls_distinct = false;
     bool all_projected = true;
