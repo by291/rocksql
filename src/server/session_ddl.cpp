@@ -1679,8 +1679,11 @@ Result<QueryResult> Session::ExecuteExplain(
   // In `force_custom_plan` mode over Extended Query with bound parameters,
   // substitute concrete parameter values before optimization so `EXPLAIN`
   // displays the exact Custom Plan (e.g., prefix `LIKE $1` -> `IndexScan`).
-  // In `auto` and `force_generic_plan`, preserve `$n` placeholders for
-  // backward compatibility with generic `EXPLAIN` inspection.
+  // In `auto` mode with `enable_psp_cache = on`, inspect parameter sensitivity
+  // and pass selectivity-only `psp_sample_params` ONLY when the statement is
+  // PSP-sensitive (preserving `$n` placeholders!), keeping non-sensitive and
+  // `force_generic_plan` plans bit-identical to baseline `EXPLAIN`.
+  OptimizerContext opt_ctx = BuildOptimizerContext(catalog, snapshot_read_ts);
   if (gucs_.effective.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
       exec_ctx != nullptr && exec_ctx->params != nullptr &&
       !exec_ctx->params->empty()) {
@@ -1693,10 +1696,17 @@ Result<QueryResult> Session::ExecuteExplain(
       }
       return sub_st;
     }
+  } else if (gucs_.effective.plan_cache_mode == PlanCacheMode::AUTO &&
+             gucs_.effective.enable_psp_cache && exec_ctx != nullptr &&
+             exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
+    const PspStatementProfile psp_prof =
+        AnalyzePspSensitivity(*explain.inner, *catalog, snapshot_read_ts);
+    if (psp_prof.is_sensitive) {
+      opt_ctx.psp_sample_params = exec_ctx->params;
+    }
   }
 
-  auto physical_res = session_detail::BuildPhysicalPlan(
-      *explain.inner, BuildOptimizerContext(catalog, snapshot_read_ts));
+  auto physical_res = session_detail::BuildPhysicalPlan(*explain.inner, opt_ctx);
   if (!physical_res.ok()) {
     rollback_transient_explain_mdl();
     if (owned_txn) {

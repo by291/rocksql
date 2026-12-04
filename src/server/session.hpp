@@ -80,6 +80,7 @@
 #include "common/value.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/psp_dispatcher.hpp"
 #include "planner/logical_plan.hpp"
 #include "server/mdl_extractor.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -432,12 +433,13 @@ class Session {
   // overwriting the statement never aliases or invalidates an open portal.
   struct PlanCacheState {
     static constexpr uint64_t kCustomPlanWarmupCount = 5;
+    static constexpr size_t kMaxPspVariants = 8;
 
     std::optional<CachedGenericPlan> generic_plan;
 
     // Warmup-window invalidation fingerprint so DDL / `ANALYZE` / `search_path`
-    // / `TimeZone` / optimizer GUC changes during runs 1..5 reset warmup
-    // counters.
+    // / `TimeZone` / optimizer GUC changes during runs 1..5 (or while holding
+    // a PSP profile / variants) reset cached state cleanly.
     bool warmup_tracked = false;
     uint64_t tracked_ddl_epoch = 0;
     std::vector<std::string> tracked_search_path;
@@ -447,6 +449,18 @@ class Session {
     OptimizerConfig tracked_optimizer_config;
     uint64_t custom_plan_count = 0;
     double total_custom_cost = 0.0;
+
+    // Phase 4.5b Parameter-Sensitive Plan Cache (PSP) multi-variant LRU cache
+    // (most-recently-used at `back()`, evict `front()` at `kMaxPspVariants`).
+    bool psp_profile_computed = false;
+    PspStatementProfile psp_profile;
+    struct PspVariantEntry {
+      uint32_t bucket_key = 0;
+      CachedGenericPlan plan;
+    };
+    std::vector<PspVariantEntry> psp_variants;
+    uint64_t total_psp_hits = 0;
+    uint64_t total_psp_misses = 0;
 
     // Cumulative observability counters surfaced by `GetPreparedStatementStats`.
     uint64_t total_custom_executions = 0;

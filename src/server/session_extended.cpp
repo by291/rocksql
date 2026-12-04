@@ -1409,6 +1409,12 @@ std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
     if (cache->generic_plan.has_value()) {
       stats.cached_generic_cost = cache->generic_plan->estimated_cost;
     }
+
+    stats.psp_enabled_for_stmt =
+        cache->psp_profile_computed && cache->psp_profile.is_sensitive;
+    stats.psp_variant_count = cache->psp_variants.size();
+    stats.psp_cache_hits = cache->total_psp_hits;
+    stats.psp_cache_misses = cache->total_psp_misses;
   }
   return stats;
 }

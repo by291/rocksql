@@ -366,5 +366,347 @@ TEST(Phase45bPspCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
       << FormatExplainTree(*null_plan);
 }
 
+// =============================================================================
+// Task 4: Session Multi-Variant PSP Plan Cache Integration
+// =============================================================================
+
+namespace {
+
+QueryResult RunPreparedTextParams(
+    Session& sess, const std::string& stmt_name,
+    const std::vector<std::optional<std::string>>& params) {
+  auto bind_st = sess.Bind("", stmt_name, {}, params, {});
+  EXPECT_TRUE(bind_st.ok()) << bind_st.message();
+  auto exec_res = sess.ExecutePortal("", 0);
+  EXPECT_TRUE(exec_res.ok()) << exec_res.status().message();
+  QueryResult qr;
+  if (exec_res.ok()) {
+    qr.rows = std::move(exec_res.value().rows);
+    qr.command_tag = std::move(exec_res.value().command_tag);
+  }
+  return qr;
+}
+
+std::string ExplainPreparedTextParams(
+    Session& sess, const std::string& explain_stmt_name,
+    const std::vector<std::optional<std::string>>& params) {
+  QueryResult qr = RunPreparedTextParams(sess, explain_stmt_name, params);
+  std::string out;
+  for (const auto& r : qr.rows) {
+    if (!r.empty()) {
+      out += r[0].ToPgText();
+      out += '\n';
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(Phase45bPspCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
+  auto db = OpenFreshDb("rocksql_p45b_session_psp");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE psp_orders ("
+         "  id INT PRIMARY KEY,"
+         "  status TEXT NOT NULL,"
+         "  ts INT8 NOT NULL,"
+         "  dim_id INT NOT NULL,"
+         "  payload TEXT NOT NULL"
+         ")");
+  ExecOk(sess, "CREATE INDEX idx_psp_status ON psp_orders (status)");
+  ExecOk(sess, "CREATE INDEX idx_psp_ts ON psp_orders (ts)");
+  ExecOk(sess,
+         "CREATE TABLE psp_dim (did INT PRIMARY KEY, name TEXT NOT NULL)");
+
+  ExecOk(sess,
+         "INSERT INTO psp_orders "
+         "SELECT g, "
+         "  CASE WHEN g <= 1900 THEN 'ACTIVE' ELSE 'RARE_' || (g - 1900)::TEXT END, "
+         "  g::INT8, "
+         "  (g % 50) + 1, "
+         "  'order_' || g::TEXT "
+         "FROM generate_series(1, 2000) AS g");
+  ExecOk(sess,
+         "INSERT INTO psp_dim "
+         "SELECT g, 'dim_' || g::TEXT FROM generate_series(1, 50) AS g");
+  ExecOk(sess, "ANALYZE psp_orders");
+  ExecOk(sess, "ANALYZE psp_dim");
+
+  // 1. Skewed MCV equality: distinct rare values share 1 cached IndexScan
+  //    variant with ZERO replanning; hot 'ACTIVE' uses SeqScan variant; NULL
+  //    gets its own bucket returning 0 rows.
+  ASSERT_TRUE(sess.Parse(
+                      "s_status",
+                      "SELECT id, payload FROM psp_orders WHERE status = $1",
+                      {})
+                  .ok());
+  ASSERT_TRUE(
+      sess.Parse(
+              "ex_status",
+              "EXPLAIN SELECT id, payload FROM psp_orders WHERE status = $1",
+              {})
+          .ok());
+
+  {
+    auto r1 = RunPreparedTextParams(sess, "s_status", {"RARE_1"});
+    ASSERT_EQ(r1.rows.size(), 1u);
+    EXPECT_EQ(r1.rows[0][0].GetInt4(), 1901);
+
+    auto st1 = sess.GetPreparedStatementStats("s_status");
+    ASSERT_TRUE(st1.has_value());
+    EXPECT_TRUE(st1->psp_enabled_for_stmt);
+    EXPECT_EQ(st1->psp_variant_count, 1u);
+    EXPECT_EQ(st1->psp_cache_misses, 1u);
+    EXPECT_EQ(st1->psp_cache_hits, 0u);
+    EXPECT_EQ(st1->custom_plan_executions, 0u);
+
+    // Distinct rare values MUST hit the cached LOW variant without replanning
+    // and return THEIR OWN matching row (proving $1 was NOT baked!).
+    auto r2 = RunPreparedTextParams(sess, "s_status", {"RARE_7"});
+    ASSERT_EQ(r2.rows.size(), 1u);
+    EXPECT_EQ(r2.rows[0][0].GetInt4(), 1907);
+
+    auto r3 = RunPreparedTextParams(sess, "s_status", {"RARE_42"});
+    ASSERT_EQ(r3.rows.size(), 1u);
+    EXPECT_EQ(r3.rows[0][0].GetInt4(), 1942);
+
+    auto st3 = sess.GetPreparedStatementStats("s_status");
+    ASSERT_TRUE(st3.has_value());
+    EXPECT_EQ(st3->psp_variant_count, 1u);
+    EXPECT_EQ(st3->psp_cache_misses, 1u);
+    EXPECT_EQ(st3->psp_cache_hits, 2u);
+
+    // Hot 'ACTIVE' triggers HIGH bucket miss (2nd variant), then hits on repeat.
+    auto r_hot1 = RunPreparedTextParams(sess, "s_status", {"ACTIVE"});
+    EXPECT_EQ(r_hot1.rows.size(), 1900u);
+    auto r_hot2 = RunPreparedTextParams(sess, "s_status", {"ACTIVE"});
+    EXPECT_EQ(r_hot2.rows.size(), 1900u);
+
+    auto st_hot = sess.GetPreparedStatementStats("s_status");
+    ASSERT_TRUE(st_hot.has_value());
+    EXPECT_EQ(st_hot->psp_variant_count, 2u);
+    EXPECT_EQ(st_hot->psp_cache_misses, 2u);
+    EXPECT_EQ(st_hot->psp_cache_hits, 3u);
+
+    // NULL parameter routes to NULL_VAL bucket cleanly and returns 0 rows.
+    auto r_null = RunPreparedTextParams(sess, "s_status", {std::nullopt});
+    EXPECT_EQ(r_null.rows.size(), 0u);
+    auto st_null = sess.GetPreparedStatementStats("s_status");
+    ASSERT_TRUE(st_null.has_value());
+    EXPECT_EQ(st_null->psp_variant_count, 3u);
+    EXPECT_EQ(st_null->psp_cache_misses, 3u);
+
+    // EXPLAIN parity: rare -> IndexScan, hot -> SeqScan, both keep `$1`.
+    const std::string ex_rare =
+        ExplainPreparedTextParams(sess, "ex_status", {"RARE_1"});
+    const std::string ex_hot =
+        ExplainPreparedTextParams(sess, "ex_status", {"ACTIVE"});
+    EXPECT_NE(ex_rare.find("IndexScan"), std::string::npos) << ex_rare;
+    EXPECT_NE(ex_rare.find("$1"), std::string::npos) << ex_rare;
+    EXPECT_NE(ex_hot.find("SeqScan"), std::string::npos) << ex_hot;
+    EXPECT_EQ(ex_hot.find("IndexScan"), std::string::npos) << ex_hot;
+    EXPECT_NE(ex_hot.find("$1"), std::string::npos) << ex_hot;
+  }
+
+  // 2. Paired `BETWEEN` / range query (`ts >= $1 AND ts <= $2`): narrow vs
+  //    wide ranges cache distinct variants and reuse across distinct intervals.
+  ASSERT_TRUE(sess.Parse("s_range",
+                         "SELECT id FROM psp_orders WHERE ts >= $1 AND ts <= $2",
+                         {})
+                  .ok());
+  ASSERT_TRUE(
+      sess.Parse("ex_range",
+                 "EXPLAIN SELECT id FROM psp_orders WHERE ts >= $1 AND ts <= $2",
+                 {})
+          .ok());
+  {
+    auto n1 = RunPreparedTextParams(sess, "s_range", {"10", "12"});
+    EXPECT_EQ(n1.rows.size(), 3u);
+    auto n2 = RunPreparedTextParams(sess, "s_range", {"500", "504"});
+    EXPECT_EQ(n2.rows.size(), 5u);
+    auto w1 = RunPreparedTextParams(sess, "s_range", {"1", "1800"});
+    EXPECT_EQ(w1.rows.size(), 1800u);
+    auto w2 = RunPreparedTextParams(sess, "s_range", {"100", "1900"});
+    EXPECT_EQ(w2.rows.size(), 1801u);
+
+    auto st = sess.GetPreparedStatementStats("s_range");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_TRUE(st->psp_enabled_for_stmt);
+    EXPECT_EQ(st->psp_variant_count, 2u);
+    EXPECT_EQ(st->psp_cache_misses, 2u);
+    EXPECT_EQ(st->psp_cache_hits, 2u);
+
+    const std::string ex_narrow =
+        ExplainPreparedTextParams(sess, "ex_range", {"10", "12"});
+    const std::string ex_wide =
+        ExplainPreparedTextParams(sess, "ex_range", {"1", "1800"});
+    EXPECT_NE(ex_narrow.find("IndexScan"), std::string::npos) << ex_narrow;
+    EXPECT_NE(ex_wide.find("SeqScan"), std::string::npos) << ex_wide;
+  }
+
+  // 3. Multi-table join over skewed filter (`psp_orders JOIN psp_dim`).
+  ASSERT_TRUE(sess.Parse("s_join",
+                         "SELECT o.id, d.name FROM psp_orders o "
+                         "JOIN psp_dim d ON o.dim_id = d.did "
+                         "WHERE o.status = $1",
+                         {})
+                  .ok());
+  {
+    auto j_rare = RunPreparedTextParams(sess, "s_join", {"RARE_5"});
+    EXPECT_EQ(j_rare.rows.size(), 1u);
+    auto j_hot = RunPreparedTextParams(sess, "s_join", {"ACTIVE"});
+    EXPECT_EQ(j_hot.rows.size(), 1900u);
+    auto st = sess.GetPreparedStatementStats("s_join");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_TRUE(st->psp_enabled_for_stmt);
+    EXPECT_EQ(st->psp_variant_count, 2u);
+    EXPECT_EQ(st->psp_cache_misses, 2u);
+  }
+}
+
+TEST(Phase45bPspCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
+  auto db = OpenFreshDb("rocksql_p45b_session_psp_lifecycle");
+  ASSERT_NE(db, nullptr);
+  Session s1(db.get());
+  Session s2(db.get());
+
+  ExecOk(s1, "CREATE TABLE pin_t (x INT PRIMARY KEY)");
+  ExecOk(s1,
+         "CREATE TABLE grid ("
+         "  id INT PRIMARY KEY,"
+         "  a INT NOT NULL,"
+         "  b INT NOT NULL,"
+         "  payload TEXT NOT NULL"
+         ")");
+  ExecOk(s1, "CREATE INDEX idx_grid_a ON grid (a)");
+  ExecOk(s1, "CREATE INDEX idx_grid_b ON grid (b)");
+  ExecOk(s1,
+         "INSERT INTO grid "
+         "SELECT g, g, g, 'g_' || g::TEXT FROM generate_series(1, 1000) AS g");
+  ExecOk(s1, "ANALYZE grid");
+
+  // 1. Bounded LRU eviction (`kMaxPspVariants = 8`):
+  //    2 histogram-backed range params (`a >= $1 AND b >= $2`) produce up to
+  //    4 x 4 = 16 distinct bucket keys.
+  ASSERT_TRUE(
+      s1.Parse("s_lru", "SELECT COUNT(*) FROM grid WHERE a >= $1 AND b >= $2",
+               {})
+          .ok());
+
+  // 4 distinct buckets per param: NULL (0), >=998 -> LOW (1), >=920 -> MED (2),
+  // >=100 -> HIGH (3).
+  const std::vector<std::optional<std::string>> vals = {std::nullopt, "998",
+                                                        "920", "100"};
+  // Insert 9 distinct pairs: (0,0), (0,1), (0,2), (0,3), (1,0), (1,1), (1,2),
+  // (1,3), (2,0). Pair (0,0) is the LRU victim evicted on the 9th insert!
+  std::vector<std::pair<size_t, size_t>> seq = {
+      {0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 0}, {1, 1}, {1, 2}, {1, 3}, {2, 0},
+  };
+  for (const auto& [ai, bi] : seq) {
+    (void)RunPreparedTextParams(s1, "s_lru", {vals[ai], vals[bi]});
+  }
+
+  auto st_lru = s1.GetPreparedStatementStats("s_lru");
+  ASSERT_TRUE(st_lru.has_value());
+  EXPECT_TRUE(st_lru->psp_enabled_for_stmt);
+  EXPECT_EQ(st_lru->psp_variant_count, 8u);
+  EXPECT_EQ(st_lru->psp_cache_misses, 9u);
+  EXPECT_EQ(st_lru->psp_cache_hits, 0u);
+
+  // Re-running MRU pair (2, 0) MUST HIT!
+  (void)RunPreparedTextParams(s1, "s_lru", {vals[2], vals[0]});
+  auto st_hit = s1.GetPreparedStatementStats("s_lru");
+  ASSERT_TRUE(st_hit.has_value());
+  EXPECT_EQ(st_hit->psp_cache_hits, 1u);
+  EXPECT_EQ(st_hit->psp_cache_misses, 9u);
+
+  // Re-running evicted LRU pair (0, 0) MUST MISS (evicting (0, 1))!
+  (void)RunPreparedTextParams(s1, "s_lru", {vals[0], vals[0]});
+  auto st_evict = s1.GetPreparedStatementStats("s_lru");
+  ASSERT_TRUE(st_evict.has_value());
+  EXPECT_EQ(st_evict->psp_variant_count, 8u);
+  EXPECT_EQ(st_evict->psp_cache_misses, 10u);
+
+  // 2. `ANALYZE` invalidation clears PSP variants and bumps invalidations.
+  ExecOk(s1, "ANALYZE grid");
+  (void)RunPreparedTextParams(s1, "s_lru", {vals[1], vals[1]});
+  auto st_inv1 = s1.GetPreparedStatementStats("s_lru");
+  ASSERT_TRUE(st_inv1.has_value());
+  EXPECT_EQ(st_inv1->cache_invalidations, 1u);
+  EXPECT_EQ(st_inv1->psp_variant_count, 1u);
+
+  // 3. Optimizer GUC change (`enable_indexscan = off`) invalidates PSP cache.
+  ExecOk(s1, "SET enable_indexscan = off");
+  (void)RunPreparedTextParams(s1, "s_lru", {vals[1], vals[1]});
+  auto st_inv2 = s1.GetPreparedStatementStats("s_lru");
+  ASSERT_TRUE(st_inv2.has_value());
+  EXPECT_EQ(st_inv2->cache_invalidations, 2u);
+  ExecOk(s1, "RESET enable_indexscan");
+
+  // 4. Mode precedence: `force_custom_plan`, `force_generic_plan`, and
+  //    `enable_psp_cache = off`.
+  ExecOk(s1, "SET plan_cache_mode = force_custom_plan");
+  const uint64_t custom_before =
+      s1.GetPreparedStatementStats("s_lru")->custom_plan_executions;
+  (void)RunPreparedTextParams(s1, "s_lru", {vals[1], vals[1]});
+  EXPECT_EQ(s1.GetPreparedStatementStats("s_lru")->custom_plan_executions,
+            custom_before + 1);
+  ExecOk(s1, "RESET plan_cache_mode");
+
+  ASSERT_TRUE(
+      s1.Parse("s_off", "SELECT COUNT(*) FROM grid WHERE a >= $1", {}).ok());
+  ExecOk(s1, "SET enable_psp_cache = off");
+  (void)RunPreparedTextParams(s1, "s_off", {"998"});
+  auto st_off = s1.GetPreparedStatementStats("s_off");
+  ASSERT_TRUE(st_off.has_value());
+  EXPECT_FALSE(st_off->psp_enabled_for_stmt);
+  EXPECT_EQ(st_off->psp_variant_count, 0u);
+  EXPECT_EQ(st_off->custom_plan_executions, 1u);
+  ExecOk(s1, "RESET enable_psp_cache");
+
+  // 5. MVCC `REPEATABLE READ` snapshot gating:
+  //    Pin `s2`'s snapshot BEFORE `CREATE INDEX idx_late`, populate PSP
+  //    variant on `s2`? No: verify `s2`'s older snapshot does NOT cache a
+  //    degraded SeqScan or reuse a post-snapshot index-backed variant!
+  ExecOk(s1,
+         "CREATE TABLE late_tbl (id INT PRIMARY KEY, status TEXT NOT NULL)");
+  ExecOk(s1,
+         "INSERT INTO late_tbl "
+         "SELECT g, CASE WHEN g <= 950 THEN 'HOT' ELSE 'R_' || g::TEXT END "
+         "FROM generate_series(1, 1000) AS g");
+  ExecOk(s1, "ANALYZE late_tbl");
+
+  ExecOk(s2, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  ExecOk(s2, "SELECT COUNT(*) FROM pin_t");  // Pins s2 snapshot < idx_late!
+
+  // s1 creates index AFTER s2's snapshot!
+  ExecOk(s1, "CREATE INDEX idx_late_status ON late_tbl (status)");
+
+  ASSERT_TRUE(
+      s2.Parse("s_mvcc", "SELECT id FROM late_tbl WHERE status = $1", {}).ok());
+  auto mvcc_r = RunPreparedTextParams(s2, "s_mvcc", {"R_960"});
+  ASSERT_EQ(mvcc_r.rows.size(), 1u);
+  EXPECT_EQ(mvcc_r.rows[0][0].GetInt4(), 960);
+  // Older snapshot MUST NOT poison `s_mvcc`'s cached PSP profile/variants!
+  auto st_mvcc_old = s2.GetPreparedStatementStats("s_mvcc");
+  ASSERT_TRUE(st_mvcc_old.has_value());
+  EXPECT_FALSE(st_mvcc_old->psp_enabled_for_stmt);
+  EXPECT_EQ(st_mvcc_old->psp_variant_count, 0u);
+  ExecOk(s2, "COMMIT");
+
+  // After COMMIT, s2 sees `idx_late_status`, discovers PSP sensitivity, and
+  // populates the variant cache cleanly!
+  auto mvcc_new = RunPreparedTextParams(s2, "s_mvcc", {"R_960"});
+  ASSERT_EQ(mvcc_new.rows.size(), 1u);
+  EXPECT_EQ(mvcc_new.rows[0][0].GetInt4(), 960);
+  auto st_mvcc_new = s2.GetPreparedStatementStats("s_mvcc");
+  ASSERT_TRUE(st_mvcc_new.has_value());
+  EXPECT_TRUE(st_mvcc_new->psp_enabled_for_stmt);
+  EXPECT_EQ(st_mvcc_new->psp_variant_count, 1u);
+}
+
 }  // namespace
 }  // namespace rocksql

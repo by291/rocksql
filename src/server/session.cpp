@@ -2167,7 +2167,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       };
 
   const bool has_tracked_state =
-      plan_cache->generic_plan.has_value() || plan_cache->warmup_tracked;
+      plan_cache->generic_plan.has_value() || plan_cache->warmup_tracked ||
+      plan_cache->psp_profile_computed || !plan_cache->psp_variants.empty();
   if (has_tracked_state) {
     bool fingerprint_valid = true;
     if (plan_cache->generic_plan.has_value()) {
@@ -2187,6 +2188,14 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
           plan_cache->tracked_optimizer_config == cur_opt_config &&
           stats_versions_match(plan_cache->tracked_stats_versions);
     }
+    if (fingerprint_valid && !plan_cache->psp_variants.empty()) {
+      const CachedGenericPlan& vp = plan_cache->psp_variants.front().plan;
+      fingerprint_valid =
+          vp.ddl_epoch == cur_ddl_epoch && vp.search_path == cur_search_path &&
+          vp.timezone == cur_timezone && vp.param_types == cur_param_types &&
+          vp.optimizer_config == cur_opt_config &&
+          stats_versions_match(vp.table_stats_versions);
+    }
 
     if (!fingerprint_valid) {
       plan_cache->generic_plan.reset();
@@ -2199,6 +2208,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       plan_cache->tracked_optimizer_config = OptimizerConfig{};
       plan_cache->custom_plan_count = 0;
       plan_cache->total_custom_cost = 0.0;
+      plan_cache->psp_profile_computed = false;
+      plan_cache->psp_profile = PspStatementProfile{};
+      plan_cache->psp_variants.clear();
       ++plan_cache->total_invalidations;
     }
   }
@@ -2262,15 +2274,22 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     return out;
   };
 
-  auto build_generic_plan = [&]() -> Result<BuiltGenericPlan> {
-    auto bound_res =
-        (param_type_hints != nullptr)
-            ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
-            : Binder::Bind(stmt, *catalog);
-    if (!bound_res.ok()) {
-      return bound_res.status();
+  auto build_generic_plan =
+      [&](const std::vector<Value>* psp_sample_params = nullptr,
+          std::unique_ptr<BoundStatement> prebound = nullptr)
+      -> Result<BuiltGenericPlan> {
+    std::unique_ptr<BoundStatement> bound = std::move(prebound);
+    if (bound == nullptr) {
+      auto bound_res =
+          (param_type_hints != nullptr)
+              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+                                       nullptr)
+              : Binder::Bind(stmt, *catalog);
+      if (!bound_res.ok()) {
+        return bound_res.status();
+      }
+      bound = std::move(bound_res).value();
     }
-    std::unique_ptr<BoundStatement> bound = std::move(bound_res).value();
 
     std::vector<MdlLockTarget> seq_targets;
     if (Status seq_mdl_st =
@@ -2284,8 +2303,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
-    auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(catalog, txn->read_ts()));
+    OptimizerContext opt_ctx = BuildOptimizerContext(catalog, txn->read_ts());
+    opt_ctx.psp_sample_params = psp_sample_params;
+    auto physical_res = session_detail::BuildPhysicalPlan(*bound, opt_ctx);
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -2366,6 +2386,107 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   }
 
   // 3. `auto` with parameters:
+  //    - Phase 4.5b PSP path (when `enable_psp_cache = on`): lazily analyze
+  //      parameter sensitivity once per valid cache epoch. Sensitive statements
+  //      route to a bounded multi-variant LRU cache (`kMaxPspVariants = 8`)
+  //      keyed by 2-bit-per-parameter selectivity buckets, compiling reusable
+  //      `$n`-parameterized variant plans via selectivity-only
+  //      `psp_sample_params`.
+  //    - Non-sensitive statements (or `enable_psp_cache = off`): fall through
+  //      identically to the 5-run Custom Plan warmup + single Generic Plan
+  //      heuristic.
+  if (gucs_.effective.enable_psp_cache && exec_ctx != nullptr &&
+      exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
+    std::unique_ptr<BoundStatement> first_bound;
+    PspStatementProfile local_profile;
+    const PspStatementProfile* active_profile = nullptr;
+    if (plan_cache->psp_profile_computed) {
+      active_profile = &plan_cache->psp_profile;
+    } else {
+      auto bound_res =
+          (param_type_hints != nullptr)
+              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+                                       nullptr)
+              : Binder::Bind(stmt, *catalog);
+      if (!bound_res.ok()) {
+        return bound_res.status();
+      }
+      first_bound = std::move(bound_res).value();
+      const auto bound_tables = CollectBoundStatementTables(*first_bound);
+      auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
+      const bool any_hidden =
+          AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
+      local_profile =
+          AnalyzePspSensitivity(*first_bound, *catalog, txn->read_ts());
+      if (!any_hidden) {
+        plan_cache->psp_profile_computed = true;
+        plan_cache->psp_profile = local_profile;
+        plan_cache->warmup_tracked = true;
+        plan_cache->tracked_ddl_epoch = cur_ddl_epoch;
+        plan_cache->tracked_search_path = cur_search_path;
+        plan_cache->tracked_timezone = cur_timezone;
+        plan_cache->tracked_param_types = cur_param_types;
+        plan_cache->tracked_stats_versions = std::move(stats_versions);
+        plan_cache->tracked_optimizer_config = cur_opt_config;
+        active_profile = &plan_cache->psp_profile;
+      } else {
+        active_profile = &local_profile;
+      }
+    }
+
+    if (active_profile != nullptr && active_profile->is_sensitive) {
+      const uint32_t bucket_key =
+          ClassifyPspBucket(*active_profile, *exec_ctx->params, *catalog);
+      auto& variants = plan_cache->psp_variants;
+      auto hit_it = std::find_if(
+          variants.begin(), variants.end(),
+          [bucket_key](const PlanCacheState::PspVariantEntry& e) {
+            return e.bucket_key == bucket_key;
+          });
+      if (hit_it != variants.end() &&
+          txn->read_ts() >= hit_it->plan.max_meta_created_commit_ts) {
+        if (!hit_it->plan.post_bind_seq_mdl_targets.empty()) {
+          if (Status seq_st = AcquireMdlTargets(
+                  txn->txn_id(), hit_it->plan.post_bind_seq_mdl_targets);
+              !seq_st.ok()) {
+            return seq_st;
+          }
+        }
+        if (hit_it + 1 != variants.end()) {
+          std::rotate(hit_it, hit_it + 1, variants.end());
+        }
+        ++plan_cache->total_psp_hits;
+        ++plan_cache->total_generic_executions;
+        return make_prepared(variants.back().plan.physical_plan,
+                             variants.back().plan.bound_kind);
+      }
+
+      auto variant_res =
+          build_generic_plan(exec_ctx->params, std::move(first_bound));
+      if (!variant_res.ok()) {
+        return variant_res.status();
+      }
+      BuiltGenericPlan built = std::move(variant_res).value();
+      if (!built.any_index_hidden_by_snapshot) {
+        variants.erase(
+            std::remove_if(
+                variants.begin(), variants.end(),
+                [bucket_key](const PlanCacheState::PspVariantEntry& e) {
+                  return e.bucket_key == bucket_key;
+                }),
+            variants.end());
+        variants.push_back(
+            PlanCacheState::PspVariantEntry{bucket_key, built.entry});
+        if (variants.size() > PlanCacheState::kMaxPspVariants) {
+          variants.erase(variants.begin());
+        }
+      }
+      ++plan_cache->total_psp_misses;
+      ++plan_cache->total_generic_executions;
+      return make_prepared(built.entry.physical_plan, built.entry.bound_kind);
+    }
+  }
+
   //    - Runs 1..5: execute Custom Plans to collect average custom cost.
   //    - Runs 6+: evaluate Generic Plan cost vs `avg_custom_cost`; adopt the
   //      Generic Plan iff `generic_cost <= avg_custom_cost + 1e-9`.
