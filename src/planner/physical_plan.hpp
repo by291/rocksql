@@ -68,6 +68,7 @@ enum class PhysicalPlanKind {
   HASH_AGG,
   STREAM_AGG,
   WINDOW,
+  PARTITIONED_TOP_N,
   SORT,
   TOP_N,
   LIMIT,
@@ -571,6 +572,30 @@ struct PhysicalWindowNode : PhysicalPlanNode {
   }
 };
 
+// Hash-partitioned O(N log K) Top-N ranking physical breaker (`ROW_NUMBER`,
+// `RANK`, `DENSE_RANK` with `rank <= K`), eliminating the global `PhysicalSort`
+// and spilling seamlessly via `SortRun 0` when `work_mem` is exceeded.
+struct PhysicalPartitionedTopNNode : PhysicalPlanNode {
+  PartitionedTopNFunc func_kind = PartitionedTopNFunc::ROW_NUMBER;
+  int64_t limit_k = 1;
+  std::vector<std::unique_ptr<BoundExpr>> partition_by;
+  std::vector<BoundOrderByItem> order_by;
+
+  PhysicalPartitionedTopNNode(PartitionedTopNFunc fk, int64_t k,
+                              std::vector<std::unique_ptr<BoundExpr>> part_by,
+                              std::vector<BoundOrderByItem> ord_by,
+                              std::vector<ColumnSchema> out_schema,
+                              std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::PARTITIONED_TOP_N,
+                         std::move(out_schema)),
+        func_kind(fk),
+        limit_k(k),
+        partition_by(std::move(part_by)),
+        order_by(std::move(ord_by)) {
+    children.push_back(std::move(child));
+  }
+};
+
 // Hash-based duplicate elimination physical breaker across `children[0]->schema`.
 struct PhysicalDistinctNode : PhysicalPlanNode {
   explicit PhysicalDistinctNode(std::unique_ptr<PhysicalPlanNode> child)
@@ -972,6 +997,17 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       }
       for (const auto& w : win.windows) {
         visit(w.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const PhysicalPartitionedTopNNode&>(node);
+      for (const auto& p : ptn.partition_by) {
+        visit(p.get());
+      }
+      for (const auto& ob : ptn.order_by) {
+        visit(ob.expr.get());
       }
       return;
     }

@@ -112,6 +112,20 @@ bool SubtreeHasSubqueryExpr(const LogicalPlanNode* node) noexcept {
       }
       break;
     }
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(*node);
+      for (const auto& p : ptn.partition_by) {
+        if (ExprHasSubquery(p.get())) {
+          return true;
+        }
+      }
+      for (const auto& ob : ptn.order_by) {
+        if (ExprHasSubquery(ob.expr.get())) {
+          return true;
+        }
+      }
+      break;
+    }
     case LogicalPlanKind::SORT:
       for (const auto& ob : static_cast<const LogicalSort&>(*node).order_by) {
         if (ExprHasSubquery(ob.expr.get())) {
@@ -315,6 +329,19 @@ void ShrinkCteScansInConsumer(LogicalPlanNode* node, uint64_t cte_id,
                           win_schemas.end());
         win.bindings.insert(win.bindings.end(), win_bindings.begin(),
                             win_bindings.end());
+      }
+      return;
+    }
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
+      if (!ptn.children.empty() && ptn.children[0] != nullptr &&
+          !ptn.schema.empty() && !ptn.bindings.empty()) {
+        ColumnSchema rank_sch = ptn.schema.back();
+        ColumnBinding rank_b = ptn.bindings.back();
+        ptn.schema = ptn.children[0]->schema;
+        ptn.bindings = ptn.children[0]->bindings;
+        ptn.schema.push_back(std::move(rank_sch));
+        ptn.bindings.push_back(rank_b);
       }
       return;
     }
@@ -867,6 +894,33 @@ struct ColumnPruner {
       }
       win.schema = std::move(new_schema);
       win.bindings = std::move(new_bindings);
+      return;
+    }
+
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
+      if (ptn.children.empty() || ptn.children[0] == nullptr) {
+        return;
+      }
+
+      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      for (const auto& p : ptn.partition_by) {
+        CollectReferencedBindings(p.get(), &child_needed);
+      }
+      for (const auto& ob : ptn.order_by) {
+        CollectReferencedBindings(ob.expr.get(), &child_needed);
+      }
+
+      PruneSubtree(ptn.children[0].get(), child_needed, preserve_all);
+
+      // Rebuild pass-through prefix from pruned child while preserving
+      // trailing rank column `{ptn.table_index, 0}`.
+      ColumnSchema rank_sch = ptn.schema.back();
+      ColumnBinding rank_b = ptn.bindings.back();
+      ptn.schema = ptn.children[0]->schema;
+      ptn.bindings = ptn.children[0]->bindings;
+      ptn.schema.push_back(std::move(rank_sch));
+      ptn.bindings.push_back(rank_b);
       return;
     }
 

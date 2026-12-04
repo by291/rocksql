@@ -207,6 +207,7 @@ enum class LogicalPlanKind {
   INDEX_NESTED_LOOP_JOIN,
   AGGREGATE,
   WINDOW,
+  PARTITIONED_TOP_N,
   SORT,
   LIMIT,
   DISTINCT,
@@ -881,6 +882,50 @@ struct LogicalWindow : LogicalPlanNode {
   }
 };
 
+// Ranking function kind supported by `LogicalPartitionedTopN` and
+// `PhysicalPartitionedTopNNode`.
+enum class PartitionedTopNFunc : uint8_t {
+  ROW_NUMBER = 0,
+  RANK = 1,
+  DENSE_RANK = 2,
+};
+
+// Partitioned Top-N operator replacing `Filter(rank <= K) -> LogicalWindow`
+// with an O(N log K) per-partition bounded Top-K evaluation.
+//
+// Pass-Through Invariant (identical to `LogicalWindow`):
+//   `schema` is `[child->schema..., rank_col_schema]` and `bindings` is
+//   `[child->bindings..., {table_index, 0}]`, preserving every upstream column
+//   binding and the original window rank column binding verbatim.
+struct LogicalPartitionedTopN : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  PartitionedTopNFunc func_kind = PartitionedTopNFunc::ROW_NUMBER;
+  int64_t limit_k = 1;
+  std::vector<std::unique_ptr<BoundExpr>> partition_by;
+  std::vector<BoundOrderByItem> order_by;
+  ColumnSchema rank_col_schema;
+
+  LogicalPartitionedTopN(PartitionedTopNFunc fk, int64_t k,
+                         std::vector<std::unique_ptr<BoundExpr>> part_by,
+                         std::vector<BoundOrderByItem> ord_by,
+                         ColumnSchema rank_schema,
+                         std::unique_ptr<LogicalPlanNode> child,
+                         uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::PARTITIONED_TOP_N, {}, {}),
+        table_index(tbl_idx),
+        func_kind(fk),
+        limit_k(k),
+        partition_by(std::move(part_by)),
+        order_by(std::move(ord_by)),
+        rank_col_schema(std::move(rank_schema)) {
+    schema = child->schema;
+    bindings = child->bindings;
+    schema.push_back(rank_col_schema);
+    bindings.push_back(ColumnBinding{table_index, 0});
+    children.push_back(std::move(child));
+  }
+};
+
 // Relational order-by sorting operator preserving `child->schema` and
 // `child->bindings`.
 struct LogicalSort : LogicalPlanNode {
@@ -1261,6 +1306,17 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
       return;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(node);
+      for (auto& p : ptn.partition_by) {
+        visit(p);
+      }
+      for (auto& ob : ptn.order_by) {
+        visit(ob.expr);
+      }
+      return;
+    }
+
     case LogicalPlanKind::SORT: {
       for (auto& ob : static_cast<LogicalSort&>(node).order_by) {
         visit(ob.expr);
@@ -1440,6 +1496,17 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
         }
         visit(w->frame.start.offset);
         visit(w->frame.end.offset);
+      }
+      return;
+    }
+
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(node);
+      for (const auto& p : ptn.partition_by) {
+        visit(p);
+      }
+      for (const auto& ob : ptn.order_by) {
+        visit(ob.expr);
       }
       return;
     }

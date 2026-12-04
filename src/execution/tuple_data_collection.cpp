@@ -581,11 +581,12 @@ int RowLayout::CompareRows(const uint8_t* lhs, const uint8_t* rhs,
 int RowLayout::CompareVectorsToCompactRow(
     std::span<const Vector> key_vecs, size_t row_idx,
     const uint8_t* compact_row,
-    std::span<const SortOrderSpec> order_specs) const {
+    std::span<const SortOrderSpec> order_specs, size_t col_offset) const {
   for (size_t c = 0; c < order_specs.size(); ++c) {
-    const TypeId tid = types_[c].id;
+    const size_t col = col_offset + c;
+    const TypeId tid = types_[col].id;
     const bool lhs_null = (tid == TypeId::SQL_NULL) || key_vecs[c].IsNull(row_idx);
-    const bool rhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, c);
+    const bool rhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, col);
     if (lhs_null && rhs_null) {
       continue;
     }
@@ -604,49 +605,49 @@ int RowLayout::CompareVectorsToCompactRow(
         break;
       case TypeId::BOOLEAN: {
         const bool a = v.GetBool(row_idx);
-        const bool b = GetBool(compact_row, c);
+        const bool b = GetBool(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::INT4: {
         const int32_t a = v.GetInt4(row_idx);
-        const int32_t b = GetInt4(compact_row, c);
+        const int32_t b = GetInt4(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::DATE: {
         const int32_t a = v.GetDate(row_idx);
-        const int32_t b = GetDate(compact_row, c);
+        const int32_t b = GetDate(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::INT8: {
         const int64_t a = v.GetInt8(row_idx);
-        const int64_t b = GetInt8(compact_row, c);
+        const int64_t b = GetInt8(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::TIMESTAMP: {
         const int64_t a = v.GetTimestamp(row_idx);
-        const int64_t b = GetTimestamp(compact_row, c);
+        const int64_t b = GetTimestamp(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::TIMESTAMPTZ: {
         const int64_t a = v.GetTimestampTz(row_idx);
-        const int64_t b = GetTimestampTz(compact_row, c);
+        const int64_t b = GetTimestampTz(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::NUMERIC: {
         const Int128 a = v.GetNumeric(row_idx);
-        const Int128 b = GetNumeric(compact_row, c);
+        const Int128 b = GetNumeric(compact_row, col);
         cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         break;
       }
       case TypeId::FLOAT8: {
         const double a = v.GetFloat8(row_idx);
-        const double b = GetFloat8(compact_row, c);
+        const double b = GetFloat8(compact_row, col);
         const bool a_nan = std::isnan(a);
         const bool b_nan = std::isnan(b);
         if (a_nan || b_nan) {
@@ -658,28 +659,28 @@ int RowLayout::CompareVectorsToCompactRow(
       }
       case TypeId::INTERVAL:
         cmp = ComparePgInterval(v.GetInterval(row_idx),
-                                GetInterval(compact_row, c));
+                                GetInterval(compact_row, col));
         break;
       case TypeId::UUID:
-        cmp = ComparePgUuid(v.GetUuid(row_idx), GetUuid(compact_row, c));
+        cmp = ComparePgUuid(v.GetUuid(row_idx), GetUuid(compact_row, col));
         break;
       case TypeId::TEXT:
         cmp = CompareUnsignedBytes(v.GetText(row_idx),
-                                   GetStringView(compact_row, c));
+                                   GetStringView(compact_row, col));
         break;
       case TypeId::BYTEA:
         cmp = CompareUnsignedBytes(v.GetBytea(row_idx),
-                                   GetStringView(compact_row, c));
+                                   GetStringView(compact_row, col));
         break;
       case TypeId::JSONB:
         cmp = jsonb::CompareJsonbText(v.GetJsonb(row_idx),
-                                      GetStringView(compact_row, c));
+                                      GetStringView(compact_row, col));
         break;
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
         const Value a = v.GetValue(row_idx);
         const Value b =
-            DecodeCompactComposite(types_[c], GetStringView(compact_row, c));
+            DecodeCompactComposite(types_[col], GetStringView(compact_row, col));
         cmp = CompareNonNullPgValues(a, b);
         break;
       }

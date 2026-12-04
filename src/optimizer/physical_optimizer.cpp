@@ -3195,6 +3195,50 @@ Result<LoweredPlan> LowerLogicalNode(
       break;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(logical);
+      auto child = LowerSingleChild(ptn, "LogicalPartitionedTopN", OrderSpec{},
+                                    std::nullopt, lctx);
+      if (!child.ok()) {
+        return child.status();
+      }
+
+      auto slots_res = BuildSlotMap(ptn.children[0]->bindings,
+                                    "LogicalPartitionedTopN");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+      const SlotMap& child_slots = slots_res.value();
+
+      auto phys_part = CloneExprList(ptn.partition_by);
+      if (Status st = ResolvePhysicalExprList(phys_part, child_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+
+      auto phys_order = CloneOrderByItems(ptn.order_by);
+      for (BoundOrderByItem& ob : phys_order) {
+        if (Status st = ResolvePhysicalExpr(ob.expr.get(), child_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      // When `partition_by` is empty, `PhysicalPartitionedTopN` emits the
+      // single partition in exact ascending `order_by` order (both in-memory
+      // and in spill fallback), enabling enclosing `ORDER BY` sort elimination!
+      if (ptn.partition_by.empty() && !ptn.order_by.empty()) {
+        out_props = DeriveSortProperties(child.value().props, ptn.order_by);
+      } else {
+        out_props = PhysicalProperties{};
+      }
+
+      phys = std::make_unique<PhysicalPartitionedTopNNode>(
+          ptn.func_kind, ptn.limit_k, std::move(phys_part),
+          std::move(phys_order), ptn.schema, std::move(child.value().node));
+      break;
+    }
+
     case LogicalPlanKind::SORT: {
       const auto& sort = static_cast<const LogicalSort&>(logical);
       const std::optional<OrderSpec> sort_order_opt =

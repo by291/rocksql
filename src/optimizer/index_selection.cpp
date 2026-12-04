@@ -1854,6 +1854,27 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       return node;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
+      std::unordered_set<ColumnBinding> needed;
+      if (parent_needed_bindings != nullptr) {
+        needed = *parent_needed_bindings;
+      }
+      for (const auto& p : ptn.partition_by) {
+        CollectReferencedBindings(p.get(), &needed);
+      }
+      for (const auto& ob : ptn.order_by) {
+        CollectReferencedBindings(ob.expr.get(), &needed);
+      }
+      if (!ptn.children.empty() && ptn.children[0] != nullptr) {
+        ptn.children[0] = SelectIndexesInSubtree(
+            std::move(ptn.children[0]),
+            parent_needed_bindings != nullptr ? &needed : nullptr,
+            preserve_all_columns, ctx);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::LIMIT: {
       if (!node->children.empty()) {
         node->children[0] = SelectIndexesInSubtree(

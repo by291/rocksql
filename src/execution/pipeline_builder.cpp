@@ -724,6 +724,7 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::HASH_AGG:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::TOP_N:
+    case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::DISTINCT: {
       if (!allow_m3) {
         return Status::Error(
@@ -802,6 +803,21 @@ Status BuildPipelineChain(
                                        out_types, exec_ctx),
             std::make_unique<TopNSource>(std::move(state),
                                          std::move(out_types)),
+            std::move(child_src), child_src_plan, std::move(child_ops),
+            std::move(child_op_plans));
+      } else if (node.kind == PhysicalPlanKind::PARTITIONED_TOP_N) {
+        const auto& ptn =
+            static_cast<const PhysicalPartitionedTopNNode&>(node);
+        auto state = std::make_shared<PartitionedTopNState>(
+            ptn.func_kind, ptn.limit_k, exec_ctx, telemetry, &node);
+        std::vector<LogicalType> child_types =
+            ExtractSchemaTypes(ptn.children[0]->schema);
+        emit_breaker(
+            std::make_unique<PartitionedTopNSink>(
+                state, CloneBoundExprs(ptn.partition_by),
+                CloneOrderBy(ptn.order_by), std::move(child_types), exec_ctx),
+            std::make_unique<PartitionedTopNSource>(std::move(state),
+                                                    std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
             std::move(child_op_plans));
       } else {
@@ -1482,6 +1498,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::HASH_AGG:
     case PhysicalPlanKind::STREAM_AGG:
     case PhysicalPlanKind::WINDOW:
+    case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::LIMIT:

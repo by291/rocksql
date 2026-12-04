@@ -321,6 +321,7 @@ bool SubtreeIsPureAndFaultFreeForJoinElim(
     case LogicalPlanKind::DEPENDENT_JOIN:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::LOCK_ROWS:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
@@ -597,6 +598,7 @@ std::optional<BaseColumnOrigin> TraceBaseColumnOrigin(
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::LOCK_ROWS:
       return !node->children.empty()
                  ? TraceBaseColumnOrigin(node->children[0].get(), target)
@@ -2234,8 +2236,9 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       return node;
     }
 
-    case LogicalPlanKind::WINDOW: {
-      auto& win = static_cast<LogicalWindow&>(*node);
+    case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      LogicalPlanNode& win = *node;
       BindingSet child_needed = needed_above;
       bool has_subq = false;
       ForEachLogicalNodeExpr(win, [&](const BoundExpr& expr) {

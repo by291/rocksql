@@ -412,6 +412,7 @@ bool SubtreeAlreadyHasExprConjunct(
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
       return !node->children.empty() &&
              SubtreeAlreadyHasExprConjunct(node->children[0].get(), target,
                                            cte_producers);
@@ -657,6 +658,7 @@ bool SubtreeAlreadyGuaranteesColEqConst(
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
       return !node->children.empty() &&
              SubtreeAlreadyGuaranteesColEqConst(node->children[0].get(),
                                                 binding, col_type, constant,
@@ -908,6 +910,7 @@ bool SubtreeAlreadyGuaranteesColBound(
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
       return !node->children.empty() &&
              SubtreeAlreadyGuaranteesColBound(node->children[0].get(), binding,
                                               col_type, is_lower, target,
@@ -1795,6 +1798,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::RECURSIVE_UNION:

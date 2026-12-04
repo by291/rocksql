@@ -633,6 +633,19 @@ class SignatureHasher {
         break;
       }
 
+      case LogicalPlanKind::PARTITIONED_TOP_N: {
+        const auto& ptn = static_cast<const LogicalPartitionedTopN&>(*node);
+        MixU64(static_cast<uint64_t>(ptn.func_kind));
+        MixU64(static_cast<uint64_t>(ptn.limit_k));
+        MixU64(ptn.partition_by.size());
+        MixU64(ptn.order_by.size());
+        for (const auto& ob : ptn.order_by) {
+          MixBool(ob.is_desc);
+          MixBool(ob.nulls_first);
+        }
+        break;
+      }
+
       case LogicalPlanKind::SORT: {
         const auto& sort = static_cast<const LogicalSort&>(*node);
         MixU64(sort.order_by.size());
@@ -788,6 +801,13 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
 
     if (ctx.config.enable_constraint_rewrites) {
       plan = ApplyConstraintRewritesInPlan(std::move(plan), ctx);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+    }
+
+    if (ctx.config.toggles.enable_partitioned_topn) {
+      plan = RewritePartitionedTopNInPlan(std::move(plan), ctx);
       if (plan == nullptr) {
         return nullptr;
       }

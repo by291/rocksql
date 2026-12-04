@@ -435,7 +435,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       }
       return std::vector<ColumnStatSource>(node.schema.size());
 
-    case PhysicalPlanKind::WINDOW: {
+    case PhysicalPlanKind::WINDOW:
+    case PhysicalPlanKind::PARTITIONED_TOP_N: {
       std::vector<ColumnStatSource> srcs;
       if (!node.children.empty() && node.children[0] != nullptr) {
         srcs = ResolvePhysicalColumnSourcesImpl(*node.children[0], catalog,
@@ -1062,6 +1063,30 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       return CostEstimate{ce.rows, ce.cost + win_cpu, ce.startup_cost};
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(node);
+      if (ptn.children.empty() || ptn.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate ce = EstimateLogicalPlan(*ptn.children[0], ctx);
+      const LogicalProperties& self_props = deriver.Derive(node);
+      const double out_rows = self_props.estimated_rows;
+      const double row_width = EstimateLogicalOutputWidth(*ptn.children[0], deriver);
+      const double mem_bytes = out_rows * (row_width + 64.0);
+      if (ctx.config.work_mem_bytes > 0 &&
+          mem_bytes > static_cast<double>(ctx.config.work_mem_bytes)) {
+        CostEstimate sort_est = EstimateSortCost(
+            ce, params, row_width, ctx.config.work_mem_bytes,
+            /*max_parallel_workers=*/1, /*child_parallel_eligible=*/false);
+        return CostEstimate{out_rows, sort_est.cost, sort_est.cost};
+      }
+      const double log_k = std::log2(
+          std::max(2.0, static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
+      const double cpu = ce.rows * log_k * params.topn_heap_comparison_cost;
+      const double total = ce.cost + cpu;
+      return CostEstimate{out_rows, total, total};
+    }
+
     case LogicalPlanKind::SET_OP: {
       const auto& s = static_cast<const LogicalSetOp&>(node);
       if (s.children.size() < 2 || s.children[0] == nullptr ||
@@ -1531,6 +1556,49 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           rows * 1.2 * static_cast<double>(std::max<size_t>(1, win.windows.size()));
       return CostEstimate{rows, win.children[0]->estimated_cost + win_cpu,
                           win.children[0]->estimated_startup_cost};
+    }
+
+    case PhysicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const PhysicalPartitionedTopNNode&>(node);
+      if (ptn.children.empty() || ptn.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& child = *ptn.children[0];
+      const CostEstimate ce{child.estimated_rows, child.estimated_cost,
+                            child.estimated_startup_cost};
+      double part_ndv = 1.0;
+      if (!ptn.partition_by.empty()) {
+        const auto child_srcs = ResolvePhysicalColumnSourcesRoot(
+            child, catalog, ctx.physical_cte_stats);
+        std::vector<const BoundExpr*> part_exprs;
+        part_exprs.reserve(ptn.partition_by.size());
+        for (const auto& p : ptn.partition_by) {
+          part_exprs.push_back(p.get());
+        }
+        part_ndv = EstimateMultiColDistinctRowsPhysical(
+            part_exprs, child_srcs, child.estimated_rows,
+            sel_cfg.enable_extended_stats, /*unknown_col_default_ndv=*/10.0);
+      }
+      const double out_rows = std::min(
+          child.estimated_rows,
+          std::max(1.0,
+                   part_ndv *
+                       static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
+      const double row_width = EstimatePhysicalOutputWidth(child, ctx);
+      const double mem_bytes = out_rows * (row_width + 64.0);
+      if (ctx.config.work_mem_bytes > 0 &&
+          mem_bytes > static_cast<double>(ctx.config.work_mem_bytes)) {
+        CostEstimate sort_est = EstimateSortCost(
+            ce, params, row_width, ctx.config.work_mem_bytes,
+            /*max_parallel_workers=*/1, /*child_parallel_eligible=*/false);
+        return CostEstimate{out_rows, sort_est.cost, sort_est.cost};
+      }
+      const double log_k = std::log2(
+          std::max(2.0, static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
+      const double cpu = child.estimated_rows * log_k *
+                         params.topn_heap_comparison_cost;
+      const double total = child.estimated_cost + cpu;
+      return CostEstimate{out_rows, total, total};
     }
 
     case PhysicalPlanKind::SET_OP: {
@@ -2746,6 +2814,7 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::DEPENDENT_JOIN:
@@ -2829,6 +2898,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::WORK_TABLE_SCAN:
     case PhysicalPlanKind::RECURSIVE_UNION:
     case PhysicalPlanKind::WINDOW:
+    case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::SET_OP:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::MERGE_JOIN:

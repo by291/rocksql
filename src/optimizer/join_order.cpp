@@ -2467,6 +2467,23 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       return node;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
+      if (!ptn.children.empty() && ptn.children[0] != nullptr) {
+        ptn.children[0] =
+            OptimizeNode(std::move(ptn.children[0]), OrderSpec{}, ctx);
+        if (!ptn.schema.empty() && !ptn.bindings.empty()) {
+          ColumnSchema rank_sch = ptn.schema.back();
+          ColumnBinding rank_b = ptn.bindings.back();
+          ptn.schema = ptn.children[0]->schema;
+          ptn.bindings = ptn.children[0]->bindings;
+          ptn.schema.push_back(std::move(rank_sch));
+          ptn.bindings.push_back(rank_b);
+        }
+      }
+      return node;
+    }
+
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
       if (!proj.children.empty() && proj.children[0] != nullptr) {

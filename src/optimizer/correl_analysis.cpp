@@ -504,6 +504,7 @@ bool IsGuaranteedAtMostOneRowPlan(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
       return !node->children.empty() &&
              IsGuaranteedAtMostOneRowPlan(node->children[0].get());
     case LogicalPlanKind::CTE_ANCHOR:

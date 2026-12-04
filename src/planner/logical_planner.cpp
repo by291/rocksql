@@ -739,6 +739,16 @@ void CollectLogicalPlanOuterBindings(const LogicalPlanNode& node,
       }
       break;
     }
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(node);
+      for (const auto& p : ptn.partition_by) {
+        visit_e(p.get());
+      }
+      for (const auto& ob : ptn.order_by) {
+        visit_e(ob.expr.get());
+      }
+      break;
+    }
     case LogicalPlanKind::SORT:
       for (const auto& ob : static_cast<const LogicalSort&>(node).order_by) {
         visit_e(ob.expr.get());
@@ -875,6 +885,16 @@ void ShiftRemainingOuterDepthsInPlan(
       }
       for (auto& w : win.windows) {
         shift_e(w.get());
+      }
+      break;
+    }
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(node);
+      for (auto& p : ptn.partition_by) {
+        shift_e(p.get());
+      }
+      for (auto& ob : ptn.order_by) {
+        shift_e(ob.expr.get());
       }
       break;
     }

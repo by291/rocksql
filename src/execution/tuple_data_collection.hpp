@@ -180,7 +180,8 @@ class RowLayout {
   [[nodiscard]] int CompareVectorsToCompactRow(
       std::span<const Vector> key_vecs, size_t row_idx,
       const uint8_t* compact_row,
-      std::span<const SortOrderSpec> order_specs) const;
+      std::span<const SortOrderSpec> order_specs,
+      size_t col_offset = 0) const;
 
   // Zero-copy PG-exact comparison of two `Vector` cells sharing an identical
   // `LogicalType`, honoring `is_desc` and `nulls_first` across all 13 scalar

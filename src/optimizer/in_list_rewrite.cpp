@@ -642,6 +642,15 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
       return node;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
+      if (!ptn.children.empty() && ptn.children[0] != nullptr) {
+        ptn.children[0] =
+            RewriteRecursive(std::move(ptn.children[0]), OrderSpec{}, ctx);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::FILTER: {
       auto filter = std::unique_ptr<LogicalFilter>(
           static_cast<LogicalFilter*>(node.release()));

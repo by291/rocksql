@@ -1297,6 +1297,52 @@ std::string FormatNodeLine(
                          fmt::join(clauses, " "));
     }
 
+    case PhysicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const PhysicalPartitionedTopNNode&>(node);
+      const std::vector<ColumnSchema>* child_schema =
+          (!ptn.children.empty() && ptn.children[0] != nullptr)
+              ? &ptn.children[0]->schema
+              : nullptr;
+
+      std::string_view fn_name = "ROW_NUMBER";
+      if (ptn.func_kind == PartitionedTopNFunc::RANK) {
+        fn_name = "RANK";
+      } else if (ptn.func_kind == PartitionedTopNFunc::DENSE_RANK) {
+        fn_name = "DENSE_RANK";
+      }
+
+      std::vector<std::string> clauses;
+      if (!ptn.partition_by.empty()) {
+        std::vector<std::string> p_strs;
+        p_strs.reserve(ptn.partition_by.size());
+        for (const auto& p : ptn.partition_by) {
+          p_strs.push_back(
+              FormatBoundExpr(p.get(), child_schema, false, subplan_labels));
+        }
+        clauses.push_back(
+            fmt::format("PARTITION BY {}", fmt::join(p_strs, ", ")));
+      }
+      if (!ptn.order_by.empty()) {
+        std::vector<std::string> o_strs;
+        o_strs.reserve(ptn.order_by.size());
+        for (const BoundOrderByItem& ob : ptn.order_by) {
+          o_strs.push_back(fmt::format(
+              "{} {} {}",
+              FormatBoundExpr(ob.expr.get(), child_schema, false,
+                              subplan_labels),
+              ob.is_desc ? "DESC" : "ASC",
+              ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
+        }
+        clauses.push_back(fmt::format("ORDER BY {}", fmt::join(o_strs, ", ")));
+      }
+
+      if (clauses.empty()) {
+        return fmt::format("PartitionedTopN [{}, k={}]", fn_name, ptn.limit_k);
+      }
+      return fmt::format("PartitionedTopN [{}, k={}, {}]", fn_name, ptn.limit_k,
+                         fmt::join(clauses, " "));
+    }
+
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);
       const std::string_view tbl =

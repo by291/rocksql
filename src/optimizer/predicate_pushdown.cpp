@@ -365,6 +365,22 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
       return false;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(*node);
+      for (const auto& p : ptn.partition_by) {
+        if (ExprContainsVolatileScalar(p.get())) return true;
+      }
+      for (const auto& ob : ptn.order_by) {
+        if (ExprContainsVolatileScalar(ob.expr.get())) return true;
+      }
+      for (const auto& child : node->children) {
+        if (HasSubqueryPushdownBarrier(child.get())) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     case LogicalPlanKind::SUBQUERY:
       // Stop inspecting at nested subquery boundaries; each LogicalSubquery
       // decides independently when `PushDownRecursive` reaches it.
@@ -1195,6 +1211,71 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         const bool child_guard = has_above_guard || !keep_above.empty();
         win.children[0] = PushDownRecursive(
             std::move(win.children[0]), std::move(push_down), child_guard);
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+    }
+
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
+
+      // Identical partition-boundary rule to `LogicalWindow`: only non-volatile
+      // subquery-free predicates referencing strictly `partition_by` columns
+      // (and SQL-equality-congruent for non-exact types) may push below.
+      std::unordered_set<ColumnBinding> part_bindings;
+      std::unordered_set<ColumnBinding> non_exact_part;
+      for (const auto& p : ptn.partition_by) {
+        if (p != nullptr && p->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(*p);
+          if (ref.binding.IsValid()) {
+            part_bindings.insert(ref.binding);
+            if (!IsExactFdType(ref.return_type)) {
+              non_exact_part.insert(ref.binding);
+            }
+          }
+        }
+      }
+
+      std::vector<std::unique_ptr<BoundExpr>> push_down;
+      std::vector<std::unique_ptr<BoundExpr>> keep_above;
+
+      for (auto& pred : incoming_preds) {
+        bool can_push = !part_bindings.empty() && pred != nullptr &&
+                        !ExprContainsVolatileScalar(pred.get()) &&
+                        !ExprContainsSubquery(pred.get());
+        if (can_push) {
+          std::unordered_set<ColumnBinding> refs;
+          VisitBoundExpr(*pred, [&](const BoundExpr& n) {
+            if (n.kind == BoundExprKind::COLUMN_REF) {
+              refs.insert(static_cast<const BoundColumnRefExpr&>(n).binding);
+            }
+            return true;
+          });
+          if (refs.empty()) {
+            can_push = false;
+          } else {
+            for (const ColumnBinding& b : refs) {
+              if (!part_bindings.contains(b)) {
+                can_push = false;
+                break;
+              }
+            }
+          }
+          if (can_push &&
+              !IsCongruentForSqlEquality(pred.get(), non_exact_part)) {
+            can_push = false;
+          }
+        }
+        if (can_push) {
+          push_down.push_back(std::move(pred));
+        } else {
+          keep_above.push_back(std::move(pred));
+        }
+      }
+
+      if (!ptn.children.empty() && ptn.children[0] != nullptr) {
+        const bool child_guard = has_above_guard || !keep_above.empty();
+        ptn.children[0] = PushDownRecursive(
+            std::move(ptn.children[0]), std::move(push_down), child_guard);
       }
       return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
     }

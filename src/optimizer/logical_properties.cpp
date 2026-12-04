@@ -2325,6 +2325,60 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return out;
     }
 
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& ptn = static_cast<const LogicalPartitionedTopN&>(node);
+      if (ptn.children.empty() || ptn.children[0] == nullptr) {
+        return LogicalProperties{.estimated_rows = 0.0,
+                                 .known_empty = true,
+                                 .max_one_row = true};
+      }
+
+      LogicalProperties out = Derive(*ptn.children[0]);
+      if (!out.known_empty) {
+        double part_ndv = 1.0;
+        if (!ptn.partition_by.empty()) {
+          std::vector<const BoundExpr*> part_exprs;
+          part_exprs.reserve(ptn.partition_by.size());
+          for (const auto& p : ptn.partition_by) {
+            part_exprs.push_back(p.get());
+          }
+          part_ndv = EstimateMultiColDistinctRowsLogical(
+              part_exprs, out.column_stats, out.estimated_rows,
+              sel_cfg_.enable_extended_stats,
+              /*unknown_col_default_ndv=*/10.0);
+        }
+        const double est_cap =
+            part_ndv * static_cast<double>(std::max<int64_t>(1, ptn.limit_k));
+        out.estimated_rows = std::min(out.estimated_rows, std::max(1.0, est_cap));
+        if (ptn.partition_by.empty() && ptn.limit_k <= 1 &&
+            ptn.func_kind == PartitionedTopNFunc::ROW_NUMBER) {
+          out.max_one_row = true;
+        }
+      }
+
+      if (!ptn.bindings.empty()) {
+        const ColumnBinding rank_b = ptn.bindings.back();
+        out.non_null_bindings.insert(rank_b);
+        if (ptn.func_kind == PartitionedTopNFunc::ROW_NUMBER) {
+          std::vector<ColumnBinding> part_bindings;
+          bool part_all_direct = true;
+          for (const auto& p : ptn.partition_by) {
+            if (const auto* ref = AsDirectColRef(p.get())) {
+              part_bindings.push_back(ref->binding);
+            } else {
+              part_all_direct = false;
+              break;
+            }
+          }
+          if (part_all_direct) {
+            part_bindings.push_back(rank_b);
+            out.unique_keys.push_back(UniqueKey{std::move(part_bindings), false});
+          }
+        }
+      }
+      return out;
+    }
+
     case LogicalPlanKind::DISTINCT: {
       const auto& dist = static_cast<const LogicalDistinct&>(node);
       if (dist.children.empty() || dist.children[0] == nullptr) {

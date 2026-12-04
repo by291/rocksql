@@ -82,6 +82,7 @@ add_library(rocksql_core STATIC
   src/optimizer/in_list_rewrite.cpp
   src/optimizer/constraint_rewrites.cpp
   src/optimizer/eager_aggregation.cpp
+  src/optimizer/partitioned_topn.cpp
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
   src/optimizer/logical_properties.cpp
@@ -120,6 +121,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/limit.cpp
   src/execution/operators/sort.cpp
   src/execution/operators/topn.cpp
+  src/execution/operators/partitioned_topn.cpp
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg.cpp
   src/execution/operators/stream_agg.cpp

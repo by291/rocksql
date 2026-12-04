@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "execution/memory_manager.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"
@@ -471,6 +472,265 @@ TEST(Phase45aEagerAggAndTopNTest,
     auto p = OptimizeSqlWithStats(*db, sql_fault, &st, true);
     EXPECT_EQ(st.eager_agg_rewrites, 0u);
   }
+}
+
+// =============================================================================
+// Task 2: Partitioned Top-N (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, Spill)
+// =============================================================================
+
+std::string ExplainPlan(Session& sess, std::string_view sql) {
+  auto qr = ExecQuery(sess, "EXPLAIN " + std::string(sql));
+  std::string out;
+  for (const auto& row : qr.rows) {
+    if (!row.empty()) {
+      out += row[0].ToPgText();
+      out += '\n';
+    }
+  }
+  return out;
+}
+
+QueryResult AssertPartitionedTopNMatchesBaseline(Session& sess,
+                                                 std::string_view sql) {
+  ExecOk(sess, "SET enable_partitioned_topn = off");
+  QueryResult base = ExecQuery(sess, sql);
+  ExecOk(sess, "SET enable_partitioned_topn = on");
+  QueryResult opt = ExecQuery(sess, sql);
+  EXPECT_EQ(RowsToStrings(opt), RowsToStrings(base))
+      << "Partitioned Top-N mismatch for SQL:\n"
+      << sql;
+  return opt;
+}
+
+TEST(Phase45aEagerAggAndTopNTest,
+     PartitionedTopNRowNumberRankDenseRankAndTieEviction) {
+  auto db = OpenFreshDb("rocksql_p45a_ptopn_core");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE scores ("
+         "  id INT PRIMARY KEY, "
+         "  dept TEXT, "
+         "  val INT NOT NULL"
+         ")");
+  // Carefully craft tie sequences including:
+  //   - dept 'A': val = 10, 20, 10, 30 (arriving 10 then 20 then 10 MUST evict
+  //     20 for RANK <= 2!)
+  //   - dept 'B': val = 10, 20, 20, 20, 30 (keeps all three 20s at rank 2!)
+  //   - dept 'C': val = 5, 5, 5, 10 (keeps all three 5s at rank 1 for RANK <= 2
+  //     and keeps 5,5,5,10 for DENSE_RANK <= 2!)
+  //   - dept NULL: val = 100, 50, 50, 10 (NULL partition grouping!)
+  ExecOk(sess,
+         "INSERT INTO scores VALUES "
+         "(1, 'A', 10), (2, 'A', 20), (3, 'A', 10), (4, 'A', 30), "
+         "(5, 'B', 10), (6, 'B', 20), (7, 'B', 20), (8, 'B', 20), (9, 'B', 30), "
+         "(10, 'C', 5), (11, 'C', 5), (12, 'C', 5), (13, 'C', 10), "
+         "(14, NULL, 100), (15, NULL, 50), (16, NULL, 50), (17, NULL, 10)");
+
+  // 1. ROW_NUMBER() <= 2
+  {
+    const std::string sql =
+        "SELECT dept, id, val, rn FROM ("
+        "  SELECT dept, id, val, "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id ASC) AS rn "
+        "  FROM scores"
+        ") s WHERE rn <= 2 ORDER BY dept NULLS LAST, rn, id";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=2"), std::string::npos)
+        << exp;
+    EXPECT_EQ(exp.find("Window ["), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+
+    // Toggle OFF falls back to Window.
+    ExecOk(sess, "SET enable_partitioned_topn = off");
+    const std::string exp_off = ExplainPlan(sess, sql);
+    EXPECT_EQ(exp_off.find("PartitionedTopN"), std::string::npos) << exp_off;
+    EXPECT_NE(exp_off.find("Window ["), std::string::npos) << exp_off;
+    ExecOk(sess, "SET enable_partitioned_topn = on");
+  }
+
+  // 2. RANK() <= 2 (tie eviction + boundary peer retention)
+  {
+    const std::string sql =
+        "SELECT dept, id, val, rk FROM ("
+        "  SELECT dept, id, val, "
+        "         RANK() OVER (PARTITION BY dept ORDER BY val ASC) AS rk "
+        "  FROM scores"
+        ") s WHERE rk <= 2 ORDER BY dept NULLS LAST, rk, id";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [RANK, k=2"), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+  }
+
+  // 3. DENSE_RANK() <= 2
+  {
+    const std::string sql =
+        "SELECT dept, id, val, drk FROM ("
+        "  SELECT dept, id, val, "
+        "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY val ASC) AS drk "
+        "  FROM scores"
+        ") s WHERE drk <= 2 ORDER BY dept NULLS LAST, drk, id";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [DENSE_RANK, k=2"), std::string::npos)
+        << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+  }
+
+  // 4. Residual `= 2` filter (uses k=2 and retains `= 2`)
+  {
+    const std::string sql =
+        "SELECT dept, id, val, rn FROM ("
+        "  SELECT dept, id, val, "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id ASC) AS rn "
+        "  FROM scores"
+        ") s WHERE rn = 2 ORDER BY dept NULLS LAST, id";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=2"), std::string::npos)
+        << exp;
+    EXPECT_NE(exp.find("Filter"), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+  }
+
+  // 5. Strict `< 3` equivalent to `<= 2` and `= 1` unwraps Filter completely
+  {
+    const std::string sql_eq1 =
+        "SELECT dept, val, rn FROM ("
+        "  SELECT dept, val, "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val ASC, id ASC) AS rn "
+        "  FROM scores"
+        ") s WHERE rn = 1 ORDER BY dept NULLS LAST";
+    const std::string exp = ExplainPlan(sess, sql_eq1);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=1"), std::string::npos)
+        << exp;
+    EXPECT_EQ(exp.find("Filter"), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql_eq1);
+  }
+}
+
+TEST(Phase45aEagerAggAndTopNTest,
+     PartitionedTopNEmptyOrderByEmptyPartSortElimAndZeroKGuard) {
+  auto db = OpenFreshDb("rocksql_p45a_ptopn_edge");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, v INT NOT NULL)");
+  ExecOk(sess,
+         "INSERT INTO items VALUES "
+         "(1, 1, 50), (2, 1, 20), (3, 1, 40), "
+         "(4, 2, 10), (5, 2, 30), (6, 2, 0)");
+
+  // 1. Empty ORDER BY: ROW_NUMBER keeps K rows per partition; RANK keeps all
+  //    rows as rank 1.
+  {
+    const std::string sql_rn =
+        "SELECT grp, COUNT(*) FROM ("
+        "  SELECT grp, ROW_NUMBER() OVER (PARTITION BY grp) AS rn FROM items"
+        ") s WHERE rn <= 2 GROUP BY grp ORDER BY grp";
+    const std::string exp = ExplainPlan(sess, sql_rn);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=2"), std::string::npos)
+        << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql_rn);
+
+    const std::string sql_rk =
+        "SELECT grp, COUNT(*) FROM ("
+        "  SELECT grp, RANK() OVER (PARTITION BY grp) AS rk FROM items"
+        ") s WHERE rk <= 1 GROUP BY grp ORDER BY grp";
+    const std::string exp_rk = ExplainPlan(sess, sql_rk);
+    EXPECT_NE(exp_rk.find("PartitionedTopN [RANK, k=1"), std::string::npos)
+        << exp_rk;
+    auto qr = AssertPartitionedTopNMatchesBaseline(sess, sql_rk);
+    ASSERT_EQ(qr.rows.size(), 2u);
+    EXPECT_EQ(qr.rows[0][1].GetInt8(), 3);
+    EXPECT_EQ(qr.rows[1][1].GetInt8(), 3);
+  }
+
+  // 2. Empty PARTITION BY exposes ORDER BY to eliminate enclosing Sort!
+  {
+    const std::string sql_global =
+        "SELECT id, v, rn FROM ("
+        "  SELECT id, v, ROW_NUMBER() OVER (ORDER BY v DESC, id ASC) AS rn "
+        "  FROM items"
+        ") s WHERE rn <= 3 ORDER BY v DESC, id ASC";
+    const std::string exp = ExplainPlan(sess, sql_global);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=3"), std::string::npos)
+        << exp;
+    EXPECT_EQ(exp.find("Sort ("), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql_global);
+  }
+
+  // 3. `effective_k <= 0` returns 0 rows cleanly.
+  {
+    const std::string sql_zero =
+        "SELECT id FROM ("
+        "  SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY v) AS rn "
+        "  FROM items"
+        ") s WHERE rn <= 0";
+    auto qr = AssertPartitionedTopNMatchesBaseline(sess, sql_zero);
+    EXPECT_TRUE(qr.rows.empty());
+  }
+}
+
+TEST(Phase45aEagerAggAndTopNTest,
+     PartitionedTopNWorkMemSpillFallbackAndZeroMemoryLeak) {
+  auto db = OpenFreshDb("rocksql_p45a_ptopn_spill");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE wide_scores ("
+         "  id INT PRIMARY KEY, "
+         "  dept INT NOT NULL, "
+         "  score INT NOT NULL, "
+         "  payload TEXT NOT NULL"
+         ")");
+  // 1200 rows across 300 partitions with ~200B text payload (~280 KB total),
+  // exceeding `work_mem = '64kB'` cleanly and exercising `SortRun 0` spill!
+  ExecOk(sess,
+         "INSERT INTO wide_scores "
+         "SELECT g, g % 300, (g * 37) % 13, repeat('x', 200) || CAST(g AS TEXT) "
+         "FROM generate_series(1, 1200) AS g");
+
+  ExecOk(sess, "SET work_mem = '64kB'");
+
+  const std::vector<std::string> queries = {
+      "SELECT dept, id, score, rn FROM ("
+      "  SELECT dept, id, score, payload, "
+      "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn "
+      "  FROM wide_scores"
+      ") s WHERE rn <= 2 ORDER BY dept, rn, id",
+      "SELECT dept, id, score, rk FROM ("
+      "  SELECT dept, id, score, payload, "
+      "         RANK() OVER (PARTITION BY dept ORDER BY score DESC) AS rk "
+      "  FROM wide_scores"
+      ") s WHERE rk <= 2 ORDER BY dept, rk, id",
+      "SELECT dept, id, score, drk FROM ("
+      "  SELECT dept, id, score, payload, "
+      "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY score DESC) AS drk "
+      "  FROM wide_scores"
+      ") s WHERE drk <= 2 ORDER BY dept, drk, id",
+  };
+
+  for (const std::string& sql : queries) {
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+
+    // Verify EXPLAIN ANALYZE executes cleanly and records spill under 64kB.
+    auto qr = ExecQuery(sess, "EXPLAIN ANALYZE " + sql);
+    std::string plan_text;
+    for (const auto& row : qr.rows) {
+      if (!row.empty()) {
+        plan_text += row[0].ToPgText();
+        plan_text += '\n';
+      }
+    }
+    EXPECT_NE(plan_text.find("PartitionedTopN"), std::string::npos)
+        << plan_text;
+    EXPECT_NE(plan_text.find("spill="), std::string::npos) << plan_text;
+  }
+
+  // Zero memory leaked in MemoryManager after all spilled queries complete.
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
 }  // namespace

@@ -163,6 +163,8 @@ struct PushedPlan {
     case LogicalPlanKind::WINDOW:
       return !node->children.empty() &&
              CanPushDependentJoin(node->children[0].get(), widened_ctes);
+    case LogicalPlanKind::PARTITIONED_TOP_N:
+      return false;
 
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(*node);

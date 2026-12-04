@@ -13,9 +13,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "binder/bound_stmt.hpp"
@@ -26,6 +28,7 @@
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/tuple_data_collection.hpp"
+#include "planner/logical_plan.hpp"
 #include "txn/spill_store.hpp"
 
 namespace rocksql {
@@ -306,6 +309,174 @@ class TopNSource final : public PhysicalSource {
   std::optional<int64_t> remaining_limit_;
   DataChunk fallback_chunk_;
   bool fallback_chunk_init_ = false;
+};
+
+// =============================================================================
+// Partitioned Top-N (`ROW_NUMBER` / `RANK` / `DENSE_RANK` `<= K`)
+// =============================================================================
+
+// Shared per-partition bounded Top-K & spill-fallback state owned jointly by
+// `PartitionedTopNSink` and `PartitionedTopNSource`.
+//
+// Member Destruction Order Invariant:
+//   `tracker` is declared FIRST so all partition buckets, finalized output
+//   rows, and `fallback_sort` release tracked bytes before `tracker` destructs.
+struct PartitionedTopNState {
+  enum class Mode : uint8_t {
+    IN_MEMORY = 0,
+    FALLBACK_SORT = 1,
+  };
+
+  struct RowEntry {
+    RowLayout::RowBuffer row;
+    uint64_t seq = 0;
+    uint64_t tracked_bytes = 0;
+  };
+
+  struct PeerKeyLess {
+    const RowLayout* layout = nullptr;
+    size_t part_key_count = 0;
+    const std::vector<SortOrderSpec>* order_specs = nullptr;
+
+    [[nodiscard]] bool operator()(const uint8_t* lhs,
+                                  const uint8_t* rhs) const;
+  };
+
+  struct PartitionBucket {
+    uint64_t bucket_tracked_bytes = 0;
+
+    // Used for `ROW_NUMBER` (bounded max-heap when `O > 0`, first-K vector when
+    // `O == 0`) and for `RANK`/`DENSE_RANK` when `O == 0` (all rank-1 peers).
+    std::vector<std::unique_ptr<RowEntry>> rows;
+
+    // Used for `RANK` and `DENSE_RANK` when `O > 0`: ordered map of peer groups
+    // from best key (`begin()`) to worst key (`rbegin()`).
+    std::map<const uint8_t*, std::vector<std::unique_ptr<RowEntry>>, PeerKeyLess>
+        peer_groups;
+    uint64_t total_rows = 0;
+
+    explicit PartitionBucket(PeerKeyLess comp) : peer_groups(comp) {}
+  };
+
+  struct EmittedRow {
+    std::unique_ptr<RowEntry> entry;
+    int64_t rank = 1;
+  };
+
+  PartitionedTopNState(PartitionedTopNFunc fk, int64_t k,
+                       const ExecContext* ctx = nullptr,
+                       detail::PipelineTelemetryTable* tel = nullptr,
+                       const PhysicalPlanNode* node = nullptr);
+  ~PartitionedTopNState() noexcept;
+
+  PartitionedTopNState(const PartitionedTopNState&) = delete;
+  PartitionedTopNState& operator=(const PartitionedTopNState&) = delete;
+
+  void ReleaseInMemoryState() noexcept;
+  void ReportTelemetry() noexcept;
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+
+  PartitionedTopNFunc func_kind = PartitionedTopNFunc::ROW_NUMBER;
+  int64_t limit_k = 1;
+  Mode mode = Mode::IN_MEMORY;
+
+  // Layout is `[part_keys[0..P-1], order_keys[0..O-1], child_payload[0..C-1]]`,
+  // matching `fallback_sort->layout` identically for zero-copy `SortRun 0`
+  // spill handoff.
+  RowLayout layout;
+  size_t num_part_keys = 0;
+  size_t num_order_keys = 0;
+  size_t num_payload = 0;
+  std::vector<SortOrderSpec> part_specs;
+  std::vector<SortOrderSpec> order_specs;
+  std::vector<SortOrderSpec> combined_specs;
+
+  // In-memory hash table of partitions (`part_hash -> buckets`).
+  std::unordered_map<uint64_t, std::vector<std::unique_ptr<PartitionBucket>>>
+      partitions;
+  // Ordered list of buckets (preserving insertion order for deterministic
+  // emission and single-bucket iteration when `num_part_keys == 0`).
+  std::vector<PartitionBucket*> bucket_order;
+  uint64_t next_seq = 0;
+
+  // Finalized in-memory output stream `(entry, rank)`.
+  std::vector<EmittedRow> finalized_rows;
+  size_t finalized_cursor = 0;
+
+  // External spill fallback sort state (`telemetry = nullptr`).
+  std::shared_ptr<SortState> fallback_sort;
+
+  uint64_t reported_spilled_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+  bool finalized = false;
+  bool closed = false;
+};
+
+// Single-threaded O(N log K) hash-partitioned Top-N sink with exact `RANK` /
+// `DENSE_RANK` tie handling and `SortRun 0` `work_mem` spill fallback.
+class PartitionedTopNSink final : public PhysicalSink {
+ public:
+  PartitionedTopNSink(std::shared_ptr<PartitionedTopNState> state,
+                      std::vector<std::unique_ptr<BoundExpr>> partition_by,
+                      std::vector<BoundOrderByItem> order_by,
+                      std::vector<LogicalType> child_types,
+                      const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  [[nodiscard]] std::vector<BoundOrderByItem> BuildFallbackSortItems() const;
+  [[nodiscard]] Status FlushPartitionsToSortRun(SortState* dst_sort);
+  [[nodiscard]] Result<SinkResult> TransitionToSpillFallback(
+      const DataChunk& chunk, size_t trigger_row);
+  [[nodiscard]] PartitionedTopNState::PartitionBucket* FindOrCreateBucket(
+      std::span<const Vector> part_vecs, size_t row_idx, uint64_t part_hash);
+
+  std::shared_ptr<PartitionedTopNState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> partition_by_;
+  std::vector<BoundOrderByItem> order_by_;
+  std::vector<LogicalType> child_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::unique_ptr<SortSink> fallback_sink_;
+  std::string jsonb_hash_scratch_;
+};
+
+// Streaming source emitting `[child_payload..., rank_col]` rows from either
+// the finalized in-memory Top-K partitions or the sorted spill fallback.
+class PartitionedTopNSource final : public PhysicalSource {
+ public:
+  PartitionedTopNSource(std::shared_ptr<PartitionedTopNState> state,
+                        std::vector<LogicalType> output_types);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  [[nodiscard]] Status ProcessFallbackRow(const uint8_t* cur_row,
+                                          DataChunk* chunk, size_t* out_rows);
+
+  std::shared_ptr<PartitionedTopNState> state_;
+  std::vector<LogicalType> output_types_;
+
+  // Streaming state for `FALLBACK_SORT` rank computation.
+  size_t fallback_in_mem_cursor_ = 0;
+  bool has_prev_ = false;
+  RowLayout::RowBuffer prev_row_;
+  std::string prev_serialize_scratch_;
+  int64_t row_in_part_ = 0;
+  int64_t current_rank_ = 0;
+  bool part_exhausted_ = false;
 };
 
 }  // namespace rocksql
