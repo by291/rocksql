@@ -21,13 +21,16 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
@@ -37,7 +40,9 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
@@ -1012,6 +1017,182 @@ TEST(Phase43aExtendedStatsTest,
     optimizer_detail::ClearPinnedConstantsPhysical(&sj_srcs);
     EXPECT_EQ(sj_srcs[0].scan_instance_id, 0u);
     EXPECT_EQ(sj_srcs[1].scan_instance_id, 0u);
+  }
+}
+
+TEST(Phase43aExtendedStatsTest,
+     MultiColGroupByAndDistinctNdistinctLogicalAndPhysical) {
+  auto dir = MakeFreshDir("task5_groupby_distinct");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  // Create a 1,000-row table with:
+  //   - `city` (20 values: 0..19) functionally determining `province` (10 values:
+  //     city / 2), so exact joint `ndistinct(city, province) == 20`, while
+  //     independent product `ndv(city) * ndv(province) == 200`.
+  //   - `category` (5 values: 0..4), independent of `(city, province)`.
+  //   - `score` (0..999), uniform for upstream filtering (`WHERE score < 10`).
+  ExecOk(*sess,
+         "CREATE TABLE geo ("
+         "  id INT PRIMARY KEY,"
+         "  city INT NOT NULL,"
+         "  province INT NOT NULL,"
+         "  category INT NOT NULL,"
+         "  score INT NOT NULL"
+         ")");
+  ExecOk(*sess,
+         "INSERT INTO geo "
+         "SELECT g, (g % 20), ((g % 20) / 2), ((g / 20) % 5), (g - 1) "
+         "FROM generate_series(1, 1000) AS g");
+
+  // Also create an unanalyzed table to verify `DISTINCT` 0.7x fallback.
+  ExecOk(*sess, "CREATE TABLE unan (a INT, b INT)");
+  ExecOk(*sess,
+         "INSERT INTO unan SELECT g % 10, g % 5 "
+         "FROM generate_series(1, 100) AS g");
+
+  ExecOk(*sess,
+         "CREATE STATISTICS geo_cp_stat (ndistinct) ON city, province FROM geo");
+  ExecOk(*sess, "ANALYZE geo");
+
+  auto build_logical = [&](const std::string& sql) {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    EXPECT_TRUE(bound.ok()) << bound.status().message();
+    auto plan = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(plan.ok()) << plan.status().message();
+    return std::move(plan.value());
+  };
+
+  auto extract_explain_rows = [&](const std::string& sql,
+                                  const std::string& op_name) -> double {
+    QueryResult qr = ExecOk(*sess, "EXPLAIN " + sql);
+    std::regex re(op_name + R"([^\n]*rows=([0-9]+(?:\.[0-9]+)?))");
+    for (const auto& row : qr.rows) {
+      if (row.empty() || row[0].IsNull()) {
+        continue;
+      }
+      const std::string line = row[0].GetText();
+      std::smatch m;
+      if (std::regex_search(line, m, re)) {
+        return std::stod(m[1].str());
+      }
+    }
+    ADD_FAILURE() << "Operator '" << op_name << "' not found in EXPLAIN for: "
+                  << sql;
+    return -1.0;
+  };
+
+  // 1. `GROUP BY city, province`: both LogicalPropertyDeriver AND Physical
+  //    EXPLAIN (`HashAgg`) must report ~20 rows (not 200).
+  {
+    const std::string q =
+        "SELECT city, province, COUNT(*) FROM geo GROUP BY city, province";
+    auto lp = build_logical(q);
+    LogicalPropertyDeriver d_on(db->catalog(),
+                                std::numeric_limits<uint64_t>::max(), nullptr,
+                                SelectivityConfig{true, true});
+    EXPECT_NEAR(d_on.Derive(*lp).estimated_rows, 20.0, 2.0);
+
+    const double phys_rows = extract_explain_rows(q, "HashAgg");
+    EXPECT_NEAR(phys_rows, 20.0, 2.0);
+  }
+
+  // 2. `GROUP BY city, province, category`: greedy cover uses `ndistinct(city,
+  //    province) = 20` * `ndv(category) = 5` == 100 (not 20 * 10 * 5 = 1000).
+  {
+    const std::string q =
+        "SELECT city, province, category, COUNT(*) FROM geo "
+        "GROUP BY city, province, category";
+    auto lp = build_logical(q);
+    LogicalPropertyDeriver d_on(db->catalog(),
+                                std::numeric_limits<uint64_t>::max(), nullptr,
+                                SelectivityConfig{true, true});
+    EXPECT_NEAR(d_on.Derive(*lp).estimated_rows, 100.0, 5.0);
+
+    const double phys_rows = extract_explain_rows(q, "HashAgg");
+    EXPECT_NEAR(phys_rows, 100.0, 5.0);
+  }
+
+  // 3. Upstream filter `WHERE score < 10` (child_rows ~ 10): Cardenas / Yao
+  //    occupancy scaling produces smooth `20 * (1 - (1 - 1/20)^10) ~= 8.03`
+  //    strictly in `[1, min(child_rows, 20)]`.
+  {
+    const std::string q =
+        "SELECT city, province, COUNT(*) FROM geo "
+        "WHERE score < 10 GROUP BY city, province";
+    auto lp = build_logical(q);
+    LogicalPropertyDeriver d_on(db->catalog(),
+                                std::numeric_limits<uint64_t>::max(), nullptr,
+                                SelectivityConfig{true, true});
+    const double log_rows = d_on.Derive(*lp).estimated_rows;
+    const double expected =
+        20.0 * (-std::expm1(10.0 * std::log1p(-1.0 / 20.0)));
+    EXPECT_NEAR(log_rows, expected, 1.5);
+    EXPECT_LT(log_rows, 10.0);
+
+    const double phys_rows = extract_explain_rows(q, "HashAgg");
+    EXPECT_NEAR(phys_rows, expected, 1.5);
+  }
+
+  // 4. `SELECT DISTINCT city, province FROM geo`: both LogicalDistinct AND
+  //    PhysicalDistinctNode (`EXPLAIN`) use `ndistinct(city, province) = 20`
+  //    instead of `1000 * 0.7 = 700`; unanalyzed table still falls back to
+  //    `default_rows * 0.7 = 700`.
+  {
+    const std::string q = "SELECT DISTINCT city, province FROM geo";
+    auto lp = build_logical(q);
+    LogicalPropertyDeriver d_on(db->catalog(),
+                                std::numeric_limits<uint64_t>::max(), nullptr,
+                                SelectivityConfig{true, true});
+    EXPECT_NEAR(d_on.Derive(*lp).estimated_rows, 20.0, 2.0);
+
+    const double phys_rows = extract_explain_rows(q, "Distinct");
+    EXPECT_NEAR(phys_rows, 20.0, 2.0);
+
+    // Unanalyzed table: falls back to `kDefaultTableRows * 0.7 = 700`.
+    const std::string q_unan = "SELECT DISTINCT a, b FROM unan";
+    const double unan_rows = extract_explain_rows(q_unan, "Distinct");
+    EXPECT_NEAR(unan_rows, 700.0, 1.0);
+  }
+
+  // 5. Self-join `GROUP BY g1.city, g2.province` MUST NOT collapse using
+  //    single-table `ndistinct(city, province)` (Review Focus #2).
+  {
+    const std::string q =
+        "SELECT g1.city, g2.province, COUNT(*) "
+        "FROM geo g1 JOIN geo g2 ON g1.id = g2.id "
+        "GROUP BY g1.city, g2.province";
+    auto lp = build_logical(q);
+    LogicalPropertyDeriver d_on(db->catalog(),
+                                std::numeric_limits<uint64_t>::max(), nullptr,
+                                SelectivityConfig{true, true});
+    // Independent `ndv(g1.city) * ndv(g2.province) = 20 * 10 = 200` (not 20).
+    EXPECT_GE(d_on.Derive(*lp).estimated_rows, 150.0);
+
+    const double phys_rows = extract_explain_rows(q, "HashAgg");
+    EXPECT_GE(phys_rows, 150.0);
+  }
+
+  // 6. `SET enable_extended_stats = off` reverts `GROUP BY` to 200 and
+  //    `DISTINCT` to 700 cleanly.
+  {
+    ExecOk(*sess, "SET enable_extended_stats = off");
+    const double gb_off = extract_explain_rows(
+        "SELECT city, province, COUNT(*) FROM geo GROUP BY city, province",
+        "HashAgg");
+    EXPECT_NEAR(gb_off, 200.0, 5.0);
+
+    const double dist_off = extract_explain_rows(
+        "SELECT DISTINCT city, province FROM geo", "Distinct");
+    EXPECT_NEAR(dist_off, 700.0, 5.0);
+    ExecOk(*sess, "RESET enable_extended_stats");
   }
 }
 

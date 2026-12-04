@@ -3033,4 +3033,314 @@ void ClearPinnedConstantsLogical(LogicalColumnStatMap* col_sources) noexcept {
   }
 }
 
+namespace {
+
+// Shared core for multi-column `GROUP BY` and `DISTINCT` cardinality estimation
+// across both logical (`ColumnBinding`) and physical (`col_idx`) plans.
+//
+// Invariants:
+//   1. Columns are partitioned strictly by `(scan_instance_id, table_id)`,
+//      skipping `scan_instance_id == 0 || table_id == 0` so self-joins,
+//      nullable outer-join sides, and set-op outputs never share base-table
+//      `ndistinct` entries.
+//   2. Within each scan instance with `>= 2` distinct `col_id`s, greedily
+//      covers the largest matching `NdistinctEntry` subset `⊆ remaining`
+//      (tie-broken by lowest `ndv` for conservative deduplication, then lowest
+//      `stat_id`) before multiplying remaining single-column `ndv`s.
+//   3. Caps each scan instance at `table_stats.row_count` and applies smooth
+//      Cardenas / Yao occupancy scaling `D * (1 - (1 - 1/D)^child_rows)` when
+//      upstream filters reduced `child_rows < total_base_rows`.
+double EstimateDistinctFromSources(
+    const std::vector<const ColumnStatSource*>& sources,
+    size_t unknown_expr_count, double child_rows, bool enable_extended_stats,
+    double unknown_col_default_ndv, bool* out_used_extended_ndistinct) {
+  if (out_used_extended_ndistinct != nullptr) {
+    *out_used_extended_ndistinct = false;
+  }
+
+  if (child_rows <= 0.0 || !std::isfinite(child_rows)) {
+    return 0.0;
+  }
+
+  constexpr double kMaxRawNdv = 1e18;
+
+  struct ScanGroupKey {
+    uint64_t scan_instance_id = 0;
+    uint32_t table_id = 0;
+
+    bool operator<(const ScanGroupKey& o) const noexcept {
+      if (scan_instance_id != o.scan_instance_id) {
+        return scan_instance_id < o.scan_instance_id;
+      }
+      return table_id < o.table_id;
+    }
+  };
+
+  std::map<ScanGroupKey, std::map<uint32_t, const ColumnStatSource*>>
+      scan_groups;
+  double extra_ndv = 1.0;
+
+  for (const ColumnStatSource* src : sources) {
+    if (src == nullptr || !src->col_stats.has_value()) {
+      extra_ndv = std::min(kMaxRawNdv, extra_ndv * unknown_col_default_ndv);
+      continue;
+    }
+
+    if (src->scan_instance_id != 0 && src->table_id != 0) {
+      scan_groups[ScanGroupKey{src->scan_instance_id, src->table_id}]
+          .try_emplace(src->col_id, src);
+    } else {
+      const double ndv =
+          static_cast<double>(std::max<uint64_t>(1, src->col_stats->ndv));
+      extra_ndv = std::min(kMaxRawNdv, extra_ndv * ndv);
+    }
+  }
+
+  for (size_t i = 0; i < unknown_expr_count; ++i) {
+    extra_ndv = std::min(kMaxRawNdv, extra_ndv * unknown_col_default_ndv);
+  }
+
+  double total_raw_ndv = 1.0;
+  double total_base_rows = 1.0;
+  bool has_base_rows = false;
+
+  for (const auto& [_, col_map] : scan_groups) {
+    std::vector<uint32_t> remaining;
+    remaining.reserve(col_map.size());
+    const TableStats* tbl_stats = nullptr;
+
+    for (const auto& [cid, src] : col_map) {
+      remaining.push_back(cid);
+      if (tbl_stats == nullptr && src != nullptr &&
+          src->table_stats.has_value()) {
+        tbl_stats = &(*src->table_stats);
+      }
+    }
+
+    double group_ndv = 1.0;
+
+    // Greedily cover the largest multi-column `NdistinctEntry` subset of
+    // `remaining` until no entry covers `>= 2` uncovered columns.
+    if (enable_extended_stats && remaining.size() >= 2 &&
+        tbl_stats != nullptr && !tbl_stats->extended_stats.empty()) {
+      while (remaining.size() >= 2) {
+        const NdistinctEntry* best_entry = nullptr;
+        uint32_t best_stat_id = std::numeric_limits<uint32_t>::max();
+
+        for (const ExtendedStatData& ext : tbl_stats->extended_stats) {
+          for (const NdistinctEntry& entry : ext.ndistinct) {
+            if (entry.col_ids.size() < 2 ||
+                entry.col_ids.size() > remaining.size()) {
+              continue;
+            }
+            const bool is_subset = std::includes(
+                remaining.begin(), remaining.end(), entry.col_ids.begin(),
+                entry.col_ids.end());
+            if (!is_subset) {
+              continue;
+            }
+            if (best_entry == nullptr ||
+                entry.col_ids.size() > best_entry->col_ids.size() ||
+                (entry.col_ids.size() == best_entry->col_ids.size() &&
+                 (entry.ndv < best_entry->ndv ||
+                  (entry.ndv == best_entry->ndv &&
+                   ext.stat_id < best_stat_id)))) {
+              best_entry = &entry;
+              best_stat_id = ext.stat_id;
+            }
+          }
+        }
+
+        if (best_entry == nullptr) {
+          break;
+        }
+
+        const double ndv =
+            static_cast<double>(std::max<uint64_t>(1, best_entry->ndv));
+        group_ndv = std::min(kMaxRawNdv, group_ndv * ndv);
+
+        if (out_used_extended_ndistinct != nullptr) {
+          *out_used_extended_ndistinct = true;
+        }
+
+        // Remove covered columns from `remaining` (both vectors are sorted).
+        std::vector<uint32_t> next_remaining;
+        next_remaining.reserve(remaining.size() - best_entry->col_ids.size());
+        std::set_difference(remaining.begin(), remaining.end(),
+                            best_entry->col_ids.begin(),
+                            best_entry->col_ids.end(),
+                            std::back_inserter(next_remaining));
+        remaining = std::move(next_remaining);
+      }
+    }
+
+    // Multiply any remaining uncovered single columns in this scan instance.
+    for (uint32_t cid : remaining) {
+      const ColumnStatSource* src = col_map.at(cid);
+      const double ndv =
+          (src != nullptr && src->col_stats.has_value())
+              ? static_cast<double>(std::max<uint64_t>(1, src->col_stats->ndv))
+              : unknown_col_default_ndv;
+      group_ndv = std::min(kMaxRawNdv, group_ndv * ndv);
+    }
+
+    // Cap per-scan-instance distinct count at base table cardinality.
+    if (tbl_stats != nullptr && tbl_stats->row_count > 0) {
+      const double base_rows = static_cast<double>(tbl_stats->row_count);
+      group_ndv = std::min(group_ndv, base_rows);
+      total_base_rows = std::min(kMaxRawNdv, total_base_rows * base_rows);
+      has_base_rows = true;
+    }
+
+    total_raw_ndv = std::min(kMaxRawNdv, total_raw_ndv * group_ndv);
+  }
+
+  total_raw_ndv = std::min(kMaxRawNdv, total_raw_ndv * extra_ndv);
+
+  // Smooth Cardenas / Yao occupancy scaling when upstream filters reduced
+  // `child_rows` strictly below the base-table domain cardinality.
+  const double cap = std::min(child_rows, total_raw_ndv);
+  if (has_base_rows && total_raw_ndv > 1.0 && child_rows < total_base_rows) {
+    if (cap <= 1.0) {
+      return std::max(0.0, cap);
+    }
+    const double exponent = child_rows * std::log1p(-1.0 / total_raw_ndv);
+    const double scaled = total_raw_ndv * (-std::expm1(exponent));
+    if (std::isfinite(scaled)) {
+      return std::clamp(scaled, 1.0, cap);
+    }
+  }
+
+  return std::max(0.0, cap);
+}
+
+}  // namespace
+
+double EstimateMultiColDistinctRowsLogical(
+    const std::vector<const BoundExpr*>& exprs,
+    const LogicalColumnStatMap& col_sources, double child_rows,
+    bool enable_extended_stats, double unknown_col_default_ndv) {
+  if (exprs.empty()) {
+    return 1.0;
+  }
+
+  std::vector<const ColumnStatSource*> sources;
+  sources.reserve(exprs.size());
+  std::unordered_set<ColumnBinding> seen_bindings;
+  size_t unknown_count = 0;
+
+  for (const BoundExpr* expr : exprs) {
+    const auto* ref = UnwrapCastColumnRef(expr);
+    if (ref != nullptr && ref->binding.IsValid()) {
+      if (!seen_bindings.insert(ref->binding).second) {
+        continue;
+      }
+      if (const auto it = col_sources.find(ref->binding);
+          it != col_sources.end() && it->second.col_stats.has_value()) {
+        sources.push_back(&it->second);
+        continue;
+      }
+    }
+    ++unknown_count;
+  }
+
+  return EstimateDistinctFromSources(sources, unknown_count, child_rows,
+                                     enable_extended_stats,
+                                     unknown_col_default_ndv, nullptr);
+}
+
+double EstimateMultiColDistinctRowsPhysical(
+    const std::vector<const BoundExpr*>& exprs,
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats, double unknown_col_default_ndv) {
+  if (exprs.empty()) {
+    return 1.0;
+  }
+
+  std::vector<const ColumnStatSource*> sources;
+  sources.reserve(exprs.size());
+  std::unordered_set<uint32_t> seen_slots;
+  size_t unknown_count = 0;
+
+  for (const BoundExpr* expr : exprs) {
+    const auto* ref = UnwrapCastColumnRef(expr);
+    if (ref != nullptr && ref->col_idx < col_sources.size()) {
+      if (!seen_slots.insert(ref->col_idx).second) {
+        continue;
+      }
+      if (col_sources[ref->col_idx].col_stats.has_value()) {
+        sources.push_back(&col_sources[ref->col_idx]);
+        continue;
+      }
+    }
+    ++unknown_count;
+  }
+
+  return EstimateDistinctFromSources(sources, unknown_count, child_rows,
+                                     enable_extended_stats,
+                                     unknown_col_default_ndv, nullptr);
+}
+
+std::optional<double> EstimateDistinctNodeRowsLogical(
+    const std::vector<ColumnBinding>& bindings,
+    const LogicalColumnStatMap& col_sources, double child_rows,
+    bool enable_extended_stats) {
+  if (!enable_extended_stats || bindings.empty() || child_rows <= 0.0) {
+    return std::nullopt;
+  }
+
+  std::vector<const ColumnStatSource*> sources;
+  sources.reserve(bindings.size());
+  std::unordered_set<ColumnBinding> seen;
+
+  for (const ColumnBinding& b : bindings) {
+    if (!seen.insert(b).second) {
+      continue;
+    }
+    const auto it = col_sources.find(b);
+    if (it == col_sources.end() || !it->second.col_stats.has_value()) {
+      return std::nullopt;
+    }
+    sources.push_back(&it->second);
+  }
+
+  bool used_extended = false;
+  const double est = EstimateDistinctFromSources(
+      sources, /*unknown_expr_count=*/0, child_rows,
+      /*enable_extended_stats=*/true, /*unknown_col_default_ndv=*/10.0,
+      &used_extended);
+  if (!used_extended) {
+    return std::nullopt;
+  }
+  return (child_rows >= 1.0) ? std::max(1.0, est) : est;
+}
+
+std::optional<double> EstimateDistinctNodeRowsPhysical(
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats) {
+  if (!enable_extended_stats || col_sources.empty() || child_rows <= 0.0) {
+    return std::nullopt;
+  }
+
+  std::vector<const ColumnStatSource*> sources;
+  sources.reserve(col_sources.size());
+
+  for (const ColumnStatSource& src : col_sources) {
+    if (!src.col_stats.has_value()) {
+      return std::nullopt;
+    }
+    sources.push_back(&src);
+  }
+
+  bool used_extended = false;
+  const double est = EstimateDistinctFromSources(
+      sources, /*unknown_expr_count=*/0, child_rows,
+      /*enable_extended_stats=*/true, /*unknown_col_default_ndv=*/10.0,
+      &used_extended);
+  if (!used_extended) {
+    return std::nullopt;
+  }
+  return (child_rows >= 1.0) ? std::max(1.0, est) : est;
+}
+
 }  // namespace rocksql::optimizer_detail

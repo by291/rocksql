@@ -94,4 +94,31 @@ void ClearPinnedConstantsLogical(LogicalColumnStatMap* col_sources) noexcept;
 [[nodiscard]] ColumnStatSource ProjectColumnStatSource(
     const BoundExpr* expr, const ColumnStatSource& child_src);
 
+// Estimates distinct output rows for one `GROUP BY` grouping set using
+// per-scan-instance multi-column `ndistinct` greedy subset covering and
+// Cardenas / Yao occupancy scaling when upstream filters reduce `child_rows`
+// below base-table cardinality.
+[[nodiscard]] double EstimateMultiColDistinctRowsLogical(
+    const std::vector<const BoundExpr*>& exprs,
+    const LogicalColumnStatMap& col_sources, double child_rows,
+    bool enable_extended_stats = true, double unknown_col_default_ndv = 10.0);
+
+[[nodiscard]] double EstimateMultiColDistinctRowsPhysical(
+    const std::vector<const BoundExpr*>& exprs,
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats = true, double unknown_col_default_ndv = 10.0);
+
+// Estimates distinct output rows for a `DISTINCT` operator when extended
+// multi-column `ndistinct` statistics cover `>= 2` output columns of at least
+// one scan instance; returns `std::nullopt` when disabled, unanalyzed, or no
+// multi-column `ndistinct` matches so callers fall back cleanly to `0.7x`.
+[[nodiscard]] std::optional<double> EstimateDistinctNodeRowsLogical(
+    const std::vector<ColumnBinding>& bindings,
+    const LogicalColumnStatMap& col_sources, double child_rows,
+    bool enable_extended_stats = true);
+
+[[nodiscard]] std::optional<double> EstimateDistinctNodeRowsPhysical(
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats = true);
+
 }  // namespace rocksql::optimizer_detail

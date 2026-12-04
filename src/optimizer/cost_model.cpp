@@ -1455,21 +1455,18 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
           ch, catalog, ctx.physical_cte_stats);
       auto estimate_set_ndv = [&](const std::vector<size_t>& indices) {
-        double est = 1.0;
+        std::vector<const BoundExpr*> active_exprs;
+        active_exprs.reserve(indices.size());
         for (size_t idx : indices) {
           if (idx < agg.group_by.size()) {
-            if (const auto* ref = UnwrapCastColumnRef(agg.group_by[idx].get())) {
-              if (ref->col_idx < ch_srcs.size() &&
-                  ch_srcs[ref->col_idx].col_stats.has_value()) {
-                est *= static_cast<double>(
-                    std::max<uint64_t>(1, ch_srcs[ref->col_idx].col_stats->ndv));
-                continue;
-              }
-            }
+            active_exprs.push_back(agg.group_by[idx].get());
+          } else {
+            active_exprs.push_back(nullptr);
           }
-          est *= 10.0;
         }
-        return std::min(ch.estimated_rows, est);
+        return EstimateMultiColDistinctRowsPhysical(
+            active_exprs, ch_srcs, ch.estimated_rows,
+            sel_cfg.enable_extended_stats, /*unknown_col_default_ndv=*/10.0);
       };
 
       double out_rows = 0.0;
@@ -1551,7 +1548,17 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
       const PhysicalPlanNode& ch = *node.children[0];
       const double total = ch.estimated_cost + ch.estimated_rows * 1.2;
-      return CostEstimate{ch.estimated_rows * 0.7, total, total};
+      double out_rows = ch.estimated_rows * 0.7;
+      if (sel_cfg.enable_extended_stats && ch.estimated_rows > 0.0) {
+        const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
+            ch, catalog, ctx.physical_cte_stats);
+        if (const auto ext_rows = EstimateDistinctNodeRowsPhysical(
+                ch_srcs, ch.estimated_rows, sel_cfg.enable_extended_stats);
+            ext_rows.has_value()) {
+          out_rows = *ext_rows;
+        }
+      }
+      return CostEstimate{out_rows, total, total};
     }
 
     case PhysicalPlanKind::LOCK_ROWS: {

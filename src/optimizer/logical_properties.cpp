@@ -2116,25 +2116,18 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         out.max_one_row = (set_count <= 1);
       } else {
         auto estimate_set_ndv = [&](const std::vector<size_t>& indices) {
-          double est = 1.0;
+          std::vector<const BoundExpr*> active_exprs;
+          active_exprs.reserve(indices.size());
           for (size_t idx : indices) {
             if (idx < agg.group_by.size()) {
-              if (const auto* ref =
-                      UnwrapCastColumnRef(agg.group_by[idx].get())) {
-                if (ref->binding.IsValid()) {
-                  const auto it = child.column_stats.find(ref->binding);
-                  if (it != child.column_stats.end() &&
-                      it->second.col_stats.has_value()) {
-                    est *= static_cast<double>(
-                        std::max<uint64_t>(1, it->second.col_stats->ndv));
-                    continue;
-                  }
-                }
-              }
+              active_exprs.push_back(agg.group_by[idx].get());
+            } else {
+              active_exprs.push_back(nullptr);
             }
-            est *= 10.0;
           }
-          return std::min(child.estimated_rows, est);
+          return EstimateMultiColDistinctRowsLogical(
+              active_exprs, child.column_stats, child.estimated_rows,
+              sel_cfg_.enable_extended_stats, /*unknown_col_default_ndv=*/10.0);
         };
 
         double out_rows = 0.0;
@@ -2324,7 +2317,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
           dist.bindings.begin(), dist.bindings.end());
       if (!out.max_one_row &&
           !out.HasUniqueKeySubsetOf(all_cols, /*require_strict=*/true)) {
-        out.estimated_rows = out.estimated_rows * 0.7;
+        if (const auto ext_rows = EstimateDistinctNodeRowsLogical(
+                dist.bindings, out.column_stats, out.estimated_rows,
+                sel_cfg_.enable_extended_stats);
+            ext_rows.has_value()) {
+          out.estimated_rows = *ext_rows;
+        } else {
+          out.estimated_rows = out.estimated_rows * 0.7;
+        }
       }
 
       if (!dist.bindings.empty()) {
