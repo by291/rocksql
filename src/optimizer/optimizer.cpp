@@ -785,6 +785,13 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
       return nullptr;
     }
 
+    if (ctx.config.enable_constraint_rewrites) {
+      plan = ApplyConstraintRewritesInPlan(std::move(plan), ctx);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+    }
+
     plan = FoldConstantsAndSimplifyPlan(std::move(plan));
     if (plan == nullptr) {
       return nullptr;

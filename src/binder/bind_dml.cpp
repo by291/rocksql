@@ -926,6 +926,15 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   }
   bound->where_expr = std::move(where_res.value());
 
+  if (!table->check_constraints.empty()) {
+    auto checks_res =
+        BindTableCheckConstraints(*table, target_table_index, catalog);
+    if (!checks_res.ok()) {
+      return checks_res.status();
+    }
+    bound->check_constraints = std::move(checks_res).value();
+  }
+
   if (Status ret_st =
           BindReturningClause(stmt.returning, ctx, &bound->returning_list);
       !ret_st.ok()) {

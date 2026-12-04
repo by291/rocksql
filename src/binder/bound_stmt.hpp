@@ -272,6 +272,22 @@ enum class BoundTableRefKind {
   WORK_TABLE
 };
 
+// Bound `CHECK` constraint expression bound against `table_index` for
+// DML enforcement (`PhysicalInsert`/`PhysicalUpdate`) and optimizer
+// contradiction pruning (`LogicalGet::check_constraints`).
+struct BoundCheckConstraint {
+  std::string name;
+  std::unique_ptr<BoundExpr> expr;
+  // Copied from `CheckConstraintDef::created_commit_ts` so Stage 2 optimizer
+  // contradiction pruning ignores checks added after `snapshot_read_ts`.
+  uint64_t created_commit_ts = 0;
+
+  [[nodiscard]] BoundCheckConstraint Clone() const {
+    return BoundCheckConstraint{name, expr ? expr->Clone() : nullptr,
+                                created_commit_ts};
+  }
+};
+
 // Base class for bound `FROM` trees giving every joined column a flat 0-based
 // `col_idx` in the combined `FROM` schema.
 struct BoundTableRef {
@@ -293,14 +309,20 @@ struct BoundBaseTableRef : BoundTableRef {
   std::shared_ptr<const TableCatalogEntry> table;
   std::string alias;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  // Optimizer-only metadata: table `CHECK` constraints bound under
+  // `table_index` in `Binder` (strict acyclic layering prevents `optimizer/`
+  // from invoking `Parser` or `Binder`).
+  std::vector<BoundCheckConstraint> check_constraints;
 
   BoundBaseTableRef(std::shared_ptr<const TableCatalogEntry> tbl,
                     std::string tbl_alias,
-                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex)
+                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+                    std::vector<BoundCheckConstraint> checks = {})
       : BoundTableRef(BoundTableRefKind::BASE_TABLE),
         table(std::move(tbl)),
         alias(std::move(tbl_alias)),
-        table_index(tbl_idx) {}
+        table_index(tbl_idx),
+        check_constraints(std::move(checks)) {}
 };
 
 // Derived-table or non-recursive CTE binding in a `FROM` tree.
@@ -712,17 +734,6 @@ struct BoundUpdateAssignment {
 };
 
 // Bound table `CHECK` constraint evaluated against the proposed/updated row's
-// user-visible columns `[0 .. user_col_count - 1]` in `PhysicalInsert` and
-// `PhysicalUpdate`.
-struct BoundCheckConstraint {
-  std::string name;
-  std::unique_ptr<BoundExpr> expr;
-
-  [[nodiscard]] BoundCheckConstraint Clone() const {
-    return BoundCheckConstraint{name, expr ? expr->Clone() : nullptr};
-  }
-};
-
 // Resolved uniqueness arbiter for `INSERT ... ON CONFLICT`.
 enum class OnConflictArbiterKind : uint8_t {
   ANY_UNIQUE = 0,    // `ON CONFLICT DO NOTHING` with no explicit arbiter
@@ -821,6 +832,7 @@ struct BoundDelete : BoundStatement {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::unique_ptr<BoundTableRef> using_ref;
   std::unique_ptr<BoundExpr> where_expr;
+  std::vector<BoundCheckConstraint> check_constraints;
   std::vector<BoundSelectItem> returning_list;
 
   BoundDelete() noexcept : BoundStatement(BoundStmtKind::DELETE) {}

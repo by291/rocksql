@@ -393,11 +393,21 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
       vs->direct_dep_table_ids.push_back(table->table_id);
     }
 
+    std::vector<BoundCheckConstraint> bound_checks;
+    if (!table->check_constraints.empty()) {
+      auto checks_res =
+          BindTableCheckConstraints(*table, table_index, catalog);
+      if (!checks_res.ok()) {
+        return checks_res.status();
+      }
+      bound_checks = std::move(checks_res).value();
+    }
+
     if (out_base_tbl != nullptr) {
       *out_base_tbl = table;
     }
-    return std::make_unique<BoundBaseTableRef>(std::move(table), tr.alias,
-                                               table_index);
+    return std::make_unique<BoundBaseTableRef>(
+        std::move(table), tr.alias, table_index, std::move(bound_checks));
   }
 
   if (rel.kind == ResolvedRelationKind::VIEW && rel.view != nullptr) {

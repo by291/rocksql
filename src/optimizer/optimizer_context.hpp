@@ -104,6 +104,11 @@ struct OptimizerConfig {
   // oversized `IN` / `NOT IN` predicate into `HashJoin(SEMI/ANTI, Values)`.
   uint32_t large_in_hash_join_threshold = 64;
 
+  // Enables Phase 4.2b constraint-driven semantic rewrites (redundant outer &
+  // FK inner join elimination, redundant DISTINCT elimination, GROUP BY FD key
+  // pruning, and 3VL CHECK-constraint contradiction pruning).
+  bool enable_constraint_rewrites = true;
+
   bool operator==(const OptimizerConfig&) const = default;
 };
 

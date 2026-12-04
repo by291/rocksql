@@ -201,8 +201,13 @@ std::unique_ptr<BoundTableRef> CloneBoundTableRef(const BoundTableRef& ref) {
   switch (ref.kind) {
     case BoundTableRefKind::BASE_TABLE: {
       const auto& b = static_cast<const BoundBaseTableRef&>(ref);
-      return std::make_unique<BoundBaseTableRef>(b.table, b.alias,
-                                                 b.table_index);
+      std::vector<BoundCheckConstraint> cloned_checks;
+      cloned_checks.reserve(b.check_constraints.size());
+      for (const BoundCheckConstraint& chk : b.check_constraints) {
+        cloned_checks.push_back(chk.Clone());
+      }
+      return std::make_unique<BoundBaseTableRef>(
+          b.table, b.alias, b.table_index, std::move(cloned_checks));
     }
 
     case BoundTableRefKind::VIRTUAL_TABLE: {

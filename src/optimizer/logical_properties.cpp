@@ -487,6 +487,47 @@ void ExtractFdsFromPredicate(const BoundExpr* pred,
   }
 }
 
+// Materializes functional dependencies implied by `src`'s strict unique keys
+// (`!K.nulls_distinct`) and `max_one_row` into `out_fds` so key-derived FDs
+// survive 1:N joins where `K` ceases to be a join-wide unique key (e.g.
+// `dept d JOIN emp e ON d.id = e.dept_id` preserves `d.id -> {d.name, ...}`).
+// When `nullable_side == true` (RHS of `LEFT JOIN` or LHS of `RIGHT JOIN`),
+// a strict key `K` only preserves `K -> src_bindings` if every key column in
+// `K` is guaranteed non-NULL in `src` (so NULL-padded outer-join rows have
+// all-NULL `K` and all-NULL dependents, never colliding with matched rows).
+void AppendKeyDerivedFds(const LogicalProperties& src,
+                         const std::vector<ColumnBinding>& src_bindings,
+                         bool nullable_side,
+                         std::vector<FunctionalDependency>* out_fds) {
+  if (src_bindings.empty()) {
+    return;
+  }
+
+  if (src.max_one_row && !nullable_side) {
+    out_fds->push_back(FunctionalDependency{{}, src_bindings});
+    return;
+  }
+
+  for (const UniqueKey& k : src.unique_keys) {
+    if (k.nulls_distinct || k.columns.empty()) {
+      continue;
+    }
+    if (nullable_side) {
+      bool all_non_null = true;
+      for (const ColumnBinding& cb : k.columns) {
+        if (!src.non_null_bindings.contains(cb)) {
+          all_non_null = false;
+          break;
+        }
+      }
+      if (!all_non_null) {
+        continue;
+      }
+    }
+    out_fds->push_back(FunctionalDependency{k.columns, src_bindings});
+  }
+}
+
 // Returns `true` iff every row from `other` matches AT MOST ONE row of `side`
 // under `join_cond`.
 bool MatchesAtMostOneRow(
@@ -1634,6 +1675,12 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
               out.functional_dependencies.end(),
               right.functional_dependencies.begin(),
               right.functional_dependencies.end());
+          AppendKeyDerivedFds(left, join.children[0]->bindings,
+                              /*nullable_side=*/false,
+                              &out.functional_dependencies);
+          AppendKeyDerivedFds(right, join.children[1]->bindings,
+                              /*nullable_side=*/false,
+                              &out.functional_dependencies);
           ExtractFdsFromPredicate(join.condition.get(),
                                   &out.functional_dependencies);
 
@@ -1657,6 +1704,12 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         case JoinType::LEFT:
           out.non_null_bindings = left.non_null_bindings;
           out.functional_dependencies = left.functional_dependencies;
+          AppendKeyDerivedFds(left, join.children[0]->bindings,
+                              /*nullable_side=*/false,
+                              &out.functional_dependencies);
+          AppendKeyDerivedFds(right, join.children[1]->bindings,
+                              /*nullable_side=*/true,
+                              &out.functional_dependencies);
           out.max_one_row =
               left.known_empty || (left.max_one_row && r_at_most_one);
           if (r_at_most_one) {
@@ -1671,6 +1724,12 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         case JoinType::RIGHT:
           out.non_null_bindings = right.non_null_bindings;
           out.functional_dependencies = right.functional_dependencies;
+          AppendKeyDerivedFds(right, join.children[1]->bindings,
+                              /*nullable_side=*/false,
+                              &out.functional_dependencies);
+          AppendKeyDerivedFds(left, join.children[0]->bindings,
+                              /*nullable_side=*/true,
+                              &out.functional_dependencies);
           out.max_one_row =
               right.known_empty || (right.max_one_row && l_at_most_one);
           if (l_at_most_one) {

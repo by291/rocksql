@@ -265,16 +265,22 @@ struct LogicalGet : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> projected_col_indices;
+  // Optimizer-only metadata: table `CHECK` constraints bound against
+  // `table_index`. Intentionally NOT visited by `ForEachLogicalNodeExpr` or
+  // `PruneColumnsInPlan` (not evaluated at scan runtime).
+  std::vector<BoundCheckConstraint> check_constraints;
 
   LogicalGet(std::shared_ptr<const TableCatalogEntry> tbl,
              std::vector<uint32_t> col_indices,
              std::vector<ColumnSchema> out_schema,
-             uint64_t tbl_idx = AllocateTableIndex())
+             uint64_t tbl_idx = AllocateTableIndex(),
+             std::vector<BoundCheckConstraint> checks = {})
       : LogicalPlanNode(LogicalPlanKind::GET, std::move(out_schema),
                         MakeProjectedBindings(tbl_idx, col_indices)),
         table_index(tbl_idx),
         table(std::move(tbl)),
-        projected_col_indices(std::move(col_indices)) {}
+        projected_col_indices(std::move(col_indices)),
+        check_constraints(std::move(checks)) {}
 };
 
 // Non-persisted virtual `pg_catalog` table scan source with pruned column
@@ -305,18 +311,22 @@ struct LogicalIndexScan : LogicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   IndexScanSpec spec;
   std::vector<uint32_t> projected_col_indices;
+  // Optimizer-only metadata carried from the replaced `LogicalGet`.
+  std::vector<BoundCheckConstraint> check_constraints;
 
   LogicalIndexScan(std::shared_ptr<const TableCatalogEntry> tbl,
                    IndexScanSpec scan_spec,
                    std::vector<uint32_t> col_indices,
                    std::vector<ColumnSchema> out_schema,
-                   uint64_t tbl_idx = AllocateTableIndex())
+                   uint64_t tbl_idx = AllocateTableIndex(),
+                   std::vector<BoundCheckConstraint> checks = {})
       : LogicalPlanNode(LogicalPlanKind::INDEX_SCAN, std::move(out_schema),
                         MakeProjectedBindings(tbl_idx, col_indices)),
         table_index(tbl_idx),
         table(std::move(tbl)),
         spec(std::move(scan_spec)),
-        projected_col_indices(std::move(col_indices)) {}
+        projected_col_indices(std::move(col_indices)),
+        check_constraints(std::move(checks)) {}
 };
 
 // Inline scalar tuple generator (used for `INSERT VALUES`, table-less

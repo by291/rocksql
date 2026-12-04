@@ -1114,11 +1114,15 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     }
   }
 
-  // Preserve `get.table_index` verbatim so `LogicalIndexScan::bindings` match
-  // `get.bindings` identically for all upstream references.
+  // Preserve `get.table_index` and optimizer-only `check_constraints` metadata.
+  std::vector<BoundCheckConstraint> carried_checks;
+  carried_checks.reserve(get.check_constraints.size());
+  for (const BoundCheckConstraint& chk : get.check_constraints) {
+    carried_checks.push_back(chk.Clone());
+  }
   auto index_scan = std::make_unique<LogicalIndexScan>(
       get.table, std::move(best->spec), get.projected_col_indices, get.schema,
-      get.table_index);
+      get.table_index, std::move(carried_checks));
 
   std::vector<std::unique_ptr<BoundExpr>> residual;
   for (size_t i = 0; i < conjuncts.size(); ++i) {

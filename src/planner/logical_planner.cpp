@@ -414,9 +414,19 @@ uint32_t UserColumnCount(const TableCatalogEntry& table) noexcept {
 // Builds an unpruned `LogicalGet` emitting ALL `table->columns.size()` columns
 // (including hidden `_rowid` when `table->has_hidden_rowid` is true) for
 // `UPDATE` / `DELETE` pipelines.
+std::vector<BoundCheckConstraint> CloneTableCheckConstraints(
+    const std::vector<BoundCheckConstraint>& src) {
+  std::vector<BoundCheckConstraint> out;
+  out.reserve(src.size());
+  for (const BoundCheckConstraint& chk : src) {
+    out.push_back(chk.Clone());
+  }
+  return out;
+}
+
 std::unique_ptr<LogicalGet> MakeFullTableGet(
-    const std::shared_ptr<const TableCatalogEntry>& table,
-    uint64_t table_index) {
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t table_index,
+    const std::vector<BoundCheckConstraint>* checks = nullptr) {
   const uint32_t total_cols = static_cast<uint32_t>(table->columns.size());
   std::vector<uint32_t> col_indices;
   std::vector<ColumnSchema> scan_schema;
@@ -429,15 +439,17 @@ std::unique_ptr<LogicalGet> MakeFullTableGet(
     scan_schema.push_back(ColumnSchema{col.name, col.type});
   }
 
-  return std::make_unique<LogicalGet>(table, std::move(col_indices),
-                                      std::move(scan_schema), table_index);
+  return std::make_unique<LogicalGet>(
+      table, std::move(col_indices), std::move(scan_schema), table_index,
+      checks != nullptr ? CloneTableCheckConstraints(*checks)
+                        : std::vector<BoundCheckConstraint>{});
 }
 
 // Builds an unpruned `LogicalGet` emitting all user-visible columns `[0 ..
 // UserColumnCount - 1]` bound under `table_index`.
 std::unique_ptr<LogicalGet> MakeUserTableGet(
-    const std::shared_ptr<const TableCatalogEntry>& table,
-    uint64_t table_index) {
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t table_index,
+    const std::vector<BoundCheckConstraint>* checks = nullptr) {
   const uint32_t user_col_count = UserColumnCount(*table);
   std::vector<uint32_t> col_indices;
   std::vector<ColumnSchema> scan_schema;
@@ -450,8 +462,10 @@ std::unique_ptr<LogicalGet> MakeUserTableGet(
     scan_schema.push_back(ColumnSchema{col.name, col.type});
   }
 
-  return std::make_unique<LogicalGet>(table, std::move(col_indices),
-                                      std::move(scan_schema), table_index);
+  return std::make_unique<LogicalGet>(
+      table, std::move(col_indices), std::move(scan_schema), table_index,
+      checks != nullptr ? CloneTableCheckConstraints(*checks)
+                        : std::vector<BoundCheckConstraint>{});
 }
 
 std::unique_ptr<LogicalVirtualScan> MakeVirtualTableScan(
@@ -498,9 +512,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
             : AllocateTableIndex();
     if (locked_table_indices != nullptr && bref.table->has_hidden_rowid &&
         locked_table_indices->contains(tbl_idx)) {
-      return MakeFullTableGet(bref.table, tbl_idx);
+      return MakeFullTableGet(bref.table, tbl_idx, &bref.check_constraints);
     }
-    return MakeUserTableGet(bref.table, tbl_idx);
+    return MakeUserTableGet(bref.table, tbl_idx, &bref.check_constraints);
   }
 
   if (ref.kind == BoundTableRefKind::VIRTUAL_TABLE) {
@@ -2035,7 +2049,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
           ? upd.table_index
           : AllocateTableIndex();
 
-  std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(upd.table, tbl_idx);
+  std::unique_ptr<LogicalPlanNode> cur =
+      MakeFullTableGet(upd.table, tbl_idx, &upd.check_constraints);
   std::vector<ColumnSchema> extra_returning_schema;
   std::vector<ColumnBinding> extra_returning_bindings;
 
@@ -2102,7 +2117,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
           ? del.table_index
           : AllocateTableIndex();
 
-  std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(del.table, tbl_idx);
+  std::unique_ptr<LogicalPlanNode> cur =
+      MakeFullTableGet(del.table, tbl_idx, &del.check_constraints);
   std::vector<ColumnSchema> extra_returning_schema;
   std::vector<ColumnBinding> extra_returning_bindings;
 

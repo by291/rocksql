@@ -303,7 +303,8 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
                                        LogicalType{TypeId::BOOLEAN});
     }
 
-    out.push_back(BoundCheckConstraint{def.name, std::move(expr)});
+    out.push_back(BoundCheckConstraint{def.name, std::move(expr),
+                                       def.created_commit_ts});
   }
 
   return out;

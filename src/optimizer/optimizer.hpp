@@ -123,6 +123,13 @@ class Optimizer {
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
 
+// Phase 4.2b Stage 2 pass applying MVCC-safe constraint-driven semantic
+// rewrites (redundant LEFT/RIGHT & FK+NOT NULL INNER join elimination,
+// redundant DISTINCT elimination, GROUP BY FD key pruning, and 3VL CHECK
+// contradiction pruning).
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(

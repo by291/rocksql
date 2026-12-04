@@ -721,11 +721,11 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   EXPECT_FALSE(topn->order_by[0].nulls_first);
   EXPECT_FALSE(ContainsAggregateExpr(topn->order_by[0].expr.get()));
 
-  ASSERT_EQ(topn->children[0]->kind, PhysicalPlanKind::DISTINCT);
-  ASSERT_EQ(topn->children[0]->children[0]->kind,
-            PhysicalPlanKind::PROJECTION);
-  const auto* proj = static_cast<const PhysicalProjectionNode*>(
-      topn->children[0]->children[0].get());
+  // Phase 4.2b eliminates the redundant `DISTINCT` above `GROUP BY d.name`
+  // because `d.name` is already a strict unique key of the aggregate output.
+  ASSERT_EQ(topn->children[0]->kind, PhysicalPlanKind::PROJECTION);
+  const auto* proj =
+      static_cast<const PhysicalProjectionNode*>(topn->children[0].get());
   for (const auto& e : proj->expressions) {
     EXPECT_FALSE(ContainsAggregateExpr(e.get()));
   }
@@ -772,7 +772,8 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   };
   std::string exp_an = Planner::FormatExplain(*phys, &stats);
   EXPECT_NE(exp_an.find("TopN"), std::string::npos) << exp_an;
-  EXPECT_NE(exp_an.find("Distinct"), std::string::npos) << exp_an;
+  // Redundant `DISTINCT` over `GROUP BY d.name` is eliminated in Phase 4.2b.
+  EXPECT_EQ(exp_an.find("Distinct"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("HashAgg"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("HashJoin"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("cost="), std::string::npos) << exp_an;

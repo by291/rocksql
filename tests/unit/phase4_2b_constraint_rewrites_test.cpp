@@ -330,5 +330,205 @@ TEST(Phase42bConstraintRewritesTest,
   }
 }
 
+// =============================================================================
+// Task 3: Redundant `DISTINCT` Elimination & `GROUP BY` FD Pruning
+// =============================================================================
+
+const LogicalPlanNode* FindFirstNode(const LogicalPlanNode* root,
+                                     LogicalPlanKind kind) {
+  if (root == nullptr) {
+    return nullptr;
+  }
+  if (root->kind == kind) {
+    return root;
+  }
+  for (const auto& ch : root->children) {
+    if (const LogicalPlanNode* hit = FindFirstNode(ch.get(), kind);
+        hit != nullptr) {
+      return hit;
+    }
+  }
+  return nullptr;
+}
+
+std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db,
+                                             const std::string& sql,
+                                             const OptimizerContext& ctx) {
+  auto logical = BuildLogicalSql(db, sql);
+  if (logical == nullptr) {
+    return nullptr;
+  }
+  return Optimizer::Optimize(std::move(logical), ctx);
+}
+
+TEST(Phase42bConstraintRewritesTest,
+     RedundantDistinctEliminationAndGroupByFdPruning) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("distinct_groupby_fd");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE dept (id INT PRIMARY KEY, name TEXT, region TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT NOT NULL, "
+         "sal INT)");
+  ExecOk(*sess,
+         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)");
+  ExecOk(*sess, "CREATE TABLE empty_t (id INT PRIMARY KEY, c INT)");
+
+  ExecOk(*sess,
+         "INSERT INTO dept VALUES (1, 'eng', 'west'), (2, 'sales', 'east')");
+  ExecOk(*sess,
+         "INSERT INTO emp VALUES (10, 1, 100), (11, 1, 200), (12, 2, 150)");
+  ExecOk(*sess,
+         "INSERT INTO users VALUES (1, 'a@x'), (2, NULL), (3, NULL)");
+
+  OptimizerContext ctx;
+  ctx.catalog = db->catalog();
+  ctx.config.enable_constraint_rewrites = true;
+
+  // 1. `SELECT DISTINCT` over PK -> `LogicalDistinct` eliminated.
+  {
+    auto opt = OptimizeSql(*db, "SELECT DISTINCT id, name FROM dept", ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::DISTINCT), nullptr);
+
+    auto res = ExecOk(*sess, "SELECT DISTINCT id, name FROM dept ORDER BY id");
+    ASSERT_EQ(res.rows.size(), 2u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+  }
+
+  // 2. `SELECT DISTINCT` over nullable `UNIQUE` (`NULLS DISTINCT`) MUST NOT be
+  //    eliminated (multiple NULLs must collapse to 1 NULL).
+  {
+    auto opt = OptimizeSql(*db, "SELECT DISTINCT email FROM users", ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::DISTINCT), nullptr);
+
+    auto res = ExecOk(*sess, "SELECT DISTINCT email FROM users ORDER BY email");
+    ASSERT_EQ(res.rows.size(), 2u);
+    EXPECT_EQ(res.rows[0][0].GetText(), "a@x");
+    EXPECT_TRUE(res.rows[1][0].IsNull());
+  }
+
+  // 3. Same nullable `UNIQUE` with `WHERE email IS NOT NULL` promotes to
+  //    strict unique -> `LogicalDistinct` IS eliminated.
+  {
+    auto opt = OptimizeSql(
+        *db, "SELECT DISTINCT email FROM users WHERE email IS NOT NULL", ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::DISTINCT), nullptr);
+
+    auto res = ExecOk(
+        *sess,
+        "SELECT DISTINCT email FROM users WHERE email IS NOT NULL");
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetText(), "a@x");
+  }
+
+  // 4. `DISTINCT` over `GROUP BY` and `LIMIT 1` (`max_one_row`) eliminated.
+  {
+    auto opt_gb = OptimizeSql(
+        *db, "SELECT DISTINCT dept_id FROM (SELECT dept_id FROM emp GROUP BY dept_id) s",
+        ctx);
+    ASSERT_NE(opt_gb, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_gb.get(), LogicalPlanKind::DISTINCT), nullptr);
+
+    auto opt_lim = OptimizeSql(
+        *db, "SELECT DISTINCT sal FROM (SELECT sal FROM emp LIMIT 1) s", ctx);
+    ASSERT_NE(opt_lim, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_lim.get(), LogicalPlanKind::DISTINCT), nullptr);
+  }
+
+  // 5. `GROUP BY` FD key pruning: referenced dependent columns (`d.name`,
+  //    `d.region`) move from `group_by` into `ANY_VALUE(...)` aggregates.
+  {
+    const std::string sql =
+        "SELECT d.id, d.name, d.region, COUNT(*), SUM(e.sal) "
+        "FROM dept d JOIN emp e ON d.id = e.dept_id "
+        "GROUP BY d.id, d.name, d.region ORDER BY d.id";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    const auto* agg_node = FindFirstNode(opt.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_node, nullptr);
+    const auto& agg = static_cast<const LogicalAggregate&>(*agg_node);
+    EXPECT_EQ(agg.group_by.size(), 1u);
+    EXPECT_EQ(agg.aggregates.size(), 4u);  // COUNT, SUM, ANY_VALUE(name), ANY_VALUE(region)
+
+    auto res = ExecOk(*sess, sql);
+    ASSERT_EQ(res.rows.size(), 2u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetText(), "eng");
+    EXPECT_EQ(res.rows[0][2].GetText(), "west");
+    EXPECT_EQ(res.rows[0][3].GetInt8(), 2);
+    EXPECT_EQ(res.rows[0][4].GetInt8(), 300);
+    EXPECT_EQ(res.rows[1][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[1][1].GetText(), "sales");
+    EXPECT_EQ(res.rows[1][2].GetText(), "east");
+    EXPECT_EQ(res.rows[1][3].GetInt8(), 1);
+    EXPECT_EQ(res.rows[1][4].GetInt8(), 150);
+  }
+
+  // 6. Unreferenced dependent grouping key dropped outright (no extra
+  //    `ANY_VALUE` aggregate).
+  {
+    const std::string sql =
+        "SELECT d.id, COUNT(*) FROM dept d GROUP BY d.id, d.name ORDER BY d.id";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    const auto* agg_node = FindFirstNode(opt.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_node, nullptr);
+    const auto& agg = static_cast<const LogicalAggregate&>(*agg_node);
+    EXPECT_EQ(agg.group_by.size(), 1u);
+    EXPECT_EQ(agg.aggregates.size(), 1u);
+
+    auto res = ExecOk(*sess, sql);
+    ASSERT_EQ(res.rows.size(), 2u);
+  }
+
+  // 7. Positional-order boundary preservation (Review Focus #5): derived table
+  //    `SELECT * FROM (SELECT d.id, d.name, COUNT(*) ...)` preserves exact
+  //    column order `(id, name, cnt)`.
+  {
+    auto res = ExecOk(
+        *sess,
+        "SELECT * FROM ("
+        "  SELECT d.id, d.name, COUNT(*) AS cnt "
+        "  FROM dept d GROUP BY d.id, d.name"
+        ") sub ORDER BY sub.id");
+    ASSERT_EQ(res.rows.size(), 2u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetText(), "eng");
+    EXPECT_EQ(res.rows[0][2].GetInt8(), 1);
+  }
+
+  // 8. Negative guards:
+  //    - `GROUP BY ROLLUP(...)` MUST NOT be pruned.
+  //    - Single-key `GROUP BY c` with `WHERE c = 1` on empty table MUST NOT be
+  //      pruned to 0 keys (must return 0 rows, NOT 1 synthesized row!).
+  {
+    auto opt_rollup = OptimizeSql(
+        *db,
+        "SELECT id, name, COUNT(*) FROM dept GROUP BY ROLLUP(id, name)", ctx);
+    ASSERT_NE(opt_rollup, nullptr);
+    const auto* agg_node =
+        FindFirstNode(opt_rollup.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_node, nullptr);
+    EXPECT_EQ(static_cast<const LogicalAggregate&>(*agg_node).group_by.size(),
+              2u);
+
+    auto empty_gb = ExecOk(
+        *sess, "SELECT c, COUNT(*) FROM empty_t WHERE c = 1 GROUP BY c");
+    EXPECT_TRUE(empty_gb.rows.empty());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
