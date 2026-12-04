@@ -140,6 +140,17 @@ class CostModel {
       bool is_pk_point_get = false, double table_width_bytes = 64.0,
       double index_width_bytes = 64.0) noexcept;
 
+  // Estimates total cost of a `MultiIndexScan` (`BITMAP_OR` or `BITMAP_AND`)
+  // combining per-branch index collection, PK sort/merge, and clustered PK
+  // base-table fetches (skipped when `zero_col_projection == true`).
+  [[nodiscard]] static double EstimateMultiIndexScanCost(
+      MultiIndexCombineOp combine_op,
+      const std::vector<double>& branch_rows,
+      const std::vector<size_t>& branch_range_counts, double combined_rows,
+      bool zero_col_projection,
+      const CostParameters& params = kDefaultCostParameters,
+      double table_width_bytes = 64.0) noexcept;
+
   // Estimates combined selectivity across all `IndexScanRange`s in `spec`
   // (using inclusion-exclusion independence across ranges and prefix-length
   // scaling for TEXT prefix ranges).

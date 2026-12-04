@@ -50,6 +50,7 @@ enum class PhysicalPlanKind {
   SEQ_SCAN,
   VIRTUAL_SCAN,
   INDEX_SCAN,
+  MULTI_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -126,6 +127,10 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> projected_col_indices;
   std::vector<RuntimeFilterProbeSpec> rf_probes;
+  // True when an upstream consumer (`ORDER BY` sort-elimination, `StreamAgg`,
+  // `MergeJoin`, `SortedDistinct`) relies on this scan's native PK ascending
+  // order, preventing parallel morsel workers from scrambling row order.
+  bool preserve_order = false;
 
   PhysicalSeqScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                       std::vector<uint32_t> col_indices,
@@ -173,6 +178,34 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
         spec(std::move(scan_spec)),
         projected_col_indices(std::move(col_indices)),
         max_batch_rows(batch_rows_hint) {}
+};
+
+// Multi-index PK-RID merge scan combining `2..8` index branches via sorted
+// deduplicated PK union (`BITMAP_OR`) or intersection (`BITMAP_AND`), with
+// `MemoryTracker` `work_mem` fallback to full-width-filtered `SeqScan`.
+struct PhysicalMultiIndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
+  std::vector<IndexScanSpec> branches;
+  std::vector<uint32_t> projected_col_indices;
+  // Resolved against full base-table column slots `[0 .. table->columns - 1]`
+  // (NOT `projected_col_indices`), used strictly on `work_mem` fallback.
+  std::unique_ptr<BoundExpr> fallback_predicate;
+  std::vector<RuntimeFilterProbeSpec> rf_probes;
+
+  PhysicalMultiIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
+                             MultiIndexCombineOp op,
+                             std::vector<IndexScanSpec> scan_branches,
+                             std::vector<uint32_t> col_indices,
+                             std::vector<ColumnSchema> out_schema,
+                             std::unique_ptr<BoundExpr> fallback_pred = nullptr)
+      : PhysicalPlanNode(PhysicalPlanKind::MULTI_INDEX_SCAN,
+                         std::move(out_schema)),
+        table(std::move(tbl)),
+        combine_op(op),
+        branches(std::move(scan_branches)),
+        projected_col_indices(std::move(col_indices)),
+        fallback_predicate(std::move(fallback_pred)) {}
 };
 
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
@@ -868,6 +901,27 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
         if (rng.range_high.has_value()) {
           visit(rng.range_high->expr.get());
         }
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& ms = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      for (const IndexScanSpec& br : ms.branches) {
+        for (const IndexScanRange& rng : br.ranges) {
+          for (const auto& e : rng.eq_prefix_exprs) {
+            visit(e.get());
+          }
+          if (rng.range_low.has_value()) {
+            visit(rng.range_low->expr.get());
+          }
+          if (rng.range_high.has_value()) {
+            visit(rng.range_high->expr.get());
+          }
+        }
+      }
+      if (include_epq_predicates) {
+        visit(ms.fallback_predicate.get());
       }
       return;
     }

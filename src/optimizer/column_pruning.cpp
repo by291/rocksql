@@ -172,6 +172,28 @@ bool SubtreeHasSubqueryExpr(const LogicalPlanNode* node) noexcept {
       }
       break;
     }
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& ms = static_cast<const LogicalMultiIndexScan&>(*node);
+      for (const IndexScanSpec& br : ms.branches) {
+        for (const IndexScanRange& r : br.ranges) {
+          for (const auto& e : r.eq_prefix_exprs) {
+            if (ExprHasSubquery(e.get())) {
+              return true;
+            }
+          }
+          if ((r.range_low.has_value() &&
+               ExprHasSubquery(r.range_low->expr.get())) ||
+              (r.range_high.has_value() &&
+               ExprHasSubquery(r.range_high->expr.get()))) {
+            return true;
+          }
+        }
+      }
+      if (ExprHasSubquery(ms.fallback_predicate.get())) {
+        return true;
+      }
+      break;
+    }
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
       const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(*node);
       if (ExprHasSubquery(inlj.inner_residual_filter.get()) ||
@@ -363,7 +385,8 @@ struct ColumnPruner {
   switch (node->kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN: {
+    case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
       if (preserve_all) {
         return;
       }
@@ -374,9 +397,16 @@ struct ColumnPruner {
       } else if (node->kind == LogicalPlanKind::VIRTUAL_SCAN) {
         projected_cols =
             &static_cast<LogicalVirtualScan&>(*node).projected_col_indices;
-      } else {
+      } else if (node->kind == LogicalPlanKind::INDEX_SCAN) {
         projected_cols =
             &static_cast<LogicalIndexScan&>(*node).projected_col_indices;
+      } else {
+        // Note: `fallback_predicate` is resolved against full base-table
+        // column slots during lowering, so we intentionally do NOT add its
+        // referenced columns to `projected_col_indices` (preserving zero-col
+        // `COUNT(*)`).
+        projected_cols =
+            &static_cast<LogicalMultiIndexScan&>(*node).projected_col_indices;
       }
 
       const size_t prev_width = projected_cols->size();

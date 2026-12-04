@@ -351,6 +351,22 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      std::vector<IndexScanSpec> cloned_branches;
+      cloned_branches.reserve(scan.branches.size());
+      for (const IndexScanSpec& br : scan.branches) {
+        cloned_branches.push_back(br.Clone());
+      }
+      *out_source = std::make_unique<PhysicalMultiIndexScan>(
+          scan.table, scan.combine_op, std::move(cloned_branches),
+          scan.projected_col_indices,
+          scan.fallback_predicate ? scan.fallback_predicate->Clone() : nullptr,
+          txn, exec_ctx, scan.rf_probes, telemetry, &node);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
       *out_source = std::make_unique<PhysicalValues>(
@@ -1486,6 +1502,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::SEQ_SCAN:
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:
+    case PhysicalPlanKind::MULTI_INDEX_SCAN:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::UNION:

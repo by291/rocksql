@@ -1169,6 +1169,51 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return props;
     }
 
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalMultiIndexScan&>(node);
+      LogicalProperties props;
+      if (scan.table == nullptr) {
+        props.estimated_rows = 1.0;
+        return props;
+      }
+
+      const double base_rows =
+          CostModel::EstimateSeqScanRows(*scan.table, catalog_);
+      double combined_sel = 1.0;
+      if (scan.fallback_predicate != nullptr) {
+        std::vector<uint32_t> full_cols(scan.table->columns.size());
+        for (uint32_t c = 0; c < static_cast<uint32_t>(full_cols.size()); ++c) {
+          full_cols[c] = c;
+        }
+        LogicalColumnStatMap full_stats = BuildBaseScanStatMap(
+            scan.table_index, *scan.table, full_cols, catalog_, nullptr);
+        combined_sel = CostModel::EstimateLogicalSelectivity(
+            scan.fallback_predicate.get(), full_stats, sel_cfg_);
+      } else if (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) {
+        double prod_miss = 1.0;
+        for (const IndexScanSpec& br : scan.branches) {
+          const double bsel = CostModel::EstimateIndexSpecSelectivity(
+              *scan.table, br, catalog_, sel_cfg_);
+          prod_miss *= (1.0 - std::clamp(bsel, 0.0, 1.0));
+        }
+        combined_sel = 1.0 - prod_miss;
+      } else {
+        for (const IndexScanSpec& br : scan.branches) {
+          const double bsel = CostModel::EstimateIndexSpecSelectivity(
+              *scan.table, br, catalog_, sel_cfg_);
+          combined_sel *= std::clamp(bsel, 0.0, 1.0);
+        }
+      }
+      props.estimated_rows = std::max(1.0, base_rows * combined_sel);
+      props.column_stats = BuildBaseScanStatMap(scan.table_index, *scan.table,
+                                                scan.projected_col_indices,
+                                                catalog_, nullptr);
+      PopulateBaseTableConstraints(scan.table_index, *scan.table,
+                                   scan.projected_col_indices,
+                                   snapshot_read_ts_, &props);
+      return props;
+    }
+
     case LogicalPlanKind::VALUES: {
       const auto& vals = static_cast<const LogicalValues&>(node);
       LogicalProperties props;

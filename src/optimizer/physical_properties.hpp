@@ -170,6 +170,13 @@ struct PhysicalProperties {
 //     with all catalog `NOT NULL` and PK columns in `non_null_bindings`.
 [[nodiscard]] PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get);
 
+// Derives `PhysicalProperties` for `LogicalMultiIndexScan`: exposes PK
+// `ASC NULLS LAST` when `!table.has_hidden_rowid && !table.pk_col_indices.empty()`
+// (stopping on any pruned leading PK column), valid in both PK-merge and
+// `work_mem` SeqScan fallback modes.
+[[nodiscard]] PhysicalProperties DeriveMultiIndexScanProperties(
+    const LogicalMultiIndexScan& scan);
+
 // Derives properties for `PhysicalIndexScanNode` over `table` and `spec`:
 //   - Emits `OrderKey`s for single-partition scans (PK, non-unique secondary
 //     index + trailing PK tie-breakers, all-non-NULL multi-column unique index,

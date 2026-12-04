@@ -115,6 +115,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/values.cpp
   src/execution/operators/insert.cpp
   src/execution/operators/index_scan.cpp
+  src/execution/operators/multi_index_scan.cpp
   src/execution/operators/update.cpp
   src/execution/operators/update_plan_buffer.cpp
   src/execution/operators/delete.cpp

@@ -1832,6 +1832,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     }
 
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
       return node;

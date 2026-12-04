@@ -156,6 +156,40 @@ class LogicalPlanCloner {
         return out;
       }
 
+      case LogicalPlanKind::MULTI_INDEX_SCAN: {
+        const auto& ms = static_cast<const LogicalMultiIndexScan&>(node);
+        const uint64_t new_tbl = AllocateTableIndex();
+        RegisterBaseTableRemap(ms.table_index, new_tbl, ms.table.get());
+
+        std::vector<IndexScanSpec> branches_copy;
+        branches_copy.reserve(ms.branches.size());
+        for (const IndexScanSpec& br : ms.branches) {
+          IndexScanSpec spec_copy = br.Clone();
+          for (IndexScanRange& rng : spec_copy.ranges) {
+            for (auto& e : rng.eq_prefix_exprs) {
+              e = RemapOwnedExpr(std::move(e));
+            }
+            if (rng.range_low.has_value()) {
+              rng.range_low->expr =
+                  RemapOwnedExpr(std::move(rng.range_low->expr));
+            }
+            if (rng.range_high.has_value()) {
+              rng.range_high->expr =
+                  RemapOwnedExpr(std::move(rng.range_high->expr));
+            }
+          }
+          branches_copy.push_back(std::move(spec_copy));
+        }
+        auto checks = CloneAndRemapChecks(ms.check_constraints);
+        auto fb_pred = CloneAndRemapExpr(ms.fallback_predicate.get());
+        auto out = std::make_unique<LogicalMultiIndexScan>(
+            ms.table, ms.combine_op, std::move(branches_copy),
+            ms.projected_col_indices, ms.schema, new_tbl, std::move(checks),
+            std::move(fb_pred));
+        RecordBindingPairs(ms.bindings, out->bindings, out->schema);
+        return out;
+      }
+
       case LogicalPlanKind::VALUES: {
         const auto& v = static_cast<const LogicalValues&>(node);
         const uint64_t new_tbl = AllocateTableIndex();

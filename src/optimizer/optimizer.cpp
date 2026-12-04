@@ -519,6 +519,22 @@ class SignatureHasher {
         break;
       }
 
+      case LogicalPlanKind::MULTI_INDEX_SCAN: {
+        const auto& scan = static_cast<const LogicalMultiIndexScan&>(*node);
+        MixU64(scan.table != nullptr ? scan.table->table_id : 0ULL);
+        MixU64(scan.table_index);
+        MixU64(static_cast<uint64_t>(scan.combine_op));
+        MixU64(scan.branches.size());
+        for (const IndexScanSpec& br : scan.branches) {
+          MixBool(br.index.has_value());
+          if (br.index.has_value()) {
+            MixU64(br.index->index_id);
+          }
+          MixU64(br.ranges.size());
+        }
+        break;
+      }
+
       case LogicalPlanKind::TABLE_FUNC: {
         const auto& tf = static_cast<const LogicalTableFunc&>(*node);
         MixBytes(tf.func != nullptr ? std::string_view(tf.func->name)

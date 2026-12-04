@@ -31,6 +31,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/runtime_filter.hpp"
 #include "function/table_function.hpp"
@@ -229,6 +230,24 @@ class PhysicalIndexScan final : public PhysicalSource {
     bool exclude_range_col_nulls = false;
   };
 
+  // Half-open RocksDB key-space interval `[start_key, end_key)` (empty
+  // `end_key` denotes `+infinity`).
+  struct ScanRange {
+    std::string start_key;
+    std::string end_key;
+  };
+
+  // Shared bound-evaluation and byte-interval coalescing helpers reused by
+  // `PhysicalIndexScan` and `PhysicalMultiIndexScan`.
+  [[nodiscard]] static Status EvaluateSpecRanges(
+      const IndexScanSpec& spec, const ExecContext* exec_ctx,
+      std::vector<ResolvedRange>* out);
+
+  [[nodiscard]] static Status BuildCoalescedScanRanges(
+      const TableCatalogEntry& table, const IndexScanSpec& spec,
+      const std::vector<ResolvedRange>& resolved,
+      std::vector<ScanRange>* out);
+
   // Resets scan cursor state and installs pre-evaluated `ranges` for a fresh
   // probe cycle (closing any active `TxnIterator` first).
   void ResetForResolvedRanges(std::vector<ResolvedRange> ranges) noexcept;
@@ -237,11 +256,6 @@ class PhysicalIndexScan final : public PhysicalSource {
   struct CoveringSlot {
     bool from_idx = false;
     size_t pos = 0;
-  };
-
-  struct ScanRange {
-    std::string start_key;
-    std::string end_key;
   };
 
   struct ActiveRuntimeFilter {
@@ -289,6 +303,80 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool initialized_ = false;
   bool covering_slots_valid_ = true;
   size_t max_batch_rows_ = 0;
+};
+
+// Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches
+// via sorted deduplicated PK union (`BITMAP_OR`) or intersection (`BITMAP_AND`)
+// followed by clustered ascending PK base-table fetches, with `MemoryTracker`
+// `work_mem` fallback to full-width-filtered streaming `SeqScan`.
+class PhysicalMultiIndexScan final : public PhysicalSource {
+ public:
+  PhysicalMultiIndexScan(std::shared_ptr<const TableCatalogEntry> table,
+                         MultiIndexCombineOp combine_op,
+                         std::vector<IndexScanSpec> branches,
+                         std::vector<uint32_t> projected_col_indices,
+                         std::unique_ptr<BoundExpr> fallback_predicate,
+                         const Transaction* txn,
+                         const ExecContext* exec_ctx = nullptr,
+                         std::vector<RuntimeFilterProbeSpec> rf_probes = {},
+                         detail::PipelineTelemetryTable* telemetry = nullptr,
+                         const PhysicalPlanNode* plan_node = nullptr);
+
+  ~PhysicalMultiIndexScan() override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  struct ActiveRuntimeFilter {
+    std::shared_ptr<const RuntimeFilterState> state;
+    uint32_t probe_col_idx = 0;
+    uint32_t table_col_idx = 0;
+  };
+
+  [[nodiscard]] Status InitializeAndCollectPks();
+  [[nodiscard]] Status EnterSeqScanFallback();
+  [[nodiscard]] Result<SourceResult> GetDataFallbackSeqScan(DataChunk* chunk);
+  [[nodiscard]] bool FilterOutputChunkByRuntimeFilters(DataChunk* chunk);
+  void ReleasePkMemory() noexcept;
+  void ReportTelemetry() noexcept;
+
+  // Declared FIRST so all tracked PK vectors release memory before `tracker_`
+  // destructs.
+  MemoryTracker tracker_;
+
+  std::shared_ptr<const TableCatalogEntry> table_;
+  MultiIndexCombineOp combine_op_ = MultiIndexCombineOp::BITMAP_OR;
+  std::vector<IndexScanSpec> branches_;
+  std::vector<uint32_t> projected_col_indices_;
+  std::unique_ptr<BoundExpr> fallback_predicate_;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<uint32_t> full_col_indices_;
+  std::vector<LogicalType> output_types_;
+  std::vector<LogicalType> pk_types_;
+  const Transaction* txn_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::vector<RuntimeFilterProbeSpec> rf_probes_;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
+  std::vector<ActiveRuntimeFilter> active_rfs_;
+  std::string rf_jsonb_scratch_;
+
+  std::vector<std::string> merged_pk_keys_;
+  uint64_t tracked_pk_bytes_ = 0;
+  size_t pk_cursor_ = 0;
+
+  bool initialized_ = false;
+  bool fallback_seq_scan_ = false;
+  std::unique_ptr<TxnIterator> fallback_iter_;
+  DataChunk fallback_scratch_;
+  bool fallback_scratch_init_ = false;
+  bool telemetry_reported_ = false;
 };
 
 // Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row

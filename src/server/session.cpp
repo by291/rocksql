@@ -468,6 +468,13 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
     if (iscan.spec.index.has_value()) {
       max_ts = std::max(max_ts, iscan.spec.index->created_commit_ts);
     }
+  } else if (node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN) {
+    const auto& mscan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+    for (const IndexScanSpec& br : mscan.branches) {
+      if (br.index.has_value()) {
+        max_ts = std::max(max_ts, br.index->created_commit_ts);
+      }
+    }
   }
 
   for (const auto& child : node.children) {

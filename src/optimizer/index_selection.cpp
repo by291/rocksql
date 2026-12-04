@@ -1026,29 +1026,53 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     }
   };
 
-  auto consider_index = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
+  std::vector<std::optional<IndexCatalogEntry>> visible_indexes;
+  std::vector<IndexCandidateEval> distinct_single_range_cands;
+
+  auto index_key_cols = [&](const std::optional<IndexCatalogEntry>& idx_opt)
+      -> std::vector<uint32_t> {
     std::vector<uint32_t> key_cols;
     if (!idx_opt.has_value()) {
-      if (get.table->has_hidden_rowid || get.table->pk_col_indices.empty()) {
-        return;
+      if (!get.table->has_hidden_rowid && !get.table->pk_col_indices.empty()) {
+        key_cols = get.table->pk_col_indices;
       }
-      key_cols = get.table->pk_col_indices;
-    } else {
-      if (idx_opt->key_columns.empty()) {
-        return;
-      }
+    } else if (!idx_opt->key_columns.empty()) {
       key_cols.reserve(idx_opt->key_columns.size());
       for (const IndexColumnDef& kc : idx_opt->key_columns) {
         key_cols.push_back(kc.col_idx);
       }
     }
+    return key_cols;
+  };
 
-    const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
+
+  auto consider_index = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
+    std::vector<uint32_t> key_cols = index_key_cols(idx_opt);
+    if (key_cols.empty()) {
+      return;
+    }
+    visible_indexes.push_back(idx_opt);
 
     // 1. Baseline single-range candidate from top-level non-OR predicates.
-    accept_if_better(EvaluateSingleRangeCandidate(
+    auto single_cand = EvaluateSingleRangeCandidate(
         *get.table, idx_opt, key_cols, conjuncts, extracted, get,
-        parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg));
+        parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg);
+    if (single_cand.has_value()) {
+      if (ctx.config.toggles.enable_multi_index_scan && !get.prefer_pk_order) {
+        // Save a lightweight clone for `BITMAP_AND` intersection evaluation.
+        IndexCandidateEval copy;
+        copy.spec = single_cand->spec.Clone();
+        copy.consumed = single_cand->consumed;
+        copy.consumed_count = single_cand->consumed_count;
+        copy.est_scan_rows = single_cand->est_scan_rows;
+        copy.est_cost = single_cand->est_cost;
+        copy.is_pk = single_cand->is_pk;
+        copy.is_pk_point = single_cand->is_pk_point;
+        distinct_single_range_cands.push_back(std::move(copy));
+      }
+      accept_if_better(std::move(single_cand));
+    }
 
     // 2. Single-OR multi-range candidates (`IN`, `NOT BETWEEN`, same-index `OR`).
     for (const TopOrInfo& info : top_ors) {
@@ -1103,6 +1127,335 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     consider_index(idx);
   }
 
+  // ---------------------------------------------------------------------------
+  // Phase 4.5a Multi-Index Access Paths (`BITMAP_OR` & `BITMAP_AND`)
+  // ---------------------------------------------------------------------------
+  struct MultiIndexCandidateEval {
+    MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
+    std::vector<IndexScanSpec> branches;
+    std::vector<bool> consumed;
+    std::unique_ptr<BoundExpr> fallback_predicate;
+    double est_cost = 0.0;
+  };
+  std::optional<MultiIndexCandidateEval> best_multi;
+
+  const double table_rows =
+      has_stats ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
+                : CostModel::kDefaultTableRows;
+  const double table_width =
+      CostModel::EstimateTableRowWidthBytes(*get.table, tbl_stats);
+
+  if (ctx.config.toggles.enable_multi_index_scan && !get.prefer_pk_order &&
+      visible_indexes.size() >= 2) {
+    constexpr size_t kMaxMultiIndexBranches = 8;
+
+    // Build full base-table `LogicalColumnStatMap` so `EstimateLogicalSelectivity`
+    // and `EstimateLogicalAndConjunctsSelectivity` leverage Phase 4.3a extended
+    // stats (`mcv`, `dependencies`) and exponential backoff.
+    LogicalColumnStatMap full_logical_stats;
+    full_logical_stats.reserve(get.table->columns.size());
+    for (uint32_t c = 0; c < static_cast<uint32_t>(get.table->columns.size());
+         ++c) {
+      ColumnStatSource src;
+      src.col_type = get.table->columns[c].type;
+      src.table_stats = tbl_stats;
+      if (tbl_stats.has_value()) {
+        for (const ColumnStats& cs : tbl_stats->column_stats) {
+          if (cs.col_id == get.table->columns[c].col_id) {
+            src.col_stats = cs;
+            break;
+          }
+        }
+      }
+      src.scan_instance_id = 1;
+      src.table_id = get.table->table_id;
+      src.col_id = get.table->columns[c].col_id;
+      full_logical_stats.emplace(ColumnBinding{get.table_index, c},
+                                 std::move(src));
+    }
+
+    auto accept_multi = [&](MultiIndexCandidateEval cand) {
+      if (!best_multi.has_value() || cand.est_cost < best_multi->est_cost) {
+        best_multi = std::move(cand);
+      }
+    };
+
+    // 1. `BITMAP_OR`: Cross-index disjunction (`2..8` disjuncts, EVERY
+    //    sub-conjunct of EVERY disjunct 100% exact-consumed, >= 2 distinct
+    //    indexes).
+    for (const TopOrInfo& info : top_ors) {
+      if (info.disjuncts.size() < 2 ||
+          info.disjuncts.size() > kMaxMultiIndexBranches) {
+        continue;
+      }
+
+      struct DisjBranch {
+        uint64_t idx_key = 0;  // 0 = PK, else index_id
+        IndexScanSpec spec;
+        double est_rows = 0.0;
+      };
+      std::vector<DisjBranch> chosen;
+      chosen.reserve(info.disjuncts.size());
+      bool all_exact = true;
+
+      for (const BoundExpr* d : info.disjuncts) {
+        std::vector<std::unique_ptr<BoundExpr>> sub_conjs;
+        FlattenAndConjuncts(d->Clone(), &sub_conjs);
+        if (sub_conjs.empty()) {
+          all_exact = false;
+          break;
+        }
+        std::vector<std::optional<ExtractedPredicate>> sub_ext;
+        sub_ext.reserve(sub_conjs.size());
+        for (const auto& sc : sub_conjs) {
+          sub_ext.push_back(sc ? TryExtractColPredicate(*sc, get)
+                               : std::nullopt);
+        }
+
+        std::optional<IndexCandidateEval> best_d;
+        for (const auto& idx_opt : visible_indexes) {
+          auto key_cols = index_key_cols(idx_opt);
+          auto cand = EvaluateSingleRangeCandidate(
+              *get.table, idx_opt, key_cols, sub_conjs, sub_ext, get,
+              parent_needed_table_cols, tbl_stats, catalog, cost_params,
+              sel_cfg);
+          if (!cand.has_value()) {
+            continue;
+          }
+          // Mandatory exactness gate: every sub-conjunct of disjunct `d` MUST
+          // be exact-consumed (blocks `LIKE 'a%b'` where `exact_consumable ==
+          // false`!).
+          bool exact_all = true;
+          for (size_t s = 0; s < sub_conjs.size(); ++s) {
+            if (s >= cand->consumed.size() || !cand->consumed[s]) {
+              exact_all = false;
+              break;
+            }
+          }
+          if (!exact_all) {
+            continue;
+          }
+          if (!best_d.has_value() || cand->est_cost < best_d->est_cost) {
+            best_d = std::move(cand);
+          }
+        }
+
+        if (!best_d.has_value()) {
+          all_exact = false;
+          break;
+        }
+        const uint64_t ikey = best_d->spec.index.has_value()
+                                  ? static_cast<uint64_t>(
+                                        best_d->spec.index->index_id)
+                                  : 0ULL;
+        chosen.push_back(
+            DisjBranch{ikey, std::move(best_d->spec), best_d->est_scan_rows});
+      }
+
+      if (!all_exact) {
+        continue;
+      }
+
+      // Coalesce disjuncts that picked the same index into one branch spec.
+      std::vector<uint64_t> branch_keys;
+      std::vector<IndexScanSpec> branches;
+      std::vector<double> branch_rows;
+      std::vector<size_t> branch_range_counts;
+      for (auto& db : chosen) {
+        size_t pos = branch_keys.size();
+        for (size_t k = 0; k < branch_keys.size(); ++k) {
+          if (branch_keys[k] == db.idx_key) {
+            pos = k;
+            break;
+          }
+        }
+        if (pos == branch_keys.size()) {
+          branch_keys.push_back(db.idx_key);
+          db.spec.is_covering = false;
+          branches.push_back(std::move(db.spec));
+          branch_rows.push_back(std::min(table_rows, db.est_rows));
+          branch_range_counts.push_back(branches.back().ranges.size());
+        } else {
+          for (auto& rng : db.spec.ranges) {
+            branches[pos].ranges.push_back(std::move(rng));
+          }
+          branch_rows[pos] =
+              std::min(table_rows, branch_rows[pos] + db.est_rows);
+          branch_range_counts[pos] = branches[pos].ranges.size();
+        }
+      }
+
+      // Require >= 2 distinct indexes (single-index OR is handled by
+      // `EvaluateMultiRangeCandidate`).
+      if (branches.size() < 2) {
+        continue;
+      }
+
+      const double or_sel = CostModel::EstimateLogicalSelectivity(
+          conjuncts[info.conjunct_idx].get(), full_logical_stats, sel_cfg);
+      const double combined_rows =
+          std::max(1.0, std::min(table_rows, table_rows * or_sel));
+      double est_cost = CostModel::EstimateMultiIndexScanCost(
+          MultiIndexCombineOp::BITMAP_OR, branch_rows, branch_range_counts,
+          combined_rows, parent_needed_table_cols.empty(), cost_params,
+          table_width);
+      if (conjuncts.size() > 1) {
+        est_cost += combined_rows * 0.1;
+      }
+
+      std::vector<bool> cons(conjuncts.size(), false);
+      cons[info.conjunct_idx] = true;
+      accept_multi(MultiIndexCandidateEval{
+          MultiIndexCombineOp::BITMAP_OR, std::move(branches), std::move(cons),
+          conjuncts[info.conjunct_idx]->Clone(), est_cost});
+    }
+
+    // 2. `BITMAP_AND`: Multi-index intersection (distinct selective single-range
+    //    candidates with `sel < 0.50`, top-2 / top-3 whose combined `AND`
+    //    selectivity beats `best_single_sel * 0.50`).
+    std::vector<const IndexCandidateEval*> and_pool;
+    for (const auto& c : distinct_single_range_cands) {
+      const double sel = c.est_scan_rows / table_rows;
+      if (c.consumed_count >= 1 && sel < 0.50) {
+        and_pool.push_back(&c);
+      }
+    }
+    if (and_pool.size() >= 2) {
+      std::sort(and_pool.begin(), and_pool.end(),
+                [](const IndexCandidateEval* a, const IndexCandidateEval* b) {
+                  return a->est_scan_rows < b->est_scan_rows;
+                });
+      if (and_pool.size() > 6) {
+        and_pool.resize(6);
+      }
+
+      auto eval_and_tuple = [&](const std::vector<size_t>& idxs) {
+        std::vector<bool> combined_cons(conjuncts.size(), false);
+        double best_single_sel = 1.0;
+        for (size_t pi : idxs) {
+          const IndexCandidateEval& c = *and_pool[pi];
+          bool adds_new = false;
+          for (size_t j = 0; j < conjuncts.size(); ++j) {
+            if (j < c.consumed.size() && c.consumed[j] && !combined_cons[j]) {
+              adds_new = true;
+            }
+          }
+          if (!adds_new) {
+            return;
+          }
+          for (size_t j = 0; j < conjuncts.size(); ++j) {
+            if (j < c.consumed.size() && c.consumed[j]) {
+              combined_cons[j] = true;
+            }
+          }
+          best_single_sel =
+              std::min(best_single_sel, c.est_scan_rows / table_rows);
+        }
+
+        std::vector<const BoundExpr*> cons_views;
+        std::vector<std::unique_ptr<BoundExpr>> fallback_conjs;
+        bool has_residual = false;
+        for (size_t j = 0; j < conjuncts.size(); ++j) {
+          if (combined_cons[j]) {
+            cons_views.push_back(conjuncts[j].get());
+            fallback_conjs.push_back(conjuncts[j]->Clone());
+          } else {
+            has_residual = true;
+          }
+        }
+        if (cons_views.size() < 2) {
+          return;
+        }
+
+        const double combined_sel =
+            CostModel::EstimateLogicalAndConjunctsSelectivity(
+                cons_views, full_logical_stats, sel_cfg);
+        if (combined_sel >= best_single_sel * 0.50) {
+          return;
+        }
+
+        const double combined_rows =
+            std::max(1.0, std::min(table_rows, table_rows * combined_sel));
+        std::vector<IndexScanSpec> branches;
+        std::vector<double> branch_rows;
+        std::vector<size_t> branch_range_counts;
+        branches.reserve(idxs.size());
+        branch_rows.reserve(idxs.size());
+        branch_range_counts.reserve(idxs.size());
+        for (size_t pi : idxs) {
+          IndexScanSpec sp = and_pool[pi]->spec.Clone();
+          sp.is_covering = false;
+          branch_range_counts.push_back(sp.ranges.size());
+          branches.push_back(std::move(sp));
+          branch_rows.push_back(and_pool[pi]->est_scan_rows);
+        }
+
+        double est_cost = CostModel::EstimateMultiIndexScanCost(
+            MultiIndexCombineOp::BITMAP_AND, branch_rows, branch_range_counts,
+            combined_rows, parent_needed_table_cols.empty(), cost_params,
+            table_width);
+        if (has_residual) {
+          est_cost += combined_rows * 0.1;
+        }
+
+        accept_multi(MultiIndexCandidateEval{
+            MultiIndexCombineOp::BITMAP_AND, std::move(branches),
+            std::move(combined_cons),
+            CombineAndConjuncts(std::move(fallback_conjs)), est_cost});
+      };
+
+      for (size_t i = 0; i < and_pool.size(); ++i) {
+        for (size_t j = i + 1; j < and_pool.size(); ++j) {
+          eval_and_tuple({i, j});
+          for (size_t k = j + 1; k < and_pool.size(); ++k) {
+            eval_and_tuple({i, j, k});
+          }
+        }
+      }
+    }
+  }
+
+  // Compare `SeqScan` vs best single-index vs best `MultiIndexScan`.
+  const double seq_cost =
+      CostModel::EstimateSeqScanCost(table_rows, cost_params, table_width,
+                                     ctx.config.max_parallel_workers) +
+      (ctx.config.toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
+
+  const double best_single_cost =
+      best.has_value() ? best->est_cost : std::numeric_limits<double>::infinity();
+
+  if (best_multi.has_value() && best_multi->est_cost < seq_cost &&
+      best_multi->est_cost < best_single_cost) {
+    std::vector<BoundCheckConstraint> carried_checks;
+    carried_checks.reserve(get.check_constraints.size());
+    for (const BoundCheckConstraint& chk : get.check_constraints) {
+      carried_checks.push_back(chk.Clone());
+    }
+    auto multi_scan = std::make_unique<LogicalMultiIndexScan>(
+        get.table, best_multi->combine_op, std::move(best_multi->branches),
+        get.projected_col_indices, get.schema, get.table_index,
+        std::move(carried_checks), std::move(best_multi->fallback_predicate));
+
+    if (ctx.stats != nullptr) {
+      ++ctx.stats->multi_index_scans_selected;
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> residual;
+    for (size_t i = 0; i < conjuncts.size(); ++i) {
+      if (!best_multi->consumed[i]) {
+        residual.push_back(std::move(conjuncts[i]));
+      }
+    }
+    if (residual.empty()) {
+      return multi_scan;
+    }
+    filter_owner->predicate = CombineAndConjuncts(std::move(residual));
+    filter_owner->children[0] = std::move(multi_scan);
+    filter_owner->schema = filter_owner->children[0]->schema;
+    filter_owner->bindings = filter_owner->children[0]->bindings;
+    return filter_owner;
+  }
+
   if (!best.has_value()) {
     return filter_owner;
   }
@@ -1111,13 +1464,6 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   // compare width- and parallel-aware `SeqScan` vs `IndexScan`, while always
   // keeping single-row PK point lookups (`est_rows <= 1`).
   if (has_stats) {
-    const double table_width =
-        CostModel::EstimateTableRowWidthBytes(*get.table, tbl_stats);
-    const double seq_cost =
-        CostModel::EstimateSeqScanCost(static_cast<double>(tbl_stats->row_count),
-                                       cost_params, table_width,
-                                       ctx.config.max_parallel_workers) +
-        (ctx.config.toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
     const bool always_prefer_pk =
         best->is_pk_point && best->spec.ranges.size() == 1 &&
         best->est_scan_rows <= 1.0;
@@ -2257,6 +2603,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:

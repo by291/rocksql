@@ -191,6 +191,7 @@ enum class LogicalPlanKind {
   GET,
   VIRTUAL_SCAN,
   INDEX_SCAN,
+  MULTI_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -340,6 +341,52 @@ struct LogicalIndexScan : LogicalPlanNode {
         spec(std::move(scan_spec)),
         projected_col_indices(std::move(col_indices)),
         check_constraints(std::move(checks)) {}
+};
+
+// Combination operator for `LogicalMultiIndexScan` /
+// `PhysicalMultiIndexScanNode` PK-RID merge scans.
+enum class MultiIndexCombineOp : uint8_t {
+  BITMAP_OR = 0,
+  BITMAP_AND = 1,
+};
+
+// Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches
+// (`BITMAP_OR` union or `BITMAP_AND` intersection) before clustered ascending
+// PK base-table fetches.
+//   - Inherits `table_index` from the `LogicalGet` it replaces so upstream
+//     bindings remain invariant.
+//   - `fallback_predicate` holds ONLY the exact consumed conjunct(s) in full
+//     base-table binding space `{table_index, col_idx}` for runtime `work_mem`
+//     fallback to streaming `SeqScan`; it is intentionally excluded from
+//     `ColumnPruner` so `projected_col_indices` stays minimal (e.g., empty for
+//     `COUNT(*)`).
+struct LogicalMultiIndexScan : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  std::shared_ptr<const TableCatalogEntry> table;
+  MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
+  std::vector<IndexScanSpec> branches;
+  std::vector<uint32_t> projected_col_indices;
+  std::vector<BoundCheckConstraint> check_constraints;
+  std::unique_ptr<BoundExpr> fallback_predicate;
+
+  LogicalMultiIndexScan(std::shared_ptr<const TableCatalogEntry> tbl,
+                        MultiIndexCombineOp op,
+                        std::vector<IndexScanSpec> scan_branches,
+                        std::vector<uint32_t> col_indices,
+                        std::vector<ColumnSchema> out_schema,
+                        uint64_t tbl_idx = AllocateTableIndex(),
+                        std::vector<BoundCheckConstraint> checks = {},
+                        std::unique_ptr<BoundExpr> fallback_pred = nullptr)
+      : LogicalPlanNode(LogicalPlanKind::MULTI_INDEX_SCAN,
+                        std::move(out_schema),
+                        MakeProjectedBindings(tbl_idx, col_indices)),
+        table_index(tbl_idx),
+        table(std::move(tbl)),
+        combine_op(op),
+        branches(std::move(scan_branches)),
+        projected_col_indices(std::move(col_indices)),
+        check_constraints(std::move(checks)),
+        fallback_predicate(std::move(fallback_pred)) {}
 };
 
 // Inline scalar tuple generator (used for `INSERT VALUES`, table-less
@@ -1216,6 +1263,15 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
       return;
     }
 
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      auto& ms = static_cast<LogicalMultiIndexScan&>(node);
+      for (IndexScanSpec& br : ms.branches) {
+        visit_ranges(br.ranges);
+      }
+      visit(ms.fallback_predicate);
+      return;
+    }
+
     case LogicalPlanKind::TABLE_FUNC: {
       for (auto& arg : static_cast<LogicalTableFunc&>(node).args) {
         visit(arg);
@@ -1406,6 +1462,15 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
 
     case LogicalPlanKind::INDEX_SCAN: {
       visit_ranges(static_cast<const LogicalIndexScan&>(node).spec.ranges);
+      return;
+    }
+
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& ms = static_cast<const LogicalMultiIndexScan&>(node);
+      for (const IndexScanSpec& br : ms.branches) {
+        visit_ranges(br.ranges);
+      }
+      visit(ms.fallback_predicate);
       return;
     }
 

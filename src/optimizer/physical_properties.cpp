@@ -682,6 +682,56 @@ PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get) {
   return props;
 }
 
+PhysicalProperties DeriveMultiIndexScanProperties(
+    const LogicalMultiIndexScan& scan) {
+  PhysicalProperties props;
+  if (scan.table == nullptr) {
+    return props;
+  }
+
+  const TableCatalogEntry& table = *scan.table;
+  const size_t n =
+      std::min(scan.projected_col_indices.size(), scan.bindings.size());
+
+  std::unordered_map<uint32_t, ColumnBinding> col_to_binding;
+  col_to_binding.reserve(n);
+  std::unordered_set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
+                                          table.pk_col_indices.end());
+
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t col_idx = scan.projected_col_indices[i];
+    const ColumnBinding binding = scan.bindings[i];
+    if (!binding.IsValid()) {
+      continue;
+    }
+    col_to_binding.emplace(col_idx, binding);
+
+    const bool is_pk = pk_col_set.contains(col_idx);
+    const bool is_not_null =
+        is_pk ||
+        (col_idx < table.columns.size() && !table.columns[col_idx].nullable);
+    if (is_not_null) {
+      props.non_null_bindings.insert(binding);
+    }
+  }
+
+  // Both PK-merge (`merged_pk_keys_` sorted in MemComparable ascending PK byte
+  // order) and `work_mem` fallback (`PhysicalSeqScan` ascending table prefix)
+  // emit rows strictly ordered by `(pk_col_1 ASC NULLS LAST, ...)`.
+  if (!table.has_hidden_rowid && !table.pk_col_indices.empty()) {
+    for (uint32_t pk_col : table.pk_col_indices) {
+      const auto it = col_to_binding.find(pk_col);
+      if (it == col_to_binding.end()) {
+        break;
+      }
+      props.order.keys.push_back(
+          OrderKey{it->second, /*is_desc=*/false, /*nulls_first=*/false});
+    }
+  }
+
+  return props;
+}
+
 PhysicalProperties DeriveIndexScanProperties(
     const TableCatalogEntry& table, const IndexScanSpec& spec,
     const std::vector<uint32_t>& projected_col_indices,

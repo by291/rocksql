@@ -263,6 +263,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
                                  const LowerContext& lctx) {
   auto seq_node = std::make_unique<PhysicalSeqScanNode>(
       get.table, get.projected_col_indices, get.schema);
+  PhysicalSeqScanNode* seq_ptr = seq_node.get();
   AnnotateNodeCost(seq_node.get(), lctx);
 
   PhysicalProperties base_props = DeriveSeqScanProperties(get);
@@ -300,6 +301,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const bool base_satisfies_order = OrderSatisfies(base_props, required_order);
+  if (!required_order.Empty() && base_satisfies_order) {
+    seq_ptr->preserve_order = true;
+  }
   if (required_order.Empty() || !toggles.enable_indexscan ||
       get.table == nullptr ||
       (base_satisfies_order && toggles.enable_seqscan)) {
@@ -2550,6 +2554,64 @@ Result<LoweredPlan> LowerLogicalNode(
                                 lctx);
     }
 
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalMultiIndexScan&>(logical);
+      const SlotMap empty_slots;
+
+      std::vector<IndexScanSpec> phys_branches;
+      phys_branches.reserve(scan.branches.size());
+      for (const IndexScanSpec& br : scan.branches) {
+        IndexScanSpec spec_copy = br.Clone();
+        for (IndexScanRange& rng : spec_copy.ranges) {
+          if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs,
+                                                  empty_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+          if (rng.range_low.has_value()) {
+            if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
+                                                empty_slots, lctx);
+                !st.ok()) {
+              return st;
+            }
+          }
+          if (rng.range_high.has_value()) {
+            if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
+                                                empty_slots, lctx);
+                !st.ok()) {
+              return st;
+            }
+          }
+        }
+        phys_branches.push_back(std::move(spec_copy));
+      }
+
+      // Resolve `fallback_predicate` against FULL base-table column slots
+      // `{scan.table_index, col_idx} -> col_idx` (matching `LogicalLockRows::
+      // epq_filter_predicate`), NOT `projected_col_indices`!
+      std::unique_ptr<BoundExpr> phys_fallback;
+      if (scan.fallback_predicate != nullptr && scan.table != nullptr) {
+        SlotMap full_table_slots;
+        full_table_slots.reserve(scan.table->columns.size());
+        for (uint32_t c = 0;
+             c < static_cast<uint32_t>(scan.table->columns.size()); ++c) {
+          full_table_slots.emplace(ColumnBinding{scan.table_index, c}, c);
+        }
+        phys_fallback = scan.fallback_predicate->Clone();
+        if (Status st = ResolvePhysicalExpr(phys_fallback.get(),
+                                            full_table_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      out_props = DeriveMultiIndexScanProperties(scan);
+      phys = std::make_unique<PhysicalMultiIndexScanNode>(
+          scan.table, scan.combine_op, std::move(phys_branches),
+          scan.projected_col_indices, scan.schema, std::move(phys_fallback));
+      break;
+    }
+
     case LogicalPlanKind::VALUES: {
       const auto& vals = static_cast<const LogicalValues&>(logical);
       const SlotMap empty_slots;
@@ -3913,6 +3975,18 @@ std::optional<RfTargetScan> TraceProbeColumnToScan(
         return RfTargetScan{node, col_idx, scan.projected_col_indices[col_idx]};
       }
 
+      case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+        auto& scan = static_cast<PhysicalMultiIndexScanNode&>(*node);
+        if (col_idx >= scan.schema.size() ||
+            col_idx >= scan.projected_col_indices.size()) {
+          return std::nullopt;
+        }
+        if (scan.schema[col_idx].type != expected_type) {
+          return std::nullopt;
+        }
+        return RfTargetScan{node, col_idx, scan.projected_col_indices[col_idx]};
+      }
+
       case PhysicalPlanKind::FILTER: {
         const auto& filt = static_cast<const PhysicalFilterNode&>(*node);
         if (filt.children.size() != 1) {
@@ -4100,6 +4174,10 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
               ->rf_probes.push_back(probe_spec);
         } else if (target->scan_node->kind == PhysicalPlanKind::INDEX_SCAN) {
           static_cast<PhysicalIndexScanNode*>(target->scan_node)
+              ->rf_probes.push_back(probe_spec);
+        } else if (target->scan_node->kind ==
+                   PhysicalPlanKind::MULTI_INDEX_SCAN) {
+          static_cast<PhysicalMultiIndexScanNode*>(target->scan_node)
               ->rf_probes.push_back(probe_spec);
         }
       }

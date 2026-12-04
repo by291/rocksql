@@ -2189,6 +2189,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:

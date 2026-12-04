@@ -249,6 +249,7 @@ struct PushedPlan {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::RECURSIVE_UNION:

@@ -322,6 +322,27 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       return srcs;
     }
 
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      if (scan.table == nullptr) {
+        return {};
+      }
+      auto srcs =
+          BuildScanColumnSources(*scan.table, scan.projected_col_indices,
+                                 catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      if (scan.combine_op == MultiIndexCombineOp::BITMAP_AND) {
+        for (const IndexScanSpec& br : scan.branches) {
+          ApplyIndexSpecPinnedConstants(*scan.table, br,
+                                        scan.projected_col_indices, &srcs);
+        }
+      }
+      return srcs;
+    }
+
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::UNION:
@@ -795,6 +816,36 @@ double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
   return clamped * row_cost + params.index_seek_cost * seeks;
 }
 
+double CostModel::EstimateMultiIndexScanCost(
+    MultiIndexCombineOp combine_op, const std::vector<double>& branch_rows,
+    const std::vector<size_t>& branch_range_counts, double combined_rows,
+    bool zero_col_projection, const CostParameters& params,
+    double table_width_bytes) noexcept {
+  double collect_cost = 0.0;
+  double sum_rows = 0.0;
+  for (size_t i = 0; i < branch_rows.size(); ++i) {
+    const double br = std::max(0.0, branch_rows[i]);
+    const size_t rc =
+        (i < branch_range_counts.size()) ? std::max<size_t>(1, branch_range_counts[i]) : 1;
+    collect_cost += params.index_seek_cost * static_cast<double>(rc) +
+                    br * params.index_covering_row_cost;
+    sum_rows += br;
+  }
+
+  const double combine_cost =
+      (combine_op == MultiIndexCombineOp::BITMAP_OR)
+          ? (sum_rows * std::log2(std::max(2.0, sum_rows)) * 0.1)
+          : (sum_rows * 0.15);
+
+  const double fetch_cost =
+      zero_col_projection
+          ? 0.0
+          : (std::max(0.0, combined_rows) * (params.random_page_cost * 0.75) *
+             WidthFactor(table_width_bytes, params));
+
+  return collect_cost + combine_cost + fetch_cost;
+}
+
 double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
                                                const IndexScanSpec& spec,
                                                const Catalog* catalog,
@@ -985,6 +1036,39 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           static_cast<double>(std::max<size_t>(1, scan.spec.ranges.size()));
       return CostEstimate{props.estimated_rows, total_cost,
                           std::min(startup, total_cost)};
+    }
+
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalMultiIndexScan&>(node);
+      if (scan.table == nullptr) {
+        return CostEstimate{1.0, params.index_seek_cost};
+      }
+      const LogicalProperties& props = deriver.Derive(node);
+      const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
+      std::vector<double> branch_rows;
+      std::vector<size_t> branch_range_counts;
+      branch_rows.reserve(scan.branches.size());
+      branch_range_counts.reserve(scan.branches.size());
+      for (const IndexScanSpec& br : scan.branches) {
+        const double bsel = EstimateIndexSpecSelectivity(
+            *scan.table, br, catalog, SelectivityConfigFrom(ctx.config));
+        double brows = base_rows * bsel;
+        if (br.AllPointLookups()) {
+          brows = std::min(brows, static_cast<double>(br.ranges.size()));
+        }
+        branch_rows.push_back(brows);
+        branch_range_counts.push_back(br.ranges.size());
+      }
+      const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
+      const double table_width =
+          EstimateTableRowWidthBytes(*scan.table, tbl_stats);
+      const double total_cost = EstimateMultiIndexScanCost(
+          scan.combine_op, branch_rows, branch_range_counts,
+          props.estimated_rows, scan.projected_col_indices.empty(), params,
+          table_width);
+      // PK collection + sort/merge completes before first row is emitted.
+      const double startup = total_cost * 0.5;
+      return CostEstimate{props.estimated_rows, total_cost, startup};
     }
 
     case LogicalPlanKind::VALUES: {
@@ -1482,6 +1566,62 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           seek_unit *
           static_cast<double>(std::max<size_t>(1, scan.spec.ranges.size()));
       return CostEstimate{est_rows, total_cost, std::min(startup, total_cost)};
+    }
+
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      if (scan.table == nullptr) {
+        return CostEstimate{1.0, params.index_seek_cost};
+      }
+      const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
+      std::vector<double> branch_rows;
+      std::vector<size_t> branch_range_counts;
+      branch_rows.reserve(scan.branches.size());
+      branch_range_counts.reserve(scan.branches.size());
+      double combined_sel =
+          (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) ? 0.0 : 1.0;
+      double prod_miss = 1.0;
+      for (const IndexScanSpec& br : scan.branches) {
+        const double bsel = EstimateIndexSpecSelectivity(
+            *scan.table, br, catalog, SelectivityConfigFrom(ctx.config));
+        double brows = base_rows * bsel;
+        if (br.AllPointLookups()) {
+          brows = std::min(brows, static_cast<double>(br.ranges.size()));
+        }
+        branch_rows.push_back(brows);
+        branch_range_counts.push_back(br.ranges.size());
+        if (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) {
+          prod_miss *= (1.0 - std::clamp(bsel, 0.0, 1.0));
+        } else {
+          combined_sel *= std::clamp(bsel, 0.0, 1.0);
+        }
+      }
+      if (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) {
+        combined_sel = 1.0 - prod_miss;
+      }
+      double est_rows = std::max(1.0, base_rows * combined_sel);
+      if (scan.fallback_predicate != nullptr) {
+        std::vector<uint32_t> full_cols(scan.table->columns.size());
+        for (uint32_t c = 0; c < static_cast<uint32_t>(full_cols.size()); ++c) {
+          full_cols[c] = c;
+        }
+        auto full_srcs =
+            BuildScanColumnSources(*scan.table, full_cols, catalog);
+        for (ColumnStatSource& s : full_srcs) {
+          s.scan_instance_id = 1;
+        }
+        const double pred_sel =
+            EstimateSelectivity(scan.fallback_predicate.get(), full_srcs,
+                                sel_cfg);
+        est_rows = std::max(1.0, base_rows * pred_sel);
+      }
+      const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
+      const double table_width =
+          EstimateTableRowWidthBytes(*scan.table, tbl_stats);
+      const double total_cost = EstimateMultiIndexScanCost(
+          scan.combine_op, branch_rows, branch_range_counts, est_rows,
+          scan.projected_col_indices.empty(), params, table_width);
+      return CostEstimate{est_rows, total_cost, total_cost * 0.5};
     }
 
     case PhysicalPlanKind::VALUES: {
@@ -2809,6 +2949,7 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
 
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::WORK_TABLE_SCAN:
@@ -2836,6 +2977,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
                                                  const OptimizerContext* ctx) {
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN:
+      return !static_cast<const PhysicalSeqScanNode&>(node).preserve_order;
     case PhysicalPlanKind::CTE_SCAN:
       return true;
 
@@ -2893,6 +3035,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::INDEX_SCAN:
+    case PhysicalPlanKind::MULTI_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::WORK_TABLE_SCAN:

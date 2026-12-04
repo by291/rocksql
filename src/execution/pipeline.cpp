@@ -496,7 +496,14 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
     return false;
   }
 
-  // Strict source allow-list: `PhysicalSeqScan` or materialized `CteScanSource`.
+  // Strict source allow-list: `PhysicalSeqScan` (when downstream does not rely
+  // on PK ascending order) or materialized `CteScanSource`.
+  if (source_plan_node_ != nullptr &&
+      source_plan_node_->kind == PhysicalPlanKind::SEQ_SCAN &&
+      static_cast<const PhysicalSeqScanNode*>(source_plan_node_)
+          ->preserve_order) {
+    return false;
+  }
   const bool valid_source =
       (dynamic_cast<const PhysicalSeqScan*>(source_.get()) != nullptr) ||
       (dynamic_cast<const CteScanSource*>(source_.get()) != nullptr);

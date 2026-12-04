@@ -286,10 +286,11 @@ bool PhysicalIndexScan::AllResolvedPointLookups() const noexcept {
   return true;
 }
 
-Status PhysicalIndexScan::EnsureBoundsEvaluated() {
-  if (bounds_evaluated_) {
-    return Status::Ok();
-  }
+Status PhysicalIndexScan::EvaluateSpecRanges(const IndexScanSpec& spec,
+                                             const ExecContext* exec_ctx,
+                                             std::vector<ResolvedRange>* out) {
+  out->clear();
+  out->reserve(spec.ranges.size());
 
   DataChunk single_row;
   single_row.Initialize(std::vector<LogicalType>{}, 1);
@@ -302,21 +303,18 @@ Status PhysicalIndexScan::EnsureBoundsEvaluated() {
           "PhysicalIndexScan: null BoundExpr inside IndexScanSpec");
     }
 
-    Vector out(expr->return_type, 1);
+    Vector out_vec(expr->return_type, 1);
     if (Status st =
-            ExpressionExecutor::Evaluate(*expr, single_row, &out, exec_ctx_);
+            ExpressionExecutor::Evaluate(*expr, single_row, &out_vec, exec_ctx);
         !st.ok()) {
       return st;
     }
-    return out.GetValue(0);
+    return out_vec.GetValue(0);
   };
-
-  resolved_ranges_.clear();
-  resolved_ranges_.reserve(spec_.ranges.size());
 
   // Evaluate each `IndexScanRange` independently so a NULL bound in one `IN`
   // or `OR` branch drops only that branch without suppressing sibling matches.
-  for (const IndexScanRange& rng : spec_.ranges) {
+  for (const IndexScanRange& rng : spec.ranges) {
     ResolvedRange resolved;
     resolved.is_point_lookup = rng.is_point_lookup;
     resolved.exclude_range_col_nulls = rng.exclude_range_col_nulls;
@@ -367,7 +365,20 @@ Status PhysicalIndexScan::EnsureBoundsEvaluated() {
       };
     }
 
-    resolved_ranges_.push_back(std::move(resolved));
+    out->push_back(std::move(resolved));
+  }
+
+  return Status::Ok();
+}
+
+Status PhysicalIndexScan::EnsureBoundsEvaluated() {
+  if (bounds_evaluated_) {
+    return Status::Ok();
+  }
+
+  if (Status st = EvaluateSpecRanges(spec_, exec_ctx_, &resolved_ranges_);
+      !st.ok()) {
+    return st;
   }
 
   ApplyRuntimeFiltersToResolvedRanges();
@@ -742,20 +753,31 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
   return SourceResult::HAVE_MORE_OUTPUT;
 }
 
-Status PhysicalIndexScan::InitRangeScans() {
-  scan_ranges_.clear();
+Status PhysicalIndexScan::BuildCoalescedScanRanges(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const std::vector<ResolvedRange>& resolved_ranges,
+    std::vector<ScanRange>* out_ranges) {
+  out_ranges->clear();
+
+  std::vector<bool> idx_is_desc;
+  if (spec.index.has_value()) {
+    idx_is_desc.reserve(spec.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
+      idx_is_desc.push_back(kc.is_desc);
+    }
+  }
 
   // Keep `0x00` (NULL partition) and `0x01` (non-NULL partition) ranges in
   // separate vectors for single-column unique indexes so `PrefixUpperBound(
   // prefix + 0x00) == prefix + 0x01` NEVER coalesces them into a single
   // interval and we can order NULLs FIRST vs NULLS LAST independently.
   const bool split_single_col_unique =
-      spec_.index.has_value() && spec_.index->is_unique &&
-      spec_.index->key_columns.size() == 1;
+      spec.index.has_value() && spec.index->is_unique &&
+      spec.index->key_columns.size() == 1;
 
   std::vector<ScanRange> null_partition_ranges;
   std::vector<ScanRange> main_ranges;
-  main_ranges.reserve(resolved_ranges_.size() * 2);
+  main_ranges.reserve(resolved_ranges.size() * 2);
 
   auto push_if_non_empty = [](std::vector<ScanRange>* dst,
                               std::string start_key, std::string end_key) {
@@ -766,23 +788,20 @@ Status PhysicalIndexScan::InitRangeScans() {
     dst->push_back(ScanRange{std::move(start_key), std::move(end_key)});
   };
 
-  // Helper returning true when every key column of a secondary index is
-  // catalog `NOT NULL`, meaning the unique `0x00` NULL partition is provably
-  // empty and can be skipped cleanly.
   auto all_index_cols_not_null = [&]() -> bool {
-    if (!spec_.index.has_value()) {
+    if (!spec.index.has_value()) {
       return true;
     }
-    for (const IndexColumnDef& kc : spec_.index->key_columns) {
-      if (kc.col_idx >= table_->columns.size() ||
-          table_->columns[kc.col_idx].nullable) {
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
+      if (kc.col_idx >= table.columns.size() ||
+          table.columns[kc.col_idx].nullable) {
         return false;
       }
     }
     return true;
   };
 
-  for (const ResolvedRange& rng : resolved_ranges_) {
+  for (const ResolvedRange& rng : resolved_ranges) {
     bool has_null = false;
     for (const Value& eq_val : rng.eq_prefix) {
       if (eq_val.IsNull()) {
@@ -799,9 +818,9 @@ Status PhysicalIndexScan::InitRangeScans() {
     const bool has_range =
         rng.range_low.has_value() || rng.range_high.has_value();
 
-    if (!spec_.index.has_value()) {
-      if (rng.eq_prefix.size() > table_->pk_col_indices.size() ||
-          (has_range && rng.eq_prefix.size() >= table_->pk_col_indices.size())) {
+    if (!spec.index.has_value()) {
+      if (rng.eq_prefix.size() > table.pk_col_indices.size() ||
+          (has_range && rng.eq_prefix.size() >= table.pk_col_indices.size())) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PhysicalIndexScan: PK scan prefix exceeds primary key width");
@@ -809,16 +828,15 @@ Status PhysicalIndexScan::InitRangeScans() {
 
       const std::string base_prefix =
           rng.eq_prefix.empty()
-              ? KeyCodec::EncodeTablePrefix(table_->table_id)
-              : KeyCodec::EncodeTableLogicalKey(table_->table_id,
-                                                rng.eq_prefix);
+              ? KeyCodec::EncodeTablePrefix(table.table_id)
+              : KeyCodec::EncodeTableLogicalKey(table.table_id, rng.eq_prefix);
       auto [start_key, end_key] = BuildRangeForBasePrefix(
           base_prefix, rng.range_low, rng.range_high, /*rcol_is_desc=*/false);
       push_if_non_empty(&main_ranges, std::move(start_key), std::move(end_key));
       continue;
     }
 
-    const IndexCatalogEntry& idx = *spec_.index;
+    const IndexCatalogEntry& idx = *spec.index;
     const size_t key_col_count = idx.key_columns.size();
     if (rng.eq_prefix.size() > key_col_count ||
         (has_range && rng.eq_prefix.size() >= key_col_count)) {
@@ -831,22 +849,17 @@ Status PhysicalIndexScan::InitRangeScans() {
     const bool exclude_nulls =
         rng.exclude_range_col_nulls && (rng.eq_prefix.size() < key_col_count);
     const bool rcol_is_desc =
-        (has_range || exclude_nulls) ? idx_is_desc_[rng.eq_prefix.size()]
+        (has_range || exclude_nulls) ? idx_is_desc[rng.eq_prefix.size()]
                                      : false;
 
-    // Unique indexes partition rows into `0x00` (any key column is NULL, with
-    // PK suffix) and `0x01` (all key columns non-NULL). Emit `0x00` whenever
-    // at least one key column is unconstrained (`matched_prefix < key_col_count`)
-    // AND at least one key column is nullable in the catalog AND NULL exclusion
-    // is not explicitly requested (`!exclude_nulls`).
     if (idx.is_unique && matched_prefix < key_col_count &&
         !all_index_cols_not_null() && !exclude_nulls) {
       std::string null_part_prefix =
-          KeyCodec::EncodeIndexPrefix(table_->table_id, idx.index_id);
+          KeyCodec::EncodeIndexPrefix(table.table_id, idx.index_id);
       null_part_prefix.push_back(
           static_cast<char>(KeyCodec::kUniqueNullMarker));
       for (size_t i = 0; i < rng.eq_prefix.size(); ++i) {
-        AppendOrderedKeyValue(rng.eq_prefix[i], idx_is_desc_[i],
+        AppendOrderedKeyValue(rng.eq_prefix[i], idx_is_desc[i],
                               &null_part_prefix);
       }
       auto [null_start, null_end] = BuildRangeForBasePrefix(
@@ -857,11 +870,8 @@ Status PhysicalIndexScan::InitRangeScans() {
     }
 
     const std::string main_prefix = KeyCodec::EncodeIndexSearchPrefix(
-        table_->table_id, idx.index_id, idx.is_unique, rng.eq_prefix,
-        idx_is_desc_);
-    // For single-column unique indexes with empty prefix, `main_prefix` is
-    // already the `0x01` non-NULL partition so no extra NULL marker byte is
-    // needed; for all other indexes, narrow to non-NULLs on `key_cols[eq_len]`.
+        table.table_id, idx.index_id, idx.is_unique, rng.eq_prefix,
+        idx_is_desc);
     const bool narrow_main_non_null =
         exclude_nulls && !(split_single_col_unique && rng.eq_prefix.empty());
     auto [main_start, main_end] = BuildRangeForBasePrefix(
@@ -870,9 +880,6 @@ Status PhysicalIndexScan::InitRangeScans() {
     push_if_non_empty(&main_ranges, std::move(main_start), std::move(main_end));
   }
 
-  // Sort and coalesce overlapping or adjacent half-open byte intervals
-  // `[start_key, end_key)` within a single partition so every distinct key in
-  // RocksDB is visited at most once regardless of overlapping `OR`/`IN` bounds.
   auto sort_and_coalesce = [&](std::vector<ScanRange>* vec) {
     if (vec->size() > 1) {
       std::sort(vec->begin(), vec->end(),
@@ -903,7 +910,7 @@ Status PhysicalIndexScan::InitRangeScans() {
       *vec = std::move(merged);
     }
 
-    if (spec_.scan_direction == ScanDirection::BACKWARD && vec->size() > 1) {
+    if (spec.scan_direction == ScanDirection::BACKWARD && vec->size() > 1) {
       std::reverse(vec->begin(), vec->end());
     }
   };
@@ -913,30 +920,39 @@ Status PhysicalIndexScan::InitRangeScans() {
   if (split_single_col_unique && !null_partition_ranges.empty()) {
     sort_and_coalesce(&null_partition_ranges);
     const bool default_nulls_first =
-        idx_is_desc_[0] ^ (spec_.scan_direction == ScanDirection::BACKWARD);
+        idx_is_desc[0] ^ (spec.scan_direction == ScanDirection::BACKWARD);
     const bool emit_nulls_first =
-        spec_.unique_nulls_first.value_or(default_nulls_first);
+        spec.unique_nulls_first.value_or(default_nulls_first);
 
-    scan_ranges_.reserve(null_partition_ranges.size() + main_ranges.size());
+    out_ranges->reserve(null_partition_ranges.size() + main_ranges.size());
     if (emit_nulls_first) {
       for (auto& r : null_partition_ranges) {
-        scan_ranges_.push_back(std::move(r));
+        out_ranges->push_back(std::move(r));
       }
       for (auto& r : main_ranges) {
-        scan_ranges_.push_back(std::move(r));
+        out_ranges->push_back(std::move(r));
       }
     } else {
       for (auto& r : main_ranges) {
-        scan_ranges_.push_back(std::move(r));
+        out_ranges->push_back(std::move(r));
       }
       for (auto& r : null_partition_ranges) {
-        scan_ranges_.push_back(std::move(r));
+        out_ranges->push_back(std::move(r));
       }
     }
   } else {
-    scan_ranges_ = std::move(main_ranges);
+    *out_ranges = std::move(main_ranges);
   }
 
+  return Status::Ok();
+}
+
+Status PhysicalIndexScan::InitRangeScans() {
+  if (Status st = BuildCoalescedScanRanges(*table_, spec_, resolved_ranges_,
+                                           &scan_ranges_);
+      !st.ok()) {
+    return st;
+  }
   range_cursor_ = 0;
   return Status::Ok();
 }

@@ -764,6 +764,49 @@ std::string FormatNodeLine(
           fmt::join(rf_items, ", "));
     }
 
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view op_name =
+          (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) ? "BitmapOr"
+                                                              : "BitmapAnd";
+      std::vector<std::string> idx_names;
+      idx_names.reserve(scan.branches.size());
+      for (const IndexScanSpec& br : scan.branches) {
+        idx_names.emplace_back(br.index.has_value()
+                                   ? std::string_view(br.index->index_name)
+                                   : std::string_view("PRIMARY"));
+      }
+      if (scan.rf_probes.empty()) {
+        return fmt::format("MultiIndexScan [{}] on {} using [{}] (cols={})",
+                           op_name, tbl, fmt::join(idx_names, ", "),
+                           FormatColumnList(scan.table.get(),
+                                            scan.projected_col_indices,
+                                            scan.schema));
+      }
+      std::vector<std::string> rf_items;
+      rf_items.reserve(scan.rf_probes.size());
+      for (const RuntimeFilterProbeSpec& rf : scan.rf_probes) {
+        std::string_view col_name = "?";
+        if (rf.probe_col_idx < scan.schema.size() &&
+            !scan.schema[rf.probe_col_idx].name.empty()) {
+          col_name = scan.schema[rf.probe_col_idx].name;
+        } else if (scan.table != nullptr &&
+                   rf.table_col_idx < scan.table->columns.size()) {
+          col_name = scan.table->columns[rf.table_col_idx].name;
+        }
+        rf_items.push_back(fmt::format("rf#{}({})", rf.filter_id, col_name));
+      }
+      return fmt::format(
+          "MultiIndexScan [{}] on {} using [{}] (cols={}, rf=[{}])", op_name,
+          tbl, fmt::join(idx_names, ", "),
+          FormatColumnList(scan.table.get(), scan.projected_col_indices,
+                           scan.schema),
+          fmt::join(rf_items, ", "));
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       return fmt::format(

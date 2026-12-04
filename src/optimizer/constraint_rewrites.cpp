@@ -279,6 +279,21 @@ bool SubtreeIsPureAndFaultFreeForJoinElim(
       break;
     }
 
+    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const LogicalMultiIndexScan&>(*node);
+      if (scan.table == nullptr ||
+          scan.table->min_compatible_read_ts > snapshot_read_ts) {
+        return false;
+      }
+      for (const IndexScanSpec& br : scan.branches) {
+        if (br.index.has_value() &&
+            br.index->created_commit_ts > snapshot_read_ts) {
+          return false;
+        }
+      }
+      break;
+    }
+
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::FILTER:
     case LogicalPlanKind::PROJECTION:
@@ -2755,6 +2770,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
