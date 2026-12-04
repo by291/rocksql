@@ -746,6 +746,66 @@ TEST(Phase44aPhysicalOptTest,
     ExecOk(*sess, "SET work_mem = '64MB'");
   }
 
+  // 10. Pro-review hardening regressions:
+  //     (a) `PhysicalStreamAgg::Execute()` MUST evaluate `FILTER (WHERE ...)`
+  //         BEFORE `agg.args` so `1 / v` never divides by zero on excluded rows.
+  //     (b) `SET enable_seqscan = off` applies `disable_cost` to baseline
+  //         `SeqScan` so non-covering `IndexScan + StreamAgg` / `SortedDistinct`
+  //         and tiny-table `Index-Only MIN/MAX` beat `SeqScan`.
+  //     (c) Leading constant `GROUP BY` output in `ORDER BY` (`ORDER BY 1,
+  //         acct DESC`) still aligns `acct DESC` with `backward` `IndexScan`!
+  {
+    ExecOk(*sess,
+           "CREATE TABLE filter_div (id INT PRIMARY KEY, k INT, v INT)");
+    ExecOk(*sess, "CREATE INDEX idx_fd_kv ON filter_div (k, v)");
+    ExecOk(*sess,
+           "INSERT INTO filter_div "
+           "SELECT g, g % 5, CASE WHEN g % 2 = 0 THEN 0 ELSE g END "
+           "FROM generate_series(1, 200) g");
+    ExecOk(*sess, "ANALYZE filter_div");
+
+    const std::string f_sql =
+        "SELECT k, COUNT(1 / v) FILTER (WHERE v <> 0), "
+        "       SUM(1000 / v) FILTER (WHERE v <> 0) "
+        "FROM filter_div GROUP BY k ORDER BY k";
+    const std::string f_plan = ExplainText(*sess, f_sql);
+    EXPECT_NE(f_plan.find("StreamAgg"), std::string::npos) << f_plan;
+    const QueryResult f_res = ExecOk(*sess, f_sql);
+    ASSERT_EQ(f_res.rows.size(), 5u);
+    for (size_t i = 0; i < 5; ++i) {
+      EXPECT_EQ(f_res.rows[i][1].GetInt8(), 20);
+    }
+
+    // `enable_seqscan = off` on non-covering `orders` (`idx_acct_region` does
+    // not cover `amount`) forces `StreamAgg -> IndexScan` over `HashAgg -> SeqScan`.
+    ExecOk(*sess, "SET enable_seqscan = off");
+    const std::string no_seq_agg = ExplainText(
+        *sess, "SELECT acct, SUM(amount) FROM orders GROUP BY acct");
+    EXPECT_NE(no_seq_agg.find("StreamAgg"), std::string::npos) << no_seq_agg;
+    EXPECT_EQ(no_seq_agg.find("SeqScan"), std::string::npos) << no_seq_agg;
+
+    const std::string no_seq_dist =
+        ExplainText(*sess, "SELECT DISTINCT acct FROM orders");
+    EXPECT_NE(no_seq_dist.find("SortedDistinct"), std::string::npos)
+        << no_seq_dist;
+    EXPECT_EQ(no_seq_dist.find("SeqScan"), std::string::npos) << no_seq_dist;
+    ExecOk(*sess, "SET enable_seqscan = on");
+
+    // Leading constant `GROUP BY` output in `ORDER BY 1, acct DESC` aligns
+    // `acct DESC` with `backward` `IndexScan` and eliminates `Sort`!
+    const std::string const_ord_sql =
+        "SELECT 'x' AS c, acct, COUNT(*) FROM orders "
+        "GROUP BY 1, acct ORDER BY 1, acct DESC";
+    const std::string const_ord_plan = ExplainText(*sess, const_ord_sql);
+    EXPECT_NE(const_ord_plan.find("StreamAgg"), std::string::npos)
+        << const_ord_plan;
+    EXPECT_NE(const_ord_plan.find("backward"), std::string::npos)
+        << const_ord_plan;
+    EXPECT_EQ(const_ord_plan.find("Sort ("), std::string::npos)
+        << const_ord_plan;
+    verify_equiv(const_ord_sql);
+  }
+
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }

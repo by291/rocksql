@@ -265,7 +265,31 @@ TEST(Phase44aIntegrationTest,
   ExecOk(*sess, "SET plan_cache_mode = force_generic_plan");
 
   // 1. Parameterized `Index-Only MIN/MAX` under forced generic plan cache:
-  //    executes accurately across valid groups, empty group, and SQL NULL!
+  //    verify BOTH that the cached generic plan retains `Limit (limit=1) ->
+  //    IndexScan` (via `EXPLAIN` with `$1`) AND executes accurately across
+  //    valid groups, empty group, and SQL NULL!
+  ASSERT_TRUE(sess->Parse("s_explain_max_dept",
+                          "EXPLAIN SELECT MAX(amount) FROM sales WHERE dept = $1",
+                          {23})
+                  .ok());
+  ASSERT_TRUE(
+      sess->Bind("p_explain_max", "s_explain_max_dept", {0}, {"7"}, {}).ok());
+  auto explain_generic = sess->ExecutePortal("p_explain_max", 0);
+  ASSERT_TRUE(explain_generic.ok()) << explain_generic.status().message();
+  std::string generic_plan;
+  for (const auto& r : explain_generic.value().rows) {
+    if (!r.empty() && !r[0].IsNull()) {
+      generic_plan += r[0].GetText();
+      generic_plan += '\n';
+    }
+  }
+  EXPECT_NE(generic_plan.find("Limit (limit=1)"), std::string::npos)
+      << generic_plan;
+  EXPECT_NE(generic_plan.find("idx_sales_dept_amt"), std::string::npos)
+      << generic_plan;
+  EXPECT_NE(generic_plan.find("$1"), std::string::npos) << generic_plan;
+  ASSERT_TRUE(sess->ClosePortal("p_explain_max").ok());
+
   ASSERT_TRUE(sess->Parse("s_max_dept",
                           "SELECT MAX(amount) FROM sales WHERE dept = $1",
                           {23})

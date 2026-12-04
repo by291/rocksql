@@ -610,8 +610,10 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
     }
   }
 
-  // Evaluate every aggregate's arguments and optional `FILTER (WHERE ...)` once
-  // for the entire batch.
+  // Evaluate every aggregate's optional `FILTER (WHERE ...)` FIRST, then
+  // evaluate `agg.args` strictly on the passing rows (matching
+  // `HashAggSink::Consume` so throwing or side-effecting expressions like
+  // `1 / v` or `nextval(...)` are NEVER evaluated on filtered-out rows).
   const size_t num_aggs = aggregates_.size();
   std::vector<std::vector<Vector>> agg_arg_vecs(num_aggs);
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(num_aggs);
@@ -619,17 +621,10 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
 
   for (size_t j = 0; j < num_aggs; ++j) {
     const BoundAggExpr& agg = *aggregates_[j];
-    agg_arg_vecs[j].reserve(agg.args.size());
-    agg_arg_ptrs[j].reserve(agg.args.size());
-    for (size_t a = 0; a < agg.args.size(); ++a) {
-      agg_arg_vecs[j].emplace_back(agg.args[a]->return_type, row_count);
-      if (Status st = ExpressionExecutor::Evaluate(
-              *agg.args[a], input, &agg_arg_vecs[j].back(), exec_ctx_);
-          !st.ok()) {
-        return st;
-      }
-      agg_arg_ptrs[j].push_back(&agg_arg_vecs[j].back());
-    }
+
+    SelectionVector filter_sel;
+    size_t pass_count = row_count;
+    bool has_selective_filter = false;
 
     if (agg.filter_expr != nullptr) {
       agg_filter_vecs[j] =
@@ -639,6 +634,61 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
           !st.ok()) {
         return st;
       }
+
+      const Vector& fvec = *agg_filter_vecs[j];
+      filter_sel.reserve(row_count);
+      for (size_t r = 0; r < row_count; ++r) {
+        if (!fvec.IsNull(r) && fvec.GetBool(r)) {
+          filter_sel.indices.push_back(static_cast<uint32_t>(r));
+        }
+      }
+      pass_count = filter_sel.size();
+      has_selective_filter = (pass_count < row_count);
+    }
+
+    DataChunk filtered_input;
+    if (has_selective_filter && pass_count > 0) {
+      filtered_input.Reference(input);
+      filtered_input.Slice(filter_sel, pass_count);
+    }
+
+    agg_arg_vecs[j].reserve(agg.args.size());
+    agg_arg_ptrs[j].reserve(agg.args.size());
+    for (size_t a = 0; a < agg.args.size(); ++a) {
+      const BoundExpr& arg_expr = *agg.args[a];
+      agg_arg_vecs[j].emplace_back(arg_expr.return_type, row_count);
+      Vector& dst_vec = agg_arg_vecs[j].back();
+
+      if (!has_selective_filter) {
+        if (Status st = ExpressionExecutor::Evaluate(arg_expr, input, &dst_vec,
+                                                     exec_ctx_);
+            !st.ok()) {
+          return st;
+        }
+      } else {
+        for (size_t r = 0; r < row_count; ++r) {
+          dst_vec.SetNull(r);
+        }
+        if (pass_count > 0) {
+          Vector eval_vec(arg_expr.return_type, pass_count);
+          if (Status st = ExpressionExecutor::Evaluate(
+                  arg_expr, filtered_input, &eval_vec, exec_ctx_);
+              !st.ok()) {
+            return st;
+          }
+          for (size_t idx = 0; idx < pass_count; ++idx) {
+            const size_t dst_row = filter_sel.indices[idx];
+            if (eval_vec.type().id == TypeId::SQL_NULL || eval_vec.IsNull(idx)) {
+              dst_vec.SetNull(dst_row);
+            } else {
+              dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
+            }
+          }
+        }
+      }
+    }
+    for (const Vector& v : agg_arg_vecs[j]) {
+      agg_arg_ptrs[j].push_back(&v);
     }
   }
 

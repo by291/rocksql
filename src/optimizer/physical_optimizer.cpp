@@ -1365,6 +1365,62 @@ bool IsIndexOrderedScalarType(TypeId id) noexcept {
   }
 }
 
+// Like `optimizer_detail::MayRaiseRuntimeError`, except bare `BoundParamExpr`
+// leaves are permitted: reading a bound `$n` parameter cannot raise a runtime
+// error (and a runtime NULL parameter cleanly drops the index range so
+// `HashAgg` returns `[NULL]`), allowing prepared Generic Plans to retain
+// `Index-Only MIN/MAX` single-seek plans.
+bool MayRaiseRuntimeErrorAllowingParam(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SUBQUERY ||
+        node.kind == BoundExprKind::CAST ||
+        node.kind == BoundExprKind::SCALAR_FUNC) {
+      return true;
+    }
+    if (node.kind == BoundExprKind::UNARY) {
+      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
+    }
+    if (node.kind == BoundExprKind::BINARY) {
+      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
+      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
+             op == BinaryOp::MUL || op == BinaryOp::DIV ||
+             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
+             op == BinaryOp::REGEX_NOT_MATCH ||
+             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
+             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::JSON_EXISTS_ANY ||
+             op == BinaryOp::JSON_EXISTS_ALL ||
+             op == BinaryOp::JSON_DELETE_PATH;
+    }
+    return false;
+  });
+}
+
+bool HasUnsafeAggParallelExpr(const LogicalAggregate& agg) {
+  for (const auto& gb : agg.group_by) {
+    if (CostModel::ExprHasUnsafeParallel(gb.get())) {
+      return true;
+    }
+  }
+  for (const auto& a : agg.aggregates) {
+    if (a == nullptr) {
+      continue;
+    }
+    for (const auto& arg : a->args) {
+      if (CostModel::ExprHasUnsafeParallel(arg.get())) {
+        return true;
+      }
+    }
+    if (CostModel::ExprHasUnsafeParallel(a->filter_expr.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Rewrites every `BoundColumnRefExpr` in `expr` from leaf binding space into
 // full base-table binding space `{base_table_index, table_col_idx}` while
 // collecting all referenced base-table column indices into `out_cols`.
@@ -1507,7 +1563,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       for (const auto& e : proj.expressions) {
         if (e != nullptr &&
             (ExprHasVolatileOrSubquery(e.get()) ||
-             optimizer_detail::MayRaiseRuntimeError(e.get()))) {
+             MayRaiseRuntimeErrorAllowingParam(e.get()))) {
           return std::optional<LoweredPlan>{std::nullopt};
         }
       }
@@ -1630,8 +1686,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (ExprHasVolatileOrSubquery(rng.eq_prefix_exprs[i].get()) ||
-          optimizer_detail::MayRaiseRuntimeError(
-              rng.eq_prefix_exprs[i].get())) {
+          MayRaiseRuntimeErrorAllowingParam(rng.eq_prefix_exprs[i].get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       needed_cols.insert(orig_key_cols[i]);
@@ -1649,7 +1704,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (ExprHasVolatileOrSubquery(rng.range_low->expr.get()) ||
-          optimizer_detail::MayRaiseRuntimeError(rng.range_low->expr.get())) {
+          MayRaiseRuntimeErrorAllowingParam(rng.range_low->expr.get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       needed_cols.insert(orig_key_cols[rpos]);
@@ -1665,7 +1720,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (ExprHasVolatileOrSubquery(rng.range_high->expr.get()) ||
-          optimizer_detail::MayRaiseRuntimeError(rng.range_high->expr.get())) {
+          MayRaiseRuntimeErrorAllowingParam(rng.range_high->expr.get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       needed_cols.insert(orig_key_cols[rpos]);
@@ -1691,7 +1746,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         continue;
       }
       if (ExprHasVolatileOrSubquery(c.get()) ||
-          optimizer_detail::MayRaiseRuntimeError(c.get())) {
+          MayRaiseRuntimeErrorAllowingParam(c.get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (!RemapExprToBaseTableCols(c.get(), leaf_binding_to_col,
@@ -1966,11 +2021,23 @@ Result<LoweredPlan> OptimizeAggregateNode(
       agg.grouping_func_args);
   AnnotateNodeCost(hash_agg.get(), lctx);
 
+  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
+  const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
+  auto seqscan_penalty = [&](const PhysicalPlanNode* node) noexcept -> double {
+    if (toggles.enable_seqscan || node == nullptr) {
+      return 0.0;
+    }
+    return static_cast<double>(CountPhysicalSeqScans(node)) *
+           cost_params.disable_cost;
+  };
+  const double base_seq_penalty = seqscan_penalty(hash_agg->children[0].get());
+
   // Ungrouped single `MIN(col)` / `MAX(col)`: compete `Index-Only MIN/MAX`
-  // single-seek (`Limit(1) -> IndexScan`) against baseline `HashAgg`.
+  // single-seek (`Limit(1) -> IndexScan`) against baseline `HashAgg`
+  // (including `enable_seqscan = off` penalty on baseline `SeqScan` leaves).
   if (agg.group_by.empty()) {
-    auto minmax_res =
-        TryOptimizeIndexMinMax(agg, hash_agg->estimated_cost, lctx);
+    auto minmax_res = TryOptimizeIndexMinMax(
+        agg, hash_agg->estimated_cost + base_seq_penalty, lctx);
     if (!minmax_res.ok()) {
       return minmax_res.status();
     }
@@ -1984,7 +2051,6 @@ Result<LoweredPlan> OptimizeAggregateNode(
     return LoweredPlan{std::move(hash_agg), PhysicalProperties{}};
   }
 
-  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const PhysicalPlanNode& base_ch = *hash_agg->children[0];
   const CostEstimate base_ch_est{base_ch.estimated_rows, base_ch.estimated_cost,
                                  base_ch.estimated_startup_cost};
@@ -1996,8 +2062,10 @@ Result<LoweredPlan> OptimizeAggregateNode(
                 CostModel::ResolvePhysicalColumnSources(*hash_agg,
                                                         lctx.opt_ctx));
 
-  double best_cost = ComputeEffectiveOrderedCost(
-      *hash_agg, required_order.Empty(), enclosing_limit_rows, lctx);
+  double best_cost =
+      ComputeEffectiveOrderedCost(*hash_agg, required_order.Empty(),
+                                  enclosing_limit_rows, lctx) +
+      base_seq_penalty;
 
   enum class AggWinner : uint8_t {
     HASH_AGG = 0,
@@ -2021,9 +2089,12 @@ Result<LoweredPlan> OptimizeAggregateNode(
         base_ch_est, hash_agg->estimated_rows, cost_params);
     const bool satisfies_req =
         required_order.Empty() || OrderSatisfies(base_sa_props, required_order);
-    const double sa_cost = ComputeEffectiveCandidateCost(
-        sa_est, out_width, /*parallel_eligible=*/false, satisfies_req,
-        enclosing_limit_rows, lctx);
+    const double sa_cost =
+        ComputeEffectiveCandidateCost(sa_est, out_width,
+                                      /*parallel_eligible=*/false,
+                                      satisfies_req, enclosing_limit_rows,
+                                      lctx) +
+        base_seq_penalty;
     if (sa_cost < best_cost) {
       best_cost = sa_cost;
       winner = AggWinner::STREAM_ON_BASELINE;
@@ -2033,13 +2104,16 @@ Result<LoweredPlan> OptimizeAggregateNode(
 
   // Candidate 2: Probe an ordered child (e.g. covering / backward IndexScan)
   // when `enable_indexscan` is ON and `baseline_child` does not already
-  // satisfy both `group_by` and `required_order`.
+  // satisfy both `group_by` and `required_order` (or `enable_seqscan` is OFF
+  // and baseline contains a `SeqScan`).
   const OrderSpec child_req = BuildGroupByRequiredOrder(agg, required_order);
   const bool base_already_satisfies_both =
       base_gb_ordered &&
-      (required_order.Empty() || OrderSatisfies(base_sa_props, required_order));
+      (required_order.Empty() ||
+       OrderSatisfies(base_sa_props, required_order)) &&
+      base_seq_penalty == 0.0;
   if (!child_req.Empty() && !base_already_satisfies_both &&
-      lctx.opt_ctx.config.toggles.enable_indexscan &&
+      toggles.enable_indexscan &&
       CanProbeOrderedChild(agg.children[0].get(), lctx)) {
     // Under an enclosing `LIMIT K` on output groups, estimate the expected
     // child input rows needed to produce `K` groups so leaf index scans price
@@ -2072,8 +2146,10 @@ Result<LoweredPlan> OptimizeAggregateNode(
           PropagateStreamAggProperties(probed_res.value().props, agg);
       const bool satisfies_req =
           required_order.Empty() || OrderSatisfies(sa_props, required_order);
-      const double sa_cost = ComputeEffectiveOrderedCost(
-          *sa_node, satisfies_req, enclosing_limit_rows, lctx);
+      const double sa_cost =
+          ComputeEffectiveOrderedCost(*sa_node, satisfies_req,
+                                      enclosing_limit_rows, lctx) +
+          seqscan_penalty(sa_node->children[0].get());
       if (sa_cost < best_cost) {
         best_cost = sa_cost;
         winner = AggWinner::STREAM_ON_PROBED;
@@ -2097,8 +2173,9 @@ Result<LoweredPlan> OptimizeAggregateNode(
                     base_ch.schema,
                     CostModel::ResolvePhysicalColumnSources(base_ch,
                                                             lctx.opt_ctx));
-      const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
-          base_ch, &lctx.opt_ctx);
+      const bool ch_par =
+          !HasUnsafeAggParallelExpr(agg) &&
+          CostModel::PhysicalSubtreeHasParallelSource(base_ch, &lctx.opt_ctx);
       const CostEstimate no_spill_est = CostModel::EstimateHashAggCost(
           base_ch_est, hash_agg->estimated_rows, /*set_count=*/1,
           AggListHasDistinctExpr(agg.aggregates), out_width, ch_width,
@@ -2152,9 +2229,12 @@ Result<LoweredPlan> OptimizeAggregateNode(
               lctx.opt_ctx.config.max_parallel_workers, ch_par);
           const CostEstimate sa_est = CostModel::EstimateStreamAggCost(
               sort_est, hash_agg->estimated_rows, cost_params);
-          const double sa_cost = ComputeEffectiveCandidateCost(
-              sa_est, out_width, /*parallel_eligible=*/false, satisfies_req,
-              enclosing_limit_rows, lctx);
+          const double sa_cost =
+              ComputeEffectiveCandidateCost(sa_est, out_width,
+                                            /*parallel_eligible=*/false,
+                                            satisfies_req, enclosing_limit_rows,
+                                            lctx) +
+              base_seq_penalty;
           if (sa_cost < best_cost) {
             best_cost = sa_cost;
             winner = AggWinner::STREAM_ON_SORT_BASELINE;
@@ -2224,6 +2304,16 @@ Result<LoweredPlan> OptimizeDistinctNode(
   AnnotateNodeCost(hash_dist.get(), lctx);
 
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
+  const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
+  auto seqscan_penalty = [&](const PhysicalPlanNode* node) noexcept -> double {
+    if (toggles.enable_seqscan || node == nullptr) {
+      return 0.0;
+    }
+    return static_cast<double>(CountPhysicalSeqScans(node)) *
+           cost_params.disable_cost;
+  };
+  const double base_seq_penalty = seqscan_penalty(hash_dist->children[0].get());
+
   const PhysicalPlanNode& base_ch = *hash_dist->children[0];
   const CostEstimate base_ch_est{base_ch.estimated_rows, base_ch.estimated_cost,
                                  base_ch.estimated_startup_cost};
@@ -2235,8 +2325,10 @@ Result<LoweredPlan> OptimizeDistinctNode(
                 CostModel::ResolvePhysicalColumnSources(*hash_dist,
                                                         lctx.opt_ctx));
 
-  double best_cost = ComputeEffectiveOrderedCost(
-      *hash_dist, required_order.Empty(), enclosing_limit_rows, lctx);
+  double best_cost =
+      ComputeEffectiveOrderedCost(*hash_dist, required_order.Empty(),
+                                  enclosing_limit_rows, lctx) +
+      base_seq_penalty;
 
   enum class DistinctWinner : uint8_t {
     HASH_DISTINCT = 0,
@@ -2259,9 +2351,12 @@ Result<LoweredPlan> OptimizeDistinctNode(
         base_ch_est, hash_dist->estimated_rows, cost_params);
     const bool satisfies_req =
         required_order.Empty() || OrderSatisfies(sd_props, required_order);
-    const double sd_cost = ComputeEffectiveCandidateCost(
-        sd_est, row_width, /*parallel_eligible=*/false, satisfies_req,
-        enclosing_limit_rows, lctx);
+    const double sd_cost =
+        ComputeEffectiveCandidateCost(sd_est, row_width,
+                                      /*parallel_eligible=*/false,
+                                      satisfies_req, enclosing_limit_rows,
+                                      lctx) +
+        base_seq_penalty;
     if (sd_cost < best_cost) {
       best_cost = sd_cost;
       winner = DistinctWinner::SORTED_ON_BASELINE;
@@ -2274,9 +2369,11 @@ Result<LoweredPlan> OptimizeDistinctNode(
       BuildDistinctRequiredOrder(dist.bindings, required_order);
   const bool base_already_satisfies_both =
       base_dist_ordered &&
-      (required_order.Empty() || OrderSatisfies(baseline_props, required_order));
+      (required_order.Empty() ||
+       OrderSatisfies(baseline_props, required_order)) &&
+      base_seq_penalty == 0.0;
   if (!child_req.Empty() && !base_already_satisfies_both &&
-      lctx.opt_ctx.config.toggles.enable_indexscan &&
+      toggles.enable_indexscan &&
       CanProbeOrderedChild(dist.children[0].get(), lctx)) {
     std::optional<double> est_child_fetch;
     if (enclosing_limit_rows.has_value() && hash_dist->estimated_rows > 0.0 &&
@@ -2300,8 +2397,10 @@ Result<LoweredPlan> OptimizeDistinctNode(
           PropagateSortedDistinctProperties(probed_res.value().props);
       const bool satisfies_req =
           required_order.Empty() || OrderSatisfies(sd_props, required_order);
-      const double sd_cost = ComputeEffectiveOrderedCost(
-          *sd_node, satisfies_req, enclosing_limit_rows, lctx);
+      const double sd_cost =
+          ComputeEffectiveOrderedCost(*sd_node, satisfies_req,
+                                      enclosing_limit_rows, lctx) +
+          seqscan_penalty(sd_node->children[0].get());
       if (sd_cost < best_cost) {
         best_cost = sd_cost;
         winner = DistinctWinner::SORTED_ON_PROBED;
@@ -2367,9 +2466,12 @@ Result<LoweredPlan> OptimizeDistinctNode(
               lctx.opt_ctx.config.max_parallel_workers, ch_par);
           const CostEstimate sd_est = CostModel::EstimateSortedDistinctCost(
               sort_est, hash_dist->estimated_rows, cost_params);
-          const double sd_cost = ComputeEffectiveCandidateCost(
-              sd_est, row_width, /*parallel_eligible=*/false, satisfies_req,
-              enclosing_limit_rows, lctx);
+          const double sd_cost =
+              ComputeEffectiveCandidateCost(sd_est, row_width,
+                                            /*parallel_eligible=*/false,
+                                            satisfies_req, enclosing_limit_rows,
+                                            lctx) +
+              base_seq_penalty;
           if (sd_cost < best_cost) {
             best_cost = sd_cost;
             winner = DistinctWinner::SORTED_ON_SORT_BASELINE;

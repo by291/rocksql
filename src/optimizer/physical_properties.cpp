@@ -1397,18 +1397,22 @@ OrderSpec BuildGroupByRequiredOrder(const LogicalAggregate& agg,
   };
   std::vector<GbEntry> entries;
   entries.reserve(agg.group_by.size());
+  std::unordered_set<ColumnBinding> const_out_bindings;
 
   for (size_t i = 0; i < agg.group_by.size(); ++i) {
     const BoundExpr* expr = agg.group_by[i].get();
+    const ColumnBinding out_b =
+        (i < agg.bindings.size()) ? agg.bindings[i] : ColumnBinding{};
     if (IsStrictConstantOrParam(expr)) {
+      if (out_b.IsValid()) {
+        const_out_bindings.insert(out_b);
+      }
       continue;
     }
     const auto* ref = AsDirectValidColRef(expr);
     if (ref == nullptr) {
       return {};
     }
-    const ColumnBinding out_b =
-        (i < agg.bindings.size()) ? agg.bindings[i] : ColumnBinding{};
     entries.push_back(GbEntry{ref->binding, out_b});
   }
 
@@ -1429,11 +1433,15 @@ OrderSpec BuildGroupByRequiredOrder(const LogicalAggregate& agg,
   };
 
   // Align leading strict keys with `parent_req` whenever `parent_req` orders
-  // by `agg`'s group-by output bindings, so `StreamAgg` eliminates the outer
-  // `Sort` / `TopN` in one pass!
+  // by `agg`'s group-by output bindings (skipping constant group-by output
+  // columns that impose no ordering constraint), so `StreamAgg` eliminates the
+  // outer `Sort` / `TopN` in one pass!
   size_t strict_matched = 0;
   for (size_t i = 0; i < parent_req.keys.size(); ++i) {
     const OrderKey& pk = parent_req.keys[i];
+    if (const_out_bindings.contains(pk.binding)) {
+      continue;
+    }
     size_t match_idx = entries.size();
     for (size_t j = 0; j < entries.size(); ++j) {
       if (entries[j].out_binding.IsValid() &&
