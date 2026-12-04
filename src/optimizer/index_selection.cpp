@@ -1965,11 +1965,27 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
       // Compare CBO cost of the optimized baseline join against eligible INLJ
       // orientations (`left=outer, right=inner` and/or `right=outer, left=inner`).
-      if (right_snap.has_value() || left_snap.has_value()) {
+      // Respect Stage 3 DPhyp alignment hints (`PREFER_MERGE`,
+      // `PREFER_HASH_WITH_RF`, `PREFER_INLJ`) so `SelectIndexesInPlan` never
+      // disagrees with DPhyp's order-preserving or RF-aware decisions.
+      const bool skip_inlj_for_merge =
+          join_owner->order_hint == LogicalJoin::JoinOrderHint::PREFER_MERGE;
+      if (!skip_inlj_for_merge &&
+          (right_snap.has_value() || left_snap.has_value())) {
         CostEstimate left_eff_est{};
         CostEstimate right_eff_est{};
         const CostEstimate baseline_est = EstimateJoinBaselineForInlj(
             *join_owner, ctx, &left_eff_est, &right_eff_est);
+        double effective_baseline_cost = baseline_est.cost;
+        if (join_owner->order_hint ==
+            LogicalJoin::JoinOrderHint::PREFER_HASH_WITH_RF) {
+          effective_baseline_cost =
+              std::max(0.0, baseline_est.cost - join_owner->order_hint_credit);
+        } else if (join_owner->order_hint ==
+                   LogicalJoin::JoinOrderHint::PREFER_INLJ) {
+          effective_baseline_cost =
+              baseline_est.cost + std::max(0.0, join_owner->order_hint_credit);
+        }
         std::optional<InljCandidateResult> best_inlj;
         bool best_uses_left_as_outer = true;
 
@@ -2006,13 +2022,19 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               jt, /*output_outer_first=*/true, left_eff_est, outer_bindings,
               *right_snap, join_owner->condition.get(), needed_inner_cols, ctx,
               baseline_est.rows);
-          if (cand.has_value() && cand->estimated_cost < baseline_est.cost) {
+          if (cand.has_value() &&
+              cand->estimated_cost < effective_baseline_cost) {
             best_inlj = std::move(cand);
             best_uses_left_as_outer = true;
           }
         }
 
-        if (left_snap.has_value()) {
+        // When DPhyp set `PREFER_INLJ`, keep `children[0]` as the ordered
+        // outer driver rather than flipping to `right=outer` and breaking
+        // outer ordering.
+        if (left_snap.has_value() &&
+            join_owner->order_hint !=
+                LogicalJoin::JoinOrderHint::PREFER_INLJ) {
           const JoinType flipped_jt =
               (jt == JoinType::RIGHT) ? JoinType::LEFT : jt;
           const std::unordered_set<ColumnBinding> outer_bindings(
@@ -2025,7 +2047,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               flipped_jt, /*output_outer_first=*/false, right_eff_est,
               outer_bindings, *left_snap, join_owner->condition.get(),
               needed_inner_cols, ctx, baseline_est.rows);
-          if (cand.has_value() && cand->estimated_cost < baseline_est.cost &&
+          if (cand.has_value() &&
+              cand->estimated_cost < effective_baseline_cost &&
               (!best_inlj.has_value() ||
                cand->estimated_cost < best_inlj->estimated_cost)) {
             best_inlj = std::move(cand);
@@ -2176,6 +2199,14 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
             std::move(filter_owner->children[0]),
             parent_needed_bindings != nullptr ? &child_needed : nullptr,
             preserve_all_columns, ctx);
+        return filter_owner;
+      }
+
+      // Preserve PK-ordered `SeqScan` when DPhyp Pareto join ordering selected
+      // it specifically to avoid a downstream `Sort` (or enable zero-sort
+      // `MergeJoin` / `StreamAgg`).
+      if (static_cast<const LogicalGet&>(*filter_owner->children[0])
+              .prefer_pk_order) {
         return filter_owner;
       }
 

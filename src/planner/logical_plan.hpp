@@ -276,6 +276,11 @@ struct LogicalGet : LogicalPlanNode {
   // `table_index`. Intentionally NOT visited by `ForEachLogicalNodeExpr` or
   // `PruneColumnsInPlan` (not evaluated at scan runtime).
   std::vector<BoundCheckConstraint> check_constraints;
+  // Optimizer-only Stage 3 alignment hint set by DPhyp Pareto join ordering
+  // when PK-ordered `SeqScan` was chosen over a filter-only secondary
+  // `IndexScan` to avoid a downstream `Sort` (or enable zero-sort `MergeJoin` /
+  // `StreamAgg`).
+  bool prefer_pk_order = false;
 
   LogicalGet(std::shared_ptr<const TableCatalogEntry> tbl,
              std::vector<uint32_t> col_indices,
@@ -603,12 +608,28 @@ struct LogicalSubquery : LogicalPlanNode {
 //     `21000` on `> 1` matches per left row).
 //   - All other join types: output is `left || right`.
 struct LogicalJoin : LogicalPlanNode {
+  // Optimizer-only Stage 3 alignment hint set by DPhyp Pareto join ordering so
+  // `SelectIndexesInPlan` respects property-aware (`PREFER_MERGE` /
+  // `PREFER_INLJ`) and Runtime-Filter-aware (`PREFER_HASH_WITH_RF`) join
+  // algorithm choices.
+  enum class JoinOrderHint : uint8_t {
+    NONE = 0,
+    PREFER_HASH_WITH_RF = 1,
+    PREFER_MERGE = 2,
+    PREFER_INLJ = 3,
+  };
+
   JoinType join_type;
   std::unique_ptr<BoundExpr> condition;
   std::unique_ptr<BoundExpr> mark_test_expr;
   bool mark_null_aware = false;
   ColumnBinding mark_binding;
   std::string mark_col_name;
+  JoinOrderHint order_hint = JoinOrderHint::NONE;
+  // Cost credit associated with `order_hint`: downstream sort cost saved by
+  // `PREFER_INLJ`, or expected Runtime Filter pruning savings for
+  // `PREFER_HASH_WITH_RF`.
+  double order_hint_credit = 0.0;
 
   LogicalJoin(JoinType jt, std::unique_ptr<BoundExpr> cond,
               std::unique_ptr<LogicalPlanNode> left,

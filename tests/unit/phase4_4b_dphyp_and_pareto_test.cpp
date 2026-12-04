@@ -718,5 +718,172 @@ TEST(Phase44bDphypAndParetoTest,
   }
 }
 
+// =============================================================================
+// Task 3: Property-Aware `(subset, interesting_order)` Pareto Frontier &
+// Stage 3 Access-Path Alignment
+// =============================================================================
+
+TEST(Phase44bDphypAndParetoTest,
+     PropertyAwareParetoZeroSortMergeJoinAndStreamAggSynergy) {
+  Phase44bDb env("task3_pareto");
+
+  // 1. 3-way composite-PK join (`p`, `q`, `s`) with `GROUP BY p.k1, p.k2
+  //    ORDER BY p.k1, p.k2`: multi-column interesting order preserves full
+  //    `(k1, k2)` order across zero-sort `MergeJoin`s into `StreamAgg` with
+  //    ZERO `Sort`!
+  env.MustExec(
+      "CREATE TABLE p (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+  env.MustExec(
+      "CREATE TABLE q (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+  env.MustExec(
+      "CREATE TABLE s (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))");
+  env.MustExec(
+      "INSERT INTO p SELECT g / 10, g % 10, g FROM generate_series(1, 300) AS g");
+  env.MustExec(
+      "INSERT INTO q SELECT g / 10, g % 10, g * 2 FROM generate_series(1, 300) AS g");
+  env.MustExec(
+      "INSERT INTO s SELECT g / 10, g % 10, g * 3 FROM generate_series(1, 300) AS g");
+  env.MustExec("ANALYZE p");
+  env.MustExec("ANALYZE q");
+  env.MustExec("ANALYZE s");
+
+  {
+    const std::string sql =
+        "SELECT p.k1, p.k2, SUM(q.v + s.v) "
+        "FROM p "
+        "JOIN q ON p.k1 = q.k1 AND p.k2 = q.k2 "
+        "JOIN s ON p.k1 = s.k1 AND p.k2 = s.k2 "
+        "GROUP BY p.k1, p.k2 "
+        "ORDER BY p.k1, p.k2";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos)
+        << "Expected zero-sort MergeJoin + StreamAgg plan:\n"
+        << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 300u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 0);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][2].GetInt8(), 5);  // 2 + 3
+    EXPECT_EQ(res.rows[299][0].GetInt4(), 30);
+    EXPECT_EQ(res.rows[299][1].GetInt4(), 0);
+    EXPECT_EQ(res.rows[299][2].GetInt8(), 1500);  // 600 + 900
+  }
+
+  // 2. Stage 3 alignment (`LogicalGet::prefer_pk_order`):
+  //    `a`, `b`, `c` each have 600 rows; `b` has a secondary index `idx_b_tag`
+  //    where `b.tag = 1` matches ~20% (120 rows), making `IndexScan(idx_b_tag)`
+  //    locally cheaper than `SeqScan(b)` — YET keeping PK-ordered `SeqScan(b)`
+  //    avoids sorting and unlocks a zero-sort 3-way `MergeJoin` satisfying
+  //    `ORDER BY a.id`! Stage 3 `SelectIndexesInPlan` MUST NOT override DPhyp's
+  //    PK-order decision with an unaligned `IndexScan(idx_b_tag)`.
+  env.MustExec("CREATE TABLE a (id INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE b (id INT PRIMARY KEY, tag INT, v INT)");
+  env.MustExec("CREATE INDEX idx_b_tag ON b (tag)");
+  env.MustExec("CREATE TABLE c (id INT PRIMARY KEY, v INT)");
+  env.MustExec(
+      "INSERT INTO a SELECT g, g FROM generate_series(1, 600) AS g");
+  env.MustExec(
+      "INSERT INTO b SELECT g, g % 5, g * 10 FROM generate_series(1, 600) AS g");
+  env.MustExec(
+      "INSERT INTO c SELECT g, g * 100 FROM generate_series(1, 600) AS g");
+  env.MustExec("ANALYZE a");
+  env.MustExec("ANALYZE b");
+  env.MustExec("ANALYZE c");
+
+  {
+    const std::string sql =
+        "SELECT a.id, b.v, c.v "
+        "FROM a "
+        "JOIN b ON a.id = b.id "
+        "JOIN c ON a.id = c.id "
+        "WHERE b.tag = 1 "
+        "ORDER BY a.id";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos)
+        << "Expected DPhyp + Stage 3 PK-order preservation with ZERO Sort:\n"
+        << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 120u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 10);
+    EXPECT_EQ(res.rows[0][2].GetInt4(), 100);
+    EXPECT_EQ(res.rows[119][0].GetInt4(), 596);
+  }
+
+  // 3. Multi-column order-preserving `INLJ` chain:
+  //    `orders` has secondary index `idx_orders_ts_cust (ts, cust_id)`, and
+  //    `customers` / `regions` are indexed by PK. Joining 3 tables with
+  //    `WHERE o.ts <= 50 ORDER BY o.ts, o.cust_id` chooses `orders` via
+  //    `idx_orders_ts_cust` as the ordered outer driver feeding `INLJ`s ->
+  //    preserves FULL 2-column composite `(ts, cust_id)` order with ZERO `Sort`!
+  env.MustExec(
+      "CREATE TABLE regions (id INT PRIMARY KEY, name TEXT)");
+  env.MustExec(
+      "CREATE TABLE customers (id INT PRIMARY KEY, region_id INT)");
+  env.MustExec(
+      "CREATE TABLE orders (id INT PRIMARY KEY, ts INT, cust_id INT, amt INT)");
+  env.MustExec("CREATE INDEX idx_orders_ts_cust ON orders (ts, cust_id)");
+
+  env.MustExec(
+      "INSERT INTO regions SELECT g, 'R' || CAST(g AS TEXT) "
+      "FROM generate_series(1, 500) AS g");
+  env.MustExec(
+      "INSERT INTO customers SELECT g, ((g - 1) % 500) + 1 "
+      "FROM generate_series(1, 500) AS g");
+  env.MustExec(
+      "INSERT INTO orders SELECT g, g, ((g - 1) % 500) + 1, g * 5 "
+      "FROM generate_series(1, 1000) AS g");
+  env.MustExec("ANALYZE regions");
+  env.MustExec("ANALYZE customers");
+  env.MustExec("ANALYZE orders");
+
+  {
+    const std::string sql =
+        "SELECT o.ts, o.cust_id, r.name "
+        "FROM regions r "
+        "JOIN customers c ON c.region_id = r.id "
+        "JOIN orders o ON o.cust_id = c.id "
+        "WHERE o.ts <= 50 "
+        "ORDER BY o.ts, o.cust_id";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos)
+        << "Expected composite (ts, cust_id) order-preserving INLJ chain with ZERO Sort:\n"
+        << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 50u);
+    for (size_t i = 0; i < res.rows.size(); ++i) {
+      EXPECT_EQ(res.rows[i][0].GetInt4(), static_cast<int32_t>(i + 1));
+      EXPECT_EQ(res.rows[i][1].GetInt4(), static_cast<int32_t>(i + 1));
+    }
+  }
+
+  // 4. Composite `ORDER BY DESC` (`BACKWARD` scan) across a join -> ZERO `Sort`!
+  {
+    const std::string sql =
+        "SELECT p.k1, p.k2, q.v "
+        "FROM p JOIN q ON p.k1 = q.k1 AND p.k2 = q.k2 "
+        "ORDER BY p.k1 DESC, p.k2 DESC";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("MergeJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos)
+        << "Expected backward-scan zero-sort MergeJoin for DESC order:\n"
+        << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 300u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 30);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 0);
+    EXPECT_EQ(res.rows[299][0].GetInt4(), 0);
+    EXPECT_EQ(res.rows[299][1].GetInt4(), 1);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
