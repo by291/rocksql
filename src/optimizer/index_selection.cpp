@@ -2010,7 +2010,15 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           return cols;
         };
 
-        if (right_snap.has_value()) {
+        const bool prefer_inlj =
+            join_owner->order_hint == LogicalJoin::JoinOrderHint::PREFER_INLJ;
+        // When DPhyp set `PREFER_INLJ`, keep the ordered outer driver side:
+        //   - For `RIGHT JOIN`, `children[1]` is the preserved outer driver
+        //     (`left_snap` = inner), so skip `right_snap` and evaluate `left_snap`.
+        //   - For all other joins, `children[0]` is the ordered outer driver
+        //     (`right_snap` = inner), so evaluate `right_snap` and skip `left_snap`.
+        if (right_snap.has_value() &&
+            (!prefer_inlj || jt != JoinType::RIGHT)) {
           const std::unordered_set<ColumnBinding> outer_bindings(
               join_owner->children[0]->bindings.begin(),
               join_owner->children[0]->bindings.end());
@@ -2029,12 +2037,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           }
         }
 
-        // When DPhyp set `PREFER_INLJ`, keep `children[0]` as the ordered
-        // outer driver rather than flipping to `right=outer` and breaking
-        // outer ordering.
         if (left_snap.has_value() &&
-            join_owner->order_hint !=
-                LogicalJoin::JoinOrderHint::PREFER_INLJ) {
+            (!prefer_inlj || jt == JoinType::RIGHT)) {
           const JoinType flipped_jt =
               (jt == JoinType::RIGHT) ? JoinType::LEFT : jt;
           const std::unordered_set<ColumnBinding> outer_bindings(

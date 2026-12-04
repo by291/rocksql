@@ -991,5 +991,230 @@ TEST(Phase44bDphypAndParetoTest,
   }
 }
 
+// =============================================================================
+// Independent Pro Review Hardening Regressions (C1, C2, I1, I2, I3, I4)
+// =============================================================================
+
+TEST(Phase44bDphypAndParetoTest, ProReviewHardeningC1C2AndI1ToI4Regressions) {
+  Phase44bDb env("hardening");
+
+  // ---------------------------------------------------------------------------
+  // C1: Non-EC fault-free `is_pure_inner_free` hyperedges MUST stay in exact
+  //     DPhyp (`join_dp_used_fallback == false`, `csg_cmp_pairs > 0`)!
+  // ---------------------------------------------------------------------------
+  for (int i = 0; i < 6; ++i) {
+    const std::string t = "h" + std::to_string(i);
+    env.MustExec("CREATE TABLE " + t + " (k INT PRIMARY KEY, v INT)");
+    env.MustExec("INSERT INTO " + t + " VALUES (1, 10), (2, 20), (3, 30)");
+    env.MustExec("ANALYZE " + t);
+  }
+  {
+    const std::string coalesce_chain =
+        "SELECT h0.k, h5.v FROM h0 "
+        "INNER JOIN h1 ON COALESCE(h0.k, 0) = h1.k "
+        "INNER JOIN h2 ON COALESCE(h1.k, 0) = h2.k "
+        "INNER JOIN h3 ON COALESCE(h2.k, 0) = h3.k "
+        "INNER JOIN h4 ON COALESCE(h3.k, 0) = h4.k "
+        "INNER JOIN h5 ON h4.k IS NOT DISTINCT FROM h5.k "
+        "ORDER BY h0.k";
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(coalesce_chain, cfg);
+    EXPECT_FALSE(opt.stats.join_dp_used_fallback);
+    EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
+
+    QueryResult res = env.MustExec(coalesce_chain);
+    ASSERT_EQ(res.rows.size(), 3u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[2][0].GetInt4(), 3);
+  }
+  {
+    // 3-way non-EC pure inner predicate `COALESCE(h0.k, h1.k) = h2.k`.
+    const std::string three_way =
+        "SELECT h0.k, h1.k, h2.k FROM h0 "
+        "INNER JOIN h1 ON h0.k < h1.k "
+        "INNER JOIN h2 ON COALESCE(h0.k, h1.k) = h2.k "
+        "ORDER BY h0.k, h1.k";
+    OptimizerConfig cfg;
+    auto opt = env.OptimizeSql(three_way, cfg);
+    EXPECT_FALSE(opt.stats.join_dp_used_fallback);
+    EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
+
+    QueryResult res = env.MustExec(three_way);
+    ASSERT_EQ(res.rows.size(), 3u);  // (1,2,1), (1,3,1), (2,3,2)
+  }
+
+  // ---------------------------------------------------------------------------
+  // C2a: Mixed multi-leaf EC + parameterized `$1 = 1` conjunct on `INNER` join
+  //      MUST NEVER drop `$1 = 1` when EC reorders `(B, C)` before `A`!
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE TABLE c2a (k INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE c2b (k INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE c2c (k INT PRIMARY KEY, v INT)");
+  env.MustExec(
+      "INSERT INTO c2a SELECT g, g FROM generate_series(1, 300) AS g");
+  env.MustExec("INSERT INTO c2b VALUES (1, 10), (2, 20)");
+  env.MustExec("INSERT INTO c2c VALUES (1, 100), (2, 200)");
+  env.MustExec("ANALYZE c2a");
+  env.MustExec("ANALYZE c2b");
+  env.MustExec("ANALYZE c2c");
+
+  {
+    const std::string param_sql =
+        "SELECT c2a.k, c2b.v, c2c.v "
+        "FROM (c2a INNER JOIN c2b ON c2a.k = c2b.k) "
+        "INNER JOIN c2c ON (c2b.k = c2c.k AND $1 = 1) "
+        "ORDER BY c2a.k";
+    ASSERT_TRUE(env.sess_->Parse("c2a_stmt", param_sql, {23}).ok());
+
+    // `$1 = 0` MUST evaluate `0 = 1` -> 0 rows!
+    ASSERT_TRUE(env.sess_->Bind("p_false", "c2a_stmt", {0}, {"0"}, {}).ok());
+    auto res_false = env.sess_->ExecutePortal("p_false", 0);
+    ASSERT_TRUE(res_false.ok()) << res_false.status().message();
+    EXPECT_TRUE(res_false.value().rows.empty());
+    ASSERT_TRUE(env.sess_->ClosePortal("p_false").ok());
+
+    // `$1 = 1` returns both matching rows.
+    ASSERT_TRUE(env.sess_->Bind("p_true", "c2a_stmt", {0}, {"1"}, {}).ok());
+    auto res_true = env.sess_->ExecutePortal("p_true", 0);
+    ASSERT_TRUE(res_true.ok()) << res_true.status().message();
+    ASSERT_EQ(res_true.value().rows.size(), 2u);
+    ASSERT_TRUE(env.sess_->ClosePortal("p_true").ok());
+  }
+
+  // ---------------------------------------------------------------------------
+  // C2b: Correlated degenerate `INNER` descendant below pure `INNER` join MUST
+  //      NEVER drop the correlated predicate!
+  // ---------------------------------------------------------------------------
+  env.MustExec("CREATE TABLE c2_outer (id INT PRIMARY KEY, x INT)");
+  env.MustExec("INSERT INTO c2_outer VALUES (1, 10), (2, 999)");
+  env.MustExec("CREATE TABLE c2d (k INT PRIMARY KEY, v INT)");
+  env.MustExec("INSERT INTO c2d VALUES (1, 1000), (2, 2000)");
+  env.MustExec("ANALYZE c2_outer");
+  env.MustExec("ANALYZE c2d");
+  {
+    const std::string corr_sql =
+        "SELECT o.id FROM c2_outer o "
+        "WHERE EXISTS ("
+        "  SELECT 1 FROM (c2a INNER JOIN c2b ON c2a.k = c2b.k) "
+        "  INNER JOIN c2c ON c2b.v + c2c.k = o.x + 1 "
+        "  INNER JOIN c2d ON c2b.k = c2d.k AND c2c.k = c2d.k"
+        ") ORDER BY o.id";
+    // Only o.id = 1 (x = 10 -> x + 1 = 11 == c2b.v(10) + c2c.k(1)) matches!
+    QueryResult res = env.MustExec(corr_sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+  }
+
+  // ---------------------------------------------------------------------------
+  // I1: `INLJ` on `(outer=b, inner=a)` MUST NOT falsely claim `ORDER BY a.k`
+  //     via region EC and prune zero-sort `MergeJoin(a, b)`!
+  // ---------------------------------------------------------------------------
+  {
+    env.MustExec("CREATE TABLE i1a (k INT PRIMARY KEY, v INT)");
+    env.MustExec("CREATE TABLE i1b (k INT PRIMARY KEY, tag INT, v INT)");
+    env.MustExec(
+        "INSERT INTO i1a SELECT g, g FROM generate_series(1, 500) AS g");
+    env.MustExec(
+        "INSERT INTO i1b SELECT g, CASE WHEN g <= 100 THEN 1 ELSE 0 END, g "
+        "FROM generate_series(1, 500) AS g");
+    env.MustExec("ANALYZE i1a");
+    env.MustExec("ANALYZE i1b");
+
+    const std::string i1_sql =
+        "SELECT i1a.k, i1b.v FROM i1a INNER JOIN i1b ON i1a.k = i1b.k "
+        "WHERE i1b.tag = 1 ORDER BY i1a.k";
+    const std::string i1_plan = env.MustExplain(i1_sql);
+    EXPECT_NE(i1_plan.find("MergeJoin"), std::string::npos) << i1_plan;
+    EXPECT_EQ(i1_plan.find("Sort"), std::string::npos) << i1_plan;
+    QueryResult res = env.MustExec(i1_sql);
+    ASSERT_EQ(res.rows.size(), 100u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[99][0].GetInt4(), 100);
+  }
+
+  // ---------------------------------------------------------------------------
+  // I2: `PREFER_HASH_WITH_RF` Build/Probe orientation preserved in
+  //     `PhysicalOptimizer::LowerJoinNode` on Build-outer `LEFT JOIN`!
+  // ---------------------------------------------------------------------------
+  {
+    env.MustExec("CREATE TABLE i2_dim (id INT PRIMARY KEY, k INT)");
+    env.MustExec("CREATE TABLE i2_fact (id INT PRIMARY KEY, d1 INT, pad TEXT)");
+    // `i2_dim` has 400 rows with ONLY 10 distinct `k` values (`1..10`), while
+    // `i2_fact` has 360 rows with 360 distinct `d1` values (`1..360`).
+    // Raw row count favors building on `i2_fact` (`360 < 400`, physical
+    // `RIGHT`, NO RF), whereas RF-aware DPhyp picks Build-outer `LEFT`
+    // (`rf_sel = 10/360 = 0.05`) and `LowerJoinNode` MUST preserve `LEFT` + RF!
+    env.MustExec(
+        "INSERT INTO i2_dim SELECT g, ((g - 1) % 10) + 1 "
+        "FROM generate_series(1, 400) AS g");
+    env.MustExec(
+        "INSERT INTO i2_fact SELECT g, g, "
+        "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' "
+        "FROM generate_series(1, 360) AS g");
+    env.MustExec("ANALYZE i2_dim");
+    env.MustExec("ANALYZE i2_fact");
+
+    const std::string i2_sql =
+        "SELECT COUNT(*), COUNT(i2_fact.pad) "
+        "FROM i2_dim LEFT JOIN i2_fact ON i2_dim.k = i2_fact.d1";
+    const std::string i2_plan = env.MustExplain(i2_sql, /*analyze=*/true);
+    EXPECT_NE(i2_plan.find("HashJoin [LEFT]"), std::string::npos) << i2_plan;
+    EXPECT_NE(i2_plan.find("rf_build=["), std::string::npos) << i2_plan;
+
+    QueryResult res = env.MustExec(i2_sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt8(), 400);
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 400);
+  }
+
+  // ---------------------------------------------------------------------------
+  // I4: `DESC` index `BACKWARD` scan for `ORDER BY ASC`, plus 1-col nullable
+  //     `UNIQUE` index `NULLS FIRST` / `NULLS LAST` variants!
+  // ---------------------------------------------------------------------------
+  {
+    env.MustExec("CREATE TABLE i4_desc (id INT PRIMARY KEY, k INT, v INT)");
+    env.MustExec("CREATE INDEX idx_i4_k_desc ON i4_desc (k DESC)");
+    env.MustExec("CREATE TABLE i4_ref (k INT PRIMARY KEY, tag INT)");
+    env.MustExec(
+        "INSERT INTO i4_desc SELECT g, g, g * 3 FROM generate_series(1, 400) AS g");
+    env.MustExec(
+        "INSERT INTO i4_ref SELECT g, 1 FROM generate_series(1, 400) AS g");
+    env.MustExec("ANALYZE i4_desc");
+    env.MustExec("ANALYZE i4_ref");
+
+    const std::string desc_asc_sql =
+        "SELECT i4_desc.k, i4_ref.tag "
+        "FROM i4_desc INNER JOIN i4_ref ON i4_desc.k = i4_ref.k "
+        "ORDER BY i4_desc.k ASC";
+    const std::string desc_asc_plan = env.MustExplain(desc_asc_sql);
+    EXPECT_NE(desc_asc_plan.find("backward"), std::string::npos)
+        << desc_asc_plan;
+    EXPECT_EQ(desc_asc_plan.find("Sort"), std::string::npos) << desc_asc_plan;
+
+    QueryResult res = env.MustExec(desc_asc_sql);
+    ASSERT_EQ(res.rows.size(), 400u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[399][0].GetInt4(), 400);
+
+    // 1-col nullable `UNIQUE` index with `ORDER BY u ASC NULLS FIRST`.
+    env.MustExec("CREATE TABLE i4_uniq (id INT PRIMARY KEY, u INT UNIQUE)");
+    env.MustExec(
+        "INSERT INTO i4_uniq SELECT g, CASE WHEN g <= 5 THEN NULL ELSE g END "
+        "FROM generate_series(1, 200) AS g");
+    env.MustExec("ANALYZE i4_uniq");
+
+    const std::string uniq_nf_sql =
+        "SELECT i4_uniq.u, i4_ref.tag "
+        "FROM i4_uniq LEFT JOIN i4_ref ON i4_uniq.u = i4_ref.k "
+        "ORDER BY i4_uniq.u ASC NULLS FIRST LIMIT 10";
+    QueryResult res_nf = env.MustExec(uniq_nf_sql);
+    ASSERT_EQ(res_nf.rows.size(), 10u);
+    for (int i = 0; i < 5; ++i) {
+      EXPECT_TRUE(res_nf.rows[static_cast<size_t>(i)][0].IsNull());
+    }
+    EXPECT_EQ(res_nf.rows[5][0].GetInt4(), 6);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

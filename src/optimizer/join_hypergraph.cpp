@@ -142,7 +142,10 @@ bool IsEquiJoinConjunct(
   if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
     return false;
   }
-  if (bin.left == nullptr || bin.right == nullptr) {
+  if (bin.left == nullptr || bin.right == nullptr ||
+      bin.left->return_type.id == TypeId::SQL_NULL ||
+      bin.left->return_type.id == TypeId::INVALID ||
+      bin.left->return_type != bin.right->return_type) {
     return false;
   }
 
@@ -196,6 +199,7 @@ struct ExtractedOpMeta {
   NodeSet total_subtree = 0;
   bool has_unsafe_expr = false;
   bool is_degenerate = false;
+  bool is_pinned_atomic = false;
 };
 
 struct HypergraphBuilder {
@@ -209,7 +213,8 @@ struct HypergraphBuilder {
   // `out_desc_ops` with all operator IDs created inside `node`.
   NodeSet ExtractNode(std::unique_ptr<LogicalPlanNode> node, size_t max_leaves,
                       std::vector<size_t>* out_desc_ops,
-                      bool* out_has_non_inner, bool* out_has_unsafe) {
+                      bool* out_has_non_inner, bool* out_has_unsafe,
+                      bool* out_has_pinned) {
     if (node != nullptr && node->kind == LogicalPlanKind::JOIN) {
       auto& join_ref = static_cast<LogicalJoin&>(*node);
       if (IsHypergraphJoinType(join_ref.join_type) &&
@@ -254,13 +259,17 @@ struct HypergraphBuilder {
         bool right_has_non_inner = false;
         bool left_has_unsafe = false;
         bool right_has_unsafe = false;
+        bool left_has_pinned = false;
+        bool right_has_pinned = false;
 
         const NodeSet left_mask =
             ExtractNode(std::move(join->children[0]), budget_l, &left_desc_ops,
-                        &left_has_non_inner, &left_has_unsafe);
+                        &left_has_non_inner, &left_has_unsafe,
+                        &left_has_pinned);
         const NodeSet right_mask =
             ExtractNode(std::move(join->children[1]), budget_r, &right_desc_ops,
-                        &right_has_non_inner, &right_has_unsafe);
+                        &right_has_non_inner, &right_has_unsafe,
+                        &right_has_pinned);
 
         const size_t edge_id = hg.edges.size();
         HyperEdge edge;
@@ -270,6 +279,7 @@ struct HypergraphBuilder {
         edge.left_subtree = left_mask;
         edge.right_subtree = right_mask;
         edge.has_unsafe_descendant = left_has_unsafe || right_has_unsafe;
+        edge.has_pinned_descendant = left_has_pinned || right_has_pinned;
         edge.has_non_inner_descendant =
             left_has_non_inner || right_has_non_inner;
 
@@ -277,8 +287,9 @@ struct HypergraphBuilder {
           FlattenAndConjuncts(std::move(join->condition), &edge.predicates);
         }
 
-        // Compute `ses`, `is_degenerate`, and `has_unsafe_expr` over ALL
-        // original conjuncts BEFORE any `InnerEcGroup` partitioning.
+        // Compute `ses`, `is_degenerate`, `has_pinned_conjunct`, and
+        // `has_unsafe_expr` over ALL original conjuncts BEFORE any
+        // `InnerEcGroup` partitioning.
         NodeSet ses = 0;
         bool touches_unmapped = false;
         for (const auto& pred : edge.predicates) {
@@ -291,13 +302,20 @@ struct HypergraphBuilder {
           }
           std::unordered_set<ColumnBinding> refs;
           CollectReferencedBindings(pred.get(), &refs);
+          NodeSet pred_mask = 0;
+          bool pred_unmapped = false;
           for (const ColumnBinding& b : refs) {
             const auto it = hg.binding_to_leaf.find(b);
             if (it != hg.binding_to_leaf.end()) {
-              ses |= SingleBit(it->second);
+              pred_mask |= SingleBit(it->second);
             } else {
               touches_unmapped = true;
+              pred_unmapped = true;
             }
+          }
+          ses |= pred_mask;
+          if (pred_unmapped || pred_mask == 0) {
+            edge.has_pinned_conjunct = true;
           }
         }
         edge.ses = ses;
@@ -306,15 +324,16 @@ struct HypergraphBuilder {
         const bool touches_right = (ses & right_mask) != 0;
         edge.is_degenerate = edge.predicates.empty() || !touches_left ||
                              !touches_right || touches_unmapped;
+        const bool is_pinned_atomic =
+            edge.has_unsafe_expr || edge.has_pinned_conjunct ||
+            (edge.is_degenerate && !edge.predicates.empty());
 
         NodeSet tes = ses;
-        if (edge.has_unsafe_expr) {
+        if (is_pinned_atomic) {
           tes = left_mask | right_mask;
         } else if (edge.is_degenerate) {
-          // Never drop constant predicates (`ON 1 = 2`) or float single-side
-          // predicates across non-inner descendants: pin degenerate non-inner
-          // edges and degenerate inner edges with predicates or non-inner
-          // descendants to their full subtree.
+          // Pure empty `CROSS` without non-inner descendants keeps `tes = 0`;
+          // empty non-inner edges stay pinned to their full subtree.
           const bool pure_empty_cross =
               IsInnerOrCross(norm_jt) && edge.predicates.empty() &&
               !edge.has_non_inner_descendant;
@@ -344,7 +363,7 @@ struct HypergraphBuilder {
         // descendant operator inside `left_subtree` and `right_subtree`.
         for (size_t desc_id : left_desc_ops) {
           const ExtractedOpMeta& oa = all_ops[desc_id];
-          if (edge.has_unsafe_expr || oa.has_unsafe_expr) {
+          if (is_pinned_atomic || oa.is_pinned_atomic) {
             add_rule(oa.total_subtree, oa.total_subtree);
             continue;
           }
@@ -376,7 +395,7 @@ struct HypergraphBuilder {
 
         for (size_t desc_id : right_desc_ops) {
           const ExtractedOpMeta& oa = all_ops[desc_id];
-          if (edge.has_unsafe_expr || oa.has_unsafe_expr) {
+          if (is_pinned_atomic || oa.is_pinned_atomic) {
             add_rule(oa.total_subtree, oa.total_subtree);
             continue;
           }
@@ -443,6 +462,7 @@ struct HypergraphBuilder {
         meta.total_subtree = left_mask | right_mask;
         meta.has_unsafe_expr = hg.edges.back().has_unsafe_expr;
         meta.is_degenerate = hg.edges.back().is_degenerate;
+        meta.is_pinned_atomic = is_pinned_atomic;
         all_ops.push_back(meta);
 
         out_desc_ops->insert(out_desc_ops->end(), left_desc_ops.begin(),
@@ -455,6 +475,8 @@ struct HypergraphBuilder {
                              !IsInnerOrCross(norm_jt);
         *out_has_unsafe =
             left_has_unsafe || right_has_unsafe || meta.has_unsafe_expr;
+        *out_has_pinned =
+            left_has_pinned || right_has_pinned || is_pinned_atomic;
         return left_mask | right_mask;
       }
     }
@@ -493,13 +515,14 @@ struct HypergraphBuilder {
     hg.ast_leaf_order.push_back(lid);
     *out_has_non_inner = false;
     *out_has_unsafe = false;
+    *out_has_pinned = false;
     return SingleBit(lid);
   }
 
   // Builds scoped `InnerEcGroup` transitive equality cliques strictly over
   // connected pure, conflict-free `INNER` edges (zero non-inner descendants,
-  // zero unsafe descendants, zero absorbed or remaining conflict rules, zero
-  // unsafe/degenerate predicates).
+  // zero unsafe/pinned descendants, zero constant/unmapped conjuncts, zero
+  // absorbed or remaining conflict rules, zero unsafe/degenerate predicates).
   void BuildScopedInnerEcGroups() {
     const size_t m = hg.edges.size();
     std::vector<size_t> pure_edges;
@@ -507,6 +530,7 @@ struct HypergraphBuilder {
       const HyperEdge& e = hg.edges[i];
       if (e.join_type == JoinType::INNER && !e.is_degenerate &&
           !e.has_unsafe_expr && !e.has_unsafe_descendant &&
+          !e.has_pinned_conjunct && !e.has_pinned_descendant &&
           !e.has_non_inner_descendant && e.conflict_rules.empty() &&
           e.tes == e.ses) {
         pure_edges.push_back(i);
@@ -912,9 +936,10 @@ JoinHypergraph JoinHypergraph::Build(
   std::vector<size_t> root_desc_ops;
   bool root_has_non_inner = false;
   bool root_has_unsafe = false;
+  bool root_has_pinned = false;
   (void)builder.ExtractNode(std::move(root), kMaxHypergraphNodes,
                             &root_desc_ops, &root_has_non_inner,
-                            &root_has_unsafe);
+                            &root_has_unsafe, &root_has_pinned);
   builder.BuildScopedInnerEcGroups();
   return std::move(builder.hg);
 }
@@ -1114,9 +1139,11 @@ NodeSet JoinHypergraph::Neighborhood(NodeSet s, NodeSet excluded) const {
       if (e.predicates.empty()) {
         continue;
       }
-      if ((e.tes & s) != 0 && (e.tes & excluded) == 0) {
+      // Note: DPhyp callers satisfy `s <= excluded`, so test only the external
+      // remainder `rem = e.tes & ~s` against `excluded` (never `e.tes` itself).
+      if ((e.tes & s) != 0) {
         const NodeSet rem = e.tes & ~s;
-        if (rem != 0) {
+        if (rem != 0 && (rem & excluded) == 0) {
           nbr |= SingleBit(MinBitIndex(rem));
         }
       }

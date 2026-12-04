@@ -183,6 +183,11 @@ struct HyperEdge {
   bool is_degenerate = false;
   bool has_unsafe_expr = false;
   bool has_unsafe_descendant = false;
+  // True when any conjunct on this edge references 0 leaves (constant/param) or
+  // unmapped outer bindings (e.g. correlated reference), or when a descendant
+  // carries a pinned/non-empty-degenerate predicate that must remain atomic.
+  bool has_pinned_conjunct = false;
+  bool has_pinned_descendant = false;
   bool has_non_inner_descendant = false;
   // True for pure, conflict-free `INNER` edges whose non-EC residual conjuncts
   // may fire symmetrically across any split `(s1, s2)` uniting `tes` (and

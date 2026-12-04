@@ -139,11 +139,13 @@ struct InterestingOrderCatalog {
   }
 
   // Returns a bitmask of all interesting orders (`0 .. orders.size() - 1`)
-  // satisfied by `props` (allowing pure-inner EC matching when `use_region_ec`
-  // is true so inner-clique leaves retain useful join/output orders before
-  // joining).
-  [[nodiscard]] uint32_t ComputeSatisfiedMask(const PhysicalProperties& props,
-                                              bool use_region_ec) const {
+  // satisfied by `props`. When `use_region_ec` is true, merges pure-inner EC
+  // equalities ONLY across `(in_mask, outside_mask)` boundaries (NEVER faking
+  // an EC between two columns already inside `already_in_mask` that an operator
+  // like `INLJ` failed to equate!).
+  [[nodiscard]] uint32_t ComputeSatisfiedMask(
+      const PhysicalProperties& props, bool use_region_ec,
+      const JoinHypergraph& hg, NodeSet already_in_mask = 0) const {
     if (orders.empty() || props.order.Empty()) {
       return 0;
     }
@@ -151,28 +153,50 @@ struct InterestingOrderCatalog {
     PhysicalProperties augmented;
     if (use_region_ec && !pure_inner_ec.Empty()) {
       augmented = props;
-      // Merge pure-inner EC pairs into `augmented.eq_classes` only for
-      // interesting-order slot tagging.
       for (size_t cid : pure_inner_ec.ActiveClassIds()) {
         const EquivalenceClass* cls = pure_inner_ec.GetClass(cid);
         if (cls == nullptr || cls->members.size() < 2) {
           continue;
         }
-        const ColumnBinding first = cls->members[0];
-        std::string first_name;
-        if (const auto it = cls->member_names.find(first);
-            it != cls->member_names.end()) {
-          first_name = it->second;
-        }
-        for (size_t j = 1; j < cls->members.size(); ++j) {
-          std::string j_name;
-          if (const auto it = cls->member_names.find(cls->members[j]);
-              it != cls->member_names.end()) {
-            j_name = it->second;
+        // Only link an in-mask column to out-of-mask EC peers so partial
+        // subplans retain useful join/output orders for future joins without
+        // falsely equating two already-joined leaves (I1 guard).
+        for (size_t a = 0; a < cls->members.size(); ++a) {
+          const ColumnBinding ba = cls->members[a];
+          const auto ita = hg.binding_to_leaf.find(ba);
+          if (ita == hg.binding_to_leaf.end()) {
+            continue;
           }
-          (void)augmented.eq_classes.AddColumnEquality(
-              first, cls->member_type, first_name, cls->members[j],
-              cls->member_type, j_name);
+          const bool a_in = (already_in_mask & SingleBit(ita->second)) != 0;
+          if (!a_in) {
+            continue;
+          }
+          std::string a_name;
+          if (const auto nit = cls->member_names.find(ba);
+              nit != cls->member_names.end()) {
+            a_name = nit->second;
+          }
+          for (size_t b = 0; b < cls->members.size(); ++b) {
+            if (a == b) {
+              continue;
+            }
+            const ColumnBinding bb = cls->members[b];
+            const auto itb = hg.binding_to_leaf.find(bb);
+            if (itb == hg.binding_to_leaf.end()) {
+              continue;
+            }
+            const bool b_in = (already_in_mask & SingleBit(itb->second)) != 0;
+            if (b_in) {
+              continue;  // Both leaves already in `already_in_mask`: do not fake EC!
+            }
+            std::string b_name;
+            if (const auto nit = cls->member_names.find(bb);
+                nit != cls->member_names.end()) {
+              b_name = nit->second;
+            }
+            (void)augmented.eq_classes.AddColumnEquality(
+                ba, cls->member_type, a_name, bb, cls->member_type, b_name);
+          }
         }
       }
       eval_props = &augmented;
@@ -898,8 +922,8 @@ struct HypergraphDpSolver {
       base_e.row_width_bytes = leaf.row_width_bytes;
       base_e.parallel_eligible = leaf.parallel_eligible;
       base_e.props = DeriveExistingLeafProperties(leaf.node.get());
-      base_e.satisfied_order_mask =
-          order_cat.ComputeSatisfiedMask(base_e.props, /*use_region_ec=*/true);
+      base_e.satisfied_order_mask = order_cat.ComputeSatisfiedMask(
+          base_e.props, /*use_region_ec=*/true, hg, SingleBit(i));
       if (leaf.rf_eligible && leaf.base_scan_cost > 0.0) {
         base_e.rf_traceable_leaves[i] = leaf.base_scan_cost;
       }
@@ -929,82 +953,102 @@ struct HypergraphDpSolver {
         }
       }
 
-      std::vector<ScanDirection> dirs = {ScanDirection::FORWARD};
-      if (order_cat.any_desc_requested) {
-        dirs.push_back(ScanDirection::BACKWARD);
-      }
-
       for (const auto& idx_opt : candidate_indexes) {
+        // Include `BACKWARD` whenever either any interesting order requests
+        // `DESC` OR the candidate index itself has any `DESC` key column (so a
+        // `(k DESC)` index can satisfy `ORDER BY k ASC` via `BACKWARD` scan!).
+        bool idx_has_desc_col = false;
+        if (idx_opt.has_value()) {
+          for (const IndexColumnDef& kc : idx_opt->key_columns) {
+            if (kc.is_desc) {
+              idx_has_desc_col = true;
+              break;
+            }
+          }
+        }
+        std::vector<ScanDirection> dirs = {ScanDirection::FORWARD};
+        if (order_cat.any_desc_requested || idx_has_desc_col) {
+          dirs.push_back(ScanDirection::BACKWARD);
+        }
+
+        // For 1-column `UNIQUE` indexes, evaluate both `unique_nulls_first`
+        // partition orders (`false`, `true`) matching `PhysicalOptimizer` so
+        // `NULLS FIRST` / `NULLS LAST` variants are never missed.
+        std::vector<std::optional<bool>> null_variants;
+        if (idx_opt.has_value() && idx_opt->is_unique &&
+            idx_opt->key_columns.size() == 1) {
+          null_variants = {false, true};
+        } else {
+          null_variants = {std::nullopt};
+        }
+
         for (ScanDirection dir : dirs) {
-          std::optional<bool> unique_nulls_first;
-          if (idx_opt.has_value() && idx_opt->is_unique &&
-              idx_opt->key_columns.size() == 1) {
-            unique_nulls_first = (dir == ScanDirection::BACKWARD);
-          }
+          for (const std::optional<bool>& unique_nulls_first : null_variants) {
+            auto cand_opt = BuildIndexCandidateForOrder(
+                get, ext.filter_pred, idx_opt, dir, unique_nulls_first,
+                ctx.catalog, ctx.config.cost, sel_cfg);
+            if (!cand_opt.has_value()) {
+              continue;
+            }
 
-          auto cand_opt = BuildIndexCandidateForOrder(
-              get, ext.filter_pred, idx_opt, dir, unique_nulls_first,
-              ctx.catalog, ctx.config.cost, sel_cfg);
-          if (!cand_opt.has_value()) {
-            continue;
-          }
+            PhysicalProperties cand_props = DeriveIndexScanProperties(
+                tbl, cand_opt->spec, get.projected_col_indices, get.bindings);
+            if (ext.filter_pred != nullptr) {
+              cand_props =
+                  PropagateFilterProperties(cand_props, ext.filter_pred);
+            }
+            const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
+                cand_props, /*use_region_ec=*/true, hg, SingleBit(i));
 
-          PhysicalProperties cand_props = DeriveIndexScanProperties(
-              tbl, cand_opt->spec, get.projected_col_indices, get.bindings);
-          if (ext.filter_pred != nullptr) {
-            cand_props =
-                PropagateFilterProperties(cand_props, ext.filter_pred);
-          }
-          const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
-              cand_props, /*use_region_ec=*/true);
+            // Skip unconstrained full-index scans that provide zero interesting
+            // orders (they can never beat `SeqScan` or supply useful ordering).
+            if (sat_mask == 0 && cand_opt->spec.IsFullIndexScan()) {
+              continue;
+            }
 
-          // Skip unconstrained full-index scans that provide zero interesting
-          // orders (they can never beat `SeqScan` or supply useful ordering).
-          if (sat_mask == 0 && cand_opt->spec.IsFullIndexScan()) {
-            continue;
-          }
+            // Price the candidate scan (+ any unconsumed residual filter) using
+            // `CostModel::EstimateLogicalPlan` with a fresh uncached deriver.
+            auto tmp_scan = std::make_unique<LogicalIndexScan>(
+                get.table, cand_opt->spec.Clone(), get.projected_col_indices,
+                get.schema, get.table_index);
+            std::unique_ptr<LogicalPlanNode> tmp_root = std::move(tmp_scan);
+            if (cand_opt->residual_predicate != nullptr) {
+              tmp_root = std::make_unique<LogicalFilter>(
+                  cand_opt->residual_predicate->Clone(), std::move(tmp_root));
+            }
+            LogicalPropertyDeriver tmp_deriver(ctx.catalog,
+                                               ctx.snapshot_read_ts,
+                                               ctx.cte_props, sel_cfg);
+            (void)tmp_deriver.Derive(*tmp_root);
+            OptimizerContext tmp_ctx = ctx;
+            tmp_ctx.logical_props = &tmp_deriver;
+            const CostEstimate cand_est =
+                CostModel::EstimateLogicalPlan(*tmp_root, tmp_ctx);
 
-          // Price the candidate scan (+ any unconsumed residual filter) using
-          // `CostModel::EstimateLogicalPlan` with a fresh uncached deriver.
-          auto tmp_scan = std::make_unique<LogicalIndexScan>(
-              get.table, cand_opt->spec.Clone(), get.projected_col_indices,
-              get.schema, get.table_index);
-          std::unique_ptr<LogicalPlanNode> tmp_root = std::move(tmp_scan);
-          if (cand_opt->residual_predicate != nullptr) {
-            tmp_root = std::make_unique<LogicalFilter>(
-                cand_opt->residual_predicate->Clone(), std::move(tmp_root));
-          }
-          LogicalPropertyDeriver tmp_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                             ctx.cte_props, sel_cfg);
-          (void)tmp_deriver.Derive(*tmp_root);
-          OptimizerContext tmp_ctx = ctx;
-          tmp_ctx.logical_props = &tmp_deriver;
-          const CostEstimate cand_est =
-              CostModel::EstimateLogicalPlan(*tmp_root, tmp_ctx);
+            // Only seed ordered index candidates that either satisfy an
+            // interesting order or strictly beat baseline `SeqScan` cost.
+            if (sat_mask == 0 && cand_est.cost >= leaf.est.cost) {
+              continue;
+            }
 
-          // Only seed ordered index candidates that either satisfy an
-          // interesting order or strictly beat baseline `SeqScan` cost.
-          if (sat_mask == 0 && cand_est.cost >= leaf.est.cost) {
-            continue;
+            DpPlanEntry idx_e;
+            idx_e.mask = SingleBit(i);
+            idx_e.visible_leaves = SingleBit(i);
+            idx_e.is_leaf = true;
+            idx_e.leaf_id = i;
+            idx_e.leaf_access = DpLeafAccess::ORDERED_INDEX;
+            idx_e.ordered_index_cand = std::move(*cand_opt);
+            idx_e.algo = DpJoinAlgo::LEAF;
+            idx_e.est = cand_est;
+            idx_e.row_width_bytes = leaf.row_width_bytes;
+            idx_e.parallel_eligible = false;  // IndexScan is single-threaded.
+            idx_e.props = std::move(cand_props);
+            idx_e.satisfied_order_mask = sat_mask;
+            if (leaf.rf_eligible && cand_est.cost > 0.0) {
+              idx_e.rf_traceable_leaves[i] = cand_est.cost;
+            }
+            InsertParetoPlan(std::move(idx_e));
           }
-
-          DpPlanEntry idx_e;
-          idx_e.mask = SingleBit(i);
-          idx_e.visible_leaves = SingleBit(i);
-          idx_e.is_leaf = true;
-          idx_e.leaf_id = i;
-          idx_e.leaf_access = DpLeafAccess::ORDERED_INDEX;
-          idx_e.ordered_index_cand = std::move(*cand_opt);
-          idx_e.algo = DpJoinAlgo::LEAF;
-          idx_e.est = cand_est;
-          idx_e.row_width_bytes = leaf.row_width_bytes;
-          idx_e.parallel_eligible = false;  // IndexScan is single-threaded.
-          idx_e.props = std::move(cand_props);
-          idx_e.satisfied_order_mask = sat_mask;
-          if (leaf.rf_eligible && cand_est.cost > 0.0) {
-            idx_e.rf_traceable_leaves[i] = cand_est.cost;
-          }
-          InsertParetoPlan(std::move(idx_e));
         }
       }
     }
@@ -1246,6 +1290,49 @@ struct HypergraphDpSolver {
       key_perms.push_back(id_perm);
       if (nk == 2) {
         key_perms.push_back({1, 0});
+      } else if (nk >= 3 && order_cat.has_parent_required &&
+                 !order_cat.orders.empty()) {
+        // Align `nk >= 3` merge keys to parent `required_order` prefix when
+        // direct column bindings match.
+        std::vector<size_t> aligned;
+        std::vector<bool> used(nk, false);
+        for (const OrderKey& req_k : order_cat.orders[0].keys) {
+          for (size_t i = 0; i < nk; ++i) {
+            if (used[i]) {
+              continue;
+            }
+            const bool match_l =
+                merge_left_keys[i]->kind == BoundExprKind::COLUMN_REF &&
+                (static_cast<const BoundColumnRefExpr&>(*merge_left_keys[i])
+                         .binding == req_k.binding ||
+                 order_cat.pure_inner_ec.AreEquivalent(
+                     static_cast<const BoundColumnRefExpr&>(*merge_left_keys[i])
+                         .binding,
+                     req_k.binding));
+            const bool match_r =
+                merge_right_keys[i]->kind == BoundExprKind::COLUMN_REF &&
+                (static_cast<const BoundColumnRefExpr&>(*merge_right_keys[i])
+                         .binding == req_k.binding ||
+                 order_cat.pure_inner_ec.AreEquivalent(
+                     static_cast<const BoundColumnRefExpr&>(
+                         *merge_right_keys[i])
+                         .binding,
+                     req_k.binding));
+            if (match_l || match_r) {
+              used[i] = true;
+              aligned.push_back(i);
+              break;
+            }
+          }
+        }
+        for (size_t i = 0; i < nk; ++i) {
+          if (!used[i]) {
+            aligned.push_back(i);
+          }
+        }
+        if (aligned != id_perm) {
+          key_perms.push_back(std::move(aligned));
+        }
       }
 
       std::vector<bool> dirs = {false};
@@ -1314,7 +1401,7 @@ struct HypergraphDpSolver {
                   split.join_type, lp.props, rp.props, perm_l, perm_r,
                   mj_orders);
               const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
-                  mj_props, /*use_region_ec=*/true);
+                  mj_props, /*use_region_ec=*/true, hg, s1 | s2);
 
               DpPlanEntry mj = make_base_entry(li, ri, DpJoinAlgo::MERGE_JOIN);
               mj.est = mj_est;
@@ -1355,8 +1442,12 @@ struct HypergraphDpSolver {
               inlj_cost.has_value()) {
             PhysicalProperties inlj_props =
                 PropagateInljProperties(lp.props, split.join_type);
+            // Pass `use_region_ec=false` (and `s1 | s2` mask) so INLJ never
+            // falsely claims cross-side EC order it does not expose in
+            // `PhysicalOptimizer` (preventing INLJ from pruning zero-sort
+            // `MergeJoin` on `ORDER BY inner_col`).
             const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
-                inlj_props, /*use_region_ec=*/true);
+                inlj_props, /*use_region_ec=*/false, hg, s1 | s2);
 
             DpPlanEntry inlj =
                 make_base_entry(li, r_best_idx, DpJoinAlgo::INLJ);
@@ -1384,7 +1475,7 @@ struct HypergraphDpSolver {
             PhysicalProperties inlj_props =
                 PropagateInljProperties(rp.props, JoinType::INNER);
             const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
-                inlj_props, /*use_region_ec=*/true);
+                inlj_props, /*use_region_ec=*/false, hg, s1 | s2);
 
             DpPlanEntry inlj =
                 make_base_entry(l_best_idx, ri, DpJoinAlgo::INLJ);
@@ -1701,9 +1792,18 @@ struct HypergraphDpSolver {
       auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
       const LogicalColumnStatMap combined_stats = CollectVisibleStats(
           hg, l_plan.visible_leaves | r_plan.visible_leaves);
+      JoinCostContext jctx;
+      jctx.catalog = ctx.catalog;
+      jctx.snapshot_read_ts = ctx.snapshot_read_ts;
+      jctx.work_mem_bytes = ctx.config.work_mem_bytes;
+      jctx.max_parallel_workers = ctx.config.max_parallel_workers;
+      jctx.left_width_bytes = l_plan.row_width_bytes;
+      jctx.right_width_bytes = r_plan.row_width_bytes;
+      jctx.left_parallel_eligible = l_plan.parallel_eligible;
+      jctx.right_parallel_eligible = r_plan.parallel_eligible;
       const CostEstimate est = CostModel::EstimateLogicalJoinBaseline(
           best_split.join_type, l_plan.est, r_plan.est, combined_cond.get(),
-          combined_stats, any_equi, ctx.config, any_null_safe);
+          combined_stats, any_equi, ctx.config, any_null_safe, &jctx);
 
       DpPlanEntry combined;
       combined.mask = active[l_pos].mask | active[r_pos].mask;
@@ -1857,8 +1957,9 @@ struct HypergraphDpSolver {
 // =============================================================================
 
 std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
-    size_t plan_idx, const std::vector<DpPlanEntry>& pool, JoinHypergraph* hg,
+    size_t plan_idx, const HypergraphDpSolver& solver, JoinHypergraph* hg,
     bool parent_uses_my_order, double inherited_sort_credit) {
+  const std::vector<DpPlanEntry>& pool = solver.pool;
   const DpPlanEntry& e = pool[plan_idx];
   if (e.is_leaf) {
     auto leaf_node = std::move(hg->leaves[e.leaf_id].node);
@@ -1870,10 +1971,14 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
         // and index order.
         const ExtractedLeafGet ext = TryExtractLeafGet(leaf_node.get());
         if (ext.get != nullptr && ext.get->table != nullptr) {
+          LogicalGet* mut_get =
+              (leaf_node->kind == LogicalPlanKind::GET)
+                  ? static_cast<LogicalGet*>(leaf_node.get())
+                  : static_cast<LogicalGet*>(leaf_node->children[0].get());
           auto iscan = std::make_unique<LogicalIndexScan>(
-              ext.get->table, e.ordered_index_cand->spec.Clone(),
-              ext.get->projected_col_indices, ext.get->schema,
-              ext.get->table_index);
+              mut_get->table, e.ordered_index_cand->spec.Clone(),
+              mut_get->projected_col_indices, mut_get->schema,
+              mut_get->table_index, std::move(mut_get->check_constraints));
           std::unique_ptr<LogicalPlanNode> res = std::move(iscan);
           if (e.ordered_index_cand->residual_predicate != nullptr) {
             res = std::make_unique<LogicalFilter>(
@@ -1916,14 +2021,18 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
   double right_credit = 0.0;
 
   if (e.algo == DpJoinAlgo::MERGE_JOIN) {
-    // Only propagate order-preservation locks to children when either the
-    // parent/root relies on this MergeJoin's order OR this MergeJoin is
-    // zero-sort on both sides (preserving PK/index order for MergeJoin).
-    const bool lock_merge =
-        parent_uses_my_order ||
-        (e.merge_left_presorted && e.merge_right_presorted);
-    left_needs_order = lock_merge && e.merge_left_presorted;
-    right_needs_order = lock_merge && e.merge_right_presorted;
+    // Propagate order-preservation locks and saved-sort credits individually
+    // to any child side that `MergeJoin` consumed pre-sorted without sorting.
+    left_needs_order = e.merge_left_presorted;
+    right_needs_order = e.merge_right_presorted;
+    if (left_needs_order) {
+      left_credit =
+          std::max(0.0, solver.SortThresholdFor(l_entry) - l_entry.est.cost);
+    }
+    if (right_needs_order) {
+      right_credit =
+          std::max(0.0, solver.SortThresholdFor(r_entry) - r_entry.est.cost);
+    }
   } else if (e.algo == DpJoinAlgo::INLJ && parent_uses_my_order) {
     // INLJ preserves outer ordering: propagate `parent_uses_my_order` and
     // downstream sort credit exclusively to the outer driver side!
@@ -1936,10 +2045,11 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
     }
   }
 
-  auto left_node = BuildLogicalPlanFromDp(static_cast<size_t>(e.left_idx), pool,
-                                          hg, left_needs_order, left_credit);
+  auto left_node = BuildLogicalPlanFromDp(
+      static_cast<size_t>(e.left_idx), solver, hg, left_needs_order,
+      left_credit);
   auto right_node = BuildLogicalPlanFromDp(
-      static_cast<size_t>(e.right_idx), pool, hg, right_needs_order,
+      static_cast<size_t>(e.right_idx), solver, hg, right_needs_order,
       right_credit);
 
   std::unique_ptr<LogicalJoin> join_node;
@@ -1957,16 +2067,17 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
                                               std::move(right_node));
   }
 
-  // Emit Stage 3 alignment hint when DPhyp chose `MergeJoin` or `INLJ`
-  // specifically to satisfy a downstream ordering requirement, or chose
+  // Emit Stage 3 alignment hint when DPhyp chose `MergeJoin` (with downstream
+  // order need or pre-sorted input avoidance), `INLJ` (for downstream order
+  // preservation, including reconstructed `RIGHT JOIN` outer drivers), or
   // `HashJoin` with expected Runtime Filter pruning savings over `INLJ`.
-  if (parent_uses_my_order) {
-    if (e.algo == DpJoinAlgo::MERGE_JOIN) {
-      join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_MERGE;
-    } else if (e.algo == DpJoinAlgo::INLJ && !e.originally_right_join) {
-      join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_INLJ;
-      join_node->order_hint_credit = inherited_sort_credit;
-    }
+  if (e.algo == DpJoinAlgo::MERGE_JOIN &&
+      (parent_uses_my_order || e.merge_left_presorted ||
+       e.merge_right_presorted)) {
+    join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_MERGE;
+  } else if (parent_uses_my_order && e.algo == DpJoinAlgo::INLJ) {
+    join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_INLJ;
+    join_node->order_hint_credit = inherited_sort_credit;
   } else if (e.algo == DpJoinAlgo::HASH_JOIN && e.rf_expected_savings > 0.0) {
     join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_HASH_WITH_RF;
     join_node->order_hint_credit = e.rf_expected_savings;
@@ -2037,7 +2148,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeJoinHypergraphRegion(
   }
 
   if (comp_roots.size() == 1) {
-    return BuildLogicalPlanFromDp(comp_roots[0], solver.pool, &hg,
+    return BuildLogicalPlanFromDp(comp_roots[0], solver, &hg,
                                   root_used_required_order, root_sort_credit);
   }
 
@@ -2052,10 +2163,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeJoinHypergraphRegion(
   });
 
   auto combined_plan = BuildLogicalPlanFromDp(
-      comp_roots[0], solver.pool, &hg, /*parent_uses_my_order=*/false, 0.0);
+      comp_roots[0], solver, &hg, /*parent_uses_my_order=*/false, 0.0);
   for (size_t i = 1; i < comp_roots.size(); ++i) {
     auto next_plan = BuildLogicalPlanFromDp(
-        comp_roots[i], solver.pool, &hg, /*parent_uses_my_order=*/false, 0.0);
+        comp_roots[i], solver, &hg, /*parent_uses_my_order=*/false, 0.0);
     combined_plan = std::make_unique<LogicalJoin>(
         JoinType::CROSS, nullptr, std::move(combined_plan),
         std::move(next_plan));
@@ -2227,13 +2338,19 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     }
 
     case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      if (!node->children.empty() && node->children[0] != nullptr) {
-        const auto& inlj =
-            static_cast<const LogicalIndexNestedLoopJoin&>(*node);
+      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
+      if (inlj.children.size() >= 2 && inlj.children[0] != nullptr &&
+          inlj.children[1] != nullptr) {
         const OrderSpec outer_req =
             MapRequiredOrderThroughInljOuter(inlj, required_order);
-        node->children[0] =
-            OptimizeNode(std::move(node->children[0]), outer_req, ctx);
+        inlj.children[0] =
+            OptimizeNode(std::move(inlj.children[0]), outer_req, ctx);
+        inlj.schema = LogicalIndexNestedLoopJoin::InljOutputSchema(
+            inlj.join_type, inlj.output_outer_first, inlj.children[0]->schema,
+            inlj.children[1]->schema);
+        inlj.bindings = LogicalIndexNestedLoopJoin::InljOutputBindings(
+            inlj.join_type, inlj.output_outer_first, inlj.children[0]->bindings,
+            inlj.children[1]->bindings);
       }
       return node;
     }

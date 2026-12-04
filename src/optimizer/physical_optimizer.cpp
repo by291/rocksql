@@ -892,9 +892,23 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       &join_ctx);
   bool hash_build_is_left = true;
   bool hash_spilled = false;
-  (void)CostModel::EstimateHashJoinStepCost(
+  // Honor DPhyp's Runtime Filter Build/Probe orientation & savings credit when
+  // `PREFER_HASH_WITH_RF` is active and `enable_runtime_filter` is enabled.
+  std::optional<bool> forced_rf_build;
+  if (toggles.enable_runtime_filter &&
+      join.order_hint == LogicalJoin::JoinOrderHint::PREFER_HASH_WITH_RF) {
+    if (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT) {
+      forced_rf_build = true;
+    } else if (join.join_type == JoinType::SEMI ||
+               join.join_type == JoinType::RIGHT) {
+      forced_rf_build = false;
+    }
+  }
+  const CostEstimate hash_step_est = CostModel::EstimateHashJoinStepCost(
       join.join_type, l_base_est, r_base_est, hash_est.rows, cost_params,
-      &join_ctx, std::nullopt, &hash_build_is_left, &hash_spilled);
+      &join_ctx, forced_rf_build, &hash_build_is_left, &hash_spilled);
+  const CostEstimate eff_hash_est =
+      forced_rf_build.has_value() ? hash_step_est : hash_est;
   const bool hash_build_outer =
       (join.join_type == JoinType::FULL) ||
       (join.join_type == JoinType::LEFT && hash_build_is_left) ||
@@ -902,8 +916,16 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   const bool hash_probe_par =
       !hash_build_outer && !hash_spilled &&
       (hash_build_is_left ? right_par_eligible : left_par_eligible);
+  const double rf_credit =
+      (toggles.enable_runtime_filter &&
+       join.order_hint == LogicalJoin::JoinOrderHint::PREFER_HASH_WITH_RF)
+          ? std::max(0.0, join.order_hint_credit)
+          : 0.0;
   const double hash_eff_cost =
-      effective_join_cost(hash_est, /*satisfies=*/false, hash_probe_par) +
+      std::max(0.01,
+               effective_join_cost(eff_hash_est, /*satisfies=*/false,
+                                   hash_probe_par) -
+                   rf_credit) +
       base_seqscan_penalty +
       (toggles.enable_hashjoin ? 0.0 : cost_params.disable_cost);
 
