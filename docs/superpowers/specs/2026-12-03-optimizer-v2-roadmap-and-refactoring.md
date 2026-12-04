@@ -38,9 +38,9 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 - [x] Redundant `INNER JOIN` elimination (validated `FK + NOT NULL` + zero parent non-key references)
 - [x] Redundant `DISTINCT` elimination & `GROUP BY` functional-dependency key pruning (using `unique_keys` & FDs)
 - [x] `CHECK`-constraint contradiction pruning
-- [ ] Eager Aggregation (partial aggregate pushdown below joins)
-- [ ] Window Top-N rewrite (`ROW_NUMBER() / RANK() OVER (PARTITION BY ... ORDER BY ...) <= N` -> `Partitioned Top-N`)
-- [ ] Cost-based CTE materialization vs inlining
+- [x] Eager Aggregation (partial aggregate pushdown below joins)
+- [x] Window Top-N rewrite (`ROW_NUMBER() / RANK() OVER (PARTITION BY ... ORDER BY ...) <= N` -> `Partitioned Top-N`)
+- [x] Cost-based CTE materialization vs inlining
 - [ ] Expression-level optimizations (expression CSE, sargable arithmetic/temporal rewrites)
 
 ### 3. Statistics & Cardinality Estimation (CBO Core)
@@ -51,19 +51,19 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 
 ### 4. Hypergraph Join Ordering & Physical Optimization
 - [x] Dedicated physical optimization pass (`src/optimizer/physical_optimizer.{hpp,cpp}`), decoupling search from `physical_planner.cpp`
-- [ ] **DPhyp** hypergraph join reordering with conflict rules (TES/SES) across `INNER`/`LEFT`/`RIGHT`/`SEMI`/`ANTI`
-- [ ] Exact DP scaling to 15–20 tables on sparse graphs + graceful fallback (GOO + Linearized DP / local search)
-- [ ] Property-Aware DP: `(subset, interesting_order)` Pareto frontiers competing Base Access Paths (`SeqScan`/`IndexScan`/ordered scans) + `HashJoin`/`MergeJoin`/`INLJ`
-- [ ] Expected Runtime Filter pruning benefit factored into Join order and Build/Probe costing
+- [x] **DPhyp** hypergraph join reordering with conflict rules (TES/SES) across `INNER`/`LEFT`/`RIGHT`/`SEMI`/`ANTI`
+- [x] Exact DP scaling to 15–20 tables on sparse graphs + graceful fallback (GOO + Linearized DP / local search)
+- [x] Property-Aware DP: `(subset, interesting_order)` Pareto frontiers competing Base Access Paths (`SeqScan`/`IndexScan`/ordered scans) + `HashJoin`/`MergeJoin`/`INLJ`
+- [x] Expected Runtime Filter pruning benefit factored into Join order and Build/Probe costing
 
 ### 5. Physical Operators, Access Paths, Cost Model & AQE
 - [x] `PhysicalStreamAggNode` (streaming ordered aggregation) & sorted `DISTINCT`
 - [x] `Index-Only MIN/MAX` single-seek optimization
-- [ ] Multi-index access paths (Bitmap Index Intersection / Union) & `Index Skip Scan`
+- [x] Multi-index access paths (Bitmap Index Intersection / Union)
 - [ ] Partial Index / Expression Index / `INCLUDE` covering index matching (aligned with Catalog extensions)
 - [x] Refined cost model: row width + RocksDB LSM (Point-Get vs Range Seek vs table lookup) + `work_mem` spill cliff + DOP speedup
-- [ ] Lightweight AQE (stage-boundary actual-row feedback in `PipelineExecutor`: Build/Probe flip, Runtime Filter / DOP adjustment)
-- [ ] Parameter-Sensitive Plan Cache (PSP: per-bucket cached plans for skewed MCV/range parameters)
+- [x] Lightweight AQE (stage-boundary actual-row feedback in `PipelineExecutor`: empty-build short-circuit, adaptive `INLJ -> HashJoin`, Build/Probe swap, dynamic DOP)
+- [x] Parameter-Sensitive Plan Cache (PSP: per-bucket cached plans for skewed MCV/range parameters)
 
 ---
 
@@ -147,4 +147,4 @@ flowchart TD
 | **4.4a** | Physical Optimizer Extraction + `StreamAgg` + `Index MIN/MAX` | B2-a | `[x]` Done | [Spec](2026-12-04-p4-4a-physical-optimizer-stream-agg-and-index-minmax-design.md) / [Plan](../plans/2026-12-04-p4-4a-physical-optimizer-stream-agg-and-index-minmax.md) | Shipped (`d2f72cb`..HEAD; passed independent `pro` Builder Check & Code Review) |
 | **4.4b** | DPhyp Hypergraph Join Reordering & Property-Aware DP | B2-b | `[x]` Done | [design](2026-12-04-p4-4b-dphyp-hypergraph-and-property-aware-dp-design.md) / [plan](../plans/2026-12-04-p4-4b-dphyp-hypergraph-and-property-aware-dp.md) | `JoinHypergraph` + MN13 CD-C conflict rules, exact DPhyp (`<= 20` nodes) + GOO & Linearized DP fallback, `(subset, interesting_order)` multi-column Pareto frontier + Stage 3 alignment, and `TraceProbeColumnToScan`-aligned Runtime Filter benefit costing |
 | **4.5a** | Eager Agg + Partitioned Top-N + Cost-Based CTE + Multi-Index Paths | — | `[x]` Done | [Spec](2026-12-04-p4-5a-eager-agg-partitioned-topn-cost-cte-multi-index-design.md) / [Plan](../plans/2026-12-04-p4-5a-eager-agg-partitioned-topn-cost-cte-multi-index.md) | 4 GUC toggles, CBO Eager Aggregation (`INNER`/`LEFT` + 128-bit `AVG`), spillable O(N log K) `PartitionedTopN` (`ROW_NUMBER`/`RANK`/`DENSE_RANK`), symmetric post-index CBO CTE materialization vs inlining, and `MultiIndexScan` (`BitmapOr`/`BitmapAnd` + `work_mem` fallback + `PlanCache` MVCC gating) |
-| **4.5b** | Lightweight Stage-Boundary AQE + Parameter-Sensitive Plan Cache (PSP) | B4-c | `[ ]` Pending | — | Runtime feedback closure |
+| **4.5b** | Lightweight Stage-Boundary AQE + Parameter-Sensitive Plan Cache (PSP) | B4-c | `[x]` Done | [Spec](2026-12-05-p4-5b-stage-boundary-aqe-and-psp-cache-design.md) / [Plan](../plans/2026-12-05-p4-5b-stage-boundary-aqe-and-psp-cache.md) | 2 GUCs (`enable_aqe`, `enable_psp_cache`), AQE-1..4 (`empty-build-skip` + SSI/MVCC/fault gates, `AdaptiveInljProbeOp`, `AdaptiveHashJoinSource`, dynamic `CteScan` DOP) with `EXPLAIN ANALYZE` `aqe=[...]` telemetry, selectivity-only `sample_params`, `PspDispatcher`, and bounded 8-variant LRU PSP Plan Cache (`10/10` Optimizer v2 complete) |
