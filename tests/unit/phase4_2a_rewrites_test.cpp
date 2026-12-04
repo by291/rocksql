@@ -54,6 +54,12 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
   return std::move(logical).value();
 }
 
+std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db, std::string_view sql,
+                                             const OptimizerContext& ctx) {
+  auto logical = BuildLogicalSql(db, sql);
+  return Planner::OptimizeLogicalPlan(std::move(logical), ctx);
+}
+
 const LogicalPlanNode* FindFirstNode(const LogicalPlanNode* node,
                                      LogicalPlanKind kind) {
   if (node == nullptr) {
@@ -228,6 +234,342 @@ TEST(Phase42aRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
             << "3VL value mismatch at row " << i;
       }
     }
+  }
+}
+
+TEST(Phase42aRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
+  auto dir = FreshTestDir("rocksql_p42a_agg_subq");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT, v INT)");
+  ExecOk(*sess,
+         "INSERT INTO t VALUES "
+         "(1, 1, 10, 100, 5), (2, 1, 10, 200, 7), "
+         "(3, 2, 20, 100, 9), (4, 0, 30, 300, 1)");
+  ExecOk(*sess, "CREATE TABLE fp (id INT PRIMARY KEY, f DOUBLE PRECISION, v INT)");
+  ExecOk(*sess, "INSERT INTO fp VALUES (1, -0.0, 1), (2, 0.0, 2), (3, 1.5, 4)");
+
+  // 1. Plain `GROUP BY a HAVING a = 1` pushes `a = 1` below `LogicalAggregate`.
+  {
+    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db, "SELECT a, SUM(v) FROM t GROUP BY a HAVING a = 1"));
+    const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg, nullptr);
+    ASSERT_FALSE(agg->children.empty());
+    EXPECT_NE(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto res = ExecOk(*sess, "SELECT a, SUM(v) FROM t GROUP BY a HAVING a = 1");
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 12);
+  }
+
+  // 2. Derived table with `GROUP BY`: outer `sub.a = 1` pushes below
+  //    `LogicalAggregate`, while aggregate predicate `sub.s > 10` stays above.
+  {
+    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT * FROM (SELECT a, SUM(v) AS s FROM t GROUP BY a) sub "
+        "WHERE sub.a = 1 AND sub.s > 10"));
+    const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg, nullptr);
+    EXPECT_NE(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto res = ExecOk(
+        *sess,
+        "SELECT a, s FROM (SELECT a, SUM(v) AS s FROM t GROUP BY a) sub "
+        "WHERE sub.a = 1 AND sub.s > 10");
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 12);
+  }
+
+  // 3. `GROUPING SETS ((a, b), (a, c))`: `a` is in every grouping set (pushes),
+  //    while `b` and `c` are NOT in every set (must stay above `Aggregate`).
+  {
+    auto pushed_a = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT a, b, c, SUM(v) FROM t "
+        "GROUP BY GROUPING SETS ((a, b), (a, c)) HAVING a = 1"));
+    const auto* agg_a =
+        FindFirstNode(pushed_a.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_a, nullptr);
+    EXPECT_NE(FindFirstNode(agg_a->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto pushed_b = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT a, b, c, SUM(v) FROM t "
+        "GROUP BY GROUPING SETS ((a, b), (a, c)) HAVING b = 10"));
+    const auto* agg_b =
+        FindFirstNode(pushed_b.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_b, nullptr);
+    EXPECT_EQ(FindFirstNode(agg_b->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+  }
+
+  // 4. `ROLLUP(a, b)`: empty grand-total set `()` omits `a` -> `a = 1` MUST NOT
+  //    push below `LogicalAggregate`!
+  {
+    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT a, b, SUM(v) FROM t GROUP BY ROLLUP(a, b) HAVING a = 1"));
+    const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg, nullptr);
+    EXPECT_EQ(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+  }
+
+  // 5. Global scalar `SELECT COUNT(*) FROM t HAVING FALSE` MUST return 0 rows
+  //    (never push 0-ref `FALSE` below `LogicalAggregate`!).
+  {
+    auto res = ExecOk(*sess, "SELECT COUNT(*) FROM t HAVING FALSE");
+    EXPECT_TRUE(res.rows.empty());
+  }
+
+  // 6. Faulting `HAVING COUNT(*) > 5 AND 10 / a > 1`: `a = 0` has count 1 so
+  //    `10 / a > 1` MUST stay above `Aggregate` and never raise `22012`.
+  {
+    auto res = ExecOk(
+        *sess,
+        "SELECT a, COUNT(*) FROM t GROUP BY a HAVING COUNT(*) > 5 AND 10 / a > 1");
+    EXPECT_TRUE(res.rows.empty());
+  }
+
+  // 7. Non-exact `FLOAT8` grouping key:
+  //    - `HAVING f::TEXT = '-0'` is representation-sensitive -> stays above.
+  //    - `HAVING f > 0.0` is SQL-equality congruent -> pushes below!
+  {
+    auto pushed_txt = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db, "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f::TEXT = '-0'"));
+    const auto* agg_txt =
+        FindFirstNode(pushed_txt.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_txt, nullptr);
+    EXPECT_EQ(FindFirstNode(agg_txt->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto pushed_gt = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db, "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f > 0.0"));
+    const auto* agg_gt =
+        FindFirstNode(pushed_gt.get(), LogicalPlanKind::AGGREGATE);
+    ASSERT_NE(agg_gt, nullptr);
+    EXPECT_NE(FindFirstNode(agg_gt->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+  }
+
+  // 8. `LogicalDistinct` keeps `VOLATILE` (`random()`) and representation-
+  //    sensitive `f::TEXT = '-0'` above `LogicalDistinct`.
+  {
+    auto pushed_vol = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT * FROM (SELECT DISTINCT a FROM t) d WHERE random() < 2.0"));
+    const auto* dist_v =
+        FindFirstNode(pushed_vol.get(), LogicalPlanKind::DISTINCT);
+    ASSERT_NE(dist_v, nullptr);
+    EXPECT_EQ(FindFirstNode(dist_v->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto pushed_fp = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT * FROM (SELECT DISTINCT f FROM fp) d WHERE d.f::TEXT = '-0'"));
+    const auto* dist_f =
+        FindFirstNode(pushed_fp.get(), LogicalPlanKind::DISTINCT);
+    ASSERT_NE(dist_f, nullptr);
+    EXPECT_EQ(FindFirstNode(dist_f->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+  }
+}
+
+TEST(Phase42aRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
+  auto dir = FreshTestDir("rocksql_p42a_union_cte");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE t1 (id INT PRIMARY KEY, v INT)");
+  ExecOk(*sess, "CREATE TABLE t2 (id INT PRIMARY KEY, v INT)");
+  ExecOk(*sess, "INSERT INTO t1 VALUES (0, 0), (1, 10), (2, 20), (3, 30)");
+  ExecOk(*sess, "INSERT INTO t2 VALUES (0, 0), (2, 20), (4, 40)");
+  ExecOk(*sess, "CREATE SEQUENCE cte_push_seq START 1");
+
+  // 1. `UNION ALL` derived table pushes `id = 2` into BOTH branches.
+  {
+    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT * FROM (SELECT id, v FROM t1 UNION ALL SELECT id, v FROM t2) u "
+        "WHERE u.id = 2"));
+    const auto* un = FindFirstNode(pushed.get(), LogicalPlanKind::UNION);
+    ASSERT_NE(un, nullptr);
+    ASSERT_EQ(un->children.size(), 2u);
+    EXPECT_NE(FindFirstNode(un->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+    EXPECT_NE(FindFirstNode(un->children[1].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto res = ExecOk(
+        *sess,
+        "SELECT id, v FROM ("
+        "  SELECT id, v FROM t1 UNION ALL SELECT id, v FROM t2"
+        ") u WHERE u.id = 2");
+    ASSERT_EQ(res.rows.size(), 2u);
+  }
+
+  // 2. Outer guard over `Subquery(Union)` (Review Focus #2):
+  //    `EXISTS (... FALSE)` stays above `Subquery`; `has_above_guard` MUST
+  //    block pushing `10 / u.id > 1` into `t1`/`t2` so `id = 0` never faults!
+  {
+    auto res = ExecOk(
+        *sess,
+        "SELECT id FROM (SELECT id FROM t1 UNION ALL SELECT id FROM t2) u "
+        "WHERE EXISTS (SELECT 1 FROM t1 WHERE FALSE) AND 10 / u.id > 1");
+    EXPECT_TRUE(res.rows.empty());
+  }
+
+  // 3. `INTERSECT` and `EXCEPT`:
+  //    - Safe exact predicate `id = 2` pushes into both children.
+  //    - Faulting `10 / id > 1` stays above `EXCEPT` (unmatched `0` on RHS does
+  //      not throw `22012`).
+  //    - Representation-sensitive `f::TEXT = '-0'` stays above `EXCEPT`.
+  {
+    auto pushed_inter = PushDownPredicatesInPlan(BuildLogicalSql(
+        *db,
+        "SELECT * FROM (SELECT id FROM t1 INTERSECT SELECT id FROM t2) s "
+        "WHERE s.id = 2"));
+    const auto* so = FindFirstNode(pushed_inter.get(), LogicalPlanKind::SET_OP);
+    ASSERT_NE(so, nullptr);
+    ASSERT_EQ(so->children.size(), 2u);
+    EXPECT_NE(FindFirstNode(so->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+    EXPECT_NE(FindFirstNode(so->children[1].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto res_exc = ExecOk(
+        *sess,
+        "SELECT x FROM (VALUES (2) EXCEPT VALUES (0)) s(x) WHERE 10 / x > 1");
+    ASSERT_EQ(res_exc.rows.size(), 1u);
+    EXPECT_EQ(res_exc.rows[0][0].GetInt4(), 2);
+
+    auto res_fp_exc = ExecOk(
+        *sess,
+        "SELECT f FROM ("
+        "  VALUES (-0.0::DOUBLE PRECISION) EXCEPT VALUES (0.0::DOUBLE PRECISION)"
+        ") s(f) WHERE f::TEXT = '-0'");
+    EXPECT_TRUE(res_fp_exc.rows.empty());
+  }
+
+  // 4. Explicit `AS MATERIALIZED` strictly preserves its optimization fence
+  //    (`explicit_materialized == true`, zero pushdown into producer).
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(
+        *db,
+        "WITH c AS MATERIALIZED (SELECT id, v FROM t1) "
+        "SELECT v FROM c WHERE id = 2",
+        ctx);
+    const auto* anc = static_cast<const LogicalCteAnchor*>(
+        FindFirstNode(opt.get(), LogicalPlanKind::CTE_ANCHOR));
+    ASSERT_NE(anc, nullptr);
+    EXPECT_TRUE(anc->explicit_materialized);
+    EXPECT_EQ(FindFirstNode(anc->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+    EXPECT_EQ(FindFirstNode(anc->children[0].get(), LogicalPlanKind::INDEX_SCAN),
+              nullptr);
+  }
+
+  // 5. Auto-materialized CTE (`explicit_materialized == false`):
+  //    (a) Single-consumer after branch pruning pushes `id = 2` into producer
+  //        and removes the consumer filter.
+  //    (b) Multi-consumer common filter (`c1.v > 10 AND c2.v > 10`) hoists
+  //        `v > 10` into producer while keeping non-common filters on consumers.
+  //    (c) Volatile producer (`nextval`) is NEVER penetrated.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+
+    // (a) Two-ref DEFAULT CTE where second branch folds to empty via FALSE ->
+    //     only one live `LogicalCteScan(c)` survives, so `id = 2` hoists!
+    auto single_opt = OptimizeSql(
+        *db,
+        "WITH c AS (SELECT id, v FROM t1) "
+        "SELECT id, v FROM c WHERE id = 2 "
+        "UNION ALL "
+        "SELECT id, v FROM c WHERE FALSE",
+        ctx);
+    const auto* anc1 = static_cast<const LogicalCteAnchor*>(
+        FindFirstNode(single_opt.get(), LogicalPlanKind::CTE_ANCHOR));
+    ASSERT_NE(anc1, nullptr);
+    EXPECT_FALSE(anc1->explicit_materialized);
+    // `id = 2` hoisted into producer and selected PK `IndexScan`!
+    EXPECT_TRUE(
+        FindFirstNode(anc1->children[0].get(), LogicalPlanKind::INDEX_SCAN) !=
+            nullptr ||
+        FindFirstNode(anc1->children[0].get(), LogicalPlanKind::FILTER) !=
+            nullptr);
+
+    // (b) Multi-consumer common filter hoists `v > 10` into producer.
+    auto multi_opt = OptimizeSql(
+        *db,
+        "WITH c AS (SELECT id, v FROM t1) "
+        "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id "
+        "WHERE c1.v > 10 AND c2.v > 10",
+        ctx);
+    const auto* anc2 = static_cast<const LogicalCteAnchor*>(
+        FindFirstNode(multi_opt.get(), LogicalPlanKind::CTE_ANCHOR));
+    ASSERT_NE(anc2, nullptr);
+    EXPECT_NE(FindFirstNode(anc2->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+
+    auto multi_res = ExecOk(
+        *sess,
+        "WITH c AS (SELECT id, v FROM t1) "
+        "SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.id = c2.id "
+        "WHERE c1.v > 10 AND c2.v > 10 ORDER BY c1.id");
+    ASSERT_EQ(multi_res.rows.size(), 2u);
+    EXPECT_EQ(multi_res.rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(multi_res.rows[1][0].GetInt4(), 3);
+
+    // (c) Volatile producer (`nextval`) is NEVER penetrated.
+    auto vol_opt = OptimizeSql(
+        *db,
+        "WITH c AS (SELECT id, nextval('cte_push_seq') AS seq FROM t1) "
+        "SELECT c1.id, c2.seq FROM c c1 JOIN c c2 ON c1.id = c2.id "
+        "WHERE c1.id = 2 AND c2.id = 2",
+        ctx);
+    const auto* anc3 = static_cast<const LogicalCteAnchor*>(
+        FindFirstNode(vol_opt.get(), LogicalPlanKind::CTE_ANCHOR));
+    ASSERT_NE(anc3, nullptr);
+    EXPECT_EQ(FindFirstNode(anc3->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
+    EXPECT_EQ(FindFirstNode(anc3->children[0].get(), LogicalPlanKind::INDEX_SCAN),
+              nullptr);
+  }
+
+  // 6. Auto-materialized CTE also referenced inside an un-decorrelated
+  //    `BoundSubqueryExpr` (Review Focus #3) MUST NOT treat the single
+  //    top-level `LogicalCteScan` as the sole consumer!
+  {
+    auto res = ExecOk(
+        *sess,
+        "WITH c AS (SELECT id, v FROM t1) "
+        "SELECT c.id FROM c "
+        "WHERE c.id = 2 AND EXISTS (SELECT 1 FROM c c_in WHERE c_in.id = 3)");
+    // If `c.id = 2` were wrongly hoisted into producer `c`, `c_in.id = 3` would
+    // see 0 rows and return empty instead of row `2`!
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 2);
   }
 }
 

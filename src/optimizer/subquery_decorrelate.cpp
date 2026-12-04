@@ -1089,7 +1089,8 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                                             next_domains);
         auto out = std::make_unique<LogicalCteAnchor>(
             anc->cte_id, std::move(anc->cte_name), anc->is_recursive,
-            std::move(prod.plan), std::move(cons.plan));
+            std::move(prod.plan), std::move(cons.plan),
+            anc->explicit_materialized);
         return PushedPlan{std::move(out), std::move(cons.d_bindings),
                           std::move(cons.d_schema)};
       }
@@ -1102,7 +1103,8 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                                           cte_domains);
       auto out = std::make_unique<LogicalCteAnchor>(
           anc->cte_id, std::move(anc->cte_name), anc->is_recursive,
-          std::move(anc->children[0]), std::move(cons.plan));
+          std::move(anc->children[0]), std::move(cons.plan),
+          anc->explicit_materialized);
       return PushedPlan{std::move(out), std::move(cons.d_bindings),
                         std::move(cons.d_schema)};
     }

@@ -415,15 +415,21 @@ struct LogicalCteAnchor : LogicalPlanNode {
   uint64_t cte_id = 0;
   std::string cte_name;
   bool is_recursive = false;
+  // True iff the SQL query wrote explicit `WITH c AS MATERIALIZED (...)`,
+  // which PostgreSQL treats as an optimization fence blocking predicate
+  // pushdown into the CTE producer.
+  bool explicit_materialized = false;
 
   LogicalCteAnchor(uint64_t id, std::string name, bool recursive,
                    std::unique_ptr<LogicalPlanNode> producer,
-                   std::unique_ptr<LogicalPlanNode> consumer)
+                   std::unique_ptr<LogicalPlanNode> consumer,
+                   bool explicit_mat = false)
       : LogicalPlanNode(LogicalPlanKind::CTE_ANCHOR, consumer->schema,
                         consumer->bindings),
         cte_id(id),
         cte_name(std::move(name)),
-        is_recursive(recursive) {
+        is_recursive(recursive),
+        explicit_materialized(explicit_mat) {
     children.push_back(std::move(producer));
     children.push_back(std::move(consumer));
   }

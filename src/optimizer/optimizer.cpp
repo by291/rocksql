@@ -545,6 +545,7 @@ class SignatureHasher {
         const auto& anc = static_cast<const LogicalCteAnchor&>(*node);
         MixU64(anc.cte_id);
         MixBool(anc.is_recursive);
+        MixBool(anc.explicit_materialized);
         break;
       }
 

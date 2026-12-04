@@ -390,9 +390,11 @@ Result<std::unique_ptr<LogicalPlanNode>> WrapWithCteAnchors(
     if (!prod_res.ok()) {
       return prod_res.status();
     }
+    const bool is_explicit_mat =
+        (cte->materialize == ast::CteMaterialize::MATERIALIZED);
     consumer = std::make_unique<LogicalCteAnchor>(
         cte->cte_id, cte->name, cte->is_recursive, std::move(prod_res.value()),
-        std::move(consumer));
+        std::move(consumer), is_explicit_mat);
   }
   return consumer;
 }
