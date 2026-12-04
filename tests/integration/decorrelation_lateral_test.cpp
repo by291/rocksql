@@ -599,7 +599,9 @@ TEST_F(DecorrelationLateralTest,
         "ORDER BY d.id, top_e.name NULLS LAST";
     const std::string plan = ExplainText(*s, sql);
     EXPECT_EQ(plan.find("DependentJoin"), std::string::npos) << plan;
-    EXPECT_NE(plan.find("Window"), std::string::npos) << plan;
+    EXPECT_TRUE(plan.find("PartitionedTopN") != std::string::npos ||
+                plan.find("Window") != std::string::npos)
+        << plan;
 
     QueryResult r = ExecOk(*s, sql);
     // dept 1: alice(95), carol(90); dept 2: NULL; dept 3: dave(70); dept 4: NULL

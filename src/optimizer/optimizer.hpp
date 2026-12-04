@@ -135,6 +135,11 @@ class Optimizer {
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 
+// Phase 4.5a Stage 2.5 CBO pass deciding materialization vs consumer inlining
+// for multi-ref non-recursive CTEs via symmetric post-index preview costing.
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> OptimizeCteDecisionsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+
 // Phase 4.5a Stage 2.5 CBO pass pushing algebraic partial aggregation below
 // `INNER` and `LEFT` joins onto high-fan-in children prior to Stage 3 join
 // ordering.

@@ -832,8 +832,16 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     ctx.stats->rewrite_converged = converged;
   }
 
-  // Stage 2.5: Post-rewrite CBO structural rewrites (runs right before Stage 3
-  // so DPhyp join ordering sees reduced `PartialAgg(F)` cardinalities).
+  // Stage 2.5: Post-rewrite CBO structural rewrites:
+  //   1. Cost-Based CTE materialization vs inlining (runs before Eager Agg &
+  //      Stage 3 so pushed consumer filters & inlined joins optimize globally).
+  //   2. Cost-Based Eager Aggregation (runs right before Stage 3 so DPhyp join
+  //      ordering sees reduced `PartialAgg(F)` cardinalities).
+  plan = OptimizeCteDecisionsInPlan(std::move(plan), ctx);
+  if (plan == nullptr) {
+    return nullptr;
+  }
+
   plan = ApplyEagerAggregationInPlan(std::move(plan), ctx);
   if (plan == nullptr) {
     return nullptr;
