@@ -586,6 +586,207 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
   }
 }
 
+// Returns true iff `expr` is deterministic, subquery-free, and cannot raise a
+// runtime SQL error (division by zero, overflow, invalid cast, etc.), making it
+// safe to hoist ahead of sibling predicates or absorb in boolean factoring.
+bool IsSafeToHoistBoolConjunct(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+
+  if (optimizer_detail::MayRaiseRuntimeError(expr)) {
+    return false;
+  }
+
+  return !AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SUBQUERY) {
+      return true;
+    }
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      return sf.func != nullptr &&
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    return false;
+  });
+}
+
+// Forward declaration for recursive simplification after CNF factoring.
+std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b);
+
+// Extracts structurally identical, pure, fault-safe conjuncts common to ALL
+// disjuncts of a `BoolOp::OR` expression:
+//   - `(A AND B) OR (A AND C)  ->  A AND (B OR C)`
+//   - `(A AND B) OR A          ->  A`  (safe absorption when `B` is safe)
+//
+// Soundness Invariants (SQL 3VL + Runtime Fault Short-Circuiting):
+//   1. Exact 3VL equivalence holds across all 27 `(TRUE, FALSE, NULL)^3`
+//      truth-table combinations for both factoring and absorption.
+//   2. Fault/volatility prefix barrier: a factor `f` may only be hoisted if
+//      it appears BEFORE the first unsafe (`MayRaiseRuntimeError`, `VOLATILE`,
+//      or `SUBQUERY`) conjunct in EVERY disjunct. This prevents hoisting `a = 1`
+//      ahead of `10 / x > 1` in `(10 / x > 1 AND a = 1) OR (a = 1 AND b = 2)`.
+//   3. Absorption short-circuit guard: if stripping common factors empties a
+//      disjunct (making it `TRUE`) while any sibling residual disjunct is
+//      unsafe (e.g., `x <> 0 OR (x <> 0 AND 10 / y > 1)`), abort factoring
+//      completely so `SimplifyBoolExpr` cannot reorder `TRUE` after the fault.
+std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
+    std::unique_ptr<BoundBoolExpr> or_expr) {
+  constexpr size_t kMaxCnfDisjuncts = 64;
+  constexpr size_t kMaxCnfConjunctsPerDisjunct = 64;
+
+  const size_t k = or_expr->args.size();
+  if (k < 2 || k > kMaxCnfDisjuncts) {
+    return or_expr;
+  }
+
+  // Flatten each disjunct into its top-level `AND` conjunct views and record
+  // the safe prefix length before any faulting/volatile/subquery conjunct.
+  std::vector<std::vector<const BoundExpr*>> disj_conjs(k);
+  std::vector<size_t> safe_prefix_lens(k, 0);
+
+  for (size_t i = 0; i < k; ++i) {
+    CollectAndConjunctViews(or_expr->args[i].get(), &disj_conjs[i]);
+    if (disj_conjs[i].empty() ||
+        disj_conjs[i].size() > kMaxCnfConjunctsPerDisjunct) {
+      return or_expr;
+    }
+
+    size_t prefix = 0;
+    while (prefix < disj_conjs[i].size() &&
+           IsSafeToHoistBoolConjunct(disj_conjs[i][prefix])) {
+      ++prefix;
+    }
+    if (prefix == 0) {
+      return or_expr;
+    }
+    safe_prefix_lens[i] = prefix;
+  }
+
+  // Fast-reject by intersecting safe prefixes of the first two disjuncts.
+  // For flat `IN (...)` chains (`x = 1 OR x = 2 ...`), this exits in O(1).
+  std::vector<const BoundExpr*> common;
+  for (size_t j = 0; j < safe_prefix_lens[0]; ++j) {
+    const BoundExpr* cand = disj_conjs[0][j];
+
+    bool already_chosen = false;
+    for (const BoundExpr* prev : common) {
+      if (BoundExprEquals(*prev, *cand)) {
+        already_chosen = true;
+        break;
+      }
+    }
+    if (already_chosen) {
+      continue;
+    }
+
+    bool in_second = false;
+    for (size_t m = 0; m < safe_prefix_lens[1]; ++m) {
+      if (BoundExprEquals(*disj_conjs[1][m], *cand)) {
+        in_second = true;
+        break;
+      }
+    }
+    if (in_second) {
+      common.push_back(cand);
+    }
+  }
+
+  if (common.empty()) {
+    return or_expr;
+  }
+
+  // Narrow `common` to factors present in the safe prefix of EVERY remaining
+  // disjunct (`2 .. k - 1`).
+  for (size_t i = 2; i < k && !common.empty(); ++i) {
+    std::vector<const BoundExpr*> next_common;
+    next_common.reserve(common.size());
+    for (const BoundExpr* cand : common) {
+      bool found = false;
+      for (size_t m = 0; m < safe_prefix_lens[i]; ++m) {
+        if (BoundExprEquals(*disj_conjs[i][m], *cand)) {
+          found = true;
+          break;
+        }
+      }
+      if (found) {
+        next_common.push_back(cand);
+      }
+    }
+    common = std::move(next_common);
+  }
+
+  if (common.empty()) {
+    return or_expr;
+  }
+
+  // Compute remaining conjuncts per disjunct after stripping extracted common
+  // factors, and check whether any disjunct became empty (absorption).
+  std::vector<std::vector<const BoundExpr*>> residual_views(k);
+  bool any_disjunct_empty = false;
+
+  for (size_t i = 0; i < k; ++i) {
+    for (const BoundExpr* c : disj_conjs[i]) {
+      bool is_common = false;
+      for (const BoundExpr* f : common) {
+        if (BoundExprEquals(*f, *c)) {
+          is_common = true;
+          break;
+        }
+      }
+      if (!is_common) {
+        residual_views[i].push_back(c);
+      }
+    }
+    if (residual_views[i].empty()) {
+      any_disjunct_empty = true;
+    }
+  }
+
+  // Absorption guard: abort factoring if stripping common factors emptied a
+  // disjunct while ANY sibling residual disjunct contains an unsafe expression.
+  if (any_disjunct_empty) {
+    for (size_t i = 0; i < k; ++i) {
+      for (const BoundExpr* c : residual_views[i]) {
+        if (!IsSafeToHoistBoolConjunct(c)) {
+          return or_expr;
+        }
+      }
+    }
+  }
+
+  // Materialize hoisted common factors preserving original left-to-right order.
+  std::vector<std::unique_ptr<BoundExpr>> out_and_args;
+  out_and_args.reserve(common.size() + (any_disjunct_empty ? 0u : 1u));
+  for (const BoundExpr* f : common) {
+    out_and_args.push_back(f->Clone());
+  }
+
+  if (!any_disjunct_empty) {
+    std::vector<std::unique_ptr<BoundExpr>> residual_disjuncts;
+    residual_disjuncts.reserve(k);
+
+    for (size_t i = 0; i < k; ++i) {
+      std::vector<std::unique_ptr<BoundExpr>> rem_conjs;
+      rem_conjs.reserve(residual_views[i].size());
+      for (const BoundExpr* c : residual_views[i]) {
+        rem_conjs.push_back(c->Clone());
+      }
+      residual_disjuncts.push_back(CombineAndConjuncts(std::move(rem_conjs)));
+    }
+
+    auto residual_or = SimplifyBoolExpr(std::make_unique<BoundBoolExpr>(
+        BoolOp::OR, std::move(residual_disjuncts)));
+    out_and_args.push_back(std::move(residual_or));
+  }
+
+  if (out_and_args.size() == 1) {
+    return std::move(out_and_args[0]);
+  }
+  return SimplifyBoolExpr(
+      std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(out_and_args)));
+}
+
 // Simplifies `BoundBoolExpr` under SQL three-valued logic:
 //   - Constant folding when all operands are constant (`FALSE AND NULL -> FALSE`)
 //   - Associative flattening of nested `AND` / `OR`
@@ -593,6 +794,7 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
 //   - Short-circuiting (`x AND FALSE -> FALSE`, `x OR TRUE -> TRUE` when peer
 //     subtrees cannot fault at runtime)
 //   - Double negation (`NOT (NOT x) -> x`)
+//   - Fault-safe `OR` CNF common-factor extraction & absorption
 std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
   if (b->op == BoolOp::NOT) {
     if (b->args.empty() || b->args[0] == nullptr) {
@@ -712,8 +914,9 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
   if (kept.size() == 1) {
     return std::move(kept[0]);
   }
+
   b->args = std::move(kept);
-  return b;
+  return TryExtractOrCommonFactors(std::move(b));
 }
 
 }  // namespace
