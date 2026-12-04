@@ -292,8 +292,102 @@ bool BindingsContain(const std::vector<ColumnBinding>& bindings,
 // Checks whether `node` (or any transparent SPJ / Subquery / Projection /
 // Window / Sort / Distinct / CTE_ANCHOR subtree beneath it) already enforces
 // a conjunct structurally equal to `target`.
-bool SubtreeAlreadyHasExprConjunct(const LogicalPlanNode* node,
-                                   const BoundExpr& target) {
+// Returns true iff `expr` contains a potentially faulting expression,
+// `VOLATILE` scalar function, or `BoundSubqueryExpr`, meaning EC contradiction
+// folding must NOT silently drop it.
+bool ExprContainsUnsafeForEcFold(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  if (optimizer_detail::MayRaiseRuntimeError(expr)) {
+    return true;
+  }
+  return AnyBoundExpr(*expr, [](const BoundExpr& n) {
+    if (n.kind == BoundExprKind::SUBQUERY) {
+      return true;
+    }
+    if (n.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(n);
+      return sf.func != nullptr &&
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    return false;
+  });
+}
+
+bool TopFiltersHaveUnsafePredicates(const LogicalPlanNode* node) noexcept {
+  while (node != nullptr && node->kind == LogicalPlanKind::FILTER) {
+    const auto& filter = static_cast<const LogicalFilter&>(*node);
+    if (ExprContainsUnsafeForEcFold(filter.predicate.get())) {
+      return true;
+    }
+    node = filter.children.empty() ? nullptr : filter.children[0].get();
+  }
+  return false;
+}
+
+bool InnerRegionHasUnsafePredicates(const LogicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  if (node->kind == LogicalPlanKind::FILTER) {
+    if (TopFiltersHaveUnsafePredicates(node)) {
+      return true;
+    }
+    const LogicalPlanNode* cur = node;
+    while (cur != nullptr && cur->kind == LogicalPlanKind::FILTER) {
+      cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    return InnerRegionHasUnsafePredicates(cur);
+  }
+  if (node->kind == LogicalPlanKind::JOIN) {
+    const auto& j = static_cast<const LogicalJoin&>(*node);
+    if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
+      if (ExprContainsUnsafeForEcFold(j.condition.get())) {
+        return true;
+      }
+      if (j.children.size() >= 2) {
+        return InnerRegionHasUnsafePredicates(j.children[0].get()) ||
+               InnerRegionHasUnsafePredicates(j.children[1].get());
+      }
+    }
+  }
+  return false;
+}
+
+// Computes the intersection of `group_by` indices active in every grouping set
+// of `agg` (used by `SubtreeAlreadyGuarantees*` to verify pushed grouping-key
+// filters).
+std::unordered_set<size_t> CommonAggregateGroupByIndices(
+    const LogicalAggregate& agg) {
+  std::unordered_set<size_t> common;
+  if (agg.grouping_sets.empty()) {
+    for (size_t i = 0; i < agg.group_by.size(); ++i) {
+      common.insert(i);
+    }
+    return common;
+  }
+  common.insert(agg.grouping_sets[0].begin(), agg.grouping_sets[0].end());
+  for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
+    std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+                                   agg.grouping_sets[s].end());
+    for (auto it = common.begin(); it != common.end();) {
+      if (!cur.contains(*it)) {
+        it = common.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  return common;
+}
+
+// Checks whether `node` (or any transparent SPJ / Subquery / Projection /
+// Window / Sort / Distinct / Union / SetOp / Aggregate / CTE_ANCHOR / CTE_SCAN
+// subtree beneath it) already enforces a conjunct structurally equal to `target`.
+bool SubtreeAlreadyHasExprConjunct(
+    const LogicalPlanNode* node, const BoundExpr& target,
+    const CteProducerMap* cte_producers = nullptr) {
   if (node == nullptr) {
     return false;
   }
@@ -311,18 +405,61 @@ bool SubtreeAlreadyHasExprConjunct(const LogicalPlanNode* node,
         }
       }
       return !filter.children.empty() &&
-             SubtreeAlreadyHasExprConjunct(filter.children[0].get(), target);
+             SubtreeAlreadyHasExprConjunct(filter.children[0].get(), target,
+                                           cte_producers);
     }
 
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
       return !node->children.empty() &&
-             SubtreeAlreadyHasExprConjunct(node->children[0].get(), target);
+             SubtreeAlreadyHasExprConjunct(node->children[0].get(), target,
+                                           cte_producers);
 
-    case LogicalPlanKind::CTE_ANCHOR:
-      return node->children.size() >= 2 &&
-             SubtreeAlreadyHasExprConjunct(node->children[1].get(), target);
+    case LogicalPlanKind::CTE_ANCHOR: {
+      if (node->children.size() < 2) {
+        return false;
+      }
+      const auto& anc = static_cast<const LogicalCteAnchor&>(*node);
+      CteProducerMap local_prods;
+      if (cte_producers != nullptr) {
+        local_prods = *cte_producers;
+      }
+      if (anc.children[0] != nullptr) {
+        local_prods[anc.cte_id] = anc.children[0].get();
+      }
+      return SubtreeAlreadyHasExprConjunct(anc.children[1].get(), target,
+                                           &local_prods);
+    }
+
+    case LogicalPlanKind::CTE_SCAN: {
+      if (cte_producers == nullptr) {
+        return false;
+      }
+      const auto& scan = static_cast<const LogicalCteScan&>(*node);
+      const auto it = cte_producers->find(scan.cte_id);
+      if (it == cte_producers->end() || it->second == nullptr) {
+        return false;
+      }
+      const LogicalPlanNode& prod = *it->second;
+      if (scan.bindings.size() != prod.bindings.size() ||
+          prod.schema.size() != prod.bindings.size()) {
+        return false;
+      }
+      std::vector<std::unique_ptr<BoundExpr>> prod_refs;
+      prod_refs.reserve(prod.bindings.size());
+      std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+      remap.reserve(scan.bindings.size());
+      for (size_t i = 0; i < scan.bindings.size(); ++i) {
+        prod_refs.push_back(std::make_unique<BoundColumnRefExpr>(
+            prod.bindings[i], prod.schema[i].type, prod.schema[i].name));
+        remap.emplace(scan.bindings[i], prod_refs.back().get());
+      }
+      auto remapped = optimizer_detail::SubstituteColumnBindings(
+          target.Clone(), remap);
+      return remapped != nullptr &&
+             SubtreeAlreadyHasExprConjunct(&prod, *remapped, cte_producers);
+    }
 
     case LogicalPlanKind::SUBQUERY: {
       if (node->children.empty() || node->children[0] == nullptr) {
@@ -345,7 +482,7 @@ bool SubtreeAlreadyHasExprConjunct(const LogicalPlanNode* node,
       auto remapped = optimizer_detail::SubstituteColumnBindings(
           target.Clone(), sub_map);
       return remapped != nullptr &&
-             SubtreeAlreadyHasExprConjunct(&child, *remapped);
+             SubtreeAlreadyHasExprConjunct(&child, *remapped, cte_producers);
     }
 
     case LogicalPlanKind::PROJECTION: {
@@ -370,7 +507,99 @@ bool SubtreeAlreadyHasExprConjunct(const LogicalPlanNode* node,
           return true;
         }
       }
-      return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *folded);
+      return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *folded,
+                                           cte_producers);
+    }
+
+    case LogicalPlanKind::UNION: {
+      if (node->children.empty()) {
+        return false;
+      }
+      for (const auto& ch : node->children) {
+        if (ch == nullptr || ch->bindings.size() != node->bindings.size() ||
+            ch->schema.size() != ch->bindings.size()) {
+          return false;
+        }
+        std::vector<std::unique_ptr<BoundExpr>> ch_refs;
+        ch_refs.reserve(ch->bindings.size());
+        std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+        remap.reserve(node->bindings.size());
+        for (size_t i = 0; i < node->bindings.size(); ++i) {
+          ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
+              ch->bindings[i], ch->schema[i].type, ch->schema[i].name));
+          remap.emplace(node->bindings[i], ch_refs.back().get());
+        }
+        auto remapped = optimizer_detail::SubstituteColumnBindings(
+            target.Clone(), remap);
+        if (remapped == nullptr ||
+            !SubtreeAlreadyHasExprConjunct(ch.get(), *remapped,
+                                           cte_producers)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case LogicalPlanKind::SET_OP: {
+      const auto& so = static_cast<const LogicalSetOp&>(*node);
+      if (so.children.size() < 2 || so.children[0] == nullptr ||
+          so.children[1] == nullptr) {
+        return false;
+      }
+      auto check_branch = [&](const LogicalPlanNode* ch) {
+        if (ch == nullptr || ch->bindings.size() != so.bindings.size() ||
+            ch->schema.size() != ch->bindings.size()) {
+          return false;
+        }
+        std::vector<std::unique_ptr<BoundExpr>> ch_refs;
+        ch_refs.reserve(ch->bindings.size());
+        std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+        remap.reserve(so.bindings.size());
+        for (size_t i = 0; i < so.bindings.size(); ++i) {
+          ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
+              ch->bindings[i], ch->schema[i].type, ch->schema[i].name));
+          remap.emplace(so.bindings[i], ch_refs.back().get());
+        }
+        auto remapped = optimizer_detail::SubstituteColumnBindings(
+            target.Clone(), remap);
+        return remapped != nullptr &&
+               SubtreeAlreadyHasExprConjunct(ch, *remapped, cte_producers);
+      };
+      if (so.op == ast::SetOpKind::EXCEPT || so.op == ast::SetOpKind::EXCEPT_ALL) {
+        return check_branch(so.children[0].get());
+      }
+      return check_branch(so.children[0].get()) ||
+             check_branch(so.children[1].get());
+    }
+
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(*node);
+      if (agg.children.empty() || agg.children[0] == nullptr) {
+        return false;
+      }
+      const auto common_gb = CommonAggregateGroupByIndices(agg);
+      std::unordered_map<ColumnBinding, const BoundExpr*> gb_map;
+      for (size_t idx : common_gb) {
+        if (idx < agg.bindings.size() && idx < agg.group_by.size() &&
+            agg.group_by[idx] != nullptr) {
+          gb_map.emplace(agg.bindings[idx], agg.group_by[idx].get());
+        }
+      }
+      std::unordered_set<ColumnBinding> refs;
+      CollectReferencedBindings(&target, &refs);
+      if (refs.empty()) {
+        return false;
+      }
+      for (const ColumnBinding& b : refs) {
+        if (!gb_map.contains(b)) {
+          return false;
+        }
+      }
+      auto remapped = FoldConstantExpr(
+          optimizer_detail::SubstituteColumnBindings(target.Clone(), gb_map));
+      return remapped != nullptr &&
+             SubtreeAlreadyHasExprConjunct(agg.children[0].get(), *remapped,
+                                           cte_producers);
     }
 
     case LogicalPlanKind::JOIN: {
@@ -379,16 +608,20 @@ bool SubtreeAlreadyHasExprConjunct(const LogicalPlanNode* node,
         return false;
       }
       if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
-        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target) ||
-               SubtreeAlreadyHasExprConjunct(j.children[1].get(), target);
+        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target,
+                                             cte_producers) ||
+               SubtreeAlreadyHasExprConjunct(j.children[1].get(), target,
+                                             cte_producers);
       }
       if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
           j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
           j.join_type == JoinType::SINGLE) {
-        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target);
+        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target,
+                                             cte_producers);
       }
       if (j.join_type == JoinType::RIGHT) {
-        return SubtreeAlreadyHasExprConjunct(j.children[1].get(), target);
+        return SubtreeAlreadyHasExprConjunct(j.children[1].get(), target,
+                                             cte_producers);
       }
       return false;
     }
@@ -526,7 +759,88 @@ bool SubtreeAlreadyGuaranteesColEqConst(
             return true;
           }
         }
-        return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *eq_expr);
+        return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *eq_expr,
+                                             cte_producers);
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::UNION: {
+      if (node->children.empty()) {
+        return false;
+      }
+      for (size_t i = 0; i < node->bindings.size(); ++i) {
+        if (node->bindings[i] != binding) {
+          continue;
+        }
+        for (const auto& ch : node->children) {
+          if (ch == nullptr || i >= ch->bindings.size() ||
+              i >= ch->schema.size() ||
+              !SameExactLogicalType(ch->schema[i].type, col_type) ||
+              !SubtreeAlreadyGuaranteesColEqConst(
+                  ch.get(), ch->bindings[i], col_type, constant,
+                  cte_producers)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::SET_OP: {
+      const auto& so = static_cast<const LogicalSetOp&>(*node);
+      if (so.children.size() < 2 || so.children[0] == nullptr ||
+          so.children[1] == nullptr) {
+        return false;
+      }
+      for (size_t i = 0; i < so.bindings.size(); ++i) {
+        if (so.bindings[i] != binding) {
+          continue;
+        }
+        auto check_branch = [&](const LogicalPlanNode* ch) {
+          return ch != nullptr && i < ch->bindings.size() &&
+                 i < ch->schema.size() &&
+                 SameExactLogicalType(ch->schema[i].type, col_type) &&
+                 SubtreeAlreadyGuaranteesColEqConst(
+                     ch, ch->bindings[i], col_type, constant, cte_producers);
+        };
+        if (so.op == ast::SetOpKind::EXCEPT || so.op == ast::SetOpKind::EXCEPT_ALL) {
+          return check_branch(so.children[0].get());
+        }
+        return check_branch(so.children[0].get()) ||
+               check_branch(so.children[1].get());
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(*node);
+      if (agg.children.empty() || agg.children[0] == nullptr) {
+        return false;
+      }
+      const auto common_gb = CommonAggregateGroupByIndices(agg);
+      for (size_t idx : common_gb) {
+        if (idx >= agg.bindings.size() || idx >= agg.group_by.size() ||
+            agg.bindings[idx] != binding || agg.group_by[idx] == nullptr) {
+          continue;
+        }
+        const BoundExpr* expr = agg.group_by[idx].get();
+        if (expr->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+          if (ref.binding.IsValid() &&
+              SameExactLogicalType(ref.return_type, col_type)) {
+            return SubtreeAlreadyGuaranteesColEqConst(
+                agg.children[0].get(), ref.binding, col_type, constant,
+                cte_producers);
+          }
+        }
+        auto eq_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
+            std::make_unique<BoundConstantExpr>(constant)));
+        return eq_expr != nullptr &&
+               SubtreeAlreadyHasExprConjunct(agg.children[0].get(), *eq_expr,
+                                             cte_producers);
       }
       return false;
     }
@@ -683,7 +997,99 @@ bool SubtreeAlreadyGuaranteesColBound(
           return !v.IsNull() && SameExactLogicalType(v.Type(), col_type) &&
                  ValueSatisfiesBound(v, is_lower, target);
         }
+        const BinaryOp op = is_lower
+                                ? (target.inclusive ? BinaryOp::GTE : BinaryOp::GT)
+                                : (target.inclusive ? BinaryOp::LTE : BinaryOp::LT);
+        auto cmp_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
+            op, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
+            std::make_unique<BoundConstantExpr>(target.value)));
+        return cmp_expr != nullptr &&
+               SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *cmp_expr,
+                                             cte_producers);
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::UNION: {
+      if (node->children.empty()) {
         return false;
+      }
+      for (size_t i = 0; i < node->bindings.size(); ++i) {
+        if (node->bindings[i] != binding) {
+          continue;
+        }
+        for (const auto& ch : node->children) {
+          if (ch == nullptr || i >= ch->bindings.size() ||
+              i >= ch->schema.size() ||
+              !SameExactLogicalType(ch->schema[i].type, col_type) ||
+              !SubtreeAlreadyGuaranteesColBound(
+                  ch.get(), ch->bindings[i], col_type, is_lower, target,
+                  cte_producers)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::SET_OP: {
+      const auto& so = static_cast<const LogicalSetOp&>(*node);
+      if (so.children.size() < 2 || so.children[0] == nullptr ||
+          so.children[1] == nullptr) {
+        return false;
+      }
+      for (size_t i = 0; i < so.bindings.size(); ++i) {
+        if (so.bindings[i] != binding) {
+          continue;
+        }
+        auto check_branch = [&](const LogicalPlanNode* ch) {
+          return ch != nullptr && i < ch->bindings.size() &&
+                 i < ch->schema.size() &&
+                 SameExactLogicalType(ch->schema[i].type, col_type) &&
+                 SubtreeAlreadyGuaranteesColBound(
+                     ch, ch->bindings[i], col_type, is_lower, target,
+                     cte_producers);
+        };
+        if (so.op == ast::SetOpKind::EXCEPT || so.op == ast::SetOpKind::EXCEPT_ALL) {
+          return check_branch(so.children[0].get());
+        }
+        return check_branch(so.children[0].get()) ||
+               check_branch(so.children[1].get());
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(*node);
+      if (agg.children.empty() || agg.children[0] == nullptr) {
+        return false;
+      }
+      const auto common_gb = CommonAggregateGroupByIndices(agg);
+      for (size_t idx : common_gb) {
+        if (idx >= agg.bindings.size() || idx >= agg.group_by.size() ||
+            agg.bindings[idx] != binding || agg.group_by[idx] == nullptr) {
+          continue;
+        }
+        const BoundExpr* expr = agg.group_by[idx].get();
+        if (expr->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+          if (ref.binding.IsValid() &&
+              SameExactLogicalType(ref.return_type, col_type)) {
+            return SubtreeAlreadyGuaranteesColBound(
+                agg.children[0].get(), ref.binding, col_type, is_lower, target,
+                cte_producers);
+          }
+        }
+        const BinaryOp op = is_lower
+                                ? (target.inclusive ? BinaryOp::GTE : BinaryOp::GT)
+                                : (target.inclusive ? BinaryOp::LTE : BinaryOp::LT);
+        auto cmp_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
+            op, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
+            std::make_unique<BoundConstantExpr>(target.value)));
+        return cmp_expr != nullptr &&
+               SubtreeAlreadyHasExprConjunct(agg.children[0].get(), *cmp_expr,
+                                             cte_producers);
       }
       return false;
     }
@@ -1049,8 +1455,16 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
       cur = cur->children[0].get();
     }
     if (!cur->children.empty() && cur->children[0] != nullptr) {
+      const LogicalPlanKind child_kind = cur->children[0]->kind;
+      const bool child_is_leaf =
+          (child_kind == LogicalPlanKind::GET ||
+           child_kind == LogicalPlanKind::VIRTUAL_SCAN ||
+           child_kind == LogicalPlanKind::CTE_SCAN ||
+           child_kind == LogicalPlanKind::WORK_TABLE_SCAN);
       cur->children[0] = ApplyEcRecursive(
-          std::move(cur->children[0]), leaf_consts, leaf_bounds, cte_producers);
+          std::move(cur->children[0]),
+          child_is_leaf ? ConstantBindingMap{} : leaf_consts,
+          child_is_leaf ? RangeBoundBindingMap{} : leaf_bounds, cte_producers);
     }
     return node;
   }
@@ -1083,9 +1497,10 @@ std::unique_ptr<LogicalPlanNode> ProcessInnerRegion(
 
   CollectInnerRegionConstraints(root.get(), &ec);
 
-  if (ec.HasAnyContradiction()) {
-    // Root `WHERE` / `INNER` contradiction guarantees 0 rows; preserve exact
-    // output `schema` and `bindings` for parent operators (including ungrouped
+  if (ec.HasAnyContradiction() && !InnerRegionHasUnsafePredicates(root.get())) {
+    // Root `WHERE` / `INNER` contradiction guarantees 0 rows when no sibling
+    // faulting/volatile/subquery predicate exists; preserve exact output
+    // `schema` and `bindings` for parent operators (including ungrouped
     // `LogicalAggregate`, which must still synthesize 1 row with `COUNT(*) = 0`).
     return std::make_unique<LogicalValues>(
         root->schema,
@@ -1184,11 +1599,14 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
   }
   CollectTopFilterConstraints(join->children[inner_idx].get(), &on_ec);
 
-  if (on_ec.HasAnyContradiction()) {
-    // Contradiction inside `ON` of `LEFT` / `RIGHT` / `SEMI` / `ANTI`:
-    // NEVER replace the join itself with empty `LogicalValues` — that would
-    // illegally drop unmatched preserved rows! Setting `ON = FALSE` preserves
-    // exact SQL outer/anti/semi semantics.
+  if (on_ec.HasAnyContradiction() &&
+      !ExprContainsUnsafeForEcFold(join->condition.get()) &&
+      !TopFiltersHaveUnsafePredicates(join->children[preserved_idx].get()) &&
+      !TopFiltersHaveUnsafePredicates(join->children[inner_idx].get())) {
+    // Contradiction inside `ON` of `LEFT` / `RIGHT` / `SEMI` / `ANTI` (with no
+    // unsafe sibling predicates): NEVER replace the join itself with empty
+    // `LogicalValues` — that would illegally drop unmatched preserved rows!
+    // Setting `ON = FALSE` preserves exact SQL outer/anti/semi semantics.
     join->condition = std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
     join->children[preserved_idx] = ApplyEcRecursive(
         std::move(join->children[preserved_idx]), preserved_outer_consts,
@@ -1291,7 +1709,8 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       EquivalenceClassSet local_ec;
       SeedEcWithOuterConstraints(outer_constants, outer_bounds, &local_ec);
       CollectTopFilterConstraints(node.get(), &local_ec);
-      if (local_ec.HasAnyContradiction()) {
+      if (local_ec.HasAnyContradiction() &&
+          !TopFiltersHaveUnsafePredicates(node.get())) {
         return std::make_unique<LogicalValues>(
             node->schema,
             std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},

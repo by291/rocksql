@@ -1012,4 +1012,257 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   }
 }
 
+TEST(ReviewFindingsRegressionSuite,
+     Phase42aCteDependentJoinFaultOrderEcContradictionAndRuntimeFilterSafety) {
+  auto dir = FreshTestDir("rocksql_p42a_rev_findings");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, f DOUBLE PRECISION)");
+  ExecOk(*sess, "CREATE TABLE t2 (id INT PRIMARY KEY, k INT)");
+  ExecOk(*sess, "INSERT INTO t1 VALUES (0, 0, 0.0), (1, 10, -0.0), (2, 20, 1.5)");
+  ExecOk(*sess, "INSERT INTO t2 VALUES (1, 10), (2, 20), (3, 30)");
+  ExecOk(*sess, "CREATE SEQUENCE rev_seq START 1");
+
+  // 1. Critical #1: Auto-materialized CTE above un-decorrelated `LATERAL`
+  //    (`OFFSET 0` -> `LogicalDependentJoin`) MUST NOT hoist `OUTER_COLUMN_REF`
+  //    predicates (`x.id = t2.id`) out of `DependentJoin` into `CTE_ANCHOR`!
+  {
+    auto res = ExecOk(
+        *sess,
+        "WITH c AS (SELECT id, k FROM t1) "
+        "SELECT t2.id, lat.id FROM t2 "
+        "CROSS JOIN LATERAL ("
+        "  SELECT x.id FROM c x WHERE x.id = t2.id "
+        "  UNION ALL "
+        "  SELECT y.id FROM c y WHERE y.id = t2.id "
+        "  OFFSET 0"
+        ") lat ORDER BY t2.id");
+    ASSERT_EQ(res.rows.size(), 4u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(res.rows[2][0].GetInt4(), 2);
+    EXPECT_EQ(res.rows[2][1].GetInt4(), 2);
+  }
+
+  // 2. Critical #2: Left-to-right fault & volatile guard order preserved across
+  //    `DISTINCT`, `UNION`, `EXCEPT`, and `AGGREGATE` (no two-pass reversal and
+  //    no skipping later selective predicates past earlier unsafe guards!).
+  {
+    // (a) `DISTINCT`: `10 / d.id > 1 AND d.f::TEXT = '-0'` raises `22012` on
+    //     `(id = 0, f = 0.0)`.
+    auto e1 = sess->Execute(
+        "SELECT * FROM (SELECT DISTINCT id, f FROM t1) d "
+        "WHERE 10 / d.id > 1 AND d.f::TEXT = '-0'");
+    ASSERT_FALSE(e1.ok());
+    EXPECT_EQ(e1.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    // (b) `UNION ALL`: `10 / u.id > 1 AND nextval('rev_seq') > 999` raises
+    //     `22012` BEFORE calling `nextval`.
+    auto e2 = sess->Execute(
+        "SELECT * FROM (SELECT id FROM t1 UNION ALL SELECT id FROM t2) u "
+        "WHERE 10 / u.id > 1 AND nextval('rev_seq') > 999");
+    ASSERT_FALSE(e2.ok());
+    EXPECT_EQ(e2.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    // (c) `EXCEPT`: `10 / e.id > 1 AND e.id = 999` raises `22012` on `id = 0`.
+    auto e3 = sess->Execute(
+        "SELECT * FROM (SELECT id FROM t1 EXCEPT SELECT id FROM t2) e "
+        "WHERE 10 / e.id > 1 AND e.id = 999");
+    ASSERT_FALSE(e3.ok());
+    EXPECT_EQ(e3.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    // (d) `AGGREGATE`: `HAVING 10 / id > 1 AND id = 999` raises `22012`.
+    auto e4 = sess->Execute(
+        "SELECT id, COUNT(*) FROM t1 GROUP BY id "
+        "HAVING 10 / id > 1 AND id = 999");
+    ASSERT_FALSE(e4.ok());
+    EXPECT_EQ(e4.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    // (e) `UNION ALL`: `WHERE nextval('rev_seq') > 0 AND u.id = 999` invokes
+    //     `nextval` for ALL 6 rows of `t1 UNION ALL t2` (not skipped by
+    //     pushing `u.id = 999` ahead of `nextval`).
+    ExecOk(*sess, "CREATE SEQUENCE union_vol_seq START 1");
+    auto r5 = ExecOk(
+        *sess,
+        "SELECT * FROM (SELECT id FROM t1 UNION ALL SELECT id FROM t2) u "
+        "WHERE nextval('union_vol_seq') > 0 AND u.id = 999");
+    EXPECT_TRUE(r5.rows.empty());
+    auto seq_after = ExecOk(*sess, "SELECT nextval('union_vol_seq')");
+    EXPECT_EQ(seq_after.rows[0][0].GetInt8(), 7);
+  }
+
+  // 3. Important #3: EC contradiction folding MUST NOT drop unsafe sibling
+  //    `10 / y > 1` in `WHERE` or `LEFT JOIN ON`.
+  {
+    ExecOk(*sess, "CREATE TABLE ec_f (id INT PRIMARY KEY, x INT, y INT)");
+    ExecOk(*sess, "INSERT INTO ec_f VALUES (1, 10, 0)");
+
+    auto e_where = sess->Execute(
+        "SELECT id FROM ec_f WHERE 10 / y > 1 AND x > 10 AND x < 5");
+    ASSERT_FALSE(e_where.ok());
+    EXPECT_EQ(e_where.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    auto e_on = sess->Execute(
+        "SELECT a.id FROM ec_f a LEFT JOIN ec_f b "
+        "ON 10 / a.y > 1 AND a.x > 10 AND a.x < 5");
+    ASSERT_FALSE(e_on.ok());
+    EXPECT_EQ(e_on.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  }
+
+  // 4. Important #4: EC + `UNION ALL` auto-materialized CTE converges with ZERO
+  //    redundant `LogicalFilter` left directly atop `LogicalCteScan`, and no
+  //    stacked `Filter(Filter(Get))` on `INNER` join leaves.
+  {
+    OptimizerStats stats;
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.stats = &stats;
+
+    auto opt = OptimizeSql(
+        *db,
+        "WITH u AS (SELECT id, k FROM t1 UNION ALL SELECT id, k FROM t2) "
+        "SELECT a.id, u1.id FROM t1 a "
+        "JOIN u u1 ON a.k = u1.k "
+        "JOIN u u2 ON a.k = u2.k "
+        "WHERE a.k >= 10",
+        ctx);
+    EXPECT_TRUE(stats.rewrite_converged);
+
+    bool stacked_filter = false;
+    bool filter_on_cte_scan = false;
+    std::function<void(const LogicalPlanNode*)> check_plan =
+        [&](const LogicalPlanNode* n) {
+          if (n == nullptr) return;
+          if (n->kind == LogicalPlanKind::FILTER && !n->children.empty() &&
+              n->children[0] != nullptr) {
+            if (n->children[0]->kind == LogicalPlanKind::FILTER) {
+              stacked_filter = true;
+            }
+            if (n->children[0]->kind == LogicalPlanKind::CTE_SCAN) {
+              filter_on_cte_scan = true;
+            }
+          }
+          for (const auto& ch : n->children) check_plan(ch.get());
+        };
+    check_plan(opt.get());
+    EXPECT_FALSE(stacked_filter);
+    EXPECT_FALSE(filter_on_cte_scan);
+  }
+
+  // 5. Important #5: `IN -> SEMI` above a `VOLATILE` projection MUST NOT allow
+  //    `AttachRuntimeFilters` to push a Bloom filter below `nextval('rf_seq')`!
+  {
+    ExecOk(*sess, "CREATE TABLE rf_t (id INT PRIMARY KEY, u INT)");
+    ExecOk(*sess,
+           "INSERT INTO rf_t SELECT g, g FROM generate_series(1, 100) AS g");
+    ExecOk(*sess, "CREATE SEQUENCE rf_vol_seq START 1");
+
+    std::string list64;
+    for (int i = 1; i <= 64; ++i) {
+      if (i > 1) list64 += ", ";
+      list64 += std::to_string(i);
+    }
+
+    auto res = ExecOk(
+        *sess,
+        "SELECT id, nv FROM ("
+        "  SELECT id, u, nextval('rf_vol_seq') AS nv FROM rf_t"
+        ") sub WHERE sub.u IN (" +
+            list64 + ")");
+    EXPECT_EQ(res.rows.size(), 64u);
+    // `nextval` MUST have fired for ALL 100 rows of `rf_t`, not only 64!
+    auto seq_next = ExecOk(*sess, "SELECT nextval('rf_vol_seq')");
+    EXPECT_EQ(seq_next.rows[0][0].GetInt8(), 101);
+  }
+
+  // 6. Minor #6: Filter above passthrough `Projection` over ordered PK `Get`
+  //    preserves sort-eliminated `Limit` (no `TopN` / `Sort`).
+  {
+    ExecOk(*sess, "CREATE SEQUENCE ord_vol_seq START 1");
+    std::string list64;
+    for (int i = 1; i <= 64; ++i) {
+      if (i > 1) list64 += ", ";
+      list64 += std::to_string(i);
+    }
+    const std::string sql =
+        "SELECT id, nv FROM ("
+        "  SELECT id, u, nextval('ord_vol_seq') AS nv FROM rf_t"
+        ") sub WHERE sub.u IN (" +
+        list64 + ") ORDER BY id LIMIT 5";
+    auto exp = ExecOk(*sess, "EXPLAIN " + sql);
+    std::string plan;
+    for (const auto& r : exp.rows) {
+      plan += r[0].GetText() + "\n";
+    }
+    EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+  }
+
+  // 7. Minor #7: Auto-materialized CTE whose `VOLATILE` call lives inside an
+  //    un-decorrelated correlated `BoundSubqueryExpr` MUST NOT hoist consumer
+  //    filters into producer.
+  {
+    ExecOk(*sess, "CREATE SEQUENCE subq_cte_seq START 1");
+    auto res = ExecOk(
+        *sess,
+        "WITH c AS ("
+        "  SELECT id, (SELECT nextval('subq_cte_seq') + t1.id * 0 OFFSET 0) "
+        "    AS nv FROM t1"
+        ") "
+        "SELECT c1.id, c2.nv FROM c c1 JOIN c c2 ON c1.id = c2.id "
+        "WHERE c1.id = 1 AND c2.id = 1");
+    ASSERT_EQ(res.rows.size(), 1u);
+    // All 3 rows of `t1` evaluated the correlated volatile scalar subquery in
+    // the producer (if `id = 1` had been pushed into `c`, only 1 row would
+    // invoke `nextval`, leaving `seq_next == 2`).
+    auto seq_next = ExecOk(*sess, "SELECT nextval('subq_cte_seq')");
+    EXPECT_EQ(seq_next.rows[0][0].GetInt8(), 4);
+  }
+
+  // 8. Minor #8: Large `IN` / `NOT IN` with representation-sensitive types
+  //    (`FLOAT8` `-0.0`/`NaN`, `INTERVAL` `'1 day'`/`'24 hours'`, `NUMERIC`).
+  {
+    ExecOk(*sess,
+           "CREATE TABLE rep_t (id INT PRIMARY KEY, f DOUBLE PRECISION, "
+           "iv INTERVAL, num NUMERIC(10, 2))");
+    ExecOk(*sess,
+           "INSERT INTO rep_t VALUES "
+           "(1, -0.0, INTERVAL '24 hours', 1.00), "
+           "(2, 'NaN'::DOUBLE PRECISION, INTERVAL '2 days', 2.00), "
+           "(3, 999.0, INTERVAL '99 days', 999.00)");
+
+    std::string flist = "0.0::DOUBLE PRECISION, 'NaN'::DOUBLE PRECISION";
+    std::string ivlist = "INTERVAL '1 day'";
+    std::string numlist = "1.00::NUMERIC(10, 2)";
+    for (int i = 10; i < 80; ++i) {
+      flist += ", " + std::to_string(i) + ".0::DOUBLE PRECISION";
+      ivlist += ", INTERVAL '" + std::to_string(i) + " days'";
+      numlist += ", " + std::to_string(i) + ".00::NUMERIC(10, 2)";
+    }
+
+    auto rf = ExecOk(*sess,
+                     "SELECT id FROM rep_t WHERE f IN (" + flist + ") ORDER BY id");
+    ASSERT_EQ(rf.rows.size(), 2u);
+    EXPECT_EQ(rf.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(rf.rows[1][0].GetInt4(), 2);
+
+    auto riv = ExecOk(
+        *sess, "SELECT id FROM rep_t WHERE iv IN (" + ivlist + ") ORDER BY id");
+    ASSERT_EQ(riv.rows.size(), 1u);
+    EXPECT_EQ(riv.rows[0][0].GetInt4(), 1);
+
+    auto rnum = ExecOk(
+        *sess,
+        "SELECT id FROM rep_t WHERE num IN (" + numlist + ") ORDER BY id");
+    ASSERT_EQ(rnum.rows.size(), 1u);
+    EXPECT_EQ(rnum.rows[0][0].GetInt4(), 1);
+  }
+}
+
 }  // namespace

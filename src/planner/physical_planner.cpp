@@ -2857,10 +2857,28 @@ std::optional<RfTargetScan> TraceProbeColumnToScan(
       }
 
       case PhysicalPlanKind::FILTER: {
-        if (node->children.size() != 1) {
+        const auto& filt = static_cast<const PhysicalFilterNode&>(*node);
+        if (filt.children.size() != 1) {
           return std::nullopt;
         }
-        node = node->children[0].get();
+        // Never push a Runtime Filter below a filter containing a `VOLATILE`
+        // scalar function or `BoundSubqueryExpr`, which could alter side-effect
+        // invocation counts (e.g. `nextval()`).
+        if (filt.predicate != nullptr &&
+            AnyBoundExpr(*filt.predicate, [](const BoundExpr& e) {
+              if (e.kind == BoundExprKind::SUBQUERY) {
+                return true;
+              }
+              if (e.kind == BoundExprKind::SCALAR_FUNC) {
+                const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+                return sf.func != nullptr &&
+                       sf.func->volatility == FunctionVolatility::VOLATILE;
+              }
+              return false;
+            })) {
+          return std::nullopt;
+        }
+        node = filt.children[0].get();
         continue;
       }
 
@@ -2870,6 +2888,24 @@ std::optional<RfTargetScan> TraceProbeColumnToScan(
             proj.expressions[col_idx] == nullptr ||
             proj.expressions[col_idx]->kind != BoundExprKind::COLUMN_REF) {
           return std::nullopt;
+        }
+        // Never push a Runtime Filter below a projection evaluating ANY
+        // `VOLATILE` scalar function or `BoundSubqueryExpr` (e.g. `nextval()`).
+        for (const auto& expr : proj.expressions) {
+          if (expr != nullptr &&
+              AnyBoundExpr(*expr, [](const BoundExpr& e) {
+                if (e.kind == BoundExprKind::SUBQUERY) {
+                  return true;
+                }
+                if (e.kind == BoundExprKind::SCALAR_FUNC) {
+                  const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+                  return sf.func != nullptr &&
+                         sf.func->volatility == FunctionVolatility::VOLATILE;
+                }
+                return false;
+              })) {
+            return std::nullopt;
+          }
         }
         col_idx =
             static_cast<const BoundColumnRefExpr&>(*proj.expressions[col_idx])

@@ -138,6 +138,39 @@ bool LeafScanCanSatisfyRequiredOrder(const LogicalPlanNode* scan_node,
     return false;
   }
 
+  // Unwrap passthrough `LogicalProjection`, `LogicalSubquery`, and
+  // `LogicalFilter` wrappers above an ordered leaf scan (e.g., a filter kept
+  // above a volatile projection over a PK-ordered `LogicalGet`).
+  OrderSpec cur_req = required_order;
+  const LogicalPlanNode* cur = scan_node;
+  bool unwrapped = false;
+  while (cur != nullptr && !cur_req.Empty()) {
+    if (cur->kind == LogicalPlanKind::PROJECTION && !cur->children.empty() &&
+        cur->children[0] != nullptr) {
+      cur_req = MapRequiredOrderThroughProjection(
+          static_cast<const LogicalProjection&>(*cur), cur_req);
+      cur = cur->children[0].get();
+      unwrapped = true;
+    } else if (cur->kind == LogicalPlanKind::SUBQUERY &&
+               !cur->children.empty() && cur->children[0] != nullptr) {
+      cur_req = MapRequiredOrderThroughSubquery(
+          static_cast<const LogicalSubquery&>(*cur), cur_req);
+      cur = cur->children[0].get();
+      unwrapped = true;
+    } else if (cur->kind == LogicalPlanKind::FILTER && !cur->children.empty() &&
+               cur->children[0] != nullptr) {
+      cur = cur->children[0].get();
+      unwrapped = true;
+    } else {
+      break;
+    }
+  }
+  if (cur == nullptr || cur_req.Empty()) {
+    return false;
+  }
+  const BoundExpr* leaf_pred = unwrapped ? nullptr : filter_pred;
+  scan_node = cur;
+
   if (scan_node->kind == LogicalPlanKind::INDEX_SCAN) {
     const auto& iscan = static_cast<const LogicalIndexScan&>(*scan_node);
     if (iscan.table == nullptr) {
@@ -154,10 +187,10 @@ bool LeafScanCanSatisfyRequiredOrder(const LogicalPlanNode* scan_node,
         PhysicalProperties props = DeriveIndexScanProperties(
             *iscan.table, probe_spec, iscan.projected_col_indices,
             iscan.bindings);
-        if (filter_pred != nullptr) {
-          props = PropagateFilterProperties(props, filter_pred);
+        if (leaf_pred != nullptr) {
+          props = PropagateFilterProperties(props, leaf_pred);
         }
-        if (OrderSatisfies(props, required_order)) {
+        if (OrderSatisfies(props, cur_req)) {
           return true;
         }
       }
@@ -174,10 +207,10 @@ bool LeafScanCanSatisfyRequiredOrder(const LogicalPlanNode* scan_node,
     // 1. Natural PK-ordered `SeqScan` (forward).
     {
       PhysicalProperties props = DeriveSeqScanProperties(get);
-      if (filter_pred != nullptr) {
-        props = PropagateFilterProperties(props, filter_pred);
+      if (leaf_pred != nullptr) {
+        props = PropagateFilterProperties(props, leaf_pred);
       }
-      if (OrderSatisfies(props, required_order)) {
+      if (OrderSatisfies(props, cur_req)) {
         return true;
       }
     }
@@ -199,10 +232,10 @@ bool LeafScanCanSatisfyRequiredOrder(const LogicalPlanNode* scan_node,
           spec.ranges.emplace_back();
           PhysicalProperties props = DeriveIndexScanProperties(
               *get.table, spec, get.projected_col_indices, get.bindings);
-          if (filter_pred != nullptr) {
-            props = PropagateFilterProperties(props, filter_pred);
+          if (leaf_pred != nullptr) {
+            props = PropagateFilterProperties(props, leaf_pred);
           }
-          if (OrderSatisfies(props, required_order)) {
+          if (OrderSatisfies(props, cur_req)) {
             return true;
           }
         }

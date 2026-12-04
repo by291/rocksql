@@ -742,14 +742,21 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   EXPECT_EQ(agg->aggregates.size(), 2u);
 
   // Verify column pruning inside emp (only dept_id and sal needed; id & age pruned!).
+  // Phase 4.2a EC range propagation pushes `d.id > 0` one-way into `emp` as a
+  // `PhysicalFilterNode(e.dept_id > 0)` above `PhysicalSeqScanNode(emp)`.
   const auto* hj = static_cast<const PhysicalHashJoinNode*>(agg->children[0].get());
   ASSERT_EQ(hj->kind, PhysicalPlanKind::HASH_JOIN);
   const PhysicalPlanNode* emp_scan = nullptr;
   for (const auto& c : hj->children) {
-    if (c->kind == PhysicalPlanKind::SEQ_SCAN &&
-        static_cast<const PhysicalSeqScanNode*>(c.get())->table->table_name ==
+    const PhysicalPlanNode* cur = c.get();
+    while (cur != nullptr && cur->kind == PhysicalPlanKind::FILTER &&
+           !cur->children.empty()) {
+      cur = cur->children[0].get();
+    }
+    if (cur != nullptr && cur->kind == PhysicalPlanKind::SEQ_SCAN &&
+        static_cast<const PhysicalSeqScanNode*>(cur)->table->table_name ==
             "emp") {
-      emp_scan = c.get();
+      emp_scan = cur;
     }
   }
   ASSERT_NE(emp_scan, nullptr);

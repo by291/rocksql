@@ -487,6 +487,57 @@ bool SubtreeContainsCrossBoundaryOp(const LogicalPlanNode* node) noexcept {
 // Returns true if `node` (a CTE producer plan) evaluates any `VOLATILE` scalar
 // function anywhere in its expressions. Filtering a volatile CTE producer could
 // change how many times side-effecting calls like `nextval()` fire.
+bool ExprContainsOuterColRef(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    return node.kind == BoundExprKind::OUTER_COLUMN_REF;
+  });
+}
+
+bool ExprContainsVolatileRecursive(const BoundExpr* expr) noexcept;
+
+bool BoundSelectContainsVolatile(const BoundSelect* sel) noexcept {
+  if (sel == nullptr) {
+    return false;
+  }
+  bool found = false;
+  VisitBoundSelectExprs(*sel, [&](const BoundExpr& expr) {
+    if (found) {
+      return false;
+    }
+    if (ExprContainsVolatileRecursive(&expr)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
+bool ExprContainsVolatileRecursive(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      return sf.func != nullptr &&
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    if (node.kind == BoundExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
+      return BoundSelectContainsVolatile(sub.subquery.get());
+    }
+    return false;
+  });
+}
+
+// Returns true if `node` (a CTE producer plan) evaluates any `VOLATILE` scalar
+// function anywhere in its expressions (including inside un-decorrelated
+// `BoundSubqueryExpr`s). Filtering a volatile CTE producer could change how
+// many times side-effecting calls like `nextval()` fire.
 bool PlanContainsVolatileForCtePushdown(const LogicalPlanNode* node) noexcept {
   if (node == nullptr) {
     return false;
@@ -494,7 +545,7 @@ bool PlanContainsVolatileForCtePushdown(const LogicalPlanNode* node) noexcept {
 
   bool found = false;
   ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
-    if (!found && ExprContainsVolatileScalar(&expr)) {
+    if (!found && ExprContainsVolatileRecursive(&expr)) {
       found = true;
     }
   });
@@ -631,6 +682,7 @@ struct CteConsumerSite {
 
 void CollectCteConsumerSites(std::unique_ptr<LogicalPlanNode>* slot,
                              uint64_t target_cte_id,
+                             bool inside_dependent_rhs,
                              std::vector<CteConsumerSite>* out) {
   if (slot == nullptr || *slot == nullptr) {
     return;
@@ -643,7 +695,10 @@ void CollectCteConsumerSites(std::unique_ptr<LogicalPlanNode>* slot,
     const auto* scan =
         static_cast<const LogicalCteScan*>(node->children[0].get());
     if (scan->cte_id == target_cte_id) {
-      out->push_back(CteConsumerSite{scan, slot});
+      // Never hoist predicates out of a `LogicalDependentJoin` RHS scope: they
+      // may depend on `BoundOuterColRefExpr` frames absent at `CTE_ANCHOR`.
+      out->push_back(CteConsumerSite{
+          scan, inside_dependent_rhs ? nullptr : slot});
       return;
     }
   }
@@ -656,8 +711,17 @@ void CollectCteConsumerSites(std::unique_ptr<LogicalPlanNode>* slot,
     }
   }
 
+  if (node->kind == LogicalPlanKind::DEPENDENT_JOIN &&
+      node->children.size() >= 2) {
+    CollectCteConsumerSites(&node->children[0], target_cte_id,
+                            inside_dependent_rhs, out);
+    CollectCteConsumerSites(&node->children[1], target_cte_id,
+                            /*inside_dependent_rhs=*/true, out);
+    return;
+  }
+
   for (auto& ch : node->children) {
-    CollectCteConsumerSites(&ch, target_cte_id, out);
+    CollectCteConsumerSites(&ch, target_cte_id, inside_dependent_rhs, out);
   }
 }
 
@@ -820,11 +884,22 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
              join->join_type == JoinType::SINGLE) {
     // SEMI / ANTI / MARK / SINGLE preserve `left` rows:
     //   - WHERE predicates referencing strictly `left` columns (never `right`
-    //     or `mark_binding`) push safely into `left`.
+    //     or `mark_binding`) push safely into `left` ONLY when pure,
+    //     fault-free, non-volatile, subquery-free, and not preceded by an
+    //     unsafe or mark-testing guard. Pushing a faulting/volatile predicate
+    //     below `SEMI`/`ANTI` would evaluate it on rows rejected by the join
+    //     (e.g. `EXISTS (... FALSE) AND 10 / u.id > 1`).
     //   - ON predicates referencing strictly `right` columns filter candidate
     //     right matches (note: `mark_test_expr` is kept untouched on `MARK`).
     const ColumnBinding mark_b = join->mark_binding;
+    bool saw_unsafe = has_above_guard;
     for (auto& p : incoming_preds) {
+      if (p == nullptr) {
+        continue;
+      }
+      const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
+                            ExprContainsSubquery(p.get()) ||
+                            optimizer_detail::MayRaiseRuntimeError(p.get());
       std::unordered_set<ColumnBinding> refs;
       CollectReferencedBindings(p.get(), &refs);
       const bool uses_mark =
@@ -832,10 +907,13 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
            refs.contains(mark_b));
       const auto [uses_left, uses_right] =
           ClassifySides(p.get(), left_bindings, right_bindings);
-      if (uses_left && !uses_right && !uses_mark) {
+      if (!saw_unsafe && !p_unsafe && uses_left && !uses_right && !uses_mark) {
         left_push.push_back(std::move(p));
       } else {
         stay_above.push_back(std::move(p));
+        if (p_unsafe || uses_mark) {
+          saw_unsafe = true;
+        }
       }
     }
 
@@ -859,8 +937,20 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     }
   }
 
-  const bool child_guard = has_above_guard || !stay_above.empty() ||
-                           !new_on_preds.empty();
+  auto has_unsafe_pred =
+      [](const std::vector<std::unique_ptr<BoundExpr>>& preds) {
+        for (const auto& p : preds) {
+          if (p != nullptr &&
+              (ExprContainsVolatileScalar(p.get()) ||
+               ExprContainsSubquery(p.get()) ||
+               optimizer_detail::MayRaiseRuntimeError(p.get()))) {
+            return true;
+          }
+        }
+        return false;
+      };
+  const bool child_guard = has_above_guard || has_unsafe_pred(stay_above) ||
+                           has_unsafe_pred(new_on_preds);
   join->children[0] = PushDownRecursive(std::move(join->children[0]),
                                         std::move(left_push), child_guard);
   join->children[1] = PushDownRecursive(std::move(join->children[1]),
@@ -992,22 +1082,27 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         to_forward = std::move(incoming_preds);
       } else {
         // Cross-boundary derived table (`AGGREGATE`/`UNION`/`SET_OP`/
-        // `DISTINCT`/`CTE_ANCHOR`): hold back `VOLATILE`, `SUBQUERY`,
-        // 0-binding, and foreign-binding conjuncts above `LogicalSubquery`.
+        // `DISTINCT`/`CTE_ANCHOR`): single left-to-right pass preserving exact
+        // fault, volatility, and subquery guard order.
         const std::unordered_set<ColumnBinding> sub_binding_set(
             sub->bindings.begin(), sub->bindings.end());
-        std::vector<std::unique_ptr<BoundExpr>> candidates;
-        candidates.reserve(incoming_preds.size());
+        bool saw_unsafe = has_above_guard;
 
         for (auto& p : incoming_preds) {
           if (p == nullptr) {
             continue;
           }
-          if (ExprContainsVolatileScalar(p.get()) ||
-              ExprContainsSubquery(p.get())) {
+          const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
+                                ExprContainsSubquery(p.get()) ||
+                                optimizer_detail::MayRaiseRuntimeError(p.get());
+          if (saw_unsafe || p_unsafe) {
             stay_above.push_back(std::move(p));
+            if (p_unsafe) {
+              saw_unsafe = true;
+            }
             continue;
           }
+
           std::unordered_set<ColumnBinding> refs;
           CollectReferencedBindings(p.get(), &refs);
           bool all_local = !refs.empty();
@@ -1020,28 +1115,16 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           if (!all_local) {
             stay_above.push_back(std::move(p));
           } else {
-            candidates.push_back(std::move(p));
-          }
-        }
-
-        // Fault-ordering guard: if any guard remains above `LogicalSubquery`
-        // (here or from an enclosing scope), hold back `MayRaiseRuntimeError`
-        // conjuncts too so inner `UNION`/`Projection` never faults ahead of it.
-        const bool outer_guard_active = has_above_guard || !stay_above.empty();
-        for (auto& p : candidates) {
-          if (outer_guard_active &&
-              optimizer_detail::MayRaiseRuntimeError(p.get())) {
-            stay_above.push_back(std::move(p));
-          } else {
             to_forward.push_back(std::move(p));
           }
         }
       }
 
       if (to_forward.empty()) {
-        const bool child_guard = has_above_guard || !stay_above.empty();
+        // Inner filters inside `sub->children[0]` always execute before
+        // `stay_above`, so `stay_above` does not guard internal child pushdown.
         sub->children[0] =
-            PushDownRecursive(std::move(sub->children[0]), {}, child_guard);
+            PushDownRecursive(std::move(sub->children[0]), {}, has_above_guard);
         return WrapWithFilterIfNonEmpty(std::move(sub), std::move(stay_above));
       }
 
@@ -1066,9 +1149,13 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
             optimizer_detail::SubstituteColumnBindings(std::move(p), sub_map));
       }
 
-      const bool child_guard = has_above_guard || !stay_above.empty();
-      sub->children[0] = PushDownRecursive(
-          std::move(sub->children[0]), std::move(rewritten_preds), child_guard);
+      // Every conjunct in `to_forward` appeared strictly BEFORE any unsafe
+      // conjunct retained in `stay_above`, so propagate `has_above_guard`
+      // without poisoning child cross-boundary pushdown via trailing
+      // `stay_above` predicates (e.g. `WHERE sub.a = 1 AND sub.s > 10`).
+      sub->children[0] = PushDownRecursive(std::move(sub->children[0]),
+                                           std::move(rewritten_preds),
+                                           has_above_guard);
       return WrapWithFilterIfNonEmpty(std::move(sub), std::move(stay_above));
     }
 
@@ -1084,10 +1171,9 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     }
 
     case LogicalPlanKind::DISTINCT: {
-      // Push only pure, non-volatile, subquery-free, SQL-equality-congruent
-      // conjuncts below `LogicalDistinct` so `random()` / `EXISTS(...)` run
-      // once per distinct output row and representation-sensitive predicates
-      // like `f::TEXT = '-0'` do not alter deduplication representatives.
+      // Single left-to-right pass: push only pure, fault-free, non-volatile,
+      // subquery-free, SQL-equality-congruent conjuncts below `LogicalDistinct`
+      // and never push later predicates past an earlier unsafe guard.
       std::unordered_set<ColumnBinding> non_exact_cols;
       for (size_t i = 0; i < node->bindings.size() && i < node->schema.size();
            ++i) {
@@ -1096,36 +1182,32 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
-      std::vector<std::unique_ptr<BoundExpr>> candidates;
+      std::vector<std::unique_ptr<BoundExpr>> push_down;
       std::vector<std::unique_ptr<BoundExpr>> keep_above;
+      bool saw_unsafe = has_above_guard;
 
       for (auto& p : incoming_preds) {
         if (p == nullptr) {
           continue;
         }
-        if (ExprContainsVolatileScalar(p.get()) ||
-            ExprContainsSubquery(p.get()) ||
+        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
+                              ExprContainsSubquery(p.get()) ||
+                              optimizer_detail::MayRaiseRuntimeError(p.get());
+        if (saw_unsafe || p_unsafe ||
             !IsCongruentForSqlEquality(p.get(), non_exact_cols)) {
           keep_above.push_back(std::move(p));
-        } else {
-          candidates.push_back(std::move(p));
-        }
-      }
-
-      std::vector<std::unique_ptr<BoundExpr>> push_down;
-      const bool guard_active = has_above_guard || !keep_above.empty();
-      for (auto& p : candidates) {
-        if (guard_active && optimizer_detail::MayRaiseRuntimeError(p.get())) {
-          keep_above.push_back(std::move(p));
+          if (p_unsafe) {
+            saw_unsafe = true;
+          }
         } else {
           push_down.push_back(std::move(p));
         }
       }
 
       if (!node->children.empty() && node->children[0] != nullptr) {
-        const bool child_guard = has_above_guard || !keep_above.empty();
-        node->children[0] = PushDownRecursive(
-            std::move(node->children[0]), std::move(push_down), child_guard);
+        node->children[0] = PushDownRecursive(std::move(node->children[0]),
+                                              std::move(push_down),
+                                              has_above_guard);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
       }
@@ -1248,24 +1330,25 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       std::vector<std::unique_ptr<BoundExpr>> push_down;
       std::vector<std::unique_ptr<BoundExpr>> keep_above;
+      bool saw_unsafe = has_above_guard;
 
       for (auto& pred : incoming_preds) {
         if (pred == nullptr) {
           continue;
         }
 
-        // Strict soundness checks:
-        //   1. Non-volatile, subquery-free, fault-free (`!MayRaiseRuntimeError`)
-        //      so pushing past `HAVING COUNT(*) > 5` cannot fault on filtered
-        //      groups.
+        const bool p_unsafe = ExprContainsVolatileScalar(pred.get()) ||
+                              ExprContainsSubquery(pred.get()) ||
+                              optimizer_detail::MayRaiseRuntimeError(pred.get());
+
+        // Strict soundness checks (single left-to-right pass):
+        //   1. Never push past an earlier unsafe conjunct (`saw_unsafe`), and
+        //      keep faulting/volatile/subquery conjuncts above `Aggregate`.
         //   2. Non-empty `refs` (blocks pushing `HAVING FALSE` below global /
         //      `ROLLUP` aggregates, which synthesize 1 row on empty input!).
         //   3. Every referenced binding lies in `gb_map`.
         //   4. SQL-equality congruent over any non-exact grouping columns.
-        bool can_push = !gb_map.empty() &&
-                        !ExprContainsVolatileScalar(pred.get()) &&
-                        !ExprContainsSubquery(pred.get()) &&
-                        !optimizer_detail::MayRaiseRuntimeError(pred.get());
+        bool can_push = !saw_unsafe && !p_unsafe && !gb_map.empty();
         if (can_push) {
           std::unordered_set<ColumnBinding> refs;
           CollectReferencedBindings(pred.get(), &refs);
@@ -1291,12 +1374,14 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           push_down.push_back(std::move(rewritten));
         } else {
           keep_above.push_back(std::move(pred));
+          if (p_unsafe) {
+            saw_unsafe = true;
+          }
         }
       }
 
-      const bool child_guard = has_above_guard || !keep_above.empty();
       agg.children[0] = PushDownRecursive(
-          std::move(agg.children[0]), std::move(push_down), child_guard);
+          std::move(agg.children[0]), std::move(push_down), has_above_guard);
       return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
     }
 
@@ -1333,10 +1418,14 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       std::vector<std::unique_ptr<BoundExpr>> left_push;
       std::vector<std::unique_ptr<BoundExpr>> stay_above;
+      bool saw_unsafe = has_above_guard;
       for (auto& p : incoming_preds) {
         if (p == nullptr) {
           continue;
         }
+        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
+                              ExprContainsSubquery(p.get()) ||
+                              optimizer_detail::MayRaiseRuntimeError(p.get());
         std::unordered_set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
         const bool uses_mark =
@@ -1344,16 +1433,19 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
              refs.contains(dj.mark_binding));
         const auto [uses_left, uses_right] =
             ClassifySides(p.get(), left_bindings, right_bindings);
-        if (uses_left && !uses_right && !uses_mark) {
+        if (!saw_unsafe && !p_unsafe && uses_left && !uses_right &&
+            !uses_mark) {
           left_push.push_back(std::move(p));
         } else {
           stay_above.push_back(std::move(p));
+          if (p_unsafe || uses_mark) {
+            saw_unsafe = true;
+          }
         }
       }
 
-      const bool child_guard = has_above_guard || !stay_above.empty();
-      dj.children[0] = PushDownRecursive(
-          std::move(dj.children[0]), std::move(left_push), child_guard);
+      dj.children[0] = PushDownRecursive(std::move(dj.children[0]),
+                                         std::move(left_push), has_above_guard);
       dj.children[1] =
           PushDownRecursive(std::move(dj.children[1]), {}, /*has_above_guard=*/true);
       dj.schema = LogicalJoin::JoinOutputSchema(
@@ -1405,7 +1497,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       if (cte_eligible) {
         std::vector<CteConsumerSite> sites;
-        CollectCteConsumerSites(&anc.children[1], anc.cte_id, &sites);
+        CollectCteConsumerSites(&anc.children[1], anc.cte_id,
+                                /*inside_dependent_rhs=*/false, &sites);
 
         bool all_sites_filtered_and_aligned = !sites.empty();
         for (const CteConsumerSite& site : sites) {
@@ -1474,6 +1567,11 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                 // never reorders a safe predicate ahead of a volatile/faulting
                 // conjunct.
                 break;
+              }
+              if (ExprContainsOuterColRef(c)) {
+                // Never lift an outer-correlated predicate outside its
+                // enclosing correlated scope into `CTE_ANCHOR`'s producer.
+                continue;
               }
 
               std::unordered_set<ColumnBinding> refs;
@@ -1611,18 +1709,26 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       const std::unordered_set<ColumnBinding> out_binding_set(
           node->bindings.begin(), node->bindings.end());
-      std::vector<std::unique_ptr<BoundExpr>> candidates;
+      std::vector<std::unique_ptr<BoundExpr>> pushable;
       std::vector<std::unique_ptr<BoundExpr>> keep_above;
+      bool saw_unsafe = has_above_guard;
 
+      // Single left-to-right pass preserving exact fault/volatility order.
       for (auto& p : incoming_preds) {
         if (p == nullptr) {
           continue;
         }
-        if (ExprContainsVolatileScalar(p.get()) ||
-            ExprContainsSubquery(p.get())) {
+        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
+                              ExprContainsSubquery(p.get()) ||
+                              optimizer_detail::MayRaiseRuntimeError(p.get());
+        if (saw_unsafe || p_unsafe) {
           keep_above.push_back(std::move(p));
+          if (p_unsafe) {
+            saw_unsafe = true;
+          }
           continue;
         }
+
         std::unordered_set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
         bool all_local = !refs.empty();
@@ -1635,25 +1741,10 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (!all_local) {
           keep_above.push_back(std::move(p));
         } else {
-          candidates.push_back(std::move(p));
-        }
-      }
-
-      // Fault-ordering guard: if ANY guard remains above this `UNION` (either
-      // retained here or inherited via `has_above_guard`), hold back every
-      // `MayRaiseRuntimeError` conjunct so branch scans cannot fault on rows
-      // that an outer guard would have filtered out.
-      std::vector<std::unique_ptr<BoundExpr>> pushable;
-      const bool guard_active = has_above_guard || !keep_above.empty();
-      for (auto& p : candidates) {
-        if (guard_active && optimizer_detail::MayRaiseRuntimeError(p.get())) {
-          keep_above.push_back(std::move(p));
-        } else {
           pushable.push_back(std::move(p));
         }
       }
 
-      const bool child_guard = has_above_guard || !keep_above.empty();
       for (auto& ch : node->children) {
         std::vector<std::unique_ptr<BoundExpr>> branch_preds;
         if (!pushable.empty()) {
@@ -1673,7 +1764,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           }
         }
         ch = PushDownRecursive(std::move(ch), std::move(branch_preds),
-                               child_guard);
+                               has_above_guard);
       }
 
       return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
@@ -1732,14 +1823,16 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       std::vector<std::unique_ptr<BoundExpr>> pushable;
       std::vector<std::unique_ptr<BoundExpr>> keep_above;
+      bool saw_unsafe = has_above_guard;
 
       for (auto& p : incoming_preds) {
         if (p == nullptr) {
           continue;
         }
-        bool can_push = !ExprContainsVolatileScalar(p.get()) &&
-                        !ExprContainsSubquery(p.get()) &&
-                        !optimizer_detail::MayRaiseRuntimeError(p.get()) &&
+        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
+                              ExprContainsSubquery(p.get()) ||
+                              optimizer_detail::MayRaiseRuntimeError(p.get());
+        bool can_push = !saw_unsafe && !p_unsafe &&
                         IsCongruentForSqlEquality(p.get(), non_exact_cols);
         if (can_push) {
           std::unordered_set<ColumnBinding> refs;
@@ -1760,10 +1853,12 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           pushable.push_back(std::move(p));
         } else {
           keep_above.push_back(std::move(p));
+          if (p_unsafe) {
+            saw_unsafe = true;
+          }
         }
       }
 
-      const bool child_guard = has_above_guard || !keep_above.empty();
       for (auto& ch : node->children) {
         std::vector<std::unique_ptr<BoundExpr>> branch_preds;
         if (!pushable.empty()) {
@@ -1783,7 +1878,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           }
         }
         ch = PushDownRecursive(std::move(ch), std::move(branch_preds),
-                               child_guard);
+                               has_above_guard);
       }
 
       return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));

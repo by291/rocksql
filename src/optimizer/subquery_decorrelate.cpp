@@ -2459,34 +2459,39 @@ std::unique_ptr<LogicalPlanNode> ExtractFilterSubqueries(
   std::vector<std::unique_ptr<BoundExpr>> conjuncts;
   FlattenAndConjuncts(std::move(filter->predicate), &conjuncts);
 
-  std::vector<std::unique_ptr<BoundExpr>> local_conjs;
-  std::vector<std::unique_ptr<BoundExpr>> sub_conjs;
-  for (auto& c : conjuncts) {
-    if (c == nullptr) {
-      continue;
-    }
-    if (ContainsSubqueryExpr(c.get())) {
-      sub_conjs.push_back(std::move(c));
-    } else {
-      local_conjs.push_back(std::move(c));
-    }
-  }
-
+  // Process conjuncts strictly left-to-right, flushing batches of local
+  // conjuncts immediately before each subquery conjunct and again at the end.
+  // This preserves exact short-circuit and fault-ordering semantics both when
+  // a local guard precedes a subquery (`WHERE x > 0 AND EXISTS (...)`) AND
+  // when a subquery guard precedes a potentially faulting or volatile local
+  // predicate (`WHERE EXISTS (... FALSE) AND 10 / u.id > 1`). Safe trailing
+  // local predicates are still pushed down below `SEMI`/`ANTI` joins by the
+  // subsequent `PredicatePushdown` pass.
   std::unique_ptr<LogicalPlanNode> current = std::move(filter->children[0]);
   bool has_prior_filter = false;
+  std::vector<std::unique_ptr<BoundExpr>> pending_local;
 
-  // Apply ALL pure local conjuncts FIRST below any hoisted joins (preserving
-  // guard predicates such as `WHERE a.x > 0 AND ...`).
-  if (!local_conjs.empty()) {
-    current = std::make_unique<LogicalFilter>(
-        CombineAndConjuncts(std::move(local_conjs)), std::move(current));
-    has_prior_filter = true;
-  }
+  auto flush_local = [&]() {
+    if (!pending_local.empty()) {
+      current = std::make_unique<LogicalFilter>(
+          CombineAndConjuncts(std::move(pending_local)), std::move(current));
+      pending_local.clear();
+      has_prior_filter = true;
+    }
+  };
 
-  // Process subquery conjuncts strictly left-to-right, wrapping each
-  // non-direct conjunct's `LogicalFilter` immediately above its join(s) so
-  // filtered rows never reach subsequent joins.
-  for (auto& conj : sub_conjs) {
+  for (auto& conj : conjuncts) {
+    if (conj == nullptr) {
+      continue;
+    }
+
+    if (!ContainsSubqueryExpr(conj.get())) {
+      pending_local.push_back(std::move(conj));
+      continue;
+    }
+
+    flush_local();
+
     if (TryLowerDirectFilterConjunct(conj, &current, has_prior_filter)) {
       has_prior_filter = true;
       continue;
@@ -2498,6 +2503,8 @@ std::unique_ptr<LogicalPlanNode> ExtractFilterSubqueries(
         std::make_unique<LogicalFilter>(std::move(conj), std::move(current));
     has_prior_filter = true;
   }
+
+  flush_local();
 
   // Restore exact original `(schema, bindings)` if temporary `MARK` / `SINGLE`
   // columns were introduced so upstream DML (`UPDATE`/`DELETE`), `UNION`, and
