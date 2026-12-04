@@ -230,6 +230,17 @@ class CostModel {
       SelectivityConfig sel_cfg = {},
       const JoinCostContext* join_ctx = nullptr);
 
+  // Estimates selectivity in `[0.0, 1.0]` for a single parameterized column
+  // comparison (`EQ`, `LT`, `LTE`, `GT`, `GTE`) or paired `[low, high]` range
+  // using RockSQL's canonical MCV + Equi-Depth Histogram CDF math. Used by
+  // `PspDispatcher::ClassifyPspBucket`.
+  [[nodiscard]] static double EstimateColumnParamSelectivity(
+      const ColumnStats& cs, LogicalType col_type, BinaryOp op,
+      const Value& val, double table_rows);
+  [[nodiscard]] static double EstimateColumnRangeSelectivity(
+      const ColumnStats& cs, LogicalType col_type, const Value& low_val,
+      bool low_inc, const Value& high_val, bool high_inc, double table_rows);
+
   // Toggle-aware logical join baseline cost for candidate comparisons in
   // `join_order` and `index_selection` (when `enable_hashjoin == false`, prices
   // against enabled `MergeJoin`/`NestedLoopJoin` alternatives rather than the
@@ -241,7 +252,8 @@ class CostModel {
       const CostEstimate& right_est, const BoundExpr* condition,
       const LogicalColumnStatMap& combined_sources, bool has_equi,
       const OptimizerConfig& cfg, bool has_null_safe_equi = false,
-      const JoinCostContext* join_ctx = nullptr);
+      const JoinCostContext* join_ctx = nullptr,
+      std::optional<SelectivityConfig> sel_cfg_override = std::nullopt);
 
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(

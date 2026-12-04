@@ -88,6 +88,7 @@ add_library(rocksql_core STATIC
   src/optimizer/cost_model.cpp
   src/optimizer/logical_properties.cpp
   src/optimizer/selectivity_estimator.cpp
+  src/optimizer/psp_dispatcher.cpp
   src/optimizer/physical_properties.cpp
   src/optimizer/physical_optimizer.cpp
   src/optimizer/join_hypergraph.cpp
@@ -243,6 +244,7 @@ if(BUILD_TESTING)
     tests/unit/phase4_5a_eager_agg_and_topn_test.cpp
     tests/unit/phase4_5a_cost_cte_and_multi_index_test.cpp
     tests/unit/phase4_5b_aqe_test.cpp
+    tests/unit/phase4_5b_psp_cache_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

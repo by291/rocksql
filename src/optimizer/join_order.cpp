@@ -904,7 +904,7 @@ struct HypergraphDpSolver {
   // MVCC-visible secondary indexes in `FORWARD` / `BACKWARD` directions).
   void SeedLeaves() {
     pool.reserve(hg.leaves.size() * 8);
-    const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
+    const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
 
     for (size_t i = 0; i < hg.leaves.size(); ++i) {
       const HyperLeaf& leaf = hg.leaves[i];
@@ -1120,7 +1120,7 @@ struct HypergraphDpSolver {
     const CostEstimate card_probe = CostModel::EstimateLogicalJoinStep(
         split.join_type, pool[l_best_idx].est, pool[r_best_idx].est,
         combined_cond.get(), combined_stats, /*is_hash_join=*/true,
-        ctx.config.cost, SelectivityConfigFrom(ctx.config));
+        ctx.config.cost, SelectivityConfigFrom(ctx));
     const double out_rows = card_probe.rows;
 
     auto make_base_entry = [&](size_t li, size_t ri,
@@ -1263,7 +1263,7 @@ struct HypergraphDpSolver {
       CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
           split.join_type, l_best.est, r_best.est, combined_cond.get(),
           combined_stats, /*is_hash_join=*/false, ctx.config.cost,
-          SelectivityConfigFrom(ctx.config));
+          SelectivityConfigFrom(ctx));
       if (!ctx.config.toggles.enable_nestloop) {
         nlj_est.cost += ctx.config.cost.disable_cost;
         nlj_est.startup_cost += ctx.config.cost.disable_cost;
@@ -1708,7 +1708,8 @@ struct HypergraphDpSolver {
 
     return CostModel::EstimateLogicalJoinBaseline(
                split.join_type, left.est, right.est, combined_cond.get(),
-               combined_stats, any_equi, ctx.config, any_null_safe, &jctx)
+               combined_stats, any_equi, ctx.config, any_null_safe, &jctx,
+               SelectivityConfigFrom(ctx))
         .cost;
   }
 
@@ -1803,7 +1804,8 @@ struct HypergraphDpSolver {
       jctx.right_parallel_eligible = r_plan.parallel_eligible;
       const CostEstimate est = CostModel::EstimateLogicalJoinBaseline(
           best_split.join_type, l_plan.est, r_plan.est, combined_cond.get(),
-          combined_stats, any_equi, ctx.config, any_null_safe, &jctx);
+          combined_stats, any_equi, ctx.config, any_null_safe, &jctx,
+          SelectivityConfigFrom(ctx));
 
       DpPlanEntry combined;
       combined.mask = active[l_pos].mask | active[r_pos].mask;
@@ -2228,7 +2230,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
           if (anc.children[0] != nullptr) {
             LogicalPropertyDeriver prod_deriver(
                 ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
-                SelectivityConfigFrom(ctx.config));
+                SelectivityConfigFrom(ctx));
             scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
                 prod_deriver.Derive(*anc.children[0]),
                 anc.children[0]->bindings};
@@ -2284,7 +2286,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
           }
           LogicalPropertyDeriver anc_deriver(ctx.catalog, ctx.snapshot_read_ts,
                                              ctx.cte_props,
-                                             SelectivityConfigFrom(ctx.config));
+                                             SelectivityConfigFrom(ctx));
           const LogicalProperties& anc_props = anc_deriver.Derive(*child);
           LogicalProperties wt_props;
           wt_props.estimated_rows = anc_props.estimated_rows;

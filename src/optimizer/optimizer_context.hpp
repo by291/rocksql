@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include "common/config.hpp"
 
@@ -36,6 +37,7 @@ namespace rocksql {
 
 class Catalog;
 class LogicalPropertyDeriver;
+class Value;
 struct CteLogicalPropertiesMap;
 struct PhysicalCteStatsMap;
 
@@ -119,6 +121,12 @@ struct SelectivityConfig {
   bool enable_extended_stats = true;
   bool enable_exponential_backoff = true;
 
+  // Optional non-owning sample bound parameters for Parameter-Sensitive Plan
+  // Cache (PSP) variant compilation. Consulted EXCLUSIVELY for cardinality /
+  // selectivity estimation — never for constant folding, semantic rewrites, or
+  // `known_empty` pruning.
+  const std::vector<Value>* sample_params = nullptr;
+
   bool operator==(const SelectivityConfig&) const = default;
 };
 
@@ -192,6 +200,17 @@ struct OptimizerContext {
   // Optional non-owning physical CTE stats scope (used by
   // `CostModel::EstimatePhysicalNode` and `ResolvePhysicalColumnSources`).
   const PhysicalCteStatsMap* physical_cte_stats = nullptr;
+
+  // Optional non-owning sample bound parameters for PSP variant compilation
+  // (strictly outside `OptimizerConfig` so GUC cache-key equality is unchanged).
+  const std::vector<Value>* psp_sample_params = nullptr;
 };
+
+[[nodiscard]] inline constexpr SelectivityConfig SelectivityConfigFrom(
+    const OptimizerContext& ctx) noexcept {
+  return SelectivityConfig{ctx.config.enable_extended_stats,
+                           ctx.config.enable_exponential_backoff,
+                           ctx.psp_sample_params};
+}
 
 }  // namespace rocksql

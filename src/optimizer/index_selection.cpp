@@ -1047,7 +1047,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     return key_cols;
   };
 
-  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
 
   auto consider_index = [&](const std::optional<IndexCatalogEntry>& idx_opt) {
     std::vector<uint32_t> key_cols = index_key_cols(idx_opt);
@@ -2022,7 +2022,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     }
 
     const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
-        *inner.table, spec, catalog, SelectivityConfigFrom(ctx.config));
+        *inner.table, spec, catalog, SelectivityConfigFrom(ctx));
 
     double out_rows = 0.0;
     if (override_out_rows.has_value()) {
@@ -2102,7 +2102,7 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
                                          CostEstimate* out_right_est) {
   LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
                                  ctx.cte_props,
-                                 SelectivityConfigFrom(ctx.config));
+                                 SelectivityConfigFrom(ctx));
   (void)deriver.Derive(join);
   OptimizerContext eval_ctx = ctx;
   eval_ctx.logical_props = &deriver;
@@ -2190,7 +2190,8 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
       CostModel::LogicalSubtreeHasParallelSource(*join.children[1], &eval_ctx);
   return CostModel::EstimateLogicalJoinBaseline(
       join.join_type, l_est, r_est, join.condition.get(), combined_stats,
-      has_equi, ctx.config, has_null_safe_equi, &join_ctx);
+      has_equi, ctx.config, has_null_safe_equi, &join_ctx,
+      SelectivityConfigFrom(ctx));
 }
 
 // Recursively selects the cheapest access path (`LogicalIndexScan` vs
@@ -2728,7 +2729,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           if (anc.children[0] != nullptr) {
             LogicalPropertyDeriver prod_deriver(
                 ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
-                SelectivityConfigFrom(ctx.config));
+                SelectivityConfigFrom(ctx));
             scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
                 prod_deriver.Derive(*anc.children[0]),
                 anc.children[0]->bindings};
@@ -2766,7 +2767,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
             }
             LogicalPropertyDeriver anc_deriver(
                 ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
-                SelectivityConfigFrom(ctx.config));
+                SelectivityConfigFrom(ctx));
             const LogicalProperties& anc_props = anc_deriver.Derive(*ch);
             LogicalProperties wt_props;
             wt_props.estimated_rows = anc_props.estimated_rows;

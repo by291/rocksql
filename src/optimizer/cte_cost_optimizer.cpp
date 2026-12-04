@@ -909,7 +909,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
       if (ru.children[0] != nullptr) {
         LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
                                        local_ctes,
-                                       SelectivityConfigFrom(ctx.config));
+                                       SelectivityConfigFrom(ctx));
         CteProducerProperties prod{deriver.Derive(*ru.children[0]),
                                    ru.children[0]->bindings};
         ScopedCteEntry guard(&local_ctes->work_table_producers, ru.cte_id,
@@ -947,7 +947,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
   // 2. Derive producer properties and optimize consumer with producer in scope.
   LogicalPropertyDeriver prod_deriver(ctx.catalog, ctx.snapshot_read_ts,
                                       local_ctes,
-                                      SelectivityConfigFrom(ctx.config));
+                                      SelectivityConfigFrom(ctx));
   const LogicalProperties prod_props = prod_deriver.Derive(*anchor.children[0]);
   {
     CteProducerProperties entry{prod_props, anchor.children[0]->bindings};

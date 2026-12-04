@@ -977,7 +977,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     // are cached once across the entire recursive cost walk.
     LogicalPropertyDeriver local_deriver(ctx.catalog, ctx.snapshot_read_ts,
                                          ctx.cte_props,
-                                         SelectivityConfigFrom(ctx.config));
+                                         SelectivityConfigFrom(ctx));
     (void)local_deriver.Derive(node);
     OptimizerContext cached_ctx = ctx;
     cached_ctx.logical_props = &local_deriver;
@@ -1051,7 +1051,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       branch_range_counts.reserve(scan.branches.size());
       for (const IndexScanSpec& br : scan.branches) {
         const double bsel = EstimateIndexSpecSelectivity(
-            *scan.table, br, catalog, SelectivityConfigFrom(ctx.config));
+            *scan.table, br, catalog, SelectivityConfigFrom(ctx));
         double brows = base_rows * bsel;
         if (br.AllPointLookups()) {
           brows = std::min(brows, static_cast<double>(br.ranges.size()));
@@ -1273,7 +1273,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
                                      has_equi, params,
-                                     SelectivityConfigFrom(ctx.config),
+                                     SelectivityConfigFrom(ctx),
                                      &join_ctx);
     }
 
@@ -1308,7 +1308,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
 
       const double per_probe_rows = EstimateInljPerProbeRows(
           *inner_scan.table, inner_scan.spec, catalog,
-          SelectivityConfigFrom(ctx.config));
+          SelectivityConfigFrom(ctx));
       const LogicalProperties& self_props = deriver.Derive(node);
       const bool no_extra =
           !inner_scan.spec.index.has_value() || inner_scan.spec.is_covering;
@@ -1509,7 +1509,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                              const OptimizerContext& ctx) {
   const Catalog* catalog = ctx.catalog;
   const CostParameters& params = ctx.config.cost;
-  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
 
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
@@ -1583,7 +1583,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       double prod_miss = 1.0;
       for (const IndexScanSpec& br : scan.branches) {
         const double bsel = EstimateIndexSpecSelectivity(
-            *scan.table, br, catalog, SelectivityConfigFrom(ctx.config));
+            *scan.table, br, catalog, SelectivityConfigFrom(ctx));
         double brows = base_rows * bsel;
         if (br.AllPointLookups()) {
           brows = std::min(brows, static_cast<double>(br.ranges.size()));
@@ -2373,7 +2373,7 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
   }
   LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
                                  ctx.cte_props,
-                                 SelectivityConfigFrom(ctx.config));
+                                 SelectivityConfigFrom(ctx));
   return deriver.Derive(node).column_stats;
 }
 
@@ -2406,9 +2406,12 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool has_equi,
     const OptimizerConfig& cfg, bool has_null_safe_equi,
-    const JoinCostContext* join_ctx) {
+    const JoinCostContext* join_ctx,
+    std::optional<SelectivityConfig> sel_cfg_override) {
   const CostParameters& params = cfg.cost;
-  const SelectivityConfig sel_cfg = SelectivityConfigFrom(cfg);
+  const SelectivityConfig sel_cfg = sel_cfg_override.has_value()
+                                        ? *sel_cfg_override
+                                        : SelectivityConfigFrom(cfg);
   if (!has_equi) {
     CostEstimate nlj_est = EstimateLogicalJoinStep(
         join_type, left_est, right_est, condition, combined_sources,

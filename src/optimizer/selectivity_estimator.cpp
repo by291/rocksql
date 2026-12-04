@@ -27,6 +27,8 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -1103,6 +1105,68 @@ struct LogicalColLookup {
   }
 };
 
+// Resolves a constant literal, 1-based `BoundParamExpr` (when `sample_params`
+// is provided for PSP selectivity-only compilation), or a pure `CAST`/`UNARY`
+// wrapper over constants/params into a concrete `Value` for statistics lookup.
+// Never mutates the expression tree; returns `std::nullopt` on dynamic/column
+// expressions or any evaluation failure.
+std::optional<Value> ResolveConstantOrSampleParam(
+    const BoundExpr* expr, const std::vector<Value>* sample_params) {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+  if (expr->kind == BoundExprKind::CONSTANT) {
+    return static_cast<const BoundConstantExpr&>(*expr).value;
+  }
+  if (expr->kind == BoundExprKind::PARAM) {
+    if (sample_params == nullptr) {
+      return std::nullopt;
+    }
+    const uint32_t idx = static_cast<const BoundParamExpr&>(*expr).param_idx;
+    if (idx < 1 || idx > sample_params->size()) {
+      return std::nullopt;
+    }
+    return (*sample_params)[idx - 1];
+  }
+  if (expr->kind != BoundExprKind::CAST && expr->kind != BoundExprKind::UNARY) {
+    return std::nullopt;
+  }
+
+  bool has_param = false;
+  bool pure_const_or_param = true;
+  VisitBoundExpr(*expr, [&](const BoundExpr& n) -> VisitControl {
+    switch (n.kind) {
+      case BoundExprKind::CONSTANT:
+        return VisitControl::CONTINUE;
+      case BoundExprKind::PARAM:
+        has_param = true;
+        return VisitControl::CONTINUE;
+      case BoundExprKind::CAST:
+      case BoundExprKind::UNARY:
+        return VisitControl::CONTINUE;
+      default:
+        pure_const_or_param = false;
+        return VisitControl::STOP;
+    }
+  });
+  if (!pure_const_or_param || (has_param && sample_params == nullptr)) {
+    return std::nullopt;
+  }
+
+  DataChunk dummy_chunk;
+  dummy_chunk.Initialize(std::vector<LogicalType>{}, 1);
+  dummy_chunk.SetCardinality(1);
+  Vector out_vec(expr->return_type, 1);
+  ExecContext eval_ctx;
+  eval_ctx.params = sample_params;
+  if (Status st =
+          ExpressionExecutor::Evaluate(*expr, dummy_chunk, &out_vec, &eval_ctx);
+      !st.ok()) {
+    return std::nullopt;
+  }
+  return out_vec.GetValue(0);
+}
+
 template <typename Traits>
 struct ColComparisonT {
   typename Traits::Key key{};
@@ -1112,21 +1176,24 @@ struct ColComparisonT {
 
 template <typename Traits>
 std::optional<ColComparisonT<Traits>> ExtractColConstComparisonT(
-    const BoundBinaryExpr& bin) noexcept {
+    const BoundBinaryExpr& bin,
+    const std::vector<Value>* sample_params = nullptr) {
   if (bin.left == nullptr || bin.right == nullptr) {
     return std::nullopt;
   }
 
   const BoundColumnRefExpr* col_ref = nullptr;
-  const BoundConstantExpr* const_expr = nullptr;
+  std::optional<Value> const_val;
   BinaryOp op = bin.op;
 
   if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
-      bin.right->kind == BoundExprKind::CONSTANT) {
-    const_expr = static_cast<const BoundConstantExpr*>(bin.right.get());
-  } else if (bin.left->kind == BoundExprKind::CONSTANT &&
+      (const_val = ResolveConstantOrSampleParam(bin.right.get(), sample_params))
+          .has_value()) {
+    // `col <op> const_or_param`
+  } else if ((const_val =
+                  ResolveConstantOrSampleParam(bin.left.get(), sample_params))
+                 .has_value() &&
              (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
-    const_expr = static_cast<const BoundConstantExpr*>(bin.left.get());
     op = FlipCmpOp(bin.op);
   } else {
     return std::nullopt;
@@ -1136,7 +1203,7 @@ std::optional<ColComparisonT<Traits>> ExtractColConstComparisonT(
   if (!Traits::ExtractKey(*col_ref, &key)) {
     return std::nullopt;
   }
-  return ColComparisonT<Traits>{key, op, const_expr->value};
+  return ColComparisonT<Traits>{key, op, std::move(*const_val)};
 }
 
 template <typename Traits>
@@ -1157,7 +1224,8 @@ double EstimateEqualitySelectivityT(typename Traits::Key key,
 
 template <typename Traits>
 double EstimateSingleComparisonSelectivityT(
-    const BoundBinaryExpr& bin, const typename Traits::Map& col_sources) {
+    const BoundBinaryExpr& bin, const typename Traits::Map& col_sources,
+    SelectivityConfig sel_cfg = {}) {
   if (bin.op == BinaryOp::IS_DISTINCT_FROM ||
       bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
     return (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM)
@@ -1165,7 +1233,7 @@ double EstimateSingleComparisonSelectivityT(
                : (1.0 - CostModel::kDefaultEqSelectivity);
   }
 
-  auto cmp_opt = ExtractColConstComparisonT<Traits>(bin);
+  auto cmp_opt = ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
   if (!cmp_opt.has_value()) {
     const BoundColumnRefExpr* dyn_col = nullptr;
     BinaryOp dyn_op = bin.op;
@@ -1932,7 +2000,8 @@ std::optional<McvAtom> BuildMcvAtomForColConst(const ColumnStatSource& src,
 template <typename Traits>
 bool TryExtractMcvClauseT(const BoundExpr* expr,
                           const typename Traits::Map& col_sources,
-                          uint64_t* out_scan_id, uint32_t* out_table_id,
+                          SelectivityConfig sel_cfg, uint64_t* out_scan_id,
+                          uint32_t* out_table_id,
                           std::vector<uint32_t>* out_col_ids,
                           McvClause* out_clause) {
   if (expr == nullptr) {
@@ -1941,7 +2010,8 @@ bool TryExtractMcvClauseT(const BoundExpr* expr,
 
   if (expr->kind == BoundExprKind::BINARY) {
     const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
-    auto cmp_opt = ExtractColConstComparisonT<Traits>(bin);
+    auto cmp_opt =
+        ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
     if (!cmp_opt.has_value() || cmp_opt->constant.IsNull()) {
       return false;
     }
@@ -2021,8 +2091,8 @@ bool TryExtractMcvClauseT(const BoundExpr* expr,
       uint32_t t_id = 0;
       std::vector<uint32_t> cids;
       McvClause leaf;
-      if (!TryExtractMcvClauseT<Traits>(cur, col_sources, &s_id, &t_id, &cids,
-                                        &leaf) ||
+      if (!TryExtractMcvClauseT<Traits>(cur, col_sources, sel_cfg, &s_id, &t_id,
+                                        &cids, &leaf) ||
           leaf.or_atoms.size() != 1) {
         return false;
       }
@@ -2187,7 +2257,8 @@ double EstimateSelectivityT(const BoundExpr* predicate,
 
     case BoundExprKind::BINARY:
       return EstimateSingleComparisonSelectivityT<Traits>(
-          static_cast<const BoundBinaryExpr&>(*predicate), col_sources);
+          static_cast<const BoundBinaryExpr&>(*predicate), col_sources,
+          sel_cfg);
 
     case BoundExprKind::PARAM:
     case BoundExprKind::OUTER_COLUMN_REF:
@@ -2232,7 +2303,8 @@ double EstimateAndConjunctsSelectivityT(
 
     if (c->kind == BoundExprKind::BINARY) {
       const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-      auto cmp_opt = ExtractColConstComparisonT<Traits>(bin);
+      auto cmp_opt =
+          ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
       if (cmp_opt.has_value() && !cmp_opt->constant.IsNull() &&
           (cmp_opt->op == BinaryOp::LT || cmp_opt->op == BinaryOp::LTE ||
            cmp_opt->op == BinaryOp::GT || cmp_opt->op == BinaryOp::GTE)) {
@@ -2319,8 +2391,9 @@ double EstimateAndConjunctsSelectivityT(
     uint32_t tid = 0;
     std::vector<uint32_t> cids;
     McvClause mcv_cl;
-    const bool has_mcv = TryExtractMcvClauseT<Traits>(c, col_sources, &scan_id,
-                                                      &tid, &cids, &mcv_cl);
+    const bool has_mcv = TryExtractMcvClauseT<Traits>(c, col_sources, sel_cfg,
+                                                      &scan_id, &tid, &cids,
+                                                      &mcv_cl);
 
     if (!has_mcv && !TryExtractSingleScanExprColsT<Traits>(
                         c, col_sources, &scan_id, &tid, &cids)) {
@@ -2344,7 +2417,8 @@ double EstimateAndConjunctsSelectivityT(
 
     if (c->kind == BoundExprKind::BINARY) {
       const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-      auto cmp_opt = ExtractColConstComparisonT<Traits>(bin);
+      auto cmp_opt =
+          ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
       if (cmp_opt.has_value() && cmp_opt->op == BinaryOp::EQ &&
           !cmp_opt->constant.IsNull() && cids.size() == 1) {
         item.is_equality = true;
@@ -2741,21 +2815,21 @@ double EstimateSingleRangeSelectivity(
     return 1.0;
   }
 
-  // Any SQL NULL constant in an equality prefix or range bound can never match
-  // a B-tree key under SQL 3VL comparisons, yielding 0.0 selectivity even when
-  // table statistics are absent.
-  auto is_null_const = [](const BoundExpr* e) noexcept {
-    return e != nullptr && e->kind == BoundExprKind::CONSTANT &&
-           static_cast<const BoundConstantExpr&>(*e).value.IsNull();
+  // Any SQL NULL constant (or NULL PSP sample parameter) in an equality prefix
+  // or range bound can never match a B-tree key under SQL 3VL comparisons,
+  // yielding 0.0 selectivity even when table statistics are absent.
+  auto is_null_bound = [&](const BoundExpr* e) {
+    auto val = ResolveConstantOrSampleParam(e, sel_cfg.sample_params);
+    return val.has_value() && val->IsNull();
   };
   for (const auto& eq_expr : rng.eq_prefix_exprs) {
-    if (is_null_const(eq_expr.get())) {
+    if (is_null_bound(eq_expr.get())) {
       return 0.0;
     }
   }
-  if ((rng.range_low.has_value() && is_null_const(rng.range_low->expr.get())) ||
+  if ((rng.range_low.has_value() && is_null_bound(rng.range_low->expr.get())) ||
       (rng.range_high.has_value() &&
-       is_null_const(rng.range_high->expr.get()))) {
+       is_null_bound(rng.range_high->expr.get()))) {
     return 0.0;
   }
 
@@ -2805,9 +2879,10 @@ double EstimateSingleRangeSelectivity(
 
     const BoundExpr* eq_expr = rng.eq_prefix_exprs[i].get();
     if (cs != nullptr) {
-      if (eq_expr != nullptr && eq_expr->kind == BoundExprKind::CONSTANT) {
-        const Value& eq_val =
-            static_cast<const BoundConstantExpr&>(*eq_expr).value;
+      if (auto eq_val_opt =
+              ResolveConstantOrSampleParam(eq_expr, sel_cfg.sample_params);
+          eq_val_opt.has_value()) {
+        const Value& eq_val = *eq_val_opt;
         eq_sel = EstimateColumnEqualitySelectivity(
             *cs, table.columns[col_idx].type, eq_val, base_rows);
         item.eq_const = eq_val;
@@ -2874,11 +2949,10 @@ double EstimateSingleRangeSelectivity(
         bool dynamic_or_uncoercible = false;
 
         if (rng.range_low.has_value()) {
-          if (rng.range_low->expr != nullptr &&
-              rng.range_low->expr->kind == BoundExprKind::CONSTANT) {
-            const Value& v =
-                static_cast<const BoundConstantExpr&>(*rng.range_low->expr)
-                    .value;
+          if (auto v_opt = ResolveConstantOrSampleParam(
+                  rng.range_low->expr.get(), sel_cfg.sample_params);
+              v_opt.has_value()) {
+            const Value& v = *v_opt;
             const BinaryOp op =
                 rng.range_low->inclusive ? BinaryOp::GTE : BinaryOp::GT;
             if (v.IsNull()) {
@@ -2896,11 +2970,10 @@ double EstimateSingleRangeSelectivity(
         }
 
         if (rng.range_high.has_value()) {
-          if (rng.range_high->expr != nullptr &&
-              rng.range_high->expr->kind == BoundExprKind::CONSTANT) {
-            const Value& v =
-                static_cast<const BoundConstantExpr&>(*rng.range_high->expr)
-                    .value;
+          if (auto v_opt = ResolveConstantOrSampleParam(
+                  rng.range_high->expr.get(), sel_cfg.sample_params);
+              v_opt.has_value()) {
+            const Value& v = *v_opt;
             const BinaryOp op =
                 rng.range_high->inclusive ? BinaryOp::LTE : BinaryOp::LT;
             if (v.IsNull()) {
@@ -4243,3 +4316,72 @@ double EstimateSetOpRows(
 }
 
 }  // namespace rocksql::optimizer_detail
+
+namespace rocksql {
+
+double CostModel::EstimateColumnParamSelectivity(const ColumnStats& cs,
+                                                 LogicalType col_type,
+                                                 BinaryOp op, const Value& val,
+                                                 double table_rows) {
+  if (val.IsNull()) {
+    return 0.0;
+  }
+  const double rows = std::max(1.0, table_rows);
+  if (op == BinaryOp::EQ) {
+    return std::clamp(
+        optimizer_detail::EstimateColumnEqualitySelectivity(cs, col_type, val,
+                                                            rows),
+        0.0, 1.0);
+  }
+  if (op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
+      op == BinaryOp::GTE) {
+    ColumnStatSource syn;
+    syn.col_type = col_type;
+    syn.col_stats = cs;
+    optimizer_detail::ColumnIntervalAccum acc;
+    if (!optimizer_detail::AccumulateRangeBound(syn, op, val, &acc)) {
+      const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
+      return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
+                        1.0);
+    }
+    if (acc.contradictory) {
+      return 0.0;
+    }
+    return std::clamp(
+        optimizer_detail::EstimateColumnRangeSelectivity(
+            cs, col_type, acc.low_val, acc.low_inc, acc.high_val, acc.high_inc,
+            rows),
+        0.0, 1.0);
+  }
+  return CostModel::kDefaultOtherSelectivity;
+}
+
+double CostModel::EstimateColumnRangeSelectivity(
+    const ColumnStats& cs, LogicalType col_type, const Value& low_val,
+    bool low_inc, const Value& high_val, bool high_inc, double table_rows) {
+  if (low_val.IsNull() || high_val.IsNull()) {
+    return 0.0;
+  }
+  const double rows = std::max(1.0, table_rows);
+  ColumnStatSource syn;
+  syn.col_type = col_type;
+  syn.col_stats = cs;
+  optimizer_detail::ColumnIntervalAccum acc;
+  const BinaryOp lo_op = low_inc ? BinaryOp::GTE : BinaryOp::GT;
+  const BinaryOp hi_op = high_inc ? BinaryOp::LTE : BinaryOp::LT;
+  if (!optimizer_detail::AccumulateRangeBound(syn, lo_op, low_val, &acc) ||
+      !optimizer_detail::AccumulateRangeBound(syn, hi_op, high_val, &acc)) {
+    const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
+    return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0, 1.0);
+  }
+  if (acc.contradictory) {
+    return 0.0;
+  }
+  return std::clamp(
+      optimizer_detail::EstimateColumnRangeSelectivity(
+          cs, col_type, acc.low_val, acc.low_inc, acc.high_val, acc.high_inc,
+          rows),
+      0.0, 1.0);
+}
+
+}  // namespace rocksql

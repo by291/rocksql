@@ -337,7 +337,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     auto base_cand = BuildIndexCandidateForOrder(
         get, filter_pred, idx_opt, ScanDirection::FORWARD, std::nullopt,
         lctx.opt_ctx.catalog, cost_params,
-        SelectivityConfigFrom(lctx.opt_ctx.config));
+        SelectivityConfigFrom(lctx.opt_ctx));
     if (!base_cand.has_value()) {
       continue;
     }
@@ -880,7 +880,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       seqscan_penalty(left_base.node.get()) +
       seqscan_penalty(right_base.node.get());
 
-  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx.config);
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx);
   JoinCostContext join_ctx;
   join_ctx.catalog = lctx.opt_ctx.catalog;
   join_ctx.snapshot_read_ts = lctx.opt_ctx.snapshot_read_ts;
@@ -1785,7 +1785,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   }
 
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
-  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx.config);
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx);
 
   double best_cost = baseline_cost;
   std::unique_ptr<PhysicalPlanNode> best_node;
@@ -3054,7 +3054,7 @@ Result<LoweredPlan> LowerLogicalNode(
         const CostParameters& cost_params = lctx.opt_ctx.config.cost;
         const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
             *inner_phys->table, inner_phys->spec, lctx.opt_ctx.catalog,
-            SelectivityConfigFrom(lctx.opt_ctx.config));
+            SelectivityConfigFrom(lctx.opt_ctx));
         const bool no_extra =
             !inner_phys->spec.index.has_value() || inner_phys->spec.is_covering;
         const bool is_pk_point_get = !inner_phys->spec.index.has_value() &&
@@ -4200,7 +4200,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
   OptimizerContext lower_opt_ctx = ctx;
   if (lower_opt_ctx.logical_props == nullptr) {
     local_deriver.emplace(ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
-                          SelectivityConfigFrom(ctx.config));
+                          SelectivityConfigFrom(ctx));
     (void)local_deriver->Derive(logical);
     lower_opt_ctx.logical_props = &(*local_deriver);
   }

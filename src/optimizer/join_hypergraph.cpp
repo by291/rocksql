@@ -495,7 +495,7 @@ struct HypergraphBuilder {
       leaf.base_scan_cost = leaf.est.cost;
       LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
                                      ctx.cte_props,
-                                     SelectivityConfigFrom(ctx.config));
+                                     SelectivityConfigFrom(ctx));
       const LogicalProperties& lp = deriver.Derive(*opt_leaf);
       leaf.stat_map = lp.column_stats;
       leaf.row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
@@ -784,7 +784,7 @@ struct HypergraphBuilder {
       // Refresh mutated leaf properties and costs cleanly without stale cache.
       LogicalPropertyDeriver fresh_deriver(ctx.catalog, ctx.snapshot_read_ts,
                                            ctx.cte_props,
-                                           SelectivityConfigFrom(ctx.config));
+                                           SelectivityConfigFrom(ctx));
       (void)fresh_deriver.Derive(*hg.leaves[lid].node);
       OptimizerContext fresh_ctx = ctx;
       fresh_ctx.logical_props = &fresh_deriver;

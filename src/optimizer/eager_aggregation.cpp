@@ -841,7 +841,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
 
   LogicalPropertyDeriver base_deriver(
       eval_ctx.catalog, eval_ctx.snapshot_read_ts, eval_ctx.cte_props,
-      SelectivityConfigFrom(eval_ctx.config));
+      SelectivityConfigFrom(eval_ctx));
   const double orig_cost = CostModel::EstimateLogicalPlan(*agg_node, eval_ctx).cost;
 
   // Collect bindings referenced by `join->condition` and `work_group_by`.
@@ -960,7 +960,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
 
     LogicalPropertyDeriver cand_deriver(
         eval_ctx.catalog, eval_ctx.snapshot_read_ts, eval_ctx.cte_props,
-        SelectivityConfigFrom(eval_ctx.config));
+        SelectivityConfigFrom(eval_ctx));
     const double partial_rows =
         cand_deriver.Derive(*cand.partial_agg).estimated_rows;
 
@@ -1013,7 +1013,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEagerAggRecursive(
       if (anchor.children[0] != nullptr) {
         LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
                                        local_ctes,
-                                       SelectivityConfigFrom(ctx.config));
+                                       SelectivityConfigFrom(ctx));
         CteProducerProperties prod{deriver.Derive(*anchor.children[0]),
                                    anchor.children[0]->bindings};
         ScopedCteEntry guard(&local_ctes->cte_producers, anchor.cte_id,
@@ -1036,7 +1036,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEagerAggRecursive(
       if (ru.children[0] != nullptr) {
         LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
                                        local_ctes,
-                                       SelectivityConfigFrom(ctx.config));
+                                       SelectivityConfigFrom(ctx));
         CteProducerProperties prod{deriver.Derive(*ru.children[0]),
                                    ru.children[0]->bindings};
         ScopedCteEntry guard(&local_ctes->work_table_producers, ru.cte_id,
