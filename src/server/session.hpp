@@ -172,6 +172,10 @@ struct PreparedStatementStats {
   bool has_cached_generic_plan = false;
   double avg_custom_cost = 0.0;
   double cached_generic_cost = 0.0;
+  bool psp_enabled_for_stmt = false;
+  uint64_t psp_variant_count = 0;
+  uint64_t psp_cache_hits = 0;
+  uint64_t psp_cache_misses = 0;
 };
 
 class Session {
@@ -284,6 +288,12 @@ class Session {
   [[nodiscard]] bool effective_enable_runtime_filter() const noexcept {
     return gucs_.effective.optimizer.toggles.enable_runtime_filter;
   }
+  [[nodiscard]] bool effective_enable_aqe() const noexcept {
+    return gucs_.effective.enable_aqe;
+  }
+  [[nodiscard]] bool effective_enable_psp_cache() const noexcept {
+    return gucs_.effective.enable_psp_cache;
+  }
   [[nodiscard]] const OptimizerConfig& effective_optimizer_config()
       const noexcept {
     return gucs_.effective.optimizer;
@@ -305,6 +315,8 @@ class Session {
     std::string application_name;
     std::vector<std::string> search_path = {"$user", "public"};
     PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
+    bool enable_aqe = true;
+    bool enable_psp_cache = true;
     std::string timezone = "UTC";
     std::shared_ptr<const TimeZoneSpec> timezone_spec = UtcTimeZone();
 
@@ -315,7 +327,9 @@ class Session {
              optimizer == o.optimizer &&
              application_name == o.application_name &&
              search_path == o.search_path &&
-             plan_cache_mode == o.plan_cache_mode && timezone == o.timezone;
+             plan_cache_mode == o.plan_cache_mode &&
+             enable_aqe == o.enable_aqe &&
+             enable_psp_cache == o.enable_psp_cache && timezone == o.timezone;
     }
   };
 

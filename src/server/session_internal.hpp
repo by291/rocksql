@@ -91,7 +91,11 @@ namespace session_detail {
     std::string_view spill_dir = {},
     ParallelExecutor* parallel_executor = nullptr,
     uint32_t max_parallel_workers = 0,
-    bool enable_runtime_filter = true) {
+    bool enable_runtime_filter = true,
+    bool enable_aqe = true,
+    double min_parallel_rows = 4096.0,
+    bool enable_hashjoin = true,
+    bool enable_seqscan = true) {
   ExecContext effective_ctx;
   if (base_ctx != nullptr) {
     effective_ctx = *base_ctx;
@@ -115,12 +119,16 @@ namespace session_detail {
     effective_ctx.parallel_executor = parallel_executor;
   }
   // Thread the session's active `lock_timeout`, `work_mem`,
-  // `max_parallel_workers_per_gather`, and `enable_runtime_filter` GUCs into
-  // execution operators and pipelines.
+  // `max_parallel_workers_per_gather`, `enable_runtime_filter`, and AQE GUCs
+  // into execution operators and pipelines.
   effective_ctx.lock_timeout_ms = lock_timeout_ms;
   effective_ctx.work_mem_bytes = work_mem_bytes;
   effective_ctx.max_parallel_workers = max_parallel_workers;
   effective_ctx.enable_runtime_filter = enable_runtime_filter;
+  effective_ctx.enable_aqe = enable_aqe;
+  effective_ctx.min_parallel_rows = min_parallel_rows;
+  effective_ctx.enable_hashjoin = enable_hashjoin;
+  effective_ctx.enable_seqscan = enable_seqscan;
   return effective_ctx;
 }
 

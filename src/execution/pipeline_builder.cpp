@@ -64,6 +64,10 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->parallel_executor = caller_ctx->parallel_executor;
     effective->max_parallel_workers = caller_ctx->max_parallel_workers;
     effective->enable_runtime_filter = caller_ctx->enable_runtime_filter;
+    effective->enable_aqe = caller_ctx->enable_aqe;
+    effective->min_parallel_rows = caller_ctx->min_parallel_rows;
+    effective->enable_hashjoin = caller_ctx->enable_hashjoin;
+    effective->enable_seqscan = caller_ctx->enable_seqscan;
     // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
     // own isolated `RuntimeFilterRegistry` so nested
     // `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations never
@@ -277,6 +281,354 @@ void IncrementPlanLoops(const PhysicalPlanNode& node,
   }
 }
 
+// =============================================================================
+// Stage-Boundary AQE-1 Safety Gate (Pure, Fault-Free, MVCC & SSI Safe)
+// =============================================================================
+
+bool PhysicalExprIsPureAndFaultFree(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return true;
+  }
+  return !AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SUBQUERY ||
+        node.kind == BoundExprKind::CAST ||
+        node.kind == BoundExprKind::SCALAR_FUNC) {
+      return true;
+    }
+    if (node.kind == BoundExprKind::UNARY) {
+      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
+    }
+    if (node.kind == BoundExprKind::BINARY) {
+      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
+      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
+             op == BinaryOp::MUL || op == BinaryOp::DIV ||
+             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
+             op == BinaryOp::REGEX_NOT_MATCH ||
+             op == BinaryOp::REGEX_IMATCH ||
+             op == BinaryOp::REGEX_NOT_IMATCH ||
+             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::JSON_EXISTS_ANY ||
+             op == BinaryOp::JSON_EXISTS_ALL ||
+             op == BinaryOp::JSON_DELETE_PATH;
+    }
+    return false;
+  });
+}
+
+bool IndexSpecIsSafeForEmptyBuildSkip(const IndexScanSpec& spec,
+                                      const Transaction* txn) noexcept {
+  if (spec.index.has_value() && txn != nullptr &&
+      spec.index->created_commit_ts > txn->read_ts()) {
+    return false;
+  }
+  for (const IndexScanRange& rng : spec.ranges) {
+    for (const auto& eq : rng.eq_prefix_exprs) {
+      if (!PhysicalExprIsPureAndFaultFree(eq.get())) {
+        return false;
+      }
+    }
+    if (rng.range_low.has_value() &&
+        !PhysicalExprIsPureAndFaultFree(rng.range_low->expr.get())) {
+      return false;
+    }
+    if (rng.range_high.has_value() &&
+        !PhysicalExprIsPureAndFaultFree(rng.range_high->expr.get())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
+                                    const Transaction* txn) noexcept {
+  // Under `SERIALIZABLE` SSI, skipping a probe-side base scan would omit
+  // `SIRead` predicate locks required for write-skew detection.
+  if (txn != nullptr &&
+      txn->isolation_level() == IsolationLevel::SERIALIZABLE) {
+    return false;
+  }
+
+  switch (node.kind) {
+    case PhysicalPlanKind::INSERT:
+    case PhysicalPlanKind::UPDATE:
+    case PhysicalPlanKind::DELETE:
+    case PhysicalPlanKind::LOCK_ROWS:
+    case PhysicalPlanKind::TABLE_FUNC:
+    case PhysicalPlanKind::DEPENDENT_JOIN:
+    case PhysicalPlanKind::RECURSIVE_UNION:
+      return false;
+
+    case PhysicalPlanKind::SEQ_SCAN: {
+      const auto& s = static_cast<const PhysicalSeqScanNode&>(node);
+      if (s.table == nullptr) {
+        return false;
+      }
+      if (txn != nullptr && s.table->min_compatible_read_ts > 0 &&
+          txn->read_ts() < s.table->min_compatible_read_ts) {
+        return false;
+      }
+      return true;
+    }
+
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalIndexScanNode&>(node);
+      if (s.table == nullptr) {
+        return false;
+      }
+      if (txn != nullptr && s.table->min_compatible_read_ts > 0 &&
+          txn->read_ts() < s.table->min_compatible_read_ts) {
+        return false;
+      }
+      return IndexSpecIsSafeForEmptyBuildSkip(s.spec, txn);
+    }
+
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      if (s.table == nullptr) {
+        return false;
+      }
+      if (txn != nullptr && s.table->min_compatible_read_ts > 0 &&
+          txn->read_ts() < s.table->min_compatible_read_ts) {
+        return false;
+      }
+      if (!PhysicalExprIsPureAndFaultFree(s.fallback_predicate.get())) {
+        return false;
+      }
+      for (const IndexScanSpec& br : s.branches) {
+        if (!IndexSpecIsSafeForEmptyBuildSkip(br, txn)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case PhysicalPlanKind::FILTER: {
+      const auto& f = static_cast<const PhysicalFilterNode&>(node);
+      if (!PhysicalExprIsPureAndFaultFree(f.predicate.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::PROJECTION: {
+      const auto& p = static_cast<const PhysicalProjectionNode&>(node);
+      for (const auto& e : p.expressions) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::VALUES: {
+      const auto& v = static_cast<const PhysicalValuesNode&>(node);
+      for (const auto& row : v.rows) {
+        for (const auto& e : row) {
+          if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+            return false;
+          }
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::HASH_JOIN: {
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
+      for (const auto& e : hj.build_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      for (const auto& e : hj.probe_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      if (!PhysicalExprIsPureAndFaultFree(hj.residual_condition.get()) ||
+          !PhysicalExprIsPureAndFaultFree(hj.mark_test_expr.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
+      for (const auto& e : mj.left_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      for (const auto& e : mj.right_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      if (!PhysicalExprIsPureAndFaultFree(mj.residual_condition.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
+      const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
+      if (!PhysicalExprIsPureAndFaultFree(nlj.condition.get()) ||
+          !PhysicalExprIsPureAndFaultFree(nlj.mark_test_expr.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      if (!PhysicalExprIsPureAndFaultFree(inlj.inner_residual_filter.get()) ||
+          !PhysicalExprIsPureAndFaultFree(inlj.residual_condition.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::HASH_AGG: {
+      const auto& a = static_cast<const PhysicalHashAggNode&>(node);
+      for (const auto& g : a.group_by) {
+        if (!PhysicalExprIsPureAndFaultFree(g.get())) {
+          return false;
+        }
+      }
+      for (const auto& ag : a.aggregates) {
+        if (ag == nullptr) {
+          return false;
+        }
+        if (!PhysicalExprIsPureAndFaultFree(ag->filter_expr.get())) {
+          return false;
+        }
+        for (const auto& arg : ag->args) {
+          if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
+            return false;
+          }
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::STREAM_AGG: {
+      const auto& a = static_cast<const PhysicalStreamAggNode&>(node);
+      for (const auto& g : a.group_by) {
+        if (!PhysicalExprIsPureAndFaultFree(g.get())) {
+          return false;
+        }
+      }
+      for (const auto& ag : a.aggregates) {
+        if (ag == nullptr) {
+          return false;
+        }
+        if (!PhysicalExprIsPureAndFaultFree(ag->filter_expr.get())) {
+          return false;
+        }
+        for (const auto& arg : ag->args) {
+          if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
+            return false;
+          }
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::SORT: {
+      const auto& s = static_cast<const PhysicalSortNode&>(node);
+      for (const auto& ob : s.order_by) {
+        if (!PhysicalExprIsPureAndFaultFree(ob.expr.get())) {
+          return false;
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::TOP_N: {
+      const auto& t = static_cast<const PhysicalTopNNode&>(node);
+      for (const auto& ob : t.order_by) {
+        if (!PhysicalExprIsPureAndFaultFree(ob.expr.get())) {
+          return false;
+        }
+      }
+      if (!PhysicalExprIsPureAndFaultFree(t.limit.get()) ||
+          !PhysicalExprIsPureAndFaultFree(t.offset.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::LIMIT: {
+      const auto& l = static_cast<const PhysicalLimitNode&>(node);
+      if (!PhysicalExprIsPureAndFaultFree(l.limit.get()) ||
+          !PhysicalExprIsPureAndFaultFree(l.offset.get())) {
+        return false;
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::WINDOW: {
+      const auto& w = static_cast<const PhysicalWindowNode&>(node);
+      for (const auto& p : w.partition_by) {
+        if (!PhysicalExprIsPureAndFaultFree(p.get())) {
+          return false;
+        }
+      }
+      for (const auto& ob : w.order_by) {
+        if (!PhysicalExprIsPureAndFaultFree(ob.expr.get())) {
+          return false;
+        }
+      }
+      for (const auto& wf : w.windows) {
+        if (wf == nullptr) {
+          return false;
+        }
+        if (!PhysicalExprIsPureAndFaultFree(wf->filter_expr.get())) {
+          return false;
+        }
+        for (const auto& arg : wf->args) {
+          if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
+            return false;
+          }
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::PARTITIONED_TOP_N: {
+      const auto& p = static_cast<const PhysicalPartitionedTopNNode&>(node);
+      for (const auto& pb : p.partition_by) {
+        if (!PhysicalExprIsPureAndFaultFree(pb.get())) {
+          return false;
+        }
+      }
+      for (const auto& ob : p.order_by) {
+        if (!PhysicalExprIsPureAndFaultFree(ob.expr.get())) {
+          return false;
+        }
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::VIRTUAL_SCAN:
+    case PhysicalPlanKind::UNION:
+    case PhysicalPlanKind::SET_OP:
+    case PhysicalPlanKind::CTE_ANCHOR:
+    case PhysicalPlanKind::CTE_SCAN:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
+    case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SORTED_DISTINCT:
+      break;
+  }
+
+  for (const auto& ch : node.children) {
+    if (ch != nullptr && !IsSubtreeSafeForEmptyBuildSkip(*ch, txn)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Unified recursive plan-to-pipeline lowering helper:
 //   - When `allow_m3 == false` (single-pipeline `PipelineBuilder::Build`),
 //     any multi-pipeline operator returns `FEATURE_NOT_SUPPORTED` (`0A000`).
@@ -294,7 +646,8 @@ Status BuildPipelineChain(
     const PhysicalPlanNode** out_source_plan,
     std::vector<std::unique_ptr<PhysicalOperator>>* out_operators,
     std::vector<const PhysicalPlanNode*>* out_op_plans,
-    std::shared_ptr<DmlReturningState>* out_dml_returning_state = nullptr) {
+    std::shared_ptr<DmlReturningState>* out_dml_returning_state = nullptr,
+    std::vector<Pipeline::EmptyBuildGuard>* out_guards = nullptr) {
   auto record_source_plan = [&](const PhysicalPlanNode* p) {
     if (out_source_plan != nullptr) {
       *out_source_plan = p;
@@ -310,18 +663,24 @@ Status BuildPipelineChain(
   // `Distinct`): builds its child pipeline ending in `sink` first, pushes that
   // dependency pipeline onto `*pipelines`, and binds `source` as this
   // downstream pipeline's head.
-  auto emit_breaker = [&](std::unique_ptr<PhysicalSink> sink,
-                          std::unique_ptr<PhysicalSource> source,
-                          std::unique_ptr<PhysicalSource> child_src,
-                          const PhysicalPlanNode* child_src_plan,
-                          std::vector<std::unique_ptr<PhysicalOperator>> c_ops,
-                          std::vector<const PhysicalPlanNode*> c_op_plans) {
-    pipelines->push_back(std::make_unique<Pipeline>(
-        std::move(child_src), std::move(c_ops), std::move(sink),
-        child_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx));
-    *out_source = std::move(source);
-    record_source_plan(&node);
-  };
+  auto emit_breaker =
+      [&](std::unique_ptr<PhysicalSink> sink,
+          std::unique_ptr<PhysicalSource> source,
+          std::unique_ptr<PhysicalSource> child_src,
+          const PhysicalPlanNode* child_src_plan,
+          std::vector<std::unique_ptr<PhysicalOperator>> c_ops,
+          std::vector<const PhysicalPlanNode*> c_op_plans,
+          std::vector<Pipeline::EmptyBuildGuard> c_guards = {}) {
+        auto p = std::make_unique<Pipeline>(
+            std::move(child_src), std::move(c_ops), std::move(sink),
+            child_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx);
+        for (auto& g : c_guards) {
+          p->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+        }
+        pipelines->push_back(std::move(p));
+        *out_source = std::move(source);
+        record_source_plan(&node);
+      };
 
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
@@ -519,7 +878,7 @@ Status BuildPipelineChain(
       return BuildPipelineChain(*anc.children[1], txn, allow_m3, exec_ctx,
                                 telemetry, pipelines, out_source,
                                 out_source_plan, out_operators, out_op_plans,
-                                out_dml_returning_state);
+                                out_dml_returning_state, out_guards);
     }
 
     case PhysicalPlanKind::CTE_SCAN: {
@@ -573,7 +932,7 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *filter.children[0], txn, allow_m3, exec_ctx, telemetry,
               pipelines, out_source, out_source_plan, out_operators,
-              out_op_plans);
+              out_op_plans, nullptr, out_guards);
           !st.ok()) {
         return st;
       }
@@ -594,7 +953,7 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *proj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
-              out_dml_returning_state);
+              out_dml_returning_state, out_guards);
           !st.ok()) {
         return st;
       }
@@ -620,7 +979,8 @@ Status BuildPipelineChain(
       }
       if (Status st = BuildPipelineChain(
               *win.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              out_source, out_source_plan, out_operators, out_op_plans,
+              nullptr, out_guards);
           !st.ok()) {
         return st;
       }
@@ -654,7 +1014,8 @@ Status BuildPipelineChain(
       }
       if (Status st = BuildPipelineChain(
               *agg.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              out_source, out_source_plan, out_operators, out_op_plans,
+              nullptr, out_guards);
           !st.ok()) {
         return st;
       }
@@ -683,7 +1044,8 @@ Status BuildPipelineChain(
       }
       if (Status st = BuildPipelineChain(
               *sd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              out_source, out_source_plan, out_operators, out_op_plans,
+              nullptr, out_guards);
           !st.ok()) {
         return st;
       }
@@ -725,7 +1087,8 @@ Status BuildPipelineChain(
 
       if (Status st = BuildPipelineChain(
               *lim.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              out_source, out_source_plan, out_operators, out_op_plans,
+              nullptr, out_guards);
           !st.ok()) {
         return st;
       }
@@ -779,9 +1142,11 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* child_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> child_ops;
       std::vector<const PhysicalPlanNode*> child_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> child_guards;
       if (Status st = BuildPipelineChain(
               *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &child_src, &child_src_plan, &child_ops, &child_op_plans);
+              &child_src, &child_src_plan, &child_ops, &child_op_plans,
+              nullptr, &child_guards);
           !st.ok()) {
         return st;
       }
@@ -799,7 +1164,7 @@ Status BuildPipelineChain(
             std::make_unique<HashAggSource>(std::move(state),
                                             std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans));
+            std::move(child_op_plans), std::move(child_guards));
       } else if (node.kind == PhysicalPlanKind::SORT) {
         const auto& sort = static_cast<const PhysicalSortNode&>(node);
         auto state = std::make_shared<SortState>(exec_ctx, telemetry, &node);
@@ -809,7 +1174,7 @@ Status BuildPipelineChain(
             std::make_unique<SortSource>(std::move(state),
                                          std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans));
+            std::move(child_op_plans), std::move(child_guards));
       } else if (node.kind == PhysicalPlanKind::TOP_N) {
         const auto& topn = static_cast<const PhysicalTopNNode&>(node);
         auto state = std::make_shared<TopNState>(
@@ -820,7 +1185,7 @@ Status BuildPipelineChain(
             std::make_unique<TopNSource>(std::move(state),
                                          std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans));
+            std::move(child_op_plans), std::move(child_guards));
       } else if (node.kind == PhysicalPlanKind::PARTITIONED_TOP_N) {
         const auto& ptn =
             static_cast<const PhysicalPartitionedTopNNode&>(node);
@@ -835,7 +1200,7 @@ Status BuildPipelineChain(
             std::make_unique<PartitionedTopNSource>(std::move(state),
                                                     std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans));
+            std::move(child_op_plans), std::move(child_guards));
       } else {
         auto state =
             std::make_shared<DistinctState>(exec_ctx, telemetry, &node);
@@ -844,7 +1209,7 @@ Status BuildPipelineChain(
             std::make_unique<DistinctSource>(std::move(state),
                                              std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans));
+            std::move(child_op_plans), std::move(child_guards));
       }
       return Status::Ok();
     }
@@ -902,24 +1267,40 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* build_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
       std::vector<const PhysicalPlanNode*> build_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> build_guards;
       if (Status st = BuildPipelineChain(*hj.children[0], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &build_src, &build_src_plan,
-                                         &build_ops, &build_op_plans);
+                                         &build_ops, &build_op_plans,
+                                         nullptr, &build_guards);
           !st.ok()) {
         return st;
       }
 
-      pipelines->push_back(std::make_unique<Pipeline>(
-          std::move(build_src), std::move(build_ops),
-          std::make_unique<HashJoinBuildSink>(state,
-                                              CloneBoundExprs(hj.build_keys),
-                                              exec_ctx),
-          build_src_plan, std::move(build_op_plans), &node, telemetry,
-          exec_ctx));
+      {
+        auto build_pipe = std::make_unique<Pipeline>(
+            std::move(build_src), std::move(build_ops),
+            std::make_unique<HashJoinBuildSink>(
+                state, CloneBoundExprs(hj.build_keys), exec_ctx),
+            build_src_plan, std::move(build_op_plans), &node, telemetry,
+            exec_ctx);
+        for (auto& g : build_guards) {
+          build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+        }
+        pipelines->push_back(std::move(build_pipe));
+      }
 
       std::unique_ptr<BoundExpr> residual =
           hj.residual_condition ? hj.residual_condition->Clone() : nullptr;
+
+      // Stage-boundary AQE-1 eligibility: `INNER` / `SEMI` joins whose entire
+      // probe subtree is pure, fault-free, MVCC snapshot-compatible, and
+      // non-`SERIALIZABLE` can skip probe dependency pipelines and the probe
+      // pipeline whenever the build hash table finalizes empty.
+      const bool probe_skip_eligible =
+          (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
+          (hj.join_type == JoinType::INNER || hj.join_type == JoinType::SEMI) &&
+          IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], txn);
 
       // 2. Lower `children[1]` (Probe):
       //    - When `!build_outer`, stream probe chunks directly through
@@ -928,13 +1309,24 @@ Status BuildPipelineChain(
       //      `HashJoinProbeSink` and return `HashJoinUnmatchedSource` as the
       //      downstream pipeline head so matched probe tuples AND unmatched
       //      build tuples flow uniformly to all parent operators.
+      const size_t probe_dep_start =
+          (pipelines != nullptr) ? pipelines->size() : 0;
       if (!state->build_outer) {
         if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
                                            exec_ctx, telemetry, pipelines,
                                            out_source, out_source_plan,
-                                           out_operators, out_op_plans);
+                                           out_operators, out_op_plans,
+                                           nullptr, out_guards);
             !st.ok()) {
           return st;
+        }
+        if (probe_skip_eligible && pipelines != nullptr) {
+          for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
+            (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
+          }
+        }
+        if (probe_skip_eligible && out_guards != nullptr) {
+          out_guards->push_back(Pipeline::EmptyBuildGuard{state, &node});
         }
         out_operators->push_back(std::make_unique<HashJoinProbeOp>(
             std::move(state), CloneBoundExprs(hj.probe_keys),
@@ -947,10 +1339,12 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* probe_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> probe_ops;
       std::vector<const PhysicalPlanNode*> probe_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> probe_guards;
       if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &probe_src, &probe_src_plan,
-                                         &probe_ops, &probe_op_plans);
+                                         &probe_ops, &probe_op_plans,
+                                         nullptr, &probe_guards);
           !st.ok()) {
         return st;
       }
@@ -961,7 +1355,7 @@ Status BuildPipelineChain(
               exec_ctx),
           std::make_unique<HashJoinUnmatchedSource>(state, state->output_types),
           std::move(probe_src), probe_src_plan, std::move(probe_ops),
-          std::move(probe_op_plans));
+          std::move(probe_op_plans), std::move(probe_guards));
       return Status::Ok();
     }
 
@@ -1347,6 +1741,7 @@ struct RootPipelineComponents {
   PhysicalUpdate* update_sink = nullptr;
   PhysicalDelete* delete_sink = nullptr;
   std::shared_ptr<DmlReturningState> dml_returning_state;
+  std::vector<Pipeline::EmptyBuildGuard> empty_build_guards;
 };
 
 Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
@@ -1530,7 +1925,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       if (Status st = BuildPipelineChain(
               plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,
               &out->source_plan, &out->ops, &out->op_plans,
-              &out->dml_returning_state);
+              &out->dml_returning_state, &out->empty_build_guards);
           !st.ok()) {
         return st;
       }
@@ -1621,10 +2016,16 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     return st;
   }
 
-  pipelines.push_back(std::make_unique<Pipeline>(
-      std::move(root.source), std::move(root.ops), std::move(root.sink),
-      root.source_plan, std::move(root.op_plans), root.sink_plan,
-      active_telemetry, effective_ctx.get()));
+  {
+    auto root_pipe = std::make_unique<Pipeline>(
+        std::move(root.source), std::move(root.ops), std::move(root.sink),
+        root.source_plan, std::move(root.op_plans), root.sink_plan,
+        active_telemetry, effective_ctx.get());
+    for (auto& g : root.empty_build_guards) {
+      root_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+    }
+    pipelines.push_back(std::move(root_pipe));
+  }
 
   // Unwrap any leading `PhysicalCteAnchorNode`s so `PipelineExecutor::Execute`
   // recognizes non-`RETURNING` DML roots (`INSERT` / `UPDATE` / `DELETE`) and

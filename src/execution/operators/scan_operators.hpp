@@ -559,6 +559,13 @@ struct UnionState {
   std::vector<LogicalType> output_types;
   std::vector<std::vector<Value>> rows;
   bool finalized = false;
+
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(rows.size());
+  }
 };
 
 // Pipeline sink appending one `UNION` branch's tuples into `UnionState`. The

@@ -241,6 +241,7 @@ if(BUILD_TESTING)
     tests/unit/phase4_4b_dphyp_and_pareto_test.cpp
     tests/unit/phase4_5a_eager_agg_and_topn_test.cpp
     tests/unit/phase4_5a_cost_cte_and_multi_index_test.cpp
+    tests/unit/phase4_5b_aqe_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

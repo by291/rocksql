@@ -472,6 +472,17 @@ Status SetOpSink::Finalize() {
   // spilled partition pairs for streaming evaluation in `SetOpSource`.
   if (!state_->spilled) {
     state_->ht.Reset();
+    uint64_t exact_rows = 0;
+    const uint64_t resident =
+        (state_->left_tuples != nullptr) ? state_->left_tuples->RowCount() : 0;
+    for (uint64_t i = 0; i < resident; ++i) {
+      const int64_t copies = ComputeEmitCopies(
+          state_->op, state_->left_counts[i], state_->right_counts[i]);
+      if (copies > 0) {
+        exact_rows += static_cast<uint64_t>(copies);
+      }
+    }
+    state_->in_mem_actual_rows = exact_rows;
   } else {
     const bool is_intersect = IsSetOpIntersect(state_->op);
     for (size_t p = 0; p < state_->left_partitions.size(); ++p) {

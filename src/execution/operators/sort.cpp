@@ -469,6 +469,7 @@ Status SortSink::Finalize() {
                        });
     }
 
+    state_->total_rows = n;
     state_->ReportTelemetry();
     state_->finalized = true;
     return Status::Ok();
@@ -510,6 +511,11 @@ Status SortSink::Finalize() {
     }
   }
 
+  uint64_t spilled_total = 0;
+  for (const SortState::SortRun& run : state_->runs) {
+    spilled_total += run.row_count;
+  }
+  state_->total_rows = spilled_total;
   state_->ReportTelemetry();
   state_->finalized = true;
   return Status::Ok();

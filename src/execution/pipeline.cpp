@@ -111,6 +111,16 @@ void PipelineTelemetryTable::AddRfFilteredRows(const PhysicalPlanNode* node,
   records[idx].rf_filtered_rows += rows;
 }
 
+void PipelineTelemetryTable::RecordAqeAction(const PhysicalPlanNode* node,
+                                             uint8_t aqe_flag) {
+  if (node == nullptr || aqe_flag == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].aqe_flags |= aqe_flag;
+}
+
 }  // namespace detail
 
 // =============================================================================
@@ -193,6 +203,7 @@ Pipeline::Pipeline(Pipeline&& other) noexcept
       op_plan_nodes_(std::move(other.op_plan_nodes_)),
       sink_plan_node_(other.sink_plan_node_),
       telemetry_(other.telemetry_),
+      empty_build_guards_(std::move(other.empty_build_guards_)),
       execute_called_(other.execute_called_),
       stream_(std::move(other.stream_)) {
   other.exec_ctx_ = nullptr;
@@ -216,6 +227,7 @@ Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
   op_plan_nodes_ = std::move(other.op_plan_nodes_);
   sink_plan_node_ = other.sink_plan_node_;
   telemetry_ = other.telemetry_;
+  empty_build_guards_ = std::move(other.empty_build_guards_);
   execute_called_ = other.execute_called_;
   stream_ = std::move(other.stream_);
 
@@ -966,6 +978,27 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
   return sink_->Finalize();
 }
 
+bool Pipeline::CheckEmptyBuildShortCircuit() noexcept {
+  if (empty_build_guards_.empty() ||
+      (exec_ctx_ != nullptr && !exec_ctx_->enable_aqe)) {
+    return false;
+  }
+  for (const EmptyBuildGuard& guard : empty_build_guards_) {
+    if (guard.state != nullptr && guard.state->build_finalized &&
+        !guard.state->spilled &&
+        (guard.state->total_build_rows == 0 ||
+         guard.state->build_ht.Empty())) {
+      if (telemetry_ != nullptr && guard.plan_node != nullptr) {
+        telemetry_->RecordAqeAction(
+            guard.plan_node,
+            static_cast<uint8_t>(AqeActionFlags::EMPTY_BUILD_SKIP));
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 Status Pipeline::Execute() {
   if (stream_.initialized) {
     return Status::Error(
@@ -1004,12 +1037,57 @@ Status Pipeline::Execute() {
     }
   } pipeline_close_guard{source_.get(), &operators_};
 
+  // Stage-boundary AQE-1: short-circuit safe probe pipelines whose `INNER` /
+  // `SEMI` build stage finalized with 0 valid hash keys, jumping straight to
+  // `sink_->Finalize()` so ungrouped aggregates (`COUNT(*) -> 0`) still emit.
+  if (CheckEmptyBuildShortCircuit()) {
+    if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
+      const auto t0 = std::chrono::steady_clock::now();
+      Status fin_st = sink_->Finalize();
+      const auto t1 = std::chrono::steady_clock::now();
+      const double ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
+      telemetry_->AddStats(sink_plan_node_, /*rows=*/0, ms);
+      return fin_st;
+    }
+    return sink_->Finalize();
+  }
+
   // Morsel-driven parallel execution fast path when enabled by session GUC and
   // all stages satisfy the strict allow-list + expression safety checks.
   if (CanParallelizePipeline()) {
-    const uint32_t num_workers = std::min<uint32_t>(
+    uint32_t num_workers = std::min<uint32_t>(
         exec_ctx_->max_parallel_workers,
         exec_ctx_->parallel_executor->max_concurrency());
+
+    // Stage-boundary AQE-4: dynamically size DOP for materialized `CteScan`
+    // stages from exact finalized `CteMaterializeState::total_rows`, avoiding
+    // thread-spawn overhead on small stages while scaling up large stages.
+    if (exec_ctx_->enable_aqe) {
+      if (const auto* cte_scan =
+              dynamic_cast<const CteScanSource*>(source_.get())) {
+        if (auto actual_rows_opt = cte_scan->ActualMaterializedRows();
+            actual_rows_opt.has_value()) {
+          const uint64_t threshold = static_cast<uint64_t>(
+              std::max(1.0, exec_ctx_->min_parallel_rows));
+          uint32_t adaptive_workers = 1;
+          if (*actual_rows_opt >= threshold) {
+            const uint64_t desired =
+                std::max<uint64_t>(2, *actual_rows_opt / threshold);
+            adaptive_workers =
+                static_cast<uint32_t>(std::min<uint64_t>(num_workers, desired));
+          }
+          if (adaptive_workers != num_workers && telemetry_ != nullptr &&
+              source_plan_node_ != nullptr) {
+            telemetry_->RecordAqeAction(
+                source_plan_node_,
+                static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
+          }
+          num_workers = adaptive_workers;
+        }
+      }
+    }
+
     if (num_workers > 1) {
       return ExecuteParallel(num_workers);
     }
@@ -1208,6 +1286,14 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Pipeline::PullNextChunk called with null source");
+    }
+
+    // Stage-boundary AQE-1 short-circuit for streaming portals (checked once
+    // on first pull so telemetry is never double-recorded).
+    if (CheckEmptyBuildShortCircuit()) {
+      stream_.initialized = true;
+      CloseStream();
+      return SourceResult::FINISHED;
     }
 
     stream_.source_chunk.Initialize(source_->OutputTypes(),

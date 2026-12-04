@@ -1582,6 +1582,28 @@ void AppendPlanLines(
     if (!never_executed && tel->rf_filtered_rows > 0) {
       fmt::format_to(out, " (rf_filtered={})", tel->rf_filtered_rows);
     }
+    if (!never_executed && tel->aqe_flags != 0) {
+      std::vector<std::string_view> actions;
+      if ((tel->aqe_flags &
+           static_cast<uint8_t>(AqeActionFlags::EMPTY_BUILD_SKIP)) != 0) {
+        actions.emplace_back("empty-build-skip");
+      }
+      if ((tel->aqe_flags &
+           static_cast<uint8_t>(AqeActionFlags::INLJ_TO_HASHJOIN)) != 0) {
+        actions.emplace_back("inlj-to-hashjoin");
+      }
+      if ((tel->aqe_flags &
+           static_cast<uint8_t>(AqeActionFlags::BUILD_PROBE_SWAP)) != 0) {
+        actions.emplace_back("build-probe-swap");
+      }
+      if ((tel->aqe_flags &
+           static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED)) != 0) {
+        actions.emplace_back("dop-adjusted");
+      }
+      if (!actions.empty()) {
+        fmt::format_to(out, " (aqe=[{}])", fmt::join(actions, ", "));
+      }
+    }
   }
 
   // Emit each attached `InitPlan N` / `SubPlan N` tree directly beneath its

@@ -179,6 +179,10 @@ struct ExecContext {
   ParallelExecutor* parallel_executor = nullptr;
   uint32_t max_parallel_workers = 0;
   bool enable_runtime_filter = true;
+  bool enable_aqe = true;
+  double min_parallel_rows = 4096.0;
+  bool enable_hashjoin = true;
+  bool enable_seqscan = true;
   std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
 
   // Checks whether the active statement has been user-cancelled (`57014`),

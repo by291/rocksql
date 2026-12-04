@@ -43,6 +43,7 @@ namespace rocksql {
 
 class Catalog;
 class Transaction;
+struct HashJoinState;
 
 namespace detail {
 
@@ -64,6 +65,7 @@ struct PipelineTelemetryTable {
                          uint32_t spill_runs_delta);
   void RecordWorkersUsed(const PhysicalPlanNode* node, uint32_t workers);
   void AddRfFilteredRows(const PhysicalPlanNode* node, uint64_t rows);
+  void RecordAqeAction(const PhysicalPlanNode* node, uint8_t aqe_flag);
 
  private:
   size_t RegisterLocked(const PhysicalPlanNode* node);
@@ -141,6 +143,23 @@ class Pipeline {
     exec_ctx_ = exec_ctx;
   }
 
+  // Stage-boundary AQE-1 guard: when `state` belongs to an `INNER` / `SEMI`
+  // `HashJoin` whose build side finalized with 0 valid hash keys, this
+  // pipeline skips scanning/executing its probe prefix and jumps directly to
+  // `sink_->Finalize()` (or `FINISHED` in streaming mode).
+  struct EmptyBuildGuard {
+    std::shared_ptr<HashJoinState> state;
+    const PhysicalPlanNode* plan_node = nullptr;
+  };
+
+  void AddEmptyBuildGuard(std::shared_ptr<HashJoinState> state,
+                          const PhysicalPlanNode* plan_node) {
+    if (state != nullptr) {
+      empty_build_guards_.push_back(
+          EmptyBuildGuard{std::move(state), plan_node});
+    }
+  }
+
  private:
   // Persistent per-stage cursor state enabling `PullNextChunk()` to pause and
   // resume cleanly across arbitrary chains of `Filter`, `Projection`, `Limit`,
@@ -162,6 +181,7 @@ class Pipeline {
                                             std::vector<DataChunk>* op_chunks,
                                             size_t* finished_cutoff);
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
+  [[nodiscard]] bool CheckEmptyBuildShortCircuit() noexcept;
   [[nodiscard]] Status ExecuteParallel(uint32_t num_workers);
 
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
@@ -177,6 +197,7 @@ class Pipeline {
   std::vector<const PhysicalPlanNode*> op_plan_nodes_;
   const PhysicalPlanNode* sink_plan_node_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  std::vector<EmptyBuildGuard> empty_build_guards_;
 
   bool execute_called_ = false;
   StreamState stream_;

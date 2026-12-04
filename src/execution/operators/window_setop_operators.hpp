@@ -70,6 +70,12 @@ struct SetOpState {
   void ResetActiveInMemory() noexcept;
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized || spilled) {
+      return std::nullopt;
+    }
+    return in_mem_actual_rows;
+  }
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -92,6 +98,7 @@ struct SetOpState {
   std::vector<SequentialSpillFile> right_partitions;
   std::vector<PendingPartition> pending_partitions;
 
+  uint64_t in_mem_actual_rows = 0;
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool spilled = false;

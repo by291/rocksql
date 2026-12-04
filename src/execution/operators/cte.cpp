@@ -323,6 +323,20 @@ void CteScanSource::Close() noexcept {
   closed_ = true;
 }
 
+std::optional<uint64_t> CteScanSource::ActualMaterializedRows() const noexcept {
+  if (state_ != nullptr) {
+    return state_->ActualOutputRows();
+  }
+  if (exec_ctx_ == nullptr || exec_ctx_->cte_registry == nullptr) {
+    return std::nullopt;
+  }
+  auto it = exec_ctx_->cte_registry->find(cte_id_);
+  if (it == exec_ctx_->cte_registry->end() || it->second == nullptr) {
+    return std::nullopt;
+  }
+  return it->second->ActualOutputRows();
+}
+
 // =============================================================================
 // Parallel CteScan (`CteScanGlobalState` & `CteScanWorkerSource`)
 // =============================================================================

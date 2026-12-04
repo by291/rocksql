@@ -62,6 +62,12 @@ struct DistinctState {
 
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized || spilled || !pending_partitions.empty()) {
+      return std::nullopt;
+    }
+    return (tuples != nullptr) ? tuples->RowCount() : uint64_t{0};
+  }
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -261,6 +267,14 @@ struct HashAggState {
   // prepends `INT4 set_id` for `GROUPING SETS / ROLLUP / CUBE / ()`).
   [[nodiscard]] size_t NumKeyCols() const noexcept {
     return num_group_cols + (has_set_id_col ? 1 : 0);
+  }
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized || spilled || resident_flushed_to_partial ||
+        !pending_partitions.empty()) {
+      return std::nullopt;
+    }
+    return (active_results != nullptr) ? active_results->RowCount()
+                                       : uint64_t{0};
   }
 
   RowLayout group_layout;

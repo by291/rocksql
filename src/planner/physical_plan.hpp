@@ -33,6 +33,16 @@ struct PhysicalPlanNode;
 // `loops` counts how many times the operator's owning plan tree was invoked
 // (`1` for top-level operators, `0` for unexecuted/short-circuited subplans,
 // `N` for correlated subplans executed across `N` outer rows).
+// Bitmask of Stage-Boundary AQE (Phase 4.5b) adaptive actions recorded on an
+// operator during `EXPLAIN ANALYZE` execution.
+enum class AqeActionFlags : uint8_t {
+  NONE = 0,
+  EMPTY_BUILD_SKIP = 1u << 0,
+  INLJ_TO_HASHJOIN = 1u << 1,
+  BUILD_PROBE_SWAP = 1u << 2,
+  DOP_ADJUSTED = 1u << 3,
+};
+
 struct OperatorTelemetry {
   const PhysicalPlanNode* plan_node = nullptr;
   uint64_t actual_rows = 0;
@@ -43,6 +53,7 @@ struct OperatorTelemetry {
   uint32_t spill_runs = 0;
   uint32_t workers_used = 0;
   uint64_t rf_filtered_rows = 0;
+  uint8_t aqe_flags = 0;
 };
 
 // Discriminator for physical plan nodes.

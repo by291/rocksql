@@ -2475,7 +2475,11 @@ Result<QueryResult> Session::ExecutePlanInTxn(
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
       gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter);
+      gucs_.effective.optimizer.toggles.enable_runtime_filter,
+      gucs_.effective.enable_aqe,
+      gucs_.effective.optimizer.cost.min_parallel_rows,
+      gucs_.effective.optimizer.toggles.enable_hashjoin,
+      gucs_.effective.optimizer.toggles.enable_seqscan);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,

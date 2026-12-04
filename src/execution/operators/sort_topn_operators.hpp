@@ -83,6 +83,12 @@ struct SortState {
 
   // Returns the primary writable spill file (lazily creating slot 0).
   [[nodiscard]] SequentialSpillFile& ActiveSpillFile();
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized) {
+      return std::nullopt;
+    }
+    return total_rows;
+  }
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -106,6 +112,7 @@ struct SortState {
   std::vector<std::unique_ptr<MergeCursor>> merge_cursors;
   std::vector<size_t> merge_heap;
 
+  uint64_t total_rows = 0;
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
@@ -217,6 +224,39 @@ struct TopNState {
   // Releases heap buffers, fallback sort cursors/spill files, and flushes final
   // telemetry. Idempotent and safe on early termination or error.
   void Cleanup() noexcept;
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized) {
+      return std::nullopt;
+    }
+    if (mode == Mode::ZERO_LIMIT) {
+      return uint64_t{0};
+    }
+    if (mode == Mode::HEAP) {
+      return (sorted_end >= sorted_cursor)
+                 ? static_cast<uint64_t>(sorted_end - sorted_cursor)
+                 : uint64_t{0};
+    }
+    if (fallback_sort == nullptr) {
+      return std::nullopt;
+    }
+    auto total_opt = fallback_sort->ActualOutputRows();
+    if (!total_opt.has_value()) {
+      return std::nullopt;
+    }
+    const uint64_t total = *total_opt;
+    const uint64_t off =
+        (offset_val > 0) ? static_cast<uint64_t>(offset_val) : uint64_t{0};
+    if (off >= total) {
+      return uint64_t{0};
+    }
+    uint64_t rem = total - off;
+    if (limit_opt.has_value()) {
+      const uint64_t lim = (*limit_opt > 0) ? static_cast<uint64_t>(*limit_opt)
+                                            : uint64_t{0};
+      rem = std::min(rem, lim);
+    }
+    return rem;
+  }
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -247,6 +287,7 @@ struct TopNState {
   std::shared_ptr<SortState> fallback_sort;
   std::unique_ptr<SortSource> fallback_source;
 
+  uint64_t total_rows = 0;
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
@@ -375,6 +416,12 @@ struct PartitionedTopNState {
   void ReleaseInMemoryState() noexcept;
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized || mode != Mode::IN_MEMORY) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(finalized_rows.size());
+  }
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -411,6 +458,7 @@ struct PartitionedTopNState {
   // External spill fallback sort state (`telemetry = nullptr`).
   std::shared_ptr<SortState> fallback_sort;
 
+  uint64_t total_rows = 0;
   uint64_t reported_spilled_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;

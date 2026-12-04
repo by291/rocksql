@@ -77,7 +77,11 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                          : std::string_view{},
         (db_ != nullptr) ? db_->parallel_executor() : nullptr,
         gucs_.effective.optimizer.max_parallel_workers,
-        gucs_.effective.optimizer.toggles.enable_runtime_filter);
+        gucs_.effective.optimizer.toggles.enable_runtime_filter,
+        gucs_.effective.enable_aqe,
+        gucs_.effective.optimizer.cost.min_parallel_rows,
+        gucs_.effective.optimizer.toggles.enable_hashjoin,
+        gucs_.effective.optimizer.toggles.enable_seqscan);
     exec_ctx.params = bound_params;
 
     auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
@@ -245,7 +249,11 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
       gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter);
+      gucs_.effective.optimizer.toggles.enable_runtime_filter,
+      gucs_.effective.enable_aqe,
+      gucs_.effective.optimizer.cost.min_parallel_rows,
+      gucs_.effective.optimizer.toggles.enable_hashjoin,
+      gucs_.effective.optimizer.toggles.enable_seqscan);
   temp_ctx.params = bound_params;
 
   auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
@@ -330,7 +338,11 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
       gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter);
+      gucs_.effective.optimizer.toggles.enable_runtime_filter,
+      gucs_.effective.enable_aqe,
+      gucs_.effective.optimizer.cost.min_parallel_rows,
+      gucs_.effective.optimizer.toggles.enable_hashjoin,
+      gucs_.effective.optimizer.toggles.enable_seqscan);
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();

@@ -67,6 +67,12 @@ struct CteMaterializeState {
   [[nodiscard]] Status SpillResidentToDisk();
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
+  [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
+    if (!finalized) {
+      return std::nullopt;
+    }
+    return total_rows;
+  }
 
   MemoryTracker tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -134,6 +140,9 @@ class CteScanSource final : public PhysicalSource {
       const;
   [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
       std::shared_ptr<CteScanGlobalState> global_state) const;
+  // Looks up exact materialized row count directly via `exec_ctx_->cte_registry`
+  // so `Pipeline::Execute()` can inspect it before the first `GetData()` call.
+  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows() const noexcept;
 
  private:
   uint64_t cte_id_ = 0;

@@ -692,6 +692,32 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   if (stmt.name == "enable_multi_index_scan") {
     return apply_optimizer_bool_guc(&OptimizerToggles::enable_multi_index_scan);
   }
+  if (stmt.name == "enable_aqe" || stmt.name == "enable_psp_cache") {
+    const bool is_aqe = (stmt.name == "enable_aqe");
+    bool new_val = is_aqe ? reset_gucs_.enable_aqe : reset_gucs_.enable_psp_cache;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_val = parsed.value();
+    }
+    if (persist_session) {
+      if (is_aqe) {
+        gucs_.session.enable_aqe = new_val;
+      } else {
+        gucs_.session.enable_psp_cache = new_val;
+      }
+    }
+    if (apply_effective) {
+      if (is_aqe) {
+        gucs_.effective.enable_aqe = new_val;
+      } else {
+        gucs_.effective.enable_psp_cache = new_val;
+      }
+    }
+    return QueryResult{.command_tag = tag};
+  }
 
   auto apply_optimizer_cfg_bool_guc = [&](bool OptimizerConfig::* field)
       -> Result<QueryResult> {
@@ -885,6 +911,10 @@ Result<QueryResult> Session::ExecuteShowGuc(
   } else if (stmt.name == "enable_multi_index_scan") {
     val = gucs_.effective.optimizer.toggles.enable_multi_index_scan ? "on"
                                                                     : "off";
+  } else if (stmt.name == "enable_aqe") {
+    val = gucs_.effective.enable_aqe ? "on" : "off";
+  } else if (stmt.name == "enable_psp_cache") {
+    val = gucs_.effective.enable_psp_cache ? "on" : "off";
   } else if (stmt.name == "enable_extended_stats") {
     val = gucs_.effective.optimizer.enable_extended_stats ? "on" : "off";
   } else if (stmt.name == "enable_exponential_backoff") {
