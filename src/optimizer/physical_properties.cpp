@@ -166,8 +166,12 @@ bool OrderSatisfies(const PhysicalProperties& provided,
     return false;
   };
 
+  const size_t strict_end =
+      std::min(required.strict_prefix_count, required.keys.size());
+
   size_t prov_idx = 0;
-  for (const OrderKey& req : required.keys) {
+  for (size_t req_i = 0; req_i < strict_end; ++req_i) {
+    const OrderKey& req = required.keys[req_i];
     if (!req.binding.IsValid()) {
       return false;
     }
@@ -216,6 +220,64 @@ bool OrderSatisfies(const PhysicalProperties& provided,
 
     matched_keys.push_back(req.binding);
     ++prov_idx;
+  }
+
+  // Optional unordered grouping tail `[strict_end, required.keys.size())`
+  // pushed by `StreamAgg` / `SortedDistinct`: remaining distinct non-constant
+  // keys may match the next non-constant provided keys in ANY permutation,
+  // ANY direction, and ANY NULL placement.
+  if (strict_end < required.keys.size()) {
+    std::vector<ColumnBinding> remaining_tail;
+    remaining_tail.reserve(required.keys.size() - strict_end);
+    for (size_t req_i = strict_end; req_i < required.keys.size(); ++req_i) {
+      const ColumnBinding b = required.keys[req_i].binding;
+      if (!b.IsValid()) {
+        return false;
+      }
+      if (IsBindingConstantInProps(provided, b) || already_matched(b)) {
+        continue;
+      }
+      bool dup = false;
+      for (const ColumnBinding& existing : remaining_tail) {
+        if (existing == b || provided.eq_classes.AreEquivalent(existing, b)) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        remaining_tail.push_back(b);
+      }
+    }
+
+    while (!remaining_tail.empty()) {
+      while (prov_idx < provided.order.keys.size() &&
+             (IsBindingConstantInProps(provided,
+                                       provided.order.keys[prov_idx].binding) ||
+              already_matched(provided.order.keys[prov_idx].binding))) {
+        ++prov_idx;
+      }
+      if (prov_idx >= provided.order.keys.size()) {
+        return false;
+      }
+
+      const ColumnBinding prov_b = provided.order.keys[prov_idx].binding;
+      size_t found_idx = remaining_tail.size();
+      for (size_t i = 0; i < remaining_tail.size(); ++i) {
+        if (remaining_tail[i] == prov_b ||
+            provided.eq_classes.AreEquivalent(remaining_tail[i], prov_b)) {
+          found_idx = i;
+          break;
+        }
+      }
+      if (found_idx == remaining_tail.size()) {
+        return false;
+      }
+
+      matched_keys.push_back(remaining_tail[found_idx]);
+      remaining_tail.erase(remaining_tail.begin() +
+                           static_cast<std::ptrdiff_t>(found_idx));
+      ++prov_idx;
+    }
   }
 
   return true;
@@ -478,8 +540,10 @@ OrderSpec MapRequiredOrderThroughProjection(const LogicalProjection& proj,
 
   OrderSpec child_req;
   child_req.keys.reserve(required.keys.size());
+  size_t mapped_strict = 0;
 
-  for (const OrderKey& req : required.keys) {
+  for (size_t i = 0; i < required.keys.size(); ++i) {
+    const OrderKey& req = required.keys[i];
     const auto it = out_pos.find(req.binding);
     if (it == out_pos.end() || it->second >= proj.expressions.size()) {
       return {};
@@ -489,6 +553,9 @@ OrderSpec MapRequiredOrderThroughProjection(const LogicalProjection& proj,
     if (const auto* ref = AsDirectValidColRef(expr)) {
       child_req.keys.push_back(
           OrderKey{ref->binding, req.is_desc, req.nulls_first});
+      if (i < required.strict_prefix_count) {
+        ++mapped_strict;
+      }
       continue;
     }
 
@@ -499,6 +566,10 @@ OrderSpec MapRequiredOrderThroughProjection(const LogicalProjection& proj,
     // Required key maps to a non-column computed expression: child ordering
     // cannot eliminate the enclosing Sort, so return an empty requirement.
     return {};
+  }
+
+  if (required.strict_prefix_count < required.keys.size()) {
+    child_req.strict_prefix_count = mapped_strict;
   }
 
   return child_req;
@@ -523,6 +594,7 @@ OrderSpec MapRequiredOrderThroughSubquery(const LogicalSubquery& sub,
 
   OrderSpec child_req;
   child_req.keys.reserve(required.keys.size());
+  child_req.strict_prefix_count = required.strict_prefix_count;
   for (const OrderKey& req : required.keys) {
     const auto it = sub_to_child.find(req.binding);
     if (it == sub_to_child.end()) {
@@ -1178,6 +1250,436 @@ PhysicalProperties PropagateMergeJoinProperties(
                                       key_order_specs[i].nulls_first});
   }
   return out;
+}
+
+// =============================================================================
+// Streaming Ordered Aggregation (`StreamAgg`) & `SortedDistinct` Helpers
+// =============================================================================
+
+bool GroupByOrderSatisfied(
+    const PhysicalProperties& provided,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by,
+    std::vector<size_t>* out_perm,
+    std::vector<OrderKey>* out_matched_keys) noexcept {
+  if (group_by.empty()) {
+    return false;
+  }
+
+  struct PendingGbKey {
+    ColumnBinding binding;
+    size_t gb_index = 0;
+  };
+
+  std::vector<PendingGbKey> remaining;
+  remaining.reserve(group_by.size());
+  std::vector<size_t> skipped_indices;
+
+  for (size_t i = 0; i < group_by.size(); ++i) {
+    const BoundExpr* expr = group_by[i].get();
+    if (IsStrictConstantOrParam(expr)) {
+      skipped_indices.push_back(i);
+      continue;
+    }
+    const auto* ref = AsDirectValidColRef(expr);
+    if (ref == nullptr) {
+      return false;
+    }
+    if (IsBindingConstantInProps(provided, ref->binding)) {
+      skipped_indices.push_back(i);
+      continue;
+    }
+
+    bool dup = false;
+    for (const PendingGbKey& existing : remaining) {
+      if (existing.binding == ref->binding ||
+          provided.eq_classes.AreEquivalent(existing.binding, ref->binding)) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      skipped_indices.push_back(i);
+    } else {
+      remaining.push_back(PendingGbKey{ref->binding, i});
+    }
+  }
+
+  std::vector<ColumnBinding> matched_bindings;
+  matched_bindings.reserve(remaining.size());
+  std::vector<size_t> perm;
+  if (out_perm != nullptr) {
+    perm.reserve(group_by.size());
+  }
+  std::vector<OrderKey> matched_keys;
+  if (out_matched_keys != nullptr) {
+    matched_keys.reserve(remaining.size());
+  }
+
+  auto already_matched = [&](ColumnBinding b) noexcept -> bool {
+    for (const ColumnBinding& prev : matched_bindings) {
+      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  size_t prov_idx = 0;
+  while (!remaining.empty()) {
+    while (prov_idx < provided.order.keys.size() &&
+           (IsBindingConstantInProps(provided,
+                                     provided.order.keys[prov_idx].binding) ||
+            already_matched(provided.order.keys[prov_idx].binding))) {
+      ++prov_idx;
+    }
+    if (prov_idx >= provided.order.keys.size()) {
+      return false;
+    }
+
+    const OrderKey& prov = provided.order.keys[prov_idx];
+    size_t found_idx = remaining.size();
+    for (size_t i = 0; i < remaining.size(); ++i) {
+      if (remaining[i].binding == prov.binding ||
+          provided.eq_classes.AreEquivalent(remaining[i].binding,
+                                            prov.binding)) {
+        found_idx = i;
+        break;
+      }
+    }
+    if (found_idx == remaining.size()) {
+      return false;
+    }
+
+    matched_bindings.push_back(remaining[found_idx].binding);
+    if (out_perm != nullptr) {
+      perm.push_back(remaining[found_idx].gb_index);
+    }
+    if (out_matched_keys != nullptr) {
+      matched_keys.push_back(
+          OrderKey{remaining[found_idx].binding, prov.is_desc,
+                   prov.nulls_first});
+    }
+    remaining.erase(remaining.begin() +
+                    static_cast<std::ptrdiff_t>(found_idx));
+    ++prov_idx;
+  }
+
+  if (out_perm != nullptr) {
+    for (size_t idx : skipped_indices) {
+      perm.push_back(idx);
+    }
+    *out_perm = std::move(perm);
+  }
+  if (out_matched_keys != nullptr) {
+    *out_matched_keys = std::move(matched_keys);
+  }
+  return true;
+}
+
+OrderSpec BuildGroupByRequiredOrder(const LogicalAggregate& agg,
+                                    const OrderSpec& parent_req) {
+  if (agg.group_by.empty()) {
+    return {};
+  }
+
+  // Extract direct non-constant child bindings along with their corresponding
+  // aggregate output bindings (`agg.bindings[i]`).
+  struct GbEntry {
+    ColumnBinding child_binding;
+    ColumnBinding out_binding;
+  };
+  std::vector<GbEntry> entries;
+  entries.reserve(agg.group_by.size());
+
+  for (size_t i = 0; i < agg.group_by.size(); ++i) {
+    const BoundExpr* expr = agg.group_by[i].get();
+    if (IsStrictConstantOrParam(expr)) {
+      continue;
+    }
+    const auto* ref = AsDirectValidColRef(expr);
+    if (ref == nullptr) {
+      return {};
+    }
+    const ColumnBinding out_b =
+        (i < agg.bindings.size()) ? agg.bindings[i] : ColumnBinding{};
+    entries.push_back(GbEntry{ref->binding, out_b});
+  }
+
+  if (entries.empty()) {
+    return {};
+  }
+
+  OrderSpec req;
+  req.keys.reserve(entries.size());
+
+  auto child_already_emitted = [&](ColumnBinding cb) noexcept -> bool {
+    for (const OrderKey& k : req.keys) {
+      if (k.binding == cb) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Align leading strict keys with `parent_req` whenever `parent_req` orders
+  // by `agg`'s group-by output bindings, so `StreamAgg` eliminates the outer
+  // `Sort` / `TopN` in one pass!
+  size_t strict_matched = 0;
+  for (size_t i = 0; i < parent_req.keys.size(); ++i) {
+    const OrderKey& pk = parent_req.keys[i];
+    size_t match_idx = entries.size();
+    for (size_t j = 0; j < entries.size(); ++j) {
+      if (entries[j].out_binding.IsValid() &&
+          entries[j].out_binding == pk.binding) {
+        match_idx = j;
+        break;
+      }
+    }
+    if (match_idx == entries.size()) {
+      break;
+    }
+    if (!child_already_emitted(entries[match_idx].child_binding)) {
+      req.keys.push_back(OrderKey{entries[match_idx].child_binding, pk.is_desc,
+                                  pk.nulls_first});
+      if (i < parent_req.strict_prefix_count) {
+        ++strict_matched;
+      }
+    }
+  }
+
+  // Append all remaining distinct non-constant group-by bindings as an
+  // unordered grouping tail (satisfied by any permutation / direction).
+  for (const GbEntry& e : entries) {
+    if (!child_already_emitted(e.child_binding)) {
+      req.keys.push_back(OrderKey{e.child_binding, /*is_desc=*/false,
+                                  /*nulls_first=*/false});
+    }
+  }
+
+  req.strict_prefix_count = strict_matched;
+  return req;
+}
+
+PhysicalProperties PropagateStreamAggProperties(
+    const PhysicalProperties& child_props, const LogicalAggregate& agg) {
+  PhysicalProperties out;
+  const size_t num_gb = std::min(agg.group_by.size(), agg.bindings.size());
+  if (num_gb == 0) {
+    return out;
+  }
+
+  std::vector<const BoundColumnRefExpr*> gb_refs(num_gb, nullptr);
+  for (size_t i = 0; i < num_gb; ++i) {
+    const BoundExpr* expr = agg.group_by[i].get();
+    const ColumnBinding out_b = agg.bindings[i];
+    if (!out_b.IsValid()) {
+      continue;
+    }
+
+    if (IsStrictConstantOrParam(expr)) {
+      out.constant_bindings.insert(out_b);
+      if (expr != nullptr && expr->kind == BoundExprKind::CONSTANT &&
+          !static_cast<const BoundConstantExpr&>(*expr).value.IsNull()) {
+        out.non_null_bindings.insert(out_b);
+      }
+      continue;
+    }
+
+    const auto* ref = AsDirectValidColRef(expr);
+    if (ref == nullptr) {
+      continue;
+    }
+    gb_refs[i] = ref;
+
+    if (IsBindingConstantInProps(child_props, ref->binding)) {
+      out.constant_bindings.insert(out_b);
+    }
+    if (IsBindingNonNullInProps(child_props, ref->binding)) {
+      out.non_null_bindings.insert(out_b);
+    }
+  }
+
+  // Propagate equivalence classes between group-by output columns that share
+  // identical or EC-equivalent child bindings.
+  for (size_t i = 0; i < num_gb; ++i) {
+    if (gb_refs[i] == nullptr || !agg.bindings[i].IsValid()) {
+      continue;
+    }
+    for (size_t j = i + 1; j < num_gb; ++j) {
+      if (gb_refs[j] == nullptr || !agg.bindings[j].IsValid()) {
+        continue;
+      }
+      if (gb_refs[i]->binding == gb_refs[j]->binding ||
+          child_props.eq_classes.AreEquivalent(gb_refs[i]->binding,
+                                               gb_refs[j]->binding)) {
+        out.eq_classes.AddColumnEquality(
+            agg.bindings[i], gb_refs[i]->return_type, gb_refs[i]->col_name,
+            agg.bindings[j], gb_refs[j]->return_type, gb_refs[j]->col_name);
+      }
+    }
+  }
+
+  // Project the leading non-constant prefix of `child_props.order` onto the
+  // matched `group_by` output bindings, preserving exact direction and NULL
+  // ordering. Stop at the first non-constant child order key not represented
+  // in `group_by` (trailing non-group keys collapse inside each group).
+  std::unordered_set<ColumnBinding> emitted;
+  for (const OrderKey& ck : child_props.order.keys) {
+    if (IsBindingConstantInProps(child_props, ck.binding)) {
+      continue;
+    }
+    size_t match_i = num_gb;
+    for (size_t i = 0; i < num_gb; ++i) {
+      if (gb_refs[i] == nullptr || !agg.bindings[i].IsValid()) {
+        continue;
+      }
+      if (gb_refs[i]->binding == ck.binding ||
+          child_props.eq_classes.AreEquivalent(gb_refs[i]->binding,
+                                               ck.binding)) {
+        match_i = i;
+        break;
+      }
+    }
+    if (match_i == num_gb) {
+      break;
+    }
+    if (emitted.insert(agg.bindings[match_i]).second) {
+      out.order.keys.push_back(
+          OrderKey{agg.bindings[match_i], ck.is_desc, ck.nulls_first});
+    }
+  }
+
+  return out;
+}
+
+bool DistinctOrderSatisfied(
+    const PhysicalProperties& provided,
+    const std::vector<ColumnBinding>& output_bindings) noexcept {
+  std::vector<ColumnBinding> remaining;
+  remaining.reserve(output_bindings.size());
+  for (const ColumnBinding& b : output_bindings) {
+    if (!b.IsValid()) {
+      return false;
+    }
+    if (IsBindingConstantInProps(provided, b)) {
+      continue;
+    }
+    bool dup = false;
+    for (const ColumnBinding& existing : remaining) {
+      if (existing == b || provided.eq_classes.AreEquivalent(existing, b)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      remaining.push_back(b);
+    }
+  }
+
+  std::vector<ColumnBinding> matched;
+  matched.reserve(remaining.size());
+  auto already_matched = [&](ColumnBinding b) noexcept -> bool {
+    for (const ColumnBinding& prev : matched) {
+      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  size_t prov_idx = 0;
+  while (!remaining.empty()) {
+    while (prov_idx < provided.order.keys.size() &&
+           (IsBindingConstantInProps(provided,
+                                     provided.order.keys[prov_idx].binding) ||
+            already_matched(provided.order.keys[prov_idx].binding))) {
+      ++prov_idx;
+    }
+    if (prov_idx >= provided.order.keys.size()) {
+      return false;
+    }
+
+    const ColumnBinding prov_b = provided.order.keys[prov_idx].binding;
+    size_t found_idx = remaining.size();
+    for (size_t i = 0; i < remaining.size(); ++i) {
+      if (remaining[i] == prov_b ||
+          provided.eq_classes.AreEquivalent(remaining[i], prov_b)) {
+        found_idx = i;
+        break;
+      }
+    }
+    if (found_idx == remaining.size()) {
+      return false;
+    }
+
+    matched.push_back(remaining[found_idx]);
+    remaining.erase(remaining.begin() +
+                    static_cast<std::ptrdiff_t>(found_idx));
+    ++prov_idx;
+  }
+
+  return true;
+}
+
+OrderSpec BuildDistinctRequiredOrder(
+    const std::vector<ColumnBinding>& output_bindings,
+    const OrderSpec& parent_req) {
+  if (output_bindings.empty()) {
+    return {};
+  }
+
+  OrderSpec req;
+  req.keys.reserve(output_bindings.size());
+
+  auto contains_binding = [&](ColumnBinding b) noexcept -> bool {
+    for (const ColumnBinding& ob : output_bindings) {
+      if (ob == b) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto already_emitted = [&](ColumnBinding b) noexcept -> bool {
+    for (const OrderKey& k : req.keys) {
+      if (k.binding == b) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  size_t strict_matched = 0;
+  for (size_t i = 0; i < parent_req.keys.size(); ++i) {
+    const OrderKey& pk = parent_req.keys[i];
+    if (!pk.binding.IsValid() || !contains_binding(pk.binding)) {
+      break;
+    }
+    if (!already_emitted(pk.binding)) {
+      req.keys.push_back(pk);
+      if (i < parent_req.strict_prefix_count) {
+        ++strict_matched;
+      }
+    }
+  }
+
+  for (const ColumnBinding& ob : output_bindings) {
+    if (!ob.IsValid()) {
+      return {};
+    }
+    if (!already_emitted(ob)) {
+      req.keys.push_back(OrderKey{ob, /*is_desc=*/false,
+                                  /*nulls_first=*/false});
+    }
+  }
+
+  req.strict_prefix_count = strict_matched;
+  return req;
+}
+
+PhysicalProperties PropagateSortedDistinctProperties(
+    const PhysicalProperties& child_props) {
+  return child_props;
 }
 
 }  // namespace rocksql

@@ -24,6 +24,7 @@
 // =============================================================================
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -47,8 +48,16 @@ struct OrderKey {
 
 // Ordered sequence of `OrderKey`s representing either a top-down required
 // ordering or a bottom-up provided ordering.
+//
+// When used as a top-down required ordering, `strict_prefix_count` controls how
+// many leading entries of `keys` require exact order, direction, and NULL
+// placement (defaults to all keys). Any trailing entries in
+// `[strict_prefix_count, keys.size())` are grouping-order keys (pushed by
+// `StreamAgg` / `SortedDistinct`) satisfied by ANY permutation, ANY direction,
+// and ANY NULL placement on the immediately following keys of `provided.order`.
 struct OrderSpec {
   std::vector<OrderKey> keys;
+  size_t strict_prefix_count = std::numeric_limits<size_t>::max();
 
   [[nodiscard]] bool Empty() const noexcept { return keys.empty(); }
   [[nodiscard]] size_t Size() const noexcept { return keys.size(); }
@@ -224,5 +233,64 @@ struct PhysicalProperties {
     const std::vector<std::unique_ptr<BoundExpr>>& left_keys,
     const std::vector<std::unique_ptr<BoundExpr>>& right_keys,
     const std::vector<MergeKeyOrder>& key_order_specs);
+
+// -----------------------------------------------------------------------------
+// Streaming Ordered Aggregation (`StreamAgg`) & `SortedDistinct` Helpers
+// -----------------------------------------------------------------------------
+
+// Returns `true` iff `provided` soundly groups every non-constant key in
+// `group_by` contiguously without an intervening `PhysicalSort`:
+//   - Constant/parameter expressions and `provided.constant_bindings` are
+//     skipped.
+//   - Any non-constant `group_by` expression that is NOT a direct valid
+//     `BoundColumnRefExpr` returns `false`.
+//   - Remaining distinct (modulo `provided.eq_classes`) bindings must match a
+//     leading non-constant prefix of `provided.order` in ANY permutation, ANY
+//     direction, and ANY NULL placement.
+//   - When `out_perm != nullptr`, populates a permutation of
+//     `0 .. group_by.size() - 1` ordered by matched prefix position (followed by
+//     any constant/duplicate slots).
+[[nodiscard]] bool GroupByOrderSatisfied(
+    const PhysicalProperties& provided,
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by,
+    std::vector<size_t>* out_perm = nullptr,
+    std::vector<OrderKey>* out_matched_keys = nullptr) noexcept;
+
+// Builds a top-down required `OrderSpec` to push into `LogicalAggregate`'s
+// child for `PhysicalStreamAggNode`:
+//   - Returns empty `OrderSpec` if `agg.group_by.empty()` or any non-constant
+//     `group_by` expression is not a direct valid `BoundColumnRefExpr`.
+//   - Aligns leading strict prefix keys with `parent_req` (mapping output
+//     `agg.bindings[i]` -> child `group_by[i]` binding and preserving exact
+//     `(is_desc, nulls_first)`), then appends remaining distinct non-constant
+//     `group_by` bindings as unordered grouping tail (`strict_prefix_count =
+//     parent_matched`).
+[[nodiscard]] OrderSpec BuildGroupByRequiredOrder(const LogicalAggregate& agg,
+                                                  const OrderSpec& parent_req);
+
+// Propagates `child_props` through `PhysicalStreamAggNode`, remapping matched
+// leading child order keys into `agg.bindings[0 .. group_by.size() - 1]` with
+// exact `(is_desc, nulls_first)` plus `constant_bindings`, `non_null_bindings`,
+// and `eq_classes` on group-by output bindings.
+[[nodiscard]] PhysicalProperties PropagateStreamAggProperties(
+    const PhysicalProperties& child_props, const LogicalAggregate& agg);
+
+// Returns `true` iff `provided` soundly groups every non-constant binding in
+// `output_bindings` contiguously (in ANY permutation, direction, and NULL
+// placement) so `PhysicalSortedDistinct` can deduplicate in O(1) memory.
+[[nodiscard]] bool DistinctOrderSatisfied(
+    const PhysicalProperties& provided,
+    const std::vector<ColumnBinding>& output_bindings) noexcept;
+
+// Builds a top-down required `OrderSpec` for `LogicalDistinct`'s child:
+// aligns leading strict keys with `parent_req` and appends remaining distinct
+// `output_bindings` as an unordered grouping tail.
+[[nodiscard]] OrderSpec BuildDistinctRequiredOrder(
+    const std::vector<ColumnBinding>& output_bindings,
+    const OrderSpec& parent_req);
+
+// Propagates `child_props` through `PhysicalSortedDistinctNode` verbatim.
+[[nodiscard]] PhysicalProperties PropagateSortedDistinctProperties(
+    const PhysicalProperties& child_props);
 
 }  // namespace rocksql

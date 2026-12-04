@@ -1258,6 +1258,588 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 }
 
 // -----------------------------------------------------------------------------
+// Cost-Based Streaming Aggregate (`StreamAgg` vs `HashAgg`) & `SortedDistinct`
+// -----------------------------------------------------------------------------
+
+namespace {
+
+// Computes effective cost of a candidate physical plan `est` (with cached
+// `row_width` and `parallel_eligible`), adding downstream `Sort` / `TopN` cost
+// if `!satisfies_order` or prorating via `EstimateBoundedLimitCost` if
+// `enclosing_limit_rows` is active.
+double ComputeEffectiveCandidateCost(
+    const CostEstimate& est, double row_width, bool parallel_eligible,
+    bool satisfies_order, std::optional<double> enclosing_limit_rows,
+    const LowerContext& lctx) {
+  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
+  if (satisfies_order) {
+    if (enclosing_limit_rows.has_value()) {
+      return CostModel::EstimateBoundedLimitCost(est, *enclosing_limit_rows)
+          .cost;
+    }
+    return est.cost;
+  }
+
+  if (enclosing_limit_rows.has_value()) {
+    return CostModel::EstimateTopNHeapCost(
+               est, *enclosing_limit_rows, cost_params, row_width,
+               lctx.opt_ctx.config.work_mem_bytes,
+               lctx.opt_ctx.config.max_parallel_workers, parallel_eligible)
+        .cost;
+  }
+  return CostModel::EstimateSortCost(
+             est, cost_params, row_width, lctx.opt_ctx.config.work_mem_bytes,
+             lctx.opt_ctx.config.max_parallel_workers, parallel_eligible)
+      .cost;
+}
+
+bool CanProbeOrderedChild(const LogicalPlanNode* child,
+                          const LowerContext& lctx) noexcept {
+  if (child == nullptr) {
+    return false;
+  }
+  if (!SubtreeContainsJoin(child)) {
+    return true;
+  }
+  if (lctx.merge_explore_budget != nullptr && *lctx.merge_explore_budget > 0) {
+    --(*lctx.merge_explore_budget);
+    return true;
+  }
+  return false;
+}
+
+bool AggListHasDistinctExpr(
+    const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) noexcept {
+  for (const auto& a : aggs) {
+    if (a != nullptr && a->is_distinct) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsStreamAggEligible(const LogicalAggregate& agg) noexcept {
+  if (agg.group_by.empty() || !agg.grouping_func_args.empty()) {
+    return false;
+  }
+  if (!agg.grouping_sets.empty()) {
+    if (agg.grouping_sets.size() != 1 ||
+        agg.grouping_sets[0].size() != agg.group_by.size()) {
+      return false;
+    }
+  }
+
+  for (const auto& gb : agg.group_by) {
+    if (gb == nullptr || ExprHasVolatileOrSubquery(gb.get())) {
+      return false;
+    }
+    if (gb->kind == BoundExprKind::CONSTANT ||
+        gb->kind == BoundExprKind::PARAM) {
+      continue;
+    }
+    if (gb->kind != BoundExprKind::COLUMN_REF ||
+        !static_cast<const BoundColumnRefExpr&>(*gb).binding.IsValid()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+// Competes `PhysicalHashAggNode` (unordered, parallel-eligible) against
+// zero-breaker `PhysicalStreamAggNode` (already-ordered baseline child, probed
+// ordered child via index scan, or `StreamAgg(Sort(baseline))` when `HashAgg`
+// spills or `required_order` aligns with `group_by`). Picks the strictly
+// cheapest effective cost (tie-breaking toward `HashAgg` on exact equality).
+Result<LoweredPlan> OptimizeAggregateNode(
+    const LogicalAggregate& agg, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows, const LowerContext& lctx) {
+  auto baseline_res =
+      LowerSingleChild(agg, "LogicalAggregate", OrderSpec{}, std::nullopt,
+                       lctx);
+  if (!baseline_res.ok()) {
+    return baseline_res.status();
+  }
+
+  auto slots_res = BuildSlotMap(agg.children[0]->bindings, "LogicalAggregate");
+  if (!slots_res.ok()) {
+    return slots_res.status();
+  }
+  const SlotMap& child_slots = slots_res.value();
+
+  auto resolve_gb_and_aggs =
+      [&]() -> Result<std::pair<std::vector<std::unique_ptr<BoundExpr>>,
+                                std::vector<std::unique_ptr<BoundAggExpr>>>> {
+    auto gb = CloneExprList(agg.group_by);
+    if (Status st = ResolvePhysicalExprList(gb, child_slots, lctx); !st.ok()) {
+      return st;
+    }
+    auto aggs = CloneAggList(agg.aggregates);
+    for (auto& a : aggs) {
+      if (Status st = ResolvePhysicalExpr(a.get(), child_slots, lctx);
+          !st.ok()) {
+        return st;
+      }
+    }
+    return std::make_pair(std::move(gb), std::move(aggs));
+  };
+
+  auto base_exprs_res = resolve_gb_and_aggs();
+  if (!base_exprs_res.ok()) {
+    return base_exprs_res.status();
+  }
+
+  PhysicalProperties baseline_props = std::move(baseline_res.value().props);
+  auto hash_agg = std::make_unique<PhysicalHashAggNode>(
+      std::move(base_exprs_res.value().first),
+      std::move(base_exprs_res.value().second), agg.schema,
+      std::move(baseline_res.value().node), agg.grouping_sets,
+      agg.grouping_func_args);
+  AnnotateNodeCost(hash_agg.get(), lctx);
+
+  if (!IsStreamAggEligible(agg)) {
+    return LoweredPlan{std::move(hash_agg), PhysicalProperties{}};
+  }
+
+  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
+  const PhysicalPlanNode& base_ch = *hash_agg->children[0];
+  const CostEstimate base_ch_est{base_ch.estimated_rows, base_ch.estimated_cost,
+                                 base_ch.estimated_startup_cost};
+  const double out_width =
+      (hash_agg->estimated_row_width_bytes > 0.0)
+          ? hash_agg->estimated_row_width_bytes
+          : CostModel::EstimateSchemaRowWidthBytes(
+                hash_agg->schema,
+                CostModel::ResolvePhysicalColumnSources(*hash_agg,
+                                                        lctx.opt_ctx));
+
+  double best_cost = ComputeEffectiveOrderedCost(
+      *hash_agg, required_order.Empty(), enclosing_limit_rows, lctx);
+
+  enum class AggWinner : uint8_t {
+    HASH_AGG = 0,
+    STREAM_ON_BASELINE = 1,
+    STREAM_ON_PROBED = 2,
+    STREAM_ON_SORT_BASELINE = 3,
+  };
+  AggWinner winner = AggWinner::HASH_AGG;
+  PhysicalProperties winner_props;
+  std::unique_ptr<PhysicalPlanNode> probed_stream_node;
+  std::vector<BoundOrderByItem> winning_sort_items;
+
+  // Candidate 1: `PhysicalStreamAggNode` directly over `baseline_child` when
+  // already ordered by a permutation of `group_by`.
+  const bool base_gb_ordered =
+      GroupByOrderSatisfied(baseline_props, agg.group_by);
+  PhysicalProperties base_sa_props;
+  if (base_gb_ordered) {
+    base_sa_props = PropagateStreamAggProperties(baseline_props, agg);
+    const CostEstimate sa_est = CostModel::EstimateStreamAggCost(
+        base_ch_est, hash_agg->estimated_rows, cost_params);
+    const bool satisfies_req =
+        required_order.Empty() || OrderSatisfies(base_sa_props, required_order);
+    const double sa_cost = ComputeEffectiveCandidateCost(
+        sa_est, out_width, /*parallel_eligible=*/false, satisfies_req,
+        enclosing_limit_rows, lctx);
+    if (sa_cost < best_cost) {
+      best_cost = sa_cost;
+      winner = AggWinner::STREAM_ON_BASELINE;
+      winner_props = base_sa_props;
+    }
+  }
+
+  // Candidate 2: Probe an ordered child (e.g. covering / backward IndexScan)
+  // when `enable_indexscan` is ON and `baseline_child` does not already
+  // satisfy both `group_by` and `required_order`.
+  const OrderSpec child_req = BuildGroupByRequiredOrder(agg, required_order);
+  const bool base_already_satisfies_both =
+      base_gb_ordered &&
+      (required_order.Empty() || OrderSatisfies(base_sa_props, required_order));
+  if (!child_req.Empty() && !base_already_satisfies_both &&
+      lctx.opt_ctx.config.toggles.enable_indexscan &&
+      CanProbeOrderedChild(agg.children[0].get(), lctx)) {
+    // Under an enclosing `LIMIT K` on output groups, estimate the expected
+    // child input rows needed to produce `K` groups so leaf index scans price
+    // streaming early-stop accurately.
+    std::optional<double> est_child_fetch;
+    if (enclosing_limit_rows.has_value() && hash_agg->estimated_rows > 0.0 &&
+        base_ch_est.rows > 0.0) {
+      const double frac = std::clamp(
+          *enclosing_limit_rows / hash_agg->estimated_rows, 0.0, 1.0);
+      est_child_fetch = std::max(1.0, base_ch_est.rows * frac);
+    }
+
+    auto probed_res = LowerLogicalNode(*agg.children[0], child_req,
+                                       est_child_fetch, lctx);
+    if (!probed_res.ok()) {
+      return probed_res.status();
+    }
+    if (GroupByOrderSatisfied(probed_res.value().props, agg.group_by)) {
+      auto sa_exprs_res = resolve_gb_and_aggs();
+      if (!sa_exprs_res.ok()) {
+        return sa_exprs_res.status();
+      }
+      auto sa_node = std::make_unique<PhysicalStreamAggNode>(
+          std::move(sa_exprs_res.value().first),
+          std::move(sa_exprs_res.value().second), agg.schema,
+          std::move(probed_res.value().node));
+      AnnotateNodeCost(sa_node.get(), lctx);
+
+      PhysicalProperties sa_props =
+          PropagateStreamAggProperties(probed_res.value().props, agg);
+      const bool satisfies_req =
+          required_order.Empty() || OrderSatisfies(sa_props, required_order);
+      const double sa_cost = ComputeEffectiveOrderedCost(
+          *sa_node, satisfies_req, enclosing_limit_rows, lctx);
+      if (sa_cost < best_cost) {
+        best_cost = sa_cost;
+        winner = AggWinner::STREAM_ON_PROBED;
+        winner_props = std::move(sa_props);
+        probed_stream_node = std::move(sa_node);
+      }
+    }
+  }
+
+  // Candidate 3: `PhysicalStreamAggNode(PhysicalSortNode(baseline_child))`
+  // evaluated ONLY when `HashAgg` spills under `work_mem` OR `!required_order`
+  // aligns with `group_by` (allowing one Sort to serve both grouping and the
+  // parent `ORDER BY`!).
+  if (!child_req.Empty() && !base_already_satisfies_both) {
+    bool hash_agg_spilled = false;
+    if (lctx.opt_ctx.config.work_mem_bytes > 0) {
+      const double ch_width =
+          (base_ch.estimated_row_width_bytes > 0.0)
+              ? base_ch.estimated_row_width_bytes
+              : CostModel::EstimateSchemaRowWidthBytes(
+                    base_ch.schema,
+                    CostModel::ResolvePhysicalColumnSources(base_ch,
+                                                            lctx.opt_ctx));
+      const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
+          base_ch, &lctx.opt_ctx);
+      const CostEstimate no_spill_est = CostModel::EstimateHashAggCost(
+          base_ch_est, hash_agg->estimated_rows, /*set_count=*/1,
+          AggListHasDistinctExpr(agg.aggregates), out_width, ch_width,
+          /*work_mem_bytes=*/0, lctx.opt_ctx.config.max_parallel_workers, ch_par,
+          cost_params);
+      hash_agg_spilled = (hash_agg->estimated_cost > no_spill_est.cost + 1e-6);
+    }
+
+    if (hash_agg_spilled || !required_order.Empty()) {
+      // Build logical `ORDER BY` items from `child_req` aligned with
+      // `required_order` prefix.
+      const auto& ch_bindings = agg.children[0]->bindings;
+      const auto& ch_schema = agg.children[0]->schema;
+      std::vector<BoundOrderByItem> logical_sort_items;
+      logical_sort_items.reserve(child_req.keys.size());
+      bool all_resolvable = true;
+      for (const OrderKey& k : child_req.keys) {
+        const auto it = child_slots.find(k.binding);
+        if (it == child_slots.end() || it->second >= ch_schema.size()) {
+          all_resolvable = false;
+          break;
+        }
+        const uint32_t slot = it->second;
+        logical_sort_items.push_back(BoundOrderByItem{
+            std::make_unique<BoundColumnRefExpr>(
+                ch_bindings[slot], ch_schema[slot].type, ch_schema[slot].name),
+            k.is_desc, k.nulls_first});
+      }
+
+      if (all_resolvable && !logical_sort_items.empty()) {
+        const PhysicalProperties sorted_props =
+            DeriveSortProperties(baseline_props, logical_sort_items);
+        const PhysicalProperties sa_props =
+            PropagateStreamAggProperties(sorted_props, agg);
+        const bool satisfies_req =
+            required_order.Empty() || OrderSatisfies(sa_props, required_order);
+
+        if (hash_agg_spilled || satisfies_req) {
+          const double ch_width =
+              (base_ch.estimated_row_width_bytes > 0.0)
+                  ? base_ch.estimated_row_width_bytes
+                  : CostModel::EstimateSchemaRowWidthBytes(
+                        base_ch.schema,
+                        CostModel::ResolvePhysicalColumnSources(base_ch,
+                                                                lctx.opt_ctx));
+          const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
+              base_ch, &lctx.opt_ctx);
+          const CostEstimate sort_est = CostModel::EstimateSortCost(
+              base_ch_est, cost_params, ch_width,
+              lctx.opt_ctx.config.work_mem_bytes,
+              lctx.opt_ctx.config.max_parallel_workers, ch_par);
+          const CostEstimate sa_est = CostModel::EstimateStreamAggCost(
+              sort_est, hash_agg->estimated_rows, cost_params);
+          const double sa_cost = ComputeEffectiveCandidateCost(
+              sa_est, out_width, /*parallel_eligible=*/false, satisfies_req,
+              enclosing_limit_rows, lctx);
+          if (sa_cost < best_cost) {
+            best_cost = sa_cost;
+            winner = AggWinner::STREAM_ON_SORT_BASELINE;
+            winner_props = sa_props;
+            winning_sort_items = std::move(logical_sort_items);
+          }
+        }
+      }
+    }
+  }
+
+  switch (winner) {
+    case AggWinner::HASH_AGG:
+      return LoweredPlan{std::move(hash_agg), PhysicalProperties{}};
+
+    case AggWinner::STREAM_ON_BASELINE: {
+      auto sa_node = std::make_unique<PhysicalStreamAggNode>(
+          std::move(hash_agg->group_by), std::move(hash_agg->aggregates),
+          hash_agg->schema, std::move(hash_agg->children[0]));
+      AnnotateNodeCost(sa_node.get(), lctx);
+      return LoweredPlan{std::move(sa_node), std::move(winner_props)};
+    }
+
+    case AggWinner::STREAM_ON_PROBED:
+      return LoweredPlan{std::move(probed_stream_node),
+                         std::move(winner_props)};
+
+    case AggWinner::STREAM_ON_SORT_BASELINE: {
+      for (BoundOrderByItem& item : winning_sort_items) {
+        if (Status st =
+                ResolvePhysicalExpr(item.expr.get(), child_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+      auto sort_node = std::make_unique<PhysicalSortNode>(
+          std::move(winning_sort_items), std::move(hash_agg->children[0]));
+      AnnotateNodeCost(sort_node.get(), lctx);
+
+      auto sa_node = std::make_unique<PhysicalStreamAggNode>(
+          std::move(hash_agg->group_by), std::move(hash_agg->aggregates),
+          hash_agg->schema, std::move(sort_node));
+      AnnotateNodeCost(sa_node.get(), lctx);
+      return LoweredPlan{std::move(sa_node), std::move(winner_props)};
+    }
+  }
+  return LoweredPlan{std::move(hash_agg), PhysicalProperties{}};
+}
+
+// Competes `PhysicalDistinctNode` (unordered hash deduplication) against
+// zero-breaker `PhysicalSortedDistinctNode` (already-ordered baseline child,
+// probed ordered child, or `SortedDistinct(Sort(baseline))` when `Distinct`
+// spills or `required_order` aligns with `dist.bindings`).
+Result<LoweredPlan> OptimizeDistinctNode(
+    const LogicalDistinct& dist, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows, const LowerContext& lctx) {
+  auto baseline_res =
+      LowerSingleChild(dist, "LogicalDistinct", OrderSpec{}, std::nullopt,
+                       lctx);
+  if (!baseline_res.ok()) {
+    return baseline_res.status();
+  }
+
+  PhysicalProperties baseline_props = std::move(baseline_res.value().props);
+  auto hash_dist = std::make_unique<PhysicalDistinctNode>(
+      std::move(baseline_res.value().node));
+  AnnotateNodeCost(hash_dist.get(), lctx);
+
+  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
+  const PhysicalPlanNode& base_ch = *hash_dist->children[0];
+  const CostEstimate base_ch_est{base_ch.estimated_rows, base_ch.estimated_cost,
+                                 base_ch.estimated_startup_cost};
+  const double row_width =
+      (hash_dist->estimated_row_width_bytes > 0.0)
+          ? hash_dist->estimated_row_width_bytes
+          : CostModel::EstimateSchemaRowWidthBytes(
+                hash_dist->schema,
+                CostModel::ResolvePhysicalColumnSources(*hash_dist,
+                                                        lctx.opt_ctx));
+
+  double best_cost = ComputeEffectiveOrderedCost(
+      *hash_dist, required_order.Empty(), enclosing_limit_rows, lctx);
+
+  enum class DistinctWinner : uint8_t {
+    HASH_DISTINCT = 0,
+    SORTED_ON_BASELINE = 1,
+    SORTED_ON_PROBED = 2,
+    SORTED_ON_SORT_BASELINE = 3,
+  };
+  DistinctWinner winner = DistinctWinner::HASH_DISTINCT;
+  PhysicalProperties winner_props;
+  std::unique_ptr<PhysicalPlanNode> probed_sd_node;
+  std::vector<BoundOrderByItem> winning_sort_items;
+
+  // Candidate 1: `PhysicalSortedDistinctNode` directly over `baseline_child`.
+  const bool base_dist_ordered =
+      DistinctOrderSatisfied(baseline_props, dist.bindings);
+  if (base_dist_ordered) {
+    const PhysicalProperties sd_props =
+        PropagateSortedDistinctProperties(baseline_props);
+    const CostEstimate sd_est = CostModel::EstimateSortedDistinctCost(
+        base_ch_est, hash_dist->estimated_rows, cost_params);
+    const bool satisfies_req =
+        required_order.Empty() || OrderSatisfies(sd_props, required_order);
+    const double sd_cost = ComputeEffectiveCandidateCost(
+        sd_est, row_width, /*parallel_eligible=*/false, satisfies_req,
+        enclosing_limit_rows, lctx);
+    if (sd_cost < best_cost) {
+      best_cost = sd_cost;
+      winner = DistinctWinner::SORTED_ON_BASELINE;
+      winner_props = sd_props;
+    }
+  }
+
+  // Candidate 2: Probe an ordered child (e.g. covering / backward IndexScan).
+  const OrderSpec child_req =
+      BuildDistinctRequiredOrder(dist.bindings, required_order);
+  const bool base_already_satisfies_both =
+      base_dist_ordered &&
+      (required_order.Empty() || OrderSatisfies(baseline_props, required_order));
+  if (!child_req.Empty() && !base_already_satisfies_both &&
+      lctx.opt_ctx.config.toggles.enable_indexscan &&
+      CanProbeOrderedChild(dist.children[0].get(), lctx)) {
+    std::optional<double> est_child_fetch;
+    if (enclosing_limit_rows.has_value() && hash_dist->estimated_rows > 0.0 &&
+        base_ch_est.rows > 0.0) {
+      const double frac = std::clamp(
+          *enclosing_limit_rows / hash_dist->estimated_rows, 0.0, 1.0);
+      est_child_fetch = std::max(1.0, base_ch_est.rows * frac);
+    }
+
+    auto probed_res = LowerLogicalNode(*dist.children[0], child_req,
+                                       est_child_fetch, lctx);
+    if (!probed_res.ok()) {
+      return probed_res.status();
+    }
+    if (DistinctOrderSatisfied(probed_res.value().props, dist.bindings)) {
+      auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
+          std::move(probed_res.value().node));
+      AnnotateNodeCost(sd_node.get(), lctx);
+
+      PhysicalProperties sd_props =
+          PropagateSortedDistinctProperties(probed_res.value().props);
+      const bool satisfies_req =
+          required_order.Empty() || OrderSatisfies(sd_props, required_order);
+      const double sd_cost = ComputeEffectiveOrderedCost(
+          *sd_node, satisfies_req, enclosing_limit_rows, lctx);
+      if (sd_cost < best_cost) {
+        best_cost = sd_cost;
+        winner = DistinctWinner::SORTED_ON_PROBED;
+        winner_props = std::move(sd_props);
+        probed_sd_node = std::move(sd_node);
+      }
+    }
+  }
+
+  // Candidate 3: `PhysicalSortedDistinctNode(PhysicalSortNode(baseline))` when
+  // `Distinct` spills under `work_mem` OR `!required_order.Empty()`.
+  if (!child_req.Empty() && !base_already_satisfies_both) {
+    bool hash_dist_spilled = false;
+    if (lctx.opt_ctx.config.work_mem_bytes > 0) {
+      const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
+          base_ch, &lctx.opt_ctx);
+      const CostEstimate no_spill_est = CostModel::EstimateDistinctCost(
+          base_ch_est, hash_dist->estimated_rows, row_width,
+          /*work_mem_bytes=*/0, lctx.opt_ctx.config.max_parallel_workers, ch_par,
+          cost_params);
+      hash_dist_spilled =
+          (hash_dist->estimated_cost > no_spill_est.cost + 1e-6);
+    }
+
+    if (hash_dist_spilled || !required_order.Empty()) {
+      auto slots_res = BuildSlotMap(dist.children[0]->bindings,
+                                    "LogicalDistinct");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+      const SlotMap& child_slots = slots_res.value();
+      const auto& ch_bindings = dist.children[0]->bindings;
+      const auto& ch_schema = dist.children[0]->schema;
+
+      std::vector<BoundOrderByItem> logical_sort_items;
+      logical_sort_items.reserve(child_req.keys.size());
+      bool all_resolvable = true;
+      for (const OrderKey& k : child_req.keys) {
+        const auto it = child_slots.find(k.binding);
+        if (it == child_slots.end() || it->second >= ch_schema.size()) {
+          all_resolvable = false;
+          break;
+        }
+        const uint32_t slot = it->second;
+        logical_sort_items.push_back(BoundOrderByItem{
+            std::make_unique<BoundColumnRefExpr>(
+                ch_bindings[slot], ch_schema[slot].type, ch_schema[slot].name),
+            k.is_desc, k.nulls_first});
+      }
+
+      if (all_resolvable && !logical_sort_items.empty()) {
+        const PhysicalProperties sd_props =
+            DeriveSortProperties(baseline_props, logical_sort_items);
+        const bool satisfies_req =
+            required_order.Empty() || OrderSatisfies(sd_props, required_order);
+
+        if (hash_dist_spilled || satisfies_req) {
+          const bool ch_par = CostModel::PhysicalSubtreeHasParallelSource(
+              base_ch, &lctx.opt_ctx);
+          const CostEstimate sort_est = CostModel::EstimateSortCost(
+              base_ch_est, cost_params, row_width,
+              lctx.opt_ctx.config.work_mem_bytes,
+              lctx.opt_ctx.config.max_parallel_workers, ch_par);
+          const CostEstimate sd_est = CostModel::EstimateSortedDistinctCost(
+              sort_est, hash_dist->estimated_rows, cost_params);
+          const double sd_cost = ComputeEffectiveCandidateCost(
+              sd_est, row_width, /*parallel_eligible=*/false, satisfies_req,
+              enclosing_limit_rows, lctx);
+          if (sd_cost < best_cost) {
+            best_cost = sd_cost;
+            winner = DistinctWinner::SORTED_ON_SORT_BASELINE;
+            winner_props = sd_props;
+            winning_sort_items = std::move(logical_sort_items);
+          }
+        }
+      }
+    }
+  }
+
+  switch (winner) {
+    case DistinctWinner::HASH_DISTINCT:
+      return LoweredPlan{std::move(hash_dist), PhysicalProperties{}};
+
+    case DistinctWinner::SORTED_ON_BASELINE: {
+      auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
+          std::move(hash_dist->children[0]));
+      AnnotateNodeCost(sd_node.get(), lctx);
+      return LoweredPlan{std::move(sd_node), std::move(winner_props)};
+    }
+
+    case DistinctWinner::SORTED_ON_PROBED:
+      return LoweredPlan{std::move(probed_sd_node), std::move(winner_props)};
+
+    case DistinctWinner::SORTED_ON_SORT_BASELINE: {
+      auto slots_res = BuildSlotMap(dist.children[0]->bindings,
+                                    "LogicalDistinct");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+      for (BoundOrderByItem& item : winning_sort_items) {
+        if (Status st = ResolvePhysicalExpr(item.expr.get(), slots_res.value(),
+                                            lctx);
+            !st.ok()) {
+          return st;
+        }
+      }
+      auto sort_node = std::make_unique<PhysicalSortNode>(
+          std::move(winning_sort_items), std::move(hash_dist->children[0]));
+      AnnotateNodeCost(sort_node.get(), lctx);
+
+      auto sd_node =
+          std::make_unique<PhysicalSortedDistinctNode>(std::move(sort_node));
+      AnnotateNodeCost(sd_node.get(), lctx);
+      return LoweredPlan{std::move(sd_node), std::move(winner_props)};
+    }
+  }
+  return LoweredPlan{std::move(hash_dist), PhysicalProperties{}};
+}
+
+// -----------------------------------------------------------------------------
 // Recursive Logical -> Physical Lowering Dispatch
 // -----------------------------------------------------------------------------
 
@@ -1799,37 +2381,13 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(logical);
-      auto child = LowerSingleChild(agg, "LogicalAggregate", OrderSpec{},
-                                    std::nullopt, lctx);
-      if (!child.ok()) {
-        return child.status();
+      auto res = OptimizeAggregateNode(agg, required_order,
+                                       enclosing_limit_rows, lctx);
+      if (!res.ok()) {
+        return res.status();
       }
-
-      auto slots_res =
-          BuildSlotMap(agg.children[0]->bindings, "LogicalAggregate");
-      if (!slots_res.ok()) {
-        return slots_res.status();
-      }
-
-      auto group_by = CloneExprList(agg.group_by);
-      if (Status st =
-              ResolvePhysicalExprList(group_by, slots_res.value(), lctx);
-          !st.ok()) {
-        return st;
-      }
-
-      auto aggs = CloneAggList(agg.aggregates);
-      for (auto& a : aggs) {
-        if (Status st = ResolvePhysicalExpr(a.get(), slots_res.value(), lctx);
-            !st.ok()) {
-          return st;
-        }
-      }
-
-      phys = std::make_unique<PhysicalHashAggNode>(
-          std::move(group_by), std::move(aggs), agg.schema,
-          std::move(child.value().node), agg.grouping_sets,
-          agg.grouping_func_args);
+      phys = std::move(res.value().node);
+      out_props = std::move(res.value().props);
       break;
     }
 
@@ -2217,13 +2775,13 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::DISTINCT: {
       const auto& dist = static_cast<const LogicalDistinct&>(logical);
-      auto child = LowerSingleChild(dist, "LogicalDistinct", OrderSpec{},
-                                    std::nullopt, lctx);
-      if (!child.ok()) {
-        return child.status();
+      auto res = OptimizeDistinctNode(dist, required_order,
+                                      enclosing_limit_rows, lctx);
+      if (!res.ok()) {
+        return res.status();
       }
-      phys = std::make_unique<PhysicalDistinctNode>(
-          std::move(child.value().node));
+      phys = std::move(res.value().node);
+      out_props = std::move(res.value().props);
       break;
     }
 

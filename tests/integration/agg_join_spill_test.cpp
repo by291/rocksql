@@ -582,13 +582,31 @@ TEST_F(AggJoinSpillTest,
 
   auto verify_equiv_and_plan = [&](const std::string& label,
                                    const std::string& sql,
-                                   const std::string& required_plan_substr) {
+                                   const std::string& required_plan_substr,
+                                   bool sort_rows_for_compare = false) {
     SCOPED_TRACE(label);
     ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
-    const QueryResult mem = ExecSingle(sess.get(), sql);
+    QueryResult mem = ExecSingle(sess.get(), sql);
 
     ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
-    const QueryResult spill = ExecSingle(sess.get(), sql);
+    QueryResult spill = ExecSingle(sess.get(), sql);
+    if (sort_rows_for_compare) {
+      auto row_key = [](const std::vector<Value>& row) {
+        std::string key;
+        for (size_t c = 0; c < row.size(); ++c) {
+          if (c > 0) {
+            key += '\x1F';
+          }
+          key += row[c].IsNull() ? "\x01NULL" : ("\x02" + row[c].ToPgText());
+        }
+        return key;
+      };
+      auto cmp = [&](const std::vector<Value>& a, const std::vector<Value>& b) {
+        return row_key(a) < row_key(b);
+      };
+      std::sort(mem.rows.begin(), mem.rows.end(), cmp);
+      std::sort(spill.rows.begin(), spill.rows.end(), cmp);
+    }
     ExpectPgEquivalentRows(spill.rows, mem.rows);
 
     const std::string plan = ExecExplainText(sess.get(), sql);
@@ -687,6 +705,8 @@ TEST_F(AggJoinSpillTest,
       "");
 
   // Single-key extreme skew in `HashAgg` (`GROUP BY` 1 hot key + 250 cold keys).
+  // Omit top-level `ORDER BY k` so the optimizer keeps `HashAgg` (rather than
+  // selecting `StreamAgg(Sort)` to serve `ORDER BY`) and compare sorted rows.
   verify_equiv_and_plan(
       "HASHAGG_SINGLE_KEY_EXTREME_SKEW",
       "SELECT k, COUNT(*), SUM(v), MIN(length(pad)) "
@@ -696,15 +716,15 @@ TEST_F(AggJoinSpillTest,
       "  SELECT repeat('C', 500) || '_' || g::text, g, repeat('Z', 100) "
       "  FROM generate_series(1, 250) g"
       ") t "
-      "GROUP BY k ORDER BY k",
-      "HashAgg");
+      "GROUP BY k",
+      "HashAgg", /*sort_rows_for_compare=*/true);
 
   // 4. Narrow-row `INT4` `HashAgg` spilling purely via HT-doubling + `groups`
   //    vector tracking (`work_mem = '64kB'`).
   verify_equiv_and_plan(
       "NARROW_INT4_HASHAGG_HT_SPILL",
-      "SELECT g, COUNT(*) FROM generate_series(1, 4000) g GROUP BY g ORDER BY g",
-      "HashAgg");
+      "SELECT g, COUNT(*) FROM generate_series(1, 4000) g GROUP BY g",
+      "HashAgg", /*sort_rows_for_compare=*/true);
 
   // 5. Runtime errors mid-spill (`1 / 0` in `HashJoin` residual and `INT8`
   //    overflow `22003` in spilled `HashAgg`) leave 0 `.spill` files & 0 RAM.

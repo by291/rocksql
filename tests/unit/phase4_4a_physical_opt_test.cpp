@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +39,8 @@
 #include "optimizer/optimizer_context.hpp"
 #include "planner/explain.hpp"
 #include "planner/physical_plan.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
 
 namespace rocksql {
 namespace {
@@ -335,7 +338,8 @@ TEST(Phase44aPhysicalOptTest,
     const CostEstimate sa_est = CostModel::EstimateStreamAggCost(
         child_est, 50.0, kDefaultCostParameters);
     EXPECT_DOUBLE_EQ(sa_est.rows, 50.0);
-    EXPECT_DOUBLE_EQ(sa_est.startup_cost, 25.0);
+    // `startup = 25 + ((500 - 25) + 1000 * 0.6) * (1 / 50) = 46.5`.
+    EXPECT_DOUBLE_EQ(sa_est.startup_cost, 46.5);
     EXPECT_DOUBLE_EQ(
         sa_est.cost,
         500.0 + 1000.0 * kDefaultCostParameters.stream_agg_row_cost);
@@ -525,6 +529,225 @@ TEST(Phase44aPhysicalOptTest,
   ASSERT_EQ(out_rows.size(), 2u);
   EXPECT_EQ(out_rows[0][0].GetInt4(), 1);
   EXPECT_EQ(out_rows[1][0].GetInt4(), 2);
+}
+
+// =============================================================================
+// Task 3: Cost-Based `StreamAgg` & `SortedDistinct` Selection
+// =============================================================================
+
+namespace {
+
+QueryResult ExecOk(Session& sess, const std::string& sql) {
+  auto res = sess.Execute(sql);
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
+                        << "\n  Error: " << res.status().message();
+  if (!res.ok() || res.value().empty()) {
+    return QueryResult{};
+  }
+  return std::move(res.value().back());
+}
+
+std::string ExplainText(Session& sess, const std::string& sql) {
+  QueryResult qr = ExecOk(sess, "EXPLAIN " + sql);
+  std::string out;
+  for (const auto& r : qr.rows) {
+    if (!r.empty() && !r[0].IsNull()) {
+      out += r[0].GetText();
+      out += '\n';
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> SortedRowText(const QueryResult& qr) {
+  std::vector<std::string> lines;
+  lines.reserve(qr.rows.size());
+  for (const auto& row : qr.rows) {
+    std::string line;
+    for (size_t c = 0; c < row.size(); ++c) {
+      if (c > 0) {
+        line += '|';
+      }
+      line += row[c].IsNull() ? "<NULL>" : row[c].ToPgText();
+    }
+    lines.push_back(std::move(line));
+  }
+  std::sort(lines.begin(), lines.end());
+  return lines;
+}
+
+}  // namespace
+
+TEST(Phase44aPhysicalOptTest,
+     StreamAggAndSortedDistinctCostBasedSelectionAndOrderElimination) {
+  const auto dir = MakeFreshDir("task3_stream_agg_selection");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE orders ("
+         "  id INT PRIMARY KEY,"
+         "  acct INT,"
+         "  region INT,"
+         "  amount INT,"
+         "  flag BOOLEAN"
+         ")");
+  ExecOk(*sess, "CREATE INDEX idx_acct_region ON orders (acct, region)");
+  ExecOk(*sess, "CREATE INDEX idx_region ON orders (region)");
+  ExecOk(*sess,
+         "INSERT INTO orders "
+         "SELECT g, g % 40, g % 10, (g * 7) % 100, (g % 2 = 0) "
+         "FROM generate_series(1, 1200) g");
+  ExecOk(*sess, "ANALYZE orders");
+
+  auto verify_equiv = [&](const std::string& sql) {
+    ExecOk(*sess, "SET enable_indexscan = on");
+    const QueryResult opt_res = ExecOk(*sess, sql);
+    ExecOk(*sess, "SET enable_indexscan = off");
+    const QueryResult base_res = ExecOk(*sess, sql);
+    ExecOk(*sess, "SET enable_indexscan = on");
+    EXPECT_EQ(SortedRowText(opt_res), SortedRowText(base_res)) << sql;
+  };
+
+  // 1. Covering index `GROUP BY acct` -> `StreamAgg` over covering `IndexScan`,
+  //    zero `Sort`. Non-covering full-table `GROUP BY acct` stays `HashAgg`
+  //    (cheaper than 1200 random base-table lookups), while adding `ORDER BY
+  //    acct LIMIT 3` switches to streaming `Limit -> StreamAgg -> IndexScan`!
+  {
+    const std::string cov_sql =
+        "SELECT acct, COUNT(*), SUM(region) FROM orders GROUP BY acct";
+    const std::string cov_plan = ExplainText(*sess, cov_sql);
+    EXPECT_NE(cov_plan.find("StreamAgg"), std::string::npos) << cov_plan;
+    EXPECT_EQ(cov_plan.find("Sort ("), std::string::npos) << cov_plan;
+    verify_equiv(cov_sql);
+
+    const std::string non_cov_full =
+        "SELECT acct, COUNT(*), SUM(amount) FILTER (WHERE flag) "
+        "FROM orders GROUP BY acct";
+    const std::string non_cov_plan = ExplainText(*sess, non_cov_full);
+    EXPECT_NE(non_cov_plan.find("HashAgg"), std::string::npos) << non_cov_plan;
+    verify_equiv(non_cov_full);
+
+    const std::string non_cov_lim =
+        "SELECT acct, COUNT(*), SUM(amount) FILTER (WHERE flag) "
+        "FROM orders GROUP BY acct ORDER BY acct LIMIT 3";
+    const std::string non_cov_lim_plan = ExplainText(*sess, non_cov_lim);
+    EXPECT_NE(non_cov_lim_plan.find("StreamAgg"), std::string::npos)
+        << non_cov_lim_plan;
+    EXPECT_EQ(non_cov_lim_plan.find("Sort ("), std::string::npos)
+        << non_cov_lim_plan;
+    verify_equiv(non_cov_lim);
+  }
+
+  // 2. Ordered `GROUP BY acct ORDER BY acct DESC` over covering index ->
+  //    `StreamAgg` over `IndexScan (BACKWARD)`, zero `Sort`!
+  {
+    const std::string sql =
+        "SELECT acct, SUM(region) FROM orders GROUP BY acct ORDER BY acct DESC";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("backward"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort ("), std::string::npos) << plan;
+    verify_equiv(sql);
+  }
+
+  // 3. Reversed permutation `GROUP BY region, acct` matches composite index
+  //    `(acct, region)` via `GroupByOrderSatisfied` permutation matching!
+  {
+    const std::string sql =
+        "SELECT region, acct, COUNT(*) FROM orders GROUP BY region, acct";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort ("), std::string::npos) << plan;
+    verify_equiv(sql);
+  }
+
+  // 4. Constant-binding skip: `WHERE acct = 5 GROUP BY acct, region` satisfied
+  //    by `idx_acct_region` (with `acct` constant) OR `idx_region`!
+  {
+    const std::string sql =
+        "SELECT acct, region, COUNT(*) FROM orders "
+        "WHERE acct = 5 GROUP BY acct, region ORDER BY region";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort ("), std::string::npos) << plan;
+    verify_equiv(sql);
+  }
+
+  // 5. `GROUP BY acct ORDER BY acct LIMIT 5` -> streaming `Limit -> StreamAgg
+  //    -> IndexScan`, zero `Sort` / `TopN`!
+  {
+    const std::string sql =
+        "SELECT acct, COUNT(*) FROM orders "
+        "GROUP BY acct ORDER BY acct LIMIT 5";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("Limit"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort ("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+    verify_equiv(sql);
+  }
+
+  // 6. `SELECT DISTINCT acct FROM orders ORDER BY acct LIMIT 5` -> streaming
+  //    `Limit -> SortedDistinct -> IndexScan`, zero `Sort` / `TopN`!
+  {
+    const std::string sql =
+        "SELECT DISTINCT acct FROM orders ORDER BY acct LIMIT 5";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("SortedDistinct"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort ("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+    verify_equiv(sql);
+  }
+
+  // 7. Unordered `SELECT DISTINCT acct FROM orders` over covering index ->
+  //    `SortedDistinct` beats `Hash Distinct`!
+  {
+    const std::string sql = "SELECT DISTINCT acct FROM orders";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("SortedDistinct"), std::string::npos) << plan;
+    verify_equiv(sql);
+  }
+
+  // 8. Unindexed table with no `ORDER BY`: `HashAgg` and `Distinct` remain
+  //    cheaper than `StreamAgg(Sort)` / `SortedDistinct(Sort)` when fitting in
+  //    `work_mem`.
+  {
+    ExecOk(*sess, "CREATE TABLE unindexed_t (id INT PRIMARY KEY, grp INT, v INT)");
+    ExecOk(*sess,
+           "INSERT INTO unindexed_t "
+           "SELECT g, g % 25, g FROM generate_series(1, 2000) g");
+    ExecOk(*sess, "ANALYZE unindexed_t");
+
+    const std::string agg_plan =
+        ExplainText(*sess, "SELECT grp, SUM(v) FROM unindexed_t GROUP BY grp");
+    EXPECT_NE(agg_plan.find("HashAgg"), std::string::npos) << agg_plan;
+
+    const std::string dist_plan =
+        ExplainText(*sess, "SELECT DISTINCT grp FROM unindexed_t");
+    EXPECT_NE(dist_plan.find("Distinct"), std::string::npos) << dist_plan;
+    EXPECT_EQ(dist_plan.find("SortedDistinct"), std::string::npos) << dist_plan;
+  }
+
+  // 9. `GROUP BY` with `ORDER BY` on unindexed column under tight `work_mem`:
+  //    `StreamAgg(Sort)` beats `Sort(HashAgg)` and preserves exact results!
+  {
+    ExecOk(*sess, "SET work_mem = '64kB'");
+    const std::string sql =
+        "SELECT v, COUNT(*) FROM unindexed_t GROUP BY v ORDER BY v";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("HashAgg"), std::string::npos) << plan;
+    ExecOk(*sess, "SET work_mem = '64MB'");
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

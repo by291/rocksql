@@ -2618,8 +2618,16 @@ CostEstimate CostModel::EstimateStreamAggCost(
     const CostParameters& params) noexcept {
   const double child_rows = std::max(0.0, child_est.rows);
   const double clamped_out = std::max(0.0, out_rows);
-  const double total = child_est.cost + child_rows * params.stream_agg_row_cost;
-  return CostEstimate{clamped_out, total, child_est.startup_cost};
+  const double stream_cpu = child_rows * params.stream_agg_row_cost;
+  const double child_startup =
+      std::clamp(child_est.startup_cost, 0.0, std::max(0.0, child_est.cost));
+  const double child_run = std::max(0.0, child_est.cost - child_startup);
+  const double first_group_frac =
+      (clamped_out > 0.0) ? std::clamp(1.0 / clamped_out, 0.0, 1.0) : 1.0;
+  const double startup =
+      child_startup + (child_run + stream_cpu) * first_group_frac;
+  const double total = child_est.cost + stream_cpu;
+  return CostEstimate{clamped_out, total, startup};
 }
 
 CostEstimate CostModel::EstimateSortedDistinctCost(
