@@ -2091,9 +2091,25 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       auto& proj = static_cast<LogicalProjection&>(*node);
       BindingSet child_needed;
       bool has_subq = false;
-      for (const auto& e : proj.expressions) {
-        CollectReferencedBindings(e.get(), &child_needed);
-        if (ExprContainsSubquery(e.get())) {
+      const size_t n = std::min(proj.expressions.size(), proj.bindings.size());
+      for (size_t i = 0; i < n; ++i) {
+        const BoundExpr* e = proj.expressions[i].get();
+        if (ExprContainsSubquery(e)) {
+          has_subq = true;
+        }
+        // Only demand child columns for outputs actually needed above this
+        // projection (or when `preserve_all` is set, or when the expression is
+        // volatile/faulting/subquery so its side effects cannot be dropped).
+        // This allows views (`LogicalSubquery(LogicalProjection(Joins))`) to
+        // shed unused joined tables cleanly.
+        if (preserve_all || needed_above.contains(proj.bindings[i]) ||
+            !ExprIsPureAndFaultFree(e)) {
+          CollectReferencedBindings(e, &child_needed);
+        }
+      }
+      for (size_t i = n; i < proj.expressions.size(); ++i) {
+        CollectReferencedBindings(proj.expressions[i].get(), &child_needed);
+        if (ExprContainsSubquery(proj.expressions[i].get())) {
           has_subq = true;
         }
       }
@@ -2106,6 +2122,33 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             /*parent_requires_positional_order=*/false, ctx, cte_props,
             &child_subs);
         ApplyBindingReplacementsToNode(&proj, child_subs);
+
+        // If an unreferenced pure output expression referenced a binding from
+        // an eliminated join child, replace that unused slot with a typed NULL
+        // constant so positional `(schema, bindings)` remain valid until Stage
+        // 4 `ColumnPruning` strips unused derived-table columns.
+        const BindingSet live_child_bindings(
+            proj.children[0]->bindings.begin(),
+            proj.children[0]->bindings.end());
+        for (size_t i = 0; i < n && i < proj.schema.size(); ++i) {
+          if (preserve_all || needed_above.contains(proj.bindings[i]) ||
+              !ExprIsPureAndFaultFree(proj.expressions[i].get())) {
+            continue;
+          }
+          BindingSet refs;
+          CollectReferencedBindings(proj.expressions[i].get(), &refs);
+          bool dangling = false;
+          for (const ColumnBinding& r : refs) {
+            if (!live_child_bindings.contains(r)) {
+              dangling = true;
+              break;
+            }
+          }
+          if (dangling) {
+            proj.expressions[i] = std::make_unique<BoundConstantExpr>(
+                Value::Null(proj.schema[i].type));
+          }
+        }
       }
       return node;
     }

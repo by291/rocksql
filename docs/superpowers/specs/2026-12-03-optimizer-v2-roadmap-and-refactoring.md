@@ -34,10 +34,10 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 - [x] Equivalence-class range/inequality propagation (`a = b AND a >= C => b >= C`)
 - [x] `OR` common-factor extraction (CNF Factoring)
 - [x] Large `IN (...)` list rewrite to `Hash Semi Join (Values)` (beyond `kMaxIndexOrBranches = 1024`)
-- [ ] Redundant `LEFT JOIN` elimination (right PK/Unique + zero right-column references)
-- [ ] Redundant `INNER JOIN` elimination (validated `FK + NOT NULL` + zero parent non-key references)
-- [ ] Redundant `DISTINCT` elimination & `GROUP BY` functional-dependency key pruning (using `unique_keys` & FDs)
-- [ ] `CHECK`-constraint contradiction pruning
+- [x] Redundant `LEFT JOIN` elimination (right PK/Unique + zero right-column references)
+- [x] Redundant `INNER JOIN` elimination (validated `FK + NOT NULL` + zero parent non-key references)
+- [x] Redundant `DISTINCT` elimination & `GROUP BY` functional-dependency key pruning (using `unique_keys` & FDs)
+- [x] `CHECK`-constraint contradiction pruning
 - [ ] Eager Aggregation (partial aggregate pushdown below joins)
 - [ ] Window Top-N rewrite (`ROW_NUMBER() / RANK() OVER (PARTITION BY ... ORDER BY ...) <= N` -> `Partitioned Top-N`)
 - [ ] Cost-based CTE materialization vs inlining
@@ -141,7 +141,7 @@ flowchart TD
 | **4.1a** | `OptimizerContext`, `CostParameters` & Iterative Rewrite Group | B1, B4-a | `[x]` Done | [Spec](2026-12-03-p4-1a-optimizer-context-and-rewrite-loop-design.md) / [Plan](../plans/2026-12-03-p4-1a-optimizer-context-and-rewrite-loop.md) | Shipped & verified (`a3f95c9`..`5e57caa`, 613+77 tests) |
 | **4.1b** | `LogicalProperties` Derivation Cache & CTE Stats/Constraint Propagation | B3 | `[x]` Done | [Spec](2026-12-04-p4-1b-logical-properties-and-cte-propagation-design.md) / [Plan](../plans/2026-12-04-p4-1b-logical-properties-and-cte-propagation.md) | Shipped (`4eb7c3e`..`b028ca0`; passed independent `pro` Builder Check & Code Review) |
 | **4.2a** | Cross-Boundary Predicate Pushdown, EC Ranges & `OR`/`IN` Rewrites | — | `[x]` Done | [Spec](2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites.md) | Shipped (`547a6f0`..`af025d5` + review hardening; passed independent `pro` Builder Check & Code Review) |
-| **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[ ]` Pending | — | Depends on 4.1b `unique_keys`/FD |
+| **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[x]` Done | [Spec](2026-12-04-p4-2b-constraint-driven-semantic-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2b-constraint-driven-semantic-rewrites.md) | Shipped (`a36256a`..`425c0c5` + integration suite; passed independent `pro` Builder Check) |
 | **4.3a** | Extended Multi-Column Statistics | — | `[ ]` Pending | — | Independent |
 | **4.3b** | FK-PK Cardinality & Width / Spill / DOP Cost Model | B4-b | `[ ]` Pending | — | Cost foundation for 4.4b |
 | **4.4a** | Physical Optimizer Extraction + `StreamAgg` + `Index MIN/MAX` | B2-a | `[ ]` Pending | — | Slims `physical_planner.cpp` |

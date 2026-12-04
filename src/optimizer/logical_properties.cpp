@@ -1477,9 +1477,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       }
 
       // Functional dependencies:
-      // 1. Remap child FDs surviving through direct pass-throughs.
+      // 1. Remap child FDs surviving through direct pass-throughs, closing
+      //    each surviving determinant under `child.Closure(...)` so transitive
+      //    FDs (e.g. `o.cust_id -> c.id -> c.cname` in a view that projects
+      //    `o.cust_id` and `c.cname` without projecting `c.id`) survive!
       for (const FunctionalDependency& fd : child.functional_dependencies) {
         FunctionalDependency mapped;
+        std::unordered_set<ColumnBinding> det_set;
+        det_set.reserve(fd.determinant.size());
         bool det_ok = true;
         for (const ColumnBinding& b : fd.determinant) {
           const auto it = direct_map.find(b);
@@ -1488,11 +1493,17 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
             break;
           }
           mapped.determinant.push_back(it->second);
+          det_set.insert(b);
         }
         if (!det_ok) {
           continue;
         }
-        for (const ColumnBinding& b : fd.dependents) {
+        const std::unordered_set<ColumnBinding> closure =
+            child.Closure(det_set, proj.children[0]->bindings);
+        for (const ColumnBinding& b : closure) {
+          if (det_set.contains(b)) {
+            continue;
+          }
           if (const auto it = direct_map.find(b); it != direct_map.end()) {
             mapped.dependents.push_back(it->second);
           }

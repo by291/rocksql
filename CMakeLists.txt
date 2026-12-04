@@ -302,6 +302,7 @@ if(BUILD_TESTING)
     tests/integration/optimizer_guc_test.cpp
     tests/integration/cte_stats_propagation_test.cpp
     tests/integration/phase4_2a_integration_test.cpp
+    tests/integration/phase4_2b_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
