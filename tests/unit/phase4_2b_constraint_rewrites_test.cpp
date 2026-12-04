@@ -881,5 +881,190 @@ TEST(Phase42bConstraintRewritesTest,
   }
 }
 
+// =============================================================================
+// Task 5: 3VL `CHECK`-Constraint Contradiction Pruning
+// =============================================================================
+
+TEST(Phase42bConstraintRewritesTest,
+     CheckConstraintThreeValuedContradictionPruning) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("check_pruning");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE t_chk ("
+         "  id INT PRIMARY KEY, "
+         "  x INT CHECK (x > 0 AND x <= 100), "
+         "  y INT, "
+         "  status TEXT CHECK (status IN ('open', 'closed'))"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE t_nn_chk ("
+         "  id INT PRIMARY KEY, "
+         "  x INT CHECK (x IS NOT NULL AND x > 0)"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE t_null_in ("
+         "  id INT PRIMARY KEY, "
+         "  x INT CHECK (x IN (1, NULL))"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE t_or_chk ("
+         "  id INT PRIMARY KEY, "
+         "  x INT, "
+         "  y INT, "
+         "  CHECK (x > 0 OR y > 0)"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE t_not_chk ("
+         "  id INT PRIMARY KEY, "
+         "  x INT CHECK (NOT (x = 5))"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE t_big_chk ("
+         "  id INT PRIMARY KEY, "
+         "  x INT CHECK (x > 1000)"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE t_pair_chk ("
+         "  id INT PRIMARY KEY, "
+         "  a INT, "
+         "  b INT, "
+         "  CHECK (a < b)"
+         ")");
+
+  ExecOk(*sess,
+         "INSERT INTO t_chk VALUES "
+         "(1, 10, 0, 'open'), (2, NULL, 1, 'closed')");
+  ExecOk(*sess, "INSERT INTO t_nn_chk VALUES (1, 5)");
+  ExecOk(*sess, "INSERT INTO t_null_in VALUES (1, 5)");
+  ExecOk(*sess, "INSERT INTO t_or_chk VALUES (1, -5, 10)");
+  ExecOk(*sess, "INSERT INTO t_not_chk VALUES (1, 10)");
+  ExecOk(*sess, "INSERT INTO t_big_chk VALUES (1, 2000)");
+  ExecOk(*sess, "INSERT INTO t_pair_chk VALUES (1, 1, 10)");
+
+  OptimizerContext ctx;
+  ctx.catalog = db->catalog();
+  ctx.config.enable_constraint_rewrites = true;
+
+  auto expect_folded_empty = [&](const std::string& sql) {
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr) << sql;
+    EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::GET), nullptr) << sql;
+    EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::INDEX_SCAN), nullptr)
+        << sql;
+    EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::VALUES), nullptr)
+        << sql;
+  };
+
+  // 1. Single-column range & equality contradictions fold to empty Values.
+  expect_folded_empty("SELECT * FROM t_chk WHERE x <= 0");
+  expect_folded_empty("SELECT * FROM t_chk WHERE x = 101");
+  expect_folded_empty("SELECT * FROM t_chk WHERE x > 200");
+  expect_folded_empty("SELECT * FROM t_chk WHERE status = 'archived'");
+
+  // 2. Ungrouped `COUNT(*)` over contradicted scan synthesizes 1 row with 0.
+  {
+    auto cnt = ExecOk(*sess, "SELECT COUNT(*) FROM t_chk WHERE x <= 0");
+    ASSERT_EQ(cnt.rows.size(), 1u);
+    EXPECT_EQ(cnt.rows[0][0].GetInt8(), 0);
+  }
+
+  // 3. 3VL `NULL` safety (Review Focus #4):
+  //    - Nullable `x` with `CHECK (x > 0 AND x <= 100)` + `WHERE x IS NULL`
+  //      MUST NOT fold (returns the NULL row!).
+  {
+    auto opt_null = OptimizeSql(*db, "SELECT id FROM t_chk WHERE x IS NULL", ctx);
+    ASSERT_NE(opt_null, nullptr);
+    EXPECT_NE(FindFirstNode(opt_null.get(), LogicalPlanKind::GET), nullptr);
+    auto r = ExecOk(*sess, "SELECT id FROM t_chk WHERE x IS NULL");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 2);
+  }
+
+  //    - `CHECK (x IS NOT NULL AND x > 0)` + `WHERE x IS NULL` -> folds!
+  expect_folded_empty("SELECT id FROM t_nn_chk WHERE x IS NULL");
+
+  //    - Schema `NOT NULL` PK column `id` + `WHERE id IS NULL` -> folds!
+  expect_folded_empty("SELECT id FROM t_chk WHERE id IS NULL");
+
+  //    - `CHECK (x IN (1, NULL))` + `WHERE x = 5` MUST NOT fold (`5 IN (1, NULL)`
+  //      evaluates to `UNKNOWN`, which passes `CHECK`!).
+  {
+    auto opt_ni = OptimizeSql(*db, "SELECT id FROM t_null_in WHERE x = 5", ctx);
+    ASSERT_NE(opt_ni, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_ni.get(), LogicalPlanKind::VALUES), nullptr);
+    auto r = ExecOk(*sess, "SELECT id FROM t_null_in WHERE x = 5");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
+  }
+
+  // 4. `OR` in `CHECK`, `NOT` in `CHECK`, general `WHERE` `OR` disjunctions,
+  //    and large `WHERE x IN (1..80)` (>32 items) O(N) `in_set` extraction.
+  {
+    // `CHECK (x > 0 OR y > 0)` + `WHERE x <= 0` MUST NOT fold (row `(1,-5,10)`!).
+    auto r_or = ExecOk(*sess, "SELECT id FROM t_or_chk WHERE x <= 0");
+    ASSERT_EQ(r_or.rows.size(), 1u);
+    EXPECT_EQ(r_or.rows[0][0].GetInt4(), 1);
+
+    // Both disjuncts refuted -> folds!
+    expect_folded_empty("SELECT id FROM t_or_chk WHERE x <= 0 AND y <= 0");
+
+    // `CHECK (NOT (x = 5))` + `WHERE x = 5` -> folds!
+    expect_folded_empty("SELECT id FROM t_not_chk WHERE x = 5");
+
+    // General `WHERE` `OR` disjunction -> every branch refuted -> folds!
+    expect_folded_empty(
+        "SELECT id FROM t_chk WHERE (x < 0 AND y = 1) OR (x = 0 AND y = 2)");
+
+    // Large `WHERE x IN (1, 2, ..., 80)` (>32 items) against `CHECK (x > 1000)`.
+    std::string in80;
+    for (int i = 1; i <= 80; ++i) {
+      if (i > 1) in80 += ", ";
+      in80 += std::to_string(i);
+    }
+    expect_folded_empty("SELECT id FROM t_big_chk WHERE x IN (" + in80 + ")");
+  }
+
+  // 5. Cross-column `CHECK (a < b)`.
+  expect_folded_empty("SELECT id FROM t_pair_chk WHERE a >= 10 AND b <= 5");
+  expect_folded_empty("SELECT id FROM t_pair_chk WHERE a = b");
+
+  // 6. Fault/volatile prefix safety (Review Focus #3):
+  //    - `WHERE 10 / y > 1 AND x = -5` (unsafe BEFORE contradiction) MUST NOT
+  //      fold -> raises `22012` on row `(1, 10, 0, 'open')`!
+  //    - `WHERE x = -5 AND 10 / y > 1` (safe prefix contradicts CHECK) folds
+  //      cleanly to 0 rows!
+  {
+    auto err_pre =
+        sess->Execute("SELECT id FROM t_chk WHERE 10 / y > 1 AND x = -5");
+    ASSERT_FALSE(err_pre.ok());
+    EXPECT_EQ(err_pre.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    expect_folded_empty("SELECT id FROM t_chk WHERE x = -5 AND 10 / y > 1");
+    auto ok_post =
+        ExecOk(*sess, "SELECT id FROM t_chk WHERE x = -5 AND 10 / y > 1");
+    EXPECT_TRUE(ok_post.rows.empty());
+  }
+
+  // 7. DML `UPDATE` / `DELETE` target scans fold cleanly to 0 affected rows.
+  {
+    expect_folded_empty("UPDATE t_chk SET y = 99 WHERE x <= 0");
+    expect_folded_empty("DELETE FROM t_chk WHERE x <= 0");
+    auto u_res = ExecOk(*sess, "UPDATE t_chk SET y = 99 WHERE x <= 0");
+    EXPECT_EQ(u_res.rows_affected, 0u);
+    auto d_res = ExecOk(*sess, "DELETE FROM t_chk WHERE x <= 0");
+    EXPECT_EQ(d_res.rows_affected, 0u);
+    auto still_two = ExecOk(*sess, "SELECT COUNT(*) FROM t_chk");
+    EXPECT_EQ(still_two.rows[0][0].GetInt8(), 2);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
