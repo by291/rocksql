@@ -86,6 +86,7 @@ add_library(rocksql_core STATIC
   src/optimizer/logical_properties.cpp
   src/optimizer/selectivity_estimator.cpp
   src/optimizer/physical_properties.cpp
+  src/optimizer/physical_optimizer.cpp
   src/optimizer/join_order.cpp
   src/optimizer/param_substitution.cpp
   src/optimizer/correl_analysis.cpp
