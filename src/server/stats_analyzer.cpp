@@ -383,8 +383,9 @@ void BuildMultiColNdistinct(
     uint64_t ndv = d;
 
     if (sample_n < total_row_count) {
-      // PostgreSQL Haas-Stokes / Chao estimator:
-      //   ndv = d * N / (N - f1 + f1 * (N / n)), clamped to [d, N].
+      // PostgreSQL Haas-Stokes / Chao estimator (`src/backend/statistics/mvdistinct.c`):
+      //   denom = (n - f1) + f1 * (n / N)
+      //   ndv   = (n * d) / denom, clamped to [d, N].
       uint64_t f1 = 0;
       for (const auto& [key, cnt] : counts) {
         (void)key;
@@ -397,13 +398,14 @@ void BuildMultiColNdistinct(
           n_d, std::round(static_cast<double>(total_row_count) *
                           (n_d / static_cast<double>(sample_n))));
       const double f1_d = static_cast<double>(f1);
-      const double denom = N_d - f1_d + f1_d * (N_d / n_d);
+      const double denom = (n_d - f1_d) + f1_d * (n_d / N_d);
       const double est =
-          (denom > 0.0) ? (static_cast<double>(d) * N_d / denom)
-                        : static_cast<double>(d);
+          (denom > 0.0) ? ((n_d * static_cast<double>(d)) / denom) : N_d;
       const uint64_t N_u = static_cast<uint64_t>(N_d);
       const uint64_t est_u =
-          (est >= N_d) ? N_u : static_cast<uint64_t>(std::llround(est));
+          (!std::isfinite(est) || est >= N_d)
+              ? N_u
+              : static_cast<uint64_t>(std::llround(est));
       ndv = std::clamp(est_u, d, N_u);
     }
 
@@ -610,10 +612,15 @@ void BuildMultiColMcv(
               return a.key < b.key;
             });
 
+  // Scale tuple frequencies against `sample_n` (not `eligible_rows`) so rows
+  // skipped for oversized varlen (`> 1024B`) never inflate MCV `freq` or crowd
+  // out the `1 - mcv_totalsel` non-MCV mass budget in selectivity estimation.
+  const double sample_n_d = static_cast<double>(sample_n);
   const double elig_d = static_cast<double>(eligible_rows);
   const double avg_count =
       elig_d / static_cast<double>(std::max<size_t>(1, grouped.size()));
-  const bool keep_all_discrete = (grouped.size() <= kMaxMultiColMcvEntries);
+  const bool keep_all_discrete =
+      (eligible_rows == sample_n && grouped.size() <= kMaxMultiColMcvEntries);
 
   double freq_sum = 0.0;
   for (const TupleGroup& g : grouped) {
@@ -622,12 +629,13 @@ void BuildMultiColMcv(
     }
     if (!keep_all_discrete) {
       if (g.count < 2 ||
-          static_cast<double>(g.count) <= kMcvSkewMultiplier * avg_count) {
+          (grouped.size() > kMaxMultiColMcvEntries &&
+           static_cast<double>(g.count) <= kMcvSkewMultiplier * avg_count)) {
         break;
       }
     }
 
-    const double freq = static_cast<double>(g.count) / elig_d;
+    const double freq = static_cast<double>(g.count) / sample_n_d;
     if (freq <= 0.0) {
       continue;
     }

@@ -269,8 +269,8 @@ Collection runs in the **exact same single MVCC snapshot scan** alongside per-co
    - If `row_sample.size() == row_count` (exact full-table sample): `ndv = d`.
    - Else apply PostgreSQL's Haas-Stokes / Chao estimator (`src/backend/statistics/mvdistinct.c`):
      - `N = max(1.0, round(static_cast<double>(row_count) * (static_cast<double>(n) / static_cast<double>(row_sample.size()))))`
-     - `denom = N - f1 + f1 * (N / n)`
-     - `est = (denom > 0.0) ? (d * N / denom) : static_cast<double>(d)`
+     - `denom = (n - f1) + f1 * (n / N)`
+     - `est = (denom > 0.0) ? ((n * d) / denom) : N`
      - `ndv = clamp(llround(est), d, llround(N))`
    - Store `NdistinctEntry{subset_col_ids, ndv}` sorted deterministically by `(subset.size(), subset_col_ids)`.
 3. **Computing `dependencies` (`kExtStatDependencies`)**:

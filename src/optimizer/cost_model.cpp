@@ -210,8 +210,39 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         child_srcs = ResolvePhysicalColumnSourcesImpl(
             *agg.children[0], catalog, cte_stats, next_scan_id);
       }
+
+      // Compute the intersection of active `group_by` indices across all
+      // grouping sets (matching `LogicalPropertyDeriver::ComputeNode(AGGREGATE)`):
+      // columns omitted by any grouping set are NULL-padded and MUST NOT
+      // propagate base-table `col_stats`, `pinned_constant`, or
+      // `scan_instance_id`.
+      std::unordered_set<size_t> common_gb_indices;
+      if (agg.grouping_sets.empty()) {
+        for (size_t i = 0; i < agg.group_by.size(); ++i) {
+          common_gb_indices.insert(i);
+        }
+      } else {
+        common_gb_indices.insert(agg.grouping_sets[0].begin(),
+                                 agg.grouping_sets[0].end());
+        for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
+          std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+                                         agg.grouping_sets[s].end());
+          for (auto it = common_gb_indices.begin();
+               it != common_gb_indices.end();) {
+            if (!cur.contains(*it)) {
+              it = common_gb_indices.erase(it);
+            } else {
+              ++it;
+            }
+          }
+        }
+      }
+
       std::vector<ColumnStatSource> out(agg.schema.size());
       for (size_t i = 0; i < agg.group_by.size() && i < out.size(); ++i) {
+        if (!common_gb_indices.contains(i)) {
+          continue;
+        }
         if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
           if (ref->col_idx < child_srcs.size()) {
             out[i] = ProjectColumnStatSource(agg.group_by[i].get(),
@@ -1218,22 +1249,25 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
 
       if (hj.residual_condition != nullptr) {
+        // Evaluate `residual_condition` against pre-null-padding `build_srcs`
+        // and `probe_srcs` (which share `next_scan_id` for self-join isolation)
+        // because `ON` residuals are tested BEFORE outer-join NULL-padding.
+        std::vector<ColumnStatSource> cond_srcs;
+        cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
         if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
-            hj.join_type == JoinType::MARK) {
-          std::vector<ColumnStatSource> cond_srcs;
-          cond_srcs.reserve(probe_srcs.size() + build_srcs.size());
+            hj.join_type == JoinType::MARK || !hj.output_build_first) {
           cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
                            probe_srcs.end());
           cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
                            build_srcs.end());
-          total_sel *= EstimateSelectivity(hj.residual_condition.get(),
-                                           cond_srcs, sel_cfg);
         } else {
-          const auto out_srcs = ResolvePhysicalColumnSourcesRoot(
-              hj, catalog, ctx.physical_cte_stats);
-          total_sel *= EstimateSelectivity(hj.residual_condition.get(),
-                                           out_srcs, sel_cfg);
+          cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                           build_srcs.end());
+          cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                           probe_srcs.end());
         }
+        total_sel *= EstimateSelectivity(hj.residual_condition.get(), cond_srcs,
+                                         sel_cfg);
       }
 
       const double inner_rows = b_est.rows * p_est.rows * total_sel;

@@ -2255,7 +2255,17 @@ std::string Catalog::SynthesizeAnonymousStatName(
     }
     const size_t max_stem =
         (kMaxPgIdentBytes > tail.size()) ? (kMaxPgIdentBytes - tail.size()) : 1;
-    std::string cand = stem.substr(0, max_stem);
+    size_t cut = std::min(stem.size(), max_stem);
+    if (cut < stem.size()) {
+      // Never slice in the middle of a multi-byte UTF-8 codepoint (continuation
+      // bytes start with binary `10xxxxxx`), so persisted catalog JSON always
+      // remains valid UTF-8.
+      while (cut > 0 &&
+             (static_cast<unsigned char>(stem[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+      }
+    }
+    std::string cand = stem.substr(0, cut);
     cand += tail;
     return cand;
   };

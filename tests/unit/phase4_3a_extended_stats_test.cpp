@@ -1196,5 +1196,315 @@ TEST(Phase43aExtendedStatsTest,
   }
 }
 
+TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
+  auto dir = MakeFreshDir("review_hardening");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  // ---------------------------------------------------------------------------
+  // Finding #1: Haas-Stokes / Chao `ndistinct` extrapolation when `N > 30,000`
+  //             and `f1 > 0` (unique pairs + 25k-cardinality pairs).
+  // ---------------------------------------------------------------------------
+  {
+    ExecOk(*sess,
+           "CREATE TABLE hi_card ("
+           "  id INT PRIMARY KEY,"
+           "  u1 INT NOT NULL,"
+           "  u2 INT NOT NULL,"
+           "  m1 INT NOT NULL,"
+           "  m2 INT NOT NULL"
+           ")");
+    ExecOk(*sess,
+           "INSERT INTO hi_card "
+           "SELECT g, g, g, g % 25000, g % 25000 "
+           "FROM generate_series(1, 35000) AS g");
+    ExecOk(*sess,
+           "CREATE STATISTICS hi_u_stat (ndistinct) ON u1, u2 FROM hi_card");
+    ExecOk(*sess,
+           "CREATE STATISTICS hi_m_stat (ndistinct) ON m1, m2 FROM hi_card");
+    ExecOk(*sess, "ANALYZE hi_card");
+
+    const uint32_t tid =
+        db->catalog()->GetTable("public", "hi_card").value()->table_id;
+    auto st = db->catalog()->GetTableStats(tid);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(st->extended_stats.size(), 2u);
+
+    // Unique pairs (`u1 = u2 = g` over 35,000 rows, sample = 30,000, f1 = d):
+    // Haas-Stokes MUST extrapolate all the way to 35,000 (not clamp at 30,000).
+    const uint64_t u_ndv = st->extended_stats[0].ndistinct[0].ndv;
+    EXPECT_EQ(u_ndv, 35000u);
+
+    // 25,000 distinct pairs over 35,000 rows: sample sees d ~ 22,000 with
+    // large f1; extrapolated ndv MUST exceed 23,500 (near true 25,000).
+    const uint64_t m_ndv = st->extended_stats[1].ndistinct[0].ndv;
+    EXPECT_GE(m_ndv, 23500u);
+    EXPECT_LE(m_ndv, 28000u);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Finding #2: Split `IndexScan(a, b)` + `Filter(c)` MUST NOT dampen `c`
+  //             against priors `(a, b)` already consumed by `MCV(a, b)` or
+  //             `DEP(a -> b)`.
+  // ---------------------------------------------------------------------------
+  {
+    ExecOk(*sess,
+           "CREATE TABLE split_t ("
+           "  id INT PRIMARY KEY,"
+           "  a INT NOT NULL,"
+           "  b INT NOT NULL,"
+           "  c INT NOT NULL"
+           ")");
+    ExecOk(*sess,
+           "INSERT INTO split_t "
+           "SELECT g, g % 20, g % 20, g % 10 "
+           "FROM generate_series(1, 1000) AS g");
+    ExecOk(*sess,
+           "CREATE STATISTICS split_ab_stat (mcv, dependencies) "
+           "ON a, b FROM split_t");
+    ExecOk(*sess, "ANALYZE split_t");
+
+    auto tbl = db->catalog()->GetTable("public", "split_t").value();
+    auto srcs = optimizer_detail::BuildScanColumnSources(
+        *tbl, {0, 1, 2, 3}, db->catalog());
+    for (auto& s : srcs) {
+      s.scan_instance_id = 1;
+    }
+
+    auto make_eq = [&](uint32_t col_idx, int32_t v) {
+      return std::make_unique<BoundBinaryExpr>(
+          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{1, col_idx}, col_idx, LogicalType{TypeId::INT4},
+              tbl->columns[col_idx].name),
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(v)));
+    };
+
+    auto eq_a = make_eq(1, 1);
+    auto eq_b = make_eq(2, 1);
+    auto eq_c = make_eq(3, 1);
+    const optimizer_detail::SelectivityConfig cfg_all{true, true};
+
+    // SeqScan joint: `MCV(a=1, b=1) = 0.05` * unconsumed `c=1 (0.10)` = `0.005`.
+    const double joint_sel =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {eq_a.get(), eq_b.get(), eq_c.get()}, srcs, cfg_all);
+    EXPECT_NEAR(joint_sel, 0.005, 0.0005);
+
+    // Split `IndexScan(a=1, b=1)` + residual `Filter(c=1)`: conditional sel
+    // MUST equal `0.10` (so `0.05 * 0.10 == 0.005`), NOT dampened by backoff!
+    auto pinned = srcs;
+    pinned[1].pinned_constant = Value::MakeInt4(1);
+    pinned[2].pinned_constant = Value::MakeInt4(1);
+    const double cond_c =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {eq_c.get()}, pinned, cfg_all);
+    EXPECT_NEAR(cond_c, 0.10, 0.005);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Finding #3: Join `ON` single-table multi-column predicates MUST use
+  //             extended stats consistently across LogicalJoin & HashJoin.
+  // ---------------------------------------------------------------------------
+  {
+    ExecOk(*sess,
+           "CREATE TABLE j_left (id INT PRIMARY KEY, k INT NOT NULL)");
+    ExecOk(*sess,
+           "INSERT INTO j_left SELECT g, g % 10 FROM generate_series(1, 100) AS g");
+    ExecOk(*sess,
+           "CREATE TABLE j_right ("
+           "  id INT PRIMARY KEY,"
+           "  k INT NOT NULL,"
+           "  city TEXT NOT NULL,"
+           "  prov TEXT NOT NULL"
+           ")");
+    ExecOk(*sess,
+           "INSERT INTO j_right "
+           "SELECT g, g % 10, "
+           "       CASE WHEN g <= 400 THEN 'Shanghai' "
+           "            ELSE 'City_' || (g % 20)::TEXT END, "
+           "       CASE WHEN g <= 400 THEN 'Shanghai' "
+           "            ELSE 'Prov_' || (g % 20)::TEXT END "
+           "FROM generate_series(1, 1000) AS g");
+    ExecOk(*sess,
+           "CREATE STATISTICS jr_cp_stat (mcv, dependencies, ndistinct) "
+           "ON city, prov FROM j_right");
+    ExecOk(*sess, "ANALYZE j_left");
+    ExecOk(*sess, "ANALYZE j_right");
+
+    // `LEFT JOIN` with correlated filter on nullable right side in `ON`:
+    // 100 * 1000 * (1/10 equi) * 0.40 (MCV) = 4,000 rows (vs 1,600 independent).
+    const std::string q =
+        "SELECT l.id, r.id FROM j_left l LEFT JOIN j_right r "
+        "ON l.k = r.k AND r.city = 'Shanghai' AND r.prov = 'Shanghai'";
+
+    auto parsed = Parser::Parse(q);
+    ASSERT_TRUE(parsed.ok());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    ASSERT_TRUE(bound.ok());
+    auto lp = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(lp.ok());
+
+    LogicalPropertyDeriver deriver(db->catalog(),
+                                   std::numeric_limits<uint64_t>::max(),
+                                   nullptr, SelectivityConfig{true, true});
+    const double log_rows = deriver.Derive(*lp.value()).estimated_rows;
+    EXPECT_NEAR(log_rows, 4000.0, 200.0);
+
+    // Lower directly WITHOUT predicate pushdown so `r.city = 'Shanghai' AND
+    // r.prov = 'Shanghai'` stays inside `PhysicalHashJoinNode::residual_condition`
+    // on a `LEFT JOIN` (verifying pre-null-padding `cond_srcs` evaluation!).
+    OptimizerContext hj_ctx;
+    hj_ctx.catalog = db->catalog();
+    auto raw_phys = Planner::CreatePhysicalPlan(*lp.value(), hj_ctx);
+    ASSERT_TRUE(raw_phys.ok());
+    EXPECT_NEAR(raw_phys.value()->estimated_rows, 4000.0, 200.0);
+
+    // Physical `HashJoin` EXPLAIN must also agree (~4000, not ~1600).
+    QueryResult qr = ExecOk(*sess, "EXPLAIN " + q);
+    std::regex re(R"(HashJoin[^\n]*rows=([0-9]+(?:\.[0-9]+)?))");
+    double hj_rows = -1.0;
+    for (const auto& r : qr.rows) {
+      std::smatch m;
+      const std::string line = r[0].GetText();
+      if (std::regex_search(line, m, re)) {
+        hj_rows = std::stod(m[1].str());
+        break;
+      }
+    }
+    EXPECT_NEAR(hj_rows, 4000.0, 200.0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Finding #4: Physical `RECURSIVE_UNION` clears `scan_instance_id` on work
+  //             table, and `HASH_AGG` (`ROLLUP`) only propagates common keys.
+  // ---------------------------------------------------------------------------
+  {
+    const std::string q_rollup =
+        "SELECT city, prov, COUNT(*) FROM j_right "
+        "GROUP BY ROLLUP(city, prov)";
+    auto parsed = Parser::Parse(q_rollup);
+    ASSERT_TRUE(parsed.ok());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    ASSERT_TRUE(bound.ok());
+    auto lp = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(lp.ok());
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto phys = Planner::CreatePhysicalPlan(*lp.value(), ctx);
+    ASSERT_TRUE(phys.ok());
+    auto agg_srcs = CostModel::ResolvePhysicalColumnSources(*phys.value(), ctx);
+    ASSERT_GE(agg_srcs.size(), 2u);
+    // Neither `city` nor `prov` is present in the empty grouping set `()`, so
+    // `ResolvePhysicalColumnSources` MUST NOT propagate base-table stats.
+    EXPECT_FALSE(agg_srcs[0].col_stats.has_value());
+    EXPECT_EQ(agg_srcs[0].scan_instance_id, 0u);
+    EXPECT_FALSE(agg_srcs[1].col_stats.has_value());
+    EXPECT_EQ(agg_srcs[1].scan_instance_id, 0u);
+
+    // Recursive CTE work-table scan must clear `scan_instance_id` physically.
+    const std::string q_rec =
+        "WITH RECURSIVE r(city, prov, n) AS ("
+        "  SELECT city, prov, 1 FROM j_right WHERE id = 1 "
+        "  UNION ALL "
+        "  SELECT r.city, r.prov, r.n + 1 FROM r "
+        "  WHERE r.n < 2 AND r.city = 'Shanghai' AND r.prov = 'Shanghai'"
+        ") SELECT * FROM r";
+    auto p_rec = Parser::Parse(q_rec);
+    ASSERT_TRUE(p_rec.ok());
+    auto b_rec = Binder::Bind(*p_rec.value()[0], *db->catalog());
+    ASSERT_TRUE(b_rec.ok());
+    auto l_rec = Planner::CreateLogicalPlan(*b_rec.value());
+    ASSERT_TRUE(l_rec.ok());
+
+    // Compare logical vs physical row estimate on the recursive term's filter:
+    // both must treat `r.city` and `r.prov` with `scan_instance_id == 0`
+    // (independent `0.4 * 0.4`, NOT base-table MCV `0.4`).
+    LogicalPropertyDeriver d_rec(db->catalog(),
+                                 std::numeric_limits<uint64_t>::max(), nullptr,
+                                 SelectivityConfig{true, true});
+    const LogicalPlanNode* rec_node = l_rec.value().get();
+    while (rec_node != nullptr &&
+           rec_node->kind != LogicalPlanKind::RECURSIVE_UNION &&
+           !rec_node->children.empty()) {
+      rec_node = rec_node->children[0].get();
+    }
+    ASSERT_NE(rec_node, nullptr);
+    ASSERT_EQ(rec_node->kind, LogicalPlanKind::RECURSIVE_UNION);
+    (void)d_rec.Derive(*l_rec.value());
+    const double log_rec_term_rows =
+        d_rec.Derive(*rec_node->children[1]).estimated_rows;
+
+    auto phys_rec = Planner::CreatePhysicalPlan(*l_rec.value(), ctx);
+    ASSERT_TRUE(phys_rec.ok());
+    const PhysicalPlanNode* p_ru = phys_rec.value().get();
+    while (p_ru != nullptr && p_ru->kind != PhysicalPlanKind::RECURSIVE_UNION &&
+           !p_ru->children.empty()) {
+      p_ru = p_ru->children[0].get();
+    }
+    ASSERT_NE(p_ru, nullptr);
+    ASSERT_EQ(p_ru->kind, PhysicalPlanKind::RECURSIVE_UNION);
+    const double phys_rec_term_rows = p_ru->children[1]->estimated_rows;
+    EXPECT_NEAR(phys_rec_term_rows, log_rec_term_rows, 0.05);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Finding #5: `BuildMultiColMcv` must divide frequencies by `sample_n`, NOT
+  //             `eligible_rows` (oversized varlens > 1024B must not inflate).
+  // ---------------------------------------------------------------------------
+  {
+    ExecOk(*sess,
+           "CREATE TABLE wide_t ("
+           "  id INT PRIMARY KEY,"
+           "  big_txt TEXT NOT NULL,"
+           "  tag INT NOT NULL"
+           ")");
+    ExecOk(*sess,
+           "INSERT INTO wide_t "
+           "SELECT g, "
+           "       CASE WHEN g <= 20 THEN 'short' ELSE repeat('x', 2000) END, "
+           "       CASE WHEN g <= 20 THEN 1 ELSE 2 END "
+           "FROM generate_series(1, 100) AS g");
+    ExecOk(*sess,
+           "CREATE STATISTICS wide_stat (mcv) ON big_txt, tag FROM wide_t");
+    ExecOk(*sess, "ANALYZE wide_t");
+
+    const uint32_t tid =
+        db->catalog()->GetTable("public", "wide_t").value()->table_id;
+    auto st = db->catalog()->GetTableStats(tid);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_EQ(st->extended_stats.size(), 1u);
+    ASSERT_EQ(st->extended_stats[0].mcv.size(), 1u);
+    // 20 / 100 = 0.20 (NOT 20 / 20 = 1.0!).
+    EXPECT_NEAR(st->extended_stats[0].mcv[0].freq, 0.20, 0.01);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Finding #6: UTF-8 multi-byte boundary safety in anonymous stat synthesis.
+  // ---------------------------------------------------------------------------
+  {
+    // 1-byte `'a'` + 10x 3-byte UTF-8 `'表'` (31B) + `'_'` (1B) + 10x 3-byte
+    // `'列'` (30B): `max_stem = 58` lands at byte 26 of the 30B column name
+    // (mid-codepoint!), verifying UTF-8 safe truncation and JSON persistence.
+    ExecOk(*sess,
+           "CREATE TABLE \"a表表表表表表表表表表\" ("
+           "  \"列列列列列列列列列列\" INT,"
+           "  \"值值值值值值值值值值\" INT"
+           ")");
+    ExecOk(*sess,
+           "CREATE STATISTICS ON \"列列列列列列列列列列\", "
+           "\"值值值值值值值值值值\" FROM \"a表表表表表表表表表表\"");
+    auto qr = ExecOk(*sess,
+                     "SELECT stxname FROM pg_catalog.pg_statistic_ext "
+                     "WHERE stxname LIKE 'a%_stat'");
+    EXPECT_EQ(qr.rows.size(), 1u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

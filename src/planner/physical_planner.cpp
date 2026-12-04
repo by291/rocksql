@@ -50,6 +50,7 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/physical_properties.hpp"
+#include "optimizer/selectivity_estimator.hpp"
 #include "planner/planner_internal.hpp"
 
 namespace rocksql {
@@ -1683,9 +1684,7 @@ Result<LoweredPlan> LowerLogicalNode(
       }
       auto anc_phys_srcs = CostModel::ResolvePhysicalColumnSources(
           *anc_res.value().node, lctx.opt_ctx);
-      for (ColumnStatSource& src : anc_phys_srcs) {
-        src.pinned_constant.reset();
-      }
+      optimizer_detail::ClearPinnedConstantsPhysical(&anc_phys_srcs);
       scoped_phys_ctes.work_table_producers[ru.cte_id] = PhysicalCteStats{
           anc_res.value().node->estimated_rows, std::move(anc_phys_srcs)};
 
@@ -1700,9 +1699,7 @@ Result<LoweredPlan> LowerLogicalNode(
         wt_lp.estimated_rows = anc_lp.estimated_rows;
         wt_lp.known_empty = anc_lp.known_empty;
         wt_lp.column_stats = anc_lp.column_stats;
-        for (auto& [_, src] : wt_lp.column_stats) {
-          src.pinned_constant.reset();
-        }
+        optimizer_detail::ClearPinnedConstantsLogical(&wt_lp.column_stats);
         scoped_logical_ctes.work_table_producers[ru.cte_id] =
             CteProducerProperties{std::move(wt_lp), ru.children[0]->bindings};
       }

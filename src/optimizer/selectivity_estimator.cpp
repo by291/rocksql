@@ -1788,6 +1788,92 @@ double EstimateSingleScanMultiColGroup(
         total_sel *= f;
       }
     } else {
+      // Prior-only consumption pass: mark sibling priors (`>= 2` pinned
+      // columns) already accounted for by an upstream scan's MCV or functional
+      // dependency statistics as consumed so Stage 3 backoff does not falsely
+      // dampen an unrelated residual filter column against them.
+      if (sel_cfg.enable_extended_stats && tbl_stats != nullptr &&
+          !tbl_stats->extended_stats.empty() && n_priors >= 2) {
+        // 1. Greedy prior-only MCV cover.
+        std::unordered_set<uint32_t> prior_mcv_used;
+        while (true) {
+          const ExtendedStatData* best_ext = nullptr;
+          std::vector<size_t> best_priors;
+          for (const ExtendedStatData& ext : tbl_stats->extended_stats) {
+            if (ext.mcv.empty() || ext.col_ids.size() < 2 ||
+                prior_mcv_used.contains(ext.stat_id)) {
+              continue;
+            }
+            std::unordered_set<uint32_t> ext_cids(ext.col_ids.begin(),
+                                                  ext.col_ids.end());
+            std::vector<size_t> covered;
+            for (size_t p = 0; p < n_priors; ++p) {
+              if (!prior_consumed[p] && ext_cids.contains(priors[p].col_id)) {
+                covered.push_back(p);
+              }
+            }
+            if (covered.size() >= 2 &&
+                (best_ext == nullptr || covered.size() > best_priors.size() ||
+                 (covered.size() == best_priors.size() &&
+                  ext.stat_id < best_ext->stat_id))) {
+              best_ext = &ext;
+              best_priors = std::move(covered);
+            }
+          }
+          if (best_ext == nullptr) {
+            break;
+          }
+          prior_mcv_used.insert(best_ext->stat_id);
+          for (size_t p : best_priors) {
+            prior_consumed[p] = true;
+          }
+        }
+
+        // 2. Prior-only functional dependency cover (both dependent and root
+        //    determinant priors are already paid in the upstream scan).
+        std::unordered_map<uint32_t, size_t> unconsumed_prior_by_col;
+        for (size_t p = 0; p < n_priors; ++p) {
+          if (!prior_consumed[p]) {
+            unconsumed_prior_by_col.emplace(priors[p].col_id, p);
+          }
+        }
+        if (unconsumed_prior_by_col.size() >= 2) {
+          std::unordered_set<uint32_t> prior_eq_cols;
+          for (size_t p = 0; p < n_priors; ++p) {
+            prior_eq_cols.insert(priors[p].col_id);
+          }
+          std::vector<size_t> dep_covered_priors;
+          for (const ExtendedStatData& ext : tbl_stats->extended_stats) {
+            for (const DependencyEntry& dep : ext.dependencies) {
+              if (dep.degree <= 0.0 ||
+                  !unconsumed_prior_by_col.contains(dep.dep_col_id)) {
+                continue;
+              }
+              bool all_det = true;
+              for (uint32_t dcid : dep.det_col_ids) {
+                if (!prior_eq_cols.contains(dcid)) {
+                  all_det = false;
+                  break;
+                }
+              }
+              if (all_det) {
+                dep_covered_priors.push_back(
+                    unconsumed_prior_by_col[dep.dep_col_id]);
+                for (uint32_t dcid : dep.det_col_ids) {
+                  if (const auto dit = unconsumed_prior_by_col.find(dcid);
+                      dit != unconsumed_prior_by_col.end()) {
+                    dep_covered_priors.push_back(dit->second);
+                  }
+                }
+              }
+            }
+          }
+          for (size_t p : dep_covered_priors) {
+            prior_consumed[p] = true;
+          }
+        }
+      }
+
       std::vector<double> prior_factors;
       for (size_t p = 0; p < n_priors; ++p) {
         if (!prior_consumed[p]) {
@@ -2336,6 +2422,9 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
     CollectAndConjunctViews(condition, &conjuncts);
 
     double total_sel = 1.0;
+    std::vector<const BoundExpr*> residual_conjuncts;
+    residual_conjuncts.reserve(conjuncts.size());
+
     for (const BoundExpr* c : conjuncts) {
       if (c == nullptr) {
         continue;
@@ -2361,7 +2450,17 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
         }
       }
 
-      total_sel *= EstimateSelectivityT<Traits>(c, combined_sources, sel_cfg);
+      residual_conjuncts.push_back(c);
+    }
+
+    // Evaluate all non-equijoin `ON` conjuncts together through
+    // `EstimateAndConjunctsSelectivityT` so single-table multi-column filters
+    // in outer-join `ON` clauses (and same-column range bounds) apply Stage 1-3
+    // MCV / dependencies / exponential backoff consistently with `HashJoin` and
+    // `MergeJoin`.
+    if (!residual_conjuncts.empty()) {
+      total_sel *= EstimateAndConjunctsSelectivityT<Traits>(
+          residual_conjuncts, combined_sources, sel_cfg);
     }
 
     const double inner_rows = l_rows * r_rows * total_sel;
