@@ -621,7 +621,8 @@ void PopulateBaseTableConstraints(
                                              projected_col_indices.end());
 
   for (uint32_t col_idx : projected_col_indices) {
-    if (col_idx < table.columns.size() && !table.columns[col_idx].nullable) {
+    if (col_idx < table.columns.size() && !table.columns[col_idx].nullable &&
+        table.columns[col_idx].not_null_commit_ts <= snapshot_read_ts) {
       props->non_null_bindings.insert(ColumnBinding{table_index, col_idx});
     }
   }
@@ -658,7 +659,9 @@ void PopulateBaseTableConstraints(
         all_projected = false;
         break;
       }
-      if (kc.col_idx < table.columns.size() && table.columns[kc.col_idx].nullable) {
+      if (kc.col_idx < table.columns.size() &&
+          (table.columns[kc.col_idx].nullable ||
+           table.columns[kc.col_idx].not_null_commit_ts > snapshot_read_ts)) {
         uk.nulls_distinct = true;
       }
       uk.columns.push_back(ColumnBinding{table_index, kc.col_idx});

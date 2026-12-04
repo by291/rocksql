@@ -405,7 +405,12 @@ class Session {
     std::vector<LogicalType> param_types;
     std::vector<std::pair<uint32_t, uint64_t>> table_stats_versions;
     OptimizerConfig optimizer_config;
-    uint64_t max_index_created_commit_ts = 0;
+    // Maximum commit timestamp across all indexes, CHECK/FK/NOT NULL
+    // constraints, and `min_compatible_read_ts` on referenced tables used when
+    // compiling this Generic Plan. An older `REPEATABLE READ` / `SERIALIZABLE`
+    // snapshot (`txn.read_ts() < max_meta_created_commit_ts`) MUST NOT reuse
+    // this cached Generic Plan.
+    uint64_t max_meta_created_commit_ts = 0;
   };
 
   // Per-`PreparedStatement` plan cache state shared via `std::shared_ptr`

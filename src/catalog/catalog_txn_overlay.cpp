@@ -97,20 +97,48 @@ std::string Catalog::GcDropMetaKey(uint64_t drop_id) {
 }
 
 Result<std::string> Catalog::BuildTableMetaJsonForCommit(
-    const TableCatalogEntry& table,
-    const std::unordered_set<uint64_t>& created_index_keys,
-    const std::unordered_set<uint32_t>& rewritten_table_ids,
+    const TableCatalogEntry& table, const CatalogCommitPlan& plan,
     uint64_t commit_ts) {
   TableCatalogEntry stamped = table;
+  const uint32_t tid = stamped.table_id;
+
   for (IndexCatalogEntry& idx : stamped.indexes) {
-    if (created_index_keys.contains(
-            EncodeIndexKeyId(stamped.table_id, idx.index_id))) {
+    if (plan.created_index_keys.contains(EncodeIndexKeyId(tid, idx.index_id))) {
       idx.created_commit_ts = commit_ts;
     }
   }
-  if (rewritten_table_ids.contains(stamped.table_id)) {
+
+  if (const auto chk_it = plan.created_check_names.find(tid);
+      chk_it != plan.created_check_names.end()) {
+    for (CheckConstraintDef& chk : stamped.check_constraints) {
+      if (chk_it->second.contains(chk.name)) {
+        chk.created_commit_ts = commit_ts;
+      }
+    }
+  }
+
+  if (const auto fk_it = plan.created_fk_ids.find(tid);
+      fk_it != plan.created_fk_ids.end()) {
+    for (ForeignKeyConstraintDef& fk : stamped.foreign_keys) {
+      if (fk_it->second.contains(fk.fk_id)) {
+        fk.created_commit_ts = commit_ts;
+      }
+    }
+  }
+
+  if (const auto nn_it = plan.set_not_null_col_ids.find(tid);
+      nn_it != plan.set_not_null_col_ids.end()) {
+    for (ColumnDef& col : stamped.columns) {
+      if (!col.nullable && nn_it->second.contains(col.col_id)) {
+        col.not_null_commit_ts = commit_ts;
+      }
+    }
+  }
+
+  if (plan.rewritten_table_ids.contains(tid)) {
     stamped.min_compatible_read_ts = commit_ts;
   }
+
   return catalog_detail::SerializeTableJson(stamped);
 }
 
@@ -1286,12 +1314,41 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         }
       }
 
+      bool has_stamped_constraints = false;
+      if (const auto chk_it = st.created_check_names.find(tid);
+          chk_it != st.created_check_names.end()) {
+        for (const CheckConstraintDef& chk : entry_ptr->check_constraints) {
+          if (chk_it->second.contains(chk.name)) {
+            plan.created_check_names[tid].insert(chk.name);
+            has_stamped_constraints = true;
+          }
+        }
+      }
+      if (const auto fk_it = st.created_fk_ids.find(tid);
+          fk_it != st.created_fk_ids.end()) {
+        for (const ForeignKeyConstraintDef& fk : entry_ptr->foreign_keys) {
+          if (fk_it->second.contains(fk.fk_id)) {
+            plan.created_fk_ids[tid].insert(fk.fk_id);
+            has_stamped_constraints = true;
+          }
+        }
+      }
+      if (const auto nn_it = st.set_not_null_col_ids.find(tid);
+          nn_it != st.set_not_null_col_ids.end()) {
+        for (const ColumnDef& col : entry_ptr->columns) {
+          if (!col.nullable && nn_it->second.contains(col.col_id)) {
+            plan.set_not_null_col_ids[tid].insert(col.col_id);
+            has_stamped_constraints = true;
+          }
+        }
+      }
+
       const bool is_rewritten = st.rewritten_table_ids.contains(tid);
       if (is_rewritten) {
         plan.rewritten_table_ids.insert(tid);
       }
 
-      if (has_created_index || is_rewritten) {
+      if (has_created_index || has_stamped_constraints || is_rewritten) {
         plan.tables_to_stamp.push_back(entry_ptr);
       } else {
         auto serialized = catalog_detail::SerializeTableJson(*entry_ptr);
@@ -1899,14 +1956,49 @@ void Catalog::ApplyTxnOverlayCommit(
             }
           }
         }
+        const bool has_created_checks =
+            st.created_check_names.find(tid) != st.created_check_names.end() &&
+            !st.created_check_names.at(tid).empty();
+        const bool has_created_fks =
+            st.created_fk_ids.find(tid) != st.created_fk_ids.end() &&
+            !st.created_fk_ids.at(tid).empty();
+        const bool has_set_not_null =
+            st.set_not_null_col_ids.find(tid) !=
+                st.set_not_null_col_ids.end() &&
+            !st.set_not_null_col_ids.at(tid).empty();
         const bool is_rewritten = st.rewritten_table_ids.contains(tid);
-        if (has_created_idx || is_rewritten) {
+        if (has_created_idx || has_created_checks || has_created_fks ||
+            has_set_not_null || is_rewritten) {
           TableCatalogEntry stamped = *entry_ptr;
           if (has_created_idx) {
             for (IndexCatalogEntry& idx : stamped.indexes) {
               if (st.created_index_keys.contains(
                       EncodeIndexKeyId(tid, idx.index_id))) {
                 idx.created_commit_ts = commit_ts;
+              }
+            }
+          }
+          if (has_created_checks) {
+            const auto& chk_names = st.created_check_names.at(tid);
+            for (CheckConstraintDef& chk : stamped.check_constraints) {
+              if (chk_names.contains(chk.name)) {
+                chk.created_commit_ts = commit_ts;
+              }
+            }
+          }
+          if (has_created_fks) {
+            const auto& fk_ids = st.created_fk_ids.at(tid);
+            for (ForeignKeyConstraintDef& fk : stamped.foreign_keys) {
+              if (fk_ids.contains(fk.fk_id)) {
+                fk.created_commit_ts = commit_ts;
+              }
+            }
+          }
+          if (has_set_not_null) {
+            const auto& nn_cols = st.set_not_null_col_ids.at(tid);
+            for (ColumnDef& col : stamped.columns) {
+              if (!col.nullable && nn_cols.contains(col.col_id)) {
+                col.not_null_commit_ts = commit_ts;
               }
             }
           }
@@ -2199,6 +2291,22 @@ Status Catalog::StageTableMutationInTxn(
   }
   if (flags.clear_stats) {
     st.cleared_stats_table_ids.insert(tid);
+  }
+
+  for (const std::string& chk_name : flags.newly_added_check_names) {
+    st.created_check_names[tid].insert(chk_name);
+  }
+  for (uint32_t fk_id : flags.newly_added_fk_ids) {
+    st.created_fk_ids[tid].insert(fk_id);
+  }
+  for (uint32_t col_id : flags.newly_set_not_null_col_ids) {
+    st.set_not_null_col_ids[tid].insert(col_id);
+  }
+  if (const auto nn_it = st.set_not_null_col_ids.find(tid);
+      nn_it != st.set_not_null_col_ids.end()) {
+    for (uint32_t col_id : flags.dropped_not_null_col_ids) {
+      nn_it->second.erase(col_id);
+    }
   }
 
   st.upserted_tables[tid] = std::move(updated);

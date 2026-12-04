@@ -682,6 +682,9 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
             (col.identity == IdentityKind::ALWAYS) ? "a" : "d";
         col_obj["identity_seq_id"] = col.identity_seq_id;
       }
+      if (col.not_null_commit_ts > 0) {
+        col_obj["not_null_commit_ts"] = col.not_null_commit_ts;
+      }
       cols.push_back(std::move(col_obj));
     }
 
@@ -711,15 +714,19 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
 
     nlohmann::json checks = nlohmann::json::array();
     for (const CheckConstraintDef& chk : entry.check_constraints) {
-      checks.push_back({
+      nlohmann::json chk_obj = {
           {"name", chk.name},
           {"expr_sql", chk.expr_sql},
-      });
+      };
+      if (chk.created_commit_ts > 0) {
+        chk_obj["created_commit_ts"] = chk.created_commit_ts;
+      }
+      checks.push_back(std::move(chk_obj));
     }
 
     nlohmann::json fks = nlohmann::json::array();
     for (const ForeignKeyConstraintDef& fk : entry.foreign_keys) {
-      fks.push_back({
+      nlohmann::json fk_obj = {
           {"fk_id", fk.fk_id},
           {"name", fk.name},
           {"col_ids", fk.col_ids},
@@ -727,7 +734,11 @@ Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
           {"ref_col_ids", fk.ref_col_ids},
           {"on_delete", ForeignKeyActionCode(fk.on_delete)},
           {"on_update", ForeignKeyActionCode(fk.on_update)},
-      });
+      };
+      if (fk.created_commit_ts > 0) {
+        fk_obj["created_commit_ts"] = fk.created_commit_ts;
+      }
+      fks.push_back(std::move(fk_obj));
     }
 
     nlohmann::json doc = {
@@ -901,6 +912,15 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
         }
         col.identity_seq_id = iseq.value();
       }
+      if (col_json.contains("not_null_commit_ts")) {
+        auto nn_ts = ReadJsonUintField<uint64_t>(
+            col_json, "not_null_commit_ts", 0u,
+            std::numeric_limits<uint64_t>::max());
+        if (!nn_ts.ok()) {
+          return nn_ts.status();
+        }
+        col.not_null_commit_ts = nn_ts.value();
+      }
 
       entry.columns.push_back(std::move(col));
       if (!seen_cols.insert(entry.columns.back().name).second) {
@@ -985,7 +1005,17 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
         CheckConstraintDef chk{
             chk_json["name"].get<std::string>(),
             chk_json["expr_sql"].get<std::string>(),
+            0u,
         };
+        if (chk_json.contains("created_commit_ts")) {
+          auto chk_ts = ReadJsonUintField<uint64_t>(
+              chk_json, "created_commit_ts", 0u,
+              std::numeric_limits<uint64_t>::max());
+          if (!chk_ts.ok()) {
+            return chk_ts.status();
+          }
+          chk.created_commit_ts = chk_ts.value();
+        }
         if (chk.name.empty() || chk.expr_sql.empty()) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
@@ -1142,6 +1172,16 @@ Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
           }
           fk.col_ids.push_back(cid);
           fk.ref_col_ids.push_back(static_cast<uint32_t>(rcid64));
+        }
+
+        if (fk_json.contains("created_commit_ts")) {
+          auto fk_ts = ReadJsonUintField<uint64_t>(
+              fk_json, "created_commit_ts", 0u,
+              std::numeric_limits<uint64_t>::max());
+          if (!fk_ts.ok()) {
+            return fk_ts.status();
+          }
+          fk.created_commit_ts = fk_ts.value();
         }
 
         if (fk.fk_id < std::numeric_limits<uint32_t>::max()) {

@@ -172,6 +172,15 @@ struct CatalogCommitPlan {
   // `TxnManager::ExecuteBarrierDdlCommit`.
   std::unordered_set<uint64_t> created_index_keys;
 
+  // Surviving per-table newly added CHECK names, FK IDs, and SET NOT NULL col
+  // IDs requiring commit-timestamp stamping on `ALTER TABLE` commit so older
+  // `REPEATABLE READ` snapshots do not observe post-snapshot constraints.
+  std::unordered_map<uint32_t, std::unordered_set<std::string>>
+      created_check_names;
+  std::unordered_map<uint32_t, std::unordered_set<uint32_t>> created_fk_ids;
+  std::unordered_map<uint32_t, std::unordered_set<uint32_t>>
+      set_not_null_col_ids;
+
   // Surviving `table_id`s that underwent a destructive row-layout rewrite
   // (`ADD/DROP COLUMN`, `ALTER COLUMN TYPE`, `ADD/DROP PRIMARY KEY`) inside
   // this transaction whose `min_compatible_read_ts` must be stamped with
@@ -364,13 +373,11 @@ class Catalog {
   [[nodiscard]] static std::string GcDropMetaKey(uint64_t drop_id);
 
   // Serializes `table` into `table:<tid>` JSON while stamping `created_commit_ts
-  // = commit_ts` on every index in `created_index_keys` and stamping
-  // `min_compatible_read_ts = commit_ts` when `table.table_id` is in
-  // `rewritten_table_ids`. Pure-memory helper requiring zero locks.
+  // = commit_ts` on newly created indexes/checks/FKs, `not_null_commit_ts =
+  // commit_ts` on newly `SET NOT NULL` columns, and `min_compatible_read_ts =
+  // commit_ts` on row-rewritten tables. Pure-memory helper requiring zero locks.
   [[nodiscard]] static Result<std::string> BuildTableMetaJsonForCommit(
-      const TableCatalogEntry& table,
-      const std::unordered_set<uint64_t>& created_index_keys,
-      const std::unordered_set<uint32_t>& rewritten_table_ids,
+      const TableCatalogEntry& table, const CatalogCommitPlan& plan,
       uint64_t commit_ts);
 
   // Allocates the next strictly monotonic deferred-drop record ID.
@@ -913,6 +920,11 @@ class Catalog {
       std::unordered_set<uint64_t> dropped_index_keys;
       std::unordered_set<uint32_t> rewritten_table_ids;
       std::unordered_set<uint32_t> cleared_stats_table_ids;
+      std::unordered_map<uint32_t, std::unordered_set<std::string>>
+          created_check_names;
+      std::unordered_map<uint32_t, std::unordered_set<uint32_t>> created_fk_ids;
+      std::unordered_map<uint32_t, std::unordered_set<uint32_t>>
+          set_not_null_col_ids;
 
       // Rollbackable sequence metadata & staged runtime state (covers both
       // `CREATE SEQUENCE` and `ALTER SEQUENCE [RESTART]` inside `IN_TXN`).

@@ -509,25 +509,42 @@ std::vector<std::pair<uint32_t, uint64_t>> CollectTableStatsVersions(
   return versions;
 }
 
-// Returns true if any referenced table has a secondary/unique index whose
-// `created_commit_ts > snapshot_read_ts`. When true, a newly compiled Generic
-// Plan is NOT persisted into `PlanCacheState::generic_plan` so an older
-// `REPEATABLE READ` snapshot can never poison future transactions with a
-// degraded `SeqScan` plan.
-bool AnyIndexHiddenBySnapshot(
-    const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables,
-    uint64_t snapshot_read_ts) noexcept {
+// Computes the highest commit timestamp among `min_compatible_read_ts`,
+// secondary/unique indexes, `CHECK` constraints, `FOREIGN KEY` constraints,
+// and `SET NOT NULL` columns across `tables`.
+uint64_t CollectTablesMaxMetaCommitTs(
+    const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables) noexcept {
+  uint64_t max_ts = 0;
   for (const auto& tbl : tables) {
     if (tbl == nullptr) {
       continue;
     }
+    max_ts = std::max(max_ts, tbl->min_compatible_read_ts);
     for (const IndexCatalogEntry& idx : tbl->indexes) {
-      if (idx.created_commit_ts > snapshot_read_ts) {
-        return true;
-      }
+      max_ts = std::max(max_ts, idx.created_commit_ts);
+    }
+    for (const CheckConstraintDef& chk : tbl->check_constraints) {
+      max_ts = std::max(max_ts, chk.created_commit_ts);
+    }
+    for (const ForeignKeyConstraintDef& fk : tbl->foreign_keys) {
+      max_ts = std::max(max_ts, fk.created_commit_ts);
+    }
+    for (const ColumnDef& col : tbl->columns) {
+      max_ts = std::max(max_ts, col.not_null_commit_ts);
     }
   }
-  return false;
+  return max_ts;
+}
+
+// Returns true if any referenced table has a secondary/unique index, CHECK
+// constraint, FOREIGN KEY, SET NOT NULL column, or `min_compatible_read_ts`
+// newer than `snapshot_read_ts`. When true, a newly compiled Generic Plan is
+// NOT persisted into `PlanCacheState::generic_plan` so an older `REPEATABLE
+// READ` snapshot can never poison future transactions with a degraded plan.
+bool AnyMetadataHiddenBySnapshot(
+    const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables,
+    uint64_t snapshot_read_ts) noexcept {
+  return CollectTablesMaxMetaCommitTs(tables) > snapshot_read_ts;
 }
 
 }  // namespace
@@ -2250,7 +2267,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     const auto bound_tables = CollectBoundStatementTables(*bound);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
     const bool any_hidden =
-        AnyIndexHiddenBySnapshot(bound_tables, txn->read_ts());
+        AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
     auto physical_res = session_detail::BuildPhysicalPlan(
         *bound, BuildOptimizerContext(catalog, txn->read_ts()));
@@ -2271,8 +2288,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     entry.param_types = cur_param_types;
     entry.table_stats_versions = std::move(stats_versions);
     entry.optimizer_config = cur_opt_config;
-    entry.max_index_created_commit_ts =
-        CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan);
+    entry.max_meta_created_commit_ts = std::max(
+        CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan),
+        CollectTablesMaxMetaCommitTs(bound_tables));
 
     return BuiltGenericPlan{std::move(entry), any_hidden};
   };
@@ -2300,7 +2318,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   if (mode == PlanCacheMode::FORCE_GENERIC_PLAN || cur_param_types.empty()) {
     if (plan_cache->generic_plan.has_value() &&
         txn->read_ts() >=
-            plan_cache->generic_plan->max_index_created_commit_ts) {
+            plan_cache->generic_plan->max_meta_created_commit_ts) {
       const CachedGenericPlan& cached = *plan_cache->generic_plan;
       if (!cached.post_bind_seq_mdl_targets.empty()) {
         if (Status seq_st = AcquireMdlTargets(
@@ -2367,7 +2385,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
 
   if (plan_cache->generic_plan.has_value() &&
       txn->read_ts() >=
-          plan_cache->generic_plan->max_index_created_commit_ts) {
+          plan_cache->generic_plan->max_meta_created_commit_ts) {
     candidate = &(*plan_cache->generic_plan);
     candidate_from_cache = true;
   } else {

@@ -1067,6 +1067,47 @@ Status CommitRewrittenTableAndIndexes(
     flags.newly_created_index_ids.push_back(idx.index_id);
   }
 
+  // Record any newly added CHECK constraints, FKs, or non-NULL columns
+  // introduced alongside this row-rewriting ALTER TABLE (e.g. `ADD COLUMN ...
+  // CHECK (...) REFERENCES ... NOT NULL`) so their commit timestamps are
+  // stamped atomically on commit alongside `min_compatible_read_ts`.
+  {
+    std::unordered_set<std::string> old_checks;
+    old_checks.reserve(old_tbl.check_constraints.size());
+    for (const CheckConstraintDef& chk : old_tbl.check_constraints) {
+      old_checks.insert(chk.name);
+    }
+    for (CheckConstraintDef& chk : new_tbl.check_constraints) {
+      if (!old_checks.contains(chk.name)) {
+        chk.created_commit_ts = 0;
+        flags.newly_added_check_names.push_back(chk.name);
+      }
+    }
+
+    std::unordered_set<uint32_t> old_fks;
+    old_fks.reserve(old_tbl.foreign_keys.size());
+    for (const ForeignKeyConstraintDef& fk : old_tbl.foreign_keys) {
+      old_fks.insert(fk.fk_id);
+    }
+    for (ForeignKeyConstraintDef& fk : new_tbl.foreign_keys) {
+      if (!old_fks.contains(fk.fk_id)) {
+        fk.created_commit_ts = 0;
+        flags.newly_added_fk_ids.push_back(fk.fk_id);
+      }
+    }
+
+    for (ColumnDef& col : new_tbl.columns) {
+      if (col.nullable) {
+        continue;
+      }
+      auto old_idx = old_tbl.FindColumnIndexById(col.col_id);
+      if (!old_idx.has_value() || old_tbl.columns[*old_idx].nullable) {
+        col.not_null_commit_ts = 0;
+        flags.newly_set_not_null_col_ids.push_back(col.col_id);
+      }
+    }
+  }
+
   // Tombstone all old base-table logical keys first so PK layout changes
   // (e.g., `_rowid` <-> explicit PK, or altered PK values) leave zero ghosts.
   for (const LiveRowSnapshot& old_row : old_rows) {
@@ -1327,9 +1368,14 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
 
     TableCatalogEntry updated = cur;
     updated.columns[*col_idx].nullable = false;
+    updated.columns[*col_idx].not_null_commit_ts = 0;
+
+    TableOverlayMutationFlags flags;
+    flags.newly_set_not_null_col_ids.push_back(
+        updated.columns[*col_idx].col_id);
     return catalog->StageTableMutationInTxn(
         txn->txn_id(), sp_depth,
-        std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+        std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
   }
 
   // `DROP NOT NULL`: reject PRIMARY KEY and IDENTITY columns.
@@ -1355,9 +1401,13 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
 
   TableCatalogEntry updated = cur;
   updated.columns[*col_idx].nullable = true;
+  updated.columns[*col_idx].not_null_commit_ts = 0;
+
+  TableOverlayMutationFlags flags;
+  flags.dropped_not_null_col_ids.push_back(updated.columns[*col_idx].col_id);
   return catalog->StageTableMutationInTxn(
       txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+      std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
 }
 
 // 5. `ALTER TABLE t ADD [CONSTRAINT name] CHECK (expr)`
@@ -1423,12 +1473,14 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
   }
 
   TableCatalogEntry updated = cur;
+  TableOverlayMutationFlags flags;
+  flags.newly_added_check_names.push_back(cname);
   updated.check_constraints.push_back(
-      CheckConstraintDef{std::move(cname), act.check_spec.expr_sql});
+      CheckConstraintDef{std::move(cname), act.check_spec.expr_sql, 0u});
 
   return catalog->StageTableMutationInTxn(
       txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+      std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
 }
 
 // 6. `ALTER TABLE t ADD [CONSTRAINT name] UNIQUE (cols...)`
@@ -1586,11 +1638,15 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
 
   TableCatalogEntry updated = cur;
   fk.fk_id = updated.next_fk_id++;
+  fk.created_commit_ts = 0;
+
+  TableOverlayMutationFlags flags;
+  flags.newly_added_fk_ids.push_back(fk.fk_id);
   updated.foreign_keys.push_back(std::move(fk));
 
   return catalog->StageTableMutationInTxn(
       txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+      std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
 }
 
 // 8. `ALTER TABLE t ADD [CONSTRAINT name] PRIMARY KEY (cols...)`
