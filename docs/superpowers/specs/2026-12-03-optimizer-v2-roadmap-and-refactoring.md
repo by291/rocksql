@@ -44,8 +44,8 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 - [ ] Expression-level optimizations (expression CSE, sargable arithmetic/temporal rewrites)
 
 ### 3. Statistics & Cardinality Estimation (CBO Core)
-- [ ] Multi-column extended statistics (`CREATE STATISTICS` / auto-collection: `ndistinct`, functional `dependencies`, multi-column `mcv`)
-- [ ] `SelectivityEstimator` extended-stats integration & exponential backoff for correlated predicates/joins/`GROUP BY`
+- [x] Multi-column extended statistics (`CREATE STATISTICS` / auto-collection: `ndistinct`, functional `dependencies`, multi-column `mcv`)
+- [x] `SelectivityEstimator` extended-stats integration & exponential backoff for correlated predicates/joins/`GROUP BY`
 - [ ] `FOREIGN KEY -> PRIMARY KEY` referential-integrity join cardinality estimation
 - [ ] `CTE_SCAN` / `SET_OP` / `TABLE_FUNC` cardinality & stat propagation calibration (eliminating hardcoded `100.0` / `10.0`)
 
@@ -142,7 +142,7 @@ flowchart TD
 | **4.1b** | `LogicalProperties` Derivation Cache & CTE Stats/Constraint Propagation | B3 | `[x]` Done | [Spec](2026-12-04-p4-1b-logical-properties-and-cte-propagation-design.md) / [Plan](../plans/2026-12-04-p4-1b-logical-properties-and-cte-propagation.md) | Shipped (`4eb7c3e`..`b028ca0`; passed independent `pro` Builder Check & Code Review) |
 | **4.2a** | Cross-Boundary Predicate Pushdown, EC Ranges & `OR`/`IN` Rewrites | — | `[x]` Done | [Spec](2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites.md) | Shipped (`547a6f0`..`af025d5` + review hardening; passed independent `pro` Builder Check & Code Review) |
 | **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[x]` Done | [Spec](2026-12-04-p4-2b-constraint-driven-semantic-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2b-constraint-driven-semantic-rewrites.md) | Shipped (`a36256a`..`7a542d8` + review hardening; passed independent `pro` Builder Check & Code Review) |
-| **4.3a** | Extended Multi-Column Statistics | — | `[ ]` Pending | — | Independent |
+| **4.3a** | Extended Multi-Column Statistics | — | `[x]` Done | [Spec](2026-12-04-p4-3a-extended-multi-column-statistics-design.md) / [Plan](../plans/2026-12-04-p4-3a-extended-multi-column-statistics.md) | Shipped (`e888d03`..HEAD; passed independent `pro` Builder Check) |
 | **4.3b** | FK-PK Cardinality & Width / Spill / DOP Cost Model | B4-b | `[ ]` Pending | — | Cost foundation for 4.4b |
 | **4.4a** | Physical Optimizer Extraction + `StreamAgg` + `Index MIN/MAX` | B2-a | `[ ]` Pending | — | Slims `physical_planner.cpp` |
 | **4.4b** | DPhyp Hypergraph Join Reordering & Property-Aware DP | B2-b | `[ ]` Pending | — | Core Optimizer v2 milestone |
