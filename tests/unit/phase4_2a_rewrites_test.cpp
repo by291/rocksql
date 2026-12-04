@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -570,6 +571,226 @@ TEST(Phase42aRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
     // see 0 rows and return empty instead of row `2`!
     ASSERT_EQ(res.rows.size(), 1u);
     EXPECT_EQ(res.rows[0][0].GetInt4(), 2);
+  }
+}
+
+TEST(Phase42aRewritesTest,
+     EquivalenceClassRangePropagationContradictionsAndCteIdempotency) {
+  auto dir = FreshTestDir("rocksql_p42a_ec_range");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, v INT)");
+  ExecOk(*sess, "CREATE TABLE t2 (id INT PRIMARY KEY, k INT, v INT)");
+  ExecOk(*sess, "CREATE INDEX idx_t1_k ON t1(k)");
+  ExecOk(*sess, "CREATE INDEX idx_t2_k ON t2(k)");
+  ExecOk(*sess,
+         "INSERT INTO t1 SELECT g, g, g FROM generate_series(1, 300) AS g");
+  ExecOk(*sess,
+         "INSERT INTO t2 SELECT g, g, g FROM generate_series(1, 300) AS g");
+  ExecOk(*sess, "ANALYZE t1");
+  ExecOk(*sess, "ANALYZE t2");
+
+  // 1. Direct `EquivalenceClassSet` range tightening, contradiction, and
+  //    tight-point (`>= 5 AND <= 5 -> = 5`) tests.
+  {
+    const ColumnBinding a{1, 0};
+    const ColumnBinding b{2, 0};
+    const LogicalType i4{TypeId::INT4};
+
+    EquivalenceClassSet ec;
+    EXPECT_TRUE(ec.AddColumnEquality(a, i4, "a", b, i4, "b"));
+    EXPECT_TRUE(ec.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(10)));
+    const EquivalenceClass* cls = ec.GetClass(*ec.FindClassId(b));
+    ASSERT_NE(cls, nullptr);
+    ASSERT_TRUE(cls->lower_bound.has_value());
+    EXPECT_EQ(cls->lower_bound->value.GetInt4(), 10);
+    EXPECT_TRUE(cls->lower_bound->inclusive);
+    EXPECT_FALSE(ec.HasAnyContradiction());
+
+    // Tighten `>= 10` -> `> 10` -> `>= 20`.
+    EXPECT_TRUE(ec.AddRangeBound(b, i4, "b", BinaryOp::GT, Value::MakeInt4(10)));
+    EXPECT_FALSE(cls->lower_bound->inclusive);
+    EXPECT_TRUE(ec.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(20)));
+    EXPECT_EQ(cls->lower_bound->value.GetInt4(), 20);
+    EXPECT_TRUE(cls->lower_bound->inclusive);
+
+    // Contradiction: `>= 20` and `<= 19`.
+    EXPECT_TRUE(ec.AddRangeBound(b, i4, "b", BinaryOp::LTE, Value::MakeInt4(19)));
+    EXPECT_TRUE(ec.HasAnyContradiction());
+
+    // Strict-boundary contradiction: `a > 5 AND b <= 5`.
+    EquivalenceClassSet ec_strict;
+    EXPECT_TRUE(ec_strict.AddColumnEquality(a, i4, "a", b, i4, "b"));
+    EXPECT_TRUE(
+        ec_strict.AddRangeBound(a, i4, "a", BinaryOp::GT, Value::MakeInt4(5)));
+    EXPECT_TRUE(
+        ec_strict.AddRangeBound(b, i4, "b", BinaryOp::LTE, Value::MakeInt4(5)));
+    EXPECT_TRUE(ec_strict.HasAnyContradiction());
+
+    // Constant vs bound contradiction: `a = 5 AND b > 5`.
+    EquivalenceClassSet ec_const_bad;
+    EXPECT_TRUE(ec_const_bad.AddColumnEquality(a, i4, "a", b, i4, "b"));
+    EXPECT_TRUE(
+        ec_const_bad.AddConstantEquality(a, i4, "a", Value::MakeInt4(5)));
+    EXPECT_TRUE(
+        ec_const_bad.AddRangeBound(b, i4, "b", BinaryOp::GT, Value::MakeInt4(5)));
+    EXPECT_TRUE(ec_const_bad.HasAnyContradiction());
+
+    // Tight point: `a >= 5 AND b <= 5` pins constant `5` without contradiction.
+    EquivalenceClassSet ec_pin;
+    EXPECT_TRUE(ec_pin.AddColumnEquality(a, i4, "a", b, i4, "b"));
+    EXPECT_TRUE(
+        ec_pin.AddRangeBound(a, i4, "a", BinaryOp::GTE, Value::MakeInt4(5)));
+    EXPECT_TRUE(
+        ec_pin.AddRangeBound(b, i4, "b", BinaryOp::LTE, Value::MakeInt4(5)));
+    EXPECT_FALSE(ec_pin.HasAnyContradiction());
+    const EquivalenceClass* pin_cls = ec_pin.GetClass(*ec_pin.FindClassId(a));
+    ASSERT_NE(pin_cls, nullptr);
+    ASSERT_EQ(pin_cls->constants.size(), 1u);
+    EXPECT_EQ(pin_cls->constants[0].GetInt4(), 5);
+
+    // Non-orderable types (`BOOLEAN`, `JSONB`) are rejected cleanly.
+    EquivalenceClassSet ec_nonord;
+    EXPECT_FALSE(ec_nonord.AddRangeBound(a, LogicalType{TypeId::BOOLEAN}, "flag",
+                                         BinaryOp::GT, Value::MakeBool(false)));
+  }
+
+  // 2. Plan-level `INNER JOIN` range propagation: `a.k >= 290 AND a.k <= 295`
+  //    propagates to `b.k` so BOTH `t1` and `t2` select `idx_t*_k` `IndexScan`!
+  {
+    OptimizerStats stats;
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.stats = &stats;
+
+    auto opt = OptimizeSql(
+        *db,
+        "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
+        "WHERE a.k >= 290 AND a.k <= 295",
+        ctx);
+    EXPECT_TRUE(stats.rewrite_converged);
+
+    size_t idx_scans = 0;
+    std::function<void(const LogicalPlanNode*)> count_idx =
+        [&](const LogicalPlanNode* n) {
+          if (n == nullptr) return;
+          if (n->kind == LogicalPlanKind::INDEX_SCAN) ++idx_scans;
+          for (const auto& ch : n->children) count_idx(ch.get());
+        };
+    count_idx(opt.get());
+    EXPECT_EQ(idx_scans, 2u);
+
+    auto res = ExecOk(
+        *sess,
+        "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
+        "WHERE a.k >= 290 AND a.k <= 295 ORDER BY a.id");
+    ASSERT_EQ(res.rows.size(), 6u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 290);
+    EXPECT_EQ(res.rows[5][0].GetInt4(), 295);
+  }
+
+  // 3. Cross-table range contradiction in `INNER JOIN` folds to empty `Values`.
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    auto opt = OptimizeSql(
+        *db,
+        "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
+        "WHERE a.k > 50 AND b.k <= 50",
+        ctx);
+    const auto* vals = static_cast<const LogicalValues*>(
+        FindFirstNode(opt.get(), LogicalPlanKind::VALUES));
+    ASSERT_NE(vals, nullptr);
+    EXPECT_TRUE(vals->rows.empty());
+  }
+
+  // 4. One-way `LEFT JOIN` isolation:
+  //    - `WHERE a.k >= 295` propagates `b.k >= 295` into nullable `t2`.
+  //    - `ON a.k = b.k AND b.k >= 295` NEVER propagates into preserved `t1`.
+  //    - Contradicting `ON a.k = b.k AND a.k > 10 AND b.k < 5` sets `ON FALSE`
+  //      and preserves all rows of `t1`!
+  {
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+
+    auto opt_left = OptimizeSql(
+        *db,
+        "SELECT a.id, b.id FROM t1 a LEFT JOIN t2 b ON a.k = b.k "
+        "WHERE a.k >= 295",
+        ctx);
+    const auto* lj = FindFirstNode(opt_left.get(), LogicalPlanKind::JOIN);
+    ASSERT_NE(lj, nullptr);
+    EXPECT_NE(FindFirstNode(lj->children[1].get(), LogicalPlanKind::INDEX_SCAN),
+              nullptr);
+
+    auto res_on_only = ExecOk(
+        *sess,
+        "SELECT COUNT(*) FROM t1 a LEFT JOIN t2 b "
+        "ON a.k = b.k AND b.k >= 295");
+    ASSERT_EQ(res_on_only.rows.size(), 1u);
+    EXPECT_EQ(res_on_only.rows[0][0].GetInt8(), 300);
+
+    auto res_contra = ExecOk(
+        *sess,
+        "SELECT COUNT(*), COUNT(b.id) FROM t1 a LEFT JOIN t2 b "
+        "ON a.k = b.k AND a.k > 10 AND b.k < 5");
+    ASSERT_EQ(res_contra.rows.size(), 1u);
+    EXPECT_EQ(res_contra.rows[0][0].GetInt8(), 300);
+    EXPECT_EQ(res_contra.rows[0][1].GetInt8(), 0);
+  }
+
+  // 5. Stage 2 CTE producer anti-duplication (Review Focus #4):
+  //    Auto-materialized CTE joined on `a.k = c.k AND a.k >= 290`:
+  //    `c.k >= 290` is hoisted into the CTE producer, ZERO duplicate
+  //    `LogicalFilter` stays atop `LogicalCteScan`, and `rewrite_converged` is
+  //    true!
+  {
+    OptimizerStats stats;
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.stats = &stats;
+
+    auto opt = OptimizeSql(
+        *db,
+        "WITH c AS (SELECT id, k FROM t2) "
+        "SELECT a.id, c1.id FROM t1 a JOIN c c1 ON a.k = c1.k "
+        "WHERE a.k >= 290 "
+        "UNION ALL "
+        "SELECT a.id, c2.id FROM t1 a JOIN c c2 ON a.k = c2.k "
+        "WHERE FALSE",
+        ctx);
+    EXPECT_TRUE(stats.rewrite_converged);
+
+    const auto* anc = static_cast<const LogicalCteAnchor*>(
+        FindFirstNode(opt.get(), LogicalPlanKind::CTE_ANCHOR));
+    ASSERT_NE(anc, nullptr);
+    // Producer received `k >= 290` (pushed into `IndexScan` or `Filter`).
+    EXPECT_TRUE(
+        FindFirstNode(anc->children[0].get(), LogicalPlanKind::INDEX_SCAN) !=
+            nullptr ||
+        FindFirstNode(anc->children[0].get(), LogicalPlanKind::FILTER) !=
+            nullptr);
+
+    // No redundant `LogicalFilter` sits directly atop `LogicalCteScan(c)`.
+    bool filter_directly_on_cte_scan = false;
+    std::function<void(const LogicalPlanNode*)> check_dup =
+        [&](const LogicalPlanNode* n) {
+          if (n == nullptr) return;
+          if (n->kind == LogicalPlanKind::FILTER && !n->children.empty() &&
+              n->children[0] != nullptr &&
+              n->children[0]->kind == LogicalPlanKind::CTE_SCAN) {
+            filter_directly_on_cte_scan = true;
+          }
+          for (const auto& ch : n->children) check_dup(ch.get());
+        };
+    check_dup(anc->children[1].get());
+    EXPECT_FALSE(filter_directly_on_cte_scan);
   }
 }
 

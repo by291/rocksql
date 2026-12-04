@@ -46,13 +46,23 @@
 
 namespace rocksql {
 
+// One tight canonical range bound (`col > value`, `col >= value`, `col < value`,
+// or `col <= value`) shared by all members of an `EquivalenceClass`.
+struct EcRangeBound {
+  Value value;
+  bool inclusive = false;  // true for `>=` / `<=`, false for `>` / `<`
+};
+
 // One equivalence class of mutually equal `ColumnBinding`s sharing an exact
-// identical `LogicalType`, plus any non-NULL constants pinned to this class.
+// identical `LogicalType`, plus any non-NULL constants and tightest range
+// bounds (`lower_bound` / `upper_bound`) pinned to this class.
 struct EquivalenceClass {
   LogicalType member_type{TypeId::INVALID};
   std::vector<ColumnBinding> members;
   std::unordered_map<ColumnBinding, std::string> member_names;
   std::vector<Value> constants;
+  std::optional<EcRangeBound> lower_bound;  // tightest `col > C` or `col >= C`
+  std::optional<EcRangeBound> upper_bound;  // tightest `col < C` or `col <= C`
   bool has_contradiction = false;
 };
 
@@ -70,15 +80,28 @@ class EquivalenceClassSet {
 
   // Pins `col` to non-NULL `constant` iff `col.IsValid()` and
   // `col_type == constant.Type()`. Sets `has_contradiction` on the class if a
-  // canonically unequal constant was already pinned.
+  // canonically unequal constant was already pinned or violates range bounds.
   bool AddConstantEquality(ColumnBinding col, LogicalType col_type,
                            std::string col_name, const Value& constant);
+
+  // Records a tight range bound (`LT`, `LTE`, `GT`, `GTE`) on `col` iff
+  // `col.IsValid()`, `constant` is non-NULL, `col_type == constant.Type()`,
+  // and `col_type` has a total SQL comparison order matching
+  // `CompareNonNullSqlValues`. Updates contradictions and pins a constant if
+  // `lower_bound == upper_bound` with both inclusive (`col >= C AND col <= C`).
+  bool AddRangeBound(ColumnBinding col, LogicalType col_type,
+                     std::string col_name, BinaryOp op, const Value& constant);
 
   // Inspects a single predicate `expr`; if it is a direct same-type
   // `BoundBinaryExpr(EQ)` between two `BoundColumnRefExpr`s or a
   // `BoundColumnRefExpr` and a non-NULL `BoundConstantExpr`, records it and
   // returns `true`.
   bool AddPredicateEquality(const BoundExpr& expr);
+
+  // Superset of `AddPredicateEquality`: additionally records direct same-type
+  // `LT` / `LTE` / `GT` / `GTE` comparisons between a `BoundColumnRefExpr` and
+  // a non-NULL `BoundConstantExpr` (in either operand orientation).
+  bool AddPredicateConstraint(const BoundExpr& expr);
 
   // Returns the canonical class ID for `b`, or `std::nullopt` if `b` is absent.
   [[nodiscard]] std::optional<size_t> FindClassId(
@@ -96,7 +119,8 @@ class EquivalenceClassSet {
   // Returns deterministic sorted root class IDs of all active classes.
   [[nodiscard]] std::vector<size_t> ActiveClassIds() const;
 
-  // Returns `true` iff any class in this set contains contradictory constants.
+  // Returns `true` iff any class in this set contains contradictory constants
+  // or inconsistent range bounds.
   [[nodiscard]] bool HasAnyContradiction() const noexcept;
 
   [[nodiscard]] bool Empty() const noexcept { return binding_to_id_.empty(); }
@@ -105,6 +129,9 @@ class EquivalenceClassSet {
   size_t FindRoot(size_t id) const noexcept;
   size_t EnsureBinding(ColumnBinding b, LogicalType type, std::string name);
   void AddConstantToClass(size_t root_id, const Value& constant);
+  void MergeLowerBound(size_t root_id, const EcRangeBound& bound);
+  void MergeUpperBound(size_t root_id, const EcRangeBound& bound);
+  void CheckClassContradiction(size_t root_id);
 
   std::unordered_map<ColumnBinding, size_t> binding_to_id_;
   mutable std::vector<size_t> parent_;
