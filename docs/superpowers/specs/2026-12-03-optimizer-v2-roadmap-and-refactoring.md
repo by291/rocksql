@@ -50,15 +50,15 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 - [x] `CTE_SCAN` / `SET_OP` / `TABLE_FUNC` cardinality & stat propagation calibration (eliminating hardcoded `100.0` / `10.0`)
 
 ### 4. Hypergraph Join Ordering & Physical Optimization
-- [ ] Dedicated physical optimization pass (`src/optimizer/physical_optimizer.{hpp,cpp}`), decoupling search from `physical_planner.cpp`
+- [x] Dedicated physical optimization pass (`src/optimizer/physical_optimizer.{hpp,cpp}`), decoupling search from `physical_planner.cpp`
 - [ ] **DPhyp** hypergraph join reordering with conflict rules (TES/SES) across `INNER`/`LEFT`/`RIGHT`/`SEMI`/`ANTI`
 - [ ] Exact DP scaling to 15–20 tables on sparse graphs + graceful fallback (GOO + Linearized DP / local search)
 - [ ] Property-Aware DP: `(subset, interesting_order)` Pareto frontiers competing Base Access Paths (`SeqScan`/`IndexScan`/ordered scans) + `HashJoin`/`MergeJoin`/`INLJ`
 - [ ] Expected Runtime Filter pruning benefit factored into Join order and Build/Probe costing
 
 ### 5. Physical Operators, Access Paths, Cost Model & AQE
-- [ ] `PhysicalStreamAggNode` (streaming ordered aggregation) & sorted `DISTINCT`
-- [ ] `Index-Only MIN/MAX` single-seek optimization
+- [x] `PhysicalStreamAggNode` (streaming ordered aggregation) & sorted `DISTINCT`
+- [x] `Index-Only MIN/MAX` single-seek optimization
 - [ ] Multi-index access paths (Bitmap Index Intersection / Union) & `Index Skip Scan`
 - [ ] Partial Index / Expression Index / `INCLUDE` covering index matching (aligned with Catalog extensions)
 - [x] Refined cost model: row width + RocksDB LSM (Point-Get vs Range Seek vs table lookup) + `work_mem` spill cliff + DOP speedup
@@ -144,7 +144,7 @@ flowchart TD
 | **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[x]` Done | [Spec](2026-12-04-p4-2b-constraint-driven-semantic-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2b-constraint-driven-semantic-rewrites.md) | Shipped (`a36256a`..`7a542d8` + review hardening; passed independent `pro` Builder Check & Code Review) |
 | **4.3a** | Extended Multi-Column Statistics | — | `[x]` Done | [Spec](2026-12-04-p4-3a-extended-multi-column-statistics-design.md) / [Plan](../plans/2026-12-04-p4-3a-extended-multi-column-statistics.md) | Shipped (`e888d03`..HEAD + review hardening; passed independent `pro` Builder Check & Code Review) |
 | **4.3b** | FK-PK Cardinality & Width / Spill / DOP Cost Model | B4-b | `[x]` Done | [Spec](2026-12-04-p4-3b-fk-pk-cardinality-and-refined-cost-model-design.md) / [Plan](../plans/2026-12-04-p4-3b-fk-pk-cardinality-and-refined-cost-model.md) | Shipped (`b7555db`..HEAD + review hardening; passed independent `pro` Builder Check & Code Review) |
-| **4.4a** | Physical Optimizer Extraction + `StreamAgg` + `Index MIN/MAX` | B2-a | `[ ]` Pending | — | Slims `physical_planner.cpp` |
+| **4.4a** | Physical Optimizer Extraction + `StreamAgg` + `Index MIN/MAX` | B2-a | `[x]` Done | [Spec](2026-12-04-p4-4a-physical-optimizer-stream-agg-and-index-minmax-design.md) / [Plan](../plans/2026-12-04-p4-4a-physical-optimizer-stream-agg-and-index-minmax.md) | Shipped (`d2f72cb`..HEAD; passed independent `pro` Builder Check & Code Review) |
 | **4.4b** | DPhyp Hypergraph Join Reordering & Property-Aware DP | B2-b | `[ ]` Pending | — | Core Optimizer v2 milestone |
 | **4.5a** | Eager Agg + Partitioned Top-N + Cost-Based CTE + Multi-Index Paths | — | `[ ]` Pending | — | Advanced OLAP |
 | **4.5b** | Lightweight Stage-Boundary AQE + Parameter-Sensitive Plan Cache (PSP) | B4-c | `[ ]` Pending | — | Runtime feedback closure |
