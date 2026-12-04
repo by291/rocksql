@@ -262,6 +262,21 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
   });
 }
 
+bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      return sf.func == nullptr ||
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    return node.kind == BoundExprKind::SUBQUERY;
+  });
+}
+
 }  // namespace optimizer_detail
 
 // =============================================================================

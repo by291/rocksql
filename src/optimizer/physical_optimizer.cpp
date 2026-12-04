@@ -39,6 +39,7 @@
 namespace rocksql {
 namespace {
 
+using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
 using planner_detail::CloneAggList;
@@ -455,32 +456,6 @@ const BoundColumnRefExpr* AsOrderPreservingColRef(
     }
   }
   return nullptr;
-}
-
-// Returns true iff `expr` contains a `VOLATILE` scalar function or nested
-// subquery. `MergeJoin` with an explicit child `Sort` evaluates key expressions
-// twice (once in `SortSink` and once in `MergeJoinSource`), so volatile or
-// subquery join keys MUST stay on `HashJoin` (which evaluates keys once/row).
-bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  bool unsafe = false;
-  VisitBoundExpr(*expr, [&unsafe](const BoundExpr& node) -> VisitControl {
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      if (sf.func == nullptr ||
-          sf.func->volatility == FunctionVolatility::VOLATILE) {
-        unsafe = true;
-        return VisitControl::STOP;
-      }
-    } else if (node.kind == BoundExprKind::SUBQUERY) {
-      unsafe = true;
-      return VisitControl::STOP;
-    }
-    return VisitControl::CONTINUE;
-  });
-  return unsafe;
 }
 
 // Returns true iff `node` contains a nested `LogicalJoin` anywhere below it.

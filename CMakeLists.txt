@@ -87,6 +87,7 @@ add_library(rocksql_core STATIC
   src/optimizer/selectivity_estimator.cpp
   src/optimizer/physical_properties.cpp
   src/optimizer/physical_optimizer.cpp
+  src/optimizer/join_hypergraph.cpp
   src/optimizer/join_order.cpp
   src/optimizer/param_substitution.cpp
   src/optimizer/correl_analysis.cpp
@@ -232,6 +233,7 @@ if(BUILD_TESTING)
     tests/unit/phase4_3a_extended_stats_test.cpp
     tests/unit/phase4_3b_cost_and_fk_test.cpp
     tests/unit/phase4_4a_physical_opt_test.cpp
+    tests/unit/phase4_4b_dphyp_and_pareto_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

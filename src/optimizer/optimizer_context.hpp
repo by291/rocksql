@@ -140,6 +140,11 @@ struct OptimizerConfig {
   bool enable_extended_stats = true;
   bool enable_exponential_backoff = true;
 
+  // Deterministic DPhyp `EmitCsgCmp` pair enumeration budget before falling
+  // back to GOO + Linearized DP (`O(n^3)`), preventing dense cliques from
+  // causing planning latency spikes.
+  uint32_t max_dphyp_csg_cmp_pairs = 10000;
+
   bool operator==(const OptimizerConfig&) const = default;
 };
 
@@ -154,6 +159,8 @@ struct OptimizerConfig {
 struct OptimizerStats {
   uint32_t rewrite_iterations = 0;
   bool rewrite_converged = true;
+  uint32_t join_dp_csg_cmp_pairs = 0;
+  bool join_dp_used_fallback = false;
 };
 
 // Authoritative context passed to optimizer passes, `CostModel`, and physical

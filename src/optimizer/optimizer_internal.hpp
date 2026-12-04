@@ -39,6 +39,10 @@ namespace rocksql::optimizer_detail {
 // does not silently drop a peer expression that may fault at runtime.
 [[nodiscard]] bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept;
 
+// Returns true if `expr` contains any `VOLATILE` (or unresolved) scalar
+// function or nested `BoundSubqueryExpr`.
+[[nodiscard]] bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept;
+
 // Position-independent `ColumnBinding` substitution replacing every local
 // `BoundColumnRefExpr` matching `mapping` (and depth-1 `BoundOuterColRefExpr`
 // inside correlated subqueries, lifting depth appropriately) with a clone of
