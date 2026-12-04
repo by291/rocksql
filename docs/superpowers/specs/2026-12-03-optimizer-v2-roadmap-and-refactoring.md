@@ -46,8 +46,8 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 ### 3. Statistics & Cardinality Estimation (CBO Core)
 - [x] Multi-column extended statistics (`CREATE STATISTICS` / auto-collection: `ndistinct`, functional `dependencies`, multi-column `mcv`)
 - [x] `SelectivityEstimator` extended-stats integration & exponential backoff for correlated predicates/joins/`GROUP BY`
-- [ ] `FOREIGN KEY -> PRIMARY KEY` referential-integrity join cardinality estimation
-- [ ] `CTE_SCAN` / `SET_OP` / `TABLE_FUNC` cardinality & stat propagation calibration (eliminating hardcoded `100.0` / `10.0`)
+- [x] `FOREIGN KEY -> PRIMARY KEY` referential-integrity join cardinality estimation
+- [x] `CTE_SCAN` / `SET_OP` / `TABLE_FUNC` cardinality & stat propagation calibration (eliminating hardcoded `100.0` / `10.0`)
 
 ### 4. Hypergraph Join Ordering & Physical Optimization
 - [ ] Dedicated physical optimization pass (`src/optimizer/physical_optimizer.{hpp,cpp}`), decoupling search from `physical_planner.cpp`
@@ -61,7 +61,7 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 - [ ] `Index-Only MIN/MAX` single-seek optimization
 - [ ] Multi-index access paths (Bitmap Index Intersection / Union) & `Index Skip Scan`
 - [ ] Partial Index / Expression Index / `INCLUDE` covering index matching (aligned with Catalog extensions)
-- [ ] Refined cost model: row width + RocksDB LSM (Point-Get vs Range Seek vs table lookup) + `work_mem` spill cliff + DOP speedup
+- [x] Refined cost model: row width + RocksDB LSM (Point-Get vs Range Seek vs table lookup) + `work_mem` spill cliff + DOP speedup
 - [ ] Lightweight AQE (stage-boundary actual-row feedback in `PipelineExecutor`: Build/Probe flip, Runtime Filter / DOP adjustment)
 - [ ] Parameter-Sensitive Plan Cache (PSP: per-bucket cached plans for skewed MCV/range parameters)
 
@@ -143,7 +143,7 @@ flowchart TD
 | **4.2a** | Cross-Boundary Predicate Pushdown, EC Ranges & `OR`/`IN` Rewrites | — | `[x]` Done | [Spec](2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites.md) | Shipped (`547a6f0`..`af025d5` + review hardening; passed independent `pro` Builder Check & Code Review) |
 | **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[x]` Done | [Spec](2026-12-04-p4-2b-constraint-driven-semantic-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2b-constraint-driven-semantic-rewrites.md) | Shipped (`a36256a`..`7a542d8` + review hardening; passed independent `pro` Builder Check & Code Review) |
 | **4.3a** | Extended Multi-Column Statistics | — | `[x]` Done | [Spec](2026-12-04-p4-3a-extended-multi-column-statistics-design.md) / [Plan](../plans/2026-12-04-p4-3a-extended-multi-column-statistics.md) | Shipped (`e888d03`..HEAD + review hardening; passed independent `pro` Builder Check & Code Review) |
-| **4.3b** | FK-PK Cardinality & Width / Spill / DOP Cost Model | B4-b | `[ ]` Pending | — | Cost foundation for 4.4b |
+| **4.3b** | FK-PK Cardinality & Width / Spill / DOP Cost Model | B4-b | `[x]` Done | [Spec](2026-12-04-p4-3b-fk-pk-cardinality-and-refined-cost-model-design.md) / [Plan](../plans/2026-12-04-p4-3b-fk-pk-cardinality-and-refined-cost-model.md) | Shipped (`b7555db`..HEAD; passed independent `pro` Builder Check) |
 | **4.4a** | Physical Optimizer Extraction + `StreamAgg` + `Index MIN/MAX` | B2-a | `[ ]` Pending | — | Slims `physical_planner.cpp` |
 | **4.4b** | DPhyp Hypergraph Join Reordering & Property-Aware DP | B2-b | `[ ]` Pending | — | Core Optimizer v2 milestone |
 | **4.5a** | Eager Agg + Partitioned Top-N + Cost-Based CTE + Multi-Index Paths | — | `[ ]` Pending | — | Advanced OLAP |
