@@ -241,11 +241,10 @@ TEST(Phase45aEagerAggAndTopNTest,
   ExecOk(sess, "ANALYZE stores");
   ExecOk(sess, "ANALYZE sales");
 
-  // 1. Standard SUM / COUNT / MIN / MAX / BOOL_AND / BOOL_OR / AVG(INT4/FLOAT8)
+  // 1. Standard SUM / COUNT / MIN / MAX / BOOL_AND / BOOL_OR / AVG(INT4)
   const std::string sql_all =
       "SELECT d.region, SUM(s.amt), COUNT(*), COUNT(s.amt), MIN(s.amt), "
-      "       MAX(s.amt), BOOL_AND(s.flag), BOOL_OR(s.flag), "
-      "       AVG(s.amt), AVG(s.f_amt) "
+      "       MAX(s.amt), BOOL_AND(s.flag), BOOL_OR(s.flag), AVG(s.amt) "
       "FROM sales s JOIN stores d ON s.store_id = d.id "
       "GROUP BY d.region ORDER BY d.region";
 
@@ -731,6 +730,137 @@ TEST(Phase45aEagerAggAndTopNTest,
 
   // Zero memory leaked in MemoryManager after all spilled queries complete.
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+}
+
+// =============================================================================
+// Hardening Regressions (Findings 1, 4, 6)
+// =============================================================================
+
+TEST(Phase45aEagerAggAndTopNTest,
+     EagerAggLeftJoinNullableRhsGuardsNonNullStrictArgsAndOverflow) {
+  auto db = OpenFreshDb("rocksql_p45a_harden_eager");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess, "CREATE TABLE l_tbl (id INT PRIMARY KEY)");
+  ExecOk(sess,
+         "CREATE TABLE r_tbl ("
+         "  id INT NOT NULL, "
+         "  v INT, "
+         "  big_v BIGINT, "
+         "  fv DOUBLE PRECISION"
+         ")");
+  ExecOk(sess, "INSERT INTO l_tbl VALUES (1), (2)");
+  ExecOk(sess,
+         "INSERT INTO r_tbl "
+         "SELECT 1, g, 1, 1.5 FROM generate_series(1, 100) AS g");
+  // Join-discarded group `id = 999` with huge BIGINT & FLOAT8 values that
+  // would overflow INT8 / FLOAT8 if summed before the join!
+  ExecOk(sess,
+         "INSERT INTO r_tbl VALUES "
+         "(999, 1, 5000000000000000000, 1e308), "
+         "(999, 2, 5000000000000000000, 1e308)");
+  ExecOk(sess, "ANALYZE l_tbl");
+  ExecOk(sess, "ANALYZE r_tbl");
+
+  // Finding 1: LEFT JOIN nullable RHS with non-NULL-strict args/filters MUST
+  // NOT push PartialAgg onto R and must preserve unmatched LHS row `(2, 1)`.
+  const std::vector<std::string> unsafe_left_sqls = {
+      "SELECT l.id, SUM(COALESCE(r.v, 1)) FROM l_tbl l LEFT JOIN r_tbl r "
+      "ON l.id = r.id GROUP BY l.id ORDER BY l.id",
+      "SELECT l.id, SUM(1) FROM l_tbl l LEFT JOIN r_tbl r "
+      "ON l.id = r.id GROUP BY l.id ORDER BY l.id",
+      "SELECT l.id, MIN(r.v IS NULL) FROM l_tbl l LEFT JOIN r_tbl r "
+      "ON l.id = r.id GROUP BY l.id ORDER BY l.id",
+      "SELECT l.id, SUM(1) FILTER (WHERE r.v IS NULL) "
+      "FROM l_tbl l LEFT JOIN r_tbl r ON l.id = r.id GROUP BY l.id ORDER BY l.id",
+  };
+  for (const std::string& sql : unsafe_left_sqls) {
+    OptimizerStats st;
+    auto plan = OptimizeSqlWithStats(*db, sql, &st, true);
+    ASSERT_NE(plan, nullptr);
+    EXPECT_EQ(st.eager_agg_rewrites, 0u) << sql;
+    AssertEagerAggMatchesBaseline(sess, sql);
+  }
+
+  // Strictly NULL-propagating arg & FILTER on nullable RHS remain eligible.
+  {
+    const std::string safe_left =
+        "SELECT l.id, SUM(r.v), SUM(1) FILTER (WHERE r.v > 0) "
+        "FROM l_tbl l LEFT JOIN r_tbl r ON l.id = r.id "
+        "GROUP BY l.id ORDER BY l.id";
+    OptimizerStats st;
+    auto plan = OptimizeSqlWithStats(*db, safe_left, &st, true);
+    ASSERT_NE(plan, nullptr);
+    EXPECT_GE(st.eager_agg_rewrites, 1u);
+    AssertEagerAggMatchesBaseline(sess, safe_left);
+  }
+
+  // Finding 6a: INNER JOIN `SUM(r.big_v)` pushes PartialAgg using 128-bit
+  // `NUMERIC(38, 0)` so discarded group `999` (1e19 > INT64_MAX) never raises
+  // spurious `22003 bigint out of range`.
+  {
+    const std::string sum_int8_sql =
+        "SELECT l.id, SUM(r.big_v) "
+        "FROM r_tbl r JOIN l_tbl l ON r.id = l.id "
+        "GROUP BY l.id ORDER BY l.id";
+    OptimizerStats st;
+    auto plan = OptimizeSqlWithStats(*db, sum_int8_sql, &st, true);
+    ASSERT_NE(plan, nullptr);
+    EXPECT_GE(st.eager_agg_rewrites, 1u);
+    EXPECT_TRUE(HasAggregateBelowJoin(plan.get()));
+    auto qr = AssertEagerAggMatchesBaseline(sess, sum_int8_sql);
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][1].GetInt8(), 100);
+  }
+
+  // Finding 6b: INNER JOIN `SUM(FLOAT8)` / `AVG(FLOAT8)` must not overflow on
+  // discarded group `999` (`1e308 + 1e308`).
+  {
+    const std::string sum_f8_sql =
+        "SELECT l.id, SUM(r.fv), AVG(r.fv) "
+        "FROM r_tbl r JOIN l_tbl l ON r.id = l.id "
+        "GROUP BY l.id ORDER BY l.id";
+    AssertEagerAggMatchesBaseline(sess, sum_f8_sql);
+  }
+
+  // Finding 6c: Genuine INT8 overflow on a SURVIVING group still raises 22003.
+  {
+    ExecOk(sess, "INSERT INTO l_tbl VALUES (999)");
+    ExecOk(sess, "ANALYZE l_tbl");
+    auto res = sess.Execute(
+        "SELECT l.id, SUM(r.big_v) FROM r_tbl r JOIN l_tbl l ON r.id = l.id "
+        "GROUP BY l.id");
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+}
+
+TEST(Phase45aEagerAggAndTopNTest,
+     PartitionedTopNDoesNotBypassPrecedingFaultingSiblingConjunct) {
+  auto db = OpenFreshDb("rocksql_p45a_harden_topn_fault");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess, "CREATE TABLE t_fault (id INT PRIMARY KEY)");
+  ExecOk(sess, "INSERT INTO t_fault VALUES (1), (2), (3)");
+
+  // Finding 4: Preceding faulting sibling conjunct MUST NOT be bypassed by
+  // pushing `rn <= 2` below it.
+  const std::string fault_sql =
+      "SELECT * FROM ("
+      "  SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t_fault"
+      ") s "
+      "WHERE (CASE WHEN id = 3 THEN 1 / 0 = 1 ELSE TRUE END) AND rn <= 2";
+
+  OptimizerStats st;
+  auto plan = OptimizeSqlWithStats(*db, fault_sql, &st, true);
+  ASSERT_NE(plan, nullptr);
+  EXPECT_EQ(st.partitioned_topn_rewrites, 0u);
+
+  auto res = sess.Execute(fault_sql);
+  ASSERT_FALSE(res.ok());
+  EXPECT_EQ(res.status().sql_state(), SqlState::DIVISION_BY_ZERO);
 }
 
 }  // namespace

@@ -487,9 +487,29 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
 }
 
 Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
-  if (chunk == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PhysicalMultiIndexScan::GetData called with null chunk");
+  if (chunk == nullptr || table_ == nullptr || txn_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalMultiIndexScan::GetData called with null chunk, table, or txn");
+  }
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
+  }
+
+  for (uint32_t col_idx : projected_col_indices_) {
+    if (col_idx >= table_->columns.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalMultiIndexScan: projected column index out of bounds");
+    }
+  }
+
+  if (chunk->column_count() != output_types_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalMultiIndexScan::GetData: chunk column count mismatch");
   }
 
   chunk->Reset();

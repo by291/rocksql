@@ -140,9 +140,130 @@ bool AllBindingsInSet(const BoundExpr* expr,
   });
 }
 
+// Returns true iff `expr` is provably SQL NULL whenever every binding in
+// `f_bindings` is NULL (used to prove a `LEFT JOIN` nullable-RHS aggregate
+// ignores unmatched NULL-padded LHS rows).
+bool IsNullWhenAllBindingsNull(
+    const BoundExpr* expr,
+    const std::unordered_set<ColumnBinding>& f_bindings) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  switch (expr->kind) {
+    case BoundExprKind::COLUMN_REF: {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+      return f_bindings.contains(ref.binding);
+    }
+    case BoundExprKind::CAST: {
+      const auto& c = static_cast<const BoundCastExpr&>(*expr);
+      return IsNullWhenAllBindingsNull(c.arg.get(), f_bindings);
+    }
+    case BoundExprKind::UNARY: {
+      const auto& u = static_cast<const BoundUnaryExpr&>(*expr);
+      return IsNullWhenAllBindingsNull(u.arg.get(), f_bindings);
+    }
+    case BoundExprKind::BINARY: {
+      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
+      switch (b.op) {
+        case BinaryOp::ADD:
+        case BinaryOp::SUB:
+        case BinaryOp::MUL:
+        case BinaryOp::DIV:
+        case BinaryOp::MOD:
+        case BinaryOp::EQ:
+        case BinaryOp::NEQ:
+        case BinaryOp::LT:
+        case BinaryOp::LTE:
+        case BinaryOp::GT:
+        case BinaryOp::GTE:
+        case BinaryOp::CONCAT:
+        case BinaryOp::LIKE:
+        case BinaryOp::ILIKE:
+        case BinaryOp::REGEX_MATCH:
+        case BinaryOp::REGEX_NOT_MATCH:
+        case BinaryOp::REGEX_IMATCH:
+        case BinaryOp::REGEX_NOT_IMATCH:
+          return IsNullWhenAllBindingsNull(b.left.get(), f_bindings) ||
+                 IsNullWhenAllBindingsNull(b.right.get(), f_bindings);
+        default:
+          return false;
+      }
+    }
+    case BoundExprKind::BOOL: {
+      const auto& bo = static_cast<const BoundBoolExpr&>(*expr);
+      if (bo.args.empty()) {
+        return false;
+      }
+      if (bo.op == BoolOp::NOT) {
+        return IsNullWhenAllBindingsNull(bo.args[0].get(), f_bindings);
+      }
+      for (const auto& a : bo.args) {
+        if (!IsNullWhenAllBindingsNull(a.get(), f_bindings)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// Returns true iff `expr` is provably NOT `TRUE` (i.e. `FALSE` or `NULL`)
+// whenever every binding in `f_bindings` is NULL (used for aggregate
+// `FILTER (WHERE ...)` on a `LEFT JOIN` nullable RHS).
+bool IsNotTrueWhenAllBindingsNull(
+    const BoundExpr* expr,
+    const std::unordered_set<ColumnBinding>& f_bindings) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  if (IsNullWhenAllBindingsNull(expr, f_bindings)) {
+    return true;
+  }
+  switch (expr->kind) {
+    case BoundExprKind::CONSTANT: {
+      const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
+      return v.IsNull() || (v.Type().id == TypeId::BOOLEAN && !v.GetBool());
+    }
+    case BoundExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
+      // `x IS NOT NULL` evaluates to `FALSE` when `x` is NULL.
+      return nt.op == NullTestOp::IS_NOT_NULL &&
+             IsNullWhenAllBindingsNull(nt.arg.get(), f_bindings);
+    }
+    case BoundExprKind::BOOL: {
+      const auto& bo = static_cast<const BoundBoolExpr&>(*expr);
+      if (bo.args.empty()) {
+        return false;
+      }
+      if (bo.op == BoolOp::AND) {
+        for (const auto& a : bo.args) {
+          if (IsNotTrueWhenAllBindingsNull(a.get(), f_bindings)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (bo.op == BoolOp::OR) {
+        for (const auto& a : bo.args) {
+          if (!IsNotTrueWhenAllBindingsNull(a.get(), f_bindings)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 enum class DecompKind : uint8_t {
   COUNT_TO_SUM,
   SUM_TO_SUM,
+  SUM_INT_TO_NUMERIC_SUM,
   MIN_TO_MIN,
   MAX_TO_MAX,
   BOOL_AND_TO_BOOL_AND,
@@ -157,7 +278,7 @@ struct AggDecompPlan {
 };
 
 std::optional<AggDecompPlan> ClassifyAggregate(
-    const BoundAggExpr* agg_expr, bool is_nullable_rhs,
+    const BoundAggExpr* agg_expr, bool is_nullable_rhs, bool all_f_rows_survive,
     const std::unordered_set<ColumnBinding>& f_bindings) {
   if (agg_expr == nullptr || agg_expr->func == nullptr ||
       agg_expr->is_distinct) {
@@ -197,13 +318,46 @@ std::optional<AggDecompPlan> ClassifyAggregate(
     return std::nullopt;
   }
 
-  if (name == "sum") {
-    const TypeId rt = agg_expr->return_type.id;
-    if (rt != TypeId::INT8 && rt != TypeId::FLOAT8 && rt != TypeId::NUMERIC &&
-        rt != TypeId::INTERVAL) {
+  // On `LEFT JOIN` nullable RHS, unmatched LHS rows produce a NULL-padded `F`
+  // tuple in the original query. Pushing `PartialAgg(F)` produces no matching
+  // RHS group (so `FinalAgg` receives `NULL`), which is sound ONLY if the
+  // aggregate provably ignores a NULL-padded `F` tuple — i.e. its argument
+  // evaluates to `NULL` OR its `FILTER` clause evaluates to non-`TRUE` when
+  // every `F` binding is `NULL`.
+  if (is_nullable_rhs) {
+    const bool arg_is_null =
+        IsNullWhenAllBindingsNull(agg_expr->args[0].get(), f_bindings);
+    const bool filter_skips =
+        agg_expr->filter_expr != nullptr &&
+        IsNotTrueWhenAllBindingsNull(agg_expr->filter_expr.get(), f_bindings);
+    if (!arg_is_null && !filter_skips) {
       return std::nullopt;
     }
-    return AggDecompPlan{DecompKind::SUM_TO_SUM, agg_expr->return_type};
+  }
+
+  if (name == "sum") {
+    const TypeId rt = agg_expr->return_type.id;
+    if (rt == TypeId::INT8) {
+      // When join may discard unmatched `F` rows (`!all_f_rows_survive`),
+      // accumulate partial sums in exact 128-bit `NUMERIC(38, 0)` and cast
+      // back to `INT8` after `FinalAgg` so join-discarded groups never raise a
+      // spurious `22003 bigint out of range` overflow before the join.
+      return AggDecompPlan{all_f_rows_survive
+                               ? DecompKind::SUM_TO_SUM
+                               : DecompKind::SUM_INT_TO_NUMERIC_SUM,
+                           agg_expr->return_type};
+    }
+    if (rt == TypeId::FLOAT8 || rt == TypeId::NUMERIC ||
+        rt == TypeId::INTERVAL) {
+      // `FLOAT8`, `NUMERIC`, and `INTERVAL` sums can raise `22003` overflow on
+      // join-discarded groups unless every `F` row is guaranteed to survive
+      // (`LEFT JOIN` preserved LHS).
+      if (!all_f_rows_survive) {
+        return std::nullopt;
+      }
+      return AggDecompPlan{DecompKind::SUM_TO_SUM, agg_expr->return_type};
+    }
+    return std::nullopt;
   }
 
   if (name == "min") {
@@ -230,6 +384,11 @@ std::optional<AggDecompPlan> ClassifyAggregate(
                            agg_expr->return_type};
     }
     if (arg_t == TypeId::FLOAT8) {
+      // `SUM(FLOAT8)` in `PartialAgg(F)` can overflow on join-discarded rows
+      // (`CheckedAddFloat8` -> `22003`) unless every `F` row survives the join.
+      if (!all_f_rows_survive) {
+        return std::nullopt;
+      }
       return AggDecompPlan{DecompKind::AVG_FLOAT_TO_FLOAT_SUM_COUNT,
                            agg_expr->return_type};
     }
@@ -305,7 +464,7 @@ BuiltCandidate BuildCandidateTree(
   std::vector<PartialSlotMapping> slot_maps;
   slot_maps.reserve(decomps.size());
 
-  bool needs_avg_projection = false;
+  bool needs_wrapper_projection = false;
   for (size_t i = 0; i < decomps.size(); ++i) {
     const BoundAggExpr& src = *work_aggs[i];
     const AggDecompPlan& dp = decomps[i];
@@ -313,7 +472,7 @@ BuiltCandidate BuildCandidateTree(
 
     if (dp.kind == DecompKind::AVG_INT_TO_NUMERIC_SUM_COUNT ||
         dp.kind == DecompKind::AVG_FLOAT_TO_FLOAT_SUM_COUNT) {
-      needs_avg_projection = true;
+      needs_wrapper_projection = true;
 
       // Partial #1: SUM(CAST(e AS NUMERIC(38, 0))) or SUM(e).
       std::vector<std::unique_ptr<BoundExpr>> sum_args;
@@ -343,6 +502,21 @@ BuiltCandidate BuildCandidateTree(
           ColumnSchema{"__p_avg_cnt_" + std::to_string(i), int8_type});
 
       slot_maps.push_back(PartialSlotMapping{base_col, base_col + 1});
+    } else if (dp.kind == DecompKind::SUM_INT_TO_NUMERIC_SUM) {
+      needs_wrapper_projection = true;
+
+      // Accumulate partial integer sum in 128-bit `NUMERIC(38, 0)` so groups
+      // discarded by the join never raise spurious `INT8` overflow.
+      std::vector<std::unique_ptr<BoundExpr>> sum_args;
+      sum_args.push_back(
+          std::make_unique<BoundCastExpr>(src.args[0]->Clone(), numeric38_0));
+      partial_aggs.push_back(std::make_unique<BoundAggExpr>(
+          sum_fn, numeric38_0, std::move(sum_args), /*star=*/false,
+          /*distinct=*/false,
+          src.filter_expr ? src.filter_expr->Clone() : nullptr));
+      partial_schema.push_back(
+          ColumnSchema{"__p_sum_num_" + std::to_string(i), numeric38_0});
+      slot_maps.push_back(PartialSlotMapping{base_col, 0});
     } else {
       partial_aggs.push_back(src.CloneAgg());
       partial_schema.push_back(
@@ -386,7 +560,7 @@ BuiltCandidate BuildCandidateTree(
   // 5. Build FinalAgg aggregates.
   std::vector<std::unique_ptr<BoundAggExpr>> final_aggs;
   std::vector<ColumnSchema> final_schema;
-  if (needs_avg_projection) {
+  if (needs_wrapper_projection) {
     final_schema.reserve(orig_agg.group_by.size() + decomps.size() * 2);
     for (size_t i = 0; i < orig_agg.group_by.size(); ++i) {
       final_schema.push_back(orig_agg.schema[i]);
@@ -435,12 +609,19 @@ BuiltCandidate BuildCandidateTree(
           ColumnSchema{"__f_avg_cnt_" + std::to_string(i), int8_type});
 
       final_slots.push_back(FinalSlotMapping{f_base, f_base + 1});
+    } else if (dp.kind == DecompKind::SUM_INT_TO_NUMERIC_SUM) {
+      const size_t f_col = final_schema.size();
+      final_aggs.push_back(
+          make_final_agg(sum_fn, numeric38_0, p_primary_b, p_primary_cs));
+      final_schema.push_back(
+          ColumnSchema{"__f_sum_num_" + std::to_string(i), numeric38_0});
+      final_slots.push_back(FinalSlotMapping{f_col, 0});
     } else {
       const AggregateFunction* final_fn =
           (dp.kind == DecompKind::COUNT_TO_SUM) ? sum_fn : work_aggs[i]->func;
       final_aggs.push_back(
           make_final_agg(final_fn, dp.orig_ret_type, p_primary_b, p_primary_cs));
-      if (needs_avg_projection) {
+      if (needs_wrapper_projection) {
         const size_t f_col = final_schema.size();
         final_schema.push_back(orig_agg.schema[orig_agg.group_by.size() + i]);
         final_slots.push_back(FinalSlotMapping{f_col, 0});
@@ -449,7 +630,7 @@ BuiltCandidate BuildCandidateTree(
   }
 
   std::unique_ptr<LogicalPlanNode> root;
-  if (!needs_avg_projection) {
+  if (!needs_wrapper_projection) {
     // Preserve exact original `table_index`, `schema`, and `bindings` so zero
     // parent nodes require remapping.
     root = std::make_unique<LogicalAggregate>(
@@ -473,7 +654,8 @@ BuiltCandidate BuildCandidateTree(
           final_agg_node->schema[i].name));
     }
 
-    // Forward non-AVG aggregates and compute exact AVG ratios.
+    // Forward direct aggregates, cast widened integer sums, and compute exact
+    // AVG ratios.
     for (size_t i = 0; i < decomps.size(); ++i) {
       const AggDecompPlan& dp = decomps[i];
       const FinalSlotMapping& fsm = final_slots[i];
@@ -520,6 +702,11 @@ BuiltCandidate BuildCandidateTree(
             BoundCaseWhen{std::move(when_cond), std::move(null_float)});
         proj_exprs.push_back(std::make_unique<BoundCaseExpr>(
             float8_type, std::move(whens), std::move(quotient)));
+      } else if (dp.kind == DecompKind::SUM_INT_TO_NUMERIC_SUM) {
+        proj_exprs.push_back(std::make_unique<BoundCastExpr>(
+            std::make_unique<BoundColumnRefExpr>(sum_b, sum_cs.type,
+                                                 sum_cs.name),
+            dp.orig_ret_type));
       } else {
         proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
             sum_b, sum_cs.type, sum_cs.name));
@@ -744,12 +931,16 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
       continue;
     }
 
-    // Validate all aggregates against `F` and `is_nullable_rhs`.
+    // Validate all aggregates against `F`, `is_nullable_rhs`, and whether
+    // every `F` row is guaranteed to survive the join (`LEFT JOIN` LHS).
+    const bool all_f_rows_survive =
+        (join->join_type == JoinType::LEFT && side == 0);
     std::vector<AggDecompPlan> decomps;
     decomps.reserve(work_aggs.size());
     bool all_aggs_ok = true;
     for (const auto& a : work_aggs) {
-      auto dp = ClassifyAggregate(a.get(), is_nullable_rhs, f_bindings);
+      auto dp = ClassifyAggregate(a.get(), is_nullable_rhs, all_f_rows_survive,
+                                  f_bindings);
       if (!dp.has_value()) {
         all_aggs_ok = false;
         break;

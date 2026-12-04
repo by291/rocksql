@@ -27,7 +27,9 @@
 
 #include "binder/binder.hpp"
 #include "execution/memory_manager.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "optimizer/cte_cost_optimizer.hpp"
+#include "txn/txn_manager.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"
@@ -553,6 +555,156 @@ TEST(Phase45aCostCteAndMultiIndexTest,
     auto r2 = ExecQuery(s2, sql);
     EXPECT_EQ(RowsToStrings(r1), RowsToStrings(r2));
     ExecOk(s2, "COMMIT");
+  }
+}
+
+// =============================================================================
+// Hardening Regressions (Findings 2, 5, 7, 8)
+// =============================================================================
+
+TEST(Phase45aCostCteAndMultiIndexTest,
+     CteMultiRefLimitDeterminismGuardAndInlinedTopNTelemetry) {
+  auto db = OpenFreshDb("rocksql_p45a_harden_cte");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess, "CREATE TABLE lim_t (id INT PRIMARY KEY, v INT NOT NULL)");
+  ExecOk(sess, "CREATE INDEX idx_lim_v ON lim_t(v)");
+  ExecOk(sess, "INSERT INTO lim_t VALUES (1, 100), (2, 10)");
+  ExecOk(sess, "ANALYZE lim_t");
+
+  // Finding 2: Multi-ref CTE with unordered `LIMIT 1` MUST stay materialized
+  // so distinct consumers cannot choose divergent access paths.
+  const std::string nondet_sql =
+      "WITH c AS (SELECT id, v FROM lim_t LIMIT 1) "
+      "SELECT a.id, b.id FROM c a JOIN c b ON a.id = b.id ORDER BY b.v";
+
+  const std::string exp = ExplainPlan(sess, nondet_sql);
+  EXPECT_NE(exp.find("CTEScan"), std::string::npos) << exp;
+
+  ExecOk(sess, "SET enable_cost_based_cte = off");
+  auto base_res = ExecQuery(sess, nondet_sql);
+  ExecOk(sess, "RESET enable_cost_based_cte");
+  auto opt_res = ExecQuery(sess, nondet_sql);
+  EXPECT_EQ(RowsToStrings(opt_res), RowsToStrings(base_res));
+  ASSERT_EQ(opt_res.rows.size(), 1u);
+  EXPECT_EQ(opt_res.rows[0][0].GetInt4(), opt_res.rows[0][1].GetInt4());
+
+  // Finding 8: Committing a multi-ref inlined CTE that unlocks
+  // `PartitionedTopN` increments `stats.partitioned_topn_rewrites` on the
+  // caller's stats object.
+  ExecOk(sess,
+         "CREATE TABLE score_t (id INT PRIMARY KEY, grp INT NOT NULL, sc INT)");
+  ExecOk(sess,
+         "INSERT INTO score_t SELECT g, g % 5, g % 30 "
+         "FROM generate_series(1, 500) AS g");
+  ExecOk(sess, "ANALYZE score_t");
+
+  const std::string cte_topn_sql =
+      "WITH ranked AS ("
+      "  SELECT id, grp, sc, "
+      "         ROW_NUMBER() OVER (PARTITION BY grp ORDER BY sc DESC, id ASC) AS rn "
+      "  FROM score_t"
+      ") "
+      "SELECT a.id, b.id FROM ranked a JOIN ranked b ON a.grp = b.grp "
+      "WHERE a.rn <= 1 AND b.rn <= 2";
+
+  OptimizerStats stats;
+  auto plan = OptimizeSqlWithCteStats(*db, cte_topn_sql, &stats);
+  ASSERT_NE(plan, nullptr);
+  EXPECT_GE(stats.cte_inlined_count, 1u);
+  EXPECT_GE(stats.partitioned_topn_rewrites, 1u);
+}
+
+TEST(Phase45aCostCteAndMultiIndexTest,
+     MultiIndexFaultingBoundShortCircuitAndUnanalyzedTableSelection) {
+  auto db = OpenFreshDb("rocksql_p45a_harden_mi");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE fault_mi ("
+         "  id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL"
+         ")");
+  ExecOk(sess, "CREATE INDEX idx_fmi_a ON fault_mi(a)");
+  ExecOk(sess, "CREATE INDEX idx_fmi_b ON fault_mi(b)");
+
+  // Finding 5a: Empty table with `b = (1 / 0)` MUST NOT eagerly evaluate
+  // `1 / 0` during MultiIndexScan startup.
+  {
+    auto qr = ExecQuery(sess, "SELECT * FROM fault_mi WHERE a = 1 OR b = (1 / 0)");
+    EXPECT_TRUE(qr.rows.empty());
+  }
+
+  // Finding 5b: `a = 1` short-circuits `OR b = (1 / 0)` on matching row.
+  ExecOk(sess, "INSERT INTO fault_mi VALUES (1, 1, 10)");
+  ExecOk(sess, "ANALYZE fault_mi");
+  {
+    const std::string sql = "SELECT id, a, b FROM fault_mi WHERE a = 1 OR b = (1 / 0)";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_EQ(exp.find("MultiIndexScan"), std::string::npos) << exp;
+    auto qr = ExecQuery(sess, sql);
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+  }
+
+  // Finding 7: Unanalyzed table (NO ANALYZE!) with two indexes still chooses
+  // `MultiIndexScan [BitmapAnd]` (and `[BitmapOr]` for selective branches)
+  // cleanly instead of hitting zero-cost distortion.
+  ExecOk(sess,
+         "CREATE TABLE unan_mi ("
+         "  id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL"
+         ")");
+  ExecOk(sess, "CREATE INDEX idx_umi_a ON unan_mi(a)");
+  ExecOk(sess, "CREATE INDEX idx_umi_bc ON unan_mi(b, c)");
+  ExecOk(sess,
+         "INSERT INTO unan_mi "
+         "SELECT g, g % 50, (g * 7) % 50, (g * 13) % 50 "
+         "FROM generate_series(1, 500) AS g");
+  // Intentionally NO `ANALYZE unan_mi`!
+  {
+    const std::string and_sql =
+        "SELECT id FROM unan_mi WHERE a = 3 AND b = 4 ORDER BY id";
+    const std::string exp_and = ExplainPlan(sess, and_sql);
+    EXPECT_NE(exp_and.find("MultiIndexScan [BitmapAnd]"), std::string::npos)
+        << exp_and;
+
+    const std::string or_sql =
+        "SELECT id FROM unan_mi WHERE id = 1 OR (b = 4 AND c = 5) ORDER BY id";
+    const std::string exp_or = ExplainPlan(sess, or_sql);
+    EXPECT_NE(exp_or.find("MultiIndexScan [BitmapOr]"), std::string::npos)
+        << exp_or;
+  }
+
+  // Finding 3 (defense-in-depth): Direct `PhysicalMultiIndexScan::GetData`
+  // enforces `Catalog::CheckTableSnapshotCompatible` (40001), column bounds,
+  // and output chunk width validation.
+  {
+    auto tbl_res = db->catalog()->GetTable("public", "unan_mi");
+    ASSERT_TRUE(tbl_res.ok());
+    auto tbl = tbl_res.value();
+    auto stale_tbl = std::make_shared<TableCatalogEntry>(*tbl);
+    stale_tbl->min_compatible_read_ts = std::numeric_limits<uint64_t>::max();
+
+    auto txn = db->txn_manager()->Begin();
+    ASSERT_NE(txn, nullptr);
+
+    const std::vector<LogicalType> out_types{LogicalType{TypeId::INT4}};
+    PhysicalMultiIndexScan scan_stale(
+        stale_tbl, MultiIndexCombineOp::BITMAP_OR, {}, {0}, nullptr, txn.get());
+    DataChunk chunk;
+    chunk.Initialize(out_types);
+    auto res_stale = scan_stale.GetData(&chunk);
+    ASSERT_FALSE(res_stale.ok());
+    EXPECT_EQ(res_stale.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+    PhysicalMultiIndexScan scan_oob(
+        tbl, MultiIndexCombineOp::BITMAP_OR, {}, {999}, nullptr, txn.get());
+    auto res_oob = scan_oob.GetData(&chunk);
+    ASSERT_FALSE(res_oob.ok());
+    EXPECT_EQ(res_oob.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    db->txn_manager()->Abort(txn.get());
   }
 }
 

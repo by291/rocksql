@@ -320,6 +320,40 @@ TEST(Phase45aIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
     EXPECT_EQ(c2.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
   }
 
+  // 3. Finding 3: `Catalog::CheckTableSnapshotCompatible` aborts an older
+  //    `REPEATABLE READ` snapshot with `40001` when a concurrent row-rewriting
+  //    `ALTER TABLE` advances `min_compatible_read_ts`.
+  {
+    ExecOk(s1, "CREATE TABLE pin_alter (x INT PRIMARY KEY)");
+    ExecOk(s1,
+           "CREATE TABLE alt_mi ("
+           "  id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL"
+           ")");
+    ExecOk(s1, "CREATE INDEX idx_alt_a ON alt_mi(a)");
+    ExecOk(s1, "CREATE INDEX idx_alt_b ON alt_mi(b)");
+    ExecOk(s1,
+           "INSERT INTO alt_mi SELECT g, g % 40, (g * 3) % 40 "
+           "FROM generate_series(1, 800) AS g");
+    ExecOk(s1, "ANALYZE alt_mi");
+
+    // Pin s2's REPEATABLE READ snapshot on an unrelated table (no MDL on
+    // `alt_mi`) before s1 runs a table-rewriting `ALTER TABLE`.
+    ExecOk(s2, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    (void)ExecQuery(s2, "SELECT COUNT(*) FROM pin_alter");
+
+    ExecOk(s1, "ALTER TABLE alt_mi ADD COLUMN extra INT NOT NULL DEFAULT 42");
+
+    // Older snapshot s2 MUST abort with 40001 SERIALIZATION_FAILURE after the
+    // row-rewriting ALTER TABLE (indexes were also rebuilt with newer
+    // created_commit_ts, and both SeqScan & MultiIndexScan enforce
+    // CheckTableSnapshotCompatible).
+    const std::string sql = "SELECT id FROM alt_mi WHERE a = 5 AND b = 7";
+    auto res = s2.Execute(sql);
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ExecOk(s2, "ROLLBACK");
+  }
+
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 

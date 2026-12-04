@@ -700,7 +700,32 @@ class LogicalPlanCloner {
 // Safety & Reference Counting Helpers
 // =============================================================================
 
-bool CanSafelyInlineProducer(const LogicalPlanNode* node) noexcept {
+bool IsDeterministicUniqueSort(const LogicalSort& sort,
+                               LogicalPropertyDeriver* deriver) {
+  if (sort.order_by.empty() || sort.children.empty() ||
+      sort.children[0] == nullptr || deriver == nullptr) {
+    return false;
+  }
+  std::unordered_set<ColumnBinding> sort_key_bindings;
+  sort_key_bindings.reserve(sort.order_by.size());
+  for (const BoundOrderByItem& item : sort.order_by) {
+    if (item.expr != nullptr &&
+        item.expr->kind == BoundExprKind::COLUMN_REF) {
+      sort_key_bindings.insert(
+          static_cast<const BoundColumnRefExpr&>(*item.expr).binding);
+    }
+  }
+  if (sort_key_bindings.empty()) {
+    return false;
+  }
+  const LogicalProperties& child_props = deriver->Derive(*sort.children[0]);
+  return child_props.HasUniqueKeySubsetOf(sort_key_bindings,
+                                          /*require_strict=*/true);
+}
+
+bool CanSafelyInlineProducer(const LogicalPlanNode* node,
+                             bool allow_nondeterministic_limit,
+                             LogicalPropertyDeriver* deriver) noexcept {
   if (node == nullptr) {
     return false;
   }
@@ -713,6 +738,19 @@ bool CanSafelyInlineProducer(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE:
       return false;
+    case LogicalPlanKind::LIMIT:
+      if (!allow_nondeterministic_limit) {
+        // Multi-ref inlining of `LIMIT`/`OFFSET` without a provably strict
+        // unique `ORDER BY` lets distinct consumer sites inherit different
+        // physical orders/access paths and return inconsistent rows.
+        if (node->children.empty() || node->children[0] == nullptr ||
+            node->children[0]->kind != LogicalPlanKind::SORT ||
+            !IsDeterministicUniqueSort(
+                static_cast<const LogicalSort&>(*node->children[0]), deriver)) {
+          return false;
+        }
+      }
+      break;
     default:
       break;
   }
@@ -737,7 +775,8 @@ bool CanSafelyInlineProducer(const LogicalPlanNode* node) noexcept {
   }
 
   for (const auto& ch : node->children) {
-    if (!CanSafelyInlineProducer(ch.get())) {
+    if (!CanSafelyInlineProducer(ch.get(), allow_nondeterministic_limit,
+                                 deriver)) {
       return false;
     }
   }
@@ -925,14 +964,18 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
   if (anchor.is_recursive || anchor.explicit_materialized) {
     return node;
   }
-  if (!CanSafelyInlineProducer(anchor.children[0].get())) {
-    return node;
-  }
 
   ConsumerCteScanInfo ref_info;
   InspectConsumerCteRefs(anchor.children[1].get(), anchor.cte_id,
                          /*inside_subquery=*/false, &ref_info);
   if (ref_info.referenced_in_subquery) {
+    return node;
+  }
+
+  if (!CanSafelyInlineProducer(anchor.children[0].get(),
+                               /*allow_nondeterministic_limit=*/
+                               ref_info.direct_refs <= 1,
+                               &prod_deriver)) {
     return node;
   }
 
@@ -1003,7 +1046,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
       anchor.children[1] = std::move(committed);
       return node;
     }
-    committed = NormalizeInlinedSubtree(std::move(committed), preview_ctx);
+    OptimizerContext commit_ctx = ctx;
+    commit_ctx.cte_props = local_ctes;
+    commit_ctx.logical_props = nullptr;
+    committed = NormalizeInlinedSubtree(std::move(committed), commit_ctx);
     if (committed == nullptr) {
       return nullptr;
     }

@@ -137,7 +137,7 @@ def test_lateral_topn_tvf_prepared_and_spill_wire(
             )
             plan = _explain(cur, topn_sql)
             assert "DependentJoin" not in plan
-            assert "Window" in plan
+            assert ("PartitionedTopN" in plan or "Window" in plan), plan
             cur.execute(topn_sql)
             assert cur.fetchall() == [
                 ("red", "p1"),

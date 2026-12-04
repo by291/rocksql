@@ -354,10 +354,12 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
 
   std::vector<std::optional<RankBoundMatch>> matches(conjuncts.size());
   std::optional<int64_t> min_k;
+  size_t max_matched_idx = 0;
   for (size_t i = 0; i < conjuncts.size(); ++i) {
     matches[i] =
         MatchRankUpperBound(conjuncts[i].get(), located->mapped_rank_bindings);
     if (matches[i].has_value()) {
+      max_matched_idx = i;
       if (!min_k.has_value() || matches[i]->upper_k < *min_k) {
         min_k = matches[i]->upper_k;
       }
@@ -387,6 +389,16 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
   // Case 2: Large `K` exceeds in-memory Top-N threshold -> keep `LogicalWindow`.
   if (effective_k > kMaxPartitionedTopNK) {
     return node;
+  }
+
+  // Safety gate: never push `effective_k` below a preceding sibling conjunct
+  // in the same `LogicalFilter` that may raise a runtime error or execute a
+  // `VOLATILE` side effect (e.g. `WHERE (CASE ... 1/0 ...) AND rn <= 2`).
+  for (size_t i = 0; i < max_matched_idx; ++i) {
+    if (!matches[i].has_value() &&
+        !ExprIsSafeForTopNBoundary(conjuncts[i].get())) {
+      return node;
+    }
   }
 
   // Case 3: `1 <= effective_k <= kMaxPartitionedTopNK` -> replace
